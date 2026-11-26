@@ -59,7 +59,7 @@ pub fn root(config: &Config) -> PathBuf {
 }
 
 /// `<root>/<agent>/<16 hex of the path>/<name>`: where the copy of `path` lives (None for a path with no plain name).
-fn copy_path(config: &Config, agent: &str, path: &str) -> Option<PathBuf> {
+pub(crate) fn copy_path(config: &Config, agent: &str, path: &str) -> Option<PathBuf> {
     let name = path.rsplit('/').next().filter(|n| plain_relative(n).is_some_and(|r| r.components().count() == 1))?;
     let key = hex::encode(Sha256::digest(path.as_bytes()))[..16].to_string();
     plain_relative(agent).filter(|r| r.components().count() == 1)?;

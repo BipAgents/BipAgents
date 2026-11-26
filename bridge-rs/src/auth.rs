@@ -198,11 +198,14 @@ fn too_many() -> HttpError {
 }
 
 /// What a web console never does, whatever its session (security audit 1.11 / 6.8, 17/11): show a password of the
-/// vault in clear (`POST /v1/vault/{id}/reveal`), which the app does only behind Face ID or the phone's lock.
+/// vault in clear (`POST /v1/vault/{id}/reveal`), which the app does only behind Face ID or the phone's lock; nor
+/// take the person's whole archive (`/v1/export…`, data_export.rs: the app asks for the phone's lock first, 26/11).
 pub fn app_only(method: &axum::http::Method, path: &str) -> bool {
     let parts: Vec<&str> = path.trim_end_matches('/').split('/').filter(|p| !p.is_empty()).collect();
-    *method == axum::http::Method::POST
-        && matches!(parts.as_slice(), [.., "vault", id, "reveal"] if !id.is_empty())
+    let reveal = *method == axum::http::Method::POST
+        && matches!(parts.as_slice(), [.., "vault", id, "reveal"] if !id.is_empty());
+    // the router nested under /v1 sees its path without it
+    reveal || matches!(parts.as_slice(), ["export", ..] | ["v1", "export", ..])
 }
 
 /// The bridge key (the app), or a web console's session (console.py; `Caller.console` then says so). An address

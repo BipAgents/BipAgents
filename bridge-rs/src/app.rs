@@ -1969,6 +1969,7 @@ fn assemble(state: &AppState, config: &Config) -> Router {
         .merge(crate::link_wallet::app_router())
         .merge(crate::place_backup::router())
         .merge(crate::place_move::router())
+        .merge(crate::data_export::router())
         .merge(crate::update_drain::router())
         .merge(import_admin)
         .merge(crate::ssh_keys::router())
