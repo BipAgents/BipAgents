@@ -562,6 +562,9 @@ pub struct JobsConfig {
     /// The place's free memory (MemAvailable, MB) a task with a browser of its own needs to start: under it, it waits
     /// its turn (jobs.rs `MEMORY_REASON`, never refused). A browsing task measured 0.5–0.8 GB (aibox, 20/11). 0: none.
     pub browser_free_mb: u64,
+    /// Under `browser_free_mb` a task shares its agent's browser (or, that one taken, gets its own anyway): it waits
+    /// only while the server's MemAvailable is under this floor (MB, Alex 21/10: no blocking for capacity). 0: never.
+    pub browser_floor_mb: u64,
     /// The offer's region whose model prices the guichet gives (task_cost.rs).
     #[serde(skip)]
     pub region: String,
@@ -586,6 +589,7 @@ impl Default for JobsConfig {
             handoff_browser_window: 5,
             handoff_rescue: true,
             browser_free_mb: 1024,
+            browser_floor_mb: 512,
             region: "eu".into(),
             price_in: 0.0,
             price_cached: 0.0,
@@ -644,11 +648,14 @@ pub struct GuideConfig {
     pub team_max: usize,
     pub agents_max: usize,
     pub first_turns: bool,
+    /// How long a creation's request waits before answering « still being made » (agent_making.rs): 25 s, under the
+    /// apps' own waits (1 to 80).
+    pub answer_wait_seconds: u64,
 }
 
 impl Default for GuideConfig {
     fn default() -> Self {
-        GuideConfig { team_max: 6, agents_max: 0, first_turns: true }
+        GuideConfig { team_max: 6, agents_max: 0, first_turns: true, answer_wait_seconds: 25 }
     }
 }
 
@@ -865,6 +872,13 @@ pub struct Config {
     /// A server the app created in the person's own account (« no computer »): the door is on the Internet, the
     /// web console is off and wrong keys are limited (guard.py).
     pub cloud: bool,
+    /// The account's home on a place of the offer: the only folder whose SSH keys this bridge takes away (at its start
+    /// and at a reopen), and only while `cloud` (ssh_keys.rs). `place_home` in bridge.toml (an absolute path), else
+    /// the home of the installer's layout (bridge.toml at <home>/.config/bipagents/bridge.toml, `data_dir`
+    /// <home>/.local/share/bipagents), else none. Never $HOME: a test's reopen once emptied the build server's own authorized_keys through
+    /// it (review 26/11, E3).
+    #[serde(skip)]
+    pub place_home: Option<String>,
     /// Until the app claims that server (cloud_setup.py): the one-time pairing secret, and the installer's progress.
     pub setup_file: Option<String>,
     pub setup_progress: Option<String>,
@@ -961,6 +975,7 @@ impl Config {
             public_url: None,
             peer_url: None,
             cloud: false,
+            place_home: None,
             setup_file: None,
             setup_progress: None,
             source_path: None,
@@ -1847,6 +1862,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
             as u32,
         handoff_rescue: b(jobs_t, "handoff_rescue", jd.handoff_rescue),
         browser_free_mb: i(jobs_t, "browser_free_mb", jd.browser_free_mb as i64)?.clamp(0, 1 << 20) as u64,
+        browser_floor_mb: i(jobs_t, "browser_floor_mb", jd.browser_floor_mb as i64)?.clamp(0, 1 << 20) as u64,
         region: s(jobs_t, "region", &jd.region),
         price_in: f(jobs_t, "price_in", 0.0)?.clamp(0.0, 1000.0),
         price_cached: f(jobs_t, "price_cached", 0.0)?.clamp(0.0, 1000.0),
@@ -1873,6 +1889,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         team_max: i(guide_t, "team_max", gd.team_max as i64)?.clamp(1, 6) as usize,
         agents_max: i(guide_t, "agents_max", gd.agents_max as i64)?.clamp(0, 1000) as usize,
         first_turns: b(guide_t, "first_turns", gd.first_turns),
+        answer_wait_seconds: i(guide_t, "answer_wait_seconds", gd.answer_wait_seconds as i64)?.clamp(1, 80) as u64,
     };
 
     let place_t = table(data, "place");
@@ -2038,10 +2055,28 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         public_url: opt_s(data, "public_url").map(|u| py::rstrip_slash(&u)),
         peer_url: opt_s(data, "peer_url").map(|u| py::rstrip_slash(&u)),
         cloud: b(data, "cloud", false),
+        place_home: place_home(data, source_path, &data_dir),
         setup_file: opt_s(setup_t, "file").map(|p| expand(&p)),
         setup_progress: opt_s(setup_t, "progress").map(|p| expand(&p)),
         source_path: source_path.map(str::to_string),
     })
+}
+
+/// [`Config::place_home`]: the absolute `place_home` given, else the home of the installer's layout around this file;
+/// never one read from $HOME nor expanded from `~`.
+fn place_home(data: &Value, source_path: Option<&str>, data_dir: &str) -> Option<String> {
+    if let Some(given) = opt_s(data, "place_home") {
+        return Path::new(&given).is_absolute().then_some(given);
+    }
+    let source = Path::new(source_path?);
+    let folder = source.parent()?; // <home>/.config/bipagents
+    let dot_config = folder.parent()?;
+    let home = dot_config.parent()?;
+    let laid_out = source.file_name()? == "bridge.toml"
+        && folder.file_name()? == "bipagents"
+        && dot_config.file_name()? == ".config"
+        && Path::new(data_dir) == home.join(".local").join("share").join("bipagents");
+    (laid_out && home.is_absolute()).then(|| home.to_string_lossy().into_owned())
 }
 
 /// Python's `str.capitalize()`: the first character upper-cased, the rest lower-cased.
@@ -2121,6 +2156,25 @@ mod tests {
         assert_eq!(c.apns.host("sandbox"), "https://api.sandbox.push.apple.com");
         assert_eq!(c.apns.host("production"), "https://api.push.apple.com");
         assert_eq!(c.fcm_base_url, FCM_BASE_URL);
+    }
+
+    /// The place's home (its SSH keys, ssh_keys.rs): the absolute one given, else the installer's layout around the
+    /// file, never $HOME (the default config, which reads no file, has none).
+    #[test]
+    fn the_places_home_is_given_or_the_installers_never_home() {
+        assert_eq!(parse_config(&base(), None).unwrap().place_home, None);
+        let mut data = base();
+        data["place_home"] = json!("/srv/place");
+        assert_eq!(parse_config(&data, None).unwrap().place_home.as_deref(), Some("/srv/place"));
+        data["place_home"] = json!("~");
+        assert_eq!(parse_config(&data, None).unwrap().place_home, None, "never expanded from HOME");
+        let mut data = base();
+        data["data_dir"] = json!("/home/p1/.local/share/bipagents");
+        let file = "/home/p1/.config/bipagents/bridge.toml";
+        assert_eq!(parse_config(&data, Some(file)).unwrap().place_home.as_deref(), Some("/home/p1"));
+        assert_eq!(parse_config(&data, Some("/tmp/x/bridge.toml")).unwrap().place_home, None);
+        assert_eq!(parse_config(&data, Some("/home/p2/.config/bipagents/bridge.toml")).unwrap().place_home, None);
+        assert_eq!(parse_config(&base(), Some(file)).unwrap().place_home, None, "data_dir elsewhere");
     }
 
     #[test]
