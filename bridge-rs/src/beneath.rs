@@ -55,6 +55,8 @@ pub struct Stat {
     pub ctime: i64,
     pub dev: u64,
     pub ino: u64,
+    /// The bytes it takes on the disk (`st_blocks` × 512): less than `size` for a sparse file.
+    pub allocated: u64,
 }
 
 impl Stat {
@@ -80,6 +82,7 @@ impl Stat {
             ctime: st.st_ctime as i64,
             dev: st.st_dev as u64,
             ino: st.st_ino as u64,
+            allocated: (st.st_blocks as u64).saturating_mul(512),
         }
     }
 
@@ -302,6 +305,12 @@ impl Dir {
 
     /// The names in this folder with what each is (`.` and `..` left out, a name gone meanwhile too), by name.
     pub fn entries(&self) -> io::Result<BTreeMap<OsString, Stat>> {
+        Ok(self.entries_at_most(usize::MAX)?.0)
+    }
+
+    /// [`Dir::entries`], at most `max` names read (a folder of millions is never all in memory); `true` when more
+    /// were left unread.
+    pub fn entries_at_most(&self, max: usize) -> io::Result<(BTreeMap<OsString, Stat>, bool)> {
         let fd = self.fd.try_clone()?;
         // SAFETY: fdopendir takes the descriptor over (closed by closedir below).
         let dir = unsafe { libc::fdopendir(fd.as_raw_fd()) };
@@ -313,10 +322,15 @@ impl Dir {
         // SAFETY: a valid DIR; rewound in case another descriptor of the same folder read it before.
         unsafe { libc::rewinddir(dir) };
         let mut names = Vec::new();
+        let mut more = false;
         loop {
             // SAFETY: a valid DIR; the entry is read before the next call.
             let entry = unsafe { libc::readdir(dir) };
             if entry.is_null() {
+                break;
+            }
+            if names.len() >= max {
+                more = true;
                 break;
             }
             // SAFETY: d_name is NUL-terminated within the entry.
@@ -338,7 +352,7 @@ impl Dir {
                 Err(err) => return Err(err),
             }
         }
-        Ok(out)
+        Ok((out, more))
     }
 
     /// A new folder `name` (its mode set after, past the umask).

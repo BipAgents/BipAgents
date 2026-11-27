@@ -4,11 +4,18 @@
 //! own computer.
 //!
 //!     POST   /v1/export {lang?}             the plan: {id, parts: [{part, file, bytes}], bytes, files, expires_at};
-//!                                           409 `export_busy` while a part of another one is being sent
-//!     GET    /v1/export                     the plan under way (404: none), to go on after the app was closed
+//!                                           409 `export_busy` while another device is sent a part, 409
+//!                                           `export_preparing` while a plan is being made (one at a time)
+//!     GET    /v1/export                     the plan under way (404: none; 202 {preparing: true} while one is being
+//!                                           made: the app asks again after its own POST timed out)
 //!     GET    /v1/export/{id}/parts/{n}      part n (from 1) as a zip, written as it is sent (`x-bip-export-bytes`:
 //!                                           about how big); asked again after a cut, that part comes again whole
 //!     DELETE /v1/export/{id}                called off: the part being sent stops, the plan goes
+//!
+//! The same device (the same key) asking again while its part is still « sent » (its network gone without a word,
+//! Wi-Fi to 4G, the phone locked) stops that part and gets the new one; another device gets 409 `export_busy`. A device
+//! taken off (device_keys.rs) or every device at a reopen (cloud_setup.rs): the part it is sent stops at once, its
+//! plan goes.
 //!
 //! What the archive holds (render.rs, plan.rs): each agent's conversations (Markdown and JSON, their photos and files),
 //! its personality and memory (SOUL.md, MEMORY.md, USER.md, its pages), its files and pages, its routines and watchers,
@@ -17,10 +24,12 @@
 //! password, no backup key, nothing of the vault, no browser session; the folders walked are named one by one (plan.rs)
 //! and read through folder descriptors, never through a link an agent or a sandbox put there.
 //!
-//! The limits: one plan per place, one part sent at a time (the place's disk and network are shared with the agents);
-//! parts of about 1 GB, so a cut costs one part, never the whole; files over 4 GB left out (a plain zip every phone
-//! opens), 100 000 files at most; a plan kept 2 hours after its last use. Nothing is written on the place: each part is
-//! made as it is sent. The web console never asks for one (auth.rs `app_only`: the app, behind the phone's lock).
+//! The limits: one plan per place, made one at a time, one part sent at a time (the place's disk and network are shared
+//! with the agents); parts of about 1 GB, so a cut costs one part, never the whole: the first one holds the
+//! conversations' text, their photos go in the parts like any file (plan.rs `add_photos`); files over 4 GB left out
+//! and 60 000 entries a part at most, so a part is a plain zip every phone opens (no ZIP64: only a first part whose
+//! conversations' text alone passed 4 GB would be one); 100 000 files at most, 500 000 names looked at when planning;
+//! a plan kept 2 hours after its last use. Nothing is written on the place: each part is made as it is sent. The web console never asks for one (auth.rs `app_only`: the app, behind the phone's lock).
 //! Each plan, part and call-off is logged (who: the device's key, or the bridge key).
 //!
 //! No Python counterpart.
@@ -69,18 +78,108 @@ struct Session {
     lang: &'static str,
     made: f64,
     used: f64,
-    sending: Option<(usize, Arc<AtomicBool>)>,
+    /// Who asked for the plan (`who`).
+    by: String,
+    sending: Option<Sending>,
+}
+
+/// The part being sent: which, to whom, and its stop.
+struct Sending {
+    part: usize,
+    by: String,
+    stop: Arc<AtomicBool>,
 }
 
 /// The places' exports, by data folder (one bridge serves one place; the tests run several in one process).
 static SESSIONS: LazyLock<Mutex<HashMap<String, Session>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The places whose plan is being made (one at a time: a second walk would only double the first's).
+static PREPARING: LazyLock<Mutex<std::collections::HashSet<String>>> = LazyLock::new(Mutex::default);
 
 fn sessions() -> std::sync::MutexGuard<'static, HashMap<String, Session>> {
     SESSIONS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn preparing() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    PREPARING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A plan being made for a place, until dropped.
+struct Preparing(String);
+
+impl Preparing {
+    fn take(key: &str) -> Option<Preparing> {
+        preparing().insert(key.to_string()).then(|| Preparing(key.to_string()))
+    }
+}
+
+impl Drop for Preparing {
+    fn drop(&mut self) {
+        preparing().remove(&self.0);
+    }
+}
+
 fn who(caller: &Caller) -> String {
     caller.device.clone().unwrap_or_else(|| "bridge key".into())
+}
+
+fn busy() -> HttpError {
+    HttpError::with_code(409, "an archive is already being downloaded from this place", "export_busy")
+}
+
+/// A part being sent to `by` stops (its device asks again: its connection went without a word); one sent to another
+/// device: 409 `export_busy`.
+fn free_for(session: &mut Session, by: &str) -> Result<(), HttpError> {
+    match &session.sending {
+        Some(sending) if sending.by == by => {
+            sending.stop.store(true, Ordering::Relaxed);
+            tracing::info!(target: "bipbridge::export", id = %session.id, by = %by, part = sending.part + 1,
+                           "data export part asked again by its device: the one before stops");
+            session.sending = None;
+            Ok(())
+        }
+        Some(_) => Err(busy()),
+        None => Ok(()),
+    }
+}
+
+/// The exports of this place `gone` says (by who asked for them or is sent a part): the part being sent stops at once,
+/// the plan goes.
+fn stop_where(config: &Config, gone: impl Fn(&str) -> bool) -> usize {
+    let key = config.data_dir();
+    let mut all = sessions();
+    let hit = all.get(&key).is_some_and(|s| gone(&s.by) || s.sending.as_ref().is_some_and(|p| gone(&p.by)));
+    if !hit {
+        return 0;
+    }
+    if let Some(session) = all.remove(&key) {
+        if let Some(sending) = &session.sending {
+            sending.stop.store(true, Ordering::Relaxed);
+        }
+        tracing::info!(target: "bipbridge::export", id = %session.id, by = %session.by,
+                       "data export stopped: its device was taken off");
+    }
+    1
+}
+
+/// A device taken off (device_keys.rs): the archive it asked for, or the part it is sent, stops at once.
+pub fn device_removed(config: &Config, device: &str) -> usize {
+    stop_where(config, |by| by == device)
+}
+
+/// Every device taken off (cloud_setup.rs `reopen`: new keys for all): every export of the place stops.
+pub fn forget_all(config: &Config) -> usize {
+    stop_where(config, |_| true)
+}
+
+/// The place's home, where everything the archive takes is: the config's (`place_home`, a place of the offer), else
+/// $HOME (one's own computer). Only read, never written.
+pub fn home_of(config: &Config) -> PathBuf {
+    config
+        .place_home
+        .as_deref()
+        .filter(|h| Path::new(h).is_absolute())
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::place_backup::home)
 }
 
 /// A part's file name: `BipAgents-2026-11-26.zip`, or `…-partie-2-sur-3.zip`.
@@ -105,7 +204,7 @@ fn view(session: &Session, zone: Tz) -> Value {
     let expires =
         chrono::DateTime::<chrono::Utc>::from_timestamp((session.used + KEEP_SECONDS) as i64, 0).unwrap_or_default();
     json!({"id": session.id, "parts": parts, "bytes": plan.bytes(), "files": plan.files.len(),
-           "expires_at": crate::store::iso(expires), "sending": session.sending.as_ref().map(|s| s.0 + 1)})
+           "expires_at": crate::store::iso(expires), "sending": session.sending.as_ref().map(|s| s.part + 1)})
 }
 
 /// The session's plan is too old to keep (and nothing is being sent).
@@ -138,22 +237,33 @@ async fn start(
     let config = state.config();
     let key = config.data_dir();
     let now = crate::py::time_time();
-    if sessions().get(&key).is_some_and(|s| s.sending.is_some()) {
-        return Err(HttpError::with_code(409, "an archive is already being downloaded from this place", "export_busy"));
+    let by = who(&caller);
+    if let Some(session) = sessions().get_mut(&key) {
+        free_for(session, &by)?;
     }
+    let Some(_preparing) = Preparing::take(&key) else {
+        return Err(HttpError::with_code(409, "an archive of this place is being prepared", "export_preparing"));
+    };
     let lang = language(&config, body.as_ref().and_then(|b| b.lang.as_deref()));
-    let home = crate::place_backup::home();
-    let made = make_plan(config.clone(), lang, home, Limits::default()).await?;
+    let made = make_plan(&state, lang, home_of(&config), Limits::default()).await?;
     let zone = crate::dates::load(&config).zone();
-    let session =
-        Session { id: crate::threads::new_id("x_"), plan: Arc::new(made), lang, made: now, used: now, sending: None };
+    let session = Session {
+        id: crate::threads::new_id("x_"),
+        plan: Arc::new(made),
+        lang,
+        made: now,
+        used: now,
+        by: by.clone(),
+        sending: None,
+    };
     let answer = view(&session, zone);
-    tracing::info!(target: "bipbridge::export", id = %session.id, by = %who(&caller), parts = session.plan.parts.len(),
-                   files = session.plan.files.len(), bytes = session.plan.bytes(), links_left_out = session.plan.left_out.links,
+    tracing::info!(target: "bipbridge::export", id = %session.id, by = %by, parts = session.plan.parts.len(),
+                   files = session.plan.files.len(), photos = session.plan.photos.len(), bytes = session.plan.bytes(),
+                   links_left_out = session.plan.left_out.links, walk_stopped = session.plan.left_out.walk_stopped,
                    "data export planned");
     let mut all = sessions();
-    if all.get(&key).is_some_and(|s| s.sending.is_some()) {
-        return Err(HttpError::with_code(409, "an archive is already being downloaded from this place", "export_busy"));
+    if let Some(session) = all.get_mut(&key) {
+        free_for(session, &by)?;
     }
     all.insert(key, session);
     drop(all);
@@ -162,18 +272,34 @@ async fn start(
     Ok(response)
 }
 
-/// The plan, made off the async threads (a walk of the place's folders).
-pub async fn make_plan(config: Arc<Config>, lang: &'static str, home: PathBuf, limits: Limits) -> ApiResult<Plan> {
+/// The plan: the walk of the place's folders off the async threads, then the conversations' photos (each named, with
+/// its size, in the parts like any file).
+pub async fn make_plan(state: &AppState, lang: &'static str, home: PathBuf, limits: Limits) -> ApiResult<Plan> {
     let w = words::words(lang);
-    Ok(tokio::task::spawn_blocking(move || plan::make(&config, w, &home, limits)).await.map_err(anyhow::Error::from)?)
+    let config = state.config();
+    let zone = crate::dates::load(&config).zone();
+    let walked = config.clone();
+    let mut made = tokio::task::spawn_blocking(move || plan::make(&walked, w, &home, limits))
+        .await
+        .map_err(anyhow::Error::from)?;
+    let (photos, conversations, inline) = plan_photos(state, &made, w, zone).await;
+    // the first part: the conversations' stores less their photos (base64 in them: 4/3 of their bytes), about
+    let essentials = made.essentials.saturating_sub(inline.saturating_mul(4) / 3).max(64 * 1024);
+    made.add_photos(photos, essentials, conversations);
+    Ok(made)
 }
 
 async fn current(State(state): State<AppState>) -> ApiResult<Response> {
     let config = state.config();
     let zone = crate::dates::load(&config).zone();
     let now = crate::py::time_time();
-    let mut all = sessions();
     let key = config.data_dir();
+    if preparing().contains(&key) {
+        let mut response = web::ok(json!({"preparing": true}));
+        *response.status_mut() = axum::http::StatusCode::ACCEPTED;
+        return Ok(response);
+    }
+    let mut all = sessions();
     if all.get(&key).is_some_and(|s| stale(s, now)) {
         all.remove(&key);
     }
@@ -186,8 +312,8 @@ async fn cancel(State(state): State<AppState>, caller: Caller, UrlPath(id): UrlP
     let mut all = sessions();
     match all.get(&key) {
         Some(session) if session.id == id => {
-            if let Some((_, stop)) = &session.sending {
-                stop.store(true, Ordering::Relaxed);
+            if let Some(sending) = &session.sending {
+                sending.stop.store(true, Ordering::Relaxed);
             }
             all.remove(&key);
             drop(all);
@@ -205,13 +331,17 @@ struct Sent {
     part: usize,
     by: String,
     started: std::time::Instant,
+    /// Its own stop: a part asked again since (by the same device) is another one, never ended by this one.
+    stop: Arc<AtomicBool>,
 }
 
 impl Sent {
     fn done(self, bytes: u64, outcome: &str) {
         let mut all = sessions();
         if let Some(session) = all.get_mut(&self.key).filter(|s| s.id == self.id) {
-            session.sending = None;
+            if session.sending.as_ref().is_some_and(|s| Arc::ptr_eq(&s.stop, &self.stop)) {
+                session.sending = None;
+            }
             session.used = crate::py::time_time();
         }
         drop(all);
@@ -241,20 +371,22 @@ async fn part(
             .filter(|n| (1..=session.plan.parts.len()).contains(n))
             .ok_or_else(HttpError::not_found)?
             - 1;
-        if session.sending.is_some() {
-            return Err(HttpError::with_code(
-                409,
-                "an archive is already being downloaded from this place",
-                "export_busy",
-            ));
-        }
+        let by = who(&caller);
+        free_for(session, &by)?;
         let stop = Arc::new(AtomicBool::new(false));
-        session.sending = Some((index, stop.clone()));
+        session.sending = Some(Sending { part: index, by, stop: stop.clone() });
         session.used = now;
         (session.plan.clone(), session.lang, session.made, stop, index)
     };
     let w = words::words(lang);
-    let sent = Sent { key, id: id.clone(), part: index, by: who(&caller), started: std::time::Instant::now() };
+    let sent = Sent {
+        key,
+        id: id.clone(),
+        part: index,
+        by: who(&caller),
+        started: std::time::Instant::now(),
+        stop: stop.clone(),
+    };
     tracing::info!(target: "bipbridge::export", id = %id, by = %sent.by, part = index + 1, "data export part asked");
     let name = file_name(w, made, zone, index, plan.parts.len());
     let bytes = plan.parts[index].bytes;
@@ -293,6 +425,9 @@ enum Entry {
     Done(Report),
 }
 
+/// A photo of the part, read from its conversation by the async side (in the part's order; None: no longer there).
+type PhotoBytes = Option<Vec<u8>>;
+
 /// What the conversations gave, for the manifest.
 #[derive(Debug, Default, Clone)]
 struct Report {
@@ -315,8 +450,13 @@ pub fn stream(
 ) -> Body {
     let (out_tx, out_rx) = mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
     let (entries_tx, mut entries_rx) = mpsc::channel::<Entry>(2);
+    let (photos_tx, mut photos_rx) = mpsc::channel::<PhotoBytes>(1);
     let config = state.config();
     let zone = crate::dates::load(&config).zone();
+    {
+        let (state, plan, stop) = (state.clone(), plan.clone(), stop.clone());
+        tokio::spawn(async move { read_photos(state, plan, index, photos_tx, stop).await });
+    }
     if index == 0 {
         let (plan, stop) = (plan.clone(), stop.clone());
         tokio::spawn(async move { produce(state, plan, lang, made, zone, entries_tx, stop).await });
@@ -331,7 +471,7 @@ pub fn stream(
         let out = zip_out::Out::new(out_tx, stop.clone());
         let (sent, quiet) = (out.sent.clone(), out.quiet());
         let mut zip = zip_out::new(out);
-        let failed = match write_part(&mut zip, &plan, index, lang, made, zone, &mut entries_rx) {
+        let failed = match write_part(&mut zip, &plan, index, lang, made, zone, &mut entries_rx, &mut photos_rx) {
             Ok(()) => match zip_out::finish(zip) {
                 Ok(out) => {
                     whole.store(true, Ordering::Relaxed); // before its way out closes: the body ends whole
@@ -382,6 +522,7 @@ fn lower_priority() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_part(
     zip: &mut zip_out::Zip,
     plan: &Plan,
@@ -390,6 +531,7 @@ fn write_part(
     made: f64,
     zone: Tz,
     entries: &mut mpsc::Receiver<Entry>,
+    photos: &mut mpsc::Receiver<PhotoBytes>,
 ) -> std::io::Result<()> {
     let w = words::words(lang);
     let at = made as i64;
@@ -408,6 +550,14 @@ fn write_part(
     let part = &plan.parts[index];
     for i in part.files.clone() {
         let f = &plan.files[i];
+        if f.photo.is_some() {
+            match photos.blocking_recv() {
+                Some(Some(bytes)) => zip_out::put(zip, &format!("{TOP}/{}", f.name), &bytes, f.mtime, zone)?,
+                Some(None) => unreadable.push(f.name.clone()),
+                None => return Err(std::io::Error::other("the photos were not read")),
+            }
+            continue;
+        }
         let root = roots.entry(f.root).or_insert_with(|| plan.open_root(f.root).ok());
         let file = match root.as_ref().map(|d| d.open_file(&f.relative)) {
             Some(Ok(file)) => file,
@@ -483,6 +633,7 @@ fn manifest(plan: &Plan, w: &Words, made: f64, zone: Tz, report: &Report, unread
             "links_at": left.link_names,
             "over_4_gb": left.too_big,
             "beyond_100000_files": left.over_limit,
+            "walk_stopped_after_500000_names": left.walk_stopped,
             "outside_your_space": left.outside,
             "secret_looking_files": left.secret_looking,
             "unreadable": unreadable,
@@ -527,6 +678,9 @@ pub fn readme(plan: &Plan, w: &Words, made: f64, zone: Tz) -> String {
         if n > 0 {
             list.push(words::counted(template, n));
         }
+    }
+    if left.walk_stopped {
+        list.push(w.left_stopped.to_string());
     }
     if !list.is_empty() {
         text.push('\n');
@@ -664,42 +818,92 @@ fn linked_file(config: &Config, plan: &Plan, agent: &AgentConfig, path: &str, fr
     })
 }
 
-/// The n-th photo of a message: its image part, or the file Hermes saved it in inside the agent's profile (read
-/// from the home through descriptors, never through a link).
-async fn photo(
+/// Where a message's photo is: in its row (a `data:` URI), or in the file Hermes saved it in inside the agent's profile.
+enum Found {
+    Inline { mime: String, b64: String },
+    /// Below the home (read from it through descriptors, never through a link).
+    Saved { mime: &'static str, below: PathBuf },
+}
+
+impl Found {
+    fn mime(&self) -> &str {
+        match self {
+            Found::Inline { mime, .. } => mime,
+            Found::Saved { mime, .. } => mime,
+        }
+    }
+
+    /// Its size without reading it whole (a `data:` URI's bytes from its length; a saved file's from the disk).
+    async fn size(&self, home: &Path) -> Option<u64> {
+        match self {
+            Found::Inline { b64, .. } => {
+                let padding = b64.bytes().rev().take_while(|b| *b == b'=').count() as u64;
+                Some((b64.len() as u64 / 4 * 3).saturating_sub(padding)).filter(|n| *n <= PHOTO_MAX)
+            }
+            Found::Saved { below, .. } => {
+                let (home, below) = (home.to_path_buf(), below.clone());
+                tokio::task::spawn_blocking(move || {
+                    let (parent, last) = crate::beneath::Dir::open(&home).ok()?.parent_of(&below).ok()?;
+                    let st = parent.stat(&last).ok()?;
+                    (st.kind == crate::beneath::Kind::File && st.size <= PHOTO_MAX).then_some(st.size)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+        }
+    }
+
+    async fn bytes(self, home: &Path) -> Option<Vec<u8>> {
+        use base64::Engine;
+        match self {
+            Found::Inline { b64, .. } => {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
+                (bytes.len() as u64 <= PHOTO_MAX).then_some(bytes)
+            }
+            Found::Saved { below, .. } => {
+                let home = home.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    use std::io::Read;
+                    let file = crate::beneath::Dir::open(&home).ok()?.open_file(&below).ok()?;
+                    let mut bytes = Vec::new();
+                    file.take(PHOTO_MAX + 1).read_to_end(&mut bytes).ok()?;
+                    (bytes.len() as u64 <= PHOTO_MAX).then_some(bytes)
+                })
+                .await
+                .ok()
+                .flatten()
+            }
+        }
+    }
+}
+
+/// The n-th photo of row `row` of session `segment`: its image part, or the file Hermes saved it in inside the
+/// agent's profile.
+async fn find_photo(
     state: &AppState,
-    plan: &Plan,
+    home: &Path,
     agent: &AgentConfig,
     profile: Option<&Path>,
-    item: &crate::threads::timeline::Item,
+    segment: &str,
+    row: i64,
     n: usize,
-) -> Option<(String, Vec<u8>)> {
-    use base64::Engine;
-    let content = crate::threads::threads_of(state)
-        .source(agent)
-        .content_with_images(&item.segment, item.row)
-        .await
-        .ok()
-        .flatten()?;
-    let images: Vec<String> = match &content {
+) -> Option<Found> {
+    let content =
+        crate::threads::threads_of(state).source(agent).content_with_images(segment, row).await.ok().flatten()?;
+    let images: Vec<&str> = match &content {
         Value::Array(parts) => parts
             .iter()
             .filter(|p| matches!(p.get("type").and_then(Value::as_str), Some("image_url" | "input_image" | "image")))
-            .filter_map(|p| {
-                p.get("image_url")
-                    .and_then(|u| u.get("url").or(Some(u)))
-                    .or_else(|| p.get("url"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
+            .filter_map(|p| p.get("image_url").and_then(|u| u.get("url").or(Some(u))).or_else(|| p.get("url")))
+            .filter_map(Value::as_str)
             .collect(),
         _ => Vec::new(),
     };
     if let Some(data) = images.get(n) {
         let (head, b64) = data.strip_prefix("data:").and_then(|d| d.split_once(','))?;
         let mime = head.split(';').next().unwrap_or("image/jpeg").to_string();
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()?;
-        return (bytes.len() as u64 <= PHOTO_MAX).then_some((mime, bytes));
+        return Some(Found::Inline { mime, b64: b64.trim().to_string() });
     }
     let text = match &content {
         Value::String(s) => s.clone(),
@@ -710,7 +914,7 @@ async fn photo(
     };
     let saved = crate::threads::timeline::IMAGE_AT.captures_iter(&text).nth(n)?.get(1)?.as_str().trim().to_string();
     let profile = profile?;
-    let below_profile = plan::below(profile, &plan.home, &plan.home)?;
+    let below_profile = plan::below(profile, home, home)?;
     let inside = Path::new(&saved).strip_prefix(profile).ok()?.to_path_buf();
     let mime = match inside.extension().and_then(|e| e.to_str()).map(str::to_lowercase).as_deref() {
         Some("png") => "image/png",
@@ -720,21 +924,184 @@ async fn photo(
         Some("heic") => "image/heic",
         _ => return None,
     };
-    let home = plan.home.clone();
-    tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-        let file = crate::beneath::Dir::open(&home).ok()?.open_file(&below_profile.join(inside)).ok()?;
-        let mut bytes = Vec::new();
-        file.take(PHOTO_MAX + 1).read_to_end(&mut bytes).ok()?;
-        (bytes.len() as u64 <= PHOTO_MAX).then(|| (mime.to_string(), bytes))
-    })
-    .await
-    .ok()
-    .flatten()
+    Some(Found::Saved { mime, below: below_profile.join(inside) })
 }
 
-/// The agent's conversations, each as Markdown and JSON with its photos: Some(Ok(counts)), Some(Err) when they
-/// couldn't be read, None when the zip writer stopped.
+/// The photos of part `index`, in its order, read one after the other for the zip writer.
+async fn read_photos(
+    state: AppState,
+    plan: Arc<Plan>,
+    index: usize,
+    tx: mpsc::Sender<PhotoBytes>,
+    stop: Arc<AtomicBool>,
+) {
+    let config = state.config();
+    for i in plan.parts[index].files.clone() {
+        let Some(photo) = plan.files[i].photo.as_ref() else { continue };
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let profile = plan.agents.iter().find(|a| a.agent == photo.agent).and_then(|a| a.profile.clone());
+        let bytes = match config.agent(Some(&photo.agent)).cloned() {
+            Some(agent) => {
+                match find_photo(&state, &plan.home, &agent, profile.as_deref(), &photo.segment, photo.row, photo.n)
+                    .await
+                {
+                    Some(found) => found.bytes(&plan.home).await,
+                    None => None,
+                }
+            }
+            None => None,
+        };
+        if tx.send(bytes).await.is_err() {
+            return; // the zip writer stopped
+        }
+    }
+}
+
+/// One conversation as the archive names it.
+struct Conversation {
+    thread: crate::threads::Thread,
+    items: Vec<crate::threads::timeline::Item>,
+    title: String,
+    hidden: bool,
+    /// Its folder (`<agent>/Conversations`, or its « Autres »), its files' name without extension, and the folder of
+    /// its photos.
+    folder: String,
+    base: String,
+    files_folder: String,
+}
+
+/// An agent's conversations, one after the other, each named the same way at planning and when the first part is
+/// written (its photos' names are the plan's).
+struct Conversations {
+    listed: std::vec::IntoIter<Value>,
+    names: Names,
+}
+
+impl Conversations {
+    async fn of(state: &AppState, agent: &AgentConfig) -> Result<Conversations, ()> {
+        match crate::threads::listed(state, agent, true).await {
+            Ok(listed) => Ok(Conversations { listed: listed.into_iter(), names: Names::default() }),
+            Err(exc) => {
+                tracing::warn!(target: "bipbridge::export", agent = %agent.name, error = ?exc.detail, "conversations not read");
+                Err(())
+            }
+        }
+    }
+
+    async fn next(
+        &mut self,
+        state: &AppState,
+        folder: &plan::AgentFolder,
+        agent: &AgentConfig,
+        w: &'static Words,
+        zone: Tz,
+    ) -> Option<Conversation> {
+        let threads = crate::threads::threads_of(state);
+        for listed_thread in self.listed.by_ref() {
+            let Some(id) = listed_thread.get("id").and_then(Value::as_str) else { continue };
+            let Ok(Some(thread)) = threads.get(id).await else { continue };
+            let mut items = match crate::threads::items_of(state, agent, &thread).await {
+                Ok(items) => items,
+                Err(exc) => {
+                    tracing::warn!(target: "bipbridge::export", agent = %agent.name, thread = %id, error = ?exc.detail, "conversation not read");
+                    continue;
+                }
+            };
+            if !items.iter().any(render::kept) {
+                continue;
+            }
+            let config = state.config();
+            if thread.kind == "main" && crate::family_thread::is_common(&config, &agent.name) {
+                // the family's conversation: who wrote each message, the frames meant for the agent taken off, as
+                // the app shows it (threads/mod.rs `timeline_route`)
+                let former = crate::family_thread::Former::of(&config, &agent.name);
+                crate::family_thread::with_by(
+                    &mut items,
+                    crate::family_thread::CREATOR,
+                    &state.households.name(),
+                    &former,
+                );
+            }
+            let hidden = thread.hidden || !matches!(thread.kind.as_str(), "main" | "side" | "family");
+            let title = thread
+                .title
+                .clone()
+                .or_else(|| listed_thread.get("title").and_then(Value::as_str).map(str::to_string))
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| if thread.kind == "main" { w.main.to_string() } else { w.untitled.to_string() });
+            let conv_folder = if hidden {
+                format!("{}/{}/{}", folder.folder, w.conversations, w.other)
+            } else {
+                format!("{}/{}", folder.folder, w.conversations)
+            };
+            let first_at = items.iter().find(|i| render::kept(i)).map(|i| i.at);
+            let base = self
+                .names
+                .unique(&format!("{conv_folder}/{}", render::base_name(&title, first_at, &thread.created_at, zone)));
+            let base_file = base.rsplit('/').next().unwrap_or(&base).to_string();
+            let files_folder = format!("{conv_folder}/{}/{base_file}", w.attachments);
+            return Some(Conversation { thread, items, title, hidden, folder: conv_folder, base, files_folder });
+        }
+        None
+    }
+}
+
+/// A photo's name in the archive: beside its conversation, by its day and time.
+fn photo_name(conv: &Conversation, at: f64, mime: &str, w: &Words, zone: Tz, names: &mut Names) -> String {
+    let when = render::day(at, zone);
+    let clock = zone
+        .from_utc_datetime(&chrono::DateTime::<chrono::Utc>::from_timestamp(at as i64, 0).unwrap_or_default().naive_utc())
+        .format("%H-%M");
+    names.unique(&format!("{}/{when} {clock} {}.{}", conv.files_folder, w.photo, render::extension_of(mime)))
+}
+
+/// Every photo of the conversations, for the plan: (where it is, its name, its size, its time), how many
+/// conversations, and the bytes of those kept in the conversations' store (`data:` URIs).
+async fn plan_photos(
+    state: &AppState,
+    plan: &Plan,
+    w: &'static Words,
+    zone: Tz,
+) -> (Vec<(plan::PhotoRef, String, u64, i64)>, usize, u64) {
+    let config = state.config();
+    let (mut out, mut count, mut inline) = (Vec::new(), 0usize, 0u64);
+    for folder in &plan.agents {
+        let Some(agent) = config.agent(Some(&folder.agent)).cloned() else { continue };
+        let Ok(mut convs) = Conversations::of(state, &agent).await else { continue };
+        while let Some(conv) = convs.next(state, folder, &agent, w, zone).await {
+            count += 1;
+            let mut names = Names::default();
+            for item in conv.items.iter().filter(|i| render::kept(i)) {
+                for (k, att) in render::attachments(item).iter().enumerate() {
+                    let kind = att.get("kind").and_then(Value::as_str).unwrap_or("");
+                    if kind != "image" || att.get("path").and_then(Value::as_str).is_some() {
+                        continue;
+                    }
+                    let profile = folder.profile.as_deref();
+                    let Some(found) = find_photo(state, &plan.home, &agent, profile, &item.segment, item.row, k).await
+                    else {
+                        continue;
+                    };
+                    let Some(size) = found.size(&plan.home).await else { continue };
+                    if matches!(found, Found::Inline { .. }) {
+                        inline += size;
+                    }
+                    let mime = found.mime().to_string();
+                    let name = photo_name(&conv, item.at, &mime, w, zone, &mut names);
+                    let photo =
+                        plan::PhotoRef { agent: agent.name.clone(), segment: item.segment.clone(), row: item.row, n: k, mime };
+                    out.push((photo, name, size, item.at as i64));
+                }
+            }
+        }
+    }
+    (out, count, inline)
+}
+
+/// The agent's conversations, each as Markdown and JSON, linked to their photos (in the parts the plan put them in):
+/// Some(Ok(counts)), Some(Err) when they couldn't be read, None when the zip writer stopped.
 #[allow(clippy::too_many_arguments)]
 async fn conversations(
     state: &AppState,
@@ -747,53 +1114,15 @@ async fn conversations(
     stop: &AtomicBool,
 ) -> Option<Result<(usize, usize), ()>> {
     let config = state.config();
-    let listed = match crate::threads::listed(state, agent, true).await {
-        Ok(listed) => listed,
-        Err(exc) => {
-            tracing::warn!(target: "bipbridge::export", agent = %agent.name, error = ?exc.detail, "conversations not read");
-            return Some(Err(()));
-        }
-    };
-    let threads = crate::threads::threads_of(state);
-    let mut names = Names::default();
+    let Ok(mut convs) = Conversations::of(state, agent).await else { return Some(Err(())) };
     let (mut count, mut attached_count) = (0usize, 0usize);
-    for listed_thread in listed {
+    while let Some(conv) = convs.next(state, folder, agent, w, zone).await {
         if stop.load(Ordering::Relaxed) {
             return None;
         }
-        let Some(id) = listed_thread.get("id").and_then(Value::as_str) else { continue };
-        let Ok(Some(thread)) = threads.get(id).await else { continue };
-        let items = match crate::threads::items_of(state, agent, &thread).await {
-            Ok(items) => items,
-            Err(exc) => {
-                tracing::warn!(target: "bipbridge::export", agent = %agent.name, thread = %id, error = ?exc.detail, "conversation not read");
-                continue;
-            }
-        };
-        if !items.iter().any(render::kept) {
-            continue;
-        }
-        let hidden = thread.hidden || !matches!(thread.kind.as_str(), "main" | "side" | "family");
-        let title = thread
-            .title
-            .clone()
-            .or_else(|| listed_thread.get("title").and_then(Value::as_str).map(str::to_string))
-            .filter(|t| !t.trim().is_empty())
-            .unwrap_or_else(|| if thread.kind == "main" { w.main.to_string() } else { w.untitled.to_string() });
-        let conv_folder = if hidden {
-            format!("{}/{}/{}", folder.folder, w.conversations, w.other)
-        } else {
-            format!("{}/{}", folder.folder, w.conversations)
-        };
-        let first_at = items.iter().find(|i| render::kept(i)).map(|i| i.at);
-        let base =
-            names.unique(&format!("{conv_folder}/{}", render::base_name(&title, first_at, &thread.created_at, zone)));
-        let base_file = base.rsplit('/').next().unwrap_or(&base).to_string();
-        let files_folder = format!("{conv_folder}/{}/{base_file}", w.attachments);
-        // each attachment: its photo written beside the conversation, or a link to the file the archive takes
+        // each attachment: a link to its photo (where the plan put it) or to the file the archive takes
         let mut found: HashMap<(usize, usize), Attached> = HashMap::new();
-        let mut file_names = Names::default();
-        for (n, item) in items.iter().enumerate().filter(|(_, i)| render::kept(i)) {
+        for (n, item) in conv.items.iter().enumerate().filter(|(_, i)| render::kept(i)) {
             for (k, att) in render::attachments(item).iter().enumerate() {
                 let name = att.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
                 let mime = att.get("mime").and_then(Value::as_str).map(str::to_string);
@@ -801,34 +1130,23 @@ async fn conversations(
                 let kind = att.get("kind").and_then(Value::as_str).unwrap_or("");
                 let path = att.get("path").and_then(Value::as_str);
                 let entry = match (kind, path) {
-                    ("image", None) => match photo(state, plan, agent, folder.profile.as_deref(), item, k).await {
-                        Some((mime, bytes)) => {
-                            let when = render::day(item.at, zone);
-                            let clock = zone
-                                .from_utc_datetime(
-                                    &chrono::DateTime::<chrono::Utc>::from_timestamp(item.at as i64, 0)
-                                        .unwrap_or_default()
-                                        .naive_utc(),
-                                )
-                                .format("%H-%M");
-                            let file = file_names.unique(&format!(
-                                "{files_folder}/{when} {clock} {}.{}",
-                                w.photo,
-                                render::extension_of(&mime)
-                            ));
-                            let shown = file.rsplit('/').next().unwrap_or(&file).to_string();
-                            let link = render::relative(&conv_folder, &file);
-                            let len = bytes.len() as u64;
-                            if tx.send(Entry::Bytes { name: file, data: bytes, mtime: item.at as i64 }).await.is_err() {
-                                return None;
-                            }
+                    ("image", None) => match plan.photo(&agent.name, &item.segment, item.row, k) {
+                        Some(i) => {
+                            let planned = &plan.files[i];
+                            let shown = planned.name.rsplit('/').next().unwrap_or(&planned.name).to_string();
                             attached_count += 1;
-                            Attached { name: shown, mime: Some(mime), size: Some(len), link: Some(link) }
+                            Attached {
+                                name: shown,
+                                mime: planned.photo.as_ref().map(|p| p.mime.clone()),
+                                size: Some(planned.size),
+                                link: Some(render::relative(&conv.folder, &planned.name)),
+                            }
                         }
+                        // a photo sent after the plan was made: named, not in this archive
                         None => Attached { name: name.unwrap_or_else(|| w.photo.to_string()), mime, size, link: None },
                     },
                     (_, Some(path)) => {
-                        let link = linked_file(&config, plan, agent, path, &conv_folder);
+                        let link = linked_file(&config, plan, agent, path, &conv.folder);
                         attached_count += usize::from(link.is_some());
                         let shown = name.unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path).to_string());
                         Attached { name: shown, mime, size, link }
@@ -839,17 +1157,18 @@ async fn conversations(
             }
         }
         let header = Header {
-            title: &title,
+            title: &conv.title,
             agent: &folder.name,
-            kind: &thread.kind,
-            hidden,
-            id: &thread.id,
-            created_at: &thread.created_at,
+            kind: &conv.thread.kind,
+            hidden: conv.hidden,
+            id: &conv.thread.id,
+            created_at: &conv.thread.created_at,
         };
         let attached = |n: usize, k: usize| found.get(&(n, k)).cloned();
-        let md = render::markdown(&header, &items, &attached, zone, w);
-        let js = render::json_of(&header, &items, &attached, w);
-        let mtime = items.last().map(|i| i.at as i64).unwrap_or(0);
+        let md = render::markdown(&header, &conv.items, &attached, zone, w);
+        let js = render::json_of(&header, &conv.items, &attached, w);
+        let mtime = conv.items.last().map(|i| i.at as i64).unwrap_or(0);
+        let base = &conv.base;
         if tx.send(Entry::Bytes { name: format!("{base}.md"), data: md.into_bytes(), mtime }).await.is_err() {
             return None;
         }
@@ -859,4 +1178,55 @@ async fn conversations(
         count += 1;
     }
     Some(Ok((count, attached_count)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One plan made at a time for a place (a second ask while the first walks: 409 `export_preparing`, and
+    /// `GET /v1/export` says it is being made); another place is not held by it.
+    #[test]
+    fn one_preparation_at_a_time() {
+        let first = Preparing::take("/data/one").expect("the first");
+        assert!(Preparing::take("/data/one").is_none(), "a second one while the first runs");
+        assert!(preparing().contains("/data/one"));
+        let other = Preparing::take("/data/two").expect("another place");
+        drop(first);
+        assert!(!preparing().contains("/data/one"));
+        assert!(Preparing::take("/data/one").is_some(), "once the first is over");
+        drop(other);
+    }
+
+    /// The same device asking again stops the part it was sent; another device is refused.
+    #[test]
+    fn the_same_device_asking_again_stops_its_part() {
+        let plan = Plan {
+            home: PathBuf::from("/h"),
+            roots: Vec::new(),
+            files: Vec::new(),
+            parts: vec![plan::Part { files: 0..0, bytes: 0 }],
+            agents: Vec::new(),
+            left_out: Default::default(),
+            essentials: 0,
+            by_host: HashMap::new(),
+            photos: HashMap::new(),
+            first_entries: 4,
+            limits: Limits::default(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut session = Session {
+            id: "x_1".into(),
+            plan: Arc::new(plan),
+            lang: "fr",
+            made: 0.0,
+            used: 0.0,
+            by: "phone".into(),
+            sending: Some(Sending { part: 0, by: "phone".into(), stop: stop.clone() }),
+        };
+        assert_eq!(free_for(&mut session, "ipad").unwrap_err().code, Some("export_busy"));
+        assert!(!stop.load(Ordering::Relaxed) && session.sending.is_some());
+        free_for(&mut session, "phone").unwrap();
+        assert!(stop.load(Ordering::Relaxed) && session.sending.is_none());
+    }
 }

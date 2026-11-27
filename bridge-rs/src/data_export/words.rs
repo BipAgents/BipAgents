@@ -52,6 +52,8 @@ pub struct Words {
     pub left_big: &'static str,
     pub left_many: &'static str,
     pub left_outside: &'static str,
+    /// The walk stopped (plan.rs `MAX_SEEN`): what came after it was not looked at.
+    pub left_stopped: &'static str,
     pub part_readme: &'static str,
     pub unreadable_line: &'static str,
 }
@@ -124,6 +126,7 @@ Le détail du travail des agents (les outils qu'ils ont lancés).
         left_big: "{n} fichier de plus de 4 Go|{n} fichiers de plus de 4 Go",
         left_many: "{n} fichier au-delà de 100 000|{n} fichiers au-delà de 100 000",
         left_outside: "{n} dossier hors de ton espace|{n} dossiers hors de ton espace",
+        left_stopped: "le reste des dossiers après 500 000 éléments parcourus",
         part_readme: "Tes données BipAgents, partie {k} sur {n}.
 Garde toutes les parties ; le LISEZ-MOI complet est dans la partie 1.
 ",
@@ -196,6 +199,7 @@ The details of the agents' work (the tools they ran).
         left_big: "{n} file over 4 GB|{n} files over 4 GB",
         left_many: "{n} file beyond 100,000|{n} files beyond 100,000",
         left_outside: "{n} folder outside your space|{n} folders outside your space",
+        left_stopped: "the rest of the folders after 500,000 items looked at",
         part_readme: "Your BipAgents data, part {k} of {n}.
 Keep all the parts; the full README is in part 1.
 ",
@@ -268,6 +272,7 @@ Die Einzelheiten der Arbeit der Agenten (die Werkzeuge, die sie benutzt haben).
         left_big: "{n} Datei über 4 GB|{n} Dateien über 4 GB",
         left_many: "{n} Datei über 100.000 hinaus|{n} Dateien über 100.000 hinaus",
         left_outside: "{n} Ordner außerhalb deines Bereichs|{n} Ordner außerhalb deines Bereichs",
+        left_stopped: "der Rest der Ordner nach 500.000 durchgesehenen Einträgen",
         part_readme: "Deine BipAgents-Daten, Teil {k} von {n}.
 Behalte alle Teile; das vollständige LIESMICH ist in Teil 1.
 ",
@@ -340,6 +345,7 @@ El detalle del trabajo de los agentes (las herramientas que usaron).
         left_big: "{n} archivo de más de 4 GB|{n} archivos de más de 4 GB",
         left_many: "{n} archivo más allá de 100.000|{n} archivos más allá de 100.000",
         left_outside: "{n} carpeta fuera de tu espacio|{n} carpetas fuera de tu espacio",
+        left_stopped: "el resto de las carpetas tras 500.000 elementos recorridos",
         part_readme: "Tus datos de BipAgents, parte {k} de {n}.
 Guarda todas las partes; el LEEME completo está en la parte 1.
 ",

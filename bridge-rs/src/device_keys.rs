@@ -204,6 +204,8 @@ async fn removed(State(state): State<AppState>, Path(device): Path<String>) -> A
     if !of(&state.config()).remove(&device) {
         return Err(HttpError::new(404, "no such device"));
     }
+    // what it was being sent of the person's archive stops at once (data_export.rs; review 27/11, R3)
+    crate::data_export::device_removed(&state.config(), &device);
     Ok(web::ok(json!({"ok": true})))
 }
 

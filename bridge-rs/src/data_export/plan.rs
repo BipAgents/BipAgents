@@ -34,12 +34,18 @@ pub const TOP: &str = "BipAgents";
 pub struct Limits {
     /// A part holds about this much of the place's files (its first one also the conversations).
     pub part_bytes: u64,
-    /// A file larger than this is left out (said in the manifest): a part stays a plain zip (no ZIP64), which every
-    /// phone and computer opens.
+    /// A file larger than this is left out (said in the manifest): with the parts' own limits (their size, at most
+    /// [`PART_ENTRIES`] entries) a part stays a plain zip (no ZIP64), which every phone and computer opens.
     pub max_file: u64,
     /// Files taken at most; the rest is counted.
     pub max_files: usize,
 }
+
+/// Entries of a part at most: a zip of more than 65 535 is a ZIP64 (the zip crate makes one on its own).
+pub const PART_ENTRIES: usize = 60_000;
+/// Names looked at, at most, when planning (files, folders, links, whatever they are): the walk stops there (said in
+/// the manifest and the README), so a workspace of millions of small files never holds the plan for minutes.
+pub const MAX_SEEN: usize = 500_000;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -47,7 +53,8 @@ impl Default for Limits {
     }
 }
 
-/// A file the archive takes: `relative` under `roots[root]`, `name` its path in the archive (under `TOP`).
+/// A file the archive takes: `relative` under `roots[root]`, `name` its path in the archive (under `TOP`); or a photo
+/// of a message (`photo`: read from the conversation when its part is sent, `root` and `relative` unused).
 #[derive(Debug, Clone)]
 pub struct Planned {
     pub root: usize,
@@ -55,6 +62,21 @@ pub struct Planned {
     pub name: String,
     pub size: u64,
     pub mtime: i64,
+    /// What it should weigh in its part, about: its size, or what it takes on the disk when less (a sparse file's
+    /// zeros all but vanish once zipped).
+    pub cost: u64,
+    pub photo: Option<PhotoRef>,
+}
+
+/// A photo of a message: the `n`-th attachment of row `row` of Hermes' session `segment` (what the attachment route
+/// reads, threads/mod.rs `photo_of`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PhotoRef {
+    pub agent: String,
+    pub segment: String,
+    pub row: i64,
+    pub n: usize,
+    pub mime: String,
 }
 
 /// What was left out when planning.
@@ -67,6 +89,8 @@ pub struct LeftOut {
     pub over_limit: u64,
     pub outside: Vec<String>,
     pub secret_looking: u64,
+    /// The walk stopped after [`MAX_SEEN`] names: what came after was not looked at.
+    pub walk_stopped: bool,
 }
 
 /// An agent of the archive.
@@ -100,6 +124,11 @@ pub struct Plan {
     pub essentials: u64,
     /// A file's real path → its index in `files` (a message's attachment links to it).
     pub by_host: HashMap<PathBuf, usize>,
+    /// A message's photo (agent, segment, row, n) → its index in `files`.
+    pub photos: HashMap<(String, String, i64, usize), usize>,
+    /// The first part's own entries, about (its README, settings, each conversation's two files).
+    pub first_entries: usize,
+    pub limits: Limits,
 }
 
 impl Plan {
@@ -115,6 +144,37 @@ impl Plan {
     /// The archive name of the file at `host` (a real path), when the archive takes it.
     pub fn name_of_host(&self, host: &Path) -> Option<&str> {
         self.by_host.get(host).map(|i| self.files[*i].name.as_str())
+    }
+
+    /// The photo of a message, when the plan takes it: its index in `files`.
+    pub fn photo(&self, agent: &str, segment: &str, row: i64, n: usize) -> Option<usize> {
+        self.photos.get(&(agent.to_string(), segment.to_string(), row, n)).copied()
+    }
+
+    /// The conversations' photos, after the files, each with its name and size, then the parts made again: the first
+    /// part keeps the conversations' text only (`essentials`: what they take besides their photos, about;
+    /// `conversations`: how many), the photos go in parts like any file.
+    pub fn add_photos(&mut self, photos: Vec<(PhotoRef, String, u64, i64)>, essentials: u64, conversations: usize) {
+        for (photo, name, size, mtime) in photos {
+            if self.files.len() >= self.limits.max_files {
+                self.left_out.over_limit += 1;
+                continue;
+            }
+            let key = (photo.agent.clone(), photo.segment.clone(), photo.row, photo.n);
+            self.photos.insert(key, self.files.len());
+            self.files.push(Planned {
+                root: usize::MAX,
+                relative: PathBuf::new(),
+                name,
+                size,
+                mtime,
+                cost: size,
+                photo: Some(photo),
+            });
+        }
+        self.essentials = essentials;
+        self.first_entries = 4 + 2 * self.agents.len() + 2 * conversations;
+        self.parts = split(&self.files, self.essentials, self.first_entries, self.limits.part_bytes, PART_ENTRIES);
     }
 
     /// Root `root` opened again (at streaming): from the home, one name at a time, never through a link.
@@ -426,9 +486,34 @@ struct Walker {
     left: LeftOut,
     by_host: HashMap<PathBuf, usize>,
     roots: Vec<PathBuf>,
+    /// Names looked at so far, and at most (then the walk stops: `left.walk_stopped`).
+    seen: usize,
+    max_seen: usize,
 }
 
 impl Walker {
+    /// One more name looked at: false once past the most (the walk stops).
+    fn look(&mut self, names: usize) -> bool {
+        self.seen = self.seen.saturating_add(names);
+        if self.seen > self.max_seen {
+            self.left.walk_stopped = true;
+        }
+        !self.left.walk_stopped
+    }
+
+    /// What a folder holds, as many names as the walk may still look at.
+    fn entries(&mut self, dir: &Dir) -> Option<std::collections::BTreeMap<std::ffi::OsString, Stat>> {
+        if self.left.walk_stopped {
+            return None;
+        }
+        let room = self.max_seen.saturating_sub(self.seen);
+        let (entries, more) = dir.entries_at_most(room).ok()?;
+        if more || !self.look(entries.len()) {
+            self.left.walk_stopped = true;
+        }
+        Some(entries)
+    }
+
     fn add(&mut self, root: usize, relative: PathBuf, name: String, st: &Stat) {
         if self.files.len() >= self.limits.max_files {
             self.left.over_limit += 1;
@@ -440,7 +525,9 @@ impl Walker {
         }
         let name = self.names.unique(&name);
         self.by_host.insert(self.home.join(&self.roots[root]).join(&relative), self.files.len());
-        self.files.push(Planned { root, relative, name, size: st.size, mtime: st.mtime });
+        // a sparse file: what it takes on the disk (never 0 for a file that has bytes: its headers at least)
+        let cost = if st.allocated > 0 { st.size.min(st.allocated) } else { st.size };
+        self.files.push(Planned { root, relative, name, size: st.size, mtime: st.mtime, cost, photo: None });
     }
 
     fn link(&mut self, name: String) {
@@ -454,8 +541,11 @@ impl Walker {
     /// (the file is opened from there), `named`: its path in the archive below `prefix`.
     #[allow(clippy::too_many_arguments)]
     fn walk(&mut self, root: usize, dir: &Dir, read: &Path, named: &Path, prefix: &str, how: &How, depth: usize) {
-        let Ok(entries) = dir.entries() else { return };
+        let Some(entries) = self.entries(dir) else { return };
         for (name, st) in entries {
+            if self.left.walk_stopped && st.kind == Kind::Dir {
+                continue; // what this folder holds is counted; its sub-folders are no longer walked
+            }
             let text = name.to_string_lossy().into_owned();
             let (child, child_named) = (read.join(&name), named.join(&name));
             let shown = match how {
@@ -498,6 +588,9 @@ impl Walker {
     /// One named file of a folder (`How::Only`), when it is a plain file there (a link on the way or in its place:
     /// counted, never followed).
     fn only(&mut self, root: usize, dir: &Dir, relative: &Path, name: String) {
+        if !self.look(1) {
+            return;
+        }
         match dir.parent_of(relative) {
             Ok((parent, last)) => match parent.stat(&last) {
                 Ok(st) if st.kind == Kind::File => self.add(root, relative.to_path_buf(), name, &st),
@@ -511,8 +604,11 @@ impl Walker {
 
     /// Each task's workspace of Hermes' sandboxes folder (`dir`, at `relative` below the root).
     fn workspaces(&mut self, root: usize, dir: &Dir, prefix: &str) {
-        let Ok(tasks) = dir.entries() else { return };
+        let Some(tasks) = self.entries(dir) else { return };
         for (task, st) in tasks {
+            if self.left.walk_stopped {
+                return;
+            }
             let text = task.to_string_lossy().into_owned();
             match st.kind {
                 Kind::Link => self.link(format!("{prefix}/{}", clean(&text))),
@@ -548,6 +644,11 @@ impl Walker {
 /// The plan: every folder walked, the files in parts. `home`: the place's home; nothing outside it is taken, and
 /// nothing reached through a link below it.
 pub fn make(config: &Config, w: &Words, home: &Path, limits: Limits) -> Plan {
+    make_seeing(config, w, home, limits, MAX_SEEN)
+}
+
+/// [`make`], at most `max_seen` names looked at.
+pub fn make_seeing(config: &Config, w: &Words, home: &Path, limits: Limits, max_seen: usize) -> Plan {
     let home_real = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
     let agents = agents_of(config, w);
     let mut walker = Walker {
@@ -558,8 +659,13 @@ pub fn make(config: &Config, w: &Words, home: &Path, limits: Limits) -> Plan {
         left: LeftOut::default(),
         by_host: HashMap::new(),
         roots: Vec::new(),
+        seen: 0,
+        max_seen,
     };
     for source in sources(config, &agents, w) {
+        if walker.left.walk_stopped {
+            break;
+        }
         let Some(relative) = below(&source.dir, home, &home_real) else {
             if source.dir.exists() {
                 walker.left.outside.push(source.label.clone());
@@ -599,7 +705,8 @@ pub fn make(config: &Config, w: &Words, home: &Path, limits: Limits) -> Plan {
         .map(|m| m.len())
         .sum::<u64>()
         + 64 * 1024;
-    let parts = split(&walker.files, essentials, limits.part_bytes);
+    let first_entries = 4 + 2 * agents.len();
+    let parts = split(&walker.files, essentials, first_entries, limits.part_bytes, PART_ENTRIES);
     Plan {
         home: home_real,
         roots: walker.roots,
@@ -609,21 +716,28 @@ pub fn make(config: &Config, w: &Words, home: &Path, limits: Limits) -> Plan {
         left_out: walker.left,
         essentials,
         by_host: walker.by_host,
+        photos: HashMap::new(),
+        first_entries,
+        limits,
     }
 }
 
-/// The files in parts of about `part_bytes` each, in their order; the first part also holds `first` bytes.
-pub fn split(files: &[Planned], first: u64, part_bytes: u64) -> Vec<Part> {
+/// The files in parts of about `part_bytes` each and at most `max_entries` entries (its README with them), in their
+/// order; the first part also holds `first` bytes in `first_entries` entries.
+pub fn split(files: &[Planned], first: u64, first_entries: usize, part_bytes: u64, max_entries: usize) -> Vec<Part> {
     let mut parts = Vec::new();
-    let (mut start, mut bytes) = (0, first);
+    let (mut start, mut bytes, mut entries) = (0, first, first_entries);
     for (i, f) in files.iter().enumerate() {
-        let size = f.size + 128; // its headers in the zip, about
-        if bytes > 0 && bytes + size > part_bytes && (i > start || !parts.is_empty() || first > 0) {
+        let size = f.cost + 128; // its headers in the zip, about
+        let full = (bytes > 0 && bytes + size > part_bytes) || entries + 2 > max_entries;
+        if full && (i > start || !parts.is_empty() || first > 0) {
             parts.push(Part { files: start..i, bytes });
             start = i;
             bytes = 0;
+            entries = 0;
         }
         bytes += size;
+        entries += 1;
     }
     parts.push(Part { files: start..files.len(), bytes });
     parts
@@ -634,7 +748,7 @@ mod tests {
     use super::*;
 
     fn planned(size: u64) -> Planned {
-        Planned { root: 0, relative: PathBuf::from("f"), name: "f".into(), size, mtime: 0 }
+        Planned { root: 0, relative: PathBuf::from("f"), name: "f".into(), size, mtime: 0, cost: size, photo: None }
     }
 
     #[test]
@@ -658,13 +772,32 @@ mod tests {
     #[test]
     fn parts_hold_about_their_size_and_the_first_its_conversations() {
         let files: Vec<Planned> = [300, 300, 300, 2000, 100].iter().map(|s| planned(*s)).collect();
-        let parts = split(&files, 300, 1000);
+        let parts = split(&files, 300, 4, 1000, PART_ENTRIES);
         let ranges: Vec<_> = parts.iter().map(|p| p.files.clone()).collect();
         assert_eq!(ranges, vec![0..1, 1..3, 3..4, 4..5]);
         assert!(parts[0].bytes >= 700);
         // everything small: one part
-        assert_eq!(split(&files[..2], 10, 1 << 30).len(), 1);
+        assert_eq!(split(&files[..2], 10, 4, 1 << 30, PART_ENTRIES).len(), 1);
         // nothing at all: one part still (the conversations)
-        assert_eq!(split(&[], 10, 1000).len(), 1);
+        assert_eq!(split(&[], 10, 4, 1000, PART_ENTRIES).len(), 1);
+    }
+
+    /// Never a ZIP64: a part holds at most its entries, whatever their size (the first one's own entries counted).
+    #[test]
+    fn a_part_holds_at_most_its_entries() {
+        let files: Vec<Planned> = (0..25).map(|_| planned(1)).collect();
+        let parts = split(&files, 10, 6, 1 << 30, 10);
+        let ranges: Vec<_> = parts.iter().map(|p| p.files.clone()).collect();
+        // the first: its 6 entries, 3 files and the manifest; then 9 files and the part's README each
+        assert_eq!(ranges, vec![0..3, 3..12, 12..21, 21..25]);
+    }
+
+    /// A sparse file weighs what it takes on the disk; its whole size is still read.
+    #[test]
+    fn a_sparse_file_weighs_what_it_takes() {
+        let mut sparse = planned(3_900_000_000);
+        sparse.cost = 4096;
+        let parts = split(&[sparse, planned(10)], 0, 4, 1_000_000, PART_ENTRIES);
+        assert_eq!(parts.len(), 1, "{parts:?}");
     }
 }

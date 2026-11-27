@@ -122,6 +122,8 @@ fn place() -> (Place, bipbridge::config::Config) {
     let profile = hub.join("profiles/vie");
     let data = root.join("data");
     let mut d = config_dict(&root, &Urls::default());
+    // the place's home (config.rs `place_home`, what the route walks below): the place's own folder
+    d["place_home"] = json!(s(&root));
     d["hermes"] =
         json!({"bin": "/opt/hermes", "home": s(&hub), "hub_url": "http://127.0.0.1:9", "root": d["hermes"]["root"]});
     d["agents"] = json!({"vie": {"display_name": "Vie", "hermes_url": "http://127.0.0.1:9/p/vie", "hermes_key": HERMES_KEY,
@@ -406,7 +408,7 @@ async fn a_big_place_comes_in_parts_written_as_they_are_sent() {
     let app = TestApp::new(config.clone());
     let home = bipbridge::place_backup::home();
     let limits = plan::Limits { part_bytes: 1_000_000, max_file: 3_000_000, max_files: 1000 };
-    let made = Arc::new(data_export::make_plan(Arc::new(config), "fr", home, limits).await.unwrap());
+    let made = Arc::new(data_export::make_plan(&app.app.state, "fr", home, limits).await.unwrap());
     assert!(made.parts.len() >= 3, "{:?}", made.parts);
     assert_eq!(made.left_out.too_big, ["Agents/Vie/Fichiers/Reçus/2025-12/film.mp4"]);
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
@@ -495,14 +497,16 @@ async fn only_the_app_asks_and_one_archive_at_a_time() {
     assert!(plan["parts"][0]["file"].as_str().unwrap().starts_with("BipAgents-"));
     assert_eq!(app.get(&format!("/v1/export/{id}/parts/2"), &[(k, &v)]).await.status, 404);
     assert_eq!(app.get("/v1/export/x_other/parts/1", &[(k, &v)]).await.status, 404);
-    // a part being sent: no second one, no new plan
+    // a part being sent: no second one, no new plan for another device (the same one asking again: see below)
+    let device = app.send_json("POST", "/v1/device-keys", &[(k, &v)], &json!({"name": "iPad"})).await;
+    let other = format!("Bearer {}", device.json()["key"].as_str().unwrap());
     let first = open(&app, "GET", &format!("/v1/export/{id}/parts/1"), BRIDGE_KEY).await;
     assert_eq!(first.status(), 200);
     assert_eq!(app.get("/v1/export", &[(k, &v)]).await.json()["sending"], 1);
-    let second = app.get(&format!("/v1/export/{id}/parts/1"), &[(k, &v)]).await;
+    let second = app.get(&format!("/v1/export/{id}/parts/1"), &[("authorization", &other)]).await;
     assert_eq!(second.status, 409, "{}", second.text());
     assert_eq!(second.json()["code"], "export_busy");
-    assert_eq!(app.send_json("POST", "/v1/export", &[(k, &v)], &json!({})).await.status, 409);
+    assert_eq!(app.send_json("POST", "/v1/export", &[("authorization", &other)], &json!({})).await.status, 409);
     // the phone went away: the place may send it again, whole
     drop(first);
     assert!(idle(&app).await["sending"].is_null());
@@ -531,6 +535,11 @@ async fn only_the_app_asks_and_one_archive_at_a_time() {
 async fn review_a_family_members_words_are_never_written_as_the_persons_own() {
     let (place, config) = place();
     write(&place.data.join("family-agent.json"), r#"{"agent": "vie"}"#);
+    // Marie's household linked to this place (an unlinked one shows as « Ancien membre », in the app as here)
+    write(
+        &place.data.join("households.json"),
+        r#"{"households": {"marie": {"name": "Marie", "url": "http://127.0.0.1:9", "key_out": "o"}}}"#,
+    );
     let db = rusqlite::Connection::open(place.profile.join("state.db")).unwrap();
     db.execute(
         "INSERT INTO messages (session_id, role, content, timestamp, message_uid, active, compacted, _compressed_summary, display_order)
@@ -645,29 +654,88 @@ async fn review_the_first_part_stays_about_its_size_whatever_the_photos() {
     let app = TestApp::new(config.clone());
     let home = bipbridge::place_backup::home();
     let limits = plan::Limits { part_bytes: 1_000_000, max_file: 3_000_000, max_files: 1000 };
-    let made = Arc::new(data_export::make_plan(Arc::new(config), "fr", home, limits).await.unwrap());
-    let ended: Arc<Mutex<Option<(u64, String)>>> = Arc::default();
-    let end = ended.clone();
-    let mut body = data_export::stream(
-        app.app.state.clone(),
-        made.clone(),
-        0,
-        "fr",
-        1_764_150_000.0,
-        Arc::new(AtomicBool::new(false)),
-        move |sent, how| *end.lock().unwrap() = Some((sent, how.into())),
-    );
-    let mut zip = Vec::new();
-    while let Some(frame) = body.frame().await {
-        zip.extend_from_slice(&frame.unwrap().into_data().unwrap());
+    let made = Arc::new(data_export::make_plan(&app.app.state, "fr", home, limits).await.unwrap());
+    // (fixed 27/11 by the author: the photos are counted in every part — 12 × 300 kB can't be in a first part of
+    // less than 2 MB — and every part stays about its size)
+    let mut photos: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut first: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for part in 0..made.parts.len() {
+        let mut body = data_export::stream(
+            app.app.state.clone(),
+            made.clone(),
+            part,
+            "fr",
+            1_764_150_000.0,
+            Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+        );
+        let mut zip = Vec::new();
+        while let Some(frame) = body.frame().await {
+            zip.extend_from_slice(&frame.unwrap().into_data().unwrap());
+        }
+        assert!(
+            (zip.len() as u64) < 2 * limits.part_bytes,
+            "part {} is {} bytes for parts of {} ({} parts planned)",
+            part + 1,
+            zip.len(),
+            limits.part_bytes,
+            made.parts.len()
+        );
+        let files = entries(&zip);
+        photos.extend(files.iter().filter(|(n, _)| n.contains("/Pièces jointes/")).map(|(n, b)| (n.clone(), b.clone())));
+        if part == 0 {
+            first = files;
+        }
     }
-    let photos = entries(&zip).keys().filter(|n| n.contains("/Pièces jointes/")).count();
-    assert!(photos >= 12, "the photos are in the archive: {photos}");
-    assert!(
-        (zip.len() as u64) < 2 * limits.part_bytes,
-        "the first part is {} bytes for parts of {} ({} parts planned: the photos all in the first)",
-        zip.len(),
-        limits.part_bytes,
-        made.parts.len()
-    );
+    assert!(photos.len() >= 12, "the photos are in the archive: {:?}", photos.keys());
+    assert!(made.parts.len() >= 4, "{:?}", made.parts);
+    // the conversation (in the first part) links to each of its photos, wherever they are
+    let md = text(&first, "BipAgents/Agents/Vie/Conversations/2025-11-06 Photos de vacances.md");
+    for name in photos.keys().filter(|n| n.contains("/Photos de vacances/")) {
+        let file = name.rsplit('/').next().unwrap();
+        let link = format!("Pi%C3%A8ces%20jointes/2025-11-06%20Photos%20de%20vacances/{}", file.replace(' ', "%20"));
+        assert!(md.contains(&link), "{link} in:\n{md}");
+    }
+    let manifest: Value = serde_json::from_slice(&first["BipAgents/manifest.json"]).unwrap();
+    let listed = manifest["files"].as_array().unwrap().iter().filter(|f| f["path"].as_str().unwrap().contains("/Pièces jointes/"));
+    assert_eq!(listed.count(), photos.len(), "each photo in the manifest, with its part");
+}
+
+/// A whole reopen (cloud_setup.rs: every device taken off): the part being sent stops too, the plan goes.
+#[tokio::test]
+async fn a_reopen_stops_the_part_being_sent() {
+    let (place, config) = place();
+    for i in 0..4 {
+        write(&place.profile.join(format!("uploads/2025-12/big-{i}.jpg")), noise(900_000, i + 41));
+    }
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let plan = app.send_json("POST", "/v1/export", &[(k, &v)], &json!({"lang": "fr"})).await.json();
+    let id = plan["id"].as_str().unwrap().to_string();
+    let going = open(&app, "GET", &format!("/v1/export/{id}/parts/1"), BRIDGE_KEY).await;
+    assert_eq!(going.status(), 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(data_export::forget_all(&config), 1);
+    assert!(body_of(going).await.is_err(), "cut at once");
+    assert_eq!(app.get("/v1/export", &[(k, &v)]).await.status, 404, "the plan gone");
+}
+
+/// The walk stops after so many names (a workspace of millions of small files never holds the plan): said in the
+/// manifest and the README.
+#[tokio::test]
+async fn the_walk_stops_after_so_many_names() {
+    let (place, config) = place();
+    for i in 0..40 {
+        write(&place.profile.join(format!("sandboxes/docker/task1/workspace/cache/f{i}.txt")), "x");
+    }
+    let home = bipbridge::place_backup::home();
+    let w = data_export::words::words("fr");
+    let all = plan::make(&config, w, &home, plan::Limits::default());
+    assert!(!all.left_out.walk_stopped);
+    let cut = plan::make_seeing(&config, w, &home, plan::Limits::default(), 20);
+    assert!(cut.left_out.walk_stopped, "{:?}", cut.left_out);
+    assert!(cut.files.len() < all.files.len() && !cut.files.is_empty(), "{} of {}", cut.files.len(), all.files.len());
+    let readme = data_export::readme(&cut, w, 1_764_150_000.0, "Europe/Paris".parse().unwrap());
+    assert!(readme.contains("le reste des dossiers après 500 000 éléments parcourus"), "{readme}");
+    drop(place);
 }

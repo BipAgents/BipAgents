@@ -15,8 +15,9 @@ use zip::{CompressionMethod, ZipWriter};
 
 /// The size of the chunks the body gets.
 pub const CHUNK: usize = 256 * 1024;
-/// A phone that reads nothing for this long is gone (its part stops, the place may send another).
-pub const STALLED: std::time::Duration = std::time::Duration::from_secs(600);
+/// A phone that reads nothing for this long is gone (its part stops, another device may be sent one; the same device
+/// asking again stops it at once, mod.rs `free_for`).
+pub const STALLED: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The chunks' way to the response, as a `Write`.
 pub struct Out {

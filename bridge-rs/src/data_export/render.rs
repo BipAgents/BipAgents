@@ -68,7 +68,13 @@ fn iso(at: f64) -> String {
 fn author(item: &Item, agent: &str, w: &Words) -> String {
     match item.kind() {
         "message" => match item.body.get("role").and_then(Value::as_str) {
-            Some("person") => w.you.to_string(),
+            // the family's conversation: who wrote it (family_thread.rs `with_by`), « Toi » for the person's own
+            Some("person") => match item.body.get("by") {
+                Some(by) if by.get("mine").and_then(Value::as_bool) == Some(false) => {
+                    by.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()).unwrap_or("?").to_string()
+                }
+                _ => w.you.to_string(),
+            },
             Some("peer") => item
                 .body
                 .get("from_name")
