@@ -751,7 +751,8 @@ async fn a_plan_the_phone_stopped_waiting_for_is_made_all_the_same() {
     let app = TestApp::new(config);
     let (k, v) = auth();
     // the request is dropped once the place says it makes the plan (or once it answered, on a fast machine)
-    let mut asked = Box::pin(app.send_json("POST", "/v1/export", &[(k, &v)], &json!({"lang": "fr"})));
+    let (headers, body) = ([(k, v.as_str())], json!({"lang": "fr"}));
+    let mut asked = Box::pin(app.send_json("POST", "/v1/export", &headers, &body));
     loop {
         tokio::select! {
             _ = &mut asked => break,

@@ -27,8 +27,8 @@ def device(bridge, name):
     return made.json()["id"], {"Authorization": f"Bearer {made.json()['key']}"}
 
 
-def read_all(response):
-    return b"".join(response.iter_bytes())
+def read_rest(chunks):
+    return b"".join(chunks)
 
 
 def test_the_same_phone_goes_on_another_waits_a_removed_one_is_cut(bridges):
@@ -41,19 +41,21 @@ def test_the_same_phone_goes_on_another_waits_a_removed_one_is_cut(bridges):
     with httpx.Client(base_url=bridge.url, timeout=30) as one, httpx.Client(base_url=bridge.url, timeout=30) as two:
         with one.stream("GET", part, headers=phone) as first:
             assert first.status_code == 200
-            next(first.iter_bytes())   # then nothing read: the phone's network gone without a word
+            first_chunks = first.iter_bytes()
+            next(first_chunks)   # then nothing read: the phone's network gone without a word
             busy = bridge.get(part, headers=ipad)
             assert busy.status_code == 409 and busy.json()["code"] == "export_busy", busy.text
             assert bridge.post("/v1/export", headers=ipad, json={}).status_code == 409
             with two.stream("GET", part, headers=phone) as again:
                 assert again.status_code == 200, "the same phone gets its part again"
                 with pytest.raises(httpx.HTTPError):
-                    read_all(first)   # the one before was stopped: cut, never a short zip that looks whole
-                next(again.iter_bytes())
+                    read_rest(first_chunks)   # the one before was stopped: cut, never a short zip that looks whole
+                again_chunks = again.iter_bytes()
+                next(again_chunks)
                 removed = bridge.delete(f"/v1/device-keys/{phone_id}", headers=AUTH)
                 assert removed.status_code == 200, removed.text
                 with pytest.raises(httpx.HTTPError):
-                    read_all(again)   # taken off: cut at once, not the rest of its part
+                    read_rest(again_chunks)   # taken off: cut at once, not the rest of its part
     assert bridge.get("/v1/export", headers=phone).status_code == 401
     assert bridge.get("/v1/export", headers=AUTH).status_code == 404, "its plan gone"
     # the place serves another device at once
