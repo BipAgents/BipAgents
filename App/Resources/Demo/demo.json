@@ -45,16 +45,16 @@
       "id": "coach",
       "category": "wellness",
       "name": {
-        "fr": "Santé et sport",
-        "en": "Health and sport",
-        "de": "Gesundheit und Sport",
-        "es": "Salud y deporte"
+        "fr": "Santé",
+        "en": "Health",
+        "de": "Gesundheit",
+        "es": "Salud"
       },
       "greeting": {
-        "fr": "Hello, moi c’est **Santé et sport** 💪 Je veille sur ton sommeil, ton sport et ta forme — et je parle à tes autres agents quand il faut. Essaie une suggestion 👇",
-        "en": "Hey, I’m **Health and sport** 💪 I keep an eye on your sleep, workouts and energy — and I talk to your other agents when needed. Try a suggestion 👇",
-        "de": "Hey, ich bin **Gesundheit und Sport** 💪 Ich behalte deinen Schlaf, dein Training und deine Energie im Blick – und spreche bei Bedarf mit deinen anderen Agenten. Probier einen Vorschlag 👇",
-        "es": "¡Hola! Soy **Salud y deporte** 💪 Cuido tu sueño, tu deporte y tu energía, y hablo con tus otros agentes cuando hace falta. Prueba una sugerencia 👇"
+        "fr": "Hello, moi c’est **Santé** 💪 Je veille sur ton sommeil, ton sport et ta forme — et je parle à tes autres agents quand il faut. Essaie une suggestion 👇",
+        "en": "Hey, I’m **Health** 💪 I keep an eye on your sleep, workouts and energy — and I talk to your other agents when needed. Try a suggestion 👇",
+        "de": "Hey, ich bin **Gesundheit** 💪 Ich behalte deinen Schlaf, dein Training und deine Energie im Blick – und spreche bei Bedarf mit deinen anderen Agenten. Probier einen Vorschlag 👇",
+        "es": "¡Hola! Soy **Salud** 💪 Cuido tu sueño, tu deporte y tu energía, y hablo con tus otros agentes cuando hace falta. Prueba una sugerencia 👇"
       },
       "scheduled": {
         "minutesAgo": 180,
@@ -114,43 +114,6 @@
         "spending",
         "subscriptions",
         "weekend"
-      ]
-    },
-    {
-      "id": "home",
-      "category": "home",
-      "name": {
-        "fr": "Maison",
-        "en": "Home",
-        "de": "Zuhause",
-        "es": "Casa"
-      },
-      "greeting": {
-        "fr": "Coucou ! Ici **Maison** 🏡 Je pilote le chauffage, les lumières et les rappels de la maison, je planifie les repas et je fais la liste de courses. Essaie 👇",
-        "en": "Hi! **Home** here 🏡 I run the heating, the lights and the house reminders, plan meals and write the shopping list. Try it 👇",
-        "de": "Hallo! Hier ist **Zuhause** 🏡 Ich steuere Heizung, Licht und Erinnerungen im Haus, plane Mahlzeiten und schreibe die Einkaufsliste. Probier’s aus 👇",
-        "es": "¡Hola! Aquí **Casa** 🏡 Controlo la calefacción, las luces y los recordatorios de casa, planifico las comidas y hago la lista de la compra. Pruébalo 👇"
-      },
-      "scheduled": {
-        "minutesAgo": 50,
-        "title": {
-          "fr": "Machine à laver",
-          "en": "Washing machine",
-          "de": "Waschmaschine",
-          "es": "Lavadora"
-        },
-        "text": {
-          "fr": "🧺 La machine est terminée depuis 10 min. Pense à étendre le linge avant de sortir !",
-          "en": "🧺 The washing machine finished 10 min ago. Remember to hang the laundry before heading out!",
-          "de": "🧺 Die Waschmaschine ist seit 10 Min. fertig. Denk dran, die Wäsche aufzuhängen, bevor du gehst!",
-          "es": "🧺 La lavadora terminó hace 10 min. ¡Acuérdate de tender la ropa antes de salir!"
-        }
-      },
-      "suggestions": [
-        "heating",
-        "dinner",
-        "bins",
-        "groceries_week"
       ]
     },
     {
@@ -3480,10 +3443,10 @@
         "es": "Duermo mal últimamente y me gustaría correr por las mañanas."
       },
       "reply": {
-        "fr": "Santé et sport s’occupe déjà de ton sommeil et de ton sport : tu veux continuer avec lui ? Je lui passe le contexte.",
-        "en": "Health and sport already looks after your sleep and exercise: want to continue with him? I’ll hand him the context.",
-        "de": "Gesundheit und Sport kümmert sich schon um deinen Schlaf und deinen Sport: Willst du mit ihm weitermachen? Ich gebe ihm den Zusammenhang weiter.",
-        "es": "Salud y deporte ya se ocupa de tu sueño y tu deporte: ¿quieres seguir con él? Le paso el contexto."
+        "fr": "Santé s’occupe déjà de ton sommeil et de ton sport : tu veux continuer avec lui ? Je lui passe le contexte.",
+        "en": "Health already looks after your sleep and exercise: want to continue with him? I’ll hand him the context.",
+        "de": "Gesundheit kümmert sich schon um deinen Schlaf und deinen Sport: Willst du mit ihm weitermachen? Ich gebe ihm den Zusammenhang weiter.",
+        "es": "Salud ya se ocupa de tu sueño y tu deporte: ¿quieres seguir con él? Le paso el contexto."
       },
       "summary": {
         "fr": "Dort mal ces temps-ci, veut courir le matin, 3 fois par semaine.",
