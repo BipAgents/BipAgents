@@ -475,7 +475,10 @@ def test_a_finished_task_is_handed_back_to_the_conversation_that_asked(bridges, 
     assert in_session(bridge, told, "api_c") and told["t"] == "reply"
     assert not [p for p in fakes.apns.payloads() if p.get("t") == "task" and p.get("r") == job["id"]]
     done = jobs(bridge)[0]
-    assert done["state"] == "done" and done["tokens"]["input"] == 100_000 + 105_000
+    # the hand-back turn's usage (100,000 read, 5,000 written) counted each where it belongs (until 27/11 its 105,000
+    # all went in as input)
+    assert done["state"] == "done" and done["tokens"]["input"] == 100_000 + 100_000
+    assert done["tokens"]["output"] == 5_000 + 5_000
     assert bridge.logged("handback delivered")[0]["by_agent"] is True
 
 

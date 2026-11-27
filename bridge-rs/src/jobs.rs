@@ -296,6 +296,15 @@ pub fn counters(session: &Dict) -> Dict {
     out
 }
 
+/// `counters` and the conversation's cache writes (`cache_write`): what a task's run starts from (`base`), for its
+/// count when its run's own usage is not known (`count`).
+fn task_counters(session: &Dict) -> Dict {
+    let mut out = counters(session);
+    let write = session.get("cache_write_tokens").and_then(Value::as_f64).map(|f| f.trunc() as i64).unwrap_or(0);
+    out.insert("cache_write".into(), json!(write.max(0)));
+    out
+}
+
 fn int_of(value: Option<&Value>) -> i64 {
     value.map(|v| py::py_int(v).unwrap_or(0)).unwrap_or(0)
 }
@@ -1268,7 +1277,7 @@ impl Jobs {
                 false
             }
         };
-        let base = counters(&self.hermes.session(&agent, &session_id).await.map_err(refused)?);
+        let base = task_counters(&self.hermes.session(&agent, &session_id).await.map_err(refused)?);
         // the task's rules in its message (a note the apps hide), never as run instructions: the system prompt stays
         // the agent's conversations' own, and so does the model server's prompt cache; « Tâches de fond » by its name
         // in the agent's language (names.rs)
@@ -1637,11 +1646,7 @@ impl Jobs {
         let outcome = hb::deliver(handback, &request).await;
         // the turn is part of the task's cost
         let mut latest = load(&config, &id).unwrap_or_else(|| job.clone());
-        if outcome.tokens > 0 {
-            let mut tokens = latest.get("tokens").and_then(Value::as_object).cloned().unwrap_or_default();
-            let input = int_of(tokens.get("input")) + outcome.tokens;
-            tokens.insert("input".into(), json!(input));
-            latest.insert("tokens".into(), Value::Object(tokens));
+        if count_turn(&mut latest, outcome.tokens, outcome.split) {
             set_eur(&config, &mut latest);
         }
         latest.insert(
@@ -1853,11 +1858,17 @@ impl Jobs {
 
 /// What the task took so far: the tokens before this run, and this run's (its exact usage when it ended, else the
 /// conversation's counters since it started).
+///
+/// The two do not say `input` alike: a run's usage (and the hub's, runs.rs `RunUsage`) counts the whole prompt, cache
+/// reads included, while the conversation's `input_tokens` (Hermes 0.23.1, `TurnTokens::of_session`) leaves the cache
+/// out. Until 27/11 the counters' were taken for the whole prompt: their cache reads, nearly all of a task's input,
+/// were then held to the small fresh part (task_cost.rs `cost` keeps cache reads within the input) and the run counted
+/// about a third of what it cost. Since then the counters' input is the three together, as the usage's.
 fn count(job: &mut Dict, session: &Dict, usage: Option<&Dict>) {
     let before =
         job.get("before").filter(|v| py::truthy(v)).or_else(|| job.get("tokens")).cloned().unwrap_or(json!({}));
     let base = job.get("base").filter(|v| py::truthy(v)).cloned().unwrap_or(json!({}));
-    let now = counters(session);
+    let now = task_counters(session);
     let exact = usage.is_some_and(|u| {
         u.get("input_tokens").is_some_and(py::truthy) || u.get("output_tokens").is_some_and(py::truthy)
     });
@@ -1873,7 +1884,15 @@ fn count(job: &mut Dict, session: &Dict, usage: Option<&Dict>) {
         r.insert("cached".into(), json!(get("cache_read_tokens")));
         r
     } else {
-        now.iter().map(|(k, v)| (k.clone(), json!((int_of(Some(v)) - int_of(base.get(k))).max(0)))).collect()
+        let since = |k: &str| (int_of(now.get(k)) - int_of(base.get(k))).max(0);
+        // a run started before 27/11 kept no cache writes in its base: none counted (rather than all the
+        // conversation's)
+        let written = if base.get("cache_write").is_some() { since("cache_write") } else { 0 };
+        let mut r = Dict::new();
+        r.insert("input".into(), json!(since("input") + since("cached") + written));
+        r.insert("output".into(), json!(since("output")));
+        r.insert("cached".into(), json!(since("cached")));
+        r
     };
     if !session.is_empty() || usage.is_some_and(|u| !u.is_empty()) {
         let tokens: Dict = ["input", "output", "cached"]
@@ -1882,6 +1901,26 @@ fn count(job: &mut Dict, session: &Dict, usage: Option<&Dict>) {
             .collect();
         job.insert("tokens".into(), Value::Object(tokens));
     }
+}
+
+/// A turn of the agent's added to the task's tokens (its hand-back, `Jobs::hand_back`): its input, cache reads and
+/// output each where they belong, as its run counted them (background_turn.rs `TurnTokens`). Until 27/11 the turn's
+/// whole total went in as fresh input: its answer and its cache reads at the fresh input price, about three times what
+/// the key paid. A turn known only by its total (`split` empty) still goes in as input. False: nothing to add.
+fn count_turn(job: &mut Dict, tokens: i64, split: crate::background_turn::TurnTokens) -> bool {
+    let split = if split.total() > 0 {
+        split
+    } else if tokens > 0 {
+        crate::background_turn::TurnTokens { input: tokens, ..Default::default() }
+    } else {
+        return false;
+    };
+    let mut kept = job.get("tokens").and_then(Value::as_object).cloned().unwrap_or_default();
+    for (key, more) in [("input", split.input), ("cached", split.cached.min(split.input)), ("output", split.output)] {
+        kept.insert(key.into(), json!(int_of(kept.get(key)) + more));
+    }
+    job.insert("tokens".into(), Value::Object(kept));
+    true
 }
 
 /// `f"{n:,}"`.
@@ -2905,6 +2944,77 @@ mod tests {
             serde_json::from_value(json!({"input_tokens": 12.7, "output_tokens": true, "cache_read_tokens": 3}))
                 .unwrap();
         assert_eq!(Value::Object(counters(&session)), json!({"input": 12, "output": 0, "cached": 3}));
+    }
+
+    /// A typical turn of a task through EUrouter (GLM-5.3 Flash: 0.10 € fresh, 0.02 € from the cache, 0.35 € out per
+    /// million): 19 000 tokens read, 95 % of them from the cache, 500 written.
+    const GLM: Prices = Prices { input: 0.10, cached: 0.02, output: 0.35 };
+    const TURN_EUR: f64 = (950.0 * 0.10 + 18_050.0 * 0.02 + 500.0 * 0.35) / 1e6;
+
+    #[test]
+    fn a_run_counted_from_its_conversation_counts_its_cache_reads() {
+        // Hermes 0.23.1's conversation counters: `input_tokens` without the cache (950 of the 19 000)
+        let config = crate::config::Config::with_key("k");
+        let job = || -> Dict {
+            json!({"prices": GLM.to_value(), "before": {"input": 0, "output": 0, "cached": 0},
+                   "base": {"input": 5_000, "output": 1_000, "cached": 40_000, "cache_write": 0}})
+            .as_object().cloned().unwrap()
+        };
+        let session: Dict = serde_json::from_value(json!({"input_tokens": 5_950, "output_tokens": 1_500,
+                                                          "cache_read_tokens": 58_050, "cache_write_tokens": 0}))
+            .unwrap();
+        let whole = json!({"input": 19_000, "output": 500, "cached": 18_050});
+        // no usage of the run's own (a bridge and a Hermes restarted under it), or an empty one (`{}`)
+        for usage in [None, Some(Dict::new())] {
+            let mut job = job();
+            count(&mut job, &session, usage.as_ref());
+            assert_eq!(job["tokens"], whole, "the whole prompt, as a run's usage says it");
+            assert!((eur_spent(&config, &job) - TURN_EUR).abs() < 1e-12, "{}", eur_spent(&config, &job));
+        }
+        // the run's own usage (unchanged): its `input_tokens` is the whole prompt already
+        let usage: Dict =
+            serde_json::from_value(json!({"input_tokens": 19_000, "output_tokens": 500, "cache_read_tokens": 18_050}))
+                .unwrap();
+        let mut exact = job();
+        count(&mut exact, &session, Some(&usage));
+        assert_eq!(exact["tokens"], whole);
+        // what 1 000 such turns cost, and what the counters' count said of them before 27/11 (0.19 € for 0.63 €)
+        let (now, before) = (1_000.0 * TURN_EUR, 1_000.0 * GLM.cost(950, 18_050, 500));
+        assert!((now - 0.631).abs() < 1e-9 && (before - 0.194).abs() < 1e-9, "{now} {before}");
+        // cache writes are read too (at the fresh price, as in a run's usage); a run started before kept none in its
+        // base: none counted rather than all of the conversation's
+        let written: Dict = serde_json::from_value(json!({"input_tokens": 5_950, "output_tokens": 1_500,
+                                                          "cache_read_tokens": 58_050, "cache_write_tokens": 400}))
+            .unwrap();
+        let mut job_w = job();
+        count(&mut job_w, &written, None);
+        assert_eq!(job_w["tokens"]["input"], json!(19_400));
+        let mut older = job();
+        older.insert("base".into(), json!({"input": 5_000, "output": 1_000, "cached": 40_000}));
+        count(&mut older, &written, None);
+        assert_eq!(older["tokens"], whole);
+        assert_eq!(Value::Object(task_counters(&written)),
+                   json!({"input": 5_950, "output": 1_500, "cached": 58_050, "cache_write": 400}));
+    }
+
+    #[test]
+    fn a_hand_back_turn_counts_its_cache_reads_and_its_answer_at_their_prices() {
+        let config = crate::config::Config::with_key("k");
+        let mut job = json!({"prices": GLM.to_value(),
+                             "tokens": {"input": 1_500_000, "output": 30_000, "cached": 1_350_000}})
+            .as_object().cloned().unwrap();
+        let spent = eur_spent(&config, &job);
+        let turn = crate::background_turn::TurnTokens { input: 19_000, cached: 18_050, output: 500 };
+        assert!(count_turn(&mut job, 19_500, turn));
+        assert_eq!(job["tokens"], json!({"input": 1_519_000, "output": 30_500, "cached": 1_368_050}));
+        let added = eur_spent(&config, &job) - spent;
+        assert!((added - TURN_EUR).abs() < 1e-12, "{added}");
+        // before 27/11 the 19 500 went in as fresh input: 0.00195 €, three times the turn's 0.000631 €
+        assert!((1_000.0 * GLM.cost(19_500, 0, 0) - 1.95).abs() < 1e-9);
+        // a turn known only by its total still counts, as input
+        assert!(count_turn(&mut job, 300, Default::default()));
+        assert_eq!(job["tokens"]["input"], json!(1_519_300));
+        assert!(!count_turn(&mut job, 0, Default::default()), "nothing to add");
     }
 
     #[test]
