@@ -521,3 +521,153 @@ async fn only_the_app_asks_and_one_archive_at_a_time() {
     assert_eq!(app.request("DELETE", &format!("/v1/export/{id}"), &[(k, &v)], None).await.status, 404);
     drop(place);
 }
+
+// -- review of export-my-data (27/11): what the branch doesn't do yet (red until fixed) ------------------------------
+
+/// The family's agent (family_agent.rs, family_thread.rs): its one conversation holds every member's words, each
+/// framed with its writer for Hermes. The app shows who wrote (`with_by`); the archive must too — never a member's
+/// words as « Toi », never the frame meant for the agent.
+#[tokio::test]
+async fn review_a_family_members_words_are_never_written_as_the_persons_own() {
+    let (place, config) = place();
+    write(&place.data.join("family-agent.json"), r#"{"agent": "vie"}"#);
+    let db = rusqlite::Connection::open(place.profile.join("state.db")).unwrap();
+    db.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp, message_uid, active, compacted, _compressed_summary, display_order)
+         VALUES ('api_main', 'user', ?1, 1762117400.0, 'u9', 1, 0, 0, 9)",
+        ["[Marie, a member of the family (household « marie »), writes to you:]\nOn fait quoi pour Noël ?"],
+    )
+    .unwrap();
+    drop(db);
+    let app = TestApp::new(config);
+    let (k, v) = auth();
+    let plan = app.send_json("POST", "/v1/export", &[(k, &v)], &json!({"lang": "fr"})).await.json();
+    let id = plan["id"].as_str().unwrap().to_string();
+    let got = app.get(&format!("/v1/export/{id}/parts/1"), &[(k, &v)]).await;
+    assert_eq!(got.status, 200, "{}", got.text());
+    let files = entries(&got.body);
+    let (name, md) = files
+        .iter()
+        .filter(|(n, _)| n.ends_with(".md"))
+        .map(|(n, b)| (n.clone(), String::from_utf8_lossy(b).into_owned()))
+        .find(|(_, md)| md.contains("On fait quoi pour Noël ?"))
+        .unwrap_or_else(|| panic!("Marie's message in no conversation: {:?}", files.keys()));
+    let block = md.split("\n\n").find(|b| b.contains("On fait quoi pour Noël ?")).unwrap();
+    assert!(!block.contains("writes to you:]"), "the frame meant for the agent is in the archive ({name}):\n{block}");
+    assert!(!block.starts_with("**Toi**"), "Marie's words written as the person's own ({name}):\n{block}");
+    assert!(block.starts_with("**Marie**"), "her name as the app shows it ({name}):\n{block}");
+}
+
+/// The phone's network went away without a word (Wi-Fi to 4G, the iPhone locked and the app suspended): the place
+/// still « sends » that part until `STALLED` (10 min). The same phone asking for it again must get it — today 409
+/// `export_busy`, which the apps show as « depuis un autre appareil » and which « Reprendre » hits for 10 minutes.
+#[tokio::test]
+async fn review_the_same_phone_asking_its_part_again_after_a_silent_cut_gets_it() {
+    let (place, config) = place();
+    for i in 0..4 {
+        write(&place.profile.join(format!("uploads/2025-12/big-{i}.jpg")), noise(900_000, i + 21));
+    }
+    let app = TestApp::new(config);
+    let (k, v) = auth();
+    let device = app.send_json("POST", "/v1/device-keys", &[(k, &v)], &json!({"name": "iPhone de Sam"})).await;
+    let device_key = device.json()["key"].as_str().unwrap().to_string();
+    let bearer = format!("Bearer {device_key}");
+    let plan = app.send_json("POST", "/v1/export", &[("authorization", &bearer)], &json!({"lang": "fr"})).await.json();
+    let id = plan["id"].as_str().unwrap().to_string();
+    // the first try: its answer held, never read again (the phone's connection silently gone)
+    let silent = open(&app, "GET", &format!("/v1/export/{id}/parts/1"), &device_key).await;
+    assert_eq!(silent.status(), 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let again = app.get(&format!("/v1/export/{id}/parts/1"), &[("authorization", &bearer)]).await;
+    assert_eq!(
+        again.status,
+        200,
+        "the same phone after a cut is refused as if another device were downloading: {}",
+        again.text()
+    );
+    drop(silent);
+}
+
+/// A device taken off (`DELETE /v1/device-keys/{id}`: lost, stolen, given away) gets nothing more from the place —
+/// not the rest of the part it was being sent either (the first part holds every conversation and photo).
+#[tokio::test]
+async fn review_a_device_removed_while_its_part_is_sent_gets_no_more_of_it() {
+    let (place, config) = place();
+    for i in 0..4 {
+        write(&place.profile.join(format!("uploads/2025-12/big-{i}.jpg")), noise(900_000, i + 31));
+    }
+    let app = TestApp::new(config);
+    let (k, v) = auth();
+    let device = app.send_json("POST", "/v1/device-keys", &[(k, &v)], &json!({"name": "Téléphone perdu"})).await;
+    let device_id = device.json()["id"].as_str().unwrap().to_string();
+    let device_key = device.json()["key"].as_str().unwrap().to_string();
+    let bearer = format!("Bearer {device_key}");
+    let plan = app.send_json("POST", "/v1/export", &[("authorization", &bearer)], &json!({"lang": "fr"})).await.json();
+    let id = plan["id"].as_str().unwrap().to_string();
+    let going = open(&app, "GET", &format!("/v1/export/{id}/parts/1"), &device_key).await;
+    assert_eq!(going.status(), 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let removed = app.request("DELETE", &format!("/v1/device-keys/{device_id}"), &[(k, &v)], None).await;
+    assert!(removed.status.as_u16() < 300, "{}", removed.text());
+    assert_eq!(app.get("/v1/export", &[("authorization", &bearer)]).await.status, 401, "the key is gone");
+    let got = body_of(going).await;
+    assert!(
+        got.is_err(),
+        "the removed device received its whole part after its removal: {} bytes",
+        got.map(|b| b.len()).unwrap_or(0)
+    );
+}
+
+/// Parts of « about 1 GB, so a cut costs one part »: the first part holds every conversation with its photos, however
+/// many (photos are stored in the conversations). Here 12 photos of 300 kB for parts of 1 MB: the first part must
+/// stay about its size (a heavy photo user's first part is today many GB, past 4 GB a ZIP64, cut whole every time).
+#[tokio::test]
+async fn review_the_first_part_stays_about_its_size_whatever_the_photos() {
+    let (place, config) = place();
+    let db = rusqlite::Connection::open(place.profile.join("state.db")).unwrap();
+    db.execute_batch(
+        "INSERT INTO sessions (id, source, title, started_at, ended_at, hidden) VALUES
+            ('api_photos', 'api_server', 'Photos de vacances', 1762400000, 1762500000, 0);",
+    )
+    .unwrap();
+    for i in 0..12u64 {
+        let photo = format!("data:image/jpeg;base64,{}", base64_of(&noise(300_000, 100 + i)));
+        let parts = json!([{"type": "text", "text": format!("photo {i}")},
+                           {"type": "image_url", "image_url": {"url": photo}}]);
+        db.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp, message_uid, active, compacted, _compressed_summary, display_order)
+             VALUES ('api_photos', 'user', ?1, ?2, ?3, 1, 0, 0, ?4)",
+            rusqlite::params![format!("\u{0}json:{parts}"), 1762400000.0 + i as f64 * 60.0, format!("p{i}"), 100 + i as i64],
+        )
+        .unwrap();
+    }
+    drop(db);
+    let app = TestApp::new(config.clone());
+    let home = bipbridge::place_backup::home();
+    let limits = plan::Limits { part_bytes: 1_000_000, max_file: 3_000_000, max_files: 1000 };
+    let made = Arc::new(data_export::make_plan(Arc::new(config), "fr", home, limits).await.unwrap());
+    let ended: Arc<Mutex<Option<(u64, String)>>> = Arc::default();
+    let end = ended.clone();
+    let mut body = data_export::stream(
+        app.app.state.clone(),
+        made.clone(),
+        0,
+        "fr",
+        1_764_150_000.0,
+        Arc::new(AtomicBool::new(false)),
+        move |sent, how| *end.lock().unwrap() = Some((sent, how.into())),
+    );
+    let mut zip = Vec::new();
+    while let Some(frame) = body.frame().await {
+        zip.extend_from_slice(&frame.unwrap().into_data().unwrap());
+    }
+    let photos = entries(&zip).keys().filter(|n| n.contains("/Pièces jointes/")).count();
+    assert!(photos >= 12, "the photos are in the archive: {photos}");
+    assert!(
+        (zip.len() as u64) < 2 * limits.part_bytes,
+        "the first part is {} bytes for parts of {} ({} parts planned: the photos all in the first)",
+        zip.len(),
+        limits.part_bytes,
+        made.parts.len()
+    );
+}
