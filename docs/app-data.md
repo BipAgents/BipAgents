@@ -180,8 +180,10 @@ their server on the all-included offer. Everything personal goes here, with that
 - **Backups:** the phone reads the server's backup key and status (`/v1/backup`) and keeps the key (see §7).
 - **« Télécharger mes données »** (Réglages › Confidentialité, behind Face ID or the phone's lock): the phone asks its
   server for an archive of the person's data (`POST /v1/export`, then `GET /v1/export/{id}/parts/{n}`, the bridge's
-  `data_export`) and writes it in its own temporary storage until the person saves or shares it with the system's share
-  sheet (iOS) or file picker (Android); nothing goes anywhere else. The archive holds no key, token or password.
+  `data_export`; `GET /v1/export` while the server prepares it) and writes it in the app's own storage (temporary on
+  iOS, outside the cache on Android) until the person saves or shares it with the system's share sheet (iOS) or file
+  picker (Android); without room for the whole archive, each part is saved as soon as it came, then removed from the
+  phone before the next. Nothing goes anywhere else. The archive holds no key, token or password.
 - **New device on the account:** the phone asks each of its servers for a new key for that device (`/v1/device-keys`),
   then seals them (§2).
 
