@@ -6,13 +6,13 @@
       "category": "daily",
       "name": {
         "fr": "Quotidien",
-        "en": "Daily",
+        "en": "Everyday",
         "de": "Alltag",
         "es": "Día a día"
       },
       "greeting": {
         "fr": "Salut ! Je suis **Quotidien**, ton assistant de tous les jours. Je lis tes mails, je tiens ton agenda, je réserve, je cherche sur le web… et je peux même te faire un podcast. Choisis une suggestion en bas, ou écris-moi 👇",
-        "en": "Hi! I’m **Daily**, your everyday assistant. I read your email, keep your calendar, book things, search the web… and I can even make you a podcast. Pick a suggestion below, or just write to me 👇",
+        "en": "Hi! I’m **Everyday**, your day-to-day assistant. I read your email, keep your calendar, book things, search the web… and I can even make you a podcast. Pick a suggestion below, or just write to me 👇",
         "de": "Hallo! Ich bin **Alltag**, dein Assistent für jeden Tag. Ich lese deine Mails, führe deinen Kalender, reserviere, suche im Web … und mache dir sogar einen Podcast. Nimm unten einen Vorschlag oder schreib mir einfach 👇",
         "es": "¡Hola! Soy **Día a día**, tu asistente de cada día. Leo tu correo, llevo tu agenda, reservo, busco en la web… e incluso te hago un pódcast. Elige una sugerencia abajo o escríbeme 👇"
       },
@@ -45,16 +45,16 @@
       "id": "coach",
       "category": "wellness",
       "name": {
-        "fr": "Coach",
-        "en": "Coach",
-        "de": "Coach",
-        "es": "Coach"
+        "fr": "Santé et sport",
+        "en": "Health and sport",
+        "de": "Gesundheit und Sport",
+        "es": "Salud y deporte"
       },
       "greeting": {
-        "fr": "Hello, moi c’est **Coach** 💪 Je veille sur ton sommeil, ton sport et ta forme — et je parle à tes autres agents quand il faut. Essaie une suggestion 👇",
-        "en": "Hey, I’m **Coach** 💪 I keep an eye on your sleep, workouts and energy — and I talk to your other agents when needed. Try a suggestion 👇",
-        "de": "Hey, ich bin **Coach** 💪 Ich behalte deinen Schlaf, dein Training und deine Energie im Blick – und spreche bei Bedarf mit deinen anderen Agenten. Probier einen Vorschlag 👇",
-        "es": "¡Hola! Soy **Coach** 💪 Cuido tu sueño, tu deporte y tu energía, y hablo con tus otros agentes cuando hace falta. Prueba una sugerencia 👇"
+        "fr": "Hello, moi c’est **Santé et sport** 💪 Je veille sur ton sommeil, ton sport et ta forme — et je parle à tes autres agents quand il faut. Essaie une suggestion 👇",
+        "en": "Hey, I’m **Health and sport** 💪 I keep an eye on your sleep, workouts and energy — and I talk to your other agents when needed. Try a suggestion 👇",
+        "de": "Hey, ich bin **Gesundheit und Sport** 💪 Ich behalte deinen Schlaf, dein Training und deine Energie im Blick – und spreche bei Bedarf mit deinen anderen Agenten. Probier einen Vorschlag 👇",
+        "es": "¡Hola! Soy **Salud y deporte** 💪 Cuido tu sueño, tu deporte y tu energía, y hablo con tus otros agentes cuando hace falta. Prueba una sugerencia 👇"
       },
       "scheduled": {
         "minutesAgo": 180,
@@ -157,16 +157,16 @@
       "id": "lisbon",
       "category": "creative",
       "name": {
-        "fr": "Week-end Lisbonne",
-        "en": "Lisbon weekend",
-        "de": "Lissabon-Wochenende",
-        "es": "Finde en Lisboa"
+        "fr": "Voyages",
+        "en": "Travel",
+        "de": "Reisen",
+        "es": "Viajes"
       },
       "greeting": {
-        "fr": "Salut ! Je suis l’agent du **Week-end Lisbonne** 🇵🇹 Léa, Sam et Inès suivent ce fil et votent sur mes cartes depuis leur lien. Dis-moi ce qu’on organise, je les fais voter.",
-        "en": "Hi! I’m the **Lisbon weekend** agent 🇵🇹 Léa, Sam and Inès follow this thread and vote on my cards from their link. Tell me what we’re planning and I’ll get them voting.",
-        "de": "Hallo! Ich bin der Agent fürs **Lissabon-Wochenende** 🇵🇹 Léa, Sam und Inès lesen hier mit und stimmen über ihren Link auf meinen Karten ab. Sag mir, was wir planen, ich lasse sie abstimmen.",
-        "es": "¡Hola! Soy el agente del **Finde en Lisboa** 🇵🇹 Léa, Sam e Inès siguen este hilo y votan en mis tarjetas desde su enlace. Dime qué organizamos y les hago votar."
+        "fr": "Salut ! Je suis **Voyages** ✈️ Pour le week-end à Lisbonne, Léa, Sam et Inès suivent ce fil et votent sur mes cartes depuis leur lien. Dis-moi ce qu’on organise, je les fais voter.",
+        "en": "Hi! I’m **Travel** ✈️ For the Lisbon weekend, Léa, Sam and Inès follow this thread and vote on my cards from their link. Tell me what we’re planning and I’ll get them voting.",
+        "de": "Hallo! Ich bin **Reisen** ✈️ Fürs Wochenende in Lissabon lesen Léa, Sam und Inès lesen hier mit und stimmen über ihren Link auf meinen Karten ab. Sag mir, was wir planen, ich lasse sie abstimmen.",
+        "es": "¡Hola! Soy **Viajes** ✈️ Para el finde en Lisboa, Léa, Sam e Inès siguen este hilo y votan en mis tarjetas desde su enlace. Dime qué organizamos y les hago votar."
       },
       "suggestions": [
         "weekend_lisbon",
@@ -3480,10 +3480,10 @@
         "es": "Duermo mal últimamente y me gustaría correr por las mañanas."
       },
       "reply": {
-        "fr": "Coach s’occupe déjà de ton sommeil et de ton sport : tu veux continuer avec lui ? Je lui passe le contexte.",
-        "en": "Coach already looks after your sleep and exercise: want to continue with him? I’ll hand him the context.",
-        "de": "Coach kümmert sich schon um deinen Schlaf und deinen Sport: Willst du mit ihm weitermachen? Ich gebe ihm den Zusammenhang weiter.",
-        "es": "Coach ya se ocupa de tu sueño y tu deporte: ¿quieres seguir con él? Le paso el contexto."
+        "fr": "Santé et sport s’occupe déjà de ton sommeil et de ton sport : tu veux continuer avec lui ? Je lui passe le contexte.",
+        "en": "Health and sport already looks after your sleep and exercise: want to continue with him? I’ll hand him the context.",
+        "de": "Gesundheit und Sport kümmert sich schon um deinen Schlaf und deinen Sport: Willst du mit ihm weitermachen? Ich gebe ihm den Zusammenhang weiter.",
+        "es": "Salud y deporte ya se ocupa de tu sueño y tu deporte: ¿quieres seguir con él? Le paso el contexto."
       },
       "summary": {
         "fr": "Dort mal ces temps-ci, veut courir le matin, 3 fois par semaine.",
