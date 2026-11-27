@@ -739,3 +739,40 @@ async fn the_walk_stops_after_so_many_names() {
     assert!(readme.contains("le reste des dossiers après 500 000 éléments parcourus"), "{readme}");
     drop(place);
 }
+
+/// A phone that stopped waiting for its plan (its request's time past, the app sent away): the place makes it all the
+/// same, and `GET /v1/export` gives it (202 while it is still being made).
+#[tokio::test]
+async fn a_plan_the_phone_stopped_waiting_for_is_made_all_the_same() {
+    let (place, config) = place();
+    for i in 0..3000 {
+        write(&place.profile.join(format!("sandboxes/docker/task1/workspace/notes/n{i}.txt")), "note");
+    }
+    let app = TestApp::new(config);
+    let (k, v) = auth();
+    // the request is dropped once the place says it makes the plan (or once it answered, on a fast machine)
+    let mut asked = Box::pin(app.send_json("POST", "/v1/export", &[(k, &v)], &json!({"lang": "fr"})));
+    loop {
+        tokio::select! {
+            _ = &mut asked => break,
+            _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                if app.get("/v1/export", &[(k, &v)]).await.status == 202 {
+                    break;
+                }
+            }
+        }
+    }
+    drop(asked); // the phone went away
+    let until = Instant::now() + Duration::from_secs(10);
+    let plan = loop {
+        let now = app.get("/v1/export", &[(k, &v)]).await;
+        if now.status != 202 || Instant::now() > until {
+            break now;
+        }
+        assert_eq!(now.json()["preparing"], true);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(plan.status, 200, "{}", plan.text());
+    assert!(plan.json()["id"].as_str().unwrap().starts_with("x_"));
+    drop(place);
+}

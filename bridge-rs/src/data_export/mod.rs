@@ -241,32 +241,37 @@ async fn start(
     if let Some(session) = sessions().get_mut(&key) {
         free_for(session, &by)?;
     }
-    let Some(_preparing) = Preparing::take(&key) else {
+    let Some(preparing) = Preparing::take(&key) else {
         return Err(HttpError::with_code(409, "an archive of this place is being prepared", "export_preparing"));
     };
     let lang = language(&config, body.as_ref().and_then(|b| b.lang.as_deref()));
-    let made = make_plan(&state, lang, home_of(&config), Limits::default()).await?;
-    let zone = crate::dates::load(&config).zone();
-    let session = Session {
-        id: crate::threads::new_id("x_"),
-        plan: Arc::new(made),
-        lang,
-        made: now,
-        used: now,
-        by: by.clone(),
-        sending: None,
-    };
-    let answer = view(&session, zone);
-    tracing::info!(target: "bipbridge::export", id = %session.id, by = %by, parts = session.plan.parts.len(),
-                   files = session.plan.files.len(), photos = session.plan.photos.len(), bytes = session.plan.bytes(),
-                   links_left_out = session.plan.left_out.links, walk_stopped = session.plan.left_out.walk_stopped,
-                   "data export planned");
-    let mut all = sessions();
-    if let Some(session) = all.get_mut(&key) {
-        free_for(session, &by)?;
-    }
-    all.insert(key, session);
-    drop(all);
+    // made in a task of its own: a phone that stopped waiting (its request's time past) finds it with GET /v1/export
+    let task = tokio::spawn(async move {
+        let _preparing = preparing;
+        let made = make_plan(&state, lang, home_of(&config), Limits::default()).await?;
+        let zone = crate::dates::load(&config).zone();
+        let session = Session {
+            id: crate::threads::new_id("x_"),
+            plan: Arc::new(made),
+            lang,
+            made: now,
+            used: now,
+            by: by.clone(),
+            sending: None,
+        };
+        let answer = view(&session, zone);
+        tracing::info!(target: "bipbridge::export", id = %session.id, by = %by, parts = session.plan.parts.len(),
+                       files = session.plan.files.len(), photos = session.plan.photos.len(), bytes = session.plan.bytes(),
+                       links_left_out = session.plan.left_out.links, walk_stopped = session.plan.left_out.walk_stopped,
+                       "data export planned");
+        let mut all = sessions();
+        if let Some(session) = all.get_mut(&key) {
+            free_for(session, &by)?;
+        }
+        all.insert(key, session);
+        Ok::<Value, HttpError>(answer)
+    });
+    let answer = task.await.map_err(anyhow::Error::from)??;
     let mut response = web::ok(answer);
     response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
     Ok(response)
