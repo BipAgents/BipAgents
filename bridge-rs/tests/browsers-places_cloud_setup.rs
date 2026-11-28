@@ -1364,3 +1364,80 @@ async fn the_doorbell_is_a_place_of_the_offer_s_without_the_bridge_key() {
     let said = own.send_json("POST", "/v1/seat/nudge", &[], &bell).await;
     assert_eq!((said.status.as_u16(), said.json()), (404, json!({"detail": "Not Found"})));
 }
+
+/// Full HTTP doorbell flow through `/v1/seat/nudge`: 10×403 never IP-bans the guichet or trips the rate limit,
+/// a valid Ed25519-signed nudge returns 200 and writes `<nudge_dir>/<seat>`, a second nudge within 10 s returns 429,
+/// and the rate limiter is scoped per `AppState` (not global).
+#[tokio::test]
+async fn the_doorbell_rings_200_403_without_ban_and_429() {
+    use bipbridge::seat_nudge;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    const SERVER: &str = "vps-http-1";
+    const SEAT: i64 = 3;
+
+    let setup_place = |dir: &std::path::Path, pair: &Ed25519KeyPair| -> (TestApp, std::path::PathBuf) {
+        let nudge_dir = dir.join("nudge");
+        std::fs::create_dir_all(&nudge_dir).unwrap();
+        std::fs::write(nudge_dir.join("server"), format!("{SERVER}\n")).unwrap();
+        std::fs::write(nudge_dir.join(SEAT.to_string()), "").unwrap();
+        let mut der = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+        der.extend_from_slice(pair.public_key().as_ref());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&der);
+        let pub_path = dir.join("guichet.pub");
+        std::fs::write(&pub_path, format!("-----BEGIN PUBLIC KEY-----\n{b64}\n-----END PUBLIC KEY-----\n")).unwrap();
+        let mut cfg = cloud(dir);
+        cfg.nudge_dir = nudge_dir.clone();
+        cfg.guichet_pub = pub_path;
+        (TestApp::new(cfg), nudge_dir)
+    };
+
+    let sign = |pair: &Ed25519KeyPair, server: &str, seat: i64, at: i64| -> Value {
+        let sig = base64::engine::general_purpose::STANDARD
+            .encode(pair.sign(seat_nudge::message(server, seat, at).as_bytes()).as_ref());
+        json!({"server": server, "seat": seat, "at": at, "signature": sig})
+    };
+
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, nudge_dir) = setup_place(dir.path(), &pair);
+    let now = bipbridge::py::time_time() as i64;
+
+    // 10+ invalid nudges (exceeding guard.limit): every one returns 403, nothing written, IP never banned
+    let attempts = app.app.state.guard.limit.max(10) + 1;
+    let bad_sig = json!({"server": SERVER, "seat": SEAT, "at": now, "signature": "AAAA"});
+    for i in 0..attempts {
+        let body = match i % 3 {
+            0 => bad_sig.clone(),
+            1 => sign(&pair, SERVER, SEAT + 1, now),
+            _ => sign(&pair, SERVER, SEAT, now - seat_nudge::MAX_AGE - 10),
+        };
+        let r = app.send_json("POST", "/v1/seat/nudge", &[], &body).await;
+        assert_eq!(r.status.as_u16(), 403, "attempt {i}: {:?}", r.json());
+    }
+    assert_eq!(std::fs::read_to_string(nudge_dir.join(SEAT.to_string())).unwrap(), "");
+    // Guard did not ban the client IP: authenticated route still answers 200
+    assert_eq!(app.get("/v1/agents", &[("authorization", &format!("Bearer {BRIDGE_KEY}"))]).await.status, 200);
+
+    // Valid signed nudge: 200 and `<seat>` file written with current unix timestamp
+    let valid = sign(&pair, SERVER, SEAT, now);
+    let ok = app.send_json("POST", "/v1/seat/nudge", &[], &valid).await;
+    assert_eq!((ok.status.as_u16(), ok.json()), (200, json!({"ok": true, "seat": SEAT})));
+    let written = std::fs::read_to_string(nudge_dir.join(SEAT.to_string())).unwrap();
+    let ts: i64 = written.trim().parse().expect("seat file contains unix timestamp");
+    assert!((ts - now).abs() <= 5, "written timestamp {ts} should be near {now}");
+    assert_eq!(std::fs::read_to_string(nudge_dir.join("server")).unwrap(), format!("{SERVER}\n"));
+
+    // Immediate second valid nudge (< 10 s): 429, seat file untouched
+    let again = app.send_json("POST", "/v1/seat/nudge", &[], &valid).await;
+    assert_eq!(again.status.as_u16(), 429, "{:?}", again.json());
+    assert_eq!(std::fs::read_to_string(nudge_dir.join(SEAT.to_string())).unwrap(), written);
+
+    // Independent AppState has its own Bell (no cross-instance global rate limit leak)
+    let dir2 = tempfile::tempdir().unwrap();
+    let (app2, _nudge_dir2) = setup_place(dir2.path(), &pair);
+    let ok2 = app2.send_json("POST", "/v1/seat/nudge", &[], &valid).await;
+    assert_eq!((ok2.status.as_u16(), ok2.json()), (200, json!({"ok": true, "seat": SEAT})));
+}

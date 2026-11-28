@@ -14,7 +14,7 @@
 //!   The bell carries nothing: at worst, one round more.
 //! - This place's seat is the file of that folder its own account owns; the server's id, `server` in it (root's).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 use axum::extract::State;
@@ -147,12 +147,12 @@ fn ring_file(path: &Path, now: f64) -> std::io::Result<()> {
 }
 
 async fn nudged(State(state): State<AppState>, Json(nudge): Json<Nudge>) -> ApiResult<Response> {
-    static BELL: std::sync::LazyLock<Bell> = std::sync::LazyLock::new(Bell::default);
-    if !state.config().cloud {
+    let config = state.config();
+    if !config.cloud {
         return Err(HttpError::new(404, "Not Found"));
     }
     let now = crate::py::time_time();
-    let seat = ring_at(&PathBuf::from(NUDGE_DIR), &PathBuf::from(GUICHET_PUB), &nudge, now, &BELL)?;
+    let seat = ring_at(&config.nudge_dir, &config.guichet_pub, &nudge, now, &state.bell)?;
     Ok(web::ok(json!({"ok": true, "seat": seat})))
 }
 
@@ -164,6 +164,7 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use base64::Engine as _;
     use ring::signature::{Ed25519KeyPair, KeyPair};
 
@@ -297,5 +298,36 @@ mod tests {
         assert_eq!(rung(&folder, 1), format!("{}\n", now as i64), "the second bell rang nothing");
         assert_eq!(ring(now + SPACING).map_err(|e| e.detail), Ok(1), "10 s after: rung again");
         assert_eq!(rung(&folder, 1), format!("{}\n", (now + SPACING) as i64));
+    }
+
+    /// Deterministic Ed25519 golden vector (RFC 8032 test vector 1 seed, signed with openssl pkeyutl -rawin)
+    /// to share verbatim with `guichet-rs/src/nudge.rs` so both sides lock the exact SPKI PEM + message format.
+    #[test]
+    fn ed25519_golden_vector_matches_openssl_and_guichet_contract() {
+        const PUB_PEM: &str = "\
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEA11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=
+-----END PUBLIC KEY-----
+";
+        const GOLDEN_SERVER: &str = "vps-golden-1";
+        const GOLDEN_SEAT: i64 = 7;
+        const GOLDEN_AT: i64 = 1_800_000_000;
+        const GOLDEN_SIG: &str =
+            "otJz7amGR/tb2E1nhw+NXAOw1mgN8c7K8aSPDpvWLUj3FxAeJ5pR7v9Mysuiub8wBqJsSo/f/jEs0XwB8kUCDw==";
+
+        let dir = tempfile::tempdir().unwrap();
+        let pub_path = dir.path().join("guichet.pub");
+        std::fs::write(&pub_path, PUB_PEM).unwrap();
+        let folder = dir.path().join("nudge");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("server"), format!("{GOLDEN_SERVER}\n")).unwrap();
+        std::fs::write(folder.join(GOLDEN_SEAT.to_string()), "").unwrap();
+
+        let nudge =
+            Nudge { server: GOLDEN_SERVER.into(), seat: GOLDEN_SEAT, at: GOLDEN_AT, signature: GOLDEN_SIG.into() };
+        assert_eq!(message(GOLDEN_SERVER, GOLDEN_SEAT, GOLDEN_AT), "bipagents-nudge-v1\nvps-golden-1\n7\n1800000000");
+        let bell = Bell::default();
+        assert_eq!(ring_at(&folder, &pub_path, &nudge, GOLDEN_AT as f64, &bell).map_err(|e| e.detail), Ok(GOLDEN_SEAT));
+        assert_eq!(rung(&folder, GOLDEN_SEAT), format!("{GOLDEN_AT}\n"));
     }
 }
