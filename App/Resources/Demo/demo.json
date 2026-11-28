@@ -6,13 +6,13 @@
       "category": "daily",
       "name": {
         "fr": "Quotidien",
-        "en": "Daily",
+        "en": "Everyday",
         "de": "Alltag",
         "es": "Día a día"
       },
       "greeting": {
         "fr": "Salut ! Je suis **Quotidien**, ton assistant de tous les jours. Je lis tes mails, je tiens ton agenda, je réserve, je cherche sur le web… et je peux même te faire un podcast. Choisis une suggestion en bas, ou écris-moi 👇",
-        "en": "Hi! I’m **Daily**, your everyday assistant. I read your email, keep your calendar, book things, search the web… and I can even make you a podcast. Pick a suggestion below, or just write to me 👇",
+        "en": "Hi! I’m **Everyday**, your day-to-day assistant. I read your email, keep your calendar, book things, search the web… and I can even make you a podcast. Pick a suggestion below, or just write to me 👇",
         "de": "Hallo! Ich bin **Alltag**, dein Assistent für jeden Tag. Ich lese deine Mails, führe deinen Kalender, reserviere, suche im Web … und mache dir sogar einen Podcast. Nimm unten einen Vorschlag oder schreib mir einfach 👇",
         "es": "¡Hola! Soy **Día a día**, tu asistente de cada día. Leo tu correo, llevo tu agenda, reservo, busco en la web… e incluso te hago un pódcast. Elige una sugerencia abajo o escríbeme 👇"
       },
@@ -26,7 +26,7 @@
         },
         "text": {
           "fr": "☀️ Bonjour ! 3 rendez-vous aujourd’hui, pluie vers 17 h (prends un parapluie) et ton colis arrive entre 12 h et 14 h.",
-          "en": "☀️ Good morning! 3 meetings today, rain around 5 pm (take an umbrella), and your parcel arrives between 12 and 2 pm.",
+          "en": "☀️ Good morning! 3 appointments today, rain around 5 pm (take an umbrella), and your parcel arrives between 12 and 2 pm.",
           "de": "☀️ Guten Morgen! Heute 3 Termine, gegen 17 Uhr Regen (nimm einen Schirm mit), und dein Paket kommt zwischen 12 und 14 Uhr.",
           "es": "☀️ ¡Buenos días! Hoy tienes 3 citas, lluvia hacia las 17 h (llévate paraguas) y tu paquete llega entre las 12 y las 14 h."
         }
@@ -45,16 +45,16 @@
       "id": "coach",
       "category": "wellness",
       "name": {
-        "fr": "Coach",
-        "en": "Coach",
-        "de": "Coach",
-        "es": "Coach"
+        "fr": "Santé",
+        "en": "Health",
+        "de": "Gesundheit",
+        "es": "Salud"
       },
       "greeting": {
-        "fr": "Hello, moi c’est **Coach** 💪 Je veille sur ton sommeil, ton sport et ta forme — et je parle à tes autres agents quand il faut. Essaie une suggestion 👇",
-        "en": "Hey, I’m **Coach** 💪 I keep an eye on your sleep, workouts and energy — and I talk to your other agents when needed. Try a suggestion 👇",
-        "de": "Hey, ich bin **Coach** 💪 Ich behalte deinen Schlaf, dein Training und deine Energie im Blick – und spreche bei Bedarf mit deinen anderen Agenten. Probier einen Vorschlag 👇",
-        "es": "¡Hola! Soy **Coach** 💪 Cuido tu sueño, tu deporte y tu energía, y hablo con tus otros agentes cuando hace falta. Prueba una sugerencia 👇"
+        "fr": "Hello, moi c’est **Santé** 💪 Je veille sur ton sommeil, ton sport et ta forme — et je parle à tes autres agents quand il faut. Essaie une suggestion 👇",
+        "en": "Hey, I’m **Health** 💪 I keep an eye on your sleep, workouts and energy — and I talk to your other agents when needed. Try a suggestion 👇",
+        "de": "Hey, ich bin **Gesundheit** 💪 Ich behalte deinen Schlaf, dein Training und deine Energie im Blick – und spreche bei Bedarf mit deinen anderen Agenten. Probier einen Vorschlag 👇",
+        "es": "¡Hola! Soy **Salud** 💪 Cuido tu sueño, tu deporte y tu energía, y hablo con tus otros agentes cuando hace falta. Prueba una sugerencia 👇"
       },
       "scheduled": {
         "minutesAgo": 180,
@@ -84,16 +84,16 @@
       "unread": true,
       "category": "finance",
       "name": {
-        "fr": "Budget",
-        "en": "Budget",
-        "de": "Budget",
-        "es": "Presupuesto"
+        "fr": "Finances",
+        "en": "Finance",
+        "de": "Finanzen",
+        "es": "Finanzas"
       },
       "greeting": {
-        "fr": "Bonjour ! Je suis **Budget** 💶 Je lis tes relevés, je trouve les dépenses qui fuient et je t’aide à mettre de côté. Tes relevés restent sur ton serveur, en Europe ; seule l’IA les lit pour te répondre. Essaie 👇",
-        "en": "Hello! I’m **Budget** 💶 I read your statements, find the spending leaks and help you save. Your statements stay on your server, in Europe; only the AI reads them to answer you. Try it 👇",
-        "de": "Hallo! Ich bin **Budget** 💶 Ich lese deine Kontoauszüge, finde undichte Stellen und helfe dir beim Sparen. Deine Kontoauszüge bleiben auf deinem Server in Europa; nur die KI liest sie, um dir zu antworten. Probier’s aus 👇",
-        "es": "¡Hola! Soy **Presupuesto** 💶 Leo tus extractos, encuentro las fugas de dinero y te ayudo a ahorrar. Tus extractos se quedan en tu servidor, en Europa; solo la IA los lee para responderte. Pruébalo 👇"
+        "fr": "Bonjour ! Je suis **Finances** 💶 Je lis tes relevés, je trouve les dépenses qui fuient et je t’aide à mettre de côté. Tes relevés restent sur ton serveur, en Europe ; seule l’IA les lit pour te répondre. Essaie 👇",
+        "en": "Hello! I’m **Finance** 💶 I read your statements, find the spending leaks and help you save. Your statements stay on your server, in Europe; only the AI reads them to answer you. Try it 👇",
+        "de": "Hallo! Ich bin **Finanzen** 💶 Ich lese deine Kontoauszüge, finde undichte Stellen und helfe dir beim Sparen. Deine Kontoauszüge bleiben auf deinem Server in Europa; nur die KI liest sie, um dir zu antworten. Probier’s aus 👇",
+        "es": "¡Hola! Soy **Finanzas** 💶 Leo tus extractos, encuentro las fugas de dinero y te ayudo a ahorrar. Tus extractos se quedan en tu servidor, en Europa; solo la IA los lee para responderte. Pruébalo 👇"
       },
       "scheduled": {
         "minutesAgo": 300,
@@ -117,56 +117,19 @@
       ]
     },
     {
-      "id": "home",
-      "category": "home",
-      "name": {
-        "fr": "Maison",
-        "en": "Home",
-        "de": "Zuhause",
-        "es": "Casa"
-      },
-      "greeting": {
-        "fr": "Coucou ! Ici **Maison** 🏡 Je pilote le chauffage, les lumières et les rappels de la maison, je planifie les repas et je fais la liste de courses. Essaie 👇",
-        "en": "Hi! **Home** here 🏡 I run the heating, the lights and the house reminders, plan meals and write the shopping list. Try it 👇",
-        "de": "Hallo! Hier ist **Zuhause** 🏡 Ich steuere Heizung, Licht und Erinnerungen im Haus, plane Mahlzeiten und schreibe die Einkaufsliste. Probier’s aus 👇",
-        "es": "¡Hola! Aquí **Casa** 🏡 Controlo la calefacción, las luces y los recordatorios de casa, planifico las comidas y hago la lista de la compra. Pruébalo 👇"
-      },
-      "scheduled": {
-        "minutesAgo": 50,
-        "title": {
-          "fr": "Machine à laver",
-          "en": "Washing machine",
-          "de": "Waschmaschine",
-          "es": "Lavadora"
-        },
-        "text": {
-          "fr": "🧺 La machine est terminée depuis 10 min. Pense à étendre le linge avant de sortir !",
-          "en": "🧺 The washing machine finished 10 min ago. Remember to hang the laundry before heading out!",
-          "de": "🧺 Die Waschmaschine ist seit 10 Min. fertig. Denk dran, die Wäsche aufzuhängen, bevor du gehst!",
-          "es": "🧺 La lavadora terminó hace 10 min. ¡Acuérdate de tender la ropa antes de salir!"
-        }
-      },
-      "suggestions": [
-        "heating",
-        "dinner",
-        "bins",
-        "groceries_week"
-      ]
-    },
-    {
       "id": "lisbon",
       "category": "creative",
       "name": {
-        "fr": "Week-end Lisbonne",
-        "en": "Lisbon weekend",
-        "de": "Lissabon-Wochenende",
-        "es": "Finde en Lisboa"
+        "fr": "Voyages",
+        "en": "Travel",
+        "de": "Reisen",
+        "es": "Viajes"
       },
       "greeting": {
-        "fr": "Salut ! Je suis l’agent du **Week-end Lisbonne** 🇵🇹 Léa, Sam et Inès suivent ce fil et votent sur mes cartes depuis leur lien. Dis-moi ce qu’on organise, je les fais voter.",
-        "en": "Hi! I’m the **Lisbon weekend** agent 🇵🇹 Léa, Sam and Inès follow this thread and vote on my cards from their link. Tell me what we’re planning and I’ll get them voting.",
-        "de": "Hallo! Ich bin der Agent fürs **Lissabon-Wochenende** 🇵🇹 Léa, Sam und Inès lesen hier mit und stimmen über ihren Link auf meinen Karten ab. Sag mir, was wir planen, ich lasse sie abstimmen.",
-        "es": "¡Hola! Soy el agente del **Finde en Lisboa** 🇵🇹 Léa, Sam e Inès siguen este hilo y votan en mis tarjetas desde su enlace. Dime qué organizamos y les hago votar."
+        "fr": "Salut ! Je suis **Voyages** ✈️ Pour le week-end à Lisbonne, Léa, Sam et Inès suivent ce fil et votent sur mes cartes depuis leur lien. Dis-moi ce qu’on organise, je les fais voter.",
+        "en": "Hi! I’m **Travel** ✈️ For the Lisbon weekend, Léa, Sam and Inès follow this thread and vote on my cards from their link. Tell me what we’re planning and I’ll get them voting.",
+        "de": "Hallo! Ich bin **Reisen** ✈️ Fürs Wochenende in Lissabon lesen Léa, Sam und Inès lesen hier mit und stimmen über ihren Link auf meinen Karten ab. Sag mir, was wir planen, ich lasse sie abstimmen.",
+        "es": "¡Hola! Soy **Viajes** ✈️ Para el finde en Lisboa, Léa, Sam e Inès siguen este hilo y votan en mis tarjetas desde su enlace. Dime qué organizamos y les hago votar."
       },
       "suggestions": [
         "weekend_lisbon",
@@ -706,10 +669,10 @@
             },
             "choices": [
               {
-                "fr": "Le matin avant le travail",
-                "en": "In the morning before work",
-                "de": "Morgens vor der Arbeit",
-                "es": "Por la mañana antes del trabajo"
+                "fr": "Le matin",
+                "en": "In the morning",
+                "de": "Morgens",
+                "es": "Por la mañana"
               },
               {
                 "fr": "Le midi",
@@ -718,10 +681,10 @@
                 "es": "A mediodía"
               },
               {
-                "fr": "Le soir après le travail",
-                "en": "In the evening after work",
-                "de": "Abends nach der Arbeit",
-                "es": "Por la tarde después del trabajo"
+                "fr": "Le soir",
+                "en": "In the evening",
+                "de": "Abends",
+                "es": "Por la tarde"
               }
             ]
           },
@@ -766,10 +729,10 @@
     },
     "ask_budget": {
       "prompt": {
-        "fr": "Demande à Budget si je peux m’offrir des chaussures de running",
-        "en": "Ask Budget if I can afford new running shoes",
-        "de": "Frag Budget, ob ich mir neue Laufschuhe leisten kann",
-        "es": "Pregunta a Presupuesto si puedo comprarme zapatillas nuevas"
+        "fr": "Demande à Finances si je peux m’offrir des chaussures de running",
+        "en": "Ask Finance if I can afford new running shoes",
+        "de": "Frag Finanzen, ob ich mir neue Laufschuhe leisten kann",
+        "es": "Pregunta a Finanzas si puedo comprarme zapatillas nuevas"
       },
       "keywords": {
         "fr": [
@@ -799,20 +762,20 @@
       "steps": [
         {
           "think": {
-            "fr": "Ses chaussures ont 900 km, c’est le moment de les changer. Budget connaît les comptes : je lui pose la question directement.",
-            "en": "Their shoes have 900 km on them, time for new ones. Budget knows the accounts: I’ll ask directly.",
-            "de": "Die Schuhe haben 900 km drauf, Zeit für neue. Budget kennt die Konten: Ich frage direkt nach.",
-            "es": "Sus zapatillas llevan 900 km, toca cambiarlas. Presupuesto conoce las cuentas: se lo pregunto directamente."
+            "fr": "Ses chaussures ont 900 km, c’est le moment de les changer. Finances connaît les comptes : je lui pose la question directement.",
+            "en": "Their shoes have 900 km on them, time for new ones. Finance knows the accounts: I’ll ask directly.",
+            "de": "Die Schuhe haben 900 km drauf, Zeit für neue. Finanzen kennt die Konten: Ich frage direkt nach.",
+            "es": "Sus zapatillas llevan 900 km, toca cambiarlas. Finanzas conoce las cuentas: se lo pregunto directamente."
           }
         },
         {
           "tool": "message_agent",
           "seconds": 1.6,
           "preview": {
-            "fr": "{\"target\": \"Budget\", \"message\": \"@budget · Il reste du budget pour des chaussures de running (~120 €) ?\"}",
-            "en": "{\"target\": \"Budget\", \"message\": \"@budget · Any room in the budget for running shoes (~€120)?\"}",
-            "de": "{\"target\": \"Budget\", \"message\": \"@budget · Ist noch Budget für Laufschuhe da (~120 €)?\"}",
-            "es": "{\"target\": \"Presupuesto\", \"message\": \"@budget · ¿Queda presupuesto para zapatillas de correr (~120 €)?\"}"
+            "fr": "{\"target\": \"Finances\", \"message\": \"@budget · Il reste du budget pour des chaussures de running (~120 €) ?\"}",
+            "en": "{\"target\": \"Finance\", \"message\": \"@budget · Any room in the budget for running shoes (~€120)?\"}",
+            "de": "{\"target\": \"Finanzen\", \"message\": \"@budget · Ist noch Budget für Laufschuhe da (~120 €)?\"}",
+            "es": "{\"target\": \"Finanzas\", \"message\": \"@budget · ¿Queda presupuesto para zapatillas de correr (~120 €)?\"}"
           }
         },
         {
@@ -826,18 +789,18 @@
         },
         {
           "say": {
-            "fr": "Bonne nouvelle : **Budget dit oui** 🎉 Il reste 140 € sur le poste Sport ce mois-ci.\n\nEt attends **mercredi** : les soldes commencent, −30 % sur les grandes marques. Je te mets une alerte sur ton modèle actuel ?",
-            "en": "Good news: **Budget says yes** 🎉 There’s €140 left in the Sports budget this month.\n\nAnd wait until **Wednesday**: the sales start, 30% off the big brands. Shall I set an alert on your current model?",
-            "de": "Gute Nachricht: **Budget sagt ja** 🎉 Im Sportbudget sind diesen Monat noch 140 € übrig.\n\nUnd warte bis **Mittwoch**: Dann beginnt der Schlussverkauf, 30 % auf die großen Marken. Soll ich dir einen Alarm für dein aktuelles Modell stellen?",
-            "es": "Buena noticia: **Presupuesto dice que sí** 🎉 A la partida de Deporte le quedan 140 € este mes.\n\nY espera al **miércoles**: empiezan las rebajas, −30 % en las grandes marcas. ¿Te pongo una alerta para tu modelo actual?"
+            "fr": "Bonne nouvelle : **Finances dit oui** 🎉 Il reste 140 € sur le poste Sport ce mois-ci.\n\nEt attends **mercredi** : les soldes commencent, −30 % sur les grandes marques. Je te mets une alerte sur ton modèle actuel ?",
+            "en": "Good news: **Finance says yes** 🎉 There’s €140 left in the Sports budget this month.\n\nAnd wait until **Wednesday**: the sales start, 30% off the big brands. Shall I set an alert on your current model?",
+            "de": "Gute Nachricht: **Finanzen sagt ja** 🎉 Im Sportbudget sind diesen Monat noch 140 € übrig.\n\nUnd warte bis **Mittwoch**: Dann beginnt der Schlussverkauf, 30 % auf die großen Marken. Soll ich dir einen Alarm für dein aktuelles Modell stellen?",
+            "es": "Buena noticia: **Finanzas dice que sí** 🎉 A la partida de Deporte le quedan 140 € este mes.\n\nY espera al **miércoles**: empiezan las rebajas, −30 % en las grandes marcas. ¿Te pongo una alerta para tu modelo actual?"
           }
         }
       ],
       "spoken": {
-        "fr": "J’ai demandé à Budget : c’est oui, il reste cent quarante euros sur le poste sport. Mais attends mercredi, les soldes commencent.",
-        "en": "I asked Budget: it’s a yes, there’s a hundred and forty euros left for sports. But wait until Wednesday, the sales start.",
-        "de": "Ich habe Budget gefragt: Ja, für Sport sind noch hundertvierzig Euro übrig. Aber warte bis Mittwoch, dann beginnt der Schlussverkauf.",
-        "es": "Le he preguntado a Presupuesto: es que sí, quedan ciento cuarenta euros para deporte. Pero espera al miércoles, empiezan las rebajas."
+        "fr": "J’ai demandé à Finances : c’est oui, il reste cent quarante euros sur le poste sport. Mais attends mercredi, les soldes commencent.",
+        "en": "I asked Finance: it’s a yes, there’s a hundred and forty euros left for sports. But wait until Wednesday, the sales start.",
+        "de": "Ich habe Finanzen gefragt: Ja, für Sport sind noch hundertvierzig Euro übrig. Aber warte bis Mittwoch, dann beginnt der Schlussverkauf.",
+        "es": "Le he preguntado a Finanzas: es que sí, quedan ciento cuarenta euros para deporte. Pero espera al miércoles, empiezan las rebajas."
       }
     },
     "spending": {
@@ -3433,10 +3396,10 @@
   "guide": {
     "agent": "daily",
     "intro": {
-      "fr": "Bonjour ! Je m’occupe de ton quotidien et je t’aide à mettre en place les bons agents. Pour commencer, dis-m’en un peu plus : qu’est-ce qui te prend du temps en ce moment ? Famille, travail, santé, budget, maison…",
-      "en": "Hi! I take care of your everyday life and help you set up the right agents. To start, tell me a bit more: what takes your time these days? Family, work, health, budget, home…",
-      "de": "Hallo! Ich kümmere mich um deinen Alltag und helfe dir, die richtigen Agenten einzurichten. Erzähl mir zuerst ein bisschen: Was kostet dich gerade Zeit? Familie, Arbeit, Gesundheit, Budget, Zuhause…",
-      "es": "¡Hola! Me ocupo de tu día a día y te ayudo a preparar los agentes adecuados. Para empezar, cuéntame un poco: ¿qué te quita tiempo ahora mismo? Familia, trabajo, salud, presupuesto, casa…"
+      "fr": "Bonjour ! Je m’occupe de ton quotidien et je t’aide à mettre en place les bons agents. Pour commencer, dis-m’en un peu plus : qu’est-ce qui te prend du temps en ce moment ? Famille, santé, argent, maison, voyages…",
+      "en": "Hi! I take care of your everyday life and help you set up the right agents. To start, tell me a bit more: what takes your time these days? Family, health, money, home, travel…",
+      "de": "Hallo! Ich kümmere mich um deinen Alltag und helfe dir, die richtigen Agenten einzurichten. Erzähl mir zuerst ein bisschen: Was kostet dich gerade Zeit? Familie, Gesundheit, Geld, Zuhause, Reisen…",
+      "es": "¡Hola! Me ocupo de tu día a día y te ayudo a preparar los agentes adecuados. Para empezar, cuéntame un poco: ¿qué te quita tiempo ahora mismo? Familia, salud, dinero, casa, viajes…"
     },
     "answer": {
       "fr": "Je voudrais apprendre l’espagnol avant les vacances.",
@@ -3480,10 +3443,10 @@
         "es": "Duermo mal últimamente y me gustaría correr por las mañanas."
       },
       "reply": {
-        "fr": "Coach s’occupe déjà de ton sommeil et de ton sport : tu veux continuer avec lui ? Je lui passe le contexte.",
-        "en": "Coach already looks after your sleep and exercise: want to continue with him? I’ll hand him the context.",
-        "de": "Coach kümmert sich schon um deinen Schlaf und deinen Sport: Willst du mit ihm weitermachen? Ich gebe ihm den Zusammenhang weiter.",
-        "es": "Coach ya se ocupa de tu sueño y tu deporte: ¿quieres seguir con él? Le paso el contexto."
+        "fr": "Santé s’occupe déjà de ton sommeil et de ton sport : tu veux continuer avec lui ? Je lui passe le contexte.",
+        "en": "Health already looks after your sleep and exercise: want to continue with him? I’ll hand him the context.",
+        "de": "Gesundheit kümmert sich schon um deinen Schlaf und deinen Sport: Willst du mit ihm weitermachen? Ich gebe ihm den Zusammenhang weiter.",
+        "es": "Salud ya se ocupa de tu sueño y tu deporte: ¿quieres seguir con él? Le paso el contexto."
       },
       "summary": {
         "fr": "Dort mal ces temps-ci, veut courir le matin, 3 fois par semaine.",
