@@ -33,7 +33,7 @@ ITEM_FIELDS = {
     "tool": (OBJ, False), "notice": (OBJ, False), "title": (STR, False), "boite": (OBJ, False),
     "approval": (OBJ, False), "call": (OBJ, False), "from": (STR, False), "room": (OBJ, False), "day": (STR, False),
     "new_day": (BOOL, False), "added_during_run": (BOOL, False), "client_id": (STR, False),
-    "from_name": (STR, False), "not_sent": (BOOL, False),
+    "from_name": (STR, False), "not_sent": (BOOL, False), "bips": (LIST, False),
 }
 ATTACHMENT_FIELDS = {
     "id": (STR, True), "kind": (STR, True), "name": (STR, False), "mime": (STR, False), "size": (INT, False),
@@ -209,6 +209,24 @@ def _item(bridge, item: Dict[str, Any], agent: Optional[str], out: List[str], fe
             out.append(f"{where}: an open follow-up with nothing to answer")
         elif state != "open" and card != "forget" and not (item.get("text") or "").strip():
             out.append(f"{where}: a folded Carnet card with no words")
+    elif kind == "bips":
+        # Small Bips inline item (bips.rs, conversation-pages-bips.md part B): non-empty list of valid entries.
+        entries = item.get("bips")
+        if not (isinstance(entries, list) and entries):
+            out.append(f"{where}: a bips item without entries ({entries!r})")
+        else:
+            for idx, entry in enumerate(entries):
+                if not isinstance(entry, dict):
+                    out.append(f"{where} bips[{idx}]: not an object")
+                    continue
+                if not isinstance(entry.get("id"), str) or not entry["id"]:
+                    out.append(f"{where} bips[{idx}]: missing id")
+                if entry.get("source") not in ("task", "helper"):
+                    out.append(f"{where} bips[{idx}]: unknown source {entry.get('source')!r}")
+                if not isinstance(entry.get("title"), str) or not entry["title"].strip():
+                    out.append(f"{where} bips[{idx}]: missing title")
+                if entry.get("state") not in ("working", "waiting", "done", "failed", "paused", "stopped"):
+                    out.append(f"{where} bips[{idx}]: unknown state {entry.get('state')!r}")
     else:
         out.append(f"{where}: kind {kind!r} no app draws (left out silently)")
 
