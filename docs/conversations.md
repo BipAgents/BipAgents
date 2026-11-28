@@ -531,9 +531,11 @@ changes, and one more when that wait grows abnormal (turn_status.rs):
 approval, a question, a call held by a card of the bridge's: turn_status.rs `HOLDING`), `unreachable` (the bridge lost Hermes and keeps trying). `since`: when this state began, `now`:
 the bridge's clock (the apps count from these two, never from their own clock). `slow`: past `[status]`'s threshold for
 the state (model 20 s, a page 15 s, another tool 20 s, another agent 15 s; × 3 for a model on the person's machine);
-`stuck`: the model past 90 s. Never a call's arguments: the tool's kind, a browsing call's bare domain, its action
-(`open`, `click`, `fill`, `read`, `look`, `scroll`, `browse`) from the tool's name, the step in progress of the turn's
-list (« Étapes »), numbers. `text`: the bridge's words in the agent's language, for a state an app doesn't know.
+`stuck`: the model past 90 s. The apps say the model only once `stuck` (« Le modèle ne répond pas »): a model only
+`slow` keeps the line of its first seconds (its step or the thinking phrases), never amber, no wait's time, no chips
+(Alex 28/11, 1.1). Never a call's arguments: the tool's kind, a browsing call's bare domain, its action (`open`,
+`click`, `fill`, `read`, `look`, `scroll`, `browse`) from the tool's name, the step in progress of the turn's list
+(« Étapes »), numbers. `text`: the bridge's words in the agent's language, for a state an app doesn't know.
 
 The statuses go in the run's backlog (an app coming back gets the latest) and end with the run (a restart or a rescue
 turn has its own). Without `status=1` nothing changes: an iPhone app from before them takes an unknown event for « not
