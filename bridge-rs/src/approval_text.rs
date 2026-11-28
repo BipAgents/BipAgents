@@ -530,8 +530,12 @@ mod tests {
         assert_eq!(summary("fr", soul, None).as_deref(), Some("Wellness veut modifier ses propres consignes"));
         // the bridge's card payment, a computer-use action, nothing at all: the apps' own reading
         let pay = json!({"command": "Card payment pay_0123456789ab: 12.50 EUR on sncf-connect.com with card \"x\" ending 4242, for \"y\".",
-                         "pattern_key": "mcp_elicitation"});
-        assert_eq!(summary("fr", pay, None), None);
+                         "description": "Approval requested by MCP server 'bipagents_pay'.", "pattern_key": "mcp_elicitation"});
+        assert_eq!(summary("fr", pay.clone(), None), None);
+        // Hermes 0.23.1 in a conversation's run: no pattern_key (gateway/session_pending_controls.py), the same card
+        let mut in_a_conversation = pay;
+        in_a_conversation.as_object_mut().unwrap().remove("pattern_key");
+        assert_eq!(summary("fr", in_a_conversation, None), None);
         assert_eq!(summary("fr", json!({"command": "<click>", "pattern_key": "cua:click", "description": "x"}), None), None);
         assert_eq!(summary("fr", json!({}), None), None);
     }
