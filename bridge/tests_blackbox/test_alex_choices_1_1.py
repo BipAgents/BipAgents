@@ -29,7 +29,8 @@ from test_offers import kinds, make, offer_cards
 from test_plans import DEVICE, NOW, TOKEN, answer
 from test_task_frame import approve, cards, edit_routine, jobs, made_by_agent, repair_runs, routine, started
 from test_threads_send import page, send, setup as thread_setup
-from test_watcher_urgent_pay import ARGS, HermesSide, answered, approvals, setup as pay_setup
+from test_watcher_urgent_pay import (ARGS, PAY_QUESTION, HermesSide, answered, approvals, asked_in_a_conversation,
+                                     setup as pay_setup)
 
 DAY = 86400.0
 
@@ -193,8 +194,7 @@ def test_5_a_payment_asked_by_an_offer_s_work_is_pushed_plainly_and_its_card_sta
         payment = re.search(r"Card payment (pay_[0-9a-f]{12}):", side.asked).group(1)
         gate = threading.Event()
         fakes.hermes.runs["r1"] = [
-            sse("approval.request", run_id="r1", request_id="q1", choices=["once", "deny"], command=side.asked,
-                description="Fields requested by MCP server 'bipagents_pay'", pattern_key="mcp_elicitation"),
+            asked_in_a_conversation("r1", "q1", side.asked, PAY_QUESTION),
             gate, sse("run.completed", run_id="r1", output="Billet payé."),
         ]
         make(bridge, {"kind": "search", "label": "Je regarde les billets ?", "about": "Concert",
