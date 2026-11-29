@@ -383,7 +383,9 @@ pub fn always_account(key: &str) -> Option<AccountId> {
 }
 
 fn shared_with_others(config: &Config, agent: &str) -> bool {
-    crate::family_agent::is_family(config, agent) || crate::project_agent::is_project(config, agent)
+    crate::family_agent::is_family(config, agent)
+        || crate::project_agent::is_project(config, agent)
+        || crate::tool_access::faces_others(config, agent)
 }
 
 /// Whether what `agent` reads of the account stays with a model that keeps nothing (review R13; choice B, Alex 24/11):

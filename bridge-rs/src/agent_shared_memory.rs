@@ -1211,19 +1211,27 @@ pub async fn links_follow(config: &Config) {
 /// [`guard`], then what follows when it changed something ([`after_change`]); whether it did. After a model change
 /// (the routes) and at each look of the shared memory (run_forever).
 pub async fn guard_and_follow(config: std::sync::Arc<Config>, agent: &AgentConfig) -> bool {
+    let before = read(&config).outside.get(&agent.name).map(|g| g.provider.clone());
     let guard = guard_full(&config, agent);
+    let after = read(&config).outside.get(&agent.name).map(|g| g.provider.clone());
     let any = guard.any();
     if any {
         follow(config, &agent.name, guard.tools(), guard.links).await;
+    } else if before != after {
+        crate::tool_access::sync(&config, &crate::agents_admin::default_run()).await;
     }
     any
 }
 
 /// [`guard_before`] for a provider an agent's model is about to go to, then what follows (review R2).
 pub async fn guard_before_and_follow(config: std::sync::Arc<Config>, agent: &AgentConfig, provider: &str, label: &str) {
+    let before = read(&config).outside.get(&agent.name).map(|g| g.provider.clone());
     let guard = guard_before(&config, agent, provider, label);
+    let after = read(&config).outside.get(&agent.name).map(|g| g.provider.clone());
     if guard.any() {
         follow(config, &agent.name, guard.tools(), guard.links).await;
+    } else if before != after {
+        crate::tool_access::sync(&config, &crate::agents_admin::default_run()).await;
     }
 }
 

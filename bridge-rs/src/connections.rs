@@ -778,6 +778,9 @@ fn agents_of(config: &Config, given: &[String], svc: &Service, ours: &[String]) 
         if out.iter().any(|a| a.name == agent.name) {
             continue;
         }
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, &agent).is_some() {
+            return Err(crate::agent_shared_memory::outside_refusal_http(config, &agent.name));
+        }
         if let Some(why) = crate::vault::holder(config, &agent) {
             cannot.insert(agent.name.clone(), why);
         }

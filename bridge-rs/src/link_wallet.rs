@@ -257,8 +257,15 @@ pub fn start(config: &Config, agents: &[String]) -> Result<Value, ConnectError> 
         return Err(unavailable());
     }
     for name in agents {
-        if config.agent(Some(name)).is_none() {
+        let Some(agent) = config.agent(Some(name)) else {
             return Err(ConnectError { status: 404, code: "unknown_agent", message: format!("no agent {name}") });
+        };
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
+            return Err(ConnectError {
+                status: 409,
+                code: "outside_model",
+                message: crate::agent_shared_memory::outside_refusal_message(config, &agent.name),
+            });
         }
     }
     let state = py::uuid4_hex();
@@ -374,6 +381,17 @@ pub async fn finish(
 pub async fn set_agents(config: &Config, agents: &[String], run: &Run) -> Result<Value, ConnectError> {
     if !available(config) {
         return Err(unavailable());
+    }
+    for name in agents {
+        if let Some(agent) = config.agent(Some(name)) {
+            if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
+                return Err(ConnectError {
+                    status: 409,
+                    code: "outside_model",
+                    message: crate::agent_shared_memory::outside_refusal_message(config, &agent.name),
+                });
+            }
+        }
     }
     let before = {
         let _guard = LOCK.lock().await;

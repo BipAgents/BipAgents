@@ -958,14 +958,24 @@ pub(crate) fn http() -> reqwest::Client {
 fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> {
     let mut out = Vec::new();
     for name in agents {
-        if config.agent(Some(name)).is_none() {
+        let Some(found) = config.agent(Some(name)) else {
             return Err(coded(422, "agent", &format!("no agent {name:?}")));
-        }
-        if crate::family_agent::is_family(config, name) || crate::project_agent::is_project(config, name) {
+        };
+        if crate::family_agent::is_family(config, &found.name)
+            || crate::project_agent::is_project(config, &found.name)
+            || crate::tool_access::faces_others(config, &found.name)
+        {
             return Err(coded(
                 422,
                 "agent",
                 &format!("{name:?} is shared with others: it can't read a person's drive"),
+            ));
+        }
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, found).is_some() {
+            return Err(coded(
+                409,
+                "outside_model",
+                &crate::agent_shared_memory::outside_refusal_message(config, &found.name),
             ));
         }
         if !out.contains(name) {
@@ -2572,6 +2582,28 @@ pub async fn set_folders(config: &Config, id: &str, chosen: &[Chosen]) -> ApiRes
     let shown = view(provider, true, Some(&*link));
     store.write(&stored)?;
     Ok(shown)
+}
+
+/// Updates a single connected folder's agent list (tool_access.rs `set_agents`), so stripping a newly restricted
+/// agent from one folder is never blocked by stale agents still listed on sibling folders.
+pub(crate) async fn set_folder_agents(config: &Config, id: &str, folder_id: &str, wanted: &[String]) -> ApiResult<()> {
+    let (provider, _) = ready(config, id)?;
+    let present: Vec<String> =
+        wanted.iter().filter(|a| config.agent(Some(a.as_str())).is_some()).cloned().collect();
+    let agents = agents_checked(config, &present)?;
+    let _guard = connections::LOCK.lock().await;
+    let store = connections::store_of(config);
+    let mut stored = store.read()?;
+    let link = stored.drives.get_mut(provider.id()).ok_or_else(not_connected)?;
+    let folder = link
+        .folders
+        .iter_mut()
+        .find(|f| f.id == folder_id)
+        .ok_or_else(|| coded(404, "not_found", "no such folder"))?;
+    folder.writers.retain(|w| agents.contains(w));
+    folder.agents = agents;
+    store.write(&stored)?;
+    Ok(())
 }
 
 /// « Chercher aussi ici depuis le Carnet »: the person's switch for this drive.

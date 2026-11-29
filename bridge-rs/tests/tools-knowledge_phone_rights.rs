@@ -14,7 +14,10 @@ const TOKEN: &str = "rights-agent-token";
 
 fn with_agents(dir: &std::path::Path) -> Config {
     let mut dict = config_dict(dir, &Urls::default());
-    dict["hermes"] = json!({"bin": "/opt/hermes", "home": dir.join(".hermes").to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
+    let home = dir.join(".hermes");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
+    dict["hermes"] = json!({"bin": "/opt/hermes", "home": home.to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
     for (name, display) in [("coach", "Coach"), ("chef", "Chef")] {
         dict["agents"][name] = json!({"display_name": display, "hermes_url": format!("http://127.0.0.1:8642/p/{name}"),
                                       "hermes_key": "k"});
@@ -201,7 +204,10 @@ async fn the_contacts_details_shown_as_the_person_lets_each_agent() {
 async fn red_review_j_legacy_phone_agents_routes_reject_family_and_others_facing() {
     let dir = tempfile::tempdir().unwrap();
     let mut dict = config_dict(dir.path(), &Urls::default());
-    dict["hermes"] = json!({"bin": "/opt/hermes", "home": dir.path().join(".hermes").to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
+    let home = dir.path().join(".hermes");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
+    dict["hermes"] = json!({"bin": "/opt/hermes", "home": home.to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
     for (name, display) in [("coach", "Coach"), ("famille", "Famille"), ("projet", "Projet"), ("cuisine", "Cuisine")] {
         dict["agents"][name] = json!({"display_name": display, "hermes_url": format!("http://127.0.0.1:8642/p/{name}"), "hermes_key": "k"});
     }

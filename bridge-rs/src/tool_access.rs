@@ -250,7 +250,7 @@ pub fn never_why(config: &Config, agent: &AgentConfig) -> Option<&'static str> {
     {
         return Some("by_hand");
     }
-    if crate::agent_shared_memory::outside_restricted(config, agent).is_some() {
+    if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
         return Some("outside_model");
     }
     None
@@ -430,18 +430,7 @@ pub async fn set_agents(config: &Config, key: &str, agents: &[String], run: &Run
         _ if key.starts_with("drive:") => {
             let rest = &key["drive:".len()..];
             let (drive, folder) = rest.split_once(':').ok_or_else(|| anyhow::anyhow!("no such folder"))?;
-            let stored = crate::connections::store_of(config).read()?;
-            let link = stored.drives.get(drive).ok_or_else(|| anyhow::anyhow!("no such drive"))?;
-            let chosen: Vec<crate::drives::Chosen> = link
-                .folders
-                .iter()
-                .map(|f| {
-                    let agents = if f.id == folder { wanted.clone() } else { f.agents.clone() };
-                    let writers = f.writers.iter().filter(|w| agents.contains(w)).cloned().collect();
-                    crate::drives::Chosen { id: f.id.clone(), agents, writers: Some(writers) }
-                })
-                .collect();
-            crate::drives::set_folders(config, drive, &chosen).await.map_err(failed)?;
+            crate::drives::set_folder_agents(config, drive, folder, &wanted).await.map_err(failed)?;
         }
         service if crate::connections::service(service).is_some() => {
             crate::connections::set_agents_of(config, service, &wanted, run).await.map_err(failed)?;
@@ -484,8 +473,18 @@ pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
     for tool in &tools {
         let wanted = all_for(config, tool, &every);
         // its list, but never an agent other people talk to (the family's, which has only the socle, a project's, a
-        // shared one), here or another household's
-        let theirs: Vec<String> = tool.agents.iter().filter(|a| !faces_others(config, a)).cloned().collect();
+        // shared one), here or another household's, nor an agent restricted by an outside/unknown model (R2)
+        let restricted = |a: &str| {
+            config
+                .agent(Some(a))
+                .is_some_and(|agent| crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some())
+        };
+        let theirs: Vec<String> = tool
+            .agents
+            .iter()
+            .filter(|a| !faces_others(config, a) && !restricted(a))
+            .cloned()
+            .collect();
         if !stored.migrated && !seen.contains(&tool.key) && theirs != wanted {
             // 1.1's list, not every agent that takes it: the person's choice, kept (« limité »)
             limited.insert(tool.key.clone());

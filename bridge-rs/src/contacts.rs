@@ -1030,6 +1030,9 @@ async fn set_agents(State(state): State<AppState>, Json(body): Json<Agents>) -> 
                 if crate::tool_access::faces_others(&config, &agent.name) {
                     return Err(HttpError::new(400, "never an agent other people talk to"));
                 }
+                if crate::agent_shared_memory::private_tool_outside_blocked(&config, agent).is_some() {
+                    return Err(crate::agent_shared_memory::outside_refusal_http(&config, &agent.name));
+                }
                 if !names.contains(&agent.name) {
                     names.push(agent.name.clone())
                 }

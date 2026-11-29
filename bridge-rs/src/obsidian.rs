@@ -1454,11 +1454,21 @@ fn refused(code: &str, said: &str) -> HttpError {
 pub(crate) fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> {
     let mut out = Vec::new();
     for name in agents {
-        if config.agent(Some(name)).is_none() {
+        let Some(found) = config.agent(Some(name)) else {
             return Err(coded(422, "agent", &format!("no agent {name:?}")));
-        }
-        if crate::family_agent::is_family(config, name) || crate::project_agent::is_project(config, name) {
+        };
+        if crate::family_agent::is_family(config, &found.name)
+            || crate::project_agent::is_project(config, &found.name)
+            || crate::tool_access::faces_others(config, &found.name)
+        {
             return Err(coded(422, "agent", &format!("{name:?} is shared with others: it can't use a person's notes")));
+        }
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, found).is_some() {
+            return Err(coded(
+                409,
+                "outside_model",
+                &crate::agent_shared_memory::outside_refusal_message(config, &found.name),
+            ));
         }
         if !out.contains(name) {
             out.push(name.clone());
