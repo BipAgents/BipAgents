@@ -176,26 +176,30 @@ pub fn outside_now(config: &Config, agent: &AgentConfig) -> Option<(String, Stri
 }
 
 /// Whether « Outils privés » is explicitly turned ON for `agent` on a self-hosted place (`!config.cloud`) for its
-/// current outside (or unknown) provider (Alex 29/11 13:12). Never true on cloud (`config.cloud == true`).
+/// current outside (or unknown) provider (Alex 29/11 13:12). Never true on cloud (`config.cloud == true`) or when the
+/// agent is no longer eligible (`!has_setting`: others-facing or by-hand).
 pub fn private_tools_on(config: &Config, agent: &AgentConfig) -> bool {
     private_tools_on_in(config, agent, &read(config))
 }
 
+fn private_tools_on_for(config: &Config, agent: &AgentConfig, provider: &str, stored: &Stored) -> bool {
+    !config.cloud
+        && has_setting(config, &agent.name)
+        && stored.private_tools.get(&agent.name).map(String::as_str) == Some(provider)
+}
+
 fn private_tools_on_in(config: &Config, agent: &AgentConfig, stored: &Stored) -> bool {
-    if config.cloud {
-        return false;
-    }
     let Some((provider, _)) = outside_now(config, agent) else {
         return false;
     };
-    stored.private_tools.get(&agent.name) == Some(&provider)
+    private_tools_on_for(config, agent, &provider, stored)
 }
 
 /// Whether `agent` is currently restricted by an outside (or unknown) model: on an outside/unknown model AND
-/// « Outils privés » is NOT turned on (or on cloud, where the switch does not exist).
+/// « Outils privés » is NOT turned on (or on cloud / ineligible agent, where the switch cannot be active).
 pub fn outside_restricted(config: &Config, agent: &AgentConfig) -> Option<(String, String)> {
     let outside = outside_now(config, agent)?;
-    if !config.cloud && read(config).private_tools.get(&agent.name) == Some(&outside.0) {
+    if private_tools_on_for(config, agent, &outside.0, &read(config)) {
         return None;
     }
     Some(outside)
@@ -267,8 +271,8 @@ pub fn outlook_allowed(config: &Config, agent: &AgentConfig) -> bool {
         None => true,
         Some((provider, _)) => {
             let stored = read(config);
-            (!config.cloud && stored.private_tools.get(&agent.name) == Some(&provider))
-                || stored.outlook_ok.get(&agent.name) == Some(&provider)
+            private_tools_on_for(config, agent, &provider, &stored)
+                || (has_setting(config, &agent.name) && stored.outlook_ok.get(&agent.name) == Some(&provider))
         }
     }
 }
@@ -434,10 +438,204 @@ pub fn guard_before(config: &Config, agent: &AgentConfig, provider: &str, label:
     guard_place(config, agent, place, py::time_time())
 }
 
+fn is_household_receiver(config: &Config, agent: &str) -> bool {
+    if !crate::rules::RECEIVERS_FACE_OTHERS {
+        return false;
+    }
+    let rules = crate::rules::load(config);
+    if rules.closed {
+        return false;
+    }
+    let world = crate::rules::World::of(config, false);
+    crate::rules::household_receivers(&world, &rules).contains(agent)
+}
+
+/// Actively strips a stale `private_tools` entry and re-engages outside-model protections when an agent is no longer
+/// eligible (`!has_setting`: shared with a relative, opened to a household, family/project, or set up by hand).
+fn enforce_ineligible_place(
+    config: &Config,
+    agent: &AgentConfig,
+    place: crate::outside_model::Place,
+    now: f64,
+) -> Guard {
+    use crate::outside_model::Place;
+    let name = agent.name.as_str();
+    let stored = read(config);
+    if !runs_profile(config, name) {
+        if stored.private_tools.contains_key(name) || stored.outlook_ok.contains_key(name) {
+            let _ = update(config, |s| {
+                s.private_tools.remove(name);
+                s.outlook_ok.remove(name);
+            });
+        }
+        return Guard::default();
+    }
+    let Some((provider, label)) = (match place {
+        Place::Outside { provider, label } => Some((provider, label)),
+        Place::Unknown => Some((crate::outside_model::UNKNOWN.to_string(), crate::outside_model::unknown_label(config))),
+        Place::Own | Place::Europe => None,
+    }) else {
+        if stored.private_tools.contains_key(name) || stored.outlook_ok.contains_key(name) {
+            let _ = update(config, |s| {
+                s.private_tools.remove(name);
+                s.outlook_ok.remove(name);
+            });
+        }
+        return Guard::default();
+    };
+    let mut out = Guard::default();
+    let result: anyhow::Result<()> = (|| {
+        let before = stored.outside.get(name).cloned();
+        let before_categories = before.as_ref().map(|g| g.health.clone()).unwrap_or_default();
+        let mut off: Vec<String> = before.as_ref().map(|g| g.off.clone()).unwrap_or_default();
+        let mut note = |what: &str| {
+            if !off.iter().any(|w| w == what) {
+                off.push(what.into());
+            }
+        };
+        let was_private_on = stored.private_tools.contains_key(name);
+        let shared_was_on = !stored.off.iter().any(|a| a == name);
+        if shared_was_on {
+            note(SHARED);
+        }
+        if crate::notebook::enabled(config, name) && crate::notebook::set_enabled(config, name, false)? {
+            out.changed.notebook = true;
+            note(NOTEBOOK);
+        }
+        let mut categories: Vec<String> = before_categories;
+        if let Some(read_cats) = crate::health::set_off_keeping_days(config, name)? {
+            categories = read_cats.iter().map(|c| c.to_string()).collect();
+            out.health = true;
+            note(HEALTH);
+        }
+        // A household receiver is already excluded from `rules::in_circle`; adding it to `rules.isolated` would break
+        // `rules::opens_to`. Keep `LINKS` noted so it gets isolated if it later leaves `household_receivers`.
+        let receiver = is_household_receiver(config, name);
+        if receiver {
+            note(LINKS);
+            crate::rooms::drop_sessions(config, name);
+        } else {
+            let rules_now = crate::rules::load(config);
+            if !rules_now.closed && !rules_now.is_isolated(name) {
+                let before_links = crate::rules_live::offered_now(config);
+                crate::rules::change(config, |r| {
+                    r.isolated.retain(|a| a != name);
+                    r.isolated.push(name.to_string());
+                    for h in r.households.values_mut() {
+                        h.changed = now;
+                    }
+                })?;
+                out.links = Some(before_links);
+                note(LINKS);
+                crate::rooms::drop_sessions(config, name);
+            }
+        }
+        update(config, |s| {
+            if shared_was_on {
+                s.off.retain(|a| a != name);
+                s.off.push(name.to_string());
+            }
+            s.fresh.insert(name.to_string(), iso_now());
+            s.private_tools.remove(name);
+            s.outlook_ok.remove(name);
+            let at = s.outside.get(name).filter(|g| g.provider == provider).map(|g| g.at).unwrap_or(now);
+            s.outside.insert(
+                name.to_string(),
+                Guarded { provider: provider.clone(), label, at, off, health: categories },
+            );
+        })?;
+        out.changed.shared = shared_was_on || was_private_on;
+        out.outlook = crate::outlook::chosen(config, name);
+        tracing::info!(
+            target: "bipbridge::agents",
+            agent = %name,
+            provider = %provider,
+            "outside model: agent no longer eligible for « Outils privés », protections re-engaged"
+        );
+        Ok(())
+    })();
+    if let Err(err) = result {
+        tracing::warn!(agent = %name, error = %format!("{err:#}"), "outside model ineligible enforcement failed");
+    }
+    out
+}
+
+/// Immediately strips `private_tools` and re-engages outside-model protections when `agent` became ineligible
+/// (e.g. just shared with a relative or opened to another household).
+pub async fn enforce_ineligible(state: &AppState, agent: &AgentConfig) {
+    let config = state.config();
+    if has_setting(&config, &agent.name) {
+        return;
+    }
+    let stored = read(&config);
+    let needs_tighten = stored.private_tools.contains_key(&agent.name)
+        || stored.outlook_ok.contains_key(&agent.name)
+        || (runs_profile(&config, &agent.name)
+            && outside_restricted(&config, agent).is_some()
+            && (crate::notebook::enabled(&config, &agent.name) || crate::health::enabled(&config, &agent.name)));
+    if !needs_tighten {
+        return;
+    }
+    let place = crate::outside_model::place(&config, agent);
+    let guard = enforce_ineligible_place(&config, agent, place, py::time_time());
+    if guard.any() {
+        follow(config, &agent.name, true, guard.links).await;
+        fresh_sessions(state).await;
+    }
+}
+
+/// Checks every agent after a rules change (household exposure added or removed):
+/// - agents that became `others_facing` lose `private_tools` and re-engage outside-model protections at once;
+/// - outside-restricted agents that stopped being household receivers regain `rules.isolated`.
+pub async fn enforce_ineligible_all(state: &AppState) {
+    let config = state.config();
+    let agents: Vec<AgentConfig> = config.agents.values().cloned().collect();
+    for agent in &agents {
+        if !has_setting(&config, &agent.name) {
+            enforce_ineligible(state, agent).await;
+        } else if runs_profile(&config, &agent.name)
+            && outside_restricted(&config, agent).is_some()
+            && !is_household_receiver(&config, &agent.name)
+        {
+            let stored = read(&config);
+            let rules_now = crate::rules::load(&config);
+            if !rules_now.closed
+                && !rules_now.is_isolated(&agent.name)
+                && stored.outside.get(&agent.name).is_some_and(|g| g.off.iter().any(|w| w == LINKS))
+            {
+                let name = agent.name.clone();
+                let now = py::time_time();
+                if crate::rules::change(&config, |r| {
+                    r.isolated.retain(|a| a != &name);
+                    r.isolated.push(name.clone());
+                    for h in r.households.values_mut() {
+                        h.changed = now;
+                    }
+                })
+                .is_ok()
+                {
+                    crate::rooms::drop_sessions(&config, &agent.name);
+                }
+            }
+        }
+    }
+}
+
 fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model::Place, now: f64) -> Guard {
     use crate::outside_model::Place;
     let name = agent.name.as_str();
     let stored = read(config);
+    // An agent that became ineligible (`others_facing` or `by_hand`) while `private_tools` was stored must lose it
+    // immediately instead of hitting the same-provider fast path.
+    if !has_setting(config, name) && stored.private_tools.contains_key(name) {
+        if matches!(place, Place::Outside { .. } | Place::Unknown) {
+            return enforce_ineligible_place(config, agent, place, now);
+        }
+        let _ = update(config, |s| {
+            s.private_tools.remove(name);
+            s.outlook_ok.remove(name);
+        });
+    }
     let record = stored.outside.get(name).cloned();
     // nothing moved since the last look (the usual case, every 15 s): nothing more to ask
     let target = match (&place, &record) {
@@ -591,6 +789,9 @@ pub fn private_tools_view(config: &Config, agent: &AgentConfig) -> Option<Value>
 pub fn apply_private_tools(config: &Config, agent: &AgentConfig, on: bool, now: f64) -> anyhow::Result<Guard> {
     if config.cloud {
         anyhow::bail!("not available on cloud");
+    }
+    if on && !has_setting(config, &agent.name) {
+        anyhow::bail!("this agent cannot enable private tools");
     }
     let Some((provider, label)) = outside_now(config, agent) else {
         anyhow::bail!("this agent is not on an outside model");
@@ -1746,6 +1947,67 @@ mod tests {
         assert!(
             !on && restricted && is_protected && cards_guarded && !outlook_ok,
             "others_facing outside-model agent kept private_tools active: private_tools_on={on}, outside_restricted={restricted}, protected={is_protected}, kept_from_cards={cards_guarded}, outlook_allowed={outlook_ok}"
+        );
+    }
+
+    #[test]
+    fn p1_ineligible_transitions_tighten_and_strip_private_tools() {
+        let (dir, mut config) = place();
+        config.cloud = false;
+        outlook_for(&mut config, &["gpt"]);
+        set_model(&config, "gpt", CODEX);
+        let gpt = config.agent(Some("gpt")).unwrap().clone();
+        guard_full_at(&config, &gpt, 1.0);
+        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
+        assert!(private_tools_on(&config, &gpt));
+
+        // 1. Becoming by_hand (`host_home` set): all readers immediately treat private_tools as OFF.
+        let mut by_hand_cfg = config.clone();
+        by_hand_cfg.agents.get_mut("gpt").unwrap().host_home = Some(dir.path().to_string_lossy().into_owned());
+        let gpt_hand = by_hand_cfg.agent(Some("gpt")).unwrap().clone();
+        assert!(!private_tools_on(&by_hand_cfg, &gpt_hand));
+        assert!(outside_restricted(&by_hand_cfg, &gpt_hand).is_some());
+        assert!(kept_from_cards(&by_hand_cfg, &gpt_hand));
+        assert!(!outlook_allowed(&by_hand_cfg, &gpt_hand));
+        assert_eq!(crate::tool_access::never_why(&by_hand_cfg, &gpt_hand), Some("by_hand"));
+
+        // 2. Becoming shared with a relative: guard actively clears private_tools, disables Carnet & isolates;
+        //    later un-sharing must keep private_tools OFF.
+        let data = PathBuf::from(config.data_dir());
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("households.json"), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
+        std::fs::write(data.join("agent-shares.json"), r#"{"shared": {"gpt": ["lea"]}}"#).unwrap();
+        let tightened = guard_full_at(&config, &gpt, 3.0);
+        assert!(tightened.changed.notebook && !crate::notebook::enabled(&config, "gpt"));
+        assert!(crate::rules::isolated(&config, "gpt"));
+        assert!(!read(&config).private_tools.contains_key("gpt"));
+        std::fs::write(data.join("agent-shares.json"), r#"{"shared": {}}"#).unwrap();
+        assert!(!private_tools_on(&config, &gpt), "un-sharing must not silently restore private_tools");
+
+        // 3. Re-enable private_tools, then become a household receiver (Way::In): readers treat private_tools
+        //    as OFF immediately, and guard strips Carnet & private_tools without breaking rules::opens_to.
+        apply_private_tools(&config, &gpt, true, 4.0).unwrap();
+        assert!(private_tools_on(&config, &gpt) && crate::notebook::enabled(&config, "gpt"));
+        crate::rules::change(&config, |r| {
+            let h = r.households.entry("lea".into()).or_default();
+            h.incoming = crate::rules::Rule::only(["gpt"]);
+            h.theirs = Some(crate::rules::Theirs {
+                incoming: crate::rules::Rule::only(["gpt"]),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+        assert!(crate::vault::others_facing(&config, "gpt"));
+        assert!(!private_tools_on(&config, &gpt));
+        assert!(outside_restricted(&config, &gpt).is_some());
+        assert!(protected(&config, &gpt) && kept_from_cards(&config, &gpt) && !outlook_allowed(&config, &gpt));
+        let _ = guard_full_at(&config, &gpt, 5.0);
+        assert!(!crate::notebook::enabled(&config, "gpt"));
+        assert!(!read(&config).private_tools.contains_key("gpt"));
+        let world = crate::rules::World::of(&config, false);
+        assert!(
+            crate::rules::opens_to(&world, &crate::rules::load(&config), "lea", "gpt"),
+            "household receiver must stay open to the linked household while private tools are stripped"
         );
     }
 

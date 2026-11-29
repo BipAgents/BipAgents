@@ -1471,6 +1471,10 @@ async fn put_shares(
     if health {
         stamp_health_consent(&config, &agent.name, &widened)?;
     }
+    if !added.is_empty() {
+        // An outside-model agent that just became shared loses « Outils privés » and re-engages protections immediately.
+        crate::agent_shared_memory::enforce_ineligible(&state, &agent).await;
+    }
     // shared with a relative: no tool « pour tous » any more, before she is told (tool_access.rs); no longer: they come
     crate::tool_access::sync(&config, &crate::agents_admin::default_run()).await;
     let mut told = Map::new();

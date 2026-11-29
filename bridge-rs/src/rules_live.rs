@@ -70,6 +70,8 @@ pub async fn follow(state: &AppState, told: &[String]) {
 async fn take_effect(state: &AppState) {
     let config = state.config();
     let run = crate::agents_admin::default_run();
+    // an outside-model agent that became household-facing loses « Outils privés » before tools/contacts refresh
+    crate::agent_shared_memory::enforce_ineligible_all(state).await;
     // an agent another household now writes to is one other people talk to: strip « pour tous » tools first
     crate::tool_access::sync(&config, &run).await;
     if let Err(exc) = crate::peers::refresh(&config, &state.links, Some(&state.households)) {
@@ -213,8 +215,9 @@ async fn received(state: &AppState, household: &str, theirs: &Wire, told_at: Opt
     let works = |r: &Rules| rules::effective_links(&world, r);
     if works(&before) != works(&after) {
         tracing::info!(household, "agent rules: what works with them changed");
-        // strip « pour tous » tools from any newly household-exposed agent BEFORE replying to the other household
-        // (matching agent_shares.rs:1464)
+        // strip « Outils privés » and « pour tous » tools from any newly household-exposed agent BEFORE replying
+        // to the other household (matching agent_shares.rs:1464)
+        crate::agent_shared_memory::enforce_ineligible_all(state).await;
         crate::tool_access::sync(&config, &crate::agents_admin::default_run()).await;
         let later = state.clone();
         state.spawn(async move { take_effect(&later).await });
