@@ -8,12 +8,17 @@
   var ANDROID = /Android/i.test(navigator.userAgent || "");
   var own = function (o, k) { return o != null && Object.prototype.hasOwnProperty.call(o, k); };
   var isObj = function (v) { return v !== null && typeof v === "object" && !Array.isArray(v); };
+  var map = function () { return Object.create(null); };
+  function setProp(o, k, v) {
+    if (k === "__proto__") Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true });
+    else o[k] = v;
+  }
 
   // -- Merging a whole value with what others wrote meanwhile (page_store.rs `merge3`, the same rules; the shared
   // cases: tests_kit/merge-vectors.json) ----------------------------------------------------------------------------
   // base: what the page last read or wrote of a key; mine: what it writes now; theirs: what the bridge has. Each
-  // side's changes are kept: an object key by key, lines by their id (else as values), a whole number by its step (a
-  // counter, a score: both taps count), anything else the page's. `undefined`: no such key.
+  // side's changes are kept: an object key by key, lines by their id (else as values; colliding new ids both stay),
+  // a small counter step (|delta| <= 10, |n| < 1e9), anything else the page's. `undefined`: no such key.
   function canon(v) {
     if (v === undefined) return "~";
     if (v === null || typeof v !== "object") return JSON.stringify(v);
@@ -25,7 +30,7 @@
     for (var c = 0; c < ID_FIELDS.length; c++) {
       var f = ID_FIELDS[c], fit = true, any = false;
       for (var l = 0; l < lists.length && fit; l++) {
-        var ids = {};
+        var ids = map();
         for (var i = 0; i < lists[l].length; i++) {
           var x = lists[l][i], t = isObj(x) ? typeof x[f] : "";
           if ((t !== "string" && t !== "number") || own(ids, String(x[f]))) { fit = false; break; }
@@ -38,37 +43,72 @@
     return null;
   }
   function mergeLists(base, mine, theirs) {
-    var f = idField([base, mine, theirs]), out = [], insert = [], keyOf;
+    var f = idField([base, mine, theirs]), out = [], insert = [], mineItems = mine, keyOf;
     if (f) {
       keyOf = function (x) { return String(x[f]); };
-      var index = function (list) { var m = {}; list.forEach(function (x) { m[keyOf(x)] = x; }); return m; };
-      var B = index(base), M = index(mine), T = index(theirs);
+      var index = function (list) { var m = map(); list.forEach(function (x) { m[keyOf(x)] = x; }); return m; };
+      var B = index(base), M = index(mine), T = index(theirs), used = map(), maxNum = 0;
+      [base, mine, theirs].forEach(function (list) {
+        list.forEach(function (x) {
+          used[keyOf(x)] = 1;
+          var v = x[f];
+          if (typeof v === "number" && isFinite(v) && Math.floor(v) === v && Math.abs(v) < 1e15 && v > maxNum) maxNum = v;
+        });
+      });
       theirs.forEach(function (t) {
         var k = keyOf(t);
         if (own(B, k) && !own(M, k)) return;   // the page took it away
-        out.push(own(M, k) ? merge3(own(B, k) ? B[k] : undefined, M[k], t) : t);
+        out.push(own(B, k) && own(M, k) ? merge3(B[k], M[k], t) : t);
       });
-      // the page's new ones (not one another took away that the page left as it was)
-      insert = mine.map(function (m) { var k = keyOf(m); return !own(T, k) && !(own(B, k) && canon(B[k]) === canon(m)); });
+      // the page's new ones (colliding new additions keep both with a fresh id; identical duplicates stay once)
+      mineItems = mine.slice();
+      insert = mine.map(function (m, idx) {
+        var k = keyOf(m);
+        if (own(T, k)) {
+          if (!own(B, k) && canon(m) !== canon(T[k])) {
+            var v = m[f], fresh;
+            if (typeof v === "number" && isFinite(v) && Math.floor(v) === v && Math.abs(v) < 1e15) {
+              var n = maxNum + 1;
+              while (own(used, String(n))) n++;
+              maxNum = n;
+              used[String(n)] = 1;
+              fresh = n;
+            } else {
+              var s = 2, cand = k + "-" + s;
+              while (own(used, cand)) { s++; cand = k + "-" + s; }
+              used[cand] = 1;
+              fresh = cand;
+            }
+            var cloned = {};
+            Object.keys(m).forEach(function (p) { setProp(cloned, p, m[p]); });
+            setProp(cloned, f, fresh);
+            mineItems[idx] = cloned;
+            return true;
+          }
+          return false;
+        }
+        return !(own(B, k) && canon(B[k]) === canon(m));
+      });
     } else {
       keyOf = canon;
-      var count = function (list) { var c = {}; list.forEach(function (x) { var k = canon(x); c[k] = (c[k] || 0) + 1; }); return c; };
-      var Bc = count(base), Mc = count(mine), gone = {}, k;
+      var count = function (list) { var c = map(); list.forEach(function (x) { var k = canon(x); c[k] = (c[k] || 0) + 1; }); return c; };
+      var Bc = count(base), Mc = count(mine), gone = map(), k;
       for (k in Bc) if (Bc[k] > (Mc[k] || 0)) gone[k] = Bc[k] - (Mc[k] || 0);
       theirs.forEach(function (t) { var c = canon(t); if (gone[c] > 0) { gone[c]--; return; } out.push(t); });
-      var Oc = count(out), need = {};
+      var Oc = count(out), need = map();
       for (k in Mc) need[k] = Math.max(0, Math.min(Mc[k] - (Bc[k] || 0), Mc[k] - (Oc[k] || 0)));
       insert = mine.map(function (x) { var c = canon(x); if (need[c] > 0) { need[c]--; return true; } return false; });
     }
     // each new one after the one before it in the page's list (else first): a line pushed stays last, one put on top
     // stays on top
-    var have = {}, after = { "": [] }, last = "";
+    var have = map(), after = map(), last = "";
+    after[""] = [];
     out.forEach(function (o) { have["k" + keyOf(o)] = 1; });
-    mine.forEach(function (m, i) {
+    mineItems.forEach(function (m, i) {
       if (insert[i]) { (after[last] = after[last] || []).push(m); return; }
       if (own(have, "k" + keyOf(m))) last = "k" + keyOf(m);
     });
-    var result = after[""].slice(), done = {};
+    var result = after[""].slice(), done = map();
     out.forEach(function (o) {
       result.push(o);
       var k = "k" + keyOf(o);
@@ -84,15 +124,15 @@
       var from = isObj(base) ? base : {}, out = {};
       Object.keys(theirs).concat(Object.keys(mine).filter(function (k) { return !own(theirs, k); })).forEach(function (k) {
         var r = merge3(own(from, k) ? from[k] : undefined, own(mine, k) ? mine[k] : undefined, own(theirs, k) ? theirs[k] : undefined);
-        if (r !== undefined) out[k] = r;
+        if (r !== undefined) setProp(out, k, r);
       });
       return out;
     }
     if (Array.isArray(mine) && Array.isArray(theirs) && (base === undefined || Array.isArray(base))) {
       return mergeLists(Array.isArray(base) ? base : [], mine, theirs);
     }
-    var whole = function (n) { return typeof n === "number" && Math.floor(n) === n && Math.abs(n) < 1e15; };
-    if (whole(base) && whole(mine) && whole(theirs)) return theirs + (mine - base);
+    var whole = function (n) { return typeof n === "number" && isFinite(n) && Math.floor(n) === n && Math.abs(n) < 1e9; };
+    if (whole(base) && whole(mine) && whole(theirs) && Math.abs(mine - base) <= 10 && Math.abs(theirs - base) <= 10) return theirs + (mine - base);
     return mine;
   }
 
@@ -225,7 +265,7 @@
     // What the page sees: the bridge's keys, then its own writes not in them yet.
     function current() {
       if (cache) return cache;
-      var keys = {};
+      var keys = map();
       for (var k in server.keys) if (own(server.keys, k)) keys[k] = server.keys[k];
       pending.forEach(function (w) {
         var entry = keys[w.key];
@@ -259,7 +299,7 @@
       update();
       cache = null;
       var after = current(), keys = [];
-      var all = {};
+      var all = map();
       for (var a in before) all[a] = 1;
       for (var b in after) all[b] = 1;
       for (var k in all) if (!same(before[k], after[k])) keys.push(k);
@@ -591,7 +631,7 @@
       if (!e) return undefined;
       return e.items ? e.items.map(function (i) { return i.value; }) : lsInner(e.value, name, key);
     }
-    var known = {};   // per key, what the page last read or wrote (what its next write is merged from)
+    var known = map();   // per key, what the page last read or wrote (what its next write is merged from)
     function lsValue(key, name) { return inner(current()[key], name, key); }
     function lsNames() {
       var all = current(), out = [];
@@ -658,12 +698,12 @@
     }
     var localArea = storage(local, lsNames, function (p) { p = String(p); return lsValue(lsKey(p), p) !== undefined; });
     // sessionStorage: in the page only (gone when it closes, as the real one)
-    var kept = {}, keptNames = [];
+    var kept = map(), keptNames = [];
     var session = {
       getItem: function (n) { n = String(n); return own(kept, n) ? kept[n] : null; },
       setItem: function (n, v) { n = String(n); if (!own(kept, n)) keptNames.push(n); kept[n] = String(v); },
       removeItem: function (n) { n = String(n); if (own(kept, n)) { delete kept[n]; keptNames.splice(keptNames.indexOf(n), 1); } },
-      clear: function () { kept = {}; keptNames = []; },
+      clear: function () { kept = map(); keptNames = []; },
       key: function (i) { return i >= 0 && i < keptNames.length ? keptNames[i] : null; },
     };
     var sessionArea = storage(session, function () { return keptNames.slice(); }, function (p) { return own(kept, String(p)); });
@@ -758,7 +798,7 @@
     var FIELD = "input,textarea,select,[contenteditable]";
     var MAX = 60, TEXT_MAX = 8000;
     var made = new WeakSet(), looked = new WeakSet();
-    var list = [], byId = {}, byKey = {}, later = [], places = 0, opened = false, timers = {};
+    var list = [], byId = map(), byKey = map(), later = [], places = 0, opened = false, timers = map();
 
     // what the page's script makes is its own (never kept here)
     function markIn(node) {

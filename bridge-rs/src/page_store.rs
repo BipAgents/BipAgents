@@ -385,29 +385,82 @@ fn id_field(lists: [&[Value]; 3]) -> Option<&'static str> {
 fn merge_lists(base: &[Value], mine: &[Value], theirs: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let insert: Vec<bool>;
+    let mine_items: Vec<Value>;
     let key_of: Box<dyn Fn(&Value) -> String>;
     if let Some(f) = id_field([base, mine, theirs]) {
         key_of = Box::new(move |x: &Value| x.get(f).and_then(id_text).unwrap_or_default());
         let index = |list: &[Value]| -> HashMap<String, Value> { list.iter().map(|x| (key_of(x), x.clone())).collect() };
         let (b, m, t) = (index(base), index(mine), index(theirs));
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut max_num: i64 = 0;
+        for list in [base, mine, theirs] {
+            for x in list {
+                used.insert(key_of(x));
+                if let Some(n) = x
+                    .get(f)
+                    .and_then(Value::as_f64)
+                    .filter(|n| n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15)
+                {
+                    max_num = max_num.max(n as i64);
+                }
+            }
+        }
         for x in theirs {
             let k = key_of(x);
             if b.contains_key(&k) && !m.contains_key(&k) {
                 continue; // the page took it away
             }
-            match m.get(&k) {
-                Some(mine) => out.extend(merge3(b.get(&k), Some(mine), Some(x))),
-                None => out.push(x.clone()),
+            match (b.get(&k), m.get(&k)) {
+                (Some(base_item), Some(mine_item)) => out.extend(merge3(Some(base_item), Some(mine_item), Some(x))),
+                _ => out.push(x.clone()),
             }
         }
-        // the page's new ones (not one another took away that the page left as it was)
+        // the page's new ones (including colliding new additions with a fresh id, not identical duplicates or lines
+        // another took away that the page left untouched)
+        let mut items = Vec::with_capacity(mine.len());
         insert = mine
             .iter()
             .map(|x| {
                 let k = key_of(x);
-                !t.contains_key(&k) && !b.get(&k).is_some_and(|was| canon(Some(was)) == canon(Some(x)))
+                if let Some(theirs_item) = t.get(&k) {
+                    if !b.contains_key(&k) && canon(Some(x)) != canon(Some(theirs_item)) {
+                        let mut cloned = x.clone();
+                        if let Value::Object(map) = &mut cloned {
+                            let fresh = if x
+                                .get(f)
+                                .and_then(Value::as_f64)
+                                .is_some_and(|n| n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15)
+                            {
+                                let mut n = max_num + 1;
+                                while used.contains(&n.to_string()) {
+                                    n += 1;
+                                }
+                                max_num = n;
+                                used.insert(n.to_string());
+                                json!(n)
+                            } else {
+                                let mut n = 2_u64;
+                                let mut cand = format!("{k}-{n}");
+                                while used.contains(&cand) {
+                                    n += 1;
+                                    cand = format!("{k}-{n}");
+                                }
+                                used.insert(cand.clone());
+                                json!(cand)
+                            };
+                            map.insert(f.to_string(), fresh);
+                        }
+                        items.push(cloned);
+                        return true;
+                    }
+                    items.push(x.clone());
+                    return false;
+                }
+                items.push(x.clone());
+                !b.get(&k).is_some_and(|was| canon(Some(was)) == canon(Some(x)))
             })
             .collect();
+        mine_items = items;
     } else {
         key_of = Box::new(|x: &Value| canon(Some(x)));
         let count = |list: &[Value]| {
@@ -445,6 +498,7 @@ fn merge_lists(base: &[Value], mine: &[Value], theirs: &[Value]) -> Vec<Value> {
                 _ => false,
             })
             .collect();
+        mine_items = mine.to_vec();
     }
     // each new one after the one before it in the page's list (else first): a line pushed stays last, one put on
     // top stays on top
@@ -454,7 +508,7 @@ fn merge_lists(base: &[Value], mine: &[Value], theirs: &[Value]) -> Vec<Value> {
     }
     let mut after: HashMap<Option<String>, Vec<Value>> = HashMap::new();
     let mut last: Option<String> = None;
-    for (x, new) in mine.iter().zip(&insert) {
+    for (x, new) in mine_items.iter().zip(&insert) {
         if *new {
             after.entry(last.clone()).or_default().push(x.clone());
         } else if have.contains(&key_of(x)) {
@@ -472,9 +526,10 @@ fn merge_lists(base: &[Value], mine: &[Value], theirs: &[Value]) -> Vec<Value> {
     result
 }
 
-/// A whole number as the kit takes one (below 10^15, any JSON form).
-fn whole(value: Option<&Value>) -> Option<f64> {
-    value.and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && n.abs() < 1e15)
+/// A small counter integer (below 10^9: never a Unix timestamp in seconds or milliseconds).
+fn whole(value: Option<&Value>) -> Option<i64> {
+    let n = value.and_then(Value::as_f64).filter(|n| n.is_finite() && n.fract() == 0.0 && n.abs() < 1e9)?;
+    Some(n as i64)
 }
 
 /// `mine` (what the page writes) merged with `theirs` (what the key holds now), both from `base` (what the page
@@ -510,7 +565,7 @@ pub fn merge3(base: Option<&Value>, mine: Option<&Value>, theirs: Option<&Value>
             Some(Value::Array(merge_lists(from, m, t)))
         }
         _ => match (whole(base), whole(mine), whole(theirs)) {
-            (Some(b), Some(m), Some(t)) => Some(json!((t + (m - b)) as i64)),
+            (Some(b), Some(m), Some(t)) if (m - b).abs() <= 10 && (t - b).abs() <= 10 => Some(json!(t + (m - b))),
             _ => mine.cloned(),
         },
     }
