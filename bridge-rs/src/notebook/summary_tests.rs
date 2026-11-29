@@ -336,6 +336,57 @@ fn dates_lists_each_date_not_its_page() {
     assert!(!dates["pages"].as_array().unwrap().is_empty());
 }
 
+/// Review (1.2, briefs/review-apps-carnet-conv-1-2.md §2): Dates keeps -90..=+730 days (drops -91 and +731), and a
+/// birthday that fell yesterday comes back next year, ordered among the coming dates before the past ones.
+#[test]
+fn review_dates_keep_90_days_back_730_ahead_and_a_birthday_comes_back() {
+    use chrono::Datelike;
+    const MONTHS: [&str; 12] = [
+        "janvier", "février", "mars", "avril", "mai", "juin",
+        "juillet", "août", "septembre", "octobre", "novembre", "décembre",
+    ];
+    let (_dir, config) = demo("fr");
+    let now_day = today();
+    let day = |n: i64| now_day + chrono::Duration::days(n);
+    let on = |n: i64| day(n).format("%d/%m/%Y").to_string();
+    let yesterday = day(-1);
+    let bday_fr = format!("{} {}", yesterday.day(), MONTHS[(yesterday.month() - 1) as usize]);
+    let noted = now_day.to_string();
+    let page = format!(
+        "---\nid: p0000000981\ntype: person\n---\n# Inès Revue\n\n## Dates\n\
+         - Anniversaire : {bday_fr} — *Daily, {noted}*\n\
+         - Rendez-vous limite passé le {} — *Daily, {noted}*\n\
+         - Rendez-vous trop vieux le {} — *Daily, {noted}*\n\
+         - Rendez-vous limite loin le {} — *Daily, {noted}*\n\
+         - Rendez-vous trop loin le {} — *Daily, {noted}*\n",
+        on(-90), on(-91), on(730), on(731),
+    );
+    let root = nb::part_root(&config, Part::Main);
+    nb::write_file(&root.join("Personnes/Inès Revue.md"), &page).unwrap();
+
+    let dates = sm::category_at(&config, "dates", "all", None, &fr(), false, now_day).unwrap();
+    typed(&dates, "CategoryPage");
+    let recent = dates["recent"].as_array().unwrap();
+    let ines: Vec<&Value> = recent.iter().filter(|i| i["title"] == "Inès Revue").collect();
+    let ines_lines: Vec<&str> = ines.iter().map(|i| i["line"].as_str().unwrap_or("")).collect();
+
+    assert!(ines_lines.iter().any(|l| l.starts_with("Rendez-vous limite passé le")), "−90 missing: {ines_lines:?}");
+    assert!(!ines_lines.iter().any(|l| l.starts_with("Rendez-vous trop vieux le")), "−91 kept: {ines_lines:?}");
+    assert!(ines_lines.iter().any(|l| l.starts_with("Rendez-vous limite loin le")), "+730 missing: {ines_lines:?}");
+    assert!(!ines_lines.iter().any(|l| l.starts_with("Rendez-vous trop loin le")), "+731 kept: {ines_lines:?}");
+    assert!(ines_lines.iter().any(|l| l.starts_with("Anniversaire :")), "birthday missing: {ines_lines:?}");
+
+    let f = nb::index::finder(&config, &fr());
+    let next_year = yesterday.year() + 1;
+    let expected_bday = NaiveDate::from_ymd_opt(next_year, yesterday.month(), yesterday.day())
+        .unwrap_or_else(|| NaiveDate::from_ymd_opt(next_year, 2, 28).unwrap());
+    let bday_pos = recent.iter().position(|i| i["title"] == "Inès Revue" && i["line"].as_str().unwrap_or("").starts_with("Anniversaire :")).unwrap();
+    let past_pos = recent.iter().position(|i| i["title"] == "Inès Revue" && i["line"].as_str().unwrap_or("").starts_with("Rendez-vous limite passé le")).unwrap();
+    let bday_at = f.items.iter().position(|e| e.id == recent[bday_pos]["id"].as_str().unwrap()).unwrap();
+    assert_eq!(f.day(bday_at, now_day), Some(expected_bday));
+    assert!(bday_pos < past_pos, "birthday ({bday_pos}) must come before past dates ({past_pos})");
+}
+
 #[test]
 fn kept_searches_six_a_space_with_their_count() {
     let (_dir, config) = demo("fr");
