@@ -322,9 +322,17 @@ fn push_account(stored: &mut connections::Stored, account: Account) {
     }
 }
 
+/// Every account kept, the first one first; propagates store read/decrypt errors (fail-closed callers such as
+/// migration must never treat a sealed/unreadable `connections.json.enc` as "no Outlook accounts").
+pub fn all_checked(config: &Config) -> anyhow::Result<Vec<Account>> {
+    connections::store_of(config)
+        .read()
+        .map(|s| accounts_in(&s).into_iter().cloned().collect())
+}
+
 /// Every account kept, the first one first.
 pub fn all(config: &Config) -> Vec<Account> {
-    connections::store_of(config).read().map(|s| accounts_in(&s).into_iter().cloned().collect()).unwrap_or_default()
+    all_checked(config).unwrap_or_default()
 }
 
 /// Account `id`.
@@ -388,15 +396,29 @@ pub fn kept_on_the_place(config: &Config, agent: &str) -> bool {
     crate::agent_shared_memory::outlook_allowed(config, found)
 }
 
-/// Whether `agent` is chosen in at least one account (whether it uses it now or not).
-pub fn chosen(config: &Config, agent: &str) -> bool {
-    all(config).iter().any(|a| a.link.agents.iter().any(|x| x == agent))
+/// Whether `agent` is chosen in at least one account, propagating store read/decrypt errors.
+pub fn chosen_checked(config: &Config, agent: &str) -> anyhow::Result<bool> {
+    Ok(all_checked(config)?.iter().any(|a| a.link.agents.iter().any(|x| x == agent)))
 }
 
-/// Whether `agent` is chosen but off for its model ([`kept_on_the_place`] false): the apps say why, and ask
-/// « Rallumer Outlook ? » before choosing it again.
+/// Whether `agent` is chosen in at least one account (whether it uses it now or not).
+pub fn chosen(config: &Config, agent: &str) -> bool {
+    chosen_checked(config, agent).unwrap_or(false)
+}
+
+/// Whether `agent` is chosen but off for its model ([`kept_on_the_place`] false), propagating store read/decrypt errors
+/// so callers never treat an unreadable/sealed `connections.json.enc` as "not held".
+pub fn held_checked(config: &Config, agent: &str) -> anyhow::Result<bool> {
+    if !config.outlook.enabled || config.agent(Some(agent)).is_none() || kept_on_the_place(config, agent) {
+        return Ok(false);
+    }
+    chosen_checked(config, agent)
+}
+
+/// Whether `agent` is chosen but off for its model ([`kept_on_the_place`] false): fails closed (`true`) when Outlook is
+/// enabled and `connections.json.enc` cannot be read/decrypted.
 pub fn held(config: &Config, agent: &str) -> bool {
-    config.outlook.enabled && config.agent(Some(agent)).is_some() && !kept_on_the_place(config, agent) && chosen(config, agent)
+    held_checked(config, agent).unwrap_or(true)
 }
 
 /// An agent of the place off for its model now (outside or unknown, not allowed by the person: [`kept_on_the_place`]).

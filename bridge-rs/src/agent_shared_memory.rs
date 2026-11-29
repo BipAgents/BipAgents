@@ -89,7 +89,7 @@ pub struct Guarded {
     pub health: Vec<String>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Stored {
     /// the agents whose shared memory is off
     #[serde(default)]
@@ -122,8 +122,19 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("agent_shared_memory.json")
 }
 
+/// Reads `agent_shared_memory.json`, distinguishing a missing file (`Ok(Stored::default())`) from I/O or JSON
+/// corruption (`Err`) so writers and migrations never overwrite a corrupted file with defaults.
+fn read_checked(config: &Config) -> std::io::Result<Stored> {
+    match std::fs::read_to_string(path(config)) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Stored::default()),
+        Err(err) => Err(err),
+    }
+}
+
 pub fn read(config: &Config) -> Stored {
-    std::fs::read_to_string(path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    read_checked(config).unwrap_or_default()
 }
 
 fn write(config: &Config, stored: &Stored) -> std::io::Result<()> {
@@ -138,10 +149,11 @@ fn write(config: &Config, stored: &Stored) -> std::io::Result<()> {
 }
 
 /// `stored` changed by `change` under the lock, written when it changed; what `change` returned.
+/// Fails without writing when `agent_shared_memory.json` exists but cannot be read/parsed.
 fn update<T>(config: &Config, change: impl FnOnce(&mut Stored) -> T) -> std::io::Result<T> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let before = read(config);
-    let mut stored = read(config);
+    let before = read_checked(config)?;
+    let mut stored = before.clone();
     let out = change(&mut stored);
     if stored != before {
         write(config, &stored)?;
@@ -903,13 +915,38 @@ pub fn migrate_private_tools(config: &Config) -> Vec<String> {
     if config.cloud {
         return Vec::new();
     }
-    let stored = read(config);
+    // P3a: never overwrite a corrupted/unreadable agent_shared_memory.json with defaults.
+    let stored = match read_checked(config) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(error = %err, "private_tools migration deferred: agent_shared_memory.json unreadable");
+            return Vec::new();
+        }
+    };
     if stored.private_tools_migrated {
         return Vec::new();
     }
+    // P3b: never finalize migration or disable tools when agent-rules.json is unreadable (`Rules::closed()`).
     let rules = crate::rules::load(config);
+    if rules.closed {
+        tracing::warn!("private_tools migration deferred: agent-rules.json unreadable");
+        return Vec::new();
+    }
+    // P2: when Outlook is enabled, never treat an unreadable/sealed connections.json.enc as "not held".
+    let outlook_accounts = if config.outlook.enabled {
+        match crate::outlook::all_checked(config) {
+            Ok(accounts) => accounts,
+            Err(err) => {
+                tracing::warn!(error = %err, "private_tools migration deferred: connections store unreadable");
+                return Vec::new();
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let now = py::time_time();
     let mut to_follow = Vec::new();
+    let mut all_ok = true;
     for agent in config.agents.values() {
         if !has_setting(config, &agent.name) {
             continue;
@@ -918,19 +955,24 @@ pub fn migrate_private_tools(config: &Config) -> Vec<String> {
             continue;
         };
         let name = agent.name.as_str();
+        let outlook_chosen = outlook_accounts.iter().any(|a| a.link.agents.iter().any(|x| x == name));
+        let outlook_was_held = outlook_chosen
+            && stored.private_tools.get(name) != Some(&provider)
+            && stored.outlook_ok.get(name) != Some(&provider);
         let all_back_on = stored.outside.get(name).is_some_and(|g| {
             g.provider == provider
                 && !stored.off.iter().any(|a| a == name)
                 && !rules.is_isolated(name)
                 && crate::notebook::enabled(config, name)
                 && !g.off.iter().any(|w| matches!(w.as_str(), SHARED | NOTEBOOK | HEALTH | LINKS))
-                && !crate::outlook::held(config, name)
+                && !outlook_was_held
         });
         if all_back_on {
             if let Err(err) = update(config, |s| {
                 s.private_tools.insert(name.to_string(), provider.clone());
                 s.outlook_ok.remove(name);
             }) {
+                all_ok = false;
                 tracing::warn!(agent = %name, error = %err, "private_tools migration not written");
             } else {
                 tracing::info!(target: "bipbridge::agents", agent = %name, provider = %provider,
@@ -947,19 +989,25 @@ pub fn migrate_private_tools(config: &Config) -> Vec<String> {
                         "outside model migration: partial or protected state, « Outils privés » OFF");
                 }
                 Err(err) => {
+                    all_ok = false;
                     tracing::warn!(agent = %name, error = %format!("{err:#}"), "private_tools migration OFF failed");
                 }
             }
         } else if stored.outlook_ok.contains_key(name) {
-            let _ = update(config, |s| {
+            if let Err(err) = update(config, |s| {
                 s.outlook_ok.remove(name);
-            });
+            }) {
+                all_ok = false;
+                tracing::warn!(agent = %name, error = %err, "private_tools migration outlook_ok cleanup failed");
+            }
         }
     }
-    if let Err(err) = update(config, |s| {
-        s.private_tools_migrated = true;
-    }) {
-        tracing::warn!(error = %err, "private_tools migration flag not written");
+    if all_ok {
+        if let Err(err) = update(config, |s| {
+            s.private_tools_migrated = true;
+        }) {
+            tracing::warn!(error = %err, "private_tools migration flag not written");
+        }
     }
     to_follow
 }
@@ -2081,6 +2129,36 @@ mod tests {
             read(&config).private_tools_migrated,
             crate::notebook::enabled(&config, "gpt")
         );
+    }
+
+    #[test]
+    fn p2_and_p3b_migration_retries_and_succeeds_once_files_are_readable() {
+        let (_dir, mut config) = place();
+        config.cloud = false;
+        config.outlook = crate::outlook::Settings { enabled: true };
+        set_model(&config, "gpt", CODEX);
+        let gpt = config.agent(Some("gpt")).unwrap().clone();
+        update(&config, |s| {
+            s.outside.insert(
+                "gpt".into(),
+                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] },
+            );
+        })
+        .unwrap();
+        let conn_dir = PathBuf::from(config.data_dir()).join("connections");
+        std::fs::create_dir_all(&conn_dir).unwrap();
+        std::fs::write(conn_dir.join("connections.json.enc"), "not-decryptable-yet").unwrap();
+        // Unreadable connections: held() fails closed (true), migration defers.
+        assert!(crate::outlook::held(&config, "gpt"));
+        assert!(migrate_private_tools(&config).is_empty());
+        assert!(!read(&config).private_tools_migrated);
+
+        // Next start: connections.json.enc is readable and lists gpt (without outlook_ok) -> migrates OFF cleanly.
+        outlook_for(&mut config, &["gpt"]);
+        let tightened = migrate_private_tools(&config);
+        assert!(tightened.contains(&"gpt".to_string()));
+        assert!(!private_tools_on(&config, &gpt));
+        assert!(read(&config).private_tools_migrated);
     }
 
     #[test]
