@@ -86,9 +86,10 @@ fn the_summary_is_ready_to_show() {
     assert_eq!(ids, order);
     assert_eq!(ids.last().map(String::as_str), Some("health"));
     assert_eq!(line(&s, "health").unwrap(), &json!({"id": "health", "title": "Santé", "count": null, "hint": "", "locked": true}));
-    // each category counts what its screen lists (Alex 26/11): its pages, never its lines
+    // each category counts what its screen lists (Alex 26/11): its pages, never its lines (Dates its dates to come:
+    // dates_lists_each_date_not_its_page)
     let f = nb::index::finder(&config, &fr());
-    for l in s["categories"].as_array().unwrap().iter().filter(|l| l["id"] != "health") {
+    for l in s["categories"].as_array().unwrap().iter().filter(|l| l["id"] != "health" && l["id"] != "dates") {
         let id = l["id"].as_str().unwrap();
         let rows = nb::structure::pages_in(&f, id, "all", today());
         assert_eq!(l["count"], json!(rows.len()), "{id}");
@@ -274,6 +275,65 @@ fn maison_lists_its_subjects_and_dates_the_pages_with_a_date_to_come() {
     assert_eq!((marc["next"]["in_days"].clone(), marc["next"]["what"].clone(), marc["next"]["yearly"].clone()), (json!(23), json!("Anniversaire"), json!(true)));
     // the records' pages by their next date (the purchases' warranty, a renewal…)
     assert!(dates["pages"].as_array().unwrap().iter().any(|p| p["kind"] == "records"), "{}", dates["pages"]);
+}
+
+/// Dates (1.2, Alex 28/11 « juste des dates, comme un calendrier »): one row per date, never a task, a page, a file or
+/// an archived note; what is to come the soonest first, then the past (90 days); no limit of 20; the sommaire counts
+/// the dates to come.
+#[test]
+fn dates_lists_each_date_not_its_page() {
+    let (_dir, config) = demo("fr");
+    let day = |n: i64| today() + chrono::Duration::days(n);
+    let on = |n: i64| day(n).format("%d/%m/%Y").to_string();
+    let noted = today().to_string();
+    let mut zoe = format!("---\nid: p0000000977\ntype: person\n---\n# Zoé Martin\n\n## En bref\nUne amie.\n\n## Dates\n\
+- Dentiste le {} — *Daily, {noted}*\n- Retour de voyage le {} — *Daily, {noted}*\n- Concert vu le {} — *Daily, {noted}*\n\
+- Note du film : 8/10 — *Daily, {noted}*\n", on(5), on(40), on(-70));
+    // more dates than the 1.1's 20
+    for i in 0..25 {
+        zoe.push_str(&format!("- Rappel {i} le {} — *Daily, {noted}*\n", on(100 + i)));
+    }
+    let root = nb::part_root(&config, Part::Main);
+    nb::write_file(&root.join("Personnes/Zoé Martin.md"), &zoe).unwrap();
+    // an archived trip's date to come, a task due in 3 days: never in Dates
+    nb::write_file(&root.join("Archives/Voyages/Rome.md"),
+        &format!("---\nid: p0000000978\ntype: trip\n---\n# Rome\n\n## Dates\n- Départ le {} — *Daily, {noted}*\n", on(12))).unwrap();
+    nb::add_task(&config, Part::Main, "Payer la cantine", &day(3).to_string(), "", "asked", "", &nb::Who::you(&config)).unwrap();
+    let dates = sm::category_at(&config, "dates", "all", None, &fr(), false, today()).unwrap();
+    typed(&dates, "CategoryPage");
+    let recent = dates["recent"].as_array().unwrap();
+    let lines: Vec<&str> = recent.iter().map(|i| i["line"].as_str().unwrap_or("")).collect();
+    // each date its row: two dates of the same page are two rows
+    for wanted in ["Dentiste le", "Retour de voyage le", "Concert vu le", "Rappel 24 le"] {
+        assert!(lines.iter().any(|l| l.starts_with(wanted)), "{wanted}: {lines:?}");
+    }
+    assert!(recent.len() > 20, "no limit of 20 any more: {}", recent.len());
+    // never a task, a page, a file, an archived note, a mark read as a day
+    assert!(recent.iter().all(|i| i["kind"] == "line" || i["kind"] == "record"), "{recent:?}");
+    assert!(!lines.iter().any(|l| l.contains("8/10") || l.starts_with("Départ le")), "{lines:?}");
+    assert!(recent.iter().all(|i| i["archived"] == false && i["title"] != "Payer la cantine"));
+    // to come the soonest first, then the past
+    let f = nb::index::finder(&config, &fr());
+    let days: Vec<NaiveDate> = recent
+        .iter()
+        .map(|i| f.items.iter().position(|e| e.id == i["id"].as_str().unwrap()).and_then(|at| f.day(at, today())).unwrap())
+        .collect();
+    let to_come = days.iter().take_while(|d| **d >= today()).count();
+    assert!(days[..to_come].windows(2).all(|w| w[0] <= w[1]), "{days:?}");
+    assert!(days[to_come..].iter().all(|d| *d < today() && *d >= day(-90)), "{days:?}");
+    assert!(days[to_come..].windows(2).all(|w| w[0] >= w[1]), "{days:?}");
+    assert!(lines[to_come..].iter().any(|l| l.starts_with("Concert vu le")), "{lines:?}");
+    // the sommaire: the dates to come, the soonest as its grey words
+    let s = sm::summary_at(&config, "all", &fr(), today(), now());
+    let line = line(&s, "dates").unwrap();
+    assert_eq!(line["count"], json!(to_come), "{line}");
+    let first = &recent[0];
+    let what = first["label"].as_str().filter(|l| !l.is_empty()).map(|l| format!("{l} · {}", first["title"].as_str().unwrap()))
+        .unwrap_or_else(|| if first["kind"] == "record" { first["title"].as_str().unwrap().to_string() } else { first["line"].as_str().unwrap().to_string() });
+    assert!(line["hint"].as_str().unwrap().starts_with(&what), "{line} / {what}");
+    assert_eq!(line["first"]["id"], first["id"]);
+    // `pages` stays for the 1.1 apps
+    assert!(!dates["pages"].as_array().unwrap().is_empty());
 }
 
 #[test]
