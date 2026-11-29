@@ -13,7 +13,7 @@ use axum::routing::any;
 use axum::Router;
 use bipbridge::agents_admin::Run;
 use bipbridge::config::{parse_config, SharedConfig};
-use bipbridge::rules::{self, Mode};
+use bipbridge::rules;
 use bipbridge::shares;
 use common::{auth, config_dict, spawn_fake, TestApp, Urls};
 use serde_json::{json, Value};
@@ -45,72 +45,55 @@ fn three(dir: &Path) -> TestApp {
 }
 
 #[tokio::test]
-async fn the_screen_and_its_small_changes() {
+async fn the_screen_and_isolate() {
     let dir = tempfile::tempdir().unwrap();
     let app = three(dir.path());
     let (k, v) = auth();
     let h = [(k, v.as_str())];
-    // a place that already has agents and never allowed anything: nothing allowed, as before (review 1, B2); a new
-    // account's defaults are for a first start with one agent (below)
+    // 1.2: a place with no rules before is open, every agent of the person's writes to every other
     let screen = app.get("/v1/agent-rules", &h).await.json();
-    assert_eq!((screen["write"].clone(), screen["read"].clone()), (json!("none"), json!("none")));
-    assert_eq!(screen["default"], json!({"write": "all", "read": "none"}));
-    assert!(links(&screen).is_empty());
+    assert_eq!((screen["version"].clone(), screen["isolated"].clone()), (json!(2), json!([])));
+    assert_eq!(screen["family_talks"], json!(false));
+    assert_eq!(links(&screen).len(), 6);
     let mut ids: Vec<&str> = screen["agents"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
     ids.sort();
     assert_eq!(ids, ["budget", "vie", "wellness"]);
-    // « Certains »: only the « liens à part »
     let put = |path: &'static str, body: Value| {
         let app = &app;
         async move { app.send_json("PUT", path, &h, &body).await }
     };
-    // « Tous »: every agent writes to every other
-    assert_eq!(links(&put("/v1/agent-rules/write", json!({"mode": "all"})).await.json()).len(), 6);
-    let screen = put("/v1/agent-rules/write", json!({"mode": "some"})).await.json();
-    assert!(links(&screen).is_empty());
-    let screen = put("/v1/agent-rules/pairs", json!({"from": "vie", "to": "budget", "on": true})).await.json();
-    assert_eq!(links(&screen), pairs(&[("vie", "budget")]));
-    assert_eq!(screen["pairs"], json!([{"from": "vie", "to": "budget"}]));
-    // an older app sees the same
-    assert_eq!(app.get("/v1/agent-links", &h).await.json()["links"], json!([{"from": "vie", "to": "budget"}]));
-    // « Tous » again, then Budget « à l'écart »: out of everything
-    put("/v1/agent-rules/write", json!({"mode": "all"})).await;
-    let screen = put("/v1/agent-rules/aside", json!({"agent": "budget", "on": true})).await.json();
+    // Budget isolated: out of everything
+    let screen = put("/v1/agent-rules/isolated", json!({"agent": "budget", "on": true})).await.json();
     assert_eq!(links(&screen), pairs(&[("vie", "wellness"), ("wellness", "vie")]));
-    assert_eq!(screen["aside"], json!(["budget"]));
-    assert!(screen["agents"].as_array().unwrap().iter().any(|a| a["id"] == "budget" && a["aside"] == true));
-    // what is refused
+    assert_eq!(screen["isolated"], json!(["budget"]));
+    assert!(screen["agents"].as_array().unwrap().iter().any(|a| a["id"] == "budget" && a["isolated"] == true));
+    let screen = put("/v1/agent-rules/isolated", json!({"agent": "budget", "on": false})).await.json();
+    assert_eq!(links(&screen).len(), 6);
+    // what is refused, and what is gone with 1.2
     for (path, body) in [
-        ("/v1/agent-rules/write", json!({"mode": "most"})),
-        ("/v1/agent-rules/pairs", json!({"from": "vie", "to": "nobody", "on": true})),
-        ("/v1/agent-rules/pairs", json!({"from": "vie", "to": "vie", "on": true})),
-        ("/v1/agent-rules/aside", json!({"agent": "vie"})),
-        ("/v1/agent-rules/reads", json!({"reader": "vie", "source": "budget", "on": true})), // no sandbox
-        ("/v1/agent-rules/family/vie", json!({"target": "budget", "on": true})), // not the family's agent
+        ("/v1/agent-rules/isolated", json!({"agent": "nobody", "on": true})),
+        ("/v1/agent-rules/isolated", json!({"agent": "vie"})),
+        ("/v1/agent-rules/family", json!({"on": "yes"})),
     ] {
         let said = put(path, body.clone()).await;
         assert_eq!(said.status, 400, "{path} {body}: {}", said.text());
     }
+    for gone in ["/v1/agent-rules/write", "/v1/agent-rules/read", "/v1/agent-rules/pairs", "/v1/agent-rules/reads",
+                 "/v1/agent-rules/aside", "/v1/agent-rules/family/vie", "/v1/agent-links", "/v1/agent-shares"] {
+        let said = put(gone, json!({"mode": "all"})).await;
+        assert!(said.status == 404 || said.status == 405, "{gone}: {}", said.status);
+    }
     let unknown = put("/v1/agent-rules/households/lea", json!({"way": "in", "mode": "all"})).await;
     assert_eq!(unknown.status, 404);
-    // the file: 0600, the rules as the screen says them
+    // the file: 0600, version 2
     use std::os::unix::fs::PermissionsExt;
     let file = rules::path(&app.app.state.config());
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-    assert_eq!(rules::load(&app.app.state.config()).write, Mode::All);
+    assert_eq!(rules::load(&app.app.state.config()).version, 2);
 }
 
 #[tokio::test]
-async fn a_new_account_with_its_first_agent_writes_to_all_and_reads_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    let app = TestApp::new(common::config(dir.path(), &Urls::default()));
-    let made = rules::load(&app.app.state.config());
-    assert_eq!((made.write, made.read), (rules::DEFAULT_WRITE, rules::DEFAULT_READ));
-    assert_eq!((rules::DEFAULT_WRITE, rules::DEFAULT_READ), (Mode::All, Mode::None));
-}
-
-#[tokio::test]
-async fn the_familys_agent_asks_only_those_opened_to_it() {
+async fn the_familys_agent_talks_to_your_agents_only_once_you_say_so() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = config_dict(dir.path(), &Urls::default());
     for name in ["Vie", "Famille"] {
@@ -122,29 +105,29 @@ async fn the_familys_agent_asks_only_those_opened_to_it() {
     let (k, v) = auth();
     let h = [(k, v.as_str())];
     let config = app.app.state.config();
-    // « Tous » is not the family's agent: it asks no one, no one writes to it
-    app.send_json("PUT", "/v1/agent-rules/write", &h, &json!({"mode": "all"})).await;
+    // the family's agent is not one of « tes agents »: it asks no one, no one writes to it
     assert!(rules::allows(&config, "vie", "wellness"));
     assert!(!rules::allows(&config, "famille", "vie") && !rules::allows(&config, "vie", "famille"));
     assert!(!bipbridge::agent_messages::offered(&config, "famille"));
-    let said = app.send_json("PUT", "/v1/agent-rules/family/famille", &h, &json!({"target": "vie", "on": true})).await;
+    // « Parle à tes agents »
+    let said = app.send_json("PUT", "/v1/agent-rules/family", &h, &json!({"on": true})).await;
     assert_eq!(said.status, 200, "{}", said.text());
-    assert_eq!(said.json()["family"], json!([{"id": "famille", "name": "Famille", "targets": ["vie"]}]));
-    assert!(rules::allows(&config, "famille", "vie") && !rules::allows(&config, "famille", "wellness"));
+    assert_eq!(said.json()["family_talks"], json!(true));
+    assert_eq!(said.json()["family"], json!([{"id": "famille", "name": "Famille"}]));
+    assert!(rules::allows(&config, "famille", "vie") && rules::allows(&config, "famille", "wellness"));
+    assert!(!rules::allows(&config, "vie", "famille"), "still no one writes to it");
     // the one gate (agent_files.rs `targets`) the family's agent's message_agent follows
     assert!(bipbridge::agent_messages::offered(&config, "famille"));
-    let said = app.send_json("PUT", "/v1/agent-rules/pairs", &h, &json!({"from": "famille", "to": "vie", "on": true})).await;
-    assert_eq!(said.status, 400);
-    // Vie « à l'écart »: the family's agent can't ask it either
-    app.send_json("PUT", "/v1/agent-rules/aside", &h, &json!({"agent": "vie", "on": true})).await;
-    assert!(!rules::allows(&config, "famille", "vie"));
+    // Vie isolated: the family's agent can't ask it either
+    app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "vie", "on": true})).await;
+    assert!(!rules::allows(&config, "famille", "vie") && rules::allows(&config, "famille", "wellness"));
 }
 
 #[tokio::test]
-async fn the_screen_says_which_agent_is_the_familys_and_which_a_project_agent() {
+async fn the_screen_says_which_agent_is_apart_and_which_holds_the_health() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = config_dict(dir.path(), &Urls::default());
-    for name in ["Vie", "Famille", "Chantier"] {
+    for name in ["Vie", "Famille", "Chantier", "Sante"] {
         d["agents"][name] = json!({"hermes_url": "http://127.0.0.1:9", "hermes_key": "k".repeat(32)});
     }
     let data = dir.path().join("data");
@@ -156,21 +139,25 @@ async fn the_screen_says_which_agent_is_the_familys_and_which_a_project_agent() 
     )
     .unwrap();
     let app = TestApp::new(parse_config(&d, None).unwrap());
+    bipbridge::health::set_enabled(&app.app.state.config(), "sante", true).unwrap();
     let (k, v) = auth();
     let h = [(k, v.as_str())];
-    let screen = app.send_json("PUT", "/v1/agent-rules/write", &h, &json!({"mode": "all"})).await.json();
-    let said: BTreeMap<String, (Value, Value)> = screen["agents"]
+    let screen = app.get("/v1/agent-rules", &h).await.json();
+    let said: BTreeMap<String, (Value, Value, Value, Value)> = screen["agents"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|a| (a["id"].as_str().unwrap().to_string(), (a["family"].clone(), a["project"].clone())))
+        .map(|a| (a["id"].as_str().unwrap().to_string(), (a["family"].clone(), a["project"].clone(), a["apart"].clone(), a["health"].clone())))
         .collect();
-    assert_eq!(said["vie"], (json!(false), json!(false)));
-    assert_eq!(said["wellness"], (json!(false), json!(false)));
-    assert_eq!(said["famille"], (json!(true), json!(false)));
-    assert_eq!(said["chantier"], (json!(false), json!(true)));
-    // the apps show what the bridge does: a project agent is out of « Tous »
+    assert_eq!(said["vie"], (json!(false), json!(false), json!(false), json!(false)));
+    assert_eq!(said["famille"], (json!(true), json!(false), json!(true), json!(false)));
+    assert_eq!(said["chantier"], (json!(false), json!(true), json!(true), json!(false)));
+    assert_eq!(said["sante"], (json!(false), json!(false), json!(false), json!(true)));
+    // the apps show what the bridge does: the family's and the project agent apart, the health agent closed
     assert_eq!(links(&screen), pairs(&[("vie", "wellness"), ("wellness", "vie")]));
+    // an agent other people talk to has no « Isoler »
+    let said = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "chantier", "on": true})).await;
+    assert_eq!(said.status, 409, "{}", said.text());
 }
 
 #[derive(Clone, Default)]
@@ -227,25 +214,26 @@ async fn message_agent_and_send_files_obey_the_rules() {
         said(&bipbridge::agent_files::call(config, config.agent(Some("quotidien")).unwrap(), &args))
     };
     let quotidien = config.agent(Some("quotidien")).unwrap().clone();
-    // « Aucun »: refused, nothing reaches Coach
-    rules::change(&config, |r| r.write = Mode::None).unwrap();
+    // Coach isolated: refused, nothing reaches it
+    rules::change(&config, |r| r.isolated = vec!["coach".into()]).unwrap();
     assert!(!bipbridge::agent_messages::offered(&config, "quotidien"));
     let called = bipbridge::agent_messages::call(&http, None, &config, &quotidien, &ask("Combien ?"), None).await;
     assert!(said(&called.result).contains("hasn't let you write to Coach"), "{}", said(&called.result));
     assert!(give(&config).contains("can't pass things on to Coach"), "{}", give(&config));
     assert!(calls.0.lock().unwrap().is_empty());
-    // « Tous »: asked, answered
-    rules::change(&config, |r| r.write = Mode::All).unwrap();
+    // open (the default of 1.2): asked, answered
+    rules::change(&config, |r| r.isolated.clear()).unwrap();
     assert!(bipbridge::agent_messages::offered(&config, "quotidien"));
     let called = bipbridge::agent_messages::call(&http, None, &config, &quotidien, &ask("Combien ?"), None).await;
     assert!(said(&called.result).contains("Sept heures."), "{}", said(&called.result));
     assert!(!give(&config).contains("can't pass things on"), "{}", give(&config));
-    // Coach « à l'écart »: refused again
-    rules::change(&config, |r| r.aside = vec!["coach".into()]).unwrap();
+    // Coach holds the health (1.2: never written to by another agent): refused again
+    bipbridge::health::set_enabled(&config, "coach", true).unwrap();
     let called = bipbridge::agent_messages::call(&http, None, &config, &quotidien, &ask("Et demain ?"), None).await;
     assert!(said(&called.result).contains("hasn't let you write to Coach"), "{}", said(&called.result));
+    assert!(give(&config).contains("can't pass things on to Coach"), "{}", give(&config));
     // a new agent is covered at once
-    rules::change(&config, |r| r.aside.clear()).unwrap();
+    bipbridge::health::set_enabled(&config, "coach", false).unwrap();
     let mut jardin = config.agent(Some("coach")).unwrap().clone();
     jardin.name = "jardin".into();
     jardin.display_name = "Jardin".into();
@@ -297,49 +285,50 @@ async fn the_shared_folders_are_mounted_again_once_per_change() {
     let c = config.get();
     let (run, commands) = recorder();
     let root = dir.path().join("data/shares");
-    // « lisent les dossiers partagés »: Tous → both mounted, once
-    rules::change(&c, |r| r.read = Mode::All).unwrap();
+    // 1.2: the person's agents read each other's folders by default → both mounted, once (from what was mounted at
+    // the rules' start: nothing)
+    rules::at_start(&c).unwrap();
     assert_eq!(shares::sync(&c, &run).await.unwrap(), pairs(&[("vie", "wellness"), ("wellness", "vie")]));
     assert_eq!(
         volumes(&commands, "vie"),
         Some(json!([format!("{}/vie:/partage:z", s(&root)), format!("{}/wellness:/lecture/wellness:ro,z", s(&root))]))
     );
     assert!(volumes(&commands, "wellness").is_some());
-    // nothing changed (another tap, a change of who writes): nothing mounted again
+    // nothing changed (another tap, « Parle à tes agents »): nothing mounted again
     commands.lock().unwrap().clear();
     shares::sync(&c, &run).await.unwrap();
-    rules::change(&c, |r| r.write = Mode::None).unwrap();
+    rules::change(&c, |r| r.family_talks = true).unwrap();
     shares::sync(&c, &run).await.unwrap();
     assert!(commands.lock().unwrap().is_empty(), "{:?}", commands.lock().unwrap());
-    // Wellness « à l'écart »: out of the mounts
-    rules::change(&c, |r| r.aside = vec!["wellness".into()]).unwrap();
+    // Wellness isolated: out of the mounts
+    rules::change(&c, |r| r.isolated = vec!["wellness".into()]).unwrap();
     assert!(shares::sync(&c, &run).await.unwrap().is_empty());
     assert_eq!(volumes(&commands, "vie"), Some(json!([])));
 }
 
 #[tokio::test]
-async fn the_pairs_of_before_become_rules_once_at_start() {
+async fn the_rules_of_11_become_version_2_once_at_start() {
+    // 1.1's « Certains » with one pair, Budget « à l'écart », Wellness linked to no one: the migration keeps what
+    // protected (Budget, Wellness isolated), opens the rest (Vie), and the households stay as they were
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let peers = json!({"links": [["vie", "wellness"], ["wellness", "budget__lea"]], "tokens": {}});
-    std::fs::write(data.join("peers.json"), peers.to_string()).unwrap();
-    std::fs::write(data.join("shares.json"), r#"{"reads": [["vie", "wellness"]]}"#).unwrap();
+    let v1 = json!({"version": 1, "write": "some", "pairs": [["vie", "wellness"]], "read": "none", "aside": ["budget"],
+                    "households": {"lea": {"in": {"mode": "none"}, "out": {"mode": "only", "agents": ["cuisine"]}}}});
+    std::fs::write(data.join("agent-rules.json"), v1.to_string()).unwrap();
     std::fs::write(data.join("households.json"), r#"{"households": {"lea": {"name": "Léa", "url": "http://127.0.0.1:9", "key_out": "o"}}}"#).unwrap();
     let app = three(dir.path());
     let config = app.app.state.config();
     let made = rules::load(&config);
-    assert_eq!((made.write, made.read), (Mode::Some, Mode::Some));
-    assert_eq!(made.pairs, pairs(&[("vie", "wellness")]));
-    assert_eq!(made.reads, pairs(&[("vie", "wellness")]));
-    assert_eq!(made.households["lea"].out, rules::Rule::only(["budget"]));
+    assert_eq!(made.version, 2);
+    assert_eq!(made.isolated, ["budget"], "Vie and Wellness had their pair");
+    assert_eq!(made.households["lea"].out, rules::Rule::only(["cuisine"]));
     let notes = made.migrated.as_ref().unwrap()["notes"].as_array().unwrap().clone();
-    assert!(notes.iter().any(|n| n.as_str().unwrap().contains("write to budget too now")), "{notes:?}");
-    // the files of before stay as they were (a bridge rolled back finds them)
-    let kept: Value = serde_json::from_str(&std::fs::read_to_string(data.join("peers.json")).unwrap()).unwrap();
-    assert_eq!(kept["links"], peers["links"]);
+    assert!(notes.iter().any(|n| n.as_str().unwrap().contains("budget")), "{notes:?}");
+    assert!(rules::allows(&config, "vie", "wellness") && !rules::allows(&config, "budget", "vie"));
     // a second start changes nothing
     let text = std::fs::read_to_string(rules::path(&config)).unwrap();
+    assert!(!text.contains("\"pairs\"") && !text.contains("\"write\""), "{text}");
     app.shutdown().await;
     let again = three(dir.path());
     assert_eq!(std::fs::read_to_string(rules::path(&again.app.state.config())).unwrap(), text);

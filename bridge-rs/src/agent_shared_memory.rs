@@ -45,10 +45,6 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use axum::extract::{Path as UrlPath, State};
-use axum::response::Response;
-use axum::routing::put;
-use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -56,7 +52,6 @@ use crate::agents_admin::pyyaml::Yaml;
 use crate::app::AppState;
 use crate::config::{AgentConfig, Config};
 use crate::py;
-use crate::web::{self, ApiResult, FieldError, HttpError, Json, Validate};
 
 /// What a 409 says: an agent other people talk to has no shared memory.
 pub const OTHERS_FACING: &str = "others_facing";
@@ -179,7 +174,8 @@ pub fn enabled(config: &Config, agent: &str) -> bool {
 /// read once (`stored`). A model it cannot tell keeps out an agent the guard has never seen, and leaves an agent it
 /// has as it is (review C1).
 pub fn switched_on(config: &Config, agent: &AgentConfig, stored: &Stored) -> bool {
-    if stored.off.contains(&agent.name) {
+    // « Isoler » (rules.rs) keeps it out too, whatever its switch says (1.2: one choice for both)
+    if stored.off.contains(&agent.name) || crate::rules::isolated(config, &agent.name) {
         return false;
     }
     match crate::outside_model::place(config, agent) {
@@ -288,7 +284,7 @@ pub fn set(config: &Config, agent: &str, on: bool) -> std::io::Result<bool> {
 /// (rooms.rs `candidates`), its hidden room conversation made anew ([`crate::rooms::drop_sessions`]), no room note
 /// joined to its own conversation and no `room_history` (rooms_memory.rs), no room mate's folder.
 pub fn out_of_rooms(config: &Config, agent: &str) -> bool {
-    config.agent(Some(agent)).is_some() && crate::rules::load(config).is_aside(agent)
+    config.agent(Some(agent)).is_some() && crate::rules::load(config).is_isolated(agent)
 }
 
 /// Hermes' tool that reads the agent's earlier conversations.
@@ -430,11 +426,11 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
                     out.health = true;
                     note(HEALTH);
                 }
-                if !crate::rules::load(config).is_aside(name) {
+                if !crate::rules::load(config).is_isolated(name) {
                     let before_links = crate::rules_live::offered_now(config);
                     crate::rules::change(config, |r| {
-                        r.aside.retain(|a| a != name);
-                        r.aside.push(name.to_string());
+                        r.isolated.retain(|a| a != name);
+                        r.isolated.push(name.to_string());
                         for h in r.households.values_mut() {
                             h.changed = now; // what the linked households are told changes (rules.rs `Wire`)
                         }
@@ -471,10 +467,10 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
                         crate::health::set_categories(config, name, &g.health)?; // as the person had chosen (review 2, C9)
                     }
                 }
-                if had(LINKS) && crate::rules::load(config).is_aside(name) {
+                if had(LINKS) && crate::rules::load(config).is_isolated(name) {
                     let before_links = crate::rules_live::offered_now(config);
                     crate::rules::change(config, |r| {
-                        r.aside.retain(|a| a != name);
+                        r.isolated.retain(|a| a != name);
                         for h in r.households.values_mut() {
                             h.changed = now;
                         }
@@ -502,9 +498,10 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
     out
 }
 
-/// `shared_memory` in the agent's settings (agents_admin.rs `read_settings`); None without the setting. `circle`:
-/// whether it receives the common memory now (its Carnet on too: review C10); `outside.since`: when the protection
-/// applied (the apps say it again after a new one: review R6).
+/// `isolation` in the agent's settings (agents_admin.rs `read_settings`, 1.2: « Isoler » took the place of « Mémoire
+/// partagée »): `on` (rules.rs: no links, out of the shared memory), `outside.since`: when the protection of an outside
+/// model applied (the apps say it, and ask before « Ne plus isoler »). None for an agent other people talk to (it is
+/// apart already: no « Isoler »), or one set up by hand (its links still follow the rules' screen).
 pub fn view(config: &Config, agent: &AgentConfig) -> Option<Value> {
     if !has_setting(config, &agent.name) {
         return None;
@@ -518,9 +515,7 @@ pub fn view(config: &Config, agent: &AgentConfig) -> Option<Value> {
         }
         shown
     });
-    let on = switched_on(config, agent, &stored);
-    let circle = on && crate::shared_memory::membership(config, &agent.name).is_some();
-    Some(json!({"on": on, "circle": circle, "outside": outside}))
+    Some(json!({"on": crate::rules::isolated(config, &agent.name), "outside": outside}))
 }
 
 /// Hermes' `memory.user_profile_enabled` in a profile's config: false while the setting is off (Hermes then shows the
@@ -776,48 +771,6 @@ pub async fn guard_on_send(config: std::sync::Arc<Config>, agent: &AgentConfig) 
 
 // --- the app's route ---------------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct AgentSharedMemory {
-    pub on: bool,
-}
-
-impl Validate for AgentSharedMemory {
-    fn validate(&self, _errors: &mut Vec<FieldError>) {}
-}
-
-async fn put_shared_memory(
-    State(state): State<AppState>,
-    UrlPath(agent_id): UrlPath<String>,
-    Json(body): Json<AgentSharedMemory>,
-) -> ApiResult<Response> {
-    let config = state.config();
-    let Some(agent) = config.agents.get(&agent_id).cloned() else { return Err(HttpError::not_found()) };
-    if crate::vault::others_facing(&config, &agent_id) {
-        return Err(HttpError::new(409, OTHERS_FACING));
-    }
-    if !has_setting(&config, &agent_id) {
-        return Err(HttpError::new(400, BY_HAND));
-    }
-    // the outside model's defaults first: a model changed a moment ago never makes the person's « on » undone later
-    let guarded = guard_full(&config, &agent);
-    let (c, id, on) = (config.clone(), agent_id.clone(), body.on);
-    let changed = tokio::task::spawn_blocking(move || set(&c, &id, on))
-        .await
-        .map_err(anyhow::Error::from)?
-        .map_err(anyhow::Error::from)?;
-    if changed || guarded.any() {
-        let tools = guarded.changed.notebook || guarded.health;
-        follow(config.clone(), &agent_id, tools, guarded.links).await;
-        fresh_sessions(&state).await; // off: its conversations go on in a new session at once (review B2)
-    }
-    Ok(web::ok(json!({"id": agent_id, "on": enabled(&config, &agent_id)})))
-}
-
-/// Mounted under /v1 with the bridge key.
-pub fn router() -> Router<AppState> {
-    Router::new().route("/agents/{agent_id}/shared-memory", put(put_shared_memory))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -867,13 +820,16 @@ mod tests {
         assert!(!enabled(&config, "gpt") && !crate::notebook::enabled(&config, "gpt"));
         assert_eq!(guard_at(&config, &budget, 1.0), Changed::default(), "ours: untouched");
         assert!(enabled(&config, "budget") && crate::notebook::enabled(&config, "budget"));
+        // 1.2: « Isoler » shows it (rules.rs: the guard isolated it, out of the shared memory with it)
         assert_eq!(
             view(&config, &gpt),
-            Some(json!({"on": false, "circle": false, "outside": {"provider": "openai-codex", "label": "OpenAI", "since": 1.0}}))
+            Some(json!({"on": true, "outside": {"provider": "openai-codex", "label": "OpenAI", "since": 1.0}}))
         );
-        assert_eq!(view(&config, &budget), Some(json!({"on": true, "circle": true, "outside": null})));
-        // once: the person turns them back on, knowingly; the next start leaves them on
+        assert_eq!(view(&config, &budget), Some(json!({"on": false, "outside": null})));
+        // once: the person turns them back on, knowingly (« Ne plus isoler », 1.2); the next start leaves them on
         assert!(set(&config, "gpt", true).unwrap());
+        crate::rules::change(&config, |r| r.isolated.clear()).unwrap();
+        person_set(&config, "gpt", LINKS);
         crate::notebook::set_enabled(&config, "gpt", true).unwrap();
         person_set_notebook(&config, "gpt");
         assert_eq!(guard_at(&config, &gpt, 2.0), Changed::default());
@@ -1010,11 +966,11 @@ mod tests {
         let (_dir, config) = place();
         let gpt = config.agent(Some("gpt")).unwrap().clone();
         crate::health::set_enabled(&config, "gpt", true).unwrap();
-        assert!(!crate::rules::load(&config).is_aside("gpt"));
+        assert!(!crate::rules::load(&config).is_isolated("gpt"));
         set_model(&config, "gpt", CODEX);
         let guard = guard_full_at(&config, &gpt, 1.0);
         assert!(guard.health && guard.links.is_some() && guard.changed == Changed { shared: true, notebook: true }, "{guard:?}");
-        assert!(!crate::health::enabled(&config, "gpt") && crate::rules::load(&config).is_aside("gpt"));
+        assert!(!crate::health::enabled(&config, "gpt") && crate::rules::load(&config).is_isolated("gpt"));
         let stored = read(&config);
         let mut off = stored.outside["gpt"].off.clone();
         off.sort();
@@ -1023,7 +979,7 @@ mod tests {
         set_model(&config, "gpt", SPARK);
         let back = guard_full_at(&config, &gpt, 2.0);
         assert!(back.health && back.links.is_some(), "{back:?}");
-        assert!(crate::health::enabled(&config, "gpt") && !crate::rules::load(&config).is_aside("gpt"));
+        assert!(crate::health::enabled(&config, "gpt") && !crate::rules::load(&config).is_isolated("gpt"));
         assert!(enabled(&config, "gpt") && crate::notebook::enabled(&config, "gpt"));
     }
 
@@ -1061,7 +1017,7 @@ mod tests {
         set_model(&config, "gpt", SPARK);
         let back = guard_full_at(&config, &gpt, 2.0);
         assert!(!back.health && back.links.is_none(), "{back:?}");
-        assert!(!crate::health::enabled(&config, "gpt") && crate::rules::load(&config).is_aside("gpt"));
+        assert!(!crate::health::enabled(&config, "gpt") && crate::rules::load(&config).is_isolated("gpt"));
     }
 
     /// In doubt, it protects (review C1): a model the bridge cannot tell, for an agent it has never protected, is
@@ -1079,8 +1035,10 @@ mod tests {
         let shown = view(&config, &gpt).unwrap();
         assert_eq!(shown["outside"]["provider"], "unknown");
         assert!(shown["outside"]["label"].as_str().is_some_and(|l| !l.is_empty()));
-        // the person turns it on knowingly: still doubt, it stays on
+        // the person turns it on knowingly (« Ne plus isoler », 1.2: its links and its shared memory): still doubt, it
+        // stays on
         set(&config, "gpt", true).unwrap();
+        crate::rules::change(&config, |r| r.isolated.clear()).unwrap();
         assert_eq!(guard_at(&config, &gpt, 2.0), Changed::default());
         assert!(enabled(&config, "gpt"));
         // its model readable again, the person's own: what the bridge turned off comes back

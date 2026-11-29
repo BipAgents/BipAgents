@@ -113,14 +113,13 @@ async fn a_member_asks_the_family_agent_and_it_asks_the_creators_agent_the_links
     assert!(common::refused(&closed), "{closed}");
     assert!(runs_of(&fake, "vie").is_empty());
 
-    // Alex ticks Famille → Vie in « Qui peut écrire à qui »; the links screen knows Famille is the family's agent
-    let set = app.send_json("PUT", "/v1/agent-links", &h, &json!({"links": [{"from": "famille", "to": "vie"}]})).await;
-    assert_eq!(set.status, 200, "{}", set.text());
-    let page = app.get("/v1/agent-links", &h).await.json();
+    // Alex turns « Parle à tes agents » on (1.2); the rules' screen knows Famille is the family's agent
+    assert_eq!(common::set_links(&app, &h, &[("famille", "vie")]).await, 200);
+    let page = app.get("/v1/agent-rules", &h).await.json();
     let famille = page["agents"].as_array().unwrap().iter().find(|a| a["id"] == json!("famille")).unwrap().clone();
     assert_eq!(famille["family"], json!(true), "{page}");
     let vie = page["agents"].as_array().unwrap().iter().find(|a| a["id"] == json!("vie")).unwrap().clone();
-    assert!(vie.get("family").is_none(), "{vie}");
+    assert_eq!(vie["family"], json!(false), "{vie}");
     let listed = tool_names(&mcp(&app, "famille-token", "tools/list", json!({})).await);
     assert!(listed.iter().any(|n| n == asks), "{listed:?}");
 
@@ -164,7 +163,9 @@ async fn a_member_asks_the_family_agent_and_it_asks_the_creators_agent_the_links
     let pairs = app.get("/v1/agent-pairs?agent=vie", &h).await.json();
     assert_eq!(pairs["pairs"][0]["messages"], json!(2), "{pairs}");
 
-    // an agent the links don't allow: refused, the member told who can allow it, nothing sent
+    // an agent the rules don't allow (Coach isolated): refused, the member told who can allow it, nothing sent
+    let isolated = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "coach", "on": true})).await;
+    assert_eq!(isolated.status, 200, "{}", isolated.text());
     let refused =
         mcp(&app, "famille-token", "tools/call", json!({"name": asks, "arguments": {"target": "coach", "message": "Et toi ?"}}))
             .await;

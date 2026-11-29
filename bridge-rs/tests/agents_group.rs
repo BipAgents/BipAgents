@@ -734,26 +734,36 @@ fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
     items.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
 }
 
+/// Isolates `agents` (rules.rs « Isoler »), or nobody, then mounts what the rules now want.
+async fn isolate_then_sync(c: &bipbridge::config::Config, agents: &[&str], run: &Run) -> Vec<(String, String)> {
+    let wanted: Vec<String> = agents.iter().map(|a| a.to_string()).collect();
+    bipbridge::rules::change(c, |r| r.isolated = wanted).unwrap();
+    shares::sync(c, run).await.unwrap()
+}
+
+fn has(volumes: &Value, mount: &str) -> bool {
+    volumes.as_array().unwrap().iter().any(|v| v == mount)
+}
+
 #[tokio::test]
-async fn an_agent_reads_what_another_shares_and_nothing_else() {
+async fn your_agents_read_what_the_others_share_and_nothing_once_isolated() {
     let dir = tempfile::tempdir().unwrap();
     let (config, hub) = shares_setup(dir.path());
     let c = config.get();
     let (run, commands) = recorder();
     let root = dir.path().join("data/shares");
-    shares::apply(&c, &pairs(&[("vie", "wellness")]), &run).await.unwrap();
-    // Wellness writes in /partage; Vie reads it, read-only; the person's own mount is kept.
-    assert_eq!(volumes_set(&commands, "wellness"), json!([format!("{}/wellness:/partage:z", s(&root))]));
-    assert_eq!(
-        volumes_set(&commands, "vie"),
-        json!(["/home/x/photos:/photos:ro", format!("{}/wellness:/lecture/wellness:ro,z", s(&root))])
-    );
+    // 1.2: the person's agents read each other's shared folders by default (Budget has no sandbox: out)
+    assert_eq!(isolate_then_sync(&c, &[], &run).await, pairs(&[("vie", "wellness"), ("wellness", "vie")]));
+    // each writes in /partage, reads the other's read-only; the person's own mount is kept
+    let vie = volumes_set(&commands, "vie");
+    assert!(has(&vie, "/home/x/photos:/photos:ro") && has(&vie, &format!("{}/wellness:/lecture/wellness:ro,z", s(&root))), "{vie}");
+    let wellness = volumes_set(&commands, "wellness");
+    assert!(has(&wellness, &format!("{}/wellness:/partage:z", s(&root))) && has(&wellness, &format!("{}/vie:/lecture/vie:ro,z", s(&root))), "{wellness}");
     assert!(root.join("wellness").is_dir() && mode(&root.join("wellness")) == 0o777);
     assert!(hub.join("profiles/vie/skills/shared-data/SKILL.md").exists());
-    assert_eq!(shares::load(&c), pairs(&[("vie", "wellness")]));
-    // Taken back: the mounts go, the person's stays.
+    // Wellness isolated: the mounts go, the person's stays
     commands.lock().unwrap().clear();
-    shares::apply(&c, &[], &run).await.unwrap();
+    assert!(isolate_then_sync(&c, &["wellness"], &run).await.is_empty());
     assert_eq!(volumes_set(&commands, "vie"), json!(["/home/x/photos:/photos:ro"]));
     assert_eq!(volumes_set(&commands, "wellness"), json!([]));
     assert!(!hub.join("profiles/vie/skills/shared-data").exists());
@@ -764,13 +774,8 @@ async fn only_agents_in_a_sandbox_take_part() {
     let dir = tempfile::tempdir().unwrap();
     let (config, _) = shares_setup(dir.path());
     let c = config.get();
-    let (run, commands) = recorder();
     assert_eq!(shares::why_not(&c, c.agent(Some("budget")).unwrap()).as_deref(), Some("no_sandbox"));
-    for wanted in [pairs(&[("budget", "wellness")]), pairs(&[("vie", "vie")])] {
-        let err = shares::apply(&c, &wanted, &run).await.unwrap_err();
-        assert!(err.downcast_ref::<shares::InvalidShare>().is_some());
-    }
-    assert!(commands.lock().unwrap().is_empty() && shares::load(&c).is_empty());
+    assert!(!shares::load(&c).iter().any(|(r, s)| r == "budget" || s == "budget"), "{:?}", shares::load(&c));
 }
 
 #[tokio::test]
@@ -778,7 +783,7 @@ async fn deleting_an_agent_stops_the_others_reading_it() {
     let dir = tempfile::tempdir().unwrap();
     let (config, _) = shares_setup(dir.path());
     let (run, commands) = recorder();
-    shares::apply(&config.get(), &pairs(&[("vie", "wellness")]), &run).await.unwrap();
+    isolate_then_sync(&config.get(), &[], &run).await;
     config.remove_agent("wellness");
     commands.lock().unwrap().clear();
     shares::forget(&config.get(), "wellness", &run).await.unwrap();
@@ -787,19 +792,11 @@ async fn deleting_an_agent_stops_the_others_reading_it() {
 }
 
 #[tokio::test]
-async fn shares_routes() {
+async fn the_older_apps_shares_route_is_gone() {
     let dir = tempfile::tempdir().unwrap();
     let app = TestApp::new(common::config(dir.path(), &Urls::default()));
     let (k, v) = auth();
-    let listing = app.get("/v1/agent-shares", &[(k, &v)]).await.json();
-    assert_eq!(
-        listing,
-        json!({"agents": [{"id": "wellness", "name": "Wellness", "why_not": "not_managed", "external": false}], "reads": []})
-    );
-    let bad = app
-        .send_json("PUT", "/v1/agent-shares", &[(k, &v)], &json!({"reads": [{"reader": "wellness", "source": "x"}]}))
-        .await;
-    assert_eq!(bad.status, 400);
+    assert_eq!(app.get("/v1/agent-shares", &[(k, &v)]).await.status, 404);
 }
 
 #[tokio::test]
@@ -814,23 +811,26 @@ async fn an_agent_set_up_by_hand_mounts_its_folders_itself() {
     let c = config.get();
     let (run, commands) = recorder();
     assert_eq!(shares::why_not(&c, &vie), None);
-    shares::apply(&c, &pairs(&[("vie", "wellness")]), &run).await.unwrap();
+    isolate_then_sync(&c, &[], &run).await;
     let root = dir.path().join("data/shares");
     // and its outbox, for send_files_to_agent (agent_files.rs)
-    assert_eq!(
-        shares::mounts(&c, "vie", None),
-        [
-            format!("{}/wellness:/lecture/wellness:ro,z", s(&root)),
-            format!("{}/envoi/vie:/envoi:z", s(&dir.path().join("data")))
-        ]
-    );
-    assert_eq!(shares::mounts(&c, "wellness", None), [format!("{}/wellness:/partage:z", s(&root))]);
+    let mut mounts = shares::mounts(&c, "vie", None);
+    mounts.sort();
+    let mut wanted = vec![
+        format!("{}/vie:/partage:z", s(&root)),
+        format!("{}/wellness:/lecture/wellness:ro,z", s(&root)),
+        format!("{}/envoi/vie:/envoi:z", s(&dir.path().join("data"))),
+    ];
+    wanted.sort();
+    assert_eq!(mounts, wanted);
+    let wellness = shares::mounts(&c, "wellness", None);
+    assert!(wellness.contains(&format!("{}/wellness:/partage:z", s(&root))), "{wellness:?}");
     assert!(root.join("wellness").is_dir());
     let restart = (strs(&["sh", "-c", "restart-when-idle vie"]), BTreeMap::new());
     assert!(commands.lock().unwrap().contains(&restart));
     assert!(!args(&commands).iter().any(|a| a[1..3] == strs(&["-p", "vie"]))); // nothing written in its config
     commands.lock().unwrap().clear();
-    shares::apply(&c, &pairs(&[("vie", "wellness")]), &run).await.unwrap(); // unchanged: not restarted
+    shares::sync(&c, &run).await.unwrap(); // unchanged: not restarted
     assert!(!commands.lock().unwrap().contains(&restart));
 }
 
@@ -982,10 +982,8 @@ fn bot_mode_is_off_even_towards_another_household() {
     let kept: Value = serde_json::from_str(&std::fs::read_to_string(&p.links_path).unwrap()).unwrap();
     assert_eq!((kept["tokens"].clone(), kept["links"].clone()), (json!({}), frozen));
     // Your agents write to Léa's Cuisine and she agrees: still no Bot Mode (the bridge's message_agent goes there)
-    let both = pairs(&[("budget", "jardin"), ("jardin", "cuisine__lea")]);
-    let result = peers::apply(&p.config, &p.links, &both, Some(&households)).unwrap();
-    assert_eq!((result["manual"].clone(), result["changed"].clone()), (json!({}), json!(["lea"])));
     rules::change(&p.config, |r| {
+        r.households.entry("lea".into()).or_default().out = rules::Rule::only(["cuisine"]);
         rules::heard(r, "lea", &rules::Wire { from_you: rules::Rule::only(["cuisine"]), ..Default::default() });
     })
     .unwrap();
@@ -994,8 +992,6 @@ fn bot_mode_is_off_even_towards_another_household() {
     assert!(rules::allows(&p.config, "maison", "cuisine__lea"));
     let contacts = std::fs::read_to_string(p.hub.join("profiles/maison/skills/agent-contacts/SKILL.md")).unwrap();
     assert!(contacts.contains("`bip/cuisine__lea`: cuisine, an agent of Léa's household"), "{contacts}");
-    let err = peers::apply(&p.config, &p.links, &pairs(&[("budget", "budget")]), None).unwrap_err();
-    assert!(err.downcast_ref::<peers::InvalidLink>().is_some());
 }
 
 #[test]
@@ -1015,8 +1011,8 @@ fn at_start_a_place_loses_bot_mode_between_its_own_agents() {
     peers::drop_bot_mode(&p.config, &p.links);
     assert!(!marked(&budget) && env_token(&p.hub.join(".env")).is_none());
     assert!(!std::fs::read_to_string(p.hub.join("config.yaml")).unwrap().contains("bip"));
-    // that file is not the data folder's: no pairs there, several agents: nothing allowed (review 1, B2)
-    assert!(!rules::allows(&p.config, "budget", "maison"));
+    // that file is not the data folder's: no rules before, a new account's (1.2: the person's agents open)
+    assert!(rules::allows(&p.config, "budget", "maison"));
 }
 
 #[tokio::test]
@@ -1027,22 +1023,23 @@ async fn the_bot_modes_doors_are_gone() {
         assert_eq!(app.get(path, &[("authorization", "Bearer x")]).await.status, 404, "{path}");
     }
     let (k, v) = auth();
-    assert_eq!(
-        app.get("/v1/agent-links", &[(k, &v)]).await.json()["agents"][0],
-        json!({"id": "wellness", "name": "Wellness", "managed": false})
-    );
+    assert_eq!(app.get("/v1/agent-links", &[(k, &v)]).await.status, 404, "gone with 1.2: GET /v1/agent-rules");
 }
 
 #[test]
 fn each_sender_learns_whom_it_may_write_to() {
     let dir = tempfile::tempdir().unwrap();
     let p = peers_setup(dir.path());
-    peers::apply(&p.config, &p.links, &pairs(&[("budget", "jardin"), ("budget", "maison")]), None).unwrap();
+    // 1.2: the person's agents write to each other by default
+    peers::refresh(&p.config, &p.links, None).unwrap();
     let contacts = std::fs::read_to_string(p.hub.join("profiles/budget/skills/agent-contacts/SKILL.md")).unwrap();
     assert!(contacts.contains("`bip/jardin`: Jardin") && contacts.contains("`bip/maison`: Maison"));
-    assert!(!p.space.join("profiles/jardin/skills/agent-contacts").exists()); // writes to nobody
-    peers::apply(&p.config, &p.links, &[], None).unwrap();
+    // Budget isolated: it writes to nobody, nobody lists it
+    rules::change(&p.config, |r| r.isolated = vec!["budget".into()]).unwrap();
+    peers::refresh(&p.config, &p.links, None).unwrap();
     assert!(!p.hub.join("profiles/budget/skills/agent-contacts/SKILL.md").exists());
+    let contacts = std::fs::read_to_string(p.hub.join("profiles/maison/skills/agent-contacts/SKILL.md")).unwrap();
+    assert!(!contacts.contains("bip/budget"), "{contacts}");
 }
 
 /// Alex 21/11: the family's agent (« Budget » here) said « mon carnet de contacts indique que je peux écrire à Vie,
@@ -1057,10 +1054,14 @@ fn the_familys_agent_learns_only_this_places_agents_it_may_ask() {
     let data = std::path::PathBuf::from(p.config.data_dir());
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(data.join("family-agent.json"), r#"{"agent": "budget", "agents": ["budget"]}"#).unwrap();
-    let wanted = pairs(&[("budget", "maison"), ("budget", "cuisine__lea"), ("maison", "cuisine__lea")]);
-    peers::apply(&p.config, &p.links, &wanted, Some(&households)).unwrap();
-    // the family's agent → Léa's agent: not kept (rules.rs: its « Peut demander à » is this place's agents); Maison's
-    // way to Léa's Cuisine is (it works once Léa agrees)
+    // « Parle à tes agents » on, and Maison's way to Léa's Cuisine (it works once Léa agrees)
+    rules::change(&p.config, |r| {
+        r.family_talks = true;
+        r.households.entry("lea".into()).or_default().out = rules::Rule::only(["cuisine"]);
+    })
+    .unwrap();
+    peers::refresh(&p.config, &p.links, Some(&households)).unwrap();
+    // the family's agent → Léa's agent: never (rules.rs: « Parle à tes agents » is this place's agents)
     assert!(rules::allows(&p.config, "budget", "maison") && !rules::allows(&p.config, "budget", "cuisine__lea"));
     assert_eq!(rules::load(&p.config).households["lea"].out, rules::Rule::only(["cuisine"]));
     assert!(!marked(&p.hub.join("profiles/budget")) && !marked(&p.hub.join("profiles/maison")), "no Bot Mode at all");

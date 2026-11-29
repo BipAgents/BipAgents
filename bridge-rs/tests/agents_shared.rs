@@ -216,7 +216,8 @@ async fn a_relative_reads_a_shared_agent_and_never_writes_to_it() {
         view["households"],
         json!([{"id": "marie", "name": "Marie", "shared": false, "history": null, "since": null}])
     );
-    assert_eq!(view["warning"], json!({"private_tools": ["notebook"], "confirm": true}));
+    // (1.2: the person's agents write to each other by default, so it may pass files on: said too)
+    assert_eq!(view["warning"], json!({"private_tools": ["notebook", "files"], "confirm": true}));
     let bad = a.send_json("PUT", "/v1/agents/cuisine/shares", &h, &json!({"households": ["paul"]})).await;
     assert_eq!(bad.status, 400);
     let health = dir.path().join("a").join("health");

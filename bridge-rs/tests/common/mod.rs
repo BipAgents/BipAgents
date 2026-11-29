@@ -253,3 +253,40 @@ pub async fn answer_card(app: &TestApp, prefix: &str, choice: &str) -> Value {
     }
     panic!("no card {prefix}…");
 }
+
+/// What an older app's `PUT /v1/agent-links {links}` (gone with 1.2) asked, said through the rules' own routes: each
+/// linked household's two ways (`only` the agents the pairs name, `none` when none), and « Parle à tes agents » on
+/// when the family's agent is in a pair. A pair between this place's own agents asks nothing: they write to each
+/// other by default (rules.rs, 1.2). The status of the last call that failed, else 200.
+pub async fn set_links(app: &TestApp, h: &[(&str, &str)], links: &[(&str, &str)]) -> u16 {
+    let screen = app.get("/v1/agent-rules", h).await.json();
+    let ids = |key: &str| -> Vec<String> {
+        screen[key].as_array().into_iter().flatten().filter_map(|x| x["id"].as_str().map(str::to_string)).collect()
+    };
+    let mut status = 200;
+    for household in ids("households") {
+        let tail = format!("__{household}");
+        let out: Vec<&str> = links.iter().filter_map(|(_, to)| to.strip_suffix(tail.as_str())).collect();
+        let into: Vec<&str> = links.iter().filter(|(from, _)| from.ends_with(tail.as_str())).map(|(_, to)| *to).collect();
+        for (way, agents) in [("out", out), ("in", into)] {
+            let body = if agents.is_empty() {
+                serde_json::json!({"way": way, "mode": "none"})
+            } else {
+                serde_json::json!({"way": way, "mode": "only", "agents": agents})
+            };
+            let answer = app.send_json("PUT", &format!("/v1/agent-rules/households/{household}"), h, &body).await;
+            if answer.status != 200 {
+                status = answer.status.as_u16();
+            }
+        }
+    }
+    let family = ids("family");
+    if !family.is_empty() {
+        let on = links.iter().any(|(from, _)| family.iter().any(|f| f == from));
+        let answer = app.send_json("PUT", "/v1/agent-rules/family", h, &serde_json::json!({"on": on})).await;
+        if answer.status != 200 {
+            status = answer.status.as_u16();
+        }
+    }
+    status
+}

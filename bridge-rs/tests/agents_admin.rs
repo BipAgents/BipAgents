@@ -1010,7 +1010,7 @@ async fn routes_for_settings_thinking_and_model() {
             "skills",
             "browser",
             "health",
-            "weather",
+            "base",
             "notebook",
             "guide",
             "notify",
@@ -1018,15 +1018,18 @@ async fn routes_for_settings_thinking_and_model() {
             "model_choice",
             "group",
             "proactive",
-            "shared_memory"
+            "isolation"
         ]
     );
+    // « le socle » (tool_access.rs): always there, the apps no longer list them
+    assert_eq!(got.json()["base"], json!(["web", "weather", "memory", "notebook", "cronjob", "file", "archives"]));
     assert_eq!(got.json()["notify"], json!({"on": true}));
     // « Initiative » (agent_proactive.rs): basic until the person changes it; its model not benched yet
     assert_eq!(got.json()["proactive"], json!({"level": "basic", "smart_ok": false}));
-    // « Mémoire partagée » (agent_shared_memory.rs): on, its model the person's own (a host of the local network)
-    assert_eq!(got.json()["shared_memory"]["on"], json!(true));
-    assert_eq!(got.json()["shared_memory"]["outside"], Value::Null);
+    // « Isoler » (1.2, rules.rs; with « Mémoire partagée »): not isolated, its model the person's own (a host of the
+    // local network)
+    assert_eq!(got.json()["isolation"]["on"], json!(false));
+    assert_eq!(got.json()["isolation"]["outside"], Value::Null);
     assert_eq!(got.json()["answer_style"], json!({"style": "short", "custom": "", "custom_max": 300}));
     assert_eq!(got.json()["soul"], "Tu es Wellness.");
     assert_eq!(got.json()["language"], "fr");
@@ -1052,13 +1055,11 @@ async fn routes_for_settings_thinking_and_model() {
     assert!(soul.contains(souls::HEALTH_RULE) && soul.contains("write in French"));
     hand_soul(&folder, souls::with_language("Tu es Wellness.\n", Some("fr")));
     bipbridge::health::set_enabled(&config, "wellness", false).unwrap();
-    // « Météo »: the weather tool, nothing in its personality.
-    assert_eq!(got.json()["weather"], json!({"on": false}));
-    let on = app.send_json("PATCH", "/v1/agents/wellness/settings", &h, &json!({"weather": true})).await.json();
-    assert_eq!(on["weather"], json!({"on": true}));
+    // « Météo »: one of « le socle » (1.2), always there, no switch any more
+    assert!(got.json().get("weather").is_none());
     assert!(bipbridge::weather::enabled(&config, "wellness"));
-    let off = app.send_json("PATCH", "/v1/agents/wellness/settings", &h, &json!({"weather": false})).await.json();
-    assert_eq!(off["weather"], json!({"on": false}));
+    let off = app.send_json("PATCH", "/v1/agents/wellness/settings", &h, &json!({"weather": false})).await;
+    assert_eq!(off.status, 400, "{}", off.text());
     let off = json!({"health_categories": ["activity"]});
     let off = app.send_json("PATCH", "/v1/agents/wellness/settings", &h, &off).await;
     assert_eq!(off.status, 400, "{}", off.text()); // its switch off: nothing to choose
@@ -1087,10 +1088,12 @@ async fn routes_for_settings_thinking_and_model() {
     assert_eq!(app.send_json("PUT", "/v1/agents/wellness/language", &h, &json!({"lang": "e"})).await.status, 422);
     let catalog = app.get("/v1/tool-catalog", &h).await.json();
     assert!(!catalog["services"].as_array().unwrap().is_empty());
-    let shares = app.get("/v1/agent-shares", &h).await.json();
-    assert_eq!(shares["agents"][0]["id"], "wellness");
-    let links = app.get("/v1/agent-links", &h).await.json();
-    assert_eq!(links, json!({"agents": [{"id": "wellness", "name": "Wellness", "managed": true}], "links": []}));
+    // the older apps' « Qui peut écrire à qui » and « Qui peut lire quoi » are gone with 1.2 (rules.rs: « Isoler »)
+    assert_eq!(app.get("/v1/agent-shares", &h).await.status, 404);
+    assert_eq!(app.get("/v1/agent-links", &h).await.status, 404);
+    let rules = app.get("/v1/agent-rules", &h).await.json();
+    assert_eq!(rules["agents"][0]["id"], "wellness");
+    assert_eq!(rules["isolated"], json!([]));
     assert_eq!(app.request("DELETE", "/v1/agents/claim", &h, None).await.status, 404);
 }
 

@@ -1952,7 +1952,6 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::agent_groups::router())
         .merge(crate::agent_notify::router())
         .merge(crate::agent_proactive::router())
-        .merge(crate::agent_shared_memory::router())
         .merge(crate::offer_ideas::router())
         .merge(crate::msg_queue::router())
         .merge(crate::threads::router())

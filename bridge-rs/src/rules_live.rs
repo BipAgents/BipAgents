@@ -1,18 +1,18 @@
 //! The rules of « Entre tes agents » (rules.rs) at work: the apps' screen and its small changes, what two linked
-//! households tell each other of their rules, the card a proposal makes in the other person's Boîte, and what follows
-//! a change (Bot Mode, the contacts, the tools, the shared folders' mounts).
+//! households tell each other of their rules, the card a proposal makes for the other person, and what follows a
+//! change (the contacts, the tools, the shared folders' mounts, the shared memory).
 //!
-//! The apps (piste A, Alex 21/11), under /v1 with the bridge key; each change answers with the whole screen:
+//! The apps (1.2, « juste "Isoler" », Alex 28/11), under /v1 with the bridge key; each change answers with the whole
+//! screen:
 //!
 //!     GET  /v1/agent-rules                          the screen: rules, agents, households both ways, what works
-//!     PUT  /v1/agent-rules/write                    {mode: none|some|all}        « Tes agents peuvent s'écrire »
-//!     PUT  /v1/agent-rules/read                     {mode: none|some|all}        « …lisent les dossiers partagés »
-//!     PUT  /v1/agent-rules/pairs                    {from, to, on}               a « lien à part » (under some)
-//!     PUT  /v1/agent-rules/reads                    {reader, source, on}         an explicit read (under some)
-//!     PUT  /v1/agent-rules/aside                    {agent, on}                  « À l'écart »
-//!     PUT  /v1/agent-rules/family/{agent}           {target, on} | {targets}     « Peut demander à »
+//!     PUT  /v1/agent-rules/isolated                 {agent, on}                  « Isoler » (and its shared memory)
+//!     PUT  /v1/agent-rules/family                   {on}                         « Parle à tes agents »
 //!     PUT  /v1/agent-rules/households/{id}          {way: in|out, mode: none|all|only, agents?}
 //!     POST /v1/agent-rules/households/{id}/answer   {way, accept}                « D'accord » / « Non merci »
+//!
+//! Gone with 1.2 (apps 1.0 and 1.1): `PUT /v1/agent-rules/{write,read,pairs,reads,aside}`, `PUT /v1/agent-rules/
+//! family/{agent}`, and the older `GET|PUT /v1/agent-links`, `GET|PUT /v1/agent-shares`.
 //!
 //! Between households (their key; `{rules: Wire, sig}`, `sig` the link's own key's HMAC when the link has one):
 //!
@@ -39,7 +39,7 @@ use serde_json::{json, Value};
 use crate::agents_admin::Run;
 use crate::app::AppState;
 use crate::config::Config;
-use crate::rules::{self, Mode, Rule, Rules, Scope, Way, Wire, World};
+use crate::rules::{self, Rule, Rules, Scope, Way, Wire, World};
 use crate::web::{self, ApiResult, HttpError, JsonObject};
 use crate::{py, Dict};
 
@@ -503,7 +503,9 @@ fn pairs_json(pairs: &[(String, String)], a: &str, b: &str) -> Vec<Value> {
     pairs.iter().map(|(x, y)| json!({a: x, b: y})).collect()
 }
 
-/// The whole screen (`refresh`: their agents and their side asked first).
+/// The whole screen (`refresh`: their agents and their side asked first). Each agent: `isolated` (« Isoler »),
+/// `apart` (other people talk to it: the family's, a project agent, one shared with a relative or another household
+/// writes to; no « Isoler » for it), `health` (never read nor written by another agent).
 pub async fn screen(state: &AppState, refresh: bool) -> Value {
     if refresh {
         refresh_households(state).await;
@@ -515,9 +517,13 @@ pub async fn screen(state: &AppState, refresh: bool) -> Value {
         .agents
         .values()
         .map(|a| {
+            let seen = world.agent(&a.name);
+            let apart = seen.is_some_and(|x| !rules::in_circle(&world, &Rules { isolated: Vec::new(), ..current.clone() }, x));
             json!({"id": a.name, "name": a.display_name, "color": a.color,
-                   "family": world.agent(&a.name).is_some_and(|x| x.family),
-                   "project": world.agent(&a.name).is_some_and(|x| x.project), "aside": current.is_aside(&a.name),
+                   "family": seen.is_some_and(|x| x.family),
+                   "project": seen.is_some_and(|x| x.project),
+                   "isolated": current.is_isolated(&a.name), "apart": apart,
+                   "health": seen.is_some_and(|x| x.health),
                    "why_not": crate::shares::why_not(&config, a),
                    "managed": crate::peers::managed_home(&config, a).is_some()})
         })
@@ -526,7 +532,7 @@ pub async fn screen(state: &AppState, refresh: bool) -> Value {
         .agents
         .iter()
         .filter(|a| a.family)
-        .map(|a| json!({"id": a.id, "name": shown_of(&config, &a.id), "targets": current.family.get(&a.id).cloned().unwrap_or_default()}))
+        .map(|a| json!({"id": a.id, "name": shown_of(&config, &a.id)}))
         .collect();
     let households: Vec<Value> = state
         .households
@@ -544,12 +550,11 @@ pub async fn screen(state: &AppState, refresh: bool) -> Value {
         })
         .collect();
     json!({
-        "write": current.write, "pairs": pairs_json(&current.pairs, "from", "to"),
-        "read": current.read, "reads": pairs_json(&current.reads, "reader", "source"),
-        "aside": current.aside, "family": family, "agents": agents, "households": households,
+        "version": rules::VERSION,
+        "isolated": current.isolated, "family_talks": current.family_talks,
+        "family": family, "agents": agents, "households": households,
         "effective": {"links": pairs_json(&rules::effective_links(&world, &current), "from", "to"),
                       "reads": pairs_json(&rules::effective_reads(&world, &current), "reader", "source")},
-        "default": {"write": rules::DEFAULT_WRITE, "read": rules::DEFAULT_READ},
     })
 }
 
@@ -584,123 +589,62 @@ async fn changed(
     Ok(web::ok(screen(state, false).await))
 }
 
-async fn set_write(State(state): State<AppState>, JsonObject(body): JsonObject) -> ApiResult<Response> {
-    let mode = Mode::parse(&text(&body, "mode")).ok_or_else(|| HttpError::new(400, "mode: none, some or all"))?;
-    changed(&state, Vec::new(), |r| r.write = mode).await
-}
-
-async fn set_read(State(state): State<AppState>, JsonObject(body): JsonObject) -> ApiResult<Response> {
-    let mode = Mode::parse(&text(&body, "mode")).ok_or_else(|| HttpError::new(400, "mode: none, some or all"))?;
-    changed(&state, Vec::new(), |r| r.read = mode).await
-}
-
-async fn set_pair(State(state): State<AppState>, JsonObject(body): JsonObject) -> ApiResult<Response> {
-    let (from, to, on) = (text(&body, "from"), text(&body, "to"), flag(&body, "on")?);
-    let world = World::of(&state.config(), false);
-    let (a, _) = (own_agent(&world, &from)?, own_agent(&world, &to)?);
-    if from == to {
-        return Err(HttpError::new(400, "an agent and itself"));
-    }
-    if a.family {
-        return Err(HttpError::new(400, "the family's agent: PUT /v1/agent-rules/family/{agent}"));
-    }
-    changed(&state, Vec::new(), |r| {
-        r.pairs.retain(|(x, y)| !(*x == from && *y == to));
-        if on {
-            r.pairs.push((from, to));
-        }
-    })
-    .await
-}
-
-async fn set_read_pair(State(state): State<AppState>, JsonObject(body): JsonObject) -> ApiResult<Response> {
-    let (reader, source, on) = (text(&body, "reader"), text(&body, "source"), flag(&body, "on")?);
+/// « Isoler » for `agent`, from the app: its links (rules.rs) and its shared memory (agent_shared_memory.rs) at once;
+/// the person's own choice from now on (an outside model's default no longer brings it back). Then what follows: the
+/// households told (their `all` leaves it out), the contacts, the tools, the mounts, the shared memory's circle and
+/// its conversations' prompts. Errors: 400 unknown agent, 409 an agent other people talk to (it is apart already).
+pub async fn isolate(state: &AppState, agent: &str, on: bool) -> ApiResult<()> {
     let config = state.config();
-    let world = World::of(&config, true);
-    if reader == source {
-        return Err(HttpError::new(400, "an agent always reads its own files"));
+    let world = World::of(&config, false);
+    let seen = own_agent(&world, agent)?;
+    let current = rules::load(&config);
+    if !current.is_isolated(agent) && !rules::in_circle(&world, &current, seen) {
+        return Err(HttpError::json(409, json!({"code": crate::agent_shared_memory::OTHERS_FACING})));
     }
-    for id in [&reader, &source] {
-        let agent = own_agent(&world, id)?;
-        if on && !agent.can_share {
-            let why = config.agent(Some(id.as_str())).and_then(|a| crate::shares::why_not(&config, a)).unwrap_or_default();
-            return Err(HttpError::new(400, format!("{id}: {why}")));
-        }
+    // the outside model's defaults first: a model changed a moment ago never makes the person's choice undone later
+    if let Some(found) = config.agent(Some(agent)).cloned() {
+        crate::agent_shared_memory::guard_and_follow(config.clone(), &found).await;
     }
-    if on && own_agent(&world, &reader)?.family {
-        return Err(HttpError::new(400, "the family's agent reads no one's folder"));
-    }
-    changed(&state, Vec::new(), |r| {
-        r.reads.retain(|(x, y)| !(*x == reader && *y == source));
-        if on {
-            r.reads.push((reader, source));
-        }
-    })
-    .await
-}
-
-async fn set_aside(State(state): State<AppState>, JsonObject(body): JsonObject) -> ApiResult<Response> {
-    let (agent, on) = (text(&body, "agent"), flag(&body, "on")?);
-    let world = World::of(&state.config(), false);
-    own_agent(&world, &agent)?;
-    // the person's own choice from now on (an outside model's default no longer brings it back: agent_shared_memory.rs)
-    crate::agent_shared_memory::person_set(&state.config(), &agent, crate::agent_shared_memory::LINKS);
-    // what the households are told changes (rules.rs `Wire`: yours left out of `all`)
+    let shared_memory = crate::agent_shared_memory::has_setting(&config, agent);
+    crate::agent_shared_memory::person_set(&config, agent, crate::agent_shared_memory::LINKS);
     let told: Vec<String> = world.linked.iter().cloned().collect();
     let now = py::time_time();
-    changed(&state, told, |r| {
-        r.aside.retain(|a| *a != agent);
-        if on {
-            r.aside.push(agent);
-        }
-        for h in r.households.values_mut() {
-            h.changed = now;
-        }
-    })
-    .await
+    let (before, after) = {
+        let _guard = crate::agents_admin::LOCK.lock().await;
+        let name = agent.to_string();
+        rules::change(&config, |r| {
+            r.isolated.retain(|a| *a != name);
+            if on {
+                r.isolated.push(name);
+            }
+            for h in r.households.values_mut() {
+                h.changed = now;
+            }
+        })?
+    };
+    let memory_changed =
+        shared_memory && crate::agent_shared_memory::set(&config, agent, !on).map_err(anyhow::Error::from)?;
+    if before != after {
+        tracing::info!(agent, isolated = on, "agent rules: « Isoler »");
+        follow(state, &told).await;
+    }
+    if memory_changed {
+        crate::agent_shared_memory::after_change(state.config(), agent, false).await;
+        crate::agent_shared_memory::fresh_sessions(state).await; // isolated: its conversations go on in a new session
+    }
+    Ok(())
 }
 
-async fn set_family(
-    State(state): State<AppState>,
-    UrlPath(agent): UrlPath<String>,
-    JsonObject(body): JsonObject,
-) -> ApiResult<Response> {
-    let agent = agent.trim().to_lowercase();
-    let world = World::of(&state.config(), false);
-    if !own_agent(&world, &agent)?.family {
-        return Err(HttpError::new(400, format!("{agent} is not the family's agent")));
-    }
-    let wanted: Option<Vec<String>> = match body.get("targets") {
-        Some(Value::Array(items)) => Some(items.iter().map(|v| py::py_str(v).trim().to_lowercase()).collect()),
-        Some(_) => return Err(HttpError::new(400, "targets: a list of agents")),
-        None => None,
-    };
-    let one = match &wanted {
-        Some(_) => None,
-        None => Some((text(&body, "target"), flag(&body, "on")?)),
-    };
-    for target in wanted.iter().flatten().chain(one.iter().map(|(t, _)| t)) {
-        if own_agent(&world, target)?.family {
-            return Err(HttpError::new(400, "the family's agent asks your own agents only"));
-        }
-    }
-    changed(&state, Vec::new(), |r| {
-        let targets = r.family.entry(agent.clone()).or_default();
-        match (wanted, one) {
-            (Some(all), _) => *targets = all,
-            (None, Some((target, on))) => {
-                targets.retain(|t| *t != target);
-                if on {
-                    targets.push(target);
-                }
-            }
-            (None, None) => {}
-        }
-        if r.family.get(&agent).is_some_and(Vec::is_empty) {
-            r.family.remove(&agent);
-        }
-    })
-    .await
+async fn set_isolated(State(state): State<AppState>, JsonObject(body): JsonObject) -> ApiResult<Response> {
+    let (agent, on) = (text(&body, "agent"), flag(&body, "on")?);
+    isolate(&state, &agent, on).await?;
+    Ok(web::ok(screen(&state, false).await))
+}
+
+/// « Parle à tes agents »: the family's agent may ask this person's own agents (rules.rs `family_talks`).
+async fn set_family_talks(State(state): State<AppState>, JsonObject(body): JsonObject) -> ApiResult<Response> {
+    let on = flag(&body, "on")?;
+    changed(&state, Vec::new(), |r| r.family_talks = on).await
 }
 
 /// The rule asked for one way with a household, checked: under `only`, your own agents (way in), or ids of theirs
@@ -772,12 +716,8 @@ async fn answer_household(
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/agent-rules", get(get_screen))
-        .route("/agent-rules/write", put(set_write))
-        .route("/agent-rules/read", put(set_read))
-        .route("/agent-rules/pairs", put(set_pair))
-        .route("/agent-rules/reads", put(set_read_pair))
-        .route("/agent-rules/aside", put(set_aside))
-        .route("/agent-rules/family/{agent}", put(set_family))
+        .route("/agent-rules/isolated", put(set_isolated))
+        .route("/agent-rules/family", put(set_family_talks))
         .route("/agent-rules/households/{id}", put(set_household))
         .route("/agent-rules/households/{id}/answer", post(answer_household))
 }

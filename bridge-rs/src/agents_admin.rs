@@ -2429,13 +2429,14 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
 }
 
 /// « Initiative » (agent_proactive.rs) in `settings`, except for an agent other people talk to (no such setting); and
-/// « Mémoire partagée » (agent_shared_memory.rs), for an agent of the person's own that this bridge runs.
+/// « Isoler » (`isolation`, agent_shared_memory.rs `view`), for an agent of the person's own.
 fn with_proactive(config: &Config, agent: &AgentConfig, mut settings: Value) -> Value {
     if let (Some(proactive), Value::Object(map)) = (crate::agent_proactive::view(config, agent), &mut settings) {
         map.insert("proactive".into(), proactive);
     }
-    if let (Some(shared), Value::Object(map)) = (crate::agent_shared_memory::view(config, agent), &mut settings) {
-        map.insert("shared_memory".into(), shared);
+    // (`isolated` is the sandbox's, an older key: « Isoler » is `isolation`)
+    if let (Some(isolation), Value::Object(map)) = (crate::agent_shared_memory::view(config, agent), &mut settings) {
+        map.insert("isolation".into(), isolation);
     }
     settings
 }
@@ -2793,31 +2794,6 @@ async fn request_json(request: Request) -> ApiResult<Value> {
     serde_json::from_slice(&bytes).map_err(|e| HttpError::from(anyhow::anyhow!("JSONDecodeError: {e}")))
 }
 
-/// `[(str(x.get(a, "")).lower(), str(x.get(b, "")).lower()) for x in body.get(list_key, []) if isinstance(x, dict)]`.
-fn pairs_of(body: &Value, list_key: &str, a: &str, b: &str) -> ApiResult<Vec<(String, String)>> {
-    let Value::Object(body) = body else {
-        return Err(HttpError::from(anyhow::anyhow!("AttributeError: object has no attribute 'get'")));
-    };
-    let items = match body.get(list_key) {
-        None => return Ok(Vec::new()),
-        Some(Value::Array(items)) => items,
-        Some(Value::String(_)) | Some(Value::Object(_)) => return Ok(Vec::new()),
-        Some(_) => return Err(HttpError::from(anyhow::anyhow!("TypeError: object is not iterable"))),
-    };
-    let text = |x: &Dict, k: &str| x.get(k).map(crate::py::py_str).unwrap_or_default().to_lowercase();
-    Ok(items.iter().filter_map(Value::as_object).map(|x| (text(x, a), text(x, b))).collect())
-}
-
-/// « Qui peut écrire à qui » for an older app: the pairs the rules give, your side of each household's way
-/// (rules.rs `own_side_pairs`).
-fn links_json(config: &Config) -> Vec<Value> {
-    let world = crate::rules::World::of(config, false);
-    crate::rules::own_side_pairs(&world, &crate::rules::load(config))
-        .into_iter()
-        .map(|(from, to)| json!({"from": from, "to": to}))
-        .collect()
-}
-
 fn created(config: &Config, agent: &AgentConfig) -> Value {
     json!({"id": agent.name, "name": agent.display_name, "url": agent.public_url,
            "group": crate::agent_groups::group_of(config, &agent.name)})
@@ -3030,137 +3006,6 @@ async fn patch_settings(
                               "answer_style": crate::answer_style::view(&agent)})))
         }
         Err(exc) => Err(exc.into()),
-    }
-}
-
-async fn agent_links(State(state): State<AppState>) -> ApiResult<Response> {
-    let config = state.config();
-    let mut agents: Vec<Value> = config
-        .agents
-        .values()
-        .map(|a| {
-            let mut agent = json!({"id": a.name, "name": a.display_name, "managed": crate::peers::managed_home(&config, a).is_some()});
-            // the family's agent (Alex 21/11): the apps say under its row that the whole family reads its answers, and
-            // offer it only this place's agents
-            if crate::family_agent::is_family(&config, &a.name) {
-                agent["family"] = json!(true);
-            }
-            agent
-        })
-        .collect();
-    // The agents of the linked households, as their bridges list them (a household that does not answer is
-    // left out for now; its links stay).
-    for household in state.households.public() {
-        let id = household.get("id").map(crate::py::py_str).unwrap_or_default();
-        let hname = household.get("name").map(crate::py::py_str).unwrap_or_default();
-        let entry = state.households.get(&id).unwrap_or_default();
-        let url = crate::family_relay::reach_url(&entry);
-        let key_out = entry.get("key_out").map(crate::py::py_str).unwrap_or_default();
-        let listed: Vec<Value> = match crate::door_tls::household_client(&state.http, &entry)
-            .get(format!("{url}/family/agents"))
-            .timeout(Duration::from_secs(4))
-            .header("Authorization", format!("Bearer {key_out}"))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().as_u16() == 200 => {
-                match resp.bytes().await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
-                    Some(Value::Object(answer)) => match answer.get("agents") {
-                        Some(Value::Array(items)) => items.clone(),
-                        _ => Vec::new(),
-                    },
-                    _ => Vec::new(),
-                }
-            }
-            _ => Vec::new(),
-        };
-        let mut theirs = Vec::new();
-        for remote in listed {
-            let rid = remote.get("id").map(crate::py::py_str).unwrap_or_default();
-            let rname = remote.get("name").map(crate::py::py_str).unwrap_or_default();
-            agents.push(
-                json!({"id": format!("{rid}{}{id}", crate::peers::SEPARATOR), "name": format!("{rname} ({hname})"),
-                               "managed": false, "household": id}),
-            );
-            if !rid.is_empty() {
-                theirs.push((rid, rname));
-            }
-        }
-        if !theirs.is_empty() {
-            crate::rules::remember_agents(&config, &id, &theirs); // the rules' listings name them
-        }
-    }
-    Ok(web::ok(json!({"agents": agents, "links": links_json(&config)})))
-}
-
-async fn set_agent_links(State(state): State<AppState>, request: Request) -> ApiResult<Response> {
-    let body = request_json(request).await?;
-    let wanted = pairs_of(&body, "links", "from", "to")?;
-    let result = {
-        let _guard = LOCK.lock().await;
-        match crate::peers::apply(&state.config(), &state.links, &wanted, Some(&state.households)) {
-            Ok(result) => result,
-            Err(exc) => {
-                if let Some(e) = exc.downcast_ref::<crate::peers::InvalidLink>() {
-                    return Err(HttpError::new(400, e.0.clone()));
-                }
-                return Err(hermes_failed(exc, 502, "Hermes could not be set up"));
-            }
-        }
-    };
-    // Agents set up by hand need their token added by the administrator: say which, never the token itself.
-    let mut manual: Vec<String> = match result.get("manual") {
-        Some(Value::Object(m)) => m.keys().cloned().collect(),
-        Some(Value::Array(items)) => items.iter().map(crate::py::py_str).collect(),
-        _ => Vec::new(),
-    };
-    manual.sort();
-    let config = state.config();
-    // Who may write to whom decides who gets send_files_to_agent (agent_files.rs): their tools' list follows.
-    let run = default_run();
-    for agent in config.agents.values() {
-        give_tools(&config, agent, &run).await?;
-    }
-    // the households whose rules changed get our side (rules_live.rs)
-    let told: Vec<String> = result
-        .get("changed")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
-    crate::rules_live::tell_all(&state, &told).await;
-    Ok(web::ok(json!({"links": links_json(&config), "needs_setup": manual})))
-}
-
-/// Who may read what another agent shares (read-only), and which agents can take part.
-async fn agent_shares(State(state): State<AppState>) -> ApiResult<Response> {
-    let config = state.config();
-    let agents: Vec<Value> = config
-        .agents
-        .values()
-        .map(|a| json!({"id": a.name, "name": a.display_name, "why_not": crate::shares::why_not(&config, a), "external": a.shares == "external"}))
-        .collect();
-    let reads: Vec<Value> =
-        crate::shares::load(&config).into_iter().map(|(r, s)| json!({"reader": r, "source": s})).collect();
-    Ok(web::ok(json!({"agents": agents, "reads": reads})))
-}
-
-async fn set_agent_shares(State(state): State<AppState>, request: Request) -> ApiResult<Response> {
-    let body = request_json(request).await?;
-    let wanted = pairs_of(&body, "reads", "reader", "source")?;
-    let _guard = LOCK.lock().await;
-    match crate::shares::apply(&state.config(), &wanted, &default_run()).await {
-        Ok(reads) => Ok(web::ok(
-            json!({"reads": reads.into_iter().map(|(r, s)| json!({"reader": r, "source": s})).collect::<Vec<_>>()}),
-        )),
-        Err(exc) => {
-            if let Some(e) = exc.downcast_ref::<crate::shares::InvalidShare>() {
-                return Err(HttpError::new(400, e.0.clone()));
-            }
-            Err(hermes_failed(exc, 502, "Hermes could not be set up"))
-        }
     }
 }
 
@@ -3393,8 +3238,6 @@ pub fn router() -> Router<AppState> {
         .route("/agents/{agent_id}/language", put(put_language))
         .route("/agents/{agent_id}/thinking", get(get_thinking).put(put_thinking))
         .route("/agents/{agent_id}/model", put(put_model))
-        .route("/agent-links", get(agent_links).put(set_agent_links))
-        .route("/agent-shares", get(agent_shares).put(set_agent_shares))
         .route("/tool-catalog", get(tool_catalog))
         .route("/agents/{agent_id}/services", post(connect_service))
         .route("/agents/{agent_id}/services/{name}", axum::routing::delete(disconnect_service))

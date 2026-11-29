@@ -2177,6 +2177,11 @@ mod tests {
             .unwrap();
         }
         let qa_files = dir.path().join("qa-files");
+        // 1.2: the person's own agents read each other's folders by default (rules.rs); Vie shared with a relative is
+        // apart from them, so only a discussion's folder opens
+        let shared = std::path::PathBuf::from(config.data_dir()).join("agent-shares.json");
+        std::fs::write(&shared, r#"{"shared": {"vie": ["lea"]}}"#).unwrap();
+        std::fs::write(crate::households::path_for(&config), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
         let write = |path: &str| assert!(!tool(&config, &front, WRITE, json!({"path": path, "content": path})).0);
         write("salons/g000000000001/courses.html");
         write("salons/g000000000002/autre.html");
@@ -2213,10 +2218,10 @@ mod tests {
         assert!(tool(&config, &sante, GET, json!({"agent": "vie", "path": "salons/g000000000001/courses.html"})).0);
         let (failed, said) = tool(&config, &sante, GET, json!({"agent": "vie", "path": "salons/g000000000002/autre.html"}));
         assert!(!failed, "{said}");
-        // a link the person made still opens the whole folder
-        shares::save(&config, &[("qa".into(), "vie".into())]).unwrap();
+        // Vie the person's alone again: its whole folder, as any of their agents'
+        std::fs::write(&shared, r#"{"shared": {}}"#).unwrap();
         assert!(!fetch("sante/bilan.md").0);
-        shares::save(&config, &[]).unwrap();
+        std::fs::write(&shared, r#"{"shared": {"vie": ["lea"]}}"#).unwrap();
 
         // copies of what it may no longer read go: outside the discussion's folder, then the discussion gone
         drop_stale_copies(&config, "qa", &[]);

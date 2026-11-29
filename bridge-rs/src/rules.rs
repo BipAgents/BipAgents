@@ -1,41 +1,39 @@
-//! « Entre tes agents » as rules, not pairs (Alex 21/11: piste A « Trois phrases », « C'est le plus clair de
-//! tous »). Before, « Qui peut écrire à qui » was one switch per directed pair of agents (peers.json) and « Qui peut lire
-//! quoi » one per reader and shared folder (shares.json): a family of 6 people with 7 agents each would have had 3,444
-//! switches. Rules make it about 21, and a new agent is covered at once, nothing to tick.
+//! « Entre tes agents » (1.2, Alex 28/11: « juste "Isoler" »). Before, « Qui peut écrire à qui » (none | some | all,
+//! with pairs), « Qui peut lire quoi » (the same for the shared folders) and « À l'écart » were three screens; now:
 //!
-//! - **Your agents** (`write`): « Tes agents peuvent s'écrire » none | some | all; under `some`, the explicit pairs
-//!   (`pairs`, « liens à part »), kept when the mode changes.
-//! - **Reading shared folders** (`read`): the same three words for « lisent les dossiers partagés », your own agents
-//!   only (as before), with explicit (reader, source) pairs under `some` (`reads`). Only agents that can share
-//!   (shares.rs `why_not`) read or are read.
+//! - **Your own agents** read each other's shared folders, write to each other and share the memory (shared_memory.rs),
+//!   by default, new ones included: nothing to tick.
+//! - **« Isoler »** (`isolated`): an isolated agent reads no one and no one reads it, receives no message from the
+//!   others and writes to none, and is out of the shared memory (agent_shared_memory.rs keeps its `off` with it). The
+//!   protection of an outside model isolates the agent (agent_shared_memory.rs `guard`).
+//! - **Health stays closed**: the agent the person gave their health to (health.rs) is never read by another agent,
+//!   never written to and never writes to one, here or in another household (as shared_memory.rs: it gives nothing).
+//! - **Agents other people talk to stay apart**, both ways: the family's agent, a project agent, an agent shared with
+//!   a relative (agent_shares.rs) or one another household's agents may write to (`RECEIVERS_FACE_OTHERS`): they are
+//!   not « tes agents » for these rules (vault::others_facing_agents, as the shared memory).
+//! - **« Parle à tes agents »** (`family_talks`): the family's agent may ask the person's own agents, each person for
+//!   their own (rules_live.rs; household_asks.rs for a family's agent living on a relative's place). Off by default.
 //! - **A linked household** (`households`, by id): « ses agents écrivent aux tiens » (`in`: which of YOUR agents
 //!   theirs may write to) and « les tiens écrivent aux siens » (`out`: which of THEIR agents yours may write to), each
 //!   none | all | only [agents]: the agents named are always the receiving side's. A way works only when both
 //!   households allow it: what works is what both rules allow (`effective`), the other side's rule as its bridge last
 //!   told it (`theirs`, rules_live.rs: `POST /family/rules`, signed with the link's own key). Until it said, nothing.
-//!   Every agent of the sending side writes along a way that works, but for its agents « à l'écart » and its family's
-//!   agent: each bridge leaves its own out. The messages go through the two bridges (household_asks.rs), never
-//!   Hermes' Bot Mode: no agent leaves the shared hub for them (Alex 21/11).
-//! - **The family's agent** (`family`, family_agent.rs): the own agents it may ask (« Peut demander à »). It is not one
-//!   of « tes agents » for the rules: no rule makes it write, and your agents write to it only along an explicit pair
-//!   under `some`; it reads no one's shared folder, and is out of the households' rules both ways. A project agent
-//!   (project_agent.rs, shown to friends) is out of « Tous » too: only explicit pairs and reads under `some`, never a
-//!   household's.
-//! - **À l'écart** (`aside`): agents out of everything (they write to no one, no one writes to them or reads their
-//!   folder), whatever the rules.
+//!   Every agent of the sending side writes along a way that works, but for its isolated agents, its health agent and
+//!   its family's agent: each bridge leaves its own out. The messages go through the two bridges (household_asks.rs),
+//!   never Hermes' Bot Mode (Alex 21/11).
 //!
 //! Every gate asks this module (`may_write`, `may_read`, through `allows` / `reads_of` for a config): agent_files.rs
-//! (`targets`, the one gate of `send_files_to_agent` and `message_agent`, the family's agent's too), agent_messages.rs
-//! and household_asks.rs (another household's agents, both ways), peers.rs (the contacts skill), family_news.rs,
-//! rooms_remote.rs, vault.rs (who else talks to an agent) and shares.rs (its `load` is `reads_of`). `effective_links`
-//! and `effective_reads` list what the rules allow, for the listings (contacts, the older apps' screens).
+//! (`targets`, the one gate of `send_files_to_agent` and `message_agent`), agent_messages.rs and household_asks.rs
+//! (another household's agents, both ways), peers.rs (the contacts skill), family_news.rs, rooms_remote.rs, vault.rs
+//! and shares.rs (its `load` is `reads_of`). `effective_links` and `effective_reads` list what the rules allow.
 //!
-//! `<data>/agent-rules.json` (0600) holds them. Made once at start from peers.json's links and shares.json's reads
-//! (`migrate`, no compatibility window: only Alex and his wife were in the beta): own pairs become `some` with the
-//! same pairs, reads likewise, the family's agent's links its « Peut demander à », a household's links one rule per
-//! way (`only` those agents, `all` when every one of yours is ticked). What it could not keep is said in its
-//! `migrated` record and the log. Those two files stay as they were (a bridge rolled back finds them), never read
-//! again. A place with neither file is a new account: `DEFAULT_WRITE`, `DEFAULT_READ`.
+//! `<data>/agent-rules.json` (0600), version 2. Made once at start from the version 1 file (`migrate_v1`, the rule of
+//! 28/11: « on garde ce qui protège, on remet le reste au défaut »): isolated, every agent that was « à l'écart », had
+//! its « Mémoire partagée » off, or had no link at all with another of the person's agents (under « Aucun » or
+//! « Certains »); the others open; the reads open (they were closed by default: nobody had closed them), health
+//! closed; « Parle à tes agents » on only where the family's agent could ask one of them; the households as they were.
+//! What it did is said in its `migrated` record and the log. A place with no file at all (before 21/11): the pairs of
+//! peers.json and shares.json give the same (`migrate_v0`).
 //!
 //! No Python counterpart.
 
@@ -52,41 +50,10 @@ use crate::config::Config;
 use crate::households::SEPARATOR;
 
 pub const FILE: &str = "agent-rules.json";
-pub const VERSION: u32 = 1;
-/// A new account (Alex 21/11, confirmed): its agents may all write to each other…
-pub const DEFAULT_WRITE: Mode = Mode::All;
-/// …and none reads another's shared folder.
-pub const DEFAULT_READ: Mode = Mode::None;
+pub const VERSION: u32 = 2;
+/// What crosses between two households (`Wire`) did not change with version 2 of the file.
+pub const WIRE_VERSION: u32 = 1;
 
-/// « Aucun, Certains, Tous » for your own agents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Mode {
-    #[default]
-    None,
-    Some,
-    All,
-}
-
-impl Mode {
-    pub fn parse(text: &str) -> Option<Mode> {
-        match text.trim() {
-            "none" => Some(Mode::None),
-            "some" => Some(Mode::Some),
-            "all" => Some(Mode::All),
-            _ => None,
-        }
-    }
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Mode::None => "none",
-            Mode::Some => "some",
-            Mode::All => "all",
-        }
-    }
-}
-
-/// « Aucun, Tous, Seulement ceux-ci » for one way between two households.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
@@ -393,71 +360,67 @@ impl Household {
 pub struct Rules {
     #[serde(default = "version")]
     pub version: u32,
+    /// « Isoler » (« À l'écart » before 1.2, its key then `aside`).
+    #[serde(default, alias = "aside", skip_serializing_if = "Vec::is_empty")]
+    pub isolated: Vec<String>,
+    /// « Parle à tes agents »: the family's agent may ask this person's own agents.
     #[serde(default)]
-    pub write: Mode,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pairs: Vec<(String, String)>,
-    #[serde(default)]
-    pub read: Mode,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reads: Vec<(String, String)>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub aside: Vec<String>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub family: BTreeMap<String, Vec<String>>,
+    pub family_talks: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub households: BTreeMap<String, Household>,
     /// The shared folders' links the sandboxes were last mounted for (shares.rs): a change of the rules mounts them
     /// again once, for the agents concerned only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_reads: Option<Vec<(String, String)>>,
-    /// What the migration from the pairs did and could not keep (once, at the first start of this version).
+    /// What the migration did (once, at the first start of this version).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrated: Option<Value>,
+    /// The file could not be read: every link closed (never written: `change` refuses), until it is fixed.
+    #[serde(skip)]
+    pub closed: bool,
 }
 
 fn version() -> u32 {
     VERSION
 }
 
+fn wire_version() -> u32 {
+    WIRE_VERSION
+}
+
 impl Default for Rules {
-    /// Everything closed (a file that can't be read gives this, never the new account's defaults).
+    /// A new account's: every agent of the person's own open to the others.
     fn default() -> Self {
         Rules {
             version: VERSION,
-            write: Mode::None,
-            pairs: Vec::new(),
-            read: Mode::None,
-            reads: Vec::new(),
-            aside: Vec::new(),
-            family: BTreeMap::new(),
+            isolated: Vec::new(),
+            family_talks: false,
             households: BTreeMap::new(),
             applied_reads: None,
             migrated: None,
+            closed: false,
         }
     }
 }
 
 impl Rules {
-    /// A new account's: `DEFAULT_WRITE`, `DEFAULT_READ`.
+    /// A new account's (`Default`).
     pub fn new_account() -> Rules {
-        Rules { write: DEFAULT_WRITE, read: DEFAULT_READ, ..Rules::default() }
+        Rules::default()
     }
 
-    pub fn is_aside(&self, agent: &str) -> bool {
-        self.aside.iter().any(|a| a == agent)
+    /// What a file that can't be read gives: nothing allowed.
+    pub fn closed() -> Rules {
+        Rules { closed: true, ..Rules::default() }
     }
 
-    /// Sorted lists, no repeats, no pair of an agent with itself: two equal rules are equal files.
+    pub fn is_isolated(&self, agent: &str) -> bool {
+        self.closed || self.isolated.iter().any(|a| a == agent)
+    }
+
+    /// Sorted lists, no repeats: two equal rules are equal files.
     pub fn tidy(mut self) -> Rules {
-        let pairs: BTreeSet<(String, String)> = self.pairs.into_iter().filter(|(a, b)| a != b).collect();
-        self.pairs = pairs.into_iter().collect();
-        let reads: BTreeSet<(String, String)> = self.reads.into_iter().filter(|(a, b)| a != b).collect();
-        self.reads = reads.into_iter().collect();
-        self.aside = sorted(self.aside);
-        for targets in self.family.values_mut() {
-            *targets = sorted(std::mem::take(targets));
-        }
+        self.isolated = sorted(self.isolated);
         for household in self.households.values_mut() {
             household.incoming = std::mem::take(&mut household.incoming).tidy();
             household.out = std::mem::take(&mut household.out).tidy();
@@ -471,13 +434,7 @@ impl Rules {
 
     /// An agent gone (deleted): out of every list naming it as one of yours.
     pub fn forget_agent(&mut self, agent: &str) {
-        self.pairs.retain(|(a, b)| a != agent && b != agent);
-        self.reads.retain(|(a, b)| a != agent && b != agent);
-        self.aside.retain(|a| a != agent);
-        self.family.remove(agent);
-        for targets in self.family.values_mut() {
-            targets.retain(|t| t != agent);
-        }
+        self.isolated.retain(|a| a != agent);
         for household in self.households.values_mut() {
             if household.incoming.mode == Scope::Only {
                 household.incoming.agents.retain(|a| a != agent);
@@ -499,6 +456,12 @@ pub struct Agent {
     /// A project agent, shown to friends (project_agent.rs).
     #[serde(default)]
     pub project: bool,
+    /// Shared with a relative (agent_shares.rs): other people talk to it.
+    #[serde(default)]
+    pub shared: bool,
+    /// The person's health is given to it (health.rs): never read nor written by another agent.
+    #[serde(default)]
+    pub health: bool,
     /// It can share and read folders (shares.rs `why_not`).
     #[serde(default = "yes")]
     pub can_share: bool,
@@ -509,7 +472,7 @@ fn yes() -> bool {
 }
 
 impl Agent {
-    /// Out of « Tous » and of the households' rules: the family's agent, a project agent.
+    /// Out of the households' rules: the family's agent, a project agent.
     pub fn apart(&self) -> bool {
         self.family || self.project
     }
@@ -534,6 +497,8 @@ impl World {
                 id: a.name.clone(),
                 family: family.contains(&a.name),
                 project: crate::project_agent::is_project(config, &a.name),
+                shared: !crate::agent_shares::shared_with(config, &a.name).is_empty(),
+                health: crate::health::enabled(config, &a.name),
                 can_share: !shares || crate::shares::why_not(config, a).is_none(),
             })
             .collect();
@@ -559,39 +524,49 @@ impl World {
     }
 }
 
-/// Your agents that take part in the rules: not « à l'écart », not the family's agent nor a project agent.
+/// Your agents that take part in the households' rules: not isolated, not the health agent, not the family's agent
+/// nor a project agent.
 pub fn eligible(world: &World, rules: &Rules) -> Vec<String> {
-    world.agents.iter().filter(|a| !a.apart() && !rules.is_aside(&a.id)).map(|a| a.id.clone()).collect()
+    world.agents.iter().filter(|a| !a.apart() && !a.health && !rules.is_isolated(&a.id)).map(|a| a.id.clone()).collect()
+}
+
+/// Whether another household's agents may write to `agent` (both sides agreeing), when that makes it one other people
+/// talk to (`RECEIVERS_FACE_OTHERS`).
+fn receives_from_households(world: &World, rules: &Rules, agent: &str) -> bool {
+    RECEIVERS_FACE_OTHERS
+        && rules
+            .households
+            .iter()
+            .any(|(id, h)| world.linked.contains(id) && h.effective(Way::In).contains(agent))
+}
+
+/// Whether `agent` is one of the person's own agents for the rules between them: not the family's, a project agent,
+/// one shared with a relative or that another household writes to, and not isolated.
+pub fn in_circle(world: &World, rules: &Rules, agent: &Agent) -> bool {
+    !agent.apart() && !agent.shared && !rules.is_isolated(&agent.id) && !receives_from_households(world, rules, &agent.id)
 }
 
 /// Whether `from` may write to `to` (an agent of this place by its id, another household's as `agent__household`).
 pub fn may_write(world: &World, rules: &Rules, from: &str, to: &str) -> bool {
-    if from == to {
+    if from == to || rules.closed {
         return false;
     }
     match (world.agent(from), world.agent(to)) {
         (Some(a), Some(b)) => {
-            if rules.is_aside(&a.id) || rules.is_aside(&b.id) {
+            if rules.is_isolated(&a.id) || rules.is_isolated(&b.id) || a.health || b.health {
                 return false;
             }
             if a.family {
-                // « Peut demander à »: its list alone (never another family's agent)
-                return !b.apart() && rules.family.get(&a.id).is_some_and(|t| t.contains(&b.id));
+                // « Parle à tes agents »: the person's own agents only
+                return rules.family_talks && in_circle(world, rules, b);
             }
-            let pair = || rules.pairs.iter().any(|(x, y)| *x == a.id && *y == b.id);
-            if a.project || b.apart() {
-                return rules.write == Mode::Some && pair();
-            }
-            match rules.write {
-                Mode::None => false,
-                Mode::All => true,
-                Mode::Some => pair(),
-            }
+            in_circle(world, rules, a) && in_circle(world, rules, b)
         }
         (Some(a), None) => {
             let Some((agent, household)) = world.remote(to) else { return false };
             !a.apart()
-                && !rules.is_aside(&a.id)
+                && !a.health
+                && !rules.is_isolated(&a.id)
                 && world.linked.contains(&household)
                 && rules.households.get(&household).is_some_and(|h| h.effective(Way::Out).contains(&agent))
         }
@@ -606,27 +581,25 @@ pub fn may_write(world: &World, rules: &Rules, from: &str, to: &str) -> bool {
 /// Whether the agents of household `household` may write to your `agent` (any of theirs: their bridge checks which).
 pub fn opens_to(world: &World, rules: &Rules, household: &str, agent: &str) -> bool {
     let Some(b) = world.agent(agent) else { return false };
-    !b.apart()
-        && !rules.is_aside(&b.id)
+    !rules.closed
+        && !b.apart()
+        && !b.health
+        && !rules.is_isolated(&b.id)
         && world.linked.contains(household)
         && rules.households.get(household).is_some_and(|h| h.effective(Way::In).contains(&b.id))
 }
 
-/// Whether `reader` may read what `source` shares (both of this place, both able to share).
+/// Whether `reader` may read what `source` shares (both of this place, both able to share). The health agent reads
+/// the others' folders (as it receives the shared memory), no one reads its own.
 pub fn may_read(world: &World, rules: &Rules, reader: &str, source: &str) -> bool {
     let (Some(r), Some(s)) = (world.agent(reader), world.agent(source)) else { return false };
-    if r.id == s.id || !r.can_share || !s.can_share || r.family || rules.is_aside(&r.id) || rules.is_aside(&s.id) {
-        return false;
-    }
-    let pair = || rules.reads.iter().any(|(x, y)| *x == r.id && *y == s.id);
-    if s.apart() || r.project {
-        return rules.read == Mode::Some && pair();
-    }
-    match rules.read {
-        Mode::None => false,
-        Mode::All => true,
-        Mode::Some => pair(),
-    }
+    r.id != s.id
+        && !rules.closed
+        && r.can_share
+        && s.can_share
+        && !s.health
+        && in_circle(world, rules, r)
+        && in_circle(world, rules, s)
 }
 
 /// Whether your side of the rules lets that agent of a linked household take part (yours may write to it, or theirs
@@ -691,8 +664,8 @@ pub fn effective_reads(world: &World, rules: &Rules) -> Vec<(String, String)> {
 }
 
 /// Whether an agent another household's agents may write to counts as one other people talk to (vault.rs: out of the
-/// shared hub once idle, its vault logins and Carnet news kept from it). Writing to another household never counts
-/// (Alex 21/11: through the bridge). Receiving: as before until Alex says otherwise (review 1, B1): one line.
+/// shared hub once idle, its vault logins and Carnet news kept from it; here, apart from your other agents). Writing
+/// to another household never counts (Alex 21/11: through the bridge). Receiving: as before (review 1, B1): one line.
 pub const RECEIVERS_FACE_OTHERS: bool = true;
 
 /// Your agents another household's agents may write to (both sides agreeing): vault.rs counts them only while
@@ -713,14 +686,15 @@ pub fn household_receivers(world: &World, rules: &Rules) -> BTreeSet<String> {
 pub fn writes_to_households(world: &World, rules: &Rules, agent: &str) -> bool {
     let Some(a) = world.agent(agent) else { return false };
     !a.apart()
-        && !rules.is_aside(agent)
+        && !a.health
+        && !rules.is_isolated(agent)
         && rules.households.iter().any(|(id, h)| world.linked.contains(id) && !h.effective(Way::Out).is_none())
 }
 
 /// The households whose agents may write to `agent`, or `agent` to theirs (vault.rs `others_names`).
 pub fn households_of(world: &World, rules: &Rules, agent: &str) -> Vec<String> {
     let Some(a) = world.agent(agent) else { return Vec::new() };
-    if a.apart() || rules.is_aside(agent) {
+    if a.apart() || a.health || rules.is_isolated(agent) {
         return Vec::new();
     }
     rules
@@ -875,7 +849,7 @@ pub fn first_notice(rules: &mut Rules, id: &str, way: Way, fingerprint: &str) ->
 /// whether you said « Non merci » to what they propose. Nothing else: no agent names, no other data.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Wire {
-    #[serde(default = "version")]
+    #[serde(default = "wire_version")]
     pub v: u32,
     /// Your agents writing to mine: which of mine (my `in`).
     #[serde(default)]
@@ -900,7 +874,7 @@ pub fn wire_for(world: &World, rules: &Rules, id: &str, now: f64) -> Wire {
     let mine_in = household.incoming.told(&eligible(world, rules), &every);
     let declined = |way: Way| household.declined_by_me(way).is_some_and(|fp| *fp == household.theirs_of(way).fingerprint());
     Wire {
-        v: VERSION,
+        v: WIRE_VERSION,
         from_you: mine_in,
         to_you: household.out.clone().tidy(),
         declined_from_you: declined(Way::In),
@@ -961,192 +935,9 @@ pub fn signed_by(key: &[u8; 32], wire: &Wire, signature: &str) -> bool {
     mac_ok(key, &serde_json::to_vec(wire).unwrap_or_default(), signature)
 }
 
-// -- what older apps send and read (PUT /v1/agent-links, /v1/agent-shares) -------------------------------------------
+// -- the migration from version 1 (and from the pairs of before 21/11) ------------------------------------------------
 
-/// A way's rule from the agents ticked: `all` when every one `every` names is (and there is one), else `only` those.
-fn from_ticked(ticked: BTreeSet<String>, every: &[String]) -> Rule {
-    if !every.is_empty() && every.iter().all(|a| ticked.contains(a)) {
-        Rule::all()
-    } else {
-        Rule::only(ticked)
-    }
-}
-
-/// The pairs an older app sends (the whole list, as « Qui peut écrire à qui » ticked it): your agents' under `some`
-/// with exactly those, the family's agent's its « Peut demander à », a household's one rule per way. Returns the
-/// households whose rules changed (to tell them).
-pub fn from_pairs(world: &World, rules: &mut Rules, wanted: &[(String, String)], now: f64) -> Vec<String> {
-    let mut own = Vec::new();
-    let mut family: BTreeMap<String, Vec<String>> =
-        world.agents.iter().filter(|a| a.family).map(|a| (a.id.clone(), Vec::new())).collect();
-    let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (from, to) in wanted {
-        match (world.agent(from), world.agent(to)) {
-            (Some(a), Some(_)) if a.family => family.entry(a.id.clone()).or_default().push(to.clone()),
-            (Some(_), Some(_)) => own.push((from.clone(), to.clone())),
-            (Some(_), None) => {
-                if let Some((agent, household)) = world.remote(to) {
-                    out.entry(household).or_default().insert(agent);
-                }
-            }
-            (None, Some(_)) => {
-                if let Some((_, household)) = world.remote(from) {
-                    incoming.entry(household).or_default().insert(to.clone());
-                }
-            }
-            (None, None) => {}
-        }
-    }
-    rules.write = Mode::Some;
-    rules.pairs = own;
-    rules.family = family.into_iter().filter(|(_, t)| !t.is_empty()).collect();
-    let mine = eligible(world, rules);
-    let mut changed = Vec::new();
-    for id in &world.linked {
-        let theirs_every = rules.households.get(id).map(Household::their_agents).unwrap_or_default();
-        let wanted_in = from_ticked(incoming.remove(id).unwrap_or_default(), &mine);
-        let wanted_out = from_ticked(out.remove(id).unwrap_or_default(), &theirs_every);
-        let a = set_mine(world, rules, id, Way::In, wanted_in, now);
-        let b = set_mine(world, rules, id, Way::Out, wanted_out, now);
-        if a || b {
-            changed.push(id.clone());
-        }
-    }
-    changed
-}
-
-/// What an older app's « Qui peut écrire à qui » shows: your agents' links as the rules allow them, and for a
-/// household your side of each way (what you allow, as before, whatever they allow) with the agents its bridge
-/// listed.
-pub fn own_side_pairs(world: &World, rules: &Rules) -> Vec<(String, String)> {
-    let mut out: BTreeSet<(String, String)> = BTreeSet::new();
-    for a in &world.agents {
-        for b in &world.agents {
-            if may_write(world, rules, &a.id, &b.id) {
-                out.insert((a.id.clone(), b.id.clone()));
-            }
-        }
-    }
-    let mine = eligible(world, rules);
-    for (id, household) in &rules.households {
-        if !world.linked.contains(id) {
-            continue;
-        }
-        for theirs in named_there(household) {
-            let remote = format!("{theirs}{SEPARATOR}{id}");
-            if household.out.contains(&theirs) {
-                out.extend(mine.iter().map(|a| (a.clone(), remote.clone())));
-            }
-            if household.agents.iter().any(|(a, _)| *a == theirs) {
-                out.extend(mine.iter().filter(|b| household.incoming.contains(b)).map(|b| (remote.clone(), b.clone())));
-            }
-        }
-    }
-    out.into_iter().collect()
-}
-
-// -- the migration from the pairs -------------------------------------------------------------------------------------
-
-/// What the pairs' files held (None: no such file).
-#[derive(Debug, Clone, Default)]
-pub struct Before {
-    pub links: Option<Vec<(String, String)>>,
-    pub reads: Option<Vec<(String, String)>>,
-}
-
-/// The rules the pairs give (pure: `at_start` writes them once), and what could not be kept as it was.
-pub fn migrate(world: &World, before: &Before) -> (Rules, Vec<String>) {
-    let mut notes = Vec::new();
-    if before.links.is_none() && before.reads.is_none() {
-        // a new account is a place's first start, with its first agent at most; a place that has agents and never
-        // allowed anything keeps nothing allowed, as before (review 1, B2)
-        if world.agents.len() <= 1 {
-            notes.push("no pairs before, at most one agent: a new account's rules".to_string());
-            return (Rules::new_account(), notes);
-        }
-        notes.push("no pairs before, several agents: nothing allowed, as before".to_string());
-        return (Rules::default(), notes);
-    }
-    let mut rules = Rules::default();
-    let links = before.links.clone().unwrap_or_default();
-    let mut incoming: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut senders: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (from, to) in &links {
-        match (world.agent(from), world.agent(to)) {
-            (Some(a), Some(b)) if a.family && !b.family => {
-                rules.family.entry(a.id.clone()).or_default().push(b.id.clone())
-            }
-            (Some(a), Some(b)) if a.family && b.family => {
-                notes.push(format!("{from} → {to} dropped: a family's agent asks no other family's agent"))
-            }
-            (Some(_), Some(_)) => rules.pairs.push((from.clone(), to.clone())),
-            (Some(a), None) => match world.remote(to) {
-                Some(_) if a.apart() => notes.push(format!("{from} → {to} dropped: the family's or a project agent writes to no household")),
-                Some((agent, household)) if world.linked.contains(&household) => {
-                    out.entry(household.clone()).or_default().insert(agent);
-                    senders.entry(household).or_default().insert(a.id.clone());
-                }
-                _ => notes.push(format!("{from} → {to} dropped: no such agent or household")),
-            },
-            (None, Some(b)) => match world.remote(from) {
-                Some(_) if b.apart() => notes.push(format!("{from} → {to} dropped: no household writes to the family's or a project agent")),
-                Some((_, household)) if world.linked.contains(&household) => {
-                    incoming.entry(household).or_default().insert(b.id.clone());
-                }
-                _ => notes.push(format!("{from} → {to} dropped: no such agent or household")),
-            },
-            (None, None) => notes.push(format!("{from} → {to} dropped: no agent of this place")),
-        }
-    }
-    rules.write = Mode::Some;
-    let mine = eligible(world, &rules);
-    for (household, targets) in incoming {
-        let entry = rules.households.entry(household.clone()).or_default();
-        entry.incoming = from_ticked(targets, &mine);
-        notes.push(format!("{household}: their agents write to {} (every one of theirs: the rule names yours)",
-            if entry.incoming.mode == Scope::All { "all of yours".to_string() } else { entry.incoming.agents.join(", ") }));
-    }
-    for (household, targets) in out {
-        let entry = rules.households.entry(household.clone()).or_default();
-        entry.out = Rule::only(targets);
-        let wrote = senders.remove(&household).unwrap_or_default();
-        let more: Vec<&String> = mine.iter().filter(|a| !wrote.contains(*a)).collect();
-        if !more.is_empty() {
-            let more: Vec<&str> = more.iter().map(|a| a.as_str()).collect();
-            notes.push(format!("{household}: {} write to {} too now (the rule is per household)",
-                more.join(", "), entry.out.agents.join(", ")));
-        }
-    }
-    match &before.reads {
-        Some(reads) => {
-            rules.read = Mode::Some;
-            for (reader, source) in reads {
-                match (world.agent(reader), world.agent(source)) {
-                    (Some(r), Some(_)) if r.family => {
-                        notes.push(format!("{reader} reads {source} dropped: the family's agent reads no one's folder"))
-                    }
-                    (Some(_), Some(_)) => rules.reads.push((reader.clone(), source.clone())),
-                    _ => notes.push(format!("{reader} reads {source} dropped: no such agent")),
-                }
-            }
-        }
-        None => rules.read = DEFAULT_READ,
-    }
-    (rules.tidy(), notes)
-}
-
-// -- the file ---------------------------------------------------------------------------------------------------------
-
-/// One read-change-write of the rules at a time in the process.
-static WRITING: Mutex<()> = Mutex::new(());
-
-pub fn path(config: &Config) -> PathBuf {
-    PathBuf::from(config.data_dir()).join(FILE)
-}
-
-fn pairs_in(data: &Value, key: &str) -> Vec<(String, String)> {
+fn pairs_of(data: &Value, key: &str) -> Vec<(String, String)> {
     data.get(key)
         .and_then(Value::as_array)
         .map(|items| {
@@ -1159,31 +950,190 @@ fn pairs_in(data: &Value, key: &str) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-/// What peers.json and shares.json held (they are never written by this version: peers.json keeps its tokens).
-pub fn before_of(config: &Config) -> Before {
+fn strings_of(data: &Value, key: &str) -> Vec<String> {
+    data.get(key)
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// The rules a version 1 file gives (pure: `at_start` writes them once), and what was done. `memory_off`: the agents
+/// whose « Mémoire partagée » was off (agent_shared_memory.rs).
+///
+/// Isolated: « à l'écart », the shared memory off, and, under « Aucun » or « Certains », every agent of the person's
+/// own (not the family's nor a project agent) that wrote to no other of them, was written to by none, read none and
+/// was read by none. Under « Tous » nobody lacked a link (a new agent joined at once). The reads open, the health
+/// closed (`may_read`); « Parle à tes agents » on when a family's agent of this place could ask one of them.
+pub fn migrate_v1(world: &World, v1: &Value, memory_off: &[String]) -> (Rules, Vec<String>) {
+    let mut notes = Vec::new();
+    // (a version 1 file always says both; one written by hand without them: the defaults of 1.1, « Tous » and
+    // « Aucun »)
+    let mode = |key: &str, default: &str| v1.get(key).and_then(Value::as_str).unwrap_or(default).to_string();
+    let (write, read) = (mode("write", "all"), mode("read", "none"));
+    let pairs = pairs_of(v1, "pairs");
+    let reads = pairs_of(v1, "reads");
+    let aside = strings_of(v1, "aside");
+    let own: Vec<&Agent> = world.agents.iter().filter(|a| !a.apart()).collect();
+    let households: BTreeMap<String, Household> =
+        v1.get("households").cloned().and_then(|h| serde_json::from_value(h).ok()).unwrap_or_default();
+    // the family's agent could ask it, or a household was let write to it, or the person's agents wrote to one: a link
+    let family_targets: BTreeSet<String> = v1
+        .get("family")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|m| m.values())
+        .flat_map(|t| t.as_array().cloned().unwrap_or_default())
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect();
+    let with_households = |id: &str| households.values().any(|h| h.incoming.contains(id) || !h.out.is_none());
+    let linked_by = |id: &str, list: &[(String, String)]| {
+        list.iter().any(|(x, y)| (x == id || y == id) && x != y && own.iter().any(|o| o.id == *x) && own.iter().any(|o| o.id == *y))
+    };
+    let mut isolated: BTreeSet<String> = aside.iter().cloned().collect();
+    for agent in &aside {
+        notes.push(format!("{agent}: « à l'écart » before, isolated"));
+    }
+    for agent in memory_off {
+        if world.agent(agent).is_some() && isolated.insert(agent.clone()) {
+            notes.push(format!("{agent}: its shared memory was off, isolated"));
+        }
+    }
+    for agent in &own {
+        if isolated.contains(&agent.id) {
+            continue;
+        }
+        // under « Tous », nothing lacked: a new agent was linked at once
+        let writes = match write.as_str() {
+            "all" => true,
+            "some" => linked_by(&agent.id, &pairs),
+            _ => false,
+        };
+        let reads_any = match read.as_str() {
+            "all" => true,
+            "some" => linked_by(&agent.id, &reads),
+            _ => false,
+        };
+        if !writes && !reads_any && !family_targets.contains(&agent.id) && !with_households(&agent.id) {
+            isolated.insert(agent.id.clone());
+            notes.push(format!("{}: no link with another of the person's agents, isolated", agent.id));
+        }
+    }
+    let family_talks = v1
+        .get("family")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.iter().any(|(fa, targets)| {
+            world.agent(fa).is_some_and(|a| a.family) && targets.as_array().is_some_and(|t| !t.is_empty())
+        }));
+    if family_talks {
+        notes.push("the family's agent could ask some of the person's agents: « Parle à tes agents » on".to_string());
+    }
+    let applied_reads = v1.get("applied_reads").cloned().and_then(|a| serde_json::from_value(a).ok());
+    if read != "all" {
+        notes.push("the shared folders: read by the person's other agents now (the health agent's never)".to_string());
+    }
+    let rules = Rules {
+        version: VERSION,
+        isolated: isolated.into_iter().collect(),
+        family_talks,
+        households,
+        applied_reads,
+        migrated: None,
+        closed: false,
+    };
+    (rules.tidy(), notes)
+}
+
+/// The rules for a place that never had the file (its pairs in peers.json and shares.json, before 21/11): the same
+/// as a version 1 file under « Certains » with those pairs. Neither file: a new account (every place that ran 1.1 has
+/// its file; a new place starts with no agent).
+pub fn migrate_v0(world: &World, links: Option<Vec<(String, String)>>, reads: Option<Vec<(String, String)>>, memory_off: &[String]) -> (Rules, Vec<String>) {
+    if links.is_none() && reads.is_none() {
+        return (Rules::new_account(), vec!["no rules before: a new account's".to_string()]);
+    }
+    let links = links.unwrap_or_default();
+    let mut family: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (from, to) in &links {
+        if world.agent(from).is_some_and(|a| a.family) && world.agent(to).is_some_and(|b| !b.family) {
+            family.entry(from.clone()).or_default().push(to.clone());
+        }
+    }
+    let v1 = json!({"write": "some", "pairs": links, "read": "some", "reads": reads.unwrap_or_default(), "family": family});
+    let (rules, mut notes) = migrate_v1(world, &v1, memory_off);
+    notes.insert(0, "made from the pairs of before (peers.json, shares.json); the households' links are asked again".to_string());
+    (rules, notes)
+}
+
+// -- the file ---------------------------------------------------------------------------------------------------------
+
+/// One read-change-write of the rules at a time in the process.
+static WRITING: Mutex<()> = Mutex::new(());
+
+pub fn path(config: &Config) -> PathBuf {
+    PathBuf::from(config.data_dir()).join(FILE)
+}
+
+/// What peers.json and shares.json held (None: no such file; they are never written by this version).
+fn before_of(config: &Config) -> (Option<Vec<(String, String)>>, Option<Vec<(String, String)>>) {
     let read = |name: &str, key: &str| -> Option<Vec<(String, String)>> {
         let text = std::fs::read_to_string(PathBuf::from(config.data_dir()).join(name)).ok()?;
         let data: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-        Some(pairs_in(&data, key))
+        Some(pairs_of(&data, key))
     };
-    Before { links: read("peers.json", "links"), reads: read("shares.json", "reads") }
+    (read("peers.json", "links"), read("shares.json", "reads"))
 }
 
-/// The rules. No file yet: the ones the pairs give (what `at_start` will write). A file that can't be read: everything
-/// closed (said in the log), never a new account's defaults.
+/// The agents whose « Mémoire partagée » was off (agent_shared_memory.rs), for the migration.
+fn memory_off(config: &Config) -> Vec<String> {
+    crate::agent_shared_memory::read(config).off
+}
+
+/// The rules as the migration would make them now (no file, or a version 1 file), with its notes; None: a version 2
+/// file is there.
+fn migrated(config: &Config) -> anyhow::Result<Option<(Rules, Vec<String>)>> {
+    let world = World::of(config, false);
+    match std::fs::read_to_string(path(config)) {
+        Ok(text) => {
+            let data: Value = serde_json::from_str(&text)?;
+            if data.get("version").and_then(Value::as_u64).unwrap_or(1) >= u64::from(VERSION) {
+                return Ok(None);
+            }
+            Ok(Some(migrate_v1(&world, &data, &memory_off(config))))
+        }
+        Err(exc) if exc.kind() == std::io::ErrorKind::NotFound => {
+            let (links, reads) = before_of(config);
+            Ok(Some(migrate_v0(&world, links, reads, &memory_off(config))))
+        }
+        Err(exc) => Err(exc.into()),
+    }
+}
+
+/// The rules. Not migrated yet: what `at_start` will write. A file that can't be read: everything closed (said in the
+/// log), never a new account's defaults.
 pub fn load(config: &Config) -> Rules {
     match std::fs::read_to_string(path(config)) {
-        Ok(text) => match serde_json::from_str::<Rules>(&text) {
-            Ok(rules) => rules,
+        Ok(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(data) if data.get("version").and_then(Value::as_u64).unwrap_or(1) < u64::from(VERSION) => {
+                migrate_v1(&World::of(config, false), &data, &memory_off(config)).0
+            }
+            Ok(data) => match serde_json::from_value::<Rules>(data) {
+                Ok(rules) => rules,
+                Err(exc) => {
+                    tracing::warn!(error = %exc, "agent-rules.json unreadable: every link closed until it is fixed");
+                    Rules::closed()
+                }
+            },
             Err(exc) => {
                 tracing::warn!(error = %exc, "agent-rules.json unreadable: every link closed until it is fixed");
-                Rules::default()
+                Rules::closed()
             }
         },
-        Err(exc) if exc.kind() == std::io::ErrorKind::NotFound => migrate(&World::of(config, false), &before_of(config)).0,
+        Err(exc) if exc.kind() == std::io::ErrorKind::NotFound => {
+            let (links, reads) = before_of(config);
+            migrate_v0(&World::of(config, false), links, reads, &memory_off(config)).0
+        }
         Err(exc) => {
             tracing::warn!(error = %exc, "agent-rules.json unreadable: every link closed until it is fixed");
-            Rules::default()
+            Rules::closed()
         }
     }
 }
@@ -1203,43 +1153,50 @@ fn save(config: &Config, rules: &Rules) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The rules changed by `edit`, written once (tidy). Returns (before, after).
+/// The rules changed by `edit`, written once (tidy). Returns (before, after). A file that can't be read is never
+/// written over (it would open what it closed).
 pub fn change(config: &Config, edit: impl FnOnce(&mut Rules)) -> anyhow::Result<(Rules, Rules)> {
     let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut before = load(config);
+    if before.closed {
+        anyhow::bail!("agent-rules.json can't be read: fix or remove it first (every link stays closed meanwhile)");
+    }
+    let unsaved = !path(config).exists() || migrated(config).ok().flatten().is_some();
     if !path(config).exists() && before.applied_reads.is_none() {
         // made before `at_start` ran: the folders are mounted for the reads of before
-        before.applied_reads = Some(before_of(config).reads.unwrap_or_default());
+        before.applied_reads = Some(before_of(config).1.unwrap_or_default());
     }
     let mut after = before.clone();
     edit(&mut after);
+    after.version = VERSION;
     let after = after.tidy();
-    if after != before || !path(config).exists() {
+    if after != before || unsaved {
         save(config, &after)?;
     }
     Ok((before, after))
 }
 
-/// At start, once: the rules made from the pairs (`migrate`), written with what was done, and said in the log.
-/// Idempotent: a place that has its rules keeps them.
+/// At start, once: the version 2 rules made from what was there (`migrate_v1`, `migrate_v0`), written with what was
+/// done, and said in the log. Idempotent: a place that has its version 2 rules keeps them.
 pub fn at_start(config: &Config) -> anyhow::Result<bool> {
     let _one = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    if path(config).exists() {
-        return Ok(false);
+    let Some((mut rules, notes)) = migrated(config)? else { return Ok(false) };
+    if rules.applied_reads.is_none() {
+        // the folders are mounted for the reads as they were
+        rules.applied_reads = Some(before_of(config).1.unwrap_or_default());
     }
-    let before = before_of(config);
-    let (mut rules, notes) = migrate(&World::of(config, false), &before);
-    // the folders are mounted for the reads as they were
-    rules.applied_reads = Some(before.reads.clone().unwrap_or_default());
-    rules.migrated = Some(json!({
-        "at": crate::py::time_time(),
-        "links": before.links.as_ref().map(Vec::len),
-        "reads": before.reads.as_ref().map(Vec::len),
-        "notes": notes,
-    }));
+    rules.migrated = Some(json!({"at": crate::py::time_time(), "to": VERSION, "notes": notes}));
     save(config, &rules)?;
-    tracing::info!(write = rules.write.as_str(), read = rules.read.as_str(), pairs = rules.pairs.len(),
-        reads = rules.reads.len(), households = rules.households.len(), "agent rules made from the pairs");
+    // isolated is out of the shared memory too (agent_shared_memory.rs): one choice for both from now on
+    for agent in &rules.isolated {
+        if crate::agent_shared_memory::has_setting(config, agent) {
+            if let Err(err) = crate::agent_shared_memory::set(config, agent, false) {
+                tracing::warn!(agent = %agent, error = %err, "agent rules: an isolated agent's shared memory not turned off");
+            }
+        }
+    }
+    tracing::info!(isolated = rules.isolated.len(), family_talks = rules.family_talks,
+        households = rules.households.len(), "agent rules: version 2 (« Isoler »)");
     for note in &notes {
         tracing::info!(note = %note, "agent rules: migration");
     }
@@ -1268,6 +1225,11 @@ pub fn local_targets(config: &Config, agent: &str) -> Vec<String> {
     let world = World::of(config, false);
     let rules = load(config);
     world.agents.iter().filter(|b| may_write(&world, &rules, agent, &b.id)).map(|b| b.id.clone()).collect()
+}
+
+/// Whether `agent` is isolated (« Isoler »).
+pub fn isolated(config: &Config, agent: &str) -> bool {
+    load(config).is_isolated(agent)
 }
 
 /// Their agents as their bridge just listed them, kept for the listings (written only when they changed).
@@ -1300,6 +1262,8 @@ pub fn forget_household(config: &Config, household: &str) {
 mod tests {
     use super::*;
 
+    /// `famille`: the family's agent; `projet`: a project agent; `cuisine`: shared with a relative; `sante`: the
+    /// health agent; `mac…`: one that can't share folders.
     fn world(ids: &[&str], linked: &[&str]) -> World {
         World {
             agents: ids
@@ -1308,6 +1272,8 @@ mod tests {
                     id: id.to_string(),
                     family: *id == "famille",
                     project: *id == "projet",
+                    shared: *id == "cuisine",
+                    health: *id == "sante",
                     can_share: !id.starts_with("mac"),
                 })
                 .collect(),
@@ -1329,62 +1295,170 @@ mod tests {
         }
     }
 
+    /// 1.2 (red before: « Aucun » / « Certains » closed, the reads were closed by default): the person's own agents
+    /// read and write each other by default, a new one at once.
     #[test]
-    fn your_agents_none_some_all() {
+    fn your_own_agents_read_and_write_each_other_by_default() {
         let w = world(&["vie", "wellness", "kerfy"], &[]);
-        let mut r = Rules::new_account();
-        assert_eq!(effective_links(&w, &r).len(), 6, "a new account: every one writes to every other");
-        assert!(effective_reads(&w, &r).is_empty(), "and none reads another's folder");
-        r.write = Mode::Some;
-        r.pairs = p(&[("vie", "wellness"), ("kerfy", "vie")]);
-        assert_eq!(effective_links(&w, &r), p(&[("kerfy", "vie"), ("vie", "wellness")]));
-        r.write = Mode::None;
-        assert!(effective_links(&w, &r).is_empty());
-        r.write = Mode::All; // the pairs are kept for « Certains » again
-        assert_eq!(r.pairs.len(), 2);
-        assert!(may_write(&w, &r, "kerfy", "wellness") && !may_write(&w, &r, "vie", "vie"));
+        let r = Rules::new_account();
+        assert_eq!(effective_links(&w, &r).len(), 6);
+        assert_eq!(effective_reads(&w, &r), p(&[("kerfy", "vie"), ("kerfy", "wellness"), ("vie", "kerfy"),
+            ("vie", "wellness"), ("wellness", "kerfy"), ("wellness", "vie")]));
+        assert!(!may_write(&w, &r, "vie", "vie"));
+        let later = world(&["vie", "wellness", "kerfy", "jardin"], &[]);
+        assert!(may_write(&later, &r, "jardin", "vie") && may_read(&later, &r, "vie", "jardin"));
+        // one that can't share folders writes all the same, reads nothing
+        let w = world(&["vie", "mac"], &[]);
+        assert!(may_write(&w, &r, "mac", "vie") && !may_read(&w, &r, "mac", "vie") && !may_read(&w, &r, "vie", "mac"));
     }
 
+    /// « Isoler »: it reads no one, no one reads it, it receives nothing and writes to none, here or elsewhere.
     #[test]
-    fn a_new_agent_is_covered_at_once() {
-        let mut w = world(&["vie", "wellness"], &[]);
-        let r = Rules { read: Mode::All, ..Rules::new_account() };
-        w.agents.push(Agent { id: "jardin".into(), can_share: true, ..Agent::default() });
-        assert!(may_write(&w, &r, "jardin", "vie") && may_write(&w, &r, "vie", "jardin"));
-        assert!(may_read(&w, &r, "jardin", "wellness") && may_read(&w, &r, "wellness", "jardin"));
+    fn an_isolated_agent_is_out_of_everything() {
+        let w = world(&["vie", "wellness", "kerfy"], &["chi"]);
+        let mut r = Rules { isolated: vec!["kerfy".into()], ..Rules::default() };
+        for other in ["vie", "wellness"] {
+            assert!(!may_write(&w, &r, "kerfy", other) && !may_write(&w, &r, other, "kerfy"), "{other}");
+            assert!(!may_read(&w, &r, "kerfy", other) && !may_read(&w, &r, other, "kerfy"), "{other}");
+        }
+        assert!(may_write(&w, &r, "vie", "wellness") && may_read(&w, &r, "vie", "wellness"));
+        r.isolated.clear();
+        assert!(may_read(&w, &r, "kerfy", "wellness") && may_write(&w, &r, "kerfy", "vie"));
+        // a household both ways: never for an isolated agent
+        r.isolated.push("kerfy".into());
+        r.households.insert("chi".into(), chi(Rule::all(), Rule::all(), Some((Rule::all(), Rule::all()))));
+        assert!(!may_write(&w, &r, "kerfy", "bip__chi") && !may_write(&w, &r, "bip__chi", "kerfy"));
+        assert!(may_write(&w, &r, "vie", "bip__chi") && may_write(&w, &r, "bip__chi", "vie"));
+        assert!(!eligible(&w, &r).contains(&"kerfy".to_string()));
+        assert!(!writes_to_households(&w, &r, "kerfy") && households_of(&w, &r, "kerfy").is_empty());
     }
 
+    /// Obligatory (1.2): health is never read nor written by another agent (as shared_memory.rs: it gives nothing):
+    /// no one reads its folder, no one writes to it, it writes to no one, no household either way; it still reads the
+    /// others' folders. Red before: under « Tous » the health agent wrote and was written to like any other.
     #[test]
-    fn aside_is_out_of_everything() {
-        let w = world(&["vie", "wellness", "compta", "famille"], &["chi"]);
-        let mut r = Rules { write: Mode::All, read: Mode::All, aside: vec!["compta".into()], ..Rules::default() };
-        r.family.insert("famille".into(), vec!["vie".into(), "compta".into()]);
+    fn health_is_never_read_nor_written_by_another_agent() {
+        let w = world(&["vie", "sante", "famille", "wellness"], &["chi"]);
+        let mut r = Rules { family_talks: true, ..Rules::default() };
+        assert!(may_read(&w, &r, "sante", "vie"), "it reads the others, as it receives the shared memory");
+        assert!(!may_read(&w, &r, "vie", "sante") && !may_read(&w, &r, "wellness", "sante"));
+        assert!(!effective_reads(&w, &r).iter().any(|(_, s)| s == "sante"));
         r.households.insert("chi".into(), chi(Rule::all(), Rule::all(), Some((Rule::all(), Rule::all()))));
         for other in ["vie", "wellness", "famille", "bip__chi"] {
-            assert!(!may_write(&w, &r, "compta", other) && !may_write(&w, &r, other, "compta"), "{other}");
-            assert!(!may_read(&w, &r, "compta", other) && !may_read(&w, &r, other, "compta"), "{other}");
+            assert!(!may_write(&w, &r, other, "sante"), "{other} → sante");
+            assert!(!may_write(&w, &r, "sante", other), "sante → {other}");
         }
-        assert!(may_write(&w, &r, "famille", "vie"));
-        // told to Chi: « all » but compta (and the family's agent)
-        let told = wire_for(&w, &r, "chi", 1.0);
-        assert_eq!(told.from_you, Rule { mode: Scope::All, agents: vec![], except: vec!["compta".into(), "famille".into()] });
+        assert!(!opens_to(&w, &r, "chi", "sante") && !writes_to_households(&w, &r, "sante"));
+        assert!(!eligible(&w, &r).contains(&"sante".to_string()), "never told to a household");
+        assert!(!effective_links(&w, &r).iter().any(|(a, b)| a == "sante" || b == "sante"));
+    }
+
+    /// The agents other people talk to stay apart from the person's own, both ways: the family's agent (but for
+    /// « Parle à tes agents »), a project agent, one shared with a relative, one another household writes to.
+    #[test]
+    fn agents_other_people_talk_to_stay_apart() {
+        let w = world(&["vie", "wellness", "projet", "cuisine", "famille"], &["chi"]);
+        let mut r = Rules::default();
+        for apart in ["projet", "cuisine", "famille"] {
+            for own in ["vie", "wellness"] {
+                assert!(!may_write(&w, &r, own, apart) && !may_read(&w, &r, own, apart), "{own} → {apart}");
+                assert!(!may_write(&w, &r, apart, own) && !may_read(&w, &r, apart, own), "{apart} → {own}");
+            }
+        }
+        // another household writes to Wellness (both agreeing): Wellness leaves the circle
+        r.households.insert("chi".into(), chi(Rule::only(["wellness"]), Rule::none(), Some((Rule::all(), Rule::none()))));
+        assert!(may_write(&w, &r, "bip__chi", "wellness"));
+        assert!(!may_write(&w, &r, "vie", "wellness") && !may_read(&w, &r, "wellness", "vie"));
+    }
+
+    /// « Parle à tes agents » (1.2): off, the family's agent asks no one; on, only the person's own agents (never the
+    /// health agent, an isolated one, one shared with a relative, a project agent); no one writes to it.
+    #[test]
+    fn the_familys_agent_talks_to_your_agents_only_when_you_say_so() {
+        let w = world(&["vie", "wellness", "sante", "cuisine", "projet", "famille"], &[]);
+        let mut r = Rules::default();
+        assert!(!may_write(&w, &r, "famille", "vie"));
+        r.family_talks = true;
+        assert!(may_write(&w, &r, "famille", "vie") && may_write(&w, &r, "famille", "wellness"));
+        for never in ["sante", "cuisine", "projet"] {
+            assert!(!may_write(&w, &r, "famille", never), "{never}");
+        }
+        r.isolated.push("wellness".into());
+        assert!(!may_write(&w, &r, "famille", "wellness"));
+        assert!(!may_write(&w, &r, "vie", "famille") && !may_read(&w, &r, "famille", "vie"));
+    }
+
+    /// Obligatory (1.2): what protected stays after the migration (« on garde ce qui protège »): « à l'écart », the
+    /// shared memory off, no link under « Certains » or « Aucun » → isolated; the others open, the reads open, health
+    /// closed; « Parle à tes agents » only where the family's agent could ask; the households as they were.
+    #[test]
+    fn the_migration_keeps_what_protected() {
+        let w = world(&["vie", "wellness", "kerfy", "jardin", "budget", "famille"], &["chi"]);
+        let v1 = json!({
+            "version": 1, "write": "some", "read": "none",
+            "pairs": [["vie", "wellness"], ["famille", "vie"]],
+            "reads": [["budget", "vie"]],
+            "aside": ["kerfy"],
+            "family": {"famille": ["vie"]},
+            "households": {"chi": {"in": {"mode": "only", "agents": ["vie"]}, "out": {"mode": "none"}}},
+            "applied_reads": [["budget", "vie"]],
+        });
+        let (r, notes) = migrate_v1(&w, &v1, &["budget".to_string()]);
+        assert_eq!(r.isolated, ["budget", "jardin", "kerfy"], "{notes:?}");
+        assert!(r.family_talks);
+        assert_eq!(r.households["chi"].incoming, Rule::only(["vie"]));
+        assert_eq!(r.applied_reads, Some(p(&[("budget", "vie")])));
+        assert!(may_write(&w, &r, "vie", "wellness") && may_read(&w, &r, "wellness", "vie"), "the others open");
+        assert!(!may_write(&w, &r, "jardin", "vie") && !may_read(&w, &r, "kerfy", "vie"));
+        // « Aucun »: no one had a link, every one of them isolated; the family's agent's list empty: off
+        let (r, _) = migrate_v1(&w, &json!({"write": "none", "read": "none", "family": {"famille": []}}), &[]);
+        assert_eq!(r.isolated, ["budget", "jardin", "kerfy", "vie", "wellness"]);
+        assert!(!r.family_talks);
+        // « Tous »: nobody lacked a link; « à l'écart » still isolated
+        let (r, _) = migrate_v1(&w, &json!({"write": "all", "read": "none", "aside": ["jardin"]}), &[]);
+        assert_eq!(r.isolated, ["jardin"]);
+        // nothing before: a new account
+        assert_eq!(migrate_v0(&w, None, None, &[]).0, Rules::new_account());
+        // before 21/11: the pairs give the same
+        let (r, _) = migrate_v0(&w, Some(p(&[("vie", "wellness")])), None, &[]);
+        assert_eq!(r.isolated, ["budget", "jardin", "kerfy"]);
+        assert!(r.households.is_empty(), "the households' links are asked again");
     }
 
     #[test]
-    fn the_familys_agent_asks_its_list_only() {
-        let w = world(&["vie", "wellness", "famille"], &["chi"]);
-        let mut r = Rules::new_account();
-        assert!(!may_write(&w, &r, "famille", "vie"), "no rule makes it write");
-        assert!(!may_write(&w, &r, "vie", "famille"), "« Tous » is not the family's agent");
-        r.family.insert("famille".into(), vec!["vie".into()]);
-        assert!(may_write(&w, &r, "famille", "vie") && !may_write(&w, &r, "famille", "wellness"));
-        r.write = Mode::Some;
-        r.pairs = p(&[("vie", "famille")]);
-        assert!(may_write(&w, &r, "vie", "famille"), "an explicit pair under « Certains »");
-        r.households.insert("chi".into(), chi(Rule::all(), Rule::all(), Some((Rule::all(), Rule::all()))));
-        assert!(!may_write(&w, &r, "famille", "bip__chi") && !may_write(&w, &r, "bip__chi", "famille"));
-        r.read = Mode::All;
-        assert!(!may_read(&w, &r, "famille", "vie"), "it reads no one's folder");
+    fn a_damaged_file_closes_everything_and_is_never_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(40));
+        config.outbox.db_path = dir.path().join("outbox.db").to_string_lossy().into_owned();
+        std::fs::write(dir.path().join(FILE), "{not json").unwrap();
+        let closed = load(&config);
+        assert!(closed.closed && closed.is_isolated("anyone"));
+        let w = world(&["vie", "wellness"], &[]);
+        assert!(!may_write(&w, &closed, "vie", "wellness") && !may_read(&w, &closed, "vie", "wellness"));
+        assert!(change(&config, |r| r.family_talks = true).is_err());
+        assert_eq!(std::fs::read_to_string(dir.path().join(FILE)).unwrap(), "{not json");
+        // a version 1 file: made version 2 once, said in `migrated`
+        std::fs::write(dir.path().join(FILE), r#"{"version": 1, "write": "all", "read": "none", "aside": ["vie"]}"#).unwrap();
+        assert!(load(&config).is_isolated("vie"), "read as version 2 before at_start");
+        assert!(at_start(&config).unwrap());
+        assert!(!at_start(&config).unwrap(), "once");
+        let rules = load(&config);
+        assert_eq!((rules.version, rules.isolated.clone()), (VERSION, vec!["vie".to_string()]));
+        assert!(rules.migrated.is_some());
+        let text = std::fs::read_to_string(dir.path().join(FILE)).unwrap();
+        assert!(!text.contains("\"write\"") && !text.contains("\"aside\""), "{text}");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join(FILE)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_deleted_agent_leaves_every_list() {
+        let mut r = Rules { isolated: vec!["jardin".into(), "vie".into()], ..Rules::default() };
+        r.households.insert("chi".into(), chi(Rule::only(["jardin"]), Rule::none(), None));
+        r.forget_agent("jardin");
+        assert_eq!(r.isolated, ["vie"]);
+        assert!(r.households["chi"].incoming.is_none());
     }
 
     #[test]
@@ -1487,115 +1561,6 @@ mod tests {
         assert_eq!(text, r#"{"v":1,"from_you":{"mode":"only","agents":["vie"]},"to_you":{"mode":"none"},"declined_from_you":false,"declined_to_you":false,"at":12.5}"#);
     }
 
-    #[test]
-    fn migration_from_the_pairs() {
-        let w = world(&["vie", "wellness", "kerfy", "famille", "macmini"], &["chi"]);
-        let before = Before {
-            links: Some(p(&[
-                ("vie", "wellness"),
-                ("vie", "kerfy"),
-                ("wellness", "vie"),
-                ("vie", "famille"),
-                ("famille", "vie"),
-                ("vie", "cuisine__chi"),
-                ("bip__chi", "vie"),
-                ("sum__chi", "wellness"),
-                ("bip__chi", "kerfy"),
-                ("bip__chi", "macmini"),
-                ("famille", "bip__chi"),
-                ("vie", "x__gone"),
-            ])),
-            reads: Some(p(&[("vie", "wellness"), ("famille", "vie")])),
-        };
-        let (r, notes) = migrate(&w, &before);
-        assert_eq!(r.write, Mode::Some);
-        assert_eq!(r.pairs, p(&[("vie", "famille"), ("vie", "kerfy"), ("vie", "wellness"), ("wellness", "vie")]));
-        assert_eq!(r.family.get("famille"), Some(&vec!["vie".to_string()]));
-        let h = &r.households["chi"];
-        assert_eq!(h.incoming, Rule::all(), "every one of yours was ticked: all");
-        assert_eq!(h.out, Rule::only(["cuisine"]));
-        assert_eq!(r.read, Mode::Some);
-        assert_eq!(r.reads, p(&[("vie", "wellness")]));
-        for said in ["famille → bip__chi dropped", "vie → x__gone dropped", "famille reads vie dropped",
-                     "chi: wellness, kerfy, macmini write to cuisine too now"] {
-            assert!(notes.iter().any(|n| n.contains(said)), "{said}: {notes:?}");
-        }
-        // idempotent: the same pairs give the same rules
-        assert_eq!(migrate(&w, &before).0, r);
-        // a household's link to one of your agents only: only that one
-        let (r, _) = migrate(&w, &Before { links: Some(p(&[("bip__chi", "vie")])), reads: None });
-        assert_eq!(r.households["chi"].incoming, Rule::only(["vie"]));
-        assert_eq!(r.read, DEFAULT_READ);
-        // no file at all: a new account only with its first agent at most (review 1, B2); a place with agents that
-        // never allowed anything keeps nothing allowed
-        let (r, notes) = migrate(&w, &Before::default());
-        assert_eq!((r.write, r.read), (Mode::None, Mode::None), "{notes:?}");
-        assert!(effective_links(&w, &r).is_empty());
-        let (r, _) = migrate(&world(&["vie"], &[]), &Before::default());
-        assert_eq!((r.write, r.read), (DEFAULT_WRITE, DEFAULT_READ));
-        // a file with no links at all: nothing allowed (as before)
-        let (r, _) = migrate(&w, &Before { links: Some(vec![]), reads: None });
-        assert!(effective_links(&w, &r).is_empty());
-    }
-
-    #[test]
-    fn an_older_apps_pairs_become_rules() {
-        let w = world(&["vie", "wellness", "famille"], &["chi"]);
-        let mut r = Rules::new_account();
-        r.households.insert("chi".into(), chi(Rule::none(), Rule::none(), None));
-        let changed = from_pairs(&w, &mut r, &p(&[("vie", "wellness"), ("famille", "vie"), ("vie", "bip__chi"),
-            ("bip__chi", "vie"), ("bip__chi", "wellness")]), 5.0);
-        assert_eq!(changed, ["chi"]);
-        assert_eq!((r.write, r.pairs.clone()), (Mode::Some, p(&[("vie", "wellness")])));
-        assert_eq!(r.family["famille"], ["vie"]);
-        assert_eq!(r.households["chi"].incoming, Rule::all());
-        assert_eq!(r.households["chi"].out, Rule::only(["bip"]));
-        assert_eq!(r.households["chi"].changed, 5.0);
-        // what it shows back: your side, as before
-        let shown = own_side_pairs(&w, &r);
-        for pair in [("vie", "wellness"), ("famille", "vie"), ("vie", "bip__chi"), ("wellness", "bip__chi"),
-                     ("bip__chi", "vie"), ("sum__chi", "wellness")] {
-            assert!(shown.contains(&(pair.0.to_string(), pair.1.to_string())), "{pair:?}: {shown:?}");
-        }
-        assert_eq!(from_pairs(&w, &mut r, &shown, 6.0), Vec::<String>::new(), "sent back as shown: nothing changes");
-    }
-
-    #[test]
-    fn a_deleted_agent_leaves_every_list() {
-        let mut r = Rules {
-            pairs: p(&[("vie", "jardin"), ("vie", "kerfy")]),
-            reads: p(&[("jardin", "vie")]),
-            aside: vec!["jardin".into()],
-            ..Rules::default()
-        };
-        r.family.insert("famille".into(), vec!["jardin".into(), "vie".into()]);
-        r.households.insert("chi".into(), chi(Rule::only(["jardin"]), Rule::none(), None));
-        r.forget_agent("jardin");
-        assert_eq!(r.pairs, p(&[("vie", "kerfy")]));
-        assert!(r.reads.is_empty() && r.aside.is_empty());
-        assert_eq!(r.family["famille"], ["vie"]);
-        assert!(r.households["chi"].incoming.is_none());
-    }
-
-    #[test]
-    fn a_damaged_file_closes_everything() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::with_key("k".repeat(40));
-        config.outbox.db_path = dir.path().join("outbox.db").to_string_lossy().into_owned();
-        std::fs::write(dir.path().join(FILE), "{not json").unwrap();
-        assert_eq!(load(&config), Rules::default());
-        std::fs::remove_file(dir.path().join(FILE)).unwrap();
-        assert_eq!(load(&config).write, DEFAULT_WRITE, "no file and no pairs: a new account");
-        std::fs::write(dir.path().join("peers.json"), r#"{"links": [], "tokens": {}}"#).unwrap();
-        assert!(at_start(&config).unwrap());
-        assert!(!at_start(&config).unwrap(), "once");
-        let rules = load(&config);
-        assert_eq!(rules.write, Mode::Some);
-        assert!(rules.migrated.is_some());
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(dir.path().join(FILE)).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
-    }
 
     /// The cases the apps reuse (contracts/agent-rules/cases.json): each state and what the rules allow.
     #[test]
@@ -1603,8 +1568,9 @@ mod tests {
         let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../contracts/agent-rules/cases.json"))
             .expect("contracts/agent-rules/cases.json");
         let cases: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(cases["version"], json!(VERSION));
         let cases = cases["cases"].as_array().unwrap();
-        assert!(cases.len() >= 10);
+        assert!(cases.len() >= 8);
         for case in cases {
             let name = case["name"].as_str().unwrap();
             let w: World = serde_json::from_value(json!({"agents": case["agents"], "linked": case["linked"]})).unwrap();

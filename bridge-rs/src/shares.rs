@@ -47,11 +47,6 @@ use crate::beneath;
 use crate::config::{AgentConfig, Config, SharedConfig};
 use crate::Dict;
 
-/// Python's `ValueError` of `apply`: an unknown agent, or one that cannot share (safe to show).
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{0}")]
-pub struct InvalidShare(pub String);
-
 /// Shared folders are open to the sandboxes' own users: in a rootless sandbox this account is « root », the agent
 /// another user, which a 700 folder or a 644 file shuts out (its own agent couldn't change what the bridge copied).
 /// Nothing else reaches them: the person's home is closed to other accounts, and only these sandboxes mount them.
@@ -112,18 +107,6 @@ pub fn share_dir(config: &Config, agent: &str) -> PathBuf {
 /// The read links the rules allow: (reader, shared agent) (rules.rs `reads_of`).
 pub fn load(config: &Config) -> Vec<(String, String)> {
     crate::rules::reads_of(config)
-}
-
-/// These reads, as the rules' explicit ones under « Certains » (no mount: `apply` mounts).
-#[cfg(test)]
-pub(crate) fn save(config: &Config, reads: &[(String, String)]) -> std::io::Result<()> {
-    let wanted = reads.to_vec();
-    crate::rules::change(config, |rules| {
-        rules.read = crate::rules::Mode::Some;
-        rules.reads = wanted;
-    })
-    .map(|_| ())
-    .map_err(std::io::Error::other)
 }
 
 /// The agent's Hermes profile, when this install manages it (its hub, or its own space).
@@ -299,35 +282,6 @@ fn write_skill(folder: &Path, linked: bool, text: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_dir_all(&skill_dir);
     }
     Ok(())
-}
-
-/// The reads an older app sends (« Qui peut lire quoi », the whole list): the rules' explicit ones under « Certains »,
-/// set up in every agent concerned (`sync`). `InvalidShare` (Python's `ValueError`) for an unknown agent, or one that
-/// cannot share (see `why_not`).
-pub async fn apply(config: &Config, wanted: &[(String, String)], run: &Run) -> anyhow::Result<Vec<(String, String)>> {
-    for (reader, source) in wanted {
-        if reader == source {
-            return Err(InvalidShare("an agent always reads its own files".into()).into());
-        }
-        for name in [reader, source] {
-            let Some(agent) = config.agent(Some(name)) else {
-                return Err(InvalidShare(format!("unknown agent {name}")).into());
-            };
-            if let Some(reason) = why_not(config, agent) {
-                return Err(InvalidShare(format!("{name}: {reason}")).into());
-            }
-        }
-    }
-    let before = load(config);
-    let reads = wanted.to_vec();
-    crate::rules::change(config, |rules| {
-        if rules.applied_reads.is_none() {
-            rules.applied_reads = Some(before);
-        }
-        rules.read = crate::rules::Mode::Some;
-        rules.reads = reads;
-    })?;
-    sync(config, run).await
 }
 
 /// One `sync` at a time.

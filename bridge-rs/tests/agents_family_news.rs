@@ -279,9 +279,7 @@ async fn a_households_message_reaches_an_agent_only_along_its_persons_link() {
     // news, only when named
     let out = json!({"way": "out", "mode": "only", "agents": ["budget"]});
     assert_eq!(a.send_json("PUT", "/v1/agent-rules/households/lea", &h, &out).await.status, 200);
-    let set =
-        b.send_json("PUT", "/v1/agent-links", &h, &json!({"links": [{"from": "vie__alex", "to": "budget"}]})).await;
-    assert_eq!(set.status, 200, "{}", set.text());
+    assert_eq!(common::set_links(&b, &h, &[("vie__alex", "budget")]).await, 200);
     let listed = b.get("/family/agents", &theirs).await.json();
     let told_by: Vec<(String, Value)> = listed["agents"]
         .as_array()
@@ -373,8 +371,14 @@ async fn family_news_reach_the_relatives_agent_only_along_both_links() {
     let links = |app: &'static str, pairs: Value| {
         let target = if app == "alex" { &alex } else { &chi };
         async move {
-            let set = target.send_json("PUT", "/v1/agent-links", &h, &json!({"links": pairs})).await;
-            assert_eq!(set.status, 200, "{}", set.text());
+            let owned: Vec<(String, String)> = pairs
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| (p["from"].as_str().unwrap().to_string(), p["to"].as_str().unwrap().to_string()))
+                .collect();
+            let pairs: Vec<(&str, &str)> = owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+            assert_eq!(common::set_links(target, &h, &pairs).await, 200);
         }
     };
     // Vie proposes, Alex says « Envoyer »: what the card said (`to`), and what Chi's side got
@@ -474,10 +478,8 @@ async fn review_the_senders_link_turned_off_before_envoyer_tells_the_person_only
         .send_json("POST", "/v1/family/join", &h, &json!({"url": invitation["url"], "code": invitation["code"]}))
         .await;
     assert_eq!(joined.status, 200, "{}", joined.text());
-    let links = json!({"links": [{"from": "vie", "to": "bip__chi"}]});
-    assert_eq!(alex.send_json("PUT", "/v1/agent-links", &h, &links).await.status, 200);
-    let links = json!({"links": [{"from": "vie__alex", "to": "bip"}]});
-    assert_eq!(chi.send_json("PUT", "/v1/agent-links", &h, &links).await.status, 200);
+    assert_eq!(common::set_links(&alex, &h, &[("vie", "bip__chi")]).await, 200);
+    assert_eq!(common::set_links(&chi, &h, &[("vie__alex", "bip")]).await, 200);
     let proposed = mcp(
         &alex,
         "vie-token",
@@ -489,7 +491,7 @@ async fn review_the_senders_link_turned_off_before_envoyer_tells_the_person_only
     let proposal = alex.get("/v1/family/news?agent=vie", &h).await.json()["proposals"][0].clone();
     assert_eq!(proposal["to"], json!([{"id": "bip__chi", "name": "Chi", "agent": "Bip"}]));
     // Alex turns his side off, then « Envoyer »
-    assert_eq!(alex.send_json("PUT", "/v1/agent-links", &h, &json!({"links": []})).await.status, 200);
+    assert_eq!(common::set_links(&alex, &h, &[]).await, 200);
     let id = proposal["id"].as_str().unwrap();
     let sent = alex.send_json("POST", &format!("/v1/family/proposals/{id}/send"), &h, &json!({})).await;
     assert_eq!(sent.json(), json!({"sent": ["Chi"], "failed": []}));
@@ -518,10 +520,8 @@ async fn review_past_news_name_the_relatives_agent_only_when_it_read_it() {
         .send_json("POST", "/v1/family/join", &h, &json!({"url": invitation["url"], "code": invitation["code"]}))
         .await;
     assert_eq!(joined.status, 200, "{}", joined.text());
-    let links = json!({"links": [{"from": "vie", "to": "bip__chi"}]});
-    assert_eq!(alex.send_json("PUT", "/v1/agent-links", &h, &links).await.status, 200);
-    let links = json!({"links": [{"from": "vie__alex", "to": "bip"}]});
-    assert_eq!(chi.send_json("PUT", "/v1/agent-links", &h, &links).await.status, 200);
+    assert_eq!(common::set_links(&alex, &h, &[("vie", "bip__chi")]).await, 200);
+    assert_eq!(common::set_links(&chi, &h, &[("vie__alex", "bip")]).await, 200);
     let proposed = mcp(
         &alex,
         "vie-token",
@@ -531,7 +531,7 @@ async fn review_past_news_name_the_relatives_agent_only_when_it_read_it() {
     .await;
     assert_eq!(proposed["isError"], false, "{proposed}");
     // Chi turns hers off before Alex's « Envoyer »
-    assert_eq!(chi.send_json("PUT", "/v1/agent-links", &h, &json!({"links": []})).await.status, 200);
+    assert_eq!(common::set_links(&chi, &h, &[]).await, 200);
     let proposal = alex.get("/v1/family/news?agent=vie", &h).await.json()["proposals"][0].clone();
     let id = proposal["id"].as_str().unwrap();
     assert_eq!(alex.send_json("POST", &format!("/v1/family/proposals/{id}/send"), &h, &json!({})).await.status, 200);
