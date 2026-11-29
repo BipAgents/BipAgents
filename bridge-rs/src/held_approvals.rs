@@ -52,6 +52,8 @@ pub const KEEP_SECONDS: f64 = 24.0 * 3600.0;
 pub const GRANT_SECONDS: f64 = 2.0 * 3600.0;
 /// Answered cards are kept this long (the resumed turn reads its command).
 const ANSWERED_SECONDS: f64 = 2.0 * 86400.0;
+/// The decision kept for what read as a card payment and was not the bridge's question (`held`, refused at once).
+pub const LOOKALIKE_REFUSED: &str = "Refused by the bridge: it looked like a card payment, but was not the bridge's own";
 
 /// What the run reads before Hermes' « denied » (steered in: a hidden note, not in the timeline).
 pub const HELD_NOTE: &str = "<!--bip:held\nNot from the person: they are not here now (this turn runs on its own). \
@@ -389,6 +391,26 @@ async fn routine_of(state: &AppState, agent: &AgentConfig, session: Option<&str>
 async fn held(state: &AppState, agent: &AgentConfig, run_id: &str, session: Option<String>, item: Dict) {
     let config = state.config();
     let request_id = item.get("request_id").and_then(Value::as_str).map(str::to_string);
+    let command = item.get("command").and_then(Value::as_str).unwrap_or("");
+    if crate::card_pay::payment_id(command).is_some() && crate::card_pay::payment_of(&item).is_none() {
+        // what reads as a card payment but is not the bridge's question (approval_level.rs `card_payment`: a terminal
+        // command, another server's question, another key): never a card. The apps read a payment in a card's command,
+        // so a held card would be drawn as the payment waiting, its « Oui, payer » sending the code to that payment
+        // (review of fix-card-pay-elicitation, 28/11, N1). Hermes told « deny », as a held card would have it.
+        let answered = state.hermes.answer_prompt(agent, run_id, "approval", "deny", request_id.as_deref()).await;
+        tracing::warn!(target: "bipbridge::held_approvals", agent = %agent.name, run_id,
+            status = ?answered.as_ref().map(|r| r.0).ok(), "reads as a card payment, not the bridge's: denied, no card");
+        // its line among the decisions, in the conversation where it was asked (review of bridge-money-sec-1-2, 29/11,
+        // m5: refused without a word, a real payment the bridge failed to know would be lost unseen, a lookalike
+        // unnoticed): only the bridge's words, none of the request's (its command, a payment's id, what it copied)
+        let fields = json!({"session_id": session, "run_id": run_id, "request_id": request_id, "choice": "deny",
+                            "via": "bridge", "description": LOOKALIKE_REFUSED});
+        if let Some(Err(err)) = fields.as_object().map(|f| crate::approvals_log::record(&config, &agent.name, f)) {
+            tracing::warn!(target: "bipbridge::held_approvals", agent = %agent.name, error = %err, "refusal not kept");
+        }
+        state.hub.forget_approval(&agent.name, run_id, request_id.as_deref());
+        return;
+    }
     let routine = routine_of(state, agent, session.as_deref()).await;
     if routine.as_ref().is_some_and(|r| r.by.is_some()) {
         // a family member's routine: hers, today's way (pushed, Hermes waits)

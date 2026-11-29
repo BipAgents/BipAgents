@@ -57,7 +57,9 @@ scripts/hermes-patches.sh check   ~/src/hermes hermes/patches                   
 
 A move to a newer Hermes: `branch`, `git rebase --onto <new base> <old base> <branch>` (resolve, run the touched
 modules' tests), `export <hermes> <branch> hermes/patches <new base>` (BASE rewritten, files of dropped patches
-removed), the installer's `HERMES_COMMIT` moved, and this README. `export` writes `git format-patch` files with fixed
+removed), the installer's `HERMES_COMMIT` moved, and this README. Then `check`: it also reads, at the new BASE, the
+words of Hermes the bridge tells its questions by (scripts/hermes-texts-check.py, the card payment's since 29/11): run
+it with `--write` and `cargo test` until both agree. `export` writes `git format-patch` files with fixed
 settings (`--full-index`, `--zero-commit`, no signature): the same commits give the same bytes (the hash of these files
 is the version id of the servers' shared Hermes).
 

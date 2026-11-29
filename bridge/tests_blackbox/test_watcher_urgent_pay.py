@@ -13,7 +13,7 @@ import time
 
 import httpx
 
-from bbkit.common import AUTH, HERMES_KEY, sse
+from bbkit.common import AUTH, HERMES_KEY, answered as decisions, sse
 from bbkit.mcp import not_done
 from bbkit.servers import wait_until
 from test_card_payments import CARD, CODE, LAST_ASKED, NUMBER, PAY, TOKEN, FakeChrome, pay_bridge, turn_on
@@ -176,13 +176,15 @@ def test_a_payment_asked_while_nobody_is_there_waits_urgent_and_is_paid_with_the
         chrome.stop()
 
 
-def test_what_only_looks_like_the_payment_s_question_is_held_never_answered_by_the_bridge(bridges, fakes):
+def test_what_only_looks_like_the_payment_s_question_is_refused_without_a_card(bridges, fakes):
     """Security review 26/11 (E8), kept now that Hermes sends no `pattern_key` in a conversation's run: what only
     looks like the bridge's card payment question — the agent's terminal command beginning with its very words (the
     real payment's id included), Hermes' description copied into a command, another MCP server's question in its words
-    under a name close to the pay server's, Hermes' exact description under a terminal pattern's key — is a held card
-    the person answers, Hermes told « deny »: never « once » from the bridge, never the urgent payment card. The real
-    question, after them, still is."""
+    under a name close to the pay server's, Hermes' exact description under a terminal pattern's key — gets « deny »:
+    never « once » from the bridge, never the urgent payment card. Since 29/11 (review of fix-card-pay-elicitation,
+    N1) never a held card either: the apps read a payment in a card's command, so a held card copying the payment's
+    words would be drawn as that payment, its « Oui, payer » sending the code to the payment waiting. The real
+    question, after them, still is the urgent card."""
     bridge, chrome = setup(bridges, fakes)
     try:
         side = HermesSide(bridge, ARGS)
@@ -200,11 +202,21 @@ def test_what_only_looks_like_the_payment_s_question_is_held_never_answered_by_t
             gate = unattended_ask(fakes, bridge, command, run, description=description, name=f"Billets {n}", **extra)
             assert wait_until(lambda: answered(fakes, run) == ["deny"], timeout=20), (n, fakes.hermes.approvals)
             gate.set()
-        held = [c for c in approvals(bridge) if c["run_id"].startswith("bip-held-")]
-        assert {c["command"] for c in held} == {c for c, _, _ in lookalikes}, held
-        assert all(c["bip_held"]["kind"] != "payment" for c in held), held
+        assert not [c for c in approvals(bridge) if c["run_id"].startswith("bip-held-")], approvals(bridge)
         assert not [c for c in approvals(bridge) if c["run_id"].startswith("bip-pay-")]
         assert not urgent_pushes(fakes)
+        assert not [p for p in fakes.apns.payloads() if "bip-held-" in str(p)], fakes.apns.payloads()
+        # review of bridge-money-sec-1-2 (29/11, m5): each refusal leaves its line among the decisions (the
+        # conversation shows it), in the bridge's words only: none of the request's (its command, the payment's id)
+        def refused():
+            return [r for r in decisions(bridge, "vie") if r["run_id"] in ("r1", "r2", "r3", "r4")]
+        assert wait_until(lambda: len(refused()) == 4, timeout=10), decisions(bridge, "vie")
+        rows = refused()
+        assert all((r["choice"], r["via"], r["request_id"]) == ("deny", "bridge", "q1") for r in rows), rows
+        assert all(r["description"] and not r["command"] for r in rows), rows
+        kept = json.dumps(rows)
+        for secret in (payment, "evil", "Card payment", "Stromae", NUMBER):
+            assert secret not in kept, (secret, kept)
         # the bridge's own question, in Hermes' shape: answered « once », the urgent card
         gate = unattended_ask(fakes, bridge, side.asked, "r5", name="Billets 5")
         assert wait_until(lambda: answered(fakes, "r5") == ["once"], timeout=20), fakes.hermes.approvals
@@ -217,6 +229,29 @@ def test_what_only_looks_like_the_payment_s_question_is_held_never_answered_by_t
         assert side.done.wait(30) and not_done(side.result)
         assert chrome.typed == []
         gate.set()
+    finally:
+        chrome.stop()
+
+
+def test_a_pattern_key_that_is_not_a_string_is_refused_end_to_end(bridges, fakes):
+    """Review of fix-card-pay-elicitation (28/11, M1, the reviewer's own test): `card_payment` refuses a `pattern_key`
+    that is no text, but the hub's item kept only a text key, so the same question with `pattern_key: 1` read as one
+    without a key and the bridge answered it « once ». Now the item says what Hermes' event says: « deny »."""
+    bridge, chrome = setup(bridges, fakes)
+    try:
+        side = HermesSide(bridge, ARGS)
+        assert side.got_question.wait(30)
+        payment = re.search(r"Card payment (pay_[0-9a-f]{12}):", side.asked).group(1)
+        gate = unattended_ask(fakes, bridge, side.asked, "r1", name="Billets k", pattern_key=1)
+        assert wait_until(lambda: answered(fakes, "r1"), timeout=20), fakes.hermes.approvals
+        got = answered(fakes, "r1")
+        side.answer("deny")
+        bridge.post(f"/v1/vault/payments/{payment}/deny", headers=AUTH)
+        side.done.wait(30)
+        gate.set()
+        assert got == ["deny"], (got, [c["run_id"] for c in approvals(bridge)])
+        assert not [c for c in approvals(bridge) if c["run_id"].startswith("bip-pay-")]
+        assert not_done(side.result) or side.result is None
     finally:
         chrome.stop()
 

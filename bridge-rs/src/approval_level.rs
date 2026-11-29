@@ -1644,6 +1644,38 @@ mod tests {
         assert_eq!(crate::card_pay::payment_of(&asked("Card payment pay_1c3d482f3fc: 45.00 EUR on 127.0.0.1", HERMES)), None);
     }
 
+    /// Review of fix-card-pay-elicitation (28/11, M2): the card payment's question is told by Hermes' own words, word
+    /// for word (`asked_by_server`). Those words as the pinned Hermes writes them: tests/golden/hermes_texts.json, read
+    /// at hermes/patches/BASE by scripts/hermes-texts-check.py. A move of BASE fails here until they are read again
+    /// from the new Hermes, then again if they changed and the bridge did not follow (every real payment in a turn
+    /// nobody follows would be refused, without a word); and no patch of ours may change them.
+    #[test]
+    fn the_card_payment_s_question_is_the_pinned_hermes_own_words() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let base = std::fs::read_to_string(root.join("../hermes/patches/BASE")).unwrap();
+        let base = base.split_whitespace().next().unwrap();
+        let golden = std::fs::read_to_string(root.join("tests/golden/hermes_texts.json")).unwrap();
+        let golden: Value = serde_json::from_str(&golden).unwrap();
+        assert_eq!(golden["base"], base, "Hermes moved (hermes/patches/BASE): read its words again, \
+                   `python3 -I scripts/hermes-texts-check.py <hermes checkout> --write`, then run this test again");
+        let words = golden["texts"]["elicitation_no_fields"]["text"].as_str().unwrap();
+        assert_eq!(
+            words.replace("{server_name}", crate::card_pay::SERVER_NAME),
+            asked_by_server(crate::card_pay::SERVER_NAME),
+            "the pinned Hermes words the pay server's question otherwise: card_payment would refuse every real payment"
+        );
+        let said = words.split('{').next().unwrap().trim_end_matches('\'');
+        assert!(said.len() > 20, "{said}");
+        let patches = std::fs::read_dir(root.join("../hermes/patches")).unwrap();
+        for path in patches.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "patch")) {
+            for line in std::fs::read_to_string(&path).unwrap().lines() {
+                let changed = (line.starts_with('+') && !line.starts_with("+++"))
+                    || (line.starts_with('-') && !line.starts_with("---"));
+                assert!(!(changed && line.contains(said)), "{} changes Hermes' words: {line}", path.display());
+            }
+        }
+    }
+
     #[test]
     fn levels_default_to_everything_and_an_agent_may_differ() {
         let dir = tempfile::tempdir().unwrap();

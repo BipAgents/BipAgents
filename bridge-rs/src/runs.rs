@@ -569,6 +569,24 @@ fn as_str(value: Option<&Value>) -> Option<String> {
     }
 }
 
+/// The fields of a Hermes approval the apps' own reading needs, copied into its hub item: Hermes' pattern key; the
+/// plain words (in_plain_words) go with it. A pattern key that is neither text nor null is kept as its JSON text
+/// (`1` as « 1 »): the bridge reads the item as Hermes' event (approval_level.rs `card_payment` refuses such a key, so
+/// must it on the item: until 29/11 it was dropped, read as no key at all, review 28/11 M1), the apps get a text.
+fn keep_reading_fields(data: &Map<String, Value>, item: &mut Map<String, Value>) {
+    for key in ["pattern_key", "bip_summary", "bip_detail", "bip_always", "bip_always_kind"] {
+        match data.get(key) {
+            Some(value @ Value::String(_)) => {
+                item.insert(key.into(), value.clone());
+            }
+            Some(other) if key == "pattern_key" && !other.is_null() => {
+                item.insert(key.into(), Value::String(other.to_string()));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// One follower of a run (the voice WebSocket, an app's SSE, the bridge's own watch). Events arrive on `queue`
 /// (the backlog first); `None` is the end. Dropped or `close`d, it stops following.
 pub struct Listener {
@@ -4169,12 +4187,7 @@ touche « Démarrer » pour reprendre."
         if let Some(generation) = crate::hermes_prompts::generation(data) {
             item.insert("execution_generation".into(), json!(generation));
         }
-        // the apps' own reading needs Hermes' pattern key; the plain words (in_plain_words) go with it
-        for key in ["pattern_key", "bip_summary", "bip_detail", "bip_always", "bip_always_kind"] {
-            if let Some(value) = data.get(key).filter(|v| v.is_string()) {
-                item.insert(key.into(), value.clone());
-            }
-        }
+        keep_reading_fields(data, &mut item);
         // kept for `bipbridge approvals`: what the agents ask, answered or not (approvals_log.rs)
         if let Some(shared) = &self.config {
             if let Err(err) = crate::approvals_log::asked(&shared.get(), &sub.agent.name, &item) {
@@ -4304,6 +4317,38 @@ pub fn wrapped_names(data: &serde_json::Map<String, Value>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of fix-card-pay-elicitation (28/11, M1): the bridge's card payment is told from the hub's item
+    /// (held_approvals.rs: `card_pay::urgent` answers « once » itself in a turn nobody follows), which kept a
+    /// `pattern_key` only when it was text. A key of another type, refused by `card_payment` on Hermes' event, was then
+    /// read as no key at all, and accepted. The item says what the event says, for every reading of it.
+    #[test]
+    fn an_approval_s_item_is_read_as_its_event_is() {
+        let question = |key: Value| -> Map<String, Value> {
+            let mut data = json!({"command": "Card payment pay_0123456789ab: 45,00 EUR on shop.example",
+                                  "description": "Approval requested by MCP server 'bipagents_pay'."})
+            .as_object()
+            .cloned()
+            .unwrap();
+            if !key.is_null() {
+                data.insert("pattern_key".into(), key);
+            }
+            data
+        };
+        for key in [json!(1), json!(true), json!(["mcp_elicitation"]), json!({"k": "mcp_elicitation"}), json!(null),
+                    json!(""), json!("mcp_elicitation"), json!("pipe remote content to shell")]
+        {
+            let data = question(key.clone());
+            let mut item = Map::new();
+            item.insert("command".into(), data["command"].clone());
+            item.insert("description".into(), data["description"].clone());
+            keep_reading_fields(&data, &mut item);
+            assert_eq!(crate::approval_level::card_payment(&item), crate::approval_level::card_payment(&data), "{key}");
+            let kind = crate::approval_level::classify_hermes;
+            assert_eq!(kind(&item), kind(&data), "{key}");
+            assert!(item.get("pattern_key").is_none_or(Value::is_string), "the apps read a text, {key}");
+        }
+    }
 
     fn delta(kind: &str, text: &str) -> SSEEvent {
         let data = json!({"event": kind, "delta": text});

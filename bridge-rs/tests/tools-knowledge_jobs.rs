@@ -432,8 +432,10 @@ async fn a_finished_task_is_handed_back_to_the_conversation_it_came_from() {
     assert_eq!(done["state"], "done");
     assert_eq!(done["handed_back"]["by_agent"], true);
     assert_eq!(done["handed_back"]["links"], json!([page]));
-    // the turn's tokens are the task's too (its usage: 105,000 more)
-    assert_eq!(done["tokens"]["input"], 205_000);
+    // the turn's tokens are the task's too (its usage: 100,000 read, 5,000 written), each where it belongs: until 27/11
+    // its 105,000 all went in as input, its answer at the input price
+    assert_eq!(done["tokens"]["input"], 200_000);
+    assert_eq!(done["tokens"]["output"], 10_000);
     // no « Tâche de fond terminée » push towards the task's own conversation: the message is the news
     assert!(told.lock().unwrap().is_empty());
 }

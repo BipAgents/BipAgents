@@ -306,6 +306,10 @@ pub struct Turn {
     /// The conversation's token counters when the run started (for a run Hermes gives no usage for).
     #[serde(default)]
     pub base: Tokens,
+    /// `base` counts the whole prompt, cache reads and writes included (`tokens_of`, since 29/11); one kept before
+    /// counted the fresh input only (`grown`).
+    #[serde(default)]
+    pub base_whole: bool,
     /// The task it works on (rooms_tasks.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<u32>,
@@ -1145,10 +1149,28 @@ pub struct Rooms {
     router_calls: Mutex<(i64, u32)>,
 }
 
+/// A conversation's counters as a run's usage counts a turn (`usage_tokens`): its whole prompt, cache reads and writes
+/// included (background_turn.rs `TurnTokens::of_session`), and its output.
 fn tokens_of(session: &Dict) -> Tokens {
-    let counters = crate::jobs::counters(session);
-    let n = |k: &str| counters.get(k).and_then(Value::as_i64).unwrap_or(0);
-    Tokens { input: n("input"), output: n("output") }
+    let t = crate::background_turn::TurnTokens::of_session(session);
+    Tokens { input: t.input, output: t.output }
+}
+
+/// What a turn's conversation counters grew by since its run started (`base`, its `Turn::base`), as a run's usage
+/// counts it: the whole prompt (`tokens_of`). A base the bridge kept before 29/11 (`whole` false, a turn followed again
+/// after the update) counted the counters' fresh input only: compared to that part alone, as when it was taken. Else
+/// every cache read and write of its conversation since its start counted as this turn's, the turn cut at its cap at
+/// once and the room's budget charged with it (review of bridge-money-sec-1-2, 29/11, m1); its own cache reads are
+/// left out then, as before the update.
+fn grown(session: &Dict, base: &Tokens, whole: bool) -> Tokens {
+    let now = if whole {
+        tokens_of(session)
+    } else {
+        let counters = crate::jobs::counters(session);
+        let n = |k: &str| counters.get(k).and_then(Value::as_i64).unwrap_or(0);
+        Tokens { input: n("input"), output: n("output") }
+    };
+    Tokens { input: (now.input - base.input).max(0), output: (now.output - base.output).max(0) }
 }
 
 fn usage_tokens(usage: Option<&Value>) -> Option<Tokens> {
@@ -1577,8 +1599,10 @@ impl Rooms {
             Ok(session) => session,
             Err(why) => return Outcome { reply: Err(why), tokens: none, capped: false },
         };
-        let (run_id, base) = match &turn.run_id {
-            Some(run_id) => (run_id.clone(), turn.base.clone()), // after a restart: the same run followed again
+        // (`whole`: the base as `tokens_of` reads the counters; one kept before 29/11 did not, `grown`)
+        let (run_id, base, whole) = match &turn.run_id {
+            // after a restart: the same run followed again
+            Some(run_id) => (run_id.clone(), turn.base.clone(), turn.base_whole),
             None => {
                 let base = self.hermes.session(&agent, &session).await.map(|s| tokens_of(&s)).unwrap_or_default();
                 let Some(room) = load(&config, id) else {
@@ -1606,9 +1630,10 @@ impl Rooms {
                     if let Some(current) = room.current.as_mut().filter(|c| c.agent == turn.agent && c.cause == turn.cause) {
                         current.run_id = Some(run_id.clone());
                         current.base = base.clone();
+                        current.base_whole = true;
                     }
                 });
-                (run_id, base)
+                (run_id, base, true)
             }
         };
         if let Some(hub) = &self.hub {
@@ -1658,8 +1683,11 @@ impl Rooms {
                 let used = match real {
                     Some(usage) => Some(usage.total()),
                     None if looks % CAP_LOOK_EVERY == 0 => {
-                        let counted = match self.hermes.session(&agent, &session).await.map(|s| tokens_of(&s)) {
-                            Ok(now_at) => (now_at.input - base.input).max(0) + (now_at.output - base.output).max(0),
+                        let counted = match self.hermes.session(&agent, &session).await {
+                            Ok(now_at) => {
+                                let grew = grown(&now_at, &base, whole);
+                                grew.input + grew.output
+                            }
                             Err(_) => 0,
                         };
                         Some(counted.max(estimated_tokens(calls, per_call)))
@@ -1727,8 +1755,7 @@ impl Rooms {
             (Some(tokens), _) => tokens,
             (None, Some(real)) => Tokens { input: real.input, output: real.output },
             (None, None) => {
-                let after = self.hermes.session(&agent, &session).await.map(|s| tokens_of(&s)).unwrap_or(base.clone());
-                Tokens { input: (after.input - base.input).max(0), output: (after.output - base.output).max(0) }
+                self.hermes.session(&agent, &session).await.map(|s| grown(&s, &base, whole)).unwrap_or_default()
             }
         };
         if capped && tokens.input + tokens.output < used_at_stop {
@@ -2890,6 +2917,48 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A turn's cap when the hub has no usage of its run (an older Hermes, a restart): what its conversation's counters
+    /// grew by, the whole prompt as a run's usage says it (Hermes 0.23.1 keeps the counters' `input_tokens` without the
+    /// cache: until 29/11 a turn reading 19 000, 95 % from the cache, counted 950 against its cap).
+    #[test]
+    fn a_turn_counted_from_its_conversation_counts_its_cache_reads() {
+        let session: Dict = serde_json::from_value(json!({"input_tokens": 950, "cache_read_tokens": 18_050,
+                                                          "cache_write_tokens": 0, "output_tokens": 500}))
+        .unwrap();
+        let t = tokens_of(&session);
+        assert_eq!((t.input, t.output), (19_000, 500));
+        let usage = json!({"input_tokens": 19_000, "output_tokens": 500, "cache_read_tokens": 18_050});
+        let u = usage_tokens(Some(&usage)).unwrap();
+        assert_eq!((u.input, u.output), (t.input, t.output), "the same turn, the same count either way");
+    }
+
+    /// Review of bridge-money-sec-1-2 (29/11, m1): a room turn going on while the bridge is updated is followed again
+    /// with the base the former bridge kept on disk (the counters' fresh input only). Compared to the new reading
+    /// (the whole prompt), every cache read of the conversation since its start counted as this turn's: cut at its cap
+    /// at once, the room's budget charged with it. Now that base is compared to the fresh part it was taken from; a
+    /// base this bridge takes is marked and read as the whole prompt.
+    #[test]
+    fn a_turn_followed_again_after_the_update_counts_only_what_it_used() {
+        // kept by the former bridge (no mark): 1 000 fresh, 200 written out when the run started
+        let kept: Turn = serde_json::from_value(json!({"agent": "front", "cause": 3, "run_id": "run-7",
+                                                       "base": {"input": 1_000, "output": 200}}))
+        .unwrap();
+        assert!(!kept.base_whole);
+        // the conversation now: 1 600 fresh, 240 000 read from the cache since it began (a long room), 3 000 written,
+        // 900 out
+        let now: Dict = serde_json::from_value(json!({"input_tokens": 1_600, "cache_read_tokens": 240_000,
+                                                      "cache_write_tokens": 3_000, "output_tokens": 900}))
+        .unwrap();
+        let grew = grown(&now, &kept.base, kept.base_whole);
+        assert_eq!((grew.input, grew.output), (600, 700), "not the conversation's 243 000 cache tokens");
+        // a base this bridge takes: the whole prompt then (1 000 + 230 000 + 2 800), marked
+        let taken = Turn { base: Tokens { input: 233_800, output: 200 }, base_whole: true, ..kept };
+        let back: Turn = serde_json::from_value(serde_json::to_value(&taken).unwrap()).unwrap();
+        assert!(back.base_whole);
+        let grew = grown(&now, &back.base, back.base_whole);
+        assert_eq!((grew.input, grew.output), (10_800, 700), "its fresh input, cache reads and writes");
+    }
 
     fn cand(id: &str, name: &str, profile: &str) -> Candidate {
         Candidate { id: id.into(), name: name.into(), profile: format!("{name} {profile}"), line: profile.into() }

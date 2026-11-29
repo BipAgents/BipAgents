@@ -345,6 +345,52 @@ pub struct End {
     pub usage: Option<Value>,
 }
 
+/// A turn's tokens split as its euros are counted (task_cost.rs `Prices::cost`): what it read, cache reads included,
+/// how much of that came from the cache, what it wrote. A task's hand-back turn is counted in the task with them
+/// (jobs.rs `count_turn`): until 27/11 it went in whole as fresh input, its answer and its cache reads (95 % of a
+/// typical turn) at the fresh input price, about three times what the key paid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TurnTokens {
+    pub input: i64,
+    pub cached: i64,
+    pub output: i64,
+}
+
+impl TurnTokens {
+    /// A run's terminal `usage` (Hermes' `input_tokens` there is the whole prompt, cache reads included); None when
+    /// it says nothing.
+    pub fn of_usage(usage: &Value) -> Option<TurnTokens> {
+        let n = |k: &str| usage.get(k).map(|v| py::py_int(v).unwrap_or(0)).unwrap_or(0).max(0);
+        let t = TurnTokens { input: n("input_tokens"), cached: n("cache_read_tokens"), output: n("output_tokens") };
+        (t.total() > 0).then_some(t)
+    }
+
+    /// A conversation's counters (`GET /api/sessions/{id}`). Hermes 0.23.1 keeps its `input_tokens` WITHOUT the
+    /// cache (the provider's prompt less its cache reads and writes, agent/usage_pricing.py `normalize_usage`, summed
+    /// per call by agent/turn_usage.py): the whole prompt is the three together.
+    pub fn of_session(session: &Dict) -> TurnTokens {
+        let n = |k: &str| match session.get(k) {
+            Some(Value::Number(n)) => n.as_i64().unwrap_or_else(|| n.as_f64().map(|f| f.trunc() as i64).unwrap_or(0)).max(0),
+            _ => 0,
+        };
+        let cached = n("cache_read_tokens");
+        TurnTokens { input: n("input_tokens") + cached + n("cache_write_tokens"), cached, output: n("output_tokens") }
+    }
+
+    /// What was taken since `before` (never negative).
+    pub fn since(self, before: TurnTokens) -> TurnTokens {
+        TurnTokens {
+            input: (self.input - before.input).max(0),
+            cached: (self.cached - before.cached).max(0),
+            output: (self.output - before.output).max(0),
+        }
+    }
+
+    pub fn total(&self) -> i64 {
+        self.input + self.output
+    }
+}
+
 /// How a turn went.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ran {
@@ -356,6 +402,8 @@ pub struct Ran {
     /// Its final reply.
     pub text: String,
     pub tokens: i64,
+    /// The same, split as its euros are counted.
+    pub split: TurnTokens,
     /// The brake stopped it (runs.rs `stop_looping`): its plain line, what the person is told when the turn's own
     /// words never come (`Pipeline::tell_stopped`).
     pub stopped: Option<String>,
@@ -473,10 +521,9 @@ pub fn without_hermes_lines(text: &str) -> String {
     text.lines().filter(|l| !hermes_line(l)).collect::<Vec<_>>().join("\n").trim().to_string()
 }
 
+/// A conversation's counters as a run's usage counts a turn: its whole prompt and its output (`TurnTokens::of_session`).
 fn tokens_of(session: &Dict) -> i64 {
-    let c = crate::jobs::counters(session);
-    let n = |k: &str| c.get(k).and_then(Value::as_i64).unwrap_or(0);
-    n("input") + n("output")
+    TurnTokens::of_session(session).total()
 }
 
 impl Pipeline {
@@ -673,8 +720,36 @@ impl Pipeline {
         (after - before).max(0)
     }
 
+    /// The run's tokens split as its euros are counted (`TurnTokens`): Hermes' usage, else the hub's count of its
+    /// calls, else what the conversation's counters grew by since `before` (`TurnTokens::of_session`).
+    pub async fn split(
+        &self,
+        agent: &AgentConfig,
+        run_id: &str,
+        session: &str,
+        usage: Option<&Value>,
+        before: TurnTokens,
+    ) -> TurnTokens {
+        if let Some(t) = usage.and_then(TurnTokens::of_usage) {
+            return t;
+        }
+        if let Some(u) = self.hub.as_ref().and_then(|h| h.run_progress(&agent.name, run_id)).and_then(|p| p.usage) {
+            return TurnTokens { input: u.input, cached: u.cached, output: u.output };
+        }
+        let after = self.hermes.session(agent, session).await.map(|s| TurnTokens::of_session(&s)).unwrap_or(before);
+        after.since(before)
+    }
+
     /// Follows a started run to its end (stopped after `max_seconds`).
-    pub async fn wait(&self, agent: &AgentConfig, run_id: &str, session: &str, max_seconds: f64, before: i64) -> Ran {
+    pub async fn wait(
+        &self,
+        agent: &AgentConfig,
+        run_id: &str,
+        session: &str,
+        max_seconds: f64,
+        before: (i64, TurnTokens),
+    ) -> Ran {
+        let (before, before_split) = before;
         let started = py::time_time();
         let end = loop {
             tokio::time::sleep(Duration::from_secs_f64(self.poll)).await;
@@ -692,6 +767,7 @@ impl Pipeline {
         };
         let (status, text) = ended_with(end.status, &end.output);
         let tokens = self.tokens(agent, run_id, session, end.usage.as_ref(), before).await;
+        let split = self.split(agent, run_id, session, end.usage.as_ref(), before_split).await;
         tracing::info!(target: "bipbridge::background_turn", agent = %agent.name, run_id = %run_id, status = %status,
             tokens = tokens, "background turn ended");
         let stopped = self.hub.as_ref().and_then(|h| h.brake_said(&agent.name, run_id));
@@ -701,6 +777,7 @@ impl Pipeline {
             status,
             text,
             tokens,
+            split,
             stopped,
             error: end.error,
         }
@@ -737,9 +814,11 @@ impl Pipeline {
     /// `run`, with `started` told the run's id as soon as Hermes took the turn (card_place.rs: an answer told once).
     pub async fn run_then(&self, turn: &Turn, started: impl FnOnce(&str)) -> Result<Ran, NotRun> {
         let tip = self.tip(&turn.agent, &turn.thread).await;
-        let before = self.hermes.session(&turn.agent, &tip).await.map(|s| tokens_of(&s)).unwrap_or(0);
+        let counters = self.hermes.session(&turn.agent, &tip).await.ok();
+        let before = counters.as_ref().map(|s| (tokens_of(s), TurnTokens::of_session(s))).unwrap_or_default();
         let (run_id, session) = self.start(turn).await?;
-        let before = if session == tip { before } else { 0 }; // a new session (`fresh`): nothing in it before
+        // a new session (`fresh`): nothing in it before
+        let before = if session == tip { before } else { (0, TurnTokens::default()) };
         started(&run_id);
         Ok(self.wait(&turn.agent, &run_id, &session, turn.max_seconds, before).await)
     }
@@ -958,6 +1037,30 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_s_tokens_split_as_its_euros_are_counted() {
+        // a run's usage: `input_tokens` is the whole prompt
+        let usage = serde_json::json!({"input_tokens": 19_000, "output_tokens": 500, "cache_read_tokens": 18_050});
+        let turn = TurnTokens { input: 19_000, cached: 18_050, output: 500 };
+        assert_eq!(TurnTokens::of_usage(&usage), Some(turn));
+        assert_eq!(TurnTokens::of_usage(&serde_json::json!({})), None);
+        // a conversation's counters (Hermes 0.23.1): `input_tokens` without the cache reads and writes
+        let session: Dict = serde_json::from_value(serde_json::json!({"input_tokens": 1_950, "output_tokens": 1_500,
+            "cache_read_tokens": 58_050, "cache_write_tokens": 0}))
+        .unwrap();
+        let before = TurnTokens { input: 41_000, cached: 40_000, output: 1_000 };
+        assert_eq!(TurnTokens::of_session(&session).since(before), turn);
+        assert_eq!(before.since(TurnTokens::of_session(&session)), TurnTokens::default(), "never negative");
+        assert_eq!(turn.total(), 19_500);
+        // a run's tokens when only its conversation's counters tell them (`Pipeline::tokens`, `Ran::tokens`: a family
+        // member's routine is counted for her with them, family_thread.rs `routine_counted`): the whole prompt, as a
+        // run's usage says it, never the counters' fresh part alone (1 450 for these 19 500 until 29/11)
+        let one: Dict = serde_json::from_value(serde_json::json!({"input_tokens": 950, "output_tokens": 500,
+            "cache_read_tokens": 18_050, "cache_write_tokens": 0}))
+        .unwrap();
+        assert_eq!(tokens_of(&one), 19_500);
+    }
+
+    #[test]
     fn a_turn_answered_only_with_words() {
         let ran = |status: &str, text: &str| Ran {
             run_id: "r".into(),
@@ -965,6 +1068,7 @@ mod tests {
             status: status.into(),
             text: text.into(),
             tokens: 0,
+            split: TurnTokens::default(),
             stopped: None,
             error: String::new(),
         };
