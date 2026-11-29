@@ -131,9 +131,91 @@ limit; tell your person what you have";
 /// Below this share of a task's limit left to the chain, no new task of agents among themselves (`chain_left`).
 const CHAIN_FLOOR: f64 = 0.05;
 
+/// Maximum number of `by_agents` tasks allowed in a single chain (prevents unbounded zero-cost `hand_back` -> `start_task` loops).
+pub const CHAIN_TASKS_MAX: u32 = 16;
+
+/// Persisted ledger of trimmed `by_agents` tasks per chain uid (kept in `jobs/chain-ledger.json`), so `trim`
+/// past `KEPT_PER_AGENT` never forgets a chain's spend or task count.
+const CHAIN_LEDGER_FILE: &str = "chain-ledger.json";
+const CHAIN_LEDGER_DAYS: f64 = 7.0;
+const CHAIN_LEDGER_MAX: usize = 500;
+
 /// One chain's money check and its new task's file at a time (`create_launched`): two starts at once never both take
 /// what is left.
 static CHAIN_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Serializes `trim` file removal + ledger updates against `chain_left` / `chain_tasks` reads so a trimmed task is
+/// always counted in either `tasks()` or `chain-ledger.json` — never lost and never double-counted.
+/// Lock order: `CHAIN_GATE` -> `CHAIN_LEDGER_LOCK`.
+static CHAIN_LEDGER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct ChainLedgerEntry {
+    #[serde(default)]
+    spent_eur: f64,
+    #[serde(default)]
+    tasks: u32,
+    #[serde(default)]
+    updated: f64,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct ChainLedger {
+    #[serde(default)]
+    chains: std::collections::BTreeMap<String, ChainLedgerEntry>,
+}
+
+fn chain_ledger_path(config: &crate::config::Config) -> PathBuf {
+    folder(config).join(CHAIN_LEDGER_FILE)
+}
+
+fn load_chain_ledger(config: &crate::config::Config) -> ChainLedger {
+    std::fs::read(chain_ledger_path(config))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_chain_ledger(config: &crate::config::Config, ledger: &mut ChainLedger, now: f64) {
+    ledger.chains.retain(|_, e| now - e.updated < CHAIN_LEDGER_DAYS * 86400.0);
+    if ledger.chains.len() > CHAIN_LEDGER_MAX {
+        let mut by_age: Vec<(String, f64)> = ledger.chains.iter().map(|(k, v)| (k.clone(), v.updated)).collect();
+        by_age.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let drop_n = ledger.chains.len() - CHAIN_LEDGER_MAX;
+        for (uid, _) in by_age.into_iter().take(drop_n) {
+            ledger.chains.remove(&uid);
+        }
+    }
+    let path = chain_ledger_path(config);
+    let parent = folder(config);
+    if !parent.is_dir() {
+        if let Some(grand) = parent.parent() {
+            let _ = std::fs::create_dir_all(grand);
+        }
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(&parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(ledger) {
+        let tmp = path.with_extension("tmp");
+        if py::write_with_mode(&tmp.to_string_lossy(), &bytes, 0o600).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn record_trimmed_chains(config: &crate::config::Config, removed: &[(String, f64)]) {
+    if removed.is_empty() {
+        return;
+    }
+    let now = py::time_time();
+    let mut ledger = load_chain_ledger(config);
+    for (uid, spent) in removed {
+        let entry = ledger.chains.entry(uid.clone()).or_default();
+        entry.spent_eur += *spent;
+        entry.tasks = entry.tasks.saturating_add(1);
+        entry.updated = now;
+    }
+    save_chain_ledger(config, &mut ledger, now);
+}
 
 /// A task's file read then written where the person's stop may land in between (`stop_launched`, the place's `stop`,
 /// `launch`, `ended`, the watch's round): the person's stop is never written over.
@@ -149,8 +231,11 @@ pub fn chain_of(job: &Dict) -> Option<crate::agent_hops::Link> {
 }
 
 /// What the tasks agents started among themselves in the chain `uid` may still take, in euros: one task's limit
-/// (`limit_eur`, at home too) less what each took, a task still under way counted at its whole limit.
+/// (`limit_eur`, at home too) less what each took (kept on disk plus purged by `trim`), a task still under way
+/// counted at its whole limit.
 pub fn chain_left(config: &crate::config::Config, uid: &str) -> f64 {
+    let _ledger = CHAIN_LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let trimmed = load_chain_ledger(config).chains.get(uid).map(|e| e.spent_eur).unwrap_or(0.0);
     let taken: f64 = tasks(config)
         .iter()
         .filter(|j| chain_of(j).is_some_and(|l| l.uid == uid && l.by_agents))
@@ -159,7 +244,18 @@ pub fn chain_left(config: &crate::config::Config, uid: &str) -> f64 {
             _ => eur_spent(config, j),
         })
         .sum();
-    limit_eur(config) - taken
+    limit_eur(config) - (trimmed + taken)
+}
+
+/// Total number of `by_agents` tasks started in chain `uid` (kept on disk plus purged by `trim`).
+pub fn chain_tasks(config: &crate::config::Config, uid: &str) -> u32 {
+    let _ledger = CHAIN_LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let trimmed = load_chain_ledger(config).chains.get(uid).map(|e| e.tasks).unwrap_or(0);
+    let on_disk = tasks(config)
+        .iter()
+        .filter(|j| chain_of(j).is_some_and(|l| l.uid == uid && l.by_agents))
+        .count() as u32;
+    trimmed.saturating_add(on_disk)
 }
 
 /// The person stopped the task (`stop_launched`): its file says so, whatever the copy in hand says.
@@ -779,6 +875,10 @@ impl Jobs {
             let config = self.config.get();
             let limit = limit_eur(&config);
             let budget = if link.by_agents {
+                if chain_tasks(&config, &link.uid) >= CHAIN_TASKS_MAX {
+                    tracing::info!(agent = %agent.name, chain = %link.uid, "a start among agents refused: the chain's task limit");
+                    return Err(JobError(CHAIN_SPENT.into()).into());
+                }
                 let left = chain_left(&config, &link.uid);
                 if left < limit * CHAIN_FLOOR {
                     tracing::info!(agent = %agent.name, chain = %link.uid, left, "a start among agents refused: the chain's limit");
@@ -1056,6 +1156,7 @@ impl Jobs {
 
     fn trim(&self, agent: &str) {
         let config = self.config.get();
+        let _ledger = CHAIN_LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut ended: Vec<Dict> = tasks(&config)
             .into_iter()
             .filter(|j| agent_of(j) == agent && ["done", "failed"].contains(&state_of(j).as_str()))
@@ -1066,10 +1167,18 @@ impl Jobs {
                 .partial_cmp(&first_number(a, &["finished", "created"]))
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
+        let mut removed: Vec<(String, f64)> = Vec::new();
         for job in ended.iter().skip(KEPT_PER_AGENT) {
             if let Ok(path) = path_of(&config, &tk::str_or_empty(job.get("id"))) {
-                let _ = std::fs::remove_file(path);
+                if std::fs::remove_file(path).is_ok() {
+                    if let Some(link) = chain_of(job).filter(|l| l.by_agents && !l.uid.is_empty()) {
+                        removed.push((link.uid, eur_spent(&config, job)));
+                    }
+                }
             }
+        }
+        if !removed.is_empty() {
+            record_trimmed_chains(&config, &removed);
         }
     }
 
