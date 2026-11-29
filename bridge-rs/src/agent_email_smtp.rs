@@ -286,8 +286,7 @@ async fn decide(guard: &Guard, agent: &str, from: &str, rcpts: &[String], messag
         }
         if record.sent_today >= record.daily_limit {
             return format!(
-                "550 5.7.1 Not sent: the daily limit of {} e-mails is reached. Tomorrow, or the person raises it \
-                 in the app",
+                "550 5.7.1 Not sent: the daily limit of {} e-mails is reached. Try again tomorrow",
                 record.daily_limit
             );
         }

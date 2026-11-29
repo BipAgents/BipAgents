@@ -265,13 +265,17 @@ async fn a_mailbox_of_the_person_s_and_the_guard_hermes_sends_through() {
     assert_eq!(send(state, &deps, "POST", "/v1/agents/lea/email/held/nope", Some(json!({"send": true}))).await.0, 404);
 
     // the daily limit (1.2: « Mails par jour » gone from the apps; what an older app sends changes nothing; a lower
-    // limit a person chose before stays: here, as a 1.1 bridge kept it)
+    // limit a person chose before stays, a higher one is back to 20: here, as a 1.1 bridge kept them)
     let (status, view) = send(state, &deps, "PATCH", "/v1/agents/lea/email", Some(json!({"daily_limit": 2}))).await;
     assert_eq!((status, &view["daily_limit"]), (200, &json!(20)));
     let record = bipbridge::agent_email::folder(&state.config()).join("lea.json");
     let mut kept: Value = serde_json::from_str(&std::fs::read_to_string(&record).unwrap()).unwrap();
+    kept["daily_limit"] = json!(50);
+    std::fs::write(&record, kept.to_string()).unwrap();
+    assert_eq!(send(state, &deps, "GET", "/v1/agents/lea/email", None).await.1["daily_limit"], 20, "50 kept");
     kept["daily_limit"] = json!(2);
     std::fs::write(&record, kept.to_string()).unwrap();
+    assert_eq!(send(state, &deps, "GET", "/v1/agents/lea/email", None).await.1["daily_limit"], 2);
     assert_eq!(send(state, &deps, "PATCH", "/v1/agents/lea/email", Some(json!({"allowed": ["nope"]}))).await.0, 400);
     let over = c.mail("lea@own.test", &["alex@example.com"], "encore").await;
     assert!(over.starts_with("550 5.7.1 Not sent: the daily limit of 2"), "{over}");

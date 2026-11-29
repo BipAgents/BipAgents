@@ -101,6 +101,9 @@ pub struct Record {
     /// the receiving server's Authentication-Results id: senders are proved by it
     pub authserv_id: String,
     pub allowed: Vec<String>,
+    /// at most `DEFAULT_DAILY_LIMIT` (1.2, inventory 38: a lower limit the person chose before stays, a higher one is
+    /// back to 20)
+    #[serde(deserialize_with = "at_most_the_default")]
     pub daily_limit: u32,
     /// UTC day (days since 1970) of `sent_today`
     pub sent_day: String,
@@ -605,8 +608,13 @@ pub struct TurnOn {
     pub smtp_security: Option<String>,
 }
 
+/// A stored `daily_limit`, never above `DEFAULT_DAILY_LIMIT` (`Record`).
+fn at_most_the_default<'de, D: serde::Deserializer<'de>>(stored: D) -> Result<u32, D::Error> {
+    Ok(u32::deserialize(stored)?.min(DEFAULT_DAILY_LIMIT))
+}
+
 /// (1.2: « Mails par jour » is gone from the apps, Alex 28/11: `DEFAULT_DAILY_LIMIT` for a new address, a lower limit
-/// the person chose before stays: it protects)
+/// the person chose before stays: it protects; a higher one is back to the default, `at_most_the_default`)
 fn limits(errors: &mut Vec<FieldError>, allowed: Option<&Vec<String>>) {
     check_max_items(errors, "allowed", allowed.map(Vec::as_slice), MAX_ALLOWED);
 }
