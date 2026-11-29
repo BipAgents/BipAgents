@@ -136,7 +136,7 @@ def sign_in(bridge, service, **body):
 
 def test_the_catalog_lists_them_apart_from_the_services(bridge):
     catalog = bridge.get("/v1/tool-catalog", headers=AUTH).json()
-    assert [s["id"] for s in catalog["services"]] == ["home_assistant", "github", "custom"]
+    assert [s["id"] for s in catalog["services"]] == ["home_assistant", "github"]   # « Autre service » gone with 1.2
     connections = catalog["connections"]
     assert [c["id"] for c in connections] == ["notion", "finary"]
     assert set(connections[0]) == {"id", "label", "description", "icon", "read_only", "texts"}

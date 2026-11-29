@@ -132,14 +132,15 @@ def test_a_home_links_to_a_place_which_reaches_it_through_the_relay(bridges, fak
     home.stop()
     started = time.monotonic()
     assert place.get("/v1/family", headers=AUTH).status_code == 200
-    assert "vie__alex" not in link_agents(place)   # at most its 4 s wait, never a hang
+    # the rules' screen opens (1.2: it keeps the home's agents as the home last told them; `/v1/agent-links`, which
+    # asked the home, is gone): at most its few seconds' wait, never a hang
+    assert place.get("/v1/agent-rules", headers=AUTH).status_code == 200
     assert time.monotonic() - started < 10
     text, failed = ask_agent(place, token, "bip/vie__alex", "tu es là ?")
     assert failed and "didn't answer" in text, text
     # once its bridge has not polled for a while (10 s), no wait at all: the agent list opens as without the home
     time.sleep(11)
     started = time.monotonic()
-    assert "vie__alex" not in link_agents(place)
     text, failed = ask_agent(place, token, "bip/vie__alex", "tu es là ?")
     assert failed and "didn't answer" in text, text
     assert time.monotonic() - started < 1.5, time.monotonic() - started
@@ -159,8 +160,18 @@ def test_a_home_back_on_is_reached_again_through_the_relay(bridges, fakes):
     assert home.post("/v1/family/join", headers=AUTH,
                      json={"url": invitation["url"], "code": invitation["code"]}).status_code == 200
     assert wait_until(lambda: "vie__alex" in link_agents(place), timeout=20), place.log_tail()
+    assert set_links(place, [{"from": "cuisine", "to": "vie__alex"}]).status_code == 200
+    assert set_links(home, [{"from": "cuisine__chi", "to": "vie"}]).status_code == 200
+    token = agent_token(place, "cuisine")
     home.stop()
     time.sleep(11)
-    assert "vie__alex" not in link_agents(place)
+    # (1.2: the rules' screen keeps the home's agents; whether it is reached is what a call says)
+    text, failed = ask_agent(place, token, "bip/vie__alex", "tu es là ?")
+    assert failed and "didn't answer" in text, text
     home.start()
-    assert wait_until(lambda: "vie__alex" in link_agents(place), timeout=30), place.log_tail()
+    tries = []
+
+    def reached():   # a try every 3 s, each with its own words (never the same call over and over: the loop brake)
+        tries.append(1)
+        return not ask_agent(place, token, "bip/vie__alex", f"tu es là ? ({len(tries)})")[1]
+    assert wait_until(reached, timeout=30, interval=3), place.log_tail()

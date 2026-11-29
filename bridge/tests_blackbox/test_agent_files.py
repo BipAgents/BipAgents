@@ -67,13 +67,14 @@ def test_isolated_agents_give_files_along_the_links_the_person_allowed(bridges, 
     started(bridge, hub, ["vie", "wellness", "budget"])
     give_tokens(bridge, ["vie", "wellness", "budget"])
     vie, wellness, budget = (TOKENS[n] for n in ("vie", "wellness", "budget"))
-    assert TOOL not in names(bridge, vie)                     # it may write to nobody yet
-    before = servers(profile(hub, "vie"))["bipagents"]["url"]
-    link(bridge, ("vie", "wellness"))
-    # The agents' tools registered again (vie's list changed: a new tools URL), the test's tokens given again.
-    assert servers(profile(hub, "vie"))["bipagents"]["url"] != before
+    # 1.2 (« Isoler », rules.rs): the person's own agents give each other files by default, no link to tick
+    assert TOOL in names(bridge, vie) and TOOL in names(bridge, wellness) and TOOL in names(bridge, budget)
+    # Budget isolated: its tools registered again (a new tools URL), the test's tokens given again
+    before = servers(profile(hub, "budget"))["bipagents"]["url"]
+    assert bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "budget", "on": True}).status_code == 200
+    assert wait_until(lambda: servers(profile(hub, "budget"))["bipagents"]["url"] != before, timeout=10)
     give_tokens(bridge, ["vie", "wellness", "budget"])
-    assert TOOL in names(bridge, vie) and TOOL not in names(bridge, budget) and TOOL not in names(bridge, wellness)
+    assert TOOL in names(bridge, vie) and TOOL not in names(bridge, budget) and TOOL in names(bridge, wellness)
     # A file it made (in /envoi), one it was sent, and a short text.
     (volumes[("envoi", "vie")] / "devis.pdf").write_bytes(b"%PDF devis")
     text, failed = send(bridge, vie, agent="bip/wellness",
@@ -94,8 +95,8 @@ def test_isolated_agents_give_files_along_the_links_the_person_allowed(bridges, 
     # By its display name too; the person's link is checked each time.
     assert send(bridge, vie, agent="Wellness", text="ok")[1] is False
     text, failed = send(bridge, budget, agent="wellness", text="x")
-    assert failed and "hasn't let you write to Wellness" in text and "« Who can write to whom »" in text  # the app's label in the agent's language (English: no language set)
-    text, failed = send(bridge, wellness, agent="vie", text="x")
+    assert failed and "hasn't let you write to Wellness" in text and "« Isolate »" in text  # the app's label in the agent's language (English: no language set)
+    text, failed = send(bridge, wellness, agent="budget", text="x")
     assert failed and "hasn't let you" in text
     # Never a file of this machine: outside its folders, through a link, in a sub-folder of /envoi, up the tree.
     os.symlink("/etc/hosts", volumes[("envoi", "vie")] / "hosts")

@@ -642,6 +642,8 @@ class PeopleModel(ScriptedModel):
             made = step("tool_ask", "mcp_bipagents_ask_for_tool", {"tool": tool_asked(words)})
             if "is on for you" in made:
                 lines.append("C’est fait, merci.")
+            elif "already on for you" in made:
+                lines.append("C’est déjà là, je regarde.")   # J62 since 1.2: the socle is always on
             elif "said no" in made:
                 lines.append("D’accord, je fais sans.")
             else:

@@ -64,10 +64,12 @@ def any_of(key, **fields):
     return [TEXTS[lang][key].format(**fields) for lang in LANGS]
 
 
-def look(bridge):
+def look(bridge, agent="coach"):
+    """One look of the passes, Coach's runs (1.2: every agent of the person's is « Intelligente », the hub too; what
+    the hub's runs do is not looked at here)."""
     response = bridge.post("/v1/proactive/passes", headers=AUTH)
     assert response.status_code == 200, response.text
-    return response.json()["runs"]
+    return [r for r in response.json()["runs"] if r.get("agent") == agent]
 
 
 def passes(fakes):
@@ -97,7 +99,9 @@ IDEA = {"label": "Je te cherche 3 idées de cadeau pour Léa, autour de 40 € ?
 
 
 def test_only_a_smart_agent_gets_the_free_form_and_a_basic_one_is_refused_it(bridges, fakes):
+    """(1.2: every agent is « Intelligente »; « Basique » is a 1.1 bridge's stored level, read until the next start)"""
     bridge = place(bridges, fakes)
+    assert set_initiative(bridge, 'coach', "basic").status_code == 200
     basic = tool(bridge)
     assert basic is not None and "uses" not in basic["inputSchema"]["properties"]
     refused = call(bridge, "offer_act", page_offer(), token=TOKEN)

@@ -103,9 +103,8 @@ def test_two_households_write_to_each_other_only_where_both_allowed(bridges, fak
 
     # Alex lets his agents write to Cuisine (the rule is per household: Vie and Budget); Léa has not allowed it yet:
     # nothing works, nothing is sent.
-    set_links = set_links(a, [{"from": "vie", "to": "cuisine__lea"}])
-    assert set_links.json() == {"links": [{"from": "budget", "to": "cuisine__lea"}, {"from": "vie", "to": "cuisine__lea"}],
-                                "needs_setup": []}
+    # (1.2: the rules' own route, `PUT /v1/agent-rules/households/{id}`; `/v1/agent-links` is gone)
+    assert set_links(a, [{"from": "vie", "to": "cuisine__lea"}]).status_code == 200
     assert a.get("/v1/agent-rules", headers=AUTH).json()["households"][0]["out"]["state"] == "waiting"
     vie = agent_token(a, "vie")
     text, failed = ask_agent(a, vie, "bip/cuisine__lea", "qu'est-ce qu'on mange ce soir ?")

@@ -131,14 +131,13 @@ def test_j61_non_vie_does_without_and_asks_no_more_here(journey):
     assert not tool_cards(journey), page["pending"]
 
 
-def test_j62_a_server_tool_is_on_at_once(journey):
+def test_j62_the_weather_is_always_there(journey):
+    """1.2 (the socle, tool_access.rs): the weather is every agent's, always on, so asking for it makes no card: the
+    agent is told it is there. (Before 1.2: « a server tool is on at once » after the card's « Oui ».)"""
     journey.send(cid(62), "Il pleut demain ? #demande-outil meteo")
-    card = waiting_tool_card(journey)
-    assert card["bip_tool"]["kind"] == "server"
-    done = answer(journey, card, {"allow": True})
-    assert done.status_code == 200 and done.json()["state"] == "on", done.text
-    reply_in(journey.bridge, journey.thread, AGENT, "C’est fait", timeout=60)
-    # the agent's Hermes, with the token it held before (its tools' new version keeps it), sees Météo
+    reply_in(journey.bridge, journey.thread, AGENT, "C’est déjà là", timeout=60)
+    assert not tool_cards(journey)
+    # the agent's Hermes sees Météo
     listed = journey.bridge.post("/v1/agent-tools/mcp", headers={"Authorization": f"Bearer {journey.token}"},
                                  json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
     assert listed.status_code == 200 and "result" in listed.json(), (listed.status_code, listed.text)

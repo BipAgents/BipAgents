@@ -202,7 +202,7 @@ def test_a_search_offer_starts_one_turn_with_its_prompt_and_drafts_only(bridges,
     assert len(turns()) == 1 and len(fakes.hermes.started) == 1
 
 
-def test_two_no_thanks_in_a_row_quiet_the_kind_and_initiative_stays_basic(bridges, fakes):
+def test_two_no_thanks_in_a_row_quiet_the_kind_and_initiative_stays_on(bridges, fakes):
     bridge = place(bridges, fakes)
     for about in ("Bagages", "Courses"):
         make(bridge, {"kind": "page", "label": "Je te fais la liste ?", "about": about,
@@ -214,9 +214,9 @@ def test_two_no_thanks_in_a_row_quiet_the_kind_and_initiative_stays_basic(bridge
     refused = call(bridge, "offer_act", {"kind": "page", "label": "Je te fais les menus ?", "about": "Menus",
                                          "prompt": "Fais une page des menus de la semaine."}, token=TOKEN)
     assert not_done(refused) and "said no thanks" in text_of(refused), text_of(refused)
-    # « Non merci » is never « Éteinte »
+    # « Non merci » is never « Éteinte » (1.2: always « Intelligente »)
     settings = bridge.get("/v1/agents/coach/settings", headers=AUTH).json()
-    assert settings["proactive"]["level"] == "basic", settings["proactive"]
+    assert settings["proactive"]["level"] == "smart", settings["proactive"]
     # no text of those offers kept, counters only
     kept = (bridge.state_dir / "offers.json").read_text()
     assert "Bagages" not in kept and "liste" not in kept

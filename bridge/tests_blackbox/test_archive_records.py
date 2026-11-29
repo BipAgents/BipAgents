@@ -93,6 +93,7 @@ def test_a_sample_reports_without_writing_then_the_full_pass_fills_the_records(b
     assert sampled.status_code == 202 and sampled.json()["state"] == "sampling"
     assert wait_until(lambda: records_state(bridge)["sample"] is not None, timeout=30)
     sample = records_state(bridge)["sample"]
+    assert sample.get("error") is None and "sent" in sample, sample
     assert (sample["sent"], sample["new"], sample["rejected"]) == (4, 4, 2)
     assert sample["records"]["booking"]["new"] == 2 and sample["estimate"]["documents"] == 4
     titles = {e["title"] for e in sample["examples"]}

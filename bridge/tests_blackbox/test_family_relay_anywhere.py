@@ -124,6 +124,17 @@ def write(bridge, token, target, words, sender):
     return Written(*ask_agent(bridge, token, f"bip/{target}", words))
 
 
+def reached(bridge, token, target, sender, timeout):
+    """Its call goes through again (1.2: the rules' screen keeps the other household's agents, a call says whether it
+    is reached): a try every 3 s, each with its own words (never the same call over and over: the loop brake)."""
+    tries = []
+
+    def once():
+        tries.append(1)
+        return write(bridge, token, target, f"tu es là ? ({len(tries)})", sender).status_code == 200
+    return wait_until(once, timeout=timeout, interval=3)
+
+
 def two_homes(bridges, fakes, relay_url):
     fakes.hermes.override = echo
     alex = install(bridges, fakes, "alex", ["vie"], relay_url)
@@ -244,16 +255,14 @@ def test_the_relay_off_then_back(bridges, fakes, relay):
     relay.stop()
     started = time.monotonic()
     assert alex.get("/v1/family", headers=AUTH).status_code == 200
-    assert "cuisine__lea" not in link_agents(alex)
+    # (1.2: the rules' screen keeps Léa's agents as her bridge last told them; a call says whether she is reached)
     gone = write(alex, vie, "cuisine__lea", "tu es là ?", "vie")
     assert gone.status_code == 502, gone.text
     assert time.monotonic() - started < 5, "the calls fail at once, never a hang"
     assert RECEIVED == []
 
     relay.start()   # the same relay back (same keys): the bridges' polls come back by themselves
-    assert wait_until(lambda: "cuisine__lea" in link_agents(alex), timeout=45), alex.log_tail()
-    again = write(alex, vie, "cuisine__lea", "tu es là ?", "vie")
-    assert again.status_code == 200, again.text
+    assert reached(alex, vie, "cuisine__lea", "vie", timeout=45), alex.log_tail()
     assert RECEIVED[-1][0] == "/p/cuisine/v1/runs"
 
 
@@ -288,18 +297,15 @@ def test_a_link_removed_stays_removed_and_the_others_keep_calling_even_after_the
     assert lea.delete("/v1/family/alex", headers=AUTH).status_code in (200, 204)
     # Paul has a new pass from Léa, and still writes to her through the relay
     assert wait_until(lambda: households(paul)["lea"].get("pass") not in (None, paul_pass), timeout=40), lea.log_tail()
-    assert wait_until(lambda: "cuisine__lea" in link_agents(paul), timeout=40), paul.log_tail()
-    sent = write(paul, coach, "cuisine__lea", "tu es là ?", "coach")
-    assert sent.status_code == 200, sent.text
+    # (1.2: the rules' screen keeps Léa's agents; that she is reached is what a call says)
+    assert reached(paul, coach, "cuisine__lea", "coach", timeout=40), paul.log_tail()
     assert RECEIVED[-1][0] == "/p/cuisine/v1/runs"
     assert alex_calls().status_code == 503, "Alex's pass, withdrawn, still reaches Léa's bridge"
 
     # the relay restarts: it remembers nothing of anyone; Léa's first poll says again what it takes
     relay.stop()
     relay.start()
-    assert wait_until(lambda: "cuisine__lea" in link_agents(paul), timeout=60), paul.log_tail()
-    sent = write(paul, coach, "cuisine__lea", "encore", "coach")
-    assert sent.status_code == 200, sent.text
+    assert reached(paul, coach, "cuisine__lea", "coach", timeout=60), paul.log_tail()
     assert alex_calls().status_code == 503, "after the relay restarted, Alex's withdrawn pass reaches Léa's bridge again"
 
 

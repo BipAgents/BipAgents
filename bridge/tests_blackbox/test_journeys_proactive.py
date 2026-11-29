@@ -139,37 +139,25 @@ def autonomous(journey, **params):
 
 # -- J67 « Initiative » ------------------------------------------------------------------------------------------------
 
-def test_j67_initiative_three_states_change_what_the_agent_proposes(journey):
-    """Basic by default (D4 B): a trip spoken of gives a plan card in the turn; « Éteinte »: no tool to propose, no
-    card, the agent still answers; « Intelligente »: offer_act's free form; back to « Basique ». An app 1.0 reads the
-    settings as before (the added `proactive` it ignores): « Intelligente » is chosen in an app 1.1 only."""
-    assert settings(journey)["proactive"]["level"] == "basic"
-    assert "plan_propose" in tool_names(journey) and "offer_act" in tool_names(journey)
+def test_j67_initiative_is_always_smart(journey):
+    """1.2 (Alex 28/11): « Initiative » is always « Intelligente », with no control any more (its route is gone,
+    agent_proactive.rs; before, three states with « Basique » by default, then « Éteinte » and « Basique »): a trip
+    spoken of gives a plan card in the turn, offer_act has its free form; an app 1.0 reads the settings as before."""
+    assert settings(journey)["proactive"]["level"] == "smart"
+    assert "plan_propose" in tool_names(journey)
+    assert wait_until(lambda: "uses" in (tool_names(journey).get("offer_act") or {}).get("inputSchema", {})
+                      .get("properties", {}), timeout=20), tool_names(journey).get("offer_act")
     assert journey.send(cid(671), "Je pars à Lisbonne dans trois jours, vol TP 433 #plan").status_code == 200
     page = reply_done(journey, "Je te propose un plan pour Lisbonne")
     drawable(journey, page)
     [plan] = waiting(journey, "bip-plan-")
     assert approve(journey, plan, "deny") == {"ok": True, "choice": "deny"}
-    # « Éteinte »: plan_propose and offer_act are not even listed; the same words, no card
-    level(journey, "off")
-    assert wait_until(lambda: "plan_propose" not in tool_names(journey), timeout=20), sorted(tool_names(journey))
-    assert "offer_act" not in tool_names(journey)
-    assert journey.send(cid(672), "Et je pars aussi à Porto la semaine d'après #plan").status_code == 200
-    page = reply_done(journey, "bon voyage à Porto")
-    drawable(journey, page)
-    assert not [c for c in page["pending"].get("approvals") or [] if c["run_id"].startswith(("bip-plan-", "bip-offer-"))]
-    assert settings(journey)["proactive"] == {"level": "off", "smart_ok": settings(journey)["proactive"]["smart_ok"]}
-    # « Intelligente »: offer_act's free form (uses, later)
-    level(journey, "smart")
-    assert wait_until(lambda: "uses" in (tool_names(journey).get("offer_act") or {}).get("inputSchema", {})
-                      .get("properties", {}), timeout=20), tool_names(journey).get("offer_act")
-    assert "plan_propose" in tool_names(journey)
     # an app 1.0: its settings as before, the added key ignored (it has no control for it)
     old = settings(journey, APP_1_0)
     assert old["proactive"]["level"] == "smart" and isinstance(old["proactive"]["smart_ok"], bool)
-    level(journey, "basic")
-    assert wait_until(lambda: "uses" not in (tool_names(journey).get("offer_act") or {}).get("inputSchema", {})
-                      .get("properties", {}), timeout=20)
+    # nothing turns it off any more
+    gone = journey.bridge.put(f"/v1/agents/{AGENT}/proactive", headers=AUTH, json={"level": "off"})
+    assert gone.status_code in (404, 405), gone.text
 
 
 # -- J68 a plan and its offers ---------------------------------------------------------------------------------------

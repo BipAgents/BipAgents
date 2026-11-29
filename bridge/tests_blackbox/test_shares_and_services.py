@@ -1,9 +1,10 @@
-"""Read-only data between agents (`/v1/agent-shares`, `bipbridge shares-mounts`) and the services (MCP servers)
+"""Read-only data between agents (1.2: the person's own agents by default, « Isoler » aside; `bipbridge shares-mounts`) and the services (MCP servers)
 connected to an agent from the app's catalog (`/v1/tool-catalog`, `/v1/agents/{id}/services…`) — tests/test_shares.py
 and test_services.py, over HTTP; the profiles' changes go through the fake `hermes`."""
 import json
 
 from bbkit.common import AUTH
+from bbkit.servers import wait_until
 from conftest import managed_install, profile, servers, wait_registered
 
 
@@ -23,31 +24,37 @@ def volumes_set(bridge, agent):
                 if args[:5] == ["-p", agent, "config", "set", "terminal.docker_volumes"])
 
 
-def test_an_agent_reads_what_another_shares_and_nothing_else(bridges, fakes):
+def volumes_now(bridge, agent):
+    """The docker volumes last set for `agent`, None when none was set yet."""
+    try:
+        return volumes_set(bridge, agent)
+    except StopIteration:
+        return None
+
+
+def test_the_agents_in_a_sandbox_read_each_others_shares_until_one_is_isolated(bridges, fakes):
+    """1.2 (« Isoler », rules.rs): the person's own agents in a sandbox read each other's shared folder by default (the
+    choice of `/v1/agent-shares`, gone with 1.2, is no more); an isolated one reads none and none reads it."""
     bridge, hub = sandboxed(bridges, fakes)
     bridge.start()
     wait_registered(bridge, ["vie", "wellness", "budget"])
-    listing = bridge.get("/v1/agent-shares", headers=AUTH).json()
-    assert listing == {"agents": [{"id": "vie", "name": "Vie", "why_not": None, "external": False},
-                                  {"id": "wellness", "name": "Wellness", "why_not": None, "external": False},
-                                  {"id": "budget", "name": "Budget", "why_not": "no_sandbox", "external": False}],
-                       "reads": []}
-    bridge.commands.clear()
-    set_reads = bridge.put("/v1/agent-shares", headers=AUTH, json={"reads": [{"reader": "Vie", "source": "wellness"}]})
-    assert set_reads.json() == {"reads": [{"reader": "vie", "source": "wellness"}]}
+    assert bridge.get("/v1/agent-shares", headers=AUTH).status_code == 404
     root = bridge.state_dir / "shares"
-    # Wellness writes in /partage; Vie reads it, read-only; the person's own mount is kept.
-    assert volumes_set(bridge, "wellness") == [f"{root}/wellness:/partage:z"]
-    assert volumes_set(bridge, "vie") == ["/home/x/photos:/photos:ro", f"{root}/wellness:/lecture/wellness:ro,z"]
-    assert (root / "wellness").is_dir() and oct((root / "wellness").stat().st_mode & 0o777) == "0o777"
+    # Wellness writes in /partage, Vie reads it read-only, and the other way round; the person's own mount is kept.
+    vie = ["/home/x/photos:/photos:ro", f"{root}/vie:/partage:z", f"{root}/wellness:/lecture/wellness:ro,z"]
+    assert wait_until(lambda: volumes_now(bridge, "vie") == vie, timeout=20), (volumes_now(bridge, "vie"),
+                                                                               bridge.log_tail(4000))
+    assert volumes_now(bridge, "wellness") == [f"{root}/wellness:/partage:z", f"{root}/vie:/lecture/vie:ro,z"]
+    assert (root / "wellness").is_dir() and oct((root / "wellness").stat().st_mode & 0o777) == "0o777", (
+        sorted(p.name for p in root.iterdir()) if root.exists() else None, bridge.log_tail(6000))
     assert (hub / "profiles" / "vie" / "skills" / "shared-data" / "SKILL.md").exists()
-    rules = json.loads((bridge.state_dir / "agent-rules.json").read_text())   # an explicit read under « Certains »
-    assert rules["read"] == "some" and rules["reads"] == [["vie", "wellness"]]
-    assert bridge.get("/v1/agent-shares", headers=AUTH).json()["reads"] == [{"reader": "vie", "source": "wellness"}]
-    # Taken back: the mounts go, the person's stays.
+    # Wellness isolated: the mounts go, the person's stays.
     bridge.commands.clear()
-    bridge.put("/v1/agent-shares", headers=AUTH, json={"reads": []})
-    assert volumes_set(bridge, "vie") == ["/home/x/photos:/photos:ro"] and volumes_set(bridge, "wellness") == []
+    isolate = bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "wellness", "on": True})
+    assert isolate.status_code == 200, isolate.text
+    assert wait_until(lambda: volumes_now(bridge, "vie") == ["/home/x/photos:/photos:ro"], timeout=20), \
+        volumes_now(bridge, "vie")
+    assert volumes_now(bridge, "wellness") == []
     assert not (hub / "profiles" / "vie" / "skills" / "shared-data").exists()
 
 
@@ -55,34 +62,32 @@ def test_only_agents_in_a_sandbox_take_part(bridges, fakes):
     bridge, _ = sandboxed(bridges, fakes)
     bridge.start()
     wait_registered(bridge, ["vie", "wellness", "budget"])
-    bridge.commands.clear()
-    refused = bridge.put("/v1/agent-shares", headers=AUTH, json={"reads": [{"reader": "budget", "source": "wellness"}]})
-    assert refused.status_code == 400 and refused.json() == {"detail": "budget: no_sandbox"}
-    itself = bridge.put("/v1/agent-shares", headers=AUTH, json={"reads": [{"reader": "vie", "source": "vie"}]})
-    assert itself.status_code == 400 and itself.json() == {"detail": "an agent always reads its own files"}
-    ghost = bridge.put("/v1/agent-shares", headers=AUTH, json={"reads": [{"reader": "vie", "source": "ghost"}]})
-    assert ghost.json() == {"detail": "unknown agent ghost"}
-    assert bridge.commands.of("hermes") == [] and not (bridge.state_dir / "shares.json").exists()
+    assert wait_until(lambda: volumes_now(bridge, "wellness") is not None, timeout=20)
+    # Budget runs its tools on this machine: no shared folder of its own, nothing it reads, nothing read of it
+    assert volumes_now(bridge, "budget") is None
+    assert not any("budget" in v for v in volumes_now(bridge, "vie") + volumes_now(bridge, "wellness"))
+    assert not (bridge.state_dir / "shares" / "budget").exists()
 
 
 def test_routes_on_a_bridge_without_hermes(bridge):
-    listing = bridge.get("/v1/agent-shares", headers=AUTH).json()
-    assert listing == {"agents": [{"id": "wellness", "name": "Wellness", "why_not": "not_managed", "external": False}],
-                       "reads": []}
+    # (1.2: the read-only data between agents follows « Isoler »; `/v1/agent-shares` is gone)
+    assert bridge.get("/v1/agent-shares", headers=AUTH).status_code == 404
     assert bridge.put("/v1/agent-shares", headers=AUTH, json={"reads": [{"reader": "wellness", "source": "x"}]}
-                      ).status_code == 400
+                      ).status_code in (404, 405)
 
 
 def test_deleting_an_agent_stops_the_others_reading_it(bridges, fakes):
     bridge, hub = sandboxed(bridges, fakes)
     bridge.start()
     wait_registered(bridge, ["vie", "wellness", "budget"])
-    bridge.put("/v1/agent-shares", headers=AUTH, json={"reads": [{"reader": "vie", "source": "wellness"}]})
+    root = bridge.state_dir / "shares"
+    assert wait_until(lambda: f"{root}/wellness:/lecture/wellness:ro,z" in (volumes_now(bridge, "vie") or []), timeout=20), (
+        volumes_now(bridge, "vie"), (bridge.state_dir / "agent-rules.json").read_text(), bridge.log_tail(6000))
     bridge.commands.clear()
     assert bridge.delete("/v1/agents/wellness", headers=AUTH).status_code == 204
-    assert volumes_set(bridge, "vie") == ["/home/x/photos:/photos:ro"]
-    assert json.loads((bridge.state_dir / "agent-rules.json").read_text()).get("reads", []) == []
-    assert not (bridge.state_dir / "shares" / "wellness").exists()
+    assert wait_until(lambda: volumes_now(bridge, "vie") == ["/home/x/photos:/photos:ro"], timeout=20), \
+        volumes_now(bridge, "vie")
+    assert not (root / "wellness").exists()
 
 
 def test_an_agent_set_up_by_hand_mounts_its_folders_itself(bridges, fakes):
@@ -94,22 +99,20 @@ def test_an_agent_set_up_by_hand_mounts_its_folders_itself(bridges, fakes):
                                       "shares_apply": f"echo {{agent}} >> {flag}"}
     bridge.start()
     wait_registered(bridge, ["wellness", "budget"])
-    assert bridge.get("/v1/agent-shares", headers=AUTH).json()["agents"][0] == {
-        "id": "vie", "name": "Vie", "why_not": None, "external": True}
-    bridge.commands.clear()
-    bridge.put("/v1/agent-shares", headers=AUTH, json={"reads": [{"reader": "vie", "source": "wellness"}]})
     root = bridge.state_dir / "shares"
+    # (1.2: Vie and Wellness read each other by default)
+    assert wait_until(lambda: flag.exists() and flag.read_text() == "vie\n", timeout=20)
     out = bridge.cli("shares-mounts", "--agent", "vie")
     # and its outbox (what send_files_to_agent gives to another agent), made open to its container's user
     outbox = bridge.state_dir / "envoi" / "vie"
-    assert out.returncode == 0 and out.stdout == f"-v\n{root}/wellness:/lecture/wellness:ro,z\n-v\n{outbox}:/envoi:z\n"
+    assert out.returncode == 0 and out.stdout == (
+        f"-v\n{root}/vie:/partage:z\n-v\n{root}/wellness:/lecture/wellness:ro,z\n-v\n{outbox}:/envoi:z\n"), out.stdout
     assert outbox.is_dir() and oct(outbox.stat().st_mode & 0o777) == "0o777"
-    assert bridge.cli("shares-mounts", "--agent", "wellness").stdout == f"-v\n{root}/wellness:/partage:z\n"
+    assert bridge.cli("shares-mounts", "--agent", "wellness").stdout == (
+        f"-v\n{root}/wellness:/partage:z\n-v\n{root}/vie:/lecture/vie:ro,z\n")
     assert bridge.cli("shares-mounts").returncode == 2
-    assert flag.read_text() == "vie\n"
     assert not any(args[:2] == ["-p", "vie"] for args in bridge.commands.of("hermes"))   # nothing written in its config
-    bridge.put("/v1/agent-shares", headers=AUTH, json={"reads": [{"reader": "vie", "source": "wellness"}]})
-    assert flag.read_text() == "vie\n"                                                    # unchanged: not run again
+    assert flag.read_text() == "vie\n"                                                    # run once: nothing changed since
 
 
 # -- connected services -----------------------------------------------------------------------------------------------
@@ -127,7 +130,7 @@ def maison(bridges, fakes, isolated=False):
 
 def test_the_catalog(bridge):
     services = bridge.get("/v1/tool-catalog", headers=AUTH).json()["services"]
-    assert [s["id"] for s in services] == ["home_assistant", "github", "custom"]
+    assert [s["id"] for s in services] == ["home_assistant", "github"]   # « Autre service » gone with 1.2
     assert set(services[0]) == {"id", "label", "description", "icon", "personal", "fields"}
     assert services[0]["fields"][1] == {"id": "token", "label": "Jeton d'accès longue durée", "secret": True}
     assert bridge.get("/v1/tool-catalog").status_code == 401

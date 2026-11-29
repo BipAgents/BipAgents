@@ -189,9 +189,9 @@ def test_a_failing_hermes_is_a_502(bridges, fakes):
     assert "budget" not in tomllib.loads(bridge.toml_text()).get("agents", {})
 
 
-def test_the_routines_tile_drives_the_bridges_routines_not_hermes_cron(bridges, fakes):
-    """The apps' « Routines » tile is Hermes' `cronjob` toolset by name; Hermes' cron stays off (the bridge runs the
-    routines): the tile turns the agent's `routine_schedule` on and off."""
+def test_the_routines_are_always_there_and_never_hermes_cron(bridges, fakes):
+    """The apps' « Routines » tile was Hermes' `cronjob` toolset by name; Hermes' cron stays off (the bridge runs the
+    routines). 1.2 (the socle, tool_access.rs): routines are every agent's, the settings never turn them off."""
     from bbkit.mcp import call, give_token, rpc, text_of
     bridge, home = managed(bridges, fakes)
     assert bridge.post("/v1/agents", headers=AUTH, json={"name": "Budget", "kind": "finance"}).status_code == 201
@@ -208,13 +208,13 @@ def test_the_routines_tile_drives_the_bridges_routines_not_hermes_cron(bridges, 
 
     assert offered()
     bridge.commands.clear()
-    assert bridge.patch("/v1/agents/budget/settings", headers=AUTH, json={"toolsets": {"cronjob": False}}).status_code == 200
+    refused = bridge.patch("/v1/agents/budget/settings", headers=AUTH, json={"toolsets": {"cronjob": False}})
+    assert refused.status_code == 400 and "always there" in refused.text, refused.text
     assert not [a for a in hermes_args(bridge) if "cronjob" in a]   # Hermes' cron untouched
-    assert tile()["enabled"] is False and not offered()
-    refused = call(bridge, "routine_schedule", {"action": "list"})
-    assert not_done(refused) and "Routines are off" in text_of(refused)
-    assert bridge.patch("/v1/agents/budget/settings", headers=AUTH, json={"toolsets": {"cronjob": True}}).status_code == 200
     assert tile()["enabled"] is True and offered()
+    listed = call(bridge, "routine_schedule", {"action": "list"})
+    assert "Routines are off" not in text_of(listed), text_of(listed)
+    assert bridge.patch("/v1/agents/budget/settings", headers=AUTH, json={"toolsets": {"cronjob": True}}).status_code == 200
 
 
 def test_settings_and_delete(bridges, fakes):
@@ -242,13 +242,16 @@ def test_settings_and_delete(bridges, fakes):
     assert data["isolation"] == {"on": False, "outside": None}
     assert fakes.hermes.seen("/p/budget/v1/toolsets")
     bridge.commands.clear()
+    # (1.2: web search is the socle's, never turned off: refused, nothing changed)
+    off = bridge.patch("/v1/agents/budget/settings", headers=AUTH, json={"toolsets": {"web": False}})
+    assert off.status_code == 400 and "always there" in off.text, off.text
     patched = bridge.patch("/v1/agents/budget/settings", headers=AUTH,
-                           json={"soul": "Tu es Budget, sobre.", "toolsets": {"web": False, "terminal": True}})
+                           json={"soul": "Tu es Budget, sobre.", "toolsets": {"terminal": True}})
     assert patched.status_code == 200 and patched.json()["soul"] == "Tu es Budget, sobre."
     written = (home / "profiles" / "budget" / "SOUL.md").read_text()
     assert written.startswith("Tu es Budget, sobre.\n") and "write in French." in written   # its language block kept
     assert ["-p", "budget", "tools", "enable", "terminal", "--platform", "api_server"] in hermes_args(bridge)
-    assert ["-p", "budget", "tools", "disable", "web", "--platform", "api_server"] in hermes_args(bridge)
+    assert not [a for a in hermes_args(bridge) if a[:4] == ["-p", "budget", "tools", "disable"]]
     # its personality changed: its ongoing conversations are told, once the answer is sent (agents_admin.rs
     # refresh_prompts_soon), before the commands below are counted
     assert wait_until(lambda: ["-p", "budget", "sessions", "refresh-prompts", "--json"] in hermes_args(bridge))
@@ -418,15 +421,16 @@ def test_an_agent_set_up_by_hand_gets_its_personality_and_thinking_changed(bridg
     # its personality got the bridge's rules at start (every agent talks plainly), in the place's language
     assert settings.json() == {"id": "vie", "name": "Vie", "soul": "Tu es Vie.", "language": "en", "thinking": "medium",
                                "model": None, "by_hand": True, "toolsets": [], "isolated": True, "protected": True,
-                               "services": [], "guide": {"on": False}, "notify": {"on": True},
+                               "services": [], "guide": {"on": False},   # 1.2: « notify » always on, no key
                                "answer_style": {"style": "short", "custom": "", "custom_max": 300},
-                               "proactive": {"level": "basic", "smart_ok": False}}
+                               "proactive": {"level": "smart", "smart_ok": False}}   # 1.2: always « Intelligente »
     assert not fakes.hermes.seen("/p/vie/v1/toolsets")   # its gateway isn't asked for its tools
     assert bridge.put("/v1/agents/vie/language", headers=AUTH, json={"lang": "fr"}).json() == {"id": "vie", "language": "fr"}
     bridge.patch("/v1/agents/vie/settings", headers=AUTH, json={"soul": "Tu es Vie, brève."})
     soul = (home / "profiles" / "vie" / "SOUL.md").read_text()
     assert soul.startswith("Tu es Vie, brève.") and "French" in soul
-    refused = bridge.patch("/v1/agents/vie/settings", headers=AUTH, json={"toolsets": {"web": False}})
+    # (a tool not of the socle: web search is never turned off, 1.2)
+    refused = bridge.patch("/v1/agents/vie/settings", headers=AUTH, json={"toolsets": {"terminal": False}})
     assert refused.status_code == 400
     assert refused.json() == {"detail": "the tools of an agent set up by hand are changed on its server"}
     assert bridge.put("/v1/agents/vie/thinking", headers=AUTH, json={"level": "high"}).json()["thinking"] == "high"
@@ -581,7 +585,7 @@ def test_a_personality_saved_in_the_app_reaches_its_ongoing_conversation(bridges
     # the same text again, or a tool switched: nothing to rebuild
     bridge.commands.clear()
     assert bridge.patch("/v1/agents/budget/settings", headers=AUTH, json={"soul": longest}).status_code == 200
-    assert bridge.patch("/v1/agents/budget/settings", headers=AUTH, json={"toolsets": {"web": False}}).status_code == 200
+    assert bridge.patch("/v1/agents/budget/settings", headers=AUTH, json={"toolsets": {"terminal": True}}).status_code == 200
     time.sleep(1.0)
     assert refresh not in hermes_args(bridge)
     # one character past the limit: refused with the limit, nothing written, nothing asked

@@ -2,6 +2,7 @@
 and deleted from the app (tests/test_pages.py, over HTTP)."""
 import json
 import re
+import time
 
 from bbkit.common import AUTH
 from bbkit.mcp import call, give_token, not_done, rpc
@@ -61,14 +62,18 @@ def test_an_agent_makes_a_page_and_the_app_gets_it_locked(bridge):
     assert updated["content"][0]["text"].startswith(
         "MEDIA:/bipagents/pages/wellness/prises-de-sang.html\nPage updated: id prises-de-sang, version 2.")
     listed = call(bridge, "list_pages", {})["content"][0]["text"]
-    assert listed.startswith("prises-de-sang: Prises de sang (changed now ago, version 2)")
+    # (1.2: and whether it goes by itself, pages.rs `stays`)
+    assert listed.startswith("prises-de-sang: Prises de sang (changed now ago, version 2, goes 7 days after its last change)")
     assert call(bridge, "read_page", {"page": "prises-de-sang"})["content"][0]["text"] == "<p>v2</p>"
     nope = call(bridge, "read_page", {"page": "nope"})
     assert not_done(nope) and nope["content"][0]["text"] == "Not done: unknown page id: nope (see list_pages)"
     app_list = bridge.get("/v1/pages", params={"agent": "wellness"}, headers=AUTH).json()["pages"]
     assert [(p["page"], p["path"], p["version"], p["title"]) for p in app_list] == [
         ("prises-de-sang", media, 2, "Prises de sang")]
-    assert set(app_list[0]) == {"page", "path", "title", "created", "updated", "version", "bytes"}
+    # (1.2: whether it stays, and when it goes: pages.rs `stays`, `expires_at`; its signet, `kept`, `kept_by`)
+    assert set(app_list[0]) == {"page", "path", "title", "created", "updated", "version", "bytes", "kept", "kept_by",
+                                "stays", "expires_at"}
+    assert app_list[0]["stays"] is None and app_list[0]["kept"] is False and app_list[0]["expires_at"] > time.time()
     assert bridge.get("/v1/pages", params={"agent": "nobody"}, headers=AUTH).status_code == 404
     assert bridge.get("/v1/pages", headers=AUTH).status_code == 422
     deleted = bridge.delete("/v1/pages/prises-de-sang", params={"agent": "wellness"}, headers=AUTH)
