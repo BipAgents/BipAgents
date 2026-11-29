@@ -324,12 +324,14 @@ impl PushService {
     /// about (a reply waits until stored), one journal row per event (a second producer of the same event is
     /// dropped), the rules (« Me prévenir »: notifications.rs), then the push of the pointer. Returns the devices
     /// reached.
-    pub async fn emit(&self, event: Event) -> usize {
+    pub async fn emit(&self, mut event: Event) -> usize {
         let config = self.config.get();
         let threads = crate::threads::upgrade(&self.threads);
         let agent = config.agent(Some(&event.agent)).cloned();
-        // the thread of its session (the main thread for a Boîte message) and the stored reply it waits for
+        // the thread of its session (the main thread for a Boîte message, or a threadless family/scan/task note)
+        // and the stored reply it waits for
         let (mut resolved, mut found) = (None, None);
+        let mut threadless_note = false;
         if let (None, Some(threads), Some(agent)) = (&event.room, &threads, &agent) {
             if let (true, Some(session)) = (event.wait, &event.session) {
                 let wait = config.push_message_wait_seconds;
@@ -344,6 +346,46 @@ impl PushService {
                     None if event.kind == Kind::Boite => threads.main(agent).await.ok().map(|t| t.id),
                     None => None,
                 };
+                if resolved.is_none() && matches!(event.kind, Kind::Family | Kind::Scan | Kind::Task) {
+                    resolved = threads.main(agent).await.ok().map(|t| t.id);
+                    threadless_note = true;
+                }
+            }
+        }
+        // A family note, mail scan or threadless task report lands in the agent's main thread so the person can read
+        // it without the Boîte (1.2). Never write to a family agent's common thread: `family_thread::member_timeline`
+        // serves `boite` rows to every member of the family (family_thread.rs:349).
+        if threadless_note
+            && event.message.is_none()
+            && !crate::family_thread::is_common(&config, &event.agent)
+        {
+            if let Some(body) = event.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let dedupe = format!("{}:{}:{}", event.kind.as_str(), event.agent, event.key);
+                let extra = crate::store::NewOutbox {
+                    ntfy_id: Some(dedupe),
+                    title: event.title.clone(),
+                    session_id: None,
+                    attachments: None,
+                };
+                match self.store.add_outbox(&event.agent, body, extra).await {
+                    Ok(Some(outbox_row)) => {
+                        if let Some(oid) = outbox_row["id"].as_str() {
+                            event.message = Some(format!("o_{oid}"));
+                        }
+                        if let Some(threads) = &threads {
+                            threads.touch(&event.agent, None, "boite").await;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(exc) => {
+                        tracing::error!(
+                            exc = %format!("{exc:#}"),
+                            agent = %event.agent,
+                            kind = event.kind.as_str(),
+                            "note not stored in main thread"
+                        );
+                    }
+                }
             }
         }
         let mut pointer = Pointer { n: crate::threads::new_id("n_"), thread: resolved, message: found, badge: 0 };
@@ -837,5 +879,110 @@ mod tests {
                 assert!(!line.contains("Veut") && !line.contains("requise") && !line.contains("coffre"), "{line}");
             }
         }
+    }
+
+    /// D4 (1.2): a family note, mail scan or threadless task report lands in its own agent's main thread as an
+    /// outbox row (`o_<id>`), isolated to that agent (never crossing agents or leaving a Health agent). For a family
+    /// agent (`family_thread::is_common`), NO outbox row is written so nothing private leaks into the common thread.
+    #[tokio::test]
+    async fn threadless_notes_land_in_own_main_thread_and_never_in_a_family_common_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        for name in ["vie", "sante", "famille", "asleep"] {
+            config.agents.insert(
+                name.into(),
+                crate::config::AgentConfig {
+                    name: name.into(),
+                    display_name: name.into(),
+                    hermes_url: "http://127.0.0.1:9".into(),
+                    hermes_key: "x".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        std::fs::write(dir.path().join("family-agent.json"), r#"{"agent":"famille","agents":["famille"]}"#).unwrap();
+        assert!(!crate::family_thread::is_common(&config, "vie"));
+        assert!(!crate::family_thread::is_common(&config, "sante"));
+        assert!(!crate::family_thread::is_common(&config, "asleep"));
+        assert!(crate::family_thread::is_common(&config, "famille"));
+
+        let shared = SharedConfig::new(config);
+        let store = Store::open(":memory:").unwrap();
+        let hermes = crate::hermes::HermesClient::new(reqwest::Client::new());
+        let threads = Arc::new(crate::threads::Threads::new(shared.clone(), store.clone(), hermes));
+        let push = PushService::new(shared, store.clone(), None, None, None);
+        let _ = push.threads.set(Arc::downgrade(&threads));
+        for (tid, ag, sid) in [("t_vie", "vie", "s_vie"), ("t_sante", "sante", "s_sante"), ("t_famille", "famille", "s_famille")] {
+            store
+                .run(
+                    "INSERT INTO threads (id, agent, kind, created_at, updated_at) VALUES (?, ?, 'main', 'x', 'x')",
+                    vec![rusqlite::types::Value::Text(tid.to_string()), rusqlite::types::Value::Text(ag.to_string())],
+                )
+                .await
+                .unwrap();
+            store
+                .run(
+                    "INSERT INTO thread_segments (agent, session_id, thread_id, position, linked, added_at) \
+                     VALUES (?, ?, ?, 0, 'first', 'x')",
+                    vec![
+                        rusqlite::types::Value::Text(ag.to_string()),
+                        rusqlite::types::Value::Text(sid.to_string()),
+                        rusqlite::types::Value::Text(tid.to_string()),
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+
+        // Personal agent ("vie"): family, scan, and threadless task all point at t_vie and store their text in outbox
+        push.notify_family("vie", "Léa a partagé les courses.", "note_1").await;
+        push.notify_family("vie", "Léa a partagé les courses.", "note_1").await; // duplicate deduped
+        push.notify_scan("vie", "3 factures rangées.").await;
+        push.notify_job("vie", None, "Dossier prêt.", "job_1", "Terminé").await;
+
+        let vie_notifs = store
+            .run("SELECT type, thread_id, message_id FROM notifications WHERE agent = 'vie' ORDER BY type", vec![])
+            .await
+            .unwrap();
+        assert_eq!(vie_notifs.len(), 3, "{vie_notifs:?}");
+        for r in &vie_notifs {
+            assert_eq!(r["thread_id"], json!("t_vie"), "{r:?}");
+            let mid = r["message_id"].as_str().unwrap_or("");
+            assert!(mid.starts_with("o_"), "expected outbox message pointer: {r:?}");
+        }
+        let vie_outbox = store.run("SELECT id, text, session_id FROM outbox WHERE agent = 'vie'", vec![]).await.unwrap();
+        assert_eq!(vie_outbox.len(), 3, "{vie_outbox:?}");
+        assert!(vie_outbox.iter().all(|r| r["session_id"].is_null()));
+
+        // Health agent ("sante"): stays strictly under "sante", never leaks to other agents
+        push.notify_scan("sante", "Résultats labo rangés.").await;
+        let sante_outbox = store.run("SELECT agent, text FROM outbox WHERE agent = 'sante'", vec![]).await.unwrap();
+        assert_eq!(sante_outbox.len(), 1);
+        assert_eq!(sante_outbox[0]["text"], json!("Résultats labo rangés."));
+        let vie_after = store.run("SELECT id FROM outbox WHERE agent = 'vie'", vec![]).await.unwrap();
+        assert_eq!(vie_after.len(), 3);
+
+        // Family common agent ("famille"): routes to t_famille for read-clearing, but NEVER writes an outbox row
+        push.notify_family("famille", "Note privée.", "note_f1").await;
+        push.notify_scan("famille", "Scan privé.").await;
+        push.notify_job("famille", None, "Tâche privée.", "job_f1", "Terminé").await;
+        let fam_notifs = store
+            .run("SELECT type, thread_id, message_id FROM notifications WHERE agent = 'famille'", vec![])
+            .await
+            .unwrap();
+        assert_eq!(fam_notifs.len(), 3, "{fam_notifs:?}");
+        for r in &fam_notifs {
+            assert_eq!(r["thread_id"], json!("t_famille"), "{r:?}");
+            assert!(r["message_id"].is_null(), "family common thread must not get an outbox pointer: {r:?}");
+        }
+        let fam_outbox = store.run("SELECT id FROM outbox WHERE agent = 'famille'", vec![]).await.unwrap();
+        assert!(fam_outbox.is_empty(), "privacy violation: outbox rows written for common family agent: {fam_outbox:?}");
+
+        // Unadopted / Hermes-asleep non-family agent ("asleep"): still writes its note to outbox for when main opens
+        push.notify_scan("asleep", "Note pendant veille.").await;
+        let asleep_outbox = store.run("SELECT text FROM outbox WHERE agent = 'asleep'", vec![]).await.unwrap();
+        assert_eq!(asleep_outbox.len(), 1);
+        assert_eq!(asleep_outbox[0]["text"], json!("Note pendant veille."));
     }
 }
