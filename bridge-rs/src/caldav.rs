@@ -867,24 +867,32 @@ fn split_id(id: &str) -> Option<(&str, &str)> {
 
 const UNKNOWN_EVENT: &str = "unknown event id (see calendar_list)";
 
-/// `href` is the address of a resource right in the calendar at `calendar`, written as the listing writes it (`Url`'s
-/// own form: no `.` nor `..`, no query, fragment nor login), on the same server, one plain name under its folder (no
-/// slash, encoded or not).
-fn directly_in(href: &str, calendar: &str) -> bool {
-    let (Ok(event), Ok(folder)) = (url::Url::parse(href), url::Url::parse(calendar)) else { return false };
-    if event.as_str() != href
-        || event.query().is_some()
+/// The address `href` names, in `Url`'s own form (the listing's: a space as `%20`, the scheme and host in small
+/// letters, no `.` nor `..` step), when it is that of a resource right in the calendar at `calendar`: on the same
+/// server, no query, fragment nor login, one name under its folder, which decoded holds no `.`, `..` nor empty step
+/// (a slash or backslash encoded in it only between plain names: servers keep a UID's « / » as `%2F`). What the card
+/// reads and the DELETE goes to, never `href` as given (review of fix-agent-bypasses, 26/11: `href` had to be that
+/// form already, so the same event written another way, or with a slash in its UID, was « unknown »).
+fn event_in(href: &str, calendar: &str) -> Option<String> {
+    let (Ok(event), Ok(folder)) = (url::Url::parse(href), url::Url::parse(calendar)) else { return None };
+    if event.query().is_some()
         || event.fragment().is_some()
         || !event.username().is_empty()
         || event.password().is_some()
         || event.origin() != folder.origin()
     {
-        return false;
+        return None;
     }
     let base = folder.path().trim_end_matches('/');
-    let Some(name) = event.path().strip_prefix(base).and_then(|rest| rest.strip_prefix('/')) else { return false };
-    let lower = name.to_ascii_lowercase();
-    !name.is_empty() && !name.contains(['/', '\\']) && !lower.contains("%2f") && !lower.contains("%5c")
+    let name = event.path().strip_prefix(base)?.strip_prefix('/')?;
+    if name.is_empty() || name.contains(['/', '\\']) {
+        return None;
+    }
+    let decoded: Vec<u8> = percent_encoding::percent_decode_str(name).collect();
+    let plain = decoded
+        .split(|b| *b == b'/' || *b == b'\\')
+        .all(|step| !step.is_empty() && step != b"." && step != b"..");
+    plain.then(|| event.to_string())
 }
 
 /// The iCalendar text holds one event and nothing else: one VCALENDAR with exactly one VEVENT (its alarms inside, time
@@ -917,16 +925,14 @@ fn one_event(ics: &str) -> bool {
 }
 
 /// The event `id` names, when `calendar_delete` may delete it (security review 26/11, E5): one of the mailbox's known
-/// calendars, its address exactly that of a resource right in it (`directly_in`), and what is there now one event
-/// (`one_event`), not repeating: (its mailbox, its address, the event). Err: why not, for the agent; nothing is
+/// calendars, its address that of a resource right in it (`event_in`), and what is there now one event (`one_event`),
+/// not repeating: (its mailbox, its address in `Url`'s form, the event). Err: why not, for the agent; nothing is
 /// deleted then (and no card is asked: there is nothing to ask about).
 async fn event_at<'a>(id: &str, sources: &'a [Source]) -> Result<(&'a Source, String, Value), String> {
     let (account, href) = split_id(id).ok_or(UNKNOWN_EVENT)?;
     let source = sources.iter().find(|s| s.account == account).ok_or(UNKNOWN_EVENT)?;
-    if !source.calendars.iter().any(|c| directly_in(href, &c.href)) {
-        return Err(UNKNOWN_EVENT.into());
-    }
-    let body = match dav("GET", href, &source.username, &source.password, None, None, &[]).await? {
+    let href = source.calendars.iter().find_map(|c| event_in(href, &c.href)).ok_or(UNKNOWN_EVENT)?;
+    let body = match dav("GET", &href, &source.username, &source.password, None, None, &[]).await? {
         a if a.status == 200 => a.body,
         a if a.status == 404 => return Err("no such event any more".into()),
         a => return Err(refused(a.status).unwrap_or_else(|| format!("answered {}", a.status))),
@@ -939,7 +945,7 @@ async fn event_at<'a>(id: &str, sources: &'a [Source]) -> Result<(&'a Source, St
     if event.get("recurring").map(py::truthy).unwrap_or(false) {
         return Err("a repeating event: the person changes or deletes it in their calendar app (tell them)".into());
     }
-    Ok((source, href.to_string(), event))
+    Ok((source, href, event))
 }
 
 /// The event `id` of a mailbox's calendar that `calendar_delete` would delete now (its title, its start, the
@@ -1043,17 +1049,41 @@ mod tests {
     #[test]
     fn only_an_events_own_address_and_one_event_there_may_be_deleted() {
         let cal = "https://dav.example/dav/calendars/alex/work/";
-        assert!(directly_in("https://dav.example/dav/calendars/alex/work/r1.ics", cal));
-        assert!(directly_in("https://dav.example/dav/calendars/alex/work/r%20one.ics", cal));
+        let r1 = "https://dav.example/dav/calendars/alex/work/r1.ics";
+        let one = "https://dav.example/dav/calendars/alex/work/r%20one.ics";
+        let slash = "https://dav.example/dav/calendars/alex/work/abc%2Fdef.ics";
+        let small = slash.replace("%2F", "%2f");
+        // its address as the listing writes it, or the same written another way (review of fix-agent-bypasses, 26/11):
+        // what the card reads and the DELETE goes to is always the listing's form
+        for (href, address) in [
+            (r1, r1),
+            (one, one),
+            ("https://dav.example/dav/calendars/alex/work/r one.ics", one),
+            ("HTTPS://DAV.Example/dav/calendars/alex/work/r1.ics", r1),
+            ("https://dav.example:443/dav/calendars/alex/work/r1.ics", r1),
+            ("https://dav.example/dav/calendars/alex/work/./r1.ics", r1),
+            ("https://dav.example/dav/calendars/alex/work/sub/../r1.ics", r1),
+            // a UID with « / », kept encoded by the server
+            (slash, slash),
+            (small.as_str(), small.as_str()),
+        ] {
+            assert_eq!(event_in(href, cal).as_deref(), Some(address), "{href}");
+        }
         for bad in [
             "https://dav.example/dav/calendars/alex/work/",
             "https://dav.example/dav/calendars/alex/work",
             "https://dav.example/dav/calendars/alex/work/../../../files/alex/contrat.pdf",
             "https://dav.example/dav/calendars/alex/work/%2e%2e/%2e%2e/files/x",
             "https://dav.example/dav/calendars/alex/work/..%2F..%2Ffiles%2Fx",
+            "https://dav.example/dav/calendars/alex/work/abc%2F..%2F..%2Ffiles%2Fx",
+            "https://dav.example/dav/calendars/alex/work/%2e%2e%2f%2e%2e%2ffiles",
+            "https://dav.example/dav/calendars/alex/work/..%5C..%5Cfiles",
+            "https://dav.example/dav/calendars/alex/work/%2Fetc%2Fpasswd",
+            "https://dav.example/dav/calendars/alex/work/a%2F%2Fb.ics",
+            "https://dav.example/dav/calendars/alex/work/a%2F.%2Fb.ics",
             "https://dav.example/dav/calendars/alex/work/a\\b.ics",
             "https://dav.example/dav/calendars/alex/work/sub/r1.ics",
-            "https://dav.example/dav/calendars/alex/work/./r1.ics",
+            "https://dav.example/dav/calendars/alex/work/r1.ics?",
             "https://dav.example/dav/calendars/alex/work/r1.ics?x=1",
             "https://dav.example/dav/calendars/alex/work/r1.ics#x",
             "https://alex@dav.example/dav/calendars/alex/work/r1.ics",
@@ -1063,7 +1093,7 @@ mod tests {
             "https://dav.example/dav/calendars/alex/workshop/r1.ics",
             "/dav/calendars/alex/work/r1.ics",
         ] {
-            assert!(!directly_in(bad, cal), "{bad}");
+            assert_eq!(event_in(bad, cal), None, "{bad}");
         }
         let event = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Paris\r\nBEGIN:STANDARD\r\n\
 END:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20261023T120000Z\r\nBEGIN:VALARM\r\n\
