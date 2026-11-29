@@ -1119,3 +1119,51 @@ fn verify_a_reminder_to_someone_else_is_sending() {
         assert!(acts_itself(label).is_none(), "refused: {label}");
     }
 }
+
+/// The doublon of 29/11, a second way: a plan's offer (a pill) is known by « its plan's title · its question », so an
+/// offer of its own about the same thing had another print. Red before: made again the next day.
+#[test]
+fn doublon_a_plan_s_offer_and_an_offer_of_its_own_about_the_same_are_one_offer() {
+    let n = now();
+    let mut store = Store::default();
+    let spec = json!({"kind": "page", "label": "Je te fais la liste des courses ?", "prompt": "Fais la liste des courses."});
+    let mut pill = spec_of(&spec, "vie", "Anniversaire de Léa", &all(), PARIS, n, PILL_MAX).unwrap();
+    (pill.plan, pill.pill, pill.asked) = (Some("p1".into()), true, true);
+    remember(&mut store, &pill, n);
+    let own = json!({"kind": "page", "label": "Je te fais la liste de courses pour l'anniversaire de Léa ?",
+                     "about": "Anniversaire Léa", "prompt": "Fais une page avec la liste de courses."});
+    let mut own = draft(&args(&own), "vie", &all(), PARIS, n + DAY).unwrap();
+    own.asked = true;
+    assert!(rule_refusal(&store, &own, n + DAY).is_some(), "made again");
+    // another offer of its own plan stays another offer (review R4)
+    let other = json!({"kind": "page", "label": "Je te fais la liste des invités ?", "prompt": "Fais la liste des invités."});
+    let mut other = spec_of(&other, "vie", "Anniversaire de Léa", &all(), PARIS, n, PILL_MAX).unwrap();
+    other.plan = Some("p1".into());
+    assert!(rule_refusal(&store, &other, n + 60.0).is_none());
+}
+
+/// The doublon of 29/11, a third way: offers.json read as empty. One entry this version can't read (another version's
+/// field, a `null` where a number was) made the whole file unreadable, and the next change wrote an empty store over
+/// it: every print of the 14 days gone. Red before.
+#[test]
+fn doublon_one_entry_it_cannot_read_never_wipes_the_prints() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let n = now();
+    let o = read("page", "Anniversaire Léa");
+    change(&config, |s| remember(s, &o, n));
+    let mut kept: Value = serde_json::from_str(&std::fs::read_to_string(path(&config)).unwrap()).unwrap();
+    kept["doing"] = json!([{"offer": {"id": "x"}, "at": n}]);
+    kept["made"] = json!([{"agent": "vie", "at": null, "asked": false}, {"agent": "vie", "at": n, "asked": false}]);
+    std::fs::write(path(&config), kept.to_string()).unwrap();
+    assert_eq!(load(&config).same.len(), 1, "read entry by entry");
+    assert_eq!(load(&config).made.len(), 1);
+    change(&config, |_| ());
+    assert_eq!(load(&config).same.len(), 1, "never written over");
+    assert!(rule_refusal(&load(&config), &o, n + DAY).is_some());
+    // not JSON at all (a disk full): put aside, never written over in silence
+    std::fs::write(path(&config), "{\"same\": [").unwrap();
+    change(&config, |_| ());
+    let aside = dir.path().join("offers.json.unreadable");
+    assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{\"same\": [");
+}
