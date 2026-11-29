@@ -332,6 +332,7 @@ impl PushService {
         // and the stored reply it waits for
         let (mut resolved, mut found) = (None, None);
         let mut threadless_note = false;
+        let is_common_family = crate::family_thread::is_common(&config, &event.agent);
         if let (None, Some(threads), Some(agent)) = (&event.room, &threads, &agent) {
             if let (true, Some(session)) = (event.wait, &event.session) {
                 let wait = config.push_message_wait_seconds;
@@ -341,13 +342,60 @@ impl PushService {
                 }
             }
             if resolved.is_none() {
+                let mut resolve_failed = false;
                 resolved = match &event.session {
-                    Some(session) => threads.resolve(agent, session).await.ok().flatten().map(|t| t.id),
-                    None if event.kind == Kind::Boite => threads.main(agent).await.ok().map(|t| t.id),
+                    Some(session) => match threads.resolve(agent, session).await {
+                        Ok(Some(t)) => Some(t.id),
+                        Ok(None) => None,
+                        Err(exc) => {
+                            resolve_failed = true;
+                            tracing::warn!(
+                                exc = %format!("{exc:#}"),
+                                agent = %event.agent,
+                                session = %session,
+                                kind = event.kind.as_str(),
+                                "notification thread resolve failed"
+                            );
+                            None
+                        }
+                    },
+                    None if event.kind == Kind::Boite => match threads.main(agent).await {
+                        Ok(t) => Some(t.id),
+                        Err(exc) => {
+                            tracing::warn!(
+                                exc = %format!("{exc:#}"),
+                                agent = %event.agent,
+                                kind = event.kind.as_str(),
+                                "notification main thread lookup failed"
+                            );
+                            None
+                        }
+                    },
                     None => None,
                 };
-                if resolved.is_none() && matches!(event.kind, Kind::Family | Kind::Scan | Kind::Task) {
-                    resolved = threads.main(agent).await.ok().map(|t| t.id);
+                // A family note, mail scan or genuinely threadless task report lands in the agent's main thread
+                // (1.2: no Boîte). Skip this fallback when:
+                // - `threads.resolve` failed for an explicit session (Hermes unreachable: never duplicate a
+                //   session-backed task into a threadless outbox row in `main`);
+                // - the agent is a family common agent (privacy guard: never write `outbox` into `t_famille`, and
+                //   keep `resolved = None` so `on_screen` does not swallow the push while `t_famille` is open;
+                //   opening the conversation still clears `thread_id IS NULL` rows via `/v1/notifications/read`).
+                if resolved.is_none()
+                    && !resolve_failed
+                    && !is_common_family
+                    && matches!(event.kind, Kind::Family | Kind::Scan | Kind::Task)
+                {
+                    match threads.main(agent).await {
+                        Ok(t) => resolved = Some(t.id),
+                        Err(exc) => {
+                            tracing::warn!(
+                                exc = %format!("{exc:#}"),
+                                agent = %event.agent,
+                                kind = event.kind.as_str(),
+                                "notification main thread lookup failed for threadless note"
+                            );
+                        }
+                    }
                     threadless_note = true;
                 }
             }
@@ -355,10 +403,7 @@ impl PushService {
         // A family note, mail scan or threadless task report lands in the agent's main thread so the person can read
         // it without the Boîte (1.2). Never write to a family agent's common thread: `family_thread::member_timeline`
         // serves `boite` rows to every member of the family (family_thread.rs:349).
-        if threadless_note
-            && event.message.is_none()
-            && !crate::family_thread::is_common(&config, &event.agent)
-        {
+        if threadless_note && event.message.is_none() && !is_common_family {
             if let Some(body) = event.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let dedupe = format!("{}:{}:{}", event.kind.as_str(), event.agent, event.key);
                 let extra = crate::store::NewOutbox {
@@ -963,19 +1008,23 @@ mod tests {
         let vie_after = store.run("SELECT id FROM outbox WHERE agent = 'vie'", vec![]).await.unwrap();
         assert_eq!(vie_after.len(), 3);
 
-        // Family common agent ("famille"): routes to t_famille for read-clearing, but NEVER writes an outbox row
+        // Family common agent ("famille"): NEVER writes an outbox row and keeps `thread_id = NULL` (so `on_screen`
+        // never swallows the push); reading `t_famille` still clears these rows via `notifications::read_query`.
         push.notify_family("famille", "Note privée.", "note_f1").await;
         push.notify_scan("famille", "Scan privé.").await;
         push.notify_job("famille", None, "Tâche privée.", "job_f1", "Terminé").await;
         let fam_notifs = store
-            .run("SELECT type, thread_id, message_id FROM notifications WHERE agent = 'famille'", vec![])
+            .run("SELECT id, type, thread_id, message_id FROM notifications WHERE agent = 'famille'", vec![])
             .await
             .unwrap();
         assert_eq!(fam_notifs.len(), 3, "{fam_notifs:?}");
         for r in &fam_notifs {
-            assert_eq!(r["thread_id"], json!("t_famille"), "{r:?}");
+            assert!(r["thread_id"].is_null(), "family common threadless note must keep thread_id NULL: {r:?}");
             assert!(r["message_id"].is_null(), "family common thread must not get an outbox pointer: {r:?}");
         }
+        let (sql, params) = crate::notifications::read_query(None, Some("famille"), Some("t_famille"));
+        let cleared = store.run(&sql, params).await.unwrap();
+        assert_eq!(cleared.len(), 3, "opening t_famille must still clear family threadless notifications: {cleared:?}");
         let fam_outbox = store.run("SELECT id FROM outbox WHERE agent = 'famille'", vec![]).await.unwrap();
         assert!(fam_outbox.is_empty(), "privacy violation: outbox rows written for common family agent: {fam_outbox:?}");
 

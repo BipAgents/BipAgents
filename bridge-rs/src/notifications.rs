@@ -405,7 +405,7 @@ impl Validate for ReadBody {
 /// Builds the unread-row selection for `POST /v1/notifications/read`. When reading a conversation of an agent
 /// (never a group room, never an explicit `ids` list), also includes that agent's threadless notes (`family`, `scan`,
 /// `task`, `boite` with `thread_id IS NULL`), older rows included (1.2: no Boîte left to read them).
-fn read_query(ids: Option<&[String]>, agent: Option<&str>, thread: Option<&str>) -> (String, Vec<Param>) {
+pub(crate) fn read_query(ids: Option<&[String]>, agent: Option<&str>, thread: Option<&str>) -> (String, Vec<Param>) {
     let mut sql = "SELECT id, agent, thread_id FROM notifications WHERE read_at IS NULL".to_string();
     let mut params = Vec::new();
     if let Some(ids) = ids {
