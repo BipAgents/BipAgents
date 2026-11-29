@@ -602,6 +602,8 @@ async fn follow(config: std::sync::Arc<Config>, agent: &str, tools: bool, links:
     }
     crate::shared_memory::take_refresh(&agent.name);
     crate::agents_admin::refresh_prompts(&config, &agent, &run).await;
+    // on an outside model now: no tool « pour tous »; back on ours: they come back (tool_access.rs)
+    crate::tool_access::sync(&config, &run).await;
 }
 
 /// Links changed by a guard that ran where their follow-up can't (agent_tools::register): (whether each agent wrote to

@@ -8,22 +8,48 @@
 //! isolated from the bridge keeps « Fichiers » off until its person turns it on in Hermes, and the Carnet stays off
 //! for an agent on an outside model (agent_shared_memory.rs) until the person brings it back.
 //!
-//! At start, once (`base_done` in `tool-access.json`): the 1.1 switches of the weather and the routines are dropped
-//! (on for all), and web search and memory are turned back on in every profile that had them off.
+//! At start, once (`base_done`): the 1.1 switches of the weather and the routines are dropped (on for all), and web
+//! search and memory are turned back on in every profile that had them off.
 //!
-//!     data_dir/tool-access.json   {"v": 1, "base_done": bool}   (0600)
+//! **A connected tool is for all** (a mailbox, the phone's calendar, contacts and reminders, Google Calendar, Outlook,
+//! Obsidian, a folder of « Documents en ligne », Notion, Finary): every agent that takes « pour tous » gets it, new ones
+//! at once, unless the person limited it (« Limiter », then agent by agent). The bridge keeps each tool's own list of
+//! agents equal to that set ([`sync`]: at start, every minute, after an agent is made, deleted or shared, and after a
+//! change of the rules), so every gate of the connectors stays as it was.
+//!
+//! **« Pour tous » never reaches** an agent other people talk to (the family's agent, which has only the socle, a
+//! project agent, an agent shared with a relative or one another household writes to: vault::others_facing_agents),
+//! an agent on an outside model or one the bridge cannot tell (agent_shared_memory::outside_now: « in doubt, it
+//! protects »), nor an agent set up by hand ([`takes_all`]). Health is never a tool for all: it stays agent by agent
+//! (health.rs).
+//!
+//! **The migration** (once, `migrated`): a tool whose agents were exactly those that take « pour tous » becomes « pour
+//! tous »; any other is « limité » to the very agents it had (« ce qu'une personne a limité ou coupé reste limité »).
+//! A tool connected later is « pour tous ».
+//!
+//!     GET /v1/tool-access                  {tools: [{key, kind, all, agents}], for_all: [agent], never: [{id, why}]}
+//!     PUT /v1/tool-access/{key}            {all: true} | {agents: [...]}   → the same listing
+//!
+//!     data_dir/tool-access.json   {"v": 1, "base_done", "migrated", "limited": [key], "seen": [key]}   (0600)
 //!
 //! No Python counterpart.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+use axum::extract::{Path as UrlPath, State};
+use axum::response::Response;
+use axum::routing::{get, put};
+use axum::Router;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::agents_admin::Run;
+use crate::app::AppState;
 use crate::config::{AgentConfig, Config};
 use crate::py;
+use crate::web::{self, ApiResult, HttpError, JsonObject};
 
 pub const FILE: &str = "tool-access.json";
 pub const VERSION: u32 = 1;
@@ -45,6 +71,15 @@ pub struct Stored {
     /// The socle's switches of 1.1 were dropped and its toolsets turned on (once).
     #[serde(default)]
     pub base_done: bool,
+    /// The connected tools' lists of 1.1 were read once (« pour tous » or « limité »).
+    #[serde(default)]
+    pub migrated: bool,
+    /// The tools the person limited (« Limiter »): their own lists, as the person set them.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub limited: BTreeSet<String>,
+    /// Every tool seen connected: one not seen yet is new, « pour tous ».
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub seen: BTreeSet<String>,
 }
 
 fn version() -> u32 {
@@ -163,6 +198,315 @@ pub async fn at_start(config: &Config, run: &Run) -> bool {
     true
 }
 
+
+// -- a connected tool is for all ----------------------------------------------------------------------------------------
+
+/// Why `agent` never takes a tool « pour tous » (None: it does).
+pub fn never_why(config: &Config, agent: &AgentConfig) -> Option<&'static str> {
+    if crate::family_agent::is_family(config, &agent.name) {
+        return Some("family");
+    }
+    if crate::project_agent::is_project(config, &agent.name) {
+        return Some("project");
+    }
+    if crate::vault::others_facing(config, &agent.name) {
+        return Some("others_facing");
+    }
+    if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) {
+        return Some("by_hand");
+    }
+    if crate::agent_shared_memory::outside_now(config, agent).is_some() {
+        return Some("outside_model");
+    }
+    None
+}
+
+/// Whether `agent` takes the tools « pour tous » (module doc).
+pub fn takes_all(config: &Config, agent: &AgentConfig) -> bool {
+    never_why(config, agent).is_none()
+}
+
+/// The agents that take « pour tous », sorted.
+pub fn for_all(config: &Config) -> Vec<String> {
+    let mut out: Vec<String> = config.agents.values().filter(|a| takes_all(config, a)).map(|a| a.name.clone()).collect();
+    out.sort();
+    out
+}
+
+/// A connected tool and the agents its own list gives it to now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tool {
+    /// `calendar`, `contacts`, `reminders`, `google_calendar`, `obsidian`, `mail:<account>`, `outlook:<account>`,
+    /// `drive:<drive>:<folder>`, or a service's id (`notion`, `finary`).
+    pub key: String,
+    pub kind: &'static str,
+    pub agents: Vec<String>,
+}
+
+fn strings(value: Option<&Value>) -> Vec<String> {
+    value.and_then(Value::as_array).map(|v| v.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+}
+
+fn sorted(mut items: Vec<String>) -> Vec<String> {
+    items.sort();
+    items.dedup();
+    items
+}
+
+/// Every tool connected on this place, with its agents now.
+pub fn connected(config: &Config) -> Vec<Tool> {
+    let mut out = Vec::new();
+    let mut phone = |key: &str, data: serde_json::Map<String, Value>| {
+        let agents = strings(data.get("agents"));
+        if !agents.is_empty() {
+            out.push(Tool { key: key.into(), kind: "phone", agents: sorted(agents) });
+        }
+    };
+    phone("calendar", crate::calendar::read(config));
+    phone("contacts", crate::contacts::read(config));
+    phone("reminders", crate::reminders::read(config));
+    if let Ok(accounts) = crate::mailbox::of(config).read() {
+        for account in accounts {
+            let id = account.get("id").map(py::py_str).unwrap_or_default();
+            if !id.is_empty() {
+                out.push(Tool { key: format!("mail:{id}"), kind: "mail", agents: sorted(strings(account.get("agents"))) });
+            }
+        }
+    }
+    if let Ok(stored) = crate::connections::store_of(config).read() {
+        if let Some(link) = &stored.google_calendar {
+            out.push(Tool { key: "google_calendar".into(), kind: "google_calendar", agents: sorted(link.agents.clone()) });
+        }
+        for (drive, link) in &stored.drives {
+            for folder in &link.folders {
+                out.push(Tool { key: format!("drive:{drive}:{}", folder.id), kind: "drive", agents: sorted(folder.agents.clone()) });
+            }
+        }
+        for (service, conn) in &stored.connections {
+            if conn.state == "connected" && crate::connections::service(service).is_some() {
+                out.push(Tool { key: service.clone(), kind: "service", agents: sorted(conn.agents.clone()) });
+            }
+        }
+    }
+    for account in crate::outlook::all(config) {
+        out.push(Tool { key: format!("outlook:{}", account.id), kind: "outlook", agents: sorted(account.link.agents.clone()) });
+    }
+    if config.obsidian.enabled {
+        let stored = crate::obsidian::load(config);
+        if crate::obsidian::ready(config, &stored) {
+            out.push(Tool { key: "obsidian".into(), kind: "obsidian", agents: sorted(stored.agents.clone()) });
+        }
+    }
+    out
+}
+
+/// Each of these agents' tools registered again (their Hermes fetches the new list).
+async fn tools_changed(config: &Config, names: &[String], run: &Run) {
+    for name in names {
+        if let Some(agent) = config.agent(Some(name)) {
+            if let Err(exc) = crate::agent_tools::register(config, agent, run).await {
+                tracing::warn!(agent = %agent.name, error = %crate::agents_admin::tail(&exc.to_string(), 200), "agent tools not registered");
+            }
+        }
+    }
+    crate::mcp_sessions::poke();
+}
+
+fn failed(exc: HttpError) -> anyhow::Error {
+    anyhow::anyhow!("{}", crate::py::py_str(&exc.detail))
+}
+
+/// Tool `key`'s own list set to `agents` (the connector's own setter, its follow-up with it).
+pub async fn set_agents(config: &Config, key: &str, agents: &[String], run: &Run) -> anyhow::Result<()> {
+    let wanted = sorted(agents.to_vec());
+    let before = connected(config).into_iter().find(|t| t.key == key).map(|t| t.agents).unwrap_or_default();
+    if before == wanted {
+        return Ok(());
+    }
+    let changed: Vec<String> =
+        wanted.iter().filter(|a| !before.contains(a)).chain(before.iter().filter(|a| !wanted.contains(a))).cloned().collect();
+    match key {
+        "calendar" => crate::calendar::set_agents_locked(config, &wanted)?,
+        "contacts" => crate::contacts::set_agents_locked(config, &wanted)?,
+        "reminders" => crate::reminders::set_agents_locked(config, &wanted)?,
+        "google_calendar" => {
+            crate::google_calendar::set_agents(config, &wanted).await.map_err(failed)?;
+        }
+        "obsidian" => {
+            let agents = crate::obsidian::agents_checked(config, &wanted).map_err(failed)?;
+            crate::obsidian::change(config, |s| s.agents = agents)?;
+            crate::obsidian::agents_changed(config, &changed);
+        }
+        _ if key.starts_with("mail:") => crate::mailbox::set_account_agents(config, &key["mail:".len()..], &wanted).await?,
+        _ if key.starts_with("outlook:") => {
+            let id: crate::outlook::AccountId = key["outlook:".len()..].parse()?;
+            crate::outlook::set_agents(config, &wanted, None, Some(id)).await.map_err(failed)?;
+        }
+        _ if key.starts_with("drive:") => {
+            let rest = &key["drive:".len()..];
+            let (drive, folder) = rest.split_once(':').ok_or_else(|| anyhow::anyhow!("no such folder"))?;
+            let stored = crate::connections::store_of(config).read()?;
+            let link = stored.drives.get(drive).ok_or_else(|| anyhow::anyhow!("no such drive"))?;
+            let chosen: Vec<crate::drives::Chosen> = link
+                .folders
+                .iter()
+                .map(|f| {
+                    let agents = if f.id == folder { wanted.clone() } else { f.agents.clone() };
+                    let writers = f.writers.iter().filter(|w| agents.contains(w)).cloned().collect();
+                    crate::drives::Chosen { id: f.id.clone(), agents, writers: Some(writers) }
+                })
+                .collect();
+            crate::drives::set_folders(config, drive, &chosen).await.map_err(failed)?;
+        }
+        service if crate::connections::service(service).is_some() => {
+            crate::connections::set_agents_of(config, service, &wanted, run).await.map_err(failed)?;
+        }
+        _ => anyhow::bail!("no such tool"),
+    }
+    tools_changed(config, &changed, run).await;
+    tracing::info!(tool = %key, agents = wanted.len(), "a connected tool's agents set");
+    Ok(())
+}
+
+/// One sync at a time.
+static SYNC: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// The agents a tool « pour tous » goes to: those that take it, and for a service with keys (Notion…) those that can
+/// hold them (vault::holder).
+fn all_for(config: &Config, tool: &Tool, every: &[String]) -> Vec<String> {
+    every
+        .iter()
+        .filter(|a| {
+            tool.kind != "service"
+                || config.agent(Some(a.as_str())).is_some_and(|agent| {
+                    crate::agents_admin::managed(config, &agent.name).is_ok() && crate::vault::holder(config, agent).is_none()
+                })
+        })
+        .cloned()
+        .collect()
+}
+
+/// The lists as the access wants them: the migration once, a new tool « pour tous », each tool « pour tous » given
+/// to every agent that takes it (and taken from the others). What changed.
+pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
+    let _one = SYNC.lock().await;
+    let stored = load(config);
+    let every = for_all(config);
+    let tools = connected(config);
+    let mut limited = stored.limited.clone();
+    let mut seen = stored.seen.clone();
+    let mut done = Vec::new();
+    for tool in &tools {
+        let wanted = all_for(config, tool, &every);
+        if !stored.migrated && !seen.contains(&tool.key) && tool.agents != wanted {
+            // 1.1's list, not every agent that takes it: the person's choice, kept (« limité »)
+            limited.insert(tool.key.clone());
+            tracing::info!(tool = %tool.key, "access: kept as it was (« limité »)");
+        }
+        seen.insert(tool.key.clone());
+        let wanted = if limited.contains(&tool.key) {
+            // the person's list, but never the family's agent, here or another household's (it has only the socle)
+            tool.agents
+                .iter()
+                .filter(|a| !a.contains(crate::households::SEPARATOR) && !crate::family_agent::is_family(config, a))
+                .cloned()
+                .collect()
+        } else {
+            wanted
+        };
+        if tool.agents == wanted {
+            continue;
+        }
+        match set_agents(config, &tool.key, &wanted, run).await {
+            Ok(()) => done.push(tool.key.clone()),
+            Err(exc) => tracing::warn!(tool = %tool.key, error = %crate::agents_admin::tail(&exc.to_string(), 200),
+                "access: « pour tous » not applied (again at the next look)"),
+        }
+    }
+    let keys: BTreeSet<String> = tools.iter().map(|t| t.key.clone()).collect();
+    limited.retain(|k| keys.contains(k) || !seen.contains(k));
+    if let Err(err) = change(config, |s| {
+        s.migrated = true;
+        s.limited = limited;
+        s.seen = seen;
+    }) {
+        tracing::warn!(error = %err, "tool-access.json not written");
+    }
+    done
+}
+
+/// Every minute, the lists as the access wants them (an agent made, deleted or shared, a model changed elsewhere).
+pub async fn run_forever(state: AppState) {
+    loop {
+        let config = state.config();
+        if config.hermes.enabled() {
+            sync(&config, &crate::agents_admin::default_run()).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
+/// The apps' listing.
+pub fn listing(config: &Config) -> Value {
+    let stored = load(config);
+    let tools: Vec<Value> = connected(config)
+        .into_iter()
+        .map(|t| json!({"key": t.key, "kind": t.kind, "all": !stored.limited.contains(&t.key), "agents": t.agents}))
+        .collect();
+    let never: Vec<Value> = config
+        .agents
+        .values()
+        .filter_map(|a| never_why(config, a).map(|why| json!({"id": a.name, "why": why})))
+        .collect();
+    json!({"tools": tools, "for_all": for_all(config), "never": never})
+}
+
+async fn get_listing(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(web::ok(listing(&state.config())))
+}
+
+/// « Pour tous » again, or « Limiter » to these agents (the connector's own checks apply).
+async fn put_access(State(state): State<AppState>, UrlPath(key): UrlPath<String>, JsonObject(body): JsonObject) -> ApiResult<Response> {
+    let config = state.config();
+    if !connected(&config).iter().any(|t| t.key == key) {
+        return Err(HttpError::new(404, "no such tool connected"));
+    }
+    let run = crate::agents_admin::default_run();
+    match (body.get("all").and_then(Value::as_bool), body.get("agents")) {
+        (Some(true), _) => {
+            change(&config, |s| {
+                s.limited.remove(&key);
+            })
+            .map_err(anyhow::Error::from)?;
+            sync(&config, &run).await;
+        }
+        (_, Some(Value::Array(items))) => {
+            let agents: Vec<String> = items.iter().filter_map(Value::as_str).map(|a| a.trim().to_lowercase()).collect();
+            if agents.iter().any(|a| config.agent(Some(a)).is_none()) {
+                return Err(HttpError::new(400, "unknown agent"));
+            }
+            // never the family's agent, whatever the person ticks: it has only the socle (Alex 28/11)
+            if agents.iter().any(|a| crate::family_agent::is_family(&config, a)) {
+                return Err(HttpError::new(400, "the family's agent has only the socle"));
+            }
+            let _one = SYNC.lock().await;
+            change(&config, |s| {
+                s.limited.insert(key.clone());
+                s.seen.insert(key.clone());
+            })
+            .map_err(anyhow::Error::from)?;
+            set_agents(&config, &key, &agents, &run).await.map_err(|e| HttpError::new(400, e.to_string()))?;
+        }
+        _ => return Err(HttpError::new(400, "all: true, or agents: [...]")),
+    }
+    Ok(web::ok(listing(&config)))
+}
+
+/// Mounted under /v1 with the bridge key.
+pub fn router() -> Router<AppState> {
+    Router::new().route("/tool-access", get(get_listing)).route("/tool-access/{key}", put(put_access))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +520,9 @@ mod tests {
         config.hermes.hub_url = "http://127.0.0.1:9".into();
         config.hermes.home = dir.join("hub").to_string_lossy().into_owned();
         config.hermes.isolated = true;
+        // the install's model, the person's own (an agent whose model the bridge cannot tell takes nothing « pour tous »)
+        std::fs::create_dir_all(dir.join("hub")).unwrap();
+        std::fs::write(dir.join("hub/config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
         for name in ["vie", "budget"] {
             let agent = AgentConfig {
                 name: name.into(),
@@ -236,5 +583,87 @@ mod tests {
         assert!(refused(&Default::default(), Some(false), None).is_some());
         assert!(refused(&Default::default(), None, Some(false)).is_some());
         assert!(refused(&Default::default(), Some(true), Some(true)).is_none());
+    }
+
+    fn agent(config: &mut Config, name: &str) {
+        let agent = AgentConfig { name: name.into(), hermes_url: format!("http://127.0.0.1:9/p/{name}"), ..Default::default() };
+        config.agents.insert(name.into(), agent);
+    }
+
+    fn data(config: &Config, name: &str, text: &str) {
+        let dir = PathBuf::from(config.data_dir());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+
+    fn agents_of(config: &Config, key: &str) -> Vec<String> {
+        connected(config).into_iter().find(|t| t.key == key).map(|t| t.agents).unwrap_or_default()
+    }
+
+    /// Obligatory (1.2): a tool « pour tous » never reaches the family's agent, a project agent, an agent shared with
+    /// a relative, nor one on an outside model; a new agent of the person's gets it at once, one shared later loses
+    /// it. Red before: no « pour tous » at all (the list stayed as the person ticked it).
+    #[tokio::test]
+    async fn a_tool_for_all_never_reaches_the_agents_other_people_talk_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_in(dir.path());
+        for name in ["famille", "projet", "cuisine", "gpt"] {
+            agent(&mut config, name);
+        }
+        data(&config, "family-agent.json", r#"{"agent": "famille"}"#);
+        data(&config, "project-agents.json", r#"{"projects": {"projet": {"name": "Lisbonne", "ends": 1.0e10, "archived": null}}}"#);
+        data(&config, "households.json", r#"{"households": {"lea": {"name": "Léa"}}}"#);
+        data(&config, "agent-shares.json", r#"{"shared": {"cuisine": ["lea"]}}"#);
+        let gpt = PathBuf::from(&config.hermes.home).join("profiles/gpt");
+        std::fs::create_dir_all(&gpt).unwrap();
+        std::fs::write(gpt.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
+        // the person's agents only (the others have their reason)
+        assert_eq!(for_all(&config), ["budget", "vie"]);
+        let never: Vec<(String, String)> = listing(&config)["never"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| (n["id"].as_str().unwrap().to_string(), n["why"].as_str().unwrap().to_string()))
+            .collect();
+        for (id, why) in [("famille", "family"), ("projet", "project"), ("cuisine", "others_facing"), ("gpt", "outside_model")] {
+            assert!(never.contains(&(id.to_string(), why.to_string())), "{id}: {never:?}");
+        }
+        // 1.1's contacts were every one of them: « pour tous »; the calendar only Vie's: kept « limité »
+        crate::contacts::set_agents_locked(&config, &["budget".into(), "vie".into()]).unwrap();
+        crate::calendar::set_agents_locked(&config, &["vie".into()]).unwrap();
+        let (run, _) = recorder();
+        sync(&config, &run).await;
+        assert!(load(&config).limited.contains("calendar") && !load(&config).limited.contains("contacts"));
+        assert_eq!(agents_of(&config, "calendar"), ["vie"], "what the person limited stays limited");
+        // a new agent of the person's: « pour tous » reaches it at once; never the others
+        agent(&mut config, "jardin");
+        sync(&config, &run).await;
+        assert_eq!(agents_of(&config, "contacts"), ["budget", "jardin", "vie"]);
+        assert_eq!(agents_of(&config, "calendar"), ["vie"]);
+        // Budget shared with Léa: it loses the tool « pour tous », at the next sync (made at the share itself)
+        data(&config, "agent-shares.json", r#"{"shared": {"cuisine": ["lea"], "budget": ["lea"]}}"#);
+        sync(&config, &run).await;
+        assert_eq!(agents_of(&config, "contacts"), ["jardin", "vie"]);
+        // a tool connected later: « pour tous »
+        crate::reminders::set_agents_locked(&config, &["jardin".into()]).unwrap();
+        sync(&config, &run).await;
+        assert_eq!(agents_of(&config, "reminders"), ["jardin", "vie"]);
+        for key in ["contacts", "reminders"] {
+            assert!(!agents_of(&config, key).iter().any(|a| ["famille", "projet", "cuisine", "gpt", "budget"].contains(&a.as_str())));
+        }
+    }
+
+    /// The family's agent has only the socle (Alex 28/11): even a list the person limited never keeps it.
+    #[tokio::test]
+    async fn a_limited_list_never_keeps_the_familys_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_in(dir.path());
+        agent(&mut config, "famille");
+        data(&config, "family-agent.json", r#"{"agent": "famille"}"#);
+        crate::calendar::set_agents_locked(&config, &["famille".into(), "vie".into(), "maison__lea".into()]).unwrap();
+        let (run, _) = recorder();
+        sync(&config, &run).await;
+        assert!(load(&config).limited.contains("calendar"));
+        assert_eq!(agents_of(&config, "calendar"), ["vie"]);
     }
 }

@@ -1458,6 +1458,8 @@ async fn put_shares(
     if health {
         stamp_health_consent(&config, &agent.name, &widened)?;
     }
+    // shared with a relative: no tool « pour tous » any more, before she is told (tool_access.rs); no longer: they come
+    crate::tool_access::sync(&config, &crate::agents_admin::default_run()).await;
     let mut told = Map::new();
     for (household, shared) in added.iter().map(|h| (h, true)).chain(removed.iter().map(|h| (h, false))) {
         told.insert(household.clone(), json!(tell_relative(&state, household, &agent, shared).await));
@@ -1557,8 +1559,6 @@ async fn drop_mine(State(state): State<AppState>, UrlPath(id): UrlPath<String>) 
     mine(&config, &id, false)?;
     // the files she sent it go with her (shared_files.rs): asked of its owner's bridge while she still may
     crate::shared_files::forget_mine(&state, &id).await;
-    // a family agent: her calendar isn't offered to it any more, its creator's place told (family_calendar.rs)
-    crate::family_calendar::left(&state, &id);
     update(&mine_path(&config), |data| {
         object_mut(data, "agents").shift_remove(&id);
     })?;

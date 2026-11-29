@@ -79,6 +79,8 @@ async fn take_effect(state: &AppState) {
     if let Err(exc) = crate::shares::sync(&config, &run).await {
         tracing::warn!(error = %crate::agents_admin::tail(&exc.to_string(), 200), "agent rules: shared folders not mounted");
     }
+    // an agent another household now writes to is one other people talk to: no tool « pour tous » any more
+    crate::tool_access::sync(&config, &run).await;
 }
 
 /// Tells these households our side at once, each waited for `SCREEN_SECONDS` at most (`run_forever` tells again
@@ -105,6 +107,8 @@ pub async fn agents_changed(config: &Config, run: &Run, before: &[(String, bool)
         tracing::warn!(error = %crate::agents_admin::tail(&exc.to_string(), 200), "agent rules: shared folders not mounted");
     }
     // (no agent leaves the hub because a rule lets others write to it, Alex 21/11: their messages are guest turns)
+    // the tools « pour tous » to a new agent, none to one other people talk to (tool_access.rs)
+    crate::tool_access::sync(config, run).await;
 }
 
 /// Whether each agent writes to another one now (for `agents_changed`).

@@ -316,12 +316,15 @@ impl AppState {
         crate::held_approvals::start(self); // what turns nobody follows ask: kept as cards, never waited for
         self.spawn(crate::door_tls::announce_forever(self.clone())); // our door's certificate to linked households
         self.spawn(crate::rules_live::run_forever(self.clone())); // our side of « Entre tes agents » to them
-        // « le socle » (1.2): the 1.1 switches dropped, web search and memory back on in each profile, once
+        // « le socle » (1.2): the 1.1 switches dropped, web search and memory back on in each profile, once; then the
+        // connected tools « pour tous », every minute
         let base = self.config.clone();
+        let me = self.clone();
         self.spawn(async move {
             if base.get().hermes.enabled() {
                 crate::tool_access::at_start(&base.get(), &crate::agents_admin::default_run()).await;
             }
+            crate::tool_access::run_forever(me).await;
         });
         // a household that can't be reached (a home) and one that can (a place): the calls kept for it, fetched by it
         self.spawn(crate::family_relay::serve_loopback(self.clone()));
@@ -2019,7 +2022,8 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::google_calendar::router()) // « Google Calendar », 404 while `[google_calendar]` is off
         .merge(crate::outlook::router()) // « Outlook », 404 while `[outlook]` is off
         .merge(crate::live_activities::router())
-        .merge(crate::skill_library::router());
+        .merge(crate::skill_library::router())
+        .merge(crate::tool_access::router()); // « pour tous » or « Limiter » (1.2)
     authed = authed
         .merge(crate::peers::household_admin_router())
         .merge(crate::rules_live::router())
@@ -2063,7 +2067,6 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::family_relay::household_router()) // a home's bridge fetching our calls for it, the same key
         .merge(crate::agent_shares::household_router()) // the agents shared with them, the same key
         .merge(crate::family_agent::household_router()) // the family's agent and its Carnet, the same key
-        .merge(crate::family_calendar::household_router()) // the family agent and the members' calendars, the same key
         .merge(crate::family_thread::household_router()) // the family conversation changed: this person told
         .merge(crate::rooms_remote::household_router()) // their agents in this person's discussions, the same key
         .merge(crate::meet::household_router()) // a date to find together, the same key

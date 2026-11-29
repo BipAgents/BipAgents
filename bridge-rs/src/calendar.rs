@@ -358,11 +358,10 @@ pub fn writes(config: &Config, agent: &str) -> bool {
 
 /// An agent the person may offer the calendar to: one of this place's (its name), or a family agent she is in
 /// (`<agent>__<household>`, family_calendar.rs).
+/// An agent of this place the calendar may be given to: never the family's agent (1.2, Alex 28/11: it has only the
+/// socle; the family agents of other households neither).
 fn chosen(config: &Config, given: &str) -> Option<String> {
-    match config.agent(Some(given)) {
-        Some(agent) => Some(agent.name.clone()),
-        None => crate::family_calendar::is_member_agent(config, given).then(|| given.to_string()),
-    }
+    config.agent(Some(given)).filter(|a| !crate::family_agent::is_family(config, &a.name)).map(|a| a.name.clone())
 }
 
 /// « 12 min », « 3 h », « 2 days ».
@@ -1149,10 +1148,19 @@ pub fn forget(config: &Config, agent: &str) {
     }
 }
 
+/// The agents allowed now, under the file's lock (tool_access.rs: « pour tous », « Limiter »). The tools follow at
+/// the caller's.
+pub(crate) fn set_agents_locked(config: &Config, names: &[String]) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = read(config);
+    set_agents_in(&mut data, names);
+    write(config, &data)
+}
+
 /// The agents allowed now. Shared with no agent any more, the copy goes too, as the address book's (contacts.rs): the
 /// events with their places and notes are not kept once nobody may read them (legal review of 2026-11-01, C4); the
 /// agents' requests stay their 14 days. The phone stops sending it.
-fn set_agents_in(data: &mut Dict, names: &[String]) {
+pub(crate) fn set_agents_in(data: &mut Dict, names: &[String]) {
     data.insert("agents".into(), json!(names));
     if names.is_empty() {
         for key in ["calendars", "events", "from", "to", "at"] {
@@ -1184,15 +1192,6 @@ async fn set_agents(State(state): State<AppState>, Json(body): Json<Agents>) -> 
             _ => Vec::<String>::new(),
         };
         set_agents_in(&mut data, &names);
-        // a family agent picked for the first time reads only: changing her events is a choice of its own (others in
-        // the family may ask it), given in her picker (family_calendar.rs)
-        let family = |n: &String| n.contains(crate::households::SEPARATOR) || crate::family_agent::is_family(&config_c, n);
-        for name in names.iter().filter(|n| family(n) && !before.contains(n)) {
-            if data.get("rights").and_then(|r| r.get(name)).is_none() {
-                let only_read: std::collections::BTreeMap<String, bool> = [(phone_rights::WRITE.to_string(), false)].into();
-                phone_rights::set(&mut data, name, &phone_rights::CALENDAR, &only_read);
-            }
-        }
         write(&config_c, &data)?;
         Ok((before, names))
     })
@@ -1201,8 +1200,6 @@ async fn set_agents(State(state): State<AppState>, Json(body): Json<Agents>) -> 
     let run = crate::agents_admin::default_run();
     let changed: Vec<String> =
         agents.iter().filter(|a| !before.contains(a)).chain(before.iter().filter(|a| !agents.contains(a))).cloned().collect();
-    // a family agent's creator told at once what this person allows it now (family_calendar.rs)
-    crate::family_calendar::tell_owners(&state, &changed);
     for name in &changed {
         if let Some(agent) = config.agent(Some(name)) {
             if let Err(exc) = crate::agent_tools::register(&config, agent, &run).await {
@@ -1234,14 +1231,10 @@ async fn set_rights(State(state): State<AppState>, Json(body): Json<Rights>) -> 
         Ok(rights)
     })
     .await?;
-    match &agent {
-        Some(agent) => {
-            if let Err(exc) = crate::agent_tools::register(&config, agent, &crate::agents_admin::default_run()).await {
-                tracing::warn!(agent = %agent.name, error = %exc, "agent tools not registered");
-            }
+    if let Some(agent) = &agent {
+        if let Err(exc) = crate::agent_tools::register(&config, agent, &crate::agents_admin::default_run()).await {
+            tracing::warn!(agent = %agent.name, error = %exc, "agent tools not registered");
         }
-        // a family agent: its creator's bridge told (family_calendar.rs)
-        None => crate::family_calendar::tell_owners(&state, std::slice::from_ref(&name)),
     }
     Ok(web::ok(json!({"agent": name, "rights": rights})))
 }

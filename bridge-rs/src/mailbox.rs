@@ -1591,9 +1591,24 @@ async fn register_agents(config: &Config, mut names: Vec<String>) {
     }
 }
 
+/// Account `id`'s agents now, under the store's lock (tool_access.rs: « pour tous », « Limiter »); their replies-due
+/// watch follows. Their tools follow at the caller's.
+pub(crate) async fn set_account_agents(config: &Config, id: &str, names: &[String]) -> anyhow::Result<()> {
+    let store = Arc::new(of(config));
+    let _guard = LOCK.lock().await;
+    let reader = store.clone();
+    let mut found = tokio::task::spawn_blocking(move || reader.read()).await??;
+    let Some(account) = found.iter_mut().find(|a| field(a, "id") == id) else { anyhow::bail!("no such mailbox") };
+    account.insert("agents".into(), json!(names));
+    tokio::task::spawn_blocking(move || store.write(&found)).await??;
+    let c = config.clone();
+    let _ = tokio::task::spawn_blocking(move || crate::plans::sources::mailboxes_gone(&c)).await;
+    Ok(())
+}
+
 /// Each of these agents' profile brought up to date (profile_files.rs `reconcile`): its mail tools in view when it has
 /// a mailbox, behind the search when it has none (tool_diet.rs `MAIL_DIRECT`). Its tool list itself doesn't change.
-async fn reconcile_agents(config: &Config, mut names: Vec<String>) {
+pub(crate) async fn reconcile_agents(config: &Config, mut names: Vec<String>) {
     names.sort();
     names.dedup();
     let agents: Vec<_> = names.iter().filter_map(|name| config.agent(Some(name)).cloned()).collect();

@@ -1345,7 +1345,7 @@ pub fn apply_skills(config: &Config, agent: &AgentConfig) -> anyhow::Result<bool
     Ok(changed)
 }
 
-fn agents_changed(config: &Config, names: &[String]) {
+pub(crate) fn agents_changed(config: &Config, names: &[String]) {
     for name in names {
         if let Some(agent) = config.agent(Some(name)) {
             if let Err(e) = apply_skills(config, agent) {
@@ -1461,7 +1461,7 @@ fn refused(code: &str, said: &str) -> HttpError {
     }
 }
 
-fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> {
+pub(crate) fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> {
     let mut out = Vec::new();
     for name in agents {
         if config.agent(Some(name)).is_none() {

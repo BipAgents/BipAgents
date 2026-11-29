@@ -966,9 +966,18 @@ async fn set_scope(State(state): State<AppState>, Json(body): Json<Scope>) -> Ap
     Ok(web::ok(json!({"scope": dump(&scope)})))
 }
 
+/// The agents allowed now, under the file's lock (tool_access.rs: « pour tous », « Limiter »). The tools follow at
+/// the caller's.
+pub(crate) fn set_agents_locked(config: &Config, names: &[String]) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = read(config);
+    set_agents_in(&mut data, names);
+    write(config, &data)
+}
+
 /// The agents allowed now. Shared with no agent any more, the copy goes too (the phone stops sending it); otherwise
 /// the details no agent here sees any more go at once.
-fn set_agents_in(data: &mut Dict, names: &[String]) {
+pub(crate) fn set_agents_in(data: &mut Dict, names: &[String]) {
     data.insert("agents".into(), json!(names));
     data.remove("hash");   // narrowed or dropped here: the phone sends it whole next time (phone_copy.rs)
     if names.is_empty() {

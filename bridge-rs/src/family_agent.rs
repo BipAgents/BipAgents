@@ -416,9 +416,6 @@ pub fn tools(config: &Config, agent: &str) -> Vec<Value> {
     out.push(crate::weather::weather_tool());
     out.extend([read_tool(), write_tool()]);
     out.push(crate::shared_files::tool());
-    if crate::family_calendar::offered(config, agent) {
-        out.extend(crate::family_calendar::tools());
-    }
     if crate::agent_messages::offered(config, agent) {
         out.push(crate::agent_messages::family_tool());
     }

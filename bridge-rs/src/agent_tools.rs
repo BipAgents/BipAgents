@@ -2695,13 +2695,6 @@ async fn mcp_call(
             }
         }
     }
-    if family && crate::calendar::TOOL_NAMES.contains(&name.as_str()) {
-        // the calendars its members chose to share with it, each asked on her own place (family_calendar.rs); `who`
-        // defaults to the person writing in this turn (the creator's, a routine's: None)
-        let mut result = or_failure(&name, crate::family_calendar::call(&state, &agent, &name, &arguments, member.as_ref()).await);
-        wrote(&agent.name, &name, &arguments, &mut result);
-        return Ok(answer(result));
-    }
     if crate::family_news::TOOL_NAMES.contains(&name.as_str()) {
         let mut result = or_failure(&name, crate::family_news::call_tool(&state.http, &state.config(), &agent, &name, &arguments).await);
         wrote(&agent.name, &name, &arguments, &mut result);
