@@ -27,8 +27,14 @@
 //! tous »; any other is « limité » to the very agents it had (« ce qu'une personne a limité ou coupé reste limité »).
 //! A tool connected later is « pour tous ».
 //!
-//!     GET /v1/tool-access                  {tools: [{key, kind, all, agents}], for_all: [agent], never: [{id, why}]}
-//!     PUT /v1/tool-access/{key}            {all: true} | {agents: [...]}   → the same listing
+//!     GET /v1/tools/access          {tools: [{tool, kind, for: "all"|"limited", agents}], for_all: [agent],
+//!                                    never: [{id, why}]}   (`agents`: who has it now, for « all » too)
+//!     PUT /v1/tools/{tool}/access   {for: "all"} | {for: "limited", agents: [...]}   → the same listing
+//!
+//! `tool`: `calendar`, `contacts`, `reminders` (the phone's), `mail:<account>`, `google_calendar`,
+//! `drive:<drive>:<folder>`, `notion`, `finary`, `outlook:<account>`, `obsidian` (percent-encoded in the path).
+//! « all » is the person's own agents that take it ([`for_all`]), the ones made later included. Health, an agent's
+//! own e-mail address, Home Assistant and GitHub are not in it: agent by agent, as before.
 //!
 //!     data_dir/tool-access.json   {"v": 1, "base_done", "migrated", "limited": [key], "seen": [key]}   (0600)
 //!
@@ -161,6 +167,11 @@ pub async fn at_start(config: &Config, run: &Run) -> bool {
         return false;
     }
     let weather = crate::weather::forget_switches(config);
+    // the family's agent has only the socle (Alex 28/11): what members' bridges said they allowed it with their
+    // calendar (family_calendar.rs, gone) is dropped; the connectors' own lists lose it at the next `sync`
+    if let Err(err) = crate::family_agent::forget_calendars(config) {
+        tracing::warn!(error = %err, "the family agent's calendars not forgotten");
+    }
     let routines = crate::routines::forget_switches(config);
     // the fixed values of 1.2 (Alex 28/11): « fini ou t'attend » always notifies, « Initiative » always smart
     crate::agent_notify::forget_switches(config);
@@ -414,22 +425,20 @@ pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
     let mut done = Vec::new();
     for tool in &tools {
         let wanted = all_for(config, tool, &every);
-        if !stored.migrated && !seen.contains(&tool.key) && tool.agents != wanted {
+        // its list, but never the family's agent, here or another household's (it has only the socle)
+        let theirs: Vec<String> = tool
+            .agents
+            .iter()
+            .filter(|a| !a.contains(crate::households::SEPARATOR) && !crate::family_agent::is_family(config, a))
+            .cloned()
+            .collect();
+        if !stored.migrated && !seen.contains(&tool.key) && theirs != wanted {
             // 1.1's list, not every agent that takes it: the person's choice, kept (« limité »)
             limited.insert(tool.key.clone());
             tracing::info!(tool = %tool.key, "access: kept as it was (« limité »)");
         }
         seen.insert(tool.key.clone());
-        let wanted = if limited.contains(&tool.key) {
-            // the person's list, but never the family's agent, here or another household's (it has only the socle)
-            tool.agents
-                .iter()
-                .filter(|a| !a.contains(crate::households::SEPARATOR) && !crate::family_agent::is_family(config, a))
-                .cloned()
-                .collect()
-        } else {
-            wanted
-        };
+        let wanted = if limited.contains(&tool.key) { theirs } else { wanted };
         if tool.agents == wanted {
             continue;
         }
@@ -467,7 +476,10 @@ pub fn listing(config: &Config) -> Value {
     let stored = load(config);
     let tools: Vec<Value> = connected(config)
         .into_iter()
-        .map(|t| json!({"key": t.key, "kind": t.kind, "all": !stored.limited.contains(&t.key), "agents": t.agents}))
+        .map(|t| {
+            let is_for = if stored.limited.contains(&t.key) { "limited" } else { "all" };
+            json!({"tool": t.key, "kind": t.kind, "for": is_for, "agents": t.agents})
+        })
         .collect();
     let never: Vec<Value> = config
         .agents
@@ -488,15 +500,15 @@ async fn put_access(State(state): State<AppState>, UrlPath(key): UrlPath<String>
         return Err(HttpError::new(404, "no such tool connected"));
     }
     let run = crate::agents_admin::default_run();
-    match (body.get("all").and_then(Value::as_bool), body.get("agents")) {
-        (Some(true), _) => {
+    match (body.get("for").and_then(Value::as_str), body.get("agents")) {
+        (Some("all"), _) => {
             change(&config, |s| {
                 s.limited.remove(&key);
             })
             .map_err(anyhow::Error::from)?;
             sync(&config, &run).await;
         }
-        (_, Some(Value::Array(items))) => {
+        (Some("limited"), Some(Value::Array(items))) => {
             let agents: Vec<String> = items.iter().filter_map(Value::as_str).map(|a| a.trim().to_lowercase()).collect();
             if agents.iter().any(|a| config.agent(Some(a)).is_none()) {
                 return Err(HttpError::new(400, "unknown agent"));
@@ -513,14 +525,14 @@ async fn put_access(State(state): State<AppState>, UrlPath(key): UrlPath<String>
             .map_err(anyhow::Error::from)?;
             set_agents(&config, &key, &agents, &run).await.map_err(|e| HttpError::new(400, e.to_string()))?;
         }
-        _ => return Err(HttpError::new(400, "all: true, or agents: [...]")),
+        _ => return Err(HttpError::new(400, "for: \"all\", or for: \"limited\" with agents: [...]")),
     }
     Ok(web::ok(listing(&config)))
 }
 
 /// Mounted under /v1 with the bridge key.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/tool-access", get(get_listing)).route("/tool-access/{key}", put(put_access))
+    Router::new().route("/tools/access", get(get_listing)).route("/tools/{tool}/access", put(put_access))
 }
 
 #[cfg(test)]
@@ -669,17 +681,33 @@ mod tests {
         }
     }
 
-    /// The family's agent has only the socle (Alex 28/11): even a list the person limited never keeps it.
+    /// Obligatory (1.2, coordinator 29/11): the family's agent has only the socle (Alex 28/11). A member's calendar,
+    /// contacts or reminders it was given before (a list the person limited, another household's family agent
+    /// `<agent>__<household>` too) are taken from it at the migration, and what members' bridges said they allowed it
+    /// with their calendars (family_calendar.rs, gone) is forgotten. Red on 131f4cb12 (red_1_2.rs): those stayed.
     #[tokio::test]
     async fn a_limited_list_never_keeps_the_familys_agent() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_in(dir.path());
         agent(&mut config, "famille");
-        data(&config, "family-agent.json", r#"{"agent": "famille"}"#);
+        data(&config, "family-agent.json", r#"{"agent": "famille", "calendars": {"famille": {"lea": {"read": true, "write": true}}}}"#);
         crate::calendar::set_agents_locked(&config, &["famille".into(), "vie".into(), "maison__lea".into()]).unwrap();
+        crate::contacts::set_agents_locked(&config, &["famille".into(), "budget".into()]).unwrap();
+        crate::reminders::set_agents_locked(&config, &["famille".into(), "budget".into(), "vie".into()]).unwrap();
         let (run, _) = recorder();
+        assert!(at_start(&config, &run).await);
+        let state = std::fs::read_to_string(PathBuf::from(config.data_dir()).join("family-agent.json")).unwrap();
+        assert!(!state.contains("calendars") && state.contains("famille"), "{state}");
         sync(&config, &run).await;
-        assert!(load(&config).limited.contains("calendar"));
+        assert!(load(&config).limited.contains("calendar") && load(&config).limited.contains("contacts"));
+        assert_eq!(agents_of(&config, "calendar"), ["vie"]);
+        assert_eq!(agents_of(&config, "contacts"), ["budget"]);
+        assert_eq!(agents_of(&config, "reminders"), ["budget", "vie"], "every agent of the person's: « pour tous »");
+        assert!(!load(&config).limited.contains("reminders"));
+        assert!(!for_all(&config).contains(&"famille".to_string()));
+        // written back in by anything else: the next look takes it away again
+        crate::calendar::set_agents_locked(&config, &["famille".into(), "vie".into()]).unwrap();
+        sync(&config, &run).await;
         assert_eq!(agents_of(&config, "calendar"), ["vie"]);
     }
 }

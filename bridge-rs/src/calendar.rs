@@ -15,10 +15,8 @@
 //! The calendars of the agent's mailboxes, read by CalDAV (caldav.rs), come in the same tools: listed with their
 //! source, and written there directly when `calendar_add` names one of them.
 //! The tools are listed only for the agents allowed (as `health`): the tools' entry of an agent changes when it is
-//! allowed or not, so its Hermes fetches the list again.
-//! The family agents the person is in (`<agent>__<household>`, living on their creator's place) may be allowed too,
-//! with the same rights: their creator's bridge asks this one at each use, and gets only what these tools would show
-//! them (family_calendar.rs).
+//! allowed or not, so its Hermes fetches the list again. Never the family's agent, here or another household's (1.2,
+//! Alex 28/11: it has only the socle).
 //!
 //! App routes (the bridge key):
 //!
@@ -356,8 +354,6 @@ pub fn writes(config: &Config, agent: &str) -> bool {
         && crate::phone_rights::allows(&data, agent, crate::phone_rights::WRITE)
 }
 
-/// An agent the person may offer the calendar to: one of this place's (its name), or a family agent she is in
-/// (`<agent>__<household>`, family_calendar.rs).
 /// An agent of this place the calendar may be given to: never the family's agent (1.2, Alex 28/11: it has only the
 /// socle; the family agents of other households neither).
 fn chosen(config: &Config, given: &str) -> Option<String> {
@@ -528,8 +524,8 @@ pub fn new_event(arguments: &Dict) -> Result<Value, String> {
 
 /// One of the calendar tools, for `agent`: the phone's copy (when the person shared it with the agent) and its
 /// mailboxes' calendars (`remote`, read by caldav.rs). The phone's requests go to its queue. Err: a file that cannot
-/// be written. A deletion comes here only once its card was answered « Oui » (agent_tools.rs `delete_card`,
-/// family_calendar.rs `owner_card`); when the card found nothing to ask about, `call_unasked`.
+/// be written. A deletion comes here only once its card was answered « Oui » (agent_tools.rs `delete_card`); when the
+/// card found nothing to ask about, `call_unasked`.
 pub fn call(
     config: &Config,
     agent: &str,

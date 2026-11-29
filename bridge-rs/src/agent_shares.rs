@@ -1326,7 +1326,6 @@ pub fn receive_offer(config: &Config, household: &str, body: &Dict) -> ApiResult
 /// The family's agent of `household` is gone (it answered it has none, or handed it over).
 /// The family agents of `household` this person is in are only `kept` now (none: it has none for her, or handed it
 /// over): the others go.
-/// Her calendar isn't offered to those any more (family_calendar.rs; their creator's place stops at once).
 pub fn drop_family_offers(config: &Config, household: &str, kept: &[String]) {
     let gone = update(&mine_path(config), |data| {
         let agents = object_mut(data, "agents");

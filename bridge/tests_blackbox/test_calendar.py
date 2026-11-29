@@ -100,6 +100,9 @@ def test_the_phones_copies_go_with_the_last_agent_deleted(bridges, fakes):
     bridge = coach(bridges, fakes)
     for share in ("calendar", "reminders", "contacts"):
         assert bridge.put(f"/v1/{share}/agents", json={"agents": ["coach"]}, headers=AUTH).status_code == 200
+        # (1.2: a tool serves all the person's agents unless limited: « Limiter » to Coach alone, tool_access.rs)
+        limited = bridge.put(f"/v1/tools/{share}/access", json={"for": "limited", "agents": ["coach"]}, headers=AUTH)
+        assert limited.status_code == 200, limited.text
     assert bridge.put("/v1/calendar", json=COPY, headers=AUTH).json() == {"events": 3}
     assert bridge.put("/v1/reminders", json={"lists": [{"id": "L1", "title": "Courses"}],
                                              "items": [{"id": "r1", "list": "L1", "title": "Lait"}]},

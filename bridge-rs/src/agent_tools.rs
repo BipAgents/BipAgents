@@ -1560,8 +1560,7 @@ fn carnet_turn(state: &AppState, agent: &str, turn: Option<&crate::loop_brake::T
 
 /// What `calendar_delete` may do once its card is settled (`delete_card`).
 enum Deletion {
-    /// Go on: the person said « Oui » to this very event (or a family agent's: its calendar's owner is asked instead,
-    /// family_calendar.rs `owner_card`).
+    /// Go on: the person said « Oui » to this very event.
     Go,
     /// Not deleted: their « Non », no answer in time, or held for later.
     Answered(Dict),
@@ -1571,13 +1570,8 @@ enum Deletion {
 }
 
 /// Before `calendar_delete` (audit 1.3, Alex 17/11: critical, as `mail_trash`): the person's card « Oui / Non » for
-/// an event that would be deleted now (the phone's copy, a mailbox's calendar: deleted at once there, no trash). A
-/// family agent's: the card goes to the calendar's owner instead, never to whoever asked (family_calendar.rs
-/// `owner_card`, Alex 18/11).
-async fn delete_card(state: &AppState, agent: &AgentConfig, arguments: &Dict, family: bool) -> Deletion {
-    if family {
-        return Deletion::Go;
-    }
+/// an event that would be deleted now (the phone's copy, a mailbox's calendar: deleted at once there, no trash).
+async fn delete_card(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Deletion {
     let config = state.config();
     let id = tk::strip(&tk::str_or_empty(arguments.get("id"))).to_string();
     let (c, a) = (config.clone(), agent.name.clone());
@@ -2296,11 +2290,9 @@ async fn mcp_call(
         return Ok(answer(tool_text(crate::sealed_keys::closed_text(&state.config(), &lang), false)));
     }
     if crate::family_agent::is_family(&state.config(), &agent.name) {
-        // the family's agent: only the family's tools, in every turn, its creator's too (family_agent.rs)
-        // the calendars family members share with it are answered below, once whose turn it is is known
-        let calendar = crate::calendar::TOOL_NAMES.contains(&name.as_str());
-        let closed = crate::family_agent::closed_call(&state.config(), &agent.name, &name);
-        if let Some(closed) = closed.filter(|_| !calendar) {
+        // the family's agent: only the family's tools, in every turn, its creator's too (family_agent.rs); no
+        // calendar any more (1.2, Alex 28/11: it has only the socle; family_calendar.rs is gone)
+        if let Some(closed) = crate::family_agent::closed_call(&state.config(), &agent.name, &name) {
             tracing::info!(agent = %agent.name, tool = %name, "tool closed for the family's agent");
             return Ok(answer(closed));
         }
@@ -2682,7 +2674,7 @@ async fn mcp_call(
     }
     if name == "calendar_delete" {
         // critical (audit 1.3, Alex 17/11: as mail_trash): a card before each event deleted (person_ok.rs)
-        match delete_card(&state, &agent, &arguments, family).await {
+        match delete_card(&state, &agent, &arguments).await {
             Deletion::Go => {}
             Deletion::Answered(said) => return Ok(answer(said)),
             Deletion::Nothing(mut said) => {
