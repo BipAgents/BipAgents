@@ -1145,10 +1145,11 @@ pub struct Rooms {
     router_calls: Mutex<(i64, u32)>,
 }
 
+/// A conversation's counters as a run's usage counts a turn (`usage_tokens`): its whole prompt, cache reads and writes
+/// included (background_turn.rs `TurnTokens::of_session`), and its output.
 fn tokens_of(session: &Dict) -> Tokens {
-    let counters = crate::jobs::counters(session);
-    let n = |k: &str| counters.get(k).and_then(Value::as_i64).unwrap_or(0);
-    Tokens { input: n("input"), output: n("output") }
+    let t = crate::background_turn::TurnTokens::of_session(session);
+    Tokens { input: t.input, output: t.output }
 }
 
 fn usage_tokens(usage: Option<&Value>) -> Option<Tokens> {
@@ -2890,6 +2891,21 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A turn's cap when the hub has no usage of its run (an older Hermes, a restart): what its conversation's counters
+    /// grew by, the whole prompt as a run's usage says it (Hermes 0.23.1 keeps the counters' `input_tokens` without the
+    /// cache: until 29/11 a turn reading 19 000, 95 % from the cache, counted 950 against its cap).
+    #[test]
+    fn a_turn_counted_from_its_conversation_counts_its_cache_reads() {
+        let session: Dict = serde_json::from_value(json!({"input_tokens": 950, "cache_read_tokens": 18_050,
+                                                          "cache_write_tokens": 0, "output_tokens": 500}))
+        .unwrap();
+        let t = tokens_of(&session);
+        assert_eq!((t.input, t.output), (19_000, 500));
+        let usage = json!({"input_tokens": 19_000, "output_tokens": 500, "cache_read_tokens": 18_050});
+        let u = usage_tokens(Some(&usage)).unwrap();
+        assert_eq!((u.input, u.output), (t.input, t.output), "the same turn, the same count either way");
+    }
 
     fn cand(id: &str, name: &str, profile: &str) -> Candidate {
         Candidate { id: id.into(), name: name.into(), profile: format!("{name} {profile}"), line: profile.into() }

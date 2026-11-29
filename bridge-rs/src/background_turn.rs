@@ -521,10 +521,9 @@ pub fn without_hermes_lines(text: &str) -> String {
     text.lines().filter(|l| !hermes_line(l)).collect::<Vec<_>>().join("\n").trim().to_string()
 }
 
+/// A conversation's counters as a run's usage counts a turn: its whole prompt and its output (`TurnTokens::of_session`).
 fn tokens_of(session: &Dict) -> i64 {
-    let c = crate::jobs::counters(session);
-    let n = |k: &str| c.get(k).and_then(Value::as_i64).unwrap_or(0);
-    n("input") + n("output")
+    TurnTokens::of_session(session).total()
 }
 
 impl Pipeline {
@@ -1052,6 +1051,13 @@ mod tests {
         assert_eq!(TurnTokens::of_session(&session).since(before), turn);
         assert_eq!(before.since(TurnTokens::of_session(&session)), TurnTokens::default(), "never negative");
         assert_eq!(turn.total(), 19_500);
+        // a run's tokens when only its conversation's counters tell them (`Pipeline::tokens`, `Ran::tokens`: a family
+        // member's routine is counted for her with them, family_thread.rs `routine_counted`): the whole prompt, as a
+        // run's usage says it, never the counters' fresh part alone (1 450 for these 19 500 until 29/11)
+        let one: Dict = serde_json::from_value(serde_json::json!({"input_tokens": 950, "output_tokens": 500,
+            "cache_read_tokens": 18_050, "cache_write_tokens": 0}))
+        .unwrap();
+        assert_eq!(tokens_of(&one), 19_500);
     }
 
     #[test]
