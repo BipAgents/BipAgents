@@ -76,7 +76,7 @@ def test_j39_the_agent_starts_its_task_itself_and_nothing_of_it_is_shown(journey
     assert not page["pending"].get("approvals"), page["pending"]   # nothing asked
     assert not [x for x in auto_lines(journey.bridge) if x["kind"] == "task_start"], auto_lines(journey.bridge)
     autonomous = journey.bridge.get("/v1/autonomous", headers=AUTH).json()
-    assert not [i for i in autonomous["items"] if i["kind"] == "task"], autonomous
+    assert "approved" not in autonomous and not [i for i in autonomous["items"] if i["kind"] == "task"], autonomous
     rows = journey.bridge.get("/v1/notifications", headers=AUTH, params={"limit": 50}).json()["notifications"]
     assert not [r for r in rows if "Dossier location" in str(r)], rows   # no notification for it
     [task] = [j for j in tasks(journey.bridge) if j["title"].endswith("Dossier location")]

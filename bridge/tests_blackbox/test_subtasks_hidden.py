@@ -142,5 +142,5 @@ def test_nothing_of_the_tasks_is_shown(bridges, fakes):
     assert "budget_eur" not in tools["start_task"]["inputSchema"]["properties"]
     assert "budget" not in tools["start_task"]["description"]
     autonomous = bridge.get("/v1/autonomous", headers=AUTH).json()
-    assert not {"budgets_eur", "budgets_tokens"} & set(autonomous)
+    assert not {"approved", "budgets_eur", "budgets_tokens"} & set(autonomous)
     assert not [i for i in autonomous["items"] if i["kind"] in ("task", "mail_scan")]

@@ -6,10 +6,10 @@
 //!
 //! - **« Tout valider moi-même »** (`all`, the default, what every place did before): every card is asked.
 //! - **« Seulement le critique »** (`critical`): what is not critical is approved by the bridge at once, as the person's
-//!   « Oui » would be (the same code: the same caps, brakes, sandbox and undo), not pushed, and logged as an « auto »
-//!   line (what, which agent, when, « Annuler » when it can be undone) listed in « Ce que tes agents font tout seuls »
-//!   › « Validé pour toi » (`groups`, in `GET /v1/autonomous`), never in the Boîte (Alex 13/11: « Rien dans la
-//!   Boîte »: no line, no daily message there). The agents are told, in their
+//!   « Oui » would be (the same code: the same caps, brakes and sandbox), not pushed, its answer kept in the
+//!   conversation that asked (card_place.rs: « Validé pour toi » is gone since 1.2, Alex 28/11: « déjà dans la
+//!   conversation »), and logged as an « auto » line (`record`, `KEEP_DAYS`; its routes kept for the levels' and
+//!   « Toujours »' own work: no app reads them since 1.2). The agents are told, in their
 //!   personality (`RULE`), to go ahead without asking « shall I…? » for what is not critical: the confirmation questions
 //!   that are really validations go too.
 //!
@@ -25,7 +25,7 @@
 //!     PUT  /v1/approval-level                  {level}                                  → the same
 //!     PUT  /v1/agents/{agent}/approval-level   {level | null (follows the person's)}    → the same
 //!     GET  /v1/approvals/auto?agent=&limit=    {items: [{id, agent, kind, summary, at, run_id, session_id, undo,
-//!                                                        undone}]}   newest first
+//!                                                        undone}]}   newest first (no app reads it since 1.2)
 //!     POST /v1/approvals/auto/{id}/undo        {ok, item} | 409 {code: not_undoable | undone, detail} | 404
 //!
 //!     DELETE /v1/agents/{agent}/approval-always/{key}                    → the same (that « Toujours » gone)
@@ -339,7 +339,7 @@ fn level_word(text: &str) -> Option<&'static str> {
     }
 }
 
-/// An approved-by-itself line (« Ce que tes agents font tout seuls » › « Validé pour toi »).
+/// An approved-by-itself line (the auto log, `record`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Line {
     pub id: String,
@@ -859,7 +859,7 @@ fn render_souls(config: &std::sync::Arc<Config>, agents: &[String]) {
 
 // -- the auto lines ------------------------------------------------------------------------------------------------------
 
-/// One approval made by the bridge at once: kept for the history (« Validé pour toi »), logged.
+/// One approval made by the bridge at once: kept in the auto log (`KEEP_DAYS`), logged.
 pub fn record(config: &Config, line: Line) -> Line {
     let line = Line { id: if line.id.is_empty() { py::token_hex(6) } else { line.id }, at: py::time_time(), ..line };
     tracing::info!(target: "bipbridge::approval_level", agent = %line.agent, kind = %line.kind, summary = %line.summary, "approved by the level");
@@ -1004,7 +1004,7 @@ pub fn at_once(config: &Config, agent: &str, kind: &str) -> Option<bool> {
     auto_for(config, agent, kind).then(|| level_for(config, agent) != CRITICAL)
 }
 
-/// The line of what `at_once` let through (« Validé pour toi », marked when a « Toujours » did), in the call's
+/// The line of what `at_once` let through (the auto log, marked when a « Toujours » did), in the call's
 /// conversation's row.
 pub fn record_at_once(config: &Config, agent: &str, kind: &str, summary: &str, always: bool, undo: Option<Undo>,
                       count: Option<u64>) -> Line {
@@ -1114,7 +1114,7 @@ async fn approve_item(state: &AppState, agent: &AgentConfig, item: &Dict, sessio
 pub fn told(summaries: &[String]) -> String {
     format!(
         "Approved at once (your person lets these through without asking), being done now: {}. No need to wait for \
-         their OK; tell them in a few words what you did (the app shows it with « Annuler »).",
+         their OK; tell them in a few words what you did.",
         summaries.iter().map(|s| format!("« {s} »")).collect::<Vec<_>>().join(", ")
     )
 }
@@ -1169,95 +1169,6 @@ pub fn record_always(config: &Config, agent: &str, kind: &str, summary: &str, se
     let line =
         Line { agent: agent.into(), kind: kind.into(), summary, session_id: session, always: true, ..Line::default() };
     record(config, line)
-}
-
-// -- the history's rows ---------------------------------------------------------------------------------------------
-
-/// The history's rows (« Ce que tes agents font tout seuls » › « Validé pour toi », `GET /v1/autonomous`'s
-/// `approved`; never the Boîte, Alex 13/11: « Rien dans la Boîte »): the lines of one agent, one kind, one conversation
-/// (a routine's run, a chat) and one local day folded into ONE row (« 12 e-mails rangés », its lines below, each with
-/// « Annuler » while it can be undone), newest first. A row of one line is that line.
-///
-///     {id, agent, kind, title, at, count, undo, undone, items: [line_view…]}
-pub fn groups(config: &Config, agent: Option<&str>, limit: usize) -> Vec<Value> {
-    let all = lines(config, agent, usize::MAX);
-    let mut rows: Vec<(String, Vec<&Line>)> = Vec::new();
-    for line in &all {
-        let day = chrono::DateTime::<chrono::Utc>::from_timestamp(line.at as i64, 0)
-            .unwrap_or_default()
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d")
-            .to_string();
-        let key = format!("{}|{}|{}|{day}", line.agent, line.kind, line.session_id.as_deref().unwrap_or(""));
-        match rows.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, members)) => members.push(line),
-            None => rows.push((key, vec![line])),
-        }
-    }
-    rows.truncate(limit);
-    rows.into_iter()
-        .map(|(_, members)| {
-            let newest = members[0];
-            let title = if members.len() == 1 {
-                newest.summary.clone()
-            } else {
-                // e-mails: how many the cards handled (« 12 e-mails rangés »); else how many lines
-                let n: u64 = if newest.kind.starts_with("mail_") && newest.kind != "mail_rule" {
-                    members.iter().map(|l| l.count.unwrap_or(1).max(1)).sum()
-                } else {
-                    members.len() as u64
-                };
-                folded_title(&crate::mail_tidy::language(config, &newest.agent), &newest.kind, n)
-            };
-            json!({
-                "id": format!("approved:{}", newest.id),
-                "agent": newest.agent, "kind": newest.kind, "title": title, "at": iso(newest.at),
-                "count": members.len(),
-                "undo": members.iter().any(|l| (l.undo.is_some() || l.drive_undo) && l.undone_at.is_none()),
-                "undone": members.iter().all(|l| l.undone_at.is_some()),
-                "items": members.iter().map(|l| line_view(l)).collect::<Vec<_>>(),
-            })
-        })
-        .collect()
-}
-
-/// A folded row's words (`n` > 1): « 12 e-mails rangés ».
-fn folded_title(lang: &str, kind: &str, n: u64) -> String {
-    match (crate::names::names(lang).lang, kind) {
-        ("fr", "mail_archive") => format!("{n} e-mails archivés"),
-        ("fr", "mail_mark_read") => format!("{n} e-mails marqués comme lus"),
-        ("fr", "mail_move") => format!("{n} e-mails rangés"),
-        ("fr", "mail_rule") => format!("{n} règles de tri ajoutées"),
-        ("fr", "service_write") => format!("{n} changements dans tes services"),
-        ("fr", "files_write") => format!("{n} fichiers enregistrés"),
-        ("fr", "drive_write") => format!("{n} fichiers enregistrés dans tes documents en ligne"),
-        ("fr", _) => format!("{n} actions validées pour toi"),
-        ("de", "mail_archive") => format!("{n} E-Mails archiviert"),
-        ("de", "mail_mark_read") => format!("{n} E-Mails als gelesen markiert"),
-        ("de", "mail_move") => format!("{n} E-Mails einsortiert"),
-        ("de", "mail_rule") => format!("{n} Sortierregeln hinzugefügt"),
-        ("de", "service_write") => format!("{n} Änderungen in deinen Diensten"),
-        ("de", "files_write") => format!("{n} Dateien gespeichert"),
-        ("de", "drive_write") => format!("{n} Dateien in deinen Online-Dokumenten gespeichert"),
-        ("de", _) => format!("{n} Aktionen für dich bestätigt"),
-        ("es", "mail_archive") => format!("{n} correos archivados"),
-        ("es", "mail_mark_read") => format!("{n} correos marcados como leídos"),
-        ("es", "mail_move") => format!("{n} correos ordenados"),
-        ("es", "mail_rule") => format!("{n} reglas de orden añadidas"),
-        ("es", "service_write") => format!("{n} cambios en tus servicios"),
-        ("es", "files_write") => format!("{n} archivos guardados"),
-        ("es", "drive_write") => format!("{n} archivos guardados en tus documentos en línea"),
-        ("es", _) => format!("{n} acciones validadas para ti"),
-        (_, "mail_archive") => format!("{n} e-mails archived"),
-        (_, "mail_mark_read") => format!("{n} e-mails marked as read"),
-        (_, "mail_move") => format!("{n} e-mails filed"),
-        (_, "mail_rule") => format!("{n} sort rules added"),
-        (_, "service_write") => format!("{n} changes in your services"),
-        (_, "files_write") => format!("{n} files saved"),
-        ("nl", "drive_write") => format!("{n} bestanden opgeslagen in je online documenten"),
-        (_, "drive_write") => format!("{n} files saved in your online documents"),
-        _ => format!("{n} actions approved for you"),
-    }
 }
 
 // -- routes --------------------------------------------------------------------------------------------------------------
@@ -1633,38 +1544,6 @@ mod tests {
         assert_eq!(forget_task_lines(&config), 2);
         assert_eq!(forget_task_lines(&config), 0, "once");
         assert_eq!(load(&config).lines.iter().map(|l| l.kind.as_str()).collect::<Vec<_>>(), ["mail_rule"]);
-    }
-
-    /// Alex 13/11 (« Rien dans la Boîte », fold bulk approvals): one run's same-kind lines are ONE row of the history,
-    /// « 12 e-mails rangés », each line below with its own « Annuler »; another kind, conversation or agent: its own row.
-    #[test]
-    fn a_runs_same_kind_lines_fold_into_one_row() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config_in(&dir);
-        let mv = |summary: &str, count: u64, session: &str| Line {
-            agent: "vie".into(), kind: "mail_move".into(), summary: summary.into(), count: Some(count),
-            session_id: Some(session.into()), undo: Some(Undo::MailJob { job: summary.into() }), ..Line::default()
-        };
-        record(&config, mv("Vie veut déplacer 5 e-mails vers « Archive »", 5, "routine-1"));
-        record(&config, mv("Vie veut déplacer 7 e-mails vers « Pub »", 7, "routine-1"));
-        record(&config, mv("Vie veut déplacer 1 e-mail vers « Archive »", 1, "chat"));
-        record(&config, Line { agent: "vie".into(), kind: "mail_rule".into(), summary: "Tâche".into(),
-                               session_id: Some("routine-1".into()), ..Line::default() });
-        record(&config, Line { agent: "coach".into(), kind: "mail_move".into(), summary: "Coach".into(), ..Line::default() });
-        let rows = groups(&config, Some("vie"), 50);
-        let titled: Vec<(&str, u64)> =
-            rows.iter().map(|r| (r["title"].as_str().unwrap(), r["count"].as_u64().unwrap())).collect();
-        assert_eq!(titled.len(), 3, "{rows:?}");
-        assert!(titled.contains(&("12 e-mails rangés", 2)), "{titled:?}");
-        assert!(titled.contains(&("Vie veut déplacer 1 e-mail vers « Archive »", 1)), "a row of one line is that line");
-        assert!(titled.contains(&("Tâche", 1)));
-        let folded = rows.iter().find(|r| r["count"] == 2).unwrap();
-        assert_eq!(folded["items"].as_array().unwrap().len(), 2);
-        assert!(folded["items"].as_array().unwrap().iter().all(|i| i["undo"] == true && i["id"].as_str().is_some()));
-        assert_eq!((folded["undo"].as_bool(), folded["undone"].as_bool()), (Some(true), Some(false)));
-        assert_eq!(groups(&config, None, 50).len(), 4, "another agent: its own row");
-        assert_eq!(folded_title("de", "mail_archive", 3), "3 E-Mails archiviert");
-        assert_eq!(folded_title("en", "mail_rule", 2), "2 sort rules added");
     }
 
     #[test]

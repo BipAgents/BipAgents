@@ -233,17 +233,18 @@ def test_hermes_approvals_only_a_write_in_ones_own_service_goes_alone(bridges, f
         gate.set()
 
 
-def test_nothing_in_the_boite_the_history_lists_it(bridges, fakes):
+def test_nothing_in_the_boite_and_no_validated_for_you_any_more(bridges, fakes):
     """Alex 13/11 (« Rien dans la Boîte »): what went through without asking never reaches the Boîte (no line, no
-    daily message); « Ce que tes agents font tout seuls » lists it (`GET /v1/autonomous`'s `approved`)."""
+    daily message). 1.2 (Alex 28/11: « Validé pour toi » n'est plus nécessaire, « déjà dans la conversation »):
+    `GET /v1/autonomous` has no `approved` any more; the auto line is still kept (the levels' own log)."""
     bridge, _ = mail_bridge(bridges, fakes)
     assert add_mailbox(bridge, fakes).status_code == 201
     level(bridge, "critical")
     moved = call(bridge, "mail_bulk", {"action": "move:Tri", "domain": "banque.example"}, token=MAIL_TOKEN)
     assert not moved.get("isError") and "Approved at once" in text_of(moved), moved
     assert wait_until(lambda: auto_lines(bridge, "coach"), timeout=15)
-    rows = [r for r in bridge.get("/v1/autonomous", headers=AUTH).json()["approved"] if r["kind"] == "mail_move"]
-    assert rows, rows
+    autonomous = bridge.get("/v1/autonomous", headers=AUTH).json()
+    assert "approved" not in autonomous, autonomous.keys()
     time.sleep(1.5)
     told = [m for m in boite_items(bridge) if "sans te demander" in m.get("text", "") or
             "without asking" in m.get("text", "") or "Validé pour toi" in str(m)]

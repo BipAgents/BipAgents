@@ -7,8 +7,8 @@
 //!     on_change   « Quand quelque chose change »: the watchers (watchers.rs), connectors whose program runs often
 //!                 with no model call and wakes the agent only on a change
 //!
-//! Since 1.2 the background tasks and mail scans are not listed (« En ce moment » gone with the sub-tasks), nor any
-//! budget.
+//! Since 1.2 the background tasks and mail scans are not listed (« En ce moment » gone with the sub-tasks), nor
+//! « Validé pour toi » (Alex 28/11: « déjà dans la conversation »), nor any budget.
 //!
 //! Each item: `id` (`routine:<agent>:<job>`, `connector:<agent>:<id>`, `watcher:<agent>:<id>`), `kind`,
 //! `group`, `agent`, `ref` (the id its own routes take), `title`, `when` ({kind, hour, minute, weekday 1 = Monday, day,
@@ -31,12 +31,8 @@
 //!                 `notify`, `last_check`, `last_change` (Unix seconds or null), `broken` (« en panne »), `summary`
 //!                 (what it saw last, plain words), `wakes`, `pending`, `description`, `icon`
 //!
-//!     GET  /v1/autonomous[?agent=][&plan=]    {items, approved, groups}   (`plan`: that plan's moments and its e-mail
-//!                                             watch only, plans.rs)
-//!
-//! `approved`: « Validé pour toi », what went through without asking (a « Toujours », « Seulement le critique »), one
-//! row per run and kind (« 12 e-mails rangés »), each line with « Annuler » while it can be undone
-//! (`POST /v1/approvals/auto/{id}/undo`); approval_level.rs `groups`. Never in the Boîte (Alex 13/11).
+//!     GET  /v1/autonomous[?agent=][&plan=]    {items, groups}   (`plan`: that plan's moments and its e-mail watch only,
+//!                                             plans.rs)
 //!
 //! No Python counterpart.
 
@@ -57,8 +53,6 @@ use crate::Dict;
 
 /// The screen's groups (1.2: « En ce moment » gone with the sub-tasks, Alex 28/11).
 pub const GROUPS: [&str; 2] = ["schedule", "on_change"];
-/// At most this many « Validé pour toi » rows (the newest; lines are kept `approval_level::KEEP_DAYS`).
-const APPROVED_ROWS: usize = 60;
 
 const DAYS_FR: [&str; 7] = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
 
@@ -549,13 +543,7 @@ async fn list_route(State(state): State<AppState>, q: web::QueryMap) -> ApiResul
                 || (i["kind"] == "trigger" && trigger.as_deref().is_some_and(of))
         });
     }
-    // what went through without asking (a « Toujours », « Seulement le critique »), folded per run: here, never in the
-    // Boîte (approval_level.rs `groups`)
-    let c = config.clone();
-    let approved = tokio::task::spawn_blocking(move || crate::approval_level::groups(&c, only.as_deref(), APPROVED_ROWS))
-        .await
-        .unwrap_or_default();
-    Ok(web::ok(json!({"items": items, "approved": approved, "groups": GROUPS})))
+    Ok(web::ok(json!({"items": items, "groups": GROUPS})))
 }
 
 /// A connector's scheduled call now (« Lancer maintenant »), in the background: its last run says how it went.
