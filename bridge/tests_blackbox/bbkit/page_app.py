@@ -150,6 +150,10 @@ class Tab:
                     self.cv.notify_all()
             elif message.get("method") == "Fetch.requestPaused":
                 threading.Thread(target=self._paused, args=(message["params"],), daemon=True).start()
+            elif message.get("method") == "Page.javascriptDialogOpening":
+                # a page's alert / confirm (« Tout effacer ? »): answered as a person would, yes
+                threading.Thread(target=lambda: self.send("Page.handleJavaScriptDialog", {"accept": True, "promptText": ""}),
+                                 daemon=True).start()
             else:
                 with self.cv:
                     self.events.append(message)
