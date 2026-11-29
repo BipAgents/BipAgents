@@ -571,8 +571,10 @@ fn private(url: &url::Url) -> bool {
 /// host and to this machine, and a discovery gave it at once to the mail domain's web site). Only to an origin
 /// (scheme, host, port) it is given for: a calendar's own address (`at`), or in a discovery (`on_ask`) a server that
 /// asks for it (a 401), the first one, or one that a server logged in to named (iCloud keeps the calendars on
-/// `pNN-caldav.icloud.com`, which `caldav.icloud.com` names). Never after a redirect to another origin; and no
-/// redirect, nor an address an answer names, leads from elsewhere to this machine or a private network.
+/// `pNN-caldav.icloud.com`, which `caldav.icloud.com` names), or the start of a discovery nobody had to guess
+/// (`wanting`: the address the person gave, a known provider's) whenever it needs it. Never after a redirect to
+/// another origin; and no redirect, nor an address an answer names, leads from elsewhere to this machine or a private
+/// network.
 struct Login<'a> {
     user: &'a str,
     password: &'a str,
@@ -582,18 +584,31 @@ struct Login<'a> {
     discovery: bool,
     /// The origins a server logged in to named: given there when they ask.
     named: Vec<url::Origin>,
+    /// The origin of a discovery's start nobody had to guess (`wanting`).
+    wanted: Option<url::Origin>,
 }
 
 impl<'a> Login<'a> {
     /// For a calendar's own address (the listing, an event added, read or deleted): sent there, and nowhere else.
     fn at(url: &str, user: &'a str, password: &'a str) -> Login<'a> {
         let given = url::Url::parse(url).map(|u| vec![u.origin()]).unwrap_or_default();
-        Login { user, password, given, discovery: false, named: Vec::new() }
+        Login { user, password, given, discovery: false, named: Vec::new(), wanted: None }
     }
 
     /// For a discovery: given to no server until one asks for it.
     fn on_ask(user: &'a str, password: &'a str) -> Login<'a> {
-        Login { user, password, given: Vec::new(), discovery: true, named: Vec::new() }
+        Login { user, password, given: Vec::new(), discovery: true, named: Vec::new(), wanted: None }
+    }
+
+    /// A discovery from `start`, a destination wanted: the address the person gave, or a known provider's where it
+    /// says to start (`provider`), never one guessed from the mail's domain. Its server gets the login whenever it
+    /// needs it: when it asks for it, and also when it answers without it neither a success nor a redirect (review 2 of
+    /// bridge-money-sec-1-2, 29/11, m10-a: Fastmail's root answers a 404 without it, Zoho's a 501; nobody asked, the
+    /// discovery found nothing). Not with the first request: a start that sends elsewhere first (RFC 6764, the person's
+    /// own domain) keeps the rule of a guessed one, the login only to the server that asks for it.
+    fn wanting(mut self, start: &str) -> Login<'a> {
+        self.wanted = url::Url::parse(start).ok().map(|u| u.origin());
+        self
     }
 
     fn sent_to(&self, url: &url::Url) -> bool {
@@ -606,6 +621,17 @@ impl<'a> Login<'a> {
         let take = self.discovery
             && !self.given.contains(&origin)
             && (self.given.is_empty() || self.named.contains(&origin));
+        if take {
+            self.given.push(origin);
+        }
+        take
+    }
+
+    /// `here` answered without the login neither a success nor a redirect: whether it gets it now (the start nobody
+    /// had to guess, `wanting`).
+    fn needed(&mut self, here: &url::Url) -> bool {
+        let origin = here.origin();
+        let take = self.discovery && !self.given.contains(&origin) && self.wanted.as_ref() == Some(&origin);
         if take {
             self.given.push(origin);
         }
@@ -735,12 +761,21 @@ async fn dav_hops(
         let pair = (login.user, login.password);
         let mut answer = send(&http, method, &url, with.then_some(pair), depth, body.as_deref(), headers).await?;
         let mut status = answer.status().as_u16();
-        if status == 401 && !with {
-            if !login.asked(&url) {
+        if !with {
+            // asked for (a 401): given if `asked` says so; a discovery's start nobody had to guess also gets it when
+            // it answers without it neither a success nor a redirect (`wanting`, m10-a)
+            let give = match status {
+                401 => login.asked(&url),
+                200..=399 => false,
+                _ => login.needed(&url),
+            };
+            if status == 401 && !give {
                 return Err(format!("{} asks for the mailbox's login: not given there", url.host_str().unwrap_or("")));
             }
-            answer = send(&http, method, &url, Some(pair), depth, body.as_deref(), headers).await?;
-            status = answer.status().as_u16();
+            if give {
+                answer = send(&http, method, &url, Some(pair), depth, body.as_deref(), headers).await?;
+                status = answer.status().as_u16();
+            }
         }
         if (300..400).contains(&status) {
             if hop == redirects {
@@ -780,11 +815,45 @@ fn refused(status: u16) -> Option<String> {
 
 // -- discovery ---------------------------------------------------------------------------------------------------------
 
+/// The known providers (their mail domains, their IMAP hosts) and where their calendar server starts, as each documents
+/// it (checked 29/11/2026, review 2 of bridge-money-sec-1-2, m10-a). Each answers a PROPFIND there without the login
+/// with a 401 asking for it (Basic): Fastmail's root answers a 404 and Zoho's a 501, so those two start at the DAV
+/// root Fastmail's paths are under (`/dav/principals/user/…`) and the well-known address Zoho gives.
+const PROVIDERS: &[(&[&str], &str)] = &[
+    (&["icloud.com", "me.com", "mac.com", "imap.mail.me.com"], "https://caldav.icloud.com/"),
+    (&["fastmail.com", "fastmail.fm", "imap.fastmail.com"], "https://caldav.fastmail.com/dav/"),
+    (&["ik.me", "etik.com", "ikmail.com", "mail.infomaniak.com"], "https://sync.infomaniak.com/"),
+    (&["zoho.eu", "zohomail.eu", "imap.zoho.eu", "imappro.zoho.eu"], "https://calendar.zoho.eu/.well-known/caldav"),
+    (
+        &["zoho.com", "zohomail.com", "imap.zoho.com", "imappro.zoho.com"],
+        "https://calendar.zoho.com/.well-known/caldav",
+    ),
+    (
+        &["posteo.de", "posteo.net", "posteo.eu", "posteo.org", "posteo.at", "posteo.ch", "posteo.be"],
+        "https://posteo.de:8443/",
+    ),
+    (&["mailbox.org", "imap.mailbox.org"], "https://dav.mailbox.org/"),
+];
+
+/// An address's domain and its mailbox's IMAP host, as `candidates` reads them.
+fn domain_and_host(username: &str, host: &str) -> (String, String) {
+    (username.rsplit('@').next().unwrap_or("").trim().to_ascii_lowercase(), host.trim().to_ascii_lowercase())
+}
+
+/// Where a known provider's calendar server starts for an address (or its mailbox's IMAP host): a destination wanted
+/// (`Login::wanting`), not a guess.
+fn provider(username: &str, host: &str) -> Option<&'static str> {
+    let (domain, host) = domain_and_host(username, host);
+    PROVIDERS
+        .iter()
+        .find(|(names, _)| names.contains(&domain.as_str()) || names.contains(&host.as_str()))
+        .map(|(_, url)| *url)
+}
+
 /// Where to start for an address (and the mailbox's IMAP host): known providers, then the well-known addresses.
 /// Err: a provider whose calendar can't be reached this way.
 pub fn candidates(username: &str, host: &str) -> Result<Vec<String>, String> {
-    let domain = username.rsplit('@').next().unwrap_or("").trim().to_ascii_lowercase();
-    let host = host.trim().to_ascii_lowercase();
+    let (domain, host) = domain_and_host(username, host);
     let google = ["gmail.com", "googlemail.com"];
     let microsoft = ["outlook.com", "hotmail.com", "hotmail.fr", "live.com", "live.fr", "msn.com", "outlook.fr"];
     if google.contains(&domain.as_str())
@@ -795,22 +864,8 @@ pub fn candidates(username: &str, host: &str) -> Result<Vec<String>, String> {
     {
         return Err(NOT_POSSIBLE.into());
     }
-    let known: &[(&[&str], &str)] = &[
-        (&["icloud.com", "me.com", "mac.com", "imap.mail.me.com"], "https://caldav.icloud.com/"),
-        (&["fastmail.com", "fastmail.fm", "imap.fastmail.com"], "https://caldav.fastmail.com/"),
-        (&["ik.me", "etik.com", "ikmail.com", "mail.infomaniak.com"], "https://sync.infomaniak.com/"),
-        (&["zoho.eu", "zohomail.eu", "imap.zoho.eu"], "https://calendar.zoho.eu/"),
-        (&["zoho.com", "zohomail.com", "imap.zoho.com"], "https://calendar.zoho.com/"),
-        (
-            &["posteo.de", "posteo.net", "posteo.eu", "posteo.org", "posteo.at", "posteo.ch", "posteo.be"],
-            "https://posteo.de:8443/",
-        ),
-        (&["mailbox.org", "imap.mailbox.org"], "https://dav.mailbox.org/"),
-    ];
-    for (names, url) in known {
-        if names.contains(&domain.as_str()) || names.contains(&host.as_str()) {
-            return Ok(vec![url.to_string()]);
-        }
+    if let Some(url) = provider(&domain, &host) {
+        return Ok(vec![url.to_string()]);
     }
     let mut out = Vec::new();
     let mut add_domain = |d: &str| {
@@ -880,18 +935,23 @@ pub async fn discover(
     password: &str,
     hint: Option<&str>,
 ) -> Result<(String, Vec<DavCalendar>), String> {
-    let starts = match hint.map(str::trim).filter(|h| !h.is_empty()) {
-        Some(hint) if allowed_url(hint) => vec![hint.to_string()],
+    // the address the person gave, or a known provider's, is a destination wanted; the others are guesses
+    let (starts, wanted) = match hint.map(str::trim).filter(|h| !h.is_empty()) {
+        Some(hint) if allowed_url(hint) => (vec![hint.to_string()], true),
         Some(_) => return Err("the calendar's address must start with https://".into()),
-        None => candidates(username, host)?,
+        None => (candidates(username, host)?, provider(username, host).is_some()),
     };
     if starts.is_empty() {
         return Err("no calendar server found for this address: give its CalDAV address".into());
     }
     let mut last = "no calendar server found for this address: give its CalDAV address".to_string();
     for start in starts {
-        // the login to no server until one asks for it, then only to that one and what it names (`Login`, m10)
+        // the login to no server until one asks for it, then only to that one and what it names, and to a start
+        // wanted whenever it needs it (`Login`, m10)
         let mut login = Login::on_ask(username, password);
+        if wanted {
+            login = login.wanting(&start);
+        }
         let asked = dav_hops("PROPFIND", &start, &mut login, Some("0"), Some(PRINCIPAL.into()), &[], 5).await;
         let principal = match asked {
             Ok(answer) if answer.status == 207 => match login.named_in(&answer, "current-user-principal") {
@@ -1400,6 +1460,15 @@ très long\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     #[test]
     fn where_to_look() {
         assert_eq!(candidates("alex@icloud.com", "imap.mail.me.com").unwrap(), vec!["https://caldav.icloud.com/"]);
+        // where each documents it, a 401 there without the login (m10-a: Fastmail's root is a 404, Zoho's a 501)
+        let fastmail = candidates("alex@fastmail.com", "imap.fastmail.com").unwrap();
+        assert_eq!(fastmail, vec!["https://caldav.fastmail.com/dav/"]);
+        assert_eq!(
+            candidates("alex@exemple.org", "imappro.zoho.eu").unwrap(),
+            vec!["https://calendar.zoho.eu/.well-known/caldav"]
+        );
+        assert_eq!(provider("alex@zoho.com", "imap.zoho.com"), Some("https://calendar.zoho.com/.well-known/caldav"));
+        assert_eq!(provider("alex@exemple.org", "imap.exemple.org"), None);
         assert!(candidates("alex@gmail.com", "imap.gmail.com").is_err());
         assert!(candidates("alex@outlook.fr", "outlook.office365.com").is_err());
         assert_eq!(
@@ -1709,5 +1778,61 @@ SUMMARY:Dentiste\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let home = u("https://p42-caldav.provider.example/123/calendars/");
         assert!(look.goes(&provider, &home, true).is_ok() && look.asked(&home));
         assert!(look.goes(&provider, &u("https://10.0.0.5/"), true).is_err());
+    }
+
+    /// RED (review 2, m10): Fastmail as it answers without the login (live probe 29/11, no login sent): a PROPFIND on
+    /// `https://caldav.fastmail.com/` is a 404, on `/dav/` a 401 (Basic). The table starts at `/`, the login no longer
+    /// goes with the first request: nobody asks for it there, the discovery ends « no calendar server found ».
+    /// (`/` with the login answered as `/dav/` here: what the former bridge got there, not checked.)
+    #[tokio::test]
+    async fn review2_red_fastmail_as_it_answers_without_the_login_is_still_found() {
+        let (a, _) = raw_server(|request| match (path_of(request), with_login(request)) {
+            ("/", false) => reply("404 Not Found", "", ""),
+            (_, false) => asks_login(),
+            ("/" | "/dav/", true) => principal_at("/dav/principals/user/alex/"),
+            ("/dav/principals/user/alex/", true) => home_at("/dav/calendars/user/alex/"),
+            ("/dav/calendars/user/alex/", true) => calendars_at("/dav/calendars/user/alex/"),
+            _ => reply("404 Not Found", "", ""),
+        })
+        .await;
+        let start = url::Url::parse(&candidates("alex@fastmail.com", "imap.fastmail.com").unwrap()[0]).unwrap();
+        let hint = format!("http://127.0.0.1:{a}{}", start.path());
+        let found = discover("alex@exemple.org", "imap.fastmail.com", "app-pass", Some(&hint)).await;
+        assert!(found.as_ref().is_ok_and(|(_, c)| c.len() == 1), "{found:?}");
+    }
+
+    /// m10-a: the address the person gave (or a known provider's) is a destination wanted: one answering without the
+    /// login neither a success nor a redirect (Fastmail's root: a 404, Zoho's: a 501, a 403) gets it all the same,
+    /// after a first request without it. A guessed start never does; and a wanted one that sends elsewhere first keeps
+    /// it (`a_discovery_gives_the_login_only_to_the_server_that_asks_for_it`).
+    #[tokio::test]
+    async fn a_wanted_start_answering_no_success_without_the_login_gets_it() {
+        for status in ["404 Not Found", "501 Not Implemented", "403 Forbidden"] {
+            let (a, seen) = raw_server(move |request| match (path_of(request), with_login(request)) {
+                (_, false) => reply(status, "", ""),
+                ("/", true) => principal_at("/p/"),
+                ("/p/", true) => home_at("/cal/"),
+                ("/cal/", true) => calendars_at("/cal/"),
+                _ => reply("404 Not Found", "", ""),
+            })
+            .await;
+            let start = format!("http://127.0.0.1:{a}/");
+            let found = discover("alex@exemple.org", "imap.exemple.org", "app-pass", Some(&start)).await;
+            assert!(found.as_ref().is_ok_and(|(_, c)| c.len() == 1), "{status}: {found:?}");
+            let asked = seen.lock().unwrap().clone();
+            let first = asked[0].to_ascii_lowercase();
+            assert!(!first.contains("\r\nauthorization:") && with_login(&asked[1]), "{asked:?}");
+        }
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        let mut guessed = Login::on_ask("alex@exemple.org", "app-pass");
+        assert!(!guessed.needed(&u("https://exemple.org/.well-known/caldav")) && guessed.given.is_empty());
+        let zoho = "https://calendar.zoho.eu/.well-known/caldav";
+        let mut wanted = Login::on_ask("alex@exemple.org", "app-pass").wanting(zoho);
+        assert!(!wanted.needed(&u("https://exemple.org/")) && wanted.given.is_empty());
+        assert!(wanted.needed(&u("https://calendar.zoho.eu/caldav/")));
+        assert!(wanted.sent_to(&u("https://calendar.zoho.eu/")) && !wanted.needed(&u(zoho)), "given once");
+        let at = Login::at("https://dav.example/cal/", "alex@exemple.org", "app-pass");
+        let mut at = at.wanting("https://o.example/");
+        assert!(!at.needed(&u("https://o.example/")), "outside a discovery, nobody gets it");
     }
 }
