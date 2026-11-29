@@ -22,10 +22,16 @@
 //! in the pair's conversation: the target starts a background task (jobs.rs) in ITS conversation with the person (its
 //! main one: its result and its cards land there), under its own usual approvals and the same hidden limit, nothing
 //! more shown than the exchange's line (the ask is one of its messages); with `back: true` the task's report comes
-//! back to the asker's conversation too, as a note of its next word (jobs.rs `report_to`). Either agent decides, or
-//! the person asks it. Only this person's own agents start each other (never the family's agent, never another
-//! household's); the hop cap counts it (agent_hops.rs: the task's run carries the chain on); and a task an agent was
-//! started on never starts that agent in turn (`launch`: no ping-pong between two agents).
+//! back to the asker's conversation too, as a note of its next word (jobs.rs `report_to`), and the target knows it
+//! (its task's words say so). Either agent decides, or the person asks it. Only this person's own agents start each
+//! other: never the family's agent (nor started by it), never another household's, never an agent whose conversations
+//! others read (a project agent's friends, a relative it is shared with: the task and its result land in its main
+//! conversation), even through a link of « Certains »; an agent holding its person's health data is started without
+//! `back` (its report never goes to another agent, jobs.rs `report_back`). The hop cap counts it (agent_hops.rs: the
+//! task's run and its report turns carry the chain on), the tasks agents start among themselves in a chain share one
+//! money limit (jobs.rs `chain_left`), a task an agent was started on never starts that agent in turn (no ping-pong
+//! between two agents), and the person's stop of the asker's conversation stops the task too (jobs.rs
+//! `stop_launched`, its `launched`).
 //! The family's agent gets it too since 21/11 (Alex: « si la personne donne le droit à écrire, même pas besoin de
 //! carte »), for its creator's agents the links allow (family_agent.rs `closed_call`): the target's note says it is
 //! the family's agent asking for that member, its answer read by the whole family (agent_pairs.rs `framed_for`); its
@@ -168,6 +174,16 @@ async fn launched(
         let plain = format!("I can't write to {shown} yet: you can allow it in the app, under « Qui peut écrire à qui ».");
         return crate::tool_answers::lifted_in_the_app(tool_failure(&format!("The person hasn't let you write to {shown}."), &plain));
     }
+    // its task works and tells in its main conversation: never one that others read (a link of « Certains » allows
+    // writing to it, not this)
+    if let Some(why) = never_started(&config, &target.name) {
+        tracing::info!(agent = %agent.name, target = %target.name, why, "start of another agent refused: others read it");
+        return tool_text(
+            &format!("Not started: {shown} {why}, so it is never started on a task. Ask it without start: its answer stays \
+in your conversation with it."),
+            true,
+        );
+    }
     if let Some(path) = own_path(&config, agent, &target, &message) {
         return tool_text(
             &format!("Nothing was started: {shown} sees none of your folders, so {path} means nothing to it. Give it the \
@@ -195,11 +211,24 @@ back to it."),
             true,
         );
     }
+    // its result back to the asker too, when asked (jobs.rs `report_to`), unless it holds its person's health data: it
+    // receives, never gives (souls.rs `SHARED_MEMORY_HEALTH_RULE`)
+    let asked_back = arguments.get("back").is_some_and(crate::py::truthy);
+    let health = crate::health::enabled(&config, &target.name);
+    let back = asked_back && !health;
+    let asker = crate::agent_files::shown(agent).to_string();
+    let goes_back = if back {
+        format!(
+            " Your report also goes back to {asker} once you end, word for word: write it knowing {asker} reads it, with \
+what this task needs and nothing private of your person's that it doesn't."
+        )
+    } else {
+        String::new()
+    };
     let prompt = format!(
-        "{}\n\n({} started you on this, as another of your person's agents: do it for your person, under your usual \
-approvals; what you find goes to your person in your conversation with them.)",
+        "{}\n\n({asker} started you on this, as another of your person's agents: do it for your person, under your usual \
+approvals; what you find goes to your person in your conversation with them.{goes_back})",
         signed(agent, &message),
-        crate::agent_files::shown(agent)
     );
     // the same ask again (a turn that calls it twice, a retry): never a second task (jobs.rs `same_task`)
     if let Some(under_way) = crate::jobs::same_task(&config, &target.name, tk_head(&prompt)) {
@@ -230,7 +259,6 @@ approvals; what you find goes to your person in your conversation with them.)",
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| message.split_whitespace().take(8).collect::<Vec<_>>().join(" "));
     let by = format!("agent:{}", agent.name);
-    let back = arguments.get("back").is_some_and(crate::py::truthy);
     // the conversation it is asked from, whose stop stops it (jobs.rs `launched_from`): the call's own (Hermes patch
     // 0028), else the agent's person's conversation running now; none from a task's run (that task is the origin)
     let from = if mine.is_some() {
@@ -267,8 +295,15 @@ approvals; what you find goes to your person in your conversation with them.)",
     if let Err(err) = crate::agent_pairs::record(&config, &agent.name, &target.name, "ask", &message, crate::py::time_time()) {
         tracing::warn!(agent = %agent.name, target = %target.name, error = %format!("{err:#}"), "the start not kept in the pair's thread");
     }
-    tracing::info!(agent = %agent.name, target = %target.name, job = %id, back, "another agent started on a task");
-    let back_words = if back { " Its report comes back to you here when it ends." } else { "" };
+    tracing::info!(agent = %agent.name, target = %target.name, job = %id, back, health, "another agent started on a task");
+    let back_words = if back {
+        " Its report comes back to you here when it ends.".to_string()
+    } else if asked_back {
+        format!(" Its report won't come back to you: {shown} holds your person's health data, which never goes to another \
+agent; its result reaches your person in its own conversation.")
+    } else {
+        String::new()
+    };
     tool_text(
         &format!(
             "{shown} is on it as a task of its own, in its conversation with your person, which it tells itself.{back_words} \
@@ -276,6 +311,21 @@ Tell your person in one sentence what you asked {shown} to do."
         ),
         false,
     )
+}
+
+/// Why `target` is never started on a task by another agent (None: it may be): its main conversation, where the task
+/// works and its result lands, is read by others than its person.
+fn never_started(config: &Config, target: &str) -> Option<&'static str> {
+    if crate::family_agent::is_family(config, target) {
+        return Some("is your family's agent, whose conversation the whole family reads");
+    }
+    if crate::project_agent::is_project(config, target) {
+        return Some("is a project agent, whose conversation friends read");
+    }
+    if !crate::agent_shares::shared_with(config, target).is_empty() {
+        return Some("is shared with a relative, who reads its conversations");
+    }
+    None
 }
 
 fn tk_head(text: &str) -> &str {
