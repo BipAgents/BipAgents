@@ -11,7 +11,9 @@
 //!   turn runs its reading tools only, a closed list (`DIRECT_OPEN`, review R-B): Hermes closes every other one
 //!   (`closed_list`, patch 0024), the bridge refuses its own in that run (`direct_gate`), and a Hermes that can't close
 //!   them gets no such turn (`closes_tools`). The caps of the day and the 14 days hold for it as for a card; the 1.1
-//!   kinds that only informed (`INFORMED`: a route, a search) are refused with that word.
+//!   kinds that only informed (`INFORMED`: a route, a search) are refused with that word. One still waiting at the
+//!   update goes as expired (`gone_now`), and a « Oui » to one (or cut by the update's restart) does nothing but one
+//!   plain line (`work`): never another kind's note (review R-C: the basket's).
 //! - **What it can offer**: a closed list of five kinds (`KINDS`), only those this agent can do here, now (`can`,
 //!   `kinds_of`): its tool's description and its schema's enum list only those, and the others are refused
 //!   (« Not done: you can't … here; don't offer it »). A kind its person keeps saying « Non merci » to is quiet for a
@@ -1195,6 +1197,8 @@ pub fn detail(lang: &str, offer: &Offer, person: Tz) -> String {
             let calendar = if param(offer, "calendar") == "google" { crate::google_calendar::LABEL } else { t.phone_calendar };
             fill(t.detail_calendar, &[("calendar", calendar), ("title", &field("title")), ("when", &when)])
         }
+        // a 1.1 route had no prompt: its question (review R-C), never nothing under « i »
+        kind if INFORMED.contains(&kind) && offer.prompt.is_empty() => offer.label.clone(),
         _ => offer.prompt.clone(),
     }
 }
@@ -1687,7 +1691,7 @@ pub fn card_item(config: &Config, offer: &Offer) -> Dict {
 pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
     let now = py::time_time();
     let mut offers: Vec<Offer> =
-        load(config).offers.into_iter().filter(|o| o.expires > now && agent.is_none_or(|a| o.agent == a)).collect();
+        load(config).offers.into_iter().filter(|o| !gone_now(o, now) && agent.is_none_or(|a| o.agent == a)).collect();
     offers.sort_by(|a, b| a.made.total_cmp(&b.made));
     offers.iter().map(|o| card_item(config, o)).collect()
 }
@@ -2039,13 +2043,19 @@ pub fn answer(config: &Config, agent: &str, id: &str, yes: bool, now: f64) -> Op
     })
 }
 
-/// The offers past their time taken out, counted as expired.
+/// An offer past its time, or of a 1.1 kind that only informed (`INFORMED`: a route, a search) still waiting at the
+/// update: it goes (review R-C: closed cleanly, nothing done, its decision « expired » like any other).
+fn gone_now(offer: &Offer, now: f64) -> bool {
+    offer.expires <= now || INFORMED.contains(&offer.kind.as_str())
+}
+
+/// The offers past their time taken out, counted as expired (a 1.1 route or search still waiting too: `gone_now`).
 pub fn expire(config: &Config, now: f64) -> Vec<Offer> {
-    if !load(config).offers.iter().any(|o| o.expires <= now) {
+    if !load(config).offers.iter().any(|o| gone_now(o, now)) {
         return Vec::new();
     }
     change(config, |s| {
-        let (gone, kept): (Vec<Offer>, Vec<Offer>) = std::mem::take(&mut s.offers).into_iter().partition(|o| o.expires <= now);
+        let (gone, kept): (Vec<Offer>, Vec<Offer>) = std::mem::take(&mut s.offers).into_iter().partition(|o| gone_now(o, now));
         s.offers = kept;
         for o in &gone {
             record(s, &o.agent, &learn_key(o), subject_of(o), EXPIRED, now);
@@ -2057,16 +2067,18 @@ pub fn expire(config: &Config, now: f64) -> Vec<Offer> {
     })
 }
 
-/// What a kind allows at « Oui », for its note (review, remark: another kind never does a quiet kind's work).
+/// What a kind allows at « Oui », for its note (review, remark: another kind never does a quiet kind's work). The
+/// basket only for a cart (review R-C: a 1.1 search said yes after the update got it); any other kind, nothing.
 fn yes_scope(kind: &str) -> &'static str {
     match kind {
         "draft" => "you write drafts, never sent",
         "page" => "you make a page",
-        _ => {
+        "cart" => {
             "you fill the basket up to the payment page, never paying. Then stop and tell your person plainly that the \
 basket is ready and waits for them: they pay it themselves on the shop's site, or they add a payment card for you; \
 if you have a payment card this shop takes, its own card asks them"
         }
+        _ => "nothing: this kind of offer is no more. Do nothing, and tell your person in one short line that you can't do it now",
     }
 }
 
@@ -2388,8 +2400,15 @@ async fn work(state: &AppState, agent: &AgentConfig, doing: Doing) {
         report: doing.report.clone(),
         ..Default::default()
     };
-    // (a 1.1 route's « Oui » left undone: the agent's turn, its words under « i »)
     match doing.offer.kind.as_str() {
+        // a 1.1 route or search said « Oui » (its card answered before the update's tick took it, or its « Oui » cut
+        // by the update's restart): closed, no turn, never another kind's note (review R-C: the basket's); one plain
+        // line, no model
+        kind if INFORMED.contains(&kind) => {
+            tracing::info!(target: "bipbridge::offers", agent = %agent.name, offer = %id, kind, "a 1.1 offer that only informed: closed, nothing done");
+            let lang = lang_of(&state.config(), &agent.name);
+            tell(state, agent, &place, &doing.offer, texts(lang).not_started.to_string(), Vec::new()).await;
+        }
         "calendar" => calendar(state, agent, &doing.offer, &place).await,
         super::sources::APPOINTMENT => super::sources::appointment_yes(state, agent, &doing.offer).await,
         _ => turn(state, agent, &doing.offer, &place).await,

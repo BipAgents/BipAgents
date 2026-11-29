@@ -1471,3 +1471,36 @@ fn fix_no_turn_of_what_only_informs_where_hermes_can_t_close_tools() {
     let closed = direct_turn_ready(&config, &vie).expect("its list");
     assert!(hermes_closes(&closed, "mcp__bipagents__start_task") && !hermes_closes(&closed, "web_search"));
 }
+
+/// R-C (rien d'actif sans accord): a 1.1 search or route card still waiting at the update is closed cleanly: no more
+/// shown, gone as expired at the next look, nothing done.
+#[test]
+fn fix_a_1_1_search_or_route_still_waiting_goes_as_expired() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let n = now();
+    for kind in INFORMED {
+        let old = Offer {
+            id: format!("o-{kind}"),
+            agent: "vie".into(),
+            kind: kind.into(),
+            about: "Lisbonne".into(),
+            label: "Je regarde les hôtels ?".into(),
+            prompt: "Cherche 3 hôtels près de Baixa.".into(),
+            made: n - 3600.0,
+            expires: n + DAY,
+            ..Offer::default()
+        };
+        change(&config, |s| s.offers.push(old));
+    }
+    let card = read("page", "Courses");
+    change(&config, |s| s.offers.push(card.clone()));
+    let shown: Vec<String> = pending_items(&config, Some("vie")).iter().map(|i| i["request_id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(shown, vec![card.id.clone()], "only what acts is shown");
+    let mut gone: Vec<String> = expire(&config, n).into_iter().map(|o| o.id).collect();
+    gone.sort();
+    assert_eq!(gone, vec!["o-route".to_string(), "o-search".to_string()]);
+    let store = load(&config);
+    assert_eq!(store.offers.iter().map(|o| o.id.clone()).collect::<Vec<_>>(), vec![card.id]);
+    assert!(store.answers.iter().all(|a| a.outcome == EXPIRED));
+}
