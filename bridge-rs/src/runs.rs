@@ -1984,7 +1984,7 @@ impl RunHub {
         // (0.0s elapsed). ») never reach the conversation, its stream nor its end (27/11, Alex's aibox)
         let Some(event) = (if st.braked { after_the_brake(event) } else { Some(event) }) else { return };
         let event = if event.r#type == "approval.request" {
-            self.with_always(sub, self.in_plain_words(sub, &st, event))
+            Self::without_always(self.in_plain_words(sub, &st, event))
         } else {
             event
         };
@@ -4049,19 +4049,16 @@ touche « Démarrer » pour reprendre."
         SSEEvent::new(event.r#type, data, raw)
     }
 
-    /// An approval whose kind a « Toujours » may cover (approval_level.rs): its answer `bip_always` (the button's words)
-    /// and `bip_always_kind` added before anyone sees it. A relative's turn never.
-    fn with_always(&self, sub: &RunSubscription, event: SSEEvent) -> SSEEvent {
-        let Some(shared) = &self.config else { return event };
-        if event.data.contains_key("bip_always") || self.someone_elses(&sub.run_id) {
+    /// A Hermes approval as the apps get it (1.2, Alex 29/11): never a « Toujours » answer, whatever said it
+    /// (`bip_always`, `bip_always_kind` taken off), so an older app's « Toujours » can't make one; the « Toujours »
+    /// given before still apply (approval_level.rs `auto_for`).
+    fn without_always(event: SSEEvent) -> SSEEvent {
+        if !event.data.contains_key("bip_always") && !event.data.contains_key("bip_always_kind") {
             return event;
         }
-        let config = shared.get();
-        let agent = config.agent(Some(&sub.agent.name)).cloned().unwrap_or_else(|| sub.agent.clone());
-        let Some((label, key)) = crate::approval_level::hermes_always(&config, &agent, &event.data) else { return event };
         let mut data = event.data;
-        data.insert("bip_always".into(), json!(label));
-        data.insert("bip_always_kind".into(), json!(key));
+        data.remove("bip_always");
+        data.remove("bip_always_kind");
         let raw = crate::py::Dumps::new().unicode().dumps(&Value::Object(data.clone()));
         SSEEvent::new(event.r#type, data, raw)
     }

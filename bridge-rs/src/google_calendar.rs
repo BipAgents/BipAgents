@@ -1174,18 +1174,11 @@ pub async fn write_call(state: &AppState, agent: &AgentConfig, name: &str, argum
         command: planned.command(),
         summary,
         detail,
-        // « Toujours autoriser »: kept for this agent by the person's answer (app.rs `approve`, its `bip_always_kind`)
-        always: if may_always {
-            crate::approval_level::always_button(&lang, crate::person_ok::CALENDAR_WRITE)
-        } else {
-            None
-        },
-        always_key: None,
     };
     use crate::person_ok::Answer;
     let refused = |a: &'static str, b: &'static str| if delete { a } else { b };
     match crate::person_ok::ask(state, agent, card).await {
-        Answer::Once | Answer::Always => Some(apply(&config, &api, &planned).await),
+        Answer::Once => Some(apply(&config, &api, &planned).await),
         Answer::Deny => Some(tool_text(refused(crate::calendar::DELETE_REFUSED, WRITE_REFUSED), true)),
         Answer::NoAnswer => Some(tool_text(refused(crate::calendar::DELETE_NO_ANSWER, WRITE_NO_ANSWER), true)),
         Answer::Held => Some(tool_text(refused(crate::calendar::DELETE_HELD, WRITE_HELD), false)),

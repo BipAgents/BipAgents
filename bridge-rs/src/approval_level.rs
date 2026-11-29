@@ -649,17 +649,6 @@ fn always_words(key: &str) -> Option<[String; 4]> {
     }
 }
 
-/// The words of every card's « Toujours » button (Alex 23/11: « Juste Toujours autoriser », then « Oui, tous »): the
-/// bridge's cards, Hermes' approvals, a form to a new site (form_send.rs).
-pub fn always_label(lang: &str) -> &'static str {
-    crate::person_ok::pick(lang, "Toujours autoriser", "Always allow", "Immer erlauben", "Permitir siempre")
-}
-
-/// The card's extra answer when `key` offers one: « Toujours autoriser » (what it allows is the card's own sentence;
-/// a kind needing other words would get them here, by `key`).
-pub fn always_button(lang: &str, key: &str) -> Option<String> {
-    offers_always(key).then(|| always_label(lang).to_string())
-}
 
 /// The settings' line: « Déplacer tes e-mails », « Modifier ton agenda ».
 pub fn always_short(lang: &str, key: &str) -> Option<String> {
@@ -684,16 +673,6 @@ pub fn with_always(_config: &Config, mut item: Dict) -> Dict {
     item.remove("bip_always");
     item.remove("bip_always_kind");
     item
-}
-
-/// A Hermes approval's « Toujours » answer (its label, its key) when its kind offers one (the hub adds them to the card).
-pub fn hermes_always(config: &Config, agent: &AgentConfig, data: &Map<String, Value>) -> Option<(String, String)> {
-    let key = hermes_always_key(data)?;
-    if crate::family_agent::is_family(config, &agent.name) {
-        return None;
-    }
-    let lang = crate::handback::language_of(config, agent);
-    always_button(&lang, &key).map(|label| (label, key))
 }
 
 pub fn set_level(config: &Config, level: &str) -> Result<(), String> {
@@ -1803,14 +1782,6 @@ mod tests {
         assert_eq!(gate("delete_page", "notion"), None);
         assert_eq!(gate("send_message", "slack"), None);
         assert_eq!(hermes_always_key(&data(json!({"command": "rm -rf /", "pattern_key": "recursive delete"}))), None);
-        // the button says just that, on every card (Alex 23/11 « Juste Toujours autoriser », then « Oui, tous »)
-        assert_eq!(always_button("fr", "mail_move").as_deref(), Some("Toujours autoriser"));
-        assert_eq!(always_button("en", "service_write:google_drive").as_deref(), Some("Always allow"));
-        assert_eq!(always_button("de", "mail_archive").as_deref(), Some("Immer erlauben"));
-        assert_eq!(always_button("es", "files_write").as_deref(), Some("Permitir siempre"));
-        assert_eq!(always_button("fr", "calendar_write").as_deref(), Some("Toujours autoriser"));
-        assert_eq!(always_button("fr", "mail_trash"), None);
-        assert_eq!(always_button("fr", "calendar_delete"), None);
         // the agent's settings say what it allows
         assert_eq!(always_short("de", "mail_move").as_deref(), Some("Deine E-Mails verschieben"));
         assert_eq!(always_short("fr", "service_write:google_drive").as_deref(), Some("Écrire dans Google drive"));

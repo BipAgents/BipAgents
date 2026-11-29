@@ -681,8 +681,6 @@ async fn no_card_that_holds_its_call_is_answered_by_another_calls_level() {
         command: format!("{tool} {what}"),
         summary: format!("Coach wants to {what}"),
         detail: String::new(),
-        always: None,
-        always_key: None,
     };
     let cards = vec![
         card(bipbridge::obsidian::KIND_WRITE, "obsidian_create", "write a note"),

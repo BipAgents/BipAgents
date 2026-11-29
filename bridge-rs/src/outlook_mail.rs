@@ -960,13 +960,10 @@ async fn bulk(state: &AppState, agent: &AgentConfig, account: AccountId, api: &A
             command: command_of(&planned),
             summary: summary.clone(),
             detail: crate::mail_tidy::detail(&lang, &planned.job),
-            // « Toujours autoriser » for that kind, as on the IMAP boxes' cards (never for the trash: critical)
-            always: crate::approval_level::always_button(&lang, kind),
-            always_key: None,
         };
         use crate::person_ok::Answer;
         match crate::person_ok::ask(state, agent, card).await {
-            Answer::Once | Answer::Always => {}
+            Answer::Once => {}
             Answer::Deny => return tool_text("Your person said no: nothing was moved in their Outlook. Ask what they want instead.", true),
             Answer::NoAnswer => {
                 return tool_text("Your person didn't answer the card in time: nothing was moved in their Outlook. Say it waits for their OK.", true)

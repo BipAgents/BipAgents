@@ -1568,22 +1568,6 @@ pub(crate) async fn answer_bridge_card(state: &AppState, agent: &AgentConfig, ru
     }
 }
 
-/// The « Toujours » kind card `run_id` offers (its `bip_always_kind`, set by the bridge: approval_level.rs), among
-/// `items` (the cards, or the Hermes approvals, waiting).
-fn always_kind_of(items: Vec<crate::Dict>, run_id: &str) -> Option<String> {
-    let item = items.into_iter().find(|i| i.get("run_id").and_then(Value::as_str) == Some(run_id))?;
-    let key = item.get("bip_always_kind").and_then(Value::as_str)?.to_string();
-    crate::approval_level::offers_always(&key).then_some(key)
-}
-
-/// The person's « Toujours » kept, and told to the agent's personality.
-async fn grant(config: &Config, agent: &str, key: &str) {
-    match crate::approval_level::grant_always(config, agent, key) {
-        Ok(()) => crate::approval_level::granted_now(config, agent).await,
-        Err(why) => tracing::warn!(agent, key, why = %why, "always not kept"),
-    }
-}
-
 async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>) -> ApiResult<Response> {
     let config = state.config();
     if config.agent(Some(&body.agent)).is_none() && crate::agent_shares::is_shared_with_me(&config, &body.agent) {
@@ -1605,8 +1589,8 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
         let choice = body.choice.trim().to_lowercase();
         // the cards as shown, before the answer takes them away: what each asked is kept with its decision
         let cards = crate::card_place::bridge_cards(&state, &config, Some(&agent.name));
-        // « Toujours autoriser… »: the kind the card offers it for, read from the card itself (never from the body)
-        let always = (choice == "always").then(|| always_kind_of(cards.clone(), &run_id)).flatten();
+        // (1.2: no card offers « Toujours » any more, Alex 29/11: an older app's `always` is a plain « Oui » there,
+        // nothing kept for good)
         let mut first: Option<ApiResult<Option<Response>>> = None;
         for member in &members {
             let shown = cards.iter().find(|c| c.get("run_id").and_then(Value::as_str) == Some(member.as_str()));
@@ -1621,9 +1605,6 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
             }
         }
         if let Some(response) = first.transpose()?.flatten() {
-            if let (Some(key), true) = (always, response.status().is_success()) {
-                grant(&config, &agent.name, &key).await;
-            }
             return Ok(response);
         }
     }
@@ -1632,21 +1613,9 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
         Some(answer) => ("clarify", answer.trim().to_string()),
         None => ("approval", body.choice.trim().to_lowercase()),
     };
-    // « Toujours autoriser… » on a Hermes approval that offers it: Hermes answered « once » (never its own « always »,
-    // which nothing here could take back), the « Toujours » kept by the bridge
-    let mut always = None;
-    if kind == "approval" && value == "always" {
-        let asked = state.hub.pending_approvals(Some(&agent.name)).into_iter().filter(|p| {
-            p.get("run_id").and_then(Value::as_str) == Some(run_id.as_str())
-                && (request_id.is_none() || p.get("request_id").and_then(Value::as_str) == request_id)
-        });
-        always = always_kind_of(asked.collect(), &run_id);
-        if always.is_some() {
-            value = "once".into();
-        }
-    }
-    // 1.2 (Alex 29/11): no « Oui, pour cette conversation » nor Hermes' own « Toujours » any more: an older app's
-    // `session` or `always` is a plain « Oui », nothing kept by Hermes (runs.rs `offered_choices`)
+    // 1.2 (Alex 29/11): no « Oui, pour cette conversation » nor « Toujours » any more: an older app's `session` or
+    // `always` is a plain « Oui », nothing kept for good, neither by Hermes nor here (runs.rs `offered_choices`,
+    // `without_always`)
     if kind == "approval" && (value == "session" || value == "always") {
         value = "once".into();
     }
@@ -1672,9 +1641,6 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
         let session = asked.and_then(|q| q.get("session_id").and_then(Value::as_str).map(str::to_string));
         crate::threads::threads_of(&state).touch(&agent.name, session.as_deref(), "answered").await;
     } else if (200..300).contains(&status) {
-        if let Some(key) = &always {
-            grant(&state.config(), &agent.name, key).await;
-        }
         // kept for the conversation, with the request as it was shown (approvals_log.rs)
         let shown = state.hub.pending_approvals(Some(&agent.name)).into_iter().find(waiting);
         let session = shown.as_ref().and_then(|p| p.get("session_id").and_then(Value::as_str).map(str::to_string));

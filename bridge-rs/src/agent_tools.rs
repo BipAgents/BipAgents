@@ -1609,11 +1609,9 @@ async fn delete_card(state: &AppState, agent: &AgentConfig, arguments: &Dict) ->
         command: format!("calendar_delete {id}"),
         summary: crate::calendar::delete_sentence(&lang, &shown, &title),
         detail: format!("{when}\n{}", crate::cards::quoted(&title, 300)),
-        always: None,
-        always_key: None,
     };
     match crate::person_ok::ask(state, agent, card).await {
-        crate::person_ok::Answer::Once | crate::person_ok::Answer::Always => Deletion::Go,
+        crate::person_ok::Answer::Once => Deletion::Go,
         crate::person_ok::Answer::Deny => Deletion::Answered(tool_text(crate::calendar::DELETE_REFUSED, true)),
         crate::person_ok::Answer::NoAnswer => Deletion::Answered(tool_text(crate::calendar::DELETE_NO_ANSWER, true)),
         crate::person_ok::Answer::Held => Deletion::Answered(tool_text(crate::calendar::DELETE_HELD, false)),
