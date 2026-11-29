@@ -389,6 +389,18 @@ async fn routine_of(state: &AppState, agent: &AgentConfig, session: Option<&str>
 async fn held(state: &AppState, agent: &AgentConfig, run_id: &str, session: Option<String>, item: Dict) {
     let config = state.config();
     let request_id = item.get("request_id").and_then(Value::as_str).map(str::to_string);
+    let command = item.get("command").and_then(Value::as_str).unwrap_or("");
+    if crate::card_pay::payment_id(command).is_some() && crate::card_pay::payment_of(&item).is_none() {
+        // what reads as a card payment but is not the bridge's question (approval_level.rs `card_payment`: a terminal
+        // command, another server's question, another key): never a card. The apps read a payment in a card's command,
+        // so a held card would be drawn as the payment waiting, its « Oui, payer » sending the code to that payment
+        // (review of fix-card-pay-elicitation, 28/11, N1). Hermes told « deny », as a held card would have it.
+        let answered = state.hermes.answer_prompt(agent, run_id, "approval", "deny", request_id.as_deref()).await;
+        tracing::warn!(target: "bipbridge::held_approvals", agent = %agent.name, run_id,
+            status = ?answered.as_ref().map(|r| r.0).ok(), "reads as a card payment, not the bridge's: denied, no card");
+        state.hub.forget_approval(&agent.name, run_id, request_id.as_deref());
+        return;
+    }
     let routine = routine_of(state, agent, session.as_deref()).await;
     if routine.as_ref().is_some_and(|r| r.by.is_some()) {
         // a family member's routine: hers, today's way (pushed, Hermes waits)
