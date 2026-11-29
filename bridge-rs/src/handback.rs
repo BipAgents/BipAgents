@@ -553,6 +553,9 @@ pub struct Request {
     pub busy_wait: f64,
     /// When the work started (seconds since the epoch): the person's messages after it are ones it never saw.
     pub since: Option<f64>,
+    /// The chain of messages between agents the work carried on (agent_hops.rs, a task's `chain`): this turn rejoins
+    /// it, so what the agent starts again from here counts there (review of bridge-work-1-2, 29/11).
+    pub chain: Option<crate::agent_hops::Link>,
 }
 
 impl Request {
@@ -571,6 +574,7 @@ impl Request {
             turn_max: 360.0,
             busy_wait: 600.0,
             since: None,
+            chain: None,
         }
     }
 }
@@ -700,9 +704,15 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
         tracing::info!(agent = %agent.name, session = %request.session, messages = newer.messages,
             files = newer.with_files, answered = newer.answered, "handback: the person wrote after the work started");
     }
+    // the work's chain (agent_hops.rs): the turn's run belongs to it from its start, before its first call
+    let joined = |run_id: &str| {
+        if let Some(link) = &request.chain {
+            crate::agent_hops::rejoin(run_id, link, crate::py::time_time());
+        }
+    };
     let ran = match idle {
         Err(why) => Err(why),
-        Ok(()) => pipeline.run(&turn).await.map_err(|why| why.to_string()),
+        Ok(()) => pipeline.run_then(&turn, joined).await.map_err(|why| why.to_string()),
     };
     let outcome = match ran {
         Ok(ran) if ran.answered() && newer.messages > 0 && crate::background_turn::is_silent(&ran.text) => {

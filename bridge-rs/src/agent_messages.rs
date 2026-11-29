@@ -198,8 +198,8 @@ approvals; what you find goes to your person in your conversation with them.)",
     if let Some(under_way) = crate::jobs::same_task(&config, &target.name, tk_head(&prompt)) {
         return tool_text(&format!("{shown} is already on it: « {under_way} ». Don't start it again."), false);
     }
-    let chain = match crate::agent_hops::step(&agent.name, run.as_deref(), &target.name, crate::py::time_time()) {
-        crate::agent_hops::Step::Go { chain, .. } => chain,
+    match crate::agent_hops::step(&agent.name, run.as_deref(), &target.name, crate::py::time_time()) {
+        crate::agent_hops::Step::Go { .. } => {}
         crate::agent_hops::Step::Capped(chain) => {
             *card = crate::agent_hops::card_for(&config, &chain).map(|run_id| CapCard {
                 run_id,
@@ -208,7 +208,9 @@ approvals; what you find goes to your person in your conversation with them.)",
             });
             return capped();
         }
-    };
+    }
+    // the chain the task carries on (its run and report turns rejoin it: jobs.rs `launch`, `report_back`)
+    let chain = crate::agent_hops::link_for_task(&agent.name, run.as_deref(), crate::py::time_time());
     // where it works and tells: its main conversation with the person
     let threads = crate::threads::threads_of(state);
     let tip = match threads.main(&target).await {
@@ -223,9 +225,9 @@ approvals; what you find goes to your person in your conversation with them.)",
     let by = format!("agent:{}", agent.name);
     // its result back to the asker too, when asked (jobs.rs `report_to`): the conversation it asks from
     let back = arguments.get("back").is_some_and(crate::py::truthy);
-    let from = back.then(|| state.hub.asking_session(&agent.name)).flatten();
-    let report_to = back.then_some((agent.name.as_str(), from.as_deref()));
-    let made = jobs.create_reporting(&target, &title, tk_head(&prompt), None, &by, tip.as_deref(), report_to).await;
+    let report_to = back.then(|| (agent.name.clone(), state.hub.asking_session(&agent.name)));
+    let launch = crate::jobs::Launch { chain: Some(chain), report_to };
+    let made = jobs.create_launched(&target, &title, tk_head(&prompt), None, &by, tip.as_deref(), launch).await;
     let job = match made {
         Ok(job) => job,
         Err(err) => {
@@ -235,9 +237,6 @@ approvals; what you find goes to your person in your conversation with them.)",
         }
     };
     let id = job.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-    if let Some(run_id) = job.get("run_id").and_then(Value::as_str) {
-        crate::agent_hops::follow(run_id, &chain);
-    }
     // one message of the pair's exchange: its line in both main conversations counts it
     if let Err(err) = crate::agent_pairs::record(&config, &agent.name, &target.name, "ask", &message, crate::py::time_time()) {
         tracing::warn!(agent = %agent.name, target = %target.name, error = %format!("{err:#}"), "the start not kept in the pair's thread");

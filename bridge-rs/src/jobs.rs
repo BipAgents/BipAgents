@@ -16,6 +16,12 @@
 //!   there (`hand_back`). Never a pause waiting for more budget.
 //! - Up to `AGENT_RUNNING_MAX` tasks of one agent at once, `RUNNING_MAX` on the install; a task waiting for room
 //!   (memory, space, the credit, a move) goes on by itself.
+//! - **A task carries a chain** (agent_hops.rs `Link`, its `chain`): the chain of messages between agents it was
+//!   started in, else one of its own. Its runs and the turns telling its end (`hand_back`, `report_back`) rejoin it:
+//!   what an agent starts again from them counts in the chain's hops, and the tasks agents start among themselves in
+//!   one chain share one money limit (`chain_left`: one task's `limit_eur` for all of them, at home too). Review of
+//!   bridge-work-1-2 (29/11): with `back`, A's report turn started B again, a new chain at zero hops and a new 1 € each
+//!   time, bounded only by the month's credit (none at home).
 //!
 //! Mail scans keep their own routes (/v1/agents/{id}/mail-scan…); an archive's extraction (archives/records_fill.rs)
 //! keeps its files here and its routes there.
@@ -108,6 +114,46 @@ pub fn limit_eur(config: &crate::config::Config) -> f64 {
 
 /// Why a task ended at its money limit (its `reason`: the agent then says in one line what it found).
 pub const LIMIT_REASON: &str = "limit";
+
+/// What a start is refused with once the tasks agents started among themselves in one chain took the chain's limit
+/// (`chain_left`).
+pub const CHAIN_SPENT: &str = "what your person's agents started among themselves for this request has reached its \
+limit; tell your person what you have";
+
+/// Below this share of a task's limit left to the chain, no new task of agents among themselves (`chain_left`).
+const CHAIN_FLOOR: f64 = 0.05;
+
+/// One chain's money check and its new task's file at a time (`create_launched`): two starts at once never both take
+/// what is left.
+static CHAIN_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The chain a task carries (agent_hops.rs), from its file.
+pub fn chain_of(job: &Dict) -> Option<crate::agent_hops::Link> {
+    job.get("chain").and_then(crate::agent_hops::Link::of)
+}
+
+/// What the tasks agents started among themselves in the chain `uid` may still take, in euros: one task's limit
+/// (`limit_eur`, at home too) less what each took, a task still under way counted at its whole limit.
+pub fn chain_left(config: &crate::config::Config, uid: &str) -> f64 {
+    let taken: f64 = tasks(config)
+        .iter()
+        .filter(|j| chain_of(j).is_some_and(|l| l.uid == uid && l.by_agents))
+        .map(|j| match state_of(j).as_str() {
+            "new" | "running" | "stopping" | "paused" => task_budget(config, j).max(eur_spent(config, j)),
+            _ => eur_spent(config, j),
+        })
+        .sum();
+    limit_eur(config) - taken
+}
+
+/// Where a task comes from besides its conversation: the chain it carries on, the agent its report goes back to.
+#[derive(Debug, Clone, Default)]
+pub struct Launch {
+    /// None: a chain of its own (agent_hops.rs `link_alone`).
+    pub chain: Option<crate::agent_hops::Link>,
+    /// The agent its report goes back to, and that agent's conversation (None: its main one).
+    pub report_to: Option<(String, Option<String>)>,
+}
 
 pub const TERMINAL: [&str; 5] = ["completed", "failed", "cancelled", "canceled", "interrupted"];
 pub const TITLE_MARK: &str = "🧩 ";
@@ -527,13 +573,14 @@ impl Jobs {
         by: &str,
         from_session: Option<&str>,
     ) -> anyhow::Result<Dict> {
-        self.create_reporting(agent, title, prompt, template, by, from_session, None).await
+        self.create_launched(agent, title, prompt, template, by, from_session, Launch::default()).await
     }
 
-    /// `create_from`, its report going back to another agent too once it ends (`report_to`: that agent and its
-    /// conversation, None its main one; agent_messages.rs `launch` with `back: true`).
+    /// `create_from`, with where it comes from (`launch`): the chain it carries on (a task agents start among
+    /// themselves takes what is left of the chain's limit, refused when too little is: `chain_left`), who launched it,
+    /// the agent its report goes back to (agent_messages.rs `launch` with `back: true`).
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_reporting(
+    pub async fn create_launched(
         self: &Arc<Self>,
         agent: &AgentConfig,
         title: &str,
@@ -541,13 +588,33 @@ impl Jobs {
         template: Option<&str>,
         by: &str,
         from_session: Option<&str>,
-        report_to: Option<(&str, Option<&str>)>,
+        launch: Launch,
     ) -> anyhow::Result<Dict> {
         let _slot = self.may_run(&agent.name)?;
-        let mut job = self.new_task(agent, title, prompt, template, by, from_session)?;
-        if let Some((asker, session)) = report_to {
-            job.insert("report_to".into(), json!({"agent": asker, "session": session}));
-        }
+        let link = launch.chain.unwrap_or_else(|| crate::agent_hops::link_alone(&agent.name, py::time_time()));
+        let mut job = {
+            let _gate = CHAIN_GATE.lock().unwrap_or_else(|e| e.into_inner());
+            let config = self.config.get();
+            let limit = limit_eur(&config);
+            let budget = if link.by_agents {
+                let left = chain_left(&config, &link.uid);
+                if left < limit * CHAIN_FLOOR {
+                    tracing::info!(agent = %agent.name, chain = %link.uid, left, "a start among agents refused: the chain's limit");
+                    return Err(JobError(CHAIN_SPENT.into()).into());
+                }
+                left.min(limit)
+            } else {
+                limit
+            };
+            let mut job = self.new_task(agent, title, prompt, template, by, from_session)?;
+            job.insert("budget_eur".into(), json!(budget));
+            job.insert("chain".into(), link.to_value());
+            if let Some((asker, session)) = launch.report_to {
+                job.insert("report_to".into(), json!({"agent": asker, "session": session}));
+            }
+            save(&config, &job)?;
+            job
+        };
         let text = format!("{}\n\n{}", tk::str_or_empty(job.get("title")), tk::str_or_empty(job.get("prompt")));
         if let Err(err) = self.launch(&mut job, &text).await {
             if let Ok(path) = path_of(&self.config.get(), &tk::str_or_empty(job.get("id"))) {
@@ -946,6 +1013,10 @@ impl Jobs {
         drop(browser_start); // its browser counted by its folder from now on (`task_browsers`)
         unstarted.disarm();
         let id = tk::str_or_empty(job.get("id"));
+        // its run carries its chain on (agent_hops.rs): what it writes to other agents counts there
+        if let Some(link) = chain_of(job) {
+            crate::agent_hops::rejoin(&run_id, &link, now);
+        }
         self.follow(&id);
         tracing::info!(agent = %agent.name, job = %id, limit_eur = task_budget(&self.config.get(), job), "job started");
         Ok(())
@@ -975,6 +1046,10 @@ impl Jobs {
                 self.pipeline().follow(agent, Kind::Task, &run_id, &session, None);
                 if let Some(hub) = &self.hub {
                     hub.limit_cost(&agent.name, &run_id, prices_of(&config, &job), left_for_run(&config, &job));
+                }
+                // its chain made again (agent_hops.rs: the chains live in memory)
+                if let Some(link) = chain_of(&job) {
+                    crate::agent_hops::rejoin(&run_id, &link, py::time_time());
                 }
             }
             self.follow(&tk::str_or_empty(job.get("id")));
@@ -1175,7 +1250,8 @@ impl Jobs {
 
     /// A task another agent started with `back: true` (agent_messages.rs `launch`): its report told to that agent too,
     /// in the conversation it asked from (else its main one), as a note of its own short turn there; the pair's
-    /// thread keeps it as the answer (its exchange's line counts it).
+    /// thread keeps it as the answer (its exchange's line counts it). That turn carries the task's chain on (what the
+    /// asker starts again from it counts there).
     async fn report_back(
         &self,
         handback: &crate::background_turn::Pipeline,
@@ -1216,6 +1292,7 @@ impl Jobs {
             _ => format!("{shown} finished “{title}”."),
         };
         request.since = job.get("created").and_then(Value::as_f64);
+        request.chain = chain_of(job);
         let outcome = hb::deliver(handback, &request).await;
         tracing::info!(agent = %agent.name, asker = %asker.name, job = %id, by_agent = outcome.by_agent, "a started task's report told to the agent that asked");
     }
@@ -1282,6 +1359,8 @@ impl Jobs {
         request.fallback_session = job.get("session_id").and_then(Value::as_str).map(str::to_string);
         // the person's messages there after it started are ones it never saw (handback.rs `newer_rule`)
         request.since = job.get("created").and_then(Value::as_f64);
+        // the turn carries the task's chain on: a task started again from it counts there (agent_hops.rs)
+        request.chain = chain_of(job);
         let outcome = hb::deliver(handback, &request).await;
         // the turn is part of the task's cost
         let mut latest = load(&config, &id).unwrap_or_else(|| job.clone());
@@ -1557,15 +1636,15 @@ or end your task saying what is left.",
     }
     let title = tk::str_or_empty(arguments.get("title"));
     let from = jobs.hub.as_ref().and_then(|hub| hub.asking_session(&agent.name));
-    // a task started in a chain of messages between agents carries it on (agent_hops.rs): its own messages count too
     let turn = jobs.hub.as_ref().and_then(|hub| hub.turn_of(&agent.name, START_TASK)).map(|t| t.run_id);
-    let chain = crate::agent_hops::chain_of_turn(&agent.name, turn.as_deref());
-    let made = jobs.create_from(agent, &title, tk::head(&prompt, 8000), None, "asked", from.as_deref()).await;
-    if let (Some(chain), Ok(job)) = (chain, &made) {
-        if let Some(run_id) = job.get("run_id").and_then(Value::as_str) {
-            crate::agent_hops::follow(run_id, &chain);
-        }
-    }
+    // a task carries on the chain of its turn (agent_hops.rs): one of messages between agents, or the one of the task
+    // whose report this turn tells (a task started again from there shares that chain's limit); else one of its own
+    let chain = crate::agent_hops::link_for_task(&agent.name, turn.as_deref(), py::time_time());
+    let launch = Launch {
+        chain: Some(chain),
+        report_to: None,
+    };
+    let made = jobs.create_launched(agent, &title, tk::head(&prompt, 8000), None, "asked", from.as_deref(), launch).await;
     started(made, agent)
 }
 
@@ -1626,11 +1705,13 @@ impl Jobs {
     pub async fn hand_over(&self, agent: &AgentConfig, job_id: &str, ask: &Ask, main: &str) -> Option<crate::handback::Outcome> {
         let handback = self.handback.clone()?;
         let config = self.config.get();
-        let title = load(&config, job_id).map(|j| tk::str_or_empty(j.get("title"))).unwrap_or_default();
+        let job = load(&config, job_id);
+        let title = job.as_ref().map(|j| tk::str_or_empty(j.get("title"))).unwrap_or_default();
         let lang = crate::handback::language_of(&config, agent);
         let mut request =
             crate::handback::Request::new(agent, main, format!("handover-{job_id}-{}", py::token_hex(4)), &title, handover_note(&title, ask));
         request.fallback = handover_fallback(&lang, &title, ask);
+        request.chain = job.as_ref().and_then(chain_of);
         tracing::info!(agent = %agent.name, job = %job_id, site = %ask.site, "a task's request handed over to the main conversation");
         Some(crate::handback::deliver(&handback, &request).await)
     }
@@ -2190,6 +2271,45 @@ mod tests {
         let before = read("rapport-t0000000000ff.json");
         assert_eq!(repair_reports(&config), 0, "once");
         assert_eq!(read("rapport-t0000000000ff.json"), before, "a clean page is never made again");
+    }
+
+    fn a_task(id: &str, agent: &str, state: &str, extra: Value) -> Dict {
+        let mut job = json!({"id": id, "kind": "task", "agent": agent, "title": "T", "prompt": format!("Fais {id}."),
+                             "state": state, "budget_eur": 1.0, "prices": {"input": 1.0, "cached": 0.1, "output": 1.0},
+                             "tokens": {"input": 0, "output": 0, "cached": 0}});
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            job[k] = v;
+        }
+        job.as_object().cloned().unwrap()
+    }
+
+    /// Review of bridge-work-1-2 (29/11): the tasks agents start among themselves in one chain share one task's
+    /// limit (`chain_left`, at home too, without the month's credit); one still under way counts at its whole limit.
+    #[tokio::test]
+    async fn a_start_among_agents_shares_the_chains_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.jobs.limit_eur = 0.2; // 1 € at home (five times)
+        let link = crate::agent_hops::Link { key: "c1".into(), uid: "cuid1".into(), by_agents: true, ..Default::default() };
+        let theirs = |id: &str, state: &str, input: i64, by_agents: bool| {
+            let chain = crate::agent_hops::Link { by_agents, ..link.clone() }.to_value();
+            a_task(id, "coach", state, json!({"chain": chain, "tokens": {"input": input, "output": 0, "cached": 0}}))
+        };
+        save(&config, &theirs("t0000000000c1", "done", 300_000, true)).unwrap(); // 0.30 €
+        save(&config, &theirs("t0000000000c2", "running", 0, true)).unwrap(); // its whole limit, 1 €
+        save(&config, &theirs("t0000000000c3", "done", 900_000, false)).unwrap(); // the person's own: apart
+        assert!((chain_left(&config, "cuid1") - (1.0 - 0.30 - 1.0)).abs() < 1e-9);
+        let jobs = Arc::new(Jobs::new(SharedConfig::new(config.clone()), HermesClient::new(reqwest::Client::new()), None, None, None));
+        let agent = AgentConfig { name: "coach".into(), ..Default::default() };
+        let launch = Launch { chain: Some(link.clone()), ..Launch::default() };
+        let refused = jobs.create_launched(&agent, "Encore", "Prépare le plan encore.", None, "agent:quotidien", None, launch).await;
+        let why = refused.expect_err("the chain's limit").downcast_ref::<JobError>().map(|e| e.0.clone());
+        assert_eq!(why.as_deref(), Some(CHAIN_SPENT));
+        assert_eq!(tasks(&config).len(), 3, "no task file left behind");
+        // the running one ended having taken little: room again, what is left of the chain
+        save(&config, &theirs("t0000000000c2", "done", 100_000, true)).unwrap();
+        assert!((chain_left(&config, "cuid1") - 0.6).abs() < 1e-9);
     }
 
     #[test]
