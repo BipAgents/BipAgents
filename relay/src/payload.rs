@@ -231,7 +231,11 @@ pub fn scrub(payload: &Value, aud: Audience) -> Result<Value, &'static str> {
         out.insert("aps".into(), Value::Object(clean));
     }
     for (key, value) in object {
-        if key == "aps" || key == "aud" || !id_like_key(key) || (aud == Audience::Bridge && !BRIDGE_KEYS.contains(&key.as_str())) {
+        if key == "aps"
+            || key == "aud"
+            || !id_like_key(key)
+            || (aud == Audience::Bridge && !BRIDGE_KEYS.contains(&key.as_str()))
+        {
             continue;
         }
         if key == "enc" {
