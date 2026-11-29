@@ -1717,4 +1717,131 @@ mod tests {
         // Idempotent second run
         assert!(migrate_private_tools(&config).is_empty());
     }
+
+    #[test]
+    fn red_confirm_p1_private_tools_on_must_not_stay_active_when_agent_becomes_others_facing() {
+        let (_dir, mut config) = place();
+        config.cloud = false;
+        outlook_for(&mut config, &["gpt"]);
+        set_model(&config, "gpt", CODEX);
+        let gpt = config.agent(Some("gpt")).unwrap().clone();
+        guard_full_at(&config, &gpt, 1.0);
+        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
+        assert!(private_tools_on(&config, &gpt));
+
+        // Now gpt is shared with a relative (becomes others_facing): private_tools disappears from settings
+        // and PUT /v1/agents/gpt/private-tools returns 409, yet the stored private_tools entry must not stay active.
+        let data = PathBuf::from(config.data_dir());
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("households.json"), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
+        std::fs::write(data.join("agent-shares.json"), r#"{"shared": {"gpt": ["lea"]}}"#).unwrap();
+        assert!(crate::vault::others_facing(&config, "gpt"));
+        assert_eq!(private_tools_view(&config, &gpt), None);
+
+        let on = private_tools_on(&config, &gpt);
+        let restricted = outside_restricted(&config, &gpt).is_some();
+        let is_protected = protected(&config, &gpt);
+        let cards_guarded = kept_from_cards(&config, &gpt);
+        let outlook_ok = outlook_allowed(&config, &gpt);
+        assert!(
+            !on && restricted && is_protected && cards_guarded && !outlook_ok,
+            "others_facing outside-model agent kept private_tools active: private_tools_on={on}, outside_restricted={restricted}, protected={is_protected}, kept_from_cards={cards_guarded}, outlook_allowed={outlook_ok}"
+        );
+    }
+
+    #[test]
+    fn red_confirm_p2_migrate_private_tools_unreadable_connections_never_enables_private_tools() {
+        let (_dir, mut config) = place();
+        config.cloud = false;
+        config.outlook = crate::outlook::Settings { enabled: true };
+        set_model(&config, "gpt", CODEX);
+        let gpt = config.agent(Some("gpt")).unwrap().clone();
+        // Pre-1.2: shared memory, Carnet, links all back on, EXCEPT Outlook was NEVER re-enabled (not in outlook_ok),
+        // and connections.json.enc is sealed/unreadable at startup.
+        update(&config, |s| {
+            s.outside.insert(
+                "gpt".into(),
+                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] },
+            );
+        })
+        .unwrap();
+        let conn_dir = PathBuf::from(config.data_dir()).join("connections");
+        std::fs::create_dir_all(&conn_dir).unwrap();
+        std::fs::write(conn_dir.join("connections.json.enc"), "not-decryptable-yet").unwrap();
+
+        let _ = migrate_private_tools(&config);
+        assert!(
+            !private_tools_on(&config, &gpt) && !read(&config).private_tools_migrated,
+            "unreadable connections.json.enc caused Outlook::held=false and silently enabled private_tools={}, migrated={}",
+            private_tools_on(&config, &gpt),
+            read(&config).private_tools_migrated
+        );
+    }
+
+    #[test]
+    fn red_confirm_p3a_migrate_private_tools_never_overwrites_corrupted_shared_memory_file() {
+        let (_dir, mut config) = place();
+        config.cloud = false;
+        let file = path(&config);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let broken = "{corrupted-shared-memory-json";
+        std::fs::write(&file, broken).unwrap();
+
+        let _ = migrate_private_tools(&config);
+        let after = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            after, broken,
+            "migrate_private_tools overwrote corrupted agent_shared_memory.json with: {after}"
+        );
+    }
+
+    #[test]
+    fn red_confirm_p3b_migrate_private_tools_defers_when_agent_rules_unreadable() {
+        let (_dir, mut config) = place();
+        config.cloud = false;
+        set_model(&config, "gpt", CODEX);
+        update(&config, |s| {
+            s.outside.insert(
+                "gpt".into(),
+                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] },
+            );
+        })
+        .unwrap();
+        let rules_file = PathBuf::from(config.data_dir()).join(crate::rules::FILE);
+        std::fs::create_dir_all(rules_file.parent().unwrap()).unwrap();
+        std::fs::write(&rules_file, "{corrupted-rules").unwrap();
+        assert!(crate::rules::load(&config).closed);
+
+        let _ = migrate_private_tools(&config);
+        assert!(
+            !read(&config).private_tools_migrated && crate::notebook::enabled(&config, "gpt"),
+            "migrate_private_tools finalized migration and disabled Carnet on unreadable agent-rules.json: migrated={}, notebook={}",
+            read(&config).private_tools_migrated,
+            crate::notebook::enabled(&config, "gpt")
+        );
+    }
+
+    #[test]
+    fn red_confirm_p4_apply_private_tools_on_is_atomic_when_rules_unreadable() {
+        let (_dir, mut config) = place();
+        config.cloud = false;
+        set_model(&config, "gpt", CODEX);
+        let gpt = config.agent(Some("gpt")).unwrap().clone();
+        crate::health::set_enabled(&config, "gpt", true).unwrap();
+        crate::health::set_categories(&config, "gpt", &["activity"]).unwrap();
+        guard_full_at(&config, &gpt, 1.0);
+        assert!(!crate::notebook::enabled(&config, "gpt") && !crate::health::enabled(&config, "gpt"));
+
+        let rules_file = PathBuf::from(config.data_dir()).join(crate::rules::FILE);
+        std::fs::write(&rules_file, "{corrupted-rules").unwrap();
+        let res = apply_private_tools(&config, &gpt, true, 2.0);
+        assert!(res.is_err(), "expected Err when agent-rules.json is unreadable");
+        assert!(
+            !crate::notebook::enabled(&config, "gpt") && !crate::health::enabled(&config, "gpt"),
+            "failed apply_private_tools(on=true) leaked Carnet={} and Health={} ON while private_tools_on={}",
+            crate::notebook::enabled(&config, "gpt"),
+            crate::health::enabled(&config, "gpt"),
+            private_tools_on(&config, &gpt)
+        );
+    }
 }

@@ -1651,3 +1651,51 @@ async fn red_review_private_tools_toggle_and_migration() {
     assert!(cloud_app.get("/v1/agents/gpt/settings", &h).await.json().get("private_tools").is_none());
     assert_eq!(cloud_app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 404);
 }
+
+#[tokio::test]
+async fn red_confirm_p5_cloud_and_off_private_tools_not_bypassed_by_outlook_ok_or_isolated() {
+    let (hub, _) = fake_gateway().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = false;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = hub.clone();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    config.outlook = bipbridge::outlook::Settings { enabled: true };
+    let mut agent = config.agents["wellness"].clone();
+    agent.name = "gpt".into();
+    agent.display_name = "gpt".into();
+    agent.hermes_url = format!("{hub}/p/gpt");
+    config.agents.insert("gpt".into(), agent.clone());
+    let folder = profiles(dir.path()).join("gpt");
+    std::fs::create_dir_all(folder.join("memories")).unwrap();
+    hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
+    std::fs::write(folder.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
+    bipbridge::agent_shared_memory::guard_full_at(&config, &agent, 1.0);
+    let link = bipbridge::drives::Link {
+        state: "connected".into(),
+        agents: vec!["wellness".into()],
+        tokens: bipbridge::connections::Tokens { scope: Some(bipbridge::outlook::SCOPES.into()), ..Default::default() },
+        ..Default::default()
+    };
+    let stored = bipbridge::connections::Stored {
+        outlook: Some(bipbridge::outlook::Account { link, parts: Default::default(), id: 1 }),
+        ..Default::default()
+    };
+    bipbridge::connections::store_of(&config).write(&stored).unwrap();
+
+    let mut cloud_cfg = config.clone();
+    cloud_cfg.cloud = true;
+    let cloud_app = TestApp::new(cloud_cfg.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    let resp = cloud_app
+        .send_json("PUT", "/v1/tools/outlook:1/access", &h, &json!({"for": "limited", "agents": ["gpt"]}))
+        .await;
+    assert!(
+        !bipbridge::outlook::mail_for(&cloud_cfg, "gpt"),
+        "cloud outside-model agent got Outlook via PUT /v1/tools/outlook:1/access (status={}): outlook_allowed={}",
+        resp.status,
+        bipbridge::agent_shared_memory::outlook_allowed(&cloud_cfg, &agent)
+    );
+}
