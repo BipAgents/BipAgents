@@ -109,6 +109,16 @@ def test_the_phones_copies_go_with_the_last_agent_deleted(bridges, fakes):
                       headers=AUTH).json() == {"items": 1}
     assert bridge.put("/v1/contacts", json={"contacts": [{"id": "c1", "name": "Hélène Martin"}]},
                       headers=AUTH).json() == {"contacts": 1}
+    # « Peut modifier » for every agent at once (1.2: PUT /v1/{source}/rights/all, tool_access.rs)
+    off = bridge.put("/v1/calendar/rights/all", json={"write": False}, headers=AUTH)
+    assert off.status_code == 200 and off.json() == {"write": False, "agents": ["coach"]}, off.text
+    assert bridge.get("/v1/calendar", headers=AUTH).json()["rights"]["coach"]["write"] is False
+    assert bridge.put("/v1/calendar/rights/all", json={"write": True}, headers=AUTH).json()["agents"] == ["coach"]
+    # « Limiter » chosen for a tool not connected yet is kept; a key no tool has, never
+    assert bridge.put("/v1/tools/mail:0123456789ab/access", json={"for": "limited", "agents": ["coach"]},
+                      headers=AUTH).status_code == 200
+    assert bridge.put("/v1/tools/nope/access", json={"for": "limited", "agents": []}, headers=AUTH).status_code == 404
+    assert bridge.put("/v1/tools/mail:0123456789ab/access", json={"for": "all"}, headers=AUTH).status_code == 404
     assert bridge.delete("/v1/agents/coach", headers=AUTH).status_code == 204
     calendar = bridge.get("/v1/calendar", headers=AUTH).json()
     assert calendar["agents"] == [] and calendar["events"] == 0 and calendar["calendars"] == 0

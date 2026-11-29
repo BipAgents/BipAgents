@@ -968,6 +968,15 @@ async fn set_scope(State(state): State<AppState>, Json(body): Json<Scope>) -> Ap
 
 /// The agents allowed now, under the file's lock (tool_access.rs: « pour tous », « Limiter »). The tools follow at
 /// the caller's.
+/// « Peut modifier » for every agent (phone_rights.rs `set_all`): the agents whose right to change changed.
+pub(crate) fn set_write_all(config: &Config, on: bool) -> std::io::Result<Vec<String>> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = read(config);
+    let changed = crate::phone_rights::set_all(&mut data, on);
+    write(config, &data)?;
+    Ok(changed)
+}
+
 pub(crate) fn set_agents_locked(config: &Config, names: &[String]) -> std::io::Result<()> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut data = read(config);

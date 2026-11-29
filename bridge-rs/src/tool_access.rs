@@ -30,6 +30,12 @@
 //!     GET /v1/tools/access          {tools: [{tool, kind, for: "all"|"limited", agents}], for_all: [agent],
 //!                                    never: [{id, why}]}   (`agents`: who has it now, for « all » too)
 //!     PUT /v1/tools/{tool}/access   {for: "all"} | {for: "limited", agents: [...]}   → the same listing
+//!     PUT /v1/{calendar,contacts,reminders}/rights/all   {write: bool}  → {write, agents}   (« Peut modifier »,
+//!                                    phone_rights.rs `set_all`)
+//!
+//! `limited` is taken for a tool not connected yet too (a mailbox, Obsidian, being set up: the apps choose its agents
+//! before it is there), so it never starts « pour tous ». A list « limitée » never keeps an agent other people talk
+//! to (the family's, a project's, a shared one: vault::others_facing_agents), here or another household's.
 //!
 //! `tool`: `calendar`, `contacts`, `reminders` (the phone's), `mail:<account>`, `google_calendar`,
 //! `drive:<drive>:<folder>`, `notion`, `finary`, `outlook:<account>`, `obsidian` (percent-encoded in the path).
@@ -248,6 +254,24 @@ pub fn never_why(config: &Config, agent: &AgentConfig) -> Option<&'static str> {
     None
 }
 
+/// Whether `agent` is one no connected tool reaches, even « limité »: another household's (`x__household`), the
+/// family's, a project's, one shared with a relative or that another household writes to.
+fn faces_others(config: &Config, agent: &str) -> bool {
+    agent.contains(crate::households::SEPARATOR)
+        || config
+            .agent(Some(agent))
+            .and_then(|a| never_why(config, a))
+            .is_some_and(|why| matches!(why, "family" | "project" | "others_facing"))
+}
+
+/// A key a tool would have once connected (`connected`), for a `limited` chosen before it is.
+fn a_tool_key(key: &str) -> bool {
+    let id = |rest: &str| !rest.is_empty() && rest.len() <= 300 && !rest.contains('/');
+    matches!(key, "calendar" | "contacts" | "reminders" | "google_calendar" | "obsidian")
+        || crate::connections::service(key).is_some()
+        || ["mail:", "outlook:", "drive:"].iter().any(|p| key.strip_prefix(p).is_some_and(id))
+}
+
 /// Whether `agent` takes the tools « pour tous » (module doc).
 pub fn takes_all(config: &Config, agent: &AgentConfig) -> bool {
     never_why(config, agent).is_none()
@@ -425,13 +449,9 @@ pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
     let mut done = Vec::new();
     for tool in &tools {
         let wanted = all_for(config, tool, &every);
-        // its list, but never the family's agent, here or another household's (it has only the socle)
-        let theirs: Vec<String> = tool
-            .agents
-            .iter()
-            .filter(|a| !a.contains(crate::households::SEPARATOR) && !crate::family_agent::is_family(config, a))
-            .cloned()
-            .collect();
+        // its list, but never an agent other people talk to (the family's, which has only the socle, a project's, a
+        // shared one), here or another household's
+        let theirs: Vec<String> = tool.agents.iter().filter(|a| !faces_others(config, a)).cloned().collect();
         if !stored.migrated && !seen.contains(&tool.key) && theirs != wanted {
             // 1.1's list, not every agent that takes it: the person's choice, kept (« limité »)
             limited.insert(tool.key.clone());
@@ -496,11 +516,14 @@ async fn get_listing(State(state): State<AppState>) -> ApiResult<Response> {
 /// « Pour tous » again, or « Limiter » to these agents (the connector's own checks apply).
 async fn put_access(State(state): State<AppState>, UrlPath(key): UrlPath<String>, JsonObject(body): JsonObject) -> ApiResult<Response> {
     let config = state.config();
-    if !connected(&config).iter().any(|t| t.key == key) {
+    let known = connected(&config).iter().any(|t| t.key == key);
+    let is_for = body.get("for").and_then(Value::as_str);
+    // a tool not connected yet: only « limité » is kept for it (it is never « pour tous » first, then limited)
+    if !known && !(is_for == Some("limited") && a_tool_key(&key)) {
         return Err(HttpError::new(404, "no such tool connected"));
     }
     let run = crate::agents_admin::default_run();
-    match (body.get("for").and_then(Value::as_str), body.get("agents")) {
+    match (is_for, body.get("agents")) {
         (Some("all"), _) => {
             change(&config, |s| {
                 s.limited.remove(&key);
@@ -513,26 +536,69 @@ async fn put_access(State(state): State<AppState>, UrlPath(key): UrlPath<String>
             if agents.iter().any(|a| config.agent(Some(a)).is_none()) {
                 return Err(HttpError::new(400, "unknown agent"));
             }
-            // never the family's agent, whatever the person ticks: it has only the socle (Alex 28/11)
+            // never the family's agent, whatever the person ticks: it has only the socle (Alex 28/11); nor a project
+            // agent or a shared one (« Jamais pour les agents qui parlent à d'autres personnes »)
             if agents.iter().any(|a| crate::family_agent::is_family(&config, a)) {
                 return Err(HttpError::new(400, "the family's agent has only the socle"));
+            }
+            if agents.iter().any(|a| faces_others(&config, a)) {
+                return Err(HttpError::new(400, "never an agent other people talk to"));
             }
             let _one = SYNC.lock().await;
             change(&config, |s| {
                 s.limited.insert(key.clone());
-                s.seen.insert(key.clone());
+                if known {
+                    s.seen.insert(key.clone());
+                }
             })
             .map_err(anyhow::Error::from)?;
-            set_agents(&config, &key, &agents, &run).await.map_err(|e| HttpError::new(400, e.to_string()))?;
+            if known {
+                set_agents(&config, &key, &agents, &run).await.map_err(|e| HttpError::new(400, e.to_string()))?;
+            }
         }
         _ => return Err(HttpError::new(400, "for: \"all\", or for: \"limited\" with agents: [...]")),
     }
     Ok(web::ok(listing(&config)))
 }
 
+/// « Peut modifier » of a share of the phone for every agent (phone_rights.rs `set_all`); the agents whose right
+/// changed get their tools again.
+async fn rights_all(state: AppState, source: &'static str, body: crate::phone_rights::RightsAll) -> ApiResult<Response> {
+    let config = state.config();
+    let (c, on) = (config.clone(), body.write);
+    let changed = tokio::task::spawn_blocking(move || match source {
+        "calendar" => crate::calendar::set_write_all(&c, on),
+        "contacts" => crate::contacts::set_write_all(&c, on),
+        _ => crate::reminders::set_write_all(&c, on),
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(anyhow::Error::from)?;
+    let run = crate::agents_admin::default_run();
+    tools_changed(&config, &changed, &run).await;
+    Ok(web::ok(json!({"write": on, "agents": changed})))
+}
+
+async fn calendar_rights_all(State(state): State<AppState>, web::Json(body): web::Json<crate::phone_rights::RightsAll>) -> ApiResult<Response> {
+    rights_all(state, "calendar", body).await
+}
+
+async fn contacts_rights_all(State(state): State<AppState>, web::Json(body): web::Json<crate::phone_rights::RightsAll>) -> ApiResult<Response> {
+    rights_all(state, "contacts", body).await
+}
+
+async fn reminders_rights_all(State(state): State<AppState>, web::Json(body): web::Json<crate::phone_rights::RightsAll>) -> ApiResult<Response> {
+    rights_all(state, "reminders", body).await
+}
+
 /// Mounted under /v1 with the bridge key.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/tools/access", get(get_listing)).route("/tools/{tool}/access", put(put_access))
+    Router::new()
+        .route("/tools/access", get(get_listing))
+        .route("/tools/{tool}/access", put(put_access))
+        .route("/calendar/rights/all", put(calendar_rights_all))
+        .route("/contacts/rights/all", put(contacts_rights_all))
+        .route("/reminders/rights/all", put(reminders_rights_all))
 }
 
 #[cfg(test)]
@@ -681,6 +747,29 @@ mod tests {
         }
     }
 
+    /// apps-tools-fix-1-2.md points 2-3: « Limiter » chosen while a tool is being set up (a mailbox, Obsidian) is
+    /// kept, and the tool never starts « pour tous » once it is there; a key no tool would have is never kept.
+    #[tokio::test]
+    async fn a_tool_limited_before_it_is_connected_starts_limited() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let (run, _) = recorder();
+        sync(&config, &run).await;
+        assert!(a_tool_key("reminders") && a_tool_key("mail:0123") && a_tool_key("drive:google:abc") && a_tool_key("notion"));
+        assert!(!a_tool_key("nope") && !a_tool_key("mail:") && !a_tool_key("mail:a/b") && !a_tool_key("health"));
+        // what `PUT /v1/tools/reminders/access {for: limited}` keeps for a tool not there yet
+        change(&config, |s| {
+            s.limited.insert("reminders".into());
+        })
+        .unwrap();
+        sync(&config, &run).await;
+        assert!(load(&config).limited.contains("reminders"), "kept until the tool is there");
+        crate::reminders::set_agents_locked(&config, &["vie".into()]).unwrap();
+        sync(&config, &run).await;
+        assert_eq!(agents_of(&config, "reminders"), ["vie"], "never « pour tous » first");
+        assert!(load(&config).limited.contains("reminders") && load(&config).seen.contains("reminders"));
+    }
+
     /// Obligatory (1.2, coordinator 29/11): the family's agent has only the socle (Alex 28/11). A member's calendar,
     /// contacts or reminders it was given before (a list the person limited, another household's family agent
     /// `<agent>__<household>` too) are taken from it at the migration, and what members' bridges said they allowed it
@@ -690,8 +779,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_in(dir.path());
         agent(&mut config, "famille");
+        agent(&mut config, "projet");
         data(&config, "family-agent.json", r#"{"agent": "famille", "calendars": {"famille": {"lea": {"read": true, "write": true}}}}"#);
-        crate::calendar::set_agents_locked(&config, &["famille".into(), "vie".into(), "maison__lea".into()]).unwrap();
+        data(&config, "project-agents.json", r#"{"projects": {"projet": {"name": "Lisbonne", "ends": 1.0e10, "archived": null}}}"#);
+        // (a project agent too: never an agent other people talk to, apps-tools-fix-1-2.md point 5)
+        crate::calendar::set_agents_locked(&config, &["famille".into(), "projet".into(), "vie".into(), "maison__lea".into()]).unwrap();
         crate::contacts::set_agents_locked(&config, &["famille".into(), "budget".into()]).unwrap();
         crate::reminders::set_agents_locked(&config, &["famille".into(), "budget".into(), "vie".into()]).unwrap();
         let (run, _) = recorder();

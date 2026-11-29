@@ -15,6 +15,8 @@
 //! App routes (the bridge key), one per share:
 //!
 //!     PUT /v1/{reminders,calendar,contacts}/rights   {agent, rights: {right: bool}}  → {agent, rights}
+//!     PUT /v1/{reminders,calendar,contacts}/rights/all   {write: bool}  → {write, agents}   (1.2: one « Peut modifier »
+//!         per tool, for every agent, the ones made later too: `rights_all`, over each agent's own choice)
 //!
 //! and its status (`GET /v1/reminders`…) gives `rights` for the agents allowed and those with a choice kept.
 //!
@@ -41,10 +43,64 @@ pub const EMAILS: &str = "emails";
 pub const BIRTHDAYS: &str = "birthdays";
 pub const ADDRESSES: &str = "addresses";
 
-/// `agent`'s rights among `keys` in a share's file: each one given unless the person took it back.
+/// `agent`'s rights among `keys` in a share's file: each one given unless the person took it back (for every agent,
+/// `rights_all`, or for this one).
 pub fn of(data: &Dict, agent: &str, keys: &[&'static str]) -> BTreeMap<&'static str, bool> {
     let kept = data.get("rights").and_then(|r| r.get(agent));
-    keys.iter().map(|k| (*k, kept.and_then(|r| r.get(*k)).and_then(Value::as_bool).unwrap_or(true))).collect()
+    let all = data.get(ALL);
+    keys.iter()
+        .map(|k| {
+            let chosen = all.and_then(|a| a.get(*k)).and_then(Value::as_bool);
+            (*k, chosen.or_else(|| kept.and_then(|r| r.get(*k)).and_then(Value::as_bool)).unwrap_or(true))
+        })
+        .collect()
+}
+
+/// Where a share's file keeps the rights chosen for every agent (`set_all`).
+pub const ALL: &str = "rights_all";
+
+/// « Peut modifier » for every agent of a share, the ones given it later too (1.2, inventaire l.34): `rights_all`
+/// `{write}`, each agent's own write choice dropped; off, every agent's requests still waiting are cancelled. The
+/// agents whose right to change changed.
+pub fn set_all(data: &mut Dict, write: bool) -> Vec<String> {
+    let mut names = allowed_agents(data);
+    if let Some(Value::Object(kept)) = data.get("rights") {
+        names.extend(kept.keys().filter(|k| !names.contains(k)).cloned().collect::<Vec<_>>());
+    }
+    let before: Vec<(String, bool)> = names.iter().map(|n| (n.clone(), allows(data, n, WRITE))).collect();
+    let mut all = match data.remove(ALL) {
+        Some(Value::Object(map)) => map,
+        _ => Dict::new(),
+    };
+    all.insert(WRITE.into(), json!(write));
+    data.insert(ALL.into(), Value::Object(all));
+    if let Some(Value::Object(kept)) = data.get_mut("rights") {
+        for rights in kept.values_mut() {
+            if let Some(map) = rights.as_object_mut() {
+                map.remove(WRITE);
+            }
+        }
+    }
+    let mut changed = Vec::new();
+    for (name, had) in before {
+        if had != write {
+            if !write {
+                cancel_requests(data, &name);
+            }
+            changed.push(name);
+        }
+    }
+    changed
+}
+
+/// `PUT /v1/…/rights/all`'s body.
+#[derive(Debug, Deserialize)]
+pub struct RightsAll {
+    pub write: bool,
+}
+
+impl Validate for RightsAll {
+    fn validate(&self, _errors: &mut Vec<FieldError>) {}
 }
 
 /// Whether `agent` has `key`.
@@ -153,6 +209,29 @@ pub fn refused(what: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// 1.2 (inventaire l.34): one « Peut modifier » per tool, every agent's, the ones given the tool later too; off,
+    /// the requests waiting are cancelled; each agent's other rights stay.
+    #[test]
+    fn one_switch_to_change_for_every_agent() {
+        let mut data: Dict = serde_json::from_value(json!({"agents": ["vie", "budget"],
+            "rights": {"vie": {"read": false, "write": true}},
+            "queue": [{"agent": "budget", "state": "pending"}, {"agent": "vie", "state": "done"}]})).unwrap();
+        let mut changed = set_all(&mut data, false);
+        changed.sort();
+        assert_eq!(changed, ["budget", "vie"]);
+        assert!(!allows(&data, "vie", WRITE) && !allows(&data, "budget", WRITE) && !allows(&data, "jardin", WRITE));
+        assert!(!allows(&data, "vie", READ), "its other choices kept");
+        assert_eq!(data["queue"][0]["state"], json!("cancelled"));
+        assert_eq!(data["queue"][1]["state"], json!("done"));
+        // one agent's own choice no longer opens it again
+        let _ = set(&mut data, "vie", &CALENDAR, &[("write".to_string(), true)].into_iter().collect());
+        assert!(!allows(&data, "vie", WRITE));
+        let mut changed = set_all(&mut data, true);
+        changed.sort();
+        assert_eq!(changed, ["budget", "vie"]);
+        assert!(allows(&data, "jardin", WRITE) && allows(&data, "vie", WRITE));
+    }
     use super::*;
 
     fn data(value: Value) -> Dict {
