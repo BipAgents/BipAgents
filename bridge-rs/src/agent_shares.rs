@@ -1000,6 +1000,12 @@ fn crossing_fields(kind: &str, data: &Map<String, Value>) -> Map<String, Value> 
     out.retain(|k, _| {
         FIELDS.contains(&k.as_str()) || (k == "answer" && kind == crate::hermes_prompts::CLARIFY_SETTLED)
     });
+    if kind == "approval.request" {
+        if let Some(Value::Array(c)) = out.get("choices") {
+            let filtered = crate::runs::offered_choices(c);
+            out.insert("choices".into(), Value::Array(filtered));
+        }
+    }
     out
 }
 
@@ -1206,10 +1212,15 @@ async fn served_approval(
     let (household, agent) = talking_agent(&state, &headers, &agent)?;
     let body = body_json(&body)?;
     let run_id = tk::str_or_empty(body.get("run_id"));
-    let (kind, value) = match body.get("answer").and_then(Value::as_str) {
+    let (kind, mut value) = match body.get("answer").and_then(Value::as_str) {
         Some(answer) => ("clarify", answer.trim().to_string()),
         None => ("approval", tk::str_or_empty(body.get("choice")).trim().to_lowercase()),
     };
+    // 1.2 (Alex 29/11): never forward « always » or « session » to Hermes on the owner bridge (defense against older
+    // member apps/bridges or direct calls)
+    if kind == "approval" && (value == "session" || value == "always") {
+        value = "once".into();
+    }
     let request_id = Some(tk::str_or_empty(body.get("request_id"))).filter(|r| !r.is_empty());
     let config = state.config();
     if let Some(fix) = run_id.strip_prefix(crate::task_frame::RUN_PREFIX) {
@@ -1853,6 +1864,11 @@ pub async fn approve_mine(
     if read_only(&state.config(), id) {
         return Err(read_only_refused(&state.config()));
     }
+    let choice = if answer.is_none() && matches!(choice.trim().to_ascii_lowercase().as_str(), "session" | "always") {
+        "once"
+    } else {
+        choice
+    };
     let mut body = json!({"run_id": run_id, "choice": choice, "request_id": request_id});
     if let Some(answer) = answer {
         body["answer"] = json!(answer);

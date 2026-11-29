@@ -238,6 +238,14 @@ pub fn thread_shares(config: &Config, agent: &str) -> Vec<Value> {
         .collect()
 }
 
+/// Whether `agent` has any live read-only share (a whole thread or a single conversation).
+pub fn has_live_share(config: &Config, agent: &str) -> bool {
+    let at = now();
+    shares_of(config)
+        .values()
+        .any(|v| s(v, "agent") == agent && v["ends"].as_f64().unwrap_or(0.0) > at)
+}
+
 /// The share of this agent's thread kept here, if any.
 pub fn thread_share(config: &Config, agent: &str) -> Option<Value> {
     shares_of(config).into_values().find(|v| s(v, "agent") == agent && is_thread(v))

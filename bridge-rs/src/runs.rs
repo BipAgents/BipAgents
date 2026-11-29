@@ -4049,16 +4049,25 @@ touche « Démarrer » pour reprendre."
         SSEEvent::new(event.r#type, data, raw)
     }
 
-    /// A Hermes approval as the apps get it (1.2, Alex 29/11): never a « Toujours » answer, whatever said it
-    /// (`bip_always`, `bip_always_kind` taken off), so an older app's « Toujours » can't make one; the « Toujours »
-    /// given before still apply (approval_level.rs `auto_for`).
+    /// A Hermes approval as the apps get it (1.2, Alex 29/11): never a « Toujours » or « Oui, pour cette conversation »
+    /// answer, whatever said it (`bip_always`, `bip_always_kind` taken off and `choices` filtered through
+    /// `offered_choices`), so neither the SSE stream, the backlog nor `crossing_fields` ever offer `always`/`session`;
+    /// the « Toujours » given before still apply (approval_level.rs `auto_for`).
     fn without_always(event: SSEEvent) -> SSEEvent {
-        if !event.data.contains_key("bip_always") && !event.data.contains_key("bip_always_kind") {
+        let has_always_meta = event.data.contains_key("bip_always") || event.data.contains_key("bip_always_kind");
+        let filtered_choices = event.data.get("choices").and_then(Value::as_array).and_then(|c| {
+            let kept = offered_choices(c);
+            (&kept != c).then_some(kept)
+        });
+        if !has_always_meta && filtered_choices.is_none() {
             return event;
         }
         let mut data = event.data;
         data.remove("bip_always");
         data.remove("bip_always_kind");
+        if let Some(choices) = filtered_choices {
+            data.insert("choices".into(), Value::Array(choices));
+        }
         let raw = crate::py::Dumps::new().unicode().dumps(&Value::Object(data.clone()));
         SSEEvent::new(event.r#type, data, raw)
     }
@@ -4317,7 +4326,7 @@ pub fn wrapped_names(data: &serde_json::Map<String, Value>) -> Vec<String> {
 pub fn offered_choices(given: &[Value]) -> Vec<Value> {
     let kept: Vec<Value> = given
         .iter()
-        .filter(|c| !matches!(c.as_str().map(str::trim), Some("session") | Some("always")))
+        .filter(|c| !matches!(c.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("session") | Some("always")))
         .cloned()
         .collect();
     if kept.is_empty() {

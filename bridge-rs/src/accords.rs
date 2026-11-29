@@ -69,9 +69,9 @@ async fn get_listing(State(state): State<AppState>) -> ApiResult<Response> {
 /// « Toujours » gone (asked each time again, or as the person's level says).
 async fn remove(State(state): State<AppState>, UrlPath((kind, agent, id)): UrlPath<(String, String, String)>) -> ApiResult<Response> {
     let config = state.config();
-    if config.agent(Some(&agent)).is_none() {
+    let Some(agent) = config.agent(Some(&agent)).map(|a| a.name.clone()) else {
         return Err(HttpError::not_found());
-    }
+    };
     let done = match kind.as_str() {
         "site" => crate::sandbox_sites::remove(&config, &agent, &id).map_err(anyhow::Error::from)?,
         "refused" => crate::sandbox_sites::unrefuse(&config, &agent, &id).map_err(anyhow::Error::from)?,

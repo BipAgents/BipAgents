@@ -579,8 +579,12 @@ pub fn set_kept(config: &Config, agent: &str, page: &str, by: Option<&str>) -> a
     }
     match by {
         Some(by) => {
+            let already_person = meta.get("kept").map(py::truthy).unwrap_or(false)
+                && meta.get("kept_by").and_then(Value::as_str) == Some("person");
             meta.insert("kept".into(), json!(true));
-            meta.insert("kept_by".into(), json!(by));
+            if !(by == "agent" && already_person) {
+                meta.insert("kept_by".into(), json!(by));
+            }
         }
         None => {
             meta.remove("kept");
@@ -608,7 +612,7 @@ pub fn stays(config: &Config, agent: &str, page: &str, meta: &Dict) -> Option<&'
     }
     if meta.get("group").map(py::truthy).unwrap_or(false)
         || crate::vault::others_facing(config, agent)
-        || !crate::read_shares::thread_shares(config, agent).is_empty()
+        || crate::read_shares::has_live_share(config, agent)
     {
         return Some("shared");
     }
@@ -618,6 +622,7 @@ pub fn stays(config: &Config, agent: &str, page: &str, meta: &Dict) -> Option<&'
     let named = |text: &str| text.contains(page) || text.contains(&media_path(agent, page));
     if crate::page_store::written_by_agent(config, agent, page)
         || crate::routines::load(config).routines.iter().any(|r| r.agent == agent && named(&r.prompt))
+        || crate::triggers::load(config).triggers.iter().any(|t| t.agent == agent && named(&t.prompt))
     {
         return Some("live");
     }

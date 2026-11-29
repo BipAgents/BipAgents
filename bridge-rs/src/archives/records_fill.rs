@@ -1669,7 +1669,15 @@ pub async fn work(config: Arc<Config>, job_id: String, tell: Tell) {
         state = %state, sent = tally.sent, eur = tally.eur, added = Tally::total(&tally.added), "records pass");
     if state == "done" {
         let path = store_path(&config, &archive);
-        let _ = tokio::task::spawn_blocking(move || Store::open(&path).map(|s| s.set_meta("nightly", "1"))).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            Store::open(&path).map(|s| {
+                // Preserve an explicit `"0"` chosen before 1.2 (never re-enable nightly after a manual pass).
+                if s.meta("nightly").as_deref() != Some("0") {
+                    let _ = s.set_meta("nightly", "1");
+                }
+            })
+        })
+        .await;
     }
     let Some(job) = crate::jobs::load(&config, &job_id) else { return };
     if let Some(tell) = tell {

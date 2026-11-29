@@ -1573,7 +1573,10 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
     if config.agent(Some(&body.agent)).is_none() && crate::agent_shares::is_shared_with_me(&config, &body.agent) {
         // an agent a relative shares with this person: her answer goes to their bridge (agent_shares.rs)
         let run_id = check_run_id(&body.run_id)?;
-        let choice = body.choice.trim().to_lowercase();
+        let mut choice = body.choice.trim().to_lowercase();
+        if body.answer.is_none() && (choice == "session" || choice == "always") {
+            choice = "once".into();
+        }
         let (answer, request) = (body.answer.as_deref(), body.request_id.as_deref());
         return crate::agent_shares::approve_mine(&state, &body.agent, &run_id, &choice, answer, request).await;
     }
