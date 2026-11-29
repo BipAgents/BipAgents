@@ -560,7 +560,13 @@ fn place_key(config: &Config) -> Option<[u8; 32]> {
     }
     let decode = |text: &str| hex::decode(text.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
     let key = match std::fs::read_to_string(&file) {
-        Ok(text) => decode(&text),
+        Ok(text) => match decode(&text) {
+            Some(key) => Some(key),
+            None => {
+                tracing::warn!(target: "bipbridge::offers", "offers' key is not a valid key");
+                None
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let mut key = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut key);
@@ -620,8 +626,35 @@ pub enum Doubt {
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
+/// When a file put aside could not be replaced on disk (e.g. full disk), remember `lost` in memory by file path so
+/// subsequent reads never fall back to an empty store without `lost` (review R-A2).
+static LOST: Mutex<Option<std::collections::HashMap<PathBuf, f64>>> = Mutex::new(None);
 /// offers.json could not be read: said once in the log, until it is read again (review R-A).
 static UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Refusal when the store can neither be read nor saved (review R-A, R-A2).
+const CANT_KEEP: &str = "Not done: the app can't keep offers right now. Don't offer it, and don't say it.";
+
+fn lost_in_memory(file: &std::path::Path) -> f64 {
+    LOST.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(file).copied())
+        .unwrap_or(0.0)
+}
+
+fn note_lost(file: PathBuf, at: f64) {
+    let mut map = LOST.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.get_or_insert_with(Default::default).entry(file).or_insert(0.0);
+    *entry = entry.max(at);
+}
+
+fn clear_lost(file: &std::path::Path, saved: f64) {
+    let mut map = LOST.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = map.as_mut() else { return };
+    if map.get(file).is_some_and(|&at| saved >= at) {
+        map.remove(file);
+    }
+}
 /// The « Oui »'s works this bridge runs now (`stale`).
 static RUNNING: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
 /// The Hermes runs of the « Oui »'s turns going on (`agent/run_id`): what they ask while nobody follows them is pushed
@@ -655,11 +688,15 @@ fn path(config: &Config) -> PathBuf {
 /// The store as it can be read now. Not read (`Read::Failed`), or not the store and not put aside yet (its next
 /// `change` does it): empty, in doubt, so nothing nobody asked for is made (review R-A).
 pub fn load(config: &Config) -> Store {
-    let store = match read(config) {
+    let mut store = match read(config) {
         Read::Kept(store) => *store,
         Read::None => Store::default(),
         Read::NotJson | Read::Failed => Store { doubt: Doubt::Unread, ..Store::default() },
     };
+    let remembered = lost_in_memory(&path(config));
+    if remembered > store.lost {
+        store.lost = remembered;
+    }
     keyed(config, store)
 }
 
@@ -721,7 +758,7 @@ fn parse(text: &str, now: f64) -> Option<Store> {
     }
     fn each<T: serde::de::DeserializeOwned>(kept: &Value, key: &str) -> (Vec<T>, bool) {
         let (items, lost) = match kept.get(key) {
-            None | Some(Value::Null) => (Vec::new(), false),
+            None => (Vec::new(), false),
             Some(Value::Array(items)) => (items.clone(), false),
             Some(_) => (Vec::new(), true),
         };
@@ -752,9 +789,18 @@ fn parse(text: &str, now: f64) -> Option<Store> {
 /// is not the store is neither put aside nor written over (in doubt: nothing nobody asked for while it lasts).
 const ASIDE_MAX: usize = 20;
 
+enum Aside {
+    /// Hard-linked beside offers.json (offers.json stays in place until `write_atomic_with` atomically replaces it).
+    Linked(PathBuf),
+    /// Renamed away on a filesystem without hard links.
+    Renamed(PathBuf),
+}
+
 /// A file that is not the store put aside under a name of its own, never over one put aside before (review R-F: a
-/// second broken file wrote over the first). None: not put aside (it stays, never written over).
-fn put_aside(config: &Config) -> Option<PathBuf> {
+/// second broken file wrote over the first). None: not put aside (it stays, never written over). When a hard link
+/// succeeds, `offers.json` is kept on disk until `write_atomic_with` renames the fresh store over it so a failed write
+/// (e.g. full disk) never leaves `offers.json` missing (`Read::None`, review R-A2).
+fn put_aside(config: &Config) -> Option<Aside> {
     let file = path(config);
     for n in 1..=ASIDE_MAX {
         let aside = match n {
@@ -762,26 +808,19 @@ fn put_aside(config: &Config) -> Option<PathBuf> {
             n => file.with_extension(format!("json.unreadable.{n}")),
         };
         // a hard link fails when its name is taken: never over another one
-        let moved = match std::fs::hard_link(&file, &aside) {
-            Ok(()) => std::fs::remove_file(&file).inspect_err(|_| {
-                let _ = std::fs::remove_file(&aside);
-            }),
+        match std::fs::hard_link(&file, &aside) {
+            Ok(()) => return Some(Aside::Linked(aside)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) if aside.exists() => continue,
             // a disk without hard links: renamed, its name free (under the store's lock)
-            Err(_) if !aside.exists() => std::fs::rename(&file, &aside),
-            Err(e) => Err(e),
-        };
-        return match moved {
-            Ok(()) => {
-                tracing::warn!(target: "bipbridge::offers", file = %aside.display(),
-                               "offers.json not the store: put aside; nothing nobody asked for more today");
-                Some(aside)
-            }
-            Err(e) => {
-                tracing::warn!(target: "bipbridge::offers", error = %e, "offers.json not the store, not put aside");
-                None
-            }
-        };
+            Err(_) => match std::fs::rename(&file, &aside) {
+                Ok(()) => return Some(Aside::Renamed(aside)),
+                Err(e) => {
+                    tracing::warn!(target: "bipbridge::offers", error = %e, "offers.json not the store, not put aside");
+                    return None;
+                }
+            },
+        }
     }
     tracing::warn!(target: "bipbridge::offers", "offers.json not the store, not put aside: {ASIDE_MAX} are already");
     None
@@ -790,23 +829,33 @@ fn put_aside(config: &Config) -> Option<PathBuf> {
 /// Read, change, write (0600), under one lock; what is older than its keeping dropped. A file that is not the store
 /// is put aside first (`put_aside`), and the fresh store starts with the day's limits lost (`lost`: nothing nobody
 /// asked for more today, review R-A bis); one the system could not read, or not put aside, is not written over (the
-/// change is lost, and the store it gets is in doubt: nothing nobody asked for is made, review R-A).
-pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
+/// store it gets is in doubt: nothing nobody asked for is made, review R-A). Returns `(out, saved)` so callers see
+/// both any domain refusal from `f` and any persistence failure (review R-A2).
+fn mutate<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> (T, std::io::Result<()>) {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let file = path(config);
     let in_doubt = || Store { doubt: Doubt::Unread, ..Store::default() };
-    let (store, write) = match read(config) {
+    let mut aside = None;
+    let (mut store, write) = match read(config) {
         Read::Kept(store) => (*store, true),
         Read::None => (Store::default(), true),
         Read::NotJson => match put_aside(config) {
-            Some(_) => (Store { lost: py::time_time(), ..Store::default() }, true),
+            Some(kept_aside) => {
+                aside = Some(kept_aside);
+                (Store { lost: py::time_time(), ..Store::default() }, true)
+            }
             None => (in_doubt(), false),
         },
         Read::Failed => (in_doubt(), false),
     };
+    let remembered = lost_in_memory(&file);
+    if remembered > store.lost {
+        store.lost = remembered;
+    }
     let mut store = keyed(config, store);
     let out = f(&mut store);
     if !write {
-        return out;
+        return (out, Err(std::io::Error::other("offers store not writable")));
     }
     let now = py::time_time();
     store.made.retain(|m| now - m.at < 2.0 * DAY);
@@ -815,12 +864,53 @@ pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
     store.answers.retain(|a| now - a.at < QUIET_DAYS * DAY);
     store.quiet.retain(|q| q.until > now);
     store.doing.retain(|d| d.tries < MAX_TRIES || now - d.at < DAY);
-    let file = path(config);
-    let body = serde_json::to_string_pretty(&store).unwrap_or_default();
-    if let Err(e) = crate::profile_files::write_atomic_with(&file, body.as_bytes(), 0o600) {
-        tracing::warn!(file = %file.display(), error = %e, "offers not saved");
+    let body = match serde_json::to_string_pretty(&store) {
+        Ok(body) => body,
+        Err(e) => {
+            tracing::warn!(target: "bipbridge::offers", file = %file.display(), error = %e, "offers not serialized");
+            return (out, Err(std::io::Error::other(e)));
+        }
+    };
+    match crate::profile_files::write_atomic_with(&file, body.as_bytes(), 0o600) {
+        Ok(()) => {
+            if let Some(Aside::Linked(p) | Aside::Renamed(p)) = aside {
+                tracing::warn!(target: "bipbridge::offers", file = %p.display(),
+                               "offers.json not the store: put aside; nothing nobody asked for more today");
+            }
+            if store.lost > 0.0 {
+                clear_lost(&file, store.lost);
+            }
+            (out, Ok(()))
+        }
+        Err(e) => {
+            match aside {
+                Some(Aside::Linked(p)) => {
+                    let _ = std::fs::remove_file(&p);
+                }
+                Some(Aside::Renamed(p)) => {
+                    let _ = std::fs::rename(&p, &file);
+                }
+                None => {}
+            }
+            if store.lost > 0.0 {
+                note_lost(file.clone(), store.lost);
+            }
+            tracing::warn!(target: "bipbridge::offers", file = %file.display(), error = %e, "offers not saved");
+            (out, Err(e))
+        }
     }
-    out
+}
+
+/// Read, change, write (0600) under one lock; fails closed (`Err`) when the store could not be read, put aside, or
+/// saved to disk (review R-A2).
+pub fn try_change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> std::io::Result<T> {
+    let (out, saved) = mutate(config, f);
+    saved.map(|()| out)
+}
+
+/// [`try_change`] for callers whose mutation is best-effort (cosmetic flags, bookkeeping, tests).
+pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
+    mutate(config, f).0
 }
 
 // -- what it can do here, now ------------------------------------------------------------------------------------------
@@ -1636,7 +1726,7 @@ pub fn doubt_refusal(store: &Store, person: Tz, now: f64) -> Option<String> {
 pub fn refused(store: &Store, plans: &super::Store, offer: &Offer, run: Option<&str>, person: Tz, now: f64) -> Option<String> {
     if store.doubt == Doubt::Unread {
         // nothing can be kept: no card, nothing said (review R-A)
-        return Some("Not done: the app can't keep offers right now. Don't offer it, and don't say it.".into());
+        return Some(CANT_KEEP.into());
     }
     if let Some(why) = rule_refusal(store, offer, now) {
         return Some(why);
@@ -2004,7 +2094,7 @@ pub fn keep_made(config: &Config, offer: &mut Offer, run: Option<&str>, now: f64
     let plans = super::load(config);
     let asked = offer.asked;
     let kept = offer.clone();
-    change(config, |s| {
+    match mutate(config, |s| {
         if let Some(why) = refused(s, &plans, &kept, run, person, now) {
             return Err(why);
         }
@@ -2015,7 +2105,11 @@ pub fn keep_made(config: &Config, offer: &mut Offer, run: Option<&str>, now: f64
             s.offers.push(kept.clone());
         }
         Ok(())
-    })?;
+    }) {
+        (Ok(()), Ok(())) => {}
+        (Err(why), _) => return Err(why),
+        (Ok(()), Err(_)) => return Err(CANT_KEEP.into()),
+    }
     if offer.direct {
         tracing::info!(target: "bipbridge::offers", agent = %offer.agent, offer = %offer.id, asked, "what only informs: said, no card");
         return Ok(());
@@ -2123,9 +2217,12 @@ pub fn make_pills(
     Ok(())
 }
 
-/// The pills kept, with their plan: made now.
+/// The pills kept, with their plan: made now (empty if the store could not be saved: fail closed, review R-A2).
 pub fn keep_pills(config: &Config, pills: &[Offer], plan: &str, asked: bool, run: Option<&str>, now: f64) -> Vec<String> {
-    change(config, |s| {
+    if pills.is_empty() {
+        return Vec::new();
+    }
+    try_change(config, |s| {
         pills
             .iter()
             .map(|p| {
@@ -2145,6 +2242,7 @@ pub fn keep_pills(config: &Config, pills: &[Offer], plan: &str, asked: bool, run
             })
             .collect()
     })
+    .unwrap_or_default()
 }
 
 /// A plan's « Non merci »: its offers shown on its card go with it (counted for nothing).
@@ -2152,19 +2250,21 @@ pub fn withdraw_plan(config: &Config, plan: &str) -> Vec<Offer> {
     if !load(config).offers.iter().any(|o| o.pill && o.plan.as_deref() == Some(plan)) {
         return Vec::new();
     }
-    change(config, |s| {
+    try_change(config, |s| {
         let (gone, kept): (Vec<Offer>, Vec<Offer>) =
             std::mem::take(&mut s.offers).into_iter().partition(|o| o.pill && o.plan.as_deref() == Some(plan));
         s.offers = kept;
         gone
     })
+    .unwrap_or_default()
 }
 
 // -- the answer ---------------------------------------------------------------------------------------------------------
 
-/// The answer kept: the offer taken out (None: no such offer of `agent` waiting), counted for its kind.
+/// The answer kept: the offer taken out (None: no such offer of `agent` waiting, or the store could not be saved),
+/// counted for its kind.
 pub fn answer(config: &Config, agent: &str, id: &str, yes: bool, now: f64) -> Option<Offer> {
-    change(config, |s| {
+    try_change(config, |s| {
         let at = s.offers.iter().position(|o| o.agent == agent && o.id == id && o.expires > now)?;
         let offer = s.offers.remove(at);
         let outcome = if yes { YES } else { NO };
@@ -2174,6 +2274,8 @@ pub fn answer(config: &Config, agent: &str, id: &str, yes: bool, now: f64) -> Op
         }
         Some(offer)
     })
+    .ok()
+    .flatten()
 }
 
 /// An offer past its time, or of a 1.1 kind that only informed (`INFORMED`: a route, a search) still waiting at the
@@ -2187,7 +2289,7 @@ pub fn expire(config: &Config, now: f64) -> Vec<Offer> {
     if !load(config).offers.iter().any(|o| gone_now(o, now)) {
         return Vec::new();
     }
-    change(config, |s| {
+    try_change(config, |s| {
         let (gone, kept): (Vec<Offer>, Vec<Offer>) = std::mem::take(&mut s.offers).into_iter().partition(|o| gone_now(o, now));
         s.offers = kept;
         for o in &gone {
@@ -2198,6 +2300,7 @@ pub fn expire(config: &Config, now: f64) -> Vec<Offer> {
         }
         gone
     })
+    .unwrap_or_default()
 }
 
 /// What a kind allows at « Oui », for its note (review, remark: another kind never does a quiet kind's work). The
@@ -2297,6 +2400,15 @@ pub const SERVERS_CLOSED: [&str; 8] = [
 /// The most names `closed_list` gives: Hermes takes 128 (patch 0024 `MAX_NAMES`: past them it closes nothing), and
 /// the bridge may add a few to any turn (hermes.rs `with_closed_search`).
 pub const CLOSED_MAX: usize = 120;
+/// The longest single entry Hermes patch 0024 accepts (`agent/closed_tools.py` `MAX_NAME`).
+pub const CLOSED_NAME_MAX: usize = 200;
+
+/// Whether `name` satisfies Hermes patch 0024 (`agent/closed_tools.py` `parse`): 1..=200 chars and no whitespace or
+/// control character (Python's `str.isspace()` also matches U+001C..=U+001F control separators). Any single failing
+/// entry makes Hermes ignore the entire `closed_tools` list (review R-B2).
+fn closed_name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= CLOSED_NAME_MAX && !name.chars().any(|c| c.is_whitespace() || c.is_control())
+}
 
 /// The shortest start of `name` no open tool starts with, closed whole (`<start>*`); a name every start of which is
 /// an open tool's: itself alone (`star`: a server's, nothing then), never an open tool.
@@ -2316,8 +2428,8 @@ fn closing(name: &str, star: bool, open: &[String]) -> Option<String> {
 /// `HERMES_CLOSED`, `SERVERS_CLOSED`, and every first letter (of a tool, of an MCP server, of a bridge tool) no open
 /// tool starts with; each as the shortest start that closes it without closing an open one (`closing`:
 /// « mcp__bipagents__start_task » → « mcp__bipagents__s* », « terminal » → « te* »), so what Hermes or the bridge adds
-/// later is closed too, unless it starts like an open tool. Covered names dropped, sorted. None: more than
-/// `CLOSED_MAX` (the turn is not run: in doubt, closed).
+/// later is closed too, unless it starts like an open tool. Covered names dropped, sorted. None: empty, more than
+/// `CLOSED_MAX`, or any entry that Hermes patch 0024's parser would reject (`closed_name_ok`, fail closed: review R-B2).
 pub fn closed_list(names: &[String]) -> Option<Vec<String>> {
     let open: Vec<String> = DIRECT_OPEN.iter().map(|s| s.to_string()).collect();
     // (tool and server names start with a letter)
@@ -2346,12 +2458,21 @@ pub fn closed_list(names: &[String]) -> Option<Vec<String>> {
     closed.dedup();
     let covers = |p: &String, q: &String| p != q && p.strip_suffix('*').is_some_and(|start| q.starts_with(start));
     let kept: Vec<String> = closed.iter().filter(|&q| !closed.iter().any(|p| covers(p, q))).cloned().collect();
-    (kept.len() <= CLOSED_MAX).then_some(kept)
+    let valid = !kept.is_empty() && kept.len() <= CLOSED_MAX && kept.iter().all(|n| closed_name_ok(n));
+    valid.then_some(kept)
 }
 
 /// `closed_list` for `agent` now: its bridge tools but `DIRECT_BRIDGE`, and its profile's MCP servers but the
-/// bridge's (each `mcp__<name>__`, as written and with what is not a letter, a digit or « _ » made « _ »).
+/// bridge's (sanitized as Hermes names them `mcp__<plain>__*`, plus raw `mcp__<name>__*` only when valid for patch
+/// 0024's parser: review R-B2). Returns `None` (fail closed) if the profile's `config.yaml` exists but can't be read.
 pub fn direct_closed_tools(config: &Config, agent: &AgentConfig) -> Option<Vec<String>> {
+    let profile_config =
+        crate::services::profile_home(config, agent).join("profiles").join(&agent.name).join("config.yaml");
+    if let Err(e) = crate::profile_files::load(&profile_config) {
+        tracing::warn!(target: "bipbridge::offers", agent = %agent.name, error = %e,
+                       "profile config unreadable: direct turn refused");
+        return None;
+    }
     let prefix = crate::tool_diet::BRIDGE_PREFIX;
     let tools = crate::agent_tools::tools_for(config, agent);
     let bridge = tools
@@ -2365,7 +2486,17 @@ pub fn direct_closed_tools(config: &Config, agent: &AgentConfig) -> Option<Vec<S
         .filter(|n| n != crate::agent_tools::SERVER_NAME)
         .flat_map(|n| {
             let plain = n.replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
-            [format!("mcp__{n}__*"), format!("mcp__{plain}__*")]
+            let plain_lower = plain.to_ascii_lowercase();
+            let raw = format!("mcp__{n}__*");
+            let mut entries = Vec::with_capacity(3);
+            if closed_name_ok(&raw) {
+                entries.push(raw);
+            }
+            entries.push(format!("mcp__{plain}__*"));
+            if plain_lower != plain && plain_lower != crate::agent_tools::SERVER_NAME {
+                entries.push(format!("mcp__{plain_lower}__*"));
+            }
+            entries
         });
     closed_list(&bridge.chain(servers).collect::<Vec<_>>())
 }
@@ -2793,7 +2924,7 @@ pub async fn at_moment(state: &AppState, agent: &AgentConfig, r: &crate::routine
     }
     offer.plan = Some(plan.id.clone());
     let plans = super::load(&config);
-    let made = change(&config, |s| {
+    let made = match mutate(&config, |s| {
         if let Some(why) = rule_refusal(s, &offer, now) {
             return Err((why, false));
         }
@@ -2804,7 +2935,11 @@ pub async fn at_moment(state: &AppState, agent: &AgentConfig, r: &crate::routine
         s.made.push(Made { agent: offer.agent.clone(), at: now, asked: false, run: None, pill: false });
         s.offers.push(offer.clone());
         Ok(())
-    });
+    }) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), _) => Err(e),
+        (Ok(()), Err(_)) => Err((CANT_KEEP.into(), true)),
+    };
     match made {
         Ok(()) => {}
         Err((why, true)) => {
@@ -2850,7 +2985,7 @@ pub async fn place_bridge(state: &AppState, agent: &AgentConfig, mut offer: Offe
     let config = state.config();
     let (now, person) = (py::time_time(), person_zone(&config));
     let plans = super::load(&config);
-    let made = change(&config, |s| {
+    let made = match mutate(&config, |s| {
         if let Some(why) = rule_refusal(s, &offer, now) {
             return Err((why, false));
         }
@@ -2861,7 +2996,11 @@ pub async fn place_bridge(state: &AppState, agent: &AgentConfig, mut offer: Offe
         s.made.push(Made { agent: offer.agent.clone(), at: now, asked: false, run: None, pill: false });
         s.offers.push(offer.clone());
         Ok(())
-    });
+    }) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), _) => Err(e),
+        (Ok(()), Err(_)) => Err((CANT_KEEP.into(), true)),
+    };
     made?;
     if first_card(&config, &agent.name) {
         offer.first = true;
@@ -2885,14 +3024,15 @@ pub async fn tick(state: &AppState) {
     let now = py::time_time();
     let store = load(&config);
     if store.offers.iter().any(|o| !crate::agent_proactive::proposes(&config, &o.agent)) {
-        let gone = change(&config, |s| {
+        if let Ok(gone) = try_change(&config, |s| {
             let (gone, kept): (Vec<Offer>, Vec<Offer>) = std::mem::take(&mut s.offers)
                 .into_iter()
                 .partition(|o| !crate::agent_proactive::proposes(&config, &o.agent));
             s.offers = kept;
             gone.len()
-        });
-        tracing::info!(target: "bipbridge::offers", gone, "offers withdrawn: Initiative off");
+        }) {
+            tracing::info!(target: "bipbridge::offers", gone, "offers withdrawn: Initiative off");
+        }
     }
     // a « Oui » a restart left undone: done now, once more at most (review, remark)
     let running_now = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
@@ -2900,7 +3040,9 @@ pub async fn tick(state: &AppState) {
         let Some(agent) = config.agent(Some(&doing.offer.agent)).cloned() else { continue };
         (doing.tries, doing.at) = (doing.tries + 1, now);
         let (id, kept) = (doing.offer.id.clone(), doing.clone());
-        change(&config, |s| s.doing.iter_mut().filter(|d| d.offer.id == id).for_each(|d| *d = kept.clone()));
+        if try_change(&config, |s| s.doing.iter_mut().filter(|d| d.offer.id == id).for_each(|d| *d = kept.clone())).is_err() {
+            continue;
+        }
         tracing::info!(target: "bipbridge::offers", agent = %agent.name, offer = %id, tries = doing.tries,
                        "a yes left undone by a restart: done now");
         running(&id, true);

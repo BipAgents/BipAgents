@@ -62,6 +62,7 @@ def test_review_a_pass_s_direct_turn_can_only_inform(bridges, fakes):
         assert started == rid, (started, rid)
         closed = (turn.get("model_options") or {}).get("closed_tools") or []
         assert 0 < len(closed) <= 128, closed
+        assert all(isinstance(n, str) and 0 < len(n) <= 200 and not any(c.isspace() for c in n) for n in closed), closed
         for tool in CLOSED:
             assert hermes_closes(closed, tool), (tool, closed)
         for tool in OPEN:

@@ -1677,3 +1677,106 @@ fn review2_an_mcp_server_with_a_space_in_its_name_never_disables_closed_tools() 
         assert!(hermes_closes(&closed, "mcp__bip_tools__run"), "sanitized server tool left open: {closed:?}");
     }
 }
+
+// -- the fixes of the confirmation review (29/11) ----------------------------------------------------------------------
+
+/// R-A2 (l'argent, écriture impossible): when `offers.json` cannot be saved (read-only data dir), `keep_made` (both
+/// unasked and asked), `keep_pills`, `answer`, and `expire` fail closed and never mutate disk state; `"made": null` /
+/// `"same": null` in `parse` mark `lost`; and an in-memory `lost` survives `Read::None` until persisted on disk.
+#[test]
+fn fix2_write_failure_fails_closed_across_mutations_and_remembers_lost() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let n = now();
+    let mut card = read("page", "Courses");
+    card.expires = n - 10.0;
+    let active = read("page", "Dentiste");
+    change(&config, |s| s.offers.extend([card.clone(), active.clone()]));
+    let before = std::fs::read_to_string(path(&config)).unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let probe = dir.path().join(".write-probe");
+    if std::fs::write(&probe, b"x").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        let _ = std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700));
+        return;
+    }
+    let why = keep_made(&config, &mut review_informs("Marché"), None, n).unwrap_err();
+    assert!(why.contains("can't keep offers"), "{why}");
+    let mut asked = read("page", "Bagages");
+    asked.asked = true;
+    let why_asked = keep_made(&config, &mut asked, Some("run_1"), n).unwrap_err();
+    assert!(why_asked.contains("can't keep offers"), "{why_asked}");
+    assert!(keep_pills(&config, &[read("page", "Hôtel")], "p1", false, None, n).is_empty());
+    assert!(answer(&config, "vie", &active.id, true, n).is_none(), "never consume a card it can't save");
+    assert!(expire(&config, n).is_empty(), "never claim expiry it can't save");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(std::fs::read_to_string(path(&config)).unwrap(), before, "offers.json untouched");
+    // null "made" or "same" marks lost (not an array)
+    let null_made = parse(r#"{"made": null}"#, n).unwrap();
+    assert!(null_made.lost > 0.0, "made: null must lose the day's counts");
+    let null_same = parse(r#"{"same": null}"#, n).unwrap();
+    assert!(null_same.lost > 0.0, "same: null must lose the day's counts");
+    // in-memory lost survives Read::None if a file put aside could not be rewritten on disk
+    std::fs::remove_file(path(&config)).unwrap();
+    note_lost(path(&config), n);
+    assert_eq!(load(&config).lost, n);
+    let why_lost = keep_made(&config, &mut review_informs("Piscine"), None, n).unwrap_err();
+    assert!(why_lost.contains("before tomorrow"), "{why_lost}");
+    // once saved back on disk, the in-memory fallback clears while disk keeps `lost`
+    assert_eq!(lost_in_memory(&path(&config)), 0.0);
+    assert_eq!(load(&config).lost, n);
+}
+
+/// R-B2 (rien d'actif sans accord): MCP server names with spaces, mixed case, hyphens, or leading spaces produce a
+/// valid Hermes patch 0024 `closed_tools` list covering all sanitized tools without closing any open tool; invalid
+/// entries passed directly to `closed_list` (whitespace, control chars including Python's U+001C..=U+001F, empty) or
+/// an unreadable profile `config.yaml` fail closed (`None`).
+#[test]
+fn fix2_closed_list_enforces_hermes_0024_invariants_and_weird_mcp_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_in(dir.path());
+    let home = dir.path().join("hermes");
+    config.hermes.home = home.to_string_lossy().into_owned();
+    let profile = home.join("profiles/vie");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(
+        profile.join("config.yaml"),
+        "mcp_servers:\n  \"bip tools\":\n    url: https://example.com/1\n  \"b notes\":\n    url: https://example.com/2\n  \"bipagents 2\":\n    url: https://example.com/3\n  \" extra\":\n    url: https://example.com/4\n  BipTools:\n    url: https://example.com/5\n  bip-tools:\n    url: https://example.com/6\n",
+    )
+    .unwrap();
+    let vie = config.agents["vie"].clone();
+    let closed = direct_closed_tools(&config, &vie).expect("valid closed list");
+    assert!(!closed.is_empty() && closed.len() <= CLOSED_MAX && CLOSED_MAX < 128, "{}", closed.len());
+    assert!(closed.iter().all(|n| closed_name_ok(n)), "invalid entry for patch 0024: {closed:?}");
+    for open in DIRECT_OPEN {
+        assert!(!hermes_closes(&closed, open), "{open} closed: {closed:?}");
+    }
+    for tool in [
+        "mcp__bip_tools__run",
+        "mcp__b_notes__run",
+        "mcp__bipagents_2__run",
+        "mcp___extra__run",
+        "mcp__BipTools__run",
+        "mcp__biptools__run",
+        "mcp__bip-tools__run",
+        "mcp__bipagents__start_task",
+        "terminal",
+    ] {
+        assert!(hermes_closes(&closed, tool), "{tool} left open: {closed:?}");
+    }
+    // direct invariant enforcement on `closed_list` (fail closed on any patch 0024 violation)
+    for bad in [
+        "mcp__bip tools__*",
+        "web_search\tfoo",
+        "web_search\nfoo",
+        "web_search\u{00a0}foo",
+        "web_search\u{001f}foo",
+        "",
+    ] {
+        assert!(closed_list(&[bad.to_string()]).is_none(), "expected None for invalid entry {bad:?}");
+    }
+    // unreadable/broken profile config.yaml fails closed
+    std::fs::write(profile.join("config.yaml"), "mcp_servers: [unterminated").unwrap();
+    assert!(direct_closed_tools(&config, &vie).is_none(), "broken config.yaml must fail closed");
+}
