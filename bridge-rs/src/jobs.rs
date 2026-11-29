@@ -1914,38 +1914,34 @@ pub fn start_task_tool() -> Value {
     })
 }
 
-/// The `start_task` MCP tool. Err: what a task file that cannot be written lets through.
-pub async fn start_tool(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arguments: &Dict) -> anyhow::Result<Dict> {
-    let Some(jobs) = jobs else {
-        return Ok(crate::tools_knowledge::tool_failure(
-            "background tasks aren't available here",
-            "I can't keep working on this in the background here.",
-        ));
-    };
+/// Shared guarded launch for agent-invoked background task tools (`start_task`, `notebook_fill`):
+/// enforces `same_task`, `from_background`, `turn_stopped`, active chain (`link_for_task` + `chain_left`),
+/// and `launched` attribution for stop propagation.
+pub(crate) async fn start_agent_task(
+    jobs: &Arc<Jobs>,
+    agent: &AgentConfig,
+    tool: &str,
+    title: &str,
+    prompt: &str,
+    template: Option<&str>,
+) -> anyhow::Result<Dict> {
     let config = jobs.config.get();
-    let prompt = tk::str_or_empty(arguments.get("instructions"));
-    if prompt.trim().chars().count() < MIN_PROMPT {
-        // no task in it: a call meant for another tool (5/11, token lab, GLM-5.3 Flash: a connector's secret asked
-        // through the task's in-view name, with {"prompt": "No", "title": "x"})
-        return Ok(tool_text(NOT_A_TASK, true));
-    }
     // the same task under way: said first, whoever asks (never a second one)
-    if let Some(title) = same_task(&config, &agent.name, &prompt) {
-        tracing::info!(agent = %agent.name, title = %title, "the same task started again: not twice");
-        return Ok(already_there(&title));
+    if let Some(under_way) = same_task(&config, &agent.name, prompt) {
+        tracing::info!(agent = %agent.name, title = %under_way, "the same task started again: not twice");
+        return Ok(already_there(&under_way));
     }
     // the agent in its person's turn starts tasks (or another agent, agent_messages.rs): a background task never
     // starts its siblings (review 1, 19/11: several at once per agent now)
-    if from_background(jobs, agent, START_TASK) {
+    if from_background(jobs, agent, tool) {
         return Ok(tool_text(
             "Not started: you are working in a background task, which never starts other tasks itself. Do it here, \
 or end your task saying what is left.",
             true,
         ));
     }
-    let title = tk::str_or_empty(arguments.get("title"));
     let from = jobs.hub.as_ref().and_then(|hub| hub.asking_session(&agent.name));
-    let turn = jobs.hub.as_ref().and_then(|hub| hub.turn_of(&agent.name, START_TASK)).map(|t| t.run_id);
+    let turn = jobs.hub.as_ref().and_then(|hub| hub.turn_of(&agent.name, tool)).map(|t| t.run_id);
     if turn_stopped(jobs.hub.as_ref(), &config, &agent.name, turn.as_deref()) {
         return Ok(tool_text("Not started: your person stopped this conversation. Stop here.", true));
     }
@@ -1957,8 +1953,26 @@ or end your task saying what is left.",
         launched: Some(json!({"agent": agent.name, "session": from, "job": null, "run": turn})),
         report_to: None,
     };
-    let made = jobs.create_launched(agent, &title, tk::head(&prompt, 8000), None, "asked", from.as_deref(), launch).await;
+    let made = jobs.create_launched(agent, title, tk::head(prompt, 8000), template, "asked", from.as_deref(), launch).await;
     started(made, agent)
+}
+
+/// The `start_task` MCP tool. Err: what a task file that cannot be written lets through.
+pub async fn start_tool(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arguments: &Dict) -> anyhow::Result<Dict> {
+    let Some(jobs) = jobs else {
+        return Ok(crate::tools_knowledge::tool_failure(
+            "background tasks aren't available here",
+            "I can't keep working on this in the background here.",
+        ));
+    };
+    let prompt = tk::str_or_empty(arguments.get("instructions"));
+    if prompt.trim().chars().count() < MIN_PROMPT {
+        // no task in it: a call meant for another tool (5/11, token lab, GLM-5.3 Flash: a connector's secret asked
+        // through the task's in-view name, with {"prompt": "No", "title": "x"})
+        return Ok(tool_text(NOT_A_TASK, true));
+    }
+    let title = tk::str_or_empty(arguments.get("title"));
+    start_agent_task(jobs, agent, START_TASK, &title, &prompt, None).await
 }
 
 /// What a task asks its agent's main conversation to do in the agent's own browser (Alex 20/11: a task never pays

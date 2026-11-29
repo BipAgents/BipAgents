@@ -119,7 +119,9 @@ def test_red_notebook_fill_does_not_bypass_background_or_chain_guards(bridges, f
                 "params": {"name": "notebook_fill", "arguments": {},
                            "_meta": {"hermes-agent/session_id": task["session_id"]}}}
         res = bridge.post(MCP, json=body, headers={"Authorization": f"Bearer {TOKEN}"}).json()["result"]
-        assert res.get("isError") is True and len(tasks(bridge)) == 1, \
+        # Bridge policy refusals soften isError on the wire (`tool_answers.rs::settle` -> `not_done`) to avoid
+        # tripping Hermes' MCP circuit breaker, matching `call_tool_in_session` above.
+        assert (not_done(res) or res.get("isError") is True) and len(tasks(bridge)) == 1, \
             f"background task launched notebook_fill outside its chain: {text_of(res)} / {len(tasks(bridge))} tasks"
     finally:
         gate.set()

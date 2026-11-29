@@ -62,7 +62,8 @@ pub async fn start(jobs: &Arc<Jobs>, agent: &AgentConfig, by: &str, from: Option
     jobs.create_from(agent, title(&config, &agent.name), &prompt, Some(TEMPLATE), by, from).await
 }
 
-/// The `notebook_fill` MCP tool.
+/// The `notebook_fill` MCP tool: routed through `jobs::start_agent_task` so background-task, stop,
+/// duplicate, and active chain / budget guards apply just like `start_task`.
 pub async fn tool_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig) -> anyhow::Result<Dict> {
     let Some(jobs) = jobs else {
         return Ok(tk::tool_failure(
@@ -74,8 +75,8 @@ pub async fn tool_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig) -> anyhow:
     if !super::enabled(&config, &agent.name) {
         return Ok(crate::tool_answers::lifted_in_the_app(tool_text("Your Carnet tools are off: the person turns them on in your page of the app.", true)));
     }
-    let from = jobs.hub.as_ref().and_then(|hub| hub.asking_session(&agent.name));
-    jobs::started(start(jobs, agent, "asked", from.as_deref()).await, agent)
+    let prompt = crate::names::localize(PROMPT, &crate::names::agent_language(&config, &agent.name));
+    jobs::start_agent_task(jobs, agent, TOOL_NAME, title(&config, &agent.name), &prompt, Some(TEMPLATE)).await
 }
 
 // -- the sequence (the settings' button) ----------------------------------------------------------------------------
