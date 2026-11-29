@@ -3708,6 +3708,19 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         st.session_id.clone().filter(|s| !s.is_empty())
     }
 
+    /// Whether `agent` has an active (non-finished, non-terminal) run on `session` that is a background,
+    /// room, or guest turn (i.e. not a visible user conversation of `agent`).
+    pub(crate) fn is_hidden_session(&self, agent: &str, session: &str) -> bool {
+        let inner = lock(&self.inner);
+        inner.subs.values().filter(|sub| sub.agent.name == agent).any(|sub| {
+            let st = lock(&sub.state);
+            !st.finished
+                && st.terminal.is_none()
+                && st.session_id.as_deref() == Some(session)
+                && (st.background || st.room_id.is_some() || st.guest)
+        })
+    }
+
     /// The followed run a request of the bridge's `tool` by `agent` waits in until its call starts (`claim_call_with`):
     /// the run of the session the call says (Hermes patch 0028, `CALL_SESSION`), or none; without one (a connector's
     /// entry), the one whose last call was that tool, else the most recent: only a step's mark rides on it.

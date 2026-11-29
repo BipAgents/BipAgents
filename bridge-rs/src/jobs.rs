@@ -2138,33 +2138,59 @@ pub fn start_task_tool() -> Value {
     })
 }
 
-/// The person's conversation session this tool call came from (never a hidden pair session):
-/// prefers `CALL_SESSION` (Hermes patch 0028, which preserves secondary conversations during `Kind::Handback`
-/// turns such as `report_back` / `hand_back` where `hub.asking_session` returns `None`), else the resolved
-/// non-background run's session in the hub, else `hub.asking_session`.
+fn is_room_session(config: &crate::config::Config, agent: &str, session: &str) -> bool {
+    crate::rooms::all(config).iter().any(|r| r.sessions.get(agent).is_some_and(|s| s == session))
+}
+
+fn is_task_session(config: &crate::config::Config, agent: &str, session: &str) -> bool {
+    tasks(config)
+        .iter()
+        .any(|j| agent_of(j) == agent && j.get("session_id").and_then(Value::as_str) == Some(session))
+}
+
+/// The person's conversation session this tool call came from (never a hidden pair, room, task, or
+/// background/routine session): rejects background (`st.background`, including `Kind::Routine` / `Kind::Trigger`
+/// / `Kind::Task`) and room (`st.room_id.is_some()`) runs before trusting `CALL_SESSION`, prefers `CALL_SESSION`
+/// (Hermes patch 0028, which preserves secondary visible conversations during `Kind::Handback` turns such as
+/// `report_back` / `hand_back` where `hub.asking_session` returns `None`), else the resolved non-background
+/// run's session in the hub, else `hub.asking_session`.
 pub(crate) fn caller_session(
     hub: Option<&Arc<RunHub>>,
     config: &crate::config::Config,
     agent: &str,
     run: Option<&str>,
 ) -> Option<String> {
-    let usable = |s: &str| !s.is_empty() && !crate::agent_pairs::is_pair_session(config, agent, s);
-    if let Some(session) = crate::runs::CALL_SESSION
+    let call_session = crate::runs::CALL_SESSION
         .try_with(|s| s.clone())
         .ok()
         .flatten()
-        .filter(|s| usable(s))
-    {
-        return Some(session);
+        .filter(|s| !s.is_empty());
+
+    // Reject hidden / non-conversation turns (background tasks, routines, triggers, rooms, guests)
+    // before trusting CALL_SESSION or falling back to an unrelated asking_session.
+    if let (Some(hub), Some(r)) = (hub, run.filter(|r| !r.is_empty())) {
+        if hub.subscription(agent, r).is_some_and(|sub| {
+            let st = sub.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.background || st.room_id.is_some() || st.guest
+        }) {
+            return None;
+        }
+    }
+
+    let usable = |s: &str| {
+        !s.is_empty()
+            && !crate::agent_pairs::is_pair_session(config, agent, s)
+            && !is_room_session(config, agent, s)
+            && !is_task_session(config, agent, s)
+            && !hub.is_some_and(|h| h.is_hidden_session(agent, s))
+    };
+
+    if let Some(session) = call_session {
+        return usable(&session).then_some(session);
     }
     if let (Some(hub), Some(r)) = (hub, run.filter(|r| !r.is_empty())) {
-        let is_bg = hub
-            .subscription(agent, r)
-            .is_some_and(|sub| sub.state.lock().unwrap_or_else(|e| e.into_inner()).background);
-        if !is_bg {
-            if let Some(session) = hub.run_session(agent, r).filter(|s| usable(s)) {
-                return Some(session);
-            }
+        if let Some(session) = hub.run_session(agent, r) {
+            return usable(&session).then_some(session);
         }
     }
     hub.and_then(|h| h.asking_session(agent)).filter(|s| usable(s))
@@ -3115,5 +3141,79 @@ mod tests {
         assert_eq!(kept_in_chain, 16, "all 16 by_agents task files stayed on disk when save_chain_ledger failed");
         assert_eq!(chain_tasks(&config, "cuid_save_fail"), 16);
         assert!(chain_left(&config, "cuid_save_fail") <= 0.0);
+    }
+
+    #[tokio::test]
+    async fn caller_session_excludes_room_routine_and_task_sessions_while_preserving_handback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let agent = AgentConfig { name: "quotidien".into(), ..Default::default() };
+        let hub = Arc::new(RunHub::new(HermesClient::new(reqwest::Client::new()), None, 1000, None));
+
+        // Save a room with hidden session `room_s` and a task with dedicated session `task_s`
+        let rooms_dir = PathBuf::from(config.data_dir()).join("rooms");
+        std::fs::create_dir_all(&rooms_dir).unwrap();
+        std::fs::write(
+            rooms_dir.join("g000000000001.json"),
+            serde_json::to_vec(&json!({
+                "id": "g000000000001",
+                "title": "Salon",
+                "participants": ["quotidien"],
+                "sessions": {"quotidien": "room_s"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        save(&config, &a_task("t0000000000aa", "quotidien", "running", json!({"session_id": "task_s"}))).unwrap();
+
+        // Concurrent visible user turn in `other_side` so we also verify hidden callers never hijack asking_session
+        let _user = hub.watch(&agent, "r_user", Some("other_side"), true);
+        // Room run, routine run, handback run on `side_s`, and a finished background run on `side_s` (like AfterCall)
+        let _room = hub.watch(&agent, "r_room", Some("room_s"), false);
+        hub.set_room("quotidien", "r_room", "g000000000001");
+        let _routine = hub.watch(&agent, "r_routine", Some("routine_s"), false);
+        hub.mark_unattended("quotidien", "r_routine");
+        hub.mark_background("quotidien", "r_routine");
+        let _handback = hub.watch(&agent, "r_handback", Some("side_s"), false);
+        hub.mark_unattended("quotidien", "r_handback");
+        let after_call = hub.watch(&agent, "r_after", Some("side_s"), false);
+        hub.mark_background("quotidien", "r_after");
+        after_call.state.lock().unwrap().finished = true;
+
+        // Room turn (with or without CALL_SESSION, with or without run) -> None (never room_s, never other_side)
+        let got = crate::runs::CALL_SESSION
+            .scope(Some("room_s".into()), async { caller_session(Some(&hub), &config, "quotidien", Some("r_room")) })
+            .await;
+        assert_eq!(got, None);
+        let got = crate::runs::CALL_SESSION
+            .scope(Some("room_s".into()), async { caller_session(Some(&hub), &config, "quotidien", None) })
+            .await;
+        assert_eq!(got, None);
+        assert_eq!(caller_session(Some(&hub), &config, "quotidien", Some("r_room")), None);
+
+        // Routine turn (with or without CALL_SESSION, with or without run) -> None (never routine_s, never other_side)
+        let got = crate::runs::CALL_SESSION
+            .scope(Some("routine_s".into()), async { caller_session(Some(&hub), &config, "quotidien", Some("r_routine")) })
+            .await;
+        assert_eq!(got, None);
+        let got = crate::runs::CALL_SESSION
+            .scope(Some("routine_s".into()), async { caller_session(Some(&hub), &config, "quotidien", None) })
+            .await;
+        assert_eq!(got, None);
+        assert_eq!(caller_session(Some(&hub), &config, "quotidien", Some("r_routine")), None);
+
+        // Task dedicated session on disk (even with run=None) -> None (never task_s, never other_side)
+        let got = crate::runs::CALL_SESSION
+            .scope(Some("task_s".into()), async { caller_session(Some(&hub), &config, "quotidien", None) })
+            .await;
+        assert_eq!(got, None);
+
+        // Secondary visible conversation in Kind::Handback -> preserved (even with a finished background run on side_s)
+        let got = crate::runs::CALL_SESSION
+            .scope(Some("side_s".into()), async { caller_session(Some(&hub), &config, "quotidien", Some("r_handback")) })
+            .await;
+        assert_eq!(got.as_deref(), Some("side_s"));
+        assert_eq!(caller_session(Some(&hub), &config, "quotidien", Some("r_handback")).as_deref(), Some("side_s"));
     }
 }
