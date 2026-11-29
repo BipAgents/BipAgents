@@ -1134,7 +1134,8 @@ const UNKNOWN_EVENT: &str = "unknown event id (see calendar_list)";
 /// letters, no `.` nor `..` step), when it is that of a resource right in the calendar at `calendar`: on the same
 /// server, no query, fragment nor login, one name under its folder, which decoded holds no `.`, `..` nor empty step
 /// (a slash or backslash encoded in it only between plain names: servers keep a UID's « / » as `%2F`), nor anything
-/// a server could read otherwise (« % », « ; », a control character, no UTF-8). What the card
+/// a server could read otherwise (« % », « ; », a control character, no UTF-8, a step of dots and spaces only, a
+/// character that folds to a dot, a slash, a backslash or a space: `folds`). What the card
 /// reads and the DELETE goes to, never `href` as given (review of fix-agent-bypasses, 26/11: `href` had to be that
 /// form already, so the same event written another way, or with a slash in its UID, was « unknown »).
 fn event_in(href: &str, calendar: &str) -> Option<String> {
@@ -1157,14 +1158,29 @@ fn event_in(href: &str, calendar: &str) -> Option<String> {
     // (`x%252F..%252F…`) or drops `;` path parameters (`..;%2F..;%2F…`, Tomcat and other Java servers) steps out of
     // the calendar. A real UID needs none of them: a name with « % » or « ; » once decoded, a control character (where
     // a C server stops reading) or bytes that are no UTF-8 (an overlong « . ») is refused.
-    if decoded.iter().any(|b| matches!(b, b'%' | b';') || b.is_ascii_control()) || std::str::from_utf8(&decoded).is_err()
-    {
+    if decoded.iter().any(|b| matches!(b, b'%' | b';') || b.is_ascii_control()) {
         return None;
     }
-    let plain = decoded
-        .split(|b| *b == b'/' || *b == b'\\')
-        .all(|step| !step.is_empty() && step != b"." && step != b"..");
+    let decoded = std::str::from_utf8(&decoded).ok()?;
+    // nor on Windows, nor folding Unicode (review 2 of bridge-money-sec-1-2, 29/11, m9): Windows drops a name's
+    // trailing dots and spaces (`..%20%2F..%20%2F…` reads as `../../`), its « best-fit » and NFKC read fullwidth dots
+    // and slashes as plain ones (`．．／`). A step of dots and spaces only, or a character that folds to one of them, a
+    // slash or a backslash, is refused (a real UID has neither).
+    if decoded.chars().any(folds) {
+        return None;
+    }
+    let plain = decoded.split(['/', '\\']).all(|step| !step.chars().all(|c| c == '.' || c == ' '));
     plain.then(|| event.to_string())
+}
+
+/// A character NFKC turns into a dot, a slash, a backslash or a space (or dots: « ‥ », « … »), or that Windows'
+/// « best-fit » reads as a slash or a backslash when a server turns a name into its code page (`event_in`).
+fn folds(c: char) -> bool {
+    matches!(c,
+        '\u{a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'        // spaces
+        | '\u{2024}'..='\u{2026}' | '\u{fe19}' | '\u{fe30}' | '\u{fe52}' | '\u{ff0e}'    // dots
+        | '\u{2044}' | '\u{2215}' | '\u{29f8}' | '\u{ff0f}'                              // slashes
+        | '\u{2216}' | '\u{29f5}' | '\u{29f9}' | '\u{fe68}' | '\u{ff3c}')                // backslashes
 }
 
 /// The iCalendar text holds one event and nothing else: one VCALENDAR with exactly one VEVENT (its alarms inside, time
@@ -1877,6 +1893,32 @@ SUMMARY:Dentiste\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
     fn review2_red_other_ipv6_forms_of_a_private_address_are_private() {
         for here in ["https://[::127.0.0.1]/", "https://[64:ff9b::192.168.1.1]/", "https://[fec0::1]/"] {
             assert!(private(&url::Url::parse(here).unwrap()), "{here}");
+        }
+    }
+
+    /// RED (review 2, m9, theoretical): what a server could still read otherwise: « .. » and a space (Windows drops a
+    /// name's trailing spaces and dots), fullwidth dots and slash « ．．／ » (Windows' best-fit, NFKC: « ../ »).
+    #[test]
+    fn review2_red_a_name_windows_or_unicode_folding_reads_as_steps_out_is_refused() {
+        let cal = "https://dav.example/dav/calendars/alex/work/";
+        for name in ["..%20%2F..%20%2Ffiles%2Fx.ics", "%EF%BC%8E%EF%BC%8E%EF%BC%8F%EF%BC%8E%EF%BC%8E%EF%BC%8Ffiles%EF%BC%8Fx.ics"] {
+            assert_eq!(event_in(&format!("{cal}{name}"), cal), None, "{name}");
+        }
+    }
+
+    /// m9, review 2: what else Windows or Unicode folding reads as steps out (dots and spaces only, a dot leader, an
+    /// en quad, a division slash, a fullwidth backslash), refused; a real name with dots, spaces or other letters
+    /// inside still passes.
+    #[test]
+    fn a_name_of_dots_and_spaces_or_folding_to_them_is_refused() {
+        let cal = "https://dav.example/dav/calendars/alex/work/";
+        for name in ["...", ".%20", "%20", "%20..", "..%20%5C..%20%5Cfiles", "%E2%80%A5%2Ffiles",
+                     "..%E2%80%80%2F..%2Ffiles", "%EF%BC%8E%EF%BC%8E%2Ffiles", "x%E2%88%95y.ics", "x%EF%BC%BCy.ics"] {
+            assert_eq!(event_in(&format!("{cal}{name}"), cal), None, "{name}");
+        }
+        for name in ["a..b.ics", "r%20one%20.ics", "...x.ics", "f%C3%AAte%20%C3%A0%20Paris.ics",
+                     "%E6%97%A5%E6%9C%AC.ics"] {
+            assert!(event_in(&format!("{cal}{name}"), cal).is_some(), "{name}");
         }
     }
 }
