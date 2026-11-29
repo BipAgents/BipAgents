@@ -22,7 +22,7 @@ import httpx
 import pytest
 from starlette.responses import JSONResponse
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_links, agents_listed, links_listed
 from bbkit.kerfy_relay import KerfyRelay, RelayProxy, send_again
 from bbkit.servers import wait_until
 from test_family_history import propose
@@ -86,7 +86,7 @@ def own_mailbox(bridge):
 
 
 def link_agents(bridge):
-    return {a["id"] for a in bridge.get("/v1/agent-links", headers=AUTH).json()["agents"]}
+    return {a["id"] for a in agents_listed(bridge)}
 
 
 INVITATIONS = []
@@ -104,10 +104,10 @@ def link(scanner, inviter):
 
 def allow_messages(a, a_agent, b, b_agent, a_id, b_id):
     """Both people allow a_agent ⇄ b_agent; each agent its token for the bridge's tools (message_agent)."""
-    assert a.put("/v1/agent-links", headers=AUTH, json={"links": [
-        {"from": a_agent, "to": f"{b_agent}__{b_id}"}, {"from": f"{b_agent}__{b_id}", "to": a_agent}]}).status_code == 200
-    assert b.put("/v1/agent-links", headers=AUTH, json={"links": [
-        {"from": b_agent, "to": f"{a_agent}__{a_id}"}, {"from": f"{a_agent}__{a_id}", "to": b_agent}]}).status_code == 200
+    assert set_links(a, [
+        {"from": a_agent, "to": f"{b_agent}__{b_id}"}, {"from": f"{b_agent}__{b_id}", "to": a_agent}]).status_code == 200
+    assert set_links(b, [
+        {"from": b_agent, "to": f"{a_agent}__{a_id}"}, {"from": f"{a_agent}__{a_id}", "to": b_agent}]).status_code == 200
     return agent_token(a, a_agent), agent_token(b, b_agent)
 
 

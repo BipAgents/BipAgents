@@ -6,7 +6,7 @@ import json
 import threading
 import time
 
-from bbkit.common import AUTH, app_turn, follow_run, read_sse, sse, in_session
+from bbkit.common import AUTH, app_turn, follow_run, read_sse, sse, in_session, set_links
 from bbkit.mcp import call, give_token, media_of, not_done, text_of
 from bbkit.servers import wait_until
 from test_households_and_peers import agent_token, ask_agent, household
@@ -421,8 +421,8 @@ def test_a_turn_nobody_follows_gets_no_rescue_turn(bridges, fakes):
     invitation = alex.post("/v1/family/invite", headers=AUTH).json()
     joined = lea.post("/v1/family/join", headers=AUTH, json={"url": invitation["url"], "code": invitation["code"]})
     assert joined.status_code == 200, joined.text
-    assert alex.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "vie", "to": "cuisine__lea"}]}).status_code == 200
-    assert lea.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "vie__alex", "to": "cuisine"}]}).status_code == 200
+    assert set_links(alex, [{"from": "vie", "to": "cuisine__lea"}]).status_code == 200
+    assert set_links(lea, [{"from": "vie__alex", "to": "cuisine"}]).status_code == 200
     token = agent_token(alex, "vie")
     fakes.hermes.runs["r1"] = diagnosis("r1", 5)
     # the ask waits for Cuisine's answer: in the background, the brake stops its turn meanwhile

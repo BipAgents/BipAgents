@@ -10,7 +10,7 @@ import os
 import shlex
 
 from bbkit.bridge import bridge_command
-from bbkit.common import AUTH, boite_items, boite_message
+from bbkit.common import AUTH, boite_items, boite_message, set_links
 from bbkit.fakes import split_brief_now
 from bbkit.mcp import call, give_token, rpc, text_of
 from bbkit.servers import wait_until
@@ -52,7 +52,7 @@ def build(bridge, fakes):
     bridge.put("/v1/reminders", headers=AUTH, json={"lists": [{"id": "L1", "title": "Courses"}],
                                                      "items": [{"id": "r1", "list": "L1", "title": "Lait"}]})
     call(bridge, "reminders_add", {"title": "Pain"}, token=keys_of(bridge)["coach"])
-    assert bridge.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "coach", "to": "wellness"}]}).status_code == 200
+    assert set_links(bridge, [{"from": "coach", "to": "wellness"}]).status_code == 200
     give_token(bridge)
     assert not call(bridge, "propose_task", {"title": "Dossier", "prompt": "Prépare-le.", "budget": "small"})["isError"]
     assert not call(bridge, "create_page", {"html": "<p>Suivi</p>", "title": "Suivi"})["isError"]
@@ -110,7 +110,7 @@ def snapshot(bridge, keys):
         "family": get("/v1/family", headers=AUTH),
         "reminders": ({k: v for k, v in get("/v1/reminders", headers=AUTH).items() if k != "at"},
                       [(op["op"], op["args"]) for op in get("/v1/reminders/queue", headers=AUTH)["queue"]]),
-        "links": get("/v1/agent-links", headers=AUTH),
+        "links": get("/v1/agent-rules", headers=AUTH)["effective"],
         "jobs": get("/v1/jobs", headers=AUTH),
         "brief": undated(get("/v1/live/brief", params={"agent": "wellness", "session": "s1"}, headers=AUTH)["text"]),
         "recap": (bridge.state_dir / "call-recaps" / "wellness" / "s1.txt").read_text(),

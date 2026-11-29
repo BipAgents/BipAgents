@@ -5,7 +5,7 @@ the apps place in both agents' main conversations) and its thread are listed for
 a relative never sees them."""
 import yaml
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_links
 from conftest import managed_install, profile, wait_registered
 from test_agent_messages import TOKENS, ask, give_tokens
 from test_shared_agents import link
@@ -18,7 +18,7 @@ def linked(bridge, fakes, links):
         (profile(hub, name) / "config.yaml").write_text("model:\n  provider: custom\n  base_url: http://gpu:8888/v1\n")
     bridge.start()
     wait_registered(bridge, ["quotidien", "coach", "budget"])
-    assert bridge.put("/v1/agent-links", headers=AUTH, json={"links": links}).status_code == 200
+    assert set_links(bridge, links).status_code == 200
     give_tokens(bridge, TOKENS)
     return hub
 
@@ -87,7 +87,7 @@ def test_a_relative_never_sees_the_pair_conversation(bridges, fakes):
     link(a, b)
     assert a.put("/v1/agents/coach/shares", headers=AUTH, json={"households": ["marie"], "confirmed": True}).status_code == 200
     assert b.post("/v1/shared-agents/coach__alex/add", headers=AUTH).status_code == 200
-    assert a.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "quotidien", "to": "coach"}]}).status_code == 200
+    assert set_links(a, [{"from": "quotidien", "to": "coach"}]).status_code == 200
     give_tokens(a, TOKENS)
     fakes.hermes.run_output = "Sept heures."
     text, failed = ask(a, "quotidien", target="bip/coach", message="Combien d'heures ?")

@@ -10,7 +10,7 @@ import tomllib
 
 import yaml
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_links
 from bbkit.mcp import not_done
 from bbkit.servers import wait_until
 from conftest import managed_install, profile, servers, wait_registered
@@ -36,7 +36,7 @@ def names(bridge, token):
 
 def link(bridge, *pairs):
     links = [{"from": a, "to": b} for a, b in pairs]
-    assert bridge.put("/v1/agent-links", headers=AUTH, json={"links": links}).status_code == 200
+    assert set_links(bridge, links).status_code == 200
 
 
 def own_tokens(bridge, tokens):

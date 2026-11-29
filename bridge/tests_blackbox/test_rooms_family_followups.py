@@ -4,7 +4,7 @@ voit avec le tien » (meet.rs) between two linked places: only the slots each pe
 before both said yes, and what comes from the other place is checked (key, size, step)."""
 import datetime
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_links
 from bbkit.mcp import call, give_token, not_done, text_of
 from test_guide import GUIDE_TOKEN, place
 from test_households_and_peers import household
@@ -21,7 +21,7 @@ def test_a_relatives_agent_joins_an_existing_discussion_only_along_both_links(br
     refused = a.patch(f"/v1/rooms/{rid}", headers=AUTH, json={"participants": ["vie", "budget", "cuisine@marie"]})
     assert refused.status_code == 403
     assert [p["id"] for p in a.get(f"/v1/threads/room:{rid}", headers=AUTH).json()["room"]["participants"]] == ["vie", "budget"]
-    assert a.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "vie", "to": "cuisine__marie"}]}).status_code == 200
+    assert set_links(a, [{"from": "vie", "to": "cuisine__marie"}]).status_code == 200
     added = a.patch(f"/v1/rooms/{rid}", headers=AUTH, json={"participants": ["vie", "budget", "cuisine@marie"]})
     assert added.status_code == 200, added.text
     guest = added.json()["participants"][2]

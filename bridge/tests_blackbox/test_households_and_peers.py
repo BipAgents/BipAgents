@@ -13,7 +13,7 @@ import yaml
 
 from starlette.responses import JSONResponse
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_links, agents_listed, links_listed
 from bbkit.mcp import not_done
 from bbkit.servers import wait_until
 from bbkit.fakes import split_now
@@ -97,13 +97,13 @@ def test_two_households_write_to_each_other_only_where_both_allowed(bridges, fak
     assert stored["households"]["lea"]["key_in"] == hashlib.sha256(
         json.loads((b.state_dir / "households.json").read_text())["households"]["alex"]["key_out"].encode()).hexdigest()
     # Each side lists the other's agents among its own.
-    names = {x["id"]: x for x in a.get("/v1/agent-links", headers=AUTH).json()["agents"]}
+    names = {x["id"]: x for x in agents_listed(a)}
     assert names["cuisine__lea"] == {"id": "cuisine__lea", "name": "Cuisine (Léa)", "managed": False, "household": "lea"}
     assert names["vie"] == {"id": "vie", "name": "Vie", "managed": False}
 
     # Alex lets his agents write to Cuisine (the rule is per household: Vie and Budget); Léa has not allowed it yet:
     # nothing works, nothing is sent.
-    set_links = a.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "vie", "to": "cuisine__lea"}]})
+    set_links = set_links(a, [{"from": "vie", "to": "cuisine__lea"}])
     assert set_links.json() == {"links": [{"from": "budget", "to": "cuisine__lea"}, {"from": "vie", "to": "cuisine__lea"}],
                                 "needs_setup": []}
     assert a.get("/v1/agent-rules", headers=AUTH).json()["households"][0]["out"]["state"] == "waiting"
@@ -112,7 +112,7 @@ def test_two_households_write_to_each_other_only_where_both_allowed(bridges, fak
     assert failed and "hasn't let you write to Cuisine (Léa)" in text and RECEIVED == [], text
     # Léa allows « Vie (Alex) → Cuisine »: asked in their own conversation at Léa's (a relative's turn), signed with its
     # household and its answer address, the answer back in the same call
-    assert b.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "vie__alex", "to": "cuisine"}]}).status_code == 200
+    assert set_links(b, [{"from": "vie__alex", "to": "cuisine"}]).status_code == 200
     text, failed = ask_agent(a, vie, "bip/cuisine__lea", "qu'est-ce qu'on mange ce soir ?")
     assert not failed and "Cuisine (Léa) (bip/cuisine__lea) answered:\nDes lasagnes." in text, text
     path, _, auth, body = [r for r in RECEIVED if r[0].endswith("/v1/runs")][-1]
@@ -136,10 +136,10 @@ def test_two_households_write_to_each_other_only_where_both_allowed(bridges, fak
     mine = a.get("/v1/agent-pairs", headers=AUTH, params={"agent": "vie"}).json()["pairs"][0]
     thread = a.get(f"/v1/agent-pairs/{mine['id']}", headers=AUTH).json()["thread"]
     assert [(m["from"], m["kind"]) for m in thread] == [("vie", "ask"), ("cuisine__lea", "answer")]
-    # Budget writes to Cuisine too: the rule is per household. « À l'écart », it can't, and nothing is sent.
+    # Budget writes to Cuisine too: the rule is per household. Isolated, it can't, and nothing is sent.
     budget = agent_token(a, "budget")
     assert not ask_agent(a, budget, "bip/cuisine__lea", "coucou")[1]
-    assert a.put("/v1/agent-rules/aside", headers=AUTH, json={"agent": "budget", "on": True}).json()["aside"] == ["budget"]
+    assert a.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "budget", "on": True}).json()["isolated"] == ["budget"]
     sent = len(RECEIVED)
     text, failed = ask_agent(a, budget, "bip/cuisine__lea", "coucou")
     assert failed and "hasn't let you write" in text and len(RECEIVED) == sent
@@ -156,7 +156,7 @@ def test_two_households_write_to_each_other_only_where_both_allowed(bridges, fak
     # Unlinking the household drops its rules.
     assert b.delete("/v1/family/alex", headers=AUTH).status_code == 204
     assert b.delete("/v1/family/alex", headers=AUTH).status_code == 404
-    assert b.get("/v1/agent-links", headers=AUTH).json()["links"] == []
+    assert links_listed(b) == []
     assert ask_agent(a, vie, "bip/cuisine__lea", "encore ?")[1]
 
 
@@ -236,8 +236,8 @@ def test_the_bot_modes_doors_and_command_are_gone(bridge, fakes):
     assert bridge.cli("peer-token", "--agent", "wellness").returncode == 2
     for path in ("/peer/p/wellness/api/sessions", "/family/p/wellness/v1/runs"):
         assert bridge.get(path, headers={"Authorization": "Bearer x"}).status_code == 404, path
-    assert bridge.get("/v1/agent-links", headers=AUTH).json() == {
-        "agents": [{"id": "wellness", "name": "Wellness", "managed": False}], "links": []}
+    assert bridge.get("/v1/agent-links", headers=AUTH).status_code == 404   # gone with 1.2: /v1/agent-rules
+    assert agents_listed(bridge) == [{"id": "wellness", "name": "Wellness", "managed": False}]
 
 
 def bot_peer(gateway):
@@ -255,9 +255,8 @@ def peer_key(gateway):
 
 
 def test_no_bot_mode_even_towards_another_household_and_each_sender_learns_whom_it_may_write_to(bridges, fakes):
-    """`PUT /v1/agent-links` (an older app) through the rules: Hermes' Bot Mode never comes back, towards another
-    household neither (the bridge's message_agent goes there, through both bridges); a skill lists each sender's
-    targets."""
+    """The rules (1.2: open by default, « Isoler »): Hermes' Bot Mode never comes back, towards another household
+    neither (the bridge's message_agent goes there, through both bridges); a skill lists each sender's targets."""
     RECEIVED.clear()
     bridge = bridges.new("alex")
     hub = managed_install(bridge, fakes, agents=("budget", "maison"))
@@ -275,39 +274,28 @@ def test_no_bot_mode_even_towards_another_household_and_each_sender_learns_whom_
     invitation = bridge.post("/v1/family/invite", headers=AUTH).json()
     joined = lea.post("/v1/family/join", headers=AUTH, json={"url": invitation["url"], "code": invitation["code"]})
     assert joined.status_code == 200
-    unknown = bridge.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "budget", "to": "ghost"}]})
-    assert unknown.status_code == 400 and unknown.json() == {"detail": "unknown link budget → ghost"}
-    assert bridge.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "budget", "to": "budget"}]}).status_code == 400
-
-    # Within the household: the contacts skill lists the targets
-    local = [{"from": "Budget", "to": "jardin"}, {"from": "jardin", "to": "budget"}, {"from": "budget", "to": "maison"}]
-    result = bridge.put("/v1/agent-links", headers=AUTH, json={"links": local}).json()
-    assert result == {"links": [{"from": "budget", "to": "jardin"}, {"from": "budget", "to": "maison"},
-                                {"from": "jardin", "to": "budget"}], "needs_setup": []}
-    contacts = (hub / "profiles" / "budget" / "skills" / "agent-contacts" / "SKILL.md").read_text()
-    assert "`bip/jardin`: Jardin" in contacts and "`bip/maison`: Maison" in contacts
-    assert not (hub / "profiles" / "maison" / "skills" / "agent-contacts").exists()   # writes to nobody
-    managed = {a["id"]: a["managed"] for a in bridge.get("/v1/agent-links", headers=AUTH).json()["agents"]}
+    # Within the household (1.2: the person's agents write to each other by default): the contacts skill lists the
+    # targets; Maison isolated writes to nobody and nobody lists it
+    assert bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "maison", "on": True}).status_code == 200
+    contacts_of = lambda name: hub / "profiles" / name / "skills" / "agent-contacts" / "SKILL.md"
+    assert wait_until(lambda: contacts_of("budget").exists() and "`bip/jardin`: Jardin" in contacts_of("budget").read_text(), timeout=10)
+    assert "bip/maison" not in contacts_of("budget").read_text()
+    assert not contacts_of("maison").exists()   # writes to nobody
+    managed = {a["id"]: a["managed"] for a in agents_listed(bridge)}
     assert {k: managed[k] for k in ("wellness", "budget", "maison", "jardin")} == {
         "wellness": False, "budget": True, "maison": True, "jardin": True}
 
     # Alex's agents may write to Léa's Cuisine and she agrees: still no Bot Mode anywhere
-    both = local + [{"from": "jardin", "to": "cuisine__lea"}]
-    assert bridge.put("/v1/agent-links", headers=AUTH, json={"links": both}).json()["needs_setup"] == []
+    assert set_links(bridge, [{"from": "jardin", "to": "cuisine__lea"}]).status_code == 200
     agreed = lea.put("/v1/agent-rules/households/alex", headers=AUTH, json={"way": "in", "mode": "only", "agents": ["cuisine"]})
     assert agreed.status_code == 200 and agreed.json()["households"][0]["in"]["state"] == "agreed"
-    maison_contacts = hub / "profiles" / "maison" / "skills" / "agent-contacts" / "SKILL.md"
-    assert wait_until(lambda: maison_contacts.exists() and "`bip/cuisine__lea`" in maison_contacts.read_text(), timeout=10)
+    budget_contacts = contacts_of("budget")
+    assert wait_until(lambda: budget_contacts.exists() and "`bip/cuisine__lea`" in budget_contacts.read_text(), timeout=10)
     for gateway in (hub, space):
         assert bot_peer(gateway) is None and peer_key(gateway) is None
     assert not any(marked(f) for f in (hub / "profiles" / "budget", hub / "profiles" / "maison", space / "profiles" / "jardin"))
     peers = bridge.state_dir / "peers.json"
     assert not peers.exists() or json.loads(peers.read_text()).get("tokens", {}) == {}
-    # Wellness (set up by hand) writes only to this household: nothing to ask its administrator for
-    again = bridge.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "wellness", "to": "budget"}]}).json()
-    assert again["needs_setup"] == []
-    assert not (hub / "profiles" / "budget" / "skills" / "agent-contacts" / "SKILL.md").exists()
-
 
 def test_a_place_set_up_with_bot_mode_between_its_own_agents_loses_it_at_start(bridges, fakes):
     """A place whose links were set while every sender got Bot Mode: at start the hub's peer and token go (Bot Mode is

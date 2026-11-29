@@ -9,7 +9,7 @@ import json
 
 import yaml
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_links
 from bbkit.mcp import not_done
 from bbkit.servers import wait_until
 from conftest import managed_install, profile, servers, wait_registered
@@ -54,7 +54,7 @@ def test_a_linked_agent_gets_message_agent_and_its_call_brings_the_answer(bridge
     refused, failed = ask(bridge, "quotidien", target="bip/coach", message="Combien d'heures ?")
     assert failed and "hasn't let you write to Coach" in refused
     links = [{"from": "quotidien", "to": "coach"}]
-    assert bridge.put("/v1/agent-links", headers=AUTH, json={"links": links}).status_code == 200
+    assert set_links(bridge, links).status_code == 200
     give_tokens(bridge, TOKENS)                                     # registered again (its list changed)
     assert "message_agent" in names(bridge, "quotidien")
     assert "message_agent" not in names(bridge, "coach") and "message_agent" not in names(bridge, "budget")

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import struct
 import threading
 import re
@@ -168,3 +169,67 @@ def boite_message(bridge, fakes, text: str, name: str = "Le point", notify: bool
 
     assert wait_until(new, timeout=20)
     return new()[0]
+
+
+class _Said:
+    """What `set_links` answers: the status of the call that failed, else 200 (as the older route's)."""
+
+    def __init__(self, status_code: int, body: dict):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self) -> dict:
+        return self._body
+
+
+def set_links(bridge, links) -> _Said:
+    """What an older app's `PUT /v1/agent-links {links}` (gone with 1.2) asked, said through the rules' own routes:
+    each linked household's two ways (`only` the agents the pairs name, `none` when none), « Parle à tes agents » on
+    when the family's agent is in a pair. A pair between this place's own agents asks nothing: they write to each
+    other by default (bridge-rs/src/rules.rs, 1.2). `links`: [{"from", "to"}] or [(from, to)]."""
+    pairs = [(x["from"], x["to"]) if isinstance(x, dict) else tuple(x) for x in links]
+    screen = bridge.get("/v1/agent-rules", headers=AUTH).json()
+    status, last = 200, screen
+    for household in [h["id"] for h in screen.get("households", [])]:
+        tail = f"__{household}"
+        out = [to[: -len(tail)] for _, to in pairs if to.endswith(tail)]
+        into = [to for frm, to in pairs if frm.endswith(tail)]
+        for way, agents in (("out", out), ("in", into)):
+            body = {"way": way, "mode": "only", "agents": agents} if agents else {"way": way, "mode": "none"}
+            r = bridge.put(f"/v1/agent-rules/households/{household}", headers=AUTH, json=body)
+            if r.status_code != 200:
+                status = r.status_code
+            else:
+                last = r.json()
+    family = [a["id"] for a in screen.get("family", [])]
+    if family:
+        r = bridge.put("/v1/agent-rules/family", headers=AUTH, json={"on": any(frm in family for frm, _ in pairs)})
+        if r.status_code != 200:
+            status = r.status_code
+        else:
+            last = r.json()
+    return _Said(status, last)
+
+
+def agents_listed(bridge) -> list:
+    """The agents an older app's `GET /v1/agent-links` listed (gone with 1.2), from `GET /v1/agent-rules`: this
+    place's (`id`, `name`, `managed`, `family` for the family's agent) then the linked households' as their bridges
+    list them (`theirs__household`, « Name (Household) », `managed` false, `household`)."""
+    screen = bridge.get("/v1/agent-rules", headers=AUTH).json()
+    out = []
+    for a in screen.get("agents", []):
+        item = {"id": a["id"], "name": a["name"], "managed": a.get("managed", False)}
+        if a.get("family"):
+            item["family"] = True
+        out.append(item)
+    for h in screen.get("households", []):
+        for theirs in h.get("agents", []):
+            out.append({"id": f"{theirs['id']}__{h['id']}", "name": f"{theirs['name']} ({h.get('name') or h['id']})",
+                        "managed": False, "household": h["id"]})
+    return out
+
+
+def links_listed(bridge) -> list:
+    """What works now between agents (`GET /v1/agent-rules` `effective.links`): [{"from", "to"}]."""
+    return bridge.get("/v1/agent-rules", headers=AUTH).json()["effective"]["links"]
+

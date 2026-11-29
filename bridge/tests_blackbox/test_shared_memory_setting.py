@@ -1,6 +1,6 @@
 """« Mémoire partagée », per agent, and the defaults for an agent on an outside model (bridge-rs/src/
 agent_shared_memory.rs, outside_model.rs, shared_memory.rs; passation-pro briefs/status-shared-memory.md;
-contracts/shared-memory/cases.json; Alex 23/11). Off: out of the common memory's circle, what it received taken out of
+Alex 23/11; 1.2: « Isoler », rules_live.rs, the same switch for the links and the shared memory). Off: out of the common memory's circle, what it received taken out of
 its USER.md (what it wrote itself kept), the day's copy of its prompt gone, Hermes told to show it no USER.md, its
 conversations told to take a new prompt. An outside model (ChatGPT through Codex, Anthropic, OpenRouter…): shared
 memory and Carnet off by default, at its creation and at the bridge's start for the agents of before. An app 1.0 sees
@@ -29,9 +29,13 @@ def settings(bridge, agent):
 
 
 def shared(values):
-    """`shared_memory` of the settings, `outside.since` (when the protection applied: a time) checked and left out."""
-    shown = values.get("shared_memory")
-    if shown and shown.get("outside"):
+    """« Mémoire partagée » as 1.1 said it, from 1.2's `isolation` (« Isoler »: its links and its shared memory at
+    once): `on` is not isolated; `outside.since` (when the protection applied: a time) checked and left out."""
+    shown = values.get("isolation")
+    if shown is None:
+        return None
+    shown = {"on": not shown["on"], "outside": shown.get("outside")}
+    if shown.get("outside"):
         outside = dict(shown["outside"])
         assert isinstance(outside.pop("since"), (int, float)), shown
         shown = {**shown, "outside": outside}
@@ -39,7 +43,8 @@ def shared(values):
 
 
 def put(bridge, agent, body):
-    return bridge.put(f"/v1/agents/{agent}/shared-memory", headers=AUTH, json=body)
+    """« Mémoire partagée » on or off, as 1.2 says it: « Isoler » off or on (rules_live.rs)."""
+    return bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": agent, "on": not body["on"]})
 
 
 def memories(home, agent):
@@ -81,35 +86,6 @@ def place(bridges, fakes, hub_model=EUROUTER, agents=("Budget", "Coach")):
     return bridge, home
 
 
-def test_the_contract_s_settings_and_answers(bridges, fakes):
-    bridge, home = place(bridges, fakes)
-    made = bridge.post("/v1/project-agents", headers=AUTH, json={"name": "Voyage à Lisbonne", "ends": time.time() + 86400 * 10,
-                                                                   "lang": "fr", "category": "creative"})
-    assert made.status_code == 201, made.text
-    project = made.json()["agent"]
-    # an agent created on an outside model: its hub's model changed first
-    (home / "config.yaml").write_text(CODEX)
-    assert bridge.post("/v1/agents", headers=AUTH, json={"name": "Gépété", "kind": "daily"}).status_code == 201
-    agents = {"own": "budget", "outside": "gepete", "others_facing": project, "nobody": "nobody"}
-    for case in CASES["put"]:
-        resp = put(bridge, agents[case["agent"]], case["body"])
-        assert resp.status_code == case["status"], (case["name"], resp.text)
-        if case["status"] == 200:
-            assert resp.json() == {"id": agents[case["agent"]], **case["answer"]}, case["name"]
-        elif case["answer"] is not None:
-            assert resp.json() == case["answer"], case["name"]
-    stored = bridge.state_dir / "agent_shared_memory.json"
-    assert stored.stat().st_mode & 0o777 == 0o600
-    for case in CASES["settings"]:
-        agent = agents[case["agent"]]
-        if case["stored"] is not None:
-            assert put(bridge, agent, {"on": case["stored"]}).status_code == 200, case["name"]
-        shown = settings(bridge, agent)
-        assert shared(shown) == case["shared_memory"], (case["name"], shown.get("shared_memory"))
-        if case["notebook"] is not None:
-            assert shown["notebook"] == case["notebook"], (case["name"], shown["notebook"])
-
-
 def test_off_gives_back_what_it_received_and_hermes_shows_it_no_user_md(bridges, fakes):
     bridge, home = place(bridges, fakes)
     edit_memory(bridge, "budget", ["Alex habite Lyon."])             # the person, in Budget's page: every agent's
@@ -125,7 +101,7 @@ def test_off_gives_back_what_it_received_and_hermes_shows_it_no_user_md(bridges,
     assert not (memories(home, "coach") / DAY_COPY).exists()
     assert user_profile(home, "coach") is False
     assert wait_until(lambda: refreshed(bridge, "coach"))
-    assert shared(settings(bridge, "coach")) == {"on": False, "circle": False, "outside": None}
+    assert shared(settings(bridge, "coach")) == {"on": False, "outside": None}
     soul = (home / "profiles" / "coach" / "SOUL.md").read_text()
     assert "bipagents:shared-memory" not in soul, "the shared memory block out of its personality"
     # nothing given any more
@@ -178,7 +154,7 @@ def test_health_never_joins_the_common_memory(bridges, fakes):
 def test_an_agent_created_on_an_outside_model_starts_with_both_off(bridges, fakes):
     bridge, home = place(bridges, fakes, hub_model=CODEX, agents=("Coach",))
     shown = settings(bridge, "coach")
-    assert shared(shown) == {"on": False, "circle": False, "outside": {"provider": "openai-codex", "label": "OpenAI"}}
+    assert shared(shown) == {"on": False, "outside": {"provider": "openai-codex", "label": "OpenAI"}}
     assert shown["notebook"] == {"on": False} and shown["health"]["on"] is False
     assert user_profile(home, "coach") is False
     rules = bridge.get("/v1/agent-rules", headers=AUTH).json()
@@ -207,27 +183,13 @@ def test_the_next_update_cleans_an_agent_already_on_an_outside_model(bridges, fa
     assert wait_until(lambda: user_md(home, "coach") == [], timeout=40)
     assert not (memories(home, "coach") / DAY_COPY).exists()
     shown = settings(bridge, "coach")
-    assert shared(shown) == {"on": False, "circle": False, "outside": {"provider": "openai-codex", "label": "OpenAI"}}
+    assert shared(shown) == {"on": False, "outside": {"provider": "openai-codex", "label": "OpenAI"}}
     assert shown["notebook"] == {"on": False}
     assert wait_until(lambda: user_profile(home, "coach") is False)
     assert wait_until(lambda: refreshed(bridge, "coach"), timeout=40)
     # Budget, on the install's provider, untouched
     assert user_md(home, "budget") == ["Alex habite Lyon.", "Alex a deux enfants."]
-    assert shared(settings(bridge, "budget")) == {"on": True, "circle": True, "outside": None}
-
-
-def test_an_app_1_0_sees_its_settings_as_before(bridges, fakes):
-    """What an app 1.0 reads of an agent's settings is unchanged but for one more key it ignores."""
-    bridge, home = place(bridges, fakes)
-    before = settings(bridge, "budget")
-    assert put(bridge, "budget", {"on": False}).status_code == 200
-    after = settings(bridge, "budget")
-
-    def as_before(values):
-        return {k: v for k, v in values.items() if k != "shared_memory"}
-
-    assert as_before(after) == as_before(before)
-    assert before["shared_memory"] == {"on": True, "circle": True, "outside": None} and after["shared_memory"]["on"] is False
+    assert shared(settings(bridge, "budget")) == {"on": True, "outside": None}
 
 
 def test_its_conversations_go_on_in_a_new_session(bridges, fakes):
@@ -311,7 +273,7 @@ def test_custom_without_its_address_and_a_model_it_cannot_tell_are_protected(bri
     read is protected too (« in doubt »), named so for the apps."""
     bridge, home = place(bridges, fakes, hub_model="model:\n  provider: custom\n  default: x\n", agents=("Coach",))
     shown = settings(bridge, "coach")
-    assert shared(shown) == {"on": False, "circle": False, "outside": {"provider": "custom", "label": "OpenRouter"}}
+    assert shared(shown) == {"on": False, "outside": {"provider": "custom", "label": "OpenRouter"}}
     assert shown["notebook"] == {"on": False}
     # a profile whose model can't be read, for an agent never protected: protected as outside
     (home / "config.yaml").write_text("model:\n  provider: lmstudio\n")

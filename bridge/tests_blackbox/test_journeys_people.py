@@ -11,7 +11,7 @@ import time
 import pytest
 
 from bbkit import displayable, displayable_people as shown
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_links, agents_listed, links_listed
 from bbkit.journeys import journey_bridge
 from bbkit.model import PeopleModel
 from bbkit.people import (Friend, Guichet, household_token, households, mcp_as, project_sheet, project_share, reply_in,
@@ -149,9 +149,9 @@ def test_j34_two_households_linked_see_each_other(homes):
     for bridge, other in ((a, "Marie"), (b, "Alex")):
         family = bridge.get("/v1/family", headers=AUTH).json()
         assert not shown.family_problems(family, other), shown.family_problems(family, other)
-    names = {x["id"]: x["name"] for x in a.get("/v1/agent-links", headers=AUTH).json()["agents"]}
+    names = {x["id"]: x["name"] for x in agents_listed(a)}
     assert names.get("coach__marie") == "Coach (Marie)", names
-    names = {x["id"]: x["name"] for x in b.get("/v1/agent-links", headers=AUTH).json()["agents"]}
+    names = {x["id"]: x["name"] for x in agents_listed(b)}
     assert names.get("cuisine__alex") == "Cuisine (Alex)" and names.get("vie__alex") == "Vie (Alex)", names
 
 
@@ -270,8 +270,8 @@ def test_j38_agents_of_two_households_write_to_each_other(homes, fakes):
     # v0.22.5 answers `{"object": "list", "data": [...]}`, as test_households_and_peers.py's Hermes: peers.rs
     # `bot_chat` reads both)
     fakes.hermes.add_session("bot-coach", [], title="Bot Chat", agent="coach")
-    assert a.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "vie", "to": "coach__marie"}]}).status_code == 200
-    assert b.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "vie__alex", "to": "coach"}]}).status_code == 200
+    assert set_links(a, [{"from": "vie", "to": "coach__marie"}]).status_code == 200
+    assert set_links(b, [{"from": "vie__alex", "to": "coach"}]).status_code == 200
     text, failed = ask_agent(a, agent_token(a, "vie"), "bip/coach__marie", "une séance douce samedi ?")
     assert not failed and "Coach (Marie) (bip/coach__marie) answered:" in text, text
 

@@ -14,7 +14,7 @@ import time
 
 from starlette.responses import JSONResponse
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_links, agents_listed, links_listed
 from bbkit.servers import wait_until
 from test_households_and_peers import agent_token, ask_agent
 
@@ -64,7 +64,7 @@ def households(bridge):
 
 
 def link_agents(bridge):
-    return {a["id"] for a in bridge.get("/v1/agent-links", headers=AUTH).json()["agents"]}
+    return {a["id"] for a in agents_listed(bridge)}
 
 
 def test_a_place_scanning_a_homes_invitation_is_told_why_at_once(bridges, fakes):
@@ -110,10 +110,8 @@ def test_a_home_links_to_a_place_which_reaches_it_through_the_relay(bridges, fak
 
     # Cuisine (Chi) asks Vie (Alex): both allowed it; through both bridges, at the home through the relay, its answer
     # back in the same call.
-    assert place.put("/v1/agent-links", headers=AUTH,
-                     json={"links": [{"from": "cuisine", "to": "vie__alex"}]}).status_code == 200
-    assert home.put("/v1/agent-links", headers=AUTH,
-                    json={"links": [{"from": "cuisine__chi", "to": "vie"}]}).status_code == 200
+    assert set_links(place, [{"from": "cuisine", "to": "vie__alex"}]).status_code == 200
+    assert set_links(home, [{"from": "cuisine__chi", "to": "vie"}]).status_code == 200
     token = agent_token(place, "cuisine")
     text, failed = ask_agent(place, token, "bip/vie__alex", "des pâtes ce soir ?")
     assert not failed and "Vie (Alex) (bip/vie__alex) answered:\nD'accord." in text, text
@@ -121,10 +119,10 @@ def test_a_home_links_to_a_place_which_reaches_it_through_the_relay(bridges, fak
     assert path == "/p/vie/v1/runs" and body["input"].endswith("Message from Cuisine (Chi) (@cuisine__chi): des pâtes ce soir ?")
 
     # Vie (Alex) asks Cuisine (Chi): the home calls the place directly.
-    assert home.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "cuisine__chi", "to": "vie"},
-                                                                     {"from": "vie", "to": "cuisine__chi"}]}).status_code == 200
-    assert place.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "cuisine", "to": "vie__alex"},
-                                                                      {"from": "vie__alex", "to": "cuisine"}]}).status_code == 200
+    assert set_links(home, [{"from": "cuisine__chi", "to": "vie"},
+                                                                     {"from": "vie", "to": "cuisine__chi"}]).status_code == 200
+    assert set_links(place, [{"from": "cuisine", "to": "vie__alex"},
+                                                                      {"from": "vie__alex", "to": "cuisine"}]).status_code == 200
     vie = agent_token(home, "vie")
     text, failed = ask_agent(home, vie, "bip/cuisine__chi", "oui !")
     assert not failed and "Cuisine (Chi) (bip/cuisine__chi) answered:" in text, text
