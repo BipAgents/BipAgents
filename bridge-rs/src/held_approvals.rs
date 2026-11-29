@@ -52,6 +52,8 @@ pub const KEEP_SECONDS: f64 = 24.0 * 3600.0;
 pub const GRANT_SECONDS: f64 = 2.0 * 3600.0;
 /// Answered cards are kept this long (the resumed turn reads its command).
 const ANSWERED_SECONDS: f64 = 2.0 * 86400.0;
+/// The decision kept for what read as a card payment and was not the bridge's question (`held`, refused at once).
+pub const LOOKALIKE_REFUSED: &str = "Refused by the bridge: it looked like a card payment, but was not the bridge's own";
 
 /// What the run reads before Hermes' « denied » (steered in: a hidden note, not in the timeline).
 pub const HELD_NOTE: &str = "<!--bip:held\nNot from the person: they are not here now (this turn runs on its own). \
@@ -398,6 +400,14 @@ async fn held(state: &AppState, agent: &AgentConfig, run_id: &str, session: Opti
         let answered = state.hermes.answer_prompt(agent, run_id, "approval", "deny", request_id.as_deref()).await;
         tracing::warn!(target: "bipbridge::held_approvals", agent = %agent.name, run_id,
             status = ?answered.as_ref().map(|r| r.0).ok(), "reads as a card payment, not the bridge's: denied, no card");
+        // its line among the decisions, in the conversation where it was asked (review of bridge-money-sec-1-2, 29/11,
+        // m5: refused without a word, a real payment the bridge failed to know would be lost unseen, a lookalike
+        // unnoticed): only the bridge's words, none of the request's (its command, a payment's id, what it copied)
+        let fields = json!({"session_id": session, "run_id": run_id, "request_id": request_id, "choice": "deny",
+                            "via": "bridge", "description": LOOKALIKE_REFUSED});
+        if let Some(Err(err)) = fields.as_object().map(|f| crate::approvals_log::record(&config, &agent.name, f)) {
+            tracing::warn!(target: "bipbridge::held_approvals", agent = %agent.name, error = %err, "refusal not kept");
+        }
         state.hub.forget_approval(&agent.name, run_id, request_id.as_deref());
         return;
     }

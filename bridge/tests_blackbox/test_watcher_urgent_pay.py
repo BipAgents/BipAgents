@@ -13,7 +13,7 @@ import time
 
 import httpx
 
-from bbkit.common import AUTH, HERMES_KEY, sse
+from bbkit.common import AUTH, HERMES_KEY, answered as decisions, sse
 from bbkit.mcp import not_done
 from bbkit.servers import wait_until
 from test_card_payments import CARD, CODE, LAST_ASKED, NUMBER, PAY, TOKEN, FakeChrome, pay_bridge, turn_on
@@ -206,6 +206,17 @@ def test_what_only_looks_like_the_payment_s_question_is_refused_without_a_card(b
         assert not [c for c in approvals(bridge) if c["run_id"].startswith("bip-pay-")]
         assert not urgent_pushes(fakes)
         assert not [p for p in fakes.apns.payloads() if "bip-held-" in str(p)], fakes.apns.payloads()
+        # review of bridge-money-sec-1-2 (29/11, m5): each refusal leaves its line among the decisions (the
+        # conversation shows it), in the bridge's words only: none of the request's (its command, the payment's id)
+        def refused():
+            return [r for r in decisions(bridge, "vie") if r["run_id"] in ("r1", "r2", "r3", "r4")]
+        assert wait_until(lambda: len(refused()) == 4, timeout=10), decisions(bridge, "vie")
+        rows = refused()
+        assert all((r["choice"], r["via"], r["request_id"]) == ("deny", "bridge", "q1") for r in rows), rows
+        assert all(r["description"] and not r["command"] for r in rows), rows
+        kept = json.dumps(rows)
+        for secret in (payment, "evil", "Card payment", "Stromae", NUMBER):
+            assert secret not in kept, (secret, kept)
         # the bridge's own question, in Hermes' shape: answered « once », the urgent card
         gate = unattended_ask(fakes, bridge, side.asked, "r5", name="Billets 5")
         assert wait_until(lambda: answered(fakes, "r5") == ["once"], timeout=20), fakes.hermes.approvals
