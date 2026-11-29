@@ -2441,6 +2441,10 @@ fn with_proactive(config: &Config, agent: &AgentConfig, mut settings: Value) -> 
     if let (Some(isolation), Value::Object(map)) = (crate::agent_shared_memory::view(config, agent), &mut settings) {
         map.insert("isolation".into(), isolation);
     }
+    // « Outils privés » (Alex 29/11 13:12): self-hosted (`!config.cloud`) outside/unknown model only
+    if let (Some(private_tools), Value::Object(map)) = (crate::agent_shared_memory::private_tools_view(config, agent), &mut settings) {
+        map.insert("private_tools".into(), private_tools);
+    }
     settings
 }
 

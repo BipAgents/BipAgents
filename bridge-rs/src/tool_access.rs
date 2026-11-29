@@ -248,7 +248,7 @@ pub fn never_why(config: &Config, agent: &AgentConfig) -> Option<&'static str> {
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) {
         return Some("by_hand");
     }
-    if crate::agent_shared_memory::outside_now(config, agent).is_some() {
+    if crate::agent_shared_memory::outside_restricted(config, agent).is_some() {
         return Some("outside_model");
     }
     None
