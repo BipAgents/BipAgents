@@ -39,11 +39,16 @@
 //!
 //!     <data>/offers.json (0600)   {offers: [...], made: [{agent, at, asked, run, pill}], answers: [{agent, kind, at,
 //!                                  outcome}], same: [{agent, print, at, class, plan, about, what}], topics: [{agent,
-//!                                  print, at}], quiet: [{agent, kind, until}], doing: [...]}
+//!                                  print, at}], quiet: [{agent, kind, until}], doing: [...], lost?}
 //!
 //! Read entry by entry (`parse`): one this version can't read is left out, never the whole file (the doublon of 29/11:
-//! an unreadable file was read as empty and written over); a file that is not JSON at all is put aside
-//! (`offers.json.unreadable`), never written over in silence.
+//! an unreadable file was read as empty and written over). It fails closed (review R-A, « il ne peut pas compter,
+//! donc il s'abstient »): a file that is not the store (not text, not JSON, JSON that is not an object) is put aside
+//! under a name of its own (`offers.json.unreadable`, `.unreadable.2`…: never over the one before) and the fresh store
+//! knows the day's counts are lost (`lost`); an entry of `made` or `same` left out loses them too; a file the system
+//! can't read (rights refused, a disk error) is never written over and is read as in doubt (`Doubt`). Then nothing
+//! nobody asked for is offered, told or started (`doubt_refusal`): not before the next day, or while the file can't
+//! be read; said once in the log.
 //!
 //! No Python counterpart.
 
@@ -488,9 +493,33 @@ pub struct Store {
     pub quiet: Vec<Quiet>,
     #[serde(default)]
     pub doing: Vec<Doing>,
+    /// When what the day's limits count was lost (a file put aside, an entry of `made` left out): nothing nobody asked
+    /// for more that day, on the person's clock (review R-A bis: a file put aside gave the day's 2 back).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub lost: f64,
+    /// What this reading could not be sure of (never kept): anything but `Doubt::None`, nothing nobody asked for
+    /// (`doubt_refusal`).
+    #[serde(skip)]
+    pub doubt: Doubt,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
+}
+
+/// What a reading of offers.json could not be sure of (review R-A: it can't count, so it abstains).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum Doubt {
+    #[default]
+    None,
+    /// The file is there but the system can't read it (rights refused, a disk error), or one that is not the store
+    /// could not be put aside: never written over, nothing can be kept, so nothing at all is made.
+    Unread,
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
+/// offers.json could not be read: said once in the log, until it is read again (review R-A).
+static UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The « Oui »'s works this bridge runs now (`stale`).
 static RUNNING: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
 /// The Hermes runs of the « Oui »'s turns going on (`agent/run_id`): what they ask while nobody follows them is pushed
@@ -521,10 +550,13 @@ fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("offers.json")
 }
 
+/// The store as it can be read now. Not read (`Read::Failed`), or not the store and not put aside yet (its next
+/// `change` does it): empty, in doubt, so nothing nobody asked for is made (review R-A).
 pub fn load(config: &Config) -> Store {
     match read(config) {
         Read::Kept(store) => store,
-        Read::None | Read::NotJson | Read::Failed => Store::default(),
+        Read::None => Store::default(),
+        Read::NotJson | Read::Failed => Store { doubt: Doubt::Unread, ..Store::default() },
     }
 }
 
@@ -533,64 +565,138 @@ enum Read {
     Kept(Store),
     /// No file yet.
     None,
-    /// There, but not JSON at all (a disk full, a hand's edit).
+    /// There, but not the store: not text (bytes that are not UTF-8), not JSON (a disk full, a hand's edit), or JSON
+    /// that is not an object (review R-A, R-G). Put aside, never written over.
     NotJson,
-    /// There, but not read (an error of the system): never written over.
+    /// There, but not read (rights refused, an error of the disk): never written over, and nothing counted on it.
     Failed,
 }
 
 fn read(config: &Config) -> Read {
-    match std::fs::read_to_string(path(config)) {
-        Ok(text) => parse(&text).map_or(Read::NotJson, Read::Kept),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Read::None,
-        Err(e) => {
-            tracing::warn!(target: "bipbridge::offers", error = %e, "offers not read");
-            Read::Failed
+    let bytes = match std::fs::read(path(config)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            unread(None);
+            return Read::None;
         }
+        Err(e) => {
+            unread(Some(&e));
+            return Read::Failed;
+        }
+    };
+    unread(None);
+    // bytes that are not text are content it can't read, as a file that is not JSON: put aside (review R-A)
+    match String::from_utf8(bytes).ok().and_then(|text| parse(&text, py::time_time())) {
+        Some(store) => Read::Kept(store),
+        None => Read::NotJson,
+    }
+}
+
+/// The file not read (`Some`: why), or read: said once in the log while it lasts (review R-A).
+fn unread(error: Option<&std::io::Error>) {
+    use std::sync::atomic::Ordering;
+    match error {
+        Some(e) if !UNREAD.swap(true, Ordering::Relaxed) => tracing::warn!(target: "bipbridge::offers", error = %e,
+            "offers.json can't be read: nothing nobody asked for is told, started or offered while it can't be counted"),
+        None if UNREAD.swap(false, Ordering::Relaxed) => tracing::info!(target: "bipbridge::offers", "offers.json read again"),
+        _ => {}
     }
 }
 
 /// The store, entry by entry (the doublon of 29/11): an entry this version can't read (another version's field, a
-/// `null` where a number was) is left out, never the whole file with every print of the 14 days. None: not JSON.
-fn parse(text: &str) -> Option<Store> {
-    if let Ok(store) = serde_json::from_str::<Store>(text) {
+/// `null` where a number was) is left out, never the whole file with every print of the 14 days; an entry of what the
+/// day's limits count (`made`) or of the 14 days (`same`) left out loses them for the day (`lost`: review R-A bis).
+/// None: not the store (not JSON, or JSON that is not an object: review R-G).
+fn parse(text: &str, now: f64) -> Option<Store> {
+    let kept: Value = serde_json::from_str(text).ok()?;
+    if !kept.is_object() {
+        return None;
+    }
+    if let Ok(store) = serde_json::from_value::<Store>(kept.clone()) {
         return Some(store);
     }
-    let kept: Value = serde_json::from_str(text).ok()?;
-    fn each<T: serde::de::DeserializeOwned>(kept: &Value, key: &str) -> Vec<T> {
-        let items = kept.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
-        items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect()
+    fn each<T: serde::de::DeserializeOwned>(kept: &Value, key: &str) -> (Vec<T>, bool) {
+        let (items, lost) = match kept.get(key) {
+            None | Some(Value::Null) => (Vec::new(), false),
+            Some(Value::Array(items)) => (items.clone(), false),
+            Some(_) => (Vec::new(), true),
+        };
+        let n = items.len();
+        let read: Vec<T> = items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect();
+        let lost = lost || read.len() < n;
+        (read, lost)
     }
     tracing::warn!(target: "bipbridge::offers", "offers read entry by entry: an entry left out");
+    let (made, made_lost) = each(&kept, "made");
+    let (same, same_lost) = each(&kept, "same");
+    let lost = kept.get("lost").and_then(Value::as_f64).unwrap_or(0.0);
     Some(Store {
-        offers: each(&kept, "offers"),
-        made: each(&kept, "made"),
-        answers: each(&kept, "answers"),
-        same: each(&kept, "same"),
-        topics: each(&kept, "topics"),
-        quiet: each(&kept, "quiet"),
-        doing: each(&kept, "doing"),
+        offers: each(&kept, "offers").0,
+        made,
+        answers: each(&kept, "answers").0,
+        same,
+        topics: each(&kept, "topics").0,
+        quiet: each(&kept, "quiet").0,
+        doing: each(&kept, "doing").0,
+        lost: if made_lost || same_lost { now } else { lost },
+        doubt: Doubt::None,
     })
 }
 
-/// Read, change, write (0600), under one lock; what is older than its keeping dropped. A file that is not JSON is put
-/// aside first (`offers.json.unreadable`); one the system could not read is not written over (the change is lost).
+/// The most files put aside kept beside offers.json (`offers.json.unreadable`, `.unreadable.2`…): past them, one that
+/// is not the store is neither put aside nor written over (in doubt: nothing nobody asked for while it lasts).
+const ASIDE_MAX: usize = 20;
+
+/// A file that is not the store put aside under a name of its own, never over one put aside before (review R-F: a
+/// second broken file wrote over the first). None: not put aside (it stays, never written over).
+fn put_aside(config: &Config) -> Option<PathBuf> {
+    let file = path(config);
+    for n in 1..=ASIDE_MAX {
+        let aside = match n {
+            1 => file.with_extension("json.unreadable"),
+            n => file.with_extension(format!("json.unreadable.{n}")),
+        };
+        // a hard link fails when its name is taken: never over another one
+        let moved = match std::fs::hard_link(&file, &aside) {
+            Ok(()) => std::fs::remove_file(&file).inspect_err(|_| {
+                let _ = std::fs::remove_file(&aside);
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            // a disk without hard links: renamed, its name free (under the store's lock)
+            Err(_) if !aside.exists() => std::fs::rename(&file, &aside),
+            Err(e) => Err(e),
+        };
+        return match moved {
+            Ok(()) => {
+                tracing::warn!(target: "bipbridge::offers", file = %aside.display(),
+                               "offers.json not the store: put aside; nothing nobody asked for more today");
+                Some(aside)
+            }
+            Err(e) => {
+                tracing::warn!(target: "bipbridge::offers", error = %e, "offers.json not the store, not put aside");
+                None
+            }
+        };
+    }
+    tracing::warn!(target: "bipbridge::offers", "offers.json not the store, not put aside: {ASIDE_MAX} are already");
+    None
+}
+
+/// Read, change, write (0600), under one lock; what is older than its keeping dropped. A file that is not the store
+/// is put aside first (`put_aside`), and the fresh store starts with the day's limits lost (`lost`: nothing nobody
+/// asked for more today, review R-A bis); one the system could not read, or not put aside, is not written over (the
+/// change is lost, and the store it gets is in doubt: nothing nobody asked for is made, review R-A).
 pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let unread = || Store { doubt: Doubt::Unread, ..Store::default() };
     let (mut store, write) = match read(config) {
         Read::Kept(store) => (store, true),
         Read::None => (Store::default(), true),
-        Read::NotJson => {
-            let file = path(config);
-            let aside = file.with_extension("json.unreadable");
-            let moved = std::fs::rename(&file, &aside);
-            match &moved {
-                Ok(()) => tracing::warn!(target: "bipbridge::offers", file = %aside.display(), "offers not JSON: put aside"),
-                Err(e) => tracing::warn!(target: "bipbridge::offers", error = %e, "offers not JSON, not put aside"),
-            }
-            (Store::default(), moved.is_ok())
-        }
-        Read::Failed => (Store::default(), false),
+        Read::NotJson => match put_aside(config) {
+            Some(_) => (Store { lost: py::time_time(), ..Store::default() }, true),
+            None => (unread(), false),
+        },
+        Read::Failed => (unread(), false),
     };
     let out = f(&mut store);
     if !write {
@@ -1373,7 +1479,10 @@ pub fn unasked_refusal(store: &Store, plans: &super::Store, agent: &str, person:
 /// Why nothing more of its own (a card nobody asked for, or what only informs said: Alex 29/11, « pour ne noyer ni la
 /// personne ni son crédit ») may come today from `agent`: its 2, the place's 4.
 pub fn day_refusal(store: &Store, plans: &super::Store, agent: &str, person: Tz, now: f64) -> Option<String> {
-    let mine = unasked_today(store, Some(agent), person, now) + plans_unasked_today(plans, Some(agent), person, now);
+    if let Some(why) = doubt_refusal(store, person, now) {
+        return Some(why);
+    }
+    let mine =unasked_today(store, Some(agent), person, now) + plans_unasked_today(plans, Some(agent), person, now);
     if mine >= super::UNASKED_PER_AGENT {
         return Some(format!(
             "Not done: you already made {} cards today that your person didn't ask for. Not more before tomorrow.",
@@ -1389,8 +1498,24 @@ pub fn day_refusal(store: &Store, plans: &super::Store, agent: &str, person: Tz,
     None
 }
 
+/// Why nothing nobody asked for may come now, whatever the counts say (review R-A, « il ne peut pas compter, donc il
+/// s'abstient »): offers.json could not be read (`doubt`), or what the day's limits count was lost today (`lost`: a
+/// file put aside, an entry left out). The limits never lift: the next day starts again.
+pub fn doubt_refusal(store: &Store, person: Tz, now: f64) -> Option<String> {
+    let lost_today = store.lost > 0.0 && day_of(person, store.lost) == day_of(person, now);
+    (store.doubt != Doubt::None || lost_today).then(|| {
+        "Not done: the app can't count what you told or offered your person today. Nothing more of your own before \
+         tomorrow."
+            .to_string()
+    })
+}
+
 /// Why `offer` may not be made now (None: it may), in the agent's words; `run`: the person's turn it is made in.
 pub fn refused(store: &Store, plans: &super::Store, offer: &Offer, run: Option<&str>, person: Tz, now: f64) -> Option<String> {
+    if store.doubt == Doubt::Unread {
+        // nothing can be kept: no card, nothing said (review R-A)
+        return Some("Not done: the app can't keep offers right now. Don't offer it, and don't say it.".into());
+    }
     if let Some(why) = rule_refusal(store, offer, now) {
         return Some(why);
     }
