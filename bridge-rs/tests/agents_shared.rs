@@ -268,3 +268,113 @@ async fn a_relative_reads_a_shared_agent_and_never_writes_to_it() {
     assert_eq!(b.get("/v1/shared-agents", &h).await.json()["agents"], json!([]));
     assert_eq!(a.get("/family/s/cuisine/feed", &hers).await.status, 404);
 }
+
+#[tokio::test]
+async fn red_review_h_relative_always_or_session_approval_is_clamped_to_once() {
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let kept = seen.clone();
+    let hermes_waiting = move |request: Request| {
+        let kept = kept.clone();
+        async move {
+            let method = request.method().as_str().to_string();
+            let path = request.uri().path().to_string();
+            let bytes = axum::body::to_bytes(request.into_body(), usize::MAX).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            if method == "POST" && path.ends_with("/v1/runs/run-1/approval") {
+                kept.lock().unwrap().push(body);
+                return axum::Json(json!({"ok": true}));
+            }
+            if method == "GET" && path.ends_with("/v1/runs/run-1") {
+                return axum::Json(json!({
+                    "status": "waiting_for_approval",
+                    "session_id": "s-marie-1",
+                    "pending_controls": [
+                        {"kind": "approval", "prompt_id": "req-1", "execution_generation": 1, "choices": ["once", "deny"]}
+                    ]
+                }));
+            }
+            axum::Json(json!({"ok": true}))
+        }
+    };
+    let hermes_url = common::spawn_fake(Router::new().fallback(hermes_waiting)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let code = common::patched_hermes(&dir.path().join("alex"));
+    let extra = json!({"hermes": {"root": code}});
+    let (_, a) = serve_bridge_with(dir.path(), "a", &["famille"], &hermes_url, extra).await;
+    let (_, b) = serve_bridge(dir.path(), "b", &["vie"], &hermes_url).await;
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    assert_eq!(a.send_json("PUT", "/v1/family/name", &h, &json!({"name": "Alex"})).await.status, 200);
+    assert_eq!(b.send_json("PUT", "/v1/family/name", &h, &json!({"name": "Marie"})).await.status, 200);
+    let invitation = a.send_json("POST", "/v1/family/invite", &h, &json!({})).await.json();
+    assert_eq!(
+        b.send_json("POST", "/v1/family/join", &h, &json!({"url": invitation["url"], "code": invitation["code"]})).await.status,
+        200
+    );
+    let a_data = std::path::PathBuf::from(a.app.state.config().data_dir());
+    std::fs::write(a_data.join("family-agent.json"), r#"{"agent": "famille", "agents": ["famille"]}"#).unwrap();
+    std::fs::write(
+        a_data.join("agent-shares.json"),
+        json!({
+            "shared": {"famille": ["marie"]},
+            "conversations": {
+                "f-famille-marie": {
+                    "agent": "famille",
+                    "household": "marie",
+                    "session": "s-marie-1",
+                    "family": true,
+                    "run": {"id": "run-1", "started": 9_999_999_999.0}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let offer = json!({"agent": "famille", "name": "Famille", "shared": true, "family": true})
+        .as_object()
+        .cloned()
+        .unwrap();
+    bipbridge::agent_shares::receive_offer(&b.app.state.config(), "alex", &offer).unwrap();
+    for choice in ["always", "session"] {
+        seen.lock().unwrap().clear();
+        let resp = b
+            .send_json(
+                "POST",
+                "/v1/approve",
+                &h,
+                &json!({"agent": "famille__alex", "run_id": "run-1", "request_id": "req-1", "choice": choice}),
+            )
+            .await;
+        assert_eq!(resp.status, 200, "{choice}: {}", resp.text());
+        let forwarded = seen.lock().unwrap().clone();
+        assert_eq!(forwarded.len(), 1, "{choice}: expected 1 approval sent to Hermes: {forwarded:?}");
+        assert_eq!(
+            forwarded[0]["choice"],
+            json!("once"),
+            "family/shared agent approval forwarded unclamped '{choice}' to Hermes: {forwarded:?}"
+        );
+    }
+    // Direct call to owner bridge /family/s/{agent}/approval (simulating an unpatched member bridge)
+    let key_out = b.app.state.households.get("alex").unwrap()["key_out"].as_str().unwrap().to_string();
+    let bearer = format!("Bearer {key_out}");
+    let hers = [("authorization", bearer.as_str())];
+    for choice in ["always", "session"] {
+        seen.lock().unwrap().clear();
+        let resp = a
+            .send_json(
+                "POST",
+                "/family/s/famille/approval",
+                &hers,
+                &json!({"run_id": "run-1", "request_id": "req-1", "choice": choice}),
+            )
+            .await;
+        assert_eq!(resp.status, 200, "direct {choice}: {}", resp.text());
+        let forwarded = seen.lock().unwrap().clone();
+        assert_eq!(forwarded.len(), 1);
+        assert_eq!(
+            forwarded[0]["choice"],
+            json!("once"),
+            "owner bridge forwarded unclamped '{choice}' directly to Hermes: {forwarded:?}"
+        );
+    }
+}

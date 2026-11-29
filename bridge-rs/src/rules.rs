@@ -1631,4 +1631,31 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn red_review_a_file_that_is_not_rules_closes_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(40));
+        config.outbox.db_path = dir.path().join("outbox.db").to_string_lossy().into_owned();
+        for text in ["null", "[]", "42", "{}", r#"{"version": "2", "isolated": ["vie"]}"#, r#"{"version": 99}"#] {
+            std::fs::write(dir.path().join(FILE), text).unwrap();
+            assert!(load(&config).closed, "{text}: read as an open version 1 file");
+            assert!(at_start(&config).is_err() || load(&config).closed, "{text}: written over as open rules");
+        }
+    }
+
+    #[test]
+    fn red_review_e_aucun_with_a_household_way_keeps_your_agents_apart() {
+        let w = world(&["vie", "wellness", "famille"], &["chi"]);
+        let v1 = json!({"version": 1, "write": "none", "read": "none",
+            "households": {"chi": {"in": {"mode": "none"}, "out": {"mode": "all"}}}});
+        let (r, notes) = migrate_v1(&w, &v1, &[]);
+        assert!(!may_write(&w, &r, "vie", "wellness"), "« Aucun » opened by a household way: {notes:?}");
+        assert!(r.is_isolated("vie") && r.is_isolated("wellness"), "both own agents kept isolated: {notes:?}");
+        // Same with family_targets under write == "none" / read == "none": own agents stay isolated from each other
+        let v1_family = json!({"version": 1, "write": "none", "read": "none", "family": {"famille": ["vie", "wellness"]}});
+        let (rf, fnotes) = migrate_v1(&w, &v1_family, &[]);
+        assert!(!may_write(&w, &rf, "vie", "wellness"), "« Aucun » opened by family_targets: {fnotes:?}");
+        assert!(rf.is_isolated("vie") && rf.is_isolated("wellness"), "both own agents kept isolated: {fnotes:?}");
+    }
 }

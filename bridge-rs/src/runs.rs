@@ -6071,4 +6071,33 @@ mod review_fix_brake_network {
         }
         assert!(lock(&run.state).braked, "the same read 6 times: stopped at same_lookup (5), as for any read");
     }
+
+    #[tokio::test]
+    async fn red_review_g_approval_sse_event_never_offers_session_or_always() {
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
+        let agent = AgentConfig { name: "vie".into(), ..Default::default() };
+        let sub = Arc::new(RunSubscription::new(agent, "run_g_red"));
+        let data = json!({
+            "event": "approval.request",
+            "run_id": "run_g_red",
+            "request_id": "req_1",
+            "command": "rm -rf /tmp/x",
+            "choices": ["once", "session", "always", "deny"],
+            "bip_always": "Toujours autoriser",
+            "bip_always_kind": "shell",
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let raw = crate::py::Dumps::new().unicode().dumps(&Value::Object(data.clone()));
+        hub.dispatch(&sub, SSEEvent::new("approval.request", data, raw));
+        let sent = lock(&sub.state).backlog.front().expect("approval in backlog").clone();
+        assert!(sent.data.get("bip_always").is_none());
+        assert_eq!(
+            sent.data["choices"],
+            json!(["once", "deny"]),
+            "SSE approval.request still offers session/always: {}",
+            sent.raw
+        );
+    }
 }

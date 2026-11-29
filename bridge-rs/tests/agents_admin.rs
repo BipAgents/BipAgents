@@ -1497,3 +1497,157 @@ fn automatic_thinking_is_everyones_default_and_a_choice_back() {
     by_hand.host_home = Some(dir.path().join("home").display().to_string());
     assert!(agents_admin::choose_thinking(&c, &by_hand, "auto").is_err());
 }
+
+#[tokio::test]
+async fn red_review_c_put_access_limited_on_empty_phone_tool_applies_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = "http://127.0.0.1:9".into();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    std::fs::create_dir_all(dir.path().join(".hermes")).unwrap();
+    std::fs::write(dir.path().join(".hermes/config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    // Calendar starts with no agents (empty / not yet in connected())
+    let resp = app
+        .send_json("PUT", "/v1/tools/calendar/access", &h, &json!({"for": "limited", "agents": ["wellness"]}))
+        .await;
+    assert_eq!(resp.status, 200, "{}", resp.text());
+    let tools = resp.json()["tools"].as_array().cloned().unwrap_or_default();
+    let cal = tools.iter().find(|t| t["tool"] == "calendar");
+    assert_eq!(
+        cal.and_then(|c| c.get("agents")),
+        Some(&json!(["wellness"])),
+        "PUT /v1/tools/calendar/access on empty phone tool dropped agents silently: {}",
+        resp.text()
+    );
+}
+
+#[tokio::test]
+async fn red_review_n_delete_accord_normalizes_agent_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = common::config(dir.path(), &Urls::default());
+    bipbridge::sandbox_sites::add(&config, "wellness", "api.meteo.fr", "request").unwrap();
+    let app = TestApp::new(config);
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    let resp = app.request("DELETE", "/v1/accords/site/Wellness/api.meteo.fr", &h, None).await;
+    assert_eq!(resp.status, 200, "capitalized agent id not normalized: {}", resp.text());
+    assert_eq!(resp.json()["items"], json!([]));
+}
+
+#[tokio::test]
+async fn red_review_private_tools_toggle_and_migration() {
+    let (hub, _) = fake_gateway().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = false;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = hub.clone();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    config.outlook = bipbridge::outlook::Settings { enabled: true };
+    for name in ["wellness", "gpt", "full"] {
+        let mut agent = config.agents["wellness"].clone();
+        agent.name = name.into();
+        agent.display_name = name.into();
+        agent.hermes_url = format!("{hub}/p/{name}");
+        config.agents.insert(name.into(), agent);
+        let folder = profiles(dir.path()).join(name);
+        std::fs::create_dir_all(folder.join("memories")).unwrap();
+        hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
+        let model = if name == "wellness" {
+            "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"
+        } else {
+            "model:\n  provider: openai-codex\n  default: gpt-6.1\n"
+        };
+        std::fs::write(folder.join("config.yaml"), model).unwrap();
+    }
+    // Pre-existing 1.1 state before migration:
+    // - "full" had EVERYTHING explicitly turned back on (shared memory, Carnet, links, Outlook)
+    // - "gpt" had only shared memory + Carnet turned on, NOT links (isolated) -> partial, must migrate OFF!
+    let data = std::path::PathBuf::from(config.data_dir());
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("agent_shared_memory.json"),
+        json!({
+            "off": [],
+            "outside": {
+                "full": {"provider": "openai-codex", "label": "OpenAI", "at": 1.0, "off": []},
+                "gpt": {"provider": "openai-codex", "label": "OpenAI", "at": 1.0, "off": ["links"]}
+            },
+            "outlook_ok": {"full": "openai-codex"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        data.join("agent-rules.json"),
+        json!({"version": 2, "isolated": ["gpt"]}).to_string(),
+    )
+    .unwrap();
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+
+    // 1. Settings exposure & migration result
+    let full_s = app.get("/v1/agents/full/settings", &h).await.json();
+    assert_eq!(
+        full_s.get("private_tools"),
+        Some(&json!({"on": true, "provider": "openai-codex", "label": "OpenAI"})),
+        "agent with everything explicitly turned back on must migrate with private_tools=true: {full_s}"
+    );
+    let gpt_s = app.get("/v1/agents/gpt/settings", &h).await.json();
+    assert_eq!(
+        gpt_s.get("private_tools"),
+        Some(&json!({"on": false, "provider": "openai-codex", "label": "OpenAI"})),
+        "partially open agent must migrate with private_tools=false (fail-closed): {gpt_s}"
+    );
+    let own_s = app.get("/v1/agents/wellness/settings", &h).await.json();
+    assert!(
+        own_s.get("private_tools").is_none(),
+        "local-model agent must not expose private_tools: {own_s}"
+    );
+
+    // 2. tool_access: "full" takes for_all tools, "gpt" does NOT
+    let access = app.get("/v1/tools/access", &h).await.json();
+    let for_all: Vec<&str> = access["for_all"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(for_all.contains(&"full") && !for_all.contains(&"gpt"), "for_all={for_all:?}");
+
+    // 3. Toggle "gpt" private-tools ON: treated like a normal own agent
+    let on = app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await;
+    assert_eq!(on.status, 200, "{}", on.text());
+    assert_eq!(on.json()["on"], json!(true));
+    assert_eq!(on.json()["label"], json!("OpenAI"));
+    let gpt_after = app.get("/v1/agents/gpt/settings", &h).await.json();
+    assert_eq!(gpt_after["private_tools"]["on"], json!(true));
+    assert_eq!(gpt_after["isolation"]["on"], json!(false));
+    assert_eq!(gpt_after["notebook"]["on"], json!(true));
+    let for_all_after: Vec<String> = app
+        .get("/v1/tools/access", &h)
+        .await
+        .json()["for_all"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    assert!(for_all_after.contains(&"gpt".to_string()), "gpt should take for-all tools when private_tools=true: {for_all_after:?}");
+
+    // 4. Toggle "gpt" private-tools OFF: all protections back on
+    let off = app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": false})).await;
+    assert_eq!(off.status, 200, "{}", off.text());
+    assert_eq!(off.json()["on"], json!(false));
+    let gpt_off = app.get("/v1/agents/gpt/settings", &h).await.json();
+    assert_eq!(gpt_off["private_tools"]["on"], json!(false));
+    assert_eq!(gpt_off["isolation"]["on"], json!(true));
+    assert_eq!(gpt_off["notebook"]["on"], json!(false));
+
+    // 5. On cloud (`config.cloud == true`), never exposed and route returns 404
+    let mut cloud_cfg = config.clone();
+    cloud_cfg.cloud = true;
+    let cloud_app = TestApp::new(cloud_cfg);
+    assert!(cloud_app.get("/v1/agents/gpt/settings", &h).await.json().get("private_tools").is_none());
+    assert_eq!(cloud_app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 404);
+}

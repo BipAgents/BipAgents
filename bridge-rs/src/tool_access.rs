@@ -802,4 +802,32 @@ mod tests {
         sync(&config, &run).await;
         assert_eq!(agents_of(&config, "calendar"), ["vie"]);
     }
+
+    #[tokio::test]
+    async fn red_review_c_a_limited_phone_tool_cut_to_nobody_never_becomes_for_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let (run, _) = recorder();
+        crate::calendar::set_agents_locked(&config, &["vie".into()]).unwrap();
+        sync(&config, &run).await;
+        assert!(load(&config).limited.contains("calendar"), "1.1's list kept « limité »");
+        crate::calendar::set_agents_locked(&config, &[]).unwrap();
+        sync(&config, &run).await;
+        crate::calendar::set_agents_locked(&config, &["vie".into()]).unwrap();
+        sync(&config, &run).await;
+        assert_eq!(agents_of(&config, "calendar"), ["vie"], "the person's « limité » forgotten: given to every agent");
+    }
+
+    #[tokio::test]
+    async fn red_review_c_unreadable_store_at_first_sync_does_not_widen_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let (run, _) = recorder();
+        // Corrupted / still-sealed connections store present at first sync: must NOT mark migrated=true yet
+        let conn_dir = PathBuf::from(config.data_dir()).join("connections");
+        std::fs::create_dir_all(&conn_dir).unwrap();
+        std::fs::write(conn_dir.join("connections.json.enc"), "not-decryptable-yet").unwrap();
+        sync(&config, &run).await;
+        assert!(!load(&config).migrated, "migrated set true even though connections store could not be read");
+    }
 }

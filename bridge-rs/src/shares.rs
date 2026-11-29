@@ -971,4 +971,63 @@ mod tests {
         revert_volumes(&config);
         assert!(volume_folders(&config).is_empty() && host.join("semaine.md").exists());
     }
+
+    #[tokio::test]
+    async fn red_review_b_heal_mounts_drops_stale_mounts_of_isolated_agent() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(40));
+        config.outbox.db_path = dir.path().join("data/bridge.db").to_string_lossy().into_owned();
+        config.hermes.bin = "/opt/hermes".into();
+        config.hermes.hub_url = "http://127.0.0.1:9".into();
+        config.hermes.home = dir.path().join("hub").to_string_lossy().into_owned();
+        config.sandbox.isolate = "off".into();
+        for name in ["vie", "budget"] {
+            let agent = AgentConfig {
+                name: name.into(),
+                hermes_url: format!("http://127.0.0.1:9/p/{name}"),
+                ..Default::default()
+            };
+            config.agents.insert(name.into(), agent);
+        }
+        let data = PathBuf::from(config.data_dir());
+        std::fs::create_dir_all(&data).unwrap();
+        let root = shares_root(&config).to_string_lossy().into_owned();
+        let vie_dir = dir.path().join("hub/profiles/vie");
+        let budget_dir = dir.path().join("hub/profiles/budget");
+        std::fs::create_dir_all(&vie_dir).unwrap();
+        std::fs::create_dir_all(&budget_dir).unwrap();
+        std::fs::write(
+            vie_dir.join("config.yaml"),
+            format!("terminal:\n  backend: docker\n  docker_volumes:\n    - \"{root}/vie:/partage:z\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            budget_dir.join("config.yaml"),
+            format!("terminal:\n  backend: docker\n  docker_volumes:\n    - \"{root}/vie:/lecture/vie:ro,z\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("agent-rules.json"),
+            r#"{"version": 2, "isolated": ["budget"], "applied_reads": [["budget", "vie"], ["vie", "budget"]]}"#,
+        )
+        .unwrap();
+        let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let kept = seen.clone();
+        let run: Run = Arc::new(move |args: Vec<String>, _env: BTreeMap<String, String>| {
+            kept.lock().unwrap().push(args);
+            Box::pin(async { Ok(String::new()) })
+        });
+        heal_mounts(&config, &run).await;
+        sync(&config, &run).await.unwrap();
+        let cmds = seen.lock().unwrap().clone();
+        let budget_updated = cmds.iter().any(|c| {
+            c.windows(2).any(|w| w == ["-p", "budget"]) && c.iter().any(|a| a == "terminal.docker_volumes")
+        });
+        assert!(
+            budget_updated,
+            "isolated agent 'budget' kept stale /lecture/vie mount and applied_reads was overwritten to {:?}; cmds={cmds:?}",
+            crate::rules::load(&config).applied_reads
+        );
+    }
 }

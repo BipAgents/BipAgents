@@ -974,4 +974,55 @@ your hats</li><li>Back by 18:00, they have school on Monday</li></ol><script>var
         assert_eq!(page_language("<html lang=\"xx\">"), None);
         assert_eq!(page_language("<p>no html tag</p>"), None);
     }
+
+    #[test]
+    fn red_review_k_page_of_single_conversation_read_share_never_expires() {
+        use crate::config::AgentConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), ..Default::default() });
+        save_marked(&config, "vie", "<h1>Vacances</h1>", "vacances", Some("vacances"), None).unwrap();
+        let far_future = py::time_time() + 30.0 * 86400.0;
+        std::fs::write(
+            PathBuf::from(config.data_dir()).join("read-shares.json"),
+            json!({"shares": {"sh1": {"id": "sh1", "agent": "vie", "session": "s1", "thread": false, "ends": far_future}}}).to_string(),
+        )
+        .unwrap();
+        let path = meta_path(&root(&config).join("vie"), "vacances");
+        let mut meta = read_meta(&path);
+        meta.insert("updated".into(), json!("2026-11-20T10:00:00+00:00"));
+        std::fs::write(&path, py::dumps(&Value::Object(meta))).unwrap();
+        let meta = read_meta(&path);
+        assert_eq!(
+            stays(&config, "vie", "vacances", &meta),
+            Some("shared"),
+            "single-conversation read share ignored by stays()"
+        );
+        let now = timestamp("2026-11-28T10:00:01+00:00").unwrap();
+        assert!(expire(&config, now).is_empty(), "shared page expired after 7 days");
+    }
+
+    #[test]
+    fn red_review_k_trigger_referenced_page_never_expires() {
+        use crate::config::AgentConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), ..Default::default() });
+        save_marked(&config, "vie", "<h1>Tableau</h1>", "suivi-colis", Some("suivi-colis"), None).unwrap();
+        std::fs::write(
+            PathBuf::from(config.data_dir()).join("triggers.json"),
+            json!({"triggers": [{"id": "t1", "agent": "vie", "name": "Colis", "prompt": "Mets à jour la page suivi-colis.", "kind": "mail", "enabled": true}]}).to_string(),
+        )
+        .unwrap();
+        let path = meta_path(&root(&config).join("vie"), "suivi-colis");
+        let mut meta = read_meta(&path);
+        meta.insert("updated".into(), json!("2026-11-20T10:00:00+00:00"));
+        std::fs::write(&path, py::dumps(&Value::Object(meta))).unwrap();
+        let meta = read_meta(&path);
+        assert_eq!(stays(&config, "vie", "suivi-colis", &meta), Some("live"), "trigger-referenced page ignored by stays()");
+        let now = timestamp("2026-11-28T10:00:01+00:00").unwrap();
+        assert!(expire(&config, now).is_empty(), "trigger-referenced page expired after 7 days");
+    }
 }

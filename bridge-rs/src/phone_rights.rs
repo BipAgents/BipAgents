@@ -277,4 +277,36 @@ mod tests {
         let (_, stopped) = set(&mut file, "coach", &CONTACTS, &[("write".to_string(), true)].into());
         assert!(!stopped);
     }
+
+    #[test]
+    fn red_review_i1_set_all_false_cancels_pending_requests_of_removed_agents() {
+        let mut file = data(json!({
+            "agents": ["vie"],
+            "queue": [
+                {"id": "q1", "agent": "vie", "state": "pending"},
+                {"id": "q2", "agent": "budget", "state": "pending"},
+                {"id": "q3", "agent": "notebook", "state": "pending"},
+            ]
+        }));
+        set_all(&mut file, false);
+        assert_eq!(file["queue"][0]["state"], json!("cancelled"));
+        assert_eq!(
+            file["queue"][1]["state"],
+            json!("cancelled"),
+            "pending request of removed agent 'budget' left pending after rights/all write=false"
+        );
+        assert_eq!(file["queue"][2]["state"], json!("pending"), "Carnet's own task must stay pending");
+    }
+
+    #[test]
+    fn red_review_i2_rights_all_true_does_not_silently_defeat_per_agent_write_false() {
+        let mut file = data(json!({"agents": ["vie", "budget"], "queue": []}));
+        set_all(&mut file, true);
+        let (now, stopped) = set(&mut file, "vie", &CALENDAR, &[("write".to_string(), false)].into());
+        assert!(stopped && !now[WRITE], "set() claims write=false and stopped=true");
+        assert!(
+            !allows(&file, "vie", WRITE),
+            "allows() still returns true because rights_all.write=true overrides rights[vie].write=false"
+        );
+    }
 }
