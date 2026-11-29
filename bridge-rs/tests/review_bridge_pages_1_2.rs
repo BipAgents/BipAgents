@@ -355,6 +355,44 @@ fn d8b_comments_and_rawtext_cannot_hide_a_real_text_input() {
 }
 
 #[test]
+fn d8b2_select_plaintext_and_foreign_content_attr_desync_cannot_hide_text_input() {
+    let select_plaintext = "<html lang=\"fr\"><select><plaintext><input id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>";
+    assert!(pages::uses_store(select_plaintext));
+    assert_eq!(
+        pages::draws_typed_html(select_plaintext),
+        Some(pages::TYPED_AS_HTML),
+        "D8-B2 bypass: <select><plaintext> hid real <input id=note> from draws_typed_html"
+    );
+
+    let cases = [
+        ("select+style", "<html lang=\"fr\"><select><style><div title=\"</style><!-- \"><input id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script><div title=\"-->\">"),
+        ("select+title", "<html lang=\"fr\"><select><title><div title=\"</title><!-- \"><input id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script><div title=\"-->\">"),
+        ("select+noscript", "<html lang=\"fr\"><select><noscript><div title=\"</noscript><!-- \"><input id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script><div title=\"-->\">"),
+        ("svg+style", "<html lang=\"fr\"><svg><style><div title=\"</style><!-- \"><input id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script><div title=\"-->\">"),
+        ("svg+title", "<html lang=\"fr\"><svg><title><div title=\"</title><!-- \"><input id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script><div title=\"-->\">"),
+        ("svg+script", "<html lang=\"fr\"><svg><script><div title=\"</script><!-- \"><input id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script><div title=\"-->\">"),
+        ("svg+script-selfclose", "<html lang=\"fr\"><svg><script/><div title=\"</script><!-- \"><input id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script><div title=\"-->\">"),
+        ("math+style", "<html lang=\"fr\"><math><style><div title=\"</style><!-- \"><input id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script><div title=\"-->\">"),
+    ];
+    let mut bypassed = Vec::new();
+    for (label, page) in cases {
+        if pages::draws_typed_html(page) != Some(pages::TYPED_AS_HTML) {
+            bypassed.push(label);
+        }
+    }
+    assert!(bypassed.is_empty(), "D8-B2 bypassed draws_typed_html on cases: {bypassed:?}");
+
+    // Legitimate controls-only simulators with <svg>, <select>, or <template> + range input remain allowed
+    for allowed in [
+        "<html lang=\"fr\"><svg viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\"/></svg><input type=\"range\" id=\"b\" min=\"0\" max=\"10\"><div id=\"o\"></div><script>o.innerHTML = '<b>' + b.value + '</b>';</script>",
+        "<html lang=\"fr\"><select id=\"s\"><option value=\"1\">1</option></select><input type=\"range\" id=\"b\" min=\"0\" max=\"10\"><div id=\"o\"></div><script>o.innerHTML = '<b>' + s.value + b.value + '</b>';</script>",
+        "<html lang=\"fr\"><template id=\"t\"><input type=\"range\" id=\"r\" value=\"50\"></template><div id=\"o\"></div><script>o.innerHTML = '<b>ok</b>';</script>",
+    ] {
+        assert_eq!(pages::draws_typed_html(allowed), None, "false positive on legitimate simulator: {allowed}");
+    }
+}
+
+#[test]
 fn d8c_unhooked_html_insertion_sinks_are_refused_whenever_store_js_is_injected() {
     for page in [
         "<input type=\"range\" id=\"r\"><script>document.write('<in'+'put id=\"note\">');</script>",

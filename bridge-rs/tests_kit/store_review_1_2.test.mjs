@@ -226,7 +226,7 @@ test("D12.4 (JS): depth-16 localStorage value is sent unwrapped so bridge does n
 });
 
 // Minimal DOM harness so store.js's fields() IIFE executes in Node for D8-C and D6 regression tests.
-function makeFieldPage(door, { seed = undefined, initialElements = [] } = {}) {
+function makeFieldPage(door, { seed = undefined, initialElements = [], controlsOnly = false } = {}) {
   const asked = [];
   const docListeners = {};
   const winListeners = {};
@@ -236,6 +236,52 @@ function makeFieldPage(door, { seed = undefined, initialElements = [] } = {}) {
 
   class Node {
     cloneNode() { return new Element("DIV"); }
+    get nodeValue() { return this._nodeValue ?? null; }
+    set nodeValue(v) { this._nodeValue = v; }
+    get textContent() { return this._textContent ?? ""; }
+    set textContent(v) { this._textContent = String(v); }
+  }
+  class Attr extends Node {
+    constructor(owner, name, value) {
+      super();
+      this.nodeType = 2;
+      this.ownerElement = owner;
+      this.name = String(name).toLowerCase();
+      this._value = String(value);
+    }
+    get value() { return this._value; }
+    set value(v) {
+      this._value = String(v);
+      if (this.ownerElement) {
+        this.ownerElement._attrs[this.name] = this._value;
+        if (this.name === "type" && "_type" in this.ownerElement) this.ownerElement._type = this._value;
+      }
+    }
+  }
+  class NamedNodeMap {
+    constructor(owner) { this._owner = owner; }
+    getNamedItem(name) {
+      const k = String(name).toLowerCase();
+      return Object.prototype.hasOwnProperty.call(this._owner._attrs, k)
+        ? new Attr(this._owner, k, this._owner._attrs[k]) : null;
+    }
+    removeNamedItem(name) {
+      const a = this.getNamedItem(name);
+      if (!a) return null;
+      delete this._owner._attrs[a.name];
+      if (a.name === "type" && "_type" in this._owner) this._owner._type = "text";
+      a.ownerElement = null;
+      return a;
+    }
+    removeNamedItemNS(_ns, name) { return this.removeNamedItem(name); }
+    setNamedItem(attr) {
+      const k = String(attr.name).toLowerCase();
+      this._owner._attrs[k] = String(attr.value || "");
+      if (k === "type" && "_type" in this._owner) this._owner._type = String(attr.value || "");
+      attr.ownerElement = this._owner;
+      return null;
+    }
+    setNamedItemNS(attr) { return this.setNamedItem(attr); }
   }
   class Element extends Node {
     constructor(tag, attrs = {}) {
@@ -252,23 +298,68 @@ function makeFieldPage(door, { seed = undefined, initialElements = [] } = {}) {
       this.defaultValue = attrs.value !== undefined ? String(attrs.value) : "";
       this.value = this.defaultValue;
       this.labels = attrs.label ? [{ textContent: attrs.label }] : [];
+      this.options = (attrs.options || []).map((o) => ({ value: String(o), selected: o === attrs.value, defaultSelected: o === attrs.value }));
+      this.multiple = !!attrs.multiple;
       this.isContentEditable = !!attrs.contenteditable;
       this.parentElement = null;
       this.parentNode = null;
       this.firstElementChild = null;
       this.events = [];
+      this.attributes = new NamedNodeMap(this);
       for (const [k, v] of Object.entries(attrs)) {
-        if (!["disabled", "readOnly", "checked", "value", "label", "contenteditable"].includes(k)) {
+        if (!["tag", "disabled", "readOnly", "checked", "value", "label", "contenteditable", "options", "multiple", "children"].includes(k)) {
           this._attrs[k.toLowerCase()] = String(v);
         }
       }
+      if (this.tagName === "TEMPLATE") {
+        const children = (attrs.children || []).map((c) =>
+          (c.tag || "input").toLowerCase() === "input" ? new HTMLInputElement(c) : new Element(c.tag, c));
+        this.content = {
+          nodeType: 11,
+          children,
+          querySelectorAll: (sel) => sel === "template" ? [] : children.slice(),
+          querySelector: (sel) => sel.startsWith("#") ? children.find((c) => c.id === sel.slice(1)) || null : children[0] || null,
+        };
+      }
     }
     getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k.toLowerCase()) ? this._attrs[k.toLowerCase()] : null; }
-    setAttribute(k, v) { this._attrs[k.toLowerCase()] = String(v); }
-    setAttributeNS(_ns, k, v) { this._attrs[k.toLowerCase()] = String(v); }
-    removeAttribute(k) { delete this._attrs[k.toLowerCase()]; }
-    setAttributeNode(a) { this._attrs[String(a.name).toLowerCase()] = String(a.value || ""); }
-    removeAttributeNode(a) { delete this._attrs[String(a.name).toLowerCase()]; }
+    getAttributeNode(k) { return this.attributes.getNamedItem(k); }
+    setAttribute(k, v) {
+      const lc = k.toLowerCase();
+      this._attrs[lc] = String(v);
+      if (lc === "type" && "_type" in this) this._type = String(v);
+    }
+    setAttributeNS(_ns, k, v) {
+      const lc = k.toLowerCase();
+      this._attrs[lc] = String(v);
+      if (lc === "type" && "_type" in this) this._type = String(v);
+    }
+    removeAttribute(k) {
+      const lc = k.toLowerCase();
+      delete this._attrs[lc];
+      if (lc === "type" && "_type" in this) this._type = "text";
+    }
+    removeAttributeNS(_ns, k) {
+      const lc = k.toLowerCase();
+      delete this._attrs[lc];
+      if (lc === "type" && "_type" in this) this._type = "text";
+    }
+    toggleAttribute(k, force) {
+      const lc = k.toLowerCase();
+      const has = Object.prototype.hasOwnProperty.call(this._attrs, lc);
+      const next = force !== undefined ? !!force : !has;
+      if (next) {
+        this._attrs[lc] = "";
+        if (lc === "type" && "_type" in this) this._type = "";
+      } else {
+        delete this._attrs[lc];
+        if (lc === "type" && "_type" in this) this._type = "text";
+      }
+      return next;
+    }
+    setAttributeNode(a) { return this.attributes.setNamedItem(a); }
+    setAttributeNodeNS(a) { return this.attributes.setNamedItemNS(a); }
+    removeAttributeNode(a) { return this.attributes.removeNamedItem(a.name); }
     matches(sel) {
       return sel.split(",").some((s) => {
         s = s.trim();
@@ -308,9 +399,16 @@ function makeFieldPage(door, { seed = undefined, initialElements = [] } = {}) {
   const body = {
     nodeType: 1,
     firstElementChild: true,
-    appendChild() {},
+    appendChild(node) {
+      const items = node && node.nodeType === 11 ? node.children.slice() : [node];
+      items.forEach((el) => {
+        allEls.push(el);
+        observers.forEach((o) => { if (o.active) o.cb([{ addedNodes: [el] }]); });
+      });
+      return node;
+    },
     matches: () => false,
-    querySelectorAll: () => allEls.slice(),
+    querySelectorAll: (sel) => sel === "template" ? allEls.filter((e) => e.tagName === "TEMPLATE") : allEls.slice(),
   };
   const doc = Object.assign(new Document(), {
     documentElement: { lang: "fr", querySelectorAll: () => allEls.slice() },
@@ -319,12 +417,14 @@ function makeFieldPage(door, { seed = undefined, initialElements = [] } = {}) {
     visibilityState: "visible",
     readyState: "loading",
     getElementById: (id) => (id === "bip-store-seed" ? seedEl : allEls.find((e) => e.id === id) || null),
-    querySelectorAll: (sel) => sel === "input[type=radio]" ? allEls.filter((e) => e.tagName === "INPUT" && e.type === "radio") : allEls.slice(),
+    querySelector: (sel) => (controlsOnly && sel === 'meta[name="bip-fields"][content="controls"]' ? { tagName: "META" } : null),
+    querySelectorAll: (sel) => sel === "input[type=radio]" ? allEls.filter((e) => e.tagName === "INPUT" && e.type === "radio")
+      : sel === "template" ? allEls.filter((e) => e.tagName === "TEMPLATE") : allEls.slice(),
     addEventListener: (t, fn) => { (docListeners[t] = docListeners[t] || []).push(fn); },
   });
   const window = {
     Bip: {},
-    Element, HTMLInputElement, Document, Node,
+    Element, HTMLInputElement, Document, Node, Attr, NamedNodeMap,
     addEventListener: (t, fn) => { (winListeners[t] = winListeners[t] || []).push(fn); },
     removeEventListener() {},
     dispatchEvent() { return true; },
@@ -334,7 +434,7 @@ function makeFieldPage(door, { seed = undefined, initialElements = [] } = {}) {
   let timers = [];
   let tid = 1;
   const context = {
-    window, document: doc, Element, HTMLInputElement, Document, Node, MutationObserver, WeakSet,
+    window, document: doc, Element, HTMLInputElement, Document, Node, Attr, NamedNodeMap, MutationObserver, WeakSet,
     navigator: { userAgent: "iPhone", language: "fr", userActivation: { hasBeenActive: true, isActive: true } },
     crypto: globalThis.crypto, Date, JSON, Promise, Object, Math, String, Array, Uint8Array, Number,
     Event: class { constructor(t) { this.type = t; } },
@@ -517,4 +617,93 @@ test("D6 (JS): remote live update (!firstLoad) re-checks kindOf, disabled and re
   assert.equal(dis.value, "", "remote update overwrote disabled field");
   assert.equal(ro.value, "", "remote update overwrote readOnly field");
   assert.equal(rng.value, "3", "remote update overwrote range field switched to text");
+});
+
+test("D8-C2 (JS): controlsOnly marker blocks all free-text fields while keeping checkbox, radio, numeric range and select", async () => {
+  const saved = {};
+  const door = (op) => {
+    if (op.op === "get") return { status: 200, body: { rev: 1, keys: saved, acts: [], refused: [], write: true } };
+    if (op.op === "set") saved[op.key] = { value: op.value };
+    return { status: 200, body: { rev: 2, key: op.key, entry: saved[op.key] || null, acts: [op.a] } };
+  };
+  const p = makeFieldPage(door, {
+    controlsOnly: true,
+    seed: { rev: 1, keys: {}, acts: [], write: true },
+    initialElements: [
+      { id: "txt", type: "text", value: "" },
+      { tag: "textarea", id: "ta", value: "" },
+      { tag: "div", id: "ce", contenteditable: true },
+      { id: "rng", type: "range", value: "3" },
+      { id: "chk", type: "checkbox", checked: false },
+      { tag: "select", id: "sel", value: "a", options: ["a", "b"] },
+    ],
+  });
+  p.finishLoad();
+  const [txt, ta, ce, rng, chk, sel] = p.els;
+  txt.value = "<img src=x onerror=alert(1)>";
+  await p.fireField(txt, "change");
+  ta.value = "<img src=x onerror=alert(2)>";
+  await p.fireField(ta, "change");
+  ce.textContent = "<img src=x onerror=alert(3)>";
+  await p.fireField(ce, "input");
+  rng.value = "7";
+  await p.fireField(rng, "change");
+  chk.checked = true;
+  await p.fireField(chk, "change");
+  sel.value = "b";
+  await p.fireField(sel, "change");
+
+  assert.equal(JSON.stringify(saved).includes("<img"), false, `controlsOnly persisted free text: ${JSON.stringify(saved)}`);
+  assert.equal(saved["bip.f." + p.hashOf("#rng")]?.value?.v, "7", "controlsOnly broke range");
+  assert.equal(saved["bip.f." + p.hashOf("#chk")]?.value?.v, true, "controlsOnly broke checkbox");
+  assert.equal(saved["bip.f." + p.hashOf("#sel")]?.value?.v, "b", "controlsOnly broke select");
+
+  // Also ensure a poisoned seed entry for a text input is NEVER restored on a controlsOnly page
+  const p2 = makeFieldPage(door, {
+    controlsOnly: true,
+    seed: {
+      rev: 1,
+      keys: { ["bip.f." + p.hashOf("#txt")]: { value: { f: "#txt", v: "<img src=x>" } } },
+      acts: [],
+      write: true,
+    },
+    initialElements: [{ id: "txt", type: "text", value: "" }],
+  });
+  p2.finishLoad();
+  assert.equal(p2.els[0].value, "", `controlsOnly restored free text: ${p2.els[0].value}`);
+});
+
+test("D8-C2 (JS): <template> range mutated via removeAttributeNS, toggleAttribute, removeNamedItem or Attr.value never persists free text", async () => {
+  const mutators = [
+    ["removeAttributeNS", (r) => r.removeAttributeNS(null, "type")],
+    ["toggleAttribute", (r) => r.toggleAttribute("type", false)],
+    ["removeNamedItem", (r) => r.attributes.removeNamedItem("type")],
+    ["attrNodeValue", (r) => { r.getAttributeNode("type").value = "text"; }],
+  ];
+  for (const [label, mutate] of mutators) {
+    const saved = {};
+    const door = (op) => {
+      if (op.op === "get") return { status: 200, body: { rev: 1, keys: saved, acts: [], refused: [], write: true } };
+      if (op.op === "set") saved[op.key] = { value: op.value };
+      return { status: 200, body: { rev: 2, key: op.key, entry: saved[op.key] || null, acts: [op.a] } };
+    };
+    const p = makeFieldPage(door, {
+      seed: { rev: 1, keys: {}, acts: [], write: true },
+      initialElements: [
+        { tag: "template", id: "t", children: [{ id: "r", type: "range", value: "50" }] },
+      ],
+    });
+    const t = p.els[0];
+    const r = t.content.querySelector("#r");
+    mutate(r);
+    p.doc.body.appendChild(t.content);
+    p.finishLoad();
+    r.value = '50<img src=x onerror="window.__xss=\'pwned\'">';
+    await p.fireField(r, "change");
+    assert.equal(
+      JSON.stringify(saved).includes("<img"),
+      false,
+      `D8-C2 (${label} via <template>) persisted free text: ${JSON.stringify(saved)}`
+    );
+  }
 });

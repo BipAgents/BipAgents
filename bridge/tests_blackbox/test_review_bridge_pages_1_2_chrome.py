@@ -250,3 +250,100 @@ def test_d6_sensitive_accents_and_remote_update_recheck(bridge, chrome):
     assert tab2.eval("document.getElementById('live').value") == "", (
         "D6 remote live update (!firstLoad) overwrote a field switched to password!"
     )
+
+
+def _run_d8b2_xss_check(bridge, chrome, html, title):
+    give_token(bridge)
+    res = call(bridge, "create_page", {"html": html, "title": title})
+    text = res["content"][0]["text"]
+    if not_done(res) and "No page:" in text and "MEDIA:" not in text:
+        return "refused", None, {}, None
+    path = media_of(res)
+    t1 = chrome.tab(Door(bridge.url, AUTH, path))
+    t1.open()
+    input_type = t1.eval("document.getElementById('note')?.type")
+    t1.tap("#note")
+    t1.type('<img src=x onerror="window.__xss=\'pwned\'">')
+    time.sleep(1.5)
+    keys = kept(bridge, path)
+    t2 = chrome.tab(Door(bridge.url, AUTH, path))
+    t2.open(wait=1.5)
+    xss = t2.eval("window.__xss || null")
+    return "accepted", input_type, keys, xss
+
+
+@pytest.mark.parametrize("label,html", [
+    (
+        "svg_script",
+        '<html lang="fr"><svg><script><div title="</script><!-- "><input id="note"><div id="out"></div>'
+        '<script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>'
+        '<div title="-->">',
+    ),
+    (
+        "svg_script_selfclose",
+        '<html lang="fr"><svg><script/><div title="</script><!-- "><input id="note"><div id="out"></div>'
+        '<script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>'
+        '<div title="-->">',
+    ),
+    (
+        "svg_style",
+        '<html lang="fr"><svg><style><div title="</style><!-- "><input id="note"><div id="out"></div>'
+        '<script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>'
+        '<div title="-->">',
+    ),
+    (
+        "svg_title",
+        '<html lang="fr"><svg><title><div title="</title><!-- "><input id="note"><div id="out"></div>'
+        '<script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>'
+        '<div title="-->">',
+    ),
+    (
+        "math_style",
+        '<html lang="fr"><math><style><div title="</style><!-- "><input id="note"><div id="out"></div>'
+        '<script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>'
+        '<div title="-->">',
+    ),
+])
+def test_d8b2_foreign_content_desync_stored_xss_is_refused(bridge, chrome, label, html):
+    status, input_type, keys, xss = _run_d8b2_xss_check(bridge, chrome, html, f"D8B2_{label}")
+    assert status == "refused", (
+        f"D8-B2 ({label}) bypassed create_page! input_type={input_type!r} xss={xss!r} keys={keys}"
+    )
+
+
+@pytest.mark.parametrize("label,mutator", [
+    ("removeAttributeNS", 'r.removeAttributeNS(null, "type");'),
+    ("toggleAttribute", 'r.toggleAttribute("type", false);'),
+    ("removeNamedItem", 'r.attributes.removeNamedItem("type");'),
+    ("attrNodeValue", 'r.getAttributeNode("type").value = "text";'),
+    ("propType_control", 'r.type = "text";'),
+])
+def test_d8c2_template_unhooked_type_mutation_stored_xss_is_blocked(bridge, chrome, label, mutator):
+    html = f'''<html lang="fr"><template id="t"><input type="range" id="r" value="50"></template><div id="out"></div>
+<script>
+  const t = document.getElementById("t");
+  const r = t.content.querySelector("#r");
+  {mutator}
+  document.body.appendChild(t.content);
+  document.addEventListener("DOMContentLoaded", () => {{
+    document.getElementById("out").innerHTML = document.getElementById("r").value;
+  }});
+</script>'''
+    give_token(bridge)
+    res = call(bridge, "create_page", {"html": html, "title": f"D8C2_{label}"})
+    assert not not_done(res), f"unexpectedly refused: {res}"
+    path = media_of(res)
+    t1 = chrome.tab(Door(bridge.url, AUTH, path))
+    t1.open()
+    input_type = t1.eval("document.getElementById('r')?.type")
+    t1.tap("#r")
+    t1.type('<img src=x onerror="window.__xss=\'pwned\'">')
+    time.sleep(1.5)
+    keys = kept(bridge, path)
+    t2 = chrome.tab(Door(bridge.url, AUTH, path))
+    t2.open(wait=1.5)
+    xss = t2.eval("window.__xss || null")
+    assert xss is None and "<img" not in str(keys), (
+        f"D8-C2 ({label} via <template>) persisted free text and executed stored XSS! "
+        f"input_type={input_type!r} xss={xss!r} keys={keys}"
+    )
