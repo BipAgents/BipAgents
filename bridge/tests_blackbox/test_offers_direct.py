@@ -10,10 +10,10 @@ import threading
 import time
 
 from bbkit.common import AUTH, sse
-from bbkit.mcp import call, give_token, not_done, text_of
+from bbkit.mcp import call, give_token, not_done, rpc, text_of
 from bbkit.servers import wait_until
 from test_agent_proactive import own_and_project
-from test_offers import kinds, offer_cards, search
+from test_offers import kinds, offer_cards
 from test_plans import done, place, TOKEN
 from test_smart_offers import add, look, page_offer, passes, smart_place, talk
 
@@ -21,7 +21,8 @@ from test_smart_offers import add, look, page_offer, passes, smart_place, talk
 TOLD = "Samedi prochain, pour l'anniversaire de Léa, il fera beau : 18 °C."
 
 
-def weather(label="Je regarde la météo pour l'anniversaire de Léa ?", topic="Anniversaire Léa", tool="weather", **extra):
+def weather(label="Je regarde la météo pour l'anniversaire de Léa ?", topic="Anniversaire Léa", tool="web_search", **extra):
+    """(the web search: the test's agent has its « Météo » off; the weather's own tool is offer_ideas::tests')"""
     return {"label": label, "topic": topic, "prompt": "Regarde la météo de samedi prochain à Lyon pour l'anniversaire de Léa.",
             "uses": [{"tool": tool}], **extra}
 
@@ -52,7 +53,7 @@ def test_what_only_informs_makes_no_card_the_agent_does_it_now_and_says_it(bridg
         assert "Regarde la météo de samedi prochain" in said, said
         # a web search or a route the same: no card
         assert text_of(call(bridge, "offer_act", weather(label="Je cherche le trajet jusqu'au restaurant ?",
-                                                         topic="Restaurant samedi", tool="web_search"),
+                                                         topic="Restaurant samedi", tool="web_extract"),
                             token=TOKEN, session="api_w")).startswith("No card")
         # what acts keeps its card (and the reply's two are taken: a third is refused)
         third = call(bridge, "offer_act", page_offer(), token=TOKEN, session="api_w")
@@ -60,11 +61,12 @@ def test_what_only_informs_makes_no_card_the_agent_does_it_now_and_says_it(bridg
     finally:
         gate.set()
     assert offer_cards(bridge) == [] and card_pushes(fakes) == []
-    assert done(call(bridge, "offer_act", page_offer(), token=TOKEN, session="api_w"))
+    # unasked (another conversation's turn: a routine's): what acts is a card
+    assert done(call(bridge, "offer_act", page_offer(), token=TOKEN, session="api_later"))
     assert len(offer_cards(bridge)) == 1
-    # the same thing again, said otherwise and by another tool, the next turn: never said twice in 14 days
+    # the same thing again, said otherwise and by another tool: never said twice in 14 days
     again = call(bridge, "offer_act", weather(label="Tu veux la météo pour l'anniversaire ?", topic="Météo anniversaire",
-                                              tool="web_search"), token=TOKEN, session="api_w")
+                                              tool="web_search"), token=TOKEN, session="api_later")
     assert not_done(again) and "in the last 14 days" in text_of(again), text_of(again)
     # no text of it kept
     kept = (bridge.state_dir / "offers.json").read_text()
@@ -118,7 +120,8 @@ def test_the_old_route_and_search_offers_are_gone_what_acts_stays(bridges, fakes
     bridge = place(bridges, fakes)
     listed = kinds(bridge)
     assert "search" not in listed and "route" not in listed and "page" in listed, listed
-    for kind, spec in (("search", search()),
+    for kind, spec in (("search", {"kind": "search", "label": "Je regarde les hôtels ?", "about": "Lisbonne",
+                                   "prompt": "Cherche 3 hôtels près de Baixa. Ne réserve rien."}),
                        ("route", {"kind": "route", "label": "Je cherche le trajet ?", "about": "Dentiste",
                                   "params": {"to": "Cabinet du Dr Martin", "mode": "walking"}})):
         refused = call(bridge, "offer_act", spec, token=TOKEN)
@@ -133,6 +136,8 @@ def test_an_agent_other_people_talk_to_tells_nothing_of_its_own(bridges, fakes):
     bridge, project = own_and_project(bridges, fakes)
     token = "project-token-0123456789abcdefghijkl"
     give_token(bridge, project, token)
+    # its tool is not listed, and a call is closed before any card or any word of its own
+    assert "offer_act" not in [t["name"] for t in rpc(bridge, "tools/list", token=token).json()["result"]["tools"]]
     refused = call(bridge, "offer_act", weather(), token=token)
-    assert not_done(refused) and "other people talk to you" in text_of(refused), text_of(refused)
-    assert offer_cards(bridge, project) == []
+    assert not_done(refused) and "project agent" in text_of(refused), text_of(refused)
+    assert offer_cards(bridge, project) == [] and fakes.hermes.started == {}

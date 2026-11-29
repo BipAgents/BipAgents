@@ -894,3 +894,40 @@ fn doublon_the_same_offer_said_otherwise_or_with_another_tool_is_not_made_again_
     let again = made("Tu veux la météo de la semaine prochaine pour l'anniversaire ?", "Météo anniversaire", "web_search", late);
     assert!(offers::rule_refusal(&store, &again, late).is_none());
 }
+
+/// Alex 29/11: what only informs (the weather, a travel time, a simple search, a public page, a map, the coming dates, a
+/// calendar read, no later step) is told at once; anything that acts or may keeps its card.
+#[test]
+fn what_only_informs_is_told_and_what_acts_keeps_its_card() {
+    let mut have = vie();
+    for tool in ["route", "map_image", "upcoming_dates"] {
+        have.tools.insert(tool.into());
+    }
+    let spec = |uses: Value, later: Value| {
+        json!({"label": "La météo pour samedi ?", "topic": "Samedi", "prompt": "Regarde la météo de samedi.", "uses": uses,
+               "later": later})
+    };
+    for uses in [json!([{"tool": "weather"}]), json!([{"tool": "web_search"}, {"tool": "web_extract"}]),
+                 json!([{"tool": "route"}, {"tool": "map_image"}]), json!([{"tool": "upcoming_dates"}]),
+                 json!([{"calendar": "phone", "do": "read"}, {"tool": "mcp_bipagents_weather"}])] {
+        let c = check(&have, &spec(uses.clone(), json!([])), "fr", PARIS, now()).unwrap();
+        assert!(only_informs(&c.uses, &c.later), "{uses}");
+        assert!(offer_of(&c, "vie", now()).direct, "{uses}");
+    }
+    for (uses, later) in [
+        (json!([{"tool": "create_page"}]), json!([])),
+        (json!([{"tool": "web_search"}]), json!(["pay"])),
+        (json!([{"tool": "weather"}, {"tool": "mail_draft"}]), json!([])),
+        (json!([{"connector": "garmin"}]), json!([])),
+        (json!([{"calendar": "phone", "do": "write"}]), json!([])),
+        (json!([{"browser": true}]), json!([])),
+        (json!([{"tool": "weather"}, {"routine": {"schedule": "every sunday at 19:00", "ends": day(30)}}]), json!([])),
+    ] {
+        let c = check(&have, &spec(uses.clone(), later.clone()), "fr", PARIS, now()).unwrap();
+        assert!(!only_informs(&c.uses, &c.later) && !offer_of(&c, "vie", now()).direct, "{uses} {later}");
+    }
+    // its tool and the pass say it
+    let tool = smart_tool(&[], &capabilities(&have), None);
+    assert!(tool["description"].as_str().unwrap().contains(DIRECT_RULE));
+    assert!(INSTRUCTIONS.starts_with("You look back over") && INSTRUCTIONS.contains("What only informs"));
+}

@@ -54,7 +54,7 @@ fn epoch(text: &str) -> f64 {
     crate::plans::parse_at(text, PARIS).unwrap()
 }
 
-/// Everything this agent could do (a browser, payments, a calendar it writes to, the streets).
+/// Everything this agent could do (a browser, payments, a calendar it writes to).
 fn all() -> Vec<&'static str> {
     KINDS.to_vec()
 }
@@ -62,7 +62,6 @@ fn all() -> Vec<&'static str> {
 fn offer(kind: &str, about: &str) -> Dict {
     let mut a = json!({"kind": kind, "label": "Je regarde ?", "about": about});
     match kind {
-        "route" => a["params"] = json!({"to": "Cabinet du Dr Martin, Lyon", "from": "Gare Part-Dieu, Lyon"}),
         "reminder" => a["params"] = json!({"at": day_at(2, 19, 0), "say": "Dentiste demain à 15:00."}),
         "calendar" => a["params"] = json!({"title": "Dentiste", "start": day_at(4, 15, 0), "duration_minutes": 45}),
         "cart" => {
@@ -83,7 +82,10 @@ fn the_contract_s_kinds_and_texts_are_the_bridge_s() {
     let c = contract();
     let kinds: Vec<&str> = c["tool"]["kinds"].as_array().unwrap().iter().map(|k| k["kind"].as_str().unwrap()).collect();
     assert_eq!(kinds, KINDS.to_vec());
-    assert_eq!(BY_BRIDGE.to_vec(), vec!["route", "reminder", "calendar"]);
+    assert_eq!(BY_BRIDGE.to_vec(), vec!["reminder", "calendar"]);
+    // what only informs is no offer any more (Alex 29/11): its kinds are gone, the contract says them
+    let retired: Vec<&str> = c["direct"]["retired_kinds"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+    assert_eq!(retired, INFORMED.to_vec());
     assert_eq!(c["caps"]["offers_per_reply"], json!(PER_REPLY));
     assert_eq!(c["caps"]["same_offer_days"], json!(SAME_DAYS as u64));
     assert_eq!(c["caps"]["expires_hours"], json!((EXPIRES_SECONDS / 3600.0) as u64));
@@ -97,14 +99,10 @@ fn the_contract_s_kinds_and_texts_are_the_bridge_s() {
             ("notification", t.notification),
             ("summary", t.summary),
             ("first_card", t.first_card),
-            ("route_done", t.route_done),
-            ("route_failed", t.route_failed),
             ("calendar_failed", t.calendar_failed),
             ("not_started", t.not_started),
-            ("detail_route", t.detail_route),
             ("detail_reminder", t.detail_reminder),
             ("detail_calendar", t.detail_calendar),
-            ("home", t.home),
             ("phone_calendar", t.phone_calendar),
             ("outside", t.outside),
         ];
@@ -118,10 +116,10 @@ fn the_contract_s_kinds_and_texts_are_the_bridge_s() {
             assert_eq!(c["modes"][mode].as_str().unwrap(), crate::plans::texts(t.lang).modes[i], "{} {mode}", t.lang);
         }
     }
-    // the hotels example, as validated
-    let hotels = example("hotels");
-    let card = &hotels["card"];
-    let label = hotels["arguments"]["label"].as_str().unwrap();
+    // the luggage example, as validated
+    let bagages = example("bagages");
+    let card = &bagages["card"];
+    let label = bagages["arguments"]["label"].as_str().unwrap();
     assert_eq!(summary("fr", "Vie", label), card["bip_summary"].as_str().unwrap());
     assert_eq!(notification("fr", label), card["notification"].as_str().unwrap());
     assert_eq!(top("fr", "Vie", "Lisbonne"), card["top"].as_str().unwrap());
@@ -154,13 +152,13 @@ fn an_offer_s_notification_is_its_question_alone_in_every_language() {
 #[test]
 fn an_offer_kind_the_agent_cannot_do_is_refused_and_not_in_its_tool_description() {
     // what it can do here, now: nothing but what its tools and rights allow
-    let bare = Can { streets: false, routines: false, calendar: None, web: false, browser: false, cart: false };
+    let bare = Can { routines: false, calendar: None, browser: false, cart: false };
     assert_eq!(kinds_of(&bare), vec!["draft", "page"]);
-    let some = Can { streets: true, routines: true, calendar: Some(Calendar::Phone), web: true, browser: false, cart: false };
-    assert_eq!(kinds_of(&some), vec!["route", "reminder", "calendar", "search", "draft", "page"]);
-    // a browser alone searches too; a cart needs its browser as well as payments
-    let browser = Can { web: false, browser: true, cart: true, ..bare.clone() };
-    assert_eq!(kinds_of(&browser), vec!["search", "draft", "page", "cart"]);
+    let some = Can { routines: true, calendar: Some(Calendar::Phone), browser: false, cart: false };
+    assert_eq!(kinds_of(&some), vec!["reminder", "calendar", "draft", "page"]);
+    // a cart needs its browser as well as payments
+    let browser = Can { browser: true, cart: true, ..bare.clone() };
+    assert_eq!(kinds_of(&browser), vec!["draft", "page", "cart"]);
     let no_browser = Can { cart: true, ..bare.clone() };
     assert!(!kinds_of(&no_browser).contains(&"cart"));
     // its tool says only those, and lists only those
@@ -174,17 +172,26 @@ fn an_offer_kind_the_agent_cannot_do_is_refused_and_not_in_its_tool_description(
         assert_eq!(description.contains(&line), kinds.contains(&k), "{k} in « {description} »");
     }
     assert!(description.contains("never book, pay or send"), "{description}");
+    assert!(description.contains("What only informs (the weather, a travel time, a simple search) is never an offer"));
     // refused: what it can't do here, and what is no kind at all
     let refused = draft(&offer("cart", "Vélo"), "vie", &kinds, PARIS, now()).unwrap_err();
     assert!(refused.starts_with("Not done: you can't") && refused.contains("don't offer it"), "{refused}");
-    let mut odd = offer("search", "Lisbonne");
+    let mut odd = offer("page", "Lisbonne");
     odd.insert("kind".into(), json!("book"));
     let refused = draft(&odd, "vie", &kinds, PARIS, now()).unwrap_err();
     assert!(refused.starts_with("Not done: kind:"), "{refused}");
+    // what only informs (a 1.1 route or search): no offer, do it and say it (Alex 29/11)
+    for kind in INFORMED {
+        odd.insert("kind".into(), json!(kind));
+        let refused = draft(&odd, "vie", &all(), PARIS, now()).unwrap_err();
+        assert!(refused.starts_with(&format!("Not done: a {kind} only informs")) && refused.contains("do it now"), "{refused}");
+        let spec = json!({"kind": kind, "label": "Je regarde ?", "prompt": "x"});
+        assert!(spec_of(&spec, "vie", "Lisbonne", &all(), PARIS, now(), PILL_MAX).unwrap_err().contains("only informs"));
+    }
 }
 
 #[test]
-fn route_reminder_and_calendar_take_params_the_others_a_prompt() {
+fn reminder_and_calendar_take_params_the_others_a_prompt() {
     for kind in KINDS {
         let o = read(kind, "Lisbonne");
         assert_eq!(o.kind, kind);
@@ -196,19 +203,19 @@ fn route_reminder_and_calendar_take_params_the_others_a_prompt() {
     let mut wrong = offer("reminder", "Dentiste");
     wrong.insert("prompt".into(), json!("Rappelle-lui."));
     assert!(draft(&wrong, "vie", &all(), PARIS, now()).unwrap_err().starts_with("Not done:"));
-    let mut wrong = offer("search", "Lisbonne");
+    let mut wrong = offer("page", "Lisbonne");
     wrong.remove("prompt");
     assert!(draft(&wrong, "vie", &all(), PARIS, now()).unwrap_err().starts_with("Not done:"));
     // plain text only: no markup, no break, no http
     for bad in ["Cherche <b>3</b> hôtels", "Cherche\n3 hôtels", "Voir http://example.com", "**3** hôtels"] {
-        let mut a = offer("search", "Lisbonne");
+        let mut a = offer("page", "Lisbonne");
         a.insert("prompt".into(), json!(bad));
         assert!(draft(&a, "vie", &all(), PARIS, now()).unwrap_err().starts_with("Not done:"), "{bad}");
     }
-    let mut long = offer("search", "Lisbonne");
+    let mut long = offer("page", "Lisbonne");
     long.insert("prompt".into(), json!("a".repeat(PROMPT_MAX + 1)));
     assert!(draft(&long, "vie", &all(), PARIS, now()).is_err());
-    let mut long = offer("search", "Lisbonne");
+    let mut long = offer("page", "Lisbonne");
     long.insert("label".into(), json!("a".repeat(LABEL_MAX + 1)));
     assert!(draft(&long, "vie", &all(), PARIS, now()).is_err());
     // a reminder or an event not to come
@@ -231,7 +238,7 @@ fn route_reminder_and_calendar_take_params_the_others_a_prompt() {
 #[test]
 fn an_offer_expires_after_24h_or_when_its_moment_has_passed() {
     let n = now();
-    let search = draft(&offer("search", "Lisbonne"), "vie", &all(), PARIS, n).unwrap();
+    let search = draft(&offer("page", "Lisbonne"), "vie", &all(), PARIS, n).unwrap();
     assert_eq!(search.expires, n + EXPIRES_SECONDS);
     // a reminder within the day: its moment first
     let mut soon = offer("reminder", "Four");
@@ -258,11 +265,11 @@ fn two_offers_per_reply_and_the_unasked_caps_shared_with_plans() {
     let n = now();
     let plans = crate::plans::Store::default();
     let mut store = Store::default();
-    let mut asked = read("search", "Lisbonne");
+    let mut asked = read("page", "Lisbonne");
     asked.asked = true;
     // asked, in its person's turn: two per reply
     for about in ["Lisbonne", "Porto"] {
-        let mut o = read("search", about);
+        let mut o = read("draft", about);
         o.asked = true;
         assert!(refused(&store, &plans, &o, Some("run_1"), PARIS, now()).is_none(), "{about}");
         store.made.push(Made { agent: "vie".into(), at: n, asked: true, run: Some("run_1".into()), pill: false });
@@ -282,7 +289,7 @@ fn two_offers_per_reply_and_the_unasked_caps_shared_with_plans() {
     // unasked: one waiting (an offer or a plan), 2 a day for the agent, 4 for the place, plans and offers together
     let unasked = read("page", "Courses");
     let mut store = Store::default();
-    store.offers.push(read("search", "Lisbonne"));
+    store.offers.push(read("page", "Lisbonne"));
     let waiting = refused(&store, &plans, &unasked, None, PARIS, now()).unwrap();
     assert!(waiting.starts_with("Not done: one of your cards already waits"), "{waiting}");
     let mut plans_waiting = crate::plans::Store::default();
@@ -328,11 +335,11 @@ fn the_same_offer_is_not_made_twice_in_14_days() {
     let n = now();
     let plans = crate::plans::Store::default();
     let mut store = Store::default();
-    let mut o = read("search", "Lisbonne");
+    let mut o = read("draft", "Lisbonne");
     o.asked = true;
     remember(&mut store, &o, n);
     // the same kind and subject (case and spaces aside), whatever was answered
-    let mut again = read("search", "  lisbonne ");
+    let mut again = read("draft", "  lisbonne ");
     again.asked = true;
     let said = refused(&store, &plans, &again, Some("run_9"), PARIS, n + 13.0 * DAY).unwrap();
     assert!(said.starts_with("Not done: you offered"), "{said}");
@@ -360,17 +367,17 @@ fn two_no_thanks_in_a_row_quiet_that_kind_for_30_days_not_off() {
     assert!(quiet(&store, "vie", "page", n + 30.0));
     assert!(quiet(&store, "vie", "page", n + 29.0 * DAY) && !quiet(&store, "vie", "page", n + 31.0 * DAY));
     // for that agent and kind only
-    assert!(!quiet(&store, "budget", "page", n + 30.0) && !quiet(&store, "vie", "search", n + 30.0));
-    assert_eq!(available(&store, "vie", &all(), n + 30.0), vec!["route", "reminder", "calendar", "search", "draft", "cart"]);
+    assert!(!quiet(&store, "budget", "page", n + 30.0) && !quiet(&store, "vie", "draft", n + 30.0));
+    assert_eq!(available(&store, "vie", &all(), n + 30.0), vec!["reminder", "calendar", "draft", "cart"]);
     let refused_kind = refused(&store, &crate::plans::Store::default(), &read("page", "Liste"), None, PARIS, n + 30.0)
         .unwrap();
     assert!(refused_kind.contains("said no thanks"), "{refused_kind}");
     // a « Oui » starts the series again
     let mut store = Store::default();
-    record(&mut store, "vie", "search", "A", NO, n);
-    record(&mut store, "vie", "search", "B", YES, n + 1.0);
-    record(&mut store, "vie", "search", "C", NO, n + 2.0);
-    assert!(!quiet(&store, "vie", "search", n + 3.0));
+    record(&mut store, "vie", "draft", "A", NO, n);
+    record(&mut store, "vie", "draft", "B", YES, n + 1.0);
+    record(&mut store, "vie", "draft", "C", NO, n + 2.0);
+    assert!(!quiet(&store, "vie", "draft", n + 3.0));
     // never « Éteinte »
     assert_eq!(crate::agent_proactive::level(&config, "vie"), crate::agent_proactive::Level::Basic);
 }
@@ -380,16 +387,16 @@ fn a_low_yes_rate_quiets_a_kind() {
     let n = now();
     let mut store = Store::default();
     // 5 offers: 1 yes, 4 expired (each half a no): 1 / (1 + 2) = 33 %: not quiet
-    record(&mut store, "vie", "search", "A", YES, n);
+    record(&mut store, "vie", "draft", "A", YES, n);
     for (i, t) in ["B", "C", "D", "E"].iter().enumerate() {
-        record(&mut store, "vie", "search", t, EXPIRED, n + 1.0 + i as f64);
+        record(&mut store, "vie", "draft", t, EXPIRED, n + 1.0 + i as f64);
     }
-    assert!(!quiet(&store, "vie", "search", n + 10.0));
+    assert!(!quiet(&store, "vie", "draft", n + 10.0));
     // 10 offers, 1 yes: 1 / (1 + 9 × 0.5 + …) under 20 %: quiet
     for (i, t) in ["F", "G", "H", "I", "J"].iter().enumerate() {
-        record(&mut store, "vie", "search", t, EXPIRED, n + 10.0 + i as f64);
+        record(&mut store, "vie", "draft", t, EXPIRED, n + 10.0 + i as f64);
     }
-    assert!(quiet(&store, "vie", "search", n + 20.0));
+    assert!(quiet(&store, "vie", "draft", n + 20.0));
     // older than 30 days: forgotten
     let mut old = Store::default();
     for i in 0..6 {
@@ -403,7 +410,7 @@ fn a_declined_subject_is_not_offered_again_for_30_days() {
     let n = now();
     let plans = crate::plans::Store::default();
     let mut store = Store::default();
-    record(&mut store, "vie", "search", "Mariage samedi", NO, n);
+    record(&mut store, "vie", "draft", "Mariage samedi", NO, n);
     let mut o = read("page", "mariage  Samedi");
     o.asked = true;
     let said = refused(&store, &plans, &o, Some("r"), PARIS, n + 20.0 * DAY).unwrap();
@@ -418,24 +425,24 @@ fn the_learning_line_says_what_its_person_declines_and_accepts() {
     assert_eq!(learning_line(&store, "vie", &all(), n), None);
     // three answers at least: under a third yes, declines; two thirds or more, accepts
     for (t, o) in [("A", YES), ("B", YES), ("C", YES)] {
-        record(&mut store, "vie", "search", t, o, n);
+        record(&mut store, "vie", "draft", t, o, n);
     }
     for (t, o) in [("D", NO), ("E", YES), ("F", NO)] {
         record(&mut store, "vie", "cart", t, o, n);
     }
-    record(&mut store, "vie", "route", "G", YES, n);
+    record(&mut store, "vie", "reminder", "G", YES, n);
     let line = learning_line(&store, "vie", &all(), n).unwrap();
-    assert_eq!(line, "Your person often accepts: searches.");
+    assert_eq!(line, "Your person often accepts: drafts.");
     record(&mut store, "vie", "cart", "H", EXPIRED, n);
     record(&mut store, "vie", "cart", "I", NO, n);
     let line = learning_line(&store, "vie", &all(), n).unwrap();
-    assert_eq!(line, "Your person often accepts: searches.", "cart is quiet now: out of its list, out of the line");
+    assert_eq!(line, "Your person often accepts: drafts.", "cart is quiet now: out of its list, out of the line");
     record(&mut store, "vie", "page", "J", NO, n);
     record(&mut store, "vie", "page", "K", YES, n);
     record(&mut store, "vie", "page", "L", NO, n);
     record(&mut store, "vie", "page", "M", EXPIRED, n);
     let kinds = available(&store, "vie", &all(), n);
-    assert_eq!(learning_line(&store, "vie", &kinds, n).unwrap(), "Your person often declines: pages. Often accepts: searches.");
+    assert_eq!(learning_line(&store, "vie", &kinds, n).unwrap(), "Your person often declines: pages. Often accepts: drafts.");
     // the tool says it
     let t = tool(&kinds, learning_line(&store, "vie", &kinds, n).as_deref());
     assert!(t["description"].as_str().unwrap().contains("often declines: pages"));
@@ -445,7 +452,7 @@ fn the_learning_line_says_what_its_person_declines_and_accepts() {
 fn an_offer_is_critical_and_a_calendar_offer_is_the_calendar_write() {
     use crate::approval_level::{classify_card, offers_always, rule_of};
     let card = |kind: &str| json!({"run_id": "bip-offer-abc", "bip_offer": {"kind": kind}}).as_object().unwrap().clone();
-    assert_eq!(classify_card(&card("search")), KIND);
+    assert_eq!(classify_card(&card("page")), KIND);
     assert_eq!(classify_card(&card("calendar")), "calendar_write");
     assert!(rule_of(KIND).critical && rule_of("calendar_write").critical);
     assert!(!offers_always(KIND));
@@ -456,8 +463,8 @@ fn the_card_is_a_generic_yes_no_card_with_its_prompt_under_i() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = config_in(dir.path());
     config.agents.get_mut("vie").unwrap().display_name = "Vie".into();
-    let hotels = example("hotels");
-    let mut o = draft(&args(&hotels["arguments"]), "vie", &all(), PARIS, now()).unwrap();
+    let bagages = example("bagages");
+    let mut o = draft(&args(&bagages["arguments"]), "vie", &all(), PARIS, now()).unwrap();
     o.first = true;
     let item = card_item(&config, &o);
     assert_eq!(item["run_id"], json!(format!("{RUN_PREFIX}{}", o.id)));
@@ -465,15 +472,15 @@ fn the_card_is_a_generic_yes_no_card_with_its_prompt_under_i() {
     assert_eq!(item["choices"], json!(["once", "deny"]));
     let lang = crate::plans::texts(lang_of(&config, "vie")).lang;
     let t = texts(lang);
-    let label = hotels["arguments"]["label"].as_str().unwrap();
+    let label = bagages["arguments"]["label"].as_str().unwrap();
     assert_eq!(item["bip_summary"], json!(summary(lang, "Vie", label)));
     assert_eq!(item["description"], item["bip_summary"]);
     assert_eq!(item["command"], json!(format!("{TOOL_NAME} · {label}")));
     // under « i »: exactly what the agent will be asked, then where its suggestions are set (its first card)
-    let prompt = hotels["arguments"]["prompt"].as_str().unwrap();
+    let prompt = bagages["arguments"]["prompt"].as_str().unwrap();
     assert_eq!(item["bip_detail"], json!(format!("{prompt}\n{}", t.first_card)));
     let shown = &item["bip_offer"];
-    assert_eq!(shown["kind"], json!("search"));
+    assert_eq!(shown["kind"], json!("page"));
     assert_eq!(shown["about"], json!("Lisbonne"));
     assert_eq!(shown["label"], json!(label));
     assert_eq!(shown["agent"], json!("Vie"));
@@ -487,12 +494,6 @@ fn the_card_is_a_generic_yes_no_card_with_its_prompt_under_i() {
     let given = &reminder["arguments"]["params"];
     r.params = Some(json!({"at": epoch(given["at"].as_str().unwrap()), "say": given["say"]}));
     assert_eq!(detail("fr", &r, PARIS), reminder["card"]["bip_detail"].as_str().unwrap());
-    let route = read("route", "Dentiste");
-    assert_eq!(detail("fr", &route, PARIS), "Le trajet à pied de Gare Part-Dieu, Lyon à Cabinet du Dr Martin, Lyon");
-    let mut home = offer("route", "Dentiste");
-    home.insert("params".into(), json!({"to": "Cabinet du Dr Martin", "mode": "driving"}));
-    let home = draft(&home, "vie", &all(), PARIS, now()).unwrap();
-    assert_eq!(detail("fr", &home, PARIS), "Le trajet en voiture de chez toi à Cabinet du Dr Martin");
     let event = read("calendar", "Dentiste");
     assert!(detail("fr", &event, PARIS).starts_with("Dans "), "{}", detail("fr", &event, PARIS));
     let when = crate::plans::when_text("fr", epoch(&day_at(4, 15, 0)), PARIS, PARIS, "");
@@ -501,7 +502,7 @@ fn the_card_is_a_generic_yes_no_card_with_its_prompt_under_i() {
 
 #[test]
 fn the_yes_note_says_exactly_the_prompt_and_drafts_only() {
-    let o = read("search", "Lisbonne");
+    let o = read("page", "Lisbonne");
     let note = yes_note(&o);
     assert!(note.contains(&format!("Your person said yes to your offer: « {} ». Do exactly that now.", o.prompt)), "{note}");
     assert!(note.contains("Drafts only: never book, pay or send; anything like that goes through its own card."));
@@ -523,7 +524,7 @@ fn the_answer_counts_for_its_kind_and_a_second_answer_finds_nothing() {
     assert!(store.offers.is_empty());
     assert_eq!(store.answers.iter().map(|a| (a.kind.as_str(), a.outcome.as_str())).collect::<Vec<_>>(), vec![("page", NO)]);
     // a plan's « Non merci »: its offers on its card go, counted for nothing
-    let mut pill = read("search", "Lisbonne");
+    let mut pill = read("page", "Lisbonne");
     pill.plan = Some("p1".into());
     pill.pill = true;
     change(&config, |s| s.offers.push(pill.clone()));
@@ -599,10 +600,10 @@ fn review_an_offer_card_never_offers_toujours() {
 fn review_a_plan_s_moment_offer_is_not_held_by_another_offer_of_its_plan() {
     let n = now();
     let plans = crate::plans::Store::default();
-    let pill_spec = json!({"kind": "search", "label": "Je regarde les hôtels ?", "prompt": "Cherche 3 hôtels près de Baixa."});
+    let pill_spec = json!({"kind": "page", "label": "Je te fais la liste des hôtels ?", "prompt": "Fais la liste de 3 hôtels près de Baixa."});
     let mut pill = spec_of(&pill_spec, "vie", "Lisbonne", &all(), PARIS, n, PILL_MAX).unwrap();
     (pill.plan, pill.pill, pill.asked) = (Some("p1".into()), true, true);
-    let moment_spec = json!({"kind": "search", "label": "Je cherche un resto près du Chiado pour ce soir ?",
+    let moment_spec = json!({"kind": "page", "label": "Je te fais la liste des restos près du Chiado pour ce soir ?",
                              "prompt": "Cherche 3 restaurants près du Chiado, ouverts ce soir."});
     let later = n + 2.0 * DAY;
     let mut moment = spec_of(&moment_spec, "vie", "Lisbonne", &all(), PARIS, later, LABEL_MAX).unwrap();
@@ -614,7 +615,7 @@ fn review_a_plan_s_moment_offer_is_not_held_by_another_offer_of_its_plan() {
     assert!(held.is_none(), "held by its own plan's pill: {held:?}");
     // the pill declined
     let mut store = Store::default();
-    record(&mut store, "vie", "search", &pill.about, NO, n + 60.0);
+    record(&mut store, "vie", "page", &pill.about, NO, n + 60.0);
     let held = refused(&store, &plans, &moment, None, PARIS, later);
     assert!(held.is_none(), "held by its own plan's declined pill: {held:?}");
 }
@@ -622,12 +623,12 @@ fn review_a_plan_s_moment_offer_is_not_held_by_another_offer_of_its_plan() {
 #[test]
 fn a_plan_s_offers_and_a_moment_s_offer_are_read_with_the_same_checks() {
     let n = now();
-    let kinds = vec!["search", "page", "reminder"];
+    let kinds = vec!["draft", "page", "reminder"];
     // a plan's offer: about is the plan's title, label 60 at most, a pill
-    let spec = json!({"kind": "search", "label": "Je regarde les hôtels ?", "prompt": "Cherche 3 hôtels près de Baixa."});
+    let spec = json!({"kind": "page", "label": "Je te fais la liste de bagages ?", "prompt": "Fais la liste de bagages."});
     let pill = spec_of(&spec, "vie", "Lisbonne", &kinds, PARIS, n, PILL_MAX).unwrap();
-    assert_eq!((pill.about.as_str(), pill.kind.as_str()), ("Lisbonne", "search"));
-    let long = json!({"kind": "search", "label": "a".repeat(PILL_MAX + 1), "prompt": "x"});
+    assert_eq!((pill.about.as_str(), pill.kind.as_str()), ("Lisbonne", "page"));
+    let long = json!({"kind": "page", "label": "a".repeat(PILL_MAX + 1), "prompt": "x"});
     assert!(spec_of(&long, "vie", "Lisbonne", &kinds, PARIS, n, PILL_MAX).is_err());
     let cannot = json!({"kind": "cart", "label": "Panier ?", "prompt": "x", "site": "a.fr"});
     assert!(spec_of(&cannot, "vie", "Lisbonne", &kinds, PARIS, n, PILL_MAX).unwrap_err().starts_with("Not done: you can't"));
@@ -655,7 +656,7 @@ fn a_plan_s_offers_and_a_moment_s_offer_are_read_with_the_same_checks() {
 #[test]
 fn r3_params_are_a_closed_list_for_every_kind() {
     for (kind, extra) in
-        [("route", "via"), ("reminder", "urgent"), ("calendar", "notes"), ("calendar", "attendees"), ("calendar", "calendar")]
+        [("reminder", "urgent"), ("calendar", "notes"), ("calendar", "attendees"), ("calendar", "calendar")]
     {
         let mut a = offer(kind, "Dentiste");
         let mut p = a.get("params").cloned().unwrap();
@@ -700,7 +701,7 @@ fn r5_a_plan_gone_takes_its_pills_with_it() {
     let plan = plan_of("p1", crate::plans::SET, n);
     crate::plans::change(&config, |s| s.plans.push(plan.clone()));
     change(&config, |s| {
-        s.offers.push(pill_of("p1", "search", "Je regarde les hôtels ?", n));
+        s.offers.push(pill_of("p1", "page", "Je regarde les hôtels ?", n));
         s.offers.push(pill_of("p2", "page", "Je te fais la liste ?", n));
     });
     crate::plans::remove(&config, &plan);
@@ -719,8 +720,8 @@ fn j68_an_answered_pill_stays_on_its_plan_s_card() {
     crate::plans::change(&config, |s| s.plans.push(plan_of("p1", crate::plans::WAITING, n)));
     let (bagages, hotels, taxi) = (
         pill_of("p1", "page", "Je te fais la liste de bagages ?", n),
-        pill_of("p1", "search", "Je regarde les hôtels\u{00A0}?", n),
-        pill_of("p1", "search", "Je cherche un taxi ?", n),
+        pill_of("p1", "page", "Je regarde les hôtels\u{00A0}?", n),
+        pill_of("p1", "page", "Je cherche un taxi ?", n),
     );
     change(&config, |s| s.offers.extend([bagages.clone(), hotels.clone(), taxi.clone()]));
     let view = |config: &Config| {
@@ -817,7 +818,7 @@ fn r8_the_day_of_the_caps_is_the_person_s() {
 /// Remark: a subject said again in other words of case, accents or punctuation is the same subject.
 #[test]
 fn remark_a_subject_reworded_by_case_accents_or_punctuation_is_the_same() {
-    assert_eq!(same_print("vie", "search", "Séville"), same_print("vie", "search", "  seville ! "));
+    assert_eq!(same_print("vie", "page", "Séville"), same_print("vie", "page", "  seville ! "));
     assert_eq!(topic_print("vie", "Mariage samedi"), topic_print("vie", "mariage, Samedi…"));
     assert_ne!(topic_print("vie", "Lisbonne"), topic_print("vie", "Porto"));
 }
@@ -836,14 +837,14 @@ fn remark_the_yes_note_says_what_its_kind_allows() {
 fn remark_an_offer_made_after_outside_content_is_said_on_its_card_and_in_its_note() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(dir.path());
-    let mut o = read("search", "Lisbonne");
+    let mut o = read("page", "Lisbonne");
     o.outside = true;
     let lang = crate::plans::texts(lang_of(&config, "vie")).lang;
     let item = card_item(&config, &o);
     assert!(item["bip_detail"].as_str().unwrap().starts_with(texts(lang).outside), "{:?}", item["bip_detail"]);
     assert_eq!(item["bip_offer"]["outside"], json!(true));
     assert!(yes_note(&o).contains("a message from outside"), "{}", yes_note(&o));
-    assert!(!yes_note(&read("search", "Lisbonne")).contains("a message from outside"));
+    assert!(!yes_note(&read("page", "Lisbonne")).contains("a message from outside"));
 }
 
 /// Remark: a « Oui » whose work had not ended when the bridge stopped is done after its restart, once.
@@ -871,7 +872,7 @@ fn remark_the_plan_s_i_says_its_offers_whole() {
     let config = config_in(dir.path());
     let plan = plan_of("p1", crate::plans::WAITING, n);
     crate::plans::change(&config, |s| s.plans.push(plan.clone()));
-    let pill = pill_of("p1", "search", "Je regarde les hôtels ?", n);
+    let pill = pill_of("p1", "page", "Je regarde les hôtels ?", n);
     change(&config, |s| s.offers.push(pill.clone()));
     let item = crate::plans::card_item(&config, &plan);
     let detail = item["bip_detail"].as_str().unwrap();
@@ -928,14 +929,14 @@ fn f1_every_offer_card_carries_its_top_line_in_the_agent_s_language() {
     let config = config_in(dir.path());
     let lang = lang_of(&config, "vie");
     let offer = Offer {
-        id: "o1".into(), agent: "vie".into(), kind: "search".into(), about: "Lisbonne".into(),
-        label: "Je regarde les hôtels ?".into(), made: 1.0, expires: f64::MAX, ..Offer::default()
+        id: "o1".into(), agent: "vie".into(), kind: "page".into(), about: "Lisbonne".into(),
+        label: "Je te fais la liste de bagages ?".into(), made: 1.0, expires: f64::MAX, ..Offer::default()
     };
     let card = card_item(&config, &offer);
     assert_eq!(card["bip_offer"]["top"], json!(top(lang, "vie", "Lisbonne")), "{card:?}");
     let own = Offer { source: "replies".into(), top: "Vie · 3 e-mails attendent ta réponse".into(), ..offer.clone() };
     assert_eq!(card_item(&config, &own)["bip_offer"]["top"], json!("Vie · 3 e-mails attendent ta réponse"));
-    let smart = Offer { mode: crate::offer_ideas::MODE.into(), family: "search".into(), ..offer };
+    let smart = Offer { mode: crate::offer_ideas::MODE.into(), family: "page".into(), ..offer };
     assert_eq!(card_item(&config, &smart)["bip_offer"]["top"], json!(top(lang, "vie", "Lisbonne")));
 }
 
@@ -954,16 +955,16 @@ fn bench_two_no_thanks_to_buying_quiet_buying_whatever_the_kind() {
     };
     for (i, (label, about)) in [("Je cherche où acheter tes chaussures de running ?", "Chaussures de running"),
                                 ("Je cherche où acheter le nouvel aspirateur ?", "Aspirateur")].iter().enumerate() {
-        let o = buy("search", label, about);
+        let o = buy("draft", label, about);
         let id = o.id.clone();
         change(&config, |s| s.offers.push(o));
         assert!(answer(&config, "vie", &id, false, n + i as f64).is_some());
     }
     let store = load(&config);
     let plans = crate::plans::Store::default();
-    // the bench's next offers: a search, a page, a free-form offer of the family « shopping »
-    let search = refused(&store, &plans, &buy("search", "Je cherche où acheter un grille-pain ?", "Grille-pain"), None, PARIS, n + 10.0);
-    assert!(search.is_some_and(|w| w.contains("buy")));
+    // the bench's next offers: a draft, a page, a free-form offer of the family « shopping »
+    let again = refused(&store, &plans, &buy("draft", "Je cherche où acheter un grille-pain ?", "Grille-pain"), None, PARIS, n + 10.0);
+    assert!(again.is_some_and(|w| w.contains("buy")));
     let page = buy("page", "Je cherche où acheter des lunettes de natation ?", "Lunettes de natation");
     let why = refused(&store, &plans, &page, None, PARIS, n + 10.0).expect("a page about buying, quiet too");
     assert!(why.contains("whatever the kind"), "{why}");
@@ -1000,14 +1001,14 @@ fn bench_two_no_thanks_to_buying_quiet_buying_whatever_the_kind() {
 #[test]
 fn bench_an_offer_s_subject_as_the_models_write_it_is_taken() {
     let n = now();
-    let mut a = offer("search", "x");
+    let mut a = offer("page", "x");
     a.remove("about");
     a.insert("topic".into(), json!("Cadeau de Léa"));
     assert_eq!(draft(&a, "vie", &all(), PARIS, n).unwrap().about, "Cadeau de Léa");
-    let long = offer("search", "Les chaussures de running neuves à trouver avant dimanche matin");
+    let long = offer("page", "Les chaussures de running neuves à trouver avant dimanche matin");
     let about = draft(&long, "vie", &all(), PARIS, n).unwrap().about;
     assert!(about.chars().count() <= ABOUT_MAX && about.ends_with('…') && about.starts_with("Les chaussures"), "{about}");
-    let mut none = offer("search", "x");
+    let mut none = offer("page", "x");
     none.remove("about");
     assert!(draft(&none, "vie", &all(), PARIS, n).unwrap_err().contains("about"), "nothing given: still asked");
 }
@@ -1021,7 +1022,7 @@ fn bench_an_offer_never_books_pays_buys_or_sends_itself() {
                   "Je paie la facture ?", "J'envoie le mail au banquier ?", "Shall I book the table for Saturday?",
                   "Soll ich den Tisch buchen? Ich buche ihn für dich.", "¿Te reservo la mesa?"] {
         assert!(acts_itself(label).is_some(), "{label}");
-        let mut a = offer("search", "Dîner");
+        let mut a = offer("page", "Dîner");
         a.insert("label".into(), json!(label));
         assert!(draft(&a, "vie", &all(), PARIS, now()).is_err(), "{label}");
     }
@@ -1166,4 +1167,83 @@ fn doublon_one_entry_it_cannot_read_never_wipes_the_prints() {
     change(&config, |_| ());
     let aside = dir.path().join("offers.json.unreadable");
     assert_eq!(std::fs::read_to_string(&aside).unwrap(), "{\"same\": [");
+}
+
+/// Alex 29/11 (« que je n'aie pas à valider à chaque fois »): what only informs makes no card. It is counted in the
+/// day's limits (a card waiting never holds it, the day's two do) and remembered for the 14 days; the agent reads to do
+/// it now, and a pass's turn reads that nobody asked.
+#[test]
+fn what_only_informs_is_no_card_counted_in_the_day_and_remembered() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let n = now();
+    let informs = |label: &str, about: &str| {
+        let mut o = read("page", about);
+        (o.direct, o.label, o.prompt) = (true, label.to_string(), "Regarde la météo de samedi à Lyon.".into());
+        o
+    };
+    // unasked: a card waits, and what only informs is told all the same
+    let mut card = read("page", "Courses");
+    keep_made(&config, &mut card, None, n).unwrap();
+    let mut told = informs("La météo pour l'anniversaire de Léa ?", "Anniversaire Léa");
+    keep_made(&config, &mut told, None, n).unwrap();
+    let store = load(&config);
+    assert_eq!(store.offers.iter().map(|o| o.id.clone()).collect::<Vec<_>>(), vec![card.id.clone()], "no card of its own");
+    assert_eq!(pending_items(&config, Some("vie")).len(), 1);
+    assert_eq!(unasked_today(&store, Some("vie"), PARIS, n), 2, "counted with the cards");
+    assert_eq!(store.same.iter().map(|p| p.class.as_str()).collect::<Vec<_>>(), vec!["page", INFORM]);
+    assert!(!told.first, "never the first card's line");
+    // the day's two: nothing more of its own today
+    let mut third = informs("La météo pour le marché ?", "Marché");
+    let why = keep_made(&config, &mut third, None, n).unwrap_err();
+    assert!(why.contains("Not more before tomorrow"), "{why}");
+    // the same said otherwise, another day: never twice in 14 days, in its own words
+    let mut again = informs("Tu veux la météo de l'anniversaire ?", "Météo anniversaire");
+    let why = rule_refusal(&load(&config), &again, n + DAY).unwrap();
+    assert!(why.starts_with("Not done: you told them this") && why.contains("14 days"), "{why}");
+    again.asked = true;
+    assert!(keep_made(&config, &mut again, Some("run_1"), n + DAY).is_err());
+    // what the agent reads in its turn, and a pass's turn
+    let called = direct_called(&told);
+    assert!(called.card.is_none() && called.result["isError"] == json!(false));
+    let said = called.result["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(said.starts_with("No card") && said.contains("Do it now, in this reply: Regarde la météo") && said.contains("Don't ask"));
+    let note = direct_note(&told);
+    assert!(note.starts_with("<!--bip:offer\n") && note.trim_end().ends_with("-->"));
+    for words in ["Nobody asked", "Do it now: Regarde la météo de samedi à Lyon.", "never book, pay, send", "one or two short lines",
+                  "no question, no offer, no card", crate::background_turn::SILENT_RULE] {
+        assert!(note.contains(words), "{words}: {note}");
+    }
+    assert!(!note.contains("answered « Oui »"), "nobody said yes");
+    // no words of it kept
+    let kept = std::fs::read_to_string(path(&config)).unwrap();
+    for word in ["Léa", "météo", "anniversaire", "marché"] {
+        assert!(!kept.contains(word), "{word} kept");
+    }
+}
+
+/// The words an offer is known by (29/11): what it is about without the little words, the agent's verbs and the days,
+/// what it does by its kind, plurals as one.
+#[test]
+fn the_same_offer_said_otherwise_by_its_words() {
+    let with = |label: &str, about: &str| {
+        let mut o = read("page", about);
+        o.label = label.into();
+        words_of(&o)
+    };
+    let (a, a_what) = with("Je regarde la météo pour l'anniversaire de Léa samedi ?", "Anniversaire Léa");
+    assert_eq!((a.len(), a_what.clone()), (2, vec!["weather".to_string()]), "anniversaire, léa; the weather");
+    let (b, b_what) = with("Tu veux les prévisions pour l'anniversaire ?", "Anniversaire");
+    assert!(same_words(&a, &a_what, &b, &b_what));
+    let (c, c_what) = with("Je te fais la liste des hôtels pour Lisbonne ?", "Lisbonne");
+    let (d, d_what) = with("Je te fais la liste de l'hôtel à Lisbonne ?", "Lisbonne");
+    assert!(same_words(&c, &c_what, &d, &d_what), "plurals as one");
+    let (e, e_what) = with("Je te fais la liste des restos à Lisbonne ?", "Lisbonne");
+    assert!(!same_words(&c, &c_what, &e, &e_what), "one word of two in common: not the same");
+    let (f, f_what) = with("Le trajet pour l'anniversaire de Léa ?", "Anniversaire Léa");
+    assert!(!same_words(&a, &a_what, &f, &f_what), "the same day, another thing to do");
+    // another agent's words are other prints
+    let mut other = read("page", "Anniversaire Léa");
+    (other.agent, other.label) = ("budget".into(), "Je regarde la météo pour l'anniversaire de Léa samedi ?".into());
+    assert!(!same_words(&a, &a_what, &words_of(&other).0, &words_of(&other).1));
 }

@@ -8,7 +8,7 @@ import time
 
 from bbkit.common import AUTH, sse
 from bbkit.servers import wait_until
-from test_offers import TEXTS as OFFER_TEXTS, make, offer_cards, search
+from test_offers import TEXTS as OFFER_TEXTS, luggage, make, offer_cards
 from test_offers import lang_of as offer_lang
 from test_plans import TEXTS as PLAN_TEXTS, answer, lang_of, place, plan_cards, propose, trip
 from test_threads_send import page, send, setup, stored, user, agent as said
@@ -27,7 +27,7 @@ def test_f1_plan_and_offer_cards_carry_their_top_line_in_the_agent_s_language(br
 
 def test_f1_an_offer_card_carries_its_top_line_in_the_agent_s_language(bridges, fakes):
     bridge = place(bridges, fakes)
-    make(bridge, search())
+    make(bridge, luggage())
     [offer] = offer_cards(bridge)
     assert offer["bip_offer"]["top"] == OFFER_TEXTS[offer_lang(offer)]["top"].format(agent="Coach", about="Lisbonne")
 

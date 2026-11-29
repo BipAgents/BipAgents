@@ -1,16 +1,23 @@
 //! Offers to act in basic « Initiative » (passation-pro briefs/design-agents-proactifs.md §2.1, §3.1–3.5, §3.3,
 //! §3b.4 « la même règle vaut en basique, par sorte », §6 row 6, §7.3; Alex 22/11: D1 A, D2 A, D4 B;
-//! contracts/offers/cases.json). The agent offers to DO something, not only to remind: « Je regarde les hôtels ? »,
-//! « Je te mets un rappel ? », « Je cherche le trajet ? ». ONE card (`bip-offer-<id>`), « Oui » / « Non merci ».
+//! contracts/offers/cases.json). The agent offers to DO something, not only to remind: « Je te fais la liste de
+//! bagages ? », « Je te mets un rappel ? ». ONE card (`bip-offer-<id>`), « Oui » / « Non merci ».
 //!
-//! - **What it can offer**: a closed list of seven kinds (`KINDS`), only those this agent can do here, now (`can`,
+//! - **What only informs is no offer** (Alex 29/11: « Il m'a demandé 2 fois la même chose en 2 jours… Il devrait juste
+//!   me dire : la semaine prochaine, pour ton événement, il va faire beau »): the weather, a travel time, a simple
+//!   search, anything that changes, sends and pays nothing (offer_ideas.rs `only_informs`) makes no card (`direct`).
+//!   In a turn, the agent is told to do it now and say it in its reply; from a day's pass, the bridge starts that one
+//!   turn itself and its reply is the agent's own message where it is about (`start_direct`, `direct_note`). The
+//!   caps of the day and the 14 days hold for it as for a card; the 1.1 kinds that only informed (`INFORMED`: a route,
+//!   a search) are refused with that word.
+//! - **What it can offer**: a closed list of five kinds (`KINDS`), only those this agent can do here, now (`can`,
 //!   `kinds_of`): its tool's description and its schema's enum list only those, and the others are refused
 //!   (« Not done: you can't … here; don't offer it »). A kind its person keeps saying « Non merci » to is quiet for a
 //!   while (`learning`): out of the list too.
 //! - **Nothing before « Oui »**: no model, no lookup, nothing paid for. Then the bridge does it itself (`BY_BRIDGE`:
-//!   a route timed by the streets with its map, a one-time reminder said as written, the event written as shown: no
-//!   model), or the agent gets ONE turn in the offer's conversation with exactly the words under « i » (`yes_note`):
-//!   search, draft, page, cart; drafts and searches only, nothing booked, paid or sent without its own card.
+//!   a one-time reminder said as written, the event written as shown: no model), or the agent gets ONE turn in the
+//!   offer's conversation with exactly the words under « i » (`yes_note`): draft, page, cart; drafts only, nothing
+//!   booked, paid or sent without its own card.
 //! - **Only the person answers**: `offer` is critical (approval_level.rs: never « Seulement le critique », never a
 //!   « Toujours »), a `calendar` offer is that write's own card (`calendar_write`); an agent other people talk to makes
 //!   none; the call took the card (`card_place::taken`), so nothing resumes on its own.
@@ -21,14 +28,22 @@
 //! - **The learning, per kind** (§3b.4): counters over 30 days, no text; two « Non merci » in a row, or at least 5
 //!   offers with less than 20 % yes (an expired one half a no): quiet 30 days; a subject declined is not offered
 //!   again for 30 days; the agent reads one line on what its person often declines or accepts (`learning_line`).
+//! - **The same offer said otherwise** (the doublon of 29/11: the weather asked again the next day, its topic written
+//!   otherwise and its tool another, so another print): what it is counted by is its class (`class_of`: what only
+//!   informs is one), and beside its print the words of its subject and question as prints (`words_of`,
+//!   `same_words`): the same thing about the same, in other words, is the same offer.
 //! - **A plan's offers** (§3, n° 2): shown on its card as pills (their own generic cards for an app 1.0), gone with
 //!   its « Non merci »; a moment that offers places its card at its time, no model (`at_moment`).
 //!
 //! Kept here (no text of an answered offer: counters and prints only):
 //!
 //!     <data>/offers.json (0600)   {offers: [...], made: [{agent, at, asked, run, pill}], answers: [{agent, kind, at,
-//!                                  outcome}], same: [{agent, print, at}], topics: [{agent, print, at}],
-//!                                  quiet: [{agent, kind, until}]}
+//!                                  outcome}], same: [{agent, print, at, class, plan, about, what}], topics: [{agent,
+//!                                  print, at}], quiet: [{agent, kind, until}], doing: [...]}
+//!
+//! Read entry by entry (`parse`): one this version can't read is left out, never the whole file (the doublon of 29/11:
+//! an unreadable file was read as empty and written over); a file that is not JSON at all is put aside
+//! (`offers.json.unreadable`), never written over in silence.
 //!
 //! No Python counterpart.
 
@@ -59,10 +74,15 @@ pub const PUSH_KEY: &str = "offer_request";
 /// Its validation's kind (approval_level.rs): critical. A calendar offer is `calendar_write`.
 pub const KIND: &str = "offer";
 
-/// The closed list (§3.3), in the order the tool lists them.
-pub const KINDS: [&str; 7] = ["route", "reminder", "calendar", "search", "draft", "page", "cart"];
+/// The closed list (§3.3), in the order the tool lists them: what acts (Alex 29/11).
+pub const KINDS: [&str; 5] = ["reminder", "calendar", "draft", "page", "cart"];
 /// Done by the bridge itself at « Oui », no model.
-pub const BY_BRIDGE: [&str; 3] = ["route", "reminder", "calendar"];
+pub const BY_BRIDGE: [&str; 2] = ["reminder", "calendar"];
+/// The 1.1 kinds that only informed (a route timed by the streets, a search): no offer any more (Alex 29/11), refused
+/// with `INFORMS_REFUSAL`.
+pub const INFORMED: [&str; 2] = ["route", "search"];
+/// What only informs, counted as one whatever its tool (`class_of`).
+pub const INFORM: &str = "inform";
 /// The caps (D2 A, §3.2).
 pub const PER_REPLY: usize = 2;
 pub const SAME_DAYS: f64 = 14.0;
@@ -99,10 +119,10 @@ pub struct Offer {
     pub label: String,
     /// What it is about: the card's top line « {agent} propose · {about} ».
     pub about: String,
-    /// What the agent will be asked at « Oui » (search, draft, page, cart), exactly.
+    /// What the agent will be asked at « Oui » (draft, page, cart), exactly.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub prompt: String,
-    /// What the bridge will do at « Oui » (route, reminder, calendar), checked.
+    /// What the bridge will do at « Oui » (reminder, calendar), checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<Value>,
     /// A cart's shop.
@@ -169,6 +189,9 @@ pub struct Offer {
     pub idea: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// It only informs (offer_ideas.rs `only_informs`, Alex 29/11): no card, done at once and said (`start_direct`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub direct: bool,
 }
 
 /// What the caps and the learning count an offer by: a free-form offer's family (offer_ideas.rs), else its kind, or
@@ -384,7 +407,7 @@ and say the booking, payment or sending will ask its own card.")
 /// `theme_of`'s one subject, as the learning counts it (a key of its own beside the kinds: « theme:shopping »).
 pub const SHOPPING: &str = "theme:shopping";
 
-/// A « Oui » whose work is not done yet (a route, an event, the agent's turn): done again after a restart (review,
+/// A « Oui » whose work is not done yet (an event, the agent's turn): done again after a restart (review,
 /// remark), `MAX_TRIES` times at most.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Doing {
@@ -429,6 +452,16 @@ pub struct Print {
     pub agent: String,
     pub print: String,
     pub at: f64,
+    /// An offer made (`same`): what it is counted by (`class_of`), its plan, and the words of its subject and question
+    /// as prints (`words_of`: what it is about, what it does), so that the same offer in other words is known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub about: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub what: Vec<String>,
 }
 
 /// A kind quiet for an agent until then.
@@ -489,14 +522,80 @@ fn path(config: &Config) -> PathBuf {
 }
 
 pub fn load(config: &Config) -> Store {
-    std::fs::read_to_string(path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    match read(config) {
+        Read::Kept(store) => store,
+        Read::None | Read::NotJson | Read::Failed => Store::default(),
+    }
 }
 
-/// Read, change, write (0600), under one lock; what is older than its keeping dropped.
+/// What reading the file gave.
+enum Read {
+    Kept(Store),
+    /// No file yet.
+    None,
+    /// There, but not JSON at all (a disk full, a hand's edit).
+    NotJson,
+    /// There, but not read (an error of the system): never written over.
+    Failed,
+}
+
+fn read(config: &Config) -> Read {
+    match std::fs::read_to_string(path(config)) {
+        Ok(text) => parse(&text).map_or(Read::NotJson, Read::Kept),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Read::None,
+        Err(e) => {
+            tracing::warn!(target: "bipbridge::offers", error = %e, "offers not read");
+            Read::Failed
+        }
+    }
+}
+
+/// The store, entry by entry (the doublon of 29/11): an entry this version can't read (another version's field, a
+/// `null` where a number was) is left out, never the whole file with every print of the 14 days. None: not JSON.
+fn parse(text: &str) -> Option<Store> {
+    if let Ok(store) = serde_json::from_str::<Store>(text) {
+        return Some(store);
+    }
+    let kept: Value = serde_json::from_str(text).ok()?;
+    fn each<T: serde::de::DeserializeOwned>(kept: &Value, key: &str) -> Vec<T> {
+        let items = kept.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        items.into_iter().filter_map(|item| serde_json::from_value(item).ok()).collect()
+    }
+    tracing::warn!(target: "bipbridge::offers", "offers read entry by entry: an entry left out");
+    Some(Store {
+        offers: each(&kept, "offers"),
+        made: each(&kept, "made"),
+        answers: each(&kept, "answers"),
+        same: each(&kept, "same"),
+        topics: each(&kept, "topics"),
+        quiet: each(&kept, "quiet"),
+        doing: each(&kept, "doing"),
+    })
+}
+
+/// Read, change, write (0600), under one lock; what is older than its keeping dropped. A file that is not JSON is put
+/// aside first (`offers.json.unreadable`); one the system could not read is not written over (the change is lost).
 pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut store = load(config);
+    let (mut store, write) = match read(config) {
+        Read::Kept(store) => (store, true),
+        Read::None => (Store::default(), true),
+        Read::NotJson => {
+            let file = path(config);
+            let aside = file.with_extension("json.unreadable");
+            let moved = std::fs::rename(&file, &aside);
+            match &moved {
+                Ok(()) => tracing::warn!(target: "bipbridge::offers", file = %aside.display(), "offers not JSON: put aside"),
+                Err(e) => tracing::warn!(target: "bipbridge::offers", error = %e, "offers not JSON, not put aside"),
+            }
+            (Store::default(), moved.is_ok())
+        }
+        Read::Failed => (Store::default(), false),
+    };
     let out = f(&mut store);
+    if !write {
+        return out;
+    }
     let now = py::time_time();
     store.made.retain(|m| now - m.at < 2.0 * DAY);
     store.same.retain(|p| now - p.at < SAME_DAYS * DAY);
@@ -526,13 +625,9 @@ pub enum Calendar {
 /// What an agent has here, now, for the kinds' needs (§3.3 « Il faut »).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Can {
-    /// The street routing on (`[maps] streets`).
-    pub streets: bool,
     /// Its « Routines » on.
     pub routines: bool,
     pub calendar: Option<Calendar>,
-    /// Hermes' `web` toolset not known off.
-    pub web: bool,
     /// Its own browser on.
     pub browser: bool,
     /// It may fill a basket: its browser on. A card of its own is not needed (Alex 24/11, of-panier-exige-carte B):
@@ -546,10 +641,8 @@ pub fn kinds_of(can: &Can) -> Vec<&'static str> {
         .iter()
         .copied()
         .filter(|k| match *k {
-            "route" => can.streets,
             "reminder" => can.routines,
             "calendar" => can.calendar.is_some(),
-            "search" => can.web || can.browser,
             "draft" | "page" => true,
             "cart" => can.cart && can.browser,
             _ => false,
@@ -568,13 +661,9 @@ pub fn can(config: &Config, agent: &AgentConfig) -> Can {
         None
     };
     let browser = crate::vault::browser_on(config, agent);
-    let web = crate::tool_asks::item_of(config, agent, "web")
-        .is_none_or(|item| crate::tool_asks::is_on(config, agent, &item) != Some(false));
     Can {
-        streets: config.maps.streets != "off",
         routines: crate::routines::enabled(config, name),
         calendar,
-        web,
         browser,
         // a basket needs its browser only: with no card of its own, it waits for its person's payment (Alex 24/11)
         cart: browser,
@@ -633,10 +722,135 @@ pub fn topic_print(agent: &str, about: &str) -> String {
     print(&[agent, "topic", &folded(about)])
 }
 
-/// An offer made: its print kept `SAME_DAYS`.
+/// An offer made, or what only informs said: its print kept `SAME_DAYS`, with its class, its plan and its words.
 pub fn remember(store: &mut Store, offer: &Offer, now: f64) {
-    let print = same_print(&offer.agent, &learn_key(offer), subject_of(offer));
-    store.same.push(Print { agent: offer.agent.clone(), print, at: now });
+    let class = class_of(offer);
+    let print = same_print(&offer.agent, &class, subject_of(offer));
+    let (about, what) = words_of(offer);
+    store.same.push(Print { agent: offer.agent.clone(), print, at: now, class, plan: offer.plan.clone(), about, what });
+}
+
+// -- the same offer, said otherwise (the doublon of 29/11) --------------------------------------------------------------
+
+/// What the same offer is counted by: what only informs is one class whatever its tool (the weather by its tool, then
+/// by a web search: one thing said); a basic kind is the free form's family that does it (a draft, the mail's).
+pub fn class_of(offer: &Offer) -> String {
+    if offer.direct {
+        return INFORM.to_string();
+    }
+    match learn_key(offer).as_str() {
+        "draft" => "mail".into(),
+        "reminder" => "routine".into(),
+        "cart" => "shopping".into(),
+        key => key.to_string(),
+    }
+}
+
+/// Words that never tell what an offer is about, folded: little words, the agent's own verbs (« je regarde », « tu
+/// veux »), and the days and times, which move from one day to the next, in the apps' five languages. Words of fewer
+/// than 3 letters and numbers are left out too.
+const NOT_ABOUT: &[&str] = &[
+    // fr
+    "les", "une", "des", "aux", "pour", "par", "avec", "sans", "sur", "sous", "dans", "chez", "vers", "avant", "apres",
+    "pendant", "depuis", "jusqu", "jusque", "cet", "cette", "ces", "cela", "ton", "tes", "mon", "mes", "son", "ses",
+    "notre", "nos", "votre", "vos", "leur", "toi", "moi", "lui", "elle", "nous", "vous", "ils", "qui", "que", "quoi",
+    "quel", "quelle", "quand", "comme", "comment", "est", "sont", "sera", "seras", "fera", "pas", "plus", "tres",
+    "bien", "aussi", "encore", "tout", "toute", "petit", "petite", "regarde", "regarder", "cherche", "chercher",
+    "trouve", "trouver", "donne", "donner", "dis", "dire", "fais", "faire", "fait", "prepare", "preparer", "veux",
+    "voulez", "veut", "voudrais", "aimerais", "mets", "mettre", "ajoute", "ajouter", "verifie", "verifier", "peux",
+    "peut", "pourrais", "vais", "aller", "dois", "aujourd", "hui", "demain", "hier", "semaine", "prochaine", "prochain",
+    "weekend", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche", "matin", "soir", "midi", "nuit",
+    "jour", "mois", "annee", "heure",
+    // en
+    "the", "for", "with", "without", "and", "your", "his", "her", "our", "their", "you", "its", "this", "that",
+    "these", "those", "are", "will", "shall", "can", "could", "would", "should", "let", "about", "from", "into", "next",
+    "week", "today", "tomorrow", "tonight", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+    "sunday", "morning", "evening", "night", "day", "month", "year", "hour", "look", "check", "find", "give", "tell",
+    "want", "make", "get", "see", "show", "help", "need", "like",
+    // de
+    "der", "die", "das", "den", "dem", "ein", "eine", "einen", "einem", "einer", "und", "oder", "fur", "mit", "ohne",
+    "auf", "zum", "zur", "vom", "dein", "deine", "deinen", "mein", "meine", "ich", "wir", "ihr", "sie", "soll", "kann",
+    "ist", "sind", "wird", "nachste", "nachsten", "woche", "wochenende", "heute", "morgen", "montag", "dienstag",
+    "mittwoch", "donnerstag", "freitag", "samstag", "sonntag", "abend", "tag", "schau", "schaue", "such", "suche",
+    "finde", "gib", "mach", "mache",
+    // es
+    "los", "las", "unos", "unas", "del", "para", "con", "sin", "tus", "mis", "sus", "manana", "proxima", "proximo",
+    "finde", "lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo", "noche", "dia", "mire", "miro",
+    "busco", "buscar", "quieres", "quiere", "puedo", "hago", "hacer", "dame",
+    // nl
+    "het", "een", "voor", "met", "zonder", "aan", "jouw", "mijn", "zal", "wil", "volgende", "vandaag", "maandag",
+    "dinsdag", "woensdag", "donderdag", "vrijdag", "zaterdag", "zondag", "avond", "dag", "kijk", "kijken", "zoek",
+    "zoeken", "geef", "maak",
+];
+
+/// Words that say what an offer does rather than what it is about, by what they do: two offers about the same thing
+/// that do different things are not the same (the weather, then the way there).
+const WHAT_WORDS: &[(&str, &[&str])] = &[
+    ("weather", &["meteo", "prevision", "weather", "forecast", "wetter", "wettervorhersage", "regen", "sonne", "tiempo", "lluvia",
+                  "weer", "weerbericht", "pluie", "pleuvoir", "pleut", "soleil", "temperature", "neige", "snow", "rain",
+                  "sunny", "orage", "vent", "wind", "nuageux", "cloudy", "ensoleille"]),
+    ("route", &["trajet", "itineraire", "route", "chemin", "directions", "weg", "strecke", "fahrt", "anfahrt",
+                "trayecto", "ruta", "recorrido", "reistijd", "reisweg", "travel", "commute", "distance", "parcours"]),
+    ("search", &["recherche", "search", "busqueda"]),
+    ("ideas", &["idee", "ideas", "ideen", "idea", "ideeen", "suggestion", "conseil", "tips", "tipps", "consejo"]),
+    ("list", &["liste", "list", "lijst", "lista", "checklist"]),
+    ("page", &["page", "seite", "pagina", "suivi", "tracker", "tableau"]),
+    ("reminder", &["rappel", "reminder", "erinnerung", "recordatorio", "herinnering", "alerte", "alert"]),
+    ("calendar", &["agenda", "calendar", "kalender", "calendario"]),
+    ("draft", &["brouillon", "draft", "entwurf", "borrador", "reponse", "reply", "antwort", "respuesta", "antwoord",
+                "mail", "email", "courriel"]),
+    ("cart", &["panier", "basket", "cart", "warenkorb", "carrito", "mandje", "winkelwagen"]),
+    ("price", &["prix", "price", "preis", "precio", "prijs", "tarif"]),
+];
+
+/// A word without its plural's last letter (« hôtels » is « hôtel », « cadeaux » « cadeau »).
+fn stem(word: &str) -> &str {
+    if word.chars().count() <= 4 {
+        return word;
+    }
+    word.strip_suffix('s').or_else(|| word.strip_suffix('x')).unwrap_or(word)
+}
+
+fn word_print(agent: &str, word: &str) -> String {
+    hex::encode(&Sha256::digest(format!("{agent}\u{1f}word\u{1f}{word}").as_bytes())[..8])
+}
+
+/// What an offer is about (its subject's and its question's words, `NOT_ABOUT` aside, each as a print) and what it
+/// does (`WHAT_WORDS`' names): never the words themselves.
+pub fn words_of(offer: &Offer) -> (Vec<String>, Vec<String>) {
+    let (mut about, mut what) = (Vec::new(), Vec::new());
+    for word in folded(&format!("{} {}", subject_of(offer), offer.label)).split_whitespace() {
+        let word = stem(word);
+        if word.chars().count() < 3 || word.chars().all(|c| c.is_ascii_digit()) || NOT_ABOUT.iter().any(|w| stem(w) == word) {
+            continue;
+        }
+        match WHAT_WORDS.iter().find(|(_, words)| words.iter().any(|w| stem(w) == word)) {
+            Some((name, _)) if !what.iter().any(|w| w == name) => what.push(name.to_string()),
+            Some(_) => {}
+            None => {
+                let print = word_print(&offer.agent, word);
+                if !about.contains(&print) {
+                    about.push(print);
+                }
+            }
+        }
+    }
+    (about, what)
+}
+
+/// Whether two offers' words (`words_of`) are the same offer said otherwise: they do the same thing (or one of them
+/// doesn't say what), about the same: two words in common, or one when either has only one (« Anniversaire » and
+/// « Anniversaire de Léa »). One about nothing but what it does (« La météo ? ») is the same as any other doing that.
+pub fn same_words(a_about: &[String], a_what: &[String], b_about: &[String], b_what: &[String]) -> bool {
+    let both_say = !a_what.is_empty() && !b_what.is_empty();
+    if both_say && !a_what.iter().any(|w| b_what.contains(w)) {
+        return false;
+    }
+    if a_about.is_empty() || b_about.is_empty() {
+        return both_say;
+    }
+    let shared = a_about.iter().filter(|w| b_about.contains(w)).count();
+    shared >= 2 || (shared >= 1 && a_about.len().min(b_about.len()) == 1)
 }
 
 /// The answers to `kind` of `agent` in the window: (their number, the share of yes, an expired one half a no).
@@ -655,7 +869,7 @@ fn rate_of(store: &Store, agent: &str, kind: &str, now: f64) -> (usize, f64) {
 pub fn record(store: &mut Store, agent: &str, kind: &str, about: &str, outcome: &str, now: f64) {
     store.answers.push(Answer { agent: agent.into(), kind: kind.into(), at: now, outcome: outcome.into() });
     if outcome == NO {
-        store.topics.push(Print { agent: agent.into(), print: topic_print(agent, about), at: now });
+        store.topics.push(Print { agent: agent.into(), print: topic_print(agent, about), at: now, ..Print::default() });
     }
     let series: Vec<&str> = store
         .answers
@@ -722,14 +936,10 @@ pub struct Texts {
     pub notification: &'static str,
     pub summary: &'static str,
     pub first_card: &'static str,
-    pub route_done: &'static str,
-    pub route_failed: &'static str,
     pub calendar_failed: &'static str,
     pub not_started: &'static str,
-    pub detail_route: &'static str,
     pub detail_reminder: &'static str,
     pub detail_calendar: &'static str,
-    pub home: &'static str,
     pub phone_calendar: &'static str,
     /// Under « i », first, when it was made while reading a message from outside (review, remark).
     pub outside: &'static str,
@@ -746,14 +956,10 @@ pub static TEXTS: [Texts; 4] = [
         notification: "{question}",
         summary: "{agent} propose : {question}",
         first_card: "Tu règles ses propositions en bas de sa page.",
-        route_done: "Trajet pour {place} · {n} min {mode}",
-        route_failed: "Je n’ai pas pu calculer le trajet pour {place}.",
         calendar_failed: "Je n’ai pas pu ajouter « {title} » à ton agenda.",
         not_started: "Je n’ai pas pu m’y mettre pour l’instant. Redemande-le-moi quand tu veux.",
-        detail_route: "Le trajet {mode} de {from} à {to}",
         detail_reminder: "Un rappel {when} : « {say} »",
         detail_calendar: "Dans {calendar} : « {title} », {when}",
-        home: "chez toi",
         phone_calendar: "l’agenda de ton téléphone",
         outside: "Proposé en lisant un message reçu de l’extérieur.",
     },
@@ -767,14 +973,10 @@ pub static TEXTS: [Texts; 4] = [
         notification: "{question}",
         summary: "{agent} suggests: {question}",
         first_card: "You can set its suggestions at the bottom of its page.",
-        route_done: "Route to {place} · {n} min {mode}",
-        route_failed: "I couldn’t work out the route to {place}.",
         calendar_failed: "I couldn’t add “{title}” to your calendar.",
         not_started: "I couldn’t get to it just now. Ask me again whenever you like.",
-        detail_route: "The route {mode} from {from} to {to}",
         detail_reminder: "A reminder {when}: “{say}”",
         detail_calendar: "In {calendar}: “{title}”, {when}",
-        home: "home",
         phone_calendar: "your phone’s calendar",
         outside: "Suggested while reading a message from outside.",
     },
@@ -788,14 +990,10 @@ pub static TEXTS: [Texts; 4] = [
         notification: "{question}",
         summary: "{agent} schlägt vor: {question}",
         first_card: "Seine Vorschläge stellst du unten auf seiner Seite ein.",
-        route_done: "Weg nach {place} · {n} Min. {mode}",
-        route_failed: "Ich konnte den Weg nach {place} nicht berechnen.",
         calendar_failed: "Ich konnte „{title}“ nicht in deinen Kalender eintragen.",
         not_started: "Ich konnte mich gerade nicht darum kümmern. Frag mich einfach noch einmal.",
-        detail_route: "Der Weg {mode} von {from} nach {to}",
         detail_reminder: "Eine Erinnerung {when}: „{say}“",
         detail_calendar: "In {calendar}: „{title}“, {when}",
-        home: "zu Hause",
         phone_calendar: "dem Kalender deines Telefons",
         outside: "Vorgeschlagen beim Lesen einer Nachricht von außen.",
     },
@@ -809,14 +1007,10 @@ pub static TEXTS: [Texts; 4] = [
         notification: "{question}",
         summary: "{agent} propone: {question}",
         first_card: "Puedes ajustar sus propuestas al final de su página.",
-        route_done: "Trayecto hasta {place} · {n} min {mode}",
-        route_failed: "No pude calcular el trayecto hasta {place}.",
         calendar_failed: "No pude añadir «{title}» a tu agenda.",
         not_started: "No he podido ponerme con ello ahora. Pídemelo de nuevo cuando quieras.",
-        detail_route: "El trayecto {mode} desde {from} hasta {to}",
         detail_reminder: "Un recordatorio {when}: «{say}»",
         detail_calendar: "En {calendar}: «{title}», {when}",
-        home: "tu casa",
         phone_calendar: "la agenda de tu teléfono",
         outside: "Propuesto al leer un mensaje recibido de fuera.",
     },
@@ -827,7 +1021,7 @@ pub fn texts(lang: &str) -> &'static Texts {
     TEXTS.iter().find(|t| t.lang == lang).unwrap_or(&TEXTS[1])
 }
 
-/// The card's sentence for an app 1.0 (its whole card): « Vie propose : Je regarde les hôtels ? »
+/// The card's sentence for an app 1.0 (its whole card): « Vie propose : Je te fais la liste de bagages ? »
 pub fn summary(lang: &str, agent: &str, question: &str) -> String {
     fill(texts(lang).summary, &[("agent", agent), ("question", question)])
 }
@@ -848,11 +1042,6 @@ pub fn top(lang: &str, agent: &str, about: &str) -> String {
     fill(texts(lang).top, &[("agent", agent), ("about", about)])
 }
 
-fn mode_words(lang: &str, mode: &str) -> &'static str {
-    let t = super::texts(lang);
-    t.modes[super::MODES.iter().position(|m| *m == mode).unwrap_or(0)]
-}
-
 fn param<'a>(offer: &'a Offer, key: &str) -> &'a str {
     offer.params.as_ref().and_then(|p| p.get(key)).and_then(Value::as_str).unwrap_or("")
 }
@@ -865,13 +1054,6 @@ fn param_at(offer: &Offer) -> f64 {
 pub fn detail(lang: &str, offer: &Offer, person: Tz) -> String {
     let t = texts(lang);
     match offer.kind.as_str() {
-        "route" => {
-            let from = match param(offer, "from") {
-                "" => t.home,
-                from => from,
-            };
-            fill(t.detail_route, &[("mode", mode_words(lang, param(offer, "mode"))), ("from", from), ("to", param(offer, "to"))])
-        }
         "reminder" => {
             let when = super::when_text(lang, param_at(offer), person, person, "");
             fill(t.detail_reminder, &[("when", &when), ("say", param(offer, "say"))])
@@ -914,13 +1096,10 @@ pub fn detail(lang: &str, offer: &Offer, person: Tz) -> String {
 /// What each kind does, in its line of the tool's description.
 fn kind_line(kind: &str) -> &'static str {
     match kind {
-        "route" => "the way to a place by the streets, worked out by the app and shown on a map: params {to, from \
-(default: your person's home), mode: walking | driving | transit}",
         "reminder" => "one reminder at a time, said as you write it: params {at (YYYY-MM-DDTHH:MM, your person's time), \
 say}",
         "calendar" => "one event added to their calendar exactly as the card shows it: params {title, start, end or \
 duration_minutes, location}",
-        "search" => "you look things up and report back, nothing booked: prompt",
         "draft" => "you write drafts, never sent (in their mailbox's Drafts, else in a ```draft block): prompt",
         "page" => "you make a page for them (a list, a small tracker): prompt",
         _ => "you fill a basket on a shop's site up to its payment page, never paying (a payment card of yours asks them \
@@ -931,10 +1110,8 @@ then; with none, the basket waits for their payment or for a card they add): pro
 /// What « you can't … » says of a kind.
 fn can_not_words(kind: &str) -> &'static str {
     match kind {
-        "route" => "work out a route by the streets",
         "reminder" => "set reminders (your routines are off)",
         "calendar" => "write in your person's calendar",
-        "search" => "search the web",
         "draft" => "write drafts",
         "page" => "make pages",
         _ => "fill a shopping basket (no browser for you)",
@@ -948,11 +1125,12 @@ pub fn tool(kinds: &[&str], learning: Option<&str>) -> Value {
         "Offer your person to do something for them, on ONE card they answer « Oui » or « Non merci »: when they speak \
 of something to come in their own life and a clear next step would help, or to end a routine's, a watcher's or a \
 trigger's turn when what you found calls for an action, rather than with a question. label: the question, short, in \
-their language (« Je regarde les hôtels près de Baixa ? »); about: what it is about, a few words (« Lisbonne »). \
-Nothing is done before their yes; then the app does it itself, or you get your prompt to do, exactly as written: drafts \
-and searches only, never book, pay or send (each of those keeps its own card later). Never for the past, a « maybe », \
-someone else's life, or what they just refused; at most 2 offers per reply; don't ask them again in words. What you can \
-offer here, now:\n{}",
+their language (« Je te fais la liste de bagages ? »); about: what it is about, a few words (« Lisbonne »). Nothing is \
+done before their yes; then the app does it itself, or you get your prompt to do, exactly as written: drafts only, never \
+book, pay or send (each of those keeps its own card later). What only informs (the weather, a travel time, a simple \
+search) is never an offer: do it now and say it in a line (« La semaine prochaine, pour ton anniversaire, il fera beau, \
+18 °C. »). Never for the past, a « maybe », someone else's life, or what they just refused; at most 2 offers per reply; \
+don't ask them again in words. What you can offer here, now:\n{}",
         lines.join("\n")
     );
     if let Some(line) = learning {
@@ -972,8 +1150,6 @@ offer here, now:\n{}",
 exactly, plain text (shown to them under « i »): for the kinds you do"},
                 "params": {"type": "object", "description": "for the kinds the app does itself (shown to them \
 under « i »)", "properties": {
-                    "to": {"type": "string"}, "from": {"type": "string"},
-                    "mode": {"type": "string", "enum": super::MODES},
                     "at": {"type": "string"}, "say": {"type": "string"},
                     "title": {"type": "string"}, "start": {"type": "string"}, "end": {"type": "string"},
                     "duration_minutes": {"type": "integer"}, "location": {"type": "string"}}},
@@ -1001,15 +1177,29 @@ fn not_done(why: impl std::fmt::Display) -> String {
     format!("Not done: {why}")
 }
 
+/// Why a kind is not offered: it only informs (`INFORMED`, Alex 29/11), it is no kind, or `agent` can't do it here.
+fn kind_refusal(kind: &str, kinds: &[&str]) -> Option<String> {
+    if INFORMED.contains(&kind) {
+        return Some(not_done(format!(
+            "a {kind} only informs, so it is no offer: do it now with your tools and say what you found in a line or \
+             two; nothing to ask."
+        )));
+    }
+    if !KINDS.contains(&kind) {
+        return Some(not_done(format!("kind: one of {}", kinds.join(", "))));
+    }
+    if !kinds.contains(&kind) {
+        return Some(not_done(format!("you can't {} here; don't offer it.", can_not_words(kind))));
+    }
+    None
+}
+
 /// `offer_act`'s arguments read and checked against the kinds `agent` can do (`kinds`): Err, the refusal.
 pub fn draft(arguments: &Dict, agent: &str, kinds: &[&str], person: Tz, now: f64) -> Result<Offer, String> {
     let spec = Value::Object(arguments.clone());
     let kind = text_arg(arguments.get("kind")).to_lowercase();
-    if !KINDS.contains(&kind.as_str()) {
-        return Err(not_done(format!("kind: one of {}", kinds.join(", "))));
-    }
-    if !kinds.contains(&kind.as_str()) {
-        return Err(not_done(format!("you can't {} here; don't offer it.", can_not_words(&kind))));
+    if let Some(why) = kind_refusal(&kind, kinds) {
+        return Err(why);
     }
     // what it is about as models give it (proactive-tune's bench: 14 refusals): their `topic` when no `about`, either
     // cut at a word to its length
@@ -1030,14 +1220,11 @@ pub fn spec_of(
     label_max: usize,
 ) -> Result<Offer, String> {
     let kind = text_arg(spec.get("kind")).to_lowercase();
-    if !KINDS.contains(&kind.as_str()) {
-        return Err(not_done(format!("kind: one of {}", kinds.join(", "))));
-    }
-    if !kinds.contains(&kind.as_str()) {
-        return Err(not_done(format!("you can't {} here; don't offer it.", can_not_words(&kind))));
+    if let Some(why) = kind_refusal(&kind, kinds) {
+        return Err(why);
     }
     let label = plain(spec.get("label"), "label", label_max).map_err(not_done)?;
-    // the bridge's own kinds (a reminder, a route, an event) never book, pay or send anything
+    // the bridge's own kinds (a reminder, an event) never book, pay or send anything
     if let Some(refused) = acts_itself(&label).filter(|_| !BY_BRIDGE.contains(&kind.as_str())) {
         return Err(refused);
     }
@@ -1059,21 +1246,6 @@ pub fn spec_of(
             )));
         }
         let params = match kind.as_str() {
-            "route" => {
-                let to = plain(p.get("to"), "params.to", PLACE_MAX).map_err(not_done)?;
-                let mode = match text_arg(p.get("mode")).to_lowercase() {
-                    m if m.is_empty() => "walking".to_string(),
-                    m => m,
-                };
-                if !super::MODES.contains(&mode.as_str()) {
-                    return Err(not_done("params.mode: walking, driving or transit"));
-                }
-                let mut out = json!({"to": to, "mode": mode});
-                if let Some(from) = p.get("from").filter(|v| !v.is_null()) {
-                    out["from"] = json!(plain(Some(from), "params.from", PLACE_MAX).map_err(not_done)?);
-                }
-                out
-            }
             "reminder" => {
                 let at = super::parse_at(&text_arg(p.get("at")), person)
                     .ok_or_else(|| not_done("params.at: « YYYY-MM-DDTHH:MM » on your person's clock"))?;
@@ -1111,7 +1283,7 @@ pub fn spec_of(
         (String::new(), Some(params), None)
     } else {
         if given_params.is_some() {
-            return Err(not_done(format!("params: only for route, reminder and calendar offers; a {kind} offer gives its prompt")));
+            return Err(not_done(format!("params: only for reminder and calendar offers; a {kind} offer gives its prompt")));
         }
         let prompt = plain(spec.get("prompt"), "prompt", PROMPT_MAX).map_err(not_done)?;
         let site = if kind == "cart" {
@@ -1153,7 +1325,6 @@ pub fn spec_of(
 /// The fields of what the bridge does at « Oui », kind by kind (review R3).
 fn params_of(kind: &str) -> &'static [&'static str] {
     match kind {
-        "route" => &["to", "from", "mode"],
         "reminder" => &["at", "say"],
         _ => &["title", "start", "end", "duration_minutes", "location"],
     }
@@ -1196,6 +1367,12 @@ pub fn unasked_refusal(store: &Store, plans: &super::Store, agent: &str, person:
             "Not done: one of your cards already waits for your person's answer. Don't make another one today.".into(),
         );
     }
+    day_refusal(store, plans, agent, person, now)
+}
+
+/// Why nothing more of its own (a card nobody asked for, or what only informs said: Alex 29/11, « pour ne noyer ni la
+/// personne ni son crédit ») may come today from `agent`: its 2, the place's 4.
+pub fn day_refusal(store: &Store, plans: &super::Store, agent: &str, person: Tz, now: f64) -> Option<String> {
     let mine = unasked_today(store, Some(agent), person, now) + plans_unasked_today(plans, Some(agent), person, now);
     if mine >= super::UNASKED_PER_AGENT {
         return Some(format!(
@@ -1227,6 +1404,10 @@ pub fn refused(store: &Store, plans: &super::Store, offer: &Offer, run: Option<&
         }
         return None;
     }
+    // what only informs waits for no answer: only the day's limits hold it, never a card waiting
+    if offer.direct {
+        return day_refusal(store, plans, agent, person, now);
+    }
     unasked_refusal(store, plans, agent, person, now)
 }
 
@@ -1234,8 +1415,28 @@ pub fn refused(store: &Store, plans: &super::Store, offer: &Offer, run: Option<&
 pub fn rule_refusal(store: &Store, offer: &Offer, now: f64) -> Option<String> {
     let agent = offer.agent.as_str();
     let subject = subject_of(offer);
-    let same = same_print(agent, &learn_key(offer), subject);
-    if store.same.iter().any(|p| p.agent == agent && p.print == same && now - p.at < SAME_DAYS * DAY) {
+    let class = class_of(offer);
+    // its print (by its kind before 1.2, its class since), or the same words about the same thing: never another
+    // offer of its own plan (review R4)
+    let prints = [same_print(agent, &learn_key(offer), subject), same_print(agent, &class, subject)];
+    let (about, what) = words_of(offer);
+    // (what only informs is one class: its print alone never makes the weather and the way there one thing)
+    let does_the_same = |p: &Print| p.what.is_empty() || what.is_empty() || p.what.iter().any(|w| what.contains(w));
+    let said = store.same.iter().any(|p| {
+        p.agent == agent
+            && now - p.at < SAME_DAYS * DAY
+            && ((prints.contains(&p.print) && does_the_same(p))
+                || (p.class == class
+                    && !(p.plan.is_some() && p.plan == offer.plan)
+                    && same_words(&p.about, &p.what, &about, &what)))
+    });
+    if said && offer.direct {
+        return Some(format!(
+            "Not done: you told them this (« {} ») in the last {} days. Don't say it again.",
+            offer.about, SAME_DAYS as u32
+        ));
+    }
+    if said {
         return Some(format!(
             "Not done: you offered this ({}, « {} ») in the last {} days. Don't offer it again.",
             learn_key(offer), offer.about, SAME_DAYS as u32
@@ -1250,7 +1451,7 @@ pub fn rule_refusal(store: &Store, offer: &Offer, now: f64) -> Option<String> {
     }
     if theme_of(offer).is_some_and(|theme| quiet(store, agent, theme, now)) {
         return Some("Not done: your person said no thanks to your offers to look for things to buy lately: don't \
-offer buying anything for now, whatever the kind (a search, a page or another offer). It is not « Initiative » off: just \
+offer buying anything for now, whatever the kind (a page, a draft or another offer). It is not « Initiative » off: just \
 that, for a while."
             .into());
     }
@@ -1471,16 +1672,9 @@ fn refusal(text: &str) -> Called {
     Called { result: tool_text(text, true), card: None, offers: Vec::new() }
 }
 
-/// What the bridge checks beyond the arguments, on the place: a route's start (the person's home when no `from`:
-/// read here, sent nowhere before « Oui »), a calendar offer's calendar, a cart's shop.
-fn prepare(state: &AppState, config: &Config, agent: &AgentConfig, can: &Can, offer: &mut Offer) -> Result<(), String> {
+/// What the bridge checks beyond the arguments, on the place: a calendar offer's calendar, a cart's shop.
+fn prepare(can: &Can, offer: &mut Offer) -> Result<(), String> {
     match offer.kind.as_str() {
-        "route" if param(offer, "from").is_empty() && super::home_address(state, config, &agent.name).is_none() => {
-            Err(not_done(
-                "params.from: none of your person's contact details you may read is labelled as their home \
-                 (« Domicile », « Perso », « Home »…): give params.from, or don't offer the route",
-            ))
-        }
         "calendar" => {
             if let Some(p) = offer.params.as_mut() {
                 p["calendar"] = json!(if can.calendar == Some(Calendar::Google) { "google" } else { "phone" });
@@ -1523,7 +1717,9 @@ pub async fn call(
     }
     if crate::offer_ideas::free_form(&config, &agent.name, arguments) {
         // « Intelligente »: any action it can really do here, every use checked (offer_ideas.rs)
+        // what only informs: no card, the agent does it now and says it (Alex 29/11)
         return match crate::offer_ideas::call(state, agent, arguments, asked, run, outside) {
+            Ok(offer) if offer.direct => direct_called(&offer),
             Ok(offer) => made_called(&config, agent, &offer),
             Err(why) => refusal(&why),
         };
@@ -1535,7 +1731,7 @@ pub async fn call(
         Ok(o) => o,
         Err(why) => return refusal(&format!("{why} Nothing was made.")),
     };
-    if let Err(why) = prepare(state, &config, agent, &can, &mut offer) {
+    if let Err(why) = prepare(&can, &mut offer) {
         return refusal(&format!("{why}. Nothing was made."));
     }
     offer.asked = asked;
@@ -1559,9 +1755,16 @@ pub fn keep_made(config: &Config, offer: &mut Offer, run: Option<&str>, now: f64
         }
         remember(s, &kept, now);
         s.made.push(Made { agent: kept.agent.clone(), at: now, asked, run: run.map(str::to_string), pill: false });
-        s.offers.push(kept.clone());
+        // what only informs waits for nobody: no card (counted and remembered all the same)
+        if !kept.direct {
+            s.offers.push(kept.clone());
+        }
         Ok(())
     })?;
+    if offer.direct {
+        tracing::info!(target: "bipbridge::offers", agent = %offer.agent, offer = %offer.id, asked, "what only informs: said, no card");
+        return Ok(());
+    }
     if first_card(config, &offer.agent) {
         offer.first = true;
         let id = offer.id.clone();
@@ -1585,6 +1788,17 @@ fn made_called(config: &Config, agent: &AgentConfig, offer: &Offer) -> Called {
         card: Some((notification(lang, &offer.label), offer.id.clone())),
         offers: Vec::new(),
     }
+}
+
+/// What the agent reads when its offer only informs (Alex 29/11): no card, it does it now and says it, in its reply.
+fn direct_called(offer: &Offer) -> Called {
+    let text = format!(
+        "No card: this only informs, so it needs no « Oui ». Do it now, in this reply: {} Then say what you found in \
+         one or two short lines, in their language, as your own words (« La semaine prochaine, pour ton anniversaire, il \
+         fera beau, 18 °C. »). Don't ask them first, and don't offer it again.",
+        offer.prompt
+    );
+    Called { result: tool_text(&text, false), card: None, offers: Vec::new() }
 }
 
 /// A plan's offers shown on its card (`plan_propose.offers`), read and checked (`kinds`: what `agent` may offer
@@ -1623,7 +1837,7 @@ pub fn make_pills(
     let config = state.config();
     let can = can(&config, agent);
     for p in pills.iter_mut() {
-        prepare(state, &config, agent, &can, p).map_err(|why| format!("Not done: offers: {}", why.trim_start_matches("Not done: ")))?;
+        prepare(&can, p).map_err(|why| format!("Not done: offers: {}", why.trim_start_matches("Not done: ")))?;
         p.asked = true;
         p.pill = true;
     }
@@ -1719,7 +1933,6 @@ pub fn expire(config: &Config, now: f64) -> Vec<Offer> {
 /// What a kind allows at « Oui », for its note (review, remark: another kind never does a quiet kind's work).
 fn yes_scope(kind: &str) -> &'static str {
     match kind {
-        "search" => "you look things up and report back; nothing booked, nothing bought",
         "draft" => "you write drafts, never sent",
         "page" => "you make a page",
         _ => {
@@ -1748,6 +1961,37 @@ pub fn yes_note(offer: &Offer) -> String {
         if offer.mode == crate::offer_ideas::MODE { "free-form offer" } else { offer.kind.as_str() },
         if offer.mode == crate::offer_ideas::MODE { crate::offer_ideas::yes_scope(offer) } else { yes_scope(&offer.kind).to_string() }
     )
+}
+
+/// What the turn of what only informs reads, hidden (Alex 29/11, « il devrait juste me dire : la semaine prochaine,
+/// pour ton événement, il va faire beau »): nobody asked, it does exactly that and says it as its own message.
+pub fn direct_note(offer: &Offer) -> String {
+    let with = offer.uses.iter().map(|u| u.to_string()).collect::<Vec<_>>().join(", ");
+    format!(
+        "<!--bip:offer\nNot from the person's words. Nobody asked: the app lets you tell them this on your own, now, \
+         as your own message: « {} » ({}).\nDo it now: {}\nIt only informs: use {with} and nothing else; never book, \
+         pay, send, write or change anything. Then tell them what you found in one or two short lines, plainly, in their \
+         language, as your own words (« La semaine prochaine, pour ton anniversaire, il fera beau, 18 °C. »): no \
+         question, no offer, no card. If there is nothing useful to tell, {}\n-->",
+        offer.label,
+        offer.about,
+        offer.prompt,
+        crate::background_turn::SILENT_RULE
+    )
+}
+
+/// What only informs, from a day's pass (offer_ideas.rs), made and counted: its one turn now, in the conversation it
+/// is about (else the main one), kept until done (a restart meanwhile does it then); its reply is the agent's own
+/// message there, pushed as one. No card, nothing to answer.
+pub async fn start_direct(state: &AppState, agent: &AgentConfig, offer: Offer) {
+    let report = match offer.session.as_deref() {
+        Some(session) => crate::card_place::report_of(state, agent, session).await,
+        None => None,
+    };
+    let doing = Doing { session: offer.session.clone(), report, offer, at: py::time_time(), tries: 1 };
+    change(&state.config(), |s| s.doing.push(doing.clone()));
+    let (state, agent) = (state.clone(), agent.clone());
+    tokio::spawn(async move { work(&state, &agent, doing).await });
 }
 
 /// An offer's card answered (`/v1/approve`): « Oui » (`once`) or « Non merci »; 422 for any other word, `session` and
@@ -1828,7 +2072,7 @@ fn running(id: &str, on: bool) {
     }
 }
 
-/// A « Oui »'s work (a route, an event, the agent's turn), then forgotten.
+/// A « Oui »'s work (an event, the agent's turn, what only informs said: `start_direct`), then forgotten.
 async fn work(state: &AppState, agent: &AgentConfig, doing: Doing) {
     let id = doing.offer.id.clone();
     running(&id, true);
@@ -1838,8 +2082,8 @@ async fn work(state: &AppState, agent: &AgentConfig, doing: Doing) {
         report: doing.report.clone(),
         ..Default::default()
     };
+    // (a 1.1 route's « Oui » left undone: the agent's turn, its words under « i »)
     match doing.offer.kind.as_str() {
-        "route" => route(state, agent, &doing.offer, &place).await,
         "calendar" => calendar(state, agent, &doing.offer, &place).await,
         super::sources::APPOINTMENT => super::sources::appointment_yes(state, agent, &doing.offer).await,
         _ => turn(state, agent, &doing.offer, &place).await,
@@ -1922,38 +2166,6 @@ async fn tell(state: &AppState, agent: &AgentConfig, place: &crate::card_place::
     pipeline.deliver(&delivery).await;
 }
 
-/// A route's « Oui »: both places found (Nominatim), the time by the streets (OSRM, coordinates only), one line with
-/// its map (maps.rs, the same card as `map_image`); not found: one line. No model.
-async fn route(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crate::card_place::Place) {
-    let config = state.config();
-    let lang = lang_of(&config, &agent.name);
-    let t = texts(lang);
-    let (to, mode) = (param(offer, "to").to_string(), param(offer, "mode").to_string());
-    let from = Some(param(offer, "from").to_string()).filter(|f| !f.is_empty());
-    let home = if from.is_none() { super::home_address(state, &config, &agent.name) } else { None };
-    let leg = super::Leg { place: to.clone(), from: from.clone(), mode: mode.clone(), arrive: 0.0 };
-    let minutes = match super::leg_minutes(&config, home.as_deref(), &leg).await {
-        Ok(m) => m,
-        Err(why) => {
-            tracing::info!(target: "bipbridge::offers", offer = %offer.id, why = %why, "route not timed");
-            tell(state, agent, place, offer, fill(t.route_failed, &[("place", &to)]), Vec::new()).await;
-            return;
-        }
-    };
-    let words = fill(t.route_done, &[("place", &to), ("n", &minutes.to_string()), ("mode", mode_words(lang, &mode))]);
-    // its map: the way between both places, along the streets
-    let start = from.or(home).unwrap_or_default();
-    let travel = if mode == "walking" { "walking" } else { "driving" };
-    let arguments = json!({"markers": [{"place": start}, {"place": to}], "line": true, "travel": travel, "title": to});
-    let drawn = crate::maps::call(&config, &agent.name, arguments.as_object().unwrap_or(&Dict::new())).await;
-    let shown = drawn.get("content").and_then(|c| c.get(0)).and_then(|c| c.get("text")).and_then(Value::as_str).unwrap_or("");
-    let files: Vec<String> = match drawn.get("isError").and_then(Value::as_bool) {
-        Some(false) => shown.lines().find_map(|l| l.strip_prefix("MEDIA:")).map(|p| vec![p.trim().to_string()]).unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    tell(state, agent, place, offer, words, files).await;
-}
-
 /// A calendar offer's « Oui »: the event on its card written, no other card (this one was the write's): the phone's
 /// calendar through its queue (the phone woken), or Google Calendar's primary one. Not written: one line.
 async fn calendar(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crate::card_place::Place) {
@@ -2001,7 +2213,9 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
     let config = state.config();
     // the bridge's own cards (plans/sources.rs): a trip's (its plan proposed now is the person's ask), a replies
     // card's (its turn opens those e-mails only)
-    let note = super::sources::yes_note(&config, offer).unwrap_or_else(|| yes_note(offer));
+    // what only informs, from a day's pass: nobody asked, it says what it found (`direct_note`)
+    let note = super::sources::yes_note(&config, offer)
+        .unwrap_or_else(|| if offer.direct { direct_note(offer) } else { yes_note(offer) });
     if offer.source == super::sources::TRIP {
         super::sources::grant(&config, &agent.name, py::time_time());
     }
@@ -2019,8 +2233,11 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
         .run_then(&turn, |run| {
             // the routine a free-form offer showed may start in this run, and in no other (offer_ideas.rs, review B1)
             crate::offer_ideas::grant_run(&config, &offer.id, run);
-            // the run marked as an offer's « Oui » while it works (card_pay: its payment asks calmly)
-            yes_run(&agent.name, run, true);
+            // the run marked as an offer's « Oui » while it works (card_pay: its payment asks calmly); what only
+            // informs had no « Oui »
+            if !offer.direct {
+                yes_run(&agent.name, run, true);
+            }
             if let Some(ids) = gated.clone() {
                 super::sources::set_gate(&agent.name, run, Some(ids));
             }
@@ -2049,13 +2266,17 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
             pipeline.deliver(&delivery).await;
         }
         Ok(ran) => {
-            let told = !ran.answered() && pipeline.tell_stopped(agent, &ran, &title, "handback:offer").await;
+            // nobody asked for what only informs: nothing said when it gave nothing
+            let told =
+                !ran.answered() && !offer.direct && pipeline.tell_stopped(agent, &ran, &title, "handback:offer").await;
             tracing::info!(target: "bipbridge::offers", agent = %agent.name, status = %ran.status, told, "offer turn: nothing to tell");
         }
         Err(why) => {
             tracing::info!(target: "bipbridge::offers", agent = %agent.name, offer = %offer.id, why = %why, "offer turn not run");
-            let lang = lang_of(&config, &agent.name);
-            tell(state, agent, place, offer, texts(lang).not_started.to_string(), Vec::new()).await;
+            if !offer.direct {
+                let lang = lang_of(&config, &agent.name);
+                tell(state, agent, place, offer, texts(lang).not_started.to_string(), Vec::new()).await;
+            }
         }
     }
 }
@@ -2084,7 +2305,7 @@ pub async fn at_moment(state: &AppState, agent: &AgentConfig, r: &crate::routine
             return Some("offer not placed".into());
         }
     };
-    if let Err(why) = prepare(state, &config, agent, &can, &mut offer) {
+    if let Err(why) = prepare(&can, &mut offer) {
         tracing::info!(target: "bipbridge::offers", agent = %agent.name, plan = %plan.id, why = %why, "moment's offer not placed");
         return Some("offer not placed".into());
     }

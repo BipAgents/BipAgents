@@ -121,8 +121,8 @@ life (an appointment, a trip, a habit), end with the card, not a question in wor
 rappel ? »): plan_propose for its reminders, offer_act for one reminder or event. Not for the past, a « maybe », \
 someone else's life, or what they just declined. Add to their calendar only when asked; else offer it.";
 /// What « Intelligente » adds to `BASIC_RULE`.
-pub const SMART_RULE: &str = "Also end with one offer_act for a clear next step you can really do here (a search, a \
-page, a draft, a routine), when it clearly helps.";
+pub const SMART_RULE: &str = "Also end with one offer_act for a clear next step you can really do here (a page, a \
+draft, a routine), when it clearly helps; the weather or a search: look it up and say it.";
 
 /// The personality without the block.
 pub fn split_block(soul: &str) -> (String, bool) {

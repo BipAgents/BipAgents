@@ -197,8 +197,8 @@ def test_5_a_payment_asked_by_an_offer_s_work_is_pushed_plainly_and_its_card_sta
             asked_in_a_conversation("r1", "q1", side.asked, PAY_QUESTION),
             gate, sse("run.completed", run_id="r1", output="Billet payé."),
         ]
-        make(bridge, {"kind": "search", "label": "Je regarde les billets ?", "about": "Concert",
-                      "prompt": "Regarde si les billets du concert sont en vente."}, token=PAY_TOKEN)
+        make(bridge, {"kind": "page", "label": "Je te fais la page des billets ?", "about": "Concert",
+                      "prompt": "Fais une page avec les billets du concert en vente."}, token=PAY_TOKEN)
         [offer] = offer_cards(bridge, "vie")
         assert answer(bridge, offer, "once", agent="vie").status_code == 200
         assert wait_until(lambda: answered(fakes, "r1") == ["once"], timeout=30), fakes.hermes.approvals

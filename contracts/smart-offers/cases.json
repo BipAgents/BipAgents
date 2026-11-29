@@ -10,7 +10,8 @@
    "uses": "1 to 6 items, each one of the shapes below, every one checked",
    "later": "the steps that keep their own card"
   },
-  "basic_form": "kind, label, about, prompt | params, site: as contracts/offers (route, reminder, calendar stay done by the bridge, no model)",
+  "basic_form": "kind, label, about, prompt | params, site: as contracts/offers (reminder, calendar stay done by the bridge, no model)",
+  "only_informs": "uses only among the weather, a route, a web search or a public page, a map, the coming dates, a calendar read, and no later step: no card, done and said at once (contracts/offers `direct`; offer_ideas.rs `only_informs`, `DIRECT_RULE`)",
   "required": [
    "label"
   ],
