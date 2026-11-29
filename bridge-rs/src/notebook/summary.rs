@@ -52,6 +52,11 @@ pub const KEPT_MAX: usize = 6;
 pub const SEARCHED_KEPT: usize = 3;
 /// A category page's latest notes.
 pub const RECENT: usize = 20;
+/// Dates (1.2, Alex 28/11 « juste des dates, comme un calendrier »): every date listed, this many at most.
+pub const DATES_MAX: usize = 200;
+/// Dates' days, around today: the past ones (« Passées », folded in the apps) and those to come.
+const DATES_PAST: i64 = 90;
+const DATES_AHEAD: i64 = 730;
 /// The grey words of a category's line.
 pub const HINTS: usize = 3;
 /// The spaces a request may ask (sommaire.json `SpaceAsked`).
@@ -174,7 +179,7 @@ fn titles_lang(langs: &[String]) -> String {
 // -- the notes of each category ---------------------------------------------------------------------------------------
 
 /// The copy's notes of `space` by category (`dates` as of `today`, each note once a category), and how many in all.
-fn by_category(f: &Finder, space: &str, today: NaiveDate) -> (HashMap<String, Vec<usize>>, usize) {
+pub(super) fn by_category(f: &Finder, space: &str, today: NaiveDate) -> (HashMap<String, Vec<usize>>, usize) {
     let mut out: HashMap<String, Vec<usize>> = HashMap::new();
     let mut total = 0;
     for at in 0..f.items.len() {
@@ -207,6 +212,49 @@ fn latest(f: &Finder, ats: &[usize], category: &str, today: NaiveDate) -> Vec<us
         out.sort_by(|a, b| f.items[*b].noted.cmp(&f.items[*a].noted).then(a.cmp(b)));
     }
     out
+}
+
+/// Dates' rows (1.2, Alex 28/11): one per date of `ats`, a dated line or record, never a task (« À faire » has them),
+/// a page, a file or an archived note; what is still to come first (the soonest first), then the past of the last
+/// `DATES_PAST` days (the latest first), `DATES_MAX` at most.
+pub(super) fn dates_of(f: &Finder, ats: &[usize], today: NaiveDate) -> Vec<usize> {
+    let (from, to) = (today - chrono::Duration::days(DATES_PAST), today + chrono::Duration::days(DATES_AHEAD));
+    let kept: Vec<usize> = ats
+        .iter()
+        .copied()
+        .filter(|at| {
+            let e = &f.items[*at];
+            (e.kind == "line" || e.kind == "record") && !e.archived && f.day(*at, today).is_some_and(|d| d >= from && d <= to)
+        })
+        .collect();
+    latest(f, &kept, "dates", today).into_iter().take(DATES_MAX).collect()
+}
+
+/// Whether the date at `at` is still to come (today included).
+pub(super) fn coming(f: &Finder, at: usize, today: NaiveDate) -> bool {
+    f.day(at, today).is_some_and(|d| d >= today)
+}
+
+/// Dates' grey words: the 3 soonest dates, each by what happens (« Anniversaire · Lucas Bernard », a label with its
+/// page; else the line or the record's title).
+pub(super) fn dates_hint(f: &Finder, listed: &[usize], today: NaiveDate) -> String {
+    let mut words: Vec<String> = Vec::new();
+    for at in listed.iter().copied().filter(|at| coming(f, *at, today)) {
+        let e = &f.items[at];
+        let what = super::structure::what(f, at);
+        let page = if e.kind == "record" { "" } else { e.title.as_str() };
+        let word = match e.label.as_deref().filter(|l| !l.is_empty()) {
+            Some(_) if !page.is_empty() => format!("{what} · {page}"),
+            _ => what,
+        };
+        if !word.is_empty() && !words.contains(&word) {
+            words.push(word);
+            if words.len() == HINTS {
+                break;
+            }
+        }
+    }
+    words.join(", ")
 }
 
 /// The grey words: the category's latest searches, else the titles of its pages last written in (Dates: the soonest),
@@ -287,7 +335,7 @@ pub fn summary_at(config: &Config, space: &str, langs: &[String], today: NaiveDa
     let shown = titles_lang(langs);
     let t = texts(&shown);
     let (f, version, epoch) = super::index::current(config, langs);
-    let (_, total) = by_category(&f, space, today);
+    let (members, total) = by_category(&f, space, today);
     let made = read_searched(config);
     let mut lines: Vec<Value> = Vec::new();
     for id in c::PERSONAL {
@@ -296,6 +344,18 @@ pub fn summary_at(config: &Config, space: &str, langs: &[String], today: NaiveDa
             if space != "pro" {
                 lines.push(json!({"id": id, "title": c::title(&shown, id), "count": null, "hint": "", "locked": true}));
             }
+            continue;
+        }
+        // Dates (1.2): its dates, counted as those still to come, the soonest as its grey words
+        if id == "dates" {
+            let listed = dates_of(&f, members.get(id).map(Vec::as_slice).unwrap_or(&[]), today);
+            let Some(first) = listed.first().copied() else { continue };
+            let count = listed.iter().filter(|at| coming(&f, **at, today)).count();
+            // its searches made first, as every category's grey words
+            let made_words = hint(&made, &[], space, id);
+            let words = if made_words.is_empty() { dates_hint(&f, &listed, today) } else { made_words };
+            lines.push(json!({"id": id, "title": c::title(&shown, id), "count": count, "hint": words, "locked": false,
+                              "first": super::index::item_view(&f, first, today)}));
             continue;
         }
         // what its screen lists (structure.rs, Alex 26/11): its pages, people in Personnes, subjects elsewhere
@@ -366,7 +426,7 @@ fn in_filter(id: &str, f: &Finder, at: usize) -> bool {
 
 /// A category's page (`CategoryPage`): its pages ready to show (`pages`, `groups`: structure.rs, Alex 26/11) and
 /// their count, Papiers' sub-filters counted in pages, « Cherché ici » (3); `recent`, the latest 20 notes (of
-/// `filter` when given), for the 1.1 apps that list them. Santé (`health`) only behind the app's lock (`private`):
+/// `filter` when given), for the 1.1 apps that list them; in Dates (1.2) every date (`dates_of`), what the apps list. Santé (`health`) only behind the app's lock (`private`):
 /// read now, kept nowhere, no sub-filter, no search kept.
 pub fn category_at(
     config: &Config,
@@ -422,8 +482,9 @@ pub fn category_at(
         Some(fid) => ats.iter().copied().filter(|at| in_filter(fid, &f, *at)).collect(),
         None => ats.clone(),
     };
-    let recent: Vec<Value> =
-        latest(&f, &listed, id, today).into_iter().take(RECENT).map(|at| super::index::item_view(&f, at, today)).collect();
+    // Dates (1.2): every date, never a task (the 1.1 apps list `pages`); the others: their latest 20 notes
+    let ordered = if id == "dates" { dates_of(&f, &listed, today) } else { latest(&f, &listed, id, today).into_iter().take(RECENT).collect() };
+    let recent: Vec<Value> = ordered.into_iter().map(|at| super::index::item_view(&f, at, today)).collect();
     let groups = super::structure::groups_view(&rows, &shown);
     Ok(json!({"v": V, "id": id, "title": title, "count": rows.len(), "space": space, "filters": counted,
               "filter": filter, "searched": searched_in(config, space, id), "recent": recent, "pages": pages,

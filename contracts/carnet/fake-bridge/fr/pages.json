@@ -341,7 +341,394 @@
           }
         }
       ],
-      "groups": []
+      "groups": [],
+      "recent": [
+        {
+          "id": "line:p0000000012:0000000039",
+          "kind": "line",
+          "part": "main",
+          "path": "Domaines/Travail.md",
+          "title": "Travail",
+          "line": "Entretien annuel le 27 novembre",
+          "categories": [
+            "work",
+            "dates"
+          ],
+          "space": "perso",
+          "date": "2026-11-27",
+          "yearly": null,
+          "source": "Ce qui compte",
+          "who": "Daily",
+          "noted": "2026-11-19",
+          "archived": false,
+          "label": null,
+          "answer": null,
+          "page": "page:p0000000012",
+          "open": {
+            "path": "Domaines/Travail.md",
+            "section": "matters"
+          }
+        },
+        {
+          "id": "line:p0000000014:0000000041",
+          "kind": "line",
+          "part": "main",
+          "path": "Personnes/Lucas Bernard.md",
+          "title": "Lucas Bernard",
+          "line": "Anniversaire : 1 décembre",
+          "categories": [
+            "people",
+            "dates"
+          ],
+          "space": "perso",
+          "date": null,
+          "yearly": "12-01",
+          "source": "Dates",
+          "who": "Coach",
+          "noted": "2026-10-13",
+          "archived": false,
+          "label": "Anniversaire",
+          "answer": "1 décembre",
+          "page": "page:p0000000014",
+          "open": {
+            "path": "Personnes/Lucas Bernard.md",
+            "section": "dates"
+          }
+        },
+        {
+          "id": "record:r00002c",
+          "kind": "record",
+          "part": "main",
+          "path": "Fiches/Abonnements.md",
+          "title": "Films en streaming",
+          "line": "Films en streaming · 13,49 € · mensuel · 2026-12-01 · En ligne, à tout moment",
+          "categories": [
+            "money",
+            "dates"
+          ],
+          "space": "perso",
+          "date": "2026-12-01",
+          "yearly": null,
+          "source": "Abonnements",
+          "who": "",
+          "noted": null,
+          "archived": false,
+          "label": null,
+          "answer": null,
+          "page": null,
+          "open": {
+            "record": {
+              "type": "subscription",
+              "id": "r00002c"
+            }
+          }
+        },
+        {
+          "id": "line:p000000001b:0000000068",
+          "kind": "line",
+          "part": "main",
+          "path": "Sujets/Week-end à Lisbonne.md",
+          "title": "Week-end à Lisbonne",
+          "line": "Du 4 décembre au 7 décembre",
+          "categories": [
+            "trips",
+            "dates"
+          ],
+          "space": "perso",
+          "date": "2026-12-04",
+          "yearly": null,
+          "source": "Dates",
+          "who": "Daily",
+          "noted": "2026-11-21",
+          "archived": false,
+          "label": null,
+          "answer": null,
+          "page": "page:p000000001b",
+          "open": {
+            "path": "Sujets/Week-end à Lisbonne.md",
+            "section": "dates"
+          }
+        },
+        {
+          "id": "record:r00002e",
+          "kind": "record",
+          "part": "main",
+          "path": "Fiches/Réservations.md",
+          "title": "Hôtel, 3 nuits",
+          "line": "2026-12-04 · Hôtel, 3 nuits · Hôtel Rossio · Week-end à Lisbonne",
+          "categories": [
+            "trips",
+            "dates"
+          ],
+          "space": "perso",
+          "date": "2026-12-04",
+          "yearly": null,
+          "source": "Réservations",
+          "who": "",
+          "noted": null,
+          "archived": false,
+          "label": null,
+          "answer": null,
+          "page": null,
+          "open": {
+            "record": {
+              "type": "booking",
+              "id": "r00002e"
+            }
+          }
+        },
+        {
+          "id": "record:r00002f",
+          "kind": "record",
+          "part": "main",
+          "path": "Fiches/Réservations.md",
+          "title": "Visite du château, 2 billets",
+          "line": "2026-12-05 · Visite du château, 2 billets · Château Saint-Georges · Week-end à Lisbonne",
+          "categories": [
+            "trips",
+            "dates"
+          ],
+          "space": "perso",
+          "date": "2026-12-05",
+          "yearly": null,
+          "source": "Réservations",
+          "who": "",
+          "noted": null,
+          "archived": false,
+          "label": null,
+          "answer": null,
+          "page": null,
+          "open": {
+            "record": {
+              "type": "booking",
+              "id": "r00002f"
+            }
+          }
+        },
+        {
+          "id": "record:r00002d",
+          "kind": "record",
+          "part": "main",
+          "path": "Fiches/Abonnements.md",
+          "title": "Salle de sport",
+          "line": "Salle de sport · 29,90 € · mensuel · 2026-12-09 · Lettre, un mois avant",
+          "categories": [
+            "money",
+            "dates"
+          ],
+          "space": "perso",
+          "date": "2026-12-09",
+          "yearly": null,
+          "source": "Abonnements",
+          "who": "",
+          "noted": null,
+          "archived": false,
+          "label": null,
+          "answer": null,
+          "page": null,
+          "open": {
+            "record": {
+              "type": "subscription",
+              "id": "r00002d"
+            }
+          }
+        },
+        {
+          "id": "line:p0000000015:0000000045",
+          "kind": "line",
+          "part": "main",
+          "path": "Personnes/Marc Durand.md",
+          "title": "Marc Durand",
+          "line": "Anniversaire : 15 décembre",
+          "categories": [
+            "people",
+            "dates"
+          ],
+          "space": "perso",
+          "date": null,
+          "yearly": "12-15",
+          "source": "Dates",
+          "who": "Daily",
+          "noted": "2026-11-22",
+          "archived": false,
+          "label": "Anniversaire",
+          "answer": "15 décembre",
+          "page": "page:p0000000015",
+          "open": {
+            "path": "Personnes/Marc Durand.md",
+            "section": "dates"
+          }
+        },
+        {
+          "id": "record:r000006",
+          "kind": "record",
+          "part": "main",
+          "path": "Fiches/Achats.md",
+          "title": "Lave-linge",
+          "line": "2024-12-22 · Lave-linge · Électro Plus · 499 € · bien durable · 2026-12-22",
+          "categories": [
+            "money",
+            "papers",
+            "dates"
+          ],
+          "space": "perso",
+          "date": "2026-12-22",
+          "yearly": null,
+          "source": "Achats",
+          "who": "",
+          "noted": null,
+          "archived": false,
+          "label": null,
+          "answer": null,
+          "page": null,
+          "open": {
+            "record": {
+              "type": "purchase",
+              "id": "r000006"
+            }
+          }
+        },
+        {
+          "id": "line:p0000000013:000000003c",
+          "kind": "line",
+          "part": "main",
+          "path": "Personnes/Claire Durand.md",
+          "title": "Claire Durand",
+          "line": "Anniversaire : 2 janvier",
+          "categories": [
+            "people",
+            "dates"
+          ],
+          "space": "perso",
+          "date": null,
+          "yearly": "01-02",
+          "source": "Dates",
+          "who": "Daily",
+          "noted": "2026-11-10",
+          "archived": false,
+          "label": "Anniversaire",
+          "answer": "2 janvier",
+          "page": "page:p0000000013",
+          "open": {
+            "path": "Personnes/Claire Durand.md",
+            "section": "dates"
+          }
+        },
+        {
+          "id": "record:r000009",
+          "kind": "record",
+          "part": "main",
+          "path": "Fiches/Contrats et assurances.md",
+          "title": "Assurance habitation",
+          "line": "Assurance habitation · Assureur Horizon · 2027-02-25",
+          "categories": [
+            "papers",
+            "dates"
+          ],
+          "space": "perso",
+          "date": "2027-02-25",
+          "yearly": null,
+          "source": "Contrats et assurances",
+          "who": "",
+          "noted": null,
+          "archived": false,
+          "label": null,
+          "answer": null,
+          "page": null,
+          "open": {
+            "record": {
+              "type": "contract",
+              "id": "r000009"
+            }
+          }
+        },
+        {
+          "id": "record:r00000a",
+          "kind": "record",
+          "part": "main",
+          "path": "Fiches/Papiers.md",
+          "title": "Passeport",
+          "line": "Passeport · 2028-01-16",
+          "categories": [
+            "papers",
+            "dates"
+          ],
+          "space": "perso",
+          "date": "2028-01-16",
+          "yearly": null,
+          "source": "Papiers",
+          "who": "",
+          "noted": null,
+          "archived": false,
+          "label": null,
+          "answer": null,
+          "page": null,
+          "open": {
+            "record": {
+              "type": "paper",
+              "id": "r00000a"
+            }
+          }
+        },
+        {
+          "id": "record:r000007",
+          "kind": "record",
+          "part": "main",
+          "path": "Fiches/Achats.md",
+          "title": "Tablette",
+          "line": "2026-07-25 · Tablette · Boutique en ligne · 329 € · bien durable · 2028-07-24",
+          "categories": [
+            "money",
+            "papers",
+            "dates"
+          ],
+          "space": "perso",
+          "date": "2028-07-24",
+          "yearly": null,
+          "source": "Achats",
+          "who": "",
+          "noted": null,
+          "archived": false,
+          "label": null,
+          "answer": null,
+          "page": null,
+          "open": {
+            "record": {
+              "type": "purchase",
+              "id": "r000007"
+            }
+          }
+        },
+        {
+          "id": "record:r000008",
+          "kind": "record",
+          "part": "main",
+          "path": "Fiches/Achats.md",
+          "title": "Casque audio",
+          "line": "2024-09-13 · Casque audio · Grand magasin · 89 € · bien durable · 2026-09-13",
+          "categories": [
+            "money",
+            "papers",
+            "dates"
+          ],
+          "space": "perso",
+          "date": "2026-09-13",
+          "yearly": null,
+          "source": "Achats",
+          "who": "",
+          "noted": null,
+          "archived": false,
+          "label": null,
+          "answer": null,
+          "page": null,
+          "open": {
+            "record": {
+              "type": "purchase",
+              "id": "r000008"
+            }
+          }
+        }
+      ]
     },
     "money": {
       "count": 5,

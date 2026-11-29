@@ -217,9 +217,15 @@ cases are written on them.
   network: a page's `page_kind`, a person's `link` and `group`, `close`, `icon` (`IndexItem`). A bridge from before
   26/11 sends no `pages`: the app makes them from its copy (the same rule; the examples:
   `fake-bridge/<lang>/pages.json`, made on `index.json`).
-- **Grey words** (`hint`): the category's 3 latest searches made, else the titles of its 3 pages last written in (in
-  Dates, the soonest). **`first`**: the first page its screen lists (« Toi » in Personnes). **Latest** (`recent`, the
-  1.1 apps'): the newest noted first; in Dates, what is to come first.
+- **Grey words** (`hint`): the category's 3 latest searches made, else the titles of its 3 pages last written in.
+  **`first`**: the first page its screen lists (« Toi » in Personnes). **Latest** (`recent`, the 1.1 apps'): the
+  newest noted first, 20 at most.
+- **Dates as a calendar** (1.2, Alex 28/11; the 1.1 apps keep its `pages`): `recent` is every date the 1.2 screen
+  lists, one per dated line or record (never a task, a page, a file or an archived note), to come the soonest first
+  (a yearly one's next), then the past of the last 90 days, the latest first; 200 at most. Its line's `count` is the
+  dates to come, its grey words the 3 soonest (« Anniversaire · Lucas Bernard »: a label with its page; else what
+  `next.what` says), `first` the soonest. The phones make the same on their copy (`fake-bridge/<lang>/pages.json`
+  `dates.recent`).
 - **The moment's card** (`card`): one at a time, the first that waits of `sorted`, `ask`, `follow` (today's, still
   open), `misplaced`, `review`, each as its own route shows it; null in Pro.
 - **Sub-filters**: Papiers only, counted in pages: Factures (a page's words), Contrats (the contracts' records page,

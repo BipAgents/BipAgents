@@ -418,14 +418,22 @@ fn fake_bridge(lang: &str) -> BTreeMap<String, Value> {
         if id == "health" {
             return Some(json!({"id": id, "title": title(lang, id), "count": null, "hint": "", "locked": true}));
         }
+        if id == "dates" {
+            // Dates (1.2): its dates, counted as those to come, the soonest as its grey words (summary.rs `dates_of`)
+            let (members, _) = super::summary::by_category(f, space, today());
+            let listed = super::summary::dates_of(f, members.get(id).map(Vec::as_slice).unwrap_or(&[]), today());
+            let first = *listed.first()?;
+            let count = listed.iter().filter(|at| super::summary::coming(f, **at, today())).count();
+            return Some(json!({"id": id, "title": title(lang, id), "count": count,
+                               "hint": super::summary::dates_hint(f, &listed, today()), "locked": false,
+                               "first": items.iter().find(|i| i["id"] == f.items[first].id.as_str()).map(live).unwrap_or(Value::Null)}));
+        }
         let rows = super::structure::pages_in(f, id, space, today());
         if rows.is_empty() {
             return None;
         }
         let mut newest: Vec<&super::structure::Listed> = rows.iter().collect();
-        if id != "dates" {
-            newest.sort_by(|a, b| b.latest.cmp(&a.latest));
-        }
+        newest.sort_by(|a, b| b.latest.cmp(&a.latest));
         let mut names: Vec<String> = Vec::new();
         for r in newest {
             if !names.contains(&r.title) && names.len() < 3 {
@@ -517,9 +525,19 @@ fn fake_bridge(lang: &str) -> BTreeMap<String, Value> {
             .map(|fid| json!({"id": fid, "title": title(lang, fid),
                               "count": rows.iter().filter(|r| super::structure::in_papers_filter(&copy, r, fid)).count()}))
             .collect();
-        screens.insert(id.to_string(), json!({"count": rows.len(), "filters": filters,
+        let mut screen = json!({"count": rows.len(), "filters": filters,
             "pages": rows.iter().map(|r| super::structure::entry_view(&copy, r, today())).collect::<Vec<_>>(),
-            "groups": super::structure::groups_view(&rows, lang)}));
+            "groups": super::structure::groups_view(&rows, lang)});
+        if *id == "dates" {
+            // Dates (1.2): the dates the screen lists, as `/category/dates` serves them (`recent`)
+            let (members, _) = super::summary::by_category(&copy, "all", today());
+            let listed = super::summary::dates_of(&copy, members.get("dates").map(Vec::as_slice).unwrap_or(&[]), today());
+            screen["recent"] = json!(listed
+                .iter()
+                .filter_map(|at| items.iter().find(|i| i["id"] == copy.items[*at].id.as_str()).map(live))
+                .collect::<Vec<_>>());
+        }
+        screens.insert(id.to_string(), screen);
     }
     out.insert("pages.json".into(), json!({"day": today().to_string(), "lang": lang, "categories": screens}));
     // S2, the bridge's own: the pass over the demo (its categories written in the pages' headers, the same as above),
@@ -722,6 +740,12 @@ fn the_sommaire_contract_holds_together() {
         )
         .unwrap();
         assert_eq!(screens(&pages), screens(&made["pages.json"]), "{lang}: fake-bridge/pages.json is out of date (BIPAGENTS_WRITE_FAKE_BRIDGE=1)");
+        // Dates' dates (1.2), in their order: never a task
+        let dated = |v: &Value| -> Vec<String> {
+            v["categories"]["dates"]["recent"].as_array().map(|l| l.iter().map(|i| format!("{} {} {} {}{}", s(&i["kind"]), s(&i["title"]), s(&i["line"]), s(&i["date"]), s(&i["yearly"]))).collect()).unwrap_or_default()
+        };
+        assert_eq!(dated(&pages), dated(&made["pages.json"]), "{lang}: fake-bridge/pages.json is out of date (BIPAGENTS_WRITE_FAKE_BRIDGE=1)");
+        assert!(!dated(&pages).is_empty() && dated(&pages).iter().all(|d| !d.starts_with("task ")), "{lang}");
         for c in pages["categories"].as_object().unwrap().values() {
             let mut errors = Vec::new();
             check(&c["pages"], &json!("[CategoryEntry]"), types, "pages.json", &mut errors);

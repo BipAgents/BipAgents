@@ -387,7 +387,7 @@ pub fn groups_view(rows: &[Listed], lang: &str) -> Vec<Value> {
 }
 
 /// What a date is (« Anniversaire », « Lave-linge »): its item's label, a record's title, else its line (60 letters).
-fn what(f: &Finder, at: usize) -> String {
+pub(super) fn what(f: &Finder, at: usize) -> String {
     let e = &f.items[at];
     if let Some(label) = e.label.as_deref().filter(|l| !l.is_empty()) {
         return label.to_string();

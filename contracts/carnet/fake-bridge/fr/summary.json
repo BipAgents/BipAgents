@@ -65,31 +65,33 @@
     {
       "id": "dates",
       "title": "Dates",
-      "count": 10,
-      "hint": "Travail, Abonnements, Lucas Bernard",
+      "count": 13,
+      "hint": "Entretien annuel le 27 novembre, Anniversaire · Lucas Bernard, Films en streaming",
       "locked": false,
       "first": {
-        "id": "page:p0000000012",
-        "kind": "page",
+        "id": "line:p0000000012:0000000039",
+        "kind": "line",
         "part": "main",
         "path": "Domaines/Travail.md",
         "title": "Travail",
-        "line": "Ton poste chez Atelier Lumière et ton entretien annuel.",
+        "line": "Entretien annuel le 27 novembre",
         "categories": [
-          "work"
+          "work",
+          "dates"
         ],
         "space": "perso",
-        "date": null,
+        "date": "2026-11-27",
         "yearly": null,
-        "source": "Travail",
-        "who": "",
-        "noted": null,
+        "source": "Ce qui compte",
+        "who": "Daily",
+        "noted": "2026-11-19",
         "archived": false,
         "label": null,
         "answer": null,
-        "page": null,
+        "page": "page:p0000000012",
         "open": {
-          "path": "Domaines/Travail.md"
+          "path": "Domaines/Travail.md",
+          "section": "matters"
         }
       }
     },
