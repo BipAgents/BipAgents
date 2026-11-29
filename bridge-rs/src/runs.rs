@@ -669,6 +669,10 @@ pub struct SubscriptionState {
     pub used_browser: bool,
     /// A background task's run (jobs.rs): the brake's higher limits (loop_brake.rs).
     pub background: bool,
+    /// A resumed turn running in a hidden thread (e.g. a card or offer answered on an older routine session whose
+    /// `last_session` was later superseded): keeps `Kind::Card` semantics, never a visible conversation for
+    /// `jobs::caller_session`.
+    pub hidden_thread: bool,
     /// A turn nobody started from an app (background_turn.rs: a routine, a watcher's, a task, a resumed one): while no
     /// app follows it, what it asks is kept by the bridge, never waited for inside Hermes (held_approvals.rs).
     pub unattended: bool,
@@ -788,6 +792,7 @@ impl Default for SubscriptionState {
             phone: None,
             used_browser: false,
             background: false,
+            hidden_thread: false,
             unattended: false,
             turn: crate::loop_brake::TurnCount::default(),
             braked: false,
@@ -3374,6 +3379,14 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         }
     }
 
+    /// A turn running in a hidden thread (e.g. a card or offer resumed on a routine's hidden session).
+    pub fn mark_hidden_thread(&self, agent: &str, run_id: &str) {
+        let inner = lock(&self.inner);
+        if let Some(sub) = inner.subs.get(&(agent.to_string(), run_id.to_string())) {
+            lock(&sub.state).hidden_thread = true;
+        }
+    }
+
     /// The agent's runs going on that are inside a call of the bridge's tool `tool` right now (their last
     /// `tool.started` was it, not yet completed): who a tool call may belong to when several people's turns go on at
     /// once (shared_pages.rs `who`). Empty when the hub has not seen the call start yet.
@@ -3717,7 +3730,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             !st.finished
                 && st.terminal.is_none()
                 && st.session_id.as_deref() == Some(session)
-                && (st.background || st.room_id.is_some() || st.guest)
+                && (st.background || st.room_id.is_some() || st.guest || st.hidden_thread)
         })
     }
 

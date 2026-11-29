@@ -1154,8 +1154,14 @@ async fn resume_turn(state: &AppState, agent: &AgentConfig, conversation: &str, 
     tracing::info!(agent = %agent.name, conversation, cards = decisions.len(), "a card answered: the agent resumes");
     let config = state.config();
     let cards: Vec<&str> = decisions.iter().map(|(card, ..)| card.as_str()).collect();
+    let is_routine = routine.is_some();
     // started: the answers leave their places (told now, never again)
-    let started = |_: &str| cards.iter().for_each(|card| forget(&config, card));
+    let started = |run: &str| {
+        if is_routine {
+            state.hub.mark_hidden_thread(&agent.name, run);
+        }
+        cards.iter().for_each(|card| forget(&config, card));
+    };
     match pipeline.run_then(&turn, started).await {
         Ok(ran) if ran.answered() && !crate::background_turn::is_silent(&ran.text) && routine.is_some() => {
             if let Some(r) = &routine {

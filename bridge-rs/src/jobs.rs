@@ -2166,12 +2166,13 @@ pub(crate) fn caller_session(
         .flatten()
         .filter(|s| !s.is_empty());
 
-    // Reject hidden / non-conversation turns (background tasks, routines, triggers, rooms, guests)
-    // before trusting CALL_SESSION or falling back to an unrelated asking_session.
+    // Reject hidden / non-conversation turns (background tasks, routines, triggers, rooms, guests,
+    // card/offer resumes on hidden routine threads) before trusting CALL_SESSION or falling back to an
+    // unrelated asking_session.
     if let (Some(hub), Some(r)) = (hub, run.filter(|r| !r.is_empty())) {
         if hub.subscription(agent, r).is_some_and(|sub| {
             let st = sub.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.background || st.room_id.is_some() || st.guest
+            st.background || st.room_id.is_some() || st.guest || st.hidden_thread
         }) {
             return None;
         }
@@ -2182,6 +2183,7 @@ pub(crate) fn caller_session(
             && !crate::agent_pairs::is_pair_session(config, agent, s)
             && !is_room_session(config, agent, s)
             && !is_task_session(config, agent, s)
+            && !crate::routines::is_routine_session(config, agent, s)
             && !hub.is_some_and(|h| h.is_hidden_session(agent, s))
     };
 
@@ -3215,5 +3217,86 @@ mod tests {
             .await;
         assert_eq!(got.as_deref(), Some("side_s"));
         assert_eq!(caller_session(Some(&hub), &config, "quotidien", Some("r_handback")).as_deref(), Some("side_s"));
+    }
+
+    #[tokio::test]
+    async fn caller_session_excludes_persisted_cron_local_corrupt_and_hidden_thread_routine_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let agent = AgentConfig { name: "quotidien".into(), ..Default::default() };
+        let hub = Arc::new(RunHub::new(HermesClient::new(reqwest::Client::new()), None, 1000, None));
+
+        // Concurrent visible user turn in `other_side` so we prove hidden routines never hijack asking_session
+        let _user = hub.watch(&agent, "r_user", Some("other_side"), true);
+        let _handback = hub.watch(&agent, "r_handback", Some("side_s"), false);
+        hub.mark_unattended("quotidien", "r_handback");
+
+        // Persist a routine with hidden `last_session` = "routine_hidden_s1"
+        std::fs::create_dir_all(config.data_dir()).unwrap();
+        let routines_file = PathBuf::from(config.data_dir()).join("routines.json");
+        std::fs::write(
+            &routines_file,
+            serde_json::to_vec(&json!({
+                "routines": [{
+                    "id": "r000000000001",
+                    "agent": "quotidien",
+                    "name": "Tri de nuit",
+                    "prompt": "Trie.",
+                    "schedule": {"kind": "interval", "minutes": 60},
+                    "last_session": "routine_hidden_s1"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Kind::Card resuming `routine_hidden_s1` (unattended=true, background=false)
+        let _card = hub.watch(&agent, "r_card", Some("routine_hidden_s1"), false);
+        hub.mark_unattended("quotidien", "r_card");
+        let got = crate::runs::CALL_SESSION
+            .scope(Some("routine_hidden_s1".into()), async { caller_session(Some(&hub), &config, "quotidien", Some("r_card")) })
+            .await;
+        assert_eq!(got, None, "CALL_SESSION + Kind::Card routine must return None, never leak or hijack other_side");
+        assert_eq!(
+            caller_session(Some(&hub), &config, "quotidien", Some("r_card")),
+            None,
+            "without CALL_SESSION, Kind::Card routine must also return None and not hijack other_side"
+        );
+
+        // Superseded routine session (not in routines.json last_session anymore), marked via mark_hidden_thread
+        let _card_old = hub.watch(&agent, "r_card_old", Some("routine_old_s0"), false);
+        hub.mark_unattended("quotidien", "r_card_old");
+        hub.mark_hidden_thread("quotidien", "r_card_old");
+        let got = crate::runs::CALL_SESSION
+            .scope(Some("routine_old_s0".into()), async { caller_session(Some(&hub), &config, "quotidien", Some("r_card_old")) })
+            .await;
+        assert_eq!(got, None);
+        let got = crate::runs::CALL_SESSION
+            .scope(Some("routine_old_s0".into()), async { caller_session(Some(&hub), &config, "quotidien", None) })
+            .await;
+        assert_eq!(got, None);
+        assert_eq!(caller_session(Some(&hub), &config, "quotidien", Some("r_card_old")), None);
+
+        // Hermes cron_* and local-* routine sessions (no RunHub run)
+        for sid in ["cron_morning_20261129_0800", "local-abcdef123456"] {
+            let got = crate::runs::CALL_SESSION
+                .scope(Some(sid.into()), async { caller_session(Some(&hub), &config, "quotidien", None) })
+                .await;
+            assert_eq!(got, None, "{sid} must return None, never leak or hijack other_side");
+        }
+
+        // Visible secondary conversation in Kind::Handback still preserved when routines.json is valid
+        let got = crate::runs::CALL_SESSION
+            .scope(Some("side_s".into()), async { caller_session(Some(&hub), &config, "quotidien", Some("r_handback")) })
+            .await;
+        assert_eq!(got.as_deref(), Some("side_s"));
+
+        // Corrupt routines.json fails closed (returns None instead of risking a hidden routine leak)
+        std::fs::write(&routines_file, b"{corrupt json").unwrap();
+        let got = crate::runs::CALL_SESSION
+            .scope(Some("routine_hidden_s1".into()), async { caller_session(Some(&hub), &config, "quotidien", Some("r_card")) })
+            .await;
+        assert_eq!(got, None);
     }
 }

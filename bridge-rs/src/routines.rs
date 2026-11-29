@@ -223,6 +223,37 @@ pub fn load(config: &Config) -> Book {
     book
 }
 
+/// Whether `session` is a hidden routine session of `agent`: Hermes cron / local routine ids
+/// (`cron_*`, `local-*`, matching `threads/mod.rs`), or a persisted routine's `last_session` in
+/// `routines.json`. Fails closed (`true`) if `routines.json` exists but cannot be read or parsed so
+/// callers never leak a hidden routine session as a visible conversation; missing `routines.json`
+/// (`NotFound`) returns `false`. Takes no lock.
+pub(crate) fn is_routine_session(config: &Config, agent: &str, session: &str) -> bool {
+    if session.is_empty() {
+        return false;
+    }
+    if session.starts_with("cron_") || session.starts_with("local-") {
+        return true;
+    }
+    let file = path(config);
+    let raw = match std::fs::read_to_string(&file) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(err) => {
+            tracing::warn!(file = %file.display(), error = %err, "routines.json unreadable: treating session as routine");
+            return true;
+        }
+    };
+    let book: Book = match serde_json::from_str(&raw) {
+        Ok(book) => book,
+        Err(err) => {
+            tracing::warn!(file = %file.display(), error = %err, "routines.json corrupt: treating session as routine");
+            return true;
+        }
+    };
+    book.routines.iter().any(|r| r.agent == agent && !r.last_session.is_empty() && r.last_session == session)
+}
+
 /// The apps' « Routines » tile, shown as Hermes' `cronjob` toolset (which the bridge keeps off for every agent):
 /// whether `agent` is offered `routine_schedule`. On unless switched off.
 pub fn enabled(config: &Config, agent: &str) -> bool {
@@ -1683,6 +1714,12 @@ pub async fn fire_via(state: &AppState, id: &str, via: Via) {
         }
         Ok(session) => {
             ran_in = session.clone();
+            // Record `last_session` before running so post-SSE expiry or bridge restarts mid-run still recognise it
+            // as a hidden routine session (`is_routine_session`).
+            let _ = update(&config, id, |x| {
+                x.last_session = ran_in.clone();
+                Ok(())
+            });
             // the run in its own hidden thread, never at the tip of the conversation the routine was made in
             let origin = json!({"kind": "routine", "routine": r.id});
             let thread = crate::threads::threads_of(state).adopt(&agent, &session, &title, "routine", origin).await;
@@ -1951,6 +1988,10 @@ pub async fn repair(state: &AppState, agent: &AgentConfig, id: &str) {
             return;
         }
     };
+    let _ = update(&config, id, |x| {
+        x.last_session = session.clone();
+        Ok(())
+    });
     let origin = json!({"kind": "routine", "routine": r.id});
     let thread = crate::threads::threads_of(state).adopt(agent, &session, &title, "routine", origin).await;
     let mut turn = Turn::new(agent, Kind::Routine, thread.as_deref().unwrap_or(&session), repair_note(&r));

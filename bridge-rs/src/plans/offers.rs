@@ -1998,6 +1998,7 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
     // a day's pass's idea placed in a conversation: its turn there (offer_ideas.rs)
     let conversation =
         if offer.asked || offer.session.is_some() { crate::card_place::resume_in(place) } else { "main".to_string() };
+    let routine_thread = crate::routines::of_session(state, agent, &conversation).await.is_some();
     let config = state.config();
     // the bridge's own cards (plans/sources.rs): a trip's (its plan proposed now is the person's ask), a replies
     // card's (its turn opens those e-mails only)
@@ -2017,6 +2018,9 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
     let mut started = None;
     let ran = pipeline
         .run_then(&turn, |run| {
+            if routine_thread {
+                state.hub.mark_hidden_thread(&agent.name, run);
+            }
             // the routine a free-form offer showed may start in this run, and in no other (offer_ideas.rs, review B1)
             crate::offer_ideas::grant_run(&config, &offer.id, run);
             // the run marked as an offer's « Oui » while it works (card_pay: its payment asks calmly)
