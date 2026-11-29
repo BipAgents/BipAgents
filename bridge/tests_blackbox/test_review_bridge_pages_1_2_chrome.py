@@ -205,8 +205,7 @@ def test_d8c_range_switched_to_text_and_document_write_are_blocked(bridge, chrom
     r = bridge.post(
         "/v1/page-store",
         headers=AUTH,
-        params={"path": path},
-        json={"op": "set", "key": good_key, "value": {"f": "#good", "v": "<img src=x>"}, "a": "poison-1"},
+        json={"path": path, "op": "set", "key": good_key, "value": {"f": "#good", "v": "<img src=x>"}, "a": "poison-1"},
     )
     assert r.status_code == 200, r.text
     tab2 = chrome.tab(Door(bridge.url, AUTH, path))
