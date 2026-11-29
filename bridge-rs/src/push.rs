@@ -985,4 +985,107 @@ mod tests {
         assert_eq!(asleep_outbox.len(), 1);
         assert_eq!(asleep_outbox[0]["text"], json!("Note pendant veille."));
     }
+
+    /// N2 (D4, family common agent on screen): when the family common conversation (`t_famille`) is
+    /// open on screen, a `family` / `scan` / threadless `task` note is NOT written to `outbox` (privacy guard), yet
+    /// must not be marked `skipped:on_screen` + `read_at != NULL` with no push and no message in the timeline.
+    #[tokio::test]
+    async fn review_family_common_note_while_on_screen_must_not_be_silently_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.agents.insert(
+            "famille".into(),
+            crate::config::AgentConfig {
+                name: "famille".into(),
+                display_name: "Famille".into(),
+                hermes_url: "http://127.0.0.1:9".into(),
+                hermes_key: "x".into(),
+                ..Default::default()
+            },
+        );
+        std::fs::write(dir.path().join("family-agent.json"), r#"{"agent":"famille","agents":["famille"]}"#).unwrap();
+        assert!(crate::family_thread::is_common(&config, "famille"));
+
+        let shared = SharedConfig::new(config);
+        let store = Store::open(":memory:").unwrap();
+        let hermes = crate::hermes::HermesClient::new(reqwest::Client::new());
+        let threads = Arc::new(crate::threads::Threads::new(shared.clone(), store.clone(), hermes));
+        let push = PushService::new(shared, store.clone(), None, None, None);
+        let _ = push.threads.set(Arc::downgrade(&threads));
+        for sql in [
+            "INSERT INTO threads (id, agent, kind, created_at, updated_at) VALUES ('t_famille', 'famille', 'main', 'x', 'x')",
+            "INSERT INTO thread_segments (agent, session_id, thread_id, position, linked, added_at) \
+             VALUES ('famille', 's_famille', 't_famille', 0, 'first', 'x')",
+        ] {
+            store.run(sql, vec![]).await.unwrap();
+        }
+        let _shown = threads.show("t_famille");
+
+        push.notify_family("famille", "Léa : on dîne à 20 h ?", "note_f_onscreen").await;
+        push.notify_scan("famille", "3 factures rangées.").await;
+        push.notify_job("famille", None, "Dossier prêt.", "job_f_onscreen", "Terminé").await;
+
+        let outbox = store.run("SELECT id FROM outbox WHERE agent = 'famille'", vec![]).await.unwrap();
+        assert!(outbox.is_empty(), "privacy guard must keep outbox empty for common family agent");
+        let rows = store
+            .run("SELECT type, thread_id, message_id, push, read_at FROM notifications WHERE agent = 'famille' ORDER BY type", vec![])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        for r in &rows {
+            assert_ne!(
+                r["push"],
+                json!("skipped:on_screen"),
+                "note silently dropped while t_famille is on screen (nothing in outbox, no push, already read): {r:?}"
+            );
+            assert!(r["read_at"].is_null(), "note marked read even though never shown in t_famille: {r:?}");
+        }
+    }
+
+    /// N3 (D4, Hermes asleep / unreachable): a `task` notification that HAS a real `session_id`
+    /// whose `threads.resolve` fails because Hermes is unreachable must not silently turn into a threadless note
+    /// written as `session_id = NULL` into `t_main` (hiding the resolve error and duplicating into main).
+    #[tokio::test]
+    async fn review_task_with_session_must_not_duplicate_into_main_when_resolve_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.agents.insert(
+            "vie".into(),
+            crate::config::AgentConfig {
+                name: "vie".into(),
+                display_name: "Vie".into(),
+                hermes_url: "http://127.0.0.1:9".into(),
+                hermes_key: "x".into(),
+                ..Default::default()
+            },
+        );
+        let shared = SharedConfig::new(config);
+        let store = Store::open(":memory:").unwrap();
+        let hermes = crate::hermes::HermesClient::new(reqwest::Client::new());
+        let threads = Arc::new(crate::threads::Threads::new(shared.clone(), store.clone(), hermes));
+        let push = PushService::new(shared, store.clone(), None, None, None);
+        let _ = push.threads.set(Arc::downgrade(&threads));
+        for sql in [
+            "INSERT INTO threads (id, agent, kind, created_at, updated_at) VALUES ('t_vie', 'vie', 'main', 'x', 'x')",
+            "INSERT INTO thread_segments (agent, session_id, thread_id, position, linked, added_at) \
+             VALUES ('vie', 's_vie_main', 't_vie', 0, 'first', 'x')",
+        ] {
+            store.run(sql, vec![]).await.unwrap();
+        }
+
+        // Task ran in its own session (`sess_side_task`), Hermes momentarily unreachable -> resolve returns Err
+        push.notify_job("vie", Some("sess_side_task"), "Tâche terminée : Dossier", "job_side_1", "Terminé").await;
+
+        let outbox = store.run("SELECT id, text, session_id FROM outbox WHERE agent = 'vie'", vec![]).await.unwrap();
+        let notifs = store
+            .run("SELECT type, thread_id, message_id, session_id FROM notifications WHERE agent = 'vie'", vec![])
+            .await
+            .unwrap();
+        assert!(
+            outbox.is_empty(),
+            "task with explicit session_id was duplicated as a threadless outbox row in main when resolve failed: outbox={outbox:?}, notifs={notifs:?}"
+        );
+    }
 }
