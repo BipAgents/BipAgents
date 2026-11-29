@@ -2,7 +2,7 @@
 
 # Datenschutzerklärung von BipAgents
 
-> Zuletzt aktualisiert: 26. November 2026.
+> Zuletzt aktualisiert: 29. November 2026.
 
 ## Kurz gesagt
 
@@ -16,14 +16,16 @@
   eines Servers, ohne jeden Inhalt (Abschnitt 5.12). Unter Android senden die in die App eingebauten Google-Dienste (Karten,
   Dokumentenscanner) Google ihre eigenen technischen Daten (Abschnitt 7). Kein Konto mit deinem eigenen Server; ein
   Konto für das Alles-inklusive-Angebot.
-- Mit deinem eigenen Server kann Kerfy Studio nur vier Dinge erhalten:
+- Mit deinem eigenen Server kann Kerfy Studio nur fünf Dinge erhalten:
   1. was nötig ist, um deine **Benachrichtigungen** über sein Relay zuzustellen: ein versiegeltes Gerätetoken, nie
      den Text deiner Nachrichten im Klartext;
   2. was du uns schicken möchtest: eine **E-Mail** an den Support oder die **Meldung** einer Antwort oder einer Nachricht aus der App;
   3. **Absturzberichte**, nur wenn du ihre Weitergabe in den Einstellungen deines Telefons eingeschaltet hast;
   4. wenn deine Installation und die eines verbundenen Haushalts sich nicht direkt erreichen können, ihr Austausch
      über sein **Relay**, Ende-zu-Ende-verschlüsselt: Das Relay sieht die IP-Adressen, wer wen anruft, wann, die
-     Größe der Austausche und wann dein Computer eingeschaltet ist (Abschnitt 4.1 bis).
+     Größe der Austausche und wann dein Computer eingeschaltet ist (Abschnitt 4.1 bis);
+  5. unter Android, wenn du Google Drive „Über Kerfy“ verbindest, der Code und die Token von Google Drive, nur auf
+     der Durchreise: Nichts wird gespeichert (Abschnitt 7 bis).
 - Mit dem Alles-inklusive-Angebot verarbeitet Kerfy Studio außerdem dein Konto, den Status deines Abos, technische
   Daten über deinen Server (nie seinen Inhalt) und deine Sicherungen, ohne ihren Schlüssel unlesbar, der auf deinem Server und auf deinen
   Geräten bleibt (Abschnitt 5.5); es hostet deinen Server, ohne darauf zuzugreifen (Abschnitt 5). Wenn du einem Agenten eine eigene E-Mail-Adresse
@@ -898,6 +900,8 @@ Neben deinem Server greift die App auf diese Dienste zurück, die ihre eigenen R
 nichts aus diesem Austausch. Kerfy Studio hat entschieden, sie in der App zu nutzen, und steht für das ein, was dein
 Telefon verlässt; jeder Dienst ist dann für das verantwortlich, was er damit macht.
 
+- **Wiederherstellungscode.** Die App legt eine Kopie davon in deinem iCloud-Schlüsselbund (iPhone) oder in der
+  Sicherung deines Google-Kontos ab (Android, Block Store).
 - **Symbole von Websites.** Um das kleine Symbol der Websites anzuzeigen, die in Antworten genannt werden, fragt die
   App deinen Server nach diesen Symbolen, und dein Server holt sie bei DuckDuckGo (icons.duckduckgo.com): DuckDuckGo
   erhält den **Namen der Website** (zum Beispiel „beispiel.de“) und sieht die Adresse deines Servers, nicht die
@@ -952,6 +956,8 @@ Telefon verlässt; jeder Dienst ist dann für das verantwortlich, was er damit m
 ## 7 bis. Google-Daten (Gmail, Google Kalender, Google Drive)
 
 Wenn du dein Google-Konto verbindest, erhält dein Server von Google nur, was du erlaubst: deine Kalender und ihre Termine; die Dateien, die deine Agenten für dich erstellen, und die, die du ihnen auswählst; deine E-Mails, um sie auf deine Bitte hin zu suchen, zu lesen, Entwürfe vorzubereiten und dein Postfach aufzuräumen. Diese Daten bleiben verschlüsselt auf deinem Server und gehen nur an das KI-Modell, das dem Agenten antwortet: mit dem Angebot über EUrouter und seine Hoster in der Europäischen Union, mit der Anweisung, nichts zu speichern und nichts zu trainieren; auf deinem eigenen Server, oder wenn du einen Agenten mit einem anderen Modell verbindest, an das Modell, das du gewählt hast. Kerfy Studio liest sie nicht, verkauft sie nicht und verwendet sie weder für Werbung noch zum Training eines KI-Modells. Du kannst Google jederzeit in der App trennen: Dein Server löscht dann seine Tokens und widerruft den Zugriff bei Google. Die Nutzung und die Weitergabe der von Google-APIs erhaltenen Informationen an jede andere App durch BipAgents entsprechen der [Nutzerdatenrichtlinie der Google-API-Dienste](https://developers.google.com/terms/api-services-user-data-policy), einschließlich der Anforderungen zur eingeschränkten Nutzung (Limited Use).
+
+Unter Android mit deinem eigenen Server gehen, wenn du „Über Kerfy“ wählst, der Code und die Token von Google Drive über Kerfy Studio, das sie an Google weitergibt, ohne sie zu speichern; mit deinem eigenen Google-Projekt gehen sie nicht darüber.
 
 ## 8. Die Demo
 

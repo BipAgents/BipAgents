@@ -2,7 +2,7 @@ English · [Français](privacy.fr.md) · [Deutsch](privacy.de.md) · [Español](
 
 # BipAgents privacy policy
 
-> Last updated: 26 November 2026.
+> Last updated: 29 November 2026.
 
 ## In short
 
@@ -13,14 +13,16 @@ English · [Français](privacy.fr.md) · [Deutsch](privacy.de.md) · [Español](
   week (section 5.11), and, with the all-included offer, a few measures of a server's first days, without any content
   (section 5.12). On Android, the Google services built into the app (maps, document scanner) send Google their
   own technical data (section 7). No account with your own server; an account for the all-included offer.
-- With your own server, Kerfy Studio can receive only four things:
+- With your own server, Kerfy Studio can receive only five things:
   1. what it takes to deliver your **notifications** through its relay: a sealed device token, never the text of your
      messages in clear;
   2. what you choose to send us: an **email** to support, or a **report** of a reply or a message from the app;
   3. **crash reports**, only if you turned on sharing them in your phone's settings;
   4. if your install and a linked household's cannot reach each other directly, their exchanges through its
      **relay**, encrypted end to end: the relay sees the IP addresses, who calls whom, when, the size of the
-     exchanges, and when your computer is on (section 4.1 bis).
+     exchanges, and when your computer is on (section 4.1 bis);
+  5. on Android, if you connect Google Drive « Through Kerfy », Google Drive's code and tokens, in transit only:
+     nothing is kept (section 7 bis).
 - With the all-included offer, Kerfy Studio also processes your account, the state of your subscription, technical
   data about your server (never its content) and your backups, unreadable without their key, which stays on your server and on your devices (section 5.5); it hosts your
   server without accessing it (section 5). If you give an agent its own e-mail address, Kerfy Studio also keeps that
@@ -801,6 +803,8 @@ Besides your server, the app relies on these services, which apply their own rul
 from these exchanges. It chose to have the app use them and is answerable for what leaves your phone; each service is
 then responsible for what it does with it.
 
+- **Recovery code.** The app keeps a copy of it in your iCloud Keychain (iPhone) or in your Google account's backup
+  (Android, Block Store).
 - **Website icons.** To show the small icon of websites mentioned in replies, the app asks your server for these
   icons, and your server fetches them from DuckDuckGo (icons.duckduckgo.com): DuckDuckGo receives the **website's
   name** (for instance "example.com") and sees your server's address, not your phone's. It does not receive the
@@ -848,6 +852,8 @@ then responsible for what it does with it.
 ## 7 bis. Google data (Gmail, Google Calendar, Google Drive)
 
 If you connect your Google account, your server receives from Google only what you allow: your calendars and their events; the files your agents create for you and those you choose for them; your e-mails, to search them, read them, prepare drafts and tidy your mailbox when you ask. This data stays on your server, encrypted, and goes only to the AI model that answers the agent: with the offer, through EUrouter and its hosts in the European Union, with the instruction to keep nothing and train nothing; on your own server, or if you connect an agent to another model, to the model you chose. Kerfy Studio does not read it, does not sell it and does not use it for advertising or to train an AI model. You can disconnect Google at any time in the app: your server then erases its tokens and revokes the access at Google. BipAgents' use and transfer to any other app of information received from Google APIs will adhere to the [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements.
+
+On Android with your own server, if you choose « Through Kerfy », Google Drive's code and tokens go through Kerfy Studio, which passes them to Google without keeping them; with your own Google project, they don't go through it.
 
 ## 8. The demo
 

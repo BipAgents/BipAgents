@@ -523,7 +523,8 @@ clés, ni agents. Le serveur des voix est partagé (il reçoit du texte à dire,
   clé de ton téléphone, le relais et Apple/Google ne voient qu'une ligne neutre (« Nouveau message »)
   ([relais](relais-push.fr.md)).
 - **Sur tes téléphones**, clés et jetons sont dans le trousseau iOS (cet appareil seulement, pas iCloud) ou chiffrés
-  par une clé de l'Android Keystore, `allowBackup="false"`. Le chiffrement de bout en bout du compte entre appareils
+  par une clé de l'Android Keystore, `allowBackup="false"` ; seul le code de récupération du compte est aussi gardé
+  dans le trousseau iCloud ou dans Google Block Store. Le chiffrement de bout en bout du compte entre appareils
   (`AccountCrypto`, public) et ses limites sont décrits dans [ce que les apps envoient](app-data.fr.md).
 
 ---

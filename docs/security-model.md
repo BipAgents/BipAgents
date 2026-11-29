@@ -480,7 +480,8 @@ share files, keys or agents. The voices' TTS server is shared (it receives text 
 - **Notifications** go through Kerfy Studio's push relay; the agent's name and message are sealed for the phone's own
   key, the relay and Apple/Google see a neutral line (« Nouveau message ») ([relay](relais-push.md)).
 - **On the phones**, keys and tokens are in the iOS Keychain (this device only, not iCloud) or encrypted with an Android
-  Keystore key, `allowBackup="false"`. The account's end-to-end encryption between devices (`AccountCrypto`, public)
+  Keystore key, `allowBackup="false"`; only the account's recovery code is also kept in iCloud Keychain or Google Block
+  Store. The account's end-to-end encryption between devices (`AccountCrypto`, public)
   and its limits are described in [what the apps send](app-data.md).
 
 ---
