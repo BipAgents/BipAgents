@@ -4,7 +4,7 @@ import time
 import pytest
 
 from bbkit.common import AUTH
-from bbkit.mcp import call, give_token, media_of
+from bbkit.mcp import call, give_token, media_of, not_done
 from bbkit.page_app import CHROME, Chrome, Door
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="no Chromium on this machine")
@@ -71,7 +71,10 @@ def test_d8_fields_only_page_stored_xss_is_refused(bridge, chrome):
     <script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>"""
     give_token(bridge)
     result = call(bridge, "create_page", {"html": html, "title": "FieldsXSS"})
-    assert result["isError"] is True, f"fields-only innerHTML page was accepted by create_page: {result}"
+    text = result["content"][0]["text"]
+    assert not_done(result) and "No page:" in text and "MEDIA:" not in text, (
+        f"fields-only innerHTML page was accepted by create_page: {result}"
+    )
 
 
 def test_d6_input_switched_to_password_or_sensitive_is_not_kept(bridge, chrome):
