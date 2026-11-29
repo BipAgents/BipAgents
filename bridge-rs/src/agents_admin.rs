@@ -1722,12 +1722,13 @@ pub async fn mount_uploads(
     if !crate::agent_restart::existing_hermes(&config) {
         crate::sandbox::label_hermes_folders(&folder, run).await;
     }
-    if host.is_empty() {
-        return Ok(agent.clone());
-    }
     if crate::sandbox::isolates(&config, agent) {
         // Linux with podman: no folder of this machine in the sandbox, its uploads copied into a volume (sandbox.rs).
+        // Runs even when `upload_dir_host` is empty so stale share mounts are still reconciled.
         return crate::sandbox::isolate(shared, agent, run, save).await;
+    }
+    if host.is_empty() {
+        return Ok(agent.clone());
     }
     // Isolated before (an install stepping back): what isolation set taken out first.
     crate::sandbox::revert(&config, agent, &folder, run).await?;
@@ -1804,13 +1805,17 @@ pub async fn give_tools(config: &Config, agent: &AgentConfig, run: &Run) -> anyh
 }
 
 /// At start: every sandboxed agent's uploads mounted (agents made before this, or moved since).
-pub async fn mount_all_uploads(config: SharedConfig, run: Run) {
+/// Returns true iff every agent's mounts succeeded without error.
+pub async fn mount_all_uploads(config: SharedConfig, run: Run) -> bool {
     let agents: Vec<AgentConfig> = config.get().agents.values().cloned().collect();
+    let mut all_ok = true;
     for agent in agents {
         if let Err(exc) = mount_uploads(&config, &agent, &run, true).await {
+            all_ok = false;
             tracing::warn!(target: "bipbridge::agents", agent = %agent.name, error = %tail(&exc.to_string(), 200), "uploads not mounted");
         }
     }
+    all_ok
 }
 
 /// The agent's section of the bridge's config file rewritten (after a move, a browser): what the bridge sets is

@@ -440,7 +440,7 @@ mod tests {
             ("family", "family-agent.json", r#"{"agent": "fete"}"#),
             ("shared", "agent-shares.json", r#"{"shared": {"fete": ["lea"]}}"#),
             ("written to", "agent-rules.json",
-             r#"{"households": {"lea": {"in": {"mode": "only", "agents": ["fete"]}, "theirs": {"in": {"mode": "all"}}}}}"#),
+             r#"{"version": 2, "households": {"lea": {"in": {"mode": "only", "agents": ["fete"]}, "theirs": {"in": {"mode": "all"}}}}}"#),
         ];
         for (which, file, text) in cases {
             if which == "written to" && !crate::rules::RECEIVERS_FACE_OTHERS {

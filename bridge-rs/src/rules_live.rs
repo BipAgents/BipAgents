@@ -69,18 +69,18 @@ pub async fn follow(state: &AppState, told: &[String]) {
 /// What follows a change on this place (`follow` but telling no one).
 async fn take_effect(state: &AppState) {
     let config = state.config();
+    let run = crate::agents_admin::default_run();
+    // an agent another household now writes to is one other people talk to: strip « pour tous » tools first
+    crate::tool_access::sync(&config, &run).await;
     if let Err(exc) = crate::peers::refresh(&config, &state.links, Some(&state.households)) {
         tracing::warn!(error = %exc, "agent rules: contacts not set");
     }
-    let run = crate::agents_admin::default_run();
     for agent in config.agents.values() {
         let _ = crate::agents_admin::give_tools(&config, agent, &run).await;
     }
     if let Err(exc) = crate::shares::sync(&config, &run).await {
         tracing::warn!(error = %crate::agents_admin::tail(&exc.to_string(), 200), "agent rules: shared folders not mounted");
     }
-    // an agent another household now writes to is one other people talk to: no tool « pour tous » any more
-    crate::tool_access::sync(&config, &run).await;
 }
 
 /// Tells these households our side at once, each waited for `SCREEN_SECONDS` at most (`run_forever` tells again
@@ -213,6 +213,9 @@ async fn received(state: &AppState, household: &str, theirs: &Wire, told_at: Opt
     let works = |r: &Rules| rules::effective_links(&world, r);
     if works(&before) != works(&after) {
         tracing::info!(household, "agent rules: what works with them changed");
+        // strip « pour tous » tools from any newly household-exposed agent BEFORE replying to the other household
+        // (matching agent_shares.rs:1464)
+        crate::tool_access::sync(&config, &crate::agents_admin::default_run()).await;
         let later = state.clone();
         state.spawn(async move { take_effect(&later).await });
     }

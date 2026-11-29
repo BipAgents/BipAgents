@@ -1004,10 +1004,14 @@ pub async fn isolate(shared: &SharedConfig, agent: &AgentConfig, run: &Run, save
     let linked = reads.iter().any(|(a, b)| a == &agent.name || b == &agent.name);
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         drop_stale_copies(&c, &name, &reads);
-        let skill_dir = folder.join("skills").join("shared-data");
-        if linked {
-            std::fs::create_dir_all(&skill_dir)?;
-            std::fs::write(skill_dir.join("SKILL.md"), skill())?;
+        if !crate::profile_files::hands_off(&folder) {
+            let skill_dir = folder.join("skills").join("shared-data");
+            if linked {
+                std::fs::create_dir_all(&skill_dir)?;
+                std::fs::write(skill_dir.join("SKILL.md"), skill())?;
+            } else {
+                let _ = std::fs::remove_dir_all(&skill_dir);
+            }
         }
         Ok(())
     })
@@ -1032,8 +1036,8 @@ pub async fn isolate_all(config: SharedConfig, run: Run) {
             || !shares::volume_folders(&current).is_empty();
         let c = current.clone();
         let _ = tokio::task::spawn_blocking(move || shares::revert_volumes(&c)).await;
-        crate::agents_admin::mount_all_uploads(config.clone(), run.clone()).await;
-        shares::heal_mounts(&config.get(), &run).await;
+        let mounted = crate::agents_admin::mount_all_uploads(config.clone(), run.clone()).await;
+        shares::heal_mounts_with(&config.get(), &run, mounted).await;
         if had {
             stop_proxy(&run).await;
         }
@@ -1041,8 +1045,8 @@ pub async fn isolate_all(config: SharedConfig, run: Run) {
     }
     // The shared folders' volumes before the sandboxes that mount them.
     shares::ensure_volumes(&current, &run, &shares::load(&current)).await;
-    crate::agents_admin::mount_all_uploads(config.clone(), run.clone()).await;
-    shares::heal_mounts(&config.get(), &run).await;
+    let mounted = crate::agents_admin::mount_all_uploads(config.clone(), run.clone()).await;
+    shares::heal_mounts_with(&config.get(), &run, mounted).await;
     let current = config.get();
     let any = current.agents.values().any(|a| isolates(&current, a));
     if !any {
@@ -1052,7 +1056,8 @@ pub async fn isolate_all(config: SharedConfig, run: Run) {
         tokio::time::sleep(RETRY + Duration::from_secs(5)).await;
         if network(&config.get(), &run).await.is_ok() {
             tracing::info!(target: "bipbridge::sandbox", "sandboxes' network up: package registries reachable again");
-            crate::agents_admin::mount_all_uploads(config.clone(), run.clone()).await;
+            let mounted = crate::agents_admin::mount_all_uploads(config.clone(), run.clone()).await;
+            shares::heal_mounts_with(&config.get(), &run, mounted).await;
             break;
         }
     }

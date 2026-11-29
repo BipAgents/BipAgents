@@ -983,17 +983,16 @@ fn strings_of(data: &Value, key: &str) -> Vec<String> {
 /// closed (`may_read`); « Parle à tes agents » on when a family's agent of this place could ask one of them.
 pub fn migrate_v1(world: &World, v1: &Value, memory_off: &[String]) -> (Rules, Vec<String>) {
     let mut notes = Vec::new();
-    // (a version 1 file always says both; one written by hand without them: the defaults of 1.1, « Tous » and
-    // « Aucun »)
+    // (a version 1 file always says both; one written by hand without them: fail-closed « Aucun »)
     let mode = |key: &str, default: &str| v1.get(key).and_then(Value::as_str).unwrap_or(default).to_string();
-    let (write, read) = (mode("write", "all"), mode("read", "none"));
+    let (write, read) = (mode("write", "none"), mode("read", "none"));
     let pairs = pairs_of(v1, "pairs");
     let reads = pairs_of(v1, "reads");
     let aside = strings_of(v1, "aside");
     let own: Vec<&Agent> = world.agents.iter().filter(|a| !a.apart()).collect();
     let households: BTreeMap<String, Household> =
         v1.get("households").cloned().and_then(|h| serde_json::from_value(h).ok()).unwrap_or_default();
-    // the family's agent could ask it, or a household was let write to it, or the person's agents wrote to one: a link
+    // used for migration notes only: a family/household link must NOT silently open own agents to each other
     let family_targets: BTreeSet<String> = v1
         .get("family")
         .and_then(Value::as_object)
@@ -1015,6 +1014,11 @@ pub fn migrate_v1(world: &World, v1: &Value, memory_off: &[String]) -> (Rules, V
             notes.push(format!("{agent}: its shared memory was off, isolated"));
         }
     }
+    // Under « Certains » (including v0 peers.json migration), if no own↔own link exists and exactly ONE own agent was
+    // targeted by the family agent, keeping that single agent un-isolated preserves `famille → agent` without opening
+    // any pair of own agents to each other. Under explicit « Aucun » (`write == "none" && read == "none"`), or whenever
+    // un-isolating would open >= 2 own agents to each other, every unlinked own agent stays isolated (fail-closed).
+    let mut own_linked: BTreeSet<String> = BTreeSet::new();
     for agent in &own {
         if isolated.contains(&agent.id) {
             continue;
@@ -1030,10 +1034,38 @@ pub fn migrate_v1(world: &World, v1: &Value, memory_off: &[String]) -> (Rules, V
             "some" => linked_by(&agent.id, &reads),
             _ => false,
         };
-        if !writes && !reads_any && !family_targets.contains(&agent.id) && !with_households(&agent.id) {
-            isolated.insert(agent.id.clone());
-            notes.push(format!("{}: no link with another of the person's agents, isolated", agent.id));
+        if writes || reads_any {
+            own_linked.insert(agent.id.clone());
         }
+    }
+    let family_only: Vec<String> = if write != "none" || read != "none" {
+        own.iter()
+            .filter(|a| !isolated.contains(&a.id) && !own_linked.contains(&a.id) && family_targets.contains(&a.id))
+            .map(|a| a.id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let sole_family_target = if own_linked.is_empty() && family_only.len() == 1 {
+        Some(family_only[0].clone())
+    } else {
+        None
+    };
+    for agent in &own {
+        if isolated.contains(&agent.id)
+            || own_linked.contains(&agent.id)
+            || sole_family_target.as_deref() == Some(agent.id.as_str())
+        {
+            continue;
+        }
+        isolated.insert(agent.id.clone());
+        let extra = match (family_targets.contains(&agent.id), with_households(&agent.id)) {
+            (true, true) => " (kept isolated despite earlier family and household links)",
+            (true, false) => " (kept isolated despite earlier family link)",
+            (false, true) => " (kept isolated despite earlier household link)",
+            (false, false) => "",
+        };
+        notes.push(format!("{}: no link with another of the person's agents, isolated{extra}", agent.id));
     }
     let family_talks = v1
         .get("family")
@@ -1042,7 +1074,11 @@ pub fn migrate_v1(world: &World, v1: &Value, memory_off: &[String]) -> (Rules, V
             world.agent(fa).is_some_and(|a| a.family) && targets.as_array().is_some_and(|t| !t.is_empty())
         }));
     if family_talks {
-        notes.push("the family's agent could ask some of the person's agents: « Parle à tes agents » on".to_string());
+        notes.push(
+            "the family's agent could ask some of the person's agents: « Parle à tes agents » on \
+             (covers every non-isolated own agent except health, including linked households' family agents)"
+                .to_string(),
+        );
     }
     let applied_reads = v1.get("applied_reads").cloned().and_then(|a| serde_json::from_value(a).ok());
     if read != "all" {
@@ -1107,17 +1143,27 @@ fn memory_off(config: &Config) -> Vec<String> {
     crate::agent_shared_memory::read(config).off
 }
 
+/// Explicit integer `version` of a JSON rules object (`1` or `VERSION`); None for anything else (non-object,
+/// missing `version`, non-integer `version`).
+fn file_version(data: &Value) -> Option<u64> {
+    data.as_object()?.get("version")?.as_u64()
+}
+
 /// The rules as the migration would make them now (no file, or a version 1 file), with its notes; None: a version 2
-/// file is there.
+/// file is there. An unreadable file or an unknown/missing version returns Err so `at_start` never overwrites it open.
 fn migrated(config: &Config) -> anyhow::Result<Option<(Rules, Vec<String>)>> {
     let world = World::of(config, false);
     match std::fs::read_to_string(path(config)) {
         Ok(text) => {
             let data: Value = serde_json::from_str(&text)?;
-            if data.get("version").and_then(Value::as_u64).unwrap_or(1) >= u64::from(VERSION) {
-                return Ok(None);
+            match file_version(&data) {
+                Some(1) => Ok(Some(migrate_v1(&world, &data, &memory_off(config)))),
+                Some(v) if v == u64::from(VERSION) => {
+                    let _: Rules = serde_json::from_value(data)?;
+                    Ok(None)
+                }
+                other => anyhow::bail!("agent-rules.json unreadable: unsupported or missing version {other:?}"),
             }
-            Ok(Some(migrate_v1(&world, &data, &memory_off(config))))
         }
         Err(exc) if exc.kind() == std::io::ErrorKind::NotFound => {
             let (links, reads) = before_of(config);
@@ -1127,21 +1173,25 @@ fn migrated(config: &Config) -> anyhow::Result<Option<(Rules, Vec<String>)>> {
     }
 }
 
-/// The rules. Not migrated yet: what `at_start` will write. A file that can't be read: everything closed (said in the
-/// log), never a new account's defaults.
+/// The rules. Not migrated yet: what `at_start` will write. A file that can't be read (or isn't a version 1 or 2
+/// rules object): everything closed (said in the log), never a new account's defaults.
 pub fn load(config: &Config) -> Rules {
     match std::fs::read_to_string(path(config)) {
         Ok(text) => match serde_json::from_str::<Value>(&text) {
-            Ok(data) if data.get("version").and_then(Value::as_u64).unwrap_or(1) < u64::from(VERSION) => {
+            Ok(data) if file_version(&data) == Some(1) => {
                 migrate_v1(&World::of(config, false), &data, &memory_off(config)).0
             }
-            Ok(data) => match serde_json::from_value::<Rules>(data) {
+            Ok(data) if file_version(&data) == Some(u64::from(VERSION)) => match serde_json::from_value::<Rules>(data) {
                 Ok(rules) => rules,
                 Err(exc) => {
                     tracing::warn!(error = %exc, "agent-rules.json unreadable: every link closed until it is fixed");
                     Rules::closed()
                 }
             },
+            Ok(data) => {
+                tracing::warn!(version = ?file_version(&data), "agent-rules.json unreadable (not a rules file): every link closed until it is fixed");
+                Rules::closed()
+            }
             Err(exc) => {
                 tracing::warn!(error = %exc, "agent-rules.json unreadable: every link closed until it is fixed");
                 Rules::closed()
