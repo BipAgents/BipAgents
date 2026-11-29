@@ -121,3 +121,15 @@ def test_a_push_carries_the_boites_count_as_its_badge(bridges, fakes):
     assert wait_until(lambda: [p for p in fakes.apns.payloads() if p.get("t") == "reply"])
     [reply] = [p for p in fakes.apns.payloads() if p.get("t") == "reply"]
     assert reply["aps"]["badge"] == 1      # the reply only: not the room's reply nor the held e-mail
+
+
+def test_a_note_without_conversation_leaves_the_badge_once_its_agent_is_opened(bridges, fakes):
+    """1.2 : plus de Boîte pour lire une nouvelle de la famille, un scan ou une tâche sans conversation."""
+    bridge = started(bridges, fakes)
+    for id, kind in [("n_family", "family"), ("n_scan", "scan"), ("n_task", "task")]:
+        row(bridge, id, "wellness", kind, ref=id)
+    assert unread(bridge)["total"] == 3
+    # ce que fait l'app en ouvrant la conversation principale de Wellness
+    assert bridge.post("/v1/notifications/read", headers=AUTH,
+                       json={"agent": "wellness", "thread": "main"}).status_code == 200
+    assert unread(bridge)["total"] == 0   # rouge aujourd'hui : 3

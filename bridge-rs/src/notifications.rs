@@ -227,6 +227,8 @@ pub async fn set_push(store: &Store, id: &str, push: &str) -> anyhow::Result<()>
 /// row: never counted.
 pub const BOITE_MESSAGES: [&str; 7] = ["boite", "reply", "subtask", "task", "scan", "family", "question"];
 pub const BOITE_CARDS: [&str; 6] = ["approval", "site", "login", "connector", "secret", "mail_card"];
+/// Threadless notes whose home is now their agent's main conversation (1.2: no Boîte left to mark them read).
+const THREADLESS_NOTES: [&str; 4] = ["family", "scan", "task", "boite"];
 
 fn quoted(types: &[&str]) -> String {
     types.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(",")
@@ -400,30 +402,46 @@ impl Validate for ReadBody {
     }
 }
 
-/// Marks rows read; the person's devices are told (a silent push `reason=read`, the `read` event).
-async fn read(State(state): State<AppState>, Json(body): Json<ReadBody>) -> ApiResult<Response> {
+/// Builds the unread-row selection for `POST /v1/notifications/read`. When reading a conversation of an agent
+/// (never a group room, never an explicit `ids` list), also includes that agent's threadless notes (`family`, `scan`,
+/// `task`, `boite` with `thread_id IS NULL`), older rows included (1.2: no Boîte left to read them).
+pub(crate) fn read_query(ids: Option<&[String]>, agent: Option<&str>, thread: Option<&str>) -> (String, Vec<Param>) {
     let mut sql = "SELECT id, agent, thread_id FROM notifications WHERE read_at IS NULL".to_string();
     let mut params = Vec::new();
-    if let Some(ids) = &body.ids {
-        if ids.is_empty() {
-            return Ok(web::ok(json!({"read": [], "unread": counts(&state.store).await?})));
-        }
+    if let Some(ids) = ids {
         sql.push_str(&format!(" AND id IN ({})", vec!["?"; ids.len()].join(",")));
         params.extend(ids.iter().map(|i| text(i)));
+    }
+    let include_threadless = ids.is_none() && agent.is_some() && thread.is_some_and(|t| !t.starts_with("room:"));
+    if let Some(t) = thread {
+        if include_threadless {
+            sql.push_str(&format!(
+                " AND (thread_id = ? OR (thread_id IS NULL AND type IN ({})))",
+                quoted(&THREADLESS_NOTES)
+            ));
+        } else {
+            sql.push_str(" AND thread_id = ?");
+        }
+        params.push(text(t));
+    }
+    if let Some(a) = agent {
+        sql.push_str(" AND agent = ?");
+        params.push(text(a));
+    }
+    (sql, params)
+}
+
+/// Marks rows read; the person's devices are told (a silent push `reason=read`, the `read` event).
+async fn read(State(state): State<AppState>, Json(body): Json<ReadBody>) -> ApiResult<Response> {
+    if body.ids.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(web::ok(json!({"read": [], "unread": counts(&state.store).await?})));
     }
     let mut thread = body.thread.clone();
     if thread.as_deref() == Some("main") {
         let agent = crate::app::agent_or_404(&state.config(), body.agent.as_deref())?;
         thread = Some(crate::threads::threads_of(&state).main(&agent).await?.id);
     }
-    if let Some(t) = &thread {
-        sql.push_str(" AND thread_id = ?");
-        params.push(text(t));
-    }
-    if let Some(a) = &body.agent {
-        sql.push_str(" AND agent = ?");
-        params.push(text(a));
-    }
+    let (sql, params) = read_query(body.ids.as_deref(), body.agent.as_deref(), thread.as_deref());
     let rows = state.store.run(&sql, params).await?;
     let ids: Vec<String> = rows.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
     if !ids.is_empty() {
@@ -652,5 +670,45 @@ mod tests {
         assert_eq!(c["total"], 2);
         assert_eq!(c["boite"], json!({"vie": 1, "ghibli": 1}));
         assert_eq!(unread_total(&store).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn reading_an_agents_thread_also_reads_its_threadless_notes_only() {
+        let store = Store::open(":memory:").unwrap();
+        let row = |id: &'static str, agent: &'static str, kind: &'static str, thread: Option<&'static str>| NewRow {
+            id,
+            agent,
+            kind,
+            thread,
+            title: "x",
+            state: "open",
+            dedupe: id,
+            ..Default::default()
+        };
+        for r in [
+            row("n_reply", "vie", "reply", Some("t_main")),
+            row("n_family", "vie", "family", None),
+            row("n_scan", "vie", "scan", None),
+            row("n_task", "vie", "task", None),
+            row("n_boite", "vie", "boite", None),
+            row("n_card", "vie", "approval", None),
+            row("n_other", "sante", "family", None),
+            row("n_room", "vie", "room_reply", Some("room:r1")),
+        ] {
+            insert(&store, &r).await.unwrap();
+        }
+        // Opening a group room must NOT clear the agent's private threadless notes
+        let (sql, params) = read_query(None, Some("vie"), Some("room:r1"));
+        let room_ids: Vec<String> =
+            store.run(&sql, params).await.unwrap().into_iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
+        assert_eq!(room_ids, vec!["n_room"]);
+
+        // Opening Vie's main thread clears its thread rows + its own threadless family/scan/task/boite notes,
+        // leaving cards and other agents untouched
+        let (sql, params) = read_query(None, Some("vie"), Some("t_main"));
+        let mut vie_ids: Vec<String> =
+            store.run(&sql, params).await.unwrap().into_iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
+        vie_ids.sort();
+        assert_eq!(vie_ids, vec!["n_boite", "n_family", "n_reply", "n_scan", "n_task"]);
     }
 }

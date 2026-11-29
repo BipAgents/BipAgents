@@ -188,7 +188,7 @@
    },
    "deliver": {
     "conversation": "cette conversation",
-    "boite": "la Boîte",
+    "boite": "sa conversation",
     "silent": "en silence, sur sa page"
    },
    "start": "{agent} a créé la routine « {name} » : {when}, {end}. La démarrer ?",
@@ -277,7 +277,7 @@
    },
    "deliver": {
     "conversation": "this conversation",
-    "boite": "the Inbox",
+    "boite": "its conversation",
     "silent": "silently, on its page"
    },
    "start": "{agent} created the routine “{name}”: {when}, {end}. Start it?",
@@ -366,7 +366,7 @@
    },
    "deliver": {
     "conversation": "diesem Chat",
-    "boite": "dem Eingang",
+    "boite": "seinem Chat",
     "silent": "still, auf seiner Seite"
    },
    "start": "{agent} hat die Routine „{name}“ erstellt: {when}, {end}. Starten?",
@@ -455,7 +455,7 @@
    },
    "deliver": {
     "conversation": "esta conversación",
-    "boite": "el Buzón",
+    "boite": "su conversación",
     "silent": "en silencio, en su página"
    },
    "start": "{agent} ha creado la rutina «{name}»: {when}, {end}. ¿Ponerla en marcha?",
