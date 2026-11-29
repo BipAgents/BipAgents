@@ -26,10 +26,10 @@
       "es": "Nuevo mensaje en una conversación"
     },
     "notif.boite": {
-      "fr": "Nouveau message dans ta Boîte",
-      "en": "New message in your Inbox",
-      "de": "Neue Nachricht in deinem Eingang",
-      "es": "Nuevo mensaje en tu Buzón"
+      "fr": "Nouveau message",
+      "en": "New message",
+      "de": "Neue Nachricht",
+      "es": "Nuevo mensaje"
     },
     "notif.task": {
       "fr": "Du nouveau pour ta tâche de fond",
