@@ -49,9 +49,7 @@
     }
    },
    {
-    "task": {
-     "budget": "euros, optional: above the usual, said on the card"
-    }
+    "task": {}
    }
   ],
   "refusal": "Not done: missing <what> here; don't offer it. Nothing was made."

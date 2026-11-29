@@ -1,6 +1,6 @@
 //! Port of bridge/tests/test_jobs.py: background tasks run in their own conversation of a fake Hermes, stopped at
-//! their budget, paused, resumed, forgotten, proposed by an agent, followed again after a restart; mail scans listed
-//! with them; the routes.
+//! their hidden limit (1.2: over, never paused for more), stopped with their conversation, followed again after a
+//! restart; no route any more.
 
 mod common;
 
@@ -15,7 +15,6 @@ use axum::{Json, Router};
 use bipbridge::config::{parse_config, AgentConfig, Config, SharedConfig};
 use bipbridge::hermes::HermesClient;
 use bipbridge::jobs::{self, Jobs, TellJob};
-use bipbridge::mail_scan::{self, Scans};
 use bipbridge::runs::RunHub;
 use bipbridge::Dict;
 use common::{config_dict, spawn_fake, Urls};
@@ -163,6 +162,29 @@ fn id_of(job: &Dict) -> String {
     job["id"].as_str().unwrap().to_string()
 }
 
+/// A task started now, from no conversation (it reports to the agent's main one), under the place's hidden limit
+/// (`limited`).
+async fn create(board: &Arc<Jobs>, agent: &AgentConfig, title: &str, prompt: &str) -> anyhow::Result<Dict> {
+    board.create_from(agent, title, prompt, None, "asked", None).await
+}
+
+/// The task as the bridge keeps it, in its view's shape (no route shows it since 1.2).
+fn view(board: &Jobs, id: &str) -> Dict {
+    jobs::task_view(&jobs::load(&board.config.get(), id).expect("the task is kept"))
+}
+
+/// The place's hidden limit set so that a task here (a home install: `HOME_LIMIT_SCALE` times it) may take `euros`.
+fn limited(config: &mut Config, euros: f64) {
+    config.jobs.limit_eur = euros / jobs::limit_scale(false);
+}
+
+/// The tests' own cleanup of a task (`DELETE /v1/jobs/{id}` before 1.2): its file and its own browser gone; its
+/// watch ends with its file.
+async fn forget(config: &Config, agent: &AgentConfig, id: &str) {
+    let _ = std::fs::remove_file(std::path::Path::new(&config.data_dir()).join("jobs").join(format!("{id}.json")));
+    bipbridge::browsers::remove_task(config, &agent.name, id).await;
+}
+
 #[tokio::test]
 async fn a_task_runs_in_its_own_conversation_and_ends_with_its_report() {
     let dir = tempfile::tempdir().unwrap();
@@ -171,12 +193,12 @@ async fn a_task_runs_in_its_own_conversation_and_ends_with_its_report() {
     let told: Told = Default::default();
     let board = board(&config, Some(&told));
     let job = board
-        .create(&agent, "Écoles du quartier", "Compare les trois écoles près de chez nous.", 0.50, Some("research"))
+        .create_from(&agent, "Écoles du quartier", "Compare les trois écoles près de chez nous.", Some("research"), "asked", None)
         .await
         .unwrap();
     assert_eq!((job["state"].as_str(), job["session_id"].as_str()), (Some("running"), Some("s1")));
     board.wait(&id_of(&job)).await;
-    let done = board.view(&id_of(&job)).unwrap();
+    let done = view(&board, &id_of(&job));
     assert_eq!(done["state"], "done");
     assert!(done["report"].as_str().unwrap().starts_with("Rapport"));
     // The run's own usage at the end, not the counters' guess.
@@ -196,109 +218,74 @@ async fn a_task_runs_in_its_own_conversation_and_ends_with_its_report() {
     let input = common::without_now(posted[1]["input"].as_str().unwrap());
     assert!(input.starts_with("Écoles du quartier\n\nCompare"));
     assert!(input.ends_with(&format!("<!--bip:task-rules\n{}\n-->", jobs::INSTRUCTIONS)), "{input}");
-    assert_eq!(
-        told.lock().unwrap().clone(),
-        vec![(
-            "coach".into(),
-            Some("s1".into()),
-            "Tâche de fond terminée : Écoles du quartier".into(),
-            "Tâche de fond terminée".into()
-        )]
-    );
-    let listed = board.list(None);
+    // no push of a task's own (1.2): its result is the agent's message in its conversation (handback.rs), and this
+    // board has none to hand it back to
+    assert!(told.lock().unwrap().is_empty(), "{:?}", told.lock().unwrap());
+    let listed = jobs::tasks(&config);
     assert_eq!(listed[0]["id"], json!(id_of(&job)));
-    assert!(!listed[0].contains_key("base") && !listed[0].contains_key("run_id"));
+    assert!(!done.contains_key("base") && !done.contains_key("run_id"));
 }
 
+/// 1.2 (Alex 28/11): a hidden, hard limit; at it the task is over (« limit »), never paused for a « Continuer ».
 #[tokio::test]
-async fn a_task_stops_at_its_budget_and_goes_on_with_a_bigger_one() {
+async fn a_task_stops_at_its_hidden_limit_and_is_over() {
     let dir = tempfile::tempdir().unwrap();
     let (fake, url) = gateway(50, 60_000).await;
-    let (config, agent) = setup(dir.path(), &url);
+    let (mut config, agent) = setup(dir.path(), &url);
+    limited(&mut config, 0.05);
     let told: Told = Default::default();
     let board = board(&config, Some(&told));
-    let job = board.create(&agent, "Gros tri", "Range tout.", 0.05, None).await.unwrap();
+    let job = create(&board, &agent, "Gros tri", "Range tout.").await.unwrap();
     let id = id_of(&job);
     board.wait(&id).await;
-    let paused = board.view(&id).unwrap();
-    assert_eq!((paused["state"].as_str(), paused["reason"].as_str()), (Some("paused"), Some("budget")));
+    let over = view(&board, &id);
+    assert_eq!((over["state"].as_str(), over["reason"].as_str()), (Some("done"), Some("limit")));
     assert!(fake
         .lock()
         .unwrap()
         .requests
         .iter()
         .any(|(m, p, b)| m == "POST" && p == "/p/coach/v1/runs/r1/stop" && b.is_none()));
-    let before = paused["tokens"]["input"].as_i64().unwrap();
-    assert!(before >= 100_000 * 20 / 21); // counted from the conversation's counters
-    assert_eq!(told.lock().unwrap().last().unwrap().3, "Tâche de fond en pause");
-    // Resuming without more budget is refused; with more, the same conversation goes on.
-    assert!(board.resume(&id, None, None).await.unwrap_err().downcast_ref::<jobs::JobError>().is_some());
-    fake.lock().unwrap().rounds = 2;
-    board.resume(&id, Some(3.0), Some("Continue, et termine par ton rapport.")).await.unwrap();
-    board.wait(&id).await;
-    let done = board.view(&id).unwrap();
-    assert_eq!((done["state"].as_str(), done["runs"].as_i64()), (Some("done"), Some(2)));
-    assert_eq!(done["tokens"]["input"].as_i64().unwrap(), before + 100_000); // the second run's own usage added
-    let g = fake.lock().unwrap();
-    assert_eq!(words(&g.runs["r2"]["input"]), "Continue, et termine par ton rapport.");
-    assert_eq!(g.requests.iter().filter(|(m, p, _)| m == "POST" && p.ends_with("/api/sessions")).count(), 1);
+    assert!(over["tokens"]["input"].as_i64().unwrap() >= 100_000 * 20 / 21); // counted from the conversation's counters
+    assert!(told.lock().unwrap().is_empty(), "no « Tâche de fond en pause »");
+    // nothing to go on with: it is over
+    assert!(board.resume(&id).await.unwrap_err().downcast_ref::<jobs::JobError>().is_some());
+    assert_eq!(fake.lock().unwrap().runs.len(), 1);
 }
 
+/// The stop of the conversation a task came from stops it (`stop_launched`, threads/send.rs): over, nothing told.
 #[tokio::test]
-async fn the_person_pauses_resumes_and_forgets_a_task() {
+async fn the_stop_of_its_conversation_stops_a_task() {
     let dir = tempfile::tempdir().unwrap();
     let (fake, url) = gateway(1000, 10).await;
     let (config, agent) = setup(dir.path(), &url);
     let board = board(&config, None);
-    let job = board.create(&agent, "Long", "Fais-le.", 0.50, None).await.unwrap();
-    let id = id_of(&job);
-    // (several at once since 19/11: `several_tasks_of_one_agent_run_at_once`)
+    let mine = board.create_from(&agent, "Long", "Fais-le.", None, "asked", Some("api_c")).await.unwrap();
+    let other = board.create_from(&agent, "Ailleurs", "Fais-le aussi.", None, "asked", Some("api_d")).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    assert_eq!(board.pause(&id).await.unwrap()["state"], "stopping");
-    board.wait(&id).await;
-    let view = board.view(&id).unwrap();
-    assert_eq!((view["state"].as_str(), view["reason"].as_str()), (Some("paused"), Some("stopped")));
-    board.resume(&id, None, None).await.unwrap();
-    assert_eq!(words(&fake.lock().unwrap().runs["r2"]["input"]), jobs::CONTINUE);
-    board.forget(&id).await.unwrap();
-    assert!(jobs::load(&config, &id).is_none());
-    assert_eq!(fake.lock().unwrap().runs["r2"]["status"], "cancelled");
-}
-
-#[tokio::test]
-async fn an_agent_proposes_a_task_the_person_starts() {
-    let dir = tempfile::tempdir().unwrap();
-    let (fake, url) = gateway(1, 40_000).await;
-    let (config, agent) = setup(dir.path(), &url);
-    let told: Told = Default::default();
-    let board = board(&config, Some(&told));
-    let arguments: Dict = serde_json::from_value(
-        json!({"title": "Dossier location", "prompt": "Prépare le dossier.", "budget": "small"}),
-    )
-    .unwrap();
-    let result = jobs::propose_tool(Some(&board), &agent, &arguments).await.unwrap();
-    assert_eq!(result["isError"], false);
-    assert!(result["content"][0]["text"].as_str().unwrap().contains("Tâches de fond"));
-    assert!(result["content"][0]["text"].as_str().unwrap().contains("1,818,181 tokens"), "small: 5 × 0.20 € at home");
-    let proposed = board.list(None)[0].clone();
-    assert_eq!((proposed["state"].as_str(), proposed["proposed_by"].as_str()), (Some("proposed"), Some("agent")));
-    assert_eq!((proposed["budget_eur"].as_f64(), proposed["max_tokens"].as_i64()), (Some(1.0), Some(1_818_181)));
-    assert!(!fake.lock().unwrap().requests.iter().any(|(_, p, _)| p.ends_with("/v1/runs"))); // nothing spent before the go
-    let first = told.lock().unwrap()[0].clone();
-    assert_eq!((first.3.as_str(), first.1), ("Tâche de fond proposée", None));
-    let id = id_of(&proposed);
-    board.start(&id, Some(0.30)).await.unwrap();
-    board.wait(&id).await;
-    assert_eq!(board.view(&id).unwrap()["state"], "done");
+    assert_eq!(board.stop_launched(&agent, &["api_c".to_string()], false).await, 1);
+    board.wait(&id_of(&mine)).await;
+    let stopped = view(&board, &id_of(&mine));
+    assert_eq!((stopped["state"].as_str(), stopped["reason"].as_str()), (Some("done"), Some("stopped")));
+    assert_eq!(fake.lock().unwrap().runs["r1"]["status"], "cancelled");
+    assert_eq!(view(&board, &id_of(&other))["state"], "running", "another conversation's task goes on");
+    assert!(board.resume(&id_of(&mine)).await.is_err(), "nothing goes on behind a stop");
+    // the main conversation's stop takes what came from nowhere too
+    let nowhere = create(&board, &agent, "Sans conversation", "Fais-le.").await.unwrap();
+    assert_eq!(board.stop_launched(&agent, &["api_main".to_string()], true).await, 1);
+    board.wait(&id_of(&nowhere)).await;
+    assert_eq!(view(&board, &id_of(&nowhere))["reason"], "stopped");
+    forget(&config, &agent, &id_of(&other)).await;
 }
 
 #[tokio::test]
 async fn after_a_restart_a_finished_run_is_read_from_its_conversation() {
     let dir = tempfile::tempdir().unwrap();
     let (fake, url) = gateway(1000, 40_000).await;
-    let (config, agent) = setup(dir.path(), &url);
+    let (mut config, agent) = setup(dir.path(), &url);
+    limited(&mut config, 50.0);
     let first = board(&config, None);
-    let job = first.create(&agent, "Recherche", "Cherche.", 50.0, None).await.unwrap();
+    let job = create(&first, &agent, "Recherche", "Cherche.").await.unwrap();
     let id = id_of(&job);
     first.stop_followers(); // the bridge stops
     {
@@ -312,62 +299,22 @@ async fn after_a_restart_a_finished_run_is_read_from_its_conversation() {
     let again = board(&config, None);
     assert_eq!(again.clone().resume_following().await, 1);
     again.wait(&id).await;
-    let view = again.view(&id).unwrap();
-    assert_eq!((view["state"].as_str(), view["report"].as_str()), (Some("done"), Some("Voici le rapport.")));
+    let read = view(&again, &id);
+    assert_eq!((read["state"].as_str(), read["report"].as_str()), (Some("done"), Some("Voici le rapport.")));
 }
 
+/// 1.2: the tasks' routes are gone with their screens (the apps 1.0 and 1.1 must update).
 #[tokio::test]
-async fn mail_scans_are_listed_and_controlled_with_the_tasks() {
-    let dir = tempfile::tempdir().unwrap();
-    let (config, _) = setup(dir.path(), "http://127.0.0.1:9");
-    let scan: Dict = serde_json::from_value(json!({"agent": "coach", "account": "a1", "label": "Gmail", "state": "paused", "error": "budget",
-        "created": 1.0, "ranges": [], "tokens": {"input": 9000, "output": 900, "cached": 0},
-        "processed": 30, "pages": 0, "step": {"since": "2026-07-21", "until": "2026-10-21", "max_tokens": 10_000, "mails": 80, "processed": 30}}))
-    .unwrap();
-    mail_scan::save(&config, &scan).unwrap();
-    let scans = Arc::new(Scans::new(None, None, None));
-    let board = Jobs::new(
-        SharedConfig::new(config.clone()),
-        HermesClient::new(reqwest::Client::new()),
-        None,
-        None,
-        Some(scans),
-    );
-    let listed: Vec<Value> = board.list(None).into_iter().map(Value::Object).collect();
-    assert_eq!(
-        Value::Array(listed),
-        json!([{"id": "mail-scan:coach", "kind": "mail_scan", "agent": "coach", "title": "Gmail",
-                "state": "paused", "reason": "budget", "error": null, "created": 1.0, "finished": null,
-                "tokens": {"input": 9000, "output": 900, "cached": 0}, "max_tokens": 10_000,
-                "progress": {"done": 30, "total": 80}, "processed": 30, "pages": 0}])
-    );
-    // Forgotten from the jobs' list: its file goes.
-    board.forget("mail-scan:coach").await.unwrap();
-    assert!(mail_scan::load(&config, "coach").is_none());
-    let unknown = board.pause("mail-scan:coach").await.unwrap_err();
-    assert_eq!(unknown.to_string(), "unknown job");
-}
-
-#[tokio::test]
-async fn the_routes_need_the_bridge_key_and_list_the_jobs() {
+async fn the_tasks_routes_are_gone() {
     let dir = tempfile::tempdir().unwrap();
     let app = common::TestApp::new(common::config(dir.path(), &Urls::default()));
-    assert_eq!(app.get("/v1/jobs", &[]).await.status, 401);
     let (k, v) = common::auth();
-    let answer = app.get("/v1/jobs", &[(k, &v)]).await;
-    assert_eq!(answer.status, 200);
-    // a home install (the test's HOME has no place token): five times the offer's budgets (jobs.rs HOME_BUDGET_SCALE)
-    assert_eq!(
-        answer.json(),
-        json!({"jobs": [], "budgets_eur": {"small": 1.0, "medium": 2.5, "large": 7.5}, "budgets_tokens": {"small": 1_818_181, "medium": 4_545_454, "large": 13_636_363}})
-    );
-    // a place of the offer keeps its own: 0.20 / 0.50 / 1.50 €, cache reads at the input price
-    assert_eq!(
-        jobs::budgets_on(&common::config(dir.path(), &Urls::default()), true),
-        (json!({"small": 0.20, "medium": 0.50, "large": 1.50}), json!({"small": 363_636, "medium": 909_090, "large": 2_727_272}))
-    );
-    let missing = app.request("POST", "/v1/jobs/t000000000000/pause", &[(k, &v)], None).await;
-    assert_eq!((missing.status.as_u16(), missing.json()), (404, json!({"detail": "unknown job"})));
+    for (method, path) in [("GET", "/v1/jobs"), ("POST", "/v1/agents/wellness/jobs"), ("POST", "/v1/jobs/t000000000000/pause"),
+                           ("POST", "/v1/jobs/t000000000000/resume"), ("POST", "/v1/jobs/t000000000000/start"),
+                           ("POST", "/v1/jobs/t000000000000/seen"), ("DELETE", "/v1/jobs/t000000000000")] {
+        let answer = app.request(method, path, &[(k, &v)], None).await;
+        assert!([404, 405].contains(&answer.status.as_u16()), "{method} {path}: {}", answer.status);
+    }
 }
 
 fn with_handback(config: &Config, told: &Told) -> Arc<Jobs> {
@@ -406,7 +353,7 @@ async fn a_finished_task_is_handed_back_to_the_conversation_it_came_from() {
     let told: Told = Default::default();
     let board = with_handback(&config, &told);
     let job =
-        board.create_from(&agent, "Écoles", "Compare les écoles.", 0.50, None, "asked", Some("api_c")).await.unwrap();
+        board.create_from(&agent, "Écoles", "Compare les écoles.", None, "asked", Some("api_c")).await.unwrap();
     let id = id_of(&job);
     assert_eq!(job["from_session"], "api_c");
     board.wait(&id).await;
@@ -451,7 +398,7 @@ MEDIA:/bipagents/pages/coach/tables-etoilees.html"
     let told: Told = Default::default();
     let board = with_handback(&config, &told);
     let job = board
-        .create_from(&agent, "Vérifier les tables", "Vérifie.", 0.50, None, "asked", Some("api_c"))
+        .create_from(&agent, "Vérifier les tables", "Vérifie.", None, "asked", Some("api_c"))
         .await
         .unwrap();
     let id = id_of(&job);
@@ -472,20 +419,51 @@ MEDIA:/bipagents/pages/coach/tables-etoilees.html"
 async fn a_task_ending_at_its_budget_is_still_handed_back_by_the_agent() {
     let dir = tempfile::tempdir().unwrap();
     let (fake, url) = gateway(3, 40_000).await;
-    let (config, agent) = setup(dir.path(), &url);
+    let (mut config, agent) = setup(dir.path(), &url);
+    limited(&mut config, 0.0605);
     let told: Told = Default::default();
     let board = with_handback(&config, &told);
-    let job = board.create_from(&agent, "Écoles", "Compare.", 0.0605, None, "asked", Some("api_c")).await.unwrap();
+    let job = board.create_from(&agent, "Écoles", "Compare.", None, "asked", Some("api_c")).await.unwrap();
     let id = id_of(&job);
     board.wait(&id).await;
     assert_eq!(posted_runs(&fake).len(), 2, "the agent's turn, past the budget");
     let done = jobs::load(&config, &id).unwrap();
     assert_eq!((done["state"].as_str(), done["handed_back"]["by_agent"].as_bool()), (Some("done"), Some(true)));
     assert_eq!(done["handed_back"]["why"], Value::Null);
-    // without a conversation to go back to: the push as before
-    let other = board.create(&agent, "Autre", "Encore.", 0.50, None).await.unwrap();
+    // without a conversation to go back to: its agent's main one (none here, no threads: nothing told, never a
+    // task's push of its own)
+    let other = create(&board, &agent, "Autre", "Encore.").await.unwrap();
     board.wait(&id_of(&other)).await;
-    assert_eq!(told.lock().unwrap().len(), 1);
+    assert!(told.lock().unwrap().is_empty());
+}
+
+/// 1.2 (Alex 28/11): « à la limite, l'agent s'arrête et dit en une ligne ce qu'il a trouvé »: its turn in the
+/// conversation that asked, told what it found so far and to write ONE line; no report page.
+#[tokio::test]
+async fn a_task_over_at_its_limit_says_in_one_line_what_it_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (fake, url) = gateway(50, 60_000).await;
+    fake.lock().unwrap().output = "J'ai trouvé deux mutuelles : Alan et MGEN.".into();
+    let (mut config, agent) = setup(dir.path(), &url);
+    limited(&mut config, 0.05);
+    let told: Told = Default::default();
+    let board = with_handback(&config, &told);
+    let job = board.create_from(&agent, "Mutuelles", "Compare dix mutuelles.", None, "asked", Some("api_c")).await.unwrap();
+    let id = id_of(&job);
+    board.wait(&id).await;
+    let runs = posted_runs(&fake);
+    assert_eq!(runs.len(), 2, "the task, then the agent's one line");
+    assert_eq!(runs[1]["session_id"], "api_c");
+    let note = common::without_now(runs[1]["input"].as_str().unwrap());
+    assert!(note.starts_with("<!--bip:task-limit\nYour background work « Mutuelles » stopped before its end: it reached \
+the most it may spend."), "{note}");
+    assert!(note.contains("Write ONE line to your person now") && note.contains("no amount"), "{note}");
+    assert!(!note.contains('€') || note.contains("no amount"), "never an amount but the rule's word: {note}");
+    let done = jobs::load(&config, &id).unwrap();
+    assert_eq!((done["state"].as_str(), done["reason"].as_str()), (Some("done"), Some("limit")));
+    assert_eq!(done["handed_back"]["by_agent"], true);
+    assert!(!dir.path().join(format!("data/agent-pages/coach/rapport-{id}.html")).exists(), "no report page");
+    assert!(told.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -500,16 +478,16 @@ async fn the_month_s_credit_used_stops_a_task_after_its_step_refuses_new_ones_an
     jobs.poll = 0.01;
     jobs.credit_file = Some(credit.clone());
     let board = Arc::new(jobs);
-    let job = board.create(&agent, "Long", "Fais-le.", 0.50, None).await.unwrap();
+    let job = create(&board, &agent, "Long", "Fais-le.").await.unwrap();
     let id = id_of(&job);
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     std::fs::write(&credit, json!({"state": "full", "resumes": 4.0e9}).to_string()).unwrap();
     board.wait(&id).await;
-    let view = board.view(&id).unwrap();
-    assert_eq!((view["state"].as_str(), view["reason"].as_str()), (Some("paused"), Some("credit")));
+    let paused = view(&board, &id);
+    assert_eq!((paused["state"].as_str(), paused["reason"].as_str()), (Some("paused"), Some("credit")));
     assert_eq!(fake.lock().unwrap().runs["r1"]["status"], "cancelled");
     // no new task meanwhile, said plainly
-    let refused = board.create(&agent, "Autre", "Encore.", 0.50, None).await.unwrap_err();
+    let refused = create(&board, &agent, "Autre", "Encore.").await.unwrap_err();
     assert!(refused.to_string().contains("credit is used up"), "{refused}");
     // a stale file (its new month come) pauses nothing; the credit back: the task goes on by itself
     std::fs::write(&credit, json!({"state": "full", "resumes": 1.0}).to_string()).unwrap();
@@ -517,8 +495,8 @@ async fn the_month_s_credit_used_stops_a_task_after_its_step_refuses_new_ones_an
     std::fs::write(&credit, json!({"state": "ok"}).to_string()).unwrap();
     board.resume_after_credit(&config).await;
     assert_eq!(words(&fake.lock().unwrap().runs["r2"]["input"]), jobs::CONTINUE);
-    assert_eq!(board.view(&id).unwrap()["state"], "running");
-    board.forget(&id).await.unwrap();
+    assert_eq!(view(&board, &id)["state"], "running");
+    forget(&config, &agent, &id).await;
 }
 
 /// 2026-10-31, Alex's home install: a task spent about twice its budget (« 0,071 € dépensés · au plus 0,037 € »).
@@ -544,17 +522,18 @@ async fn a_task_is_stopped_on_its_real_tokens_before_a_call_past_its_budget() {
         usage(3, 40_000, 95_000, 900),
         step("c.md"),
     ];
-    let (config, agent) = setup(dir.path(), &url);
+    let (mut config, agent) = setup(dir.path(), &url);
+    limited(&mut config, 0.05);
     let hub = Arc::new(RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None));
     let mut board =
         Jobs::new(SharedConfig::new(config.clone()), HermesClient::new(reqwest::Client::new()), Some(hub), None, None);
     board.poll = 0.05;
     let board = Arc::new(board);
-    let job = board.create(&agent, "Analyse interview", "Résume l'interview.", 0.05, None).await.unwrap();
+    let job = create(&board, &agent, "Analyse interview", "Résume l'interview.").await.unwrap();
     let id = id_of(&job);
     tokio::time::timeout(std::time::Duration::from_secs(20), board.wait(&id)).await.expect("the task stopped");
-    let paused = board.view(&id).unwrap();
-    assert_eq!((paused["state"].as_str(), paused["reason"].as_str()), (Some("paused"), Some("budget")), "{paused:?}");
+    let paused = view(&board, &id);
+    assert_eq!((paused["state"].as_str(), paused["reason"].as_str()), (Some("done"), Some("limit")), "{paused:?}");
     // after its 2nd call (55.6k, the next reading 35k at least) it goes on; after its 3rd (95.9k, the next 40k) a 4th
     // would pass 100k: stopped as it asks for tools, within its budget
     // at home (the test's HOME) its screens count a cache read a tenth of a fresh token; an offer place shows Hermes' own
@@ -574,11 +553,12 @@ async fn a_task_is_stopped_on_its_real_tokens_before_a_call_past_its_budget() {
 async fn without_real_tokens_a_run_is_counted_at_its_end() {
     let dir = tempfile::tempdir().unwrap();
     let (fake, url) = gateway(4, 0).await;
-    let (config, agent) = setup(dir.path(), &url);
+    let (mut config, agent) = setup(dir.path(), &url);
+    limited(&mut config, 0.025);
     let board = board(&config, None);
-    let job = board.create(&agent, "Analyse interview", "Résume l'interview.", 0.025, None).await.unwrap();
+    let job = create(&board, &agent, "Analyse interview", "Résume l'interview.").await.unwrap();
     board.wait(&id_of(&job)).await;
-    let done = board.view(&id_of(&job)).unwrap();
+    let done = view(&board, &id_of(&job));
     assert_eq!(done["state"], "done");
     assert_eq!(jobs::spent(&done), 105_000, "its usage at the end, twice its budget");
     assert!(!fake.lock().unwrap().requests.iter().any(|(_, p, _)| p.ends_with("/stop")));
@@ -612,7 +592,7 @@ async fn every_background_turn_keeps_the_conversations_system_prompt() {
     }
     // the same request a background task sends through its board
     let board = board(&config, None);
-    let job = board.create(&agent, "Écoles", "Compare.", 0.50, None).await.unwrap();
+    let job = create(&board, &agent, "Écoles", "Compare.").await.unwrap();
     board.wait(&id_of(&job)).await;
     let task = posted_runs(&fake).pop().unwrap();
     assert!(task.get("instructions").is_none(), "{task}");
@@ -639,6 +619,7 @@ async fn a_task_counts_its_euros_as_the_month_s_credit_does_cache_reads_included
         step("b.md"),
     ];
     let (mut config, agent) = setup(dir.path(), &url);
+    limited(&mut config, 0.015);
     // GLM-5.3 Flash at EUrouter, as the guichet lists it: 0.10 € fresh, 0.02 € from the cache, 0.35 € out
     (config.jobs.price_in, config.jobs.price_cached, config.jobs.price_out) = (0.10, 0.02, 0.35);
     let hub = Arc::new(RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None));
@@ -646,13 +627,13 @@ async fn a_task_counts_its_euros_as_the_month_s_credit_does_cache_reads_included
         Jobs::new(SharedConfig::new(config.clone()), HermesClient::new(reqwest::Client::new()), Some(hub), None, None);
     board.poll = 0.05;
     let board = Arc::new(board);
-    let job = board.create(&agent, "Connecteur", "Installe le connecteur.", 0.015, None).await.unwrap();
+    let job = create(&board, &agent, "Connecteur", "Installe le connecteur.").await.unwrap();
     let id = id_of(&job);
     tokio::time::timeout(std::time::Duration::from_secs(20), board.wait(&id)).await.expect("the task stopped");
-    let paused = board.view(&id).unwrap();
+    let paused = view(&board, &id);
     // its first call (95k read, 90k of it from the cache) cost 0.0026 €: the old count said 0.048 €, three times
     // this budget, and stopped it there; it went on to its second call (0.0107 €), whose next one would pass 0.015 €
-    assert_eq!((paused["state"].as_str(), paused["reason"].as_str()), (Some("paused"), Some("budget")), "{paused:?}");
+    assert_eq!((paused["state"].as_str(), paused["reason"].as_str()), (Some("done"), Some("limit")), "{paused:?}");
     // a place of the offer shows Hermes' own counts; the test's HOME is a home install, whose screens weigh the cache
     // reads at their price (0.02 / 0.10), its euros the same
     let raw = jobs::load(&config, &id).unwrap();
@@ -660,28 +641,8 @@ async fn a_task_counts_its_euros_as_the_month_s_credit_does_cache_reads_included
     assert_eq!(paused["tokens"], json!({"input": 96_000, "output": 3_000, "cached": 76_000, "cache_reads": 380_000}));
     let bill = (20_000.0 * 0.10 + 380_000.0 * 0.02 + 3_000.0 * 0.35) / 1e6;
     assert!((paused["eur"].as_f64().unwrap() - bill).abs() < 1e-6, "{} vs {bill}", paused["eur"]);
-    assert_eq!(paused["budget_eur"], json!(0.015));
+    assert!((paused["budget_eur"].as_f64().unwrap() - 0.015).abs() < 1e-12, "{}", paused["budget_eur"]);
     assert!(!paused.contains_key("prices"), "its prices stay the bridge's");
-    // « Continuer (+0,20 €) »: its new total, at once
-    fake.lock().unwrap().events = vec![];
-    fake.lock().unwrap().rounds = 2;
-    let resumed = board.resume(&id, Some(0.215), None).await.unwrap();
-    assert_eq!((resumed["state"].as_str(), resumed["budget_eur"].as_f64()), (Some("running"), Some(0.215)));
-    board.wait(&id).await;
-    assert_eq!(board.view(&id).unwrap()["state"], "done");
-}
-
-type Hinted = Arc<Mutex<Vec<(String, String, String)>>>;
-
-fn hinted(board: Arc<Jobs>, hints: &Hinted) -> Arc<Jobs> {
-    let mut jobs = Arc::try_unwrap(board).ok().unwrap();
-    let hints = hints.clone();
-    let hint: jobs::HintJob = Arc::new(move |agent, job, why| {
-        hints.lock().unwrap().push((agent, job, why));
-        Box::pin(async {})
-    });
-    jobs.hint = Some(hint);
-    Arc::new(jobs)
 }
 
 /// Sub-tasks (Alex 19/11; five since 24/11): one agent runs up to five tasks at once (the install's five too), the
@@ -694,53 +655,16 @@ async fn several_tasks_of_one_agent_run_at_once() {
     let board = board(&config, None);
     let mut ids = Vec::new();
     for title in ["Mails", "Assurances", "Vacances", "Impôts", "Garage"] {
-        let job = board.create(&agent, title, "Fais-le en entier.", 0.50, None).await.unwrap();
+        let job = create(&board, &agent, title, "Fais-le en entier.").await.unwrap();
         assert_eq!(job["state"], "running", "{title}");
         ids.push(id_of(&job));
     }
-    let sixth = board.create(&agent, "Encore", "Encore une.", 0.50, None).await.unwrap_err();
+    let sixth = create(&board, &agent, "Encore", "Encore une.").await.unwrap_err();
     assert!(sixth.to_string().contains("five background tasks"), "{sixth}");
     assert_eq!((jobs::AGENT_RUNNING_MAX, jobs::RUNNING_MAX), (5, 5));
     for id in ids {
-        board.forget(&id).await.unwrap();
+        forget(&config, &agent, &id).await;
     }
-}
-
-/// The apps are told (a silent « jobs » hint, no polling) when a task starts, ends and is seen; a finished task stays
-/// « not seen » for every device until one of them opened its result, and the home's list (`/v1/status`) says so.
-#[tokio::test]
-async fn a_finished_task_waits_to_be_seen_and_the_apps_are_hinted() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_fake, url) = gateway(3, 40_000).await;
-    let (config, agent) = setup(dir.path(), &url);
-    let hints: Hinted = Default::default();
-    let board = hinted(board(&config, None), &hints);
-    let job = board.create(&agent, "Plan 10 km", "Prépare mon plan pour un 10 km.", 0.50, None).await.unwrap();
-    let id = id_of(&job);
-    let home = jobs::home_jobs(&config);
-    assert_eq!((home.len(), home[0]["state"].as_str()), (1, Some("running")));
-    board.wait(&id).await;
-    let done = board.view(&id).unwrap();
-    assert_eq!((done["state"].as_str(), done["seen"].as_bool()), (Some("done"), Some(false)));
-    let home = jobs::home_jobs(&config);
-    assert_eq!((home.len(), home[0]["id"].as_str(), home[0]["seen"].as_bool()), (1, Some(id.as_str()), Some(false)));
-    assert!(!home[0].contains_key("report") && !home[0].contains_key("prompt"), "the home's list stays small");
-    board.seen(&id).await.unwrap();
-    assert_eq!(board.view(&id).unwrap()["seen"], true);
-    assert!(jobs::home_jobs(&config).is_empty());
-    let whys: Vec<String> = hints.lock().unwrap().iter().filter(|(a, j, _)| a == "coach" && *j == id).map(|h| h.2.clone()).collect();
-    assert_eq!(whys, vec!["started", "ended", "seen"]);
-    // unseen for more than a week (an app that never says « seen »): not « new » any more
-    let mut stale = jobs::load(&config, &id).unwrap();
-    stale.insert("seen".into(), json!(false));
-    stale.insert("finished".into(), json!(bipbridge::py::time_time() - 8.0 * 86_400.0));
-    jobs::save(&config, &stale).unwrap();
-    assert!(jobs::home_jobs(&config).is_empty(), "a week-old unseen task");
-    // a task finished before 19/11 (no `seen`) is not « new » on the home
-    let mut old = jobs::load(&config, &id).unwrap();
-    old.remove("seen");
-    jobs::save(&config, &old).unwrap();
-    assert!(jobs::home_jobs(&config).is_empty());
 }
 
 /// Review 1 (subtasks-redesign): the per-agent cap holds when the starts come at once (a model's parallel `start_task`
@@ -754,13 +678,13 @@ async fn starts_at_once_never_pass_the_agent_s_cap() {
     let board = board(&config, None);
     let starts = (0..jobs::AGENT_RUNNING_MAX + 2).map(|n| {
         let (board, agent) = (board.clone(), agent.clone());
-        async move { board.create(&agent, &format!("Tâche {n}"), "Fais-le en entier.", 0.50, None).await }
+        async move { create(&board, &agent, &format!("Tâche {n}"), "Fais-le en entier.").await }
     });
     let outcomes = futures::future::join_all(starts).await;
     let running: Vec<String> = outcomes.iter().filter_map(|o| o.as_ref().ok()).map(id_of).collect();
     let on_disk = jobs::tasks(&config).into_iter().filter(|j| j["state"] == "running").count();
     for id in &running {
-        board.forget(id).await.unwrap();
+        forget(&config, &agent, id).await;
     }
     assert!(running.len() <= jobs::AGENT_RUNNING_MAX, "{} tasks of one agent started at once", running.len());
     assert!(on_disk <= jobs::AGENT_RUNNING_MAX, "{on_disk} running on disk");
@@ -785,7 +709,7 @@ async fn a_task_of_an_agent_with_a_browser_gets_a_browser_of_its_own() {
     std::fs::write(place.join("ports.json"), r#"{"cdp": 19600, "vnc": 19601}"#).unwrap();
     std::fs::write(place.join("mcp.json"), r#"{"server": ["/usr/bin/podman", "exec", "-i", "bipagents-browser-coach", "/opt/stealth/mcp.sh"]}"#).unwrap();
     let board = board(&config, None);
-    let job = board.create(&agent, "Comparer", "Compare trois offres sur leurs sites.", 0.50, None).await.unwrap();
+    let job = create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites.").await.unwrap();
     let id = id_of(&job);
     let own = bipbridge::browsers::task_browser("coach", &id);
     // its agent read back from its name (the egress proxy's policy gives it the agent's rules, send_guard.rs)
@@ -831,7 +755,7 @@ async fn a_tasks_payment_is_handed_over_to_the_agents_main_conversation() {
     let (config, agent) = setup(dir.path(), &url);
     let told: Told = Default::default();
     let board = with_handback(&config, &told);
-    let job = board.create(&agent, "Courses de la semaine", "Remplis le panier Leclerc Drive.", 0.50, None).await.unwrap();
+    let job = create(&board, &agent, "Courses de la semaine", "Remplis le panier Leclerc Drive.").await.unwrap();
     let id = id_of(&job);
     let ask = jobs::Ask { kind: jobs::AskKind::Pay, what: "le panier de la semaine, 38,40 €".into(),
                           site: "leclercdrive.fr".into(), why: "payer la commande avant 18 h".into() };
@@ -844,7 +768,7 @@ async fn a_tasks_payment_is_handed_over_to_the_agents_main_conversation() {
         assert!(input.contains(part), "{part} missing: {input}");
     }
     assert!(input.contains("approval"), "the person's usual approval: {input}");
-    board.forget(&id).await.unwrap();
+    forget(&config, &agent, &id).await;
 }
 
 /// Alex 26/11 (his offer place, a VPS of 8 GB for three places, ≈ 4.4 GB free): « Scan prix Mac mini — Black Friday »
@@ -853,7 +777,7 @@ async fn a_tasks_payment_is_handed_over_to_the_agents_main_conversation() {
 /// first task browser; 1 GB more for each one set up and not started yet), and a resume only checked the same again.
 /// Alex's rule (21/10): no blocking for capacity. Now, memory short for a browser of its own, the task starts at once in
 /// its agent's browser; a second task while that one is taken gets its own anyway; it waits only under
-/// `[jobs] browser_floor_mb` (512 MB) — and the person's « Reprendre » starts it there too, in its agent's browser.
+/// `[jobs] browser_floor_mb` (512 MB).
 #[tokio::test]
 async fn short_of_memory_a_browsing_task_shares_its_agents_browser_and_waits_only_under_the_floor() {
     let dir = tempfile::tempdir().unwrap();
@@ -872,41 +796,38 @@ async fn short_of_memory_a_browsing_task_shares_its_agents_browser_and_waits_onl
     let board = Arc::new(jobs);
     let own = |id: &str| bipbridge::browsers::folder(&config, &bipbridge::browsers::task_browser("coach", id)).is_dir();
     // 1.7 GB free, under the 2 GB a first browser of its own asks: it goes at once, in its agent's browser
-    let first = board.create(&agent, "Comparer", "Compare trois offres sur leurs sites.", 0.50, None).await.unwrap();
+    let first = create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites.").await.unwrap();
     assert_eq!((first["state"].as_str(), first["browser"].as_str()), (Some("running"), Some("agent")), "{first:?}");
     assert!(!own(&id_of(&first)), "no second browser for the same agent");
     assert!(words(&posted_runs(&fake)[0]["input"]).starts_with("Comparer\n\nCompare trois offres"), "its own words");
     assert!(posted_runs(&fake)[0].get("model_options").and_then(|o| o.get("closed_tools")).is_none(),
         "its agent's browser: Hermes' own browser tools stay open");
     // a second task while the agent's browser is taken: one of its own anyway, over the floor
-    let second = board.create(&agent, "Réserver", "Trouve un créneau chez le dentiste.", 0.50, None).await.unwrap();
+    let second = create(&board, &agent, "Réserver", "Trouve un créneau chez le dentiste.").await.unwrap();
     assert_eq!((second["state"].as_str(), second["browser"].as_str()), (Some("running"), None), "{second:?}");
     assert!(own(&id_of(&second)));
     // under the floor (300 MB): a third waits, plainly, and goes by itself once over it
     *free.lock().unwrap() = Some(300);
-    let third = board.create(&agent, "Trier", "Trie les factures du mois sur le site.", 0.50, None).await.unwrap();
+    let third = create(&board, &agent, "Trier", "Trie les factures du mois sur le site.").await.unwrap();
     let id = id_of(&third);
     assert_eq!((third["state"].as_str(), third["reason"].as_str()), (Some("paused"), Some("memory")), "{third:?}");
     assert_eq!((third["memory_free_mb"].as_u64(), third["memory_floor_mb"].as_u64()), (Some(300), Some(512)));
     assert_eq!(board.resume_after_memory().await, 0, "still under the floor: it keeps waiting");
-    // the person's « Reprendre » under the floor: started at its best, in its agent's browser
-    let resumed = board.resume_with(&id, None, None, None).await.unwrap();
-    assert_eq!((resumed["state"].as_str(), resumed["browser"].as_str()), (Some("running"), Some("agent")), "{resumed:?}");
-    assert!(resumed["memory_free_mb"].is_null() && !own(&id));
+    assert!(!own(&id));
     for job in [&first, &second, &third] {
-        board.forget(&id_of(job)).await.unwrap();
+        forget(&config, &agent, &id_of(job)).await;
     }
     // over the floor, the bridge's own minute starts a waiting one; with room, a browser of its own as before
     *free.lock().unwrap() = Some(300);
-    let waiting = id_of(&board.create(&agent, "Comparer", "Compare trois offres.", 0.50, None).await.unwrap());
+    let waiting = id_of(&create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap());
     *free.lock().unwrap() = Some(600);
     assert_eq!(board.resume_after_memory().await, 1);
-    assert_eq!(board.view(&waiting).unwrap()["browser"], "agent");
-    board.forget(&waiting).await.unwrap();
+    assert_eq!(jobs::load(&config, &waiting).unwrap()["browser"], "agent");
+    forget(&config, &agent, &waiting).await;
     *free.lock().unwrap() = Some(4096);
-    let roomy = board.create(&agent, "Comparer", "Compare trois offres.", 0.50, None).await.unwrap();
+    let roomy = create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap();
     assert!(roomy["browser"].is_null() && own(&id_of(&roomy)), "{roomy:?}");
-    board.forget(&id_of(&roomy)).await.unwrap();
+    forget(&config, &agent, &id_of(&roomy)).await;
 }
 
 // -- Review 2 (subtasks-redesign, 20/11, head 347bdad19): one browser per task ------------------------------------------
@@ -941,7 +862,7 @@ async fn a_persons_yes_to_a_tasks_sending_reaches_the_tasks_own_browser() {
     let (mut config, agent) = setup(dir.path(), &url);
     agent_browser(&mut config, dir.path(), 16);
     let board = board(&config, None);
-    let job = board.create(&agent, "Écrire au service client", "Envoie ma réclamation.", 0.50, None).await.unwrap();
+    let job = create(&board, &agent, "Écrire au service client", "Envoie ma réclamation.").await.unwrap();
     let id = id_of(&job);
     let own = bipbridge::browsers::folder(&config, &bipbridge::browsers::task_browser("coach", &id));
     assert!(own.join("mcp.json").is_file(), "no browser of its own");
@@ -952,7 +873,7 @@ async fn a_persons_yes_to_a_tasks_sending_reaches_the_tasks_own_browser() {
     let proxy = bipbridge::browser_mcp::Proxy::new(settings, Box::new(std::io::sink()));
     let now = bipbridge::py::time_time();
     let allowed = bipbridge::browser_mcp::send_allowed(&proxy.send_sites_path, "contact.example", &Default::default(), now, Some("s1"));
-    board.forget(&id).await.unwrap();
+    forget(&config, &agent, &id).await;
     assert_eq!(allowed, Some(None), "the task's own browser still refuses after the « Oui » ({})", proxy.send_sites_path.display());
 }
 
@@ -968,7 +889,7 @@ async fn a_tasks_download_can_be_given_while_the_task_runs() {
     let (mut config, agent) = setup(dir.path(), &url);
     agent_browser(&mut config, dir.path(), 16);
     let board = board(&config, None);
-    let job = board.create(&agent, "Facture EDF", "Télécharge ma dernière facture et donne-la moi.", 0.50, None).await.unwrap();
+    let job = create(&board, &agent, "Facture EDF", "Télécharge ma dernière facture et donne-la moi.").await.unwrap();
     let id = id_of(&job);
     let downloads = bipbridge::browsers::downloads_dir(&config, &bipbridge::browsers::task_browser("coach", &id));
     std::fs::create_dir_all(&downloads).unwrap();
@@ -976,7 +897,7 @@ async fn a_tasks_download_can_be_given_while_the_task_runs() {
     let given = bipbridge::runs::CALL_SESSION.sync_scope(Some("s1".into()), || {
         bipbridge::sent_files::capture(&config, &agent, "/telechargements/facture-2026-11.pdf")
     });
-    board.forget(&id).await.unwrap();
+    forget(&config, &agent, &id).await;
     assert!(given.is_ok(), "the task's own download, given by the task: {given:?}");
 }
 
@@ -1021,7 +942,7 @@ async fn a_deleted_agents_task_leaves_no_copy_of_its_logins() {
     let mut jobs = Jobs::new(shared.clone(), HermesClient::new(reqwest::Client::new()), None, None, None);
     jobs.poll = 0.01;
     let board = Arc::new(jobs);
-    let job = board.create(&agent, "Comparer", "Compare trois offres.", 0.50, None).await.unwrap();
+    let job = create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap();
     let id = id_of(&job);
     let own = bipbridge::browsers::folder(&config, &bipbridge::browsers::task_browser("coach", &id));
     assert!(own.join("profile/Default/Cookies").is_file());
@@ -1073,14 +994,14 @@ async fn a_places_first_task_browser_needs_only_the_servers_room_and_the_second_
     let mut jobs = Arc::try_unwrap(board(&config, None)).ok().unwrap();
     jobs.memory = Arc::new(|| Some(8000));
     let board = Arc::new(jobs);
-    let first = board.create(&agent, "Comparer", "Compare trois offres sur leurs sites.", 0.50, None).await.unwrap();
+    let first = create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites.").await.unwrap();
     assert_eq!(first["state"], "running", "{first:?}");
     let own = bipbridge::browsers::folder(&config, &bipbridge::browsers::task_browser("coach", &id_of(&first)));
     assert!(own.join("mcp.json").is_file(), "no browser of its own");
     assert_eq!(task_gate(&config, "coach", &six, now), Some("busy"), "the second: the place's ceiling counts");
     assert_eq!(task_gate(&config, "coach", &four, now), Some("busy"), "0.6 GB left under a 1.6 GB ceiling");
     assert_eq!(task_gate(&config, "coach", &room(4096, 1000), now), None, "room in the place: it goes");
-    board.forget(&id_of(&first)).await.unwrap();
+    forget(&config, &agent, &id_of(&first)).await;
     assert_eq!(task_gate(&config, "coach", &six, now), None, "the first gone: the next one is the first again");
 }
 
@@ -1101,8 +1022,8 @@ async fn two_browsing_tasks_started_at_once_never_both_pass_the_servers_check() 
     jobs.memory = Arc::new(|| Some(2500));
     let board = Arc::new(jobs);
     let (a, b) = tokio::join!(
-        board.create(&agent, "Comparer", "Compare trois offres sur leurs sites.", 0.50, None),
-        board.create(&agent, "Réserver", "Trouve un créneau chez le dentiste.", 0.50, None),
+        create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites."),
+        create(&board, &agent, "Réserver", "Trouve un créneau chez le dentiste."),
     );
     let (a, b) = (a.unwrap(), b.unwrap());
     let mut states = vec![
@@ -1116,11 +1037,11 @@ async fn two_browsing_tasks_started_at_once_never_both_pass_the_servers_check() 
     assert_eq!(browsers, [None, Some("agent")], "one browser of its own, the other its agent's");
     // one alone with that much free: it goes
     for job in [&a, &b] {
-        board.forget(&id_of(job)).await.unwrap();
+        forget(&config, &agent, &id_of(job)).await;
     }
-    let alone = board.create(&agent, "Comparer", "Compare trois offres.", 0.50, None).await.unwrap();
+    let alone = create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap();
     assert_eq!(alone["state"], "running", "{alone:?}");
-    board.forget(&id_of(&alone)).await.unwrap();
+    forget(&config, &agent, &id_of(&alone)).await;
 }
 
 /// Finitions 1.1, point 5 (review subtasks-five A1): the place's FIRST task browser needs twice `browser_free_mb` of
@@ -1140,13 +1061,13 @@ async fn f5_a_places_first_task_browser_needs_twice_the_free_memory() {
     let probe = free.clone();
     jobs.memory = Arc::new(move || *probe.lock().unwrap());
     let board = Arc::new(jobs);
-    let job = board.create(&agent, "Comparer", "Compare trois offres sur leurs sites.", 0.50, None).await.unwrap();
+    let job = create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites.").await.unwrap();
     assert_eq!((job["state"].as_str(), job["browser"].as_str()), (Some("running"), Some("agent")), "1.7 GB: {job:?}");
-    board.forget(&id_of(&job)).await.unwrap();
+    forget(&config, &agent, &id_of(&job)).await;
     *free.lock().unwrap() = Some(2048);
-    let job = board.create(&agent, "Comparer", "Compare trois offres sur leurs sites.", 0.50, None).await.unwrap();
+    let job = create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites.").await.unwrap();
     assert_eq!((job["state"].as_str(), job["browser"].as_str()), (Some("running"), None), "2 GB free: its own: {job:?}");
-    board.forget(&id_of(&job)).await.unwrap();
+    forget(&config, &agent, &id_of(&job)).await;
 }
 
 /// 24/11, « une tâche ne doit jamais attendre sans fin » (Alex): a task waiting for room (« memory », « space ») is
@@ -1163,7 +1084,7 @@ async fn a_task_waiting_long_for_room_is_told_to_the_person_once() {
     let mut jobs = Arc::try_unwrap(board(&config, Some(&told))).ok().unwrap();
     jobs.memory = Arc::new(|| Some(300)); // under `browser_floor_mb`: the only memory a task waits for (26/11)
     let board = Arc::new(jobs);
-    let job = board.create(&agent, "Comparer", "Compare trois offres sur leurs sites.", 0.50, None).await.unwrap();
+    let job = create(&board, &agent, "Comparer", "Compare trois offres sur leurs sites.").await.unwrap();
     let id = id_of(&job);
     assert_eq!(job["reason"], "memory");
     let told_after = std::hint::black_box(jobs::WAIT_TOLD_AFTER);
@@ -1177,12 +1098,14 @@ async fn a_task_waiting_long_for_room_is_told_to_the_person_once() {
     assert_eq!(board.tell_long_waits().await, 1);
     let said = told.lock().unwrap().clone();
     assert_eq!(said.len(), 1);
-    let (who, _session, line, body) = &said[0];
-    assert_eq!((who.as_str(), body.as_str()), ("coach", "Tâche de fond en attente"));
-    assert!(line.starts_with("Tâche de fond en attente : Comparer\n"), "{line}");
-    assert!(line.ends_with(
-        "\nTrop de choses tournent en ce moment : elle partira toute seule dès qu'il y aura de la place. Tu peux aussi l'annuler."
-    ), "{line}");
+    // the agent's word in the conversation that asked (1.2: no task's push of its own; here, a board without an
+    // outbox, its `tell`)
+    let (who, session, line, _) = &said[0];
+    assert_eq!((who.as_str(), session.as_deref()), ("coach", None));
+    assert_eq!(
+        line,
+        "Je n'ai pas encore pu commencer « Comparer » : trop de choses tournent en ce moment. Ça partira tout seul dès qu'il y aura de la place."
+    );
     for word in ["mémoire", "RAM", "Mo", "navigateur", "serveur"] {
         assert!(!line.contains(word), "plain words only: {line}");
     }
@@ -1197,7 +1120,7 @@ async fn a_task_waiting_long_for_room_is_told_to_the_person_once() {
     assert_eq!(board.tell_long_waits().await, 0);
     assert!(jobs::load(&config, &id).unwrap()["waiting_since"].as_f64().is_some());
     assert_eq!(told.lock().unwrap().len(), 1);
-    board.forget(&id).await.unwrap();
+    forget(&config, &agent, &id).await;
 }
 
 /// Review 2: the bridge's MCP servers run each call in a spawned task (card_pay.rs `serve_call`: `let mut work =
@@ -1263,23 +1186,23 @@ async fn review3_a_waiting_task_that_cant_start_never_holds_the_others_back() {
     let probe = free.clone();
     jobs.memory = Arc::new(move || *probe.lock().unwrap());
     let board = Arc::new(jobs);
-    let first = id_of(&board.create(&agent, "Comparer", "Compare trois offres.", 0.50, None).await.unwrap());
+    let first = id_of(&create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap());
     // the oldest waiting task's agent deleted meanwhile (its task files stay: agents_admin.rs deletes no task)
     let mut orphan = bipbridge::jobs::load(&config, &first).unwrap();
     orphan.insert("agent".into(), json!("ancien"));
     let created = orphan.get("created").and_then(|v| v.as_f64()).unwrap_or(0.0);
     orphan.insert("created".into(), json!(created - 100.0));
     bipbridge::jobs::save(&config, &orphan).unwrap();
-    let second = id_of(&board.create(&agent, "Réserver", "Trouve un créneau chez le dentiste.", 0.50, None).await.unwrap());
+    let second = id_of(&create(&board, &agent, "Réserver", "Trouve un créneau chez le dentiste.").await.unwrap());
     assert_eq!(bipbridge::jobs::load(&config, &second).unwrap()["reason"], json!("memory"));
     *free.lock().unwrap() = Some(4096);
     for _ in 0..3 {
         board.resume_after_memory().await; // three minutes
     }
-    assert_eq!(board.view(&second).unwrap()["state"], "running", "memory free again, the second task still waits behind the first");
+    assert_eq!(view(&board, &second)["state"], "running", "memory free again, the second task still waits behind the first");
     // review 4: the task of the deleted agent ends, plainly, instead of waiting for ever
     let orphan = bipbridge::jobs::load(&config, &first).unwrap();
     assert_eq!(orphan["state"], "failed", "{orphan:?}");
     assert_eq!(orphan["error"], json!(bipbridge::jobs::AGENT_GONE));
-    let _ = board.forget(&second).await;
+    forget(&config, &agent, &second).await;
 }

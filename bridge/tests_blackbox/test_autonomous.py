@@ -67,12 +67,15 @@ def test_one_list_of_what_the_agents_do_on_their_own(bridges, fakes):
     answer = bridge.get("/v1/autonomous", headers=AUTH)
     assert answer.status_code == 200, answer.text
     body = answer.json()
-    assert body["groups"] == ["schedule", "on_change", "now"]
+    # 1.2 (Alex 28/11): « Routines et veilleurs », without « En ce moment » (the tasks are invisible), without
+    # « Validé pour toi » nor any budget
+    assert body["groups"] == ["schedule", "on_change"]
     assert "unreachable" not in body   # the routines are the bridge's: none « as last seen »
-    assert body["budgets_eur"]["medium"] == 2.5 and body["budgets_tokens"]["medium"] == 4_545_454   # at home
+    assert not {"approved", "budgets_eur", "budgets_tokens"} & set(body), body.keys()
     items = {i["id"]: i for i in body["items"]}
-    assert set(items) == {"routine:wellness:j1", "routine:wellness:j2", "task:t0000000000a1", "task:t0000000000a3",
-                          "connector:coach:c1"}
+    assert set(items) == {"routine:wellness:j1", "routine:wellness:j2", "connector:coach:c1"}
+    # a 1.1 proposal nobody can start any more: forgotten at the start (jobs.rs `forget_shown_tasks`)
+    assert not (bridge.state_dir / "jobs" / "t0000000000a1.json").exists()
     monday = items["routine:wellness:j1"]
     assert (monday["kind"], monday["group"], monday["state"], monday["main_action"]) == \
         ("routine", "schedule", "active", "pause")
@@ -83,18 +86,13 @@ def test_one_list_of_what_the_agents_do_on_their_own(bridges, fakes):
     assert monday["actions"] == ["pause", "run", "delete", "open"] and monday["ref"] == "j1"
     water = items["routine:wellness:j2"]
     assert (water["state"], water["main_action"], water["when"]["text"]) == ("paused", "resume", "Toutes les 2 h")
-    proposal = items["task:t0000000000a1"]
-    assert (proposal["group"], proposal["state"], proposal["main_action"]) == ("now", "waiting", "start")
-    assert proposal["cost"]["max_tokens"] == 300_000 and proposal["ref"] == "t0000000000a1"
-    done = items["task:t0000000000a3"]
-    assert done["state"] == "done" and done["last_run"]["ok"] is True and done["cost"]["tokens"]["input"] == 120_000
     garmin = items["connector:coach:c1"]
     assert (garmin["state"], garmin["when"]["text"], garmin["cost"]) == ("active", "Chaque jour à 7\u00a0h", {"ai": False})
     assert garmin["last_run"]["ok"] is False and "pas répondu" in garmin["last_run"]["error"]
     assert garmin["next_run"] > time.time() - 600
-    # groups in order: the schedules first, then what runs now
+    # groups in order: the schedules first, then what wakes on a change
     groups = [i["group"] for i in body["items"]]
-    assert groups == sorted(groups, key=["schedule", "on_change", "now"].index)
+    assert groups == sorted(groups, key=["schedule", "on_change"].index)
     # Hermes read once, with the paused routines and the agent's key, then its jobs deleted there: it runs none
     calls = fakes.hermes.seen("/api/jobs", "GET")
     assert len(calls) == 1 and "include_disabled=true" in calls[0].query

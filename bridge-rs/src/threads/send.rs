@@ -4,7 +4,7 @@
 //! ```text
 //! POST /v1/threads/{thread}/messages {agent?, client_id, text, attachments?, notes?, kinds?, after?, instructions?}
 //!      thread: an id, `main`, or `new` (a new conversation)                     → {client_id, thread, state, run_id?}
-//! POST /v1/threads/{thread}/stop {agent?}                                       → {stopped, run_id?}
+//! POST /v1/threads/{thread}/stop {agent?}                                       → {stopped, run_id?, tasks?}
 //! ```
 //!
 //! - nothing runs in the conversation: a turn starts (`state: started`, its `run_id` followed as before through
@@ -1067,22 +1067,35 @@ fn line_beside(state: &AppState, agent: &AgentConfig, thread: &Thread, run: &str
     });
 }
 
-/// `POST /v1/threads/{thread}/stop`: the turn going on in the conversation stopped (Hermes then ends it cancelled).
+/// `POST /v1/threads/{thread}/stop`: the turn going on in the conversation stopped (Hermes then ends it cancelled), and
+/// the background tasks launched from it (`tasks`: how many, when any).
 pub async fn stop(state: &AppState, agent: &AgentConfig, thread: &Thread) -> ApiResult<Value> {
     // the person stopped it: their « Oui » for sending forms ends with it (form_send.rs, review of 18/11, F3)
     crate::form_send::end_windows(&state.config(), &agent.name);
     let threads = threads_of(state);
-    let tip = threads.line(agent, thread).await.map_err(unavailable)?.last().map(|s| s.session_id.clone());
+    let segments = threads.line(agent, thread).await.map_err(unavailable)?;
+    // and everything the agent launched from here stops with it (1.2, Alex 28/11: the tasks are invisible, this stop
+    // is the person's only one): its background tasks, running or waiting their turn
+    let sessions: Vec<String> = segments.iter().map(|s| s.session_id.clone()).collect();
+    let tasks = crate::jobs::jobs_of(state).stop_launched(agent, &sessions, thread.kind == "main").await;
+    let with_tasks = |mut answer: Value| {
+        if tasks > 0 {
+            answer["stopped"] = json!(true);
+            answer["tasks"] = json!(tasks);
+        }
+        answer
+    };
+    let tip = segments.last().map(|s| s.session_id.clone());
     let Some(run) = tip.as_deref().and_then(|t| state.hub.session_run(&agent.name, t)) else {
-        return Ok(json!({"stopped": false}));
+        return Ok(with_tasks(json!({"stopped": false})));
     };
     // stopped for new words a moment ago (turn_restart.rs): the person's stop wins, nothing starts again
     state.hub.withdraw_restart(&agent.name, &run);
     // noted first: a turn that just ended on a promise is not continued either (runs.rs `go_on`)
     state.hub.ask_stop(&agent.name, &run);
     match state.hermes.stop_run(agent, &run).await {
-        Ok(()) => Ok(json!({"stopped": true, "run_id": run})),
-        Err(exc) if matches!(exc.status(), Some(404 | 409)) => Ok(json!({"stopped": false, "run_id": run})),
+        Ok(()) => Ok(with_tasks(json!({"stopped": true, "run_id": run}))),
+        Err(exc) if matches!(exc.status(), Some(404 | 409)) => Ok(with_tasks(json!({"stopped": false, "run_id": run}))),
         Err(_) => Err(HttpError::new(502, "your agent isn't answering right now: try again in a moment")),
     }
 }

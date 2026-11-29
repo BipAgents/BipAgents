@@ -704,7 +704,7 @@ pub fn after_call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
             true,
         ),
         Err(_) => crate::tools_knowledge::tool_text(
-            "There is no voice call under way: make it now, or propose a background task (propose_task).",
+            "There is no voice call under way: make it now, or start it in the background (start_task).",
             true,
         ),
     }
@@ -780,7 +780,7 @@ async fn make_after_call(state: &AppState, agent: &AgentConfig, session: &str, l
     let config = state.config();
     let mut turn = Turn::new(agent, Kind::AfterCall, session, after_call_prompt(after, transcript));
     turn.max_seconds = AFTER_TURN_SECONDS;
-    turn.budget = Some(crate::jobs::direct_budget(&config));
+    turn.budget = Some(crate::jobs::limit_tokens(&config));
     turn.options = crate::agents_admin::task_turn_options(&config, agent);
     match pipeline.run(&turn).await {
         Ok(ran) => {

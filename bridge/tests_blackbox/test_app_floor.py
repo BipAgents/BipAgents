@@ -58,7 +58,7 @@ def test_old_apps_read_exactly_todays_answers(bridges):
     health = plain.get("/health").json()
     assert FLOOR_FEATURE not in health["features"]   # (the list itself grows with the bridge: never written here)
     assert "app_floor" not in health
-    assert set(status(plain)) == {"agents", "model", "protected", "jobs"}
+    assert set(status(plain)) == {"agents", "model", "protected"}   # (no `jobs` since 1.2: the tasks are invisible)
     for path in ("/health", "/v1/status"):
         # a floor set on the server changes nothing for them, byte for byte
         headers = AUTH if path != "/health" else {}

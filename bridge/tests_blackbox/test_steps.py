@@ -163,24 +163,25 @@ def test_a_turn_of_several_actions_without_its_own_list_gets_the_bridges(bridges
     assert "banque" not in json.dumps(steps[0])
 
 
-def test_a_background_tasks_activity_has_its_list(bridges, fakes):
+def test_a_background_tasks_list_is_kept_with_it(bridges, fakes):
+    """Its list as it goes, kept in the task (1.2: no card shows it; its done steps' « ⇒ » lines say what it found if
+    its limit ends it, jobs.rs `found_so_far`)."""
+    from bbkit.common import tasks
+    from bbkit.mcp import call, give_token
     bridge = bridges.new().start()
+    give_token(bridge)
     fakes.hermes.rounds = 1000
     gate = threading.Event()
     fakes.hermes.runs["r1"] = [sse("run.started", run_id="r1"),
                                sse("tool.started", run_id="r1", tool="web_search", preview="mutuelle"),
                                sse("todo.updated", run_id="r1", todos=TODOS, revision=2),
                                gate, sse("run.completed", run_id="r1", output="Rapport.")]
-    job = bridge.post("/v1/agents/wellness/jobs", headers=AUTH,
-                      json={"title": "Mutuelles", "prompt": "Compare trois mutuelles", "budget_eur": 0.2}).json()
+    assert not call(bridge, "start_task", {"title": "Mutuelles", "instructions": "Compare trois mutuelles"})["isError"]
 
-    def activity():
-        jobs = bridge.get("/v1/jobs", headers=AUTH).json()["jobs"]
-        found = next((j for j in jobs if j["id"] == job["id"]), {})
-        return found.get("activity") or {}
+    def steps():
+        found = tasks(bridge)
+        return (found[0].get("steps") or {}) if found else {}
 
-    assert wait_until(lambda: "steps" in activity(), timeout=20)
-    got = activity()
-    assert got["step"] == "Trier par urgence" and got["steps"]["total"] == 3
-    assert got["tool"] == "web_search", "the last tool step is still there"
+    assert wait_until(lambda: steps().get("total") == 3, timeout=20)
+    assert [i["text"] for i in steps()["items"]][:1] and steps()["total"] == 3
     gate.set()

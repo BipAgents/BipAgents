@@ -1,6 +1,6 @@
 """An install switches implementation and back without losing anything: a bridge builds up state (devices, outbox
 and audio, an agent created in the app, a device key, vault item, mailbox, household, reminders,
-links, a proposed job, a call's brief, a page, a watched run waiting for an approval, the agents' tool tokens), stops;
+links, a call's brief, a page, a watched run waiting for an approval, the agents' tool tokens), stops;
 the other implementation starts on the same config and data and must show the same; then the first one again.
 
 The other implementation is `BRIDGE_SWITCH_CMD` (e.g. an earlier release's binary); without it, the same command is
@@ -54,7 +54,6 @@ def build(bridge, fakes):
     call(bridge, "reminders_add", {"title": "Pain"}, token=keys_of(bridge)["coach"])
     assert bridge.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "coach", "to": "wellness"}]}).status_code == 200
     give_token(bridge)
-    assert not call(bridge, "propose_task", {"title": "Dossier", "prompt": "Prépare-le.", "budget": "small"})["isError"]
     assert not call(bridge, "create_page", {"html": "<p>Suivi</p>", "title": "Suivi"})["isError"]
     bridge.post("/v1/live/calls", headers=AUTH, json={"agent": "wellness", "session": "s1", "live_session": "live1"})
     recap = bridge.state_dir / "call-recaps" / "wellness" / "s1.txt"   # a call's recap waiting (live_calls.rs)
@@ -111,7 +110,6 @@ def snapshot(bridge, keys):
         "reminders": ({k: v for k, v in get("/v1/reminders", headers=AUTH).items() if k != "at"},
                       [(op["op"], op["args"]) for op in get("/v1/reminders/queue", headers=AUTH)["queue"]]),
         "links": get("/v1/agent-links", headers=AUTH),
-        "jobs": get("/v1/jobs", headers=AUTH),
         "brief": undated(get("/v1/live/brief", params={"agent": "wellness", "session": "s1"}, headers=AUTH)["text"]),
         "recap": (bridge.state_dir / "call-recaps" / "wellness" / "s1.txt").read_text(),
         "pages": pages,

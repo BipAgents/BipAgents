@@ -19,7 +19,7 @@ import time
 import pytest
 
 from bbkit import displayable_people as shown
-from bbkit.common import AUTH
+from bbkit.common import AUTH, tasks
 from bbkit.journeys import AGENT, journey_bridge
 from bbkit.model import PeopleModel, ScriptedModel
 from bbkit.people import mcp_as, reply_in, send, thread_page
@@ -62,63 +62,47 @@ def waiting_card(journey, prefix, timeout=30):
 
 # -- the approval level ----------------------------------------------------------------------------------------------
 
-def test_j39_only_the_critical_a_small_task_is_validated_for_the_person_with_annuler(journey):
-    """« Seulement le critique »: Vie starts a small background task without asking; no card, no notification, a
-    « Validé pour toi » line in « Ce que tes agents font tout seuls » (`/v1/autonomous`'s `approved`, never the Boîte)
-    saying what was started, and « Annuler » pauses it (then « Annulé »)."""
+def test_j39_the_agent_starts_its_task_itself_and_nothing_of_it_is_shown(journey):
+    """1.2 (Alex 28/11): Vie starts the long work itself (`start_task`, under the hidden limit), whatever the level:
+    no card, no notification of its own, no « Validé pour toi » line (gone: « déjà dans la conversation »), no budget
+    anywhere; the task runs on, invisible."""
     assert level(journey.bridge, "critical")["level"] == "critical"
-    journey.model.calls["task"] = lambda run: mcp_as(journey.bridge, journey.token, "/v1/agent-tools/mcp", "propose_task", {
-        "title": "Dossier location", "prompt": "Prépare le dossier de location #lent", "budget": "small"})
+    journey.model.calls["task"] = lambda run: mcp_as(journey.bridge, journey.token, "/v1/agent-tools/mcp", "start_task", {
+        "title": "Dossier location", "instructions": "Prépare le dossier de location #lent"})
     run = journey.send(cid(39), "Prépare mon dossier de location #tache")
     assert run.status_code == 200, run.text
-    page = reply_done(journey, "La tâche est lancée")
+    page = reply_done(journey, "je te dis quand c’est prêt")
     shown.check_page(journey.bridge, page, AGENT)
     assert not page["pending"].get("approvals"), page["pending"]   # nothing asked
-    lines = [x for x in auto_lines(journey.bridge) if x["kind"] == "task_start"]
-    assert len(lines) == 1, auto_lines(journey.bridge)
-    line = lines[0]
-    assert not shown.auto_line_problems(line), shown.auto_line_problems(line)
-    assert "Dossier location" in line["summary"] and line["undo"] is True and line["undone"] is False, line
-    approved = journey.bridge.get("/v1/autonomous", headers=AUTH).json()["approved"]
-    assert [r for r in approved if any(i["id"] == line["id"] for i in r["items"])], approved   # the history's row
+    assert not [x for x in auto_lines(journey.bridge) if x["kind"] == "task_start"], auto_lines(journey.bridge)
+    autonomous = journey.bridge.get("/v1/autonomous", headers=AUTH).json()
+    assert not [i for i in autonomous["items"] if i["kind"] == "task"], autonomous
     rows = journey.bridge.get("/v1/notifications", headers=AUTH, params={"limit": 50}).json()["notifications"]
     assert not [r for r in rows if "Dossier location" in str(r)], rows   # no notification for it
-    def task():
-        return next(j for j in journey.bridge.get("/v1/jobs", headers=AUTH).json()["jobs"]
-                    if j["title"].endswith("Dossier location"))
-    assert task()["state"] == "running", task()
-    undone = journey.bridge.post(f"/v1/approvals/auto/{line['id']}/undo", headers=AUTH)
-    assert undone.status_code == 200 and undone.json()["item"]["undone"] is True, undone.text   # « Annulé »
-    assert not shown.auto_line_problems(undone.json()["item"]), undone.json()
-    assert wait_until(lambda: task()["state"] != "running", timeout=15), task()   # the task stopped
+    [task] = [j for j in tasks(journey.bridge) if j["title"].endswith("Dossier location")]
+    assert task["state"] == "running", task
+    assert journey.bridge.get("/v1/jobs", headers=AUTH).status_code == 404
 
 
-def test_j46_a_running_task_forgotten_leaves_and_stays_gone(journey):
-    """« Oublier cette tâche » (the Boîte's « En cours » › its page): the task the agent started, still running, is
-    gone from `/v1/jobs` and « Ce que tes agents font tout seuls » at once, its « Validé pour toi » line « Annulé », and stays gone (its watch never saves it
-    back once its file is removed)."""
-    level(journey.bridge, "critical")
-    journey.model.calls["task"] = lambda run: mcp_as(journey.bridge, journey.token, "/v1/agent-tools/mcp", "propose_task", {
-        "title": "Dossier location", "prompt": "Prépare le dossier de location #lent", "budget": "small"})
+def test_j46_a_running_task_stops_with_its_conversations_stop(journey):
+    """1.2: the person's only stop is the conversation's (Alex 28/11: « le stop arrête l'agent et tout ce qu'il a
+    lancé »): the task Vie started there stops at once, and stays over (nothing is told for it)."""
+    journey.model.calls["task"] = lambda run: mcp_as(journey.bridge, journey.token, "/v1/agent-tools/mcp", "start_task", {
+        "title": "Dossier location", "instructions": "Prépare le dossier de location #lent"})
     assert journey.send(cid(46), "Prépare mon dossier de location #tache").status_code == 200
-    reply_done(journey, "La tâche est lancée")
-
-    def jobs():
-        return journey.bridge.get("/v1/jobs", headers=AUTH).json()["jobs"]
-    [task] = [j for j in jobs() if j["title"].endswith("Dossier location")]
+    reply_done(journey, "je te dis quand c’est prêt")
+    [task] = [j for j in tasks(journey.bridge) if j["title"].endswith("Dossier location")]
     assert task["state"] == "running", task
     started = time.time()
-    gone = journey.bridge.delete(f"/v1/jobs/{task['id']}", headers=AUTH)
-    assert gone.status_code == 200 and gone.json() == {"ok": True}, gone.text
-    assert time.time() - started < 5, "« Oublier » waited on the run"
-    # its « Validé pour toi » line: « Annulé », no « Annuler » left on a task that is gone (9/11)
-    [line] = [x for x in auto_lines(journey.bridge) if x["kind"] == "task_start"]
-    assert line["undone"] is True and line["undo"] is False, line
-    assert not shown.auto_line_problems(line), shown.auto_line_problems(line)
-    for _ in range(8):   # past a round of its watch (bbkit: a fast poll)
-        assert task["id"] not in [j["id"] for j in jobs()], jobs()
-        items = journey.bridge.get("/v1/autonomous", headers=AUTH).json()["items"]
-        assert f"task:{task['id']}" not in [i["id"] for i in items], items
+    stopped = journey.bridge.post(f"/v1/threads/{journey.thread}/stop", headers=AUTH, json={"agent": AGENT})
+    assert stopped.status_code == 200 and stopped.json()["stopped"] is True and stopped.json()["tasks"] == 1, stopped.text
+    assert time.time() - started < 5, "the stop waited on the run"
+    assert wait_until(lambda: next(j for j in tasks(journey.bridge) if j["id"] == task["id"])["state"] == "done",
+                      timeout=20)
+    over = next(j for j in tasks(journey.bridge) if j["id"] == task["id"])
+    assert over["reason"] == "stopped", over
+    for _ in range(4):   # past a round of its watch (bbkit: a fast poll): never running again
+        assert next(j for j in tasks(journey.bridge) if j["id"] == task["id"])["state"] == "done"
         time.sleep(0.5)
 
 

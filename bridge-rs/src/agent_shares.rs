@@ -2048,7 +2048,7 @@ mod tests {
         for friend in [true, false] {
             assert!(closed_tool("knowledge_read", friend).is_none());
             assert!(closed_tool("weather", friend).is_none());
-            for name in ["mail_search", "health_data", "calendar_events", "propose_task", "contacts_search", "read_page",
+            for name in ["mail_search", "health_data", "calendar_events", "contacts_search", "read_page",
                          "list_pages", "delete_page", "notebook_search"]
             {
                 assert_eq!(closed_tool(name, friend).unwrap()["isError"], true, "{name}");

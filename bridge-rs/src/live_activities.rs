@@ -1,13 +1,13 @@
 //! Live progress of an agent's long work on the person's phone (decided 2026-10-26, after « Muze »): the iPhone's Live
 //! Activity (Dynamic Island, lock screen) and Android's ongoing progress notification.
 //!
-//! The app starts the activity itself (iOS only lets an app in front start one) when a long task starts: a background
-//! task (« Tâche de fond », jobs.rs), a conversation's run that goes on, a group discussion (rooms.rs). While the app runs
+//! The app starts the activity itself (iOS only lets an app in front start one) when long work starts: a
+//! conversation's run that goes on, a group discussion (rooms.rs). Background tasks have none since 1.2 (invisible). While the app runs
 //! it updates the activity on its own; once it is in the background, the bridge does, through APNs `liveactivity`
 //! pushes to the activity's own push token (Android: an FCM data message to the device's token, the app rebuilds its
 //! notification). The app registers that token here:
 //!
-//!     POST   /v1/live-activities           {agent, run_id | job_id | room_id, token, environment?}  → {id, target, state}
+//!     POST   /v1/live-activities           {agent, run_id | room_id, token, environment?}  → {id, target, state}
 //!     DELETE /v1/live-activities/{token}   the activity ended on the phone (or the person dismissed it)
 //!
 //! `environment` as for `/v1/devices`: « sandbox » / « production » (an iPhone's activity token, APNs), « fcm » (an
@@ -258,7 +258,6 @@ pub fn gate(now: f64, last_sent: Option<f64>, gap: f64, change: Change) -> Gate 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Run(String),
-    Job(String),
     Room(String),
 }
 
@@ -266,7 +265,6 @@ impl Target {
     fn view(&self) -> Value {
         match self {
             Target::Run(id) => json!({"run_id": id}),
-            Target::Job(id) => json!({"job_id": id}),
             Target::Room(id) => json!({"room_id": id}),
         }
     }
@@ -428,7 +426,6 @@ pub fn android_payload(agent: &str, key: &str, state: &LiveState, previews: bool
 fn key_of(target: &Target) -> String {
     match target {
         Target::Run(id) => format!("run:{id}"),
-        Target::Job(id) => format!("job:{id}"),
         Target::Room(id) => format!("room:{id}"),
     }
 }
@@ -463,20 +460,6 @@ impl PushService {
                     Target::Run(id) => {
                         if entry.agent != agent || id != run_id {
                             continue;
-                        }
-                        false
-                    }
-                    Target::Job(job_id) => {
-                        if entry.agent != agent {
-                            continue;
-                        }
-                        if entry.run.as_deref() != Some(run_id) {
-                            let current = crate::jobs::load(&config, job_id)
-                                .and_then(|job| job.get("run_id").and_then(Value::as_str).map(str::to_string));
-                            if current.as_deref() != Some(run_id) {
-                                continue;
-                            }
-                            entry.run = current;
                         }
                         false
                     }
@@ -648,8 +631,6 @@ pub struct LiveRequest {
     #[serde(default)]
     pub run_id: Option<String>,
     #[serde(default)]
-    pub job_id: Option<String>,
-    #[serde(default)]
     pub room_id: Option<String>,
     pub token: String,
     #[serde(default)]
@@ -663,7 +644,6 @@ impl Validate for LiveRequest {
     fn validate(&self, errors: &mut Vec<FieldError>) {
         check_max_len(errors, "token", Some(&self.token), 8192);
         check_max_len(errors, "run_id", self.run_id.as_deref(), 256);
-        check_max_len(errors, "job_id", self.job_id.as_deref(), 200);
         check_max_len(errors, "room_id", self.room_id.as_deref(), 200);
     }
 }
@@ -674,14 +654,8 @@ fn given(value: &Option<String>) -> Option<String> {
 
 /// The state so far of what the activity follows (a run's backlog replayed), so the first push carries no surprise.
 fn state_so_far(state: &AppState, agent: &str, target: &Target) -> (LiveState, Option<String>) {
-    let config = state.config();
     let (run, room) = match target {
         Target::Run(id) => (Some(id.clone()), false),
-        Target::Job(id) => (
-            crate::jobs::load(&config, id)
-                .and_then(|job| job.get("run_id").and_then(Value::as_str).map(str::to_string)),
-            false,
-        ),
         Target::Room(_) => (None, true),
     };
     let mut live = LiveState::default();
@@ -699,18 +673,17 @@ async fn register(State(state): State<AppState>, Json(body): Json<LiveRequest>) 
     let agent = crate::app::agent_or_404(&config, Some(&body.agent))?;
     let targets: Vec<Target> = [
         given(&body.run_id).map(Target::Run),
-        given(&body.job_id).map(Target::Job),
         given(&body.room_id).map(Target::Room),
     ]
     .into_iter()
     .flatten()
     .collect();
     let [target] = targets.as_slice() else {
-        return Err(HttpError::new(400, "one of run_id, job_id or room_id"));
+        return Err(HttpError::new(400, "one of run_id or room_id"));
     };
     let valid_id = |id: &str| crate::app::RUN_ID.is_match(id);
     match target {
-        Target::Run(id) | Target::Job(id) | Target::Room(id) if !valid_id(id) => {
+        Target::Run(id) | Target::Room(id) if !valid_id(id) => {
             return Err(HttpError::new(400, "invalid id"));
         }
         _ => {}
@@ -882,10 +855,10 @@ mod tests {
         let u = apns_payload(&s, false, 1000, false, 2000.0);
         assert_eq!(u["aps"]["event"], "update");
         assert!(u["aps"].get("dismissal-date").is_none());
-        let a = android_payload("vie", "job:j1", &s, false, false);
+        let a = android_payload("vie", "run:r1", &s, false, false);
         assert_eq!(
             (a["reason"].as_str(), a["live"].as_str(), a["subtasks"].as_str(), a["end"].as_str()),
-            (Some("live"), Some("job:j1"), Some("2"), Some("0"))
+            (Some("live"), Some("run:r1"), Some("2"), Some("0"))
         );
         assert!(a.get("detail").is_none());
         // a group discussion's speaker: the app's own view only, never in a push (audit 6.3)

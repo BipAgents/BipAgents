@@ -187,7 +187,7 @@ pub const MAX_TURNS: u32 = 150;
 /// first in each agent's tool list in this order (Hermes' sorted order of their names), so that any agent's first call
 /// reads them from the cache another agent left (`tools.order_first`, Hermes patch 0022). Those of the bridge are in
 /// view for every kind ([`diet`]); a tool an agent lacks is skipped (the prefix stops being common there).
-pub const COMMON_FIRST: [&str; 28] = [
+pub const COMMON_FIRST: [&str; 27] = [
     "clarify",
     "manage_connections",
     // in view for a voice call's turns, where what it notes can't be made (live_calls.rs, 4/11)
@@ -202,7 +202,6 @@ pub const COMMON_FIRST: [&str; 28] = [
     "mcp__bipagents__give_file",
     "mcp__bipagents__map_image",
     "mcp__bipagents__notebook_search",
-    "mcp__bipagents__propose_task",
     "mcp__bipagents__start_task",
     "mcp__stealth__click_element",
     "mcp__stealth__get_page_content",
@@ -257,7 +256,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
                 "create_page",
                 "map_image",
                 "tell_family",
-                "propose_task",
                 "mail_search",
             ],
             compact_skills: &[
@@ -276,7 +274,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
                 "reminders_add",
                 "weather",
                 "start_task",
-                "propose_task",
                 "create_page",
                 "tell_family",
             ],
@@ -297,7 +294,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
                 "archive_search",
                 "create_page",
                 "start_task",
-                "propose_task",
                 "mail_search",
                 "tell_family",
             ],
@@ -312,7 +308,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
                 "calendar_add",
                 "weather",
                 "start_task",
-                "propose_task",
                 "create_page",
                 "tell_family",
             ],
@@ -336,7 +331,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
                 "mail_attachment",
                 "mail_draft",
                 "start_task",
-                "propose_task",
                 "create_page",
                 "reminders_add",
             ],
@@ -351,7 +345,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
                 "knowledge_search",
                 "create_page",
                 "start_task",
-                "propose_task",
             ],
             compact_skills: &["autonomous-ai-agents", "software-development", "social-media", "email"],
         },
@@ -363,7 +356,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
                 "create_podcast",
                 "list_voices",
                 "start_task",
-                "propose_task",
             ],
             compact_skills: &["autonomous-ai-agents", "software-development", "social-media", "email"],
         },
@@ -371,7 +363,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
             deferred: &[],
             direct: &[
                 "start_task",
-                "propose_task",
                 "create_page",
                 "archive_search",
                 "knowledge_search",
@@ -382,7 +373,6 @@ pub fn kind_diet(kind: &str) -> KindDiet {
             deferred: CODE_AND_EDITS,
             direct: &[
                 "start_task",
-                "propose_task",
                 "reminders_add",
                 "calendar_list",
                 "weather",
@@ -557,9 +547,9 @@ pub fn fits(tool: &Value, arguments: &crate::Dict) -> bool {
 }
 
 /// Tools that act or propose a card for the person: a call with another tool's arguments is never run as that other
-/// tool when either is one of these (2026-10-30 bench, DeepSeek: `propose_task` written with `propose_agent`'s
+/// tool when either is one of these (2026-10-30 bench, DeepSeek: a task proposal written with `propose_agent`'s
 /// arguments made an agent card). The call then fails on its own tool's arguments and the model calls the right one.
-pub const NEVER_REROUTED: [&str; 13] = [
+pub const NEVER_REROUTED: [&str; 12] = [
     "propose_agent",
     "propose_team",
     "propose_room",
@@ -567,7 +557,6 @@ pub const NEVER_REROUTED: [&str; 13] = [
     "suggest_switch",
     "create_project_agent",
     "rename_yourself",
-    "propose_task",
     "start_task",
     "tell_family",
     // « arrête de me proposer des choses » (agent_proactive.rs): it turns the agent's « Initiative » off
@@ -1106,11 +1095,11 @@ mod tests {
         assert_eq!(meant(&tools, "other", &args(&["page"])), "other");
         // a card tool's arguments under another card tool's name: left as called, it fails on its own arguments
         let cards = vec![
-            tool("propose_task", &["title", "brief", "budget"], &["title", "brief"]),
+            tool("start_task", &["title", "instructions"], &["title", "instructions"]),
             tool("propose_agent", &["kind", "name", "role", "handover"], &["kind", "name", "role"]),
             tool("notebook_read", &["page"], &["page"]),
         ];
-        assert_eq!(meant(&cards, "propose_task", &args(&["kind", "name", "role"])), "propose_task");
+        assert_eq!(meant(&cards, "start_task", &args(&["kind", "name", "role"])), "start_task");
         // review 1 of plans (R7): a plan's card is never run as another tool, nor another tool as it
         assert!(NEVER_REROUTED.contains(&crate::plans::TOOL_NAME));
         let plans = vec![

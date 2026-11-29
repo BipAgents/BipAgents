@@ -54,12 +54,12 @@ pub fn tool() -> Value {
     })
 }
 
-/// The task for `agent` (its tool, or one step of the settings' sequence; `by`: who started it).
-pub async fn start(jobs: &Arc<Jobs>, agent: &AgentConfig, by: &str) -> anyhow::Result<Dict> {
+/// The task for `agent` (its tool, or one step of the settings' sequence; `by`: who started it; `from`: the
+/// conversation that asked, where it reports, else the agent's main one).
+pub async fn start(jobs: &Arc<Jobs>, agent: &AgentConfig, by: &str, from: Option<&str>) -> anyhow::Result<Dict> {
     let config = jobs.config.get();
-    let budget = crate::jobs::direct_budget_eur(&config);
     let prompt = crate::names::localize(PROMPT, &crate::names::agent_language(&config, &agent.name));
-    jobs.create_by(agent, title(&config, &agent.name), &prompt, budget, Some(TEMPLATE), by).await
+    jobs.create_from(agent, title(&config, &agent.name), &prompt, Some(TEMPLATE), by, from).await
 }
 
 /// The `notebook_fill` MCP tool.
@@ -74,7 +74,8 @@ pub async fn tool_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig) -> anyhow:
     if !super::enabled(&config, &agent.name) {
         return Ok(crate::tool_answers::lifted_in_the_app(tool_text("Your Carnet tools are off: the person turns them on in your page of the app.", true)));
     }
-    jobs::started(start(jobs, agent, "asked").await, &config, agent)
+    let from = jobs.hub.as_ref().and_then(|hub| hub.asking_session(&agent.name));
+    jobs::started(start(jobs, agent, "asked", from.as_deref()).await, agent)
 }
 
 // -- the sequence (the settings' button) ----------------------------------------------------------------------------
@@ -246,7 +247,7 @@ async fn run(jobs: Arc<Jobs>) {
                     entry.insert("state".into(), json!("skipped"));
                     wait = false;
                 }
-                Some(agent) if jobs.may_run(&agent.name).is_ok() => match start(&jobs, &agent, "person").await {
+                Some(agent) if jobs.may_run(&agent.name).is_ok() => match start(&jobs, &agent, "person", None).await {
                     Ok(job) => {
                         entry.insert("state".into(), json!("running"));
                         entry.insert("job".into(), job.get("id").cloned().unwrap_or(Value::Null));

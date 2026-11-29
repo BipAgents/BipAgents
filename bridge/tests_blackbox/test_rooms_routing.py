@@ -30,7 +30,7 @@ def test_a_follow_up_goes_to_the_agent_who_just_answered_and_its_turn_finishes_t
     # the room turn's instructions: finish the work in the turn, never « au prochain tour »
     rules = runs_of(fakes, "coach")[0]["instructions"]
     assert "never end by promising to do it later or « at the next turn »" in rules
-    assert "propose a background task (propose_task)" in rules
+    assert "start a background task (start_task)" in rules
     assert "a few sentences" not in rules
 
     chats = len(fakes.model.chats)

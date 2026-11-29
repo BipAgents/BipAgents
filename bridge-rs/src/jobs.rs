@@ -1,44 +1,25 @@
-//! Background jobs (« Tâches de fond », decided 2026-10-21): long work an agent does apart from the person's
-//! conversations, with its cost shown before (a budget in euros the person chooses) and after (what it took), pause, resume
-//! and cancel, and a notification when it ends. Two kinds:
+//! Background tasks: long work an agent does apart from the person's conversations, in a conversation of its own
+//! (« 🧩 <title> »), with all its tools. Since 1.2 (Alex 28/11: « Plus rien à l'écran ») nothing of them is shown:
+//! no list, no screen, no budget. The agent says in its reply what it launched; its result comes back as its own
+//! message in the conversation that asked (handback.rs), with the usual notification; a question or a card of the
+//! task shows in that conversation too (card_place.rs `report_of`); the stop of that conversation stops the task
+//! (`stop_launched`).
 //!
-//!     mail_scan   a mailbox read through by steps (mail_scan.rs): listed and paused here, run there
-//!     task        a long task in the agent's own Hermes, with all its tools, in a conversation of its own (« 🧩 <title> »):
-//!                 the bridge starts the run, reads its tokens every few seconds (each model call's, Hermes patch 0020;
-//!                 else the conversation's counters) and stops the run
-//!                 once the budget is reached (paused: the person may give more and resume) or after three hours; the
-//!                 agent ends with a report, which the notification opens. With patch 0020 the run hub also stops it
-//!                 before a model call that would pass what is left of its budget (runs.rs `cap`): the conversation's
-//!                 counters move only at a run's end, so before that a run went on to its end whatever it took (Alex's
-//!                 task of 2026-10-31: about twice its budget)
+//! - The agent starts a task itself (`start_task`, `notebook_fill`), for work the person asked for; for an idea of
+//!   its own it asks them in one sentence first.
+//! - The bridge starts the run, reads its tokens every few seconds (each model call's, Hermes patch 0020; else the
+//!   conversation's counters) and stops it after three hours. A hidden, hard money limit (`[jobs] limit_eur`, the
+//!   month's AI credit counting it as task_cost.rs does, five times that at home where the model is the person's
+//!   own): the run hub stops the run before a model call that would pass it (runs.rs `cap`), this watch after a
+//!   poll past it. Then the task is over (« limit »): the agent says in ONE line what it found, and that it stopped
+//!   there (`hand_back`). Never a pause waiting for more budget.
+//! - Up to `AGENT_RUNNING_MAX` tasks of one agent at once, `RUNNING_MAX` on the install; a task waiting for room
+//!   (memory, space, the credit, a move) goes on by itself.
 //!
-//! A task's budget and spend are euros counted as the month's AI credit counts them (task_cost.rs, 2026-11-04): its
-//! calls' fresh input, cache reads and output at the router's prices for the agent's model (`budget_eur`, `eur`,
-//! `prices` on the task). `max_tokens` in a task's view is that budget in tokens without the cache, for a home
-//! install's screens (its model is the person's own: tokens, not euros, there).
+//! Mail scans keep their own routes (/v1/agents/{id}/mail-scan…); an archive's extraction (archives/records_fill.rs)
+//! keeps its files here and its routes there.
 //!
-//! An agent may propose a task (MCP `propose_task` in agent_tools.rs, for work too long for a reply): it waits, budget and all, until the
-//! person starts it in the app. Since 2026-10-22 (owner's decision: long work never inline) an agent also starts a task
-//! itself (`start_task`, `notebook_fill`), but only for work the person just asked for and within a small budget
-//! (`[jobs] direct_budget_eur`, ≈ 0.20 €); anything bigger,
-//! or its own idea, is proposed. The task is marked `proposed_by: "asked"`.
-//!
-//!     GET    /v1/jobs                        every job of every agent: proposals first, then the newest
-//!     GET    /v1/jobs                        … and `budgets_eur` {small, medium, large}, `budgets_tokens` (home)
-//!     POST   /v1/agents/{id}/jobs            {title, prompt, budget_eur, template?}   a task started now
-//!     POST   /v1/jobs/{id}/start             {budget_eur?}       a proposed task started
-//!     POST   /v1/jobs/{id}/pause
-//!     POST   /v1/jobs/{id}/resume            {budget_eur?, message?}   a bigger budget (its new total), the words
-//!                                            that resume it (a mail scan: {max_tokens?})
-//!     POST   /v1/jobs/{id}/seen              a finished task's result opened (any device): off the home everywhere
-//!     DELETE /v1/jobs/{id}                   stopped if it runs, then forgotten (its conversation and pages stay)
-//!
-//! Sub-tasks (19/11): up to `AGENT_RUNNING_MAX` tasks of one agent at once; the apps hinted by a silent push
-//! (`reason: jobs`, `HintJob`) when one starts, moves a step, ends, is seen or forgotten; `GET /v1/status` lists the
-//! home's (`home_jobs`); a done step's one line after « ⇒ » (steps.rs `RESULT_MARK`), kept in the task's `steps`.
-//!
-//! Mail scans keep their own routes for their steps (/v1/agents/{id}/mail-scan…); their job id here is
-//! `mail-scan:<agent>`.
+//! No route: the 1.0 and 1.1 apps' `/v1/jobs…` are gone with the screens (« Tâches de fond », the small Bips).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -47,28 +28,19 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use axum::extract::{Path as UrlPath, State};
-use axum::response::Response;
-use axum::routing::{delete, get, post};
-use axum::Router;
 use futures::future::BoxFuture;
 use regex::Regex;
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::app::AppState;
 use crate::config::{AgentConfig, SharedConfig};
 use crate::background_turn::{End, Kind, NotRun, Pipeline, Turn};
 use crate::hermes::{HermesClient, HermesError};
-use crate::mail_scan::{self, ScanError, Scans};
+use crate::mail_scan::{self, Scans};
 use crate::push::PushService;
 use crate::runs::RunHub;
 use crate::task_cost::{self, Prices};
 use crate::tools_knowledge::{self as tk, tool_text};
-use crate::web::{
-    self, body_loc, check_max_len, check_min_len, check_range, ApiResult, FieldError, HttpError, Json, OptionalJson,
-    Validate,
-};
 use crate::{py, Dict};
 
 pub const POLL_SECONDS: f64 = 10.0;
@@ -84,12 +56,6 @@ pub const RUNNING_MAX: usize = 5;
 /// Tasks of one agent running at once (sub-tasks, Alex 19/11: « 2 petits Bips travaillent pour Vie »); one agent may
 /// take all five of the install's `RUNNING_MAX`.
 pub const AGENT_RUNNING_MAX: usize = 5;
-/// Seconds between two « step » hints of one agent's tasks (the others go at once).
-pub const HINT_STEP_GAP: f64 = 60.0;
-/// A finished task stays new on the home this long at most (an app that never says « seen », Android, an older iPhone).
-pub const UNSEEN_DAYS: f64 = 7.0;
-/// An agent's proposals waiting for the person.
-pub const PROPOSALS_MAX: usize = 5;
 /// A task waiting for room (« memory », « space ») this long is told to the person, once (`tell_long_waits`): Alex's
 /// rule, a task never waits without end in silence. Fifteen minutes: a wait of a few minutes is the usual case (another
 /// task's step ending, its browser idle after ten minutes, a heavy page's peak gone: the minute's check starts it), so
@@ -99,6 +65,10 @@ pub const WAIT_TOLD_AFTER: f64 = 15.0 * 60.0;
 pub const SPACE_REASON: &str = "space";
 /// A task that would browse in a browser of its own, waiting for free memory (`[jobs] browser_free_mb`).
 pub const MEMORY_REASON: &str = "memory";
+/// A task the person stopped with its conversation (`stop_launched`): over, nothing told.
+pub const STOPPED_REASON: &str = "stopped";
+/// What a task waits for, paused, before it goes on by itself (`resume_after_space`, `_memory`, `_credit`, a move).
+pub const WAITS: [&str; 4] = [SPACE_REASON, MEMORY_REASON, crate::credit::REASON, "moving"];
 /// Why a task ends when its agent was deleted (while it ran, or while it waited its turn).
 pub const AGENT_GONE: &str = "this agent isn't on this install any more";
 
@@ -115,42 +85,42 @@ pub const STOP_GRACE: f64 = 120.0;
 /// Finished tasks kept in the list, per agent.
 pub const KEPT_PER_AGENT: usize = 40;
 pub const REPORT_CHARS: usize = 4000;
-/// The budgets the person picks and an agent proposes, in euros of the month's credit.
-pub const BUDGETS: [(&str, f64); 3] = [("small", 0.20), ("medium", 0.50), ("large", 1.50)];
-/// On a home install (its own model: no credit spent, its tokens shown) the budgets, the direct one and so the
-/// « Continuer (+…) » step (the apps add the small budget) are this many times the offer's (Alex, 2026-11-12: his task
-/// asked « Continuer (+364 k jetons) » again and again). At the `[notebook]` prices: small 1.8 M tokens, medium 4.5 M,
-/// large 13.6 M, a cache read counting a tenth (task_cost.rs): a 40-step task re-reading 30 k tokens takes ≈ 270 k.
-/// Still a ceiling: the run hub stops a run before a call past it (runs.rs `cap`), the loop brake is untouched.
-pub const HOME_BUDGET_SCALE: f64 = 5.0;
+/// On a home install (its own model: no credit spent) the hidden limit is this many times the offer's: at the
+/// `[notebook]` prices 1 € is 1.8 M tokens, a cache read counting a tenth (task_cost.rs). Still a ceiling: the run hub
+/// stops a run before a call past it (runs.rs `cap`), the loop brake is untouched.
+pub const HOME_LIMIT_SCALE: f64 = 5.0;
 
-/// The budgets' scale on a place of the offer (1) or at home (`HOME_BUDGET_SCALE`).
-pub fn budget_scale(offer: bool) -> f64 {
+/// The limit's scale on a place of the offer (1) or at home (`HOME_LIMIT_SCALE`).
+pub fn limit_scale(offer: bool) -> f64 {
     if offer {
         1.0
     } else {
-        HOME_BUDGET_SCALE
+        HOME_LIMIT_SCALE
     }
 }
 
-/// The budget a task the person asked for may take without their go, in euros at the install's prices:
-/// `[jobs] direct_budget_eur` (≈ 0.20 €), `HOME_BUDGET_SCALE` times that at home.
-pub fn direct_budget_eur(config: &crate::config::Config) -> f64 {
-    config.jobs.direct_budget_eur * budget_scale(crate::handover::on_offer())
+/// The hidden, hard money limit of one task, in euros at the install's prices (`[jobs] limit_eur`, 1 € by default;
+/// `HOME_LIMIT_SCALE` times that at home). Never shown, never told to the agent as a number.
+pub fn limit_eur(config: &crate::config::Config) -> f64 {
+    config.jobs.limit_eur * limit_scale(crate::handover::on_offer())
 }
+
+/// Why a task ended at its money limit (its `reason`: the agent then says in one line what it found).
+pub const LIMIT_REASON: &str = "limit";
+
 pub const TERMINAL: [&str; 5] = ["completed", "failed", "cancelled", "canceled", "interrupted"];
 pub const TITLE_MARK: &str = "🧩 ";
 pub const INSTRUCTIONS: &str =
-    "This is a background task the person gave you from the app (« Tâches de fond »): they are not following
-this conversation. Work through it on your own, step by step, with your tools. Don't ask questions unless you truly
-cannot go on: choose sensible defaults and say which in your report. Keep what you make where the person finds it: a
-page (create_page) for a table, a comparison or a dashboard; a file you make (a deck, a Word document, a spreadsheet, a
-PDF, each version or style asked) given with give_file, and the MEDIA line it gives you put in your report. Your work
-has a budget; if you are told to continue, pick up where you stopped instead of starting again. End with a short
-report in the person's language: what you did, what you found or made and where it is, what is left or uncertain.
-Write the steps of your task list without « ⇒ ». Only when you mark a step completed, rewrite its text to end with \
-« ⇒ » and what it found in a few words (« Read the current contract ⇒ MAIF, 312 € a year »): the person sees that line \
-under the step.";
+    "This is a background task: your person is not following this conversation, and gets your report as your own \
+message in their conversation with you. Work through it on your own, step by step, with your tools. Don't ask \
+questions unless you truly cannot go on: choose sensible defaults and say which in your report. Keep what you make \
+where the person finds it: a page (create_page) for a table, a comparison or a dashboard; a file you make (a deck, a \
+Word document, a spreadsheet, a PDF, each version or style asked) given with give_file, and the MEDIA line it gives \
+you put in your report. If you are told to continue, pick up where you stopped instead of starting again. End with a \
+short report in the person's language: what you did, what you found or made and where it is, what is left or \
+uncertain. Write the steps of your task list without « ⇒ ». Only when you mark a step completed, rewrite its text to \
+end with « ⇒ » and what it found in a few words (« Read the current contract ⇒ MAIF, 312 € a year »): if the task \
+has to stop early, these lines say what it found.";
 pub const CONTINUE: &str = "Continue the task where you stopped (don't start again), then end with your report.";
 
 /// The task's own drafts folder, for an agent whose tools run in Hermes' docker sandbox (its persistent
@@ -167,28 +137,9 @@ pub fn drafts_line(config: &crate::config::Config, agent: &crate::config::AgentC
     ))
 }
 
-/// The pushes' bodies in French; in the agent's language they come from names.rs (`push_body`).
+/// An archive's extraction's pushes (archives/records_fill.rs), in French; in the agent's language from names.rs.
 pub const DONE_BODY: &str = "Tâche de fond terminée";
 pub const PAUSED_BODY: &str = "Tâche de fond en pause";
-pub const PROPOSED_BODY: &str = "Tâche de fond proposée";
-pub const WAITING_BODY: &str = "Tâche de fond en attente";
-
-/// A push's body (`DONE_BODY`…) in `agent`'s language: what the phone shows, as it is (Android), or when the iOS
-/// catalog has no such key.
-fn push_body(config: &crate::config::Config, agent: &AgentConfig, body: &str) -> &'static str {
-    let n = crate::names::names(&crate::handback::language_of(config, agent));
-    match body {
-        DONE_BODY => n.task_done,
-        PAUSED_BODY => n.task_paused,
-        WAITING_BODY => n.task_waiting,
-        _ => n.task_proposed,
-    }
-}
-
-/// French puts a space before a colon.
-fn colon(body: &str) -> &'static str {
-    if body.starts_with("Tâche") { " :" } else { ":" }
-}
 
 /// Python's `JobError` (safe to show).
 #[derive(Debug, Clone, thiserror::Error)]
@@ -197,27 +148,6 @@ pub struct JobError(pub String);
 
 fn job_error(message: &str) -> anyhow::Error {
     JobError(message.into()).into()
-}
-
-/// A named budget's euros here (`HOME_BUDGET_SCALE` times the offer's at home).
-fn budget_of(name: &str) -> Option<f64> {
-    let scale = budget_scale(crate::handover::on_offer());
-    BUDGETS.iter().find(|(n, _)| *n == name).map(|(_, v)| *v * scale)
-}
-
-/// The budgets in euros (`budgets_eur`), and in tokens without the cache at the install's prices (`budgets_tokens`,
-/// a home install's screens).
-pub fn budgets(config: &crate::config::Config) -> (Value, Value) {
-    budgets_on(config, crate::handover::on_offer())
-}
-
-/// `budgets`, on a place of the offer or not.
-pub fn budgets_on(config: &crate::config::Config, offer: bool) -> (Value, Value) {
-    let (prices, scale) = (task_cost::configured_on(config, offer), budget_scale(offer));
-    (
-        Value::Object(BUDGETS.iter().map(|(k, v)| (k.to_string(), json!(*v * scale))).collect()),
-        Value::Object(BUDGETS.iter().map(|(k, v)| (k.to_string(), json!(prices.tokens_for(*v * scale)))).collect()),
-    )
 }
 
 pub(crate) fn folder(config: &crate::config::Config) -> PathBuf {
@@ -334,93 +264,6 @@ fn left_for_run(config: &crate::config::Config, job: &Dict) -> f64 {
     task_budget(config, job) - prices_of(config, job).of_tokens(job.get("before"))
 }
 
-/// Steps a budget proposed after a budget pause pays for (`needed_eur`): a handful, so the task gets somewhere.
-pub const STEPS_PROPOSED: f64 = 5.0;
-
-/// What one more step of a run costs at least, in euros: its next model call reading what its last one read (at the
-/// run's cache share, runs.rs `cap`) and writing what its calls wrote on average. None before its first call.
-pub fn step_cost(prices: &Prices, usage: &crate::runs::RunUsage) -> Option<f64> {
-    if usage.calls == 0 || usage.last_input <= 0 {
-        return None;
-    }
-    let written = usage.output.max(0) as f64 / f64::from(usage.calls);
-    Some(prices.next_call(usage) + written * prices.output / 1e6)
-}
-
-/// Euros up to the next cent (a budget the apps show and send to the cent), one cent at least.
-pub fn cents_up(euros: f64) -> f64 {
-    ((euros * 100.0) - 1e-9).ceil().max(1.0) / 100.0
-}
-
-/// A task paused at its budget: what one more step costs (`step_eur`) and the total budget that pays for
-/// `STEPS_PROPOSED` more (`needed_eur`: what the apps' « Continuer » gives when it is more than their small step).
-fn note_step(job: &mut Dict, spent: f64, step: Option<f64>) {
-    match step.filter(|s| s.is_finite() && *s > 0.0) {
-        Some(step) => {
-            job.insert("step_eur".into(), json!((step * 1e6).round() / 1e6));
-            job.insert("needed_eur".into(), json!(cents_up(spent + STEPS_PROPOSED * step)));
-        }
-        None => {
-            job.insert("step_eur".into(), Value::Null);
-            job.insert("needed_eur".into(), Value::Null);
-        }
-    }
-}
-
-/// Why a task paused at its budget can't go on with `total` euros in all (its new budget): one more step costs more
-/// than that leaves, so it would only stop again at once. None when it can.
-fn short_of_a_step(config: &crate::config::Config, job: &Dict, total: f64, spent: f64) -> Option<String> {
-    if job.get("reason") != Some(&json!("budget")) {
-        return None;
-    }
-    let step = job.get("step_eur").and_then(Value::as_f64).filter(|s| *s > 0.0)?;
-    if total - spent >= step {
-        return None;
-    }
-    let offer = crate::handover::on_offer();
-    let needed =
-        job.get("needed_eur").and_then(Value::as_f64).unwrap_or_else(|| cents_up(spent + STEPS_PROPOSED * step));
-    Some(format!(
-        "one more step of this task costs about {}, more than this budget leaves: give it at least {} in all",
-        budget_text(config, step, offer),
-        budget_text(config, needed, offer)
-    ))
-}
-
-/// A mailbox scan (mail_scan.rs) in the common shape.
-pub fn scan_view(job: &Dict, running: bool) -> Dict {
-    let mut state = job.get("state").map(py::py_str).unwrap_or_else(|| "none".into());
-    if (state == "counting" || state == "running") && !running {
-        state = "paused".into();
-    }
-    let step = job.get("step").filter(|v| py::truthy(v)).cloned().unwrap_or(json!({}));
-    let last = match job.get("ranges") {
-        Some(Value::Array(r)) if !r.is_empty() => r[r.len() - 1].clone(),
-        _ => json!({}),
-    };
-    let agent = job.get("agent").cloned().unwrap_or(Value::Null);
-    let has_step = step.as_object().is_some_and(|m| !m.is_empty());
-    let out = json!({
-        "id": format!("mail-scan:{}", py::py_str(&agent)), "kind": "mail_scan", "agent": agent,
-        "title": job.get("label").filter(|v| py::truthy(v)).cloned().unwrap_or(json!("")),
-        "state": if state == "counting" { "running".to_string() } else { state.clone() },
-        "reason": if job.get("error") == Some(&json!("budget")) { json!("budget") } else { Value::Null },
-        "error": if state == "failed" { job.get("error").cloned().unwrap_or(Value::Null) } else { Value::Null },
-        "created": job.get("created").cloned().unwrap_or(Value::Null),
-        "finished": if state == "done" || state == "ready" { last.get("at").cloned().unwrap_or(Value::Null) } else { Value::Null },
-        "tokens": job.get("tokens").filter(|v| py::truthy(v)).cloned().unwrap_or(json!({"input": 0, "output": 0, "cached": 0})),
-        "max_tokens": step.get("max_tokens").cloned().unwrap_or(Value::Null),
-        "progress": if has_step { json!({"done": step.get("processed").cloned().unwrap_or(json!(0)),
-                                         "total": step.get("mails").cloned().unwrap_or(json!(0))}) } else { Value::Null },
-        "processed": job.get("processed").cloned().unwrap_or(json!(0)),
-        "pages": job.get("pages").cloned().unwrap_or(json!(0)),
-    });
-    match out {
-        Value::Object(m) => m,
-        _ => Dict::new(),
-    }
-}
-
 pub fn task_view(job: &Dict) -> Dict {
     task_view_on(job, crate::handover::on_offer())
 }
@@ -444,7 +287,7 @@ fn counted_tokens(job: &Dict) -> Option<Value> {
 
 /// `task_view`, on a place of the offer (the tokens as Hermes counts them) or at home (`counted_tokens`).
 pub fn task_view_on(job: &Dict, offer: bool) -> Dict {
-    const KEEP: [&str; 27] = [
+    const KEEP: [&str; 21] = [
         "id",
         "kind",
         "agent",
@@ -465,17 +308,8 @@ pub fn task_view_on(job: &Dict, offer: bool) -> Dict {
         "proposed_by",
         "runs",
         "from_session",
-        // seen by the person (a finished task, 19/11); its list as it last was (its screen once it ended)
-        "seen",
+        // its list as it last was
         "steps",
-        // paused at its budget: what one more step costs, and the budget in all that pays for a few (`note_step`)
-        "step_eur",
-        "needed_eur",
-        // waiting for memory: the server's free memory and the floor it waits for (MB); its browser (« agent »: its
-        // agent's, memory short for one of its own)
-        "memory_free_mb",
-        "memory_floor_mb",
-        "browser",
     ];
     // an extraction from an archive (archives/records_fill.rs): its euros, its cap, the documents read
     const EXTRACT: [&str; 5] = ["archive", "progress", "model", "counts", "max_tokens"];
@@ -502,36 +336,6 @@ pub fn task_view_on(job: &Dict, offer: bool) -> Dict {
     view
 }
 
-/// The home's sub-tasks (`GET /v1/status` `jobs`, 19/11): the tasks running, paused or waiting for room, and the ones
-/// finished whose result nobody opened yet (`seen: false`), each in a few fields (the home shows mini Bips and a line;
-/// a task's screen asks `/v1/jobs` for the rest). Newest first.
-pub fn home_jobs(config: &crate::config::Config) -> Vec<Dict> {
-    const FIELDS: [&str; 9] = ["id", "kind", "agent", "title", "state", "reason", "started", "finished", "seen"];
-    let mut out: Vec<Dict> = tasks(config)
-        .into_iter()
-        .filter(|j| !crate::archives::records_fill::is_extract(j) && config.agent(Some(&agent_of(j))).is_some())
-        .filter(|j| match state_of(j).as_str() {
-            "running" | "stopping" | "paused" => true,
-            "done" => {
-                j.get("seen") == Some(&json!(false))
-                    && py::time_time() - first_number(j, &["finished"]) < UNSEEN_DAYS * 86_400.0
-            }
-            _ => false,
-        })
-        .map(|j| FIELDS.iter().map(|k| (k.to_string(), j.get(*k).cloned().unwrap_or(Value::Null))).collect())
-        .collect();
-    out.sort_by(|a, b| {
-        first_number(b, &["started", "created"]).partial_cmp(&first_number(a, &["started", "created"])).unwrap_or(std::cmp::Ordering::Equal)
-    });
-    out
-}
-
-/// A task's list moved on (a step done, another begun): what hints the apps; its words changing alone don't.
-fn steps_moved(before: Option<&Value>, now: &Value) -> bool {
-    let Some(before) = before.filter(|b| b.is_object()) else { return true };
-    crate::steps::counts(before) != crate::steps::counts(now) || crate::steps::current(before) != crate::steps::current(now)
-}
-
 fn state_of(job: &Dict) -> String {
     tk::str_or_empty(job.get("state"))
 }
@@ -550,9 +354,6 @@ fn first_number(job: &Dict, keys: &[&str]) -> f64 {
     0.0
 }
 
-/// The apps told that a task changed (`push.notify_silent(agent, "jobs", {job, why})`): `(agent, job_id, why)`, why
-/// `started`, `step`, `ended`, `paused`, `seen`, `forgotten`. The home and an open task's screen read again on it,
-/// instead of asking every few seconds (Alex 19/11: nothing asked while no task runs).
 /// A start's place held by `Jobs::may_run` until dropped.
 pub struct Slot {
     reserved: Arc<std::sync::Mutex<HashMap<String, usize>>>,
@@ -571,8 +372,6 @@ impl Drop for Slot {
     }
 }
 
-pub type HintJob = Arc<dyn Fn(String, String, String) -> BoxFuture<'static, ()> + Send + Sync>;
-
 /// `push.notify_job(agent, session_id, line, job_id, body)`.
 pub type TellJob = Arc<dyn Fn(String, Option<String>, String, String, String) -> BoxFuture<'static, ()> + Send + Sync>;
 
@@ -587,20 +386,18 @@ pub struct Jobs {
     pub max_seconds: f64,
     /// The tasks followed now (job id → task), stopped with the bridge.
     pub followers: std::sync::Mutex<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>,
-    /// How a task's end or an agent's proposal is told (`push.notify_job`; tests give their own).
+    /// How an archive's extraction's end is told (`push.notify_job`; archives/records_fill.rs), and a task's word
+    /// when this board has no outbox (`say`; tests give their own).
     pub tell: Option<TellJob>,
-    /// How the apps are hinted that a task changed (`HintJob`; tests give their own).
-    pub hint: Option<HintJob>,
     /// Starts under way, by agent: counted with the running tasks until their run is saved, so starts at once never
     /// pass a cap (review 1, 19/11: `may_run` read the disk, then `launch` awaited Hermes before writing « running »).
     pub reserved: Arc<std::sync::Mutex<HashMap<String, usize>>>,
-    /// When each agent's last « step » hint went (at most one a minute: `HINT_STEP_GAP`).
-    pub step_hinted: std::sync::Mutex<HashMap<String, f64>>,
     /// The place's free memory (`mem_available_mb`; tests give their own).
     pub memory: MemoryProbe,
     /// « Remplir mon Carnet » for every agent, one after another (notebook/fill.rs).
     pub filler: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// A finished task's result handed back to the conversation it came from (handback.rs); None: only the push.
+    /// A task's result (or what it found by its limit) handed back to the conversation it came from, else the
+    /// agent's main one (handback.rs); None: nothing told (tests of the board alone).
     pub handback: Option<Arc<crate::background_turn::Pipeline>>,
     /// The plan's AI credit as the guichet tells the place (credit.rs); None: the place's own file. Used up: no new
     /// task, a running one stops after its current step.
@@ -624,23 +421,9 @@ impl Jobs {
             });
             tell
         });
-        let hint: Option<HintJob> = push.clone().map(|push| {
-            let hint: HintJob = Arc::new(move |agent, job_id, why| {
-                let push = push.clone();
-                Box::pin(async move {
-                    let mut extra = Dict::new();
-                    extra.insert("job".into(), json!(job_id));
-                    extra.insert("why".into(), json!(why));
-                    push.notify_silent(&agent, "jobs", extra).await;
-                })
-            });
-            hint
-        });
         Jobs {
             config,
-            hint,
             reserved: Default::default(),
-            step_hinted: Default::default(),
             memory: Arc::new(mem_available_mb),
             hermes,
             hub,
@@ -671,105 +454,6 @@ impl Jobs {
         }
     }
 
-    // -- the list ------------------------------------------------------------------------------------------------------
-
-    /// Every job, or one agent's (a conversation asks for its agent's only).
-    pub fn list(&self, agent: Option<&str>) -> Vec<Dict> {
-        let config = self.config.get();
-        let mut out: Vec<Dict> = tasks(&config)
-            .iter()
-            .filter(|job| {
-                let owner = agent_of(job);
-                config.agent(Some(&owner)).is_some() && agent.is_none_or(|name| name == owner)
-            })
-            .map(|job| self.view_of(job))
-            .collect();
-        let names: Vec<String> = match agent {
-            Some(name) => vec![name.to_string()],
-            None => config.agents.keys().cloned().collect(),
-        };
-        for name in &names {
-            if let Some(scan) = mail_scan::load(&config, name) {
-                let running = self.scans.as_ref().is_some_and(|s| s.running(name));
-                out.push(scan_view(&scan, running));
-            }
-        }
-        out.sort_by(|a, b| {
-            let key = |j: &Dict| {
-                let state = state_of(j);
-                (
-                    state != "proposed",
-                    state != "running" && state != "stopping",
-                    -first_number(j, &["started", "created"]),
-                )
-            };
-            let (ka, kb) = (key(a), key(b));
-            (ka.0, ka.1).cmp(&(kb.0, kb.1)).then(ka.2.partial_cmp(&kb.2).unwrap_or(std::cmp::Ordering::Equal))
-        });
-        out
-    }
-
-    pub fn view(&self, job_id: &str) -> Result<Dict, JobError> {
-        load(&self.config.get(), job_id).map(|job| self.view_of(&job)).ok_or_else(|| JobError("unknown job".into()))
-    }
-
-    fn view_of(&self, job: &Dict) -> Dict {
-        let mut view = task_view(job);
-        let state = state_of(job);
-        if state == "running" || state == "stopping" {
-            let run_id = job.get("run_id").and_then(Value::as_str);
-            view.insert("activity".into(), self.activity(&agent_of(job), run_id));
-        }
-        view
-    }
-
-    /// What the task does right now: its run's last tool step (or sub-agent), from the events the hub follows.
-    pub fn activity(&self, agent: &str, run_id: Option<&str>) -> Value {
-        let (Some(hub), Some(run_id)) = (self.hub.as_ref(), run_id) else { return Value::Null };
-        let Some(sub) = hub.subscription(agent, run_id) else { return Value::Null };
-        let state = sub.state.lock().unwrap_or_else(|e| e.into_inner());
-        // str(value or "") as Python writes it; the preview cut to 160 characters, the tool's name whole.
-        let text = |value: Option<&Value>| -> String {
-            match value {
-                None | Some(Value::Null) | Some(Value::Bool(false)) => String::new(),
-                Some(Value::String(s)) => s.clone(),
-                Some(other) => py::py_str(other),
-            }
-        };
-        let cut = |value: Option<&Value>| -> String { text(value).chars().take(160).collect() };
-        let mut activity = Value::Null;
-        for event in state.backlog.iter().rev() {
-            match event.r#type.as_str() {
-                "tool.started" => {
-                    activity = json!({"tool": text(event.data.get("tool")), "preview": cut(event.data.get("preview"))});
-                    break;
-                }
-                "subagent.start" | "subagent.started" => {
-                    activity = json!({"tool": "delegate_task", "preview": cut(event.data.get("goal"))});
-                    break;
-                }
-                _ => {}
-            }
-        }
-        // the agent's task list (« Étapes », steps.rs): the card's list and the step being done
-        if let Some(steps) = state.steps.as_ref().filter(|s| s["items"].as_array().is_some_and(|i| !i.is_empty())) {
-            if activity.is_null() {
-                activity = json!({});
-            }
-            activity["step"] = json!(crate::steps::current(steps));
-            activity["steps"] = steps.clone();
-        }
-        // what it does now and since when, as a conversation's working line says it (turn_status.rs, `[status]`): the
-        // task's card says « Je lis tes e-mails · depuis 12 min » (its `started`), a wait grown abnormal in amber
-        if let Some(status) = state.status.as_ref().map(|t| t.status(crate::py::time_time())) {
-            if activity.is_null() {
-                activity = json!({});
-            }
-            activity["status"] = Value::Object(status);
-        }
-        activity
-    }
-
     /// The task's run's real tokens so far, as its model calls end (Hermes patch 0020, followed by the hub), in the
     /// shape of a run's usage: its budget then counts them, not the conversation's counters, which Hermes writes only
     /// at a run's end. None from an older Hermes.
@@ -798,15 +482,15 @@ impl Jobs {
 
     // -- a new task ----------------------------------------------------------------------------------------------------
 
-    #[allow(clippy::too_many_arguments)]
+    /// A task's file, not started yet: its limit (`limit_eur`), who started it (`by`: « asked », the agent at its
+    /// person's request; « rescue », the safety net; « agent:<id> », another agent), the conversation it reports to.
     pub fn new_task(
         &self,
         agent: &AgentConfig,
         title: &str,
         prompt: &str,
-        budget_eur: f64,
         template: Option<&str>,
-        proposed_by: &str,
+        by: &str,
         from_session: Option<&str>,
     ) -> anyhow::Result<Dict> {
         // never Hermes' wrapper nor the app's notes (a title made from a person's row: threads/timeline.rs)
@@ -816,137 +500,42 @@ impl Jobs {
         if title.is_empty() || prompt.is_empty() {
             return Err(job_error("a task needs a title and what to do"));
         }
+        let config = self.config.get();
         let job = json!({"id": format!("t{}", py::token_hex(6)), "kind": "task", "agent": agent.name, "title": title,
-                         "prompt": prompt, "template": template, "state": "proposed", "reason": null, "error": null,
-                         "created": py::time_time(), "started": null, "finished": null, "budget_eur": budget_eur,
-                         "eur": 0.0, "prices": task_cost::configured(&self.config.get()).to_value(),
+                         "prompt": prompt, "template": template, "state": "new", "reason": null, "error": null,
+                         "created": py::time_time(), "started": null, "finished": null,
+                         "budget_eur": limit_eur(&config), "eur": 0.0,
+                         "prices": task_cost::configured(&config).to_value(),
                          "tokens": {"input": 0, "output": 0, "cached": 0}, "session_id": null, "run_id": null,
-                         "report": null, "proposed_by": proposed_by, "runs": 0,
+                         "report": null, "proposed_by": by, "runs": 0,
                          "from_session": from_session.filter(|s| !s.is_empty())});
         let Value::Object(job) = job else { unreachable!() };
-        save(&self.config.get(), &job)?;
+        save(&config, &job)?;
         self.trim(&agent.name);
         Ok(job)
     }
 
-    pub async fn create(
-        self: &Arc<Self>,
-        agent: &AgentConfig,
-        title: &str,
-        prompt: &str,
-        budget_eur: f64,
-        template: Option<&str>,
-    ) -> anyhow::Result<Dict> {
-        self.create_by(agent, title, prompt, budget_eur, template, "person").await
-    }
-
-    /// A task started now, by the person (`person`) or by the agent at the person's request (`asked`: start_task,
-    /// notebook_fill, within the direct budget).
-    pub async fn create_by(
-        self: &Arc<Self>,
-        agent: &AgentConfig,
-        title: &str,
-        prompt: &str,
-        budget_eur: f64,
-        template: Option<&str>,
-        by: &str,
-    ) -> anyhow::Result<Dict> {
-        self.create_from(agent, title, prompt, budget_eur, template, by, None).await
-    }
-
-    /// `create_by`, from a conversation (`from_session`): the task's result is handed back there when it ends.
-    #[allow(clippy::too_many_arguments)]
+    /// A task started now (`by`: see `new_task`), from a conversation (`from_session`, None: the agent's main one):
+    /// its result is handed back there when it ends. The task as kept.
     pub async fn create_from(
         self: &Arc<Self>,
         agent: &AgentConfig,
         title: &str,
         prompt: &str,
-        budget_eur: f64,
         template: Option<&str>,
         by: &str,
         from_session: Option<&str>,
     ) -> anyhow::Result<Dict> {
         let _slot = self.may_run(&agent.name)?;
-        let mut job = self.new_task(agent, title, prompt, budget_eur, template, by, from_session)?;
+        let mut job = self.new_task(agent, title, prompt, template, by, from_session)?;
         let text = format!("{}\n\n{}", tk::str_or_empty(job.get("title")), tk::str_or_empty(job.get("prompt")));
         if let Err(err) = self.launch(&mut job, &text).await {
-            if err.downcast_ref::<JobError>().is_some() {
-                if let Ok(path) = path_of(&self.config.get(), &tk::str_or_empty(job.get("id"))) {
-                    let _ = std::fs::remove_file(path);
-                }
+            if let Ok(path) = path_of(&self.config.get(), &tk::str_or_empty(job.get("id"))) {
+                let _ = std::fs::remove_file(path);
             }
             return Err(err);
         }
-        Ok(task_view(&job))
-    }
-
-    /// An agent's proposal: kept until the person starts it (or forgets it) in the app.
-    pub async fn propose(&self, agent: &AgentConfig, title: &str, prompt: &str, budget: &str) -> anyhow::Result<Dict> {
-        self.propose_from(agent, title, prompt, budget, None).await
-    }
-
-    /// `propose`, from a conversation (`from_session`): once started and done, its result goes back there.
-    pub async fn propose_from(
-        &self,
-        agent: &AgentConfig,
-        title: &str,
-        prompt: &str,
-        budget: &str,
-        from_session: Option<&str>,
-    ) -> anyhow::Result<Dict> {
-        let job = self.propose_quiet(agent, title, prompt, budget, from_session).await?;
-        self.tell_proposed(agent, &job).await;
         Ok(job)
-    }
-
-    /// The person told of a proposal (« Tâche de fond proposée »).
-    pub async fn tell_proposed(&self, agent: &AgentConfig, job: &Dict) {
-        if let Some(tell) = &self.tell {
-            let body = push_body(&self.config.get(), agent, PROPOSED_BODY);
-            let line = format!("{body}{} {}", colon(body), tk::str_or_empty(job.get("title")));
-            tell(agent.name.clone(), None, line, tk::str_or_empty(job.get("id")), body.into()).await;
-        }
-    }
-
-    /// `propose_from` without telling the person (approval_level.rs starts it at once, or tells them itself).
-    pub async fn propose_quiet(
-        &self,
-        agent: &AgentConfig,
-        title: &str,
-        prompt: &str,
-        budget: &str,
-        from_session: Option<&str>,
-    ) -> anyhow::Result<Dict> {
-        let waiting =
-            tasks(&self.config.get()).iter().filter(|j| agent_of(j) == agent.name && state_of(j) == "proposed").count();
-        if waiting >= PROPOSALS_MAX {
-            return Err(job_error("enough of your proposals are waiting for the person already"));
-        }
-        let euros = budget_of(budget).or_else(|| budget_of("medium")).unwrap_or(0.5);
-        let mut job = self.new_task(agent, title, prompt, euros, None, "agent", from_session)?;
-        job.insert("prices".into(), task_cost::for_agent(&self.config.get(), agent).await.to_value());
-        save(&self.config.get(), &job)?;
-        Ok(job)
-    }
-
-    pub async fn start(self: &Arc<Self>, job_id: &str, budget_eur: Option<f64>) -> anyhow::Result<Dict> {
-        let job = load(&self.config.get(), job_id);
-        let Some(mut job) = job.filter(|j| state_of(j) == "proposed") else {
-            return Err(job_error("this task isn't waiting to start"));
-        };
-        if crate::archives::records_fill::is_extract(&job) {
-            if crate::archives::records_fill::running_for(&self.config.get(), &agent_of(&job)).is_some() {
-                return Err(job_error("this agent already fills its records from an archive"));
-            }
-            return crate::archives::records_fill::resume(self.config.get(), job_id, None, self.tell.clone());
-        }
-        let _slot = self.may_run(&agent_of(&job))?;
-        if let Some(euros) = budget_eur.filter(|e| *e > 0.0) {
-            job.insert("budget_eur".into(), json!(euros));
-        }
-        let text = format!("{}\n\n{}", tk::str_or_empty(job.get("title")), tk::str_or_empty(job.get("prompt")));
-        self.launch(&mut job, &text).await?;
-        Ok(task_view(&job))
     }
 
     /// The turns' pipeline (background_turn.rs) with this board's services.
@@ -1021,7 +610,7 @@ impl Jobs {
                 if waits.is_some() {
                     continue;
                 }
-                match self.resume(&id, None, None).await {
+                match self.resume(&id).await {
                     Ok(_) => tracing::info!(job = %id, "task started again: there is room"),
                     Err(e) => tracing::debug!(job = %id, error = %format!("{e:#}"), "task not resumed after the space"),
                 }
@@ -1083,7 +672,7 @@ impl Jobs {
                 return 0; // the oldest one's turn: not even room for its agent's browser yet
             }
             let id = tk::str_or_empty(job.get("id"));
-            match self.resume(&id, None, None).await {
+            match self.resume(&id).await {
                 Ok(_) => {
                     tracing::info!(job = %id, "task started: free memory again");
                     return 1;
@@ -1094,15 +683,31 @@ impl Jobs {
         0
     }
 
-    /// The tasks waiting for room (« memory », « space ») past `WAIT_TOLD_AFTER`: the person told once, in plain words,
-    /// that the task goes by itself as soon as there is room and that they may cancel it (called every minute,
+    /// One message of the agent's in the conversation `session` (None: its main one), in the bridge's words: through
+    /// the outbox (outbox.rs), shown in that conversation and pushed like the agent's messages; a board without one
+    /// (its tests) tells it its own way (`tell`).
+    async fn say(&self, agent: &AgentConfig, session: Option<String>, key: String, text: String) {
+        let Some(outbox) = self.handback.as_ref().and_then(|p| p.outbox.clone()) else {
+            if let Some(tell) = &self.tell {
+                tell(agent.name.clone(), session, text, key, String::new()).await;
+            }
+            return;
+        };
+        let message = crate::outbox::BoiteMessage { id: Some(key), text, session_id: session, ..Default::default() };
+        if let Err(err) = outbox.ingest(agent, message, true).await {
+            tracing::warn!(agent = %agent.name, error = %format!("{err:#}"), "a task's message not kept");
+        }
+    }
+
+    /// The tasks waiting for room (« memory », « space ») past `WAIT_TOLD_AFTER`: the person told once, in the agent's
+    /// words in the conversation that asked, that the task goes by itself as soon as there is room (called every minute,
     /// heavy_work.rs `backstop`). A wait is timed from its queueing (`launch`), else from the first minute it is seen
     /// (a task the backstop paused mid-run). How many were told.
     pub async fn tell_long_waits(&self) -> usize {
         let config = self.config.get();
         let now = py::time_time();
         let mut told = 0;
-        // read again just before it is written: a task started meanwhile (a person's « Reprendre ») is never put back
+        // read again just before it is written: a task started meanwhile is never put back
         let waiting = |id: &str| {
             load(&config, id).filter(|j| {
                 state_of(j) == "paused"
@@ -1128,13 +733,10 @@ impl Jobs {
             let Ok(agent) = self.agent(&agent_of(&job)) else { continue };
             tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), reason = %reason, minutes = ((now - since) / 60.0) as u64,
                 "a task waiting long for room: the person told");
-            if let Some(tell) = &self.tell {
-                let body = push_body(&config, &agent, WAITING_BODY);
-                let why = crate::names::names(&crate::handback::language_of(&config, &agent)).task_waiting_why;
-                let line = format!("{body}{} {}\n{why}", colon(body), tk::str_or_empty(job.get("title")));
-                let session = job.get("session_id").filter(|v| !v.is_null()).map(py::py_str);
-                tell(agent.name.clone(), session, line, tk::str_or_empty(job.get("id")), body.into()).await;
-            }
+            let words = crate::names::names(&crate::handback::language_of(&config, &agent)).task_waiting;
+            let text = words.replace("{title}", &tk::str_or_empty(job.get("title")));
+            let from = job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+            self.say(&agent, from, format!("task-wait-{id}"), text).await;
             told += 1;
         }
         told
@@ -1145,7 +747,7 @@ impl Jobs {
         for job in tasks(config) {
             if state_of(&job) == "paused" && job.get("reason") == Some(&json!(crate::credit::REASON)) {
                 let id = tk::str_or_empty(job.get("id"));
-                if let Err(e) = self.resume(&id, None, None).await {
+                if let Err(e) = self.resume(&id).await {
                     tracing::warn!(job = %id, error = %format!("{e:#}"), "task not resumed after the credit");
                 }
             }
@@ -1198,11 +800,9 @@ impl Jobs {
             return Ok(());
         }
         let (c, name, memory) = (self.config.get(), agent.name.clone(), self.memory.clone());
-        // the person's « Reprendre »: started at its best even under the floor (`start_check`)
-        let person = job.remove(START_ANYWAY).is_some_and(|v| v == json!(true));
         let id = tk::str_or_empty(job.get("id"));
         // both checks and the start's hold at once (`start_check`): starts at once each see the others' browsers
-        let started = tokio::task::spawn_blocking(move || start_check(&c, &name, &id, &memory, person)).await?;
+        let started = tokio::task::spawn_blocking(move || start_check(&c, &name, &id, &memory)).await?;
         let (browser_start, plan) = match started {
             Ok(go) => go,
             Err(StartWait::Room(why)) => {
@@ -1227,7 +827,6 @@ impl Jobs {
                 waiting_from_now(job);
                 save(&self.config.get(), job)?;
                 tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job queued: free memory short for its browser");
-                self.hint_apps(&agent.name, &tk::str_or_empty(job.get("id")), "paused").await;
                 return Ok(());
             }
         };
@@ -1315,8 +914,6 @@ impl Jobs {
             ("started", started),
             ("finished", Value::Null),
             ("runs", json!(runs)),
-            ("step_eur", Value::Null),
-            ("needed_eur", Value::Null),
             ("stopping", Value::Null),
             ("waiting_since", Value::Null),
             ("wait_told", Value::Null),
@@ -1330,8 +927,7 @@ impl Jobs {
         unstarted.disarm();
         let id = tk::str_or_empty(job.get("id"));
         self.follow(&id);
-        tracing::info!(agent = %agent.name, job = %id, budget_eur = task_budget(&self.config.get(), job), "job started");
-        self.hint_apps(&agent.name, &id, "started").await;
+        tracing::info!(agent = %agent.name, job = %id, limit_eur = task_budget(&self.config.get(), job), "job started");
         Ok(())
     }
 
@@ -1408,18 +1004,10 @@ impl Jobs {
                 }
                 Err(_) => {}
             }
-            // its list moved on (a step done, the next begun): kept with the task (its screen once it ended) and the apps hinted
-            let moved = match self.run_steps(&agent.name, &run_id) {
-                Some(steps) if steps_moved(job.get("steps"), &steps) => {
-                    job.insert("steps".into(), steps);
-                    true
-                }
-                Some(steps) => {
-                    job.insert("steps".into(), steps); // its words, without a hint
-                    false
-                }
-                None => false,
-            };
+            // its list as it goes (what it found so far, if its limit ends it: `found_so_far`)
+            if let Some(steps) = self.run_steps(&agent.name, &run_id) {
+                job.insert("steps".into(), steps);
+            }
             if let Some(end) = end {
                 self.ended(&agent, &mut job, end).await;
                 return;
@@ -1428,7 +1016,7 @@ impl Jobs {
             if state_of(&job) == "running" {
                 let step_started = job.get("step_started").map(|v| py::py_float(v).unwrap_or(now)).unwrap_or(now);
                 if eur_spent(&config, &job) >= task_budget(&config, &job) || self.capped(&agent, &run_id) {
-                    self.stop(&agent, &mut job, "budget").await;
+                    self.stop(&agent, &mut job, LIMIT_REASON).await;
                 } else if now - step_started >= self.max_seconds {
                     self.stop(&agent, &mut job, "time").await;
                 } else if self.credit_used() {
@@ -1451,9 +1039,6 @@ impl Jobs {
                 continue;
             }
             let _ = save(&config, &job);
-            if moved {
-                self.hint_apps(&agent.name, job_id, "step").await;
-            }
         }
     }
 
@@ -1462,35 +1047,6 @@ impl Jobs {
         let sub = self.hub.as_ref()?.subscription(agent, run_id)?;
         let state = sub.state.lock().unwrap_or_else(|e| e.into_inner());
         state.steps.clone().filter(|s| s["items"].as_array().is_some_and(|i| !i.is_empty()))
-    }
-
-    /// The apps told that this task changed (`HintJob`): a step at most once a minute per agent (review 1: a hint per
-    /// step woke every phone, against the relay's 300 an hour shared with real alerts); start, end, seen at once.
-    async fn hint_apps(&self, agent: &str, job_id: &str, why: &str) {
-        if why == "step" {
-            let now = py::time_time();
-            let mut last = self.step_hinted.lock().unwrap_or_else(|e| e.into_inner());
-            if last.get(agent).is_some_and(|at| now - at < HINT_STEP_GAP) {
-                return;
-            }
-            last.insert(agent.to_string(), now);
-        }
-        if let Some(hint) = &self.hint {
-            hint(agent.to_string(), job_id.to_string(), why.to_string()).await;
-        }
-    }
-
-    /// The person saw a finished task's result (its screen, its card in the conversation, on any device): off the
-    /// home everywhere. Its view.
-    pub async fn seen(&self, job_id: &str) -> anyhow::Result<Dict> {
-        let config = self.config.get();
-        let Some(mut job) = load(&config, job_id) else { return Err(job_error("unknown job")) };
-        if job.get("seen") == Some(&json!(false)) {
-            job.insert("seen".into(), json!(true));
-            save(&config, &job)?;
-            self.hint_apps(&agent_of(&job), job_id, "seen").await;
-        }
-        Ok(self.view_of(&job))
     }
 
     async fn stop(&self, agent: &AgentConfig, job: &mut Dict, reason: &str) {
@@ -1530,39 +1086,39 @@ impl Jobs {
         }
         let now = py::time_time();
         let mut full = String::new();
-        // the hub stopped it before a call past its budget, before this watch did (a run that still ended with its
+        // the hub stopped it before a call past its limit, before this watch did (a run that still ended with its
         // answer is done)
         let run_id = tk::str_or_empty(job.get("run_id"));
-        let capped = (status != "completed" && self.capped(agent, &run_id)).then(|| json!("budget"));
-        // the brake stopped it (the same tool again and again): « loop », and its line told (never silence)
+        let capped = (status != "completed" && self.capped(agent, &run_id)).then(|| json!(LIMIT_REASON));
+        // the brake stopped it (the same tool again and again): « loop », and what it found told (never silence)
         let braked = (status != "completed").then(|| self.braked(agent, &run_id)).flatten();
         let looped = braked.is_some().then(|| json!("loop"));
         let stopping = job.get("stopping").filter(|v| py::truthy(v)).cloned().or(capped).or(looped);
-        // its starting budget paid for one model call and no more (the call's tools never ran on): said in plain
-        // words with what would do, never a silent pause (`tell_end`)
-        let mut short = false;
-        if stopping.is_some() || ["cancelled", "canceled", "interrupted"].contains(&status.as_str()) {
+        let interrupted = ["cancelled", "canceled", "interrupted"].contains(&status.as_str());
+        let reason = match &stopping {
+            Some(why) => py::py_str(why),
+            None if interrupted => "interrupted".to_string(),
+            None => String::new(),
+        };
+        if WAITS.contains(&reason.as_str()) {
+            // room, the credit, a move: it goes on by itself (`resume_after_*`)
             job.insert("state".into(), json!("paused"));
-            job.insert("reason".into(), stopping.unwrap_or(json!("interrupted")));
-            if job.get("reason") == Some(&json!("budget")) {
-                // what one more step costs, from the run's real tokens: a « Continuer » that can't pay for it would
-                // only stop again at once (`short_of_a_step`)
-                let config = self.config.get();
-                let usage = self.hub.as_ref().and_then(|hub| hub.run_progress(&agent.name, &run_id)).and_then(|p| p.usage);
-                let step = usage.and_then(|u| step_cost(&prices_of(&config, job), &u));
-                note_step(job, eur_spent(&config, job), step);
-                short = step.is_some() && int_of(job.get("runs")) <= 1 && usage.is_some_and(|u| u.calls <= 1);
-            }
+            job.insert("reason".into(), json!(reason));
+        } else if !reason.is_empty() {
+            // its limit, three hours, the brake, Hermes interrupting it, the person's stop: over, never waiting for
+            // anyone (nobody sees it to go on with it); what it found is told in one line (but behind a stop)
+            job.insert("state".into(), json!("done"));
+            job.insert("reason".into(), json!(reason));
+            job.insert("finished".into(), json!(now));
+            full = found_so_far(job, &output);
         } else if status == "completed" {
             // its words, never its hidden spoken version (spoken.rs): the report, its page and its note are read
             full = tk::strip(&crate::spoken::strip(&output)).to_string();
             let report = tk::head(&full, REPORT_CHARS).to_string();
             job.insert("state".into(), json!("done"));
+            job.insert("reason".into(), Value::Null);
             job.insert("report".into(), if report.is_empty() { Value::Null } else { json!(report) });
             job.insert("finished".into(), json!(now));
-            // new on the home until the person opens its result (`seen`); a task without the field (ended before
-            // 19/11) never is
-            job.insert("seen".into(), json!(false));
         } else {
             let error = if error.is_empty() { "the task failed" } else { error.as_str() };
             job.insert("state".into(), json!("failed"));
@@ -1576,26 +1132,38 @@ impl Jobs {
         if ["done", "failed"].contains(&state_of(job).as_str()) {
             crate::browsers::remove_task(&self.config.get(), &agent.name, &tk::str_or_empty(job.get("id"))).await;
         }
-        self.hint_apps(&agent.name, &tk::str_or_empty(job.get("id")), "ended").await;
-        let reason = job.get("reason").cloned().unwrap_or(Value::Null);
         tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), state = %state_of(job),
-            reason = ?crate::logs::J(&reason), tokens = spent(job), eur = eur_spent(&self.config.get(), job), "job ended");
-        let from = job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-        if let (true, Some(from), Some(handback)) = (state_of(job) == "done", from, self.handback.clone()) {
-            self.hand_back(&handback, agent, job, &from, &full).await;
-        } else if state_of(job) == "done" || reason == json!("budget") || reason == json!("time") {
-            self.tell_end(agent, job, short).await;
-        } else if let (Some(said), true, Some(tell)) = (braked, reason == json!("loop"), &self.tell) {
-            let body = push_body(&self.config.get(), agent, PAUSED_BODY);
-            let line = format!("{body}{} {}\n{said}", colon(body), tk::str_or_empty(job.get("title")));
-            let session = job.get("session_id").filter(|v| !v.is_null()).map(py::py_str);
-            tell(agent.name.clone(), session, line, tk::str_or_empty(job.get("id")), body.into()).await;
+            reason = %reason, tokens = spent(job), eur = eur_spent(&self.config.get(), job), "job ended");
+        if state_of(job) != "done" || reason == STOPPED_REASON {
+            return; // nothing goes on behind the person's stop
         }
+        let Some(handback) = self.handback.clone() else { return };
+        // where it reports: the conversation that asked, else the agent's main one (Alex 28/11: the result as a
+        // normal message of the agent, with its notification)
+        let from = job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        let Some(from) = (match from {
+            Some(from) => Some(from),
+            None => self.main_session(agent).await,
+        }) else {
+            tracing::warn!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "a task's end with no conversation to tell");
+            return;
+        };
+        let why = (!reason.is_empty()).then_some(reason.as_str());
+        self.hand_back(&handback, agent, job, &from, &full, why).await;
+    }
+
+    /// The agent's main conversation's tip (its thread's last session), where what came from nowhere reports.
+    async fn main_session(&self, agent: &AgentConfig) -> Option<String> {
+        let threads = crate::threads::upgrade(&self.hub.as_ref()?.threads)?;
+        let main = threads.main(agent).await.ok()?;
+        threads.line(agent, &main).await.ok()?.last().map(|s| s.session_id.clone())
     }
 
     /// The task's result told in the conversation it came from: the agent's own message there (or the template), the
     /// full report kept as one of its pages and linked — unless the task made a page of its own, which is then the one
-    /// page shown —, the turn's tokens counted in the task's.
+    /// page shown —, the turn's tokens counted in the task's. A task over before its end (`why`: its limit, three
+    /// hours, the brake, an interruption): ONE line of the agent's, what it found so far and that it stopped there
+    /// (Alex 28/11), no report page.
     async fn hand_back(
         &self,
         handback: &crate::background_turn::Pipeline,
@@ -1603,6 +1171,7 @@ impl Jobs {
         job: &mut Dict,
         from: &str,
         report: &str,
+        why: Option<&str>,
     ) {
         use crate::handback as hb;
         let config = self.config.get();
@@ -1614,7 +1183,7 @@ impl Jobs {
         links.truncate(hb::LINKS_MAX - 1);
         // a task that made its own page delivers it: no « Rapport — » page beside it saying the same (2026-10-31, the
         // Pyla's starred tables shown three times in one message)
-        if !tk::strip(report).is_empty() && !links.iter().any(|l| hb::is_page(l)) {
+        if why.is_none() && !tk::strip(report).is_empty() && !links.iter().any(|l| hb::is_page(l)) {
             let page_title = hb::report_title(&lang, &title);
             let html = hb::report_html(&page_title, report);
             match crate::pages::save(&config, &agent.name, &html, &page_title, Some(&format!("rapport-{id}"))) {
@@ -1623,14 +1192,25 @@ impl Jobs {
                     "handback: the report page could not be kept"),
             }
         }
-        let mut request = hb::Request::new(agent, from, id.clone(), &title, hb::note("task", &title, report, &links));
+        let points = hb::key_points(report, hb::POINTS_MAX, &lang, hb::today(&config));
+        let mut request = match why {
+            None => {
+                let mut request = hb::Request::new(agent, from, id.clone(), &title, hb::note("task", &title, report, &links));
+                request.fallback = hb::template(&lang, &title, &points, &links);
+                request.recap = Some(hb::recap(&title, report));
+                request
+            }
+            Some(why) => {
+                let mut request =
+                    hb::Request::new(agent, from, id.clone(), &title, hb::stopped_note(&title, why, report, &links));
+                request.fallback = hb::stopped_template(&lang, &title, points.first().map(String::as_str), &links);
+                request
+            }
+        };
         request.links = links.clone();
-        // what is left of its budget, in tokens at its prices without the cache (handback.rs counts tokens)
+        // what is left of its limit, in tokens at its prices without the cache (handback.rs counts tokens)
         let (prices, left) = (prices_of(&config, job), task_budget(&config, job) - eur_spent(&config, job));
         request.budget = Some(if left >= 0.0 { prices.tokens_for(left) } else { -prices.tokens_for(-left) });
-        request.fallback =
-            hb::template(&lang, &title, &hb::key_points(report, hb::POINTS_MAX, &lang, hb::today(&config)), &links);
-        request.recap = Some(hb::recap(&title, report));
         request.fallback_session = job.get("session_id").and_then(Value::as_str).map(str::to_string);
         // the person's messages there after it started are ones it never saw (handback.rs `newer_rule`)
         request.since = job.get("created").and_then(Value::as_f64);
@@ -1653,33 +1233,41 @@ impl Jobs {
         *job = latest;
     }
 
-    async fn tell_end(&self, agent: &AgentConfig, job: &Dict, short: bool) {
-        let Some(tell) = &self.tell else { return };
+    // -- the person's stop, a move ------------------------------------------------------------------------------------
+
+    /// The person stopped a conversation of `agent` made of `sessions` (threads/send.rs `stop`; `main`: the agent's
+    /// main one, where what came from nowhere reports): every task it launched stops too, running or waiting its
+    /// turn (Alex 28/11: « le stop arrête l'agent et tout ce qu'il a lancé »). Nothing is told for them afterwards.
+    /// How many.
+    pub async fn stop_launched(&self, agent: &AgentConfig, sessions: &[String], main: bool) -> usize {
         let config = self.config.get();
-        let body = push_body(&config, agent, if state_of(job) == "done" { DONE_BODY } else { PAUSED_BODY });
-        let mut line = format!("{body}{} {}", colon(body), tk::str_or_empty(job.get("title")));
-        if let (true, Some(total)) = (short, job.get("needed_eur").and_then(Value::as_f64)) {
-            line = format!("{line}\n{}", budget_short_line(&config, agent, total, crate::handover::on_offer()));
+        let launched = |j: &Dict| {
+            let from = j.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty());
+            agent_of(j) == agent.name
+                && !crate::archives::records_fill::is_extract(j)
+                && match from {
+                    Some(from) => sessions.iter().any(|s| s == from),
+                    None => main,
+                }
+        };
+        let mut count = 0;
+        for mut job in tasks(&config).into_iter().filter(launched) {
+            match state_of(&job).as_str() {
+                "running" => self.stop(agent, &mut job, STOPPED_REASON).await,
+                "paused" if WAITS.contains(&tk::str_or_empty(job.get("reason")).as_str()) => {
+                    // waiting for room: never started again
+                    job.insert("state".into(), json!("done"));
+                    job.insert("reason".into(), json!(STOPPED_REASON));
+                    job.insert("finished".into(), json!(py::time_time()));
+                    let _ = save(&config, &job);
+                    crate::browsers::remove_task(&config, &agent.name, &tk::str_or_empty(job.get("id"))).await;
+                }
+                _ => continue,
+            }
+            tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "task stopped with its conversation");
+            count += 1;
         }
-        let session = job.get("session_id").filter(|v| !v.is_null()).map(py::py_str);
-        tell(agent.name.clone(), session, line, tk::str_or_empty(job.get("id")), body.into()).await;
-    }
-
-    // -- the person's controls -----------------------------------------------------------------------------------------
-
-    pub async fn pause(&self, job_id: &str) -> anyhow::Result<Dict> {
-        if job_id.starts_with("mail-scan:") {
-            return self.scan(job_id, "pause", None);
-        }
-        let Some(mut job) = load(&self.config.get(), job_id) else { return Err(job_error("unknown job")) };
-        if crate::archives::records_fill::is_extract(&job) {
-            return crate::archives::records_fill::pause(&self.config.get(), job_id);
-        }
-        if state_of(&job) == "running" {
-            let agent = self.agent(&agent_of(&job))?;
-            self.stop(&agent, &mut job, "stopped").await;
-        }
-        Ok(task_view(&job))
+        count
     }
 
     /// A planned move (place_move.rs): a running task stopped at its next step (Hermes interrupts between tool calls),
@@ -1706,149 +1294,50 @@ impl Jobs {
         };
         let _slot = self.may_run(&agent_of(&job))?;
         self.launch(&mut job, &text).await?;
-        Ok(task_view(&job))
+        Ok(job)
     }
 
-    /// A task resumed, with its new budget in euros (its new total) when given.
-    pub async fn resume(
-        self: &Arc<Self>,
-        job_id: &str,
-        budget_eur: Option<f64>,
-        message: Option<&str>,
-    ) -> anyhow::Result<Dict> {
-        self.resume_from(job_id, None, message, budget_eur, false).await
-    }
-
-    /// The person's « Reprendre » (`POST /v1/jobs/{id}/resume`): a mail scan's new step budget in tokens
-    /// (`max_tokens`), a task's or an extraction's in euros. A task waiting for memory starts at its best, in its
-    /// agent's browser (`start_check`), never left as it was.
-    pub async fn resume_with(
-        self: &Arc<Self>,
-        job_id: &str,
-        max_tokens: Option<i64>,
-        message: Option<&str>,
-        budget_eur: Option<f64>,
-    ) -> anyhow::Result<Dict> {
-        self.resume_from(job_id, max_tokens, message, budget_eur, true).await
-    }
-
-    /// `resume_with`, by the person (`person`) or by the bridge (after the credit, the memory, a move).
-    async fn resume_from(
-        self: &Arc<Self>,
-        job_id: &str,
-        max_tokens: Option<i64>,
-        message: Option<&str>,
-        budget_eur: Option<f64>,
-        person: bool,
-    ) -> anyhow::Result<Dict> {
-        if job_id.starts_with("mail-scan:") {
-            return self.scan(job_id, "resume", max_tokens);
-        }
+    /// A task paused for room or the credit goes on (the bridge's own decision: `resume_after_space`, `_memory`,
+    /// `_credit`): its queued words if it never started, else « continue ». An archive's extraction goes on its way.
+    pub async fn resume(self: &Arc<Self>, job_id: &str) -> anyhow::Result<Dict> {
         if load(&self.config.get(), job_id).is_some_and(|j| crate::archives::records_fill::is_extract(&j)) {
-            return crate::archives::records_fill::resume(self.config.get(), job_id, budget_eur, self.tell.clone());
+            return crate::archives::records_fill::resume(self.config.get(), job_id, None, self.tell.clone());
         }
         let job = load(&self.config.get(), job_id);
-        let Some(mut job) = job.filter(|j| ["paused", "failed", "done"].contains(&state_of(j).as_str())) else {
+        let Some(mut job) = job.filter(|j| state_of(j) == "paused") else {
             return Err(job_error("nothing to resume"));
         };
         let _slot = self.may_run(&agent_of(&job))?;
-        let config = self.config.get();
-        let spent_now = eur_spent(&config, &job);
-        match budget_eur.filter(|e| *e > 0.0) {
-            Some(euros) => {
-                job.insert("budget_eur".into(), json!(euros.max(spent_now + 0.01)));
-            }
-            None if spent_now >= task_budget(&config, &job) => {
-                return Err(job_error(&short_of_a_step(&config, &job, spent_now, spent_now).map_or_else(
-                    || "the budget is used up: give a bigger one".to_string(),
-                    |why| format!("the budget is used up: {why}"),
-                )))
-            }
-            None => {}
-        }
-        // paused at its budget: a budget that can't pay for one more step would only stop it again at once (its run
-        // capped before its second call, nothing done): said, with what would do, instead of a silent new pause
-        if let Some(why) = short_of_a_step(&config, &job, task_budget(&config, &job), spent_now) {
-            return Err(job_error(&format!("Not resumed: {why}")));
-        }
-        let words = tk::head(tk::strip(message.unwrap_or("")), 2000).to_string();
         // a task queued before its first run (no room then: `launch`) starts with its own words
-        let queued = match job.remove("queued_text") {
-            Some(Value::String(text)) if !text.is_empty() => Some(text),
-            _ => None,
+        let text = match job.remove("queued_text") {
+            Some(Value::String(text)) if !text.is_empty() => text,
+            _ => CONTINUE.to_string(),
         };
-        let text = if !words.is_empty() { words } else { queued.unwrap_or_else(|| CONTINUE.to_string()) };
-        if person {
-            job.insert(START_ANYWAY.into(), json!(true));
-        }
         self.launch(&mut job, &text).await?;
-        Ok(task_view(&job))
+        Ok(job)
     }
+}
 
-    pub async fn forget(&self, job_id: &str) -> anyhow::Result<()> {
-        if job_id.starts_with("mail-scan:") {
-            self.scan(job_id, "forget", None)?;
-            return Ok(());
-        }
-        let config = self.config.get();
-        let Some(job) = load(&config, job_id) else { return Err(job_error("unknown job")) };
-        // an extraction's worker stops when it finds its file gone
-        let run_id = tk::str_or_empty(job.get("run_id"));
-        if ["running", "stopping"].contains(&state_of(&job).as_str()) && !run_id.is_empty() {
-            if let Ok(agent) = self.agent(&agent_of(&job)) {
-                let _ = self.hermes.stop_run(&agent, &run_id).await;
-            }
-        }
-        if let Some(follower) = self.followers().remove(job_id) {
-            follower.abort();
-        }
-        if let Ok(path) = path_of(&config, job_id) {
-            match std::fs::remove_file(path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-                _ => {}
-            }
-        }
-        crate::browsers::remove_task(&config, &agent_of(&job), job_id).await;
-        // its « Validé pour toi » line: « Annulé », no « Annuler » left on a task that is gone
-        crate::approval_level::task_forgotten(&config, job_id);
-        self.hint_apps(&agent_of(&job), job_id, "forgotten").await;
-        Ok(())
+/// What a task over before its end had found (its words so far, else its done steps and what each found: the
+/// « ⇒ » lines its rules ask for, steps.rs `RESULT_MARK`), for its one line (`hand_back`).
+fn found_so_far(job: &Dict, output: &str) -> String {
+    let words = tk::strip(&crate::spoken::strip(output)).to_string();
+    if !words.trim().is_empty() {
+        return words;
     }
-
-    fn scan(&self, job_id: &str, action: &str, max_tokens: Option<i64>) -> anyhow::Result<Dict> {
-        let name = job_id.strip_prefix("mail-scan:").unwrap_or(job_id);
-        let config = self.config.get();
-        let agent = config.agent(Some(name)).cloned();
-        let (Some(agent), Some(scans)) = (agent, self.scans.as_ref()) else { return Err(job_error("unknown job")) };
-        if mail_scan::load(&config, name).is_none() {
-            return Err(job_error("unknown job"));
-        }
-        let as_job_error = |err: anyhow::Error| match err.downcast_ref::<ScanError>() {
-            Some(exc) => JobError(exc.0.clone()).into(),
-            None => err,
-        };
-        match action {
-            "pause" => {
-                scans.pause(&config, name).map_err(as_job_error)?;
-            }
-            "resume" => {
-                scans.resume(&config, &agent, max_tokens).map_err(as_job_error)?;
-            }
-            _ => {
-                scans.forget(&config, name).map_err(as_job_error)?;
-                let mut out = Dict::new();
-                out.insert("id".into(), json!(job_id));
-                out.insert("state".into(), json!("none"));
-                return Ok(out);
-            }
-        }
-        let job = mail_scan::load(&config, name).unwrap_or_else(|| {
-            let mut d = Dict::new();
-            d.insert("agent".into(), json!(name));
-            d
-        });
-        Ok(scan_view(&job, scans.running(name)))
-    }
+    let items = job.get("steps").and_then(|s| s.get("items")).and_then(Value::as_array).cloned().unwrap_or_default();
+    items
+        .iter()
+        .filter(|i| i.get("status").and_then(Value::as_str) == Some("done"))
+        .filter_map(|i| {
+            let text = i.get("text").and_then(Value::as_str)?.trim();
+            Some(match i.get("result").and_then(Value::as_str).map(str::trim).filter(|r| !r.is_empty()) {
+                Some(result) => format!("- {text}: {result}"),
+                None => format!("- {text}"),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What the task took so far: the tokens before this run, and this run's (its exact usage when it ended, else the
@@ -1884,36 +1373,19 @@ fn count(job: &mut Dict, session: &Dict, usage: Option<&Dict>) {
     }
 }
 
-/// `f"{n:,}"`.
-fn thousands(n: i64) -> String {
-    let digits = n.abs().to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    if n < 0 {
-        format!("-{out}")
-    } else {
-        out
-    }
-}
-
-/// A task's prompt shorter than this holds no task (`propose_tool`).
+/// A task's instructions shorter than this hold no task (`start_tool`).
 pub(crate) const MIN_PROMPT: usize = 8;
 
-/// `propose_task` called with no task in it: the tools such a call was meant for, by name.
-pub const NOT_A_TASK: &str = "Nothing proposed: prompt must say the whole task (the goal, what the person said, what to \
-make). If you meant something else, call that tool instead: a password, API key or code the person must give → \
+/// `start_task` called with no task in it: the tools such a call was meant for, by name.
+pub const NOT_A_TASK: &str = "Not started: instructions must say the whole task (the goal, what the person said, what \
+to make). If you meant something else, call that tool instead: a password, API key or code the person must give → \
 mcp__bipagents_connectors__ask_secret; the sites a connector needs → mcp__bipagents_files__sandbox_sites_request; a \
 connector you built → mcp__bipagents_connectors__connector_register (behind the tool search: tool_call with its name).";
 
 /// A task of `agent` with the same words as `prompt` (case and spaces aside; its first 8000 characters, as a task keeps
-/// them) still waiting for the person, under way or paused: its title and state. The cards lab of 14/11 (GLM-5.3 Flash, a watcher's turn): the same propose_task again and
-/// again, each call a new waiting task and a push, until the brake stopped the turn; the next turn began with it again.
-pub fn same_task(config: &crate::config::Config, agent: &str, prompt: &str) -> Option<(String, String)> {
+/// them) under way or waiting its turn: its title. The cards lab of 14/11 (GLM-5.3 Flash, a watcher's turn): the same
+/// call again and again, each a new task, until the brake stopped the turn; the next turn began with it again.
+pub fn same_task(config: &crate::config::Config, agent: &str, prompt: &str) -> Option<String> {
     let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let wanted = words(tk::head(prompt, 8000));
     if wanted.is_empty() {
@@ -1922,88 +1394,38 @@ pub fn same_task(config: &crate::config::Config, agent: &str, prompt: &str) -> O
     tasks(config)
         .into_iter()
         .filter(|j| agent_of(j) == agent)
-        .filter(|j| ["proposed", "queued", "running", "counting", "stopping", "paused"].contains(&state_of(j).as_str()))
+        .filter(|j| ["new", "running", "stopping", "paused"].contains(&state_of(j).as_str()))
         .find(|j| words(&tk::str_or_empty(j.get("prompt"))) == wanted)
-        .map(|j| (tk::str_or_empty(j.get("title")), state_of(&j)))
+        .map(|j| tk::str_or_empty(j.get("title")))
 }
 
-/// What propose_task answers for a task already there (`same_task`), before its small tasks' automatic start too
-/// (agent_tools.rs): never a second one.
-pub fn already_there(title: &str, state: &str) -> Dict {
-    let where_ = match state {
-        "proposed" => "it waits for your person's go in « Tâches de fond »",
-        "paused" => "it is paused in « Tâches de fond »: your person resumes it there when they want",
-        _ => "it is under way in « Tâches de fond »",
-    };
+/// What start_task answers for a task already under way (`same_task`): never a second one.
+pub fn already_there(title: &str) -> Dict {
     tool_text(
-        &format!("Already proposed: « {title} »: {where_}. Don't propose it again; go on with what you were doing."),
+        &format!("Already under way: « {title} ». Don't start it again; go on with what you were doing."),
         false,
     )
 }
 
-/// The `propose_task` MCP tool (agent_tools.rs). Err: what Python lets through (a task file that cannot be written).
-pub async fn propose_tool(jobs: Option<&Jobs>, agent: &AgentConfig, arguments: &Dict) -> anyhow::Result<Dict> {
-    let Some(jobs) = jobs else {
-        return Ok(crate::tools_knowledge::tool_failure(
-            "background tasks aren't available here",
-            "I can't keep working on this in the background here.",
-        ));
-    };
-    let budget = match arguments.get("budget") {
-        Some(v) if py::truthy(v) => py::py_str(v),
-        _ => "medium".into(),
-    };
-    let prompt = tk::str_or_empty(arguments.get("prompt"));
-    if prompt.trim().chars().count() < MIN_PROMPT {
-        // no task in it: a call meant for another tool (5/11, token lab, GLM-5.3 Flash: asked for a connector, the
-        // model ended ask_secret / sandbox_sites_request, then behind the search, on this in-view name with
-        // {"prompt": "No", "title": "x"}; tasks « x » were proposed to the person and the turn went round in circles)
-        return Ok(tool_text(NOT_A_TASK, true));
-    }
-    if let Some((title, state)) = same_task(&jobs.config.get(), &agent.name, &prompt) {
-        tracing::info!(agent = %agent.name, title = %title, state = %state, "the same task proposed again: not twice");
-        return Ok(already_there(&title, &state));
-    }
-    let from = jobs.hub.as_ref().and_then(|hub| hub.asking_session(&agent.name));
-    let title = tk::str_or_empty(arguments.get("title"));
-    match jobs.propose_from(agent, &title, tk::head(&prompt, 8000), &budget, from.as_deref()).await {
-        Ok(job) => Ok(tool_text(
-            &format!(
-                "Proposed (budget about {}). It starts only when the person starts it in « Tâches de fond »: tell them so in your reply.",
-                budget_text(&jobs.config.get(), task_budget(&jobs.config.get(), &job), crate::handover::on_offer())
-            ),
-            false,
-        )),
-        Err(err) => match err.downcast_ref::<JobError>() {
-            Some(exc) => Ok(tool_text(&exc.0, true)),
-            None => Err(err),
-        },
-    }
-}
-
 /// Euros per token of an agent's work at the `[notebook]` prices: mostly reading (its context again at each step), so
-/// 95 % in and 5 % out, as the apps count a budget's ceiling (JobText.ceiling).
+/// 95 % in and 5 % out.
 fn euros_per_token(config: &crate::config::Config) -> f64 {
     (0.95 * config.notebook.price_in + 0.05 * config.notebook.price_out).max(0.0) / 1_000_000.0
 }
 
-/// Tokens for `euros` of an agent's work (at least 10,000, the routes' smallest budget).
-pub fn tokens_for(config: &crate::config::Config, euros: f64) -> i64 {
+/// The hidden limit in tokens of an agent's work at the `[notebook]` prices (at least 10,000): a Live call's
+/// after-call turn (live_calls.rs).
+pub fn limit_tokens(config: &crate::config::Config) -> i64 {
     let per_token = euros_per_token(config);
     if per_token <= 0.0 {
         return 300_000;
     }
-    ((euros.max(0.0) / per_token) as i64).clamp(10_000, 50_000_000)
+    ((limit_eur(config) / per_token) as i64).clamp(10_000, 50_000_000)
 }
 
-/// Euros for `tokens` of an agent's work.
+/// Euros for `tokens` of an agent's work (a trigger's budget, triggers.rs; a task kept from before 2026-11-04).
 pub fn euros_for(config: &crate::config::Config, tokens: i64) -> f64 {
     tokens as f64 * euros_per_token(config)
-}
-
-/// The budget a task the person asked for may take without their go (`[jobs] direct_budget_eur`), in tokens.
-pub fn direct_budget(config: &crate::config::Config) -> i64 {
-    tokens_for(config, direct_budget_eur(config))
 }
 
 /// « 0.20 € » (two decimals, three under ten cents).
@@ -2017,24 +1439,21 @@ pub fn euros_text(euros: f64) -> String {
 
 pub const START_TASK: &str = "start_task";
 
-/// `start_task`: a task the person just asked for, started at once within the direct budget.
+/// `start_task`: long work started at once, the agent going on with its person meanwhile.
 pub fn start_task_tool() -> Value {
     json!({
         "name": START_TASK,
-        "description": "Start a background task now, for long work your person just asked you for: anything that needs \
-    many steps or minutes (sorting mails, a deep research, comparing many offers, going through many pages or files). \
-    It runs on its own, in a conversation of its own with all your tools, within a small default budget, and your \
-    person gets your report when it ends. Then tell them in one plain sentence that you're on it in the background, \
-    and stop: don't do the work here as well. Only for work your person asked for: for your own ideas, or work that \
-    needs more than the default budget, use propose_task. Never for something at a later time or on a schedule \
-    (« dans 2 minutes », « demain à 8 h », « tous les matins »): it would run now; that is a routine (routine_schedule, \
-    with its date and time).",
+        "description": "Start a background task now, for long work your person asked you for: anything that needs \
+    many steps or minutes (sorting mails, a deep research, comparing many offers, browsing many sites, going through \
+    many pages or files). It runs on its own, in a conversation of its own with all your tools, while you go on \
+    talking with your person here; your report comes back here as your message when it ends. Then tell them in one \
+    plain sentence what you started, and stop: don't do the work here as well. For an idea of your own, ask them \
+    first. Never for something at a later time or on a schedule (« dans 2 minutes », « demain à 8 h », « tous les \
+    matins »): it would run now; that is a routine (routine_schedule, with its date and time).",
         "inputSchema": {"type": "object", "properties": {
             "title": {"type": "string", "description": "a few words, in the person's language"},
             "instructions": {"type": "string", "description": "everything needed to do the task without this \
-    conversation: the goal, what the person said, where to look, what to make"},
-            "budget_eur": {"type": "number", "description": "optional: at most the default budget (the tool says it); \
-    leave it out to take the default"}},
+    conversation: the goal, what the person said, where to look, what to make"}},
             "required": ["title", "instructions"]},
     })
 }
@@ -2048,51 +1467,38 @@ pub async fn start_tool(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arguments
         ));
     };
     let config = jobs.config.get();
-    let default = direct_budget_eur(&config);
-    let euros = match arguments.get("budget_eur").filter(|v| !v.is_null()).map(|v| py::py_float(v).ok()) {
-        None => default,
-        Some(None) => return Ok(tool_text("budget_eur must be a number of euros", true)),
-        Some(Some(euros)) if euros > default * 1.001 => {
-            return Ok(tool_text(
-                &format!(
-                    "That is more than the {} a task may take without your person's go. Propose it with propose_task \
-instead (they start it with one tap) and tell them so in one plain sentence.",
-                    if crate::handover::on_offer() {
-                        euros_text(default)
-                    } else {
-                        budget_text(&config, default, false)
-                    }
-                ),
-                true,
-            ));
-        }
-        // a smaller one of its own (the tool never says the default's amount: a model makes one up, a few cents) is
-        // a task that may not pay for its first step: the default, the ceiling the person allows, is the budget
-        Some(Some(_)) => default,
-    };
-    // only the person starts tasks, or the agent in their turn: a background task never starts its siblings (review
-    // 1, 19/11: several at once per agent now); it proposes them, the person starts them
+    let prompt = tk::str_or_empty(arguments.get("instructions"));
+    if prompt.trim().chars().count() < MIN_PROMPT {
+        // no task in it: a call meant for another tool (5/11, token lab, GLM-5.3 Flash: a connector's secret asked
+        // through the task's in-view name, with {"prompt": "No", "title": "x"})
+        return Ok(tool_text(NOT_A_TASK, true));
+    }
+    // the same task under way: said first, whoever asks (never a second one)
+    if let Some(title) = same_task(&config, &agent.name, &prompt) {
+        tracing::info!(agent = %agent.name, title = %title, "the same task started again: not twice");
+        return Ok(already_there(&title));
+    }
+    // the agent in its person's turn starts tasks (or another agent, agent_messages.rs): a background task never
+    // starts its siblings (review 1, 19/11: several at once per agent now)
     if from_background(jobs, agent, START_TASK) {
         return Ok(tool_text(
-            "Not started: you are working in a background task, which never starts other tasks itself. Propose it with \
-propose_task instead; your person starts it.",
+            "Not started: you are working in a background task, which never starts other tasks itself. Do it here, \
+or end your task saying what is left.",
             true,
         ));
     }
-    let prompt = tk::str_or_empty(arguments.get("instructions"));
     let title = tk::str_or_empty(arguments.get("title"));
     let from = jobs.hub.as_ref().and_then(|hub| hub.asking_session(&agent.name));
     // a task started in a chain of messages between agents carries it on (agent_hops.rs): its own messages count too
     let turn = jobs.hub.as_ref().and_then(|hub| hub.turn_of(&agent.name, START_TASK)).map(|t| t.run_id);
     let chain = crate::agent_hops::chain_of_turn(&agent.name, turn.as_deref());
-    let made = jobs.create_from(agent, &title, tk::head(&prompt, 8000), euros, None, "asked", from.as_deref()).await;
-    if let (Some(chain), Ok(view)) = (chain, &made) {
-        let task = load(&config, &tk::str_or_empty(view.get("id")));
-        if let Some(run_id) = task.as_ref().and_then(|t| t.get("run_id")).and_then(Value::as_str) {
+    let made = jobs.create_from(agent, &title, tk::head(&prompt, 8000), None, "asked", from.as_deref()).await;
+    if let (Some(chain), Ok(job)) = (chain, &made) {
+        if let Some(run_id) = job.get("run_id").and_then(Value::as_str) {
             crate::agent_hops::follow(run_id, &chain);
         }
     }
-    started(made, &config, agent)
+    started(made, agent)
 }
 
 /// What a task asks its agent's main conversation to do in the agent's own browser (Alex 20/11: a task never pays
@@ -2235,77 +1641,30 @@ pub fn from_background(jobs: &Jobs, agent: &AgentConfig, tool: &str) -> bool {
     hub.turn_of(&agent.name, tool).is_some_and(|turn| turn.background)
 }
 
-/// A task's budget as the agent may tell its person: in euros on a place of the offer (« 0.20 € »), in tokens only on
-/// a home install (« 363,636 tokens »: the euros at the install's prices without the cache), whose model is the
-/// person's own (their provider's prices, or none: a model on their computer).
-pub fn budget_text(config: &crate::config::Config, euros: f64, offer: bool) -> String {
-    if offer {
-        euros_text(euros)
-    } else {
-        format!("{} tokens", thousands(task_cost::configured(config).tokens_for(euros)))
-    }
-}
-
-/// The push's second line for a task whose starting budget paid for one model call and no more, in the agent's
-/// language: the budget in all that pays for a few more steps (`needed_eur`), in euros on a place of the offer, in
-/// tokens at home (its screens' unit).
-pub fn budget_short_line(config: &crate::config::Config, agent: &AgentConfig, total: f64, offer: bool) -> String {
-    let lang = crate::handback::language_of(config, agent);
-    let n = crate::names::names(&lang);
-    let amount = if offer {
-        crate::shared_expenses::money((cents_up(total) * 100.0).round() as i64, "EUR", n.lang, false)
-    } else {
-        let tokens = task_cost::configured(config).tokens_for(total);
-        let digits = thousands(tokens);
-        let digits = if n.lang == "en" { digits } else { digits.replace(',', if n.lang == "fr" { "\u{202f}" } else { "." }) };
-        format!("{digits} {}", n.tokens)
-    };
-    n.task_budget_short.replace("{total}", &amount)
-}
-
 /// What the agent is told once its task started (or why it could not).
-pub fn started(
-    outcome: anyhow::Result<Dict>,
-    config: &crate::config::Config,
-    agent: &AgentConfig,
-) -> anyhow::Result<Dict> {
-    started_on(outcome, config, agent, crate::handover::on_offer())
-}
-
-/// `started`, on a place of the offer or not.
-pub fn started_on(
-    outcome: anyhow::Result<Dict>,
-    config: &crate::config::Config,
-    agent: &AgentConfig,
-    offer: bool,
-) -> anyhow::Result<Dict> {
+pub fn started(outcome: anyhow::Result<Dict>, agent: &AgentConfig) -> anyhow::Result<Dict> {
     match outcome {
-        Ok(job) if job.get("reason") == Some(&json!(SPACE_REASON)) => {
+        Ok(job) if job.get("reason") == Some(&json!(SPACE_REASON)) || job.get("reason") == Some(&json!(MEMORY_REASON)) => {
             tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job queued by the agent");
             Ok(tool_text(
                 "Queued in the background: this space is busy right now, so it starts by itself as soon as there is \
-room, and your person gets your report when it ends; they follow it in « Tâches de fond ». Tell them in one plain \
-sentence that it will be done a bit later in the background, and stop here: don't do the work in this turn.",
+room, and your report comes back here when it ends. Tell your person in one plain sentence that it will be done a bit \
+later in the background, and stop here: don't do the work in this turn.",
                 false,
             ))
         }
         Ok(job) => {
-            let euros = task_budget(config, &job);
-            tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), budget_eur = euros,
-                "job started by the agent");
+            tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job started by the agent");
             Ok(tool_text(
-                &format!(
-                    "Started in the background (budget about {}): it works on its own and your person gets \
-your report when it ends; they follow it in « Tâches de fond ». Tell them in one plain sentence that you're on it in \
-the background (e.g. « Je m'en occupe en arrière-plan, je te préviens quand c'est fini. »), and stop here.",
-                    budget_text(config, euros, offer)
-                ),
+                "Started in the background: it works on its own while you go on with your person here, and your \
+report comes back here when it ends. Tell them in one plain sentence what you started (e.g. « Je m'en occupe en \
+arrière-plan, je te dis quand c'est prêt. »), and stop here.",
                 false,
             ))
         }
         Err(err) => match err.downcast_ref::<JobError>() {
             Some(exc) => Ok(tool_text(
-                &format!("Not started: {}. Propose it with propose_task instead, and tell your person so.", exc.0),
+                &format!("Not started: {}. Do what you can here, or tell your person it has to wait.", exc.0),
                 true,
             )),
             None => Err(err),
@@ -2334,155 +1693,6 @@ pub fn jobs_of(state: &AppState) -> Arc<Jobs> {
         .clone()
 }
 
-// -- the app's routes ---------------------------------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-pub struct NewTask {
-    pub title: String,
-    pub prompt: String,
-    pub budget_eur: f64,
-    #[serde(default)]
-    pub template: Option<String>,
-}
-
-impl Validate for NewTask {
-    fn validate(&self, errors: &mut Vec<FieldError>) {
-        check_min_len(errors, "title", Some(&self.title), 1);
-        check_max_len(errors, "title", Some(&self.title), 200);
-        check_min_len(errors, "prompt", Some(&self.prompt), 1);
-        check_max_len(errors, "prompt", Some(&self.prompt), 8000);
-        check_range(errors, body_loc("budget_eur"), self.budget_eur, Some(0.01), Some(50.0), json!(self.budget_eur));
-        check_max_len(errors, "template", self.template.as_deref(), 40);
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Start {
-    #[serde(default)]
-    pub budget_eur: Option<f64>,
-}
-
-impl Validate for Start {
-    fn validate(&self, errors: &mut Vec<FieldError>) {
-        if let Some(b) = self.budget_eur {
-            check_range(errors, body_loc("budget_eur"), b, Some(0.01), Some(50.0), json!(b));
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-pub struct Resume {
-    #[serde(default, deserialize_with = "web::lax::opt_int")]
-    pub max_tokens: Option<i64>,
-    #[serde(default)]
-    pub message: Option<String>,
-    /// A task's or an extraction's new budget in euros (its new total).
-    #[serde(default)]
-    pub budget_eur: Option<f64>,
-}
-
-impl Validate for Resume {
-    fn validate(&self, errors: &mut Vec<FieldError>) {
-        if let Some(m) = self.max_tokens {
-            check_range(errors, body_loc("max_tokens"), m as f64, Some(10_000.0), Some(200_000_000.0), json!(m));
-        }
-        check_max_len(errors, "message", self.message.as_deref(), 2000);
-        if let Some(b) = self.budget_eur {
-            check_range(errors, body_loc("budget_eur"), b, Some(0.01), Some(500.0), json!(b));
-        }
-    }
-}
-
-/// A JobError → 404 (« unknown job ») or 409; anything else → a 500.
-fn refused(err: anyhow::Error) -> HttpError {
-    match err.downcast_ref::<JobError>() {
-        Some(exc) => HttpError::new(if exc.0 == "unknown job" { 404 } else { 409 }, exc.0.clone()),
-        None => err.into(),
-    }
-}
-
-async fn listing(State(state): State<AppState>, q: web::QueryMap) -> ApiResult<Response> {
-    let agent = web::query_str(&q, "agent", false, Some(80))?;
-    let name = match agent {
-        Some(id) => Some(
-            state
-                .config()
-                .agent(Some(&id))
-                .map(|a| a.name.clone())
-                .ok_or_else(|| HttpError::new(404, "unknown agent"))?,
-        ),
-        None => None,
-    };
-    let jobs = jobs_of(&state).list(name.as_deref());
-    let (euros, tokens) = budgets(&state.config());
-    Ok(web::ok(json!({"jobs": jobs, "budgets_eur": euros, "budgets_tokens": tokens})))
-}
-
-async fn create_route(
-    State(state): State<AppState>,
-    UrlPath(agent_id): UrlPath<String>,
-    Json(body): Json<NewTask>,
-) -> ApiResult<Response> {
-    let Some(agent) = state.config().agent(Some(&agent_id)).cloned() else {
-        return Err(HttpError::new(404, "unknown agent"));
-    };
-    let job = jobs_of(&state)
-        .create(&agent, &body.title, &body.prompt, body.budget_eur, body.template.as_deref())
-        .await
-        .map_err(refused)?;
-    Ok(web::ok(Value::Object(job)))
-}
-
-async fn start_route(
-    State(state): State<AppState>,
-    UrlPath(job_id): UrlPath<String>,
-    OptionalJson(body): OptionalJson<Start>,
-) -> ApiResult<Response> {
-    let job = jobs_of(&state).start(&job_id, body.and_then(|b| b.budget_eur)).await.map_err(refused)?;
-    Ok(web::ok(Value::Object(job)))
-}
-
-async fn pause_route(State(state): State<AppState>, UrlPath(job_id): UrlPath<String>) -> ApiResult<Response> {
-    let job = jobs_of(&state).pause(&job_id).await.map_err(refused)?;
-    Ok(web::ok(Value::Object(job)))
-}
-
-async fn resume_route(
-    State(state): State<AppState>,
-    UrlPath(job_id): UrlPath<String>,
-    OptionalJson(body): OptionalJson<Resume>,
-) -> ApiResult<Response> {
-    let (max_tokens, message, budget_eur) = match body {
-        Some(b) => (b.max_tokens, b.message, b.budget_eur),
-        None => (None, None, None),
-    };
-    let job =
-        jobs_of(&state).resume_with(&job_id, max_tokens, message.as_deref(), budget_eur).await.map_err(refused)?;
-    Ok(web::ok(Value::Object(job)))
-}
-
-async fn seen_route(State(state): State<AppState>, UrlPath(job_id): UrlPath<String>) -> ApiResult<Response> {
-    let job = jobs_of(&state).seen(&job_id).await.map_err(refused)?;
-    Ok(web::ok(Value::Object(job)))
-}
-
-async fn forget_route(State(state): State<AppState>, UrlPath(job_id): UrlPath<String>) -> ApiResult<Response> {
-    jobs_of(&state).forget(&job_id).await.map_err(refused)?;
-    Ok(web::ok(json!({"ok": true})))
-}
-
-/// `jobs_router()` (mounted under /v1 with the bridge key).
-pub fn router() -> Router<AppState> {
-    Router::new()
-        .route("/jobs", get(listing))
-        .route("/agents/{agent_id}/jobs", post(create_route))
-        .route("/jobs/{job_id}/start", post(start_route))
-        .route("/jobs/{job_id}/pause", post(pause_route))
-        .route("/jobs/{job_id}/resume", post(resume_route))
-        .route("/jobs/{job_id}/seen", post(seen_route))
-        .route("/jobs/{job_id}", delete(forget_route))
-}
-
 /// A task queued for room: its wait timed from now, unless it was waiting already (`tell_long_waits`).
 fn waiting_from_now(job: &mut Dict) {
     if !job.get("waiting_since").is_some_and(Value::is_number) {
@@ -2503,9 +1713,6 @@ enum BrowserPlan {
     Own,
     Agent,
 }
-
-/// On a task the person resumes (`resume_with`), read and removed by `launch`.
-const START_ANYWAY: &str = "start_anyway";
 
 /// The server's free memory (MB) when it is under `[jobs] browser_floor_mb` (0: no floor; unread: none).
 fn below_floor(config: &crate::config::Config, memory: &MemoryProbe) -> Option<u64> {
@@ -2566,9 +1773,7 @@ impl Drop for BrowserStart {
 ///     a browser of its own fits (the server's `memory_short`, the place's ceiling)   its own, held as starting
 ///     it doesn't, the server over `[jobs] browser_floor_mb`                          its agent's browser; that one
 ///                                                                                    taken by another task: its own
-///     under the floor                                                                waits (« memory ») — but for
-///                                                                                    the person's « Reprendre »
-///                                                                                    (`person`): its agent's
+///     under the floor                                                                waits (« memory »)
 ///
 /// A task that has a browser of its own already (paused mid-run) keeps it.
 fn start_check(
@@ -2576,7 +1781,6 @@ fn start_check(
     agent: &str,
     job: &str,
     memory: &MemoryProbe,
-    person: bool,
 ) -> Result<(BrowserStart, BrowserPlan), StartWait> {
     let _gate = START_GATE.lock().unwrap_or_else(|e| e.into_inner());
     let (wait, place_fits) = crate::heavy_work::task_room(config, agent);
@@ -2586,12 +1790,11 @@ fn start_check(
     if !crate::browsers::gives_task_browsers(config, agent) || (place_fits && !memory_short_in(config, agent, memory)) {
         return Ok((BrowserStart::hold(config, agent), BrowserPlan::Own));
     }
-    let below = below_floor(config, memory);
-    if let (Some(free), false) = (below, person) {
+    if let Some(free) = below_floor(config, memory) {
         return Err(StartWait::Memory(free));
     }
     let kept = crate::browsers::folder(config, &crate::browsers::task_browser(agent, job)).is_dir();
-    if !kept && (below.is_some() || !agent_browser_shared(config, agent, job)) {
+    if !kept && !agent_browser_shared(config, agent, job) {
         return Ok((BrowserStart(None), BrowserPlan::Agent));
     }
     Ok((BrowserStart::hold(config, agent), BrowserPlan::Own))
@@ -2694,6 +1897,42 @@ pub async fn sweep_task_browsers(config: &crate::config::Config) {
     }
 }
 
+/// The 1.0 and 1.1 tasks' leftovers, cleaned at start before any task runs (`create_app`), once 1.2 hides the tasks:
+/// a proposal (nobody can start it any more) is forgotten; a task paused at its budget (« Continuer », gone) is over
+/// at its limit, untold (its person saw it paused already); « seen », the home's mark, goes. How many were changed.
+pub fn forget_shown_tasks(config: &crate::config::Config) -> usize {
+    let mut changed = 0;
+    for mut job in tasks(config) {
+        if crate::archives::records_fill::is_extract(&job) {
+            continue;
+        }
+        let id = tk::str_or_empty(job.get("id"));
+        if state_of(&job) == "proposed" {
+            if let Ok(path) = path_of(config, &id) {
+                if std::fs::remove_file(path).is_ok() {
+                    changed += 1;
+                }
+            }
+            continue;
+        }
+        let mut touched = job.remove("seen").is_some();
+        touched |= job.remove("step_eur").is_some() | job.remove("needed_eur").is_some();
+        if state_of(&job) == "paused" && job.get("reason") == Some(&json!("budget")) {
+            job.insert("state".into(), json!("done"));
+            job.insert("reason".into(), json!(LIMIT_REASON));
+            job.insert("finished".into(), json!(py::time_time()));
+            touched = true;
+        }
+        if touched && save(config, &job).is_ok() {
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        tracing::info!(changed, "the tasks' 1.1 leftovers cleaned (proposals, budget pauses, home marks)");
+    }
+    changed
+}
+
 /// The tasks kept with Hermes' wrapper or a note of the app's in their title (a rescue before 21/11 took Hermes' row
 /// of a steer for the request: « [OUT-OF-BAND USER MESSAGE — a direct message from the use… » on the lock screen, the
 /// home, the task's conversation and its report; from 29/10 the time line on top of the message: « <!--bip:now … »):
@@ -2783,18 +2022,6 @@ mod tests {
         );
     }
 
-    /// The apps are hinted when a task's list moves on: a step done, another started; not for its words alone.
-    #[test]
-    fn a_step_moving_on_is_a_change_its_words_are_not() {
-        let list = |done: u64, now: &str| {
-            json!({"items": [{"text": "Lire", "status": "done"}, {"text": now, "status": "in_progress"}], "done": done, "total": 3})
-        };
-        assert!(steps_moved(None, &list(1, "Trier")));
-        assert!(!steps_moved(Some(&list(1, "Trier")), &list(1, "Trier")));
-        assert!(steps_moved(Some(&list(1, "Trier")), &list(2, "Trier")));
-        assert!(steps_moved(Some(&list(1, "Trier")), &list(1, "Ranger")));
-    }
-
     /// 21/11: a task titled with Hermes' wrapper (« [OUT-OF-BAND USER MESSAGE — a direct message from the use… », the
     /// rescue of before) showed so on the lock screen, the home and its conversation « 🧩 … ». A new task never takes
     /// it; those kept are cleaned once at start (`repair_titles`), « Suite de la conversation » when nothing is left.
@@ -2807,10 +2034,10 @@ mod tests {
         let jobs = Jobs::new(shared, HermesClient::new(reqwest::Client::new()), None, None, None);
         let agent = AgentConfig { name: "vie".into(), ..Default::default() };
         let wrapped = "[OUT-OF-BAND USER MESSAGE — a direct message from the user]\nVestes en laine\n[/OUT-OF-BAND USER MESSAGE]";
-        let job = jobs.new_task(&agent, wrapped, "Cherche.", 0.2, None, "agent", None).unwrap();
+        let job = jobs.new_task(&agent, wrapped, "Cherche.", None, "asked", None).unwrap();
         assert_eq!(job["title"], "Vestes en laine");
         let cut = "[OUT-OF-BAND USER MESSAGE — a direct message from the user, d…";
-        assert!(jobs.new_task(&agent, cut, "Cherche.", 0.2, None, "agent", None).is_err(), "no title left: refused");
+        assert!(jobs.new_task(&agent, cut, "Cherche.", None, "asked", None).is_err(), "no title left: refused");
         // kept from before: cleaned once, the others left as they are
         let mut old = job.clone();
         old.insert("id".into(), json!("t0000000000aa"));
@@ -2899,49 +2126,73 @@ mod tests {
 
     #[test]
     fn numbers_and_counters() {
-        assert_eq!(thousands(300_000), "300,000");
-        assert_eq!(thousands(999), "999");
         let session: Dict =
             serde_json::from_value(json!({"input_tokens": 12.7, "output_tokens": true, "cache_read_tokens": 3}))
                 .unwrap();
         assert_eq!(Value::Object(counters(&session)), json!({"input": 12, "output": 0, "cached": 3}));
     }
 
+    /// The hidden limit (1.2, Alex 28/11: no budget shown, a hard one kept): 1 € of the month's credit a task, five
+    /// times that at home, never said to the agent.
     #[test]
-    fn the_direct_budget_in_tokens() {
+    fn the_hidden_limit() {
         let mut config = crate::config::Config::with_key("k");
-        // 0.20 € at 0.95 × 0.50 + 0.05 × 1.50 = 0.55 € per million tokens
-        // at home (as here) five times that: 1.00 €
-        assert_eq!(direct_budget(&config), 1_818_181);
-        assert!((direct_budget_eur(&config) - 1.0).abs() < 1e-12);
+        // at home (as here): 5 €, at 0.95 × 0.50 + 0.05 × 1.50 = 0.55 € per million tokens
+        assert!((limit_eur(&config) - 5.0).abs() < 1e-12);
+        assert_eq!(limit_tokens(&config), 9_090_909);
         assert!((euros_for(&config, 363_636) - 0.20).abs() < 0.001);
         assert_eq!(euros_text(0.2), "0.20 €");
         assert_eq!(euros_text(0.05), "0.050 €");
-        config.jobs.direct_budget_eur = 0.0;
-        assert_eq!(direct_budget(&config), 10_000);
         config.notebook.price_in = 0.0;
         config.notebook.price_out = 0.0;
-        assert_eq!(tokens_for(&config, 1.0), 300_000);
-    }
-
-    #[test]
-    fn a_budget_in_euros_on_the_offer_in_tokens_at_home() {
-        // 2026-10-31, Alex's home install (his own model): a task's card said « 0,071 € dépensés · au plus 0,037 € »,
-        // euros nobody pays there. At home the agent hears its budget in tokens only.
-        let config = crate::config::Config::with_key("k");
-        assert_eq!(budget_text(&config, 0.20, true), "0.20 €");
-        assert_eq!(budget_text(&config, 0.20, false), "363,636 tokens");
+        assert_eq!(limit_tokens(&config), 300_000);
+        assert_eq!(limit_scale(true), 1.0);
         let agent = AgentConfig { name: "vie".into(), ..Default::default() };
         let job = || -> anyhow::Result<Dict> {
-            Ok(json!({"id": "t000000000001", "budget_eur": 0.20}).as_object().cloned().unwrap())
+            Ok(json!({"id": "t000000000001", "budget_eur": 5.0}).as_object().cloned().unwrap())
         };
-        let said = |offer: bool| {
-            let out = started_on(job(), &config, &agent, offer).unwrap();
-            out["content"][0]["text"].as_str().unwrap().to_string()
+        let said = started(job(), &agent).unwrap()["content"][0]["text"].as_str().unwrap().to_string();
+        assert!(said.starts_with("Started in the background: it works on its own while you go on"), "{said}");
+        for never in ["€", "budget", "token", "Tâches de fond"] {
+            assert!(!said.contains(never), "{never}: {said}");
+        }
+        assert!(start_task_tool()["inputSchema"]["properties"].get("budget_eur").is_none());
+        assert!(!start_task_tool()["description"].as_str().unwrap().contains("budget"));
+    }
+
+    /// A task over before its end (its limit, three hours, the brake): what it found, for its one line.
+    #[test]
+    fn what_a_task_found_so_far() {
+        let job = json!({"steps": {"items": [
+            {"text": "Lire le contrat", "status": "done", "result": "MAIF, 312 € par an"},
+            {"text": "Comparer", "status": "done"},
+            {"text": "Écrire le rapport", "status": "in_progress"}]}}).as_object().cloned().unwrap();
+        assert_eq!(found_so_far(&job, ""), "- Lire le contrat: MAIF, 312 € par an\n- Comparer");
+        assert_eq!(found_so_far(&job, "Trois offres trouvées. <!--bip:say Trois offres.-->"), "Trois offres trouvées.");
+        assert_eq!(found_so_far(&Dict::new(), "  "), "");
+    }
+
+    /// The 1.1 leftovers at the first start of 1.2: a proposal forgotten, a budget pause over at its limit, untold.
+    #[test]
+    fn the_tasks_11_leftovers_are_cleaned_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let task = |id: &str, state: &str, reason: Value| {
+            json!({"id": id, "kind": "task", "agent": "vie", "title": "T", "state": state, "reason": reason,
+                   "seen": false, "needed_eur": 0.4}).as_object().cloned().unwrap()
         };
-        assert!(said(true).starts_with("Started in the background (budget about 0.20 €):"), "{}", said(true));
-        assert!(said(false).starts_with("Started in the background (budget about 363,636 tokens):"), "{}", said(false));
-        assert!(!said(false).contains('€'));
+        save(&config, &task("t0000000000a1", "proposed", Value::Null)).unwrap();
+        save(&config, &task("t0000000000a2", "paused", json!("budget"))).unwrap();
+        save(&config, &task("t0000000000a3", "paused", json!(SPACE_REASON))).unwrap();
+        assert_eq!(forget_shown_tasks(&config), 3);
+        assert!(load(&config, "t0000000000a1").is_none(), "nobody starts a proposal any more");
+        let over = load(&config, "t0000000000a2").unwrap();
+        assert_eq!((over["state"].as_str(), over["reason"].as_str()), (Some("done"), Some(LIMIT_REASON)));
+        assert!(over.get("seen").is_none() && over.get("needed_eur").is_none());
+        let waits = load(&config, "t0000000000a3").unwrap();
+        assert_eq!((waits["state"].as_str(), waits["reason"].as_str()), (Some("paused"), Some(SPACE_REASON)), "goes on by itself");
+        assert_eq!(forget_shown_tasks(&config), 0, "once");
     }
 
     #[test]
@@ -2965,15 +2216,9 @@ mod tests {
     }
 
     #[test]
-    fn a_home_task_counts_its_cache_reads_lightly_and_asks_less() {
-        // Alex, 2026-11-12, his home install: a long task asked « Continuer (+364 k jetons) » again and again
+    fn a_home_task_counts_its_cache_reads_lightly() {
+        // Alex, 2026-11-12, his home install: a long task's tokens counted as its money does
         let config = crate::config::Config::with_key("k");
-        let (euros, tokens) = budgets_on(&config, true);
-        assert_eq!(euros, json!({"small": 0.20, "medium": 0.50, "large": 1.50}), "the offer's, unchanged");
-        assert_eq!(tokens["small"], json!(363_636));
-        let (euros, tokens) = budgets_on(&config, false);
-        assert_eq!(euros, json!({"small": 1.0, "medium": 2.5, "large": 7.5}));
-        assert_eq!(tokens, json!({"small": 1_818_181, "medium": 4_545_454, "large": 13_636_363}));
         // 40 steps re-reading a 30 k conversation (28.5 k from the cache), 1 k written each
         let home = task_cost::configured_on(&config, false);
         let job = json!({"budget_eur": 1.0, "prices": home.to_value(),
@@ -2988,67 +2233,5 @@ mod tests {
         let flat = json!({"budget_eur": 0.2, "prices": task_cost::configured_on(&config, true).to_value(),
                           "tokens": {"input": 1_200_000, "output": 40_000, "cached": 1_140_000}});
         assert_eq!(task_view_on(flat.as_object().unwrap(), false)["tokens"], flat["tokens"]);
-    }
-
-    /// Alex 26/11 (an offer place, 1.1): a background task an agent started paused at « budget » at once, nothing
-    /// done, and « Reprendre » didn't get it going. A budget that pays for its first model call only is capped before
-    /// the second (the call's tools never go on): now the pause keeps what one more step costs and the budget in all
-    /// that pays for a few (`note_step`), and a resume that can't pay for one step is refused with that amount.
-    #[test]
-    fn a_budget_short_of_a_step_is_said_with_what_would_do() {
-        use crate::runs::RunUsage;
-        let config = crate::config::Config::with_key("k");
-        let glm = Prices { input: 0.10, cached: 0.02, output: 0.35 };
-        // its first call: 150 k read, nothing from the cache yet, 900 written
-        let first = RunUsage { calls: 1, input: 150_000, output: 900, cached: 0, last_input: 150_000 };
-        let step = step_cost(&glm, &first).unwrap();
-        assert!((step - (0.015 + 0.000315)).abs() < 1e-12, "{step}");
-        // once warm the same read costs a fifth: the next step at the run's cache share
-        let warm = RunUsage { calls: 4, input: 600_000, output: 3_600, cached: 540_000, last_input: 150_000 };
-        assert!((step_cost(&glm, &warm).unwrap() - (15_000.0 * 0.10 + 135_000.0 * 0.02 + 900.0 * 0.35) / 1e6).abs() < 1e-12);
-        assert_eq!(step_cost(&glm, &RunUsage::default()), None, "before its first call: unknown");
-        let spent = glm.of_usage(&first);
-        let mut job = json!({"reason": "budget", "budget_eur": 0.02, "prices": glm.to_value(),
-                             "tokens": {"input": 150_000, "output": 900, "cached": 0}}).as_object().cloned().unwrap();
-        note_step(&mut job, spent, Some(step));
-        assert_eq!(job["step_eur"], json!(0.015315));
-        assert_eq!(job["needed_eur"], json!(0.10), "what it took and five steps more, to the cent above");
-        // 0.02 € in all, 0.0153 € spent: what is left can't pay for one step
-        let why = short_of_a_step(&config, &job, 0.02, spent).unwrap();
-        assert!(why.starts_with("one more step of this task costs about "), "{why}");
-        assert!(why.ends_with("give it at least 181,818 tokens in all"), "{why}");   // at home, in tokens
-        assert!(short_of_a_step(&config, &job, 0.0253, spent).is_some(), "one cent more: still short");
-        assert_eq!(short_of_a_step(&config, &job, 0.10, spent), None, "what it proposed: enough");
-        assert_eq!(short_of_a_step(&config, &job, 0.22, spent), None, "the apps' « Continuer (+0,20 €) »");
-        let mut other = job.clone();
-        other.insert("reason".into(), json!("stopped"));
-        assert_eq!(short_of_a_step(&config, &other, 0.02, spent), None, "paused by the person: as before");
-        note_step(&mut job, spent, None);
-        assert!(job["step_eur"].is_null() && job["needed_eur"].is_null());
-        assert_eq!(short_of_a_step(&config, &job, 0.02, spent), None, "no step known (an older Hermes): as before");
-        assert_eq!((cents_up(0.0918), cents_up(0.09), cents_up(0.0)), (0.10, 0.09, 0.01));
-    }
-
-    /// The push's second line when the starting budget paid for one call only, in the agent's language, euros on a
-    /// place of the offer, tokens at home.
-    #[test]
-    fn a_budget_short_of_a_step_in_plain_words() {
-        let config = crate::config::Config::with_key("k");
-        let agent = AgentConfig { name: "vie".into(), ..Default::default() };
-        assert_eq!(
-            budget_short_line(&config, &agent, 0.10, true),
-            "Its starting budget doesn't pay for even one step of this work: to go on, it needs at least €0.10 in all."
-        );
-        assert_eq!(
-            budget_short_line(&config, &agent, 0.10, false),
-            "Its starting budget doesn't pay for even one step of this work: to go on, it needs at least 181,818 tokens in all."
-        );
-        assert_eq!(
-            crate::names::names("fr").task_budget_short.replace("{total}", "0,10 €"),
-            "Son budget de départ ne paie même pas une étape de ce travail : pour continuer, il lui faut au moins 0,10 € en tout."
-        );
-        for lang in ["fr", "en", "de", "es"] {
-            assert!(crate::names::names(lang).task_budget_short.contains("{total}"), "{lang}");
-        }
     }
 }

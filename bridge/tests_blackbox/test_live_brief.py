@@ -39,7 +39,7 @@ LIVE_KEPT = ["web_search", "web_extract", "mcp__bipagents__notebook_search", "mc
              "mcp__bipagents__calendar_list", "mcp__bipagents__calendar_add", "mcp__bipagents__reminders_add",
              "mcp__bipagents__mail_search", "mcp__bipagents__mail_read", "mcp__bipagents__map_image",
              "mcp__bipagents__route", "mcp__bipagents__weather", "mcp__bipagents__message_agent",
-             "mcp__bipagents__propose_task", "mcp__bipagents__knowledge_search", "mcp__bipagents__after_call", "memory"]
+             "mcp__bipagents__knowledge_search", "mcp__bipagents__after_call", "memory"]
 
 
 def closes(closed, name):

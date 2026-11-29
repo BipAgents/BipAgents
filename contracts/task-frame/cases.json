@@ -4,7 +4,7 @@
   "where": "Each item of GET /v1/autonomous of kind routine, watcher or trigger; the job view of GET /v1/agents/{agent}/routines (and the routine routes' {job}); the `watch` of a connector's detail and of its card (`bip_connector_watch`); GET /v1/triggers' items.",
   "owner": "{agent: the agent's id, person: \"you\" or the shown name of the family member who asked for it (a family agent's routine, routines.rs `by`)}",
   "ends": "{kind, at?, count?, text}: kind `date` (at: Unix seconds, its last moment), `count` (count: the runs left), `plan` (it goes with its plan, plans.rs), `once` (a one-time routine; a watcher `once`: it stops once it has told its person), `never` (until the person stops it). `text` in the agent's language (texts.<lang>.ends).",
-  "deliver": "{kind, title, session_id}: kind `conversation` (a routine made in a conversation: its reports go there; title: that conversation's, in /v1/autonomous only, else null), `boite` (the Boîte of the main conversation, or a watcher's or a trigger's own conversation that the Boîte points at), `silent` (a muted routine: its reports stay on its page). The apps say it with texts.<lang>.deliver. In a routine's job view (GET /v1/agents/{agent}/routines, {job}) it is `deliver_to`: the job's own `deliver` stays Hermes' « local », as an app 1.0 reads it.",
+  "deliver": "{kind, title, session_id}: kind `conversation` (a routine made in a conversation: its reports go there; title: that conversation's, in /v1/autonomous only, else null), `boite` (the agent's main conversation, or a watcher's or a trigger's own conversation; the Boîte is gone since 1.2), `silent` (a muted routine: its reports stay on its page). The apps say it with texts.<lang>.deliver. In a routine's job view (GET /v1/agents/{agent}/routines, {job}) it is `deliver_to`: the job's own `deliver` stays Hermes' « local », as an app 1.0 reads it.",
   "approx": "true: runs « vers » its time (routines only). The job's schedule keeps the exact time (an app 1.0 shows « 8:00 »); `next_run_at` is the shifted one; `when` (in /v1/autonomous) gains `approx: true` and its French `text` says « vers 8 h ».",
   "failures": "the failed runs (routines) or checks (watchers) in a row",
   "plan": "the plan it is a moment of (routines; null otherwise); a job had it already, a row of /v1/autonomous gains it",
@@ -188,7 +188,7 @@
    },
    "deliver": {
     "conversation": "cette conversation",
-    "boite": "la Boîte",
+    "boite": "sa conversation",
     "silent": "en silence, sur sa page"
    },
    "start": "{agent} a créé la routine « {name} » : {when}, {end}. La démarrer ?",
@@ -277,7 +277,7 @@
    },
    "deliver": {
     "conversation": "this conversation",
-    "boite": "the Inbox",
+    "boite": "its conversation",
     "silent": "silently, on its page"
    },
    "start": "{agent} created the routine “{name}”: {when}, {end}. Start it?",
@@ -366,7 +366,7 @@
    },
    "deliver": {
     "conversation": "diesem Chat",
-    "boite": "dem Eingang",
+    "boite": "seinem Chat",
     "silent": "still, auf seiner Seite"
    },
    "start": "{agent} hat die Routine „{name}“ erstellt: {when}, {end}. Starten?",
@@ -455,7 +455,7 @@
    },
    "deliver": {
     "conversation": "esta conversación",
-    "boite": "el Buzón",
+    "boite": "su conversación",
     "silent": "en silencio, en su página"
    },
    "start": "{agent} ha creado la rutina «{name}»: {when}, {end}. ¿Ponerla en marcha?",

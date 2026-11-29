@@ -141,6 +141,15 @@ def answered(bridge, agent: str) -> list:
     return sorted([r for r in rows if r.get("choice")], key=lambda r: r.get("at") or 0)
 
 
+def tasks(bridge, agent=None) -> list:
+    """The background tasks as the bridge keeps them (`<data>/jobs/<id>.json`), oldest first: no route shows them since
+    1.2 (Alex 28/11: sub-tasks are invisible), so the tests read the files."""
+    folder = bridge.data / "jobs"
+    found = [json.loads(p.read_text()) for p in sorted(folder.glob("t*.json"))] if folder.exists() else []
+    found = [t for t in found if agent is None or t.get("agent") == agent]
+    return sorted(found, key=lambda t: t.get("created") or 0)
+
+
 def boite_items(bridge, agent=None) -> list:
     """The Boîte as the apps read it: the journal's `boite` rows, oldest first, each as its message."""
     params = {"limit": 500, **({"agent": agent} if agent else {})}

@@ -1,7 +1,7 @@
 """Alex 25/11: a finished background task's screens (« En bref », the « Terminées » row, « Lire le résultat complet »)
 and its « Rapport » page showed the report's hidden spoken version as text (« …leroy-merlin-tickets.md). <!--bip:say
 J'ai retrouvé la facture : … »). The bridge never passes a reply's `<!--bip:say …-->` (spoken.rs) on in a text the
-apps show, here in the views test_spoken_version.py does not cover: a task's report (`/v1/jobs`) and its page, a report
+apps show, here in the views test_spoken_version.py does not cover: a task's report (kept in its file) and its page, a report
 kept with it before (cleaned once at start), a read-only share's items, a guest agent's words in a group discussion,
 and the conversation of a reply whose spoken version follows an empty mark (GLM, 10/11)."""
 import json
@@ -37,8 +37,8 @@ def words_only(value) -> bool:
 
 @pytest.mark.slow
 def test_a_tasks_report_and_its_page_show_its_words_only(bridges, fakes):
-    """A task started from a conversation that is gone meanwhile: its report in `/v1/jobs`, its « Rapport » page and
-    the templated message in the Boîte."""
+    """A task started from a conversation that is gone meanwhile: its report in its file, its « Rapport » page and
+    the templated message (an agent's message of the main conversation since 1.2)."""
     bridge = with_device(bridges, {})
     give_token(bridge)
     hermes = fakes.hermes

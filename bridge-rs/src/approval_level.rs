@@ -17,7 +17,7 @@
 //! login, sends anything in the person's name, deletes for good, runs new code with secrets (a connector), shares with
 //! other people or lets them in, runs a command on the person's machine, uses their home connection (the phone exit),
 //! or goes past a budget. Everything the bridge asks is classified with it: its own cards (`classify_card`), Hermes'
-//! approvals (`classify_hermes`), and the steps that are not cards (`task_start`, `task_more`, `guide_proposal`…).
+//! approvals (`classify_hermes`), and the steps that are not cards (`guide_proposal`…).
 //!
 //! An older app knows nothing of this: the level stays « Tout valider » until a newer app sets it (`chosen`).
 //!
@@ -71,8 +71,6 @@ use crate::{py, Dict};
 const FILE: &str = "approval-level.json";
 /// Auto lines kept this long.
 const KEEP_DAYS: f64 = 30.0;
-/// A background task an agent proposes starts by itself up to this budget (`jobs::BUDGETS` « medium »).
-pub const TASK_AUTO_MAX_EUR: f64 = 0.50;
 
 // -- the table ---------------------------------------------------------------------------------------------------------
 
@@ -109,7 +107,6 @@ pub const TABLE: &[Rule] = &[
     rule("mail_mark_read", false, true, "bip-mail- mark_read", "only a flag; undone by marking them unread"),
     rule("mail_move", false, true, "bip-mail- move", "moved to a folder, nothing deleted; undone by moving them back"),
     rule("mail_rule", false, true, "bip-mailrule- (not trash)", "a sort rule that files or marks read, never deletes; stopped and its last run put back"),
-    rule("task_start", false, true, "propose_task (≤ 0,50 €)", "a background task within a small budget of the month's credit; paused from its line"),
     rule("service_write", false, false, "Hermes: MCP tool that creates or changes, on a service the person connected", "writes in the person's own service (a Notion page, a note): nothing sent to anyone, nothing deleted"),
     rule("files_write", false, false, "Hermes: bipagents_files (not delete)", "files in the agent's own space"),
     rule("contacts_write", false, false, "bip-ok- contacts_write (outlook_contacts.rs)", "Alex 24/11: adds a contact to the person's Outlook contacts or changes one (only the fields given, phones and e-mails added, never removed); never deletes; as a write in their own service"),
@@ -145,8 +142,6 @@ pub const TABLE: &[Rule] = &[
     rule("routine_change", true, false, "bip-rout- (no bip_routine)", "the agent proposes new words or a new time for a routine, or wants it back on: it then runs unattended with all its tools (PI-6, 11/11)"),
     rule("phone_exit", true, false, "bip-exit-", "uses the person's phone and home connection"),
     rule("agent_hops", true, false, "bip-hops-", "agents went on writing to each other past the cap (« Continuer l'échange ? »): more model calls, no person in the loop"),
-    rule("task_large", true, false, "propose_task (> 0,50 €)", "a big part of the month's credit"),
-    rule("task_more", true, false, "a task's « Continuer (+…) »", "spends past the budget the person agreed"),
     rule("guide_proposal", true, false, "propose_agent, propose_team, propose_room, suggest_switch, propose_profile", "creates new agents or rooms (new voices that cost credit, named by the person) or rewrites an agent's role"),
     rule("space", true, false, "bip-space-", "the place is full: which files to delete or send"),
     rule("tip", true, false, "bip-tip-", "not a validation: a tip the person reads"),
@@ -387,8 +382,6 @@ pub enum Undo {
     MailJob { job: String },
     /// mail_rules' rule: stopped, its last run put back.
     MailRule { rule: String },
-    /// jobs.rs' task: paused.
-    Task { job: String },
     /// An Outlook tidying done at once (outlook_mail.rs, 1.1): its mails put back, those still where it put them.
     /// (A bridge before it reads this line as having nothing to undo: `known_undo`.)
     OutlookJob { job: String },
@@ -438,6 +431,19 @@ fn change<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> T {
         tracing::warn!(target: "bipbridge::approval_level", error = %err, "approval level not kept");
     }
     out
+}
+
+/// 1.2 (the sub-tasks hidden, Alex 28/11): the auto lines of background tasks started at once (« task_start », with
+/// their « Annuler ») forgotten once at start: no task is approved any more, and nothing undoes them. How many.
+pub fn forget_task_lines(config: &Config) -> usize {
+    if !load(config).lines.iter().any(|l| l.kind == "task_start") {
+        return 0;
+    }
+    change(config, |book| {
+        let before = book.lines.len();
+        book.lines.retain(|l| l.kind != "task_start");
+        before - book.lines.len()
+    })
 }
 
 /// The person's level (« all » until a newer app set it).
@@ -950,9 +956,6 @@ pub async fn undo(state: &AppState, id: &str) -> Result<Line, UndoRefused> {
             .map_err(|e| UndoRefused::Failed(e.to_string()))?
             .map_err(UndoRefused::Failed)?;
         }
-        Undo::Task { job } => {
-            crate::jobs::jobs_of(state).pause(&job).await.map_err(|e| UndoRefused::Failed(e.to_string()))?;
-        }
         Undo::OutlookJob { job } => {
             crate::outlook_mail::undo_line(&config, &agent, &job).await.map_err(UndoRefused::Failed)?;
         }
@@ -965,19 +968,6 @@ pub async fn undo(state: &AppState, id: &str) -> Result<Line, UndoRefused> {
     });
     tracing::info!(target: "bipbridge::approval_level", agent = %line.agent, kind = %line.kind, "auto approval undone");
     done.ok_or(UndoRefused::NotFound)
-}
-
-/// A task forgotten (« Oublier cette tâche », jobs.rs `forget`): its « Tâche de fond lancée » line says « Annulé »,
-/// never an « Annuler » left on a task that is gone (9/11: the line kept it, the task seemed to stay).
-pub fn task_forgotten(config: &Config, job_id: &str) {
-    let now = py::time_time();
-    change(config, |b| {
-        for line in b.lines.iter_mut().filter(|l| l.undone_at.is_none()) {
-            if matches!(&line.undo, Some(Undo::Task { job }) if job == job_id) {
-                line.undone_at = Some(now);
-            }
-        }
-    });
 }
 
 // -- what the bridge approves at once ---------------------------------------------------------------------------------
@@ -1129,71 +1119,6 @@ pub fn told(summaries: &[String]) -> String {
     )
 }
 
-/// `propose_task` under « Seulement le critique » with a budget up to `TASK_AUTO_MAX_EUR`: the task started at once
-/// (the same start as the person's « Lancer »: credit, one task per agent, the place's room), logged in the history.
-/// None: asked as usual (the caller proposes it).
-pub async fn auto_task(jobs: &std::sync::Arc<crate::jobs::Jobs>, agent: &AgentConfig, arguments: &Dict) -> Option<Dict> {
-    let config = jobs.config.get();
-    if !auto_for(&config, &agent.name, "task_start") {
-        return None;
-    }
-    let budget = match arguments.get("budget") {
-        Some(v) if py::truthy(v) => py::py_str(v),
-        _ => "medium".into(),
-    };
-    let euros = crate::jobs::BUDGETS.iter().find(|(n, _)| *n == budget).map(|(_, e)| *e).unwrap_or(0.5);
-    let prompt = crate::tools_knowledge::str_or_empty(arguments.get("prompt"));
-    if euros > TASK_AUTO_MAX_EUR || prompt.trim().chars().count() < crate::jobs::MIN_PROMPT {
-        return None; // a big one: proposed; no task in it: propose_tool says so
-    }
-    let title = crate::tools_knowledge::str_or_empty(arguments.get("title"));
-    let from = jobs.hub.as_ref().and_then(|hub| hub.asking_session(&agent.name));
-    let job = match jobs.propose_quiet(agent, &title, crate::tools_knowledge::head(&prompt, 8000), &budget, from.as_deref()).await {
-        Ok(job) => job,
-        Err(_) => return None, // too many waiting…: propose_tool says why
-    };
-    let id = crate::tools_knowledge::str_or_empty(job.get("id"));
-    match jobs.start(&id, None).await {
-        Ok(_) => {
-            let shown = if title.trim().is_empty() { crate::tools_knowledge::head(&prompt, 80).to_string() } else { title.clone() };
-            record(
-                &config,
-                Line {
-                    agent: agent.name.clone(),
-                    kind: "task_start".into(),
-                    summary: task_line(&crate::mail_tidy::language(&config, &agent.name), &shown, &crate::jobs::euros_text(euros)),
-                    session_id: from,
-                    undo: Some(Undo::Task { job: id }),
-                    ..Line::default()
-                },
-            );
-            Some(crate::tools_knowledge::tool_text(
-                "Started at once (your person lets background tasks within a small budget start by themselves): it \
-                 works in the background and reports when done. Tell them so in a few words.",
-                false,
-            ))
-        }
-        Err(err) => {
-            // not startable now (credit used, another task running…): proposed as usual, told to the person
-            jobs.tell_proposed(agent, &job).await;
-            Some(crate::tools_knowledge::tool_text(
-                &format!("Proposed (it could not start by itself now: {err}). It starts when the person starts it in « Tâches de fond »: tell them so."),
-                false,
-            ))
-        }
-    }
-}
-
-/// The history line of a background task started at once: « Tâche de fond lancée : Tri des factures (0,50 €) ».
-fn task_line(lang: &str, title: &str, euros: &str) -> String {
-    match crate::names::names(lang).lang {
-        "fr" => format!("Tâche de fond lancée : {title} ({euros})"),
-        "de" => format!("Hintergrundaufgabe gestartet: {title} ({euros})"),
-        "es" => format!("Tarea en segundo plano iniciada: {title} ({euros})"),
-        _ => format!("Background task started: {title} ({euros})"),
-    }
-}
-
 /// A Hermes approval (runs.rs `on_approval`) the person's level approves at once: true when it does (the caller
 /// answers Hermes « once » and pushes nothing). A relative's turn never.
 /// (Also a « Toujours » of the person: the kind's, and whether a « Toujours » approved it.)
@@ -1296,14 +1221,13 @@ pub fn groups(config: &Config, agent: Option<&str>, limit: usize) -> Vec<Value> 
         .collect()
 }
 
-/// A folded row's words (`n` > 1): « 12 e-mails rangés », « 3 tâches de fond lancées ».
+/// A folded row's words (`n` > 1): « 12 e-mails rangés ».
 fn folded_title(lang: &str, kind: &str, n: u64) -> String {
     match (crate::names::names(lang).lang, kind) {
         ("fr", "mail_archive") => format!("{n} e-mails archivés"),
         ("fr", "mail_mark_read") => format!("{n} e-mails marqués comme lus"),
         ("fr", "mail_move") => format!("{n} e-mails rangés"),
         ("fr", "mail_rule") => format!("{n} règles de tri ajoutées"),
-        ("fr", "task_start") => format!("{n} tâches de fond lancées"),
         ("fr", "service_write") => format!("{n} changements dans tes services"),
         ("fr", "files_write") => format!("{n} fichiers enregistrés"),
         ("fr", "drive_write") => format!("{n} fichiers enregistrés dans tes documents en ligne"),
@@ -1312,7 +1236,6 @@ fn folded_title(lang: &str, kind: &str, n: u64) -> String {
         ("de", "mail_mark_read") => format!("{n} E-Mails als gelesen markiert"),
         ("de", "mail_move") => format!("{n} E-Mails einsortiert"),
         ("de", "mail_rule") => format!("{n} Sortierregeln hinzugefügt"),
-        ("de", "task_start") => format!("{n} Hintergrundaufgaben gestartet"),
         ("de", "service_write") => format!("{n} Änderungen in deinen Diensten"),
         ("de", "files_write") => format!("{n} Dateien gespeichert"),
         ("de", "drive_write") => format!("{n} Dateien in deinen Online-Dokumenten gespeichert"),
@@ -1321,7 +1244,6 @@ fn folded_title(lang: &str, kind: &str, n: u64) -> String {
         ("es", "mail_mark_read") => format!("{n} correos marcados como leídos"),
         ("es", "mail_move") => format!("{n} correos ordenados"),
         ("es", "mail_rule") => format!("{n} reglas de orden añadidas"),
-        ("es", "task_start") => format!("{n} tareas en segundo plano iniciadas"),
         ("es", "service_write") => format!("{n} cambios en tus servicios"),
         ("es", "files_write") => format!("{n} archivos guardados"),
         ("es", "drive_write") => format!("{n} archivos guardados en tus documentos en línea"),
@@ -1330,7 +1252,6 @@ fn folded_title(lang: &str, kind: &str, n: u64) -> String {
         (_, "mail_mark_read") => format!("{n} e-mails marked as read"),
         (_, "mail_move") => format!("{n} e-mails filed"),
         (_, "mail_rule") => format!("{n} sort rules added"),
-        (_, "task_start") => format!("{n} background tasks started"),
         (_, "service_write") => format!("{n} changes in your services"),
         (_, "files_write") => format!("{n} files saved"),
         ("nl", "drive_write") => format!("{n} bestanden opgeslagen in je online documenten"),
@@ -1472,16 +1393,16 @@ mod tests {
         assert_eq!(kinds.len(), n, "a kind twice");
         // what Alex named critical
         for kind in ["payment", "secret", "vault_login", "held_mail", "family_send", "mail_trash", "files_delete",
-                     "connector", "meet", "command", "phone_exit", "agent_hops", "task_more", "guide_proposal",
+                     "connector", "meet", "command", "phone_exit", "agent_hops", "guide_proposal",
                      "routine_change", "routine_way", "site_send", "plan"] {
             assert!(rule_of(kind).critical, "{kind}");
         }
-        for kind in ["mail_archive", "mail_move", "mail_mark_read", "mail_rule", "task_start", "files_write"] {
+        for kind in ["mail_archive", "mail_move", "mail_mark_read", "mail_rule", "files_write"] {
             assert!(!rule_of(kind).critical, "{kind}");
         }
         assert!(rule_of("never heard of").critical);
         // an undo only where one exists
-        assert!(rule_of("mail_archive").undo && rule_of("task_start").undo && !rule_of("routine_way").undo);
+        assert!(rule_of("mail_archive").undo && rule_of("mail_rule").undo && !rule_of("routine_way").undo);
         assert!(!rule_of("site_send").undo, "the data has left");
     }
 
@@ -1685,22 +1606,6 @@ mod tests {
     }
 
     #[test]
-    fn a_forgotten_task_s_line_says_annule() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config_in(&dir);
-        // a task forgotten: its line « Annulé », no « Annuler »; another task's line untouched
-        record(&config, Line { agent: "vie".into(), kind: "task_start".into(), summary: "T1".into(),
-                               undo: Some(Undo::Task { job: "t000000000001".into() }), ..Line::default() });
-        record(&config, Line { agent: "vie".into(), kind: "task_start".into(), summary: "T2".into(),
-                               undo: Some(Undo::Task { job: "t000000000002".into() }), ..Line::default() });
-        task_forgotten(&config, "t000000000001");
-        let tasks: Vec<Value> = lines(&config, Some("vie"), 10).iter().filter(|l| l.kind == "task_start").map(line_view).collect();
-        let of = |s: &str| tasks.iter().find(|v| v["summary"] == s).cloned().unwrap();
-        assert_eq!((of("T1")["undo"].as_bool(), of("T1")["undone"].as_bool()), (Some(false), Some(true)));
-        assert_eq!((of("T2")["undo"].as_bool(), of("T2")["undone"].as_bool()), (Some(true), Some(false)));
-    }
-
-    #[test]
     fn lines_are_kept_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(&dir);
@@ -1708,13 +1613,26 @@ mod tests {
                                undo: Some(Undo::MailJob { job: "j".into() }), ..Line::default() });
         std::thread::sleep(std::time::Duration::from_millis(5));
         record(&config, Line { agent: "vie".into(), kind: "routine_way".into(), summary: "B".into(), ..Line::default() });
-        record(&config, Line { agent: "coach".into(), kind: "task_start".into(), summary: "C".into(), ..Line::default() });
+        record(&config, Line { agent: "coach".into(), kind: "mail_rule".into(), summary: "C".into(), ..Line::default() });
         let mine = lines(&config, Some("vie"), 10);
         assert_eq!(mine.iter().map(|l| l.summary.as_str()).collect::<Vec<_>>(), ["B", "A"]);
         let v = line_view(&mine[1]);
         assert_eq!((v["undo"].as_bool(), v["undone"].as_bool(), v["kind"].as_str()), (Some(true), Some(false), Some("mail_archive")));
         assert_eq!(line_view(&mine[0])["undo"], false);
-        assert_eq!(task_line("es", "Facturas", "0,50 €"), "Tarea en segundo plano iniciada: Facturas (0,50 €)");
+    }
+
+    #[test]
+    fn the_task_lines_are_forgotten_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(&dir);
+        assert_eq!(forget_task_lines(&config), 0, "no file: nothing written");
+        assert!(!path(&config).exists());
+        for kind in ["task_start", "mail_rule", "task_start"] {
+            record(&config, Line { agent: "vie".into(), kind: kind.into(), summary: "x".into(), ..Line::default() });
+        }
+        assert_eq!(forget_task_lines(&config), 2);
+        assert_eq!(forget_task_lines(&config), 0, "once");
+        assert_eq!(load(&config).lines.iter().map(|l| l.kind.as_str()).collect::<Vec<_>>(), ["mail_rule"]);
     }
 
     /// Alex 13/11 (« Rien dans la Boîte », fold bulk approvals): one run's same-kind lines are ONE row of the history,
@@ -1730,7 +1648,7 @@ mod tests {
         record(&config, mv("Vie veut déplacer 5 e-mails vers « Archive »", 5, "routine-1"));
         record(&config, mv("Vie veut déplacer 7 e-mails vers « Pub »", 7, "routine-1"));
         record(&config, mv("Vie veut déplacer 1 e-mail vers « Archive »", 1, "chat"));
-        record(&config, Line { agent: "vie".into(), kind: "task_start".into(), summary: "Tâche".into(),
+        record(&config, Line { agent: "vie".into(), kind: "mail_rule".into(), summary: "Tâche".into(),
                                session_id: Some("routine-1".into()), ..Line::default() });
         record(&config, Line { agent: "coach".into(), kind: "mail_move".into(), summary: "Coach".into(), ..Line::default() });
         let rows = groups(&config, Some("vie"), 50);
@@ -1746,7 +1664,7 @@ mod tests {
         assert_eq!((folded["undo"].as_bool(), folded["undone"].as_bool()), (Some(true), Some(false)));
         assert_eq!(groups(&config, None, 50).len(), 4, "another agent: its own row");
         assert_eq!(folded_title("de", "mail_archive", 3), "3 E-Mails archiviert");
-        assert_eq!(folded_title("en", "task_start", 2), "2 background tasks started");
+        assert_eq!(folded_title("en", "mail_rule", 2), "2 sort rules added");
     }
 
     #[test]

@@ -13,7 +13,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from bbkit.common import AUTH, sse
+from bbkit.common import AUTH, sse, tasks
 from bbkit.mcp import call as mcp_call, text_of
 from bbkit.servers import wait_until
 from test_connectors import setup as connectors_setup, tool as connectors_tool, cards as connectors_cards
@@ -108,7 +108,7 @@ def test_a_site_asked_from_a_background_task_shows_where_the_task_reports(bridge
     [card] = site_cards(bridge, "vie")
     assert card["bip_sites"] == ["connect.garmin.example", "sso.garmin.example"]
     asked_in = thread_of(bridge, "api_a", agent="vie")
-    task_session = bridge.get("/v1/jobs", headers=AUTH).json()["jobs"][0]["session_id"]
+    task_session = tasks(bridge)[0]["session_id"]
     task_thread = thread_of(bridge, task_session, agent="vie")
     assert wait_until(lambda: waiting_in(bridge, asked_in, "vie", "bip-site-"), timeout=10)
     assert [a["run_id"] for a in waiting_in(bridge, task_thread, "vie", "bip-site-")] == [card["run_id"]]

@@ -1,30 +1,27 @@
-//! « Ce que tes agents font tout seuls » (Alex, 2026-10-28): ONE list of everything an agent does without being asked,
-//! per agent and across agents, instead of separate words and screens (routines, « Tâches de fond », mail scans,
-//! connectors on a schedule). The apps show it in three groups:
+//! « Routines et veilleurs » (« Ce que tes agents font tout seuls » until 1.2, Alex 2026-10-28 and 28/11): ONE list of
+//! what an agent does by itself on a schedule or on a change, per agent and across agents (routines, connectors on a
+//! schedule, watchers, triggers). The apps show it in two groups:
 //!
 //!     schedule    « Chaque jour / chaque semaine »: the agents' routines (routines.rs) and the
 //!                 connectors' mechanical schedules (connectors_run.rs, no model call)
 //!     on_change   « Quand quelque chose change »: the watchers (watchers.rs), connectors whose program runs often
 //!                 with no model call and wakes the agent only on a change
-//!     now         « En cours »: background tasks and mailbox scans (jobs.rs), proposed, running, paused, or done in
-//!                 the last three days
 //!
-//! Each item: `id` (`routine:<agent>:<job>`, `task:<id>`, `mail_scan:<agent>`, `connector:<agent>:<id>`,
-//! `watcher:<agent>:<id>`), `kind`,
+//! Since 1.2 the background tasks and mail scans are not listed (« En ce moment » gone with the sub-tasks), nor any
+//! budget.
+//!
+//! Each item: `id` (`routine:<agent>:<job>`, `connector:<agent>:<id>`, `watcher:<agent>:<id>`), `kind`,
 //! `group`, `agent`, `ref` (the id its own routes take), `title`, `when` ({kind, hour, minute, weekday 1 = Monday, day,
 //! hours, minutes, at, text, shown}: `shown` is a schedule's words in its agent's language, ready to show as they are,
 //! never a cron expression (schedule_words.rs, 25/11); `text` the French ones; the apps before 25/11 put the fields in
-//! their language), `state` (`active`,
-//! `paused`, `waiting` for the person, `running`, `done`), `raw_state`, `last_run` ({at, ok, error} or null),
-//! `next_run` (Unix seconds or null), `cost` (null for a routine; `{ai: false}` for a connector's schedule; a task's or
-//! scan's `tokens`, `max_tokens`, `eur`, `budget_eur` (a task's euros as the credit counts them, task_cost.rs), which the apps turn into a share of the month's credit on the
-//! offer, tokens on a self-install, as « Tâches de fond » does), `actions` and `main_action`.
+//! their language), `state` (`active`, `paused`, `waiting` for the person, `running`, `done`), `raw_state`,
+//! `last_run` ({at, ok, error} or null), `next_run` (Unix seconds or null), `cost` (null for a routine; `{ai: false}`
+//! for a connector's schedule), `actions` and `main_action`.
 //!
 //! The actions go through the existing routes, by kind:
 //!
 //!     routine     pause / resume / run / delete   POST /v1/routines/{ref}/pause|resume|run, DELETE /v1/routines/{ref}
 //!                                                 (routines.rs: the bridge keeps and runs them)
-//!     task, scan  pause / resume / start / delete POST /v1/jobs/{ref}/pause|resume|start, DELETE /v1/jobs/{ref}
 //!     connector   pause / resume / delete         PATCH /v1/agents/{agent}/connectors/{ref} {enabled}, DELETE
 //!                 run                             POST /v1/agents/{agent}/connectors/{ref}/run (here: its schedule's
 //!                                                 tool now, in the background)
@@ -34,8 +31,8 @@
 //!                 `notify`, `last_check`, `last_change` (Unix seconds or null), `broken` (« en panne »), `summary`
 //!                 (what it saw last, plain words), `wakes`, `pending`, `description`, `icon`
 //!
-//!     GET  /v1/autonomous[?agent=][&plan=]    {items, approved, budgets_eur, budgets_tokens}   (`plan`: that plan's
-//!                                             moments and its e-mail watch only, plans.rs)
+//!     GET  /v1/autonomous[?agent=][&plan=]    {items, approved, groups}   (`plan`: that plan's moments and its e-mail
+//!                                             watch only, plans.rs)
 //!
 //! `approved`: « Validé pour toi », what went through without asking (a « Toujours », « Seulement le critique »), one
 //! row per run and kind (« 12 e-mails rangés »), each line with « Annuler » while it can be undone
@@ -56,11 +53,10 @@ use crate::config::AgentConfig;
 use crate::connectors::{self, Connector};
 use crate::connectors_run::{self as runner, When};
 use crate::web::{self, ApiResult, HttpError};
-use crate::{py, Dict};
+use crate::Dict;
 
-/// A finished task or scan stays in the list this long (seconds).
-pub const RECENT_SECONDS: f64 = 3.0 * 86400.0;
-pub const GROUPS: [&str; 3] = ["schedule", "on_change", "now"];
+/// The screen's groups (1.2: « En ce moment » gone with the sub-tasks, Alex 28/11).
+pub const GROUPS: [&str; 2] = ["schedule", "on_change"];
 /// At most this many « Validé pour toi » rows (the newest; lines are kept `approval_level::KEEP_DAYS`).
 const APPROVED_ROWS: usize = 60;
 
@@ -98,7 +94,6 @@ pub fn when_text(when: &Value) -> String {
         "every_minutes" => format!("Toutes les {} minutes", int("minutes")),
         "once" => "Une seule fois".into(),
         "on_change" => "Quand quelque chose change".into(),
-        "now" => "En cours".into(),
         // never the cron expression itself (schedule_words.rs): « Le lundi, le mercredi et le vendredi à 9 h », else
         // « Régulièrement »
         _ => crate::schedule_words::when_words("fr", when, chrono_tz::Tz::UTC).unwrap_or_default(),
@@ -361,89 +356,6 @@ pub fn routine_item(agent: &str, job: &Dict) -> Option<Value> {
     })
 }
 
-/// A background task or a mailbox scan (jobs.rs' list), None when done longer ago than `RECENT_SECONDS`.
-pub fn job_item(job: &Dict, now: f64) -> Option<Value> {
-    let id = text_of(job.get("id"));
-    let agent = text_of(job.get("agent"));
-    if id.is_empty() || agent.is_empty() {
-        return None;
-    }
-    let kind = if text_of(job.get("kind")) == "mail_scan" { "mail_scan" } else { "task" };
-    let raw = text_of(job.get("state"));
-    let (state, failed) = match raw.as_str() {
-        "proposed" => ("waiting", false),
-        "ready" => ("waiting", false),
-        "running" | "stopping" | "counting" => ("running", false),
-        "paused" => ("paused", false),
-        "done" | "completed" => ("done", false),
-        "failed" | "cancelled" | "canceled" | "interrupted" => ("done", true),
-        _ => return None,
-    };
-    let finished = seconds_of(job.get("finished"));
-    if state == "done" && finished.is_none_or(|at| now - at > RECENT_SECONDS) {
-        return None;
-    }
-    let mut title = text_of(job.get("title"));
-    if title.is_empty() {
-        title = if kind == "mail_scan" { "Lecture de la boîte mail".into() } else { "Tâche".into() };
-    }
-    let last_run = match (state, finished) {
-        ("done", Some(at)) => {
-            let error = if failed {
-                let why = text_of(job.get("error"));
-                json!(if why.is_empty() { "Arrêtée avant la fin.".to_string() } else { head(&why, 200) })
-            } else {
-                Value::Null
-            };
-            json!({"at": at, "ok": !failed, "error": error})
-        }
-        _ => Value::Null,
-    };
-    let actions: &[&str] = match (kind, state) {
-        (_, "running") => &["pause", "delete", "open"],
-        (_, "paused") => &["resume", "delete", "open"],
-        ("task", "waiting") => &["start", "delete", "open"],
-        _ => &["delete", "open"],
-    };
-    let cost = json!({
-        "tokens": job.get("tokens").cloned().unwrap_or(json!({"input": 0, "output": 0, "cached": 0})),
-        "max_tokens": job.get("max_tokens").cloned().unwrap_or(Value::Null),
-        "eur": job.get("eur").cloned().unwrap_or(Value::Null),
-        "budget_eur": job.get("budget_eur").cloned().unwrap_or(Value::Null),
-        // paused at its budget: the budget in all that pays for a few more steps (jobs.rs `note_step`)
-        "needed_eur": job.get("needed_eur").cloned().unwrap_or(Value::Null),
-    });
-    let when_text = match state {
-        "waiting" => "Attend ton accord",
-        "paused" => "En pause",
-        "done" => "Terminé",
-        _ => "En cours",
-    };
-    let extra = json!({
-        "reason": job.get("reason").cloned().unwrap_or(Value::Null),
-        "session_id": job.get("session_id").cloned().unwrap_or(Value::Null),
-        "progress": job.get("progress").cloned().unwrap_or(Value::Null),
-        "proposed_by": job.get("proposed_by").cloned().unwrap_or(Value::Null),
-    });
-    let id_key = if kind == "mail_scan" { format!("mail_scan:{agent}") } else { format!("task:{id}") };
-    Some(item(
-        id_key,
-        kind,
-        "now",
-        &agent,
-        &id,
-        title,
-        json!({"kind": "now", "text": when_text}),
-        state,
-        &raw,
-        last_run,
-        None,
-        cost,
-        actions,
-        extra,
-    ))
-}
-
 /// A watcher (watchers.rs): group `on_change`, its interval as `when`, its last check as `last_run`; None for any
 /// other connector.
 pub fn watcher_item(agent: &str, conn: &Connector, rt: &crate::watchers::Runtime, settings: &crate::watchers::Settings) -> Option<Value> {
@@ -580,8 +492,6 @@ pub async fn listing(state: &AppState, only: Option<&str>) -> Vec<Value> {
         }
     }
     let _ = zone;
-    let now = py::time_time();
-    items.extend(crate::jobs::jobs_of(state).list(only).iter().filter_map(|job| job_item(job, now)));
     let zone = crate::dates::load(&config).zone();
     for (agent, conn) in connectors::all(&config) {
         if only.is_none_or(|name| name == agent) && config.agent(Some(&agent)).is_some() {
@@ -639,16 +549,13 @@ async fn list_route(State(state): State<AppState>, q: web::QueryMap) -> ApiResul
                 || (i["kind"] == "trigger" && trigger.as_deref().is_some_and(of))
         });
     }
-    let (euros, tokens) = crate::jobs::budgets(&config);
     // what went through without asking (a « Toujours », « Seulement le critique »), folded per run: here, never in the
     // Boîte (approval_level.rs `groups`)
     let c = config.clone();
     let approved = tokio::task::spawn_blocking(move || crate::approval_level::groups(&c, only.as_deref(), APPROVED_ROWS))
         .await
         .unwrap_or_default();
-    Ok(web::ok(json!({
-        "items": items, "approved": approved, "budgets_eur": euros, "budgets_tokens": tokens, "groups": GROUPS,
-    })))
+    Ok(web::ok(json!({"items": items, "approved": approved, "groups": GROUPS})))
 }
 
 /// A connector's scheduled call now (« Lancer maintenant »), in the background: its last run says how it went.
@@ -764,41 +671,6 @@ mod tests {
     }
 
     #[test]
-    fn jobs_rows_and_the_recent_window() {
-        let now = 2_000_000_000.0;
-        let proposed = job_item(
-            &dict(json!({"id": "t000000000001", "agent": "lea", "kind": "task", "title": "Écoles",
-                                              "state": "proposed", "max_tokens": 300000})),
-            now,
-        )
-        .unwrap();
-        assert_eq!((proposed["state"].as_str(), proposed["main_action"].as_str()), (Some("waiting"), Some("start")));
-        assert_eq!(proposed["cost"]["max_tokens"], 300000);
-        let old = dict(json!({"id": "t000000000002", "agent": "lea", "kind": "task", "state": "done",
-                              "finished": now - 4.0 * 86400.0}));
-        assert!(job_item(&old, now).is_none());
-        let failed = job_item(
-            &dict(json!({"id": "t000000000003", "agent": "lea", "kind": "task", "state": "failed",
-                                           "error": "boom", "finished": now - 60.0})),
-            now,
-        )
-        .unwrap();
-        assert_eq!((failed["state"].as_str(), failed["last_run"]["ok"].as_bool()), (Some("done"), Some(false)));
-        let scan = job_item(
-            &dict(json!({"id": "mail-scan:lea", "agent": "lea", "kind": "mail_scan", "state": "running"})),
-            now,
-        )
-        .unwrap();
-        assert_eq!((scan["id"].as_str(), scan["ref"].as_str()), (Some("mail_scan:lea"), Some("mail-scan:lea")));
-        assert_eq!(scan["main_action"], "pause");
-        assert!(job_item(
-            &dict(json!({"id": "mail-scan:lea", "agent": "lea", "kind": "mail_scan", "state": "none"})),
-            now
-        )
-        .is_none());
-    }
-
-    #[test]
     fn connectors_only_with_a_mechanical_schedule() {
         let mut conn = Connector {
             id: "c1".into(),
@@ -860,7 +732,7 @@ mod tests {
     #[test]
     fn the_order() {
         let mut items = vec![
-            json!({"group": "now", "state": "running", "title": "b"}),
+            json!({"group": "on_change", "state": "active", "title": "b"}),
             json!({"group": "schedule", "state": "paused", "title": "a"}),
             json!({"group": "schedule", "state": "active", "next_run": 20.0, "title": "z"}),
             json!({"group": "schedule", "state": "active", "next_run": 10.0, "title": "y"}),

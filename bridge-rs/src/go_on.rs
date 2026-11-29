@@ -544,14 +544,13 @@ pub fn promises_to_tell(reply: &str) -> bool {
 /// `watch`; a background task and another agent's answer come back by themselves; a reminder rings on their phone, a
 /// dated task of the Carnet sets one, notebook/tools.rs; a calendar event has its alert; a plan's card sets up its
 /// moments and its e-mail watch at « Prévoir », plans.rs).
-pub const NOTICERS: [&str; 16] = [
+pub const NOTICERS: [&str; 15] = [
     crate::routines::TOOL_NAME,
     crate::plans::TOOL_NAME,
     "routine_trigger",
     crate::connectors::REGISTER,
     crate::connectors::UPDATE,
     "start_task",
-    "propose_task",
     "notebook_fill",
     "delegate_task",
     "message_agent",

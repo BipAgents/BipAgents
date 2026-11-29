@@ -393,7 +393,7 @@ def test_the_details_say_a_civility_is_asked_never_guessed(bridges, fakes):
 def test_an_agent_that_may_pay_has_its_payment_tools_in_view(bridges, fakes, tmp_path):
     """The cards lab of 14/11, run 3 (GLM-5.3 Flash, a watcher's restock): behind Hermes' tool search, the agent read
     pay_with_card with tool_describe (1421 characters), then called it by name; the call ended on the in-view
-    create_page (pages « paiement-de-la-… »), then propose_task again and again until the brake, at both restocks: no
+    create_page (pages « paiement-de-la-… »), then propose_task (gone since 1.2) again and again until the brake, at both restocks: no
     payment asked. An agent its person lets pay (a card for it, payments on) has its payment tools in view."""
     from test_card_payments import CARD
     space = tmp_path / "spaces" / "vie"

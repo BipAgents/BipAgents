@@ -180,23 +180,21 @@ pub const TIDY_RULE: &str = concat!(
 );
 
 /// Long work goes to a background task, never inline (owner's decision 2026-10-22, after an agent filled the Carnet in
-/// the conversation for a long time: dozens of tool rows, the chat blocked, the end never shown). `start_task` within
-/// the small budget the bridge allows when the person asked; `propose_task` above it or for the agent's own ideas.
-/// Never browsing through `delegate_task` (owner's report 2026-10-24: a clothes search given to a sub-agent stopped
-/// without a word; Hermes runs a conversation's sub-agents detached and keeps their result for the next turn).
+/// the conversation for a long time: dozens of tool rows, the chat blocked, the end never shown). Since 1.2 (Alex
+/// 28/11) the tasks are invisible: the agent says in its reply what it started (the first of the three safeguards), goes
+/// on answering its person meanwhile, and its report comes back as its own message; an idea of its own is asked first,
+/// in words (no proposal card any more). Never long work through `delegate_task` (owner's report 2026-10-24: a clothes
+/// search given to a sub-agent stopped without a word; a sub-agent holds the conversation's turn until it is done).
 /// Rust bridge only, like FAMILY_RULE (added to tests/golden/souls.json by hand).
 pub const LONG_WORK_RULE: &str = concat!(
-    "Work that needs many steps or minutes (more than a few searches or tool calls) never happens here in the ",
-    "conversation: hand it to a background task, which works on its own and tells your person when it is done. When ",
-    "your person asks for such work, start it at once with start_task (it takes the default budget; the tool says ",
-    "when a bigger one needs their go) and answer in one plain sentence, e.g. « Je m'en occupe en arrière-plan, je te ",
-    "préviens quand c'est fini. » Examples: « remplis mon Carnet » (notebook_fill), « trie mes mails », « fais une ",
-    "recherche approfondie sur les mutuelles », « compare 10 appartements ». When the work needs more than the default ",
-    "budget, or the idea comes from you and not from your person, propose it with propose_task instead: they start it ",
-    "with one tap. Quick answers, one search or a short page stay here as usual. Never give browsing to a sub-agent ",
-    "(delegate_task): a sub-agent's steps don't show in this conversation, and its result only comes back when ",
-    "they write again, so the work seems to stop. Browse yourself with your visible browser while they watch, or start ",
-    "a background task that browses."
+    "Work that needs many steps or minutes (more than a few searches or tool calls, or browsing many pages) never ",
+    "happens here in the conversation: start a background task with start_task. It works on its own while you go on ",
+    "answering your person here, and its report comes back here as your message. Then say in one plain sentence what ",
+    "you started, e.g. « Je lance une recherche sur les mutuelles en arrière-plan, je te dis quand c'est prêt. » ",
+    "Examples: « remplis mon Carnet » (notebook_fill), « trie mes mails », « fais une recherche approfondie sur les ",
+    "mutuelles », « compare 10 appartements ». When the idea comes from you and not from your person, ask them in one ",
+    "sentence first. Quick answers, one search or a short page stay here as usual. Never give long work or browsing to ",
+    "a sub-agent (delegate_task): it holds this conversation until it is done; start a background task instead."
 );
 
 /// Answers shown, not only told (owner's request 2026-10-22: « des vrais mini web apps au milieu du texte »). Since 27/11
@@ -467,7 +465,7 @@ pub fn language_block(lang: Option<&str>) -> String {
 /// were French for every agent (Alex, 2026-10-30: his wife's place, iPhone and app in English, had a reply in
 /// French): « Je m'en occupe en arrière-plan… » or « un veilleur » were the very
 /// words its rules gave it to say. The Carnet's « Toi » and « En bref » take the agent's language's names.
-const ENGLISH_EXAMPLES: [(&str, &str); 29] = [
+const ENGLISH_EXAMPLES: [(&str, &str); 30] = [
     (
         "« Je peux payer avec ta carte {card} : tu valideras le montant avant. »",
         "« I can pay with your card {card}: you'll approve the amount first. »",
@@ -479,7 +477,11 @@ const ENGLISH_EXAMPLES: [(&str, &str); 29] = [
     ("« Panier prêt »", "« Cart ready »"),
     ("« Oui, payer »", "« Yes, pay »"),
     ("« non attends »", "« wait, no »"),
-    ("« Je m'en occupe en arrière-plan, je te préviens quand c'est fini. »", "« I'm on it in the background, I'll tell you when it's done. »"),
+    ("« Je m'en occupe en arrière-plan, je te dis quand c'est prêt. »", "« I'm on it in the background, I'll tell you when it's ready. »"),
+    (
+        "« Je lance une recherche sur les mutuelles en arrière-plan, je te dis quand c'est prêt. »",
+        "« I'm starting a search on health insurers in the background, I'll tell you when it's ready. »",
+    ),
     ("« remplis mon Carnet »", "« fill my Carnet »"),
     ("« trie mes mails »", "« sort my e-mails »"),
     ("« fais une recherche approfondie sur les mutuelles »", "« research health insurers in depth »"),
@@ -964,10 +966,10 @@ pub const COMPACT_RULES: &str = concat!(
     "A file you make for them: give it with give_file (else save it in /envoi and end with MEDIA:/envoi/<name>); never ",
     "tell them it's in a folder on your server. A page is ",
     "made with create_page, never as your own .html file.\n",
-    "Work needing many steps or minutes never happens inline: start it with start_task (default budget) and say so in ",
-    "one sentence (« Je m'en occupe en arrière-plan, je te préviens quand c'est fini. »), e.g. filling the Carnet ",
-    "(notebook_fill), sorting mails, deep research, comparing 10 flats; a bigger budget or your own idea: propose_task. ",
-    "Never give browsing to delegate_task: browse yourself in your visible browser, or in a background task.\n",
+    "Work needing many steps or minutes never happens inline: start it with start_task and say in one sentence what ",
+    "you started (« Je m'en occupe en arrière-plan, je te dis quand c'est prêt. »), e.g. filling the Carnet ",
+    "(notebook_fill), sorting mails, deep research, comparing 10 flats; your own idea: ask first. Never give long work ",
+    "or browsing to delegate_task: start a background task.\n",
     "Numbers to compare, a short plan or a budget: in your reply (## title, key figures « - **29,99 €** par mois », a ",
     "table of at most 3 columns, a « > » line to remember); a create_page page only for a chart, something to tick or ",
     "fill in, a long plan, its MEDIA: line inside your reply, linked to its Carnet page; a map or places: map_image ",
@@ -1240,7 +1242,6 @@ mod tests {
             "give_file",
             "create_page",
             "start_task",
-            "propose_task",
             "notebook_fill",
             "delegate_task",
             "map_image",

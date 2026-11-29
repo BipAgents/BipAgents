@@ -1095,14 +1095,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap, q: QueryMap) 
             (name, result)
         })
         .collect();
-    // the home's sub-tasks (jobs.rs `home_jobs`): no request of its own, the home asks this one anyway
-    // (the tasks' files read off the async threads)
-    let c = config.clone();
-    let mut jobs = tokio::task::spawn_blocking(move || crate::jobs::home_jobs(&c)).await.unwrap_or_default();
-    if let Some(one) = &only {
-        jobs.retain(|j| j.get("agent").and_then(Value::as_str) == Some(one.as_str())); // `?agent=`: its own only
-    }
-    let mut body = json!({"agents": agents, "model": model, "protected": config.hermes.isolated, "jobs": jobs});
+    let mut body = json!({"agents": agents, "model": model, "protected": config.hermes.isolated});
     // the oldest app builds this bridge works with (app_floor.rs): only to an app that says its build (1.1 and later)
     if let Some(floor) = crate::app_floor::for_request(&config.app_floor, &headers) {
         body["app_floor"] = floor;
@@ -1923,6 +1916,8 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     crate::shares::heal_skills(&config);
     crate::jobs::repair_titles(&config); // tasks titled with Hermes' wrapper of a steer (21/11), before any task runs
     crate::jobs::repair_reports(&config); // reports kept with their hidden spoken version (25/11)
+    crate::jobs::forget_shown_tasks(&config); // 1.2: no proposal, no budget pause left (sub-tasks hidden)
+    crate::approval_level::forget_task_lines(&config); // 1.2: nor the auto lines of tasks started at once
     if options.start_background {
         state.start_background();
         state.spawn(queues.run_forever()); // the queues kept before a restart, and looked at again every 10 s
@@ -1983,7 +1978,6 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::sandbox_sites::router())
         .merge(crate::mail_scan::router())
         .merge(crate::mail_rules::router())
-        .merge(crate::jobs::router())
         .merge(crate::notes_import::router())
         .merge(crate::assistant_import::router())
         .merge(crate::guide::router())

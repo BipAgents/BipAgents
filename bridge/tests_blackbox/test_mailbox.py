@@ -245,8 +245,9 @@ def test_a_mailbox_is_counted_free_then_read_by_steps_into_pages(bridges, fakes)
     assert (pages / "log.md").read_text().count("mails lus") == 1
     listed = [p["path"] for p in bridge.get("/v1/agents/coach/memory", headers=AUTH).json()["pages"]]
     assert "mail/index.md" in listed and "mail/people/sam.md" in listed
-    jobs = bridge.get("/v1/jobs", headers=AUTH).json()["jobs"]
-    assert jobs[0]["id"] == "mail-scan:coach" and jobs[0]["state"] == "done" and jobs[0]["pages"] == job["pages"]
+    # its own route (the tasks' list is gone since 1.2)
+    scan = bridge.get("/v1/agents/coach/mail-scan", headers=AUTH).json()
+    assert scan["state"] == "done" and scan["pages"] == job["pages"]
     assert bridge.delete("/v1/agents/coach/mail-scan", headers=AUTH).json() == {"ok": True}
     assert bridge.get("/v1/agents/coach/mail-scan", headers=AUTH).json() == {"state": "none"}
     assert (pages / "index.md").exists()                                                  # its pages stay

@@ -156,7 +156,7 @@ def test_off_holds_back_its_own_ideas_and_what_is_asked_still_goes(bridges, fake
     bridge.commands.clear()
     assert put(bridge, "budget", {"level": "off"}).status_code == 200
     soul = soul_file.read_text()
-    assert "<!-- bipagents:initiative -->" in soul and "never as your own idea" in soul and "propose_task" in soul
+    assert "<!-- bipagents:initiative -->" in soul and "never as your own idea" in soul and "start_task" in soul
     assert "plan_propose" not in soul
     assert wait_until(lambda: ["-p", "budget", "sessions", "refresh-prompts", "--json"] in hermes_args(bridge))
     assert "bipagents:initiative" not in settings(bridge, "budget")["soul"]

@@ -537,7 +537,7 @@ class PeopleModel(ScriptedModel):
 | Marker | The turn |
 |---|---|
 | `#routine` | creates a routine (`routine_schedule`), then says so: the routine's one question comes in this turn |
-| `#tache` | starts a small background task (`propose_task`, « small »): a choice the approval level may take |
+| `#tache` | starts a background task (`start_task`, 1.2: the agent's own, nothing to approve, nothing shown) |
 | `#famille` | proposes to tell the family (`tell_family`): nothing leaves before the person's « Envoyer » |
 | `#etapes` | three useful steps (a web search, the weather, the agenda) and a calculation, then its own list (`todo_list` + `todo.updated`) |
 | `#relais` | writes to another agent (`message_agent`) five times in one turn (the hop cap) |
@@ -604,9 +604,10 @@ class PeopleModel(ScriptedModel):
             step("routine", "mcp_bipagents_routine_schedule", {"action": "create", "name": "Le point du soir"})
             lines.append("C’est fait, la routine « Le point du soir » est créée.")
         if "#tache" in words and "task" in self.calls:
-            opening += self.say(run, "Je lance une petite tâche de fond. ")
-            made = step("task", "mcp_bipagents_propose_task", {"title": "Dossier location", "budget": "small"})
-            lines.append("La tâche est lancée." if "Started" in made or "lancée" in made else "Je te demande avant de la lancer.")
+            opening += self.say(run, "Je lance une tâche de fond. ")
+            made = step("task", "mcp_bipagents_start_task", {"title": "Dossier location"})
+            lines.append("Je m’en occupe en arrière-plan, je te dis quand c’est prêt." if "Started" in made
+                         else "Je ne peux pas la lancer maintenant.")
         if "#famille" in words and "family" in self.calls:
             opening += self.say(run, "Je prépare un mot pour la famille. ")
             step("family", "mcp_bipagents_tell_family", {"to": ["marie"]})

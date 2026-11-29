@@ -535,19 +535,20 @@ impl Default for NotebookConfig {
     }
 }
 
-/// `[jobs]`: long work handed to background tasks (jobs.rs, decided 2026-10-22). An agent starts a task by itself only
-/// when the person asked for that work, within `direct_budget_eur` (counted at the `[notebook]` prices, the bridge's
-/// one price list); above it, it proposes. The bridge's safety net (runs.rs) steers once into a conversation's run
-/// that goes past `handoff_tool_calls` tool calls or `handoff_seconds`, asking the agent to hand the rest over. Never
-/// while a sub-agent (`delegate_task`) works for the run; a run browsing with the agent's visible browser (a browser
-/// tool among its last `handoff_browser_window` calls: the person watches it live) has its own thresholds,
-/// `handoff_browser_tool_calls` / `handoff_browser_seconds` (0: never steered, the default). A steered run that ends
-/// without handing over has its task started by the bridge (`handoff_rescue`, 2026-10-24).
+/// `[jobs]`: long work handed to background tasks (jobs.rs, decided 2026-10-22), invisible since 1.2 (Alex 28/11). An
+/// agent starts a task for work its person asked for; each task stops at a hidden, hard money limit, `limit_eur`
+/// (counted at the `[notebook]` prices, the bridge's one price list). The bridge's safety net (runs.rs) steers once
+/// into a conversation's run that goes past `handoff_tool_calls` tool calls or `handoff_seconds`, asking the agent to
+/// hand the rest over, so the conversation is free again. Never while a sub-agent (`delegate_task`) works for the run;
+/// a run browsing with the agent's visible browser (a browser tool among its last `handoff_browser_window` calls) has
+/// its own thresholds, `handoff_browser_tool_calls` / `handoff_browser_seconds` (0: never steered), the same as the
+/// others by default since 1.2 (navigation included: Alex 28/11). A steered run that ends without handing over has its
+/// task started by the bridge (`handoff_rescue`, 2026-10-24).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct JobsConfig {
-    /// Euros of tokens a task the person asked for may take without their go (≈ 0.20 €; five times that on a home
-    /// install, jobs.rs `HOME_BUDGET_SCALE`).
-    pub direct_budget_eur: f64,
+    /// Euros of tokens one task may take at most, never shown (1 €; five times that on a home install, jobs.rs
+    /// `HOME_LIMIT_SCALE`).
+    pub limit_eur: f64,
     /// The safety net on or off.
     pub handoff: bool,
     pub handoff_tool_calls: u32,
@@ -557,7 +558,7 @@ pub struct JobsConfig {
     pub handoff_browser_seconds: f64,
     /// How many of the run's last tool calls are looked at to tell a browsing run.
     pub handoff_browser_window: u32,
-    /// A steered run that ended without handing over: the bridge starts (or proposes) the task itself.
+    /// A steered run that ended without handing over: the bridge starts the task itself.
     pub handoff_rescue: bool,
     /// The place's free memory (MemAvailable, MB) a task with a browser of its own needs to start: under it, it waits
     /// its turn (jobs.rs `MEMORY_REASON`, never refused). A browsing task measured 0.5–0.8 GB (aibox, 20/11). 0: none.
@@ -580,12 +581,12 @@ pub struct JobsConfig {
 impl Default for JobsConfig {
     fn default() -> Self {
         JobsConfig {
-            direct_budget_eur: 0.20,
+            limit_eur: 1.0,
             handoff: true,
             handoff_tool_calls: 15,
             handoff_seconds: 180.0,
-            handoff_browser_tool_calls: 0,
-            handoff_browser_seconds: 0.0,
+            handoff_browser_tool_calls: 15,
+            handoff_browser_seconds: 180.0,
             handoff_browser_window: 5,
             handoff_rescue: true,
             browser_free_mb: 1024,
@@ -1851,7 +1852,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
     let jobs_t = table(data, "jobs");
     let jd = JobsConfig::default();
     let jobs = JobsConfig {
-        direct_budget_eur: f(jobs_t, "direct_budget_eur", jd.direct_budget_eur)?.clamp(0.0, 50.0),
+        limit_eur: f(jobs_t, "limit_eur", jd.limit_eur)?.clamp(0.001, 50.0),
         handoff: b(jobs_t, "handoff", jd.handoff),
         handoff_tool_calls: i(jobs_t, "handoff_tool_calls", jd.handoff_tool_calls as i64)?.clamp(1, 10_000) as u32,
         handoff_seconds: f(jobs_t, "handoff_seconds", jd.handoff_seconds)?.clamp(5.0, 86_400.0),

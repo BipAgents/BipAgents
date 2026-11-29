@@ -85,7 +85,7 @@ fn field(name: &str, msg: &str) -> FieldError {
 /// speech, images and videos, pages, files written, sub-agents, background and heavy work started, the browsers).
 /// The call's rules (the apps' prelude, LiveLines `callRules`) say to speak it instead and note what is to be made with
 /// `after_call`, made once the call ends (live_calls.rs). Quick ones stay: web search, the Carnet, calendar and
-/// reminders, mail, maps, messages to other agents, a background task proposed (`propose_task`), `after_call`.
+/// reminders, mail, maps, messages to other agents, `after_call`.
 /// Hermes patch 0024 (`model_options.closed_tools`, a trailing `*` closes a prefix) refuses them in its dispatcher
 /// (`tool_call` included) with « say it instead, offer it for after the call »; the request still lists every tool, so
 /// a call's prompt is its conversations' one in the model server's cache. A Hermes without the patch ignores the field:
@@ -586,7 +586,7 @@ answer only « OK, noté » in your language, nothing more.\n-->\npour info le p
         for native in ["text_to_speech", "image_generate", "write_file", "browser_navigate", "mcp__stealth__navigate"] {
             assert!(closes(native), "{native}");
         }
-        for quick in [crate::agent_tools::PROPOSE_TASK, crate::agent_tools::KNOWLEDGE_SEARCH, crate::maps::TOOL_NAME,
+        for quick in [crate::agent_tools::KNOWLEDGE_SEARCH, crate::maps::TOOL_NAME,
             crate::routes::TOOL_NAME, crate::weather::TOOL_NAME, crate::agent_messages::TOOL_NAME,
             crate::notebook::tools::SEARCH, crate::notebook::tools::WRITE, "calendar_list", "reminders_add", "mail_search",
             "mail_read", crate::agent_tools::LIST_PAGES, crate::agent_tools::READ_PAGE, crate::live_calls::AFTER_CALL]

@@ -7,7 +7,7 @@ import asyncio
 import json
 from datetime import date, timedelta
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, tasks
 from bbkit.mcp import call, give_token, rpc, text_of
 from bbkit.servers import wait_until
 from test_archives import wait_ready
@@ -76,7 +76,8 @@ def carnet_records(bridge):
 
 
 def job_of(bridge, job_id):
-    return [j for j in bridge.get("/v1/jobs", headers=AUTH).json()["jobs"] if j["id"] == job_id][0]
+    """A pass as the bridge keeps it (with the tasks' files; no `/v1/jobs` since 1.2)."""
+    return [j for j in tasks(bridge) if j["id"] == job_id][0]
 
 
 def test_a_sample_reports_without_writing_then_the_full_pass_fills_the_records(bridges, fakes):
@@ -150,7 +151,7 @@ def test_a_sample_reports_without_writing_then_the_full_pass_fills_the_records(b
     assert len(singles) == 2
 
 
-def test_the_cap_pauses_the_job_and_a_bigger_one_finishes_it(bridges, fakes):
+def test_the_cap_pauses_the_job_and_a_new_pass_with_a_bigger_one_finishes_it(bridges, fakes):
     bridge, _ = started(bridges, fakes)
     # a dear model: one call may cost up to ≈ 0.09 € (its prompt, its longest answer): 0.05 € stops before any call
     priced = {"model": "big-model", "price_in": 10, "price_out": 50}
@@ -160,10 +161,11 @@ def test_the_cap_pauses_the_job_and_a_bigger_one_finishes_it(bridges, fakes):
     assert wait_until(lambda: job_of(bridge, job_id)["state"] == "paused", timeout=30), job_of(bridge, job_id)
     job = job_of(bridge, job_id)
     assert job["reason"] == "budget" and job["eur"] == 0 and extraction_chats(fakes) == []
-    refused = bridge.post(f"/v1/jobs/{job_id}/resume", headers=AUTH)
-    assert refused.status_code == 409 and "cap" in refused.json()["detail"]
-    resumed = bridge.post(f"/v1/jobs/{job_id}/resume", json={"budget_eur": 2}, headers=AUTH)
-    assert resumed.status_code == 200, resumed.text
+    # 1.2: no « Reprendre » of the tasks' screen (gone); the archive's page starts a new pass with a bigger cap
+    assert bridge.post(f"/v1/jobs/{job_id}/resume", json={"budget_eur": 2}, headers=AUTH).status_code == 404
+    again = bridge.post(f"/v1/agents/{AGENT}/archives/mails/records/run", json={"budget_eur": 2, **priced}, headers=AUTH)
+    assert again.status_code == 200, again.text
+    job_id = again.json()["id"]
     assert wait_until(lambda: job_of(bridge, job_id)["state"] == "done", timeout=30), job_of(bridge, job_id)
     job = job_of(bridge, job_id)
     assert job["budget_eur"] == 2 and 0 < job["eur"] <= 2 and job["model"] == "big-model"
@@ -199,8 +201,9 @@ def test_a_resume_or_a_new_pass_while_the_end_is_told_runs(bridges, fakes):
     assert run.status_code == 200, run.text
     job_id = run.json()["id"]
     assert wait_until(lambda: job_of(bridge, job_id)["state"] == "paused", timeout=30), job_of(bridge, job_id)
-    resumed = bridge.post(f"/v1/jobs/{job_id}/resume", json={"budget_eur": 2}, headers=AUTH)
+    resumed = bridge.post(f"/v1/agents/{AGENT}/archives/mails/records/run", json={"budget_eur": 2, **priced}, headers=AUTH)
     assert resumed.status_code == 200, resumed.text
+    job_id = resumed.json()["id"]
     assert wait_until(lambda: job_of(bridge, job_id)["state"] == "done", timeout=30), job_of(bridge, job_id)
     again = bridge.post(f"/v1/agents/{AGENT}/archives/mails/records/run",
                         json={"budget_eur": 1, "price_in": 0.4, "price_out": 1.6}, headers=AUTH)
@@ -222,12 +225,15 @@ def test_the_agent_samples_and_proposes_and_the_command_line_reports(bridges, fa
     status = text_of(call(bridge, "archive_records", {"action": "status"}))
     assert "4 new records would be made" in status and "Vélo électrique" in status
     proposed = call(bridge, "archive_records", {"action": "propose"})
-    # where the person starts it, by the name they read in the app: English, the agent's language (names.rs)
-    assert proposed["isError"] is False and "« Background tasks »" in text_of(proposed)
-    job = [j for j in bridge.get("/v1/jobs", headers=AUTH).json()["jobs"] if j["kind"] == "archive_extract"][0]
+    # where the person starts it, by the name they read in the app: English, the agent's language (names.rs); since
+    # 1.2 only « Archives » (the tasks' screen is gone)
+    assert proposed["isError"] is False and "« Archives »" in text_of(proposed), text_of(proposed)
+    assert "Background tasks" not in text_of(proposed)
+    job = [j for j in tasks(bridge) if j["kind"] == "archive_extract"][0]
     assert job["state"] == "proposed" and job["proposed_by"] == "agent"
-    assert bridge.post(f"/v1/jobs/{job['id']}/start", headers=AUTH).status_code == 200
-    assert wait_until(lambda: job_of(bridge, job["id"])["state"] == "done", timeout=30), job_of(bridge, job["id"])
+    run = bridge.post(f"/v1/agents/{AGENT}/archives/mails/records/run", json={"budget_eur": 1}, headers=AUTH)
+    assert run.status_code == 200, run.text
+    assert wait_until(lambda: job_of(bridge, run.json()["id"])["state"] == "done", timeout=30), job_of(bridge, run.json()["id"])
 
     out = bridge.cli("archive", "extract", "--agent", AGENT, "--sample", "3")
     assert out.returncode == 0, out.stderr
