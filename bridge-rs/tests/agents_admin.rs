@@ -1699,3 +1699,91 @@ async fn red_confirm_p5_cloud_and_off_private_tools_not_bypassed_by_outlook_ok_o
         bipbridge::agent_shared_memory::outlook_allowed(&cloud_cfg, &agent)
     );
 }
+
+#[tokio::test]
+async fn p5_cloud_and_self_hosted_off_refuse_all_legacy_reopen_routes() {
+    let (hub, _) = fake_gateway().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = false;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = hub.clone();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    config.outlook = bipbridge::outlook::Settings { enabled: true };
+    for (name, model) in [
+        ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
+    ] {
+        let mut a = config.agents["wellness"].clone();
+        a.name = name.into();
+        a.display_name = name.into();
+        a.hermes_url = format!("{hub}/p/{name}");
+        config.agents.insert(name.into(), a);
+        let folder = profiles(dir.path()).join(name);
+        std::fs::create_dir_all(folder.join("memories")).unwrap();
+        hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
+        std::fs::write(folder.join("config.yaml"), model).unwrap();
+    }
+    let gpt = config.agents["gpt"].clone();
+    bipbridge::agent_shared_memory::guard_full_at(&config, &gpt, 1.0);
+    let link = bipbridge::drives::Link {
+        state: "connected".into(),
+        agents: vec!["wellness".into()],
+        tokens: bipbridge::connections::Tokens { scope: Some(bipbridge::outlook::SCOPES.into()), ..Default::default() },
+        ..Default::default()
+    };
+    let stored = bipbridge::connections::Stored {
+        outlook: Some(bipbridge::outlook::Account { link, parts: Default::default(), id: 1 }),
+        ..Default::default()
+    };
+    bipbridge::connections::store_of(&config).write(&stored).unwrap();
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+
+    // 1. Cloud: every route refuses to open Outlook or other private tools for an outside-model agent.
+    let mut cloud_cfg = config.clone();
+    cloud_cfg.cloud = true;
+    let cloud_app = TestApp::new(cloud_cfg.clone());
+    assert_eq!(
+        cloud_app.send_json("PUT", "/v1/tools/outlook:1/access", &h, &json!({"for": "limited", "agents": ["gpt"]})).await.status,
+        409
+    );
+    assert_eq!(cloud_app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"agents": ["gpt"]})).await.status, 409);
+    assert_eq!(cloud_app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await.status, 409);
+    assert_eq!(cloud_app.send_json("PATCH", "/v1/agents/gpt/settings", &h, &json!({"notebook": true})).await.status, 400);
+    assert_eq!(cloud_app.send_json("PATCH", "/v1/agents/gpt/settings", &h, &json!({"health": true})).await.status, 400);
+    assert!(!bipbridge::outlook::mail_for(&cloud_cfg, "gpt"));
+
+    // 2. Self-hosted with « Outils privés » OFF: every legacy reopen route refuses; turning OFF still works;
+    //    local/EU-model agent ("wellness") is completely unaffected.
+    let app = TestApp::new(config.clone());
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await.status, 409);
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": true})).await.status, 200);
+    assert_eq!(app.send_json("PATCH", "/v1/agents/gpt/settings", &h, &json!({"notebook": true})).await.status, 400);
+    assert_eq!(app.send_json("PATCH", "/v1/agents/gpt/settings", &h, &json!({"health": true})).await.status, 400);
+    assert_eq!(app.send_json("PATCH", "/v1/agents/gpt/settings", &h, &json!({"health": false})).await.status, 200);
+    assert_eq!(app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"agents": ["gpt"]})).await.status, 409);
+    assert_eq!(app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"agents": ["wellness"]})).await.status, 200);
+    assert_eq!(
+        app.send_json("PUT", "/v1/tools/outlook:1/access", &h, &json!({"for": "limited", "agents": ["gpt"]})).await.status,
+        409
+    );
+    assert_eq!(
+        app.send_json("PUT", "/v1/tools/outlook:1/access", &h, &json!({"for": "limited", "agents": ["wellness"]})).await.status,
+        200
+    );
+    assert!(!bipbridge::outlook::mail_for(&config, "gpt") && !bipbridge::notebook::enabled(&config, "gpt"));
+
+    // Local/EU agent ("wellness") is unaffected on every route.
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "wellness", "on": true})).await.status, 200);
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "wellness", "on": false})).await.status, 200);
+    assert_eq!(app.send_json("PATCH", "/v1/agents/wellness/settings", &h, &json!({"health": true})).await.status, 200);
+    assert_eq!(app.send_json("PATCH", "/v1/agents/wellness/settings", &h, &json!({"health": false})).await.status, 200);
+
+    // 3. Once « Outils privés » is switched ON on self-hosted, the routes work normally for "gpt".
+    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 200);
+    assert_eq!(app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"agents": ["wellness", "gpt"]})).await.status, 200);
+    assert!(bipbridge::outlook::mail_for(&config, "gpt"));
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": true})).await.status, 200);
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await.status, 200);
+}

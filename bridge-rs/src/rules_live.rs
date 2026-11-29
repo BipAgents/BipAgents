@@ -621,6 +621,20 @@ pub async fn isolate(state: &AppState, agent: &str, on: bool) -> ApiResult<()> {
     if let Some(found) = config.agent(Some(agent)).cloned() {
         crate::agent_shared_memory::guard_and_follow(config.clone(), &found).await;
     }
+    if !on
+        && crate::agent_shared_memory::runs_profile(&config, agent)
+        && config
+            .agent(Some(agent))
+            .is_some_and(|found| crate::agent_shared_memory::outside_restricted(&config, found).is_some())
+    {
+        return Err(HttpError::json(
+            409,
+            json!({
+                "code": "outside_model",
+                "detail": "this agent runs on an outside model: turn on « Outils privés » on its page first",
+            }),
+        ));
+    }
     let shared_memory = crate::agent_shared_memory::has_setting(&config, agent);
     crate::agent_shared_memory::person_set(&config, agent, crate::agent_shared_memory::LINKS);
     let told: Vec<String> = world.linked.iter().cloned().collect();

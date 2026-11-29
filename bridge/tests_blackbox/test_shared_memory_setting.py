@@ -158,10 +158,15 @@ def test_an_agent_created_on_an_outside_model_starts_with_both_off(bridges, fake
     assert user_profile(home, "coach") is False
     rules = bridge.get("/v1/agent-rules", headers=AUTH).json()
     assert "coach" in rules["isolated"], "its links with the other agents off too (« Isoler »)"
-    # turned back on, knowingly: on, and kept at the next start
-    assert put(bridge, "coach", {"on": True}).status_code == 200
+    # 1.2: legacy per-item reopen routes are refused while « Outils privés » is OFF
+    assert put(bridge, "coach", {"on": True}).status_code == 409
+    assert bridge.patch("/v1/agents/coach/settings", headers=AUTH, json={"notebook": True}).status_code == 400
+    assert bridge.patch("/v1/agents/coach/settings", headers=AUTH, json={"health": True}).status_code == 400
+    # turned back on knowingly via unified « Outils privés »: on, and kept at the next start
+    assert bridge.put("/v1/agents/coach/private-tools", headers=AUTH, json={"on": True}).status_code == 200
     bridge.restart(write=False)   # (the agents it made are in its own config file)
     assert shared(settings(bridge, "coach"))["on"] is True
+    assert settings(bridge, "coach")["private_tools"]["on"] is True
     assert user_profile(home, "coach") == "absent"
 
 

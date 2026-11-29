@@ -2504,6 +2504,14 @@ pub async fn write_settings(
     {
         return Err(AgentError("a project agent is shown to friends: these tools stay off".into()).into());
     }
+    if (body.notebook == Some(true) || body.health == Some(true))
+        && crate::agent_shared_memory::outside_restricted(&config, agent).is_some()
+    {
+        return Err(AgentError(
+            "this agent runs on an outside model: turn on « Outils privés » on its page first".into(),
+        )
+        .into());
+    }
     if !skills.is_empty() {
         if let Err(exc) = crate::own_skills::set_enabled(&profile_folder(&config, agent), &skills) {
             return Err(match exc.downcast_ref::<LookupError>() {

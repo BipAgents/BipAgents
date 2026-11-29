@@ -385,10 +385,15 @@ async fn choice_b_an_agent_on_openai_codex_has_no_outlook_until_the_person_turns
     assert_eq!(coach_outside(&shown), json!({"coach": "OpenAI"}), "{shown}");
     let (_, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
     assert!(!found.contains("Léa Martin"), "{found}");
-    // « Rallumer Outlook ? » → « Rallumer »
+    // 1.2: legacy PUT /v1/outlook/agents cannot reopen Outlook while « Outils privés » is OFF
     let again = json!({"agents": ["coach"], "parts": {"mail": true, "calendar": false, "contacts": true}});
-    let shown = app.send_json("PUT", "/v1/outlook/agents", &h, &again).await.json();
+    assert_eq!(app.send_json("PUT", "/v1/outlook/agents", &h, &again).await.status, 409);
+    let (_, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
+    assert!(!found.contains("Léa Martin"), "{found}");
+    // Unified « Outils privés » ON unlocks Outlook for OpenAI
+    assert_eq!(app.send_json("PUT", "/v1/agents/coach/private-tools", &h, &json!({"on": true})).await.status, 200);
     keep_key();
+    let shown = app.get("/v1/outlook", &h).await.json();
     assert_eq!((&shown["agents"], &coach_outside(&shown)), (&json!(["coach"]), &json!({})), "{shown}");
     let (failed, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
     assert!(!failed && found.contains("Léa Martin"), "{found}");
@@ -399,10 +404,10 @@ async fn choice_b_an_agent_on_openai_codex_has_no_outlook_until_the_person_turns
     assert_eq!(coach_outside(&app.get("/v1/outlook", &h).await.json()), json!({"coach": "Anthropic"}));
 }
 
-/// Review C5 of outlook-plus (with shared-memory-1.1's « Rallumer Outlook ? »), two accounts: Coach on OpenAI has
-/// nothing of either (no Outlook tool, listed under `outside`, in neither account's `agents`); « Rallumer » is Coach's on
-/// its provider, so a second account added asks nothing again; disconnecting one account while the other still has
-/// Coach chosen keeps it; the last one disconnected takes it back (asked again).
+/// Review C5 of outlook-plus (updated for 1.2 unified « Outils privés »), two accounts: Coach on OpenAI has
+/// nothing of either (no Outlook tool, listed under `outside`, in neither account's `agents`, and legacy
+/// PUT /v1/outlook/agents is refused with 409); once « Outils privés » is switched ON for OpenAI, Coach can be
+/// added to both accounts; switching « Outils privés » OFF re-engages the restriction across accounts.
 #[tokio::test]
 async fn review_c5_two_accounts_an_agent_on_an_outside_model_and_rallumer_outlook() {
     let (url, graph) = fake_graph().await;
@@ -420,7 +425,7 @@ async fn review_c5_two_accounts_an_agent_on_an_outside_model_and_rallumer_outloo
     let profile = dir.path().join(".hermes/profiles/coach");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
-    // both accounts connected without Coach (an agent off for its model sent with a sign-in is « Rallumer » answered)
+    // both accounts connected without Coach
     assert_eq!(connect_with(&app, &h, "good", json!({"agents": []})).await.0, 200);
     let (status, shown) = connect_with(&app, &h, "second", json!({"agents": []})).await;
     keep_key();
@@ -432,12 +437,17 @@ async fn review_c5_two_accounts_an_agent_on_an_outside_model_and_rallumer_outloo
     assert!(tools_named(&app, "calendar_").await.is_empty() && tools_named(&app, "contacts_").await.is_empty());
     let (_, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
     assert!(!found.contains("Léa Martin"), "an account read on OpenAI: {found}");
-    // « Rallumer Outlook ? » → « Rallumer » in the first account: Coach's, both accounts
+    // Legacy PUT /v1/outlook/agents is refused while « Outils privés » is OFF
+    assert_eq!(
+        app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"account": 1, "agents": ["coach"]})).await.status,
+        409
+    );
+    // Turning « Outils privés » ON allows adding Coach to both accounts
+    assert_eq!(app.send_json("PUT", "/v1/agents/coach/private-tools", &h, &json!({"on": true})).await.status, 200);
     let shown = app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"account": 1, "agents": ["coach"]})).await.json();
     keep_key();
     assert_eq!(coach_outside(&shown), json!({}), "{shown}");
     assert!(!tools_named(&app, "contacts_").await.is_empty(), "Coach allowed, no contacts tool");
-    // chosen in the second account too: nothing asked again (« Rallumer » is Coach's on OpenAI)
     let shown = app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"account": 2, "agents": ["coach"]})).await.json();
     keep_key();
     assert_eq!(coach_outside(&shown), json!({}), "{shown}");
@@ -447,7 +457,9 @@ async fn review_c5_two_accounts_an_agent_on_an_outside_model_and_rallumer_outloo
     keep_key();
     let shown = app.get("/v1/outlook", &h).await.json();
     assert_eq!((&shown["agents"], &coach_outside(&shown)), (&json!(["coach"]), &json!({})), "{shown}");
-    // the last one disconnected: asked again next time
+    // switching « Outils privés » OFF puts Coach back under `outside`
+    assert_eq!(app.send_json("PUT", "/v1/agents/coach/private-tools", &h, &json!({"on": false})).await.status, 200);
+    keep_key();
     assert_eq!(app.send_json("DELETE", "/v1/outlook?account=1", &h, &json!({})).await.status, 200);
     keep_key();
     assert_eq!(coach_outside(&app.get("/v1/outlook", &h).await.json()), json!({"coach": "OpenAI"}));

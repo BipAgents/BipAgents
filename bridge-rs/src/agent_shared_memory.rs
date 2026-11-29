@@ -23,11 +23,11 @@
 //!   the person never touched is turned on again. Until the guard ran (a model changed by SSH a few seconds ago), the
 //!   agent is already kept out of the circle ([`enabled`]). Its in-conversation asks for the Carnet and Health are not
 //!   offered (tool_asks.rs `askable`);
-//! - **Outlook** (choice B, Alex 24/11): an agent on an outside model, or one the bridge cannot tell, doesn't get the
-//!   person's Outlook (outlook.rs `kept_on_the_place`, read from where its model runs at every call: a model changed
-//!   by SSH counts at once), until the person turns it back on for it, knowingly (« Rallumer Outlook ? » in the apps:
-//!   [`outlook_turned_on`], kept for that provider only). It stays chosen meanwhile, so a return to a model that is
-//!   not outside gives it back as the person had it; a new outside provider asks again.
+//! - **Outlook** (1.2 unified « Outils privés », Alex 29/11 13:12): an agent on an outside model, or one the bridge
+//!   cannot tell, doesn't get the person's Outlook (outlook.rs `kept_on_the_place`, read from where its model runs at
+//!   every call: a model changed by SSH counts at once), until the person switches « Outils privés » ON on a
+//!   self-hosted place (`PUT /v1/agents/{id}/private-tools`, kept for that provider only). It stays chosen meanwhile,
+//!   so a return to a model that is not outside gives it back as the person had it; a new outside provider starts OFF.
 //!
 //!     data_dir/agent_shared_memory.json   {"off": [agent], "outside": {agent: {"provider", "label", "at", "off": [what]}},
 //!                                          "outlook_ok": {agent: provider}}  (0600)
@@ -235,15 +235,11 @@ pub fn switched_on(config: &Config, agent: &AgentConfig, stored: &Stored) -> boo
     if stored.off.contains(&agent.name) || crate::rules::isolated(config, &agent.name) {
         return false;
     }
-    if private_tools_on_in(config, agent, stored) {
-        return true;
-    }
     match crate::outside_model::place(config, agent) {
-        crate::outside_model::Place::Outside { provider, .. } => {
-            stored.outside.get(&agent.name).is_some_and(|g| g.provider == provider)
+        crate::outside_model::Place::Outside { .. } | crate::outside_model::Place::Unknown => {
+            private_tools_on_in(config, agent, stored)
         }
-        crate::outside_model::Place::Unknown => stored.outside.contains_key(&agent.name),
-        _ => true,
+        crate::outside_model::Place::Own | crate::outside_model::Place::Europe => true,
     }
 }
 
@@ -274,36 +270,15 @@ pub fn kept_from_cards(config: &Config, agent: &AgentConfig) -> bool {
     }
 }
 
-/// Whether `agent` may use the person's Outlook as far as the protection goes (outlook.rs `kept_on_the_place`; choice
-/// B, Alex 24/11; unified « Outils privés », Alex 29/11 13:12): its model is ours or the person's own; or it is
-/// outside (or unknown) and either « Outils privés » is ON or the person explicitly turned Outlook back on for that
-/// very provider.
+/// Whether `agent` may use the person's Outlook as far as the protection goes (outlook.rs `kept_on_the_place`;
+/// unified « Outils privés », Alex 29/11 13:12): its model is ours or the person's own, OR on a self-hosted place
+/// (`!config.cloud`) it is an eligible own agent with « Outils privés » switched ON for this provider.
+/// Never true on cloud for an outside/unknown model; legacy `outlook_ok` never bypasses this at runtime.
 pub fn outlook_allowed(config: &Config, agent: &AgentConfig) -> bool {
-    match outside_now(config, agent) {
-        None => true,
-        Some((provider, _)) => {
-            let stored = read(config);
-            private_tools_on_for(config, agent, &provider, &stored)
-                || (has_setting(config, &agent.name) && stored.outlook_ok.get(&agent.name) == Some(&provider))
-        }
-    }
+    outside_restricted(config, agent).is_none()
 }
 
-/// « Rallumer Outlook ? » answered « Rallumer » (the person chose `agent` in Outlook while it was on an outside model:
-/// outlook.rs `set_agents`, `finish`): allowed for the provider it is on now. Nothing for a model that is not outside.
-pub fn outlook_turned_on(config: &Config, agent: &AgentConfig) {
-    let Some((provider, _)) = outside_now(config, agent) else { return };
-    let done = update(config, |s| {
-        s.outlook_ok.insert(agent.name.clone(), provider.clone());
-    });
-    match done {
-        Ok(()) => tracing::info!(target: "bipbridge::agents", agent = %agent.name, provider = %provider, "outside model: Outlook turned back on by the person"),
-        Err(err) => tracing::warn!(agent = %agent.name, error = %err, "outlook note not written"),
-    }
-}
-
-/// The person took `agent` out of Outlook: what they had allowed goes with it (chosen again on an outside model, it
-/// is asked again).
+/// The person took `agent` out of Outlook: clear any legacy `outlook_ok` note.
 pub fn outlook_turned_off(config: &Config, agent: &str) {
     if let Err(err) = update(config, |s| {
         s.outlook_ok.remove(agent);
@@ -1415,12 +1390,8 @@ mod tests {
             Some(json!({"on": true, "outside": {"provider": "openai-codex", "label": "OpenAI", "since": 1.0}}))
         );
         assert_eq!(view(&config, &budget), Some(json!({"on": false, "outside": null})));
-        // once: the person turns them back on, knowingly (« Ne plus isoler », 1.2); the next start leaves them on
-        assert!(set(&config, "gpt", true).unwrap());
-        crate::rules::change(&config, |r| r.isolated.clear()).unwrap();
-        person_set(&config, "gpt", LINKS);
-        crate::notebook::set_enabled(&config, "gpt", true).unwrap();
-        person_set_notebook(&config, "gpt");
+        // once: the person turns « Outils privés » ON knowingly (1.2); the next start leaves them on
+        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
         assert_eq!(guard_at(&config, &gpt, 2.0), Changed::default());
         assert!(enabled(&config, "gpt") && crate::notebook::enabled(&config, "gpt"));
         // another outside provider: the defaults again
@@ -1624,16 +1595,14 @@ mod tests {
         let shown = view(&config, &gpt).unwrap();
         assert_eq!(shown["outside"]["provider"], "unknown");
         assert!(shown["outside"]["label"].as_str().is_some_and(|l| !l.is_empty()));
-        // the person turns it on knowingly (« Ne plus isoler », 1.2: its links and its shared memory): still doubt, it
-        // stays on
-        set(&config, "gpt", true).unwrap();
-        crate::rules::change(&config, |r| r.isolated.clear()).unwrap();
+        // the person turns « Outils privés » ON knowingly (1.2): still doubt, it stays on
+        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
         assert_eq!(guard_at(&config, &gpt, 2.0), Changed::default());
-        assert!(enabled(&config, "gpt"));
-        // its model readable again, the person's own: what the bridge turned off comes back
+        assert!(enabled(&config, "gpt") && crate::notebook::enabled(&config, "gpt"));
+        // its model readable again, the person's own: outside note and private_tools cleared
         set_model(&config, "gpt", SPARK);
-        assert_eq!(guard_at(&config, &gpt, 3.0), Changed { shared: false, notebook: true });
-        assert!(read(&config).outside.is_empty());
+        assert_eq!(guard_at(&config, &gpt, 3.0), Changed::default());
+        assert!(read(&config).outside.is_empty() && read(&config).private_tools.is_empty());
     }
 
     /// Off by the person: its conversations go on in a new session too (B2); `memory.user_profile_enabled: false` is
@@ -1827,26 +1796,32 @@ mod tests {
         let (shown, _) = outlook::set_agents(&config, &names(&["budget"]), Some(mail_only), None).await.unwrap();
         assert_eq!(shown["agents"], json!(["budget"]));
         assert!(outlook::chosen(&config, "gpt") && !outlook::mail_for(&config, "gpt"));
-        // « Rallumer Outlook ? » → « Rallumer »: chosen in the app, on for OpenAI
-        let (shown, changed) = outlook::set_agents(&config, &names(&["budget", "gpt"]), None, None).await.unwrap();
-        assert!(outlook::mail_for(&config, "gpt") && changed.contains(&"gpt".to_string()), "{changed:?}");
+        // 1.2: legacy per-item Outlook reopen is refused while « Outils privés » is OFF
+        let refused = outlook::set_agents(&config, &names(&["budget", "gpt"]), None, None).await.unwrap_err();
+        assert_eq!(refused.status.as_u16(), 409);
+        assert!(!outlook::mail_for(&config, "gpt"));
+        // Turning « Outils privés » ON unlocks Outlook for OpenAI
+        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
+        assert!(outlook::mail_for(&config, "gpt"));
+        let shown = outlook::view(&config, &outlook::all(&config));
         assert_eq!((&shown["agents"], &shown["outside"]), (&json!(["budget", "gpt"]), &json!({})));
         assert!(view(&config, &gpt).unwrap()["outside"].get("outlook").is_none());
         assert_eq!(guard_full_at(&config, &gpt, 2.0), Guard::default(), "the same provider: as the person set it");
         assert!(outlook::mail_for(&config, "gpt"));
-        // another outside provider: off again, asked again
+        // another outside provider: off again, private_tools cleared
         set_model(&config, "gpt", ANTHROPIC);
         assert!(!outlook::mail_for(&config, "gpt"), "off before the guard sees Anthropic");
         assert!(guard_full_at(&config, &gpt, 3.0).outlook);
-        assert!(!outlook::mail_for(&config, "gpt") && read(&config).outlook_ok.is_empty());
+        assert!(!outlook::mail_for(&config, "gpt") && read(&config).private_tools.is_empty());
         // back on the person's own model: Outlook again, as they had it
         set_model(&config, "gpt", SPARK);
         assert!(outlook::mail_for(&config, "gpt"));
         assert!(guard_full_at(&config, &gpt, 4.0).outlook);
-        assert!(outlook::mail_for(&config, "gpt") && read(&config).outlook_ok.is_empty());
-        // turned back on, then taken out by the person while outside: not given back on the return
+        assert!(outlook::mail_for(&config, "gpt") && read(&config).private_tools.is_empty());
+        // turned back on via « Outils privés », then taken out by the person while outside: not given back on the return
         set_model(&config, "gpt", CODEX);
         guard_full_at(&config, &gpt, 5.0);
+        apply_private_tools(&config, &gpt, true, 5.5).unwrap();
         outlook::set_agents(&config, &names(&["budget", "gpt"]), None, None).await.unwrap();
         outlook::set_agents(&config, &names(&["budget"]), None, None).await.unwrap();
         assert!(!outlook::chosen(&config, "gpt") && read(&config).outlook_ok.is_empty());
@@ -1881,19 +1856,21 @@ mod tests {
         set_model(&config, "gpt", CODEX);
         let gpt = config.agent(Some("gpt")).unwrap().clone();
         guard_full_at(&config, &gpt, 1.0);
-        // « Rallumer Outlook ? » → « Rallumer »
-        outlook::set_agents(&config, &names(&["budget", "gpt"]), None, None).await.unwrap();
-        assert!(outlook::mail_for(&config, "gpt"));
-        // the person disconnects Outlook
+        // 1.2: legacy Outlook reopen is refused while « Outils privés » is OFF, and stale outlook_ok never opens it
+        assert_eq!(outlook::set_agents(&config, &names(&["budget", "gpt"]), None, None).await.unwrap_err().status.as_u16(), 409);
+        update(&config, |s| {
+            s.outlook_ok.insert("gpt".into(), "openai-codex".into());
+        })
+        .unwrap();
+        assert!(!outlook::mail_for(&config, "gpt"), "legacy outlook_ok must not bypass private_tools");
+        // Disconnecting Outlook clears any stale outlook_ok and reconnecting keeps gpt off while private_tools is OFF
+        outlook_for(&mut config, &["budget", "gpt"]);
         outlook::disconnect(&config, None).await.unwrap();
-        // the screen before connecting again: gpt is said and asked first
         let shown = outlook::view(&config, &outlook::all(&config));
-        assert_eq!(shown["outside"], json!({"gpt": "OpenAI"}), "not asked again after a disconnection: {shown}");
-        assert!(read(&config).outlook_ok.is_empty(), "« Rallumer » kept after the disconnection: {:?}", read(&config).outlook_ok);
-        // connected again (here: the account written back as a sign-in would) with gpt among the agents sent without
-        // the question: it must not have Outlook until « Rallumer » is answered again
+        assert_eq!(shown["outside"], json!({"gpt": "OpenAI"}), "not listed under outside after disconnection: {shown}");
+        assert!(read(&config).outlook_ok.is_empty(), "stale outlook_ok kept after disconnection: {:?}", read(&config).outlook_ok);
         outlook_for(&mut config, &["gpt"]);
-        assert!(!outlook::mail_for(&config, "gpt"), "gpt reads the reconnected mailbox on OpenAI without being asked");
+        assert!(!outlook::mail_for(&config, "gpt"), "gpt reads the reconnected mailbox on OpenAI while private_tools is OFF");
     }
 
     /// Alex 29/11 13:12: unified « Outils privés » switch on self-hosted (`!config.cloud`) outside models:

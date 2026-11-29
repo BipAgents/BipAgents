@@ -592,6 +592,19 @@ async fn put_access(State(state): State<AppState>, UrlPath(key): UrlPath<String>
             if agents.iter().any(|a| faces_others(&config, a)) {
                 return Err(HttpError::new(400, "never an agent other people talk to"));
             }
+            if let Some(a) = agents.iter().find(|a| {
+                config
+                    .agent(Some(a))
+                    .is_some_and(|agent| crate::agent_shared_memory::outside_restricted(&config, agent).is_some())
+            }) {
+                return Err(HttpError::json(
+                    409,
+                    json!({
+                        "code": "outside_model",
+                        "detail": format!("{a} runs on an outside model: turn on « Outils privés » on its page first"),
+                    }),
+                ));
+            }
             let _one = SYNC.lock().await;
             // Apply to the connector (including phone tools currently at `[]`) BEFORE persisting `limited` so a 400
             // error never leaves `tool-access.json` inconsistent.
