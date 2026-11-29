@@ -947,6 +947,12 @@ impl Threads {
                         "run_id": entry.get("run_id"), "request_id": entry.get("request_id"), "command": entry.get("command"),
                         "description": entry.get("description"), "topic": entry.get("topic"),
                         "choice": entry.get("choice"), "state": "answered"}));
+                    // what the answer did (a space card's « 230 Mo libérés »): the line under it
+                    if let (Some(result), Some(Value::Object(a))) =
+                        (entry.get("result").filter(|r| r.is_string()), body.get_mut("approval"))
+                    {
+                        a.insert("result".into(), result.clone());
+                    }
                     // a plan's offer shown on its card: the apps 1.1 draw its answer there (plans/offers.rs `pill_views`)
                     if let (Some(plan), Some(Value::Object(a))) =
                         (entry.get("pill_of").filter(|p| p.is_string()), body.get_mut("approval"))

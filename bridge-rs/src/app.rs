@@ -1310,6 +1310,10 @@ async fn bridge_card(
             allow,
         )?));
     }
+    // the routines' time zone after a trip (dates/mod.rs, 1.2: a card in the main conversation, the Boîte's before)
+    if let Some(id) = run_id.strip_prefix(crate::dates::RUN_PREFIX) {
+        return Ok(Some(crate::dates::approve(state, id, &body.choice).await?));
+    }
     // a household's proposal of « Entre tes agents » (rules_live.rs): « D'accord » or « Non merci »
     if let Some(id) = run_id.strip_prefix(crate::rules_live::RUN_PREFIX) {
         return Ok(Some(crate::rules_live::approve(state, id, &body.choice).await?));

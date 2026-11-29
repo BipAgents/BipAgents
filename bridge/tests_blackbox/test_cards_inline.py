@@ -7,7 +7,8 @@ minutes), and an old card dated 28/10 was drawn at the end of the Discussion.
   tools) is in the turn's conversation's `pending.approvals` within a second, with the Boîte's row pointing there.
 - Answered through its own route (the secure field, the sites' screen): gone from the conversation (its version moves)
   and from the Boîte, its notification read.
-- A card made before placements existed (never placed) or waiting for days stays in the Boîte only."""
+- A card made before placements existed (never placed) or waiting for days shows in the main conversation (1.2: the
+  Boîte is gone)."""
 import json
 import threading
 import time
@@ -124,10 +125,11 @@ def test_a_site_asked_from_a_background_task_shows_where_the_task_reports(bridge
     task_gate.set()
 
 
-def test_a_card_made_before_placements_or_waiting_for_days_stays_in_the_boite_only(bridges, fakes):
-    """Alex's iPhone, 5/11: a card dated 28/10 drawn at the end of the Discussion. A card never placed, or one waiting
-    for days, is in the Boîte, not in any conversation; a fresh one with no turn (a routine run by Hermes' cron) is in
-    the main one."""
+def test_a_card_made_before_placements_or_waiting_for_days_shows_in_the_main_conversation(bridges, fakes):
+    """1.2 (the Boîte is gone, Alex 29/11): a card never placed, or one waiting for days, shows in the agent's main
+    conversation, at its time (was: the Boîte only, since a card dated 28/10 was drawn at the end of the Discussion on
+    Alex's iPhone, 5/11: the apps draw a card at its `created_at` now); a fresh one with no turn (a routine run by
+    Hermes' cron) is in the main one too. An old card is still never placed late in a turn."""
     bridge, _ = mail_bridge(bridges, fakes)
     assert add_mailbox(bridge, fakes).status_code == 201
     for action, sender in (("move:Tri", "banque.example"), ("archive", "shop.example")):
@@ -149,7 +151,8 @@ def test_a_card_made_before_placements_or_waiting_for_days_stays_in_the_boite_on
     bridge.start(write=False)
     time.sleep(2.5)                                 # the placing watch ran: an old card is not placed late
     assert sorted(c["run_id"] for c in mail_cards(bridge)) == sorted(f"bip-mail-{c['id']}" for c in (old, stale))
-    assert mail_pending(bridge, main)[1] == []
+    shown = sorted(a["run_id"] for a in mail_pending(bridge, main)[1])
+    assert shown == sorted(f"bip-mail-{c['id']}" for c in (old, stale)), shown
     assert f"bip-mail-{old['id']}" not in json.loads(places.read_text())
 
 

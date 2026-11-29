@@ -51,7 +51,7 @@
 //!
 //!     GET    /v1/shared-agents                    {agents: [{id, agent, household, owner, name, category, color,
 //!                                                  state: "offered"|"added", since, family?, read_only, new}]}
-//!     POST   /v1/shared-agents/{id}/add           {ok}   « Ajouter » (the card in her Boîte)
+//!     POST   /v1/shared-agents/{id}/add           {ok}   « Ajouter » (1.2: its line on her home, « Partagés avec toi »)
 //!     DELETE /v1/shared-agents/{id}               {ok}   « Non merci » / « Ne plus l'utiliser »
 //!
 //! A shared agent's conversations are threads of her own bridge's routes with `agent=<id>` (threads/mod.rs), relayed

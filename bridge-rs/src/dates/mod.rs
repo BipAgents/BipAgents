@@ -566,6 +566,58 @@ pub fn question_view(config: &Config, person: &Person, lang: &str) -> Value {
 
 // -- the view ---------------------------------------------------------------------------------------------------------
 
+// -- the question as a card (1.2) ---------------------------------------------------------------------------------
+
+/// The question's card (1.2, Alex 29/11: it lived in the Boîte only; now a card of the bridge in the main
+/// conversation of the agent whose routine comes first, card_place.rs `MAIN_ONLY`): `bip-time-<asked at>`.
+pub const RUN_PREFIX: &str = "bip-time-";
+
+/// The question waiting, as a card of the bridge (card_place.rs `bridge_cards`): « Oui » (`once`) moves the routines to
+/// the new zone, « Non » (`deny`) keeps them (`bip_time`: the question's view, its two answers' words, the routines).
+pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
+    let person = load(config);
+    let Some(q) = &person.question else { return Vec::new() };
+    let Some(first) = routines(config).into_iter().next() else { return Vec::new() };
+    if agent.is_some_and(|a| a != first.agent) {
+        return Vec::new();
+    }
+    let lang = words::lang(&crate::names::agent_language(config, &first.agent));
+    let view = question_view(config, &person, lang);
+    let Some(text) = view.get("text").and_then(Value::as_str).map(str::to_string) else { return Vec::new() };
+    let id = format!("{}", q.at.max(0.0) as i64);
+    let item = json!({
+        "agent": first.agent, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id,
+        "command": text, "description": text, "bip_summary": text, "choices": ["once", "deny"],
+        "created_at": q.at, "session_id": null, "bip_time": view,
+    });
+    item.as_object().cloned().into_iter().collect()
+}
+
+/// `POST /v1/approve` for a `bip-time-` card (app.rs): « once » moves the routines, « deny » keeps them; 404 when that
+/// question waits no more (answered already, another trip since).
+pub async fn approve(state: &AppState, id: &str, choice: &str) -> ApiResult<Response> {
+    let move_them = crate::card_place::allowed(choice);
+    let (config, s, id) = (state.config(), state.clone(), id.to_string());
+    let answered = blocking(move || {
+        let waiting = load(&config).question.as_ref().is_some_and(|q| format!("{}", q.at.max(0.0) as i64) == id);
+        if !waiting {
+            return Ok(false);
+        }
+        let mut answered = false;
+        let person = change(&config, |p| answered = p.answer(move_them))?;
+        if answered {
+            tracing::info!(target: "bipbridge::dates", move_them, routines = %person.routines_zone(), "routines' time zone answered on its card");
+            applied(&s, &config, &person);
+        }
+        Ok(answered)
+    })
+    .await?;
+    if !answered {
+        return Err(HttpError::new(404, "no such request (answered already?)"));
+    }
+    Ok(web::ok(json!({"ok": true, "choice": if move_them { "once" } else { "deny" }})))
+}
+
 /// The person's language for these texts: the app's (`?lang=`), else the Carnet's.
 fn language(config: &Config, q: Option<&QueryMap>) -> &'static str {
     match q.and_then(|q| q.get("lang")).filter(|l| !l.is_empty()) {

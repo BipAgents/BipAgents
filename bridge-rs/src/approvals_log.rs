@@ -75,6 +75,10 @@ pub fn record(config: &Config, agent: &str, fields: &Map<String, Value>) -> anyh
     entry.insert("command".into(), text(fields.get("command"), 4000));
     entry.insert("description".into(), text(fields.get("description"), 1000));
     entry.insert("topic".into(), text(fields.get("topic"), 40));
+    // what the answer did, as the line under the card (a space card: « 230 Mo libérés », storage_watch.rs)
+    if let Some(result) = text(fields.get("result"), 200).as_str() {
+        entry.insert("result".into(), json!(result));
+    }
     // a plan's offer shown on its card (plans/offers.rs `pill`): the plan's id (card_place.rs `asked_words`)
     if let Some(plan) = text(fields.get("pill_of"), 200).as_str() {
         entry.insert("pill_of".into(), json!(plan));
@@ -128,6 +132,17 @@ pub fn says_what(config: &Config, agent: &str, run_id: &str, request_id: &str) -
             && get(e, "request_id") == request_id
             && ["command", "description", "topic"].iter().any(|k| !get(e, k).is_empty())
     })
+}
+
+/// What the answer to `run_id` / `request_id` did (`result`, a space card's « 230 Mo libérés »), when its own route kept
+/// it (card_place.rs `answered_via` copies it into the conversation's decision).
+pub fn result_of(config: &Config, agent: &str, run_id: &str, request_id: &str) -> Option<String> {
+    let get = |e: &Map<String, Value>, k: &str| e.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    read(config, agent)
+        .iter()
+        .rev()
+        .find(|e| get(e, "run_id") == run_id && get(e, "request_id") == request_id && !get(e, "result").is_empty())
+        .map(|e| get(e, "result"))
 }
 
 /// An agent's decisions, the oldest first; only one session's when `session` is given.

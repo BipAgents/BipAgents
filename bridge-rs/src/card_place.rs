@@ -17,9 +17,12 @@
 //!   the Boîte only, never where the agent asked): the generic ones (mail, rules, triggers) and those with their own
 //!   screen (a secret, a site, a connector, an account), each drawn by the apps' own card. A card made while a tool call
 //!   still runs (`ask_secret` waits for the answer; a site from the egress proxy or the sandbox's tools; a connector)
-//!   is placed by `watch` within a second, with the turn going on. Not placed, so never inline: the place's own cards
-//!   (space, tips: no conversation asked them) and a card older than `FRESH_SECONDS` when first seen (one made before
-//!   this, Alex's 28/10 card drawn at the end of the Discussion); nor a placed card waiting for more than `STALE_DAYS`.
+//!   is placed by `watch` within a second, with the turn going on.
+//! - Since 1.2 the Boîte is gone (Alex 28/11 and 29/11): what lived only there is in the main conversation of the
+//!   agent concerned. The place's own cards, asked by no conversation (`MAIN_ONLY`: space, suggestions, a relative's
+//!   rules, the time zone's question after a trip), are placed there at once; a card never placed (older than `FRESH_SECONDS` when first seen, or made before
+//!   placements) shows there too, at its time; a placed card stays where it was asked however long it waits (no more
+//!   `STALE_DAYS` cut: it was the Boîte only past 3 days).
 //! - A card answered or gone through its own route (the secret's secure field, the site's screen…): `watch` sees it go
 //!   and does what `answered` does (its conversations touched, its notifications read on every device).
 //! - A card's notification still unread when its card waits no more (never placed, gone before `watch` followed it,
@@ -46,14 +49,20 @@ use crate::{py, Dict};
 
 const KEEP_DAYS: f64 = 30.0;
 const FILE: &str = "card-places.json";
-/// A card first seen unplaced later than this after it was made: never placed (made before placements, or while the
-/// bridge was off), the Boîte only.
+/// A card first seen unplaced later than this after it was made: never placed in a turn (made before placements, or
+/// while the bridge was off), shown in its agent's main conversation (`cards_in`).
 const FRESH_SECONDS: f64 = 120.0;
-/// A card waiting longer than this: the Boîte only, no more in a conversation.
+/// An answer older than this is not told to the agent any more (`settle`), a placed card gone without its answer seen
+/// at the first look after a start not taken for one (`watch`).
 const STALE_DAYS: f64 = 3.0;
-/// The cards of the place itself, asked by no conversation: the Boîte only.
-const NOT_IN_CONVERSATIONS: [&str; 3] =
-    [crate::storage_watch::RUN_PREFIX, crate::feature_tips::RUN_PREFIX, crate::rules_live::RUN_PREFIX];
+/// The cards of the place itself, asked by no conversation: placed in their agent's main conversation (1.2: they were
+/// the Boîte's only), never in a turn of theirs.
+const MAIN_ONLY: [&str; 4] = [
+    crate::storage_watch::RUN_PREFIX,
+    crate::feature_tips::RUN_PREFIX,
+    crate::rules_live::RUN_PREFIX,
+    crate::dates::RUN_PREFIX,
+];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Place {
@@ -180,6 +189,7 @@ pub fn bridge_cards(state: &AppState, config: &Config, agent: Option<&str>) -> V
     items.extend(crate::urgent_pay::pending_items(config, agent));
     items.extend(crate::tool_asks::pending_items(config, agent));
     items.extend(crate::rules_live::pending_items(config, agent));
+    items.extend(crate::dates::pending_items(config, agent));
     // the kinds a « Toujours » may cover offer it (approval_level.rs)
     items.into_iter().map(|item| crate::approval_level::with_always(config, item)).collect()
 }
@@ -327,7 +337,7 @@ pub async fn place_new(state: &AppState, agent: &AgentConfig, before: &HashSet<S
     let placed = load(&state.config());
     let made: Vec<String> = waiting(state, &agent.name)
         .into_iter()
-        .filter(|r| !before.contains(r) && !placed.contains_key(r) && placeable(r))
+        .filter(|r| !before.contains(r) && !placed.contains_key(r) && !main_only(r))
         .collect();
     if made.is_empty() {
         return;
@@ -339,7 +349,7 @@ pub async fn place_new(state: &AppState, agent: &AgentConfig, before: &HashSet<S
 /// placed now, in the turn calling it, before its notification goes (the main-next battery, 6/11: a sites card
 /// answered within a second, before `watch` placed it, was never told to the agent).
 pub async fn place_made(state: &AppState, agent: &AgentConfig, run_id: &str, tool: &str) {
-    if !placeable(run_id) {
+    if main_only(run_id) {
         return;
     }
     let turn = state.hub.turn_of(&agent.name, tool).map(|t| t.run_id);
@@ -373,9 +383,34 @@ pub async fn place_in(state: &AppState, agent: &AgentConfig, card: &str, session
     threads.touch(&agent.name, report.as_deref().or(Some(session)), "asked").await;
 }
 
-/// A card of this kind can show in a conversation.
-fn placeable(run_id: &str) -> bool {
-    !NOT_IN_CONVERSATIONS.iter().any(|p| run_id.starts_with(p))
+/// A card of the place itself (`MAIN_ONLY`): its agent's main conversation, never a turn's (the quick talk never waits
+/// for one either: threads/follow.rs).
+pub fn main_only(run_id: &str) -> bool {
+    MAIN_ONLY.iter().any(|p| run_id.starts_with(p))
+}
+
+/// `made` (the place's own cards of `agent`) placed in its main conversation: its tip session, so its answer is kept
+/// there (approvals_log.rs) and shows on every device.
+async fn place_in_main(state: &AppState, agent: &AgentConfig, made: &[String]) {
+    // never the family's agent's conversation: every member reads it, and these are the person's own decisions
+    if crate::family_thread::is_common(&state.config(), &agent.name) {
+        return;
+    }
+    let threads = crate::threads::threads_of(state);
+    let tip = match threads.main(agent).await {
+        Ok(main) => threads.line(agent, &main).await.ok().and_then(|l| l.last().map(|s| s.session_id.clone())),
+        Err(_) => None,
+    };
+    let config = state.config();
+    let cards = bridge_cards(state, &config, Some(&agent.name));
+    for run_id in made {
+        let summary = cards.iter().find(|i| run_id_of(i) == *run_id).map(summary_of).unwrap_or_default();
+        let place = Place { agent: agent.name.clone(), session: tip.clone(), report: tip.clone(), summary, ..Place::default() };
+        if let Err(err) = keep(&config, run_id, place) {
+            tracing::warn!(agent = %agent.name, error = %err, "card place not kept");
+        }
+    }
+    threads.touch(&agent.name, tip.as_deref(), "asked").await;
 }
 
 /// `made` placed in the conversation of the turn `run_id` (None: no turn, the main conversation), those showing it
@@ -417,17 +452,23 @@ fn created_at(item: &Dict) -> f64 {
     item.get("created_at").and_then(Value::as_f64).unwrap_or(0.0)
 }
 
-/// The bridge's cards shown in a conversation of `agent` made of `sessions`: every kind but the place's own, placed
-/// there (`watch`, `place_new`), waiting for less than `STALE_DAYS`. Each keeps its `created_at`: the apps draw it at
-/// its time.
+/// The bridge's cards shown in a conversation of `agent` made of `sessions`: those placed there (`watch`,
+/// `place_new`, `place_in_main`), however long they wait, and in the main one (`main`) those that will never be placed
+/// (1.2: the Boîte's only before). Each keeps its `created_at`: the apps draw it at its time.
 pub fn cards_in(state: &AppState, agent: &str, sessions: &HashSet<&str>, main: bool) -> Vec<Dict> {
     let config = state.config();
     let places = load(&config);
+    // never placed: one `watch` will not place any more (first seen past `FRESH_SECONDS`; a fresh one is placed in its
+    // turn within a second, its answer kept there) and the place's own at once (`watch` runs only on a managed
+    // install), never in the family's agent's conversation, which every member reads
+    let unplaced_here = main && !crate::family_thread::is_common(&config, agent);
     let now = py::time_time();
     let shown = bridge_cards(state, &config, Some(agent))
         .into_iter()
-        .filter(|item| now - created_at(item) < STALE_DAYS * 86400.0)
-        .filter(|item| places.get(&run_id_of(item)).is_some_and(|place| place.shows_in(sessions, main)))
+        .filter(|item| match places.get(&run_id_of(item)) {
+            Some(place) => place.shows_in(sessions, main),
+            None => unplaced_here && (main_only(&run_id_of(item)) || now - created_at(item) > FRESH_SECONDS),
+        })
         .collect();
     fold(&config, shown)
 }
@@ -476,13 +517,19 @@ pub async fn answered_via(
         let mut fields = serde_json::Map::new();
         fields.insert("run_id".into(), json!(run_id));
         fields.insert("request_id".into(), json!(id));
-        fields.insert("choice".into(), json!(choice));
+        // its word, never its number (a space card's « keep_last:5 » is « keep_last »: approvals_log.rs `CHOICES`)
+        fields.insert("choice".into(), json!(choice.split(':').next().unwrap_or(choice)));
         fields.insert("session_id".into(), json!(session));
         if let Some(via) = via {
             fields.insert("via".into(), json!(via));
         }
-        if !crate::approvals_log::says_what(&config, &agent.name, run_id, id) {
+        // (the place's own cards keep their words where no conversation shows them: copied here, 1.2)
+        if main_only(run_id) || !crate::approvals_log::says_what(&config, &agent.name, run_id, id) {
             fields.extend(asked_words(card, &place));
+        }
+        // what its own route did with it (a space card's « 230 Mo libérés »): the line under the answer
+        if let Some(result) = crate::approvals_log::result_of(&config, &agent.name, run_id, id) {
+            fields.insert("result".into(), json!(result));
         }
         if let Err(err) = crate::approvals_log::record(&config, &agent.name, &fields) {
             tracing::debug!(agent = %agent.name, error = %err, "card decision not placed");
@@ -582,7 +629,7 @@ pub async fn watch(state: AppState) {
             let run = run_id_of(item);
             // a card asked again after it was placed (its time moved on: sandbox_sites.rs `ask`) is placed again
             let placed = places.get(&run).is_some_and(|p| created_at(item) <= p.at + 1.0);
-            if placed || !placeable(&run) || now - created_at(item) > FRESH_SECONDS {
+            if placed || (now - created_at(item) > FRESH_SECONDS && !main_only(&run)) {
                 continue;
             }
             let agent = item.get("agent").and_then(Value::as_str).unwrap_or("").to_string();
@@ -591,6 +638,14 @@ pub async fn watch(state: AppState) {
         for (name, runs) in made {
             // by the agent's id (its profile, `vie`, `test-agent`), never its shown name: a renamed agent's cards too
             let Some(agent) = config.agent(Some(&name)).cloned() else { continue };
+            // the place's own (space, suggestions, a relative's rules): its main conversation, never a turn
+            let (own, runs): (Vec<String>, Vec<String>) = runs.into_iter().partition(|r| main_only(r));
+            if !own.is_empty() {
+                place_in_main(&state, &agent, &own).await;
+            }
+            if runs.is_empty() {
+                continue;
+            }
             // the turn whose last call is the tool that makes such a card, else the one that called a tool last
             let tool = runs.first().map(|r| asking_tool(r)).unwrap_or("");
             let turn = state.hub.turn_of(&agent.name, tool).map(|t| t.run_id);
@@ -791,8 +846,9 @@ pub async fn answered_unplaced(state: &AppState, agent: &AgentConfig, run_id: &s
 /// The card `place` answered with `choice`: kept until the agent knows it (`settle`). A card never placed was asked
 /// in no conversation: nobody to tell.
 fn decide(state: &AppState, run_id: &str, place: &Place, choice: &str) {
-    if place.agent.is_empty() || run_id.starts_with(crate::plans::offers::RUN_PREFIX) {
-        // an offer's card never resumes its agent: its « Oui » does what it must itself (plans/offers.rs; review R1)
+    if place.agent.is_empty() || run_id.starts_with(crate::plans::offers::RUN_PREFIX) || main_only(run_id) {
+        // an offer's card never resumes its agent: its « Oui » does what it must itself (plans/offers.rs; review R1);
+        // nor does one of the place's own (a space, a tip, the time zone: their route did it, no turn asked them)
         return;
     }
     let followed = place.run.as_deref().and_then(|r| state.hub.subscription(&place.agent, r)).map(|sub| {

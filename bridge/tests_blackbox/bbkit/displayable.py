@@ -229,6 +229,11 @@ def card_problems(card: Dict[str, Any], where: str) -> List[str]:
             out.append(f"{where}: a secret card that says nothing of what it asks")
     elif run.startswith("bip-tool-"):
         out.extend(tool_card_problems(card, where))
+    elif run.startswith("bip-time-"):
+        # the routines' time zone after a trip (dates/mod.rs, 1.2: a card in the main conversation)
+        time_card = card.get("bip_time")
+        if not (isinstance(time_card, dict) and time_card.get("to") and (card.get("description") or "").strip()):
+            out.append(f"{where}: a time zone card without its zone or its words ({time_card!r:.200})")
     elif not (card.get("command") or card.get("description") or card.get("topic")):
         out.append(f"{where}: a card that says nothing of what it asks")
     choices = card.get("choices")
