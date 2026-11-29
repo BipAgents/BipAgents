@@ -853,3 +853,81 @@ fn bench_no_mailbox_never_says_your_e_mails() {
     let c = check(&vie(), &invite, "fr", PARIS, now()).unwrap();
     assert!(c.uses_text.contains("tes e-mails"), "{}", c.uses_text);
 }
+
+/// The doublon of 29/11 (Alex: « il m'a demandé 2 fois la même chose en 2 jours », the weather for an event of next
+/// week, to which he had said « Oui »). The same offer said in other words (its topic, its question) or made with
+/// another tool (the weather's, then a web search: another family) had another print, so the 14 days let it through.
+/// Red before: each of the four was made again the next day.
+#[test]
+fn doublon_the_same_offer_said_otherwise_or_with_another_tool_is_not_made_again_in_14_days() {
+    let n = now();
+    let mut have = vie();
+    have.tools.insert("route".into());
+    let made = |label: &str, topic: &str, tool: &str, at: f64| {
+        let spec = json!({"label": label, "topic": topic, "prompt": format!("{label} Dis-le en une ligne."),
+                          "uses": [{"tool": tool}]});
+        offer_of(&check(&have, &spec, "fr", PARIS, at).unwrap(), "vie", at)
+    };
+    let mut store = offers::Store::default();
+    let first = made("Je regarde la météo pour l'anniversaire de Léa ?", "Anniversaire Léa", "weather", n);
+    offers::remember(&mut store, &first, n);
+    let next = n + 86_400.0;
+    for (label, topic, tool) in [
+        ("Tu veux la météo de la semaine prochaine pour l'anniversaire ?", "Météo anniversaire", "web_search"),
+        ("Je regarde la météo pour l'anniversaire de Léa ?", "Anniversaire Léa", "web_search"),
+        ("Je regarde s'il fera beau pour l'anniversaire de Léa ?", "Anniversaire", "weather"),
+        ("La météo de samedi pour la fête de Léa ?", "Anniversaire de Léa", "weather"),
+    ] {
+        let again = made(label, topic, tool, next);
+        assert!(offers::rule_refusal(&store, &again, next).is_some(), "made again: {label} / {topic} / {tool}");
+    }
+    // the same day for another thing, or another thing to do for the same: not the same offer
+    for (label, topic, tool) in [
+        ("Je regarde la météo pour le marché de samedi ?", "Marché samedi", "weather"),
+        ("Je regarde le trajet pour l'anniversaire de Léa ?", "Anniversaire Léa", "route"),
+    ] {
+        let other = made(label, topic, tool, next);
+        assert!(offers::rule_refusal(&store, &other, next).is_none(), "held: {label} / {topic} / {tool}");
+    }
+    // 14 days later: it may come again
+    let late = n + 15.0 * 86_400.0;
+    let again = made("Tu veux la météo de la semaine prochaine pour l'anniversaire ?", "Météo anniversaire", "web_search", late);
+    assert!(offers::rule_refusal(&store, &again, late).is_none());
+}
+
+/// Alex 29/11: what only informs (the weather, a travel time, a simple search, a public page, a map, the coming dates, a
+/// calendar read, no later step) is told at once; anything that acts or may keeps its card.
+#[test]
+fn what_only_informs_is_told_and_what_acts_keeps_its_card() {
+    let mut have = vie();
+    for tool in ["route", "map_image", "upcoming_dates"] {
+        have.tools.insert(tool.into());
+    }
+    let spec = |uses: Value, later: Value| {
+        json!({"label": "La météo pour samedi ?", "topic": "Samedi", "prompt": "Regarde la météo de samedi.", "uses": uses,
+               "later": later})
+    };
+    for uses in [json!([{"tool": "weather"}]), json!([{"tool": "web_search"}, {"tool": "web_extract"}]),
+                 json!([{"tool": "route"}, {"tool": "map_image"}]), json!([{"tool": "upcoming_dates"}]),
+                 json!([{"calendar": "phone", "do": "read"}, {"tool": "mcp_bipagents_weather"}])] {
+        let c = check(&have, &spec(uses.clone(), json!([])), "fr", PARIS, now()).unwrap();
+        assert!(only_informs(&c.uses, &c.later), "{uses}");
+        assert!(offer_of(&c, "vie", now()).direct, "{uses}");
+    }
+    for (uses, later) in [
+        (json!([{"tool": "create_page"}]), json!([])),
+        (json!([{"tool": "web_search"}]), json!(["pay"])),
+        (json!([{"tool": "weather"}, {"tool": "mail_draft"}]), json!([])),
+        (json!([{"connector": "garmin"}]), json!([])),
+        (json!([{"calendar": "phone", "do": "write"}]), json!([])),
+        (json!([{"browser": true}]), json!([])),
+        (json!([{"tool": "weather"}, {"routine": {"schedule": "every sunday at 19:00", "ends": day(30)}}]), json!([])),
+    ] {
+        let c = check(&have, &spec(uses.clone(), later.clone()), "fr", PARIS, now()).unwrap();
+        assert!(!only_informs(&c.uses, &c.later) && !offer_of(&c, "vie", now()).direct, "{uses} {later}");
+    }
+    // its tool and the pass say it
+    let tool = smart_tool(&[], &capabilities(&have), None);
+    assert!(tool["description"].as_str().unwrap().contains(DIRECT_RULE));
+    assert!(INSTRUCTIONS.starts_with("You look back over") && INSTRUCTIONS.contains("What only informs"));
+}

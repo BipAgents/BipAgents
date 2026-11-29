@@ -1344,7 +1344,8 @@ pub fn tool_with(kinds: &[&str]) -> Value {
     }
     let line = format!(
         " You can also offer to do things, of these kinds only: {} (as offer_act's): up to 2 `offers` shown at once on \
-the card (« Je regarde les hôtels ? »), or a moment that offers at its time instead of saying (`offer`, no `say`).",
+the card (« Je te fais la liste de bagages ? »), or a moment that offers at its time instead of saying (`offer`, no \
+`say`). What only informs (the weather, a travel time, a search) is no offer: look it up now and say it.",
         kinds.join(", ")
     );
     if let Some(Value::String(d)) = tool.get_mut("description") {

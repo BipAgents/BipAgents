@@ -1,10 +1,10 @@
 """Offers to act in basic « Initiative » (proactive agents, branch 6: bridge-rs/src/plans/offers.rs; passation-pro
-briefs/design-agents-proactifs.md §3.3; contracts/offers/cases.json): « Je regarde les hôtels ? », « Je te mets un
-rappel ? », « Je cherche le trajet ? ». ONE card (`bip-offer-<id>`), « Oui » / « Non merci »; only the kinds the agent
-can do here, now (a closed list of seven); nothing done nor paid for before « Oui »; then the bridge does it itself
-(route, reminder, calendar: no model) or the agent gets one turn with exactly the words under « i » (search, draft,
-page, cart: drafts only); the caps and the learning per kind keep it from bothering; only the person answers; an app
-1.0 sees its generic Yes / No card."""
+briefs/design-agents-proactifs.md §3.3; contracts/offers/cases.json): « Je te fais la liste de bagages ? », « Je te
+mets un rappel ? ». ONE card (`bip-offer-<id>`), « Oui » / « Non merci »; only the kinds the agent can do here, now (a
+closed list of five: what only informs is no offer since 1.2, test_offers_direct.py); nothing done nor paid for
+before « Oui »; then the bridge does it itself (reminder, calendar: no model) or the agent gets one turn with exactly
+the words under « i » (draft, page, cart: drafts only); the caps and the learning per kind keep it from bothering;
+only the person answers; an app 1.0 sees its generic Yes / No card."""
 import json
 import os
 import re
@@ -24,14 +24,14 @@ LANGS = ("fr", "en", "de", "es")
 #: What an app 1.0 already draws as its generic card: a plan's, recorded on the base (task-frame e049880ec, the bridge
 #: of this branch's first commit) with OFFERS_RECORD=1.
 RECORDED = Path(__file__).parent / "fixtures" / "offers_app_1_0.json"
-PROMPT = "Cherche 3 hôtels près de Baixa à Lisbonne, moins de 150 € la nuit, avec les avis. Ne réserve rien."
-LABEL = "Je regarde les hôtels près de Baixa ?"
+PROMPT = "Fais une page avec la liste de bagages pour trois jours à Lisbonne, pluie comprise. Ne réserve rien."
+LABEL = "Je te fais la liste de bagages ?"
 VIE = "vie-token-" + "v" * 30
 BUDGET = "budget-token-" + "b" * 30
 
 
-def search(label=LABEL, about="Lisbonne", prompt=PROMPT):
-    return {"kind": "search", "label": label, "about": about, "prompt": prompt}
+def luggage(label=LABEL, about="Lisbonne", prompt=PROMPT):
+    return {"kind": "page", "label": label, "about": about, "prompt": prompt}
 
 
 def offer_cards(bridge, agent="coach"):
@@ -77,15 +77,15 @@ def test_offer_act_lists_only_the_kinds_this_agent_can_do_and_refuses_the_others
     tool = offer_tool(bridge)
     assert tool is not None
     listed = kinds(bridge)
-    # here: no street routing (the tests' default), no calendar, no payments; routines, the web, drafts and pages
-    assert set(listed) == {"reminder", "search", "draft", "page"}, listed
-    for kind in ("route", "calendar", "cart"):
+    # here: no calendar, no payments; routines, drafts and pages (what only informs is no offer: test_offers_direct.py)
+    assert set(listed) == {"reminder", "draft", "page"}, listed
+    for kind in ("calendar", "cart"):
         assert f"- {kind}:" not in tool["description"], tool["description"]
         refused = call(bridge, "offer_act", {"kind": kind, "label": "Je le fais ?", "about": "Test",
                                              "prompt": "x", "params": {"to": "Lyon"}, "site": "a.fr"}, token=TOKEN)
         assert not_done(refused) and "you can't" in text_of(refused) and "don't offer it" in text_of(refused), \
             text_of(refused)
-    other = call(bridge, "offer_act", dict(search(), kind="book"), token=TOKEN)
+    other = call(bridge, "offer_act", dict(luggage(), kind="book"), token=TOKEN)
     assert not_done(other) and text_of(other).startswith("Not done: kind:")
     assert offer_cards(bridge) == []
     # its phone calendar shared with it: it may add an event now (its tools' list changed: registered again)
@@ -101,7 +101,7 @@ def test_offer_act_lists_only_the_kinds_this_agent_can_do_and_refuses_the_others
 def test_an_offer_is_one_card_and_nothing_runs_before_yes(bridges, fakes):
     bridge = place(bridges, fakes)
     pushed = len(fakes.apns.payloads())
-    made = make(bridge, search())
+    made = make(bridge, luggage())
     assert "Offer card made" in text_of(made) and "nothing is done before" in text_of(made), text_of(made)
     [card] = offer_cards(bridge)
     texts = TEXTS[lang_of(card)]
@@ -112,7 +112,7 @@ def test_an_offer_is_one_card_and_nothing_runs_before_yes(bridges, fakes):
     # under « i »: exactly what the agent will be asked, then where its suggestions are set (its first card)
     assert card["bip_detail"] == f"{PROMPT}\n{texts['first_card']}"
     assert (offer["kind"], offer["about"], offer["label"], offer["agent"], offer["plan"], offer["pill"],
-            offer["mode"]) == ("search", "Lisbonne", LABEL, "Coach", None, False, "basic")
+            offer["mode"]) == ("page", "Lisbonne", LABEL, "Coach", None, False, "basic")
     assert abs(offer["expires_at"] - (time.time() + 86400)) < 60
     # pushed as a request (the neutral line), its run id to answer it
     assert wait_until(lambda: [p for p in fakes.apns.payloads()[pushed:] if p.get("r") == card["run_id"]], timeout=20)
@@ -132,10 +132,8 @@ def test_an_offer_is_one_card_and_nothing_runs_before_yes(bridges, fakes):
     assert PROMPT not in json.dumps(kept, ensure_ascii=False)   # counters, no text kept once answered
 
 
-def test_route_reminder_and_calendar_offers_run_without_the_model(bridges, fakes):
-    def streets(c):
-        c["maps"].update(streets="osrm", streets_url=fakes.maps.url)
-    bridge = three(bridges, fakes, change=streets)
+def test_reminder_and_calendar_offers_run_without_the_model(bridges, fakes):
+    bridge = three(bridges, fakes)
     # a reminder: a one-time routine whose words are the offer's
     at = local(2, 19, 0)
     make(bridge, {"kind": "reminder", "label": "Je te mets un rappel ?", "about": "Dentiste",
@@ -167,29 +165,17 @@ def test_route_reminder_and_calendar_offers_run_without_the_model(bridges, fakes
     [queued] = bridge.get("/v1/calendar/queue", headers=AUTH).json()["queue"]
     assert queued["op"] == "add" and queued["args"]["title"] == "Dentiste", queued
     assert queued["args"]["start"].startswith(start), queued
-    # a route: timed by the streets, one line where the card showed
-    make(bridge, {"kind": "route", "label": "Je cherche le trajet ?", "about": "Dentiste",
-                  "params": {"to": "Cabinet du Dr Martin", "from": "12 rue Haute, Lyon", "mode": "walking"}},
-         token=BUDGET)
-    [card] = offer_cards(bridge, "budget")
-    texts = TEXTS[lang_of(card)]
-    # nothing goes to a geocoder or a router before « Oui »
-    assert fakes.maps.seen("/search") == [] and fakes.maps.seen("/routed-") == []
-    assert answer(bridge, card, "once", agent="budget").json()["by"] == "bridge"
-    line = texts["route_done"].format(place="Cabinet du Dr Martin", n=25, mode=texts["modes"]["walking"])
-    assert wait_until(lambda: [m for m in boite_items(bridge, "budget") if m.get("text") == line], timeout=30), \
-        [m.get("text") for m in boite_items(bridge, "budget")]
     # none of them called the model
     time.sleep(0.5)
     assert fakes.hermes.started == {}
 
 
-def test_a_search_offer_starts_one_turn_with_its_prompt_and_drafts_only(bridges, fakes):
+def test_a_page_offer_starts_one_turn_with_its_prompt_and_drafts_only(bridges, fakes):
     bridge = place(bridges, fakes)
-    make(bridge, search())
+    make(bridge, luggage())
     [card] = offer_cards(bridge)
     yes = answer(bridge, card, "once")
-    assert yes.json() == {"ok": True, "choice": "once", "kind": "search", "by": "agent"}, yes.text
+    assert yes.json() == {"ok": True, "choice": "once", "kind": "page", "by": "agent"}, yes.text
 
     def turns():
         return [r for r in fakes.hermes.started.values() if "Your person said yes to your offer" in (r["input"] or "")]
@@ -210,7 +196,7 @@ def test_two_no_thanks_in_a_row_quiet_the_kind_and_initiative_stays_basic(bridge
         [card] = offer_cards(bridge)
         assert answer(bridge, card, "deny").status_code == 200
     # that kind is quiet for this agent: out of its list, refused; the others stay
-    assert "page" not in kinds(bridge) and "search" in kinds(bridge)
+    assert "page" not in kinds(bridge) and "draft" in kinds(bridge)
     refused = call(bridge, "offer_act", {"kind": "page", "label": "Je te fais les menus ?", "about": "Menus",
                                          "prompt": "Fais une page des menus de la semaine."}, token=TOKEN)
     assert not_done(refused) and "said no thanks" in text_of(refused), text_of(refused)
@@ -233,11 +219,11 @@ def test_caps_two_offers_per_reply_one_unasked_waiting_shared_with_the_plans(bri
     assert wait_until(lambda: fakes.hermes.seen("/p/coach/v1/runs/run_o/events"))
     time.sleep(0.3)
     try:
-        make(bridge, search(about="Lisbonne"), session="api_o")
-        make(bridge, {"kind": "page", "label": "Je te fais la liste de bagages ?", "about": "Bagages",
-                      "prompt": "Fais une page avec la liste de bagages pour Lisbonne."}, session="api_o")
-        third = call(bridge, "offer_act", {"kind": "draft", "label": "Je prépare le message ?", "about": "Hôtel",
-                                           "prompt": "Écris un brouillon pour demander une chambre calme."},
+        make(bridge, luggage(about="Lisbonne"), session="api_o")
+        make(bridge, {"kind": "draft", "label": "Je prépare le message pour l'hôtel ?", "about": "Hôtel",
+                      "prompt": "Écris un brouillon pour demander une chambre calme."}, session="api_o")
+        third = call(bridge, "offer_act", {"kind": "page", "label": "Je te fais le programme des visites ?",
+                                           "about": "Visites", "prompt": "Fais une page avec 3 visites par jour."},
                      token=TOKEN, session="api_o")
         assert not_done(third) and "two offers per reply" in text_of(third), text_of(third)
     finally:
@@ -251,15 +237,15 @@ def test_caps_two_offers_per_reply_one_unasked_waiting_shared_with_the_plans(bri
     # time, plans and offers together
     unasked = "api_unasked"
     propose(bridge, trip(), session=unasked)
-    waiting = call(bridge, "offer_act", search(about="Porto"), token=TOKEN, session=unasked)
+    waiting = call(bridge, "offer_act", luggage(about="Porto"), token=TOKEN, session=unasked)
     assert not_done(waiting) and "already waits" in text_of(waiting), text_of(waiting)
     [plan] = plan_cards(bridge)
     assert answer(bridge, plan, "deny").status_code == 200
     # the same offer is not made twice in 14 days, whatever the answer
-    again = call(bridge, "offer_act", search(about="  lisbonne "), token=TOKEN, session=unasked)
+    again = call(bridge, "offer_act", luggage(about="  lisbonne "), token=TOKEN, session=unasked)
     assert not_done(again) and "you offered" in text_of(again), text_of(again)
     # a plan and an offer unasked today: 2 for this agent, then no more before tomorrow
-    make(bridge, search(about="Porto"), session=unasked)
+    make(bridge, luggage(about="Porto"), session=unasked)
     [card] = offer_cards(bridge)
     assert answer(bridge, card, "deny").status_code == 200
     third = call(bridge, "offer_act", {"kind": "draft", "label": "Je prépare la réponse ?", "about": "Madrid",
@@ -270,7 +256,7 @@ def test_caps_two_offers_per_reply_one_unasked_waiting_shared_with_the_plans(bri
 
 def test_an_offer_expires_quietly_and_folds_into_passee(bridges, fakes):
     bridge = place(bridges, fakes)
-    make(bridge, search())
+    make(bridge, luggage())
     [card] = offer_cards(bridge)
     assert wait_until(lambda: [p for p in fakes.apns.payloads() if p.get("r") == card["run_id"]], timeout=20)
     pushed = len(fakes.apns.payloads())
@@ -300,7 +286,7 @@ def test_only_the_person_answers_an_offer(bridges, fakes):
     bridge = place(bridges, fakes)
     # « Seulement le critique »: an offer is critical, never answered for them
     assert bridge.put("/v1/approval-level", headers=AUTH, json={"level": "critical"}).status_code == 200
-    make(bridge, search())
+    make(bridge, luggage())
     time.sleep(1.5)
     [card] = offer_cards(bridge)
     assert "bip_always" not in card
@@ -312,7 +298,7 @@ def test_only_the_person_answers_an_offer(bridges, fakes):
     give_token(bridge, "coach", TOKEN)
     assert wait_until(lambda: offer_cards(bridge) == [], timeout=20)
     assert offer_tool(bridge) is None
-    refused = call(bridge, "offer_act", search(about="Porto"), token=TOKEN)
+    refused = call(bridge, "offer_act", luggage(about="Porto"), token=TOKEN)
     assert not_done(refused) and "turned your suggestions off" in text_of(refused)
     # an agent other people talk to (a project agent): never listed, never made
     made = bridge.post("/v1/project-agents", headers=AUTH, json={"name": "Voyage à Lisbonne", "lang": "fr",
@@ -322,7 +308,7 @@ def test_only_the_person_answers_an_offer(bridges, fakes):
     other = "project-token-" + "x" * 30
     give_token(bridge, project, other)
     assert offer_tool(bridge, other) is None
-    assert not_done(call(bridge, "offer_act", search(), token=other)) and offer_cards(bridge, project) == []
+    assert not_done(call(bridge, "offer_act", luggage(), token=other)) and offer_cards(bridge, project) == []
 
 
 def persons_turn(bridge, fakes, run="run_p", session="api_p"):
@@ -344,7 +330,8 @@ def test_a_plans_offers_are_pills_on_its_card_and_their_own_cards_for_an_app_1_0
     pushed = len(fakes.apns.payloads())
     gate = persons_turn(bridge, fakes)
     try:
-        propose(bridge, trip(offers=[{"kind": "search", "label": "Je regarde les hôtels ?", "prompt": PROMPT},
+        propose(bridge, trip(offers=[{"kind": "draft", "label": "Je prépare le message pour l'hôtel ?",
+                                      "prompt": "Écris un brouillon pour demander une chambre calme."},
                                      {"kind": "page", "label": "Je te fais la liste de bagages ?",
                                       "prompt": "Fais une page avec la liste de bagages pour 3 jours à Lisbonne."}]),
                 session="api_p")
@@ -432,7 +419,7 @@ def test_an_app_1_0_draws_an_offer_as_the_generic_card_it_already_draws(bridges,
     # the plan's card as an app 1.0 reads it: unchanged (`bip_plan` it ignores)
     mine = {k: v for k, v in seen["plan_card"].items() if k != "bip_plan"}
     assert mine == {k: v for k, v in base["plan_card"].items() if k != "bip_plan"}
-    make(bridge, search(), token=VIE)
+    make(bridge, luggage(), token=VIE)
     [card] = offer_cards(bridge, "vie")
     generic = {k: v for k, v in base["plan_shape"].items() if k != "bip_plan"}
     assert {k: v for k, v in shape(card).items() if k != "bip_offer"} == generic
@@ -527,8 +514,9 @@ def test_choice2_a_moment_offer_held_by_the_caps_waits_for_the_next_day(bridges,
     propose(bridge, arguments, session="api_unasked")
     [plan] = plan_cards(bridge)
     assert answer(bridge, plan, "once").status_code == 200
-    # another card nobody asked for waits: the moment's offer may not come now
-    make(bridge, search(), session="api_unasked")
+    # another card nobody asked for waits: the moment's offer may not come now (another one: the same is never made)
+    make(bridge, luggage(label="Je te fais le programme des visites ?", about="Visites",
+                         prompt="Fais une page avec 3 visites par jour."), session="api_unasked")
     [job] = [j for j in plan_jobs(bridge, plan["bip_plan"]["id"]) if "Liste de bagages" in j["name"]]
     assert bridge.post(f"/v1/routines/{job['id']}/run", headers=AUTH).status_code == 200
 
@@ -540,38 +528,18 @@ def test_choice2_a_moment_offer_held_by_the_caps_waits_for_the_next_day(bridges,
         nxt = j.get("next_run_at")
         return nxt and abs(datetime.datetime.fromisoformat(nxt).timestamp() - tomorrow) < 60
     assert wait_until(moved, timeout=20), plan_jobs(bridge, plan["bip_plan"]["id"])
-    assert [c["bip_offer"]["kind"] for c in offer_cards(bridge)] == ["search"]
+    assert [c["bip_offer"]["kind"] for c in offer_cards(bridge)] == ["page"]
     assert fakes.hermes.started == {}
 
 
 def test_choice4_an_unasked_plans_pills_count_in_the_day(bridges, fakes):
     bridge = place(bridges, fakes)
-    pills = [{"kind": "search", "label": "Je regarde les hôtels ?", "prompt": PROMPT},
+    pills = [{"kind": "draft", "label": "Je prépare le message pour l'hôtel ?", "prompt": "Écris un brouillon."},
              {"kind": "page", "label": "Je te fais la liste de bagages ?", "prompt": "Fais la liste de bagages."}]
     over = call(bridge, "plan_propose", trip(offers=pills), token=TOKEN, session="api_unasked")
     assert not_done(over) and "offers" in text_of(over), text_of(over)
     propose(bridge, trip(offers=pills[:1]), session="api_unasked")
     [plan] = plan_cards(bridge)
     assert answer(bridge, plan, "deny").status_code == 200
-    third = call(bridge, "offer_act", search(about="Porto"), token=TOKEN, session="api_unasked")
+    third = call(bridge, "offer_act", luggage(about="Porto"), token=TOKEN, session="api_unasked")
     assert not_done(third) and "already made 2" in text_of(third), text_of(third)
-
-
-def test_r8_a_route_from_home_is_found_only_at_yes(bridges, fakes):
-    bridge = home_place(bridges, fakes)
-    home = {"kind": "address", "label": "Domicile", "full_name": "Camille Exemple", "address_line1": "3 rue du Test",
-            "city": "Lyon", "postal_code": "69001", "country": "fr", "agents": ["coach"]}
-    assert bridge.post("/v1/vault", headers=AUTH, json=home).status_code == 201
-
-    def searched():
-        return [s.params.get("q", "") for s in fakes.maps.seen("/search")]
-    make(bridge, {"kind": "route", "label": "Je cherche le trajet ?", "about": "Dentiste",
-                  "params": {"to": "Cabinet du Dr Martin", "mode": "walking"}})
-    [card] = offer_cards(bridge)
-    texts = TEXTS[lang_of(card)]
-    assert texts["home"] in card["bip_detail"] and "3 rue du Test" not in card["bip_detail"], card["bip_detail"]
-    assert searched() == [] and not fakes.maps.seen("/routed-")
-    assert answer(bridge, card, "once").json()["by"] == "bridge"
-    start = texts["route_done"].split("{place}")[0] + "Cabinet du Dr Martin"
-    assert wait_until(lambda: [m for m in boite_items(bridge) if (m.get("text") or "").startswith(start)], timeout=30)
-    assert [q for q in searched() if "3 rue du Test" in q], searched()

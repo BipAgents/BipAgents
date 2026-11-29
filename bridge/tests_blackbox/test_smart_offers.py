@@ -14,7 +14,7 @@ from pathlib import Path
 from bbkit.common import AUTH, sse
 from bbkit.mcp import call, give_token, not_done, rpc, text_of
 from bbkit.servers import wait_until
-from test_offers import offer_cards, search, shape
+from test_offers import luggage, offer_cards, shape
 from test_plans import answer, done, place, TOKEN
 
 CASES = json.loads((Path(__file__).resolve().parents[2] / "contracts" / "smart-offers" / "cases.json").read_text())
@@ -91,9 +91,11 @@ def add(fakes, session, messages, minutes_ago=30.0, **extra):
     fakes.hermes.add_session(session, messages, last_active=time.time() - minutes_ago * 60, agent="coach", **extra)
 
 
-IDEA = {"label": "Je te cherche 3 idées de cadeau pour Léa, autour de 40 € ?", "topic": "Cadeau Léa",
-        "prompt": "Cherche 3 idées de cadeau d'anniversaire pour Léa autour de 40 €, avec un lien chacune. N'achète rien.",
-        "uses": [{"tool": "web_search"}], "conversation": "c1"}
+#: A page made of a search: it acts (a page), so a card; what only informs is told at once (test_offers_direct.py).
+IDEA = {"label": "Je te fais une page de 3 idées de cadeau pour Léa, autour de 40 € ?", "topic": "Cadeau Léa",
+        "prompt": "Cherche 3 idées de cadeau d'anniversaire pour Léa autour de 40 €, et fais-en une page avec un lien "
+                  "chacune. N'achète rien.",
+        "uses": [{"tool": "web_search"}, {"tool": "create_page"}], "conversation": "c1"}
 
 
 def test_only_a_smart_agent_gets_the_free_form_and_a_basic_one_is_refused_it(bridges, fakes):
@@ -209,11 +211,13 @@ def test_a_routine_offer_prints_its_rhythm_and_end_and_yes_starts_it(bridges, fa
 
 def test_two_no_thanks_in_a_family_quiet_it_and_the_line_reaches_the_tool(bridges, fakes):
     bridge = smart_place(bridges, fakes)
-    for topic in ("Courses", "Menus"):
-        assert done(call(bridge, "offer_act", page_offer(topic=topic), token=TOKEN))
+    # (two questions of their own: the same question is the same offer, whatever its topic)
+    for topic, label in (("Courses", "Je te fais la liste des courses de la semaine ?"),
+                         ("Menus", "Je te fais les menus de la semaine ?")):
+        assert done(call(bridge, "offer_act", page_offer(topic=topic, label=label), token=TOKEN))
         [card] = offer_cards(bridge)
         assert answer(bridge, card, "deny").status_code == 200
-    refused = call(bridge, "offer_act", page_offer(topic="Budget"), token=TOKEN)
+    refused = call(bridge, "offer_act", page_offer(topic="Budget", label="Je te fais un suivi du budget ?"), token=TOKEN)
     assert not_done(refused) and "said no thanks to your pages" in text_of(refused), text_of(refused)
     settings = bridge.get("/v1/agents/coach/settings", headers=AUTH).json()
     assert settings["proactive"]["level"] == "smart"
@@ -341,7 +345,7 @@ def test_a_basic_or_off_agent_never_gets_a_pass(bridges, fakes):
 
 def test_an_app_1_0_draws_a_smart_offer_as_the_generic_card_it_already_draws(bridges, fakes):
     bridge = smart_place(bridges, fakes)
-    assert done(call(bridge, "offer_act", search(), token=TOKEN))
+    assert done(call(bridge, "offer_act", luggage(), token=TOKEN))
     [basic] = offer_cards(bridge)
     assert basic["bip_offer"]["mode"] == "basic"
     assert answer(bridge, basic, "deny").status_code == 200
