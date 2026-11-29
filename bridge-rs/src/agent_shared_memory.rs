@@ -809,42 +809,72 @@ pub fn apply_private_tools(config: &Config, agent: &AgentConfig, on: bool, now: 
         anyhow::bail!("this agent is not on an outside model");
     };
     let name = agent.name.as_str();
-    let stored = read(config);
+    let stored = read_checked(config)?;
     let mut out = Guard::default();
     if on {
+        let rules_now = crate::rules::load(config);
+        if rules_now.closed {
+            anyhow::bail!("agent-rules.json can't be read: fix or remove it first");
+        }
         let before = stored.outside.get(name).cloned();
         let had = |what: &str| before.as_ref().is_some_and(|g| g.off.iter().any(|w| w == what));
-        if !crate::notebook::enabled(config, name) && crate::notebook::set_enabled(config, name, true)? {
-            out.changed.notebook = true;
-        }
-        if had(HEALTH) && crate::health::set_enabled(config, name, true)? {
-            out.health = true;
-            if let Some(cats) = before.as_ref().map(|g| &g.health).filter(|c| !c.is_empty()) {
-                crate::health::set_categories(config, name, cats)?;
+        let mut isolated_removed = false;
+        let mut notebook_enabled_now = false;
+        let mut health_enabled_now = false;
+        let res: anyhow::Result<()> = (|| {
+            if rules_now.is_isolated(name) {
+                let before_links = crate::rules_live::offered_now(config);
+                crate::rules::change(config, |r| {
+                    r.isolated.retain(|a| a != name);
+                    for h in r.households.values_mut() {
+                        h.changed = now;
+                    }
+                })?;
+                isolated_removed = true;
+                out.links = Some(before_links);
             }
-        }
-        if crate::rules::load(config).is_isolated(name) {
-            let before_links = crate::rules_live::offered_now(config);
-            crate::rules::change(config, |r| {
-                r.isolated.retain(|a| a != name);
-                for h in r.households.values_mut() {
-                    h.changed = now;
+            if !crate::notebook::enabled(config, name) && crate::notebook::set_enabled(config, name, true)? {
+                notebook_enabled_now = true;
+                out.changed.notebook = true;
+            }
+            if had(HEALTH) && crate::health::set_enabled(config, name, true)? {
+                health_enabled_now = true;
+                out.health = true;
+                if let Some(cats) = before.as_ref().map(|g| &g.health).filter(|c| !c.is_empty()) {
+                    crate::health::set_categories(config, name, cats)?;
                 }
+            }
+            update(config, |s| {
+                let was_off = s.off.iter().any(|a| a == name);
+                s.off.retain(|a| a != name);
+                out.changed.shared = was_off;
+                s.private_tools.insert(name.to_string(), provider.clone());
+                s.outlook_ok.remove(name);
+                let at = s.outside.get(name).filter(|g| g.provider == provider).map(|g| g.at).unwrap_or(now);
+                s.outside.insert(
+                    name.to_string(),
+                    Guarded { provider: provider.clone(), label: label.clone(), at, off: Vec::new(), health: Vec::new() },
+                );
             })?;
-            out.links = Some(before_links);
+            Ok(())
+        })();
+        if let Err(err) = res {
+            // Roll back every partial mutation so a failed ON never leaves Carnet, Health, or links open on disk.
+            if health_enabled_now {
+                let _ = crate::health::set_off_keeping_days(config, name);
+            }
+            if notebook_enabled_now {
+                let _ = crate::notebook::set_enabled(config, name, false);
+            }
+            if isolated_removed {
+                let _ = crate::rules::change(config, |r| {
+                    if !r.isolated.iter().any(|a| a == name) {
+                        r.isolated.push(name.to_string());
+                    }
+                });
+            }
+            return Err(err);
         }
-        update(config, |s| {
-            let was_off = s.off.iter().any(|a| a == name);
-            s.off.retain(|a| a != name);
-            out.changed.shared = was_off;
-            s.private_tools.insert(name.to_string(), provider.clone());
-            s.outlook_ok.remove(name);
-            let at = s.outside.get(name).filter(|g| g.provider == provider).map(|g| g.at).unwrap_or(now);
-            s.outside.insert(
-                name.to_string(),
-                Guarded { provider: provider.clone(), label: label.clone(), at, off: Vec::new(), health: Vec::new() },
-            );
-        })?;
         out.outlook = crate::outlook::chosen(config, name);
         tracing::info!(target: "bipbridge::agents", agent = %name, provider = %provider, "outside model: « Outils privés » turned ON");
     } else {
@@ -2181,6 +2211,36 @@ mod tests {
             "failed apply_private_tools(on=true) leaked Carnet={} and Health={} ON while private_tools_on={}",
             crate::notebook::enabled(&config, "gpt"),
             crate::health::enabled(&config, "gpt"),
+            private_tools_on(&config, &gpt)
+        );
+    }
+
+    #[test]
+    fn p4_apply_private_tools_on_rolls_back_when_later_step_fails() {
+        let (_dir, mut config) = place();
+        config.cloud = false;
+        set_model(&config, "gpt", CODEX);
+        let gpt = config.agent(Some("gpt")).unwrap().clone();
+        crate::health::set_enabled(&config, "gpt", true).unwrap();
+        crate::health::set_categories(&config, "gpt", &["activity"]).unwrap();
+        guard_full_at(&config, &gpt, 1.0);
+        assert!(crate::rules::isolated(&config, "gpt"));
+        assert!(!crate::notebook::enabled(&config, "gpt") && !crate::health::enabled(&config, "gpt"));
+
+        // Make Health's agents.json unwritable (replace file with a directory) so rules & Carnet succeed first,
+        // then health::set_enabled fails -> rules.isolated and Carnet must both be rolled back!
+        let health_file = PathBuf::from(config.data_dir()).join("health/agents.json");
+        let _ = std::fs::remove_file(&health_file);
+        std::fs::create_dir_all(&health_file).unwrap();
+        let res = apply_private_tools(&config, &gpt, true, 2.0);
+        assert!(res.is_err(), "expected Err when health/agents.json cannot be written");
+        assert!(
+            crate::rules::isolated(&config, "gpt")
+                && !crate::notebook::enabled(&config, "gpt")
+                && !private_tools_on(&config, &gpt),
+            "rollback failed: isolated={}, notebook={}, private_tools_on={}",
+            crate::rules::isolated(&config, "gpt"),
+            crate::notebook::enabled(&config, "gpt"),
             private_tools_on(&config, &gpt)
         );
     }
