@@ -1060,7 +1060,8 @@ const UNKNOWN_EVENT: &str = "unknown event id (see calendar_list)";
 /// The address `href` names, in `Url`'s own form (the listing's: a space as `%20`, the scheme and host in small
 /// letters, no `.` nor `..` step), when it is that of a resource right in the calendar at `calendar`: on the same
 /// server, no query, fragment nor login, one name under its folder, which decoded holds no `.`, `..` nor empty step
-/// (a slash or backslash encoded in it only between plain names: servers keep a UID's « / » as `%2F`). What the card
+/// (a slash or backslash encoded in it only between plain names: servers keep a UID's « / » as `%2F`), nor anything
+/// a server could read otherwise (« % », « ; », a control character, no UTF-8). What the card
 /// reads and the DELETE goes to, never `href` as given (review of fix-agent-bypasses, 26/11: `href` had to be that
 /// form already, so the same event written another way, or with a slash in its UID, was « unknown »).
 fn event_in(href: &str, calendar: &str) -> Option<String> {
@@ -1079,6 +1080,14 @@ fn event_in(href: &str, calendar: &str) -> Option<String> {
         return None;
     }
     let decoded: Vec<u8> = percent_encoding::percent_decode_str(name).collect();
+    // what a server could read otherwise (review of bridge-money-sec-1-2, 29/11, m9): one that decodes twice
+    // (`x%252F..%252F…`) or drops `;` path parameters (`..;%2F..;%2F…`, Tomcat and other Java servers) steps out of
+    // the calendar. A real UID needs none of them: a name with « % » or « ; » once decoded, a control character (where
+    // a C server stops reading) or bytes that are no UTF-8 (an overlong « . ») is refused.
+    if decoded.iter().any(|b| matches!(b, b'%' | b';') || b.is_ascii_control()) || std::str::from_utf8(&decoded).is_err()
+    {
+        return None;
+    }
     let plain = decoded
         .split(|b| *b == b'/' || *b == b'\\')
         .all(|step| !step.is_empty() && step != b"." && step != b"..");
@@ -1301,6 +1310,35 @@ ACTION:DISPLAY\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
             "",
         ] {
             assert!(!one_event(bad), "{bad}");
+        }
+    }
+
+    /// RED (review): a name that a server decoding twice (`%252F` -> `%2F` -> `/`), or one that drops `;` path
+    /// parameters before decoding, would read as steps out of the calendar is still taken as one plain name.
+    #[test]
+    fn review_red_a_name_that_steps_out_when_decoded_twice_is_refused() {
+        let cal = "https://dav.example/dav/calendars/alex/work/";
+        for href in [
+            "https://dav.example/dav/calendars/alex/work/x%252F..%252F..%252F..%252Ffiles%252Falex%252Finvite.ics",
+            "https://dav.example/dav/calendars/alex/work/..;%2F..;%2F..;%2Ffiles%2Falex%2Finvite.ics",
+        ] {
+            assert_eq!(event_in(href, cal), None, "{href}");
+        }
+    }
+
+    /// m9, the same family: what a server could read otherwise once decoded (another `%`, a `;` encoded or not, a
+    /// control character a C server stops at, bytes that are no UTF-8: an overlong « . »), refused too; a real event's
+    /// name keeps its space, its encoded slash or backslash.
+    #[test]
+    fn a_name_a_server_could_read_otherwise_is_refused() {
+        let cal = "https://dav.example/dav/calendars/alex/work/";
+        for name in ["%252e%252e", "r1.ics;x=1", "..;", "..%3B%2F..%3B%2Ffiles", "..%00", "%00", "x%01.ics", "a%7F.ics",
+                     "%C0%AE%C0%AE%2F%C0%AE%C0%AE%2Ffiles", "x%FF.ics", "50%25.ics"] {
+            assert_eq!(event_in(&format!("{cal}{name}"), cal), None, "{name}");
+        }
+        for name in ["r%20one.ics", "abc%2Fdef.ics", "a%5Cb.ics", "f%C3%AAte.ics", "040000008200E00074C5B7101A82E008.ics",
+                     "abc%40google.com.ics", "a+b=c.ics"] {
+            assert!(event_in(&format!("{cal}{name}"), cal).is_some(), "{name}");
         }
     }
 
