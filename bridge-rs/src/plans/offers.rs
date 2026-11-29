@@ -792,15 +792,15 @@ fn put_aside(config: &Config) -> Option<PathBuf> {
 /// change is lost, and the store it gets is in doubt: nothing nobody asked for is made, review R-A).
 pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let unread = || Store { doubt: Doubt::Unread, ..Store::default() };
+    let in_doubt = || Store { doubt: Doubt::Unread, ..Store::default() };
     let (store, write) = match read(config) {
         Read::Kept(store) => (store, true),
         Read::None => (Store::default(), true),
         Read::NotJson => match put_aside(config) {
             Some(_) => (Store { lost: py::time_time(), ..Store::default() }, true),
-            None => (unread(), false),
+            None => (in_doubt(), false),
         },
-        Read::Failed => (unread(), false),
+        Read::Failed => (in_doubt(), false),
     };
     let mut store = keyed(config, store);
     let out = f(&mut store);
@@ -1603,7 +1603,7 @@ pub fn day_refusal(store: &Store, plans: &super::Store, agent: &str, person: Tz,
     if let Some(why) = doubt_refusal(store, person, now) {
         return Some(why);
     }
-    let mine =unasked_today(store, Some(agent), person, now) + plans_unasked_today(plans, Some(agent), person, now);
+    let mine = unasked_today(store, Some(agent), person, now) + plans_unasked_today(plans, Some(agent), person, now);
     if mine >= super::UNASKED_PER_AGENT {
         return Some(format!(
             "Not done: you already made {} cards today that your person didn't ask for. Not more before tomorrow.",
@@ -2210,7 +2210,10 @@ fn yes_scope(kind: &str) -> &'static str {
 basket is ready and waits for them: they pay it themselves on the shop's site, or they add a payment card for you; \
 if you have a payment card this shop takes, its own card asks them"
         }
-        _ => "nothing: this kind of offer is no more. Do nothing, and tell your person in one short line that you can't do it now",
+        _ => {
+            "nothing: this kind of offer is no more. Do nothing, and tell your person in one short line that you can't \
+do it now"
+        }
     }
 }
 
@@ -2341,7 +2344,7 @@ pub fn closed_list(names: &[String]) -> Option<Vec<String>> {
     closed.sort();
     closed.dedup();
     let covers = |p: &String, q: &String| p != q && p.strip_suffix('*').is_some_and(|start| q.starts_with(start));
-    let kept: Vec<String> = closed.iter().filter(|q| !closed.iter().any(|p| covers(p, q))).cloned().collect();
+    let kept: Vec<String> = closed.iter().filter(|&q| !closed.iter().any(|p| covers(p, q))).cloned().collect();
     (kept.len() <= CLOSED_MAX).then_some(kept)
 }
 
@@ -2538,7 +2541,8 @@ async fn work(state: &AppState, agent: &AgentConfig, doing: Doing) {
         // by the update's restart): closed, no turn, never another kind's note (review R-C: the basket's); one plain
         // line, no model
         kind if INFORMED.contains(&kind) => {
-            tracing::info!(target: "bipbridge::offers", agent = %agent.name, offer = %id, kind, "a 1.1 offer that only informed: closed, nothing done");
+            tracing::info!(target: "bipbridge::offers", agent = %agent.name, offer = %id, kind,
+                           "a 1.1 offer that only informed: closed, nothing done");
             let lang = lang_of(&state.config(), &agent.name);
             tell(state, agent, &place, &doing.offer, texts(lang).not_started.to_string(), Vec::new()).await;
         }
