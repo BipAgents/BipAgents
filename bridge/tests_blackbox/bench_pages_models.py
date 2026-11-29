@@ -242,8 +242,15 @@ def test_bench(bridge):
 
     def run(model, n, kind):
         started = time.time()
-        path, usage, notes = turn(bridge, model, kind, key, tools)
-        row = {"model": model, "n": n, "kind": kind, "usage": usage, "notes": notes, "seconds": 0, "path": path}
+        # a turn that ends without a page (the model said it made one, or asked): the person asks again, twice at most
+        usage, notes, tries = {"in": 0, "out": 0, "calls": 0}, [], 0
+        path = None
+        while path is None and tries < 3:
+            tries += 1
+            path, used, said = turn(bridge, model, kind, key, tools)
+            usage = {k: usage[k] + used[k] for k in usage}
+            notes += said
+        row = {"model": model, "n": n, "kind": kind, "usage": usage, "notes": notes, "seconds": 0, "path": path, "turns": tries}
         if path:
             try:
                 with lock:   # one page in the browser at a time: two tabs each
@@ -278,7 +285,7 @@ def test_bench(bridge):
     chrome.close()
     for model in models:
         mine = [r for r in results if r["model"] == model]
-        print(f"BENCHSUM {model}: {sum(r['ok'] for r in mine)}/{len(mine)} ok, "
+        print(f"BENCHSUM {model}: {sum(r['ok'] for r in mine)}/{len(mine)} ok, {sum(1 for r in mine if r['path'])} pages, "
               f"${sum(r['usd'] for r in mine):.3f}, " +
               ", ".join(f"{k}: {sum(r['ok'] for r in mine if r['kind'] == k)}/{sum(1 for r in mine if r['kind'] == k)}"
                         for k in REQUESTS), flush=True)
