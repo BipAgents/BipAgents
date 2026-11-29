@@ -134,3 +134,120 @@ def test_d12_2_restored_radio_dispatches_change_on_checked_button(bridge, chrome
             break
         time.sleep(0.3)
     assert "vege" in picked, f"told(f) dispatched change on wrong radio button! picked={picked}"
+
+
+def test_d8a_whitespace_padded_input_type_is_refused(bridge, chrome):
+    html = """<html lang="fr"><input type=" range " id="note"><div id="out"></div>
+    <script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>"""
+    give_token(bridge)
+    result = call(bridge, "create_page", {"html": html, "title": "D8A"})
+    text = result["content"][0]["text"]
+    assert not_done(result) and "No page:" in text and "MEDIA:" not in text, (
+        f"D8-A whitespace-padded input type bypassed draws_typed_html: {result}"
+    )
+
+
+def test_d8b_html_comment_quoted_attr_cannot_hide_text_input(bridge, chrome):
+    html = """<html lang="fr"><!-- <input type="range" a=" --><input id="note"><div id="out"></div><!-- "> -->
+    <script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>"""
+    give_token(bridge)
+    result = call(bridge, "create_page", {"html": html, "title": "D8B"})
+    text = result["content"][0]["text"]
+    assert not_done(result) and "No page:" in text and "MEDIA:" not in text, (
+        f"D8-B HTML comment bypassed draws_typed_html: {result}"
+    )
+
+
+def test_d8c_range_switched_to_text_and_document_write_are_blocked(bridge, chrome):
+    # 1. document.write on a range-only page (which receives store.js) must be refused
+    docwrite_html = """<html lang="fr"><input type="range" id="r" min="0" max="10">
+    <script>document.write('<in' + 'put id="note">');</script>"""
+    give_token(bridge)
+    res = call(bridge, "create_page", {"html": docwrite_html, "title": "D8CWrite"})
+    text = res["content"][0]["text"]
+    assert not_done(res) and "No page:" in text and "MEDIA:" not in text, (
+        f"D8-C document.write on range page bypassed draws_typed_html: {res}"
+    )
+
+    # 2. Range input mutated to text (both id'd and anonymous) must NEVER persist free text,
+    # while a genuine range input keeps numeric values and ignores poisoned non-numeric values.
+    html = """<html lang="fr">
+    <input type="range" id="r1" min="0" max="10" value="3">
+    <input type="range" min="0" max="10" value="4" aria-label="Curseur">
+    <input type="range" id="good" min="0" max="10" value="3">
+    <script>
+      document.querySelector('input[aria-label="Curseur"]').type = "text";
+      document.addEventListener("DOMContentLoaded", () => {
+        document.getElementById("r1").type = "text";
+      });
+    </script>"""
+    path = made(bridge, html, "D8CRange")
+    door = Door(bridge.url, AUTH, path)
+    tab = chrome.tab(door)
+    tab.open()
+    tab.tap("#r1")
+    tab.type("<img src=x onerror=window.__xss=1>")
+    tab.tap('input[aria-label="Curseur"]')
+    tab.type("<img src=x onerror=window.__xss=2>")
+    tab.eval("""(() => {
+      const g = document.getElementById("good");
+      g.value = "8";
+      g.dispatchEvent(new Event("change", { bubbles: true }));
+    })()""")
+    time.sleep(1.2)
+    keys = kept(bridge, path)
+    assert "<img" not in str(keys), f"D8-C mutated range persisted free text! keys={keys}"
+    good_entries = [(k, v) for k, v in keys.items() if v.get("value", {}).get("f") == "#good"]
+    assert good_entries and good_entries[0][1]["value"]["v"] == "8", f"valid range not kept: {keys}"
+
+    # Inject a poisoned non-numeric string into #good's store key and reload
+    good_key = good_entries[0][0]
+    r = bridge.post(
+        "/v1/page-store",
+        headers=AUTH,
+        params={"path": path},
+        json={"op": "set", "key": good_key, "value": {"f": "#good", "v": "<img src=x>"}, "a": "poison-1"},
+    )
+    assert r.status_code == 200, r.text
+    tab2 = chrome.tab(Door(bridge.url, AUTH, path))
+    tab2.open()
+    assert tab2.eval("document.getElementById('good').value") == "3", "poisoned non-numeric value altered range"
+
+
+def test_d6_sensitive_accents_and_remote_update_recheck(bridge, chrome):
+    # 1. Liban / dépassé must NOT be dropped as false positives; IBAN must still be dropped
+    html = """<html lang="fr">
+    <input id="trip" type="text" placeholder="Voyage au Liban">
+    <input id="over" type="text" placeholder="Budget dépassé">
+    <input id="bankIban" type="text" placeholder="IBAN">
+    <input id="live" type="text" placeholder="Note">"""
+    path = made(bridge, html, "D6Minors")
+    tab1 = chrome.tab(Door(bridge.url, AUTH, path))
+    tab2 = chrome.tab(Door(bridge.url, AUTH, path))
+    tab1.open()
+    tab2.open()
+
+    tab1.tap("#trip")
+    tab1.type("Beyrouth")
+    tab1.tap("#over")
+    tab1.type("150 euros")
+    tab1.tap("#bankIban")
+    tab1.type("FR7630006000011234567890189")
+    time.sleep(1.2)
+    keys = kept(bridge, path)
+    fields = {v["value"]["f"]: v["value"]["v"] for k, v in keys.items() if k.startswith("bip.f.")}
+    assert fields.get("#trip") == "Beyrouth", f"D6 false positive dropped 'Voyage au Liban': {fields}"
+    assert fields.get("#over") == "150 euros", f"D6 false positive dropped 'Budget dépassé': {fields}"
+    assert "#bankIban" not in fields and "FR76" not in str(keys), f"IBAN leaked into store: {keys}"
+
+    # 2. Live remote update (!firstLoad) must NOT overwrite a field switched to password after load
+    # Keep value unchanged ("") so canon(read(f)) == canon(f.last) and !firstLoad reaches put(f, v) unless re-checked.
+    tab2.eval('document.getElementById("live").type = "password";')
+    tab1.tap("#live")
+    tab1.type("remote-overwrite")
+    time.sleep(1.2)
+    tab2.focus() if hasattr(tab2, "focus") else None
+    time.sleep(6.0)
+    assert tab2.eval("document.getElementById('live').value") == "", (
+        "D6 remote live update (!firstLoad) overwrote a field switched to password!"
+    )

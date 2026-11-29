@@ -290,6 +290,88 @@ fn d8_shared_fields_page_is_refused_when_it_builds_html_from_strings() {
     }
 }
 
+#[test]
+fn d8a_input_type_with_whitespace_or_non_fixed_is_text_and_refused() {
+    for (page, expected) in [
+        ("<input type=\" range \" id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input type=\"range \" id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input type=\" range\" id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input type=\"\trange\" id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input type=\" checkbox \" id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input type=\" radio \" id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input type=\"unknown\" id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input type=\"hidden\" id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input type=\"button\" id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input type=range/ id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input =type=\"range\" id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input disabled= type=\"range\" id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input type=\"range\" type=\"text\" id=\"note\"><div id=\"out\"></div><script>out.innerHTML = note.value;</script>", pages::TYPED_AS_HTML),
+        ("<input type=\" range \" id=\"u\"><a id=\"a\"></a><script>a.href = u.value;</script>", pages::TYPED_AS_LINK),
+    ] {
+        assert_eq!(
+            pages::draws_typed_html(page),
+            Some(expected),
+            "D8-A bypass: {page}"
+        );
+    }
+    // Exact ASCII case-insensitive range|checkbox|radio without whitespace remain allowed
+    for allowed in [
+        "<input type=\"RANGE\" id=\"b\" min=\"0\" max=\"10\"><div id=\"o\"></div><script>o.innerHTML = '<b>' + b.value + '</b>';</script>",
+        "<input type=CheckBox id=\"c\"><div id=\"o\"></div><script>o.innerHTML = c.checked ? '<b>Oui</b>' : '<b>Non</b>';</script>",
+        "<input type='Radio' name=\"r\" value=\"1\"><div id=\"o\"></div><script>o.innerHTML = '<b>1</b>';</script>",
+    ] {
+        assert_eq!(pages::draws_typed_html(allowed), None, "false positive on {allowed}");
+    }
+}
+
+#[test]
+fn d8b_comments_and_rawtext_cannot_hide_a_real_text_input() {
+    for page in [
+        "<!-- <input type=\"range\" a=\" --><input id=\"note\"><div id=\"out\"></div><!-- \"> --><script>out.innerHTML = note.value;</script>",
+        "<!--><input id=\"note\"><div id=\"out\"></div><!-- --><script>out.innerHTML = note.value;</script>",
+        "<!---><input id=\"note\"><div id=\"out\"></div><!-- --><script>out.innerHTML = note.value;</script>",
+        "<!-- comment --!><input id=\"note\"><div id=\"out\"></div><!-- --><script>out.innerHTML = note.value;</script>",
+        "<! <input type=\"range\" a=\"><input id=\"note\"><div id=\"out\"></div><!-- \"><script>out.innerHTML = note.value;</script>",
+        "<? <input type=\"range\" a=\"><input id=\"note\"><div id=\"out\"></div><!-- \"><script>out.innerHTML = note.value;</script>",
+        "<div title=\"<input type='range' a='\"><input id=\"note\"><div id=\"out\"></div><div title=\"'\"></div><script>out.innerHTML = note.value;</script>",
+        "<div title=\"<!--\"><input id=\"note\"><div id=\"out\"></div><div title=\"-->\"></div><script>out.innerHTML = note.value;</script>",
+        "<style>/* <input type=\"range\" a=\" */</style><input id=\"note\"><div id=\"out\"></div><style>/* \"> */</style><script>out.innerHTML = note.value;</script>",
+        "<style>/* <!-- */</style><input id=\"note\"><div id=\"out\"></div><style>/* --> */</style><script>out.innerHTML = note.value;</script>",
+        "<script>var s = '<input type=\"range\" a=\"';</script><input id=\"note\"><div id=\"out\"></div><script>var t = '\">'; out.innerHTML = note.value;</script>",
+        "<script><!-- <script> var a = \"</script><div title='\"; --></script><input id=\"note\"><div id=\"out\"></div><div title=\"'\"></div><script>out.innerHTML = note.value;</script>",
+        "<select><style><input id=\"note\"></select></style><div id=\"out\"></div><script>out.innerHTML = note.value;</script>",
+        "<svg><style><div><input id=\"note\"></div></style></svg><div id=\"out\"></div><script>out.innerHTML = note.value;</script>",
+        "<svg><style/></svg><input id=\"note\"><div id=\"out\"></div><style></style><script>out.innerHTML = note.value;</script>",
+        "<svg><![CDATA[ > <div a=\" ]]></svg><input id=\"note\"><div id=\"out\"></div><div b=\" \"></div><script>out.innerHTML = note.value;</script>",
+    ] {
+        assert_eq!(
+            pages::draws_typed_html(page),
+            Some(pages::TYPED_AS_HTML),
+            "D8-B bypass: {page}"
+        );
+    }
+    let benign = "<!-- TODO: maybe <input> later --><style>input { width: 100%; }</style><input type=\"range\" id=\"b\" min=\"0\" max=\"10\"><div id=\"o\"></div><script>o.innerHTML = '<b>' + b.value + '</b>';</script>";
+    assert_eq!(pages::draws_typed_html(benign), None, "false positive on benign comment/style");
+}
+
+#[test]
+fn d8c_unhooked_html_insertion_sinks_are_refused_whenever_store_js_is_injected() {
+    for page in [
+        "<input type=\"range\" id=\"r\"><script>document.write('<in'+'put id=\"note\">');</script>",
+        "<input type=\"range\" id=\"r\"><script>var d = document; d.writeln('<in'+'put id=\"note\">');</script>",
+        "<input type=\"range\" id=\"r\"><script>const { write } = document; write('<in'+'put id=\"note\">');</script>",
+        "<input type=\"range\" id=\"r\"><script>Document.parseHTMLUnsafe('<in'+'put id=\"note\">');</script>",
+        "<input type=\"range\" id=\"r\"><script>document.execCommand('insertHTML', false, '<in'+'put id=\"note\">');</script>",
+        "<input type=\"checkbox\" id=\"c\"><script>document.write('<in'+'put id=\"note\">');</script>",
+    ] {
+        assert_eq!(
+            pages::draws_typed_html(page),
+            Some(pages::TYPED_AS_HTML),
+            "D8-C unhooked HTML sink bypass: {page}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn d12_6_media_accepts_long_relayed_agent_query_param() {
     let dir = tempfile::tempdir().unwrap();

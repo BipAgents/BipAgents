@@ -224,3 +224,297 @@ test("D12.4 (JS): depth-16 localStorage value is sent unwrapped so bridge does n
   assert.equal(sent[0]["bip.merge"], undefined, "depth-16 value was wrapped to depth 17");
   assert.deepEqual(plain(sent[0]), deep);
 });
+
+// Minimal DOM harness so store.js's fields() IIFE executes in Node for D8-C and D6 regression tests.
+function makeFieldPage(door, { seed = undefined, initialElements = [] } = {}) {
+  const asked = [];
+  const docListeners = {};
+  const winListeners = {};
+  const observers = [];
+  const allEls = [];
+  const seedEl = seed === undefined ? null : { type: "application/json", textContent: JSON.stringify(seed) };
+
+  class Node {
+    cloneNode() { return new Element("DIV"); }
+  }
+  class Element extends Node {
+    constructor(tag, attrs = {}) {
+      super();
+      this.nodeType = 1;
+      this.tagName = tag.toUpperCase();
+      this._attrs = {};
+      this.id = attrs.id || "";
+      this.name = attrs.name || "";
+      this.disabled = !!attrs.disabled;
+      this.readOnly = !!attrs.readOnly;
+      this.checked = !!attrs.checked;
+      this.defaultChecked = !!attrs.checked;
+      this.defaultValue = attrs.value !== undefined ? String(attrs.value) : "";
+      this.value = this.defaultValue;
+      this.labels = attrs.label ? [{ textContent: attrs.label }] : [];
+      this.isContentEditable = !!attrs.contenteditable;
+      this.parentElement = null;
+      this.parentNode = null;
+      this.firstElementChild = null;
+      this.events = [];
+      for (const [k, v] of Object.entries(attrs)) {
+        if (!["disabled", "readOnly", "checked", "value", "label", "contenteditable"].includes(k)) {
+          this._attrs[k.toLowerCase()] = String(v);
+        }
+      }
+    }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k.toLowerCase()) ? this._attrs[k.toLowerCase()] : null; }
+    setAttribute(k, v) { this._attrs[k.toLowerCase()] = String(v); }
+    setAttributeNS(_ns, k, v) { this._attrs[k.toLowerCase()] = String(v); }
+    removeAttribute(k) { delete this._attrs[k.toLowerCase()]; }
+    setAttributeNode(a) { this._attrs[String(a.name).toLowerCase()] = String(a.value || ""); }
+    removeAttributeNode(a) { delete this._attrs[String(a.name).toLowerCase()]; }
+    matches(sel) {
+      return sel.split(",").some((s) => {
+        s = s.trim();
+        if (s === "[contenteditable]") return this.isContentEditable;
+        return this.tagName === s.toUpperCase();
+      });
+    }
+    querySelectorAll() { return []; }
+    contains(other) { return other === this; }
+    dispatchEvent(ev) { this.events.push(ev.type); return true; }
+  }
+  class HTMLInputElement extends Element {
+    constructor(attrs = {}) {
+      super("INPUT", attrs);
+      this._type = attrs.type || "text";
+      if (this._type === "range" && attrs.value === undefined) this.value = "5";
+    }
+    get type() { return this._type; }
+    set type(v) { this._type = String(v); this._attrs.type = String(v); }
+  }
+  class Document extends Node {
+    createElement(tag) { return tag.toLowerCase() === "input" ? new HTMLInputElement() : new Element(tag); }
+    createElementNS(_ns, tag) { return this.createElement(tag); }
+    importNode(n) { return n; }
+    write() {}
+    writeln() {}
+  }
+  Document.parseHTMLUnsafe = () => new Element("DIV");
+
+  class MutationObserver {
+    constructor(cb) { this.cb = cb; this.records = []; this.active = false; observers.push(this); }
+    observe() { this.active = true; }
+    takeRecords() { const r = this.records; this.records = []; return r; }
+    disconnect() { this.active = false; }
+  }
+
+  const body = {
+    nodeType: 1,
+    firstElementChild: true,
+    appendChild() {},
+    matches: () => false,
+    querySelectorAll: () => allEls.slice(),
+  };
+  const doc = Object.assign(new Document(), {
+    documentElement: { lang: "fr", querySelectorAll: () => allEls.slice() },
+    body,
+    activeElement: null,
+    visibilityState: "visible",
+    readyState: "loading",
+    getElementById: (id) => (id === "bip-store-seed" ? seedEl : allEls.find((e) => e.id === id) || null),
+    querySelectorAll: (sel) => sel === "input[type=radio]" ? allEls.filter((e) => e.tagName === "INPUT" && e.type === "radio") : allEls.slice(),
+    addEventListener: (t, fn) => { (docListeners[t] = docListeners[t] || []).push(fn); },
+  });
+  const window = {
+    Bip: {},
+    Element, HTMLInputElement, Document, Node,
+    addEventListener: (t, fn) => { (winListeners[t] = winListeners[t] || []).push(fn); },
+    removeEventListener() {},
+    dispatchEvent() { return true; },
+    location: { href: "about:blank" },
+  };
+  let now = 1_000_000;
+  let timers = [];
+  let tid = 1;
+  const context = {
+    window, document: doc, Element, HTMLInputElement, Document, Node, MutationObserver, WeakSet,
+    navigator: { userAgent: "iPhone", language: "fr", userActivation: { hasBeenActive: true, isActive: true } },
+    crypto: globalThis.crypto, Date, JSON, Promise, Object, Math, String, Array, Uint8Array, Number,
+    Event: class { constructor(t) { this.type = t; } },
+    encodeURIComponent, decodeURIComponent, Proxy, Reflect,
+    setTimeout: (fn, ms) => { const id = tid++; timers.push({ id, at: now + (ms || 0), fn }); return id; },
+    clearTimeout: (id) => { timers = timers.filter((t) => t.id !== id); },
+    setInterval: () => 0,
+    clearInterval() {},
+    fetch: (url) => {
+      const op = JSON.parse(decodeURIComponent(String(url).split("?op=")[1]));
+      asked.push(op);
+      return Promise.resolve(door(op)).then((a) => ({ status: a.status, text: () => Promise.resolve(JSON.stringify(a.body || {})) }));
+    },
+  };
+  vm.createContext(context);
+  vm.runInContext(STORE_JS, context);
+
+  const flush = async () => { for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r)); };
+  const runTimers = async (ms = 1000) => {
+    now += ms;
+    const due = timers.filter((t) => t.at <= now);
+    timers = timers.filter((t) => t.at > now);
+    for (const t of due) t.fn();
+    await flush();
+  };
+  const parseEl = (spec) => {
+    const el = (spec.tag || "input").toLowerCase() === "input" ? new HTMLInputElement(spec) : new Element(spec.tag, spec);
+    allEls.push(el);
+    observers.forEach((o) => { if (o.active) o.cb([{ addedNodes: [el] }]); });
+    return el;
+  };
+  const els = initialElements.map(parseEl);
+  const finishLoad = () => {
+    doc.readyState = "complete";
+    (docListeners.DOMContentLoaded || []).forEach((fn) => fn({ type: "DOMContentLoaded" }));
+  };
+  const fireField = async (el, type = "change") => {
+    (docListeners[type] || []).forEach((fn) => fn({ type, target: el, isTrusted: true }));
+    await runTimers(600);
+  };
+  const hashOf = (text) => {
+    let h1 = 0x811c9dc5, h2 = 0x01000193;
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+      h2 = Math.imul(h2 + c, 2246822519) >>> 0;
+    }
+    return h1.toString(36) + h2.toString(36);
+  };
+  return { context, doc, els, parseEl, finishLoad, fireField, runTimers, flush, asked, hashOf, writes: () => asked.filter((o) => o.op !== "get") };
+}
+
+test("D8-C (JS): range input uses dedicated range kind and never persists or restores free text if mutated to text", async () => {
+  const saved = {};
+  const door = (op) => {
+    if (op.op === "get") return { status: 200, body: { rev: 1, keys: saved, acts: [], refused: [], write: true } };
+    if (op.op === "set") saved[op.key] = { value: op.value };
+    return { status: 200, body: { rev: 2, key: op.key, entry: saved[op.key] || null, acts: [op.a] } };
+  };
+  const p = makeFieldPage(door, {
+    seed: { rev: 1, keys: {}, acts: [], write: true },
+    initialElements: [
+      { id: "r1", type: "range", value: "3" },
+      { type: "range", value: "4", label: "Curseur" }, // anonymous range (queued in later)
+      { id: "ok", type: "range", value: "3" },
+    ],
+  });
+  const [r1, anon, ok] = p.els;
+  // Mutate anonymous range BEFORE DOMContentLoaded, and id'd range AFTER DOMContentLoaded
+  anon.type = "text";
+  p.finishLoad();
+  r1.type = "text";
+
+  r1.value = "<img src=x onerror=alert(1)>";
+  await p.fireField(r1, "change");
+  anon.value = "<img src=x onerror=alert(2)>";
+  await p.fireField(anon, "change");
+  ok.value = "8";
+  await p.fireField(ok, "change");
+
+  assert.equal(JSON.stringify(saved).includes("<img"), false, `mutated range saved free text: ${JSON.stringify(saved)}`);
+  assert.equal(saved["bip.f." + p.hashOf("#ok")]?.value?.v, "8", "legitimate range still saves numeric value");
+
+  // Poisoned non-numeric value in seed must NEVER be restored into a range input
+  const poisonedKey = "bip.f." + p.hashOf("#ok");
+  const p2 = makeFieldPage(door, {
+    seed: { rev: 1, keys: { [poisonedKey]: { value: { f: "#ok", v: "<img src=x onerror=alert(3)>" } } }, acts: [], write: true },
+    initialElements: [{ id: "ok", type: "range", value: "3" }],
+  });
+  p2.finishLoad();
+  assert.equal(p2.els[0].value, "3", `poisoned non-numeric value restored into range: ${p2.els[0].value}`);
+});
+
+test("D6 (JS): SENSITIVE uses Unicode word boundaries (Liban/dépassé allowed, bounded/camelCase sensitive blocked)", async () => {
+  const saved = {};
+  const door = (op) => {
+    if (op.op === "get") return { status: 200, body: { rev: 1, keys: saved, acts: [], refused: [], write: true } };
+    if (op.op === "set") saved[op.key] = { value: op.value };
+    return { status: 200, body: { rev: 2, key: op.key, entry: saved[op.key] || null, acts: [op.a] } };
+  };
+  const shouldKeep = [
+    { id: "trip", type: "text", placeholder: "Voyage au Liban" },
+    { id: "over", type: "text", placeholder: "Budget dépassé" },
+    { id: "past", type: "text", placeholder: "Temps passé" },
+    { id: "doc", type: "text", placeholder: "Passeport" },
+    { id: "tree", type: "text", placeholder: "Sapin de Noël" },
+  ];
+  const shouldDrop = [
+    { id: "ibanField", type: "text", placeholder: "IBAN" },
+    { id: "bankIban", type: "text", placeholder: "Compte" },
+    { id: "userIBAN", type: "text", placeholder: "Compte" },
+    { id: "pinCode", type: "text", placeholder: "Code" },
+    { id: "userPass", type: "text", placeholder: "Accès" },
+    { id: "f1", type: "text", placeholder: "Mot de passe" },
+    { id: "mot-de-passe", type: "text", placeholder: "Champ" },
+    { id: "OTPCode", type: "text", placeholder: "Code" },
+    { id: "cardCvv", type: "text", placeholder: "3 chiffres" },
+    { id: "cc", type: "text", autocomplete: "cc-number" },
+    { id: "secretKey", type: "text", placeholder: "Clé" },
+    { id: "apiToken", type: "text", placeholder: "Clé" },
+  ];
+  const p = makeFieldPage(door, {
+    seed: { rev: 1, keys: {}, acts: [], write: true },
+    initialElements: [...shouldKeep, ...shouldDrop],
+  });
+  p.finishLoad();
+  for (const el of p.els) {
+    el.value = "val-" + el.id;
+    await p.fireField(el, "change");
+  }
+  for (const spec of shouldKeep) {
+    const key = "bip.f." + p.hashOf("#" + spec.id);
+    assert.equal(saved[key]?.value?.v, "val-" + spec.id, `false positive dropped normal field ${spec.id} (${spec.placeholder})`);
+  }
+  for (const spec of shouldDrop) {
+    const key = "bip.f." + p.hashOf("#" + spec.id);
+    assert.equal(saved[key], undefined, `sensitive field ${spec.id} was saved to store`);
+  }
+});
+
+test("D6 (JS): remote live update (!firstLoad) re-checks kindOf, disabled and readOnly before writing", async () => {
+  let rev = 1;
+  let serverKeys = {};
+  const door = (op) => {
+    if (op.op === "get") {
+      if (op.since === rev) return { status: 200, body: { rev, same: true, write: true } };
+      return { status: 200, body: { rev, keys: JSON.parse(JSON.stringify(serverKeys)), acts: [], refused: [], write: true } };
+    }
+    return { status: 200, body: { rev, key: op.key, entry: null, acts: [op.a] } };
+  };
+  const p = makeFieldPage(door, {
+    seed: { rev: 1, keys: {}, acts: [], write: true },
+    initialElements: [
+      { id: "pw", type: "text", value: "" },
+      { id: "dis", type: "text", value: "" },
+      { id: "ro", type: "text", value: "" },
+      { id: "rng", type: "range", value: "3" },
+    ],
+  });
+  p.finishLoad();
+  await p.flush();
+  const [pw, dis, ro, rng] = p.els;
+  // Mutate fields after initial load while keeping value == f.last so the only guard is !firstLoad kindOf/ok re-check
+  pw.type = "password";
+  dis.disabled = true;
+  ro.readOnly = true;
+  rng.type = "text";
+
+  // Remote update arrives (!firstLoad) via poll on visibilitychange
+  rev = 2;
+  serverKeys = {
+    ["bip.f." + p.hashOf("#pw")]: { value: { f: "#pw", v: "remote-pw" } },
+    ["bip.f." + p.hashOf("#dis")]: { value: { f: "#dis", v: "remote-dis" } },
+    ["bip.f." + p.hashOf("#ro")]: { value: { f: "#ro", v: "remote-ro" } },
+    ["bip.f." + p.hashOf("#rng")]: { value: { f: "#rng", v: "<img src=x>" } },
+  };
+  await p.fireField(pw, "visibilitychange");
+  await p.flush();
+  assert.equal(pw.value, "", "remote update overwrote field switched to password");
+  assert.equal(dis.value, "", "remote update overwrote disabled field");
+  assert.equal(ro.value, "", "remote update overwrote readOnly field");
+  assert.equal(rng.value, "3", "remote update overwrote range field switched to text");
+});
