@@ -88,14 +88,29 @@ pub fn kit_js() -> &'static str {
     crate::assets::text(&crate::assets::STATIC, "pagekit/kit.js").unwrap_or("")
 }
 
-/// The kit's store (`Bip.store`, page_store.rs): put inline after the kit only in a page that uses it, as Chart.js.
+/// The kit's store (`Bip.store`, window.localStorage, the fields kept by themselves: page_store.rs), put inline after
+/// the kit in a page that may keep something, as Chart.js: without its comment lines and indentation (a third of it).
 pub fn store_js() -> &'static str {
-    crate::assets::text(&crate::assets::STATIC, "pagekit/store.js").unwrap_or("")
+    static COMPACT: LazyLock<String> = LazyLock::new(|| {
+        let source = crate::assets::text(&crate::assets::STATIC, "pagekit/store.js").unwrap_or("");
+        source
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    COMPACT.as_str()
 }
 
-/// A page that may keep what is typed in it: any page that uses the kit at all (`Bip.store`, `const {store} = Bip`,
-/// `Bip?.store`, an alias of `window.Bip`: review of 15/11). Its store's kit starts nothing until it is used.
-static USES_STORE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bBip\b").expect("valid regex"));
+/// A page that may keep something (1.2, 29/11: what a page keeps is kept by default): one that uses the kit at all
+/// (`Bip.store`, `const {store} = Bip`, `Bip?.store`, an alias of `window.Bip`: review of 15/11), the browser's
+/// storage (the kit's store stands for it) or has fields (kept by themselves). Its store's kit starts nothing until
+/// something is read, written or typed.
+static USES_STORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bBip\b|\b(?:local|session)Storage\b|<(?:input|textarea|select)\b|\bcontenteditable\b")
+        .expect("valid regex")
+});
 
 pub fn uses_store(source: &str) -> bool {
     USES_STORE.is_match(source)
@@ -104,9 +119,15 @@ pub fn uses_store(source: &str) -> bool {
 /// A page that keeps what people type (its store) and builds HTML from strings: what a friend types there would run
 /// as a script in everyone's page, writing under their names (second review of 15/11). Refused whatever the model:
 /// such a page draws typed text as text (Bip.rows, Bip.set, textContent, createElement).
+/// (Since 1.2, 29/11, a page's localStorage is its store too: kept, and seen by everyone who sees the page.)
 static REMEMBERS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\bBip\s*(?:\?\.|\.|\[\s*["'`])\s*store\b|\.\s*store\s*(?:\?\.|\.)\s*(?:get|set|del|list|keys|add|items|edit|drop|onChange|ready)\b|\{\s*store\b[^}]*\}\s*=\s*(?:window\s*\.\s*)?Bip\b"#)
+    Regex::new(r#"\bBip\s*(?:\?\.|\.|\[\s*["'`])\s*store\b|\.\s*store\s*(?:\?\.|\.)\s*(?:get|set|del|list|keys|add|items|edit|drop|onChange|ready)\b|\{\s*store\b[^}]*\}\s*=\s*(?:window\s*\.\s*)?Bip\b|\blocalStorage\b"#)
         .expect("valid regex")
+});
+/// An element emptied (`list.innerHTML = '';`, the usual first line of a model's drawing with createElement): no
+/// HTML from anything, not a sink. Only a whole statement with nothing after the empty string.
+static EMPTIED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\.\s*innerHTML\s*=\s*(?:""|''|``)\s*(?:;|\}|\))"#).expect("valid regex")
 });
 static HTML_SINK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b|(?:\.\s*|\[\s*['\x22`])write(?:ln)?\b|\{[^}]*\bwrite(?:ln)?\b[^}]*\}\s*=|\bcreateContextualFragment\b|\bsrcdoc\b|\bDOMParser\b|\bsetHTMLUnsafe\b|\bparseHTMLUnsafe\b")
@@ -121,12 +142,12 @@ static LINK_SINK: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
-pub const TYPED_AS_LINK: &str = "No page: it keeps what people type (Bip.store) and makes links or goes to addresses \
+pub const TYPED_AS_LINK: &str = "No page: it keeps what people type (localStorage, Bip.store) and makes links or goes to addresses \
 from strings (a.href =, setAttribute('href', …), location =…): a friend's « javascript:… » would run when someone taps \
 it. Show an address that was typed as TEXT (el.textContent = text, Bip.rows); write a link only with its address in the \
 page's HTML itself (<a href=\"https://…\">); then call create_page again.";
 
-pub const TYPED_AS_HTML: &str = "No page: it keeps what people type (Bip.store) and builds HTML from strings (innerHTML, \
+pub const TYPED_AS_HTML: &str = "No page: it keeps what people type (localStorage, Bip.store) and builds HTML from strings (innerHTML, \
 outerHTML, insertAdjacentHTML, document.write…): what a friend types would run as a script in everyone's page. Draw \
 what was typed as TEXT: Bip.rows(el, items, r => [cells…]) for lines, Bip.set(el, text) or el.textContent = text for one \
 value, document.createElement for the structure; then call create_page again.";
@@ -136,7 +157,7 @@ pub fn draws_typed_html(source: &str) -> Option<&'static str> {
     if !(USES_STORE.is_match(source) && REMEMBERS.is_match(source)) {
         return None;
     }
-    if HTML_SINK.is_match(source) {
+    if HTML_SINK.is_match(&EMPTIED.replace_all(source, ";")) {
         Some(TYPED_AS_HTML)
     } else {
         LINK_SINK.is_match(source).then_some(TYPED_AS_LINK)
@@ -157,6 +178,28 @@ pub fn kit_with(tint: Option<&str>, store: bool) -> String {
         kit_css().replace("</style", "<\\/style"),
         script.replace("__BIP_TINT__", tint).replace("</script", "<\\/script")
     )
+}
+
+/// The id of the store's snapshot in a page (store.js reads it before the page's scripts run).
+pub const SEED_ID: &str = "bip-store-seed";
+
+/// The page as served (`kept`: its HTML as kept), with its store as it stands (`view`: page_store.rs `view`) put in
+/// it before the kit (1.2, 29/11): a read when the page opens answers at once (`localStorage.getItem`, Bip.store.get).
+/// JSON in a `<script type="application/json">` (never run), every `<`, `>` and `&` as `\u…`: what people typed can't
+/// close it. A page without the kit (made before it, or not one of ours) is served as it is.
+pub fn seeded(kept: &str, view: &Value) -> String {
+    let Some(at) = kept.find("<style id=\"bip-kit\">") else { return kept.to_string() };
+    if !kept[at..].contains("window.Bip.store = store") {
+        return kept.to_string();
+    }
+    let json = serde_json::to_string(view)
+        .unwrap_or_else(|_| "{}".into())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    format!("{}<script type=\"application/json\" id=\"{SEED_ID}\">{json}</script>{}", &kept[..at], &kept[at..])
 }
 
 pub fn root(config: &Config) -> PathBuf {

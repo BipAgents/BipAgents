@@ -854,6 +854,74 @@ mod tests {
 
 // -- files -----------------------------------------------------------------------------------------
 
+/// A body made here (a page with its store put in it, page_store.rs `served`) answered as [`file_response`] answers a
+/// file: an ETag of its content, and `modified` (seconds: the latest of what it is made of) as its Last-Modified; the
+/// apps ask again with them, a 304 when nothing changed (If-None-Match first). No ranges.
+pub fn content_response(
+    body: String,
+    modified: f64,
+    media_type: &str,
+    filename: Option<&str>,
+    extra: &[(&str, String)],
+    request_headers: &HeaderMap,
+) -> Response {
+    use sha2::{Digest, Sha256};
+    let etag = format!("\"{}\"", &hex::encode(Sha256::digest(body.as_bytes()))[..32]);
+    let last_modified = httpdate(modified as i64);
+    let unchanged = match request_headers.get("if-none-match").and_then(|v| v.to_str().ok()) {
+        Some(tags) => tags.split(',').any(|t| {
+            let t = t.trim();
+            t == "*" || t.trim_start_matches("W/") == etag
+        }),
+        None => request_headers
+            .get("if-modified-since")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|since| since.trim() == last_modified),
+    };
+    let length = body.len();
+    let mut response =
+        if unchanged { Response::new(axum::body::Body::empty()) } else { Response::new(axum::body::Body::from(body)) };
+    if unchanged {
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+    }
+    let h = response.headers_mut();
+    for (name, value) in extra {
+        if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(name.as_bytes()), HeaderValue::from_str(value)) {
+            h.insert(n, v);
+        }
+    }
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        h.insert("etag", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&last_modified) {
+        h.insert("last-modified", v);
+    }
+    if unchanged {
+        return response;
+    }
+    let content_type = if media_type.starts_with("text/") && !media_type.contains("charset") {
+        format!("{media_type}; charset=utf-8")
+    } else {
+        media_type.to_string()
+    };
+    if let Ok(v) = HeaderValue::from_str(&content_type) {
+        h.insert("content-type", v);
+    }
+    if let Some(name) = filename {
+        let quoted = percent_encoding::utf8_percent_encode(name, QUOTE_SET).to_string();
+        let disposition = if quoted != name {
+            format!("attachment; filename*=utf-8''{quoted}")
+        } else {
+            format!("attachment; filename=\"{name}\"")
+        };
+        if let Ok(v) = HeaderValue::from_str(&disposition) {
+            h.insert("content-disposition", v);
+        }
+    }
+    h.insert("content-length", HeaderValue::from(length));
+    response
+}
+
 /// Starlette's `FileResponse(path, media_type=…, filename=…, headers=…)`: content-length, last-modified, its
 /// etag (`md5("<st_mtime>-<st_size>")`), `content-disposition: attachment` when a filename is given, and single
 /// byte ranges (`Range: bytes=a-b` → 206). The file is read when the response is made.

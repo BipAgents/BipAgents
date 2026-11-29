@@ -1005,6 +1005,15 @@ pub async fn media_file(state: &AppState, path: &str, agent: Option<String>, hea
         extra.push(("content-security-policy", "sandbox; default-src 'none'".into()));
     }
     let media_type = crate::media::content_type(&host);
+    // one of this bridge's pages: with its store as it stands (page_store.rs `served`: a read when it opens answers at
+    // once, before its first read through the door)
+    let (c, p, h) = (config.clone(), path.clone(), host.clone());
+    let seeded = tokio::task::spawn_blocking(move || crate::page_store::served(&c, &p, &h))
+        .await
+        .map_err(anyhow::Error::from)?;
+    if let Some((page, modified)) = seeded {
+        return Ok(web::content_response(page, modified, &media_type, Some(&py::basename(&host)), &extra, headers));
+    }
     Ok(web::file_response(&host, &media_type, Some(&py::basename(&host)), &extra, headers).await)
 }
 

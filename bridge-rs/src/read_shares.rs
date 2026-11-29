@@ -325,8 +325,10 @@ fn media_item(config: &Config, agent: &str, path: &str, writable: bool) -> Optio
         // `bipmap:`: every kept page carries the kit, which names it (J57, 15/11: every shared page was a « map »)
         let map = html.contains("class=\"map-data\"");
         let mut item = json!({"id": id, "kind": "page", "title": title, "html": html, "map": map});
-        // what people typed in it, seen by everyone who sees it (and written back by the friends, as their votes)
+        // what people typed in it, seen by everyone who sees it (and written back by the friends, as their votes); in
+        // its HTML too, for a read when it opens (pages.rs `seeded`)
         if let Some((store, write)) = crate::page_store::for_friends(config, agent, page, writable) {
+            item["html"] = json!(crate::pages::seeded(&html, &store));
             item["store"] = store;
             item["store_write"] = json!(write);
         }

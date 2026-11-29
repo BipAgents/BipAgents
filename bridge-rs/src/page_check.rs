@@ -67,9 +67,11 @@ pub struct Found {
     /// Markup shown as words (« <div class= » on screen: HTML put in with textContent).
     #[serde(default)]
     pub markup: Vec<String>,
-    /// The store's writes refused because the page made them when it opened.
+    /// What the page wrote and could not keep (store.js `refusals`: `too_big`, `too_many_keys`, `store_full`…): its
+    /// localStorage or Bip.store past a limit (since 1.2, a write made when the page opens waits for the person's
+    /// first touch: no longer refused).
     #[serde(default)]
-    pub unsaved: u32,
+    pub refused: Vec<String>,
 }
 
 /// How Chromium is started.
@@ -464,15 +466,23 @@ pub fn problems(found: &[Found]) -> Vec<String> {
         for item in &f.markup {
             add("HTML shown as words", item);
         }
-        if f.unsaved > 0 {
-            add(
-                "Bip.store writes refused",
-                "made when the page opened, never saved: starting data goes in a JS constant",
-            );
+        for code in f.refused.iter().take(3) {
+            add("page data not kept", unkept(code));
         }
     }
     lines.truncate(8);
     lines
+}
+
+/// What a refusal of the store means, for the agent (page_store.rs limits).
+fn unkept(code: &str) -> &'static str {
+    match code {
+        "too_big" => "a value over 32 KB (localStorage or Bip.store): not saved",
+        "too_many_keys" => "more than 200 keys (localStorage or Bip.store): not saved",
+        "store_full" => "more than 256 KB in all (localStorage or Bip.store): not saved",
+        "too_many_items" => "a list over 500 lines (Bip.store): not saved",
+        _ => "a write refused (localStorage or Bip.store): not saved",
+    }
 }
 
 static ASKED: LazyLock<Mutex<HashMap<String, f64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -530,8 +540,8 @@ fn fixes(lines: &[String]) -> String {
     if has("HTML shown as words") {
         out.push("Bip.set writes text only: make elements yourself (innerHTML only with your own markup, Bip.esc on what people typed) or use Bip.rows");
     }
-    if has("Bip.store writes refused") {
-        out.push("keep the starting data in a JS constant and draw it with the stored lines");
+    if has("page data not kept") {
+        out.push("keep less in the page: each saved value under 32 KB, its data in a few keys");
     }
     if has("script error") {
         out.push("fix the script error");
@@ -694,9 +704,29 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
         let all = problems(&found).join("\n");
         eprintln!("{all}");
         assert!(all.contains("HTML shown as words at 390 px: <p>"), "{all}");
-        assert!(all.contains("Bip.store writes refused"), "{all}");
+        // (since 1.2, 29/11: the starting line written on open waits for the person's first touch, kept then)
+        assert!(!all.contains("page data not kept"), "{all}");
         assert!(all.contains("script error") && all.contains("nope"), "{all}");
         assert!(all.contains("a number broken over two lines"), "{all}");
+    }
+
+    /// 1.2 (29/11): a page that keeps more than the store takes (a value over 32 KB in its localStorage, written when it
+    /// opens or by its first button) is told in the same turn; its data written on open, of the right size, is not.
+    #[test]
+    fn a_real_browser_tells_what_the_page_could_not_keep() {
+        let Some(config) = real_config() else { return };
+        let _one = fresh();
+        let too_much = "<html lang=\"fr\"><h1>Notes</h1><p id=\"n\"></p><button onclick=\"localStorage.setItem('all', 'x'.repeat(40000))\">Tout garder</button><script>if(!localStorage.getItem('start'))localStorage.setItem('start',JSON.stringify([1,2,3]));document.getElementById('n').textContent=localStorage.getItem('start')</script>";
+        let (locked, _) = crate::pages::lock_with(too_much, "Notes", Some("home"));
+        let found = check(&config, &locked).expect("checked");
+        let all = problems(&found).join("\n");
+        eprintln!("{all}");
+        assert!(all.contains("page data not kept") && all.contains("over 32 KB"), "{all}");
+        assert!(note("a", "notes", Some(&found), 0.0).contains("each saved value under 32 KB"));
+        let right = too_much.replace("40000", "40");
+        let (locked, _) = crate::pages::lock_with(&right, "Notes", Some("home"));
+        let all = problems(&check(&config, &locked).expect("checked")).join("\n");
+        assert!(!all.contains("page data not kept") && !all.contains("script error"), "{all}");
     }
 
     /// The bench of correction 1 (20/11): told only to « let text wrap », Spark's Tricount drew HTML with Bip.set
@@ -705,9 +735,10 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
     fn the_request_says_what_to_do_for_each_kind_of_problem() {
         let mut phone = found(390);
         phone.markup = vec!["<div> « <label class='toggle'> »".into()];
-        phone.unsaved = 2;
+        phone.refused = vec!["store_full".into()];
         let n = note("tricount", "durbuy", Some(&[phone]), 0.0);
-        assert!(n.contains("Bip.set writes text only") && n.contains("JS constant"), "{n}");
+        assert!(n.contains("Bip.set writes text only") && n.contains("each saved value under 32 KB"), "{n}");
+        assert!(n.contains("page data not kept at 390 px: more than 256 KB in all"), "{n}");
         assert!(!n.contains("let text wrap"), "no layout problem here: {n}");
     }
 
@@ -866,7 +897,7 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
         let found = check(&config, &locked).expect("checked");
         let all = problems(&found).join("\n");
         eprintln!("{all}");
-        assert!(!all.contains("Bip.store writes refused"), "a right page asked to be rewritten: {all}");
+        assert!(!all.contains("page data not kept"), "a right page asked to be rewritten: {all}");
     }
 
     /// Review 2: what the first button may do in the checked copy — a dialog, a print, a navigation — never keeps the

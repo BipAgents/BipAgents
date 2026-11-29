@@ -1,29 +1,129 @@
-/* BipAgents page kit, its store (pages.rs puts it inline right after kit.js, only in a page that uses Bip.store):
-   what is typed in the page, kept by the bridge beside it (bridge page_store.rs). */
+/* BipAgents page kit, its store (pages.rs puts it inline right after kit.js in a page that may keep something: one
+   that uses Bip, localStorage or has fields): what the page keeps, kept by the bridge beside it (page_store.rs). */
 (function () {
   "use strict";
   if (!window.Bip || window.Bip.store) return;
   var doc = document, root = doc.documentElement;
   var lang = function () { return root.lang || navigator.language || "en"; };
   var ANDROID = /Android/i.test(navigator.userAgent || "");
-  // -- Pages that remember (bridge page_store.rs, 15/11) -----------------------------------------------------------
-  // Bip.store: what is typed in the page, kept by the bridge beside it and seen by everyone who sees the page. Its
-  // one door is answered by the app itself (`bipstore:` on the iPhone, `https://bipstore.invalid` on Android): the
-  // app adds which page it shows, the page never names one. A write shows at once (the page's own copy on top of
-  // what the bridge has), goes in order with an id of its own, and is sent again until the bridge lists that id
-  // (`acts`: never counted twice); the page asks for news every few seconds while it is on screen. Outside the apps
-  // (an export, a browser) there is no door: the page works in memory and says so at the first write.
+  var own = function (o, k) { return o != null && Object.prototype.hasOwnProperty.call(o, k); };
+  var isObj = function (v) { return v !== null && typeof v === "object" && !Array.isArray(v); };
+
+  // -- Merging a whole value with what others wrote meanwhile (page_store.rs `merge3`, the same rules; the shared
+  // cases: tests_kit/merge-vectors.json) ----------------------------------------------------------------------------
+  // base: what the page last read or wrote of a key; mine: what it writes now; theirs: what the bridge has. Each
+  // side's changes are kept: an object key by key, lines by their id (else as values), a whole number by its step (a
+  // counter, a score: both taps count), anything else the page's. `undefined`: no such key.
+  function canon(v) {
+    if (v === undefined) return "~";
+    if (v === null || typeof v !== "object") return JSON.stringify(v);
+    if (Array.isArray(v)) return "[" + v.map(canon).join(",") + "]";
+    return "{" + Object.keys(v).sort().map(function (k) { return JSON.stringify(k) + ":" + canon(v[k]); }).join(",") + "}";
+  }
+  var ID_FIELDS = ["id", "uuid", "key", "_id"];
+  function idField(lists) {
+    for (var c = 0; c < ID_FIELDS.length; c++) {
+      var f = ID_FIELDS[c], fit = true, any = false;
+      for (var l = 0; l < lists.length && fit; l++) {
+        var ids = {};
+        for (var i = 0; i < lists[l].length; i++) {
+          var x = lists[l][i], t = isObj(x) ? typeof x[f] : "";
+          if ((t !== "string" && t !== "number") || own(ids, String(x[f]))) { fit = false; break; }
+          ids[String(x[f])] = 1;
+          any = true;
+        }
+      }
+      if (fit && any) return f;
+    }
+    return null;
+  }
+  function mergeLists(base, mine, theirs) {
+    var f = idField([base, mine, theirs]), out = [], insert = [], keyOf;
+    if (f) {
+      keyOf = function (x) { return String(x[f]); };
+      var index = function (list) { var m = {}; list.forEach(function (x) { m[keyOf(x)] = x; }); return m; };
+      var B = index(base), M = index(mine), T = index(theirs);
+      theirs.forEach(function (t) {
+        var k = keyOf(t);
+        if (own(B, k) && !own(M, k)) return;   // the page took it away
+        out.push(own(M, k) ? merge3(own(B, k) ? B[k] : undefined, M[k], t) : t);
+      });
+      // the page's new ones (not one another took away that the page left as it was)
+      insert = mine.map(function (m) { var k = keyOf(m); return !own(T, k) && !(own(B, k) && canon(B[k]) === canon(m)); });
+    } else {
+      keyOf = canon;
+      var count = function (list) { var c = {}; list.forEach(function (x) { var k = canon(x); c[k] = (c[k] || 0) + 1; }); return c; };
+      var Bc = count(base), Mc = count(mine), gone = {}, k;
+      for (k in Bc) if (Bc[k] > (Mc[k] || 0)) gone[k] = Bc[k] - (Mc[k] || 0);
+      theirs.forEach(function (t) { var c = canon(t); if (gone[c] > 0) { gone[c]--; return; } out.push(t); });
+      var Oc = count(out), need = {};
+      for (k in Mc) need[k] = Math.max(0, Math.min(Mc[k] - (Bc[k] || 0), Mc[k] - (Oc[k] || 0)));
+      insert = mine.map(function (x) { var c = canon(x); if (need[c] > 0) { need[c]--; return true; } return false; });
+    }
+    // each new one after the one before it in the page's list (else first): a line pushed stays last, one put on top
+    // stays on top
+    var have = {}, after = { "": [] }, last = "";
+    out.forEach(function (o) { have["k" + keyOf(o)] = 1; });
+    mine.forEach(function (m, i) {
+      if (insert[i]) { (after[last] = after[last] || []).push(m); return; }
+      if (own(have, "k" + keyOf(m))) last = "k" + keyOf(m);
+    });
+    var result = after[""].slice(), done = {};
+    out.forEach(function (o) {
+      result.push(o);
+      var k = "k" + keyOf(o);
+      if (own(after, k) && !done[k]) { done[k] = 1; result.push.apply(result, after[k]); }
+    });
+    return result;
+  }
+  function merge3(base, mine, theirs) {
+    var b = canon(base);
+    if (canon(mine) === b) return theirs;
+    if (canon(theirs) === b) return mine;
+    if (isObj(mine) && isObj(theirs) && (base === undefined || isObj(base))) {
+      var from = isObj(base) ? base : {}, out = {};
+      Object.keys(theirs).concat(Object.keys(mine).filter(function (k) { return !own(theirs, k); })).forEach(function (k) {
+        var r = merge3(own(from, k) ? from[k] : undefined, own(mine, k) ? mine[k] : undefined, own(theirs, k) ? theirs[k] : undefined);
+        if (r !== undefined) out[k] = r;
+      });
+      return out;
+    }
+    if (Array.isArray(mine) && Array.isArray(theirs) && (base === undefined || Array.isArray(base))) {
+      return mergeLists(Array.isArray(base) ? base : [], mine, theirs);
+    }
+    var whole = function (n) { return typeof n === "number" && Math.floor(n) === n && Math.abs(n) < 1e15; };
+    if (whole(base) && whole(mine) && whole(theirs)) return theirs + (mine - base);
+    return mine;
+  }
+
+  // -- Pages that remember (bridge page_store.rs, 15/11), by default (1.2, 29/11) -----------------------------------
+  // Bip.store: what the page keeps, kept by the bridge beside it and seen by everyone who sees the page. The page
+  // needs no code of its own for it: window.localStorage is this store (synchronous, as the real one) and the page's
+  // fields are kept by themselves (below). Its one door is answered by the app itself (`bipstore:` on the iPhone,
+  // `https://bipstore.invalid` on Android): the app adds which page it shows, the page never names one. The bridge
+  // puts the store as it stands in the page before its scripts (`<script type="application/json"
+  // id="bip-store-seed">`, pages.rs `seeded`), so a read when the page opens answers at once. A write shows at once
+  // (the page's own copy on top of what the bridge has), goes in order with an id of its own, and is sent again until
+  // the bridge lists that id (`acts`: never counted twice); the page asks for news every few seconds while it is on
+  // screen. A write made before the person's first touch waits in the page and goes at that touch: nothing leaves on
+  // its own when the page opens (a page can't note who opened it when: review of 15/11). A refusal (read only, a
+  // limit) is said by a line in the page, the page goes on with what it wrote, and the bridge's check hears it
+  // (`refusals`). Outside the apps (an export, a browser) there is no door: the page works in memory and says so.
   var store = (function () {
     var DOOR = ANDROID ? "https://bipstore.invalid/" : "bipstore://store/";
-    var POLL = 5000, WAITING = 30 * 1000, VALUE_MAX = 32 * 1024;
+    var POLL = 5000, WAITING = 30 * 1000, VALUE_MAX = 32 * 1024, KEYS_MAX = 200, STORE_MAX = 256 * 1024, HELD_MAX = 500;
     var KEY = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$/;
+    var LIMITS = ["too_big", "too_many_keys", "store_full", "too_many_items"];
     var server = { rev: -1, keys: {}, acts: [], gen: "", refused: [] };
     var pending = [];
     var listeners = [];
     var mode = "idle", canWrite = true, loaded = false, sending = false, asking = false, again = false, started = false;
     var newest = -1;   // the latest rev a write of this page was answered with
     var stale = 0;     // reads in a row that came back older than that (once: asked again; twice: a new store)
-    var cache = null, note = null, noteTimer = null, retry = null;
+    var gesture = false;   // the person touched the page (a trusted pointer or key event)
+    var cache = null, note = null, noteTimer = null, retry = null, saidLocal = false, saidReadonly = false;
+    var refusals = [];
+    var remote = [];   // told of what others changed (localStorage's « storage » events, the fields)
     var readyResolve;
     var ready = new Promise(function (resolve) { readyResolve = resolve; });
     var WORDS = {
@@ -35,6 +135,8 @@
       readonly: { fr: "Lecture seule : rien n'est enregistré", en: "Read only: nothing is saved",
         de: "Nur lesen: nichts wird gespeichert", es: "Solo lectura: no se guarda nada", nl: "Alleen lezen: niets wordt bewaard" },
       refused: { fr: "Pas enregistré", en: "Not saved", de: "Nicht gespeichert", es: "No guardado", nl: "Niet bewaard" },
+      full: { fr: "Pas enregistré : trop de données", en: "Not saved: too much data", de: "Nicht gespeichert: zu viele Daten",
+        es: "No guardado: demasiados datos", nl: "Niet bewaard: te veel gegevens" },
       unloaded: { fr: "Hors ligne : données pas encore chargées", en: "Offline: the data isn't loaded yet",
         de: "Offline: Daten noch nicht geladen", es: "Sin conexión: datos aún no cargados", nl: "Offline: gegevens nog niet geladen" },
       waiting: { fr: "En attente : sera enregistré au prochain passage", en: "Waiting: saved at the next round",
@@ -44,13 +146,17 @@
     var word = function (key) { var w = WORDS[key]; return w[lang().slice(0, 2).toLowerCase()] || w.en; };
     var copy = function (v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); };
     var same = function (a, b) { return JSON.stringify(a) === JSON.stringify(b); };
+    var bytes = function (text) {
+      if (typeof TextEncoder === "function") return new TextEncoder().encode(text).length;
+      return unescape(encodeURIComponent(text)).length;
+    };
 
     function newId() {
       var out = "";
       if (window.crypto && crypto.getRandomValues) {
-        var bytes = new Uint8Array(12);
-        crypto.getRandomValues(bytes);
-        for (var i = 0; i < bytes.length; i++) out += (bytes[i] % 36).toString(36);
+        var raw = new Uint8Array(12);
+        crypto.getRandomValues(raw);
+        for (var i = 0; i < raw.length; i++) out += (raw[i] % 36).toString(36);
       } else {
         out = Math.random().toString(36).slice(2, 14);
       }
@@ -74,7 +180,14 @@
       if (!kind) { note.style.display = "none"; return; }
       note.textContent = word(kind);
       note.style.display = "block";
-      if (kind === "refused" || kind === "local") noteTimer = setTimeout(function () { say(null); }, 4000);
+      if (kind === "refused" || kind === "full" || kind === "local") noteTimer = setTimeout(function () { say(null); }, 4000);
+    }
+
+    // A write not kept: its code noted (the bridge's check reads them: page_check.js), and a line in the page.
+    function refuse(code) {
+      if (refusals.indexOf(code) < 0 && refusals.length < 20) refusals.push(code);
+      if (code === "read_only") { saidReadonly = true; say("readonly"); return; }
+      say(LIMITS.indexOf(code) >= 0 ? "full" : "refused");
     }
 
     function setMode(next) {
@@ -87,16 +200,36 @@
       }
     }
 
-    function unsent() { for (var i = 0; i < pending.length; i++) if (!pending[i].sent) return true; return false; }
+    // Whether the person did something on the page yet. A browser that can't tell at all (no events: a test's
+    // stand-in) writes as before.
+    function touched() {
+      var ua = navigator.userActivation;
+      if (gesture || (ua && ua.hasBeenActive)) return true;
+      return !ua && typeof window.addEventListener !== "function";
+    }
+
+    // Writes that could go now and haven't (those waiting for the person's first touch are not late).
+    function unsent() {
+      if (!touched()) return false;
+      for (var i = 0; i < pending.length; i++) if (!pending[i].sent && !pending[i].stay) return true;
+      return false;
+    }
+
+    // A localStorage write's value, merged with what the bridge has (`w.ls`); another write's, as written.
+    function valueOf(w, entry) {
+      if (!w.ls) return w.value;
+      var theirs = entry ? (entry.items ? entry.items.map(function (i) { return i.value; }) : entry.value) : undefined;
+      return merge3(w.ls.base, w.value, theirs);
+    }
 
     // What the page sees: the bridge's keys, then its own writes not in them yet.
     function current() {
       if (cache) return cache;
       var keys = {};
-      for (var k in server.keys) if (Object.prototype.hasOwnProperty.call(server.keys, k)) keys[k] = server.keys[k];
+      for (var k in server.keys) if (own(server.keys, k)) keys[k] = server.keys[k];
       pending.forEach(function (w) {
         var entry = keys[w.key];
-        if (w.op === "set") { keys[w.key] = { value: w.value, at: w.at / 1000, by: "" }; return; }
+        if (w.op === "set") { keys[w.key] = { value: valueOf(w, server.keys[w.key]), at: w.at / 1000, by: "" }; return; }
         if (w.op === "del") { delete keys[w.key]; return; }
         if (entry && !entry.items) return;   // a value, not lines: the bridge will say no
         var items = entry ? entry.items.slice() : [];
@@ -131,6 +264,9 @@
       for (var b in after) all[b] = 1;
       for (var k in all) if (!same(before[k], after[k])) keys.push(k);
       tell(keys, mine);
+      if (!mine && loaded && keys.length) {
+        remote.forEach(function (fn) { try { fn(keys, before, after, false); } catch (e) { setTimeout(function () { throw e; }); } });
+      }
     }
 
     // The writes the store now lists (`acts`) or refused for good (`refused`: a friend's, after the owner's bridge
@@ -175,17 +311,36 @@
         });
     }
 
+    // The page's writes as they can stand: read only, what the page keeps by itself (localStorage, its fields)
+    // stays in the page and Bip.store's writes are refused; no door, they are in memory (said at the first touch).
+    function settle() {
+      if (!canWrite) {
+        var dropped = false;
+        pending = pending.filter(function (w) {
+          if (w.sent) return true;
+          if (w.ls || w.field) { w.stay = true; return true; }
+          if (w.done) w.done(false);
+          dropped = true;
+          return false;
+        });
+        cache = null;
+        if ((dropped || pending.some(function (w) { return w.stay; })) && !saidReadonly && touched()) refuse("read_only");
+      }
+      if (mode === "local" && pending.length) {
+        pending.forEach(function (w) { if (w.done) { w.done(false); w.done = null; } });
+        if (!saidLocal && touched()) { saidLocal = true; say("local"); }
+      }
+    }
+
     function first() {
-      if (loaded) return;
+      if (loaded) { settle(); return; }
       loaded = true;
       readyResolve(mode);
       if (mode === "offline") say("unloaded");   // an empty sheet that is only not loaded yet: said, never silent
-      // writes made before the first answer: kept in memory only (no door), or dropped (read only)
-      if (mode === "local" && pending.length) say("local");
-      if (mode === "local" || !canWrite) pending.forEach(function (w) { if (w.done) w.done(false); });
-      if (!canWrite && pending.length) { pending = []; cache = null; say("readonly"); }
+      settle();
       var keys = Object.keys(current());
       listeners.forEach(function (cb) { try { cb({ keys: keys, mine: false, first: true }); } catch (e) { setTimeout(function () { throw e; }); } });
+      remote.forEach(function (fn) { try { fn(keys, {}, current(), true); } catch (e) { setTimeout(function () { throw e; }); } });
     }
 
     function later() {
@@ -228,21 +383,36 @@
         if (again) { again = false; setTimeout(poll, 300); }
       }, function () {
         asking = false;
-        if (!loaded) { mode = "local"; first(); } else setMode("offline");
+        if (!loaded) { mode = "local"; first(); } else if (mode !== "local") setMode("offline");
       });
     }
 
     function pump() {
-      if (sending || mode === "local" || mode === "readonly" || !loaded) return;
+      if (sending || mode === "local" || mode === "readonly" || !loaded || !touched()) return;
       var w = null;
-      for (var i = 0; i < pending.length; i++) if (!pending[i].sent) { w = pending[i]; break; }
+      for (var i = 0; i < pending.length; i++) if (!pending[i].sent && !pending[i].stay) { w = pending[i]; break; }
       if (!w) return;
-      sending = true;
       var op = { op: w.op, key: w.key, a: w.a };
-      if ("value" in w) op.value = w.value;
+      if (w.ls && w.op === "set") {
+        // the page's whole value and what it started from: the bridge merges it with what it has then (others may
+        // have written meanwhile; page_store.rs `merge3`), else (too big together) merged here
+        var have = server.keys[w.key], merged = valueOf(w, have);
+        if (have && !have.items && canon(have.value) === canon(merged)) {
+          changed(function () { pending.splice(pending.indexOf(w), 1); }, true);   // the bridge has it already
+          if (w.done) w.done(true);
+          setTimeout(pump);
+          return;
+        }
+        var together = { "bip.merge": 1, value: w.value };
+        if (w.ls.base !== undefined) together.base = w.ls.base;
+        op.value = bytes(JSON.stringify(together)) <= VALUE_MAX ? together : merged;
+      } else if ("value" in w) op.value = w.value;
       if (w.id) op.id = w.id;
+      sending = true;
+      w.inflight = true;
       ask(op).then(function (r) {
         sending = false;
+        w.inflight = false;
         var b = r.body;
         if (r.status === 200 && "entry" in b) {
           changed(function () {
@@ -264,15 +434,22 @@
           setMode("offline");
           later();
           return;
+        } else if (b.code === "shared_read_only") {
+          canWrite = false;
+          setMode("readonly");
+          settle();
+          if (!saidReadonly) refuse("read_only");
         } else {
-          changed(function () { pending.splice(pending.indexOf(w), 1); });
-          if (b.code === "shared_read_only") { canWrite = false; setMode("readonly"); say("readonly"); }
-          else if (!(w.op === "drop" && b.code === "no_line")) say("refused");
+          var code = String(b.code || "refused");
+          // what the page keeps by itself stays in the page (it goes on with it); a Bip.store write leaves
+          if (w.ls || w.field) { w.stay = true; cache = null; } else changed(function () { pending.splice(pending.indexOf(w), 1); });
+          if (!(w.op === "drop" && code === "no_line")) refuse(code);
           if (w.done) w.done(false);
         }
         pump();
       }, function () {
         sending = false;
+        w.inflight = false;
         setMode("offline");
         later();
       });
@@ -281,41 +458,242 @@
     function start() {
       if (started) return;
       started = true;
-      mode = "loading";
+      if (mode === "idle") mode = "loading";
       poll();
       setInterval(function () { if (doc.visibilityState !== "hidden") { poll(); pump(); } }, POLL);
-      doc.addEventListener("visibilitychange", function () { if (doc.visibilityState !== "hidden") poll(); });
+      if (doc.addEventListener) doc.addEventListener("visibilitychange", function () { if (doc.visibilityState !== "hidden") poll(); });
     }
 
+    // The person's first touch: what the page wrote before it goes now.
+    if (typeof window.addEventListener === "function") {
+      ["pointerdown", "touchstart", "mousedown", "keydown", "click", "input"].forEach(function (type) {
+        window.addEventListener(type, function (e) {
+          if (gesture || !e || e.isTrusted !== true) return;
+          gesture = true;
+          setTimeout(pump);
+        }, true);
+      });
+    }
+
+    // The bridge's snapshot, in the page before this script (pages.rs `seeded`): the data at once, read through the
+    // door after for what changed since.
+    (function seed() {
+      var el = doc.getElementById ? doc.getElementById("bip-store-seed") : null;
+      if (!el || el.type !== "application/json") return;
+      var s = null;
+      try { s = JSON.parse(el.textContent); } catch (e) { return; }
+      if (!s || typeof s.rev !== "number" || !isObj(s.keys)) return;
+      server = { rev: s.rev, keys: s.keys, acts: Array.isArray(s.acts) ? s.acts : [], gen: s.gen || "",
+                 refused: Array.isArray(s.refused) ? s.refused : [] };
+      if (s.write === false) canWrite = false;
+      mode = canWrite ? "saved" : "readonly";
+      loaded = true;
+      readyResolve(mode);
+    })();
+
     // A write: its promise says true once the bridge has it (a friend's: once it is on its way), false when it
-    // can't be kept (refused, too big, read only, no door): the page never has to catch anything.
+    // can't be kept (refused, too big, read only, no door): the page never has to catch anything. Made before the
+    // person's first touch, it waits in the page (shown) and goes at that touch. What the page keeps by itself
+    // (`w.ls`: localStorage, `w.field`: a field) stays in the page when it can't be kept, and the page goes on.
     function write(w) {
       start();
-      if (!KEY.test(String(w.key))) { say("refused"); return Promise.resolve(false); }
+      var mineKept = !!(w.ls || w.field);
+      if (!KEY.test(String(w.key))) { refuse("key"); return Promise.resolve(false); }
+      var code = null;
       if ("value" in w) {
         var text = JSON.stringify(w.value);
-        if (text === undefined || text.length > VALUE_MAX) { say("refused"); return Promise.resolve(false); }
+        if (text === undefined) { refuse("value"); return Promise.resolve(false); }
         w.value = JSON.parse(text);
+        if (bytes(text) > VALUE_MAX) code = "too_big";
       }
-      if (!canWrite) { say("readonly"); return Promise.resolve(false); }
-      // only what the person does is written (a tap, typing): never on its own when the page opens — a page can't
-      // note who opened it when (review of 15/11). The person's first touch on the page opens it for good.
-      var ua = navigator.userActivation;
-      if (ua && !ua.hasBeenActive) {
-        if (window.console) console.warn("Bip.store: not saved, written before the person did anything on the page");
-        return Promise.resolve(false);
+      if (!code && !canWrite) {
+        if (!mineKept) { refuse("read_only"); return Promise.resolve(false); }
+        code = "read_only";
       }
+      var all = current();
+      if (!code && (w.op === "set" || w.op === "add") && !own(all, w.key) && Object.keys(all).length >= KEYS_MAX) code = "too_many_keys";
+      if (!code && "value" in w && bytes(JSON.stringify(all)) + bytes(JSON.stringify(w.value)) > STORE_MAX) code = "store_full";
+      if (code && !mineKept) { refuse(code); return Promise.resolve(false); }
       w.a = newId();
       w.at = Date.now();
+      if (code) w.stay = true;
       var done = new Promise(function (resolve) { w.done = resolve; });
-      changed(function () { pending.push(w); }, true);
-      if (mode === "local") { say("local"); w.done(false); } else pump();
+      var earlier = [], kept = false;
+      changed(function () {
+        // a value written again before the last one went: one write (a page that saves at each draw)
+        if (w.op === "set" || w.op === "del") {
+          pending = pending.filter(function (p) {
+            if (p.key !== w.key || p.sent || p.inflight || (p.op !== "set" && p.op !== "del")) return true;
+            earlier.push(p);
+            return false;
+          });
+          if (w.ls && earlier.length && earlier[0].ls) w.ls.base = earlier[0].ls.base;
+        }
+        if (pending.length >= HELD_MAX) return;
+        pending.push(w);
+        kept = true;
+      }, true);
+      earlier.forEach(function (p) {
+        var mine = w.done, theirs = p.done;
+        w.done = function (ok) { if (theirs) theirs(ok); if (mine) mine(ok); };
+      });
+      if (!kept) { refuse("too_many"); w.done(false); return done; }
+      if (code) {
+        if (code !== "read_only" || !saidReadonly) refuse(code);
+        w.done(false);
+        return done;
+      }
+      if (mode === "local") {
+        if (!saidLocal && touched()) { saidLocal = true; say("local"); }
+        w.done(false);
+      } else pump();
       return done;
     }
 
     function entry(key) { start(); return current()[key]; }
 
-    return {
+    // -- window.localStorage: the page's store, synchronous ----------------------------------------------------------
+    // Any key: one of the store's names as it is; another (spaces, accents, « my-app/state ») under `ls.h<hash>`, its
+    // name kept in its value ({bipKey, value}). A value kept as JSON when it reads back exactly (« 5 », « [1,2] »:
+    // the agent and Bip.store see data), else as the text it is. The kit's own keys (`bip.…`, the fields) and the
+    // bridge's (`_…`) are never the page's localStorage.
+    function hash(text) {
+      var h1 = 0x811c9dc5, h2 = 0x01000193;
+      for (var i = 0; i < text.length; i++) {
+        var c = text.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 16777619) >>> 0;
+        h2 = Math.imul(h2 + c, 2246822519) >>> 0;
+      }
+      return h1.toString(36) + h2.toString(36);
+    }
+    function lsKey(name) {
+      return KEY.test(name) && name.indexOf("bip.") !== 0 && name.indexOf("ls.h") !== 0 ? name : "ls.h" + hash(name);
+    }
+    function lsInner(value, name, key) {
+      if (key === name) return value;
+      return isObj(value) && value.bipKey === name ? value.value : undefined;
+    }
+    function lsWrap(value, name, key) { return key === name || value === undefined ? value : { bipKey: name, value: value }; }
+    function lsNameOf(key, e) {
+      if (key.charAt(0) === "_" || key.indexOf("bip.") === 0) return null;
+      if (key.indexOf("ls.h") === 0) return e && !e.items && isObj(e.value) && typeof e.value.bipKey === "string" ? e.value.bipKey : null;
+      return key;
+    }
+    function encode(text) {
+      try {
+        var v = JSON.parse(text);
+        if (typeof v !== "string" && JSON.stringify(v) === text) return v;
+      } catch (e) { /* text */ }
+      return text;
+    }
+    function decode(v) { return v === undefined ? null : typeof v === "string" ? v : JSON.stringify(v); }
+    function inner(e, name, key) {
+      if (!e) return undefined;
+      return e.items ? e.items.map(function (i) { return i.value; }) : lsInner(e.value, name, key);
+    }
+    var known = {};   // per key, what the page last read or wrote (what its next write is merged from)
+    function lsValue(key, name) { return inner(current()[key], name, key); }
+    function lsNames() {
+      var all = current(), out = [];
+      for (var k in all) { var n = lsNameOf(k, all[k]); if (n !== null) out.push(n); }
+      return out;
+    }
+    var local = {
+      getItem: function (name) {
+        start();
+        name = String(name);
+        var key = lsKey(name), v = lsValue(key, name);
+        known[key] = copy(lsWrap(v, name, key));
+        return decode(v);
+      },
+      setItem: function (name, text) {
+        start();
+        name = String(name);
+        text = String(text);
+        var key = lsKey(name), mine = encode(text), now = lsValue(key, name);
+        var base = own(known, key) ? known[key] : copy(lsWrap(now, name, key));
+        known[key] = copy(lsWrap(mine, name, key));
+        if (canon(now) === canon(mine)) return;
+        write({ op: "set", key: key, value: lsWrap(mine, name, key), ls: { base: base } });
+      },
+      removeItem: function (name) {
+        start();
+        name = String(name);
+        var key = lsKey(name);
+        known[key] = undefined;
+        if (lsValue(key, name) === undefined) return;
+        write({ op: "del", key: key, ls: { base: undefined } });
+      },
+      clear: function () { lsNames().forEach(function (n) { local.removeItem(n); }); },
+      key: function (i) { var names = lsNames(); return i >= 0 && i < names.length ? names[i] : null; },
+    };
+    var METHODS = ["getItem", "setItem", "removeItem", "clear", "key"];
+    // A Storage as pages use it: its methods, `length`, and each key as a property (localStorage.theme = "dark").
+    function storage(api, names, has) {
+      if (typeof Proxy !== "function") {
+        Object.defineProperty(api, "length", { get: function () { return names().length; } });
+        return api;
+      }
+      return new Proxy(Object.create(null), {
+        get: function (t, p) {
+          if (typeof p === "symbol") return undefined;
+          if (METHODS.indexOf(p) >= 0) return api[p];
+          if (p === "length") return names().length;
+          if (has(p)) return api.getItem(p);
+          // what a Storage has of any object (`localStorage.hasOwnProperty("items")`, as pages write it)
+          if (p === "hasOwnProperty") return function (k) { return has(k); };
+          if (p === "toString") return function () { return "[object Storage]"; };
+          return p in Object.prototype ? Object.prototype[p] : undefined;
+        },
+        set: function (t, p, v) { if (typeof p !== "symbol" && METHODS.indexOf(p) < 0 && p !== "length") api.setItem(p, v); return true; },
+        deleteProperty: function (t, p) { if (typeof p !== "symbol") api.removeItem(p); return true; },
+        has: function (t, p) { return typeof p !== "symbol" && (METHODS.indexOf(p) >= 0 || p === "length" || has(p)); },
+        ownKeys: function () { return names(); },
+        getOwnPropertyDescriptor: function (t, p) {
+          if (typeof p === "symbol" || !has(p)) return undefined;
+          return { value: api.getItem(p), writable: true, enumerable: true, configurable: true };
+        },
+        defineProperty: function (t, p, d) { if (typeof p !== "symbol" && "value" in d) api.setItem(p, d.value); return true; },
+      });
+    }
+    var localArea = storage(local, lsNames, function (p) { p = String(p); return lsValue(lsKey(p), p) !== undefined; });
+    // sessionStorage: in the page only (gone when it closes, as the real one)
+    var kept = {}, keptNames = [];
+    var session = {
+      getItem: function (n) { n = String(n); return own(kept, n) ? kept[n] : null; },
+      setItem: function (n, v) { n = String(n); if (!own(kept, n)) keptNames.push(n); kept[n] = String(v); },
+      removeItem: function (n) { n = String(n); if (own(kept, n)) { delete kept[n]; keptNames.splice(keptNames.indexOf(n), 1); } },
+      clear: function () { kept = {}; keptNames = []; },
+      key: function (i) { return i >= 0 && i < keptNames.length ? keptNames[i] : null; },
+    };
+    var sessionArea = storage(session, function () { return keptNames.slice(); }, function (p) { return own(kept, String(p)); });
+    function install(name, area) {
+      try {
+        Object.defineProperty(window, name, { configurable: true, enumerable: true, get: function () { return area; }, set: function () {} });
+      } catch (e) { /* a browser that keeps its own: the page uses it */ }
+    }
+    install("localStorage", localArea);
+    install("sessionStorage", sessionArea);
+
+    // Others' changes reach an open page: a « storage » event for each of its keys, as between two tabs.
+    remote.push(function (keys, before, after, firstLoad) {
+      if (firstLoad || typeof window.dispatchEvent !== "function") return;
+      keys.forEach(function (k) {
+        var name = lsNameOf(k, after[k] || before[k]);
+        if (name === null) return;
+        var oldValue = decode(inner(before[k], name, k)), newValue = decode(inner(after[k], name, k));
+        if (oldValue === newValue) return;
+        var ev;
+        try { ev = new Event("storage"); } catch (e) { ev = doc.createEvent("Event"); ev.initEvent("storage", false, false); }
+        try {
+          Object.defineProperties(ev, { key: { value: name }, oldValue: { value: oldValue }, newValue: { value: newValue },
+                                        storageArea: { value: localArea }, url: { value: String((window.location || {}).href || "") } });
+        } catch (e) { /* an event that won't take them: its type alone */ }
+        window.dispatchEvent(ev);
+      });
+    });
+
+    var api = {
       get: function (key) {
         var e = entry(key);
         if (!e) return undefined;
@@ -350,8 +728,282 @@
       get ready() { start(); return ready; },
       get state() { return mode; },
       get canWrite() { return canWrite; },
+      /** The codes of the writes this page could not keep (a limit, read only): the bridge's check reads them. */
+      get refusals() { return refusals.slice(); },
     };
+    // the merge itself (the kit's tests check it against the bridge's: tests_kit/merge-vectors.json)
+    Object.defineProperty(api, "_merge", { value: merge3 });
+    // what the fields below need of the store (not the page's API)
+    Object.defineProperty(api, "_kit", { configurable: true, value: {
+      start: start, entry: function (key) { return current()[key]; }, loaded: function () { return loaded; }, write: write,
+      remote: remote, hash: hash,
+    } });
+    return api;
   })();
 
   window.Bip.store = store;
+
+  // -- The page's fields, kept by themselves ------------------------------------------------------------------------
+  // Each field of the page's own HTML (input, textarea, select, a checkbox, a contenteditable) is kept in the store
+  // as the person changes it (`bip.f.<hash>`: {f: which field, v: its value}), and put back when the page opens again
+  // while the field is still as the HTML wrote it (everyone who sees the page sees it). Known by its id, else its
+  // name, else its place among the others with its label. Never: a password, a card number or a one-time code (by
+  // type or autocomplete), a hidden, disabled or read-only field, nor a field the page's own script made (the page
+  // draws those from what it keeps). What is put back is text in a field's value, never HTML; only a box, a choice or
+  // a list (whose values the page's own HTML fixes) tells the page it changed.
+  var kit = store._kit;
+  delete store._kit;
+  (function fields() {
+    if (!doc.querySelectorAll || typeof MutationObserver !== "function" || typeof WeakSet !== "function" || !window.Element) return;
+    var FIELD = "input,textarea,select,[contenteditable]";
+    var MAX = 60, TEXT_MAX = 8000;
+    var made = new WeakSet(), looked = new WeakSet();
+    var list = [], byId = {}, byKey = {}, later = [], places = 0, opened = false, timers = {};
+
+    // what the page's script makes is its own (never kept here)
+    function markIn(node) {
+      if (!node || !node.nodeType) return;
+      if (node.nodeType === 1) made.add(node);
+      if (node.querySelectorAll) [].forEach.call(node.querySelectorAll(FIELD), function (f) { made.add(f); });
+    }
+    function wrap(proto, name, then) {
+      var d = proto && Object.getOwnPropertyDescriptor(proto, name);
+      if (!d || typeof d.value !== "function") return;
+      var orig = d.value;
+      Object.defineProperty(proto, name, { configurable: true, writable: true, enumerable: d.enumerable, value: function () {
+        var out = orig.apply(this, arguments);
+        try { then.call(this, out); } catch (e) { /* never in the page's way */ }
+        return out;
+      } });
+    }
+    // a call that adds HTML beside or inside an element: the fields it made, those its place didn't have before
+    function wrapAdd(proto, name, scope) {
+      var d = proto && Object.getOwnPropertyDescriptor(proto, name);
+      if (!d || typeof d.value !== "function") return;
+      var orig = d.value;
+      Object.defineProperty(proto, name, { configurable: true, writable: true, enumerable: d.enumerable, value: function (where) {
+        var place = scope.call(this, where);
+        var before = place && place.querySelectorAll ? [].slice.call(place.querySelectorAll(FIELD)) : [];
+        var out = orig.apply(this, arguments);
+        try {
+          if (place && place.querySelectorAll) [].forEach.call(place.querySelectorAll(FIELD), function (f) { if (before.indexOf(f) < 0) made.add(f); });
+        } catch (e) { /* never in the page's way */ }
+        return out;
+      } });
+    }
+    function wrapSet(proto, name, scope) {
+      var d = proto && Object.getOwnPropertyDescriptor(proto, name);
+      if (!d || typeof d.set !== "function") return;
+      Object.defineProperty(proto, name, { configurable: true, enumerable: d.enumerable, get: d.get, set: function (v) {
+        var where = scope(this);
+        var before = where && where.querySelectorAll ? [].slice.call(where.querySelectorAll(FIELD)) : [];
+        d.set.call(this, v);
+        try {
+          if (where && where.querySelectorAll) [].forEach.call(where.querySelectorAll(FIELD), function (f) { if (before.indexOf(f) < 0) made.add(f); });
+          if (this.content) markIn(this.content);
+        } catch (e) { /* never in the page's way */ }
+      } });
+    }
+    var E = Element.prototype;
+    var D = window.Document && Document.prototype, N = window.Node && Node.prototype;
+    wrap(D, "createElement", function (el) { made.add(el); });
+    wrap(D, "createElementNS", function (el) { made.add(el); });
+    wrap(D, "importNode", markIn);
+    wrap(N, "cloneNode", markIn);
+    wrap(window.Range && Range.prototype, "createContextualFragment", markIn);
+    wrap(window.DOMParser && DOMParser.prototype, "parseFromString", markIn);
+    wrapSet(E, "innerHTML", function (el) { return el; });
+    wrapSet(E, "outerHTML", function (el) { return el.parentNode; });
+    wrapAdd(E, "insertAdjacentHTML", function (where) { return /^(beforebegin|afterend)$/i.test(String(where)) ? this.parentNode : this; });
+    wrap(E, "setHTMLUnsafe", function () { markIn(this); });
+
+    function typeOf(el) { return String(el.getAttribute("type") || el.type || "").toLowerCase(); }
+    function kindOf(el) {
+      var tag = el.tagName;
+      if (tag === "INPUT") {
+        var t = typeOf(el);
+        if (/^(password|hidden|file|submit|button|reset|image)$/.test(t)) return null;
+        if (/password|cc-|one-time-code/i.test(el.getAttribute("autocomplete") || "")) return null;
+        return t === "checkbox" || t === "radio" ? t : "text";
+      }
+      if (tag === "SELECT") return el.multiple ? "many" : "select";
+      if (tag === "TEXTAREA") return /password|cc-|one-time-code/i.test(el.getAttribute("autocomplete") || "") ? null : "text";
+      return el.isContentEditable ? "editable" : null;
+    }
+    function labelOf(el) {
+      var text = el.getAttribute("placeholder") || el.getAttribute("aria-label") || "";
+      if (!text && el.labels && el.labels[0]) text = el.labels[0].textContent;
+      if (!text && el.parentElement) text = el.parentElement.textContent;
+      return String(text || "").replace(/\s+/g, " ").trim().slice(0, 60);
+    }
+    function radios(name) {
+      return [].filter.call(doc.querySelectorAll("input[type=radio]"), function (r) { return r.name === name && !made.has(r); });
+    }
+    function read(f) {
+      var el = f.el, on;
+      switch (f.kind) {
+        case "checkbox": return el.checked;
+        case "radio": on = radios(f.name).filter(function (r) { return r.checked; })[0]; return on ? on.value : null;
+        case "many": return [].filter.call(el.options, function (o) { return o.selected; }).map(function (o) { return o.value; });
+        case "editable": return String(el.innerText !== undefined ? el.innerText : el.textContent);
+        default: return String(el.value);
+      }
+    }
+    function plain(f) {
+      var el = f.el, on;
+      switch (f.kind) {
+        case "checkbox": return el.defaultChecked;
+        case "radio": on = radios(f.name).filter(function (r) { return r.defaultChecked; })[0]; return on ? on.value : null;
+        case "many": return [].filter.call(el.options, function (o) { return o.defaultSelected; }).map(function (o) { return o.value; });
+        case "select":
+          on = [].filter.call(el.options, function (o) { return o.defaultSelected; })[0] || el.options[0];
+          return on ? on.value : "";
+        case "editable": return f.initial;
+        default: return String(el.defaultValue);
+      }
+    }
+    function put(f, v) {
+      var el = f.el;
+      switch (f.kind) {
+        case "checkbox": el.checked = v === true; break;
+        case "radio": radios(f.name).forEach(function (r) { r.checked = r.value === v; }); break;
+        case "many": if (Array.isArray(v)) [].forEach.call(el.options, function (o) { o.selected = v.indexOf(o.value) >= 0; }); break;
+        case "select": if ([].some.call(el.options, function (o) { return o.value === v; })) el.value = v; break;
+        case "editable":
+          if (typeof v !== "string") break;
+          while (el.firstChild) el.removeChild(el.firstChild);
+          v.split("\n").forEach(function (line, i) {
+            if (i) el.appendChild(doc.createElement("br"));
+            el.appendChild(doc.createTextNode(line));
+          });
+          break;
+        default: if (typeof v === "string") el.value = v;
+      }
+    }
+    var canon = function (v) { return JSON.stringify(v === undefined ? null : v); };
+    // a box, a choice, a list (values the page's own HTML fixes): the page hears the change
+    function told(f) {
+      if (f.kind === "text" || f.kind === "editable") return;
+      ["input", "change"].forEach(function (type) {
+        var ev;
+        try { ev = new Event(type, { bubbles: true }); } catch (e) { ev = doc.createEvent("Event"); ev.initEvent(type, true, false); }
+        f.el.dispatchEvent(ev);
+      });
+    }
+    function storedOf(f, e) { return e && !e.items && isObj(e.value) && e.value.f === f.id ? { v: e.value.v } : null; }
+    // what was kept, put back while the field is still as the page's HTML wrote it
+    function restore(f, tell) {
+      var got = storedOf(f, kit.entry(f.key));
+      if (got) {
+        var now = read(f);
+        if (canon(now) === canon(plain(f)) && canon(now) !== canon(got.v)) {
+          put(f, got.v);
+          if (tell) told(f);
+        }
+      }
+      f.last = read(f);
+    }
+    function add(el, id, name) {
+      if (own(byId, id) || list.length >= MAX) return;
+      var f = { el: el, id: id, name: name, kind: kindOf(el), key: "bip.f." + kit.hash(id) };
+      f.initial = f.kind === "editable" ? read(f) : null;
+      list.push(f);
+      byId[id] = f;
+      byKey[f.key] = f;
+      kit.start();
+      if (kit.loaded()) restore(f, opened);
+      else f.last = read(f);
+    }
+    // A field of the page's HTML as the parser gives it: one with an id or a name at once (before the page's next
+    // script reads it), the others (and the contenteditables, whole then) at DOMContentLoaded with their label.
+    function look(el) {
+      if (looked.has(el) || made.has(el)) return;
+      looked.add(el);
+      var kind = kindOf(el);
+      if (!kind || el.disabled || el.readOnly) return;
+      if (kind === "radio") { if (el.name) add(el, "@" + el.name, el.name); return; }
+      if (kind !== "editable" && el.id) { add(el, "#" + el.id); return; }
+      if (kind !== "editable" && el.name) { add(el, "@" + el.name + (kind === "checkbox" ? "=" + el.value : "")); return; }
+      later.push(el);
+    }
+    function scan(node) {
+      if (!node || node.nodeType !== 1) return;
+      if (node.matches && node.matches(FIELD)) look(node);
+      if (node.firstElementChild) [].forEach.call(node.querySelectorAll(FIELD), look);
+    }
+    var watch = new MutationObserver(function (records) {
+      records.forEach(function (r) { [].forEach.call(r.addedNodes, scan); });
+    });
+    watch.observe(root, { childList: true, subtree: true });
+    function opening() {
+      if (opened) return;
+      watch.takeRecords().forEach(function (r) { [].forEach.call(r.addedNodes, scan); });
+      watch.disconnect();
+      if (doc.body) scan(doc.body);
+      // those put back now: the page's own script ran already, it hears a box, a choice or a list change
+      opened = true;
+      later.forEach(function (el) {
+        if (made.has(el)) return;
+        if (el.id) { add(el, "#" + el.id); return; }
+        add(el, "%" + (places++) + ":" + el.tagName.toLowerCase() + ":" + typeOf(el) + ":" + kit.hash(labelOf(el)));
+      });
+      later = [];
+    }
+    if (doc.readyState === "loading") doc.addEventListener("DOMContentLoaded", opening, true);
+    else opening();
+
+    // what the person changes: kept (typing, a little after; a box or a choice, at once)
+    function save(f) {
+      clearTimeout(timers[f.id]);
+      timers[f.id] = null;
+      var v = read(f);
+      if (typeof v === "string" && v.length > TEXT_MAX) return;
+      if (canon(v) === canon(f.last)) return;
+      f.last = v;
+      if (canon(v) === canon(plain(f))) {
+        if (kit.entry(f.key)) kit.write({ op: "del", key: f.key, field: true });
+      } else {
+        kit.write({ op: "set", key: f.key, value: { f: f.id, v: v }, field: true });
+      }
+    }
+    function fieldOf(target) {
+      if (!target || target.nodeType !== 1) return null;
+      for (var i = 0; i < list.length; i++) {
+        var f = list[i];
+        if (f.el === target || (f.kind === "radio" && target.type === "radio" && target.name === f.name && !made.has(target)) ||
+            (f.kind === "editable" && f.el.contains(target))) return f;
+      }
+      return null;
+    }
+    doc.addEventListener("input", function (e) {
+      var f = fieldOf(e.target);
+      if (!f) return;
+      clearTimeout(timers[f.id]);
+      if (f.kind === "text" || f.kind === "editable") timers[f.id] = setTimeout(function () { save(f); }, 400);
+      else save(f);
+    }, true);
+    doc.addEventListener("change", function (e) { var f = fieldOf(e.target); if (f) save(f); }, true);
+    // and what the page did to them after a tap (« Ajouter » empties its field): kept as it is then
+    function sweep() { list.forEach(function (f) { if (!timers[f.id] && canon(read(f)) !== canon(f.last)) save(f); }); }
+    ["click", "keyup"].forEach(function (type) {
+      doc.addEventListener(type, function (e) { if (e.isTrusted) setTimeout(sweep, 80); }, true);
+    });
+
+    // the data came (no snapshot in the page), or someone else changed a field: put in those not being typed in
+    kit.remote.push(function (keys, before, after, firstLoad) {
+      keys.forEach(function (k) {
+        var f = byKey[k];
+        if (!f) return;
+        if (firstLoad) { restore(f, opened); return; }
+        if (doc.activeElement === f.el || (f.kind === "editable" && f.el.contains(doc.activeElement))) return;
+        if (timers[f.id] || canon(read(f)) !== canon(f.last)) return;   // changed here, not kept yet
+        var got = storedOf(f, after[k]);
+        var v = got ? got.v : after[k] ? undefined : plain(f);
+        if (v === undefined || canon(v) === canon(read(f))) return;
+        put(f, v);
+        f.last = read(f);
+        told(f);
+      });
+    });
+  })();
 })();
