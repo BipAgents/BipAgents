@@ -43,25 +43,32 @@ pub const EMAILS: &str = "emails";
 pub const BIRTHDAYS: &str = "birthdays";
 pub const ADDRESSES: &str = "addresses";
 
-/// `agent`'s rights among `keys` in a share's file: each one given unless the person took it back (for every agent,
-/// `rights_all`, or for this one).
+/// `agent`'s rights among `keys` in a share's file: each one given unless the person took it back (either for every
+/// agent via `rights_all`, or explicitly for this agent — denial wins in both directions).
 pub fn of(data: &Dict, agent: &str, keys: &[&'static str]) -> BTreeMap<&'static str, bool> {
     let kept = data.get("rights").and_then(|r| r.get(agent));
     let all = data.get(ALL);
     keys.iter()
         .map(|k| {
-            let chosen = all.and_then(|a| a.get(*k)).and_then(Value::as_bool);
-            (*k, chosen.or_else(|| kept.and_then(|r| r.get(*k)).and_then(Value::as_bool)).unwrap_or(true))
+            let global = all.and_then(|a| a.get(*k)).and_then(Value::as_bool).unwrap_or(true);
+            let per_agent = kept.and_then(|r| r.get(*k)).and_then(Value::as_bool).unwrap_or(true);
+            (*k, global && per_agent)
         })
         .collect()
+}
+
+/// Global rights view (`rights_all`, defaulting to `{"write": true}`), exposed in status even when `agents` is empty.
+pub fn all_view(data: &Dict) -> Value {
+    let write = data.get(ALL).and_then(|a| a.get(WRITE)).and_then(Value::as_bool).unwrap_or(true);
+    json!({"write": write})
 }
 
 /// Where a share's file keeps the rights chosen for every agent (`set_all`).
 pub const ALL: &str = "rights_all";
 
 /// « Peut modifier » for every agent of a share, the ones given it later too (1.2, inventaire l.34): `rights_all`
-/// `{write}`, each agent's own write choice dropped; off, every agent's requests still waiting are cancelled. The
-/// agents whose right to change changed.
+/// `{write}`, each agent's own write choice dropped; off, every agent's requests still waiting in `queue` (even for
+/// removed agents, excluding the Carnet's own tasks) are cancelled. The agents whose right to change changed.
 pub fn set_all(data: &mut Dict, write: bool) -> Vec<String> {
     let mut names = allowed_agents(data);
     if let Some(Value::Object(kept)) = data.get("rights") {
@@ -81,12 +88,12 @@ pub fn set_all(data: &mut Dict, write: bool) -> Vec<String> {
             }
         }
     }
+    if !write {
+        cancel_all_agent_requests(data);
+    }
     let mut changed = Vec::new();
     for (name, had) in before {
         if had != write {
-            if !write {
-                cancel_requests(data, &name);
-            }
             changed.push(name);
         }
     }
@@ -140,20 +147,39 @@ pub fn set(
     changes: &BTreeMap<String, bool>,
 ) -> (BTreeMap<&'static str, bool>, bool) {
     let before = of(data, agent, keys);
-    let mut now = before.clone();
+    let mut saved = before.clone();
     for (key, on) in changes {
         if let Some(k) = keys.iter().find(|k| **k == key.as_str()) {
-            now.insert(k, *on);
+            saved.insert(k, *on);
         }
     }
     let mut all = match data.remove("rights") {
         Some(Value::Object(map)) => map,
         _ => Dict::new(),
     };
-    all.insert(agent.to_string(), json!(now));
+    all.insert(agent.to_string(), json!(saved));
     data.insert("rights".into(), Value::Object(all));
+    let now = of(data, agent, keys);
     let stopped = before.get(WRITE) == Some(&true) && now.get(WRITE) == Some(&false);
     (now, stopped)
+}
+
+/// Every agent's requests still waiting for the phone, cancelled (excluding the Carnet's own tasks): how many.
+pub fn cancel_all_agent_requests(data: &mut Dict) -> usize {
+    let Some(Value::Array(queue)) = data.get_mut("queue") else { return 0 };
+    let mut cancelled = 0;
+    for op in queue.iter_mut() {
+        let is_carnet = op.get("agent").and_then(Value::as_str) == Some(crate::reminders::CARNET);
+        if !is_carnet && op.get("state").and_then(Value::as_str) == Some("pending") {
+            if let Some(map) = op.as_object_mut() {
+                map.insert("state".into(), json!("cancelled"));
+                map.insert("error".into(), json!("not allowed any more"));
+                map.insert("finished".into(), json!(py::time_time()));
+            }
+            cancelled += 1;
+        }
+    }
+    cancelled
 }
 
 /// `agent`'s requests still waiting for the phone, cancelled (its right to change taken back): how many.

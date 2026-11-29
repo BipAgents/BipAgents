@@ -256,12 +256,16 @@ pub fn never_why(config: &Config, agent: &AgentConfig) -> Option<&'static str> {
 
 /// Whether `agent` is one no connected tool reaches, even « limité »: another household's (`x__household`), the
 /// family's, a project's, one shared with a relative or that another household writes to.
-fn faces_others(config: &Config, agent: &str) -> bool {
+pub(crate) fn faces_others(config: &Config, agent: &str) -> bool {
     agent.contains(crate::households::SEPARATOR)
         || config
             .agent(Some(agent))
             .and_then(|a| never_why(config, a))
             .is_some_and(|why| matches!(why, "family" | "project" | "others_facing"))
+}
+
+fn is_phone_tool(key: &str) -> bool {
+    matches!(key, "calendar" | "contacts" | "reminders")
 }
 
 /// A key a tool would have once connected (`connected`), for a `limited` chosen before it is.
@@ -306,7 +310,14 @@ fn sorted(mut items: Vec<String>) -> Vec<String> {
 
 /// Every tool connected on this place, with its agents now.
 pub fn connected(config: &Config) -> Vec<Tool> {
+    connected_checked(config).0
+}
+
+/// [`connected`], plus whether every backing store could be read cleanly (false when a mailbox/connections encrypted
+/// store could not be decrypted yet or a configured Obsidian vault is not ready yet: prevents premature `migrated`).
+fn connected_checked(config: &Config) -> (Vec<Tool>, bool) {
     let mut out = Vec::new();
+    let mut complete = true;
     let mut phone = |key: &str, data: serde_json::Map<String, Value>| {
         let agents = strings(data.get("agents"));
         if !agents.is_empty() {
@@ -316,39 +327,60 @@ pub fn connected(config: &Config) -> Vec<Tool> {
     phone("calendar", crate::calendar::read(config));
     phone("contacts", crate::contacts::read(config));
     phone("reminders", crate::reminders::read(config));
-    if let Ok(accounts) = crate::mailbox::of(config).read() {
-        for account in accounts {
-            let id = account.get("id").map(py::py_str).unwrap_or_default();
-            if !id.is_empty() {
-                out.push(Tool { key: format!("mail:{id}"), kind: "mail", agents: sorted(strings(account.get("agents"))) });
+    match crate::mailbox::of(config).read() {
+        Ok(accounts) => {
+            for account in accounts {
+                let id = account.get("id").map(py::py_str).unwrap_or_default();
+                if !id.is_empty() {
+                    out.push(Tool { key: format!("mail:{id}"), kind: "mail", agents: sorted(strings(account.get("agents"))) });
+                }
             }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "access: mailboxes unreadable, deferring migration completion");
+            complete = false;
         }
     }
-    if let Ok(stored) = crate::connections::store_of(config).read() {
-        if let Some(link) = &stored.google_calendar {
-            out.push(Tool { key: "google_calendar".into(), kind: "google_calendar", agents: sorted(link.agents.clone()) });
-        }
-        for (drive, link) in &stored.drives {
-            for folder in &link.folders {
-                out.push(Tool { key: format!("drive:{drive}:{}", folder.id), kind: "drive", agents: sorted(folder.agents.clone()) });
+    match crate::connections::store_of(config).read() {
+        Ok(stored) => {
+            if let Some(link) = &stored.google_calendar {
+                out.push(Tool { key: "google_calendar".into(), kind: "google_calendar", agents: sorted(link.agents.clone()) });
+            }
+            for (drive, link) in &stored.drives {
+                for folder in &link.folders {
+                    out.push(Tool { key: format!("drive:{drive}:{}", folder.id), kind: "drive", agents: sorted(folder.agents.clone()) });
+                }
+            }
+            for (service, conn) in &stored.connections {
+                if conn.state == "connected" && crate::connections::service(service).is_some() {
+                    out.push(Tool { key: service.clone(), kind: "service", agents: sorted(conn.agents.clone()) });
+                }
+            }
+            for account in crate::outlook::all(config) {
+                let active: Vec<String> = account
+                    .link
+                    .agents
+                    .iter()
+                    .filter(|a| crate::outlook::kept_on_the_place(config, a))
+                    .cloned()
+                    .collect();
+                out.push(Tool { key: format!("outlook:{}", account.id), kind: "outlook", agents: sorted(active) });
             }
         }
-        for (service, conn) in &stored.connections {
-            if conn.state == "connected" && crate::connections::service(service).is_some() {
-                out.push(Tool { key: service.clone(), kind: "service", agents: sorted(conn.agents.clone()) });
-            }
+        Err(err) => {
+            tracing::warn!(error = %err, "access: connections store unreadable, deferring migration completion");
+            complete = false;
         }
-    }
-    for account in crate::outlook::all(config) {
-        out.push(Tool { key: format!("outlook:{}", account.id), kind: "outlook", agents: sorted(account.link.agents.clone()) });
     }
     if config.obsidian.enabled {
         let stored = crate::obsidian::load(config);
         if crate::obsidian::ready(config, &stored) {
             out.push(Tool { key: "obsidian".into(), kind: "obsidian", agents: sorted(stored.agents.clone()) });
+        } else if !stored.agents.is_empty() {
+            complete = false;
         }
     }
-    out
+    (out, complete)
 }
 
 /// Each of these agents' tools registered again (their Hermes fetches the new list).
@@ -443,7 +475,7 @@ pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
     let _one = SYNC.lock().await;
     let stored = load(config);
     let every = for_all(config);
-    let tools = connected(config);
+    let (tools, complete) = connected_checked(config);
     let mut limited = stored.limited.clone();
     let mut seen = stored.seen.clone();
     let mut done = Vec::new();
@@ -468,10 +500,10 @@ pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
                 "access: « pour tous » not applied (again at the next look)"),
         }
     }
-    let keys: BTreeSet<String> = tools.iter().map(|t| t.key.clone()).collect();
-    limited.retain(|k| keys.contains(k) || !seen.contains(k));
+    // Keep `limited` entries even if a tool's agent list became empty (e.g. a phone tool cut to `[]`) or a store
+    // was temporarily absent, so a limited tool never silently widens to « pour tous ».
     if let Err(err) = change(config, |s| {
-        s.migrated = true;
+        s.migrated = stored.migrated || complete;
         s.limited = limited;
         s.seen = seen;
     }) {
@@ -517,19 +549,35 @@ async fn get_listing(State(state): State<AppState>) -> ApiResult<Response> {
 async fn put_access(State(state): State<AppState>, UrlPath(key): UrlPath<String>, JsonObject(body): JsonObject) -> ApiResult<Response> {
     let config = state.config();
     let known = connected(&config).iter().any(|t| t.key == key);
+    let is_phone = is_phone_tool(&key);
     let is_for = body.get("for").and_then(Value::as_str);
-    // a tool not connected yet: only « limité » is kept for it (it is never « pour tous » first, then limited)
-    if !known && !(is_for == Some("limited") && a_tool_key(&key)) {
+    // a tool not connected yet: only « limité » is kept for it (it is never « pour tous » first, then limited);
+    // a limited phone tool whose list was emptied (`[]`) may still be switched back to « all »
+    if !known
+        && !(is_for == Some("limited") && a_tool_key(&key))
+        && !(is_for == Some("all") && is_phone && load(&config).limited.contains(&key))
+    {
         return Err(HttpError::new(404, "no such tool connected"));
     }
     let run = crate::agents_admin::default_run();
     match (is_for, body.get("agents")) {
         (Some("all"), _) => {
-            change(&config, |s| {
-                s.limited.remove(&key);
-            })
-            .map_err(anyhow::Error::from)?;
-            sync(&config, &run).await;
+            if !known && is_phone {
+                let _one = SYNC.lock().await;
+                let every = for_all(&config);
+                set_agents(&config, &key, &every, &run).await.map_err(|e| HttpError::new(400, e.to_string()))?;
+                change(&config, |s| {
+                    s.limited.remove(&key);
+                    s.seen.insert(key.clone());
+                })
+                .map_err(anyhow::Error::from)?;
+            } else {
+                change(&config, |s| {
+                    s.limited.remove(&key);
+                })
+                .map_err(anyhow::Error::from)?;
+                sync(&config, &run).await;
+            }
         }
         (Some("limited"), Some(Value::Array(items))) => {
             let agents: Vec<String> = items.iter().filter_map(Value::as_str).map(|a| a.trim().to_lowercase()).collect();
@@ -545,16 +593,18 @@ async fn put_access(State(state): State<AppState>, UrlPath(key): UrlPath<String>
                 return Err(HttpError::new(400, "never an agent other people talk to"));
             }
             let _one = SYNC.lock().await;
+            // Apply to the connector (including phone tools currently at `[]`) BEFORE persisting `limited` so a 400
+            // error never leaves `tool-access.json` inconsistent.
+            if known || is_phone {
+                set_agents(&config, &key, &agents, &run).await.map_err(|e| HttpError::new(400, e.to_string()))?;
+            }
             change(&config, |s| {
                 s.limited.insert(key.clone());
-                if known {
+                if known || is_phone {
                     s.seen.insert(key.clone());
                 }
             })
             .map_err(anyhow::Error::from)?;
-            if known {
-                set_agents(&config, &key, &agents, &run).await.map_err(|e| HttpError::new(400, e.to_string()))?;
-            }
         }
         _ => return Err(HttpError::new(400, "for: \"all\", or for: \"limited\" with agents: [...]")),
     }

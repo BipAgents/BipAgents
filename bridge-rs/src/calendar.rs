@@ -354,10 +354,13 @@ pub fn writes(config: &Config, agent: &str) -> bool {
         && crate::phone_rights::allows(&data, agent, crate::phone_rights::WRITE)
 }
 
-/// An agent of this place the calendar may be given to: never the family's agent (1.2, Alex 28/11: it has only the
-/// socle; the family agents of other households neither).
+/// An agent of this place the calendar may be given to: never the family's agent or any agent other people talk to
+/// (1.2, Alex 28/11: the family's agent has only the socle; project/shared/household-facing agents never get tools).
 fn chosen(config: &Config, given: &str) -> Option<String> {
-    config.agent(Some(given)).filter(|a| !crate::family_agent::is_family(config, &a.name)).map(|a| a.name.clone())
+    config
+        .agent(Some(given))
+        .filter(|a| !crate::tool_access::faces_others(config, &a.name))
+        .map(|a| a.name.clone())
 }
 
 /// « 12 min », « 3 h », « 2 days ».
@@ -1094,6 +1097,7 @@ async fn status(State(state): State<AppState>) -> ApiResult<Response> {
         "agents": data.get("agents").cloned().unwrap_or(json!([])), "at": get("at"), "checked": get("checked"),
         "from": get("from"), "to": get("to"),
         "rights": crate::phone_rights::listed(&data, &crate::phone_rights::CALENDAR),
+        "rights_all": crate::phone_rights::all_view(&data),
         "calendars": list_of(&data, "calendars").len(), "events": list_of(&data, "events").len(),
         "pending": list_of(&data, "queue").iter().filter(|op| pending(op)).count(),
     })))
@@ -1179,13 +1183,17 @@ async fn set_agents(State(state): State<AppState>, Json(body): Json<Agents>) -> 
     let config = state.config();
     let mut names: Vec<String> = Vec::new();
     for a in &body.agents {
-        match chosen(&config, a) {
-            Some(name) => {
-                if !names.contains(&name) {
-                    names.push(name)
-                }
-            }
-            None => return Err(HttpError::new(400, "unknown agent")),
+        let Some(agent) = config.agent(Some(a)) else {
+            return Err(HttpError::new(400, "unknown agent"));
+        };
+        if crate::family_agent::is_family(&config, &agent.name) {
+            return Err(HttpError::new(400, "the family's agent has only the socle"));
+        }
+        if crate::tool_access::faces_others(&config, &agent.name) {
+            return Err(HttpError::new(400, "never an agent other people talk to"));
+        }
+        if !names.contains(&agent.name) {
+            names.push(agent.name.clone());
         }
     }
     let config_c = config.clone();

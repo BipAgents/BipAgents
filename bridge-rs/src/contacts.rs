@@ -913,7 +913,8 @@ async fn status(State(state): State<AppState>) -> ApiResult<Response> {
     Ok(web::ok(json!({
         "agents": data.get("agents").cloned().unwrap_or(json!([])), "at": data.get("at").cloned().unwrap_or(Value::Null),
         "checked": data.get("checked").cloned().unwrap_or(Value::Null),
-        "rights": rights::listed(&data, &rights::CONTACTS), "shared": rights::shared(&data, &rights::CONTACT_FIELDS),
+        "rights": rights::listed(&data, &rights::CONTACTS), "rights_all": rights::all_view(&data),
+        "shared": rights::shared(&data, &rights::CONTACT_FIELDS),
         "scope": dump(&scope_of(&data)),
         "groups": list_of(&data, "groups").len(), "contacts": list_of(&data, "contacts").len(),
         "pending": list_of(&data, "queue").iter().filter(|op| pending(op)).count(),
@@ -1023,6 +1024,12 @@ async fn set_agents(State(state): State<AppState>, Json(body): Json<Agents>) -> 
     for a in &body.agents {
         match config.agent(Some(a)) {
             Some(agent) => {
+                if crate::family_agent::is_family(&config, &agent.name) {
+                    return Err(HttpError::new(400, "the family's agent has only the socle"));
+                }
+                if crate::tool_access::faces_others(&config, &agent.name) {
+                    return Err(HttpError::new(400, "never an agent other people talk to"));
+                }
                 if !names.contains(&agent.name) {
                     names.push(agent.name.clone())
                 }

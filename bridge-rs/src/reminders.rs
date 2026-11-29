@@ -965,6 +965,7 @@ async fn status(State(state): State<AppState>) -> ApiResult<Response> {
         "agents": data.get("agents").cloned().unwrap_or(json!([])), "at": data.get("at").cloned().unwrap_or(Value::Null),
         "checked": data.get("checked").cloned().unwrap_or(Value::Null),
         "rights": crate::phone_rights::listed(&data, &crate::phone_rights::REMINDERS),
+        "rights_all": crate::phone_rights::all_view(&data),
         "lists": count("lists"), "items": count("items"), "pending": pending,
     })))
 }
@@ -1056,7 +1057,17 @@ async fn set_agents(State(state): State<AppState>, Json(body): Json<Agents>) -> 
     let mut names = Vec::new();
     for a in &body.agents {
         match config.agent(Some(a)) {
-            Some(agent) => names.push(agent.name.clone()),
+            Some(agent) => {
+                if crate::family_agent::is_family(&config, &agent.name) {
+                    return Err(HttpError::new(400, "the family's agent has only the socle"));
+                }
+                if crate::tool_access::faces_others(&config, &agent.name) {
+                    return Err(HttpError::new(400, "never an agent other people talk to"));
+                }
+                if !names.contains(&agent.name) {
+                    names.push(agent.name.clone());
+                }
+            }
             None => return Err(HttpError::new(400, "unknown agent")),
         }
     }
