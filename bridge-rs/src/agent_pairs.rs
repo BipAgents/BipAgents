@@ -103,6 +103,108 @@ static TURNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
 /// The chain (agent_hops.rs) whose turn holds each of them.
 static HOLDERS: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// The originating conversation (or task) that triggered a chain of pair turns: propagated across
+/// `agent_pairs` so any background task started from a pair turn stays visible in `pending.tasks`
+/// and stops when the person stops the originating conversation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Origin {
+    pub agent: String,
+    pub session: Option<String>,
+    pub run: Option<String>,
+    pub job: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ActivePairTurn {
+    target: String,
+    run_id: String,
+    origin: Origin,
+}
+
+#[derive(Default)]
+struct PairOrigins {
+    by_run: HashMap<String, ActivePairTurn>,
+    by_session: HashMap<(String, String), ActivePairTurn>,
+}
+
+static PAIR_ORIGINS: LazyLock<Mutex<PairOrigins>> = LazyLock::new(|| Mutex::new(PairOrigins::default()));
+
+fn pair_origins() -> std::sync::MutexGuard<'static, PairOrigins> {
+    PAIR_ORIGINS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct OriginGuard {
+    run_id: String,
+    session_key: (String, String),
+}
+
+impl OriginGuard {
+    fn register(target: &str, run_id: &str, session: &str, origin: Origin) -> Self {
+        let active = ActivePairTurn {
+            target: target.to_string(),
+            run_id: run_id.to_string(),
+            origin,
+        };
+        let session_key = (target.to_string(), session.to_string());
+        let mut origins = pair_origins();
+        origins.by_run.insert(run_id.to_string(), active.clone());
+        origins.by_session.insert(session_key.clone(), active);
+        Self { run_id: run_id.to_string(), session_key }
+    }
+}
+
+impl Drop for OriginGuard {
+    fn drop(&mut self) {
+        let mut origins = pair_origins();
+        origins.by_run.remove(&self.run_id);
+        if origins.by_session.get(&self.session_key).is_some_and(|t| t.run_id == self.run_id) {
+            origins.by_session.remove(&self.session_key);
+        }
+    }
+}
+
+/// The originating conversation/task of an active pair turn of `agent`, matched by its `run_id` or pair `session`.
+pub fn origin_of(agent: &str, run: Option<&str>, session: Option<&str>) -> Option<Origin> {
+    let origins = pair_origins();
+    if let Some(r) = run.filter(|r| !r.is_empty()) {
+        if let Some(active) = origins.by_run.get(r).filter(|a| a.target == agent) {
+            return Some(active.origin.clone());
+        }
+    }
+    if let Some(s) = session.filter(|s| !s.is_empty()) {
+        if let Some(active) = origins.by_session.get(&(agent.to_string(), s.to_string())) {
+            return Some(active.origin.clone());
+        }
+    }
+    None
+}
+
+/// Active pair turns whose originating conversation matches `(agent, sessions, main)` or any task id in `stopped_jobs`:
+/// returns `(target_agent, pair_run_id)` so `jobs::stop_launched` can propagate stop to them immediately.
+pub fn active_turns_from(
+    agent: &str,
+    sessions: &[String],
+    main: bool,
+    stopped_jobs: &std::collections::HashSet<String>,
+) -> Vec<(String, String)> {
+    let here = |session: Option<&str>| match session.filter(|s| !s.is_empty()) {
+        Some(s) => sessions.iter().any(|x| x == s),
+        None => main,
+    };
+    let origins = pair_origins();
+    origins
+        .by_run
+        .values()
+        .filter(|active| {
+            let orig = &active.origin;
+            let from_conv = orig.agent == agent && orig.job.is_none() && here(orig.session.as_deref());
+            let from_job = orig.job.as_deref().is_some_and(|j| stopped_jobs.contains(j));
+            from_conv || from_job
+        })
+        .map(|active| (active.target.clone(), active.run_id.clone()))
+        .collect()
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Message {
     pub id: u64,
@@ -417,8 +519,28 @@ pub async fn ask_from(
     chain: Option<&str>,
     family: Option<&FamilyAsk>,
 ) -> Answer {
+    ask_from_origin(http, hub, config, asker, target, message, wait, chain, family, None).await
+}
+
+/// `ask_from`, carrying `origin` (the originating conversation/task of a personal agent's ask) so tasks launched
+/// from the target's pair turn stay visible to `pending.tasks` and stop with the originating conversation.
+/// Ignored for family/guest turns so restricted boundaries are never crossed.
+#[allow(clippy::too_many_arguments)]
+pub async fn ask_from_origin(
+    http: &reqwest::Client,
+    hub: Option<Arc<RunHub>>,
+    config: &Config,
+    asker: &AgentConfig,
+    target: &AgentConfig,
+    message: &str,
+    wait: f64,
+    chain: Option<&str>,
+    family: Option<&FamilyAsk>,
+    origin: Option<Origin>,
+) -> Answer {
     let guest = family.map(|_| crate::agent_shares::guest_tools(&crate::agent_shares::RELATIVE_TOOLS));
-    let asked = Asked { asker: &asker.name, said: message, input: framed_for(asker, message, family), guest, chain };
+    let origin = if guest.is_some() { None } else { origin };
+    let asked = Asked { asker: &asker.name, said: message, input: framed_for(asker, message, family), guest, chain, origin };
     ask_with(http, hub, config, target, asked, wait).await.0
 }
 
@@ -442,7 +564,7 @@ pub async fn ask_household(
     let signed = format!("Message from {} (@{remote}): {}", tk::in_note_line(shown), message.trim());
     let input = format!("{}{signed}", household_note(shown, remote));
     let tools = crate::agent_shares::guest_tools(&crate::agent_shares::RELATIVE_TOOLS);
-    let asked = Asked { asker: remote, said: message, input, guest: Some(tools), chain: None };
+    let asked = Asked { asker: remote, said: message, input, guest: Some(tools), chain: None, origin: None };
     ask_with(http, hub, config, target, asked, wait).await
 }
 
@@ -454,6 +576,7 @@ struct Asked<'a> {
     input: String,
     guest: Option<Vec<String>>,
     chain: Option<&'a str>,
+    origin: Option<Origin>,
 }
 
 /// The ask, its turn in the target's conversation of the pair (one at a time): the answer within `wait`, and while
@@ -466,7 +589,7 @@ async fn ask_with(
     asked: Asked<'_>,
     wait: f64,
 ) -> (Answer, Option<tokio::sync::oneshot::Receiver<Answer>>) {
-    let Asked { asker, said: message, input, guest, chain } = asked;
+    let Asked { asker, said: message, input, guest, chain, origin } = asked;
     let id = pair_id(asker, &target.name);
     let key = lock_key(&id, &target.name);
     let lock = turn_lock(&key);
@@ -506,7 +629,8 @@ async fn ask_with(
         let _ = started_tx.send(());
         // a relative's turn closes this agent's private bridge tools while it goes on (shared_pages.rs)
         let marked = guest.is_some().then(|| crate::peers::household_turn_began(&target.name));
-        let (answer, cause) = turn(&http, hub, &config, &id, &target, &input, guest.as_deref(), wait, chain.as_deref()).await;
+        let (answer, cause) =
+            turn(&http, hub, &config, &id, &target, &input, guest.as_deref(), wait, chain.as_deref(), origin.as_ref()).await;
         if let Some(mark) = marked {
             crate::peers::household_turn_ended(mark);
         }
@@ -585,11 +709,12 @@ async fn turn(
     guest: Option<&[String]>,
     wait: f64,
     chain: Option<&str>,
+    origin: Option<&Origin>,
 ) -> (Answer, Option<&'static str>) {
     // the place's files read as the turn starts (`session_search` closed for an agent the protection covers)
     let hermes = HermesClient::of_place(http.clone(), crate::config::SharedConfig::new(config.clone()));
     let input = crate::dates::now::stamped(config, target, framed);
-    let (answer, broken, cause) = turn_in(&hermes, hub.clone(), config, id, target, &input, guest, wait, chain).await;
+    let (answer, broken, cause) = turn_in(&hermes, hub.clone(), config, id, target, &input, guest, wait, chain, origin).await;
     if !broken {
         return (answer, cause);
     }
@@ -597,7 +722,7 @@ async fn turn(
     // or the model won't take): once more in a new hidden conversation, never the same failure again and again
     tracing::warn!(pair = %id, target = %target.name, "agent pair: its conversation failed the turn, once more in a new one");
     forget_session(config, id, &target.name);
-    let (answer, _, cause) = turn_in(&hermes, hub, config, id, target, &input, guest, wait, chain).await;
+    let (answer, _, cause) = turn_in(&hermes, hub, config, id, target, &input, guest, wait, chain, origin).await;
     (answer, cause)
 }
 
@@ -617,6 +742,7 @@ async fn turn_in(
     guest: Option<&[String]>,
     wait: f64,
     chain: Option<&str>,
+    origin: Option<&Origin>,
 ) -> (Answer, bool, Option<&'static str>) {
     let hermes = hermes.clone();
     let mut started = None;
@@ -660,8 +786,10 @@ async fn turn_in(
     if let Some(chain) = chain {
         crate::agent_hops::follow(&run_id, chain);
     }
+    let _origin_guard = origin.map(|orig| OriginGuard::register(&target.name, &run_id, &session, orig.clone()));
     let since = py::time_time();
     let (answer, cause) = follow_turn(&hermes, hub, target, &run_id, &session, wait, guest.is_some()).await;
+    drop(_origin_guard);
     crate::agent_hops::forget_run(&run_id);
     let at_once = answer == Answer::Unreachable && py::time_time() - since < FAILED_AT_ONCE;
     (answer, at_once, cause)

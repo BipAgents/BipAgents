@@ -254,23 +254,35 @@ approvals; what you find goes to your person in your conversation with them.{goe
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| message.split_whitespace().take(8).collect::<Vec<_>>().join(" "));
     let by = format!("agent:{}", agent.name);
-    // the conversation it is asked from, whose stop stops it (jobs.rs `launched_from`): the call's own (Hermes patch
-    // 0028), else the agent's person's conversation running now; none from a task's run (that task is the origin)
-    let from = if mine.is_some() {
-        None
+    // the conversation it is asked from, whose stop stops it (jobs.rs `launched_from`): if called from a pair
+    // turn (`agent_pairs`), trace back to the originating conversation/task so `pending.tasks` and Stop reach it;
+    // never record a hidden pair session as `launched.session` or `report_to.session`.
+    let call_session = crate::runs::CALL_SESSION
+        .try_with(|s| s.clone())
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty());
+    let pair_origin = crate::agent_pairs::origin_of(&agent.name, run.as_deref(), call_session.as_deref());
+    let in_pair = pair_origin.is_some()
+        || call_session.as_deref().is_some_and(|s| crate::agent_pairs::is_pair_session(&config, &agent.name, s));
+    let launched = if let Some(orig) = &pair_origin {
+        json!({"agent": orig.agent, "session": orig.session, "run": orig.run, "job": orig.job})
+    } else if let Some(m) = &mine {
+        json!({"agent": agent.name, "session": Value::Null, "run": run, "job": m.get("id").cloned()})
     } else {
-        crate::runs::CALL_SESSION
-            .try_with(|s| s.clone())
-            .ok()
-            .flatten()
-            .or_else(|| state.hub.asking_session(&agent.name))
+        let from = if in_pair {
+            None
+        } else {
+            call_session.clone().or_else(|| state.hub.asking_session(&agent.name))
+        };
+        json!({"agent": agent.name, "session": from, "run": run, "job": Value::Null})
     };
     // its result back to the asker too, when asked (jobs.rs `report_to`): the person's conversation it asks from
-    let report_to = back.then(|| (agent.name.clone(), state.hub.asking_session(&agent.name)));
+    let report_session = if in_pair { None } else { state.hub.asking_session(&agent.name) };
+    let report_to = back.then(|| (agent.name.clone(), report_session));
     let launch = crate::jobs::Launch {
         chain: Some(chain),
-        launched: Some(json!({"agent": agent.name, "session": from, "run": run,
-                              "job": mine.as_ref().and_then(|j| j.get("id")).cloned()})),
+        launched: Some(launched),
         report_to,
     };
     let made = jobs.create_launched(&target, &title, tk_head(&prompt), None, &by, tip.as_deref(), launch).await;
@@ -418,9 +430,40 @@ with {} first (it tells you the path {shown} reads it at), then write again with
             return capped();
         }
     };
-    let asked =
-        crate::agent_pairs::ask_from(http, hub, config, agent, &target, &message, ANSWER_SECONDS, Some(&chain), family)
-            .await;
+    // trace the originating conversation/task across pair turns (not across family/guest turns)
+    let origin = if family.is_some() {
+        None
+    } else {
+        let call_session = crate::runs::CALL_SESSION
+            .try_with(|s| s.clone())
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty());
+        if let Some(orig) = crate::agent_pairs::origin_of(&agent.name, run.as_deref(), call_session.as_deref()) {
+            Some(orig)
+        } else if let Some(task) = crate::jobs::task_of_call(config, &agent.name, run.as_deref()) {
+            Some(crate::agent_pairs::Origin {
+                agent: agent.name.clone(),
+                session: None,
+                run: run.clone(),
+                job: task.get("id").and_then(Value::as_str).map(str::to_string),
+            })
+        } else {
+            let session = call_session
+                .filter(|s| !crate::agent_pairs::is_pair_session(config, &agent.name, s))
+                .or_else(|| hub.as_ref().and_then(|h| h.asking_session(&agent.name)));
+            Some(crate::agent_pairs::Origin {
+                agent: agent.name.clone(),
+                session,
+                run: run.clone(),
+                job: None,
+            })
+        }
+    };
+    let asked = crate::agent_pairs::ask_from_origin(
+        http, hub, config, agent, &target, &message, ANSWER_SECONDS, Some(&chain), family, origin,
+    )
+    .await;
     // where its answer is kept when it comes later: the person opens the pair's conversation, the family can't
     let kept = match family {
         Some(f) => format!(

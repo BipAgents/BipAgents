@@ -226,22 +226,42 @@ pub(crate) fn task_of_call(config: &crate::config::Config, agent: &str, run: Opt
 }
 
 /// Whether the turn making a tool call (`agent`, `run`, or `CALL_SESSION`) has been stopped by the person
-/// — either directly in the hub or via its task / ancestor task on disk (`stop_launched`).
+/// — either directly in the hub, via its task / ancestor task on disk (`stop_launched`), or via the
+/// originating turn/task of an active `agent_pairs` turn.
 pub(crate) fn turn_stopped(
     hub: Option<&Arc<RunHub>>,
     config: &crate::config::Config,
     agent: &str,
     run: Option<&str>,
 ) -> bool {
-    if let (Some(hub), Some(r)) = (hub, run.filter(|r| !r.is_empty())) {
-        if hub
-            .subscription(agent, r)
-            .is_some_and(|sub| sub.state.lock().unwrap_or_else(|e| e.into_inner()).stop_asked)
+    let run_stop = |a: &str, r: &str| {
+        !r.is_empty()
+            && hub
+                .and_then(|h| h.subscription(a, r))
+                .is_some_and(|sub| sub.state.lock().unwrap_or_else(|e| e.into_inner()).stop_asked)
+    };
+    if run.is_some_and(|r| run_stop(agent, r)) {
+        return true;
+    }
+    if task_of_call(config, agent, run).is_some_and(|task| task_stopped(hub, config, &task)) {
+        return true;
+    }
+    let call_session = crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten().filter(|s| !s.is_empty());
+    if let Some(origin) = crate::agent_pairs::origin_of(agent, run, call_session.as_deref()) {
+        if origin.run.as_deref().is_some_and(|r| run_stop(&origin.agent, r)) {
+            return true;
+        }
+        if origin
+            .job
+            .as_deref()
+            .filter(|j| !j.is_empty())
+            .and_then(|id| load(config, id))
+            .is_some_and(|task| task_stopped(hub, config, &task))
         {
             return true;
         }
     }
-    task_of_call(config, agent, run).is_some_and(|task| task_stopped(hub, config, &task))
+    false
 }
 
 /// Where a task comes from besides its conversation: the chain it carries on, who launched it and from where (the
@@ -1624,8 +1644,10 @@ tell them in one plain sentence that {} finished it and has its result for them;
     pub async fn stop_launched(&self, agent: &AgentConfig, sessions: &[String], main: bool) -> usize {
         let config = self.config.get();
         let mut count = 0;
+        let mut stopped_jobs = std::collections::HashSet::new();
         for job in launched_from(&config, &agent.name, sessions, main) {
             let id = tk::str_or_empty(job.get("id"));
+            stopped_jobs.insert(id.clone());
             let Ok(owner) = self.agent(&agent_of(&job)) else { continue };
             // read and written at once: a round of its watch, the place's pause or its start never write over it
             let (was, run_id) = {
@@ -1674,6 +1696,17 @@ tell them in one plain sentence that {} finished it and has its result for them;
             }
             tracing::info!(agent = %owner.name, by = %agent.name, job = %id, was = %was, "task stopped with its conversation");
             count += 1;
+        }
+        // also propagate stop to any active pair turn originated from this conversation or its stopped tasks
+        for (target_name, pair_run) in crate::agent_pairs::active_turns_from(&agent.name, sessions, main, &stopped_jobs) {
+            if let Some(hub) = &self.hub {
+                hub.ask_stop(&target_name, &pair_run);
+            }
+            if let Ok(target_cfg) = self.agent(&target_name) {
+                if self.hermes.stop_run(&target_cfg, &pair_run).await.is_err() {
+                    tracing::info!(agent = %target_name, run_id = %pair_run, "pair turn stop refused");
+                }
+            }
         }
         count
     }
@@ -1940,17 +1973,34 @@ or end your task saying what is left.",
             true,
         ));
     }
-    let from = jobs.hub.as_ref().and_then(|hub| hub.asking_session(&agent.name));
+    let call_session = crate::runs::CALL_SESSION
+        .try_with(|s| s.clone())
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty());
     let turn = jobs.hub.as_ref().and_then(|hub| hub.turn_of(&agent.name, tool)).map(|t| t.run_id);
     if turn_stopped(jobs.hub.as_ref(), &config, &agent.name, turn.as_deref()) {
         return Ok(tool_text("Not started: your person stopped this conversation. Stop here.", true));
     }
+    let pair_origin = crate::agent_pairs::origin_of(&agent.name, turn.as_deref(), call_session.as_deref());
+    let in_pair = pair_origin.is_some()
+        || call_session.as_deref().is_some_and(|s| crate::agent_pairs::is_pair_session(&config, &agent.name, s));
+    let from = if in_pair {
+        None
+    } else {
+        jobs.hub.as_ref().and_then(|hub| hub.asking_session(&agent.name))
+    };
     // a task carries on the chain of its turn (agent_hops.rs): one of messages between agents, or the one of the task
     // whose report this turn tells (a task started again from there shares that chain's limit); else one of its own
     let chain = crate::agent_hops::link_for_task(&agent.name, turn.as_deref(), py::time_time());
+    let launched = if let Some(orig) = pair_origin {
+        json!({"agent": orig.agent, "session": orig.session, "job": orig.job, "run": orig.run})
+    } else {
+        json!({"agent": agent.name, "session": from, "job": null, "run": turn})
+    };
     let launch = Launch {
         chain: Some(chain),
-        launched: Some(json!({"agent": agent.name, "session": from, "job": null, "run": turn})),
+        launched: Some(launched),
         report_to: None,
     };
     let made = jobs.create_launched(agent, title, tk::head(prompt, 8000), template, "asked", from.as_deref(), launch).await;
