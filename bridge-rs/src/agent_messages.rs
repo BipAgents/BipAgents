@@ -265,20 +265,27 @@ approvals; what you find goes to your person in your conversation with them.{goe
     let pair_origin = crate::agent_pairs::origin_of(&agent.name, run.as_deref(), call_session.as_deref());
     let in_pair = pair_origin.is_some()
         || call_session.as_deref().is_some_and(|s| crate::agent_pairs::is_pair_session(&config, &agent.name, s));
+    let from = if in_pair || mine.is_some() {
+        None
+    } else {
+        crate::jobs::caller_session(Some(&state.hub), &config, &agent.name, run.as_deref())
+    };
     let launched = if let Some(orig) = &pair_origin {
         json!({"agent": orig.agent, "session": orig.session, "run": orig.run, "job": orig.job})
     } else if let Some(m) = &mine {
         json!({"agent": agent.name, "session": Value::Null, "run": run, "job": m.get("id").cloned()})
     } else {
-        let from = if in_pair {
-            None
-        } else {
-            call_session.clone().or_else(|| state.hub.asking_session(&agent.name))
-        };
         json!({"agent": agent.name, "session": from, "run": run, "job": Value::Null})
     };
-    // its result back to the asker too, when asked (jobs.rs `report_to`): the person's conversation it asks from
-    let report_session = if in_pair { None } else { state.hub.asking_session(&agent.name) };
+    // its result back to the asker too, when asked (jobs.rs `report_to`): preserve CALL_SESSION / handback
+    // conversation (for a task, the conversation that asked for that task; for a pair turn, main conversation)
+    let report_session = if in_pair {
+        None
+    } else if let Some(m) = &mine {
+        m.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+    } else {
+        from
+    };
     let report_to = back.then(|| (agent.name.clone(), report_session));
     let launch = crate::jobs::Launch {
         chain: Some(chain),
@@ -449,9 +456,7 @@ with {} first (it tells you the path {shown} reads it at), then write again with
                 job: task.get("id").and_then(Value::as_str).map(str::to_string),
             })
         } else {
-            let session = call_session
-                .filter(|s| !crate::agent_pairs::is_pair_session(config, &agent.name, s))
-                .or_else(|| hub.as_ref().and_then(|h| h.asking_session(&agent.name)));
+            let session = crate::jobs::caller_session(hub.as_ref(), config, &agent.name, run.as_deref());
             Some(crate::agent_pairs::Origin {
                 agent: agent.name.clone(),
                 session,

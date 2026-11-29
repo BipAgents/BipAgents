@@ -2100,6 +2100,38 @@ pub fn start_task_tool() -> Value {
     })
 }
 
+/// The person's conversation session this tool call came from (never a hidden pair session):
+/// prefers `CALL_SESSION` (Hermes patch 0028, which preserves secondary conversations during `Kind::Handback`
+/// turns such as `report_back` / `hand_back` where `hub.asking_session` returns `None`), else the resolved
+/// non-background run's session in the hub, else `hub.asking_session`.
+pub(crate) fn caller_session(
+    hub: Option<&Arc<RunHub>>,
+    config: &crate::config::Config,
+    agent: &str,
+    run: Option<&str>,
+) -> Option<String> {
+    let usable = |s: &str| !s.is_empty() && !crate::agent_pairs::is_pair_session(config, agent, s);
+    if let Some(session) = crate::runs::CALL_SESSION
+        .try_with(|s| s.clone())
+        .ok()
+        .flatten()
+        .filter(|s| usable(s))
+    {
+        return Some(session);
+    }
+    if let (Some(hub), Some(r)) = (hub, run.filter(|r| !r.is_empty())) {
+        let is_bg = hub
+            .subscription(agent, r)
+            .is_some_and(|sub| sub.state.lock().unwrap_or_else(|e| e.into_inner()).background);
+        if !is_bg {
+            if let Some(session) = hub.run_session(agent, r).filter(|s| usable(s)) {
+                return Some(session);
+            }
+        }
+    }
+    hub.and_then(|h| h.asking_session(agent)).filter(|s| usable(s))
+}
+
 /// Shared guarded launch for agent-invoked background task tools (`start_task`, `notebook_fill`):
 /// enforces `same_task`, `from_background`, `turn_stopped`, active chain (`link_for_task` + `chain_left`),
 /// and `launched` attribution for stop propagation.
@@ -2141,7 +2173,7 @@ or end your task saying what is left.",
     let from = if in_pair {
         None
     } else {
-        jobs.hub.as_ref().and_then(|hub| hub.asking_session(&agent.name))
+        caller_session(jobs.hub.as_ref(), &config, &agent.name, turn.as_deref())
     };
     // a task carries on the chain of its turn (agent_hops.rs): one of messages between agents, or the one of the task
     // whose report this turn tells (a task started again from there shares that chain's limit); else one of its own
