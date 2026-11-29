@@ -193,17 +193,12 @@ file with {} first, then write again with the path it reads it at.", crate::agen
     }
     let jobs = crate::jobs::jobs_of(state);
     let run = state.hub.turn_of(&agent.name, TOOL_NAME).map(|t| t.run_id);
-    // the person stopped this turn (threads/send.rs `stop`): nothing more is started from it
-    let stopped = run.as_deref().and_then(|r| state.hub.subscription(&agent.name, r)).is_some_and(|sub| {
-        sub.state.lock().unwrap_or_else(|e| e.into_inner()).stop_asked
-    });
-    if stopped {
+    // the person stopped this turn or its task (threads/send.rs `stop`, jobs.rs `stop_launched`): nothing more starts
+    if crate::jobs::turn_stopped(Some(&state.hub), &config, &agent.name, run.as_deref()) {
         return tool_text("Not started: your person stopped this conversation. Stop here.", true);
     }
     // a task this agent was started on never starts the agent that started it (no ping-pong between two agents)
-    let mine = run.as_deref().and_then(|r| {
-        crate::jobs::tasks(&config).into_iter().find(|j| j.get("run_id").and_then(Value::as_str) == Some(r))
-    });
+    let mine = crate::jobs::task_of_call(&config, &agent.name, run.as_deref());
     if mine.as_ref().and_then(|j| j.get("proposed_by")).and_then(Value::as_str) == Some(format!("agent:{}", target.name).as_str()) {
         return tool_text(
             &format!("Not started: {shown} started you on this task. Put what it needs in your report instead: it comes \

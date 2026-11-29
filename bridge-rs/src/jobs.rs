@@ -163,9 +163,85 @@ pub fn chain_left(config: &crate::config::Config, uid: &str) -> f64 {
 }
 
 /// The person stopped the task (`stop_launched`): its file says so, whatever the copy in hand says.
-fn stopped_on_disk(job: &Dict) -> bool {
+pub(crate) fn stopped_on_disk(job: &Dict) -> bool {
     job.get("stopping").and_then(Value::as_str) == Some(STOPPED_REASON)
         || (state_of(job) == "done" && job.get("reason").and_then(Value::as_str) == Some(STOPPED_REASON))
+}
+
+/// Whether `job` or any ancestor in its `launched.job` chain was stopped by the person on disk or in the hub.
+pub(crate) fn task_stopped(hub: Option<&Arc<RunHub>>, config: &crate::config::Config, job: &Dict) -> bool {
+    let run_stop = |agent: &str, run: &str| {
+        !run.is_empty()
+            && hub
+                .and_then(|h| h.subscription(agent, run))
+                .is_some_and(|sub| sub.state.lock().unwrap_or_else(|e| e.into_inner()).stop_asked)
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = Some(job.clone());
+    while let Some(j) = cur {
+        let id = tk::str_or_empty(j.get("id"));
+        if !id.is_empty() && !seen.insert(id) {
+            break;
+        }
+        if seen.len() > 32 {
+            break;
+        }
+        if stopped_on_disk(&j) || run_stop(&agent_of(&j), &tk::str_or_empty(j.get("run_id"))) {
+            return true;
+        }
+        let launched = j.get("launched");
+        if let (Some(la), Some(lr)) = (
+            launched.and_then(|l| l.get("agent")).and_then(Value::as_str),
+            launched.and_then(|l| l.get("run")).and_then(Value::as_str),
+        ) {
+            if run_stop(la, lr) {
+                return true;
+            }
+        }
+        let parent_id = launched.and_then(|l| l.get("job")).and_then(Value::as_str).filter(|s| !s.is_empty());
+        cur = parent_id.and_then(|pid| load(config, pid));
+    }
+    false
+}
+
+/// The background task this MCP tool call comes from: by its followed `run_id`, else by `CALL_SESSION`
+/// (matching an active or stopped task's dedicated session, so a task whose SSE watch ended or just stopped
+/// is still recognised).
+pub(crate) fn task_of_call(config: &crate::config::Config, agent: &str, run: Option<&str>) -> Option<Dict> {
+    let all = tasks(config);
+    if let Some(r) = run.filter(|r| !r.is_empty()) {
+        if let Some(found) = all.iter().find(|j| j.get("run_id").and_then(Value::as_str) == Some(r)) {
+            return Some(found.clone());
+        }
+    }
+    let session = crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten().filter(|s| !s.is_empty())?;
+    all.into_iter()
+        .filter(|j| agent_of(j) == agent && j.get("session_id").and_then(Value::as_str) == Some(session.as_str()))
+        .filter(|j| under_way(j) || stopped_on_disk(j))
+        .max_by(|a, b| {
+            first_number(a, &["created"])
+                .partial_cmp(&first_number(b, &["created"]))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
+/// Whether the turn making a tool call (`agent`, `run`, or `CALL_SESSION`) has been stopped by the person
+/// — either directly in the hub or via its task / ancestor task on disk (`stop_launched`).
+pub(crate) fn turn_stopped(
+    hub: Option<&Arc<RunHub>>,
+    config: &crate::config::Config,
+    agent: &str,
+    run: Option<&str>,
+) -> bool {
+    if let (Some(hub), Some(r)) = (hub, run.filter(|r| !r.is_empty())) {
+        if hub
+            .subscription(agent, r)
+            .is_some_and(|sub| sub.state.lock().unwrap_or_else(|e| e.into_inner()).stop_asked)
+        {
+            return true;
+        }
+    }
+    task_of_call(config, agent, run).is_some_and(|task| task_stopped(hub, config, &task))
 }
 
 /// Where a task comes from besides its conversation: the chain it carries on, who launched it and from where (the
@@ -555,10 +631,8 @@ impl Jobs {
 
     // -- a new task ----------------------------------------------------------------------------------------------------
 
-    /// A task's file, not started yet: its limit (`limit_eur`), who started it (`by`: « asked », the agent at its
-    /// person's request; « rescue », the safety net; « agent:<id> », another agent), the conversation it reports to.
-    pub fn new_task(
-        &self,
+    fn build_task(
+        config: &crate::config::Config,
         agent: &AgentConfig,
         title: &str,
         prompt: &str,
@@ -573,17 +647,35 @@ impl Jobs {
         if title.is_empty() || prompt.is_empty() {
             return Err(job_error("a task needs a title and what to do"));
         }
-        let config = self.config.get();
         let job = json!({"id": format!("t{}", py::token_hex(6)), "kind": "task", "agent": agent.name, "title": title,
                          "prompt": prompt, "template": template, "state": "new", "reason": null, "error": null,
                          "created": py::time_time(), "started": null, "finished": null,
-                         "budget_eur": limit_eur(&config), "eur": 0.0,
-                         "prices": task_cost::configured(&config).to_value(),
+                         "budget_eur": limit_eur(config), "eur": 0.0,
+                         "prices": task_cost::configured(config).to_value(),
                          "tokens": {"input": 0, "output": 0, "cached": 0}, "session_id": null, "run_id": null,
                          "report": null, "proposed_by": by, "runs": 0,
                          "from_session": from_session.filter(|s| !s.is_empty())});
         let Value::Object(job) = job else { unreachable!() };
-        save(&config, &job)?;
+        Ok(job)
+    }
+
+    /// A task's file, not started yet: its limit (`limit_eur`), who started it (`by`: « asked », the agent at its
+    /// person's request; « rescue », the safety net; « agent:<id> », another agent), the conversation it reports to.
+    pub fn new_task(
+        &self,
+        agent: &AgentConfig,
+        title: &str,
+        prompt: &str,
+        template: Option<&str>,
+        by: &str,
+        from_session: Option<&str>,
+    ) -> anyhow::Result<Dict> {
+        let config = self.config.get();
+        let job = Self::build_task(&config, agent, title, prompt, template, by, from_session)?;
+        {
+            let _held = writes();
+            save(&config, &job)?;
+        }
         self.trim(&agent.name);
         Ok(job)
     }
@@ -632,7 +724,7 @@ impl Jobs {
             } else {
                 limit
             };
-            let mut job = self.new_task(agent, title, prompt, template, by, from_session)?;
+            let mut job = Self::build_task(&config, agent, title, prompt, template, by, from_session)?;
             job.insert("budget_eur".into(), json!(budget));
             job.insert("chain".into(), link.to_value());
             if let Some(launched) = launch.launched {
@@ -641,7 +733,18 @@ impl Jobs {
             if let Some((asker, session)) = launch.report_to {
                 job.insert("report_to".into(), json!({"agent": asker, "session": session}));
             }
-            save(&config, &job)?;
+            // if the originating turn or parent task was already stopped, refuse before writing or starting anything
+            if self.asker_stopped(&job) {
+                job.insert("state".into(), json!("done"));
+                job.insert("reason".into(), json!(STOPPED_REASON));
+                job.insert("finished".into(), json!(py::time_time()));
+                return Ok(job);
+            }
+            {
+                let _held = writes();
+                save(&config, &job)?;
+            }
+            self.trim(&agent.name);
             job
         };
         let text = format!("{}\n\n{}", tk::str_or_empty(job.get("title")), tk::str_or_empty(job.get("prompt")));
@@ -1088,15 +1191,28 @@ impl Jobs {
         Ok(stopped)
     }
 
-    /// The turn that launched `job` (its `launched`) was stopped by the person (runs.rs `ask_stop`).
+    /// The turn or parent task that launched `job` (its `launched`) was stopped by the person (runs.rs `ask_stop`,
+    /// or `stopped_on_disk` on any `launched.job` ancestor).
     fn asker_stopped(&self, job: &Dict) -> bool {
         let Some(launched) = job.get("launched") else { return false };
         let field = |k: &str| launched.get(k).and_then(Value::as_str);
-        let (Some(agent), Some(run)) = (field("agent"), field("run")) else { return false };
-        self.hub
-            .as_ref()
-            .and_then(|hub| hub.subscription(agent, run))
-            .is_some_and(|sub| sub.state.lock().unwrap_or_else(|e| e.into_inner()).stop_asked)
+        if let (Some(agent), Some(run)) = (field("agent"), field("run")) {
+            if self
+                .hub
+                .as_ref()
+                .and_then(|hub| hub.subscription(agent, run))
+                .is_some_and(|sub| sub.state.lock().unwrap_or_else(|e| e.into_inner()).stop_asked)
+            {
+                return true;
+            }
+        }
+        if let Some(parent_id) = field("job").filter(|s| !s.is_empty()) {
+            let config = self.config.get();
+            if load(&config, parent_id).is_some_and(|parent| task_stopped(self.hub.as_ref(), &config, &parent)) {
+                return true;
+            }
+        }
+        false
     }
 
     fn follow(self: &Arc<Self>, job_id: &str) {
@@ -1541,6 +1657,12 @@ tell them in one plain sentence that {} finished it and has its result for them;
                 }
                 (was, tk::str_or_empty(job.get("run_id")))
             };
+            // mark stop_asked in the hub immediately so any in-flight tool call from this run is refused at once
+            if !run_id.is_empty() && matches!(was.as_str(), "running" | "stopping") {
+                if let Some(hub) = &self.hub {
+                    hub.ask_stop(&owner.name, &run_id);
+                }
+            }
             match was.as_str() {
                 "running" => {
                     if self.hermes.stop_run(&owner, &run_id).await.is_err() {
@@ -1824,6 +1946,9 @@ or end your task saying what is left.",
     let title = tk::str_or_empty(arguments.get("title"));
     let from = jobs.hub.as_ref().and_then(|hub| hub.asking_session(&agent.name));
     let turn = jobs.hub.as_ref().and_then(|hub| hub.turn_of(&agent.name, START_TASK)).map(|t| t.run_id);
+    if turn_stopped(jobs.hub.as_ref(), &config, &agent.name, turn.as_deref()) {
+        return Ok(tool_text("Not started: your person stopped this conversation. Stop here.", true));
+    }
     // a task carries on the chain of its turn (agent_hops.rs): one of messages between agents, or the one of the task
     // whose report this turn tells (a task started again from there shares that chain's limit); else one of its own
     let chain = crate::agent_hops::link_for_task(&agent.name, turn.as_deref(), py::time_time());
