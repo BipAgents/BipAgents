@@ -774,11 +774,8 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
                 if had(NOTEBOOK) && crate::notebook::set_enabled(config, name, true)? {
                     out.changed.notebook = true;
                 }
-                if had(HEALTH) && crate::health::set_enabled(config, name, true)? {
-                    out.health = true;
-                    if !g.health.is_empty() {
-                        crate::health::set_categories(config, name, &g.health)?; // as the person had chosen (review 2, C9)
-                    }
+                if had(HEALTH) && crate::health::set_enabled_with_categories(config, name, &g.health)? {
+                    out.health = true; // restored with its saved categories before prune_days (review 2 C9, R4)
                 }
                 if had(LINKS) && crate::rules::load(config).is_isolated(name) {
                     let before_links = crate::rules_live::offered_now(config);
@@ -887,11 +884,11 @@ pub fn apply_private_tools(config: &Config, agent: &AgentConfig, on: bool, now: 
                 notebook_enabled_now = true;
                 out.changed.notebook = true;
             }
-            if had(HEALTH) && crate::health::set_enabled(config, name, true)? {
-                health_enabled_now = true;
-                out.health = true;
-                if let Some(cats) = before.as_ref().map(|g| &g.health).filter(|c| !c.is_empty()) {
-                    crate::health::set_categories(config, name, cats)?;
+            if had(HEALTH) {
+                let cats: &[String] = before.as_ref().map(|g| g.health.as_slice()).unwrap_or(&[]);
+                if crate::health::set_enabled_with_categories(config, name, cats)? {
+                    health_enabled_now = true;
+                    out.health = true;
                 }
             }
             update(config, |s| {
@@ -2337,6 +2334,44 @@ mod tests {
             after.get("weight_kg"),
             Some(&json!(72.5)),
             "apply_private_tools(on=true) wiped non-default Health category `body` from kept day file: {after}"
+        );
+    }
+
+    #[test]
+    fn r4_guard_place_return_and_rollback_preserve_non_default_health_categories() {
+        let (_dir, mut config) = place();
+        config.cloud = false;
+        set_model(&config, "gpt", SPARK);
+        let gpt = config.agent(Some("gpt")).unwrap().clone();
+        crate::health::set_enabled(&config, "gpt", true).unwrap();
+        crate::health::set_categories(&config, "gpt", &["activity", "body"]).unwrap();
+        let days = PathBuf::from(config.data_dir()).join("health/days");
+        std::fs::create_dir_all(&days).unwrap();
+        let day_path = days.join("2026-11-28.json");
+        std::fs::write(&day_path, r#"{"date":"2026-11-28","steps":8400,"weight_kg":72.5}"#).unwrap();
+
+        set_model(&config, "gpt", CODEX);
+        guard_full_at(&config, &gpt, 1.0);
+        // 1. Return to local model preserves weight_kg in day file
+        set_model(&config, "gpt", SPARK);
+        guard_full_at(&config, &gpt, 2.0);
+        let after_return: Value = serde_json::from_str(&std::fs::read_to_string(&day_path).unwrap()).unwrap();
+        assert_eq!(after_return.get("weight_kg"), Some(&json!(72.5)), "{after_return}");
+
+        // 2. Back to CODEX, then fail apply_private_tools(on=true) at `update` (make shared_memory file unreadable/corrupt
+        //    after pre-read? Better: make agent_shared_memory.json directory? Instead make data_dir/agent_shared_memory.tmp a dir so rename fails!)
+        set_model(&config, "gpt", CODEX);
+        guard_full_at(&config, &gpt, 3.0);
+        let tmp_blocker = path(&config).with_extension("tmp");
+        std::fs::create_dir_all(&tmp_blocker).unwrap();
+        assert!(apply_private_tools(&config, &gpt, true, 4.0).is_err());
+        let _ = std::fs::remove_dir_all(&tmp_blocker);
+        assert!(!crate::health::enabled(&config, "gpt"));
+        let after_rollback: Value = serde_json::from_str(&std::fs::read_to_string(&day_path).unwrap()).unwrap();
+        assert_eq!(
+            after_rollback.get("weight_kg"),
+            Some(&json!(72.5)),
+            "rollback wiped non-default Health category `body` from kept day file: {after_rollback}"
         );
     }
 }
