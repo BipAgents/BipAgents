@@ -239,6 +239,8 @@ def compta_last_restart(bridge):
 def test_a_service_added_or_changed_restarts_its_hermes_once_idle_even_within_the_hour(bridges, fakes):
     bridge = bridges.new()
     folder = profile(managed_install(bridge, fakes, agents=("compta",)), "compta")
+    # (Home Assistant holds a key: an agent with its own space; « Autre service » is gone with 1.2)
+    bridge.config["agents"]["compta"].update(isolated=True, python=["/opt/py"], hermes_home=str(folder))
     bridge.config["agent_restart"] = dict(FAST)
     # its gateway restarted a minute ago for the new agent's tools: the service doesn't wait for the hour's gap
     bridge.state_dir.mkdir(parents=True, exist_ok=True)
@@ -249,9 +251,9 @@ def test_a_service_added_or_changed_restarts_its_hermes_once_idle_even_within_th
     time.sleep(1)
     assert restarts(bridge) == []   # no reason yet: no restart
     added = bridge.post("/v1/agents/compta/services", headers=AUTH,
-                        json={"catalog": "custom", "name": "compta", "address": "http://100.91.112.69:8740/mcp"})
+                        json={"catalog": "home_assistant", "name": "compta", "address": "http://100.91.112.69:8740", "token": "t"})
     assert added.status_code == 201, added.text
-    assert servers(folder)["compta"]["url"] == "http://100.91.112.69:8740/mcp"
+    assert servers(folder)["compta"]["url"] == "http://100.91.112.69:8740/api/mcp"
     assert wait_until(lambda: len(restarts(bridge)) == 1, timeout=15)
     assert wait_until(lambda: compta_last_restart(bridge).get("reason") == "requested: its services changed",
                       timeout=15)
@@ -261,7 +263,7 @@ def test_a_service_added_or_changed_restarts_its_hermes_once_idle_even_within_th
     assert bridge.delete("/v1/agents/compta/services/compta", headers=AUTH).status_code == 204
     assert wait_until(lambda: len(restarts(bridge)) == 2, timeout=15)
     again = bridge.post("/v1/agents/compta/services", headers=AUTH,
-                        json={"catalog": "custom", "name": "compta", "address": "http://10.0.0.5:8740/mcp"})
+                        json={"catalog": "home_assistant", "name": "compta", "address": "http://10.0.0.5:8740", "token": "t"})
     assert again.status_code == 201, again.text
     assert wait_until(lambda: len(restarts(bridge)) == 3, timeout=15)
     time.sleep(1.5)
@@ -275,21 +277,23 @@ def test_a_service_changed_while_its_hermes_restarts_restarts_it_again_after(bri
     kept the old address, as on 11/11. A change made during a restart gets a restart of its own once that one ends."""
     bridge = bridges.new()
     folder = profile(managed_install(bridge, fakes, agents=("compta",)), "compta")
+    # (Home Assistant holds a key: an agent with its own space; « Autre service » is gone with 1.2)
+    bridge.config["agents"]["compta"].update(isolated=True, python=["/opt/py"], hermes_home=str(folder))
     bridge.config["agent_restart"] = dict(FAST)
     bridge.start()
     wait_registered(bridge, ["compta"])
     over = bridge.root / "restart-over"
     bridge.commands.rule("hermes", ["gateway", "restart"], hold=str(over), times=1)   # this restart goes on…
     added = bridge.post("/v1/agents/compta/services", headers=AUTH,
-                        json={"catalog": "custom", "name": "compta", "address": "http://10.0.0.4:8740/mcp"})
+                        json={"catalog": "home_assistant", "name": "compta", "address": "http://10.0.0.4:8740", "token": "t"})
     assert added.status_code == 201, added.text
     assert wait_until(lambda: len(restarts(bridge)) == 1, timeout=15)
     # … while the person corrects its address
     assert bridge.delete("/v1/agents/compta/services/compta", headers=AUTH).status_code == 204
     again = bridge.post("/v1/agents/compta/services", headers=AUTH,
-                        json={"catalog": "custom", "name": "compta", "address": "http://10.0.0.5:8740/mcp"})
+                        json={"catalog": "home_assistant", "name": "compta", "address": "http://10.0.0.5:8740", "token": "t"})
     assert again.status_code == 201, again.text
-    assert servers(folder)["compta"]["url"] == "http://10.0.0.5:8740/mcp"
+    assert servers(folder)["compta"]["url"] == "http://10.0.0.5:8740/api/mcp"
     over.write_text("")   # the first restart ends
     assert wait_until(lambda: len(restarts(bridge)) == 2, timeout=15), "the change made during the restart was dropped"
     time.sleep(1.5)

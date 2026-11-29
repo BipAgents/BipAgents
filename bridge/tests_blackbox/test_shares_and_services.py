@@ -141,16 +141,11 @@ def test_a_service_with_a_token_needs_the_agents_own_space(bridges, fakes):
     assert refused.status_code == 409 and refused.json() == {"detail": {"code": "cannot_hold",
                                                                          "agents": {"maison": "not_configured"}}}
     assert bridge.commands.of("hermes") == [] and not (folder / ".env").exists()
-    # Without a token and not personal: fine in the shared hub.
-    added = bridge.post("/v1/agents/maison/services", headers=AUTH,
-                        json={"catalog": "custom", "name": "Météo", "address": "https://meteo.example/mcp"})
-    assert added.status_code == 201
-    assert added.json() == {"name": "meteo", "url": "https://meteo.example/mcp", "enabled": True, "catalog": "custom"}
-    # Its tools that write ask the person first (what the agent read cannot make it act through the service).
-    assert servers(folder)["meteo"] == {"url": "https://meteo.example/mcp", "trust": "untrusted"}
-    twice = bridge.post("/v1/agents/maison/services", headers=AUTH,
-                        json={"catalog": "custom", "name": "Météo", "address": "https://meteo.example/mcp"})
-    assert twice.status_code == 400 and twice.json() == {"detail": "a service with this name already exists"}
+    # « Autre service » (any address) is gone with 1.2: refused, nothing written
+    gone = bridge.post("/v1/agents/maison/services", headers=AUTH,
+                       json={"catalog": "custom", "name": "Météo", "address": "https://meteo.example/mcp"})
+    assert gone.status_code == 400 and gone.json() == {"detail": "unknown service"}
+    assert "meteo" not in servers(folder)
     assert bridge.post("/v1/agents/wellness/services", headers=AUTH, json=body).status_code == 404
 
 
@@ -196,7 +191,7 @@ def test_the_token_goes_to_the_env_file_never_on_a_command_line(bridges, fakes):
 def test_what_the_form_must_hold(bridges, fakes):
     bridge, _ = maison(bridges, fakes, isolated=True)
     for body, detail in (({"catalog": "github"}, "Jeton personnel GitHub is required"),
-                         ({"catalog": "custom", "name": "x", "address": "ftp://x"}, "the address must be a web address"),
+                         ({"catalog": "custom", "name": "x", "address": "https://x.org/mcp"}, "unknown service"),
                          ({"catalog": "nope"}, "unknown service")):
         resp = bridge.post("/v1/agents/maison/services", headers=AUTH, json=body)
         assert resp.status_code == 400 and resp.json() == {"detail": detail}, body

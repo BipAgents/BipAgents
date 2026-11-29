@@ -628,18 +628,17 @@ async fn a_service_with_a_token_needs_the_agents_own_space() {
         Some(bipbridge::vault::VaultError::CannotHold(_))
     ));
     assert!(commands.lock().unwrap().is_empty() && !folder.join(".env").exists());
-    // Without a token and not personal: fine in the shared hub.
-    services::add(
+    // « Autre service » (any address) is gone with 1.2: refused, nothing written
+    let gone = services::add(
         &config,
         &agent,
         &dict(json!({"catalog": "custom", "name": "Météo", "address": "https://meteo.example/mcp"})),
         &run,
     )
     .await
-    .unwrap();
-    // written into its profile, its tools that write asking the person first
-    let profile = std::fs::read_to_string(folder.join("config.yaml")).unwrap();
-    assert!(profile.contains("meteo:\n    url: https://meteo.example/mcp\n    trust: untrusted\n"), "{profile}");
+    .unwrap_err();
+    assert!(gone.downcast_ref::<services::ServiceError>().is_some());
+    assert!(!folder.join("config.yaml").exists() || !std::fs::read_to_string(folder.join("config.yaml")).unwrap().contains("meteo"));
 }
 
 #[tokio::test]
@@ -688,7 +687,7 @@ async fn the_token_goes_to_the_env_file_never_on_a_command_line() {
 #[test]
 fn what_the_form_must_hold() {
     assert!(services::plan(&dict(json!({"catalog": "github"}))).is_err());
-    assert!(services::plan(&dict(json!({"catalog": "custom", "name": "x", "address": "ftp://x"}))).is_err());
+    assert!(services::plan(&dict(json!({"catalog": "custom", "name": "x", "address": "https://x.org/mcp"}))).is_err());
     assert!(services::plan(&dict(json!({"catalog": "nope"}))).is_err());
     assert_eq!(
         services::plan(&dict(json!({"catalog": "github", "token": "t"}))).unwrap()["url"],

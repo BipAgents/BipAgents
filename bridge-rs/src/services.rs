@@ -1,4 +1,6 @@
-//! Services connected to an agent (MCP servers), from the app's catalog (tool_catalog.yaml).
+//! Services connected to an agent (MCP servers), from the app's catalog (tool_catalog.yaml): Home Assistant and GitHub
+//! (1.2: « Ses services » and « Autre service » are gone from the apps; the servers connected before, any address,
+//! keep working and are still listed, `catalog` « custom »).
 //!
 //! Written into the agent's profile by the one writer of profile files (profile_files.rs). Its running Hermes is not
 //! relied on to connect it: each change asks for its gateway to be restarted once the agent is idle
@@ -344,7 +346,8 @@ mod tests {
     #[test]
     fn what_the_form_must_hold() {
         assert!(plan(&body(json!({"catalog": "github"}))).is_err());
-        assert!(plan(&body(json!({"catalog": "custom", "name": "x", "address": "ftp://x"}))).is_err());
+        // « Autre service » is gone (1.2): never added again
+        assert!(plan(&body(json!({"catalog": "custom", "name": "x", "address": "https://x.org/mcp"}))).is_err());
         assert!(plan(&body(json!({"catalog": "nope"}))).is_err());
         assert_eq!(
             plan(&body(json!({"catalog": "github", "token": "t"}))).unwrap()["url"],
@@ -357,10 +360,5 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(ha["url"], "https://homeassistant.local:8123/api/mcp");
-        assert_eq!(
-            plan(&body(json!({"catalog": "custom", "name": "Météo", "address": "https://meteo.example/mcp"}))).unwrap()
-                ["name"],
-            "meteo"
-        );
     }
 }
