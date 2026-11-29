@@ -2,9 +2,10 @@
 //! mailbox (mailbox.rs) the person may switch « Utiliser aussi son agenda » on: the bridge finds the CalDAV server
 //! from the address (a small table of known providers, else RFC 6764's `https://<domain>/.well-known/caldav`, or an
 //! address the person gives), logs in with the mailbox's own credentials (an iCloud app-specific password works for
-//! both), and keeps the calendars it found in the mailbox's encrypted entry. The mailbox's agents then read those
-//! calendars through the same `calendar_list` tool as the phone's (each event says its source: « phone », the
-//! mailbox's name), and `calendar_add` writes to one of them (a PUT of an iCalendar VEVENT). `calendar_delete` works
+//! both; given only to the server that asks for them, never after a redirect to another host: `Login`), and keeps
+//! the calendars it found in the mailbox's encrypted entry. The mailbox's agents then read those calendars through
+//! the same `calendar_list` tool as the phone's (each event says its source: « phone », the mailbox's name), and
+//! `calendar_add` writes to one of them (a PUT of an iCalendar VEVENT). `calendar_delete` works
 //! on their events too; `calendar_update` does not (the person changes them in their calendar app). As for the
 //! phone, an agent's write needs no approval of its own: the person chose the agents of that mailbox.
 //!
@@ -535,13 +536,129 @@ pub fn allowed_url(url: &str) -> bool {
     }
 }
 
+/// This machine or a private network: a loopback, private, shared (100.64/10: Tailscale's), link-local, unspecified
+/// or broadcast address, `localhost` and the names under it, a name without a dot or under `.local`.
+fn private(url: &url::Url) -> bool {
+    fn v4(ip: std::net::Ipv4Addr) -> bool {
+        let [a, b, ..] = ip.octets();
+        ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || a == 0
+            || (a == 100 && (b & 0xc0) == 64)
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => v4(ip),
+        Some(url::Host::Ipv6(ip)) => {
+            let first = ip.segments()[0];
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (first & 0xfe00) == 0xfc00
+                || (first & 0xffc0) == 0xfe80
+                || ip.to_ipv4_mapped().is_some_and(v4)
+        }
+        Some(url::Host::Domain(name)) => {
+            let name = name.trim_end_matches('.').to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local") || !name.contains('.')
+        }
+        None => true,
+    }
+}
+
+/// Where the mailbox's login goes (review of bridge-money-sec-1-2, 29/11, m10: it followed every redirect, to any https
+/// host and to this machine, and a discovery gave it at once to the mail domain's web site). Only to an origin
+/// (scheme, host, port) it is given for: a calendar's own address (`at`), or in a discovery (`on_ask`) a server that
+/// asks for it (a 401), the first one, or one that a server logged in to named (iCloud keeps the calendars on
+/// `pNN-caldav.icloud.com`, which `caldav.icloud.com` names). Never after a redirect to another origin; and no
+/// redirect, nor an address an answer names, leads from elsewhere to this machine or a private network.
+struct Login<'a> {
+    user: &'a str,
+    password: &'a str,
+    /// The origins it is sent to.
+    given: Vec<url::Origin>,
+    /// A discovery: given only when a server asks for it.
+    discovery: bool,
+    /// The origins a server logged in to named: given there when they ask.
+    named: Vec<url::Origin>,
+}
+
+impl<'a> Login<'a> {
+    /// For a calendar's own address (the listing, an event added, read or deleted): sent there, and nowhere else.
+    fn at(url: &str, user: &'a str, password: &'a str) -> Login<'a> {
+        let given = url::Url::parse(url).map(|u| vec![u.origin()]).unwrap_or_default();
+        Login { user, password, given, discovery: false, named: Vec::new() }
+    }
+
+    /// For a discovery: given to no server until one asks for it.
+    fn on_ask(user: &'a str, password: &'a str) -> Login<'a> {
+        Login { user, password, given: Vec::new(), discovery: true, named: Vec::new() }
+    }
+
+    fn sent_to(&self, url: &url::Url) -> bool {
+        self.given.contains(&url.origin())
+    }
+
+    /// `here` asks for the login (a 401): whether it gets it now.
+    fn asked(&mut self, here: &url::Url) -> bool {
+        let origin = here.origin();
+        let take = self.discovery
+            && !self.given.contains(&origin)
+            && (self.given.is_empty() || self.named.contains(&origin));
+        if take {
+            self.given.push(origin);
+        }
+        take
+    }
+
+    /// Whether `to` may be asked after `from`: a redirect (`named` false), or an address `from`'s answer names.
+    fn goes(&mut self, from: &url::Url, to: &url::Url, named: bool) -> Result<(), String> {
+        if !allowed_url(to.as_str()) {
+            return Err(format!("{to}: not an https address"));
+        }
+        if to.origin() == from.origin() {
+            return Ok(());
+        }
+        let host = to.host_str().unwrap_or("").to_string();
+        if private(to) && !private(from) {
+            return Err(format!("the server sends to {host}, this machine or a private network: not followed"));
+        }
+        if named && self.sent_to(from) {
+            // its principal or its calendars' home, named by a server logged in to: the login goes there if it asks
+            self.named.push(to.origin());
+            return Ok(());
+        }
+        if self.discovery && self.given.is_empty() {
+            // no server has the login yet: RFC 6764's well-known address of the domain sends to its provider
+            return Ok(());
+        }
+        Err(format!("the server sends to another host ({host}): not followed, the login stays with the calendar's server"))
+    }
+
+    /// The address `name` holds in a discovery's answer (current-user-principal, calendar-home-set), made absolute,
+    /// when it may be asked (`goes`). None: the answer names none.
+    fn named_in(&mut self, answer: &Answer, name: &str) -> Result<Option<String>, String> {
+        let Some(href) = href_in(answer, name) else { return Ok(None) };
+        let (Ok(from), Ok(to)) = (url::Url::parse(&answer.url), url::Url::parse(&href)) else { return Ok(None) };
+        self.goes(&from, &to, true)?;
+        Ok(Some(href))
+    }
+
+    /// The calendars on a server that took the login: the listing and `calendar_add` send it to them later.
+    fn kept(&self, calendars: Vec<DavCalendar>) -> Vec<DavCalendar> {
+        calendars.into_iter().filter(|c| url::Url::parse(&c.href).is_ok_and(|u| self.sent_to(&u))).collect()
+    }
+}
+
 struct Answer {
     status: u16,
     body: String,
     url: String,
 }
 
-/// A WebDAV request with the mailbox's credentials, its redirects followed (same method, at most 5).
+/// A WebDAV request on a calendar's own address with the mailbox's login, its redirects on the same origin followed
+/// (same method, at most 5); one to another origin is an Err, nothing sent there (m10).
 async fn dav(
     method: &str,
     url: &str,
@@ -551,7 +668,7 @@ async fn dav(
     body: Option<String>,
     headers: &[(&str, &str)],
 ) -> Result<Answer, String> {
-    dav_hops(method, url, (user, password), depth, body, headers, 5).await
+    dav_hops(method, url, &mut Login::at(url, user, password), depth, body, headers, 5).await
 }
 
 /// A WebDAV request on one event's own address that never follows a redirect: what its card reads and its DELETE
@@ -559,46 +676,72 @@ async fn dav(
 /// one event on the card and send the DELETE elsewhere, a file of the same server included). A redirect is an Err:
 /// nothing read, nothing deleted.
 async fn dav_here(method: &str, url: &str, user: &str, password: &str) -> Result<Answer, String> {
-    dav_hops(method, url, (user, password), None, None, &[], 0).await
+    dav_hops(method, url, &mut Login::at(url, user, password), None, None, &[], 0).await
 }
 
-/// `dav`, at most `redirects` redirects followed.
+/// One request, with the login or without it.
+async fn send(
+    http: &reqwest::Client,
+    method: &str,
+    url: &url::Url,
+    login: Option<(&str, &str)>,
+    depth: Option<&str>,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> Result<reqwest::Response, String> {
+    let verb = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+    let mut request = http.request(verb, url.as_str());
+    if let Some((user, password)) = login {
+        request = request.basic_auth(user, Some(password));
+    }
+    if let Some(depth) = depth {
+        request = request.header("Depth", depth);
+    }
+    for (k, v) in headers {
+        request = request.header(*k, *v);
+    }
+    if let Some(body) = body {
+        let kind = if method == "PUT" { "text/calendar; charset=utf-8" } else { "application/xml; charset=utf-8" };
+        request = request.header("Content-Type", kind).body(body.to_string());
+    }
+    request.send().await.map_err(|e| {
+        let host = url.host_str().unwrap_or_default();
+        if e.is_timeout() {
+            format!("{host} doesn't answer (timeout)")
+        } else {
+            format!("{host} doesn't answer")
+        }
+    })
+}
+
+/// `dav`, at most `redirects` redirects followed, the login sent only where `login` says (`Login`). « See other »
+/// (303) names something to read, never where to write: followed only by a read.
 async fn dav_hops(
     method: &str,
     url: &str,
-    (user, password): (&str, &str),
+    login: &mut Login<'_>,
     depth: Option<&str>,
     body: Option<String>,
     headers: &[(&str, &str)],
     redirects: usize,
 ) -> Result<Answer, String> {
     let http = client();
-    let mut url = url.to_string();
+    let mut url = match url::Url::parse(url) {
+        Ok(parsed) if allowed_url(url) => parsed,
+        _ => return Err(format!("{url}: not an https address")),
+    };
     for hop in 0..=redirects {
-        if !allowed_url(&url) {
-            return Err(format!("{url}: not an https address"));
-        }
-        let verb = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
-        let mut request = http.request(verb, &url).basic_auth(user, Some(password));
-        if let Some(depth) = depth {
-            request = request.header("Depth", depth);
-        }
-        for (k, v) in headers {
-            request = request.header(*k, *v);
-        }
-        if let Some(body) = &body {
-            let kind = if method == "PUT" { "text/calendar; charset=utf-8" } else { "application/xml; charset=utf-8" };
-            request = request.header("Content-Type", kind).body(body.clone());
-        }
-        let answer = request.send().await.map_err(|e| {
-            let host = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
-            if e.is_timeout() {
-                format!("{host} doesn't answer (timeout)")
-            } else {
-                format!("{host} doesn't answer")
+        let with = login.sent_to(&url);
+        let pair = (login.user, login.password);
+        let mut answer = send(&http, method, &url, with.then_some(pair), depth, body.as_deref(), headers).await?;
+        let mut status = answer.status().as_u16();
+        if status == 401 && !with {
+            if !login.asked(&url) {
+                return Err(format!("{} asks for the mailbox's login: not given there", url.host_str().unwrap_or("")));
             }
-        })?;
-        let status = answer.status().as_u16();
+            answer = send(&http, method, &url, Some(pair), depth, body.as_deref(), headers).await?;
+            status = answer.status().as_u16();
+        }
         if (300..400).contains(&status) {
             if hop == redirects {
                 return Err(if redirects == 0 {
@@ -607,14 +750,19 @@ async fn dav_hops(
                     "too many redirects".into()
                 });
             }
-            let Some(next) = answer.headers().get("location").and_then(|l| l.to_str().ok()) else {
+            if status == 303 && !["GET", "HEAD", "PROPFIND", "REPORT"].contains(&method) {
+                return Err("the server answered « see other »: not followed, nothing sent elsewhere".into());
+            }
+            let next = answer.headers().get("location").and_then(|l| l.to_str().ok()).and_then(|l| url.join(l).ok());
+            let Some(next) = next else {
                 return Err("a redirect without an address".into());
             };
-            url = join(&url, next);
+            login.goes(&url, &next, false)?;
+            url = next;
             continue;
         }
         let body = answer.text().await.unwrap_or_default();
-        return Ok(Answer { status, body, url });
+        return Ok(Answer { status, body, url: url.to_string() });
     }
     Err("too many redirects".into())
 }
@@ -742,9 +890,17 @@ pub async fn discover(
     }
     let mut last = "no calendar server found for this address: give its CalDAV address".to_string();
     for start in starts {
-        let principal = match dav("PROPFIND", &start, username, password, Some("0"), Some(PRINCIPAL.into()), &[]).await
-        {
-            Ok(answer) if answer.status == 207 => href_in(&answer, "current-user-principal").unwrap_or(answer.url),
+        // the login to no server until one asks for it, then only to that one and what it names (`Login`, m10)
+        let mut login = Login::on_ask(username, password);
+        let asked = dav_hops("PROPFIND", &start, &mut login, Some("0"), Some(PRINCIPAL.into()), &[], 5).await;
+        let principal = match asked {
+            Ok(answer) if answer.status == 207 => match login.named_in(&answer, "current-user-principal") {
+                Ok(found) => found.unwrap_or(answer.url),
+                Err(why) => {
+                    last = why;
+                    continue;
+                }
+            },
             Ok(answer) => {
                 if let Some(why) = refused(answer.status) {
                     return Err(why);
@@ -756,8 +912,14 @@ pub async fn discover(
                 continue;
             }
         };
-        let home = match dav("PROPFIND", &principal, username, password, Some("0"), Some(HOME.into()), &[]).await {
-            Ok(answer) if answer.status == 207 => href_in(&answer, "calendar-home-set").unwrap_or(principal.clone()),
+        let home = match dav_hops("PROPFIND", &principal, &mut login, Some("0"), Some(HOME.into()), &[], 5).await {
+            Ok(answer) if answer.status == 207 => match login.named_in(&answer, "calendar-home-set") {
+                Ok(found) => found.unwrap_or(principal.clone()),
+                Err(why) => {
+                    last = why;
+                    continue;
+                }
+            },
             Ok(answer) => {
                 if let Some(why) = refused(answer.status) {
                     return Err(why);
@@ -769,9 +931,9 @@ pub async fn discover(
                 continue;
             }
         };
-        match dav("PROPFIND", &home, username, password, Some("1"), Some(LIST.into()), &[]).await {
+        match dav_hops("PROPFIND", &home, &mut login, Some("1"), Some(LIST.into()), &[], 5).await {
             Ok(answer) if answer.status == 207 => {
-                let found = calendars_in(&answer);
+                let found = login.kept(calendars_in(&answer));
                 if found.is_empty() {
                     last = "no calendar in this account".into();
                     continue;
@@ -1211,5 +1373,303 @@ très long\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
                 && !allowed_url("http://dav.example/")
                 && allowed_url("https://x.example/")
         );
+    }
+
+    // -- where the mailbox's login goes (review of bridge-money-sec-1-2, 29/11, m10) ---------------------------------
+
+    type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// A server on 127.0.0.1 that keeps each request as it came (its head and its body) and answers what `answer`
+    /// says. `localhost` names another origin: another host, without the network.
+    async fn raw_server(answer: impl Fn(&str) -> String + Send + Sync + 'static) -> (u16, Seen) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Seen = Default::default();
+        let (kept, answer) = (seen.clone(), std::sync::Arc::new(answer));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else { return };
+                let (kept, answer) = (kept.clone(), answer.clone());
+                tokio::spawn(async move {
+                    let (mut got, mut buf) = (Vec::new(), vec![0u8; 65536]);
+                    let head = loop {
+                        if let Some(at) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break at + 4;
+                        }
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => got.extend_from_slice(&buf[..n]),
+                        }
+                    };
+                    let length = String::from_utf8_lossy(&got[..head])
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                        .unwrap_or(0);
+                    while got.len() < head + length {
+                        match s.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => got.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&got).to_string();
+                    kept.lock().unwrap().push(text.clone());
+                    let _ = s.write_all(answer(&text).as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn reply(status: &str, headers: &str, body: &str) -> String {
+        format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    }
+
+    fn multistatus(responses: &str) -> String {
+        reply(
+            "207 Multi-Status",
+            "Content-Type: application/xml; charset=utf-8\r\n",
+            &format!(r#"<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:" xmlns:cal="urn:ietf:params:xml:ns:caldav">{responses}</d:multistatus>"#),
+        )
+    }
+
+    fn asks_login() -> String {
+        reply("401 Unauthorized", "WWW-Authenticate: Basic realm=\"dav\"\r\n", "")
+    }
+
+    fn path_of(request: &str) -> &str {
+        request.split_whitespace().nth(1).unwrap_or("")
+    }
+
+    /// The request carries the mailbox's login (alex@exemple.org, app-pass).
+    fn with_login(request: &str) -> bool {
+        use base64::Engine;
+        let login = base64::engine::general_purpose::STANDARD.encode("alex@exemple.org:app-pass");
+        request.to_ascii_lowercase().contains(&format!("\r\nauthorization: basic {}\r\n", login.to_ascii_lowercase()))
+    }
+
+    fn any_login(seen: &Seen) -> bool {
+        seen.lock().unwrap().iter().any(|r| r.to_ascii_lowercase().contains("\r\nauthorization:"))
+    }
+
+    fn principal_at(href: &str) -> String {
+        multistatus(&format!("<d:response><d:href>/</d:href><d:propstat><d:prop><d:current-user-principal><d:href>{href}</d:href></d:current-user-principal></d:prop></d:propstat></d:response>"))
+    }
+
+    fn home_at(href: &str) -> String {
+        multistatus(&format!("<d:response><d:href>/p/</d:href><d:propstat><d:prop><cal:calendar-home-set><d:href>{href}</d:href></cal:calendar-home-set></d:prop></d:propstat></d:response>"))
+    }
+
+    fn calendars_at(home: &str) -> String {
+        multistatus(&format!("<d:response><d:href>{home}work/</d:href><d:propstat><d:prop><d:displayname>Travail</d:displayname><d:resourcetype><d:collection/><cal:calendar/></d:resourcetype></d:prop></d:propstat></d:response>"))
+    }
+
+    /// RED (review, hors diff): `dav` follows a redirect by sending the mailbox's login again, to any https host (and
+    /// to this machine over http): a PUT of `calendar_add` (or the listing, the discovery) sent by its server to
+    /// another host takes the mail password there. reqwest's own redirect policy would drop `Authorization` there.
+    #[tokio::test]
+    async fn review_red_a_put_redirected_to_another_host_never_carries_the_mailbox_password() {
+        let (b, seen_b) =
+            raw_server(|_| "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()).await;
+        let (a, _) = raw_server(move |_| {
+            format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://localhost:{b}/ailleurs.ics\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        })
+        .await;
+        let url = format!("http://127.0.0.1:{a}/dav/calendars/alex/work/x.ics");
+        let put = dav("PUT", &url, "alex@exemple.org", "app-pass", None,
+                      Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into()), &[("If-None-Match", "*")]).await;
+        let got = seen_b.lock().unwrap().join("\n---\n");
+        eprintln!("REVIEW put -> {:?}; the other host got: {got}", put.as_ref().map(|a| a.status));
+        assert!(!got.to_ascii_lowercase().contains("authorization:"),
+                "the mailbox's password went to another host: {got}");
+    }
+
+    /// m10: a PUT whose server moves it on its own origin is followed with the login (`calendar_add` still works
+    /// there); one sent to another host is not followed at all, nor a « see other » (a 303 names something to read,
+    /// never where to write: a PUT followed with its body to it wrote there).
+    #[tokio::test]
+    async fn a_put_follows_a_redirect_on_its_own_server_only_and_never_a_see_other() {
+        let (b, seen_b) = raw_server(|_| reply("201 Created", "", "")).await;
+        let (a, seen_a) = raw_server(move |request| match path_of(request) {
+            _ if !with_login(request) => asks_login(),
+            "/dav/cal/work/moved.ics" => reply("308 Permanent Redirect", "Location: /dav/cal/work/here.ics\r\n", ""),
+            "/dav/cal/work/here.ics" => reply("201 Created", "", ""),
+            "/dav/cal/work/away.ics" => {
+                reply("307 Temporary Redirect", &format!("Location: http://localhost:{b}/dav/cal/work/away.ics\r\n"), "")
+            }
+            "/dav/cal/work/seen.ics" => reply("303 See Other", "Location: /dav/cal/work/other.ics\r\n", ""),
+            _ => reply("404 Not Found", "", ""),
+        })
+        .await;
+        let put = |name: &str| {
+            let url = format!("http://127.0.0.1:{a}/dav/cal/work/{name}.ics");
+            async move {
+                dav("PUT", &url, "alex@exemple.org", "app-pass", None, Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n".into()),
+                    &[("If-None-Match", "*")])
+                    .await
+            }
+        };
+        let moved = put("moved").await.unwrap();
+        assert_eq!((moved.status, moved.url.ends_with("/here.ics")), (201, true));
+        let away = put("away").await;
+        assert!(away.as_ref().is_err_and(|why| why.contains("another host")), "{:?}", away.map(|a| a.status));
+        let seen = put("seen").await;
+        assert!(seen.as_ref().is_err_and(|why| why.contains("see other")), "{:?}", seen.map(|a| a.status));
+        assert!(seen_b.lock().unwrap().is_empty(), "{:?}", seen_b.lock().unwrap());
+        let paths: Vec<String> = seen_a.lock().unwrap().iter().map(|r| path_of(r).to_string()).collect();
+        assert_eq!(paths, ["/dav/cal/work/moved.ics", "/dav/cal/work/here.ics", "/dav/cal/work/away.ics",
+                           "/dav/cal/work/seen.ics"]);
+        assert!(seen_a.lock().unwrap().iter().all(|r| with_login(r)), "the login given at once, where it was given");
+    }
+
+    /// m10: the listing (a REPORT on each calendar, its login sent at once) follows a calendar moved on its own server,
+    /// never one sent to another host: that one is said not to answer, its login kept.
+    #[tokio::test]
+    async fn a_listing_redirected_to_another_host_never_carries_the_mailbox_password() {
+        let (b, seen_b) = raw_server(|_| multistatus("")).await;
+        let event = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:n1\r\nDTSTART:20261023T120000Z\r\nDTEND:20261023T130000Z\r\n\
+SUMMARY:Dentiste\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let (a, seen_a) = raw_server(move |request| match path_of(request) {
+            _ if !with_login(request) => asks_login(),
+            "/dav/cal/old/" => reply("308 Permanent Redirect", "Location: /dav/cal/new/\r\n", ""),
+            "/dav/cal/new/" => multistatus(&format!(
+                "<d:response><d:href>/dav/cal/new/n1.ics</d:href><d:propstat><d:prop><cal:calendar-data>{}</cal:calendar-data></d:prop></d:propstat></d:response>",
+                escape(event)
+            )),
+            "/dav/cal/away/" => {
+                reply("307 Temporary Redirect", &format!("Location: http://localhost:{b}/dav/cal/away/\r\n"), "")
+            }
+            _ => reply("404 Not Found", "", ""),
+        })
+        .await;
+        let calendar =
+            |name: &str| DavCalendar { href: format!("http://127.0.0.1:{a}/dav/cal/{name}/"), title: name.into(), color: None };
+        let source = Source {
+            account: "m1".into(),
+            label: "Mail perso".into(),
+            username: "alex@exemple.org".into(),
+            password: "app-pass".into(),
+            calendars: vec![calendar("old"), calendar("away")],
+        };
+        let day = NaiveDate::from_ymd_opt(2026, 10, 21).unwrap();
+        let remote = listed(&[source], day, day + chrono::Duration::days(10)).await;
+        assert_eq!(remote.events.len(), 1, "{:?}", remote.events);
+        assert!(remote.events[0]["id"].as_str().unwrap().ends_with("/dav/cal/new/n1.ics"), "{:?}", remote.events);
+        assert!(remote.failed.len() == 1 && remote.failed[0].contains("another host"), "{:?}", remote.failed);
+        assert!(seen_b.lock().unwrap().is_empty(), "{:?}", seen_b.lock().unwrap());
+        assert_eq!(seen_a.lock().unwrap().len(), 3);
+    }
+
+    /// m10: a discovery gave the login at once to its first address, the mail domain's web site for a domain of one's
+    /// own (`https://<domain>/.well-known/caldav`), and on to wherever it was sent. Now it gives it to no server until
+    /// one asks for it (a 401): the site that sends to the provider (RFC 6764) never gets it, the provider asking does.
+    #[tokio::test]
+    async fn a_discovery_gives_the_login_only_to_the_server_that_asks_for_it() {
+        let (c, seen_c) = raw_server(|request| match path_of(request) {
+            _ if !with_login(request) => asks_login(),
+            "/dav/" => principal_at("/dav/p/"),
+            "/dav/p/" => home_at("/dav/cal/"),
+            "/dav/cal/" => calendars_at("/dav/cal/"),
+            _ => reply("404 Not Found", "", ""),
+        })
+        .await;
+        let (w, seen_w) =
+            raw_server(move |_| reply("301 Moved Permanently", &format!("Location: http://localhost:{c}/dav/\r\n"), ""))
+                .await;
+        let site = format!("http://127.0.0.1:{w}/.well-known/caldav");
+        let found = discover("alex@exemple.org", "imap.exemple.org", "app-pass", Some(&site)).await.unwrap();
+        assert_eq!(found.0, format!("http://localhost:{c}/dav/cal/"));
+        assert_eq!(found.1.iter().map(|c| c.href.as_str()).collect::<Vec<_>>(), [format!("http://localhost:{c}/dav/cal/work/")]);
+        assert!(!any_login(&seen_w), "the site got the login: {:?}", seen_w.lock().unwrap());
+        let asked = seen_c.lock().unwrap().clone();
+        assert!(!asked[0].to_ascii_lowercase().contains("\r\nauthorization:"), "given before it was asked: {}", asked[0]);
+        assert!(with_login(&asked[1]) && path_of(&asked[1]) == "/dav/", "{asked:?}");
+    }
+
+    /// m10: once a server has the login, a redirect to another host is not followed: nothing sent there.
+    #[tokio::test]
+    async fn a_discovery_never_takes_the_login_to_another_host_after_a_redirect() {
+        let (b, seen_b) = raw_server(|request| if with_login(request) { principal_at("/dav/p/") } else { asks_login() }).await;
+        let (a, seen_a) = raw_server(move |request| {
+            if with_login(request) {
+                reply("307 Temporary Redirect", &format!("Location: http://localhost:{b}/dav/\r\n"), "")
+            } else {
+                asks_login()
+            }
+        })
+        .await;
+        let start = format!("http://127.0.0.1:{a}/dav/");
+        let found = discover("alex@exemple.org", "imap.exemple.org", "app-pass", Some(&start)).await;
+        assert!(found.as_ref().is_err_and(|why| why.contains("another host")), "{found:?}");
+        assert!(seen_b.lock().unwrap().is_empty(), "{:?}", seen_b.lock().unwrap());
+        assert_eq!(seen_a.lock().unwrap().len(), 2);
+    }
+
+    /// m10, the providers: iCloud's `caldav.icloud.com` names its calendars' home on another host
+    /// (`https://pNN-caldav.icloud.com:443/<id>/calendars/`) once logged in. That host asking, it gets the login, and
+    /// the calendars found there are kept; a server not logged in naming another host gives it nothing.
+    #[tokio::test]
+    async fn a_logged_in_servers_own_addresses_are_followed_as_icloud_names_them() {
+        let (b, seen_b) = raw_server(|request| match path_of(request) {
+            _ if !with_login(request) => asks_login(),
+            "/123/calendars/" => calendars_at("/123/calendars/"),
+            _ => reply("404 Not Found", "", ""),
+        })
+        .await;
+        let (a, seen_a) = raw_server(move |request| match path_of(request) {
+            _ if !with_login(request) => asks_login(),
+            "/" => principal_at("/123/principal/"),
+            "/123/principal/" => home_at(&format!("http://localhost:{b}/123/calendars/")),
+            _ => reply("404 Not Found", "", ""),
+        })
+        .await;
+        let start = format!("http://127.0.0.1:{a}/");
+        let (home, calendars) = discover("alex@exemple.org", "imap.exemple.org", "app-pass", Some(&start)).await.unwrap();
+        assert_eq!(home, format!("http://localhost:{b}/123/calendars/"));
+        assert_eq!(calendars.len(), 1);
+        assert_eq!(calendars[0].href, format!("http://localhost:{b}/123/calendars/work/"));
+        let asked = seen_b.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(!asked[0].to_ascii_lowercase().contains("\r\nauthorization:") && with_login(&asked[1]), "{asked:?}");
+        assert_eq!(seen_a.lock().unwrap().len(), 3, "a 401, then the principal and the home with the login");
+    }
+
+    /// m10: where a redirect (or an address an answer names) may lead, and when the login goes there.
+    #[test]
+    fn a_redirect_never_leads_from_elsewhere_to_this_machine_nor_takes_the_login_to_another_host() {
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        for here in ["http://127.0.0.1:8080/", "http://localhost/", "http://[::1]/", "https://10.1.2.3/", "https://172.16.0.1/",
+                     "https://192.168.1.10/", "https://100.91.112.69/", "https://169.254.169.254/", "https://0.0.0.0/",
+                     "https://[fd00::1]/", "https://[fe80::1]/", "https://[::ffff:127.0.0.1]/", "https://nas/",
+                     "https://nas.local/", "https://x.localhost/", "https://2130706433/"] {
+            assert!(private(&u(here)), "{here}");
+        }
+        for there in ["https://caldav.icloud.com/", "https://8.8.8.8/", "https://100.200.0.1/", "https://[2a01:4f8::1]/"] {
+            assert!(!private(&u(there)), "{there}");
+        }
+        let calendar = u("https://dav.example/cal/work/");
+        let mut at = Login::at(calendar.as_str(), "alex@exemple.org", "app-pass");
+        assert!(at.goes(&calendar, &u("https://dav.example/cal/elsewhere/"), false).is_ok());
+        for away in ["https://other.example/cal/", "https://dav.example:8443/cal/", "http://127.0.0.1:8642/v1/runs",
+                     "https://192.168.1.1/", "http://dav.example/cal/"] {
+            assert!(at.goes(&calendar, &u(away), false).is_err(), "{away}");
+        }
+        assert!(!at.asked(&u("https://other.example/")), "outside a discovery, nobody asking gets it");
+        // a discovery: the site sends to its provider (no server has the login yet), never into this machine
+        let site = u("https://exemple.org/.well-known/caldav");
+        let mut look = Login::on_ask("alex@exemple.org", "app-pass");
+        assert!(look.goes(&site, &u("https://caldav.provider.example/dav/"), false).is_ok());
+        assert!(look.goes(&site, &u("https://192.168.1.1/dav/"), false).is_err());
+        assert!(look.goes(&site, &u("http://localhost:8642/"), false).is_err());
+        let provider = u("https://caldav.provider.example/dav/");
+        assert!(look.asked(&provider) && look.sent_to(&provider));
+        // given now: a redirect elsewhere is not followed; an address it names is, the login there when it asks
+        assert!(look.goes(&provider, &u("https://evil.example/"), false).is_err());
+        assert!(!look.asked(&u("https://evil.example/")));
+        let home = u("https://p42-caldav.provider.example/123/calendars/");
+        assert!(look.goes(&provider, &home, true).is_ok() && look.asked(&home));
+        assert!(look.goes(&provider, &u("https://10.0.0.5/"), true).is_err());
     }
 }
