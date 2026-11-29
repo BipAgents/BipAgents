@@ -293,9 +293,9 @@ pub async fn sync(config: &Config, run: &Run) -> anyhow::Result<Vec<(String, Str
     let _one = SYNC.lock().await;
     let wanted = load(config);
     let before = crate::rules::load(config).applied_reads.unwrap_or_else(|| wanted.clone());
-    // every time, not only when the reads changed (1.2: they follow the rules, and what the start mounted,
-    // `heal_mounts` and sandbox.rs, is from the reads then): each agent looked at, set where it differs
-    mount(config, &before, &wanted, run).await?;
+    if before != wanted {
+        mount(config, &before, &wanted, run).await?;
+    }
     if crate::rules::load(config).applied_reads.as_ref() != Some(&wanted) {
         let applied = wanted.clone();
         crate::rules::change(config, |rules| rules.applied_reads = Some(applied))?;
@@ -319,10 +319,8 @@ async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, 
         std::fs::create_dir_all(&share)?;
         crate::py::chmod(&share.to_string_lossy(), DIR_MODE)?;
     }
-    // The volumes first: the sandboxes mount them by name (when the reads changed: else they are there).
-    if before != wanted {
-        ensure_volumes(config, run, wanted).await;
-    }
+    // The volumes first: the sandboxes mount them by name.
+    ensure_volumes(config, run, wanted).await;
     let mut changed_external: Vec<AgentConfig> = Vec::new();
     for name in &concerned {
         let agent = config.agent(Some(name));
@@ -349,7 +347,8 @@ async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, 
         }
         let current = docker_volumes(&folder);
         let volumes = volumes_for(config, name, wanted, &current);
-        if volumes != current {
+        let paired = before.iter().chain(wanted.iter()).any(|(a, b)| a == name || b == name);
+        if paired || volumes != current {
             set_volumes(config, name, &folder, &volumes, run).await?;
         }
         write_skill(&folder, linked, skill())?;
@@ -405,6 +404,27 @@ pub async fn heal_mounts(config: &Config, run: &Run) {
         }
         if let Err(exc) = write_skill(&folder, true, skill()) {
             tracing::warn!(agent = %name, error = %exc, "shared-data skill not written");
+        }
+    }
+    // what the start mounts is for the reads now (here, and the isolated sandboxes from the same reads, sandbox.rs
+    // `isolate_all`): `sync` compares with them from now on (1.2: an agent isolated a moment after the start, before
+    // any sync, lost its mounts only then). An agent set up by hand is told first when what it mounts changed.
+    let applied = crate::rules::load(config).applied_reads;
+    if let Some(before) = applied.as_ref().filter(|before| **before != reads) {
+        for agent in config.agents.values().filter(|a| a.shares == "external") {
+            if mounts(config, &agent.name, Some(before)) == mounts(config, &agent.name, Some(&reads)) {
+                continue;
+            }
+            if let Some(command) = agent.shares_apply.as_deref().filter(|c| !c.is_empty()) {
+                if let Err(exc) = run(args(&["sh", "-c", &format_agent(command, &agent.name)]), BTreeMap::new()).await {
+                    tracing::warn!(agent = %agent.name, error = %crate::agents_admin::tail(&exc.to_string(), 200), "shares not applied");
+                }
+            }
+        }
+    }
+    if applied.as_ref() != Some(&reads) {
+        if let Err(exc) = crate::rules::change(config, |rules| rules.applied_reads = Some(reads.clone())) {
+            tracing::warn!(error = %crate::agents_admin::tail(&exc.to_string(), 200), "the mounted reads not kept");
         }
     }
 }
