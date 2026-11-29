@@ -2128,3 +2128,71 @@ async fn red_review2_r3_other_legacy_connector_routes_and_tool_asks_reject_outsi
         r_gcal.status, r_obs.status, r_drv.status, r_mail.status, r_conn.status, r_conn.text()
     );
 }
+
+#[tokio::test]
+async fn r1_shared_plus_receiver_then_unlink_and_unshare_reisolates() {
+    let (hub, _) = fake_gateway().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = false;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = hub.clone();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    for (name, model) in [
+        ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
+    ] {
+        let mut a = config.agents["wellness"].clone();
+        a.name = name.into();
+        a.display_name = name.into();
+        a.hermes_url = format!("{hub}/p/{name}");
+        config.agents.insert(name.into(), a);
+        let folder = profiles(dir.path()).join(name);
+        std::fs::create_dir_all(folder.join("memories")).unwrap();
+        hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
+        std::fs::write(folder.join("config.yaml"), model).unwrap();
+    }
+    let gpt = config.agents["gpt"].clone();
+    bipbridge::agent_shared_memory::guard_full_at(&config, &gpt, 1.0);
+    let data = std::path::PathBuf::from(config.data_dir());
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(
+        data.join("households.json"),
+        r#"{"households": {"lea": {"name": "Léa"}, "bob": {"name": "Bob"}}}"#,
+    )
+    .unwrap();
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+
+    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 200);
+    // Make gpt BOTH a household_receiver (lea) AND shared with bob
+    bipbridge::rules::change(&config, |r| {
+        let hh = r.households.entry("lea".into()).or_default();
+        hh.incoming = bipbridge::rules::Rule::only(["gpt"]);
+        hh.theirs = Some(bipbridge::rules::Theirs {
+            incoming: bipbridge::rules::Rule::only(["gpt"]),
+            ..Default::default()
+        });
+    })
+    .unwrap();
+    assert_eq!(
+        app.send_json("PUT", "/v1/agents/gpt/shares", &h, &json!({"households": ["bob"], "confirmed": true})).await.status,
+        200
+    );
+    assert!(!bipbridge::rules::isolated(&config, "gpt"), "not isolated while still a household_receiver");
+
+    // Remove lea (gpt leaves household_receivers while still shared with bob) -> already re-isolated!
+    assert_eq!(app.request("DELETE", "/v1/family/lea", &h, None).await.status, 204);
+    assert!(bipbridge::rules::isolated(&config, "gpt"), "must re-isolate as soon as household_receiver ends");
+
+    // Un-share bob via PUT /v1/agents/gpt/shares {"households": []} -> stays isolated and private_tools stays OFF!
+    assert_eq!(
+        app.send_json("PUT", "/v1/agents/gpt/shares", &h, &json!({"households": []})).await.status,
+        200
+    );
+    assert!(bipbridge::rules::isolated(&config, "gpt"));
+    assert!(!bipbridge::rules::allows(&config, "gpt", "wellness"));
+    assert!(!bipbridge::agent_shared_memory::private_tools_on(&config, &gpt));
+    assert!(bipbridge::agent_shared_memory::out_of_rooms(&config, "gpt"));
+}

@@ -588,6 +588,38 @@ fn enforce_ineligible_place(
     out
 }
 
+/// Re-isolates an outside-restricted managed agent that is no longer a `household_receiver` yet is missing from
+/// `rules.isolated` (R1: e.g. after `DELETE /v1/family/{household}`, share removal, or household rule change).
+/// Returns the `offered_now` snapshot before the change when isolation was re-applied.
+fn reisolate_outside(config: &Config, name: &str, now: f64) -> Option<Vec<(String, bool)>> {
+    if is_household_receiver(config, name) {
+        return None;
+    }
+    let rules_now = crate::rules::load(config);
+    if rules_now.closed || rules_now.is_isolated(name) {
+        return None;
+    }
+    let before_links = crate::rules_live::offered_now(config);
+    let target = name.to_string();
+    crate::rules::change(config, |r| {
+        r.isolated.retain(|a| a != &target);
+        r.isolated.push(target);
+        for h in r.households.values_mut() {
+            h.changed = now;
+        }
+    })
+    .ok()?;
+    crate::rooms::drop_sessions(config, name);
+    let _ = update(config, |s| {
+        if let Some(g) = s.outside.get_mut(name) {
+            if !g.off.iter().any(|w| w == LINKS) {
+                g.off.push(LINKS.into());
+            }
+        }
+    });
+    Some(before_links)
+}
+
 /// Immediately strips `private_tools` and re-engages outside-model protections when `agent` became ineligible
 /// (e.g. just shared with a relative or opened to another household).
 pub async fn enforce_ineligible(state: &AppState, agent: &AgentConfig) {
@@ -596,8 +628,16 @@ pub async fn enforce_ineligible(state: &AppState, agent: &AgentConfig) {
         return;
     }
     let stored = read(&config);
+    let escaped_isolation = runs_profile(&config, &agent.name)
+        && outside_restricted(&config, agent).is_some()
+        && !is_household_receiver(&config, &agent.name)
+        && {
+            let r = crate::rules::load(&config);
+            !r.closed && !r.is_isolated(&agent.name)
+        };
     let needs_tighten = stored.private_tools.contains_key(&agent.name)
         || stored.outlook_ok.contains_key(&agent.name)
+        || escaped_isolation
         || (runs_profile(&config, &agent.name)
             && outside_restricted(&config, agent).is_some()
             && (crate::notebook::enabled(&config, &agent.name) || crate::health::enabled(&config, &agent.name)));
@@ -612,7 +652,7 @@ pub async fn enforce_ineligible(state: &AppState, agent: &AgentConfig) {
     }
 }
 
-/// Checks every agent after a rules change (household exposure added or removed):
+/// Checks every agent after a rules or share change (household exposure added or removed):
 /// - agents that became `others_facing` lose `private_tools` and re-engage outside-model protections at once;
 /// - outside-restricted agents that stopped being household receivers regain `rules.isolated`.
 pub async fn enforce_ineligible_all(state: &AppState) {
@@ -621,30 +661,8 @@ pub async fn enforce_ineligible_all(state: &AppState) {
     for agent in &agents {
         if !has_setting(&config, &agent.name) {
             enforce_ineligible(state, agent).await;
-        } else if runs_profile(&config, &agent.name)
-            && outside_restricted(&config, agent).is_some()
-            && !is_household_receiver(&config, &agent.name)
-        {
-            let stored = read(&config);
-            let rules_now = crate::rules::load(&config);
-            if !rules_now.closed
-                && !rules_now.is_isolated(&agent.name)
-                && stored.outside.get(&agent.name).is_some_and(|g| g.off.iter().any(|w| w == LINKS))
-            {
-                let name = agent.name.clone();
-                let now = py::time_time();
-                if crate::rules::change(&config, |r| {
-                    r.isolated.retain(|a| a != &name);
-                    r.isolated.push(name.clone());
-                    for h in r.households.values_mut() {
-                        h.changed = now;
-                    }
-                })
-                .is_ok()
-                {
-                    crate::rooms::drop_sessions(&config, &agent.name);
-                }
-            }
+        } else if runs_profile(&config, &agent.name) && outside_restricted(&config, agent).is_some() {
+            let _ = reisolate_outside(&config, &agent.name, py::time_time());
         }
     }
 }
@@ -665,14 +683,27 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
         });
     }
     let record = stored.outside.get(name).cloned();
+    // Defense in depth (R1): never take the same-provider fast path when an outside-restricted managed agent is no
+    // longer a household_receiver yet still escaped `rules.isolated` (e.g. after household unlink or share removal).
+    let same_outside = matches!(
+        (&place, &record),
+        (Place::Outside { provider, .. }, Some(g)) if g.provider == *provider
+    ) || matches!((&place, &record), (Place::Unknown, Some(_)));
+    if same_outside {
+        if runs_profile(config, name) && outside_restricted(config, agent).is_some() {
+            if let Some(before_links) = reisolate_outside(config, name, now) {
+                return Guard { links: Some(before_links), ..Guard::default() };
+            }
+        }
+        return Guard::default();
+    }
     // nothing moved since the last look (the usual case, every 15 s): nothing more to ask
     let target = match (&place, &record) {
-        (Place::Outside { provider, .. }, Some(g)) if g.provider == *provider => return Guard::default(),
-        (Place::Unknown, Some(_)) => return Guard::default(), // in doubt: as it is (review C1)
         (Place::Own | Place::Europe, None) => return Guard::default(),
         (Place::Outside { provider, label }, _) => Some((provider.clone(), label.clone())),
         (Place::Unknown, None) => Some((crate::outside_model::UNKNOWN.to_string(), crate::outside_model::unknown_label(config))),
         (Place::Own | Place::Europe, Some(_)) => None,
+        _ => unreachable!(),
     };
     if !runs_profile(config, name) {
         return Guard::default();
@@ -704,7 +735,10 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
                     out.health = true;
                     note(HEALTH);
                 }
-                if !crate::rules::load(config).is_isolated(name) {
+                if is_household_receiver(config, name) {
+                    note(LINKS);
+                    crate::rooms::drop_sessions(config, name);
+                } else if !crate::rules::load(config).is_isolated(name) {
                     let before_links = crate::rules_live::offered_now(config);
                     crate::rules::change(config, |r| {
                         r.isolated.retain(|a| a != name);

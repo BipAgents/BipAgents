@@ -213,10 +213,12 @@ async fn received(state: &AppState, household: &str, theirs: &Wire, told_at: Opt
         }
     };
     let works = |r: &Rules| rules::effective_links(&world, r);
-    if works(&before) != works(&after) {
+    let receivers = |r: &Rules| rules::household_receivers(&world, r);
+    if works(&before) != works(&after) || receivers(&before) != receivers(&after) {
         tracing::info!(household, "agent rules: what works with them changed");
         // strip « Outils privés » and « pour tous » tools from any newly household-exposed agent BEFORE replying
-        // to the other household (matching agent_shares.rs:1464)
+        // to the other household (matching agent_shares.rs:1474), and re-isolate any outside-restricted agent that
+        // just left household_receivers (R1).
         crate::agent_shared_memory::enforce_ineligible_all(state).await;
         crate::tool_access::sync(&config, &crate::agents_admin::default_run()).await;
         let later = state.clone();

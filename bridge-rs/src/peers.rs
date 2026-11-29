@@ -1017,8 +1017,10 @@ async fn unlink(state: &AppState, household: &str) -> ApiResult<Response> {
     }
     // the family's agent held here: that member gets what is the family's (family_agent.rs)
     crate::family_agent::after_unlink(state, household, entry);
-    // its rules go, and what they gave (Bot Mode, the contacts)
+    // its rules go, and what they gave (Bot Mode, the contacts); any outside-restricted agent that just stopped
+    // being a household receiver regains `rules.isolated` before contacts/tools refresh (R1).
     crate::rules::forget_household(&state.config(), household);
+    crate::agent_shared_memory::enforce_ineligible_all(state).await;
     refresh(&state.config(), &state.links, Some(&state.households))?;
     family_tools_changed(state);
     Ok(web::no_content())
