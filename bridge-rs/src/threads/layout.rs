@@ -306,7 +306,7 @@ fn bookkeeping(tool: &str) -> bool {
 
 /// The app's own first word (iOS `TurnAcknowledgement.placement`): for a turn whose first real call (not bookkeeping)
 /// came before any word of the agent, the line it goes before (the first of the work leading to that call), the card
-/// and the call's number in it.
+/// and the call's number in it. None when that call writes to another agent (its exchange's line is the word).
 fn acknowledgement(lines: &[Line], turn: Range<usize>, first_lines: &[&str]) -> Option<(usize, usize, usize)> {
     if lines[turn.start].kind != Kind::Prompt {
         return None;
@@ -323,6 +323,11 @@ fn acknowledgement(lines: &[Line], turn: Range<usize>, first_lines: &[&str]) -> 
             Kind::Tools(calls) => {
                 let names: Vec<String> = calls.iter().flat_map(|(n, a, _)| unwrapped(n, *a)).collect();
                 let Some(first) = names.iter().position(|n| !bookkeeping(n)) else { continue };
+                // a turn that starts by writing to another agent: its exchange's line says it (« Vie ⇄ Coach · 1
+                // message »), never the app's « J'écris à un autre agent… » on top of it (Alex 28/11, 1.2)
+                if kind_of(&names[first]) == "messageAgent" {
+                    return None;
+                }
                 let mut before = i;
                 while before - 1 > turn.start && matches!(lines[before - 1].kind, Kind::Tools(_) | Kind::Reasoning) {
                     before -= 1;
@@ -601,6 +606,28 @@ mod tests {
             agent("m_1", "ok"),
         ];
         assert_eq!(field(&all(&items, false), 1, "ack"), Some(&json!({"line": "m_0.t0", "index": 1})));
+    }
+
+    /// 1.2 (Alex 28/11): « J'écris à un autre agent… » goes; the exchange's line (« Vie ⇄ Coach · 1 message ») stays
+    /// the only word for a turn that starts by writing to another agent, bookkeeping before it or not. A turn that
+    /// writes to one after its real work keeps its word on that work.
+    #[test]
+    fn a_turn_that_starts_by_writing_to_another_agent_gets_no_first_word() {
+        for first in [vec!["mcp__bipagents__message_agent"], vec!["memory", "message_agent"]] {
+            let mut items = vec![person("m_0", "Demande à Coach mon plan")];
+            for (n, name) in first.iter().enumerate() {
+                items.push(tool(&format!("m_0.t{n}"), name, r#"{"target": "bip/coach", "message": "Le plan ?"}"#));
+            }
+            items.push(agent("m_1", "Coach dit : 3 séances."));
+            assert!(all(&items, false).values().all(|f| !f.contains_key("ack")), "{first:?}");
+        }
+        let items = vec![
+            person("m_0", "Cherche et dis-le à Coach"),
+            tool("m_0.t0", "web_search", r#"{"query": "plan 10 km"}"#),
+            tool("m_0.t1", "message_agent", r#"{"target": "bip/coach"}"#),
+            agent("m_1", "C'est fait."),
+        ];
+        assert_eq!(field(&all(&items, false), 1, "ack"), Some(&json!({"line": "m_0.t0", "index": 0})));
     }
 
     /// Only the page's items get fields; the lines are read on the whole thread (the turn began before the page).
