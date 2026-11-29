@@ -434,16 +434,16 @@ pub fn deliver_words(lang: &str, kind: &str) -> &'static str {
     match (lang_of(lang), kind) {
         ("fr", "conversation") => "cette conversation",
         ("fr", "silent") => "en silence, sur sa page",
-        ("fr", _) => "la Boîte",
+        ("fr", _) => "sa conversation",
         ("de", "conversation") => "diesem Chat",
         ("de", "silent") => "still, auf seiner Seite",
-        ("de", _) => "dem Eingang",
+        ("de", _) => "seinem Chat",
         ("es", "conversation") => "esta conversación",
         ("es", "silent") => "en silencio, en su página",
-        ("es", _) => "el Buzón",
+        ("es", _) => "su conversación",
         (_, "conversation") => "this conversation",
         (_, "silent") => "silently, on its page",
-        _ => "the Inbox",
+        _ => "its conversation",
     }
 }
 
