@@ -44,6 +44,11 @@
 //!     <data>/offers.json (0600)   {offers: [...], made: [{agent, at, asked, run, pill}], answers: [{agent, kind, at,
 //!                                  outcome}], same: [{agent, print, at, class, plan, about, what}], topics: [{agent,
 //!                                  print, at}], quiet: [{agent, kind, until}], doing: [...], lost?}
+//!     <data>/offers.key (0600)    the place's key of the prints (32 random bytes in hex, made once: `WordKey`)
+//!
+//! Every print (`same`, `topics`, the words) is an HMAC with the place's key, kept apart from offers.json (review
+//! R-D: a dictionary found « chimio » again from the agent's name alone); a 1.1 print (sha256 alone) is still known
+//! while it lasts, never made again.
 //!
 //! Read entry by entry (`parse`): one this version can't read is left out, never the whole file (the doublon of 29/11:
 //! an unreadable file was read as empty and written over). It fails closed (review R-A, « il ne peut pas compter,
@@ -64,6 +69,8 @@ use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use regex::Regex;
 use serde_json::{json, Value};
+use hmac::{Hmac, Mac};
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 
 use super::{domain_ok, fill, lang_of, person_zone, plain, shown_agent, text_arg, Called};
@@ -505,6 +512,94 @@ pub struct Store {
     /// (`doubt_refusal`).
     #[serde(skip)]
     pub doubt: Doubt,
+    /// The place's key its prints are made with (`WordKey`, never kept in offers.json).
+    #[serde(skip)]
+    pub key: WordKey,
+}
+
+/// The place's own key for the prints of an offer's words (HMAC-SHA256, `print`), kept apart from offers.json in
+/// `<data>/offers.key` (`KEY_FILE`, 0600, 32 random bytes made once): whoever reads offers.json can't find a word of
+/// it again with a dictionary, its agent's name known (review R-D: « chimio », « séance » found in milliseconds). A
+/// store made in memory, or whose place key can't be read (`Doubt::NoKey`), gets this run's own random key: its prints
+/// are never guessable, only not the same after a restart.
+#[derive(Clone, PartialEq)]
+pub struct WordKey([u8; 32]);
+
+/// This run's key (`WordKey`'s default).
+static RUN_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let mut key = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut key);
+    key
+});
+
+impl Default for WordKey {
+    fn default() -> Self {
+        WordKey(*RUN_KEY)
+    }
+}
+
+impl std::fmt::Debug for WordKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WordKey(…)")
+    }
+}
+
+/// The place's key file, in the data folder beside offers.json, never in it.
+pub const KEY_FILE: &str = "offers.key";
+/// The place keys read, by file (read once per run).
+static KEYS: Mutex<Option<std::collections::HashMap<PathBuf, [u8; 32]>>> = Mutex::new(None);
+
+/// The place's key (`KEY_FILE`), made the first time (never over one another writer made meanwhile: a hard link
+/// fails when its name is taken). None: it can't be read nor made, or it is not a key (never made again over it).
+fn place_key(config: &Config) -> Option<[u8; 32]> {
+    let file = PathBuf::from(config.data_dir()).join(KEY_FILE);
+    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let keys = keys.get_or_insert_with(Default::default);
+    if let Some(key) = keys.get(&file) {
+        return Some(*key);
+    }
+    let decode = |text: &str| hex::decode(text.trim()).ok().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+    let key = match std::fs::read_to_string(&file) {
+        Ok(text) => decode(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut key = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut key);
+            let fresh = file.with_extension(format!("key.{}", py::uuid4_hex()));
+            let made = crate::profile_files::write_atomic_with(&fresh, format!("{}\n", hex::encode(key)).as_bytes(), 0o600)
+                .and_then(|()| std::fs::hard_link(&fresh, &file));
+            let _ = std::fs::remove_file(&fresh);
+            match made {
+                Ok(()) => Some(key),
+                // made meanwhile by another: that one
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::fs::read_to_string(&file).ok().and_then(|t| decode(&t))
+                }
+                Err(e) => {
+                    tracing::warn!(target: "bipbridge::offers", error = %e, "offers' key not made");
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!(target: "bipbridge::offers", error = %e, "offers' key not read");
+            None
+        }
+    };
+    if let Some(key) = key {
+        keys.insert(file, key);
+    }
+    key
+}
+
+/// `store` with its place's key; none to be had: in doubt (nothing nobody asked for: what is said could not be
+/// remembered as the same after a restart).
+fn keyed(config: &Config, mut store: Store) -> Store {
+    match place_key(config) {
+        Some(key) => store.key = WordKey(key),
+        None if store.doubt == Doubt::None => store.doubt = Doubt::NoKey,
+        None => {}
+    }
+    store
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -519,6 +614,9 @@ pub enum Doubt {
     /// The file is there but the system can't read it (rights refused, a disk error), or one that is not the store
     /// could not be put aside: never written over, nothing can be kept, so nothing at all is made.
     Unread,
+    /// The place's key for the prints (`KEY_FILE`) can't be read nor made: what is said now would not be known again
+    /// after a restart (review R-D).
+    NoKey,
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -557,11 +655,12 @@ fn path(config: &Config) -> PathBuf {
 /// The store as it can be read now. Not read (`Read::Failed`), or not the store and not put aside yet (its next
 /// `change` does it): empty, in doubt, so nothing nobody asked for is made (review R-A).
 pub fn load(config: &Config) -> Store {
-    match read(config) {
+    let store = match read(config) {
         Read::Kept(store) => store,
         Read::None => Store::default(),
         Read::NotJson | Read::Failed => Store { doubt: Doubt::Unread, ..Store::default() },
-    }
+    };
+    keyed(config, store)
 }
 
 /// What reading the file gave.
@@ -644,6 +743,7 @@ fn parse(text: &str, now: f64) -> Option<Store> {
         doing: each(&kept, "doing").0,
         lost: if made_lost || same_lost { now } else { lost },
         doubt: Doubt::None,
+        key: WordKey::default(),
     })
 }
 
@@ -693,7 +793,7 @@ fn put_aside(config: &Config) -> Option<PathBuf> {
 pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let unread = || Store { doubt: Doubt::Unread, ..Store::default() };
-    let (mut store, write) = match read(config) {
+    let (store, write) = match read(config) {
         Read::Kept(store) => (store, true),
         Read::None => (Store::default(), true),
         Read::NotJson => match put_aside(config) {
@@ -702,6 +802,7 @@ pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
         },
         Read::Failed => (unread(), false),
     };
+    let mut store = keyed(config, store);
     let out = f(&mut store);
     if !write {
         return out;
@@ -818,25 +919,38 @@ fn folded(text: &str) -> String {
     plain.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn print(parts: &[&str]) -> String {
+/// `parts`' print with the place's key (review R-D: never guessable without it), `bytes` long, in hex.
+fn keyed_print(key: &WordKey, parts: &[&str], bytes: usize) -> String {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key.0).expect("HMAC takes any key");
+    mac.update(parts.join("\u{1f}").as_bytes());
+    hex::encode(&mac.finalize().into_bytes()[..bytes])
+}
+
+fn print(key: &WordKey, parts: &[&str]) -> String {
+    keyed_print(key, parts, 12)
+}
+
+/// A print made before the place's key (sha256 alone, 1.1): still looked for while it lasts (14 or 30 days), never
+/// made again.
+fn unkeyed_print(parts: &[&str]) -> String {
     hex::encode(&Sha256::digest(parts.join("\u{1f}").as_bytes())[..12])
 }
 
 /// An offer's print (its kind and subject, case and spaces aside): never the same in `SAME_DAYS`.
-pub fn same_print(agent: &str, kind: &str, about: &str) -> String {
-    print(&[agent, kind, &folded(about)])
+pub fn same_print(key: &WordKey, agent: &str, kind: &str, about: &str) -> String {
+    print(key, &[agent, kind, &folded(about)])
 }
 
 /// A subject's print: declined, not offered again in `QUIET_DAYS`.
-pub fn topic_print(agent: &str, about: &str) -> String {
-    print(&[agent, "topic", &folded(about)])
+pub fn topic_print(key: &WordKey, agent: &str, about: &str) -> String {
+    print(key, &[agent, "topic", &folded(about)])
 }
 
 /// An offer made, or what only informs said: its print kept `SAME_DAYS`, with its class, its plan and its words.
 pub fn remember(store: &mut Store, offer: &Offer, now: f64) {
     let class = class_of(offer);
-    let print = same_print(&offer.agent, &class, subject_of(offer));
-    let (about, what) = words_of(offer);
+    let print = same_print(&store.key, &offer.agent, &class, subject_of(offer));
+    let (about, what) = words_of(&store.key, offer);
     store.same.push(Print { agent: offer.agent.clone(), print, at: now, class, plan: offer.plan.clone(), about, what });
 }
 
@@ -921,13 +1035,13 @@ fn stem(word: &str) -> &str {
     word.strip_suffix('s').or_else(|| word.strip_suffix('x')).unwrap_or(word)
 }
 
-fn word_print(agent: &str, word: &str) -> String {
-    hex::encode(&Sha256::digest(format!("{agent}\u{1f}word\u{1f}{word}").as_bytes())[..8])
+fn word_print(key: &WordKey, agent: &str, word: &str) -> String {
+    keyed_print(key, &[agent, "word", word], 8)
 }
 
-/// What an offer is about (its subject's and its question's words, `NOT_ABOUT` aside, each as a print) and what it
-/// does (`WHAT_WORDS`' names): never the words themselves.
-pub fn words_of(offer: &Offer) -> (Vec<String>, Vec<String>) {
+/// What an offer is about (its subject's and its question's words, `NOT_ABOUT` aside, each as a print made with the
+/// place's key: review R-D) and what it does (`WHAT_WORDS`' names): never the words themselves.
+pub fn words_of(key: &WordKey, offer: &Offer) -> (Vec<String>, Vec<String>) {
     let (mut about, mut what) = (Vec::new(), Vec::new());
     for word in folded(&format!("{} {}", subject_of(offer), offer.label)).split_whitespace() {
         let word = stem(word);
@@ -938,7 +1052,7 @@ pub fn words_of(offer: &Offer) -> (Vec<String>, Vec<String>) {
             Some((name, _)) if !what.iter().any(|w| w == name) => what.push(name.to_string()),
             Some(_) => {}
             None => {
-                let print = word_print(&offer.agent, word);
+                let print = word_print(key, &offer.agent, word);
                 if !about.contains(&print) {
                     about.push(print);
                 }
@@ -979,7 +1093,8 @@ fn rate_of(store: &Store, agent: &str, kind: &str, now: f64) -> (usize, f64) {
 pub fn record(store: &mut Store, agent: &str, kind: &str, about: &str, outcome: &str, now: f64) {
     store.answers.push(Answer { agent: agent.into(), kind: kind.into(), at: now, outcome: outcome.into() });
     if outcome == NO {
-        store.topics.push(Print { agent: agent.into(), print: topic_print(agent, about), at: now, ..Print::default() });
+        let print = topic_print(&store.key, agent, about);
+        store.topics.push(Print { agent: agent.into(), print, at: now, ..Print::default() });
     }
     let series: Vec<&str> = store
         .answers
@@ -1549,8 +1664,16 @@ pub fn rule_refusal(store: &Store, offer: &Offer, now: f64) -> Option<String> {
     let class = class_of(offer);
     // its print (by its kind before 1.2, its class since), or the same words about the same thing: never another
     // offer of its own plan (review R4)
-    let prints = [same_print(agent, &learn_key(offer), subject), same_print(agent, &class, subject)];
-    let (about, what) = words_of(offer);
+    let key = &store.key;
+    let folded_subject = folded(subject);
+    let prints = [
+        same_print(key, agent, &learn_key(offer), subject),
+        same_print(key, agent, &class, subject),
+        // made before the place's key (1.1), while they last
+        unkeyed_print(&[agent, &learn_key(offer), &folded_subject]),
+        unkeyed_print(&[agent, &class, &folded_subject]),
+    ];
+    let (about, what) = words_of(key, offer);
     // (what only informs is one class: its print alone never makes the weather and the way there one thing)
     let does_the_same = |p: &Print| p.what.is_empty() || what.is_empty() || p.what.iter().any(|w| what.contains(w));
     let said = store.same.iter().any(|p| {
@@ -1573,8 +1696,8 @@ pub fn rule_refusal(store: &Store, offer: &Offer, now: f64) -> Option<String> {
             learn_key(offer), offer.about, SAME_DAYS as u32
         ));
     }
-    let topic = topic_print(agent, subject);
-    if store.topics.iter().any(|p| p.agent == agent && p.print == topic && now - p.at < QUIET_DAYS * DAY) {
+    let topics = [topic_print(key, agent, subject), unkeyed_print(&[agent, "topic", &folded_subject])];
+    if store.topics.iter().any(|p| p.agent == agent && topics.contains(&p.print) && now - p.at < QUIET_DAYS * DAY) {
         return Some(format!(
             "Not done: your person said no to an offer about « {} » lately. Don't offer it again for now.",
             offer.about

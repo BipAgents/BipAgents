@@ -818,9 +818,10 @@ fn r8_the_day_of_the_caps_is_the_person_s() {
 /// Remark: a subject said again in other words of case, accents or punctuation is the same subject.
 #[test]
 fn remark_a_subject_reworded_by_case_accents_or_punctuation_is_the_same() {
-    assert_eq!(same_print("vie", "page", "Séville"), same_print("vie", "page", "  seville ! "));
-    assert_eq!(topic_print("vie", "Mariage samedi"), topic_print("vie", "mariage, Samedi…"));
-    assert_ne!(topic_print("vie", "Lisbonne"), topic_print("vie", "Porto"));
+    let k = &WordKey::default();
+    assert_eq!(same_print(k, "vie", "page", "Séville"), same_print(k, "vie", "page", "  seville ! "));
+    assert_eq!(topic_print(k, "vie", "Mariage samedi"), topic_print(k, "vie", "mariage, Samedi…"));
+    assert_ne!(topic_print(k, "vie", "Lisbonne"), topic_print(k, "vie", "Porto"));
 }
 
 /// Remark: the turn of « Oui » reads what its kind allows, so another kind can't do a quiet kind's work.
@@ -1229,7 +1230,7 @@ fn the_same_offer_said_otherwise_by_its_words() {
     let with = |label: &str, about: &str| {
         let mut o = read("page", about);
         o.label = label.into();
-        words_of(&o)
+        words_of(&WordKey::default(), &o)
     };
     let (a, a_what) = with("Je regarde la météo pour l'anniversaire de Léa samedi ?", "Anniversaire Léa");
     assert_eq!((a.len(), a_what.clone()), (2, vec!["weather".to_string()]), "anniversaire, léa; the weather");
@@ -1245,7 +1246,8 @@ fn the_same_offer_said_otherwise_by_its_words() {
     // another agent's words are other prints
     let mut other = read("page", "Anniversaire Léa");
     (other.agent, other.label) = ("budget".into(), "Je regarde la météo pour l'anniversaire de Léa samedi ?".into());
-    assert!(!same_words(&a, &a_what, &words_of(&other).0, &words_of(&other).1));
+    let (b_about, b_what) = words_of(&WordKey::default(), &other);
+    assert!(!same_words(&a, &a_what, &b_about, &b_what));
 }
 
 // -- relecture indépendante de bridge-offers-1-2 (29/11): les tests rouges des trous -----------------------------------
@@ -1503,4 +1505,96 @@ fn fix_a_1_1_search_or_route_still_waiting_goes_as_expired() {
     let store = load(&config);
     assert_eq!(store.offers.iter().map(|o| o.id.clone()).collect::<Vec<_>>(), vec![card.id]);
     assert!(store.answers.iter().all(|a| a.outcome == EXPIRED));
+}
+
+/// R-D (la vie privée): the prints are made with the place's own key, kept apart from offers.json (`offers.key`, 0600,
+/// made once): the same place knows the same words again, after a restart too; another place's key, or none, makes
+/// other prints; a 1.1 print (sha256 alone) is still known while it lasts, never made again.
+#[test]
+fn fix_the_prints_are_the_place_s_own() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let n = now();
+    let mut o = read("page", "Séance chimio");
+    o.label = "Je te fais la liste pour ta séance de chimio jeudi ?".into();
+    change(&config, |s| remember(s, &o, n));
+    let file = PathBuf::from(config.data_dir()).join(KEY_FILE);
+    assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    let key = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(key.trim().len(), 64);
+    assert!(!std::fs::read_to_string(path(&config)).unwrap().contains(key.trim()), "the key never in offers.json");
+    // the same place: known again, in other words too
+    let mut again = read("page", "Chimio");
+    again.label = "Une liste pour la chimio ?".into();
+    assert!(rule_refusal(&load(&config), &again, n + DAY).is_some());
+    // another place (its own key): another print for the same words
+    let other = tempfile::tempdir().unwrap();
+    let elsewhere = config_in(other.path());
+    change(&elsewhere, |s| remember(s, &o, n));
+    let ours: Vec<String> = load(&config).same.iter().flat_map(|p| p.about.clone()).collect();
+    let theirs: Vec<String> = load(&elsewhere).same.iter().flat_map(|p| p.about.clone()).collect();
+    assert!(!ours.is_empty() && ours.iter().all(|w| !theirs.contains(w)));
+    // a 1.1 print, made without a key: still known while it lasts
+    let old = tempfile::tempdir().unwrap();
+    let before = config_in(old.path());
+    let print = hex::encode(&Sha256::digest(["vie", "page", "seance chimio"].join("\u{1f}").as_bytes())[..12]);
+    change(&before, |s| s.same.push(Print { agent: "vie".into(), print, at: n - DAY, ..Print::default() }));
+    assert!(rule_refusal(&load(&before), &o, n).is_some(), "a 1.1 print known");
+    // no key to be had (not a key): nothing nobody asked for
+    let broken = tempfile::tempdir().unwrap();
+    let nokey = config_in(broken.path());
+    std::fs::write(PathBuf::from(nokey.data_dir()).join(KEY_FILE), "not a key\n").unwrap();
+    let mut told = review_informs("Marché");
+    let why = keep_made(&nokey, &mut told, None, n).unwrap_err();
+    assert!(why.contains("can't count"), "{why}");
+}
+
+/// R-A (l'argent): an offers.json the system can't read (here: rights refused) is never written over, and nothing
+/// nobody asked for comes while it lasts; once it reads again, its counts hold as they were.
+#[test]
+fn fix_an_offers_file_with_its_rights_refused_holds_everything_and_is_never_written_over() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let n = now();
+    keep_made(&config, &mut review_informs("Anniversaire Léa"), None, n).unwrap();
+    let before = std::fs::read_to_string(path(&config)).unwrap();
+    std::fs::set_permissions(path(&config), std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(path(&config)).is_ok() {
+        // (run as root: rights don't hold, nothing to see here)
+        return;
+    }
+    assert_eq!(load(&config).doubt, Doubt::Unread);
+    let why = keep_made(&config, &mut review_informs("Marché"), None, n).unwrap_err();
+    assert!(why.contains("can't keep offers"), "{why}");
+    let mut asked = read("page", "Courses");
+    asked.asked = true;
+    assert!(keep_made(&config, &mut asked, Some("run_1"), n).is_err(), "not even asked: it can't be kept");
+    std::fs::set_permissions(path(&config), std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::read_to_string(path(&config)).unwrap(), before, "never written over");
+    // read again: the day's first counted, the same never twice
+    assert!(keep_made(&config, &mut review_informs("Anniversaire Léa"), None, n).is_err());
+    assert!(keep_made(&config, &mut review_informs("Marché"), None, n).is_ok());
+    assert!(keep_made(&config, &mut review_informs("Piscine"), None, n).is_err(), "the day's two");
+}
+
+/// R-A bis: an entry of what the day counts left out loses the day's counts: nothing nobody asked for more today; the
+/// next day starts again.
+#[test]
+fn fix_an_entry_of_the_day_left_out_holds_the_rest_of_the_day() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let n = now();
+    std::fs::write(path(&config), json!({"made": [{"agent": "vie", "at": null}]}).to_string()).unwrap();
+    let store = load(&config);
+    assert!(store.made.is_empty() && store.lost > 0.0);
+    assert!(doubt_refusal(&store, PARIS, n).is_some());
+    assert!(doubt_refusal(&store, PARIS, n + DAY).is_none(), "the next day starts again");
+    let why = keep_made(&config, &mut review_informs("Marché"), None, n).unwrap_err();
+    assert!(why.contains("before tomorrow"), "{why}");
+    // asked, in the person's own turn: a card as ever
+    let mut asked = read("page", "Courses");
+    asked.asked = true;
+    assert!(keep_made(&config, &mut asked, Some("run_1"), n).is_ok());
 }
