@@ -221,6 +221,29 @@ def test_what_only_looks_like_the_payment_s_question_is_held_never_answered_by_t
         chrome.stop()
 
 
+def test_a_pattern_key_that_is_not_a_string_is_refused_end_to_end(bridges, fakes):
+    """Review of fix-card-pay-elicitation (28/11, M1, the reviewer's own test): `card_payment` refuses a `pattern_key`
+    that is no text, but the hub's item kept only a text key, so the same question with `pattern_key: 1` read as one
+    without a key and the bridge answered it « once ». Now the item says what Hermes' event says: « deny »."""
+    bridge, chrome = setup(bridges, fakes)
+    try:
+        side = HermesSide(bridge, ARGS)
+        assert side.got_question.wait(30)
+        payment = re.search(r"Card payment (pay_[0-9a-f]{12}):", side.asked).group(1)
+        gate = unattended_ask(fakes, bridge, side.asked, "r1", name="Billets k", pattern_key=1)
+        assert wait_until(lambda: answered(fakes, "r1"), timeout=20), fakes.hermes.approvals
+        got = answered(fakes, "r1")
+        side.answer("deny")
+        bridge.post(f"/v1/vault/payments/{payment}/deny", headers=AUTH)
+        side.done.wait(30)
+        gate.set()
+        assert got == ["deny"], (got, [c["run_id"] for c in approvals(bridge)])
+        assert not [c for c in approvals(bridge) if c["run_id"].startswith("bip-pay-")]
+        assert not_done(side.result) or side.result is None
+    finally:
+        chrome.stop()
+
+
 def test_a_payment_nobody_answers_in_time_leaves_a_cart_to_buy_by_hand(bridges, fakes):
     bridge, chrome = setup(bridges, fakes, window=3)
     try:
