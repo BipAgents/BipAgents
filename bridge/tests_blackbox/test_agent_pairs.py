@@ -99,3 +99,47 @@ def test_a_relative_never_sees_the_pair_conversation(bridges, fakes):
     assert mine.json()["threads"] == []
     # her bridge has no way to Alex's pairs
     assert b.get("/v1/agent-pairs", params={"agent": "coach__alex"}, headers=AUTH).status_code == 404
+
+
+def test_an_agent_starts_another_on_a_task_in_its_own_conversation(bridges, fakes):
+    """1.2 (Alex 28/11): « Un agent qui écrit à un autre peut le lancer sur une tâche ». With `start`, Coach starts a
+    background task in ITS main conversation with the person (its result and its cards land there), under its own
+    approvals; the ask is one message of the pair's exchange, nothing more shown; `back` brings its report to the
+    asker too. A task never starts the agent that started it, and the hop cap counts the start."""
+    import json
+    from bbkit.common import tasks
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    linked(bridge, fakes, [{"from": "quotidien", "to": "coach"}, {"from": "coach", "to": "quotidien"}])
+    fakes.hermes.add_session("botchat-coach", [], title="Bot Chat", agent="coach", last_active=1.0)
+    fakes.hermes.rounds = 1000   # the task works on
+    fakes.hermes.runs["r1"] = []   # its run's events: an open stream, as a real Hermes run's (the hub follows it)
+    text, failed = ask(bridge, "quotidien", target="bip/coach", start=True, back=True,
+                       message="Prépare un plan d'entraînement de 8 semaines pour le 10 km d'Alex.")
+    assert not failed and text.startswith("Coach is on it as a task of its own, in its conversation with your person"), text
+    assert "Its report comes back to you here when it ends." in text
+    [task] = tasks(bridge, "coach")
+    assert task["state"] == "running" and task["proposed_by"] == "agent:quotidien"
+    assert task["from_session"] == "botchat-coach", "it works and tells in its own conversation with the person"
+    assert task["report_to"]["agent"] == "quotidien"
+    run = fakes.hermes.started[task["run_id"]]
+    assert run["agent"] == "coach" and "Message from Quotidien (@quotidien): Prépare un plan" in run["input"]
+    # never the pair's hidden conversation: no turn there, no wait for an answer
+    assert not [a for a, body in fakes.hermes.created if body["title"].startswith("BipAgents · ⇄")]
+    # the exchange's line counts the ask, nothing else
+    pair = bridge.get("/v1/agent-pairs", params={"agent": "coach"}, headers=AUTH).json()["pairs"][0]
+    assert pair["messages"] == 1 and pair["last"]["kind"] == "ask"
+    # the same ask again: never a second task
+    again, failed = ask(bridge, "quotidien", target="bip/coach", start=True, back=True,
+                        message="Prépare un plan d'entraînement de 8 semaines pour le 10 km d'Alex.")
+    assert not failed and "Coach is already on it" in again, again
+    assert len(tasks(bridge, "coach")) == 1
+    # the task Coach was started on (its only run going on) never starts Quotidien in turn (no ping-pong)
+    back, refused = ask(bridge, "coach", target="bip/quotidien", start=True, message="Vérifie le menu de la semaine pour Alex.")
+    assert refused and "Quotidien started you on this task" in back, back
+    assert len(tasks(bridge, "quotidien")) == 0
+    # a message with no task in it: never started
+    short, refused = ask(bridge, "quotidien", target="bip/coach", start=True, message="Go")
+    assert refused, short
+    assert json.loads((bridge.state_dir / "jobs" / f"{task['id']}.json").read_text())["state"] == "running"
+

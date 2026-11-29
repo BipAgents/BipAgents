@@ -18,6 +18,14 @@
 //! last spoke, counted by the bridge, not the model (agent_hops.rs); past them the call is refused at once (`CAPPED`)
 //! and the person gets a « Continuer » card. A message to an agent waiting for this very exchange is answered at once
 //! too (agent_pairs.rs `Cycle`): never a wait on the pair's turn.
+//! **Starting another agent on a task** (Alex 28/11, 1.2): with `start: true` the message does not wait for an answer
+//! in the pair's conversation: the target starts a background task (jobs.rs) in ITS conversation with the person (its
+//! main one: its result and its cards land there), under its own usual approvals and the same hidden limit, nothing
+//! more shown than the exchange's line (the ask is one of its messages); with `back: true` the task's report comes
+//! back to the asker's conversation too, as a note of its next word (jobs.rs `report_to`). Either agent decides, or
+//! the person asks it. Only this person's own agents start each other (never the family's agent, never another
+//! household's); the hop cap counts it (agent_hops.rs: the task's run carries the chain on); and a task an agent was
+//! started on never starts that agent in turn (`launch`: no ping-pong between two agents).
 //! The family's agent gets it too since 21/11 (Alex: « si la personne donne le droit à écrire, même pas besoin de
 //! carte »), for its creator's agents the links allow (family_agent.rs `closed_call`): the target's note says it is
 //! the family's agent asking for that member, its answer read by the whole family (agent_pairs.rs `framed_for`); its
@@ -44,10 +52,15 @@ pub fn tool() -> Value {
         "description": "Ask another agent your person lets you write to (see your contacts: one of your person's, \
 e.g. bip/coach, or of a relative's household, e.g. bip/cuisine__lea) and get its answer back in this same call. Write \
 the message yourself: the point first, the precise question or what you need. Then answer your person with what it \
-said.",
+said. With start: true (one of your person's own agents only), it does not answer here: it starts that work as a \
+background task of its own, in its conversation with your person, which it tells itself; add back: true when you need \
+its result back here. Use start for long work in its field (a plan, a search, a file), when your person asks it or it \
+clearly helps; then tell your person in one sentence what you asked it to do.",
         "inputSchema": {"type": "object", "properties": {
             "target": {"type": "string", "description": "the other agent, as in your contacts (e.g. bip/coach) or by its name"},
-            "message": {"type": "string", "description": "what you ask or tell it"},
+            "message": {"type": "string", "description": "what you ask or tell it (with start: the whole task, for it to do without this conversation)"},
+            "start": {"type": "boolean", "description": "true: start it on this as a background task in its own conversation with your person"},
+            "back": {"type": "boolean", "description": "with start: its result comes back to you here too"},
         }, "required": ["target", "message"]},
         "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
     })
@@ -62,6 +75,11 @@ pub fn family_tool() -> Value {
 contacts, e.g. bip/vie), and get its answer back in this same call. Write the message yourself: the point first, the \
 precise question, and for whom in the family. Then answer here with what it said: every member of the family reads it."
     );
+    // it never starts anyone on a task (`launch`)
+    if let Some(props) = tool["inputSchema"]["properties"].as_object_mut() {
+        props.remove("start");
+        props.remove("back");
+    }
     tool
 }
 
@@ -96,6 +114,147 @@ pub struct CapCard {
 pub struct Called {
     pub result: Dict,
     pub card: Option<CapCard>,
+}
+
+/// The call asks to start the target on a task (`start: true`).
+pub fn starts(arguments: &Dict) -> bool {
+    arguments.get("start").is_some_and(crate::py::truthy)
+}
+
+/// `start: true` (Alex 28/11): the target starts a background task in its main conversation with the person, under its
+/// own approvals and the hidden limit; the ask is one message of the pair's exchange (its line counts it), nothing
+/// else shown. `family`: the family's agent, which never starts anyone; another household's agents are not started
+/// either. A task never starts the agent that started it (no loop between two agents), and the hop cap counts the
+/// start (agent_hops.rs, carried on by the task's run).
+pub async fn launch(state: &crate::app::AppState, agent: &AgentConfig, arguments: &Dict, family: bool) -> Called {
+    let mut card = None;
+    let result = launched(state, agent, arguments, family, &mut card).await;
+    Called { result, card }
+}
+
+async fn launched(
+    state: &crate::app::AppState,
+    agent: &AgentConfig,
+    arguments: &Dict,
+    family: bool,
+    card: &mut Option<CapCard>,
+) -> Dict {
+    let config = state.config();
+    let wanted = arguments.get("target").or_else(|| arguments.get("agent")).map(crate::py::py_str).unwrap_or_default();
+    let message = arguments.get("message").or_else(|| arguments.get("text")).map(crate::py::py_str).unwrap_or_default();
+    if message.trim().chars().count() < crate::jobs::MIN_PROMPT {
+        return tool_text("Give the whole task to start (`message`).", true);
+    }
+    if message.chars().count() > MAX_CHARS {
+        return tool_text(&format!("The message is too long ({MAX_CHARS} characters at most): shorten it."), true);
+    }
+    if family {
+        return tool_text("Not started: the family's agent asks the other agents (without start), it never starts them on a task.", true);
+    }
+    let bare = wanted.trim().trim_start_matches("bip/").trim_start_matches('@').to_lowercase();
+    let Some(target) = crate::agent_files::recipient(&config, &wanted).cloned() else {
+        if crate::households::split(&bare).is_some() {
+            return tool_text("Not started: only your person's own agents start each other on a task; ask this one without start.", true);
+        }
+        let mine: Vec<String> = crate::agent_files::targets(&config, &agent.name).map(|t| format!("bip/{t}")).collect();
+        let allowed = if mine.is_empty() { "none yet".to_string() } else { mine.join(", ") };
+        return tool_text(&format!("No agent {wanted:?} here. You may write to: {allowed}."), true);
+    };
+    if target.name == agent.name {
+        return tool_text("That is you: start the work yourself (start_task).", true);
+    }
+    let shown = crate::agent_files::shown(&target).to_string();
+    if !crate::agent_files::may_write(&config, &agent.name, &target.name) {
+        let plain = format!("I can't write to {shown} yet: you can allow it in the app, under « Qui peut écrire à qui ».");
+        return crate::tool_answers::lifted_in_the_app(tool_failure(&format!("The person hasn't let you write to {shown}."), &plain));
+    }
+    if let Some(path) = own_path(&config, agent, &target, &message) {
+        return tool_text(
+            &format!("Nothing was started: {shown} sees none of your folders, so {path} means nothing to it. Give it the \
+file with {} first, then write again with the path it reads it at.", crate::agent_files::TOOL_NAME),
+            true,
+        );
+    }
+    let jobs = crate::jobs::jobs_of(state);
+    let run = state.hub.turn_of(&agent.name, TOOL_NAME).map(|t| t.run_id);
+    // a task this agent was started on never starts the agent that started it (no ping-pong between two agents)
+    let mine = run.as_deref().and_then(|r| {
+        crate::jobs::tasks(&config).into_iter().find(|j| j.get("run_id").and_then(Value::as_str) == Some(r))
+    });
+    if mine.as_ref().and_then(|j| j.get("proposed_by")).and_then(Value::as_str) == Some(format!("agent:{}", target.name).as_str()) {
+        return tool_text(
+            &format!("Not started: {shown} started you on this task. Put what it needs in your report instead: it comes \
+back to it."),
+            true,
+        );
+    }
+    let prompt = format!(
+        "{}\n\n({} started you on this, as another of your person's agents: do it for your person, under your usual \
+approvals; what you find goes to your person in your conversation with them.)",
+        signed(agent, &message),
+        crate::agent_files::shown(agent)
+    );
+    // the same ask again (a turn that calls it twice, a retry): never a second task (jobs.rs `same_task`)
+    if let Some(under_way) = crate::jobs::same_task(&config, &target.name, tk_head(&prompt)) {
+        return tool_text(&format!("{shown} is already on it: « {under_way} ». Don't start it again."), false);
+    }
+    let chain = match crate::agent_hops::step(&agent.name, run.as_deref(), &target.name, crate::py::time_time()) {
+        crate::agent_hops::Step::Go { chain, .. } => chain,
+        crate::agent_hops::Step::Capped(chain) => {
+            *card = crate::agent_hops::card_for(&config, &chain).map(|run_id| CapCard {
+                run_id,
+                agent: chain.root_agent.clone(),
+                root_run: chain.root_run.clone(),
+            });
+            return capped();
+        }
+    };
+    // where it works and tells: its main conversation with the person
+    let threads = crate::threads::threads_of(state);
+    let tip = match threads.main(&target).await {
+        Ok(main) => threads.line(&target, &main).await.ok().and_then(|l| l.last().map(|s| s.session_id.clone())),
+        Err(_) => None,
+    };
+    let title = arguments
+        .get("title")
+        .map(crate::py::py_str)
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| message.split_whitespace().take(8).collect::<Vec<_>>().join(" "));
+    let by = format!("agent:{}", agent.name);
+    // its result back to the asker too, when asked (jobs.rs `report_to`): the conversation it asks from
+    let back = arguments.get("back").is_some_and(crate::py::truthy);
+    let from = back.then(|| state.hub.asking_session(&agent.name)).flatten();
+    let report_to = back.then_some((agent.name.as_str(), from.as_deref()));
+    let made = jobs.create_reporting(&target, &title, tk_head(&prompt), None, &by, tip.as_deref(), report_to).await;
+    let job = match made {
+        Ok(job) => job,
+        Err(err) => {
+            let why = err.downcast_ref::<crate::jobs::JobError>().map(|e| e.0.clone()).unwrap_or_else(|| format!("{err:#}"));
+            tracing::info!(agent = %agent.name, target = %target.name, why = %why, "start of another agent refused");
+            return tool_text(&format!("Not started: {shown} can't start it now ({why}). Ask it without start, or later."), true);
+        }
+    };
+    let id = job.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    if let Some(run_id) = job.get("run_id").and_then(Value::as_str) {
+        crate::agent_hops::follow(run_id, &chain);
+    }
+    // one message of the pair's exchange: its line in both main conversations counts it
+    if let Err(err) = crate::agent_pairs::record(&config, &agent.name, &target.name, "ask", &message, crate::py::time_time()) {
+        tracing::warn!(agent = %agent.name, target = %target.name, error = %format!("{err:#}"), "the start not kept in the pair's thread");
+    }
+    tracing::info!(agent = %agent.name, target = %target.name, job = %id, back, "another agent started on a task");
+    let back_words = if back { " Its report comes back to you here when it ends." } else { "" };
+    tool_text(
+        &format!(
+            "{shown} is on it as a task of its own, in its conversation with your person, which it tells itself.{back_words} \
+Tell your person in one sentence what you asked {shown} to do."
+        ),
+        false,
+    )
+}
+
+fn tk_head(text: &str) -> &str {
+    crate::tools_knowledge::head(text, 8000)
 }
 
 /// One call, for `agent` (`family`: it is the family's agent, asking for that member: agent_pairs.rs `FamilyAsk`).

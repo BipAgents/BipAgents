@@ -2422,15 +2422,20 @@ async fn mcp_call(
             member: member.as_ref().map(|m| m.name.clone()),
             creator: state.households.name(),
         });
-        let called = crate::agent_messages::call(
-            &state.http,
-            Some(state.hub.clone()),
-            &state.config(),
-            &agent,
-            &arguments,
-            asking.as_ref(),
-        )
-        .await;
+        // `start: true`: the target starts a background task of its own (Alex 28/11), no answer awaited here
+        let called = if crate::agent_messages::starts(&arguments) {
+            crate::agent_messages::launch(&state, &agent, &arguments, asking.is_some()).await
+        } else {
+            crate::agent_messages::call(
+                &state.http,
+                Some(state.hub.clone()),
+                &state.config(),
+                &agent,
+                &arguments,
+                asking.as_ref(),
+            )
+            .await
+        };
         let mut result = called.result;
         if let Some(card) = called.card {
             // the agents at their cap (agent_hops.rs): « Continuer » in the conversation their chain started from
