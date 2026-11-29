@@ -124,6 +124,98 @@ static REMEMBERS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\bBip\s*(?:\?\.|\.|\[\s*["'`])\s*store\b|\.\s*store\s*(?:\?\.|\.)\s*(?:get|set|del|list|keys|add|items|edit|drop|onChange|ready)\b|\{\s*store\b[^}]*\}\s*=\s*(?:window\s*\.\s*)?Bip\b|\blocalStorage\b"#)
         .expect("valid regex")
 });
+/// Free-text editable elements persisted by store.js (`bip.f.*`): `<textarea>`, `contenteditable`, or any `<input>`
+/// whose first `type` attribute is not strictly a fixed/non-text control (`range`, `checkbox`, `radio`, etc.).
+static EDITABLE_FIELD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<textarea\b|\bcontenteditable\b").expect("valid regex"));
+
+fn remembers_fields(source: &str) -> bool {
+    if EDITABLE_FIELD.is_match(source) {
+        return true;
+    }
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i + 6 <= len {
+        if bytes[i] == b'<'
+            && bytes[i + 1..i + 6].eq_ignore_ascii_case(b"input")
+            && (i + 6 == len || matches!(bytes[i + 6], b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/' | b'>'))
+        {
+            i += 6;
+            let mut first_type: Option<String> = None;
+            let mut closed = false;
+            while i < len {
+                while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'/') {
+                    i += 1;
+                }
+                if i >= len {
+                    break;
+                }
+                if bytes[i] == b'>' {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                let name_start = i;
+                while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'=' | b'/' | b'>') {
+                    i += 1;
+                }
+                let name = &bytes[name_start..i];
+                while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                    i += 1;
+                }
+                let mut val: Option<&[u8]> = None;
+                if i < len && bytes[i] == b'=' {
+                    i += 1;
+                    while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+                        i += 1;
+                    }
+                    if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                        let q = bytes[i];
+                        i += 1;
+                        let vs = i;
+                        while i < len && bytes[i] != q {
+                            i += 1;
+                        }
+                        val = Some(&bytes[vs..i]);
+                        if i < len {
+                            i += 1;
+                        }
+                    } else {
+                        let vs = i;
+                        while i < len && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | 0x0c | b'>') {
+                            i += 1;
+                        }
+                        val = Some(&bytes[vs..i]);
+                    }
+                }
+                if first_type.is_none() && name.eq_ignore_ascii_case(b"type") {
+                    let t = val
+                        .and_then(|v| std::str::from_utf8(v).ok())
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    first_type = Some(t);
+                }
+            }
+            if !closed {
+                return true;
+            }
+            let safe = first_type.as_deref().is_some_and(|t| {
+                matches!(
+                    t,
+                    "range" | "checkbox" | "radio" | "hidden" | "password" | "file" | "submit" | "button" | "reset" | "image"
+                )
+            });
+            if !safe {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
 /// An element emptied (`list.innerHTML = '';`, the usual first line of a model's drawing with createElement): no
 /// HTML from anything, not a sink. Only a whole statement with nothing after the empty string.
 static EMPTIED: LazyLock<Regex> = LazyLock::new(|| {
@@ -154,7 +246,7 @@ value, document.createElement for the structure; then call create_page again.";
 
 /// Why a page that remembers is refused for building HTML, or a link, from strings (None: it may be kept).
 pub fn draws_typed_html(source: &str) -> Option<&'static str> {
-    if !(USES_STORE.is_match(source) && REMEMBERS.is_match(source)) {
+    if !(USES_STORE.is_match(source) && (REMEMBERS.is_match(source) || remembers_fields(source))) {
         return None;
     }
     if HTML_SINK.is_match(&EMPTIED.replace_all(source, ";")) {
