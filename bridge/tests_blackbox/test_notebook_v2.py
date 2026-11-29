@@ -64,10 +64,6 @@ def test_a_turn_reads_six_pages_and_its_line_is_under_the_answer(bridges, fakes)
     assert line["noted"][0]["title"] == "Sujet 0" and line["noted"][0]["change_id"].startswith("c")
     assert items[items.index(line) - 1].get("text") == "Voilà où en sont tes sujets."
     assert not [i for i in items if i["kind"] == "steps"]
-    # « Lignes Noté » off: only what was read
-    bridge.patch("/v1/notebook/settings", json={"mentions": False}, headers=AUTH)
-    line = next(i for i in page(bridge, thread)["items"] if i["kind"] == "carnet_line")
-    assert line["text"] == "A consulté 6 pages" and line["noted"] == []
 
 
 def test_the_app_makes_a_page_and_writes_over_what_it_read(bridges, fakes):

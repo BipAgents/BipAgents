@@ -135,11 +135,9 @@ def test_adoption_the_page_and_the_switch(bridge):
     tried = bridge.post("/v1/tips/live/try", headers=AUTH).json()
     assert tried["action"] == {"kind": "open", "target": "live"} and tried["costume"] == "musique"
     assert bridge.post("/v1/tips/nope/try", headers=AUTH).status_code == 404
-    # off: nothing noticed, nothing proposed, every costume open
-    off = bridge.put("/v1/tips/settings", headers=AUTH, json={"enabled": False}).json()
-    assert off["enabled"] is False and off["costumes"]["locked"] == []
-    assert say(bridge, "mon mot de passe") is None and tip_cards(bridge) == []
-    assert bridge.put("/v1/tips/settings", headers=AUTH, json={"enabled": True}).json()["enabled"] is True
+    # 1.2: no switch in the apps any more (on, and off stays off for who turned it off): its route is gone
+    assert bridge.put("/v1/tips/settings", headers=AUTH, json={"enabled": False}).status_code in (404, 405)
+    assert bridge.get("/v1/tips", headers=AUTH).json()["enabled"] is True
 
 
 def test_a_plain_message_on_day_0(bridge):

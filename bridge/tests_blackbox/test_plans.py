@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from bbkit.common import AUTH, boite_items, sse
+from bbkit.common import AUTH, boite_items, sse, set_initiative
 from bbkit.mcp import call, give_token, not_done, rpc, text_of
 from bbkit.servers import wait_until
 from conftest import managed_install, profile, wait_registered
@@ -377,7 +377,7 @@ def test_off_proposes_nothing_and_an_agent_others_talk_to_never_does(bridges, fa
         return "plan_propose" in [t["name"] for t in rpc(bridge, "tools/list", token=token).json()["result"]["tools"]]
 
     def set_level(level):
-        assert bridge.put("/v1/agents/budget/proactive", headers=AUTH, json={"level": level}).status_code == 200
+        assert set_initiative(bridge, 'budget', level).status_code == 200
         # its tools' list changed: the bridge registered them again, with a token of its own since this test's isn't
         # the one in its Hermes profile (agent_tools.rs `register_at`): this test's back
         give_token(bridge, "budget", own)

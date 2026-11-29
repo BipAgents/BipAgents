@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_initiative
 from bbkit.fakes import taken_notes, waiting_notes
 from bbkit.mcp import call, give_token, text_of
 from bbkit.servers import wait_until
@@ -275,7 +275,7 @@ def test_a_trip_further_off_is_told_at_the_next_exchange_only(bridges, fakes):
 
 def test_nothing_for_an_agent_turned_off(bridges, fakes):
     bridge = place(bridges, fakes, change=with_sources)
-    assert bridge.put("/v1/agents/coach/proactive", headers=AUTH, json={"level": "off"}).status_code == 200
+    assert set_initiative(bridge, 'coach', "off").status_code == 200
     share_calendar(bridge, event("e1", "Dentiste", 1), event("e2", "Ostéo", 4))
     folder = bridge.state_dir / "notebook" / "carnet" / "Voyages"
     folder.mkdir(parents=True, exist_ok=True)

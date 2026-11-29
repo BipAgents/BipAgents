@@ -227,21 +227,19 @@ def test_settings_and_delete(bridges, fakes):
     assert data["toolsets"] == [{"name": "web", "label": "Web", "description": "Search", "enabled": True, "configured": True}]
     assert data["id"] == "budget" and data["name"] == "Budget" and data["thinking"] is None and data["model"] is None
     assert data["isolated"] is False and data["protected"] is False and data["skills"] == []
-    assert set(data) - {"health", "weather", "notebook", "group", "guide", "notify", "proactive", "shared_memory"} == {"id", "name", "soul", "language", "thinking", "model", "toolsets",
+    assert set(data) - {"health", "base", "notebook", "group", "guide", "proactive", "isolation"} == {"id", "name", "soul", "language", "thinking", "model", "toolsets",
                                                "isolated", "protected", "services", "skills", "browser",
                                                "answer_style", "model_choice"}   # Rust: +3
     # its model chosen at home (model_choice.rs): its install's default (test_model_choice.py)
     assert data["model_choice"]["choice"] == "default"
     # its answer style (answer_style.rs, 2026-10-30): short until the person picks another
     assert data["answer_style"] == {"style": "short", "custom": "", "custom_max": 300}
-    # « Me prévenir quand il a fini ou qu'il t'attend » (agent_notify.rs): on until the person turns it off
-    assert data["notify"] == {"on": True}
-    assert bridge.put("/v1/agents/budget/notify", headers=AUTH, json={"on": False}).json() == {"id": "budget", "on": False}
-    assert bridge.get("/v1/agents/budget/settings", headers=AUTH).json()["notify"] == {"on": False}
-    # « Initiative » (agent_proactive.rs, test_agent_proactive.py): basic until the person changes it
-    assert data["proactive"] == {"level": "basic", "smart_ok": False}
-    # « Mémoire partagée » (agent_shared_memory.rs, test_shared_memory_setting.py): on, no model set (not outside)
-    assert data["shared_memory"] == {"on": True, "circle": True, "outside": None}
+    # 1.2: « Me prévenir quand il a fini ou qu'il t'attend » always on (agent_notify.rs): no switch, no key
+    assert "notify" not in data and bridge.put("/v1/agents/budget/notify", headers=AUTH, json={"on": False}).status_code in (404, 405)
+    # « Initiative » (agent_proactive.rs): « Intelligente », fixed
+    assert data["proactive"] == {"level": "smart", "smart_ok": False}
+    # « Isoler » (rules.rs, with « Mémoire partagée »): not isolated, no model set (not outside)
+    assert data["isolation"] == {"on": False, "outside": None}
     assert fakes.hermes.seen("/p/budget/v1/toolsets")
     bridge.commands.clear()
     patched = bridge.patch("/v1/agents/budget/settings", headers=AUTH,

@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from bbkit.common import AUTH, boite_items, sse
+from bbkit.common import AUTH, boite_items, sse, set_initiative
 from bbkit.mcp import call, give_token, not_done, rpc, text_of
 from bbkit.servers import wait_until
 from test_plans import answer, done, epoch, home_place, local, place, plan_cards, plan_jobs, propose, trip, TOKEN
@@ -308,7 +308,7 @@ def test_only_the_person_answers_an_offer(bridges, fakes):
     assert not [a for a in autos if a.get("run_id") == card["run_id"]]
     assert fakes.hermes.started == {}
     # « Initiative » off: the card waiting goes without a word, the tool is gone, a call refused
-    assert bridge.put("/v1/agents/coach/proactive", headers=AUTH, json={"level": "off"}).status_code == 200
+    assert set_initiative(bridge, 'coach', "off").status_code == 200
     give_token(bridge, "coach", TOKEN)
     assert wait_until(lambda: offer_cards(bridge) == [], timeout=20)
     assert offer_tool(bridge) is None

@@ -162,6 +162,22 @@ pub async fn at_start(config: &Config, run: &Run) -> bool {
     }
     let weather = crate::weather::forget_switches(config);
     let routines = crate::routines::forget_switches(config);
+    // the fixed values of 1.2 (Alex 28/11): « fini ou t'attend » always notifies, « Initiative » always smart
+    crate::agent_notify::forget_switches(config);
+    if crate::agent_proactive::forget_levels(config) {
+        // an agent kept « Éteinte » or « Intelligente » before: its personality's block and its tools as « Intelligente »
+        for agent in config.agents.values() {
+            if let Err(exc) = crate::agents_admin::render_soul(config, agent) {
+                tracing::warn!(agent = %agent.name, error = %format!("{exc:#}"), "personality not rendered");
+            }
+            if let Err(exc) = crate::agent_tools::register(config, agent, run).await {
+                tracing::warn!(agent = %agent.name, error = %crate::agents_admin::tail(&exc.to_string(), 200), "agent tools not registered");
+            }
+        }
+    }
+    if let Err(err) = crate::notebook::api::fixed_defaults(config) {
+        tracing::warn!(error = %err, "the Carnet's settings not back at their defaults");
+    }
     let mut turned = 0;
     for agent in config.agents.values() {
         if crate::agents_admin::managed(config, &agent.name).is_err()

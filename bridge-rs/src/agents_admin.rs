@@ -2366,12 +2366,11 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
     let record = soul_record(config, agent)?;
     let (soul, lang) = (record.personality.unwrap_or_default(), record.language);
     let guide = json!({"on": crate::guide::is_guide(config, &agent.name)});
-    let notify = json!({"on": crate::agent_notify::notifies(config, &agent.name)});
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) {
         // set up by hand: its tools are its administrator's
         return Ok(with_proactive(config, agent, json!({"id": agent.name, "name": agent.display_name, "soul": soul.trim(), "language": lang,
                          "thinking": shown_thinking(config, agent), "model": null, "by_hand": true, "toolsets": [],
-                         "isolated": agent.isolated, "guide": guide, "notify": notify,
+                         "isolated": agent.isolated, "guide": guide,
                          "answer_style": crate::answer_style::view(agent),
                          "protected": true, "services": []})));
     }
@@ -2421,7 +2420,6 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
               "base": crate::tool_access::BASE,
               "notebook": {"on": crate::notebook::enabled(config, agent.name.as_str())},
               "guide": guide,
-              "notify": notify,
               "answer_style": crate::answer_style::view(agent),
               // the per-agent model at home (model_choice.rs): its presence tells the apps this bridge offers it
               "model_choice": crate::model_choice::view(config, agent),

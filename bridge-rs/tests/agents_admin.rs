@@ -1013,7 +1013,6 @@ async fn routes_for_settings_thinking_and_model() {
             "base",
             "notebook",
             "guide",
-            "notify",
             "answer_style",
             "model_choice",
             "group",
@@ -1023,9 +1022,9 @@ async fn routes_for_settings_thinking_and_model() {
     );
     // « le socle » (tool_access.rs): always there, the apps no longer list them
     assert_eq!(got.json()["base"], json!(["web", "weather", "memory", "notebook", "cronjob", "file", "archives"]));
-    assert_eq!(got.json()["notify"], json!({"on": true}));
-    // « Initiative » (agent_proactive.rs): basic until the person changes it; its model not benched yet
-    assert_eq!(got.json()["proactive"], json!({"level": "basic", "smart_ok": false}));
+    // « Me prévenir… » always on (1.2): no key; « Initiative » « Intelligente », fixed; its model not benched yet
+    assert!(got.json().get("notify").is_none());
+    assert_eq!(got.json()["proactive"], json!({"level": "smart", "smart_ok": false}));
     // « Isoler » (1.2, rules.rs; with « Mémoire partagée »): not isolated, its model the person's own (a host of the
     // local network)
     assert_eq!(got.json()["isolation"]["on"], json!(false));

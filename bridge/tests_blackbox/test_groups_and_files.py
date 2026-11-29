@@ -57,6 +57,11 @@ def test_a_new_agent_in_a_group_and_its_group_gone_with_it(bridges, fakes):
     assert "budget" not in (bridge.state_dir / "agent_groups.json").read_text()
 
 
+def kept_before(bridge, days):
+    """The choice a person made before 1.2 (its switch is gone from the apps, the value kept: files_kept.rs)."""
+    (bridge.state_dir / "files.json").write_text(json.dumps({"kept_days": days}))
+
+
 def test_files_kept_thirty_days_by_default_then_the_persons_choice(bridge):
     offers(bridge, "files_kept")
     sent = bridge.post("/v1/files", headers=AUTH, data={"agent": "wellness"},
@@ -69,11 +74,10 @@ def test_files_kept_thirty_days_by_default_then_the_persons_choice(bridge):
     assert bridge.post("/v1/storage/measure", headers=AUTH).status_code == 200
     measured = bridge.get("/v1/files/settings", headers=AUTH).json()
     assert measured["used_bytes"] == 5 and measured["measured_at"] > 0, measured
-    for days in (365, 0):
-        changed = bridge.patch("/v1/files/settings", headers=AUTH, json={"kept_days": days})
-        assert changed.status_code == 200 and changed.json()["kept_days"] == days
-    assert bridge.patch("/v1/files/settings", headers=AUTH, json={"kept_days": 12}).status_code == 422
+    # 1.2: no choice in the apps any more; what a person chose before (here « always ») stays
+    assert bridge.patch("/v1/files/settings", headers=AUTH, json={"kept_days": 365}).status_code == 405
     assert bridge.get("/v1/files/settings").status_code in (401, 403)
+    kept_before(bridge, 0)
     bridge.restart()
     assert bridge.get("/v1/files/settings", headers=AUTH).json()["kept_days"] == 0
 
@@ -93,7 +97,8 @@ def test_files_settings_answer_from_the_last_measure_without_walking_the_uploads
     got = bridge.get("/v1/files/settings", headers=AUTH).json()
     assert time.monotonic() - started < 2
     assert got["used_bytes"] == 5, got   # the measure's figure: nothing walked in the request
-    changed = bridge.patch("/v1/files/settings", headers=AUTH, json={"kept_days": 365}).json()
+    kept_before(bridge, 365)
+    changed = bridge.get("/v1/files/settings", headers=AUTH).json()
     assert changed["kept_days"] == 365 and changed["used_bytes"] == 5, changed
     assert bridge.post("/v1/storage/measure", headers=AUTH).status_code == 200
     assert bridge.get("/v1/files/settings", headers=AUTH).json()["used_bytes"] == 2_000_005
@@ -117,10 +122,10 @@ def test_the_purge_follows_the_choice(bridge):
     old.write_bytes(b"old")
     forty_days_ago = time.time() - 40 * 86400
     os.utime(old, (forty_days_ago, forty_days_ago))
-    assert bridge.patch("/v1/files/settings", headers=AUTH, json={"kept_days": 0}).status_code == 200
+    kept_before(bridge, 0)
     bridge.restart()
     time.sleep(8)   # the purge runs 5 s after the start
     assert old.exists()   # kept always
-    assert bridge.patch("/v1/files/settings", headers=AUTH, json={"kept_days": 30}).status_code == 200
+    kept_before(bridge, 30)
     bridge.restart()
     assert wait_until(lambda: not old.exists(), timeout=15)

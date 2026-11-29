@@ -23,7 +23,7 @@
 //!
 //!     GET    /v1/agents/{agent}/email                 the view (below)
 //!     POST   /v1/agents/{agent}/email                 {kind: bipagents|own, start_again?, …}   turned on
-//!     PATCH  /v1/agents/{agent}/email                 {allowed?, daily_limit?}
+//!     PATCH  /v1/agents/{agent}/email                 {allowed?}   (1.2: no `daily_limit` any more)
 //!     DELETE /v1/agents/{agent}/email                 turned off (a Kerfy Studio address deleted with its mail)
 //!     POST   /v1/agents/{agent}/email/held/{id}       {send: bool}                   a held mail sent or dropped
 //!
@@ -580,8 +580,6 @@ pub struct TurnOn {
     pub kind: String,
     #[serde(default)]
     pub allowed: Vec<String>,
-    #[serde(default)]
-    pub daily_limit: Option<i64>,
     /// kind bipagents: the address exists and this place lost its password: delete it at the guichet and ask a new
     /// one (the person's explicit OK in the app)
     #[serde(default)]
@@ -607,17 +605,16 @@ pub struct TurnOn {
     pub smtp_security: Option<String>,
 }
 
-fn limits(errors: &mut Vec<FieldError>, allowed: Option<&Vec<String>>, daily: Option<i64>) {
+/// (1.2: « Mails par jour » is gone from the apps, Alex 28/11: `DEFAULT_DAILY_LIMIT` for a new address, a lower limit
+/// the person chose before stays: it protects)
+fn limits(errors: &mut Vec<FieldError>, allowed: Option<&Vec<String>>) {
     check_max_items(errors, "allowed", allowed.map(Vec::as_slice), MAX_ALLOWED);
-    if let Some(d) = daily {
-        check_range(errors, web::body_loc("daily_limit"), d as f64, Some(1.0), Some(MAX_DAILY_LIMIT as f64), json!(d));
-    }
 }
 
 impl Validate for TurnOn {
     fn validate(&self, errors: &mut Vec<FieldError>) {
         check_max_len(errors, "kind", Some(&self.kind), 20);
-        limits(errors, Some(&self.allowed), self.daily_limit);
+        limits(errors, Some(&self.allowed));
         for (name, value) in [
             ("address", &self.address),
             ("username", &self.username),
@@ -640,13 +637,11 @@ impl Validate for TurnOn {
 pub struct Change {
     #[serde(default)]
     pub allowed: Option<Vec<String>>,
-    #[serde(default)]
-    pub daily_limit: Option<i64>,
 }
 
 impl Validate for Change {
     fn validate(&self, errors: &mut Vec<FieldError>) {
-        limits(errors, self.allowed.as_ref(), self.daily_limit);
+        limits(errors, self.allowed.as_ref());
     }
 }
 
@@ -704,7 +699,7 @@ async fn turn_on(
         agent: agent.name.clone(),
         kind: body.kind.clone(),
         allowed,
-        daily_limit: body.daily_limit.map(|d| d as u32).unwrap_or(DEFAULT_DAILY_LIMIT),
+        daily_limit: DEFAULT_DAILY_LIMIT,
         sent_day: today(),
         ..Record::default()
     };
@@ -795,9 +790,6 @@ async fn change(
                 clean_allowed(given).map_err(|a| HttpError::new(400, format!("not an e-mail address: {a}")))?;
             changed = allowed != record.allowed;
             record.allowed = allowed;
-        }
-        if let Some(d) = body.daily_limit {
-            record.daily_limit = d as u32;
         }
         save(&dir, &record)?;
         (record, changed)

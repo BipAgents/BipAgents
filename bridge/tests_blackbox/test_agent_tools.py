@@ -60,8 +60,6 @@ def test_the_protocol_and_the_tokens(bridge):
                                           "plan_propose",
                                           # an offer to act, of the kinds it can do here (plans/offers.rs)
                                           "offer_act",
-                                          # « arrête de me proposer des choses » (agent_proactive.rs, 22/11)
-                                          "proactive_off",
                                           # a tool it has off, asked on a card (tool_asks.rs: on by default, 16/11)
                                           "ask_for_tool"]
     assert all(set(t) >= {"name", "description", "inputSchema"} for t in tools)

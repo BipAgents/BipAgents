@@ -11,7 +11,7 @@ import json
 import threading
 import time
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_initiative
 from bbkit.mcp import call, not_done, text_of
 from bbkit.servers import wait_until
 from test_mailbox import PASSWORD, UNTRUSTED, add_mailbox
@@ -305,7 +305,7 @@ def test_no_reply_watch_for_an_agent_turned_off(bridges, fakes):
         c["plans_sources"] = dict(SOURCES)
         c["triggers"] = dict(FAST)
     bridge = place(bridges, fakes, change=change)
-    assert bridge.put("/v1/agents/coach/proactive", headers=AUTH, json={"level": "off"}).status_code == 200
+    assert set_initiative(bridge, 'coach', "off").status_code == 200
     fakes.imap.users[ME] = PASSWORD
     added = add_mailbox(bridge, fakes)
     assert added.status_code == 201, added.text

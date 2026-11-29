@@ -79,24 +79,3 @@ def test_read_state_is_the_journals(bridges, fakes):
     assert journal(bridge) == []
 
 
-def test_the_switch_silences_replies_never_approvals_or_questions(bridges, fakes):
-    main_with_reply(fakes)
-    bridge = with_device(bridges).start()
-    assert bridge.put("/v1/agents/wellness/notify", headers=AUTH, json={"on": False}).status_code == 200
-    fakes.hermes.runs["r1"] = [sse("run.completed", output="Le train de 9 h.")]
-    bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "r1", "session_id": "api_main"})
-    assert wait_until(lambda: journal(bridge))
-    assert journal(bridge)[0]["push"] == "skipped:switch" and fakes.apns.payloads() == []
-    fakes.hermes.runs["r2"] = [
-        sse("approval.request", run_id="r2", request_id="req_1", command="rm notes.txt", choices=["once", "deny"]),
-        sse("clarify.request", run_id="r2", kind="clarify", prompt_id="c4", execution_generation=1,
-            question="Quel jour ?", choices=["lundi", "mardi"]),
-    ]
-    bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "r2", "session_id": "api_main"})
-    assert wait_until(lambda: len(fakes.apns.payloads()) == 2)
-    kinds = sorted(p["t"] for p in fakes.apns.payloads())
-    assert kinds == ["approval", "question"]
-    question = [p for p in fakes.apns.payloads() if p["t"] == "question"][0]
-    assert question["request_id"] == "c4" and question["run_id"] == "r2" and question["r"] == "c4"
-    approval = [p for p in fakes.apns.payloads() if p["t"] == "approval"][0]
-    assert approval["aps"]["category"] == "APPROVAL" and approval["choices"] == ["once", "deny"]

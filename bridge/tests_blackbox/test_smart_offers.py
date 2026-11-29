@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from bbkit.common import AUTH, sse
+from bbkit.common import AUTH, sse, set_initiative
 from bbkit.mcp import call, give_token, not_done, rpc, text_of
 from bbkit.servers import wait_until
 from test_offers import offer_cards, search, shape
@@ -28,7 +28,7 @@ def smart_place(bridges, fakes, **proactive):
         c.update(notebook={"base_url": fakes.model.url + "/v1", "key": "sk-nb", "model": "small-eu"},
                  proactive={"tick_seconds": 3600, **proactive})
     bridge = place(bridges, fakes, change=change)
-    assert bridge.put("/v1/agents/coach/proactive", headers=AUTH, json={"level": "smart"}).json()["level"] == "smart"
+    assert set_initiative(bridge, 'coach', "smart").json()["level"] == "smart"
     settle_token(bridge)
     return bridge
 
@@ -103,7 +103,7 @@ def test_only_a_smart_agent_gets_the_free_form_and_a_basic_one_is_refused_it(bri
     refused = call(bridge, "offer_act", page_offer(), token=TOKEN)
     assert not_done(refused) and text_of(refused).startswith("Not done: kind:"), text_of(refused)
     assert offer_cards(bridge) == []
-    assert bridge.put("/v1/agents/coach/proactive", headers=AUTH, json={"level": "smart"}).status_code == 200
+    assert set_initiative(bridge, 'coach', "smart").status_code == 200
     settle_token(bridge)
     smart = tool(bridge)
     props = smart["inputSchema"]["properties"]
@@ -332,10 +332,10 @@ def test_a_pass_never_reads_health_rooms_or_mail_bodies_and_never_goes_to_a_mode
 
 def test_a_basic_or_off_agent_never_gets_a_pass(bridges, fakes):
     bridge = smart_place(bridges, fakes)
-    assert bridge.put("/v1/agents/coach/proactive", headers=AUTH, json={"level": "basic"}).status_code == 200
+    assert set_initiative(bridge, 'coach', "basic").status_code == 200
     add(fakes, "s1", talk(6))
     assert look(bridge) == [] and passes(fakes) == []
-    assert bridge.put("/v1/agents/coach/proactive", headers=AUTH, json={"level": "off"}).status_code == 200
+    assert set_initiative(bridge, 'coach', "off").status_code == 200
     assert look(bridge) == [] and passes(fakes) == []
 
 

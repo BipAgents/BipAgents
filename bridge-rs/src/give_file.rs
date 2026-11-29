@@ -492,10 +492,8 @@ mod tests {
     /// refusal now says give_file was the wrong tool, and which tool the arguments are when one takes them.
     #[test]
     fn bench_give_file_called_for_another_tool_says_so() {
-        let tools = vec![tool(), crate::agent_proactive::off_tool(), json!({"name": "routine_schedule", "inputSchema":
+        let tools = vec![tool(), json!({"name": "routine_schedule", "inputSchema":
             {"type": "object", "properties": {"action": {}, "name": {}, "schedule": {}, "prompt": {}}, "required": ["action"]}})];
-        let off = no_path(&tools, &args(json!({"reason": "Ton utilisateur t'a demandé d'arrêter."})));
-        assert!(off.contains("proactive_off's: call proactive_off itself") && off.contains("only hands your person a file"), "{off}");
         let routine = no_path(&tools, &args(json!({"action": "create", "name": "Veille", "schedule": "every day at 9:00"})));
         assert!(routine.contains("routine_schedule's"), "{routine}");
         let none = no_path(&tools, &Dict::new());

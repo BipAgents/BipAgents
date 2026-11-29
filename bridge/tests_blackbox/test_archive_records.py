@@ -176,8 +176,9 @@ def test_the_cap_pauses_the_job_and_a_bigger_one_finishes_it(bridges, fakes):
     assert offer.status_code == 200, offer.text
     assert wait_until(lambda: job_of(bridge, offer.json()["id"])["state"] == "done", timeout=30)
     assert job_of(bridge, offer.json()["id"])["model"] == "small-model"
+    # 1.2: the nightly pass's switch is gone from the apps (on once a full pass ends; off stays off)
     switched = bridge.patch(f"/v1/agents/{AGENT}/archives/mails/records", json={"nightly": False}, headers=AUTH)
-    assert switched.status_code == 200 and switched.json()["nightly"] is False
+    assert switched.status_code == 405
 
 
 def test_a_resume_or_a_new_pass_while_the_end_is_told_runs(bridges, fakes):

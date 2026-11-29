@@ -12,7 +12,8 @@
 //! « Plus tard » not before 7 days; the guide (« Bip ») proposes when there is one, else the agent written to most.
 //!
 //!     GET  /v1/tips                 {enabled, day, features, costumes, stats}
-//!     PUT  /v1/tips/settings        {enabled} → the same
+//!     (1.2: « Suggestions de mes agents » is gone from the apps, Alex 28/11: on for all, and off stays off for a
+//!     person who turned it off)
 //!     POST /v1/tips/{feature}/try   « Essayer » on the page → {ok, feature, action, service?, costume?}
 //!     POST /v1/tips/used            {feature}: the apps report a use (a Live call, a reply read aloud, the Carnet…)
 //!     data_dir/tips.json            the state and the counters (0600)
@@ -25,7 +26,7 @@ use std::sync::{LazyLock, Mutex};
 
 use axum::extract::{Path as UrlPath, State};
 use axum::response::Response;
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use axum::Router;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -1217,26 +1218,6 @@ async fn get_tips(State(state): State<AppState>) -> ApiResult<Response> {
     Ok(web::ok(out))
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct SettingsBody {
-    pub enabled: bool,
-}
-
-impl Validate for SettingsBody {
-    fn validate(&self, _errors: &mut Vec<FieldError>) {}
-}
-
-async fn put_settings(State(state): State<AppState>, Json(body): Json<SettingsBody>) -> ApiResult<Response> {
-    let config = state.config();
-    let out = tokio::task::spawn_blocking(move || -> std::io::Result<Value> {
-        set_enabled(&config, body.enabled)?;
-        Ok(view(&config))
-    })
-    .await
-    .map_err(anyhow::Error::from)?
-    .map_err(anyhow::Error::from)?;
-    Ok(web::ok(out))
-}
 
 async fn post_try(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
     let config = state.config();
@@ -1281,7 +1262,6 @@ async fn post_used(State(state): State<AppState>, Json(body): Json<UsedBody>) ->
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/tips", get(get_tips))
-        .route("/tips/settings", put(put_settings))
         .route("/tips/used", post(post_used))
         .route("/tips/{feature}/try", post(post_try))
 }

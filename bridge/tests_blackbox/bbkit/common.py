@@ -233,3 +233,17 @@ def links_listed(bridge) -> list:
     """What works now between agents (`GET /v1/agent-rules` `effective.links`): [{"from", "to"}]."""
     return bridge.get("/v1/agent-rules", headers=AUTH).json()["effective"]["links"]
 
+
+def set_initiative(bridge, agent: str, level: str) -> _Said:
+    """« Initiative » is fixed at « Intelligente » since 1.2 (its route is gone, agent_proactive.rs): a test that needs
+    another level for what it looks at writes the bridge's own file, as a 1.1 bridge kept it (read until the next
+    start drops it)."""
+    path = bridge.state_dir / "agent_proactive.json"
+    levels = json.loads(path.read_text()).get("levels", {}) if path.exists() else {}
+    if level == "smart":
+        levels.pop(agent, None)
+    else:
+        levels[agent] = level
+    path.write_text(json.dumps({"levels": levels}))
+    os.chmod(path, 0o600)
+    return _Said(200, {"id": agent, "level": level})

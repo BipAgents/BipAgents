@@ -260,6 +260,8 @@ pub fn tools(config: &Config, agent: &AgentConfig) -> Vec<Value> {
         out.push(propose_room_tool());
         out.push(crate::guide_team::tool(config));
     } else if may_propose_agent_when_asked(config, agent) {
+        // 1.2 (Alex 28/11): every agent of the person's own may propose other agents, not only when asked; never a
+        // project agent or one shared with others (`may_propose_agent_when_asked`)
         out.push(asked_agent_tool());
     }
     if needs_profile(&state, agent) {
@@ -403,9 +405,9 @@ fn card_tools(arguments: &Dict) -> (Vec<String>, Vec<String>) {
 fn asked_agent_tool() -> Value {
     let mut tool = propose_agent_tool();
     tool["description"] = json!(
-        "When your person asks you for a new agent of their own (a sport coach, a budget helper…), propose it: they \
-    see a card and create it with one tap (nothing is created otherwise). Only when they ask; not for a new name of \
-    your own. Keywords: create an agent, agent creation, new agent, new assistant, coach, création, créer un agent, nouvel agent, crée-moi un \
+        "When your person asks you for a new agent of their own (a sport coach, a budget helper…), or one would clearly \
+    help with what they bring you again and again, propose it: they see a card and create it with one tap (nothing is \
+    created otherwise). Rarely, once per subject; not for a new name of your own. Keywords: create an agent, agent creation, new agent, new assistant, coach, création, créer un agent, nouvel agent, crée-moi un \
     agent, nouvel assistant, neuen Agenten erstellen, neuer Assistent, crear un agente, nuevo asistente."
     );
     tool
@@ -2064,7 +2066,8 @@ mod tests {
         let text = text_of(&call(&config, &guide, PROPOSE_AGENT, &again).unwrap());
         assert!(text.contains("suggest_switch"), "{text}");
         assert!(guide_block(&config, &load(&config), &guide).unwrap().contains("propose_agent"));
-        assert!(asked_agent_tool()["description"].as_str().unwrap().contains("Only when they ask"));
+        // 1.2: every agent of the person's own may propose one, not only when asked (Alex 28/11)
+        assert!(!asked_agent_tool()["description"].as_str().unwrap().contains("Only when they ask"));
         assert_eq!(asked_agent_tool()["inputSchema"], propose_agent_tool()["inputSchema"]);
     }
 

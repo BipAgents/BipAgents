@@ -42,7 +42,8 @@
 //!     POST  /v1/agents/{id}/archives/{archive}/records/sample   {size?, model?, price_in?, price_out?}  (202)
 //!     POST  /v1/agents/{id}/archives/{archive}/records/run      {budget_eur, model?, price_in?, price_out?,
 //!                                                                retry_given_up?}
-//!     PATCH /v1/agents/{id}/archives/{archive}/records          {nightly}
+//!     (1.2: the nightly pass's switch is gone from the apps, Alex 28/11; on once a full pass ends, and an archive the
+//!     person had turned off stays off: it costs credit)
 //!
 //! Command line: `bipbridge archive extract --agent vie [--id mails] --sample 50 [--model M]`, then
 //! `--run --budget 5`. Agent tool: `archive_records` (status, sample, propose). A document the model answered badly
@@ -1984,29 +1985,10 @@ async fn run_route(
     Ok(web::ok(Value::Object(out)))
 }
 
-async fn change_route(
-    State(state): State<AppState>,
-    UrlPath((agent_id, id)): UrlPath<(String, String)>,
-    JsonObject(body): JsonObject,
-) -> ApiResult<Response> {
-    let config = state.config();
-    let (agent, archive) = found(&config, &agent_id, &id)?;
-    let Some(on) = body.get("nightly").and_then(Value::as_bool) else {
-        return Err(HttpError::new(400, "nightly: true or false"));
-    };
-    let out = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
-        Store::open(&store_path(&config, &archive))?.set_meta("nightly", if on { "1" } else { "0" })?;
-        Ok(state_view(&config, &agent, &archive))
-    })
-    .await
-    .map_err(anyhow::Error::from)??;
-    Ok(web::ok(out))
-}
-
 /// Mounted under /v1 with the bridge key.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/agents/{agent_id}/archives/{id}/records", get(state_route).patch(change_route))
+        .route("/agents/{agent_id}/archives/{id}/records", get(state_route))
         .route("/agents/{agent_id}/archives/{id}/records/sample", post(sample_route))
         .route("/agents/{agent_id}/archives/{id}/records/run", post(run_route))
 }

@@ -508,12 +508,6 @@ pub fn diet(kind: &str, bridge_tools: &[String], browser: bool, holds_vault_item
         for name in &proposing {
             add(&format!("!{BRIDGE_PREFIX}{name}"));
         }
-        // and « arrête de me proposer des choses » beside them while they are listed (its « Initiative » on): behind
-        // the search, DeepSeek and the Spark called give_file with its arguments, were refused and said « c'est noté »
-        // with nothing changed (bench 1.1: 1 and 2 of 6 right). About 120 tokens, in the cache
-        if !proposing.is_empty() && bridge_tools.iter().any(|t| t == crate::agent_proactive::OFF_TOOL) {
-            add(&format!("!{BRIDGE_PREFIX}{}", crate::agent_proactive::OFF_TOOL));
-        }
         // maps (maps.rs), whatever the kind: behind the search, asked for « une carte », the agent made a picture or a
         // page with coordinates of its own, which fell in the sea (2026-10-31)
         if bridge_tools.iter().any(|t| t == crate::maps::TOOL_NAME) {
@@ -559,7 +553,7 @@ pub fn fits(tool: &Value, arguments: &crate::Dict) -> bool {
 /// Tools that act or propose a card for the person: a call with another tool's arguments is never run as that other
 /// tool when either is one of these (2026-10-30 bench, DeepSeek: `propose_task` written with `propose_agent`'s
 /// arguments made an agent card). The call then fails on its own tool's arguments and the model calls the right one.
-pub const NEVER_REROUTED: [&str; 13] = [
+pub const NEVER_REROUTED: [&str; 12] = [
     "propose_agent",
     "propose_team",
     "propose_room",
@@ -570,8 +564,6 @@ pub const NEVER_REROUTED: [&str; 13] = [
     "propose_task",
     "start_task",
     "tell_family",
-    // « arrête de me proposer des choses » (agent_proactive.rs): it turns the agent's « Initiative » off
-    crate::agent_proactive::OFF_TOOL,
     // a plan's card (plans.rs)
     crate::plans::TOOL_NAME,
     // an offer's card (plans/offers.rs)
@@ -841,18 +833,14 @@ mod tests {
     }
 
     #[test]
-    fn the_proposing_tools_and_the_off_switch_are_in_view_while_listed() {
-        let with =
-            diet("custom", &names(&["plan_propose", "offer_act", "proactive_off", "create_page"]), false, false, false);
+    fn the_proposing_tools_are_in_view_while_listed() {
+        let with = diet("custom", &names(&["plan_propose", "offer_act", "create_page"]), false, false, false);
         for name in crate::agent_proactive::PROPOSING_TOOLS {
             assert!(with.defer.contains(&format!("!{BRIDGE_PREFIX}{name}")), "{name} behind the search");
         }
-        // bench 1.1 (problem 3): « arrête de me proposer des choses » in view beside them, never behind the search
-        assert!(with.defer.contains(&format!("!{BRIDGE_PREFIX}{}", crate::agent_proactive::OFF_TOOL)));
-        // off: the proposing tools not listed (agent_proactive.rs `keep_tools`), so nothing of them in view, the
-        // switch behind the search (it would only say it is off already)
-        let off = diet("custom", &names(&["proactive_off", "create_page"]), false, false, false);
-        assert!(!off.defer.iter().any(|d| d.contains("plan_propose") || d.contains("offer_act") || d.contains("proactive_off")));
+        // not listed (an agent other people talk to: agent_proactive.rs `keep_tools`): nothing of them in view
+        let off = diet("custom", &names(&["create_page"]), false, false, false);
+        assert!(!off.defer.iter().any(|d| d.contains("plan_propose") || d.contains("offer_act")));
     }
 
     #[test]

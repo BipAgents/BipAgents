@@ -1437,18 +1437,16 @@ async fn get_settings(State(state): State<AppState>) -> ApiResult<Response> {
     Ok(web::ok(view))
 }
 
+/// What the apps still set (1.2, Alex 28/11: « les settings du carnet sont inutiles : on les vire, c'est comme ça par
+/// défaut »): the separation of Perso, Pro and Famille, from the switch by the Carnet's title, and the pages' language,
+/// which follows the app's. « Me dire quand c'est noté », the questions, the nightly pass (each night, within
+/// `[notebook] monthly_cap`, 0.10 € a month) are fixed at their defaults (`fixed_defaults`); the quiet hours too for
+/// the apps (22:00–08:00), still set by the release journeys, whose clock may be any hour.
 #[derive(Debug, Deserialize)]
 pub struct Settings {
-    #[serde(default, deserialize_with = "web::lax::opt_bool")]
-    pub mentions: Option<bool>,
-    #[serde(default)]
-    pub nightly: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
-    /// « Questions pour le Carnet » (ask.rs).
-    #[serde(default, deserialize_with = "web::lax::opt_bool")]
-    pub questions: Option<bool>,
-    /// The place's quiet hours, « HH:MM » (the Carnet's cards, the review, the tips).
+    /// The place's quiet hours, « HH:MM » (the Carnet's cards, the review, the tips): the journeys' only.
     #[serde(default)]
     pub quiet: Option<Quiet>,
     /// « Séparer Perso, Pro et Famille » (spaces.rs, S5; off at first).
@@ -1477,27 +1475,20 @@ impl Validate for Settings {
                 }
             }
         }
-        if let Some(n) = &self.nightly {
-            if !super::NIGHTLY.contains(&n.as_str()) {
-                errors.push(FieldError::new(
-                    "value_error",
-                    web::body_loc("nightly"),
-                    format!("Value error, one of {}", super::NIGHTLY.join(", ")),
-                    json!(n),
-                ));
-            }
-        }
-        if let Some(l) = &self.language {
-            if !super::WORDS.iter().any(|w| w.lang == l) {
-                errors.push(FieldError::new(
-                    "value_error",
-                    web::body_loc("language"),
-                    "Value error, one of fr, en, de, es",
-                    json!(l),
-                ));
-            }
-        }
     }
+}
+
+/// The Carnet's settings of 1.1 the apps no longer show, back at their defaults (once at start, tool_access.rs):
+/// mentions on, the questions on, the nightly pass each night (the quiet hours stay as they were). Whether any was set.
+pub fn fixed_defaults(config: &Config) -> std::io::Result<bool> {
+    let _guard = super::lock();
+    let mut had = false;
+    super::update_state(config, |s| {
+        for key in ["mentions", "nightly", "questions"] {
+            had |= s.remove(key).is_some();
+        }
+    })?;
+    Ok(had)
 }
 
 async fn set_settings(State(state): State<AppState>, Json(body): Json<Settings>) -> ApiResult<Response> {
@@ -1509,15 +1500,6 @@ async fn set_settings(State(state): State<AppState>, Json(body): Json<Settings>)
             super::relanguage::change_locked(&config, l, &Who::you(&config))?;
         }
         super::update_state(&config, |s| {
-            if let Some(m) = body.mentions {
-                s.insert("mentions".into(), json!(m));
-            }
-            if let Some(n) = &body.nightly {
-                s.insert("nightly".into(), json!(n));
-            }
-            if let Some(q) = body.questions {
-                s.insert("questions".into(), json!(q));
-            }
             if let Some(q) = &body.quiet {
                 s.insert("quiet".into(), json!({"from": q.from, "to": q.to}));
             }

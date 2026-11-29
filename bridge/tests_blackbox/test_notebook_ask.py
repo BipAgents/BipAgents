@@ -88,7 +88,8 @@ def test_a_tap_writes_the_fact_and_runs_nothing(bridges, fakes):
 def test_the_setting_and_the_quiet_hours(bridges, fakes):
     bridge = bridges.new().start()
     assert bridge.get("/v1/notebook/settings", headers=AUTH).json()["quiet"] == {"from": "22:00", "to": "08:00"}
+    # 1.2: the questions always on (one a day at most, its quiet hours), no switch: what an older app sends changes nothing
     off = bridge.patch("/v1/notebook/settings", json={"questions": False}, headers=AUTH)
-    assert off.status_code == 200 and off.json()["questions"] is False
+    assert off.status_code == 200 and off.json()["questions"] is True
     bad = bridge.patch("/v1/notebook/settings", json={"quiet": {"from": "25:00", "to": "08:00"}}, headers=AUTH)
     assert bad.status_code == 422

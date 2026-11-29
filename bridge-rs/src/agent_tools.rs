@@ -2443,20 +2443,6 @@ async fn mcp_call(
         wrote(&agent.name, &name, &arguments, &mut result);
         return Ok(answer(result));
     }
-    if name == crate::agent_proactive::OFF_TOOL {
-        // « arrête de me proposer des choses »: its person's own words only (`persons_own_call`)
-        let persons_turn = persons_own_call(&state, &agent.name, &name, turn_run.as_deref());
-        let config = state.config();
-        let (was, tools_before) =
-            (crate::agent_proactive::level(&config, &agent.name), crate::agent_tools::tools_for(&config, &agent));
-        let result = crate::agent_proactive::off_call(&config, &agent.name, persons_turn);
-        if was != crate::agent_proactive::level(&config, &agent.name) {
-            // its personality's block and its tools follow, once this answer is on its way
-            let (config, name) = (config.clone(), agent.name.clone());
-            tokio::spawn(async move { crate::agent_proactive::after_change(config, &name, Some(tools_before)).await });
-        }
-        return Ok(answer(or_failure(&name, result)));
-    }
     if name == crate::agent_messages::TOOL_NAME {
         // the family's agent asks for the member whose turn it is (None: its creator's): the target is told so
         let asking = family.then(|| crate::agent_pairs::FamilyAsk {

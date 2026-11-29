@@ -1291,12 +1291,12 @@ number (an e-mail address, a login or a date is fine).");
         assert_eq!(reads::lines(&config, "quotidien", "en", &[span("s-run_line")])["m1"]["text"], "Read 2 pages · Noted in You");
         // another session, another turn: nothing
         assert!(reads::lines(&config, "quotidien", "fr", &[span("s-other")]).is_empty());
-        // « Lignes Noté » off: only what was read
+        // (1.2: « Me dire quand c'est noté » always on: a 1.1 « off » kept in the state changes nothing)
         super::super::update_state(&config, |s| {
             s.insert("mentions".into(), json!(false));
         })
         .unwrap();
-        assert_eq!(reads::lines(&config, "quotidien", "fr", &[span("s-run_line")])["m1"]["text"], "A consulté 2 pages");
+        assert_eq!(reads::lines(&config, "quotidien", "fr", &[span("s-run_line")])["m1"]["text"], "A consulté 2 pages · Noté dans Toi");
         // a page deleted since
         super::super::delete_page(&config, Part::Main, "Personnes/Léa Martin.md", &Who::you(&config)).unwrap();
         let lines = reads::lines(&config, "quotidien", "fr", &[span("s-run_line")]);

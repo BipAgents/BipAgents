@@ -30,7 +30,7 @@ import pytest
 
 from bbkit import displayable_people as shown
 from bbkit import proactive_journeys as pj
-from bbkit.common import AUTH, boite_items
+from bbkit.common import AUTH, boite_items, set_initiative
 from bbkit.journeys import AGENT, journey_bridge
 from bbkit.model import PeopleModel
 from bbkit.people import reply_in
@@ -107,7 +107,7 @@ def settings(journey, headers=AUTH):
 
 
 def level(journey, value):
-    resp = journey.bridge.put(f"/v1/agents/{AGENT}/proactive", headers=AUTH, json={"level": value})
+    resp = set_initiative(journey.bridge, AGENT, value)
     assert resp.status_code == 200, resp.text
     assert resp.json() == {"id": AGENT, "level": value}
     return resp.json()
