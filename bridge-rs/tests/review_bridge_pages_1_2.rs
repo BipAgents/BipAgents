@@ -389,7 +389,17 @@ fn d8b2_select_plaintext_and_foreign_content_attr_desync_cannot_hide_text_input(
         "<html lang=\"fr\"><template id=\"t\"><input type=\"range\" id=\"r\" value=\"50\"></template><div id=\"o\"></div><script>o.innerHTML = '<b>ok</b>';</script>",
     ] {
         assert_eq!(pages::draws_typed_html(allowed), None, "false positive on legitimate simulator: {allowed}");
+        let (locked, _) = pages::lock(allowed, "Sim");
+        assert!(locked.contains(pages::CONTROLS_META), "controls-only page missing CONTROLS_META: {allowed}");
+        assert!(
+            locked.find("Content-Security-Policy").unwrap() < locked.find(pages::CONTROLS_META).unwrap()
+                && locked.find(pages::CONTROLS_META).unwrap() < locked.find("<script id=\"bip-kit-js\">").unwrap(),
+            "CONTROLS_META must appear after CSP and before bip-kit-js"
+        );
     }
+    // Pages with genuine static free-text fields do NOT get CONTROLS_META
+    let (free_text, _) = pages::lock("<html lang=\"fr\"><input id=\"nom\"></html>", "Nom");
+    assert!(!free_text.contains(pages::CONTROLS_META), "free-text page must not get CONTROLS_META");
 }
 
 #[test]

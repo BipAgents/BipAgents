@@ -4,12 +4,12 @@
   "use strict";
   if (!window.Bip || window.Bip.store) return;
   var doc = document, root = doc.documentElement;
-  var lang = function () { return root.lang || navigator.language || "en"; };
+  var lang = () => root.lang || navigator.language || "en";
   var ANDROID = /Android/i.test(navigator.userAgent || "");
-  var own = function (o, k) { return o != null && Object.prototype.hasOwnProperty.call(o, k); };
-  var isObj = function (v) { return v !== null && typeof v === "object" && !Array.isArray(v); };
-  var map = function () { return Object.create(null); };
-  var whole = function (n, cap) { return typeof n === "number" && isFinite(n) && Math.floor(n) === n && Math.abs(n) < cap; };
+  var own = (o, k) => o != null && Object.prototype.hasOwnProperty.call(o, k);
+  var isObj = v => v !== null && typeof v === "object" && !Array.isArray(v);
+  var map = () => Object.create(null);
+  var whole = (n, cap) => typeof n === "number" && isFinite(n) && Math.floor(n) === n && Math.abs(n) < cap;
   function setProp(o, k, v) {
     if (k === "__proto__") Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true });
     else o[k] = v;
@@ -24,7 +24,7 @@
     if (v === undefined) return "~";
     if (v === null || typeof v !== "object") return JSON.stringify(v);
     if (Array.isArray(v)) return "[" + v.map(canon).join(",") + "]";
-    return "{" + Object.keys(v).sort().map(function (k) { return JSON.stringify(k) + ":" + canon(v[k]); }).join(",") + "}";
+    return "{" + Object.keys(v).sort().map(k => JSON.stringify(k) + ":" + canon(v[k])).join(",") + "}";
   }
   var ID_FIELDS = ["id", "uuid", "key", "_id"];
   function idField(lists) {
@@ -46,16 +46,16 @@
   function mergeLists(base, mine, theirs) {
     var f = idField([base, mine, theirs]), out = [], insert = [], mineItems = mine, keyOf;
     if (f) {
-      keyOf = function (x) { return String(x[f]); };
-      var index = function (list) { var m = map(); list.forEach(function (x) { m[keyOf(x)] = x; }); return m; };
+      keyOf = x => String(x[f]);
+      var index = list => { var m = map(); list.forEach(x => { m[keyOf(x)] = x; }); return m; };
       var B = index(base), M = index(mine), T = index(theirs), used = map(), maxNum = 0;
-      [base, mine, theirs].forEach(function (list) {
-        list.forEach(function (x) {
+      [base, mine, theirs].forEach(list => {
+        list.forEach(x => {
           used[keyOf(x)] = 1;
           if (whole(x[f], 1e15) && x[f] > maxNum) maxNum = x[f];
         });
       });
-      theirs.forEach(function (t) {
+      theirs.forEach(t => {
         var k = keyOf(t);
         // the page took it away
         if (own(B, k) && !own(M, k)) return;
@@ -63,7 +63,7 @@
       });
       // the page's new ones (colliding new additions keep both with a fresh id; identical duplicates stay once)
       mineItems = mine.slice();
-      insert = mine.map(function (m, idx) {
+      insert = mine.map((m, idx) => {
         var k = keyOf(m);
         if (own(T, k)) {
           if (!own(B, k) && canon(m) !== canon(T[k])) {
@@ -81,7 +81,7 @@
               fresh = cand;
             }
             var cloned = {};
-            Object.keys(m).forEach(function (p) { setProp(cloned, p, m[p]); });
+            Object.keys(m).forEach(p => { setProp(cloned, p, m[p]); });
             setProp(cloned, f, fresh);
             mineItems[idx] = cloned;
             return true;
@@ -92,25 +92,25 @@
       });
     } else {
       keyOf = canon;
-      var count = function (list) { var c = map(); list.forEach(function (x) { var k = canon(x); c[k] = (c[k] || 0) + 1; }); return c; };
+      var count = list => { var c = map(); list.forEach(x => { var k = canon(x); c[k] = (c[k] || 0) + 1; }); return c; };
       var Bc = count(base), Mc = count(mine), gone = map(), k;
       for (k in Bc) if (Bc[k] > (Mc[k] || 0)) gone[k] = Bc[k] - (Mc[k] || 0);
-      theirs.forEach(function (t) { var c = canon(t); if (gone[c] > 0) { gone[c]--; return; } out.push(t); });
+      theirs.forEach(t => { var c = canon(t); if (gone[c] > 0) { gone[c]--; return; } out.push(t); });
       var Oc = count(out), need = map();
       for (k in Mc) need[k] = Math.max(0, Math.min(Mc[k] - (Bc[k] || 0), Mc[k] - (Oc[k] || 0)));
-      insert = mine.map(function (x) { var c = canon(x); if (need[c] > 0) { need[c]--; return true; } return false; });
+      insert = mine.map(x => { var c = canon(x); if (need[c] > 0) { need[c]--; return true; } return false; });
     }
     // each new one after the one before it in the page's list (else first): a line pushed stays last, one put on top
     // stays on top
     var have = map(), after = map(), last = "";
     after[""] = [];
-    out.forEach(function (o) { have["k" + keyOf(o)] = 1; });
-    mineItems.forEach(function (m, i) {
+    out.forEach(o => { have["k" + keyOf(o)] = 1; });
+    mineItems.forEach((m, i) => {
       if (insert[i]) { (after[last] = after[last] || []).push(m); return; }
       if (own(have, "k" + keyOf(m))) last = "k" + keyOf(m);
     });
     var result = after[""].slice(), done = map();
-    out.forEach(function (o) {
+    out.forEach(o => {
       result.push(o);
       var k = "k" + keyOf(o);
       if (own(after, k) && !done[k]) { done[k] = 1; result.push.apply(result, after[k]); }
@@ -536,15 +536,15 @@
       started = true;
       if (mode === "idle") mode = "loading";
       poll();
-      setInterval(function () { if (doc.visibilityState !== "hidden") { poll(); pump(); } }, POLL);
-      if (doc.addEventListener) doc.addEventListener("visibilitychange", function () { if (doc.visibilityState !== "hidden") poll(); });
+      setInterval(() => { if (doc.visibilityState !== "hidden") { poll(); pump(); } }, POLL);
+      if (doc.addEventListener) doc.addEventListener("visibilitychange", () => { if (doc.visibilityState !== "hidden") poll(); });
     }
 
     // The person's first touch: what the page wrote before it goes now (never input/click: execCommand('insertText')
     // fires a trusted input event without user activation).
     if (typeof window.addEventListener === "function") {
-      ["pointerdown", "touchstart", "mousedown", "keydown"].forEach(function (type) {
-        window.addEventListener(type, function (e) {
+      ["pointerdown", "touchstart", "mousedown", "keydown"].forEach(type => {
+        window.addEventListener(type, e => {
           if (gesture || !e || e.isTrusted !== true) return;
           gesture = true;
           setTimeout(pump);
@@ -593,7 +593,7 @@
         var prev = 0;
         if (w.op === "set" && own(all, w.key)) prev = jbytes(all[w.key]);
         else if (w.op === "edit" && all[w.key] && all[w.key].items) {
-          var old = all[w.key].items.filter(function (i) { return i.id === w.id; })[0];
+          var old = all[w.key].items.filter(i => i.id === w.id)[0];
           if (old) prev = jbytes(old.value);
         }
         if (jbytes(all) - prev + jbytes(w.value) > STORE_MAX) code = "store_full";
@@ -602,12 +602,12 @@
       w.a = newId();
       w.at = Date.now();
       if (code) w.stay = true;
-      var done = new Promise(function (resolve) { w.done = resolve; });
+      var done = new Promise(resolve => { w.done = resolve; });
       var earlier = [], kept = false;
-      changed(function () {
+      changed(() => {
         // a value written again before the last one went: one write (a page that saves at each draw)
         if (w.op === "set" || w.op === "del") {
-          pending = pending.filter(function (p) {
+          pending = pending.filter(p => {
             if (p.key !== w.key || p.sent || p.inflight || (p.op !== "set" && p.op !== "del")) return true;
             earlier.push(p);
             return false;
@@ -618,9 +618,9 @@
         pending.push(w);
         kept = true;
       }, true);
-      earlier.forEach(function (p) {
+      earlier.forEach(p => {
         var mine = w.done, theirs = p.done;
-        w.done = function (ok) { if (theirs) theirs(ok); if (mine) mine(ok); };
+        w.done = ok => { if (theirs) theirs(ok); if (mine) mine(ok); };
       });
       if (!kept) { refuse("too_many"); w.done(false); return done; }
       if (code) {
@@ -652,19 +652,11 @@
       }
       return h1.toString(36) + h2.toString(36);
     }
-    function lsKey(name) {
-      return KEY.test(name) && name.indexOf("bip.") !== 0 && name.indexOf("ls.h") !== 0 ? name : "ls.h" + hash(name);
-    }
-    function lsInner(value, name, key) {
-      if (key === name) return value;
-      return isObj(value) && value.bipKey === name ? value.value : undefined;
-    }
-    function lsWrap(value, name, key) { return key === name || value === undefined ? value : { bipKey: name, value: value }; }
-    function lsNameOf(key, e) {
-      if (key.charAt(0) === "_" || key.indexOf("bip.") === 0) return null;
-      if (key.indexOf("ls.h") === 0) return e && !e.items && isObj(e.value) && typeof e.value.bipKey === "string" ? e.value.bipKey : null;
-      return key;
-    }
+    var lsKey = name => KEY.test(name) && name.indexOf("bip.") !== 0 && name.indexOf("ls.h") !== 0 ? name : "ls.h" + hash(name);
+    var lsInner = (value, name, key) => key === name ? value : isObj(value) && value.bipKey === name ? value.value : undefined;
+    var lsWrap = (value, name, key) => key === name || value === undefined ? value : { bipKey: name, value: value };
+    var lsNameOf = (key, e) => key.charAt(0) === "_" || key.indexOf("bip.") === 0 ? null : key.indexOf("ls.h") === 0
+      ? (e && !e.items && isObj(e.value) && typeof e.value.bipKey === "string" ? e.value.bipKey : null) : key;
     function encode(text) {
       try {
         var v = JSON.parse(text);
@@ -672,28 +664,25 @@
       } catch (e) {}
       return text;
     }
-    function decode(v) { return v === undefined ? null : typeof v === "string" ? v : JSON.stringify(v); }
-    function inner(e, name, key) {
-      if (!e) return undefined;
-      return e.items ? e.items.map(function (i) { return i.value; }) : lsInner(e.value, name, key);
-    }
+    var decode = v => v === undefined ? null : typeof v === "string" ? v : JSON.stringify(v);
+    var inner = (e, name, key) => !e ? undefined : e.items ? e.items.map(i => i.value) : lsInner(e.value, name, key);
     // per key, what the page last read or wrote (what its next write is merged from)
     var known = map();
-    function lsValue(key, name) { return inner(current()[key], name, key); }
-    function lsNames() {
+    var lsValue = (key, name) => inner(current()[key], name, key);
+    var lsNames = () => {
       var all = current(), out = [];
       for (var k in all) { var n = lsNameOf(k, all[k]); if (n !== null) out.push(n); }
       return out;
-    }
+    };
     var local = {
-      getItem: function (name) {
+      getItem: name => {
         start();
         name = String(name);
         var key = lsKey(name), v = lsValue(key, name);
         known[key] = copy(lsWrap(v, name, key));
         return decode(v);
       },
-      setItem: function (name, text) {
+      setItem: (name, text) => {
         start();
         name = String(name);
         text = String(text);
@@ -703,7 +692,7 @@
         if (canon(now) === canon(mine)) return;
         write({ op: "set", key: key, value: lsWrap(mine, name, key), ls: { base: base } });
       },
-      removeItem: function (name) {
+      removeItem: name => {
         start();
         name = String(name);
         var key = lsKey(name);
@@ -711,8 +700,8 @@
         if (lsValue(key, name) === undefined) return;
         write({ op: "del", key: key, ls: { base: undefined } });
       },
-      clear: function () { lsNames().forEach(function (n) { local.removeItem(n); }); },
-      key: function (i) { var names = lsNames(); return i >= 0 && i < names.length ? names[i] : null; },
+      clear: () => lsNames().forEach(n => local.removeItem(n)),
+      key: i => { var names = lsNames(); return i >= 0 && i < names.length ? names[i] : null; },
     };
     var METHODS = ["getItem", "setItem", "removeItem", "clear", "key"];
     // A Storage as pages use it: its methods, `length`, and each key as a property (localStorage.theme = "dark").
@@ -722,50 +711,46 @@
         return api;
       }
       return new Proxy(Object.create(null), {
-        get: function (t, p) {
+        get: (t, p) => {
           if (typeof p === "symbol") return undefined;
           if (METHODS.indexOf(p) >= 0) return api[p];
           if (p === "length") return names().length;
           if (has(p)) return api.getItem(p);
-          // what a Storage has of any object (`localStorage.hasOwnProperty("items")`, as pages write it)
-          if (p === "hasOwnProperty") return function (k) { return has(k); };
-          if (p === "toString") return function () { return "[object Storage]"; };
+          if (p === "hasOwnProperty") return k => has(k);
+          if (p === "toString") return () => "[object Storage]";
           return p in Object.prototype ? Object.prototype[p] : undefined;
         },
-        set: function (t, p, v) { if (typeof p !== "symbol" && METHODS.indexOf(p) < 0 && p !== "length") api.setItem(p, v); return true; },
-        deleteProperty: function (t, p) { if (typeof p !== "symbol") api.removeItem(p); return true; },
-        has: function (t, p) { return typeof p !== "symbol" && (METHODS.indexOf(p) >= 0 || p === "length" || has(p)); },
-        ownKeys: function () { return names(); },
-        getOwnPropertyDescriptor: function (t, p) {
-          if (typeof p === "symbol" || !has(p)) return undefined;
-          return { value: api.getItem(p), writable: true, enumerable: true, configurable: true };
-        },
-        defineProperty: function (t, p, d) { if (typeof p !== "symbol" && "value" in d) api.setItem(p, d.value); return true; },
+        set: (t, p, v) => { if (typeof p !== "symbol" && METHODS.indexOf(p) < 0 && p !== "length") api.setItem(p, v); return true; },
+        deleteProperty: (t, p) => { if (typeof p !== "symbol") api.removeItem(p); return true; },
+        has: (t, p) => typeof p !== "symbol" && (METHODS.indexOf(p) >= 0 || p === "length" || has(p)),
+        ownKeys: () => names(),
+        getOwnPropertyDescriptor: (t, p) => typeof p === "symbol" || !has(p) ? undefined : { value: api.getItem(p), writable: true, enumerable: true, configurable: true },
+        defineProperty: (t, p, d) => { if (typeof p !== "symbol" && "value" in d) api.setItem(p, d.value); return true; },
       });
     }
-    var localArea = storage(local, lsNames, function (p) { p = String(p); return lsValue(lsKey(p), p) !== undefined; });
+    var localArea = storage(local, lsNames, p => lsValue(lsKey(String(p)), String(p)) !== undefined);
     // sessionStorage: in the page only (gone when it closes, as the real one)
     var kept = map(), keptNames = [];
     var session = {
-      getItem: function (n) { n = String(n); return own(kept, n) ? kept[n] : null; },
-      setItem: function (n, v) { n = String(n); if (!own(kept, n)) keptNames.push(n); kept[n] = String(v); },
-      removeItem: function (n) { n = String(n); if (own(kept, n)) { delete kept[n]; keptNames.splice(keptNames.indexOf(n), 1); } },
-      clear: function () { kept = map(); keptNames = []; },
-      key: function (i) { return i >= 0 && i < keptNames.length ? keptNames[i] : null; },
+      getItem: n => (n = String(n), own(kept, n) ? kept[n] : null),
+      setItem: (n, v) => { n = String(n); if (!own(kept, n)) keptNames.push(n); kept[n] = String(v); },
+      removeItem: n => { n = String(n); if (own(kept, n)) { delete kept[n]; keptNames.splice(keptNames.indexOf(n), 1); } },
+      clear: () => { kept = map(); keptNames = []; },
+      key: i => i >= 0 && i < keptNames.length ? keptNames[i] : null,
     };
-    var sessionArea = storage(session, function () { return keptNames.slice(); }, function (p) { return own(kept, String(p)); });
+    var sessionArea = storage(session, () => keptNames.slice(), p => own(kept, String(p)));
     function install(name, area) {
       try {
-        Object.defineProperty(window, name, { configurable: true, enumerable: true, get: function () { return area; }, set: function () {} });
+        Object.defineProperty(window, name, { configurable: true, enumerable: true, get: () => area, set: () => {} });
       } catch (e) {}
     }
     install("localStorage", localArea);
     install("sessionStorage", sessionArea);
 
     // Others' changes reach an open page: a « storage » event for each of its keys, as between two tabs.
-    remote.push(function (keys, before, after, firstLoad) {
+    remote.push((keys, before, after, firstLoad) => {
       if (firstLoad || typeof window.dispatchEvent !== "function") return;
-      keys.forEach(function (k) {
+      keys.forEach(k => {
         var name = lsNameOf(k, after[k] || before[k]);
         if (name === null) return;
         var oldValue = decode(inner(before[k], name, k)), newValue = decode(inner(after[k], name, k));
@@ -781,36 +766,31 @@
     });
 
     var api = {
-      get: function (key) {
+      get: key => {
         var e = entry(key);
-        if (!e) return undefined;
-        return e.items ? e.items.map(function (i) { return copy(i.value); }) : copy(e.value);
+        return !e ? undefined : e.items ? e.items.map(i => copy(i.value)) : copy(e.value);
       },
-      items: function (key) {
+      items: key => {
         var e = entry(key);
-        return e && e.items ? e.items.map(function (i) { return { id: i.id, value: copy(i.value), by: i.by || "", at: i.at }; }) : [];
+        return e && e.items ? e.items.map(i => ({ id: i.id, value: copy(i.value), by: i.by || "", at: i.at })) : [];
       },
-      list: function () {
+      list: () => {
         start();
         var all = current(), out = {};
-        for (var k in all) out[k] = all[k].items ? all[k].items.map(function (i) { return copy(i.value); }) : copy(all[k].value);
+        for (var k in all) out[k] = all[k].items ? all[k].items.map(i => copy(i.value)) : copy(all[k].value);
         return out;
       },
-      keys: function () { start(); return Object.keys(current()); },
-      set: function (key, value) { return write({ op: "set", key: key, value: value }); },
-      del: function (key) { return write({ op: "del", key: key }); },
-      add: function (key, value) {
-        var w = { op: "add", key: key, id: newId(), value: value };
-        write(w);
-        return w.id;
-      },
-      edit: function (key, id, value) { return write({ op: "edit", key: key, id: String(id), value: value }); },
-      drop: function (key, id) { return write({ op: "drop", key: key, id: String(id) }); },
-      onChange: function (cb) {
+      keys: () => (start(), Object.keys(current())),
+      set: (key, value) => write({ op: "set", key: key, value: value }),
+      del: key => write({ op: "del", key: key }),
+      add: (key, value) => { var w = { op: "add", key: key, id: newId(), value: value }; write(w); return w.id; },
+      edit: (key, id, value) => write({ op: "edit", key: key, id: String(id), value: value }),
+      drop: (key, id) => write({ op: "drop", key: key, id: String(id) }),
+      onChange: cb => {
         start();
         if (typeof cb !== "function") return;
         listeners.push(cb);
-        if (loaded) setTimeout(function () { try { cb({ keys: Object.keys(current()), mine: false, first: true }); } catch (e) { throw e; } });
+        if (loaded) setTimeout(() => { try { cb({ keys: Object.keys(current()), mine: false, first: true }); } catch (e) { throw e; } });
       },
       get ready() { start(); return ready; },
       get state() { return mode; },
@@ -822,7 +802,7 @@
     Object.defineProperty(api, "_merge", { value: merge3 });
     // what the fields below need of the store (not the page's API)
     Object.defineProperty(api, "_kit", { configurable: true, value: {
-      start: start, entry: function (key) { return current()[key]; }, loaded: function () { return loaded; }, write: write,
+      start: start, entry: key => current()[key], loaded: () => loaded, write: write,
       remote: remote, hash: hash,
     } });
     return api;
@@ -843,17 +823,20 @@
   (function fields() {
     if (!doc.querySelectorAll || typeof MutationObserver !== "function" || typeof WeakSet !== "function" || !window.Element) return;
     var FIELD = "input,textarea,select,[contenteditable]", MAX = 60, TEXT_MAX = 8000;
+    var ctrl = !!(doc.querySelector && doc.querySelector('meta[name="bip-fields"][content="controls"]'));
     var def = Object.defineProperty, gopd = Object.getOwnPropertyDescriptor;
     var arr = a => [].slice.call(a), on = (t, fn) => doc.addEventListener(t, fn, true);
     var made = new WeakSet(), looked = new WeakSet();
     var list = [], byId = map(), byKey = map(), later = [], places = 0, opened = false, timers = map();
 
     // what the page's script makes is its own (never kept here)
-    var qsa = n => n && n.querySelectorAll ? arr(n.querySelectorAll(FIELD)) : [];
+    var qsa = (n, s) => n && n.querySelectorAll ? arr(n.querySelectorAll(s || FIELD)) : [];
     var markNew = (where, before) => qsa(where).forEach(f => { if (before.indexOf(f) < 0) made.add(f); });
     var markIn = n => {
       if (!n || !n.nodeType) return;
       if (n.nodeType === 1) made.add(n);
+      if (n.content) markIn(n.content);
+      qsa(n, "template").forEach(t => markIn(t.content));
       qsa(n).forEach(f => made.add(f));
     };
     var wrapFn = (p, n, mk) => {
@@ -871,15 +854,15 @@
       try { markNew(pl, b); } catch (e) {}
       return out;
     });
-    var wrapSet = (p, n, scope) => {
+    var wrapProp = (p, n, mk) => {
       var d = p && gopd(p, n);
-      if (!d || typeof d.set !== "function") return;
-      def(p, n, { configurable: true, enumerable: d.enumerable, get: d.get, set: function (v) {
-        var w = scope(this), b = qsa(w);
-        d.set.call(this, v);
-        try { markNew(w, b); if (this.content) markIn(this.content); } catch (e) {}
-      } });
+      if (d && typeof d.set === "function") def(p, n, { configurable: true, enumerable: d.enumerable, get: d.get, set: mk(d.set) });
     };
+    var wrapSet = (p, n, scope) => wrapProp(p, n, set => function (v) {
+      var w = scope(this), b = qsa(w);
+      set.call(this, v);
+      try { markNew(w, b); if (this.content) markIn(this.content); } catch (e) {}
+    });
     var E = Element.prototype, D = window.Document && Document.prototype, N = window.Node && Node.prototype;
     ["createElement", "createElementNS", "importNode"].forEach(n => wrap(D, n, markIn));
     wrap(window.Document, "parseHTMLUnsafe", markIn);
@@ -892,11 +875,22 @@
     wrapAdd(E, "insertAdjacentHTML", function (w) { return /^(beforebegin|afterend)$/i.test(String(w)) ? this.parentNode : this; });
     wrap(E, "setHTMLUnsafe", function () { markIn(this); });
     // Any input whose type is mutated by script is treated as script-managed (never persisted or restored as text).
-    var I = window.HTMLInputElement && HTMLInputElement.prototype, td = I && gopd(I, "type");
-    if (td && td.set) def(I, "type", { configurable: true, enumerable: td.enumerable, get: td.get, set: function (v) { made.add(this); td.set.call(this, v); } });
-    var typeAttr = i => function (o, a) { var k = a[i]; if (/^type$/i.test(k && k.name !== undefined ? k.name : k)) made.add(this); };
-    ["setAttribute", "removeAttribute", "setAttributeNode", "removeAttributeNode", "setAttributeNodeNS"].forEach(n => wrap(E, n, typeAttr(0)));
-    wrap(E, "setAttributeNS", typeAttr(1));
+    wrapProp(window.HTMLInputElement && HTMLInputElement.prototype, "type", set => function (v) { made.add(this); set.call(this, v); });
+    var typeName = k => /^type$/i.test(k && k.name !== undefined ? k.name : k);
+    var typeAttr = i => function (o, a) { if (typeName(a[i])) made.add(this); };
+    "setAttribute removeAttribute toggleAttribute setAttributeNode removeAttributeNode setAttributeNodeNS".split(" ").forEach(n => wrap(E, n, typeAttr(0)));
+    ["setAttributeNS", "removeAttributeNS"].forEach(n => wrap(E, n, typeAttr(1)));
+    var attrSet = set => function (v) { if (this.nodeType === 2 && this.ownerElement && typeName(this)) made.add(this.ownerElement); set.call(this, v); };
+    wrapProp(window.Attr && Attr.prototype, "value", attrSet);
+    ["nodeValue", "textContent"].forEach(n => wrapProp(N, n, attrSet));
+    var M = window.NamedNodeMap && NamedNodeMap.prototype;
+    "removeNamedItem removeNamedItemNS setNamedItem setNamedItemNS".split(" ").forEach(n => wrapFn(M, n, orig => function () {
+      var k = arguments[n === "removeNamedItemNS" ? 1 : 0], hit = typeName(k);
+      if (hit) { var a = this.getNamedItem && this.getNamedItem("type"); if (a && a.ownerElement) made.add(a.ownerElement); }
+      var out = orig.apply(this, arguments);
+      if (hit && k && k.ownerElement) made.add(k.ownerElement);
+      return out;
+    }));
 
     var SENSITIVE = /(?:^|[^\p{L}])(?:(?:pass|mdp|pin|otp|iban|cvv|cvc|secret|token)(?:[^\p{L}]|$)|cc-)|password|mot[\s_-]*de[\s_-]*passe|one-time-code/iu;
     var NUM = /^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i;
@@ -912,11 +906,11 @@
       if (tag === "INPUT") {
         var t = typeOf(el);
         if (/^(password|hidden|file|submit|button|reset|image)$/.test(t) || sensitive(el)) return null;
-        return t === "checkbox" || t === "radio" || t === "range" ? t : "text";
+        return t === "checkbox" || t === "radio" || t === "range" ? t : ctrl ? null : "text";
       }
       if (tag === "SELECT") return el.multiple ? "many" : "select";
-      if (tag === "TEXTAREA") return sensitive(el) ? null : "text";
-      return el.isContentEditable && !sensitive(el) ? "editable" : null;
+      if (tag === "TEXTAREA") return ctrl || sensitive(el) ? null : "text";
+      return !ctrl && el.isContentEditable && !sensitive(el) ? "editable" : null;
     };
     var ok = f => !made.has(f.el) && kindOf(f.el) === f.kind && (f.kind === "radio" || (!f.el.disabled && !f.el.readOnly));
     var labelOf = el => {
@@ -1004,8 +998,12 @@
     };
     var scan = n => {
       if (!n || n.nodeType !== 1) return;
+      if (n.content) markIn(n.content);
       if (n.matches && n.matches(FIELD)) look(n);
-      if (n.firstElementChild) arr(n.querySelectorAll(FIELD)).forEach(look);
+      if (n.firstElementChild) {
+        qsa(n, "template").forEach(t => markIn(t.content));
+        qsa(n).forEach(look);
+      }
     };
     var watch = new MutationObserver(recs => recs.forEach(r => arr(r.addedNodes).forEach(scan)));
     watch.observe(root, { childList: true, subtree: true });

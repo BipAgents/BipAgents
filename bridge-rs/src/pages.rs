@@ -146,6 +146,24 @@ fn contains_input_tag(slice: &[u8]) -> bool {
     (0..slice.len()).any(|i| slice[i] == b'<' && starts_with_tag_boundary(slice, i, b"<input"))
 }
 
+/// Fail-closed fallback used when a document enters foreign or special HTML5 contexts (`<svg>`, `<math>`, `<select>`,
+/// `<colgroup>`, `<frameset>`, `<plaintext>`, `<template>`, or a self-closing script/rawtext tag): checks every raw
+/// `<input` tag occurrence (stepping by 1 byte so a quoted attribute cannot hide a real `<input`).
+fn any_raw_input_unsafe(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && starts_with_tag_boundary(bytes, i, b"<input") {
+            let mut j = i + 6;
+            let (closed, input_unsafe, _) = parse_tag_attrs(bytes, &mut j, true);
+            if !closed || input_unsafe {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Parses HTML tag attributes from `bytes[*i..]` until `>` or EOF following the HTML5 attribute tokenizer states.
 /// Returns `(closed, input_unsafe, self_closing)`.
 fn parse_tag_attrs(bytes: &[u8], i: &mut usize, is_input: bool) -> (bool, bool, bool) {
@@ -324,7 +342,6 @@ fn remembers_fields(source: &str) -> bool {
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0;
-    let mut saw_foreign_or_special = false;
 
     while i < len {
         if bytes[i] != b'<' {
@@ -410,23 +427,19 @@ fn remembers_fields(source: &str) -> bool {
             }
             if tag.eq_ignore_ascii_case(b"svg")
                 || tag.eq_ignore_ascii_case(b"math")
+                || tag.eq_ignore_ascii_case(b"select")
                 || tag.eq_ignore_ascii_case(b"colgroup")
                 || tag.eq_ignore_ascii_case(b"frameset")
+                || tag.eq_ignore_ascii_case(b"plaintext")
+                || tag.eq_ignore_ascii_case(b"template")
             {
-                saw_foreign_or_special = true;
-            }
-            if tag.eq_ignore_ascii_case(b"plaintext") {
-                if (saw_foreign_or_special || self_closing) && contains_input_tag(&bytes[i..]) {
-                    return true;
-                }
-                break;
+                return any_raw_input_unsafe(bytes);
             }
             if tag.eq_ignore_ascii_case(b"script") {
-                let body_start = i;
-                skip_script_body(bytes, &mut i);
-                if (saw_foreign_or_special || self_closing) && contains_input_tag(&bytes[body_start..i]) {
-                    return true;
+                if self_closing {
+                    return any_raw_input_unsafe(bytes);
                 }
+                skip_script_body(bytes, &mut i);
             } else if tag.eq_ignore_ascii_case(b"style")
                 || tag.eq_ignore_ascii_case(b"title")
                 || tag.eq_ignore_ascii_case(b"xmp")
@@ -435,9 +448,11 @@ fn remembers_fields(source: &str) -> bool {
                 || tag.eq_ignore_ascii_case(b"noframes")
                 || tag.eq_ignore_ascii_case(b"noscript")
             {
+                if self_closing {
+                    return any_raw_input_unsafe(bytes);
+                }
                 let body_start = i;
                 skip_rawtext_body(bytes, &mut i, tag);
-                // Fail closed if `<input` appears inside rawtext/RCDATA (e.g. `<select><style><input>` or `<svg><style><div><input>`).
                 if contains_input_tag(&bytes[body_start..i]) {
                     return true;
                 }
@@ -518,6 +533,9 @@ pub fn kit_with(tint: Option<&str>, store: bool) -> String {
 
 /// The id of the store's snapshot in a page (store.js reads it before the page's scripts run).
 pub const SEED_ID: &str = "bip-store-seed";
+/// Emitted in `<head>` before `store.js` when a page carries the store without any static free-text field:
+/// locks `store.js` field persistence to fixed/numeric controls (`checkbox`, `radio`, `range`, `select`) only.
+pub const CONTROLS_META: &str = "<meta name=\"bip-fields\" content=\"controls\">";
 
 /// The page as served (`kept`: its HTML as kept), with its store as it stands (`view`: page_store.rs `view`) put in
 /// it before the kit (1.2, 29/11): a read when the page opens answers at once (`localStorage.getItem`, Bip.store.get).
@@ -593,8 +611,10 @@ pub fn lock_with(source: &str, title: &str, tint: Option<&str>) -> (String, Vec<
     let found = DOCTYPE.captures(&body).expect("always matches");
     let doctype = found.get(1).map(|m| m.as_str().to_string()).unwrap_or_else(|| "<!doctype html>".into());
     let rest = &body[found.get(0).map(|m| m.end()).unwrap_or(0)..];
+    let has_store = uses_store(source);
+    let controls = if has_store && !remembers_fields(source) { CONTROLS_META } else { "" };
     // A <meta> before <html> opens the head: the policy is in force before the agent's first tag.
-    (format!("{doctype}\n{}{}{named}\n{rest}", *HEAD, kit_with(tint, uses_store(source))), outside)
+    (format!("{doctype}\n{}{controls}{}{named}\n{rest}", *HEAD, kit_with(tint, has_store)), outside)
 }
 
 static MAP_SRC: LazyLock<Regex> =
