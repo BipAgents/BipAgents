@@ -656,7 +656,7 @@ fn path(config: &Config) -> PathBuf {
 /// `change` does it): empty, in doubt, so nothing nobody asked for is made (review R-A).
 pub fn load(config: &Config) -> Store {
     let store = match read(config) {
-        Read::Kept(store) => store,
+        Read::Kept(store) => *store,
         Read::None => Store::default(),
         Read::NotJson | Read::Failed => Store { doubt: Doubt::Unread, ..Store::default() },
     };
@@ -665,7 +665,8 @@ pub fn load(config: &Config) -> Store {
 
 /// What reading the file gave.
 enum Read {
-    Kept(Store),
+    /// (boxed: the store is far larger than the other cases)
+    Kept(Box<Store>),
     /// No file yet.
     None,
     /// There, but not the store: not text (bytes that are not UTF-8), not JSON (a disk full, a hand's edit), or JSON
@@ -690,7 +691,7 @@ fn read(config: &Config) -> Read {
     unread(None);
     // bytes that are not text are content it can't read, as a file that is not JSON: put aside (review R-A)
     match String::from_utf8(bytes).ok().and_then(|text| parse(&text, py::time_time())) {
-        Some(store) => Read::Kept(store),
+        Some(store) => Read::Kept(Box::new(store)),
         None => Read::NotJson,
     }
 }
@@ -794,7 +795,7 @@ pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let in_doubt = || Store { doubt: Doubt::Unread, ..Store::default() };
     let (store, write) = match read(config) {
-        Read::Kept(store) => (store, true),
+        Read::Kept(store) => (*store, true),
         Read::None => (Store::default(), true),
         Read::NotJson => match put_aside(config) {
             Some(_) => (Store { lost: py::time_time(), ..Store::default() }, true),
