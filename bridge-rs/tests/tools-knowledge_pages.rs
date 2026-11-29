@@ -138,7 +138,8 @@ async fn an_agent_makes_a_page_and_the_app_gets_it_locked() {
     // Updated with its id; listed, read back, deleted, by the agent or from the app.
     call(&app, "create_page", json!({"html": "<p>v2</p>", "title": "Prises de sang", "page": "prises-de-sang"})).await;
     let listed = call(&app, "list_pages", json!({})).await;
-    assert!(s(&listed["content"][0]["text"]).starts_with("prises-de-sang: Prises de sang (changed now ago, version 2)"));
+    // (1.2: when it goes by itself, 7 days after its last change unless it stays)
+    assert!(s(&listed["content"][0]["text"]).starts_with("prises-de-sang: Prises de sang (changed now ago, version 2, goes 7 days after its last change)"));
     assert_eq!(call(&app, "read_page", json!({"page": "prises-de-sang"})).await["content"][0]["text"], "<p>v2</p>");
     assert!(common::refused(&call(&app, "read_page", json!({"page": "nope"})).await));
     let app_list = app.get("/v1/pages?agent=wellness", &[(k, &v)]).await.json()["pages"].clone();

@@ -1005,6 +1005,22 @@ fn people_entries(store: &Value) -> Vec<(String, String, Value)> {
     out
 }
 
+/// Whether people typed something in page `page`'s store (a value or a line not marked as the agent's): such a page
+/// never goes by itself (pages.rs `stays`, Alex 29/11).
+pub fn typed_by_people(config: &Config, agent: &str, page: &str) -> bool {
+    !people_entries(&read(config, agent, page)).is_empty()
+}
+
+/// Whether the agent writes page `page`'s store with `page_data` (a live page: pages.rs `stays`).
+pub fn written_by_agent(config: &Config, agent: &str, page: &str) -> bool {
+    let store = read(config, agent, page);
+    let mine = |v: &Value| v.get("agent") == Some(&json!(true));
+    store.get("keys").and_then(Value::as_object).into_iter().flatten().any(|(_, entry)| match entry.get("items").and_then(Value::as_array) {
+        Some(items) => items.iter().any(mine),
+        None => mine(entry),
+    })
+}
+
 /// Whether `ops` change what someone else than `by` wrote (a person's value or line): then a copy is kept first.
 fn touches_theirs(store: &Value, ops: &[Op], _by: &str) -> bool {
     let keys = store.get("keys").and_then(Value::as_object);

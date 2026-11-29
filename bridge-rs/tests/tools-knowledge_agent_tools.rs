@@ -433,7 +433,8 @@ fn the_tools_version_is_the_pythons() {
     // create_page designing each page for its content, phone first, its layout checked (2026-11-20), then no layout
     // example, totals worked out in the script, starting data in a constant (review and second bench, 2026-11-20),
     // routine_schedule's `until`, `repeat` and `approx` (the task frame, proactive agents part 4, 2026-11-23), create_page's
-    // A-page rules: the top the conversation shows, 3 columns, amounts never cut, the best in green (2026-11-27).
+    // A-page rules: the top the conversation shows, 3 columns, amounts never cut, the best in green (2026-11-27),
+    // create_page's `keep` and list_pages saying when a page goes (1.2: 7 days without a signet).
     let expected = include_str!("golden/agent_tools_version.txt").trim();
     assert_eq!(agent_tools::tools_version(), expected);
 }

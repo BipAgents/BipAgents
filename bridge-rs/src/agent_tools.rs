@@ -177,6 +177,7 @@ fn create_page_tool() -> Value {
                 "title": {"type": "string", "description": "A short title, shown on the page's card.", "maxLength": 80},
                 "page": {"type": "string", "description": "To update a page: its id (from a previous result or list_pages)."},
                 "notebook": {"type": "string", "description": "The Carnet page it is about: its name, its path (« Domaines/Santé ») or its id. Kept when you update the page without it."},
+                "keep": {"type": "boolean", "description": "true for a page worth keeping (a reference the person will come back to); say so in your reply. Otherwise a page goes by itself 7 days after its last change, unless the person marks it, it is linked to the Carnet, shared, or people typed in it."},
             },
             "required": ["html", "title"],
         },
@@ -1401,9 +1402,14 @@ pub fn page_tool_marked(
         let lines: Vec<String> = found
             .iter()
             .map(|p| {
+                let page = py::py_str(p.get("page").unwrap_or(&Value::Null));
+                let stays = match pages::stays(config, &agent.name, &page, p) {
+                    Some(why) => format!(", kept: {why}"),
+                    None => ", goes 7 days after its last change".to_string(),
+                };
                 format!(
-                    "{}: {} (changed {} ago, version {})",
-                    py::py_str(p.get("page").unwrap_or(&Value::Null)),
+                    "{}: {} (changed {} ago, version {}{stays})",
+                    page,
                     tk::str_or_empty(p.get("title")),
                     pages::age(p, None),
                     py::py_str(p.get("version").unwrap_or(&Value::Null))
@@ -1500,6 +1506,10 @@ inline, or do without, and update the page.",
     }
     if link.is_some() || health {
         pages::set_link(config, &agent.name, &id, link.as_ref().map(|(i, p)| (i.as_str(), *p)), health)?;
+    }
+    // kept by its agent (1.2: else it goes 7 days after its last change, pages.rs `stays`); the person's signet stays
+    if arguments.get("keep").map(py::truthy).unwrap_or(false) {
+        pages::set_kept(config, &agent.name, &id, Some("agent"))?;
     }
     // its layout at a phone's and a tablet's width, in this turn (page_check.rs): never in the way of the page
     let layout = std::fs::read_to_string(pages::root(config).join(&agent.name).join(format!("{id}.html")))

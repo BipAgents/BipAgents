@@ -16,7 +16,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use futures::StreamExt;
 use regex::Regex;
@@ -332,6 +332,7 @@ impl AppState {
         // two households that can't reach each other: their calls through Kerfy Studio's relay (family_rendezvous.rs)
         self.spawn(crate::family_rendezvous::poll_forever(self.clone()));
         self.spawn(crate::notebook::tidy::scheduler(self.clone()));
+        self.spawn(crate::pages::expire_forever(self.clone())); // 7 days, no signet: gone (1.2)
         self.spawn(crate::dates::run_forever(self.clone()));
         self.spawn(crate::read_shares::run_forever(self.clone())); // shared conversations' encrypted copies
         self.spawn(crate::project_agent::run_forever(self.clone())); // projects past their end: archived
@@ -1023,7 +1024,8 @@ async fn list_pages(State(state): State<AppState>, q: QueryMap) -> ApiResult<Res
     let agent = web::query_required(&q, "agent")?;
     let config = state.config();
     let agent_cfg = agent_or_404(&config, Some(&agent))?;
-    let found = tokio::task::spawn_blocking(move || crate::pages::list_pages(&config, &agent_cfg.name))
+    let (c, name) = (config.clone(), agent_cfg.name.clone());
+    let found = tokio::task::spawn_blocking(move || crate::pages::list_pages(&c, &name))
         .await
         .map_err(anyhow::Error::from)?;
     let pages: Vec<Value> = found
@@ -1039,10 +1041,40 @@ async fn list_pages(State(state): State<AppState>, q: QueryMap) -> ApiResult<Res
                     out.insert(k.into(), v.clone());
                 }
             }
+            // 1.2: a page goes by itself 7 days after its last change unless it stays (pages.rs `stays`): its signet,
+            // why it stays, and when it goes
+            let page = crate::tools_knowledge::str_or_empty(p.get("page"));
+            out.insert("kept".into(), json!(p.get("kept").map(crate::py::truthy).unwrap_or(false)));
+            out.insert("kept_by".into(), p.get("kept_by").cloned().unwrap_or(Value::Null));
+            out.insert("stays".into(), json!(crate::pages::stays(&config, &agent_cfg.name, &page, p)));
+            out.insert("expires_at".into(), json!(crate::pages::expires_at(&config, &agent_cfg.name, &page, p)));
             Value::Object(out)
         })
         .collect();
     Ok(web::ok(json!({"pages": pages})))
+}
+
+/// The signet of a page (1.2, `{kept: bool}`): kept, it never goes by itself; taken off, it goes 7 days after its last
+/// change unless something else keeps it (pages.rs `stays`).
+async fn keep_page(
+    State(state): State<AppState>,
+    Path(page): Path<String>,
+    q: QueryMap,
+    crate::web::JsonObject(body): crate::web::JsonObject,
+) -> ApiResult<Response> {
+    let agent = web::query_required(&q, "agent")?;
+    let config = state.config();
+    let agent_cfg = agent_or_404(&config, Some(&agent))?;
+    let kept = body.get("kept").and_then(Value::as_bool).ok_or_else(|| HttpError::new(400, "kept: true or false"))?;
+    let (c, name, p) = (config.clone(), agent_cfg.name.clone(), page.clone());
+    let done = tokio::task::spawn_blocking(move || crate::pages::set_kept(&c, &name, &p, kept.then_some("person")))
+        .await
+        .map_err(anyhow::Error::from)?;
+    if done.is_err() {
+        return Err(HttpError::not_found());
+    }
+    tracing::info!(agent = %agent_cfg.name, page = %page, kept, "agent page: signet");
+    Ok(web::ok(json!({"page": page, "kept": kept})))
 }
 
 async fn delete_page(State(state): State<AppState>, Path(page): Path<String>, q: QueryMap) -> ApiResult<Response> {
@@ -1732,6 +1764,7 @@ pub fn build_router() -> Router<AppState> {
         .route("/media", get(get_media))
         .route("/pages", get(list_pages))
         .route("/pages/{page}", delete(delete_page))
+        .route("/pages/{page}/kept", put(keep_page))
         .route("/status", get(status))
         .route("/pairing", get(pairing))
         .route("/watch", post(watch_run))
