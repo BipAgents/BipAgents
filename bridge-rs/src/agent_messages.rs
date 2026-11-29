@@ -177,6 +177,13 @@ file with {} first, then write again with the path it reads it at.", crate::agen
     }
     let jobs = crate::jobs::jobs_of(state);
     let run = state.hub.turn_of(&agent.name, TOOL_NAME).map(|t| t.run_id);
+    // the person stopped this turn (threads/send.rs `stop`): nothing more is started from it
+    let stopped = run.as_deref().and_then(|r| state.hub.subscription(&agent.name, r)).is_some_and(|sub| {
+        sub.state.lock().unwrap_or_else(|e| e.into_inner()).stop_asked
+    });
+    if stopped {
+        return tool_text("Not started: your person stopped this conversation. Stop here.", true);
+    }
     // a task this agent was started on never starts the agent that started it (no ping-pong between two agents)
     let mine = run.as_deref().and_then(|r| {
         crate::jobs::tasks(&config).into_iter().find(|j| j.get("run_id").and_then(Value::as_str) == Some(r))
@@ -223,10 +230,26 @@ approvals; what you find goes to your person in your conversation with them.)",
         .filter(|t| !t.trim().is_empty())
         .unwrap_or_else(|| message.split_whitespace().take(8).collect::<Vec<_>>().join(" "));
     let by = format!("agent:{}", agent.name);
-    // its result back to the asker too, when asked (jobs.rs `report_to`): the conversation it asks from
     let back = arguments.get("back").is_some_and(crate::py::truthy);
+    // the conversation it is asked from, whose stop stops it (jobs.rs `launched_from`): the call's own (Hermes patch
+    // 0028), else the agent's person's conversation running now; none from a task's run (that task is the origin)
+    let from = if mine.is_some() {
+        None
+    } else {
+        crate::runs::CALL_SESSION
+            .try_with(|s| s.clone())
+            .ok()
+            .flatten()
+            .or_else(|| state.hub.asking_session(&agent.name))
+    };
+    // its result back to the asker too, when asked (jobs.rs `report_to`): the person's conversation it asks from
     let report_to = back.then(|| (agent.name.clone(), state.hub.asking_session(&agent.name)));
-    let launch = crate::jobs::Launch { chain: Some(chain), report_to };
+    let launch = crate::jobs::Launch {
+        chain: Some(chain),
+        launched: Some(json!({"agent": agent.name, "session": from, "run": run,
+                              "job": mine.as_ref().and_then(|j| j.get("id")).cloned()})),
+        report_to,
+    };
     let made = jobs.create_launched(&target, &title, tk_head(&prompt), None, &by, tip.as_deref(), launch).await;
     let job = match made {
         Ok(job) => job,
@@ -236,6 +259,9 @@ approvals; what you find goes to your person in your conversation with them.)",
             return tool_text(&format!("Not started: {shown} can't start it now ({why}). Ask it without start, or later."), true);
         }
     };
+    if job.get("reason").and_then(Value::as_str) == Some(crate::jobs::STOPPED_REASON) {
+        return tool_text("Not started: your person stopped this conversation. Stop here.", true);
+    }
     let id = job.get("id").and_then(Value::as_str).unwrap_or("").to_string();
     // one message of the pair's exchange: its line in both main conversations counts it
     if let Err(err) = crate::agent_pairs::record(&config, &agent.name, &target.name, "ask", &message, crate::py::time_time()) {

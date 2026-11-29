@@ -22,6 +22,10 @@
 //!   one chain share one money limit (`chain_left`: one task's `limit_eur` for all of them, at home too). Review of
 //!   bridge-work-1-2 (29/11): with `back`, A's report turn started B again, a new chain at zero hops and a new 1 € each
 //!   time, bounded only by the month's credit (none at home).
+//! - **The person's stop** of a conversation stops what was launched from it (`stop_launched`): the agent's own tasks
+//!   asked there, the tasks it started there in another agent (`launched`), what those started in turn; one starting
+//!   now or that the place pauses at the same moment too (the stop wins: `stopped_on_disk`, `TASK_WRITES`). The
+//!   conversation's page says how many are still under way (threads/mod.rs `pending.tasks`): the apps keep the stop.
 //!
 //! Mail scans keep their own routes (/v1/agents/{id}/mail-scan…); an archive's extraction (archives/records_fill.rs)
 //! keeps its files here and its routes there.
@@ -127,6 +131,14 @@ const CHAIN_FLOOR: f64 = 0.05;
 /// what is left.
 static CHAIN_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// A task's file read then written where the person's stop may land in between (`stop_launched`, the place's `stop`,
+/// `launch`, `ended`, the watch's round): the person's stop is never written over.
+static TASK_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn writes() -> std::sync::MutexGuard<'static, ()> {
+    TASK_WRITES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The chain a task carries (agent_hops.rs), from its file.
 pub fn chain_of(job: &Dict) -> Option<crate::agent_hops::Link> {
     job.get("chain").and_then(crate::agent_hops::Link::of)
@@ -146,11 +158,21 @@ pub fn chain_left(config: &crate::config::Config, uid: &str) -> f64 {
     limit_eur(config) - taken
 }
 
-/// Where a task comes from besides its conversation: the chain it carries on, the agent its report goes back to.
+/// The person stopped the task (`stop_launched`): its file says so, whatever the copy in hand says.
+fn stopped_on_disk(job: &Dict) -> bool {
+    job.get("stopping").and_then(Value::as_str) == Some(STOPPED_REASON)
+        || (state_of(job) == "done" && job.get("reason").and_then(Value::as_str) == Some(STOPPED_REASON))
+}
+
+/// Where a task comes from besides its conversation: the chain it carries on, who launched it and from where (the
+/// stop of that conversation stops it), the agent its report goes back to.
 #[derive(Debug, Clone, Default)]
 pub struct Launch {
     /// None: a chain of its own (agent_hops.rs `link_alone`).
     pub chain: Option<crate::agent_hops::Link>,
+    /// `{agent, session, job, run}`: the agent that launched it, the conversation it asked from (None: its main one, or
+    /// a task's run), its task when it asked from one, its turn.
+    pub launched: Option<Value>,
     /// The agent its report goes back to, and that agent's conversation (None: its main one).
     pub report_to: Option<(String, Option<String>)>,
 }
@@ -609,6 +631,9 @@ impl Jobs {
             let mut job = self.new_task(agent, title, prompt, template, by, from_session)?;
             job.insert("budget_eur".into(), json!(budget));
             job.insert("chain".into(), link.to_value());
+            if let Some(launched) = launch.launched {
+                job.insert("launched".into(), launched);
+            }
             if let Some((asker, session)) = launch.report_to {
                 job.insert("report_to".into(), json!({"agent": asker, "session": session}));
             }
@@ -803,20 +828,25 @@ impl Jobs {
         };
         for job in tasks(&config) {
             let id = tk::str_or_empty(job.get("id"));
-            let Some(mut job) = waiting(&id) else { continue };
-            let reason = tk::str_or_empty(job.get("reason"));
-            let Some(since) = job.get("waiting_since").and_then(Value::as_f64) else {
-                job.insert("waiting_since".into(), json!(now));
-                let _ = save(&config, &job);
-                continue;
+            // read and written at once: the person's stop meanwhile is never written over (`stop_launched`)
+            let (job, reason, since) = {
+                let _held = writes();
+                let Some(mut job) = waiting(&id) else { continue };
+                let reason = tk::str_or_empty(job.get("reason"));
+                let Some(since) = job.get("waiting_since").and_then(Value::as_f64) else {
+                    job.insert("waiting_since".into(), json!(now));
+                    let _ = save(&config, &job);
+                    continue;
+                };
+                if now - since < WAIT_TOLD_AFTER || job.get("wait_told") == Some(&json!(true)) {
+                    continue;
+                }
+                job.insert("wait_told".into(), json!(true));
+                if save(&config, &job).is_err() {
+                    continue; // never told again and again for a file that can't be written
+                }
+                (job, reason, since)
             };
-            if now - since < WAIT_TOLD_AFTER || job.get("wait_told") == Some(&json!(true)) {
-                continue;
-            }
-            job.insert("wait_told".into(), json!(true));
-            if save(&config, &job).is_err() {
-                continue; // never told again and again for a file that can't be written
-            }
             let Ok(agent) = self.agent(&agent_of(&job)) else { continue };
             tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), reason = %reason, minutes = ((now - since) / 60.0) as u64,
                 "a task waiting long for room: the person told");
@@ -882,8 +912,9 @@ impl Jobs {
             job.insert("state".into(), json!("paused"));
             job.insert("reason".into(), json!("moving"));
             job.insert("queued_text".into(), json!(text));
-            save(&self.config.get(), job)?;
-            tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job queued: place moving");
+            if !self.save_unless_stopped(job)? {
+                tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job queued: place moving");
+            }
             return Ok(());
         }
         let (c, name, memory) = (self.config.get(), agent.name.clone(), self.memory.clone());
@@ -898,8 +929,9 @@ impl Jobs {
                 job.insert("reason".into(), json!(SPACE_REASON));
                 job.insert("queued_text".into(), json!(text));
                 waiting_from_now(job);
-                save(&self.config.get(), job)?;
-                tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), why, "job queued: no room now");
+                if !self.save_unless_stopped(job)? {
+                    tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), why, "job queued: no room now");
+                }
                 return Ok(());
             }
             Err(StartWait::Memory(free)) => {
@@ -912,8 +944,9 @@ impl Jobs {
                 job.insert("memory_floor_mb".into(), json!(self.config.get().jobs.browser_floor_mb));
                 job.insert("queued_text".into(), json!(text));
                 waiting_from_now(job);
-                save(&self.config.get(), job)?;
-                tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job queued: free memory short for its browser");
+                if !self.save_unless_stopped(job)? {
+                    tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job queued: free memory short for its browser");
+                }
                 return Ok(());
             }
         };
@@ -1009,10 +1042,20 @@ impl Jobs {
         ] {
             job.insert(key.into(), value);
         }
-        save(&self.config.get(), job)?;
+        let id = tk::str_or_empty(job.get("id"));
+        // the person stopped it while Hermes took the run (« Je m'en occupe », then stop at once): the run stopped,
+        // over, nothing told; its own browser goes with `unstarted`
+        if self.save_unless_stopped(job)? {
+            job.insert("run_id".into(), Value::Null);
+            let _ = save(&self.config.get(), job);
+            if self.hermes.stop_run(&agent, &run_id).await.is_err() {
+                tracing::info!(agent = %agent.name, job = %id, "job stop refused");
+            }
+            tracing::info!(agent = %agent.name, job = %id, "job stopped as it started: its conversation was stopped");
+            return Ok(());
+        }
         drop(browser_start); // its browser counted by its folder from now on (`task_browsers`)
         unstarted.disarm();
-        let id = tk::str_or_empty(job.get("id"));
         // its run carries its chain on (agent_hops.rs): what it writes to other agents counts there
         if let Some(link) = chain_of(job) {
             crate::agent_hops::rejoin(&run_id, &link, now);
@@ -1020,6 +1063,36 @@ impl Jobs {
         self.follow(&id);
         tracing::info!(agent = %agent.name, job = %id, limit_eur = task_budget(&self.config.get(), job), "job started");
         Ok(())
+    }
+
+    /// `job` saved as it is now, unless the person stopped it meanwhile (`stop_launched`: its file says so, or the turn
+    /// that asked for it was stopped): then it is over (« stopped »), saved so. True when it was stopped.
+    fn save_unless_stopped(&self, job: &mut Dict) -> anyhow::Result<bool> {
+        let config = self.config.get();
+        let _held = writes();
+        let id = tk::str_or_empty(job.get("id"));
+        let stopped = load(&config, &id).is_some_and(|d| stopped_on_disk(&d)) || self.asker_stopped(job);
+        if stopped {
+            job.insert("state".into(), json!("done"));
+            job.insert("reason".into(), json!(STOPPED_REASON));
+            job.insert("finished".into(), json!(py::time_time()));
+            job.insert("stopping".into(), Value::Null);
+            job.insert("stop_asked".into(), Value::Null);
+            job.remove("queued_text");
+        }
+        save(&config, job)?;
+        Ok(stopped)
+    }
+
+    /// The turn that launched `job` (its `launched`) was stopped by the person (runs.rs `ask_stop`).
+    fn asker_stopped(&self, job: &Dict) -> bool {
+        let Some(launched) = job.get("launched") else { return false };
+        let field = |k: &str| launched.get(k).and_then(Value::as_str);
+        let (Some(agent), Some(run)) = (field("agent"), field("run")) else { return false };
+        self.hub
+            .as_ref()
+            .and_then(|hub| hub.subscription(agent, run))
+            .is_some_and(|sub| sub.state.lock().unwrap_or_else(|e| e.into_inner()).stop_asked)
     }
 
     fn follow(self: &Arc<Self>, job_id: &str) {
@@ -1128,9 +1201,14 @@ impl Jobs {
             }
             // The person paused (or the task was stopped) while this round waited on Hermes: their change stands,
             // the counters come again next round.
-            let changed = load(&config, job_id)
-                .is_some_and(|latest| state_of(&latest) != state || latest.get("stop_asked") != job.get("stop_asked"));
-            if changed && state_of(&job) == state {
+            let _held = writes();
+            let latest = load(&config, job_id);
+            let changed = latest.as_ref().is_some_and(|latest| {
+                state_of(latest) != state
+                    || latest.get("stop_asked") != job.get("stop_asked")
+                    || latest.get("stopping") != job.get("stopping")
+            });
+            if changed && (state_of(&job) == state || latest.as_ref().is_some_and(stopped_on_disk)) {
                 continue;
             }
             let _ = save(&config, &job);
@@ -1145,10 +1223,20 @@ impl Jobs {
     }
 
     async fn stop(&self, agent: &AgentConfig, job: &mut Dict, reason: &str) {
-        job.insert("state".into(), json!("stopping"));
-        job.insert("stopping".into(), json!(reason));
-        job.insert("stop_asked".into(), json!(py::time_time()));
-        let _ = save(&self.config.get(), job);
+        {
+            let _held = writes();
+            let id = tk::str_or_empty(job.get("id"));
+            let latest = load(&self.config.get(), &id);
+            if latest.as_ref().is_some_and(|l| !["running", "stopping"].contains(&state_of(l).as_str())) {
+                return; // it ended meanwhile: nothing to stop, never « stopping » again
+            }
+            // the person's stop came first (`stop_launched`): it stands, never turned into a wait or a limit
+            let reason = if latest.as_ref().is_some_and(stopped_on_disk) { STOPPED_REASON } else { reason };
+            job.insert("state".into(), json!("stopping"));
+            job.insert("stopping".into(), json!(reason));
+            job.insert("stop_asked".into(), json!(py::time_time()));
+            let _ = save(&self.config.get(), job);
+        }
         let id = tk::str_or_empty(job.get("id"));
         if self.hermes.stop_run(agent, &tk::str_or_empty(job.get("run_id"))).await.is_err() {
             tracing::info!(agent = %agent.name, job = %id, "job stop refused");
@@ -1156,7 +1244,7 @@ impl Jobs {
         tracing::info!(agent = %agent.name, job = %id, reason = %reason, "job stopping");
     }
 
-        async fn ended(&self, agent: &AgentConfig, job: &mut Dict, end: End) {
+    async fn ended(&self, agent: &AgentConfig, job: &mut Dict, end: End) {
         let End { mut status, output, usage, error } = end;
         // Hermes' own lines (background_turn.rs `hermes_line`) are never a report: nothing else, the run was interrupted
         let words = crate::background_turn::without_hermes_lines(&output);
@@ -1176,6 +1264,11 @@ impl Jobs {
         let session = self.hermes.session(agent, &session_id).await.unwrap_or_default();
         count(job, &session, usage.as_ref());
         set_eur(&self.config.get(), job);
+        // read then written at once: the person's stop that came meanwhile (`stop_launched`) is the reason
+        let held = writes();
+        if load(&self.config.get(), &tk::str_or_empty(job.get("id"))).is_some_and(|latest| stopped_on_disk(&latest)) {
+            job.insert("stopping".into(), json!(STOPPED_REASON));
+        }
         if status == "gone" {
             status = if output.is_empty() { "interrupted".into() } else { "completed".into() };
         }
@@ -1224,6 +1317,7 @@ impl Jobs {
         job.insert("stop_asked".into(), Value::Null);
         job.insert("run_id".into(), Value::Null);
         let _ = save(&self.config.get(), job);
+        drop(held);
         if ["done", "failed"].contains(&state_of(job).as_str()) {
             crate::browsers::remove_task(&self.config.get(), &agent.name, &tk::str_or_empty(job.get("id"))).await;
         }
@@ -1383,35 +1477,57 @@ impl Jobs {
     // -- the person's stop, a move ------------------------------------------------------------------------------------
 
     /// The person stopped a conversation of `agent` made of `sessions` (threads/send.rs `stop`; `main`: the agent's
-    /// main one, where what came from nowhere reports): every task it launched stops too, running or waiting its
-    /// turn (Alex 28/11: « le stop arrête l'agent et tout ce qu'il a lancé »). Nothing is told for them afterwards.
-    /// How many.
+    /// main one, where what came from nowhere reports): every task launched from it stops too, running, starting or
+    /// waiting its turn (Alex 28/11: « le stop arrête l'agent et tout ce qu'il a lancé »), in this agent or in another
+    /// one it started there (`launched_from`). The person's stop wins over the place's pause at the same moment and
+    /// over a start under way (its file says « stopped »: `launch` and `ended` read it again before they write).
+    /// Nothing is told for them afterwards. How many.
     pub async fn stop_launched(&self, agent: &AgentConfig, sessions: &[String], main: bool) -> usize {
         let config = self.config.get();
-        let launched = |j: &Dict| {
-            let from = j.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty());
-            agent_of(j) == agent.name
-                && !crate::archives::records_fill::is_extract(j)
-                && match from {
-                    Some(from) => sessions.iter().any(|s| s == from),
-                    None => main,
-                }
-        };
         let mut count = 0;
-        for mut job in tasks(&config).into_iter().filter(launched) {
-            match state_of(&job).as_str() {
-                "running" => self.stop(agent, &mut job, STOPPED_REASON).await,
-                "paused" if WAITS.contains(&tk::str_or_empty(job.get("reason")).as_str()) => {
-                    // waiting for room: never started again
-                    job.insert("state".into(), json!("done"));
-                    job.insert("reason".into(), json!(STOPPED_REASON));
-                    job.insert("finished".into(), json!(py::time_time()));
-                    let _ = save(&config, &job);
-                    crate::browsers::remove_task(&config, &agent.name, &tk::str_or_empty(job.get("id"))).await;
+        for job in launched_from(&config, &agent.name, sessions, main) {
+            let id = tk::str_or_empty(job.get("id"));
+            let Ok(owner) = self.agent(&agent_of(&job)) else { continue };
+            // read and written at once: a round of its watch, the place's pause or its start never write over it
+            let (was, run_id) = {
+                let _held = writes();
+                let Some(mut job) = load(&config, &id) else { continue };
+                let was = state_of(&job);
+                match was.as_str() {
+                    "running" | "stopping" | "new" => {
+                        // running: stopped below; stopping for the place (room, the credit, a move), its limit or its
+                        // time: over as the person's stop, never paused nor told; new (its start waits on Hermes):
+                        // `launch` reads it before it saves the task running
+                        if was != "new" {
+                            job.insert("state".into(), json!("stopping"));
+                        }
+                        job.insert("stopping".into(), json!(STOPPED_REASON));
+                        job.insert("stop_asked".into(), json!(py::time_time()));
+                    }
+                    "paused" if WAITS.contains(&tk::str_or_empty(job.get("reason")).as_str()) => {
+                        // waiting for room: never started again
+                        job.insert("state".into(), json!("done"));
+                        job.insert("reason".into(), json!(STOPPED_REASON));
+                        job.insert("finished".into(), json!(py::time_time()));
+                        job.remove("queued_text");
+                    }
+                    _ => continue,
                 }
-                _ => continue,
+                if save(&config, &job).is_err() {
+                    continue;
+                }
+                (was, tk::str_or_empty(job.get("run_id")))
+            };
+            match was.as_str() {
+                "running" => {
+                    if self.hermes.stop_run(&owner, &run_id).await.is_err() {
+                        tracing::info!(agent = %owner.name, job = %id, "job stop refused");
+                    }
+                }
+                "paused" => crate::browsers::remove_task(&config, &owner.name, &id).await,
+                _ => {}
             }
-            tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "task stopped with its conversation");
+            tracing::info!(agent = %owner.name, by = %agent.name, job = %id, was = %was, "task stopped with its conversation");
             count += 1;
         }
         count
@@ -1463,6 +1579,54 @@ impl Jobs {
         self.launch(&mut job, &text).await?;
         Ok(job)
     }
+}
+
+/// Under way: running, stopping, starting, or waiting its turn (room, the credit, a move).
+fn under_way(job: &Dict) -> bool {
+    match state_of(job).as_str() {
+        "new" | "running" | "stopping" => true,
+        "paused" => WAITS.contains(&tk::str_or_empty(job.get("reason")).as_str()),
+        _ => false,
+    }
+}
+
+/// The tasks a stop of `agent`'s conversation made of `sessions` (`main`: its main one) stops, those still under way:
+/// the agent's own tasks asked there (`from_session`; none: its main one), the tasks it started there in another agent
+/// (their `launched`: its conversation, none for its main one), and, in turn, what any of those launched from its own
+/// run (`launched.job`), in whichever agent. An archive's extraction has its own stop (records_fill.rs).
+pub fn launched_from(config: &crate::config::Config, agent: &str, sessions: &[String], main: bool) -> Vec<Dict> {
+    let all: Vec<Dict> = tasks(config).into_iter().filter(|j| !crate::archives::records_fill::is_extract(j)).collect();
+    let here = |session: Option<&str>| match session.filter(|s| !s.is_empty()) {
+        Some(s) => sessions.iter().any(|x| x == s),
+        None => main,
+    };
+    let field = |j: &Dict, k: &str| {
+        j.get("launched").and_then(|l| l.get(k)).and_then(Value::as_str).map(str::to_string)
+    };
+    let mut taken: std::collections::HashSet<String> = all
+        .iter()
+        .filter(|j| {
+            let own = agent_of(j) == agent && here(j.get("from_session").and_then(Value::as_str));
+            let started_here = field(j, "agent").as_deref() == Some(agent)
+                && field(j, "job").is_none()
+                && here(field(j, "session").as_deref());
+            own || started_here
+        })
+        .map(|j| tk::str_or_empty(j.get("id")))
+        .collect();
+    loop {
+        let more: Vec<String> = all
+            .iter()
+            .filter(|j| !taken.contains(&tk::str_or_empty(j.get("id"))))
+            .filter(|j| field(j, "job").is_some_and(|by| taken.contains(&by)))
+            .map(|j| tk::str_or_empty(j.get("id")))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        taken.extend(more);
+    }
+    all.into_iter().filter(|j| taken.contains(&tk::str_or_empty(j.get("id"))) && under_way(j)).collect()
 }
 
 /// What a task over before its end had found (its words so far, else its done steps and what each found: the
@@ -1642,6 +1806,7 @@ or end your task saying what is left.",
     let chain = crate::agent_hops::link_for_task(&agent.name, turn.as_deref(), py::time_time());
     let launch = Launch {
         chain: Some(chain),
+        launched: Some(json!({"agent": agent.name, "session": from, "job": null, "run": turn})),
         report_to: None,
     };
     let made = jobs.create_launched(agent, &title, tk::head(&prompt, 8000), None, "asked", from.as_deref(), launch).await;
@@ -1793,6 +1958,10 @@ pub fn from_background(jobs: &Jobs, agent: &AgentConfig, tool: &str) -> bool {
 /// What the agent is told once its task started (or why it could not).
 pub fn started(outcome: anyhow::Result<Dict>, agent: &AgentConfig) -> anyhow::Result<Dict> {
     match outcome {
+        Ok(job) if job.get("reason") == Some(&json!(STOPPED_REASON)) => {
+            tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job stopped as it started");
+            Ok(tool_text("Not started: your person stopped this conversation. Stop here.", true))
+        }
         Ok(job) if job.get("reason") == Some(&json!(SPACE_REASON)) || job.get("reason") == Some(&json!(MEMORY_REASON)) => {
             tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job queued by the agent");
             Ok(tool_text(
@@ -2310,6 +2479,33 @@ mod tests {
         // the running one ended having taken little: room again, what is left of the chain
         save(&config, &theirs("t0000000000c2", "done", 100_000, true)).unwrap();
         assert!((chain_left(&config, "cuid1") - 0.6).abs() < 1e-9);
+    }
+
+    /// The stop of a conversation reaches what was launched from it (`launched_from`): the agent's own tasks asked
+    /// there, those it started there in another agent, and what those started in turn, in whichever agent.
+    #[test]
+    fn the_stop_follows_what_was_launched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let from = |agent: &str, session: Value, job: Value| json!({"launched": {"agent": agent, "session": session, "job": job}});
+        save(&config, &a_task("t0000000000d1", "quotidien", "running", json!({"from_session": "s1"}))).unwrap();
+        save(&config, &a_task("t0000000000d2", "coach", "running", from("quotidien", json!("s1"), Value::Null))).unwrap();
+        save(&config, &a_task("t0000000000d3", "budget", "new", from("coach", Value::Null, json!("t0000000000d2")))).unwrap();
+        save(&config, &a_task("t0000000000d4", "coach", "running", from("quotidien", json!("s9"), Value::Null))).unwrap();
+        save(&config, &a_task("t0000000000d5", "coach", "paused", json!({"reason": "space", "from_session": "s1"}))).unwrap();
+        save(&config, &a_task("t0000000000d6", "budget", "done", from("quotidien", json!("s1"), Value::Null))).unwrap();
+        let by_d6 = json!({"reason": "space", "launched": {"agent": "budget", "job": "t0000000000d6"}});
+        save(&config, &a_task("t0000000000d7", "vie", "paused", by_d6)).unwrap();
+        let ids = |sessions: &[&str], main: bool| -> Vec<String> {
+            let sessions: Vec<String> = sessions.iter().map(|s| s.to_string()).collect();
+            launched_from(&config, "quotidien", &sessions, main).iter().map(|j| tk::str_or_empty(j.get("id"))).collect()
+        };
+        // d5 is coach's own, from coach's conversation s1 of the same name: not quotidien's; d7 started by a task
+        // over (d6) is still what was launched from here
+        assert_eq!(ids(&["s1"], false), ["t0000000000d1", "t0000000000d2", "t0000000000d3", "t0000000000d7"]);
+        assert_eq!(ids(&["s9"], false), ["t0000000000d4"]);
+        assert!(ids(&["s2"], true).is_empty());
     }
 
     #[test]

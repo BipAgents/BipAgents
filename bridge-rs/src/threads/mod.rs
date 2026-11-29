@@ -1341,9 +1341,18 @@ async fn timeline_route(
     out_thread["tip"] = json!(tip);
     // `started`: the working line's clock on every phone, also on one that reopens the conversation mid-turn
     let run = run.map(|(r, started)| json!({"run_id": r, "status": "running", "started": started}));
-    let pending = json!({"run": run, "queue": queue,
-                         "approvals": approvals, "questions": questions});
     let config = state.config();
+    // the background tasks launched from here still under way (its stop stops them, jobs.rs `launched_from`): the
+    // apps keep the stop button while it is above 0, after the turn too (review of bridge-work-1-2, 29/11)
+    let tasks = {
+        let (c, name, main) = (config.clone(), agent.name.clone(), thread.kind == "main");
+        let sessions: Vec<String> = segments.iter().map(|s| s.session_id.clone()).collect();
+        tokio::task::spawn_blocking(move || crate::jobs::launched_from(&c, &name, &sessions, main).len())
+            .await
+            .unwrap_or(0)
+    };
+    let pending = json!({"run": run, "queue": queue, "tasks": tasks,
+                         "approvals": approvals, "questions": questions});
     let common = crate::family_thread::is_common(&config, &agent.name) && thread.kind == "main";
     let mut pending = pending;
     if common {

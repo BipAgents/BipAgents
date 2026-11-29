@@ -1074,8 +1074,18 @@ pub async fn stop(state: &AppState, agent: &AgentConfig, thread: &Thread) -> Api
     crate::form_send::end_windows(&state.config(), &agent.name);
     let threads = threads_of(state);
     let segments = threads.line(agent, thread).await.map_err(unavailable)?;
+    let tip = segments.last().map(|s| s.session_id.clone());
+    let run = tip.as_deref().and_then(|t| state.hub.session_run(&agent.name, t));
+    if let Some(run) = &run {
+        // stopped for new words a moment ago (turn_restart.rs): the person's stop wins, nothing starts again
+        state.hub.withdraw_restart(&agent.name, run);
+        // noted first: a turn that just ended on a promise is not continued either (runs.rs `go_on`), and nothing it
+        // starts from now on starts (jobs.rs `asker_stopped`, agent_messages.rs)
+        state.hub.ask_stop(&agent.name, run);
+    }
     // and everything the agent launched from here stops with it (1.2, Alex 28/11: the tasks are invisible, this stop
-    // is the person's only one): its background tasks, running or waiting their turn
+    // is the person's only one): its background tasks and those it started in another agent, running, starting or
+    // waiting their turn (jobs.rs `launched_from`)
     let sessions: Vec<String> = segments.iter().map(|s| s.session_id.clone()).collect();
     let tasks = crate::jobs::jobs_of(state).stop_launched(agent, &sessions, thread.kind == "main").await;
     let with_tasks = |mut answer: Value| {
@@ -1085,14 +1095,9 @@ pub async fn stop(state: &AppState, agent: &AgentConfig, thread: &Thread) -> Api
         }
         answer
     };
-    let tip = segments.last().map(|s| s.session_id.clone());
-    let Some(run) = tip.as_deref().and_then(|t| state.hub.session_run(&agent.name, t)) else {
+    let Some(run) = run else {
         return Ok(with_tasks(json!({"stopped": false})));
     };
-    // stopped for new words a moment ago (turn_restart.rs): the person's stop wins, nothing starts again
-    state.hub.withdraw_restart(&agent.name, &run);
-    // noted first: a turn that just ended on a promise is not continued either (runs.rs `go_on`)
-    state.hub.ask_stop(&agent.name, &run);
     match state.hermes.stop_run(agent, &run).await {
         Ok(()) => Ok(with_tasks(json!({"stopped": true, "run_id": run}))),
         Err(exc) if matches!(exc.status(), Some(404 | 409)) => Ok(with_tasks(json!({"stopped": false, "run_id": run}))),

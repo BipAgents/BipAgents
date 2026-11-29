@@ -3871,6 +3871,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         // the turn's chain carried on (agent_hops.rs): a report's turn moved to a task still counts in its chain
         let launch = crate::jobs::Launch {
             chain: Some(crate::agent_hops::link_for_task(&agent.name, Some(&sub.run_id), crate::py::time_time())),
+            launched: Some(json!({"agent": agent.name, "session": session, "job": null, "run": sub.run_id})),
             report_to: None,
         };
         let started = tokio::time::timeout(
