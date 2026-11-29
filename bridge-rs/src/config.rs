@@ -547,7 +547,8 @@ impl Default for NotebookConfig {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct JobsConfig {
     /// Euros of tokens one task may take at most, never shown (1 €; five times that on a home install, jobs.rs
-    /// `HOME_LIMIT_SCALE`).
+    /// `HOME_LIMIT_SCALE`). A 1.1 file that had lowered `direct_budget_eur` (under its 0.20 €) keeps that lower
+    /// ceiling (the migration keeps what protects: `OLD_DIRECT_BUDGET_EUR`).
     pub limit_eur: f64,
     /// The safety net on or off.
     pub handoff: bool,
@@ -577,6 +578,9 @@ pub struct JobsConfig {
     #[serde(skip)]
     pub price_out: f64,
 }
+
+/// 1.1's default `[jobs] direct_budget_eur`: a file with a lower one keeps it as its `limit_eur` (`JobsConfig`).
+pub const OLD_DIRECT_BUDGET_EUR: f64 = 0.20;
 
 impl Default for JobsConfig {
     fn default() -> Self {
@@ -1851,8 +1855,13 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
 
     let jobs_t = table(data, "jobs");
     let jd = JobsConfig::default();
+    // 1.1's `direct_budget_eur` (what a task the person asked for took without their go), lowered under its default:
+    // still the ceiling, lower than `limit_eur` (review of bridge-work-1-2, 29/11: dropped in silence before)
+    let old_direct = f(jobs_t, "direct_budget_eur", OLD_DIRECT_BUDGET_EUR)?.clamp(0.0, 50.0);
+    let limit_eur = f(jobs_t, "limit_eur", jd.limit_eur)?;
+    let limit_eur = if old_direct < OLD_DIRECT_BUDGET_EUR { limit_eur.min(old_direct) } else { limit_eur };
     let jobs = JobsConfig {
-        limit_eur: f(jobs_t, "limit_eur", jd.limit_eur)?.clamp(0.001, 50.0),
+        limit_eur: limit_eur.clamp(0.001, 50.0),
         handoff: b(jobs_t, "handoff", jd.handoff),
         handoff_tool_calls: i(jobs_t, "handoff_tool_calls", jd.handoff_tool_calls as i64)?.clamp(1, 10_000) as u32,
         handoff_seconds: f(jobs_t, "handoff_seconds", jd.handoff_seconds)?.clamp(5.0, 86_400.0),

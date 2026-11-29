@@ -180,21 +180,24 @@ night at most, only when the day's conversations hold something the agents did n
 OpenAI-compatible API, `price_in`/`price_out` (€ per million tokens), `monthly_cap` (€, default 0.10) and `hour`
 (default 3). Each run logs `notebook pass` with its tokens and cost; the Carnet's settings show the month's spend.
 
-Long work goes to background tasks, never inline in a conversation. An agent starts one by itself only when the person
-asked for it, within `[jobs] direct_budget_eur` (€, default 0.20); above that it proposes the task and the person
-starts it with one tap. On your own install that budget, the task budgets and so the « Continuer » step are five times
-the offer's (1 € by default), counted at `[jobs] price_in` / `price_cached` / `price_out` when set, else at the
-`[notebook]` prices; a token read again from the model's cache counts a tenth of a fresh one unless `price_cached`
-says otherwise. A conversation's run that goes past `handoff_tool_calls`
+Long work goes to background tasks, never inline in a conversation, and nothing of them is shown: the agent says what
+it started, its result comes back as its own message in the conversation that asked, and that conversation's stop
+stops it (also what the agent started in another agent; the conversation's page counts those still under way,
+`pending.tasks`). An agent starts one for work the person asked for, or another of the person's agents starts it
+(`message_agent` with `start`). Each task stops at a hidden, hard limit, `[jobs] limit_eur` (€, default 1; five times
+that on your own install), and the tasks agents start among themselves from one request (from each other's reports,
+say) share one such limit. A 1.1 file that had lowered `[jobs] direct_budget_eur` under its 0.20 keeps that lower
+limit. Tasks are counted at `[jobs] price_in` / `price_cached` / `price_out` when set, else at the `[notebook]` prices;
+a token read again from the model's cache counts a tenth of a fresh one unless `price_cached` says otherwise. A
+conversation's run that goes past `handoff_tool_calls`
 (default 15) tool calls or `handoff_seconds` (default 180) is told once to hand the rest over (`handoff = false` turns
 this off); the bridge logs `long run: handing over to a background task (steer)`. Never while a sub-agent
 (`delegate_task`) works for that run, and the calls and time spent in one don't count. A run browsing with the agent's
 visible browser (a browser tool among its last `handoff_browser_window` calls, default 5) is watched live, so it is
-only told by its own thresholds, `handoff_browser_tool_calls` and `handoff_browser_seconds` (default 0: never). A run
-told to hand over that still ends without doing it (and without a real answer) gets its background task started by the
-bridge, with the person's request and the steps done so far, within `direct_budget_eur` (`handoff_rescue = false`
-turns this off); if the task cannot start, it is proposed (« Démarrer » in the conversation), and the conversation and
-a notification say so.
+only told by its own thresholds, `handoff_browser_tool_calls` and `handoff_browser_seconds` (by default the same as
+the others; 0: never). A run told to hand over that still ends without doing it (and without a real answer) gets its
+background task started by the bridge, with the person's request and the steps done so far (`handoff_rescue = false`
+turns this off); if the task cannot start, the conversation and a notification say so.
 
 In a group discussion between the person's agents (« Discussion entre agents »), each agent answers in its own Hermes,
 in a hidden conversation for that discussion. Who answers: the agents named with `@`, else the ones whose role matches

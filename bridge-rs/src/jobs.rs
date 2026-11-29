@@ -55,7 +55,7 @@ use crate::tools_knowledge::{self as tk, tool_text};
 use crate::{py, Dict};
 
 pub const POLL_SECONDS: f64 = 10.0;
-/// A run going on longer is paused: the person resumes it if it was worth it.
+/// A run going on longer is over (« time »): what it found is told in one line (`hand_back`).
 pub const MAX_STEP_SECONDS: f64 = 3.0 * 3600.0;
 /// Tasks running at once on this install (a person's), all agents together; more wait their turn.
 /// Five since 24/11 (three before), measured on the build server with a real Hermes 0.23.1 and a fake model: a task
@@ -2240,7 +2240,11 @@ pub async fn sweep_task_browsers(config: &crate::config::Config) {
 
 /// The 1.0 and 1.1 tasks' leftovers, cleaned at start before any task runs (`create_app`), once 1.2 hides the tasks:
 /// a proposal (nobody can start it any more) is forgotten; a task paused at its budget (« Continuer », gone) is over
-/// at its limit, untold (its person saw it paused already); « seen », the home's mark, goes. How many were changed.
+/// at its limit, untold (its person saw it paused already); one paused for another reason than a wait that goes on by
+/// itself (`WAITS`: the person's pause « stopped », « time », « loop », « interrupted »: nothing resumes those any more)
+/// is over with that reason, untold, its own browser (a copy of the agent's logins) removed by `sweep_task_browsers`
+/// at the start, and the same work asked again is a new task (`same_task`); « seen », the home's mark, goes. A task
+/// still « new » (its start died with the bridge) failed. How many were changed.
 pub fn forget_shown_tasks(config: &crate::config::Config) -> usize {
     let mut changed = 0;
     for mut job in tasks(config) {
@@ -2258,9 +2262,21 @@ pub fn forget_shown_tasks(config: &crate::config::Config) -> usize {
         }
         let mut touched = job.remove("seen").is_some();
         touched |= job.remove("step_eur").is_some() | job.remove("needed_eur").is_some();
-        if state_of(&job) == "paused" && job.get("reason") == Some(&json!("budget")) {
+        let reason = tk::str_or_empty(job.get("reason"));
+        if state_of(&job) == "paused" && reason == "budget" {
             job.insert("state".into(), json!("done"));
             job.insert("reason".into(), json!(LIMIT_REASON));
+            job.insert("finished".into(), json!(py::time_time()));
+            touched = true;
+        } else if state_of(&job) == "paused" && !WAITS.contains(&reason.as_str()) {
+            job.insert("state".into(), json!("done"));
+            job.insert("reason".into(), json!(if reason.is_empty() { STOPPED_REASON } else { reason.as_str() }));
+            job.insert("finished".into(), json!(py::time_time()));
+            job.remove("queued_text");
+            touched = true;
+        } else if state_of(&job) == "new" {
+            job.insert("state".into(), json!("failed"));
+            job.insert("error".into(), json!("the bridge stopped while the task started"));
             job.insert("finished".into(), json!(py::time_time()));
             touched = true;
         }
@@ -2269,7 +2285,7 @@ pub fn forget_shown_tasks(config: &crate::config::Config) -> usize {
         }
     }
     if changed > 0 {
-        tracing::info!(changed, "the tasks' 1.1 leftovers cleaned (proposals, budget pauses, home marks)");
+        tracing::info!(changed, "the tasks' 1.1 leftovers cleaned (proposals, old pauses, home marks)");
     }
     changed
 }

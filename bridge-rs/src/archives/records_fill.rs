@@ -42,6 +42,9 @@
 //!     POST  /v1/agents/{id}/archives/{archive}/records/sample   {size?, model?, price_in?, price_out?}  (202)
 //!     POST  /v1/agents/{id}/archives/{archive}/records/run      {budget_eur, model?, price_in?, price_out?,
 //!                                                                retry_given_up?}
+//!     POST  /v1/agents/{id}/archives/{archive}/records/stop     the pass going on stops after its current batch
+//!                                                                (paused « stopped »: a later run reads only what is
+//!                                                                left); 409 when none goes on
 //!     PATCH /v1/agents/{id}/archives/{archive}/records          {nightly}
 //!
 //! Command line: `bipbridge archive extract --agent vie [--id mails] --sample 50 [--model M]`, then
@@ -1716,7 +1719,7 @@ pub fn running_for(config: &Config, agent: &str) -> Option<Dict> {
     })
 }
 
-/// The person's controls on an extraction job (jobs.rs sends them here).
+/// The person's stop of an extraction job (`stop_route`): it stops after its current batch.
 pub fn pause(config: &Config, job_id: &str) -> anyhow::Result<Dict> {
     let _guard = job_lock();
     let Some(mut job) = crate::jobs::load(config, job_id) else {
@@ -1984,6 +1987,28 @@ async fn run_route(
     Ok(web::ok(Value::Object(out)))
 }
 
+/// The pass going on in this archive stopped (its cap is the person's, up to 500 €: since 1.2 the tasks' own pause
+/// and resume routes are gone, review of bridge-work-1-2, 29/11): 409 when none goes on.
+async fn stop_route(
+    State(state): State<AppState>,
+    UrlPath((agent_id, id)): UrlPath<(String, String)>,
+) -> ApiResult<Response> {
+    let config = state.config();
+    let (agent, archive) = found(&config, &agent_id, &id)?;
+    let out = tokio::task::spawn_blocking(move || -> ApiResult<Value> {
+        let going = running_for(&config, &agent.name)
+            .filter(|j| j.get("archive").and_then(Value::as_str) == Some(archive.id.as_str()))
+            .ok_or_else(|| HttpError::new(409, "no pass goes on in this archive"))?;
+        let id = tk::str_or_empty(going.get("id"));
+        let job = pause(&config, &id).map_err(|e| HttpError::new(409, e.to_string()))?;
+        tracing::info!(target: "bipbridge::archives", archive = %archive.id, job = %id, "records: the pass stopped by the person");
+        Ok(Value::Object(job))
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(web::ok(out))
+}
+
 async fn change_route(
     State(state): State<AppState>,
     UrlPath((agent_id, id)): UrlPath<(String, String)>,
@@ -2009,6 +2034,7 @@ pub fn router() -> Router<AppState> {
         .route("/agents/{agent_id}/archives/{id}/records", get(state_route).patch(change_route))
         .route("/agents/{agent_id}/archives/{id}/records/sample", post(sample_route))
         .route("/agents/{agent_id}/archives/{id}/records/run", post(run_route))
+        .route("/agents/{agent_id}/archives/{id}/records/stop", post(stop_route))
 }
 
 // -- the agent's tool ------------------------------------------------------------------------------------------------

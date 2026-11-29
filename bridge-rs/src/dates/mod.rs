@@ -572,21 +572,36 @@ pub fn question_view(config: &Config, person: &Person, lang: &str) -> Value {
 /// conversation of the agent whose routine comes first, card_place.rs `MAIN_ONLY`): `bip-time-<asked at>`.
 pub const RUN_PREFIX: &str = "bip-time-";
 
+/// The agent whose main conversation shows the question: the one whose routine comes first, unless that is the family's
+/// agent (its conversation is the whole family's, never the place of the person's own cards: card_place.rs
+/// `place_in_main`), then the person's first agent that is not (review of bridge-work-1-2, 29/11: shown nowhere).
+fn card_agent(config: &Config, first: &str) -> Option<String> {
+    if !crate::family_agent::is_family(config, first) {
+        return Some(first.to_string());
+    }
+    config
+        .agents
+        .keys()
+        .find(|a| !crate::family_agent::is_family(config, a) && !crate::project_agent::is_project(config, a))
+        .cloned()
+}
+
 /// The question waiting, as a card of the bridge (card_place.rs `bridge_cards`): « Oui » (`once`) moves the routines to
 /// the new zone, « Non » (`deny`) keeps them (`bip_time`: the question's view, its two answers' words, the routines).
 pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
     let person = load(config);
     let Some(q) = &person.question else { return Vec::new() };
     let Some(first) = routines(config).into_iter().next() else { return Vec::new() };
-    if agent.is_some_and(|a| a != first.agent) {
+    let Some(shown) = card_agent(config, &first.agent) else { return Vec::new() };
+    if agent.is_some_and(|a| a != shown) {
         return Vec::new();
     }
-    let lang = words::lang(&crate::names::agent_language(config, &first.agent));
+    let lang = words::lang(&crate::names::agent_language(config, &shown));
     let view = question_view(config, &person, lang);
     let Some(text) = view.get("text").and_then(Value::as_str).map(str::to_string) else { return Vec::new() };
     let id = format!("{}", q.at.max(0.0) as i64);
     let item = json!({
-        "agent": first.agent, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id,
+        "agent": shown, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id,
         "command": text, "description": text, "bip_summary": text, "choices": ["once", "deny"],
         "created_at": q.at, "session_id": null, "bip_time": view,
     });
