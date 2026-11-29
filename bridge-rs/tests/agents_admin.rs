@@ -272,11 +272,23 @@ async fn settings_and_delete() {
     write_settings(
         &config,
         &agent,
-        &settings(json!({"soul": "Tu es Budget, sobre.", "toolsets": {"web": false, "terminal": true}})),
+        &settings(json!({"soul": "Tu es Budget, sobre.", "toolsets": {"terminal": true}})),
         &run,
     )
     .await
     .unwrap();
+    // « le socle » (1.2, Alex 28/11): web search, memory, files, weather, the Carnet, routines are always there; the
+    // settings never turn one off (red before: each was switched off)
+    for body in [
+        json!({"toolsets": {"web": false}}),
+        json!({"toolsets": {"memory": false}}),
+        json!({"toolsets": {"cronjob": false}}),
+        json!({"weather": false}),
+        json!({"notebook": false}),
+    ] {
+        let err = write_settings(&config, &agent, &settings(body.clone()), &run).await.unwrap_err();
+        assert_eq!(err.downcast_ref::<agents_admin::AgentError>().map(|e| e.0.as_str()), Some(agents_admin::BASE_REFUSED), "{body}");
+    }
     let err =
         write_settings(&config, &agent, &settings(json!({"toolsets": {"web; rm -rf": true}})), &run).await.unwrap_err();
     assert_eq!(err.downcast_ref::<agents_admin::AgentError>().unwrap().0, "invalid toolset name");
@@ -299,7 +311,7 @@ async fn settings_and_delete() {
         "--platform",
         "api_server"
     ])));
-    assert!(ran.contains(&cmd(&[
+    assert!(!ran.contains(&cmd(&[
         "/opt/hermes",
         "-p",
         "budget",

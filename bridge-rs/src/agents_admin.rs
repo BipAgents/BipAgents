@@ -159,7 +159,7 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-fn env_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+pub fn env_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
@@ -392,10 +392,11 @@ pub struct AgentSettings {
     /// What it reads of that data (health::CATEGORIES), its switch on (set after `health`).
     #[serde(default)]
     pub health_categories: Option<Vec<String>>,
-    /// « Météo »: the `weather` tool (weather.rs).
+    /// « Météo »: always there (tool_access.rs); `false` is refused, `true` changes nothing.
     #[serde(default, deserialize_with = "web::lax::opt_bool")]
     pub weather: Option<bool>,
-    /// « Carnet »: the notebook tools and their rule (notebook/), on by default.
+    /// « Carnet »: always there (tool_access.rs), `false` refused; `true` brings it back for an agent on an outside
+    /// model, knowingly (agent_shared_memory.rs).
     #[serde(default, deserialize_with = "web::lax::opt_bool")]
     pub notebook: Option<bool>,
     /// How it answers (answer_style.rs): short, balanced, detailed or custom, and the person's own style.
@@ -549,6 +550,9 @@ pub fn run_hermes_blocking(args: &[String], env: &BTreeMap<String, String>) -> a
 
 /// Tools that read this machine's files: off by default where the agents are not isolated from the bridge. The
 /// browser too: Hermes' local Chromium opens file:// pages (checked: it read a file next to the bridge's keys).
+/// What the settings answer when asked to turn off one of « le socle » (tool_access.rs).
+pub const BASE_REFUSED: &str = "always there: this tool is one of every agent's";
+
 pub const DISK_TOOLS: [&str; 4] = ["terminal", "file", "code_execution", "browser"];
 
 fn load_yaml_file(path: &Path) -> anyhow::Result<Yaml> {
@@ -2413,7 +2417,8 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
               "browser": browser_settings(config, agent),
               "health": {"on": crate::health::enabled(config, agent.name.as_str()),
                          "categories": crate::health::categories(config, agent.name.as_str())},
-              "weather": {"on": crate::weather::enabled(config, agent.name.as_str())},
+              // « le socle » (tool_access.rs): always there, the apps no longer list them
+              "base": crate::tool_access::BASE,
               "notebook": {"on": crate::notebook::enabled(config, agent.name.as_str())},
               "guide": guide,
               "notify": notify,
@@ -2455,8 +2460,12 @@ pub async fn write_settings(
     // what its conversations read now: a change of it is told to them at the end (`refresh_prompts`)
     let soul_before = read_soul(&config, agent).unwrap_or_default();
     let mut toolsets = lax_map(&body.toolsets);
-    // the « Routines » tile drives the bridge's routines, never Hermes' cron (tool_diet.rs keeps it off)
-    let routines_on = toolsets.shift_remove(crate::tool_diet::CRON_TOOLSET);
+    // « le socle » (tool_access.rs): never turned off from here
+    if let Some(why) = crate::tool_access::refused(&toolsets, body.weather, body.notebook) {
+        return Err(AgentError(why.into()).into());
+    }
+    // the « Routines » tile was the bridge's routines, never Hermes' cron (tool_diet.rs keeps it off): always on now
+    toolsets.shift_remove(crate::tool_diet::CRON_TOOLSET);
     let skills = lax_map(&body.skills);
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty())
         && (!toolsets.is_empty()
@@ -2486,9 +2495,6 @@ pub async fn write_settings(
         )
     {
         return Err(AgentError("a project agent is shown to friends: these tools stay off".into()).into());
-    }
-    if let Some(on) = routines_on {
-        crate::routines::set_enabled(&config, &agent.name, on);
     }
     if !skills.is_empty() {
         if let Err(exc) = crate::own_skills::set_enabled(&profile_folder(&config, agent), &skills) {
@@ -2528,19 +2534,11 @@ pub async fn write_settings(
     if let Some(categories) = &body.health_categories {
         set_health_categories(&config, agent, categories, run).await?;
     }
-    if let Some(on) = body.weather {
-        if crate::weather::set_enabled(&config, &agent.name, on)? {
-            // Its tools' entry changes (`weather` listed or not): its Hermes fetches the list again.
-            if let Err(exc) = crate::agent_tools::register(&config, agent, run).await {
-                let error = tail(&exc.to_string(), 200);
-                tracing::warn!(target: "bipbridge::agents", agent = %agent.name, error = %error, "agent tools not registered");
-            }
-        }
-    }
-    if let Some(on) = body.notebook {
-        // the person's own choice from now on (an outside model's default no longer brings it back: agent_shared_memory.rs)
+    if body.notebook == Some(true) {
+        // back on, knowingly (an outside model's default turned it off, agent_shared_memory.rs): the person's own
+        // choice from now on. It is never turned off from here (`tool_access::refused`).
         crate::agent_shared_memory::person_set_notebook(&config, &agent.name);
-        if crate::notebook::set_enabled(&config, &agent.name, on)? {
+        if crate::notebook::set_enabled(&config, &agent.name, true)? {
             // Its tools' entry changes (the notebook tools listed or not) and its rule with them.
             if let Err(exc) = crate::agent_tools::register(&config, agent, run).await {
                 let error = tail(&exc.to_string(), 200);
@@ -2760,7 +2758,6 @@ pub async fn delete_agent(shared: &SharedConfig, agent: &AgentConfig, run: &Run)
     crate::calendar::forget(&config, &agent.name);
     crate::reminders::forget(&config, &agent.name);
     crate::contacts::forget(&config, &agent.name);
-    crate::weather::forget(&config, &agent.name);
     crate::guide::forget(&config, &agent.name);
     crate::family_agent::forget(&config, &agent.name);
     crate::project_agent::forget(&config, &agent.name);

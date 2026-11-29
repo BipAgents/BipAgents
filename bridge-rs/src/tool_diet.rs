@@ -1180,12 +1180,7 @@ mod tests {
             .expect("made");
         assert!(in_view(&config));
         assert!(written().contains(&entry[1..]), "the profile follows at once: {}", written());
-        // « Routines » off: not offered, so not in view either
-        crate::routines::set_enabled(&config, "vie", false);
-        assert!(!in_view(&config));
-        assert!(!written().contains("routine_schedule"), "{}", written());
-        crate::routines::set_enabled(&config, "vie", true);
-        assert!(in_view(&config) && written().contains(&entry[1..]));
+        // (« Routines » is always there since 1.2: tool_access.rs)
         // its last routine deleted: behind the search again
         assert!(crate::routines::delete(&config, &routine.id));
         assert!(!in_view(&config) && !written().contains("routine_schedule"), "{}", written());

@@ -1599,7 +1599,7 @@ mod tests {
         std::fs::write(folder.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
         let now = ids(&config);
         assert!(!now.contains(&"notebook".to_string()) && !now.contains(&"health".to_string()), "{now:?}");
-        assert!(now.contains(&"weather".to_string()), "the others stay askable: {now:?}");
+        assert!(now.contains(&"reminders".to_string()), "the others stay askable: {now:?}");
     }
 
     /// Review 23/11 (red): « Aussi pour… » on another agent's Carnet card never lists an agent on an outside model; a
@@ -1630,7 +1630,8 @@ mod tests {
         assert!(tool(&config, &agent(&config, "vie")).is_none(), "not listed at all: no token spent");
         let config = config_in(&dir, true);
         let ids: Vec<String> = askable(&config, &agent(&config, "vie")).into_iter().map(|i| i.id).collect();
-        assert!(ids.contains(&"reminders".to_string()) && ids.contains(&"weather".to_string()), "{ids:?}");
+        // (« le socle », 1.2: never asked for, always there)
+        assert!(ids.contains(&"reminders".to_string()) && !ids.contains(&"weather".to_string()), "{ids:?}");
         // set up by hand: its tools are changed where it runs
         let mut by_hand = agent(&config, "vie");
         by_hand.host_home = Some("/srv/hermes".into());
@@ -1644,11 +1645,13 @@ mod tests {
         let vie = agent(&config, "vie");
         let schema = tool(&config, &vie).unwrap();
         let ids = schema["inputSchema"]["properties"]["tool"]["enum"].as_array().unwrap().clone();
-        assert!(ids.contains(&json!("weather")));
+        // « le socle » is never asked for (1.2: always there, tool_access.rs)
+        assert!(!ids.contains(&json!("weather")) && !ids.contains(&json!("cronjob")), "{ids:?}");
+        assert!(ids.contains(&json!("health")));
         assert_eq!(schema["inputSchema"]["required"], json!(["tool", "why"]));
-        crate::weather::set_enabled(&config, "vie", true).unwrap();
+        crate::health::set_enabled(&config, "vie", true).unwrap();
         let ids = tool(&config, &vie).unwrap()["inputSchema"]["properties"]["tool"]["enum"].clone();
-        assert!(!ids.as_array().unwrap().contains(&json!("weather")), "on: not asked any more");
+        assert!(!ids.as_array().unwrap().contains(&json!("health")), "on: not asked any more");
         // the description cost: a few hundred tokens at most
         assert!(serde_json::to_string(&schema).unwrap().len() < 2400);
     }

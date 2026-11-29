@@ -232,35 +232,20 @@ async fn the_forecast_for_a_town_with_metres_cache_and_the_geocoders() {
 }
 
 #[tokio::test]
-async fn weather_is_listed_only_once_switched_on() {
+async fn weather_is_every_agents_tool() {
+    // « le socle » (1.2, Alex 28/11): every agent has the weather, no switch (red before: listed once switched on)
     let start = at("2026-10-22T10:00:00Z");
     let fakes = fakes(start).await;
     let dir = tempfile::tempdir().unwrap();
     let config = configured(dir.path(), &fakes, false);
     let app = TestApp::new(config.clone());
     let names = tool_names(&app).await;
-    assert!(names.contains(&"route".to_string()) && !names.contains(&"weather".to_string()), "{names:?}");
-    let off = rpc(&app, "tools/call", json!({"name": "weather", "arguments": {"place": "Lyon"}})).await;
-    assert!(common::refused(&off), "{off}");
-    assert_eq!(fakes.geocoder.count(), 0);
-
-    assert!(weather::set_enabled(&config, "wellness", true).unwrap());
-    assert!(!weather::set_enabled(&config, "wellness", true).unwrap());
-    // listed after the others (then a plan it proposes on its own, plans.rs, an offer to act, plans/offers.rs,
-    // « arrête de me proposer des choses », agent_proactive.rs, and ask_for_tool, a tool it has off asked on a card,
-    // last: tool_asks.rs)
-    let names = tool_names(&app).await;
-    let after = ["plan_propose", "offer_act", "proactive_off", "ask_for_tool"];
-    assert_eq!(names.iter().rfind(|n| !after.contains(&n.as_str())).unwrap(), "weather", "{names:?}");
-    use std::os::unix::fs::PermissionsExt;
-    let file = dir.path().join("data/weather/agents.json");
-    assert_eq!(std::fs::metadata(file).unwrap().permissions().mode() & 0o777, 0o600);
-    let wellness = config.agent(Some("wellness")).unwrap();
-    assert_ne!(agent_tools::version_of(&agent_tools::tools_for(&config, wellness)), agent_tools::tools_version());
+    assert!(names.contains(&"route".to_string()) && names.contains(&"weather".to_string()), "{names:?}");
+    assert!(!dir.path().join("data/weather/agents.json").exists(), "no switch kept");
     let on = rpc(&app, "tools/call", json!({"name": "weather", "arguments": {"place": "Lyon, France"}})).await;
     assert_eq!(on["isError"], false, "{on}");
-    weather::forget(&config, "wellness");
-    assert!(!weather::enabled(&config, "wellness"));
+    assert!(weather::enabled(&config, "wellness"));
+    assert!(!weather::enabled(&config, "nobody-here"));
 }
 
 #[tokio::test]

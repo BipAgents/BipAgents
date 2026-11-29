@@ -316,6 +316,13 @@ impl AppState {
         crate::held_approvals::start(self); // what turns nobody follows ask: kept as cards, never waited for
         self.spawn(crate::door_tls::announce_forever(self.clone())); // our door's certificate to linked households
         self.spawn(crate::rules_live::run_forever(self.clone())); // our side of « Entre tes agents » to them
+        // « le socle » (1.2): the 1.1 switches dropped, web search and memory back on in each profile, once
+        let base = self.config.clone();
+        self.spawn(async move {
+            if base.get().hermes.enabled() {
+                crate::tool_access::at_start(&base.get(), &crate::agents_admin::default_run()).await;
+            }
+        });
         // a household that can't be reached (a home) and one that can (a place): the calls kept for it, fetched by it
         self.spawn(crate::family_relay::serve_loopback(self.clone()));
         self.spawn(crate::family_relay::pull_forever(self.clone()));

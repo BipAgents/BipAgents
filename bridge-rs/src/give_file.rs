@@ -556,10 +556,6 @@ mod tests {
         let missing = call_with(&config, &agent, &args(json!({"path": "/envoi/routine-nuit.md"})), &[]).await;
         assert!(!missing.contains_key(crate::tool_answers::FINAL_MARK));
         assert!(text(&missing).contains("no file I can give") && text(&missing).contains("routine_schedule"), "{}", text(&missing));
-        // never a tool the agent lacks: « Routines » off, no routine_schedule named
-        crate::routines::set_enabled(&config, "wellness", false);
-        let off = text(&call_with(&config, &agent, &args(json!({"path": hidden[0]})), &[]).await);
-        assert!(!off.contains("routine_schedule") && off.contains("Don't call give_file for it again"), "{off}");
         // a file it may give still goes
         let given = call_with(&config, &agent, &args(json!({"path": "/envoi/devis.pdf"})), &[]).await;
         assert_eq!(given["isError"], false, "{}", text(&given));
