@@ -1,5 +1,5 @@
-/* BipAgents page kit, its store (pages.rs puts it inline right after kit.js in a page that may keep something: one
-   that uses Bip, localStorage or has fields): what the page keeps, kept by the bridge beside it (page_store.rs). */
+// BipAgents page kit, its store (pages.rs puts it inline right after kit.js in a page that may keep something: one
+// that uses Bip, localStorage or has fields): what the page keeps, kept by the bridge beside it (page_store.rs).
 (function () {
   "use strict";
   if (!window.Bip || window.Bip.store) return;
@@ -9,6 +9,7 @@
   var own = function (o, k) { return o != null && Object.prototype.hasOwnProperty.call(o, k); };
   var isObj = function (v) { return v !== null && typeof v === "object" && !Array.isArray(v); };
   var map = function () { return Object.create(null); };
+  var whole = function (n, cap) { return typeof n === "number" && isFinite(n) && Math.floor(n) === n && Math.abs(n) < cap; };
   function setProp(o, k, v) {
     if (k === "__proto__") Object.defineProperty(o, k, { value: v, writable: true, enumerable: true, configurable: true });
     else o[k] = v;
@@ -51,13 +52,13 @@
       [base, mine, theirs].forEach(function (list) {
         list.forEach(function (x) {
           used[keyOf(x)] = 1;
-          var v = x[f];
-          if (typeof v === "number" && isFinite(v) && Math.floor(v) === v && Math.abs(v) < 1e15 && v > maxNum) maxNum = v;
+          if (whole(x[f], 1e15) && x[f] > maxNum) maxNum = x[f];
         });
       });
       theirs.forEach(function (t) {
         var k = keyOf(t);
-        if (own(B, k) && !own(M, k)) return;   // the page took it away
+        // the page took it away
+        if (own(B, k) && !own(M, k)) return;
         out.push(own(B, k) && own(M, k) ? merge3(B[k], M[k], t) : t);
       });
       // the page's new ones (colliding new additions keep both with a fresh id; identical duplicates stay once)
@@ -66,8 +67,8 @@
         var k = keyOf(m);
         if (own(T, k)) {
           if (!own(B, k) && canon(m) !== canon(T[k])) {
-            var v = m[f], fresh;
-            if (typeof v === "number" && isFinite(v) && Math.floor(v) === v && Math.abs(v) < 1e15) {
+            var fresh;
+            if (whole(m[f], 1e15)) {
               var n = maxNum + 1;
               while (own(used, String(n))) n++;
               maxNum = n;
@@ -131,8 +132,7 @@
     if (Array.isArray(mine) && Array.isArray(theirs) && (base === undefined || Array.isArray(base))) {
       return mergeLists(Array.isArray(base) ? base : [], mine, theirs);
     }
-    var whole = function (n) { return typeof n === "number" && isFinite(n) && Math.floor(n) === n && Math.abs(n) < 1e9; };
-    if (whole(base) && whole(mine) && whole(theirs) && Math.abs(mine - base) <= 10 && Math.abs(theirs - base) <= 10) return theirs + (mine - base);
+    if (whole(base, 1e9) && whole(mine, 1e9) && whole(theirs, 1e9) && Math.abs(mine - base) <= 10 && Math.abs(theirs - base) <= 10) return theirs + (mine - base);
     return mine;
   }
 
@@ -158,12 +158,10 @@
     var pending = [];
     var listeners = [];
     var mode = "idle", canWrite = true, loaded = false, sending = false, asking = false, again = false, started = false;
-    var newest = -1;   // the latest rev a write of this page was answered with
-    var stale = 0;     // reads in a row that came back older than that (once: asked again; twice: a new store)
-    var gesture = false;   // the person touched the page (a trusted pointer or key event)
+    // latest rev from a write, consecutive older reads, trusted gesture, remote listeners
+    var newest = -1, stale = 0, gesture = false;
     var cache = null, note = null, noteTimer = null, retry = null, saidLocal = false, saidReadonly = false;
-    var refusals = [];
-    var remote = [];   // told of what others changed (localStorage's « storage » events, the fields)
+    var refusals = [], remote = [];
     var readyResolve;
     var ready = new Promise(function (resolve) { readyResolve = resolve; });
     var WORDS = {
@@ -190,6 +188,8 @@
       if (typeof TextEncoder === "function") return new TextEncoder().encode(text).length;
       return unescape(encodeURIComponent(text)).length;
     };
+    var jbytes = function (v) { return bytes(JSON.stringify(v)); };
+    var notify = function (cbs, run) { cbs.forEach(function (fn) { try { run(fn); } catch (e) { setTimeout(function () { throw e; }); } }); };
 
     function newId() {
       var out = "";
@@ -282,7 +282,8 @@
         var entry = keys[w.key];
         if (w.op === "set") { keys[w.key] = { value: valueOf(w, server.keys[w.key]), at: w.at / 1000, by: "" }; return; }
         if (w.op === "del") { delete keys[w.key]; return; }
-        if (entry && !entry.items) return;   // a value, not lines: the bridge will say no
+        // a value, not lines: the bridge will say no
+        if (entry && !entry.items) return;
         var items = entry ? entry.items.slice() : [];
         if (w.op === "add") {
           if (!items.some(function (i) { return i.id === w.id; })) items.push({ id: w.id, value: w.value, by: "", at: w.at / 1000 });
@@ -299,9 +300,7 @@
 
     function tell(keys, mine) {
       if (!loaded || !keys.length) return;
-      listeners.forEach(function (cb) {
-        try { cb({ keys: keys.slice(), mine: !!mine }); } catch (e) { setTimeout(function () { throw e; }); }
-      });
+      notify(listeners, function (cb) { cb({ keys: keys.slice(), mine: !!mine }); });
     }
 
     // After any change: what the page sees again, and who listens told which keys changed.
@@ -315,9 +314,7 @@
       for (var b in after) all[b] = 1;
       for (var k in all) if (!same(before[k], after[k])) keys.push(k);
       tell(keys, mine);
-      if (!mine && loaded && keys.length) {
-        remote.forEach(function (fn) { try { fn(keys, before, after, false); } catch (e) { setTimeout(function () { throw e; }); } });
-      }
+      if (!mine && loaded && keys.length) notify(remote, function (fn) { fn(keys, before, after, false); });
     }
 
     // The writes the store now lists (`acts`) or refused for good (`refused`: a friend's, after the owner's bridge
@@ -337,6 +334,13 @@
       else if (note && note.textContent === word("waiting")) say(null);
     }
 
+    function tooDeep(v, left) {
+      if (left <= 0) return true;
+      if (Array.isArray(v)) return v.some(function (x) { return tooDeep(x, left - 1); });
+      if (isObj(v)) return Object.keys(v).some(function (k) { return tooDeep(v[k], left - 1); });
+      return false;
+    }
+
     // A friend's writes still on their way when the page was closed: their app keeps them (the store's `pending`)
     // until the owner's bridge lists or refuses them; the page shows them again, « en attente » (second review).
     function adopt(waiting) {
@@ -345,7 +349,14 @@
         if ((server.acts || []).indexOf(p.a) >= 0) return;
         if (pending.some(function (w) { return w.a === p.a; })) return;
         var w = { op: p.op, key: p.key, a: p.a, at: Date.now(), sent: true };
-        if ("value" in p) w.value = p.value;
+        if ("value" in p) {
+          var v = p.value;
+          if (p.op === "set" && isObj(v) && v["bip.merge"] === 1 && "value" in v &&
+              Object.keys(v).every(function (k) { return k === "bip.merge" || k === "base" || k === "value"; })) {
+            w.value = v.value;
+            w.ls = { base: "base" in v ? v.base : undefined };
+          } else w.value = v;
+        }
         if (p.id) w.id = p.id;
         pending.push(w);
       });
@@ -387,11 +398,12 @@
       if (loaded) { settle(); return; }
       loaded = true;
       readyResolve(mode);
-      if (mode === "offline") say("unloaded");   // an empty sheet that is only not loaded yet: said, never silent
+      // an empty sheet that is only not loaded yet: said, never silent
+      if (mode === "offline") say("unloaded");
       settle();
       var keys = Object.keys(current());
-      listeners.forEach(function (cb) { try { cb({ keys: keys, mine: false, first: true }); } catch (e) { setTimeout(function () { throw e; }); } });
-      remote.forEach(function (fn) { try { fn(keys, {}, current(), true); } catch (e) { setTimeout(function () { throw e; }); } });
+      notify(listeners, function (cb) { cb({ keys: keys, mine: false, first: true }); });
+      notify(remote, function (fn) { fn(keys, {}, current(), true); });
     }
 
     function later() {
@@ -410,11 +422,14 @@
         var b = r.body;
         if (r.status === 200 && typeof b.rev === "number") {
           if (b.write === false) canWrite = false;
-          var reset = server.gen && b.gen && b.gen !== server.gen;   // a new store (the page made again, put back)
-          if (!reset && b.rev < newest && stale < 1) { stale++; again = true; }   // asked before this page's write was in
+          // a new store (the page made again, put back)
+          var reset = server.gen && b.gen && b.gen !== server.gen;
+          // asked before this page's write was in
+          if (!reset && b.rev < newest && stale < 1) { stale++; again = true; }
           else if (!b.same && b.keys) {
             stale = 0;
-            if (reset || b.rev < newest) newest = b.rev;   // older for good: the store started again, taken as it is
+            // older for good: the store started again, taken as it is
+            if (reset || b.rev < newest) newest = b.rev;
             changed(function () {
               server = { rev: b.rev, keys: b.keys, acts: b.acts || [], gen: b.gen || "", refused: b.refused || [] };
               adopt(b.pending);
@@ -425,7 +440,8 @@
           first();
           pump();
         } else if (r.status === 404) {
-          mode = "local";   // no store for this page here (the app's snapshot, a page it can't name)
+          // no store for this page here (the app's snapshot, a page it can't name)
+          mode = "local";
           first();
         } else {
           if (!loaded) { mode = "offline"; first(); }
@@ -443,20 +459,25 @@
       var w = null;
       for (var i = 0; i < pending.length; i++) if (!pending[i].sent && !pending[i].stay) { w = pending[i]; break; }
       if (!w) return;
-      var op = { op: w.op, key: w.key, a: w.a };
+      var op = { op: w.op, key: w.key, a: w.a }, merged = null, wrapped = false;
       if (w.ls && w.op === "set") {
         // the page's whole value and what it started from: the bridge merges it with what it has then (others may
-        // have written meanwhile; page_store.rs `merge3`), else (too big together) merged here
-        var have = server.keys[w.key], merged = valueOf(w, have);
+        // have written meanwhile; page_store.rs `merge3`), else (too big or too deep together) merged here
+        var have = server.keys[w.key];
+        merged = valueOf(w, have);
         if (have && !have.items && canon(have.value) === canon(merged)) {
-          changed(function () { pending.splice(pending.indexOf(w), 1); }, true);   // the bridge has it already
+          // the bridge has it already
+          changed(function () { pending.splice(pending.indexOf(w), 1); }, true);
           if (w.done) w.done(true);
           setTimeout(pump);
           return;
         }
         var together = { "bip.merge": 1, value: w.value };
         if (w.ls.base !== undefined) together.base = w.ls.base;
-        op.value = bytes(JSON.stringify(together)) <= VALUE_MAX ? together : merged;
+        if (!w.plain && jbytes(together) <= VALUE_MAX && !tooDeep(together, 16)) {
+          op.value = together;
+          wrapped = true;
+        } else op.value = merged;
       } else if ("value" in w) op.value = w.value;
       if (w.id) op.id = w.id;
       sending = true;
@@ -469,7 +490,7 @@
           changed(function () {
             if (b.entry === null) delete server.keys[b.key]; else server.keys[b.key] = b.entry;
             if (b.rev === server.rev + 1 && (!b.gen || !server.gen || b.gen === server.gen)) { server.rev = b.rev; if (b.gen) server.gen = b.gen; }
-            else setTimeout(poll);   // others wrote meantime, or a new store: all of it again (the rev kept, so it all comes)
+            else setTimeout(poll);
             newest = Math.max(newest, b.rev);
             if (b.acts) server.acts = b.acts;
             if (pending.indexOf(w) >= 0 && server.acts.indexOf(w.a) < 0) pending.splice(pending.indexOf(w), 1);
@@ -478,7 +499,8 @@
           if (w.done) w.done(true);
           setMode(unsent() ? "offline" : "saved");
         } else if (r.status === 202) {
-          w.sent = true;   // a friend's: on its way, back with the page's next version
+          // a friend's: on its way, back with the page's next version
+          w.sent = true;
           if (w.done) w.done(true);
           setMode(unsent() ? "offline" : "saved");
         } else if (r.status === 429 || r.status >= 500 || r.status === 0) {
@@ -490,6 +512,9 @@
           setMode("readonly");
           settle();
           if (!saidReadonly) refuse("read_only");
+        } else if (wrapped && b.code === "too_big" && jbytes(merged) < jbytes(op.value)) {
+          // friend 1 KB sealed cap may reject bip.merge while plain merged fits: retry once unwrapped
+          w.plain = true;
         } else {
           var code = String(b.code || "refused");
           // what the page keeps by itself stays in the page (it goes on with it); a Bip.store write leaves
@@ -559,12 +584,20 @@
         if (bytes(text) > VALUE_MAX) code = "too_big";
       }
       if (!code && !canWrite) {
-        if (!mineKept) { refuse("read_only"); return Promise.resolve(false); }
+        if (!mineKept) { if (touched()) refuse("read_only"); return Promise.resolve(false); }
         code = "read_only";
       }
       var all = current();
       if (!code && (w.op === "set" || w.op === "add") && !own(all, w.key) && Object.keys(all).length >= KEYS_MAX) code = "too_many_keys";
-      if (!code && "value" in w && bytes(JSON.stringify(all)) + bytes(JSON.stringify(w.value)) > STORE_MAX) code = "store_full";
+      if (!code && "value" in w) {
+        var prev = 0;
+        if (w.op === "set" && own(all, w.key)) prev = jbytes(all[w.key]);
+        else if (w.op === "edit" && all[w.key] && all[w.key].items) {
+          var old = all[w.key].items.filter(function (i) { return i.id === w.id; })[0];
+          if (old) prev = jbytes(old.value);
+        }
+        if (jbytes(all) - prev + jbytes(w.value) > STORE_MAX) code = "store_full";
+      }
       if (code && !mineKept) { refuse(code); return Promise.resolve(false); }
       w.a = newId();
       w.at = Date.now();
@@ -591,7 +624,8 @@
       });
       if (!kept) { refuse("too_many"); w.done(false); return done; }
       if (code) {
-        if (code !== "read_only" || !saidReadonly) refuse(code);
+        if (code === "read_only") { if (!saidReadonly && touched()) refuse(code); }
+        else refuse(code);
         w.done(false);
         return done;
       }
@@ -635,7 +669,7 @@
       try {
         var v = JSON.parse(text);
         if (typeof v !== "string" && JSON.stringify(v) === text) return v;
-      } catch (e) { /* text */ }
+      } catch (e) {}
       return text;
     }
     function decode(v) { return v === undefined ? null : typeof v === "string" ? v : JSON.stringify(v); }
@@ -643,7 +677,8 @@
       if (!e) return undefined;
       return e.items ? e.items.map(function (i) { return i.value; }) : lsInner(e.value, name, key);
     }
-    var known = map();   // per key, what the page last read or wrote (what its next write is merged from)
+    // per key, what the page last read or wrote (what its next write is merged from)
+    var known = map();
     function lsValue(key, name) { return inner(current()[key], name, key); }
     function lsNames() {
       var all = current(), out = [];
@@ -722,7 +757,7 @@
     function install(name, area) {
       try {
         Object.defineProperty(window, name, { configurable: true, enumerable: true, get: function () { return area; }, set: function () {} });
-      } catch (e) { /* a browser that keeps its own: the page uses it */ }
+      } catch (e) {}
     }
     install("localStorage", localArea);
     install("sessionStorage", sessionArea);
@@ -740,7 +775,7 @@
         try {
           Object.defineProperties(ev, { key: { value: name }, oldValue: { value: oldValue }, newValue: { value: newValue },
                                         storageArea: { value: localArea }, url: { value: String((window.location || {}).href || "") } });
-        } catch (e) { /* an event that won't take them: its type alone */ }
+        } catch (e) {}
         window.dispatchEvent(ev);
       });
     });
@@ -780,7 +815,7 @@
       get ready() { start(); return ready; },
       get state() { return mode; },
       get canWrite() { return canWrite; },
-      /** The codes of the writes this page could not keep (a limit, read only): the bridge's check reads them. */
+      // The codes of the writes this page could not keep (a limit, read only): the bridge's check reads them.
       get refusals() { return refusals.slice(); },
     };
     // the merge itself (the kit's tests check it against the bridge's: tests_kit/merge-vectors.json)
@@ -813,10 +848,12 @@
     var list = [], byId = map(), byKey = map(), later = [], places = 0, opened = false, timers = map();
 
     // what the page's script makes is its own (never kept here)
+    function qsa(node) { return node && node.querySelectorAll ? [].slice.call(node.querySelectorAll(FIELD)) : []; }
+    function markNew(where, before) { qsa(where).forEach(function (f) { if (before.indexOf(f) < 0) made.add(f); }); }
     function markIn(node) {
       if (!node || !node.nodeType) return;
       if (node.nodeType === 1) made.add(node);
-      if (node.querySelectorAll) [].forEach.call(node.querySelectorAll(FIELD), function (f) { made.add(f); });
+      qsa(node).forEach(function (f) { made.add(f); });
     }
     function wrap(proto, name, then) {
       var d = proto && Object.getOwnPropertyDescriptor(proto, name);
@@ -824,7 +861,7 @@
       var orig = d.value;
       Object.defineProperty(proto, name, { configurable: true, writable: true, enumerable: d.enumerable, value: function () {
         var out = orig.apply(this, arguments);
-        try { then.call(this, out); } catch (e) { /* never in the page's way */ }
+        try { then.call(this, out); } catch (e) {}
         return out;
       } });
     }
@@ -834,12 +871,8 @@
       if (!d || typeof d.value !== "function") return;
       var orig = d.value;
       Object.defineProperty(proto, name, { configurable: true, writable: true, enumerable: d.enumerable, value: function (where) {
-        var place = scope.call(this, where);
-        var before = place && place.querySelectorAll ? [].slice.call(place.querySelectorAll(FIELD)) : [];
-        var out = orig.apply(this, arguments);
-        try {
-          if (place && place.querySelectorAll) [].forEach.call(place.querySelectorAll(FIELD), function (f) { if (before.indexOf(f) < 0) made.add(f); });
-        } catch (e) { /* never in the page's way */ }
+        var place = scope.call(this, where), before = qsa(place), out = orig.apply(this, arguments);
+        try { markNew(place, before); } catch (e) {}
         return out;
       } });
     }
@@ -847,13 +880,9 @@
       var d = proto && Object.getOwnPropertyDescriptor(proto, name);
       if (!d || typeof d.set !== "function") return;
       Object.defineProperty(proto, name, { configurable: true, enumerable: d.enumerable, get: d.get, set: function (v) {
-        var where = scope(this);
-        var before = where && where.querySelectorAll ? [].slice.call(where.querySelectorAll(FIELD)) : [];
+        var where = scope(this), before = qsa(where);
         d.set.call(this, v);
-        try {
-          if (where && where.querySelectorAll) [].forEach.call(where.querySelectorAll(FIELD), function (f) { if (before.indexOf(f) < 0) made.add(f); });
-          if (this.content) markIn(this.content);
-        } catch (e) { /* never in the page's way */ }
+        try { markNew(where, before); if (this.content) markIn(this.content); } catch (e) {}
       } });
     }
     var E = Element.prototype;
@@ -869,18 +898,23 @@
     wrapAdd(E, "insertAdjacentHTML", function (where) { return /^(beforebegin|afterend)$/i.test(String(where)) ? this.parentNode : this; });
     wrap(E, "setHTMLUnsafe", function () { markIn(this); });
 
-    function typeOf(el) { return String(el.getAttribute("type") || el.type || "").toLowerCase(); }
+    var SENSITIVE = /(?:^|[^a-z0-9])(?:pass|mdp|pin|otp)(?:[^a-z0-9]|$)|password|mot\s*de\s*passe|one-time-code|cc-|cvv|cvc|iban|secret|token/i;
+    function sensitive(el) {
+      var parts = [el.getAttribute("autocomplete"), el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label")];
+      if (el.labels && el.labels[0]) parts.push(el.labels[0].textContent);
+      return SENSITIVE.test(parts.filter(Boolean).join(" "));
+    }
+    function typeOf(el) { return String(el.type || el.getAttribute("type") || "").toLowerCase(); }
     function kindOf(el) {
       var tag = el.tagName;
       if (tag === "INPUT") {
         var t = typeOf(el);
-        if (/^(password|hidden|file|submit|button|reset|image)$/.test(t)) return null;
-        if (/password|cc-|one-time-code/i.test(el.getAttribute("autocomplete") || "")) return null;
+        if (/^(password|hidden|file|submit|button|reset|image)$/.test(t) || sensitive(el)) return null;
         return t === "checkbox" || t === "radio" ? t : "text";
       }
       if (tag === "SELECT") return el.multiple ? "many" : "select";
-      if (tag === "TEXTAREA") return /password|cc-|one-time-code/i.test(el.getAttribute("autocomplete") || "") ? null : "text";
-      return el.isContentEditable ? "editable" : null;
+      if (tag === "TEXTAREA") return sensitive(el) ? null : "text";
+      return el.isContentEditable && !sensitive(el) ? "editable" : null;
     }
     function labelOf(el) {
       var text = el.getAttribute("placeholder") || el.getAttribute("aria-label") || "";
@@ -936,15 +970,17 @@
     // a box, a choice, a list (values the page's own HTML fixes): the page hears the change
     function told(f) {
       if (f.kind === "text" || f.kind === "editable") return;
+      var target = f.kind === "radio" ? (radios(f.name).filter(function (r) { return r.checked; })[0] || f.el) : f.el;
       ["input", "change"].forEach(function (type) {
         var ev;
         try { ev = new Event(type, { bubbles: true }); } catch (e) { ev = doc.createEvent("Event"); ev.initEvent(type, true, false); }
-        f.el.dispatchEvent(ev);
+        target.dispatchEvent(ev);
       });
     }
     function storedOf(f, e) { return e && !e.items && isObj(e.value) && e.value.f === f.id ? { v: e.value.v } : null; }
     // what was kept, put back while the field is still as the page's HTML wrote it
     function restore(f, tell) {
+      if (!kindOf(f.el) || (f.kind !== "radio" && (f.el.disabled || f.el.readOnly))) return;
       var got = storedOf(f, kit.entry(f.key));
       if (got) {
         var now = read(f);
@@ -1008,6 +1044,7 @@
     function save(f) {
       clearTimeout(timers[f.id]);
       timers[f.id] = null;
+      if (!kindOf(f.el) || (f.kind !== "radio" && (f.el.disabled || f.el.readOnly))) return;
       var v = read(f);
       if (typeof v === "string" && v.length > TEXT_MAX) return;
       if (canon(v) === canon(f.last)) return;
@@ -1048,7 +1085,8 @@
         if (!f) return;
         if (firstLoad) { restore(f, opened); return; }
         if (doc.activeElement === f.el || (f.kind === "editable" && f.el.contains(doc.activeElement))) return;
-        if (timers[f.id] || canon(read(f)) !== canon(f.last)) return;   // changed here, not kept yet
+        // changed here, not kept yet
+        if (timers[f.id] || canon(read(f)) !== canon(f.last)) return;
         var got = storedOf(f, after[k]);
         var v = got ? got.v : after[k] ? undefined : plain(f);
         if (v === undefined || canon(v) === canon(read(f))) return;
