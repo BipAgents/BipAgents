@@ -95,7 +95,9 @@ class Chrome:
         deadline = time.time() + 30
         while True:
             try:
-                httpx.get(f"http://127.0.0.1:{self.port}/json/version", timeout=2).raise_for_status()
+                ver = httpx.get(f"http://127.0.0.1:{self.port}/json/version", timeout=2)
+                ver.raise_for_status()
+                self.browser_ws = ver.json()["webSocketDebuggerUrl"]
                 break
             except (httpx.HTTPError, ValueError):
                 if time.time() > deadline:
@@ -103,8 +105,16 @@ class Chrome:
                 time.sleep(0.2)
 
     def tab(self, door: Door) -> "Tab":
-        target = httpx.put(f"http://127.0.0.1:{self.port}/json/new?about:blank", timeout=10).json()
-        return Tab(target["webSocketDebuggerUrl"], door)
+        # Open each tab in its own Chromium window so two simulated people stay visible simultaneously
+        # (document.visibilityState === "visible", so store.js's 5 s poll runs in both windows).
+        with connect(self.browser_ws, open_timeout=20) as ws:
+            ws.send(json.dumps({"id": 1, "method": "Target.createTarget", "params": {"url": "about:blank", "newWindow": True}}))
+            while True:
+                msg = json.loads(ws.recv())
+                if msg.get("id") == 1:
+                    target_id = msg["result"]["targetId"]
+                    break
+        return Tab(f"ws://127.0.0.1:{self.port}/devtools/page/{target_id}", door)
 
     def close(self) -> None:
         self.proc.terminate()
@@ -198,6 +208,9 @@ class Tab:
                 pass
 
     # -- what a person does --------------------------------------------------------------------------------------
+    def focus(self) -> None:
+        self.send("Page.bringToFront")
+
     def open(self, wait: float = 1.2) -> None:
         """The page opened (again): its HTML asked of the bridge now, its scripts run."""
         with self.cv:
