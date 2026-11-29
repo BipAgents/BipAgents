@@ -638,7 +638,9 @@ impl<'a> Login<'a> {
         take
     }
 
-    /// Whether `to` may be asked after `from`: a redirect (`named` false), or an address `from`'s answer names.
+    /// Whether `to` may be asked after `from`: a redirect (`named` false), or an address `from`'s answer names. Another
+    /// host named only by a server logged in to (review 2 of bridge-money-sec-1-2, 29/11, m10-b: one named by a server
+    /// that never had the login went through as a redirect, and got the login when it asked, no server having it yet).
     fn goes(&mut self, from: &url::Url, to: &url::Url, named: bool) -> Result<(), String> {
         if !allowed_url(to.as_str()) {
             return Err(format!("{to}: not an https address"));
@@ -650,7 +652,10 @@ impl<'a> Login<'a> {
         if private(to) && !private(from) {
             return Err(format!("the server sends to {host}, this machine or a private network: not followed"));
         }
-        if named && self.sent_to(from) {
+        if named {
+            if !self.sent_to(from) {
+                return Err(format!("a server not logged in names another host ({host}): not followed"));
+            }
             // its principal or its calendars' home, named by a server logged in to: the login goes there if it asks
             self.named.push(to.origin());
             return Ok(());
@@ -1767,6 +1772,8 @@ SUMMARY:Dentiste\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         // a discovery: the site sends to its provider (no server has the login yet), never into this machine
         let site = u("https://exemple.org/.well-known/caldav");
         let mut look = Login::on_ask("alex@exemple.org", "app-pass");
+        // (m10-b) another host the site's answer names: not followed, the site never had the login
+        assert!(look.goes(&site, &u("https://caldav.provider.example/p/"), true).is_err() && look.named.is_empty());
         assert!(look.goes(&site, &u("https://caldav.provider.example/dav/"), false).is_ok());
         assert!(look.goes(&site, &u("https://192.168.1.1/dav/"), false).is_err());
         assert!(look.goes(&site, &u("http://localhost:8642/"), false).is_err());
@@ -1834,5 +1841,18 @@ SUMMARY:Dentiste\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let at = Login::at("https://dav.example/cal/", "alex@exemple.org", "app-pass");
         let mut at = at.wanting("https://o.example/");
         assert!(!at.needed(&u("https://o.example/")), "outside a discovery, nobody gets it");
+    }
+
+    /// RED (review 2, m10): « a server not logged in naming another host gives it nothing » (the iCloud test's doc):
+    /// a server answering without asking for the login, its principal named on another host, still leads the login
+    /// there when that host asks (no server had it yet: `goes` lets a named address through as a redirect).
+    #[tokio::test]
+    async fn review2_red_a_server_not_logged_in_never_names_where_the_login_goes() {
+        let (b, seen_b) = raw_server(|request| if with_login(request) { principal_at("/p/") } else { asks_login() }).await;
+        let (a, seen_a) = raw_server(move |_| principal_at(&format!("http://localhost:{b}/p/"))).await;
+        let start = format!("http://127.0.0.1:{a}/");
+        let found = discover("alex@exemple.org", "imap.exemple.org", "app-pass", Some(&start)).await;
+        eprintln!("REVIEW2 named: {found:?}; a got {} request(s)", seen_a.lock().unwrap().len());
+        assert!(!any_login(&seen_b), "the login went where a server not logged in named: {:?}", seen_b.lock().unwrap());
     }
 }
