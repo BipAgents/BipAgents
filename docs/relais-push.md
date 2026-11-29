@@ -10,8 +10,8 @@ Apple and Google (the ntfy.sh model for self-hosted ntfy servers).
 registers its device token and gets back a *relay token* (the device token sealed with a key only the relay holds);
 its bridge sends that relay token with each notification. No message text goes through in clear: the agent's name and
 the start of its message are sealed for the phone's own key (only the phone opens them), and the relay keeps only a
-neutral line (« New message », « Approval needed »…, `contracts/notifications/loc-keys.json`) and short ids (the
-agent's id among them).
+neutral line (« New message », « Approval needed »…, `contracts/notifications/loc-keys.json`) and the short ids bridges
+send (the agent's id among them; never a text, nor the guichet's own marks, which the relay sets itself).
 
 Every install sends through the relay: `[push] service_url = "https://push.bipagents.com"`, set by the installer and,
 on older installs, by the 2026-11-12 update. With it, the bridge no longer sends to Apple itself, even with an `[apns]`
