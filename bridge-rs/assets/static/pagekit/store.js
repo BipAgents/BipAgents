@@ -842,220 +842,204 @@
   delete store._kit;
   (function fields() {
     if (!doc.querySelectorAll || typeof MutationObserver !== "function" || typeof WeakSet !== "function" || !window.Element) return;
-    var FIELD = "input,textarea,select,[contenteditable]";
-    var MAX = 60, TEXT_MAX = 8000;
+    var FIELD = "input,textarea,select,[contenteditable]", MAX = 60, TEXT_MAX = 8000;
+    var def = Object.defineProperty, gopd = Object.getOwnPropertyDescriptor;
+    var arr = a => [].slice.call(a), on = (t, fn) => doc.addEventListener(t, fn, true);
     var made = new WeakSet(), looked = new WeakSet();
     var list = [], byId = map(), byKey = map(), later = [], places = 0, opened = false, timers = map();
 
     // what the page's script makes is its own (never kept here)
-    function qsa(node) { return node && node.querySelectorAll ? [].slice.call(node.querySelectorAll(FIELD)) : []; }
-    function markNew(where, before) { qsa(where).forEach(function (f) { if (before.indexOf(f) < 0) made.add(f); }); }
-    function markIn(node) {
-      if (!node || !node.nodeType) return;
-      if (node.nodeType === 1) made.add(node);
-      qsa(node).forEach(function (f) { made.add(f); });
-    }
-    function wrap(proto, name, then) {
-      var d = proto && Object.getOwnPropertyDescriptor(proto, name);
-      if (!d || typeof d.value !== "function") return;
-      var orig = d.value;
-      Object.defineProperty(proto, name, { configurable: true, writable: true, enumerable: d.enumerable, value: function () {
-        var out = orig.apply(this, arguments);
-        try { then.call(this, out); } catch (e) {}
-        return out;
-      } });
-    }
+    var qsa = n => n && n.querySelectorAll ? arr(n.querySelectorAll(FIELD)) : [];
+    var markNew = (where, before) => qsa(where).forEach(f => { if (before.indexOf(f) < 0) made.add(f); });
+    var markIn = n => {
+      if (!n || !n.nodeType) return;
+      if (n.nodeType === 1) made.add(n);
+      qsa(n).forEach(f => made.add(f));
+    };
+    var wrapFn = (p, n, mk) => {
+      var d = p && gopd(p, n), orig = d && d.value;
+      if (typeof orig === "function") def(p, n, { configurable: true, writable: true, enumerable: d.enumerable, value: mk(orig) });
+    };
+    var wrap = (p, n, then) => wrapFn(p, n, orig => function () {
+      var out = orig.apply(this, arguments);
+      try { then.call(this, out, arguments); } catch (e) {}
+      return out;
+    });
     // a call that adds HTML beside or inside an element: the fields it made, those its place didn't have before
-    function wrapAdd(proto, name, scope) {
-      var d = proto && Object.getOwnPropertyDescriptor(proto, name);
-      if (!d || typeof d.value !== "function") return;
-      var orig = d.value;
-      Object.defineProperty(proto, name, { configurable: true, writable: true, enumerable: d.enumerable, value: function (where) {
-        var place = scope.call(this, where), before = qsa(place), out = orig.apply(this, arguments);
-        try { markNew(place, before); } catch (e) {}
-        return out;
-      } });
-    }
-    function wrapSet(proto, name, scope) {
-      var d = proto && Object.getOwnPropertyDescriptor(proto, name);
+    var wrapAdd = (p, n, scope) => wrapFn(p, n, orig => function (w) {
+      var pl = scope.call(this, w), b = qsa(pl), out = orig.apply(this, arguments);
+      try { markNew(pl, b); } catch (e) {}
+      return out;
+    });
+    var wrapSet = (p, n, scope) => {
+      var d = p && gopd(p, n);
       if (!d || typeof d.set !== "function") return;
-      Object.defineProperty(proto, name, { configurable: true, enumerable: d.enumerable, get: d.get, set: function (v) {
-        var where = scope(this), before = qsa(where);
+      def(p, n, { configurable: true, enumerable: d.enumerable, get: d.get, set: function (v) {
+        var w = scope(this), b = qsa(w);
         d.set.call(this, v);
-        try { markNew(where, before); if (this.content) markIn(this.content); } catch (e) {}
+        try { markNew(w, b); if (this.content) markIn(this.content); } catch (e) {}
       } });
-    }
-    var E = Element.prototype;
-    var D = window.Document && Document.prototype, N = window.Node && Node.prototype;
-    wrap(D, "createElement", function (el) { made.add(el); });
-    wrap(D, "createElementNS", function (el) { made.add(el); });
-    wrap(D, "importNode", markIn);
+    };
+    var E = Element.prototype, D = window.Document && Document.prototype, N = window.Node && Node.prototype;
+    ["createElement", "createElementNS", "importNode"].forEach(n => wrap(D, n, markIn));
+    wrap(window.Document, "parseHTMLUnsafe", markIn);
+    ["write", "writeln"].forEach(n => wrapAdd(D, n, () => root));
     wrap(N, "cloneNode", markIn);
     wrap(window.Range && Range.prototype, "createContextualFragment", markIn);
     wrap(window.DOMParser && DOMParser.prototype, "parseFromString", markIn);
-    wrapSet(E, "innerHTML", function (el) { return el; });
-    wrapSet(E, "outerHTML", function (el) { return el.parentNode; });
-    wrapAdd(E, "insertAdjacentHTML", function (where) { return /^(beforebegin|afterend)$/i.test(String(where)) ? this.parentNode : this; });
+    wrapSet(E, "innerHTML", el => el);
+    wrapSet(E, "outerHTML", el => el.parentNode);
+    wrapAdd(E, "insertAdjacentHTML", function (w) { return /^(beforebegin|afterend)$/i.test(String(w)) ? this.parentNode : this; });
     wrap(E, "setHTMLUnsafe", function () { markIn(this); });
+    // Any input whose type is mutated by script is treated as script-managed (never persisted or restored as text).
+    var I = window.HTMLInputElement && HTMLInputElement.prototype, td = I && gopd(I, "type");
+    if (td && td.set) def(I, "type", { configurable: true, enumerable: td.enumerable, get: td.get, set: function (v) { made.add(this); td.set.call(this, v); } });
+    var typeAttr = i => function (o, a) { var k = a[i]; if (/^type$/i.test(k && k.name !== undefined ? k.name : k)) made.add(this); };
+    ["setAttribute", "removeAttribute", "setAttributeNode", "removeAttributeNode", "setAttributeNodeNS"].forEach(n => wrap(E, n, typeAttr(0)));
+    wrap(E, "setAttributeNS", typeAttr(1));
 
-    var SENSITIVE = /(?:^|[^a-z0-9])(?:pass|mdp|pin|otp)(?:[^a-z0-9]|$)|password|mot\s*de\s*passe|one-time-code|cc-|cvv|cvc|iban|secret|token/i;
-    function sensitive(el) {
-      var parts = [el.getAttribute("autocomplete"), el.name, el.id, el.getAttribute("placeholder"), el.getAttribute("aria-label")];
-      if (el.labels && el.labels[0]) parts.push(el.labels[0].textContent);
-      return SENSITIVE.test(parts.filter(Boolean).join(" "));
-    }
-    function typeOf(el) { return String(el.type || el.getAttribute("type") || "").toLowerCase(); }
-    function kindOf(el) {
+    var SENSITIVE = /(?:^|[^\p{L}])(?:(?:pass|mdp|pin|otp|iban|cvv|cvc|secret|token)(?:[^\p{L}]|$)|cc-)|password|mot[\s_-]*de[\s_-]*passe|one-time-code/iu;
+    var NUM = /^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i;
+    var ga = (el, k) => el.getAttribute(k);
+    var sensitive = el => {
+      var p = [ga(el, "autocomplete"), el.name, el.id, ga(el, "placeholder"), ga(el, "aria-label")];
+      if (el.labels && el.labels[0]) p.push(el.labels[0].textContent);
+      return SENSITIVE.test(p.filter(Boolean).join(" ").replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2").replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, "$1 $2"));
+    };
+    var typeOf = el => String(el.type || ga(el, "type") || "").toLowerCase();
+    var kindOf = el => {
       var tag = el.tagName;
       if (tag === "INPUT") {
         var t = typeOf(el);
         if (/^(password|hidden|file|submit|button|reset|image)$/.test(t) || sensitive(el)) return null;
-        return t === "checkbox" || t === "radio" ? t : "text";
+        return t === "checkbox" || t === "radio" || t === "range" ? t : "text";
       }
       if (tag === "SELECT") return el.multiple ? "many" : "select";
       if (tag === "TEXTAREA") return sensitive(el) ? null : "text";
       return el.isContentEditable && !sensitive(el) ? "editable" : null;
-    }
-    function labelOf(el) {
-      var text = el.getAttribute("placeholder") || el.getAttribute("aria-label") || "";
-      if (!text && el.labels && el.labels[0]) text = el.labels[0].textContent;
-      if (!text && el.parentElement) text = el.parentElement.textContent;
-      return String(text || "").replace(/\s+/g, " ").trim().slice(0, 60);
-    }
-    function radios(name) {
-      return [].filter.call(doc.querySelectorAll("input[type=radio]"), function (r) { return r.name === name && !made.has(r); });
-    }
-    function read(f) {
-      var el = f.el, on;
-      switch (f.kind) {
-        case "checkbox": return el.checked;
-        case "radio": on = radios(f.name).filter(function (r) { return r.checked; })[0]; return on ? on.value : null;
-        case "many": return [].filter.call(el.options, function (o) { return o.selected; }).map(function (o) { return o.value; });
-        case "editable": return String(el.innerText !== undefined ? el.innerText : el.textContent);
-        default: return String(el.value);
-      }
-    }
-    function plain(f) {
-      var el = f.el, on;
-      switch (f.kind) {
-        case "checkbox": return el.defaultChecked;
-        case "radio": on = radios(f.name).filter(function (r) { return r.defaultChecked; })[0]; return on ? on.value : null;
-        case "many": return [].filter.call(el.options, function (o) { return o.defaultSelected; }).map(function (o) { return o.value; });
-        case "select":
-          on = [].filter.call(el.options, function (o) { return o.defaultSelected; })[0] || el.options[0];
-          return on ? on.value : "";
-        case "editable": return f.initial;
-        default: return String(el.defaultValue);
-      }
-    }
-    function put(f, v) {
-      var el = f.el;
-      switch (f.kind) {
-        case "checkbox": el.checked = v === true; break;
-        case "radio": radios(f.name).forEach(function (r) { r.checked = r.value === v; }); break;
-        case "many": if (Array.isArray(v)) [].forEach.call(el.options, function (o) { o.selected = v.indexOf(o.value) >= 0; }); break;
-        case "select": if ([].some.call(el.options, function (o) { return o.value === v; })) el.value = v; break;
-        case "editable":
-          if (typeof v !== "string") break;
-          while (el.firstChild) el.removeChild(el.firstChild);
-          v.split("\n").forEach(function (line, i) {
-            if (i) el.appendChild(doc.createElement("br"));
-            el.appendChild(doc.createTextNode(line));
-          });
-          break;
-        default: if (typeof v === "string") el.value = v;
-      }
-    }
-    var canon = function (v) { return JSON.stringify(v === undefined ? null : v); };
+    };
+    var ok = f => !made.has(f.el) && kindOf(f.el) === f.kind && (f.kind === "radio" || (!f.el.disabled && !f.el.readOnly));
+    var labelOf = el => {
+      var t = ga(el, "placeholder") || ga(el, "aria-label") || "";
+      if (!t && el.labels && el.labels[0]) t = el.labels[0].textContent;
+      if (!t && el.parentElement) t = el.parentElement.textContent;
+      return String(t || "").replace(/\s+/g, " ").trim().slice(0, 60);
+    };
+    var radios = name => arr(doc.querySelectorAll("input[type=radio]")).filter(r => r.name === name && !made.has(r));
+    var read = (f, defVal) => {
+      var el = f.el, k = f.kind, c = defVal ? "defaultChecked" : "checked", s = defVal ? "defaultSelected" : "selected", hit;
+      if (k === "checkbox") return el[c];
+      if (k === "radio") { hit = radios(f.name).filter(r => r[c])[0]; return hit ? hit.value : null; }
+      if (k === "many") return arr(el.options).filter(o => o[s]).map(o => o.value);
+      if (k === "select" && defVal) { hit = arr(el.options).filter(o => o[s])[0] || el.options[0]; return hit ? hit.value : ""; }
+      if (k === "editable") return defVal ? f.initial : String(el.innerText !== undefined ? el.innerText : el.textContent);
+      if (k === "range") return defVal ? (el.defaultValue !== "" ? String(el.defaultValue) : f.initial) : (NUM.test(el.value) ? String(el.value) : "");
+      return String(defVal ? el.defaultValue : el.value);
+    };
+    var plain = f => read(f, true);
+    var put = (f, v) => {
+      var el = f.el, k = f.kind;
+      if (k === "checkbox") el.checked = v === true;
+      else if (k === "radio") radios(f.name).forEach(r => { r.checked = r.value === v; });
+      else if (k === "many") { if (Array.isArray(v)) arr(el.options).forEach(o => { o.selected = v.indexOf(o.value) >= 0; }); }
+      else if (k === "select") { if (arr(el.options).some(o => o.value === v)) el.value = v; }
+      else if (k === "range") { if (typeof v === "string" && NUM.test(v)) el.value = v; }
+      else if (k === "editable") {
+        if (typeof v !== "string") return;
+        while (el.firstChild) el.removeChild(el.firstChild);
+        v.split("\n").forEach((line, i) => {
+          if (i) el.appendChild(doc.createElement("br"));
+          el.appendChild(doc.createTextNode(line));
+        });
+      } else if (typeof v === "string") el.value = v;
+    };
+    var canon = v => JSON.stringify(v === undefined ? null : v);
     // a box, a choice, a list (values the page's own HTML fixes): the page hears the change
-    function told(f) {
+    var told = f => {
       if (f.kind === "text" || f.kind === "editable") return;
-      var target = f.kind === "radio" ? (radios(f.name).filter(function (r) { return r.checked; })[0] || f.el) : f.el;
-      ["input", "change"].forEach(function (type) {
+      var target = f.kind === "radio" ? (radios(f.name).filter(r => r.checked)[0] || f.el) : f.el;
+      ["input", "change"].forEach(type => {
         var ev;
         try { ev = new Event(type, { bubbles: true }); } catch (e) { ev = doc.createEvent("Event"); ev.initEvent(type, true, false); }
         target.dispatchEvent(ev);
       });
-    }
-    function storedOf(f, e) { return e && !e.items && isObj(e.value) && e.value.f === f.id ? { v: e.value.v } : null; }
+    };
+    var storedOf = (f, e) => e && !e.items && isObj(e.value) && e.value.f === f.id ? { v: e.value.v } : null;
     // what was kept, put back while the field is still as the page's HTML wrote it
-    function restore(f, tell) {
-      if (!kindOf(f.el) || (f.kind !== "radio" && (f.el.disabled || f.el.readOnly))) return;
+    var restore = (f, tell) => {
+      if (!ok(f)) return;
       var got = storedOf(f, kit.entry(f.key));
       if (got) {
         var now = read(f);
         if (canon(now) === canon(plain(f)) && canon(now) !== canon(got.v)) {
           put(f, got.v);
-          if (tell) told(f);
+          if (tell && canon(read(f)) !== canon(now)) told(f);
         }
       }
       f.last = read(f);
-    }
-    function add(el, id, name) {
-      if (own(byId, id) || list.length >= MAX) return;
-      var f = { el: el, id: id, name: name, kind: kindOf(el), key: "bip.f." + kit.hash(id) };
-      f.initial = f.kind === "editable" ? read(f) : null;
+    };
+    var add = (el, id, name, fixed) => {
+      var kind = kindOf(el);
+      if (!kind || (fixed && kind !== fixed) || own(byId, id) || list.length >= MAX) return;
+      var f = { el: el, id: id, name: name, kind: kind, key: "bip.f." + kit.hash(id) };
+      f.initial = kind === "editable" || kind === "range" ? read(f) : null;
       list.push(f);
       byId[id] = f;
       byKey[f.key] = f;
       kit.start();
       if (kit.loaded()) restore(f, opened);
       else f.last = read(f);
-    }
+    };
     // A field of the page's HTML as the parser gives it: one with an id or a name at once (before the page's next
     // script reads it), the others (and the contenteditables, whole then) at DOMContentLoaded with their label.
-    function look(el) {
+    var look = el => {
       if (looked.has(el) || made.has(el)) return;
       looked.add(el);
       var kind = kindOf(el);
       if (!kind || el.disabled || el.readOnly) return;
-      if (kind === "radio") { if (el.name) add(el, "@" + el.name, el.name); return; }
-      if (kind !== "editable" && el.id) { add(el, "#" + el.id); return; }
-      if (kind !== "editable" && el.name) { add(el, "@" + el.name + (kind === "checkbox" ? "=" + el.value : "")); return; }
-      later.push(el);
-    }
-    function scan(node) {
-      if (!node || node.nodeType !== 1) return;
-      if (node.matches && node.matches(FIELD)) look(node);
-      if (node.firstElementChild) [].forEach.call(node.querySelectorAll(FIELD), look);
-    }
-    var watch = new MutationObserver(function (records) {
-      records.forEach(function (r) { [].forEach.call(r.addedNodes, scan); });
-    });
+      if (kind === "radio") { if (el.name) add(el, "@" + el.name, el.name, kind); return; }
+      if (kind !== "editable" && el.id) { add(el, "#" + el.id, null, kind); return; }
+      if (kind !== "editable" && el.name) { add(el, "@" + el.name + (kind === "checkbox" ? "=" + el.value : ""), null, kind); return; }
+      later.push({ el: el, kind: kind });
+    };
+    var scan = n => {
+      if (!n || n.nodeType !== 1) return;
+      if (n.matches && n.matches(FIELD)) look(n);
+      if (n.firstElementChild) arr(n.querySelectorAll(FIELD)).forEach(look);
+    };
+    var watch = new MutationObserver(recs => recs.forEach(r => arr(r.addedNodes).forEach(scan)));
     watch.observe(root, { childList: true, subtree: true });
-    function opening() {
+    var opening = () => {
       if (opened) return;
-      watch.takeRecords().forEach(function (r) { [].forEach.call(r.addedNodes, scan); });
+      watch.takeRecords().forEach(r => arr(r.addedNodes).forEach(scan));
       watch.disconnect();
       if (doc.body) scan(doc.body);
       // those put back now: the page's own script ran already, it hears a box, a choice or a list change
       opened = true;
-      later.forEach(function (el) {
-        if (made.has(el)) return;
-        if (el.id) { add(el, "#" + el.id); return; }
-        add(el, "%" + (places++) + ":" + el.tagName.toLowerCase() + ":" + typeOf(el) + ":" + kit.hash(labelOf(el)));
+      later.forEach(x => {
+        if (!ok(x)) return;
+        var el = x.el;
+        add(el, el.id ? "#" + el.id : "%" + (places++) + ":" + el.tagName.toLowerCase() + ":" + typeOf(el) + ":" + kit.hash(labelOf(el)), null, x.kind);
       });
       later = [];
-    }
-    if (doc.readyState === "loading") doc.addEventListener("DOMContentLoaded", opening, true);
+    };
+    if (doc.readyState === "loading") on("DOMContentLoaded", opening);
     else opening();
 
     // what the person changes: kept (typing, a little after; a box or a choice, at once)
-    function save(f) {
+    var save = f => {
       clearTimeout(timers[f.id]);
       timers[f.id] = null;
-      if (!kindOf(f.el) || (f.kind !== "radio" && (f.el.disabled || f.el.readOnly))) return;
+      if (!ok(f)) return;
       var v = read(f);
-      if (typeof v === "string" && v.length > TEXT_MAX) return;
+      if ((f.kind === "range" && !NUM.test(v)) || (typeof v === "string" && v.length > TEXT_MAX)) return;
       if (canon(v) === canon(f.last)) return;
       f.last = v;
       if (canon(v) === canon(plain(f))) {
         if (kit.entry(f.key)) kit.write({ op: "del", key: f.key, field: true });
-      } else {
-        kit.write({ op: "set", key: f.key, value: { f: f.id, v: v }, field: true });
-      }
-    }
-    function fieldOf(target) {
+      } else kit.write({ op: "set", key: f.key, value: { f: f.id, v: v }, field: true });
+    };
+    var fieldOf = target => {
       if (!target || target.nodeType !== 1) return null;
       for (var i = 0; i < list.length; i++) {
         var f = list[i];
@@ -1063,36 +1047,34 @@
             (f.kind === "editable" && f.el.contains(target))) return f;
       }
       return null;
-    }
-    doc.addEventListener("input", function (e) {
+    };
+    on("input", e => {
       var f = fieldOf(e.target);
       if (!f) return;
       clearTimeout(timers[f.id]);
-      if (f.kind === "text" || f.kind === "editable") timers[f.id] = setTimeout(function () { save(f); }, 400);
+      if (f.kind === "text" || f.kind === "editable" || f.kind === "range") timers[f.id] = setTimeout(() => save(f), 400);
       else save(f);
-    }, true);
-    doc.addEventListener("change", function (e) { var f = fieldOf(e.target); if (f) save(f); }, true);
-    // and what the page did to them after a tap (« Ajouter » empties its field): kept as it is then
-    function sweep() { list.forEach(function (f) { if (!timers[f.id] && canon(read(f)) !== canon(f.last)) save(f); }); }
-    ["click", "keyup"].forEach(function (type) {
-      doc.addEventListener(type, function (e) { if (e.isTrusted) setTimeout(sweep, 80); }, true);
     });
+    on("change", e => { var f = fieldOf(e.target); if (f) save(f); });
+    // and what the page did to them after a tap (« Ajouter » empties its field): kept as it is then
+    var sweep = () => list.forEach(f => { if (!timers[f.id] && ok(f) && canon(read(f)) !== canon(f.last)) save(f); });
+    ["click", "keyup"].forEach(t => on(t, e => { if (e.isTrusted) setTimeout(sweep, 80); }));
 
     // the data came (no snapshot in the page), or someone else changed a field: put in those not being typed in
-    kit.remote.push(function (keys, before, after, firstLoad) {
-      keys.forEach(function (k) {
+    kit.remote.push((keys, before, after, firstLoad) => {
+      keys.forEach(k => {
         var f = byKey[k];
         if (!f) return;
         if (firstLoad) { restore(f, opened); return; }
+        if (!ok(f)) return;
         if (doc.activeElement === f.el || (f.kind === "editable" && f.el.contains(doc.activeElement))) return;
         // changed here, not kept yet
         if (timers[f.id] || canon(read(f)) !== canon(f.last)) return;
-        var got = storedOf(f, after[k]);
-        var v = got ? got.v : after[k] ? undefined : plain(f);
-        if (v === undefined || canon(v) === canon(read(f))) return;
+        var got = storedOf(f, after[k]), v = got ? got.v : after[k] ? undefined : plain(f), was = read(f);
+        if (v === undefined || canon(v) === canon(was)) return;
         put(f, v);
         f.last = read(f);
-        told(f);
+        if (canon(f.last) !== canon(was)) told(f);
       });
     });
   })();
