@@ -1113,6 +1113,7 @@ mod tests {
                 .map(|id| crate::rules::Agent { id: id.into(), can_share: true, ..Default::default() })
                 .to_vec(),
             linked: ["alex".to_string()].into_iter().collect(),
+            ..Default::default()
         };
         let mut rules = crate::rules::Rules::default();
         let mut alex = crate::rules::Household { incoming: crate::rules::Rule::only(["bip"]), ..Default::default() };

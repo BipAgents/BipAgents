@@ -549,10 +549,16 @@ pub async fn screen(state: &AppState, refresh: bool) -> Value {
                    "heard_at": entry.theirs.as_ref().map(|t| t.at), "told_at": entry.told, "changed_at": entry.changed})
         })
         .collect();
+    // the family's agents of other households this person is in: « Parle à tes agents » decides for them too
+    let elsewhere: Vec<Value> = crate::agent_shares::shared_with_me(&config)
+        .into_iter()
+        .filter(|a| a.get("family").and_then(Value::as_bool).unwrap_or(false))
+        .map(|a| json!({"id": a.get("id").cloned().unwrap_or(Value::Null), "name": a.get("name").cloned().unwrap_or(Value::Null)}))
+        .collect();
     json!({
         "version": rules::VERSION,
         "isolated": current.isolated, "family_talks": current.family_talks,
-        "family": family, "agents": agents, "households": households,
+        "family": family, "family_elsewhere": elsewhere, "agents": agents, "households": households,
         "effective": {"links": pairs_json(&rules::effective_links(&world, &current), "from", "to"),
                       "reads": pairs_json(&rules::effective_reads(&world, &current), "reader", "source")},
     })
@@ -732,6 +738,7 @@ mod tests {
         let world = World {
             agents: vec![rules::Agent { id: "bip".into(), can_share: true, ..Default::default() }],
             linked: ["chi".to_string()].into_iter().collect(),
+            ..Default::default()
         };
         let mut body = Dict::new();
         body.insert("mode".into(), json!("only"));

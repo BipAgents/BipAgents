@@ -484,6 +484,10 @@ pub struct World {
     pub agents: Vec<Agent>,
     #[serde(default)]
     pub linked: BTreeSet<String>,
+    /// The family's agents of other households this person is in (`agent__household`, agent_shares.rs): « Parle à
+    /// tes agents » decides for them too, whatever the household's rules say.
+    #[serde(default)]
+    pub family_elsewhere: BTreeSet<String>,
 }
 
 impl World {
@@ -508,7 +512,12 @@ impl World {
             .and_then(Value::as_object)
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
-        World { agents, linked }
+        let family_elsewhere = crate::agent_shares::shared_with_me(config)
+            .iter()
+            .filter(|a| a.get("family").and_then(Value::as_bool).unwrap_or(false))
+            .filter_map(|a| a.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        World { agents, linked, family_elsewhere }
     }
 
     pub fn agent(&self, id: &str) -> Option<&Agent> {
@@ -572,6 +581,14 @@ pub fn may_write(world: &World, rules: &Rules, from: &str, to: &str) -> bool {
         }
         (None, Some(b)) => {
             let Some((_, household)) = world.remote(from) else { return false };
+            if world.family_elsewhere.contains(from) {
+                // the family's agent of another household: « Parle à tes agents », the person's own agents only
+                return world.linked.contains(&household)
+                    && rules.family_talks
+                    && !b.health
+                    && !rules.is_isolated(&b.id)
+                    && in_circle(world, rules, b);
+            }
             opens_to(world, rules, &household, &b.id)
         }
         (None, None) => false,
@@ -1278,6 +1295,7 @@ mod tests {
                 })
                 .collect(),
             linked: linked.iter().map(|s| s.to_string()).collect(),
+            family_elsewhere: BTreeSet::new(),
         }
     }
 
@@ -1386,6 +1404,24 @@ mod tests {
         r.isolated.push("wellness".into());
         assert!(!may_write(&w, &r, "famille", "wellness"));
         assert!(!may_write(&w, &r, "vie", "famille") && !may_read(&w, &r, "famille", "vie"));
+    }
+
+    /// « Parle à tes agents » decides for the family's agent of another household too (its messages come through the
+    /// household link): never by the household's rules alone, never the health agent nor an isolated one.
+    #[test]
+    fn the_familys_agent_elsewhere_follows_your_switch_not_the_households_rules() {
+        let mut w = world(&["vie", "sante", "kerfy"], &["alex"]);
+        w.family_elsewhere.insert("famille__alex".into());
+        let mut r = Rules { isolated: vec!["kerfy".into()], ..Rules::default() };
+        r.households.insert("alex".into(), chi(Rule::all(), Rule::none(), Some((Rule::all(), Rule::none()))));
+        assert!(may_write(&w, &r, "bip__alex", "vie"), "the household's rules for its other agents");
+        assert!(!may_write(&w, &r, "famille__alex", "vie"), "its family's agent: the switch off");
+        r.family_talks = true;
+        r.households.clear();
+        assert!(may_write(&w, &r, "famille__alex", "vie"));
+        assert!(!may_write(&w, &r, "famille__alex", "sante") && !may_write(&w, &r, "famille__alex", "kerfy"));
+        w.linked.clear();
+        assert!(!may_write(&w, &r, "famille__alex", "vie"), "unlinked: nothing");
     }
 
     /// Obligatory (1.2): what protected stays after the migration (« on garde ce qui protège »): « à l'écart », the
