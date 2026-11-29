@@ -17,18 +17,9 @@ def test_weather_follows_the_agents_switch(bridges, fakes):
     bridge.start()
     wait_registered(bridge, ["coach"])
     give_token(bridge, "coach")
-    assert "weather" not in names(bridge) and "route" in names(bridge)
-    off = call(bridge, "weather", {"place": "Lyon"})
-    assert not_done(off) and "« Weather »" in text_of(off)  # the switch named in the agent's language
-    assert fakes.maps.requests == []
-
-    before = servers(coach)["bipagents"]["url"]
-    settings = bridge.patch("/v1/agents/coach/settings", headers=AUTH, json={"weather": True})
-    assert settings.status_code == 200 and settings.json()["weather"] == {"on": True}
-    # Its tools' entry changed (a new version): registered again, with a token of its own; ours given back.
-    assert servers(coach)["bipagents"]["url"] != before
-    give_token(bridge, "coach")
-    assert "weather" in names(bridge)
+    # 1.2: one of « le socle », always there, no switch (tool_access.rs)
+    assert "weather" in names(bridge) and "route" in names(bridge)
+    assert bridge.patch("/v1/agents/coach/settings", headers=AUTH, json={"weather": False}).status_code == 400
     result = call(bridge, "weather", {"place": "Lyon", "days": 2})
     text = text_of(result)
     assert result["isError"] is False, text
@@ -47,9 +38,7 @@ def test_weather_follows_the_agents_switch(bridges, fakes):
     nowhere = call(bridge, "weather", {"place": "Nowhere"})
     assert not_done(nowhere) and text_of(nowhere).startswith("Not done: no place found")
 
-    assert bridge.patch("/v1/agents/coach/settings", headers=AUTH, json={"weather": False}).json()["weather"] == {"on": False}
-    give_token(bridge, "coach")
-    assert "weather" not in names(bridge)
+    assert "weather" in names(bridge)
 
 
 def test_a_route_is_a_maps_link_and_with_a_key_a_travel_time(bridge, bridges, fakes):
