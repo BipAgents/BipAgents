@@ -32,6 +32,11 @@
 //!
 //!     data_dir/approval-level.json (0600)      the levels, the « Toujours », the auto lines (`KEEP_DAYS`)
 //!
+//! **1.2 (Alex 29/11, « On le retire »)**: « Toujours autoriser » is no longer offered on any card (`with_always` takes
+//! it off), nor Hermes' « Oui, pour cette conversation » (runs.rs `offered_choices`); an older app's `always` or
+//! `session` is a plain « Oui ». The « Toujours » given before are kept and still apply as below; they are listed with
+//! the sites allowed and refused in ONE list (accords.rs, the offer's places included) and taken back there.
+//!
 //! **« Toujours »** (Alex 12/11: a night routine's mail moves never ran, nobody approves at 3 a.m.): on a card of a kind
 //! that is not critical (`ALWAYS_KINDS`: sorting mail, a sort rule, writing in one service the person connected —
 //! per service —, files in the agent's own space), one more answer « Toujours autoriser » (Alex 23/11: just that, on
@@ -672,30 +677,12 @@ fn marked(config: &Config, agent: &str, summary: &str) -> String {
     format!("{summary} {}", always_mark(&crate::mail_tidy::language(config, agent)))
 }
 
-/// A card of the bridge's own with its « Toujours » answer (`bip_always`, `bip_always_kind`) when its kind offers one
-/// (never on a family agent's card: its members answer it, each for themselves). A card of person_ok.rs says its own
-/// (its `Card.always`: a Google Calendar card offers it for its primary calendar only).
-pub fn with_always(config: &Config, mut item: Dict) -> Dict {
-    let run = item.get("run_id").and_then(Value::as_str).unwrap_or("");
-    // an offer's card: answered each time, never « Toujours » (plans/offers.rs; review of offers, R2)
-    if run.starts_with(crate::person_ok::RUN_PREFIX) || run.starts_with(crate::plans::offers::RUN_PREFIX) {
-        return item;
-    }
-    // a held Hermes approval (held_approvals.rs) as Hermes' own would be; the bridge's cards by their kind
-    let key = if run.starts_with(crate::held_approvals::RUN_PREFIX) {
-        hermes_always_key(&item)
-    } else {
-        Some(classify_card(&item).to_string()).filter(|k| offers_always(k))
-    };
-    let agent = item.get("agent").and_then(Value::as_str).unwrap_or("").to_string();
-    let Some(key) = key else { return item };
-    if !agent.is_empty() && !crate::family_agent::is_family(config, &agent) {
-        let lang = crate::mail_tidy::language(config, &agent);
-        if let Some(label) = always_button(&lang, &key) {
-            item.insert("bip_always".into(), json!(label));
-            item.insert("bip_always_kind".into(), json!(key));
-        }
-    }
+/// A card as the apps get it: never with a « Toujours » answer since 1.2 (Alex 29/11: « On le retire »; inventaire
+/// l.20-21): `bip_always` and `bip_always_kind` taken off whatever made the card. The « Toujours » given before stay and
+/// still apply (`auto_for`, `granted`), listed with the sites in accords.rs and taken back there.
+pub fn with_always(_config: &Config, mut item: Dict) -> Dict {
+    item.remove("bip_always");
+    item.remove("bip_always_kind");
     item
 }
 
@@ -1918,30 +1905,24 @@ mod tests {
     }
 
     #[test]
-    fn a_card_offers_toujours_only_for_its_kind() {
+    /// 1.2 (Alex 29/11; red before: a mail move's card offered « Toujours autoriser »): no card offers it any more,
+    /// whatever made it; the « Toujours » given before still apply.
+    fn no_card_offers_toujours_any_more_and_those_given_still_apply() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_in(&dir);
         config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), display_name: "Vie".into(), ..Default::default() });
         let card = |v: Value| with_always(&config, item(v));
-        let moved = card(json!({"agent": "vie", "run_id": "bip-mail-1", "bip_mail": {"action": "move:Factures"}}));
-        assert_eq!(moved["bip_always_kind"], "mail_move");
-        // just « Toujours autoriser », in the agent's language (Alex 23/11), no more « Toujours autoriser Vie à … »
-        let words = ["Toujours autoriser", "Always allow", "Immer erlauben", "Permitir siempre"];
-        assert!(words.contains(&moved["bip_always"].as_str().unwrap()), "{moved:?}");
-        for never in [json!({"agent": "vie", "run_id": "bip-mail-2", "bip_mail": {"action": "trash"}}),
-                      json!({"agent": "vie", "run_id": "bip-site-1"}), json!({"agent": "vie", "run_id": "bip-rout-1"}),
-                      json!({"agent": "vie", "run_id": "bip-held-1", "command": "rm -rf /tmp"})] {
-            assert!(card(never.clone()).get("bip_always").is_none(), "{never}");
-        }
         let mut gate = hermes_gate("update_page", "notion");
         gate.insert("agent".into(), json!("vie"));
         gate.insert("run_id".into(), json!("bip-held-2"));
-        let held = card(Value::Object(gate.clone()));
-        assert_eq!(held["bip_always_kind"], "service_write:notion");
-        // a held terminal command that begins with those words: no « Toujours » (review 26/11, E8)
-        gate.insert("pattern_key".into(), json!("recursive delete"));
-        gate.insert("run_id".into(), json!("bip-held-3"));
-        assert!(card(Value::Object(gate)).get("bip_always").is_none());
+        for shown in [json!({"agent": "vie", "run_id": "bip-mail-1", "bip_mail": {"action": "move:Factures"}}),
+                      json!({"agent": "vie", "run_id": "bip-ok-1", "bip_always": "Toujours autoriser", "bip_always_kind": "calendar_write"}),
+                      Value::Object(gate)] {
+            let shown = card(shown);
+            assert!(shown.get("bip_always").is_none() && shown.get("bip_always_kind").is_none(), "{shown:?}");
+        }
+        grant_always(&config, "vie", "mail_move").unwrap();
+        assert!(auto_for(&config, "vie", "mail_move"), "given before 1.2: still applies");
     }
 
     #[test]

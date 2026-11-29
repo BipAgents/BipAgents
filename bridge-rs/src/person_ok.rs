@@ -179,16 +179,13 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
         .iter()
         .filter(|(_, a)| a.place == place && a.answer.is_none() && agent.is_none_or(|n| n == a.agent))
         .filter_map(|(id, a)| {
-            let mut item = json!({
+            let item = json!({
                 "agent": a.agent, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id,
                 "command": a.card.command, "description": a.card.summary, "bip_summary": a.card.summary,
                 "bip_detail": a.card.detail, "choices": ["once", "deny"], "created_at": a.at, "session_id": null,
                 "bip_ok": {"kind": a.card.kind},
             });
-            if let Some(always) = &a.card.always {
-                item["bip_always"] = json!(always);
-                item["bip_always_kind"] = json!(a.card.always_key.as_deref().unwrap_or(a.card.kind));
-            }
+            // (1.2, Alex 29/11: « Toujours autoriser » no longer offered on a card; those given before still apply)
             item.as_object().cloned().map(|d| (a.at, d))
         })
         .collect();
@@ -220,7 +217,8 @@ pub fn answer(config: &Config, agent: &str, id: &str, choice: &str, via: &str) -
         let ask = table
             .get_mut(id)
             .filter(|a| a.place == place && a.agent == agent && a.answer.is_none() && a.until > now)?;
-        let taken = answer_of(choice, ask.card.always.is_some());
+        // never « Toujours » any more (1.2): an older app's `always` is a plain « Oui »
+        let taken = answer_of(choice, false);
         ask.answer = Some(taken);
         ask.notify.notify_waiters();
         let found = (ask.card.clone(), taken, ask.then.clone());
@@ -417,12 +415,12 @@ mod tests {
         let item = items.iter().find(|i| i["request_id"] == "t1abc").unwrap();
         assert_eq!(item["run_id"], "bip-ok-t1abc");
         assert_eq!(item["choices"], json!(["once", "deny"]));
-        assert_eq!(item["bip_always"], "Toujours autoriser");
+        assert!(item.get("bip_always").is_none(), "1.2: never « Toujours » on a card");
         assert_eq!(crate::approval_level::classify_card(item), SITE_FORM);
         assert!(crate::approval_level::rule_of(SITE_FORM).critical);
         assert!(pending_items(&config, Some("coach")).iter().all(|i| i["request_id"] != "t1abc"));
         assert_eq!(answer(&config, "coach", "t1abc", "always", "test"), None, "another agent's card");
-        assert_eq!(answer(&config, "vie", "t1abc", "always", "test"), Some(("always", false)));
+        assert_eq!(answer(&config, "vie", "t1abc", "always", "test"), Some(("once", false)), "an older app's: a plain « Oui »");
         assert_eq!(answer(&config, "vie", "t1abc", "once", "test"), None, "answered once");
         asks().remove("t1abc");
     }
@@ -450,13 +448,13 @@ mod tests {
             assert_eq!(of(id)["choices"], json!(["once", "deny"]), "{id}");
             assert_eq!(crate::approval_level::classify_card(&of(id)), CALENDAR_WRITE);
         }
-        assert_eq!(of("w1")["bip_always"], "Toujours autoriser");
-        assert_eq!(of("w1")["bip_always_kind"], CALENDAR_WRITE);
-        assert!(crate::approval_level::offers_always(of("w1")["bip_always_kind"].as_str().unwrap()), "kept by app.rs");
-        // another calendar's card: none, and the bridge adds none to it (card_place.rs `bridge_cards`)
-        let other = crate::approval_level::with_always(&config, of("w2"));
-        assert!(other.get("bip_always").is_none() && other.get("bip_always_kind").is_none(), "{other:?}");
-        assert_eq!(answer(&config, "vie", "w1", "always", "test"), Some(("always", false)));
+        // 1.2 (Alex 29/11): no « Toujours » on any card any more, the calendar's neither
+        for id in ["w1", "w2"] {
+            assert!(of(id).get("bip_always").is_none() && of(id).get("bip_always_kind").is_none(), "{id}");
+            let shown = crate::approval_level::with_always(&config, of(id));
+            assert!(shown.get("bip_always").is_none() && shown.get("bip_always_kind").is_none(), "{shown:?}");
+        }
+        assert_eq!(answer(&config, "vie", "w1", "always", "test"), Some(("once", false)), "an older app's: a plain « Oui »");
         assert_eq!(answer(&config, "vie", "w2", "always", "test"), Some(("once", false)), "not offered: once");
         assert_eq!(answer(&config, "vie", "w3", "session", "test"), Some(("once", false)), "an older app's word");
         for id in ["w1", "w2", "w3"] {

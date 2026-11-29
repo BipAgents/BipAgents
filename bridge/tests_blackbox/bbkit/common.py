@@ -247,3 +247,13 @@ def set_initiative(bridge, agent: str, level: str) -> _Said:
     path.write_text(json.dumps({"levels": levels}))
     os.chmod(path, 0o600)
     return _Said(200, {"id": agent, "level": level})
+
+
+def given_before(bridge, agent: str, key: str) -> None:
+    """A « Toujours » the person gave before 1.2 (the cards no longer offer it, approval_level.rs): written in the
+    bridge's own file, as a 1.1 bridge kept it; it still applies."""
+    path = bridge.state_dir / "approval-level.json"
+    book = json.loads(path.read_text()) if path.exists() else {}
+    book.setdefault("always", {}).setdefault(agent, {})[key] = time.time()
+    path.write_text(json.dumps(book))
+    os.chmod(path, 0o600)

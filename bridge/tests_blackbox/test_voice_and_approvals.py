@@ -41,7 +41,7 @@ def test_watch_pushes_approval_when_nobody_follows(bridge, fakes):
                                "thread-id": "wellness", "mutable-content": 1, "category": "APPROVAL", "sound": "default",
                                "badge": 1},
                        "v": 2, "t": "approval", "agent": "wellness", "r": "req_1", "run_id": "run_w",
-                       "request_id": "req_1", "choices": ["once", "session", "deny"]}
+                       "request_id": "req_1", "choices": ["once", "deny"]}   # 1.2: never « session »
     first = apns.pushes()[0]
     assert first.header("apns-collapse-id") == "req_1" and first.header("apns-push-type") == "alert"
     assert first.header("apns-priority") == "10" and first.header("apns-topic") == "io.github.bipagents"
@@ -54,7 +54,7 @@ def test_watch_pushes_approval_when_nobody_follows(bridge, fakes):
                                "session_id", "bip_summary", "bip_detail"}
     assert pending[0]["bip_summary"] == "Wellness wants to delete the folder “build” and everything in it"
     assert "rm -rf build/" in pending[0]["bip_detail"]
-    assert pending[0]["created_at"].endswith("Z") and pending[0]["choices"] == ["once", "session", "deny"]
+    assert pending[0]["created_at"].endswith("Z") and pending[0]["choices"] == ["once", "deny"]
     assert bridge.get("/v1/approvals?agent=wellness", headers=AUTH).json()["items"] == pending
     assert bridge.get("/v1/approvals?agent=ghost", headers=AUTH).status_code == 404
 

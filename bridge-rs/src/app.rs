@@ -1645,6 +1645,11 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
             value = "once".into();
         }
     }
+    // 1.2 (Alex 29/11): no « Oui, pour cette conversation » nor Hermes' own « Toujours » any more: an older app's
+    // `session` or `always` is a plain « Oui », nothing kept by Hermes (runs.rs `offered_choices`)
+    if kind == "approval" && (value == "session" || value == "always") {
+        value = "once".into();
+    }
     let (status, payload) =
         match state.hermes.answer_prompt(&agent, &run_id, kind, &value, request_id).await {
             Ok(r) => r,
@@ -2054,7 +2059,8 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::outlook::router()) // « Outlook », 404 while `[outlook]` is off
         .merge(crate::live_activities::router())
         .merge(crate::skill_library::router())
-        .merge(crate::tool_access::router()); // « pour tous » or « Limiter » (1.2)
+        .merge(crate::tool_access::router()) // « pour tous » or « Limiter » (1.2)
+        .merge(crate::accords::router()); // what was allowed for good, one list (1.2)
     authed = authed
         .merge(crate::peers::household_admin_router())
         .merge(crate::rules_live::router())

@@ -387,9 +387,9 @@ async fn connected_once_listed_and_every_write_asked_first() {
         tokio::join!(tool(&app, "calendar_add", add.clone(), "h1"), common::answer_card(&app, "bip-ok-", "deny"));
     assert!(failed && said.contains("said no"), "{said}");
     assert_eq!(card["bip_summary"], "Coach wants to add an event to your Google Calendar: « Coiffeur »");
-    // Alex 23/11: « Oui », « Toujours autoriser » or « Non »; never « Oui, pour cette conversation »
+    // 1.2 (Alex 29/11): « Oui » or « Non »; never « Toujours autoriser » nor « Oui, pour cette conversation »
     assert_eq!(card["choices"], json!(["once", "deny"]));
-    assert_eq!((card["bip_always"].as_str(), card["bip_always_kind"].as_str()), (Some("Always allow"), Some("calendar_write")));
+    assert_eq!((card["bip_always"].as_str(), card["bip_always_kind"].as_str()), (None, None));
     let detail = card["bip_detail"].as_str().unwrap();
     assert!(detail.contains("2026-11-27 15:00–15:30 (Google Calendar)"), "the primary one, not named: {card}");
     assert!(writes(&google).is_empty(), "written with no « Oui »");
@@ -463,7 +463,7 @@ async fn connected_once_listed_and_every_write_asked_first() {
     );
     assert!(!failed && said.contains("Changed in Google Calendar"), "{said}");
     assert_eq!(card["bip_summary"], "Coach wants to change an event in your Google Calendar: « Dentiste »");
-    assert_eq!((card["choices"].clone(), card["bip_always"].clone()), (json!(["once", "deny"]), json!("Always allow")));
+    assert_eq!((card["choices"].clone(), card["bip_always"].clone()), (json!(["once", "deny"]), Value::Null));
     assert!(card["bip_detail"].as_str().unwrap().contains("2026-11-24 14:00–15:00"), "{card}");
     let patched = writes(&google).last().cloned().unwrap();
     assert_eq!((patched.0.as_str(), patched.1.as_str()), ("PATCH", "/cal/calendars/primary/events/e1"));
@@ -507,10 +507,13 @@ async fn connected_once_listed_and_every_write_asked_first() {
     assert!(failed && said.contains("not one of each"), "{said}");
     assert_eq!(writes(&google).len(), before);
 
-    // « Toujours autoriser » (Alex 23/11): kept for Coach and listed in its settings
+    // an `always` (an older app's): a plain « Oui » since 1.2, nothing kept; a « Toujours » given before: kept for
+    // Coach and listed in its settings
     let ((failed, said), _) =
         tokio::join!(tool(&app, "calendar_add", add.clone(), "h1"), common::answer_card(&app, "bip-ok-", "always"));
     assert!(!failed && said.contains("Added"), "{said}");
+    assert!(app.get("/v1/approval-level", &h).await.json()["always"].get("coach").is_none(), "nothing granted");
+    bipbridge::approval_level::grant_always(&app.app.state.config(), "coach", "calendar_write").unwrap();
     let level = app.get("/v1/approval-level", &h).await.json();
     let always = level["always"]["coach"].as_array().cloned().unwrap_or_default();
     assert_eq!(always.iter().map(|k| (k["kind"].clone(), k["label"].clone())).collect::<Vec<_>>(),
@@ -576,10 +579,11 @@ async fn connected_once_listed_and_every_write_asked_first() {
     let (failed, said) = tool(&app, "calendar_add", add.clone(), "h1").await;
     assert!(failed && said.contains("did not answer"), "{said}");
     assert_eq!(writes(&google).len(), before);
-    // « Toujours autoriser » again
+    // a « Toujours » of before again
     let ((failed, _), _) =
         tokio::join!(tool(&app, "calendar_add", add.clone(), "h1"), common::answer_card(&app, "bip-ok-", "always"));
     assert!(!failed);
+    bipbridge::approval_level::grant_always(&app.app.state.config(), "coach", "calendar_write").unwrap();
     assert!(app.get("/v1/approval-level", &h).await.json()["always"].get("coach").is_some());
 
     // disconnected: forgotten here, revoked at Google (no Google Drive shares its grant), its « Toujours » gone

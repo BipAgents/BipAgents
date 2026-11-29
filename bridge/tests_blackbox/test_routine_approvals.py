@@ -12,7 +12,7 @@ never moved anything — nobody approves at 3 a.m., the card expired after an ho
 import threading
 import time
 
-from bbkit.common import AUTH, boite_items, sse
+from bbkit.common import AUTH, boite_items, sse, given_before
 from bbkit.mcp import call, give_token, text_of
 from bbkit.servers import wait_until
 from conftest import managed_install, profile, wait_registered
@@ -197,8 +197,8 @@ def test_a_routines_mail_move_waits_all_night_and_is_done_on_the_mornings_oui(br
     made = call(bridge, "mail_bulk", {"action": "move:Banque", "domain": "banque.example"}, token=MAIL_TOKEN)
     assert not made.get("isError") and "Approved at once" not in text_of(made), made
     [card] = mail_cards(bridge)
-    # « Toujours » offered on a move, in the agent's words
-    assert card["bip_always_kind"] == "mail_move" and card["bip_always"], card
+    # 1.2 (Alex 29/11): no « Toujours » offered on a card any more
+    assert "bip_always" not in card and "bip_always_kind" not in card, card
     hermes.run_outputs["r1"] = "Une carte t'attend pour ranger les e-mails de la banque."
     hermes.rounds = 1   # the night's turn ends with its report
     gate.set()
@@ -227,11 +227,15 @@ def test_toujours_lets_mail_moves_go_alone_until_taken_back_and_never_a_trash(br
     made = call(bridge, "mail_bulk", {"action": "move:Banque", "domain": "banque.example"}, token=MAIL_TOKEN)
     assert "Approved at once" not in text_of(made), made
     [card] = mail_cards(bridge)
-    assert card["bip_always"] in ("Toujours autoriser", "Always allow"), card   # every card's words (Alex 23/11)
+    assert "bip_always" not in card, card   # 1.2: never offered on a card (Alex 29/11)
+    # an older app's « always »: a plain « Oui », nothing granted
     yes = bridge.post("/v1/approve", headers=AUTH,
                       json={"agent": "coach", "run_id": card["run_id"], "request_id": card["request_id"], "choice": "always"})
     assert yes.status_code == 200, yes.text
     assert wait_until(lambda: fakes.imap.message_ids("Banque") == ["<r1@banque.example>"], timeout=20)
+    assert "coach" not in bridge.get("/v1/approval-level", headers=AUTH).json()["always"], "nothing granted"
+    # one given before 1.2: kept, it applies
+    given_before(bridge, "coach", "mail_move")
     level = bridge.get("/v1/approval-level", headers=AUTH).json()
     [granted] = level["always"]["coach"]
     assert granted["kind"] == "mail_move" and granted["label"], level
@@ -287,12 +291,13 @@ def test_toujours_on_a_service_write_is_per_service_and_hermes_only_hears_once(b
     gates = [watched("r_a", "q_a", "notion")]
     assert wait_until(lambda: [a for a in approvals(bridge) if a.get("request_id") == "q_a"], timeout=10)
     [first] = [a for a in approvals(bridge) if a.get("request_id") == "q_a"]
-    assert first["bip_always_kind"] == "service_write:notion", first
-    assert first["bip_always"] in ("Toujours autoriser", "Always allow"), first   # every card's words (Alex 23/11)
+    assert "bip_always" not in first and "bip_always_kind" not in first, first   # 1.2: never offered
     yes = bridge.post("/v1/approve", headers=AUTH,
                       json={"agent": "wellness", "run_id": "r_a", "request_id": "q_a", "choice": "always"})
     assert yes.status_code == 200, yes.text
     assert answered(fakes, "r_a") == ["once"], "Hermes' own « always » never sent"
+    # a « Toujours » given before 1.2 for that service: kept, it applies
+    given_before(bridge, "wellness", "service_write:notion")
     # the same service: alone; another one: asked
     gates.append(watched("r_b", "q_b", "notion"))
     assert wait_until(lambda: answered(fakes, "r_b") == ["once"], timeout=10)

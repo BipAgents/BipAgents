@@ -165,8 +165,8 @@ async fn connected_once_mail_read_searched_drafted_and_tidied_after_a_card() {
     assert_eq!(card["bip_ok"]["kind"], "mail_archive");
     assert_eq!(card["bip_summary"], "Coach wants to archive 2 e-mails (from shop.example)");
     assert_eq!(card["choices"], json!(["once", "deny"]));
-    // « Toujours autoriser » for that kind, as on the IMAP boxes' cards (1.1)
-    assert_eq!(card["bip_always_kind"], "mail_archive", "{card}");
+    // 1.2: no « Toujours autoriser » any more (Alex 29/11)
+    assert!(card.get("bip_always_kind").is_none(), "{card}");
     assert!(!card["bip_detail"].as_str().unwrap().contains(">>>"), "{card}");
     assert_eq!(writes(&graph).len(), before, "moved with no « Oui »");
     // « Oui » (under « Seulement le critique » it goes through at once: tools-knowledge_outlook_plus.rs)
@@ -238,7 +238,7 @@ async fn the_calendars_listed_beside_the_others_and_every_write_asked_first() {
     assert!(failed && said.contains("said no"), "{said}");
     assert_eq!(card["bip_summary"], "Coach wants to add an event to your Outlook calendar: « Coiffeur »");
     assert_eq!(card["choices"], json!(["once", "deny"]));
-    assert_eq!((card["bip_always"].as_str(), card["bip_always_kind"].as_str()), (Some("Always allow"), Some("calendar_write:outlook")));
+    assert_eq!((card["bip_always"].as_str(), card["bip_always_kind"].as_str()), (None, None), "1.2: never « Toujours »");
     assert!(card["bip_detail"].as_str().unwrap().contains("2026-11-27 15:00–15:30 (Outlook)"), "{card}");
     assert!(writes(&graph).is_empty(), "written with no « Oui »");
     // « Oui »: added in UTC, from the place's time
@@ -296,10 +296,13 @@ async fn the_calendars_listed_beside_the_others_and_every_write_asked_first() {
     let all_day: Value = serde_json::from_str(&writes(&graph).last().unwrap().3).unwrap();
     assert_eq!((all_day["isAllDay"].clone(), all_day["end"]["dateTime"].clone()), (json!(true), json!("2026-11-29T00:00:00")));
 
-    // « Toujours autoriser »: kept under Outlook's key, then no card for adds and changes in the default calendar
+    // a « Toujours » given before 1.2 (an `always` now is a plain « Oui »), kept under Outlook's key: no card for adds
+    // and changes in the default calendar
     let ((failed, _), _) =
         tokio::join!(tool(&app, "calendar_add", add.clone(), "h2"), common::answer_card(&app, "bip-ok-", "always"));
     assert!(!failed);
+    assert!(app.get("/v1/approval-level", &h).await.json()["always"].get("coach").is_none(), "nothing granted");
+    bipbridge::approval_level::grant_always(&app.app.state.config(), "coach", "calendar_write:outlook").unwrap();
     let always = app.get("/v1/approval-level", &h).await.json()["always"]["coach"].clone();
     assert!(always.to_string().contains("calendar_write:outlook") && !always.to_string().contains("\"calendar_write\""), "{always}");
     let before = writes(&graph).len();
@@ -525,13 +528,15 @@ async fn tokens_renewed_refused_and_the_account_disconnected() {
     let (_, listed) = tool(&app, "calendar_list", json!({"from": "2026-11-23", "to": "2026-11-29"}), "h1").await;
     assert!(listed.contains("Not reached") && listed.contains("connection to Outlook ended"), "{listed}");
 
-    // signed in again: the same account keeps its agents; a « Toujours » given, then disconnected
+    // signed in again: the same account keeps its agents; a « Toujours » given before 1.2, then disconnected
     assert_eq!(connect(&app, &h, "good").await.0, 200);
     let ((failed, _), _) = tokio::join!(
         tool(&app, "calendar_add", json!({"title": "Vélo", "start": "2026-12-01", "calendar": "Outlook"}), "h1"),
         common::answer_card(&app, "bip-ok-", "always")
     );
     assert!(!failed);
+    assert!(app.get("/v1/approval-level", &h).await.json()["always"].get("coach").is_none(), "1.2: an `always` grants nothing");
+    bipbridge::approval_level::grant_always(&app.app.state.config(), "coach", "calendar_write:outlook").unwrap();
     assert!(app.get("/v1/approval-level", &h).await.json()["always"].get("coach").is_some());
     let gone = app.send_json("DELETE", "/v1/outlook", &h, &json!({})).await;
     assert_eq!(gone.status, 200, "{}", gone.text());

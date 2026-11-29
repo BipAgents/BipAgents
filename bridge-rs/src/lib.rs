@@ -190,6 +190,7 @@ pub mod archives;
 pub mod whatsapp_import;
 pub mod assistant_import;
 pub mod favicons;
+pub mod accords;
 pub mod agent_create;
 pub mod guide;
 pub mod guide_team;

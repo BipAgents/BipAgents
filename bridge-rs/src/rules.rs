@@ -1089,8 +1089,11 @@ pub fn path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join(FILE)
 }
 
-/// What peers.json and shares.json held (None: no such file; they are never written by this version).
-fn before_of(config: &Config) -> (Option<Vec<(String, String)>>, Option<Vec<(String, String)>>) {
+/// Pairs of agents, as the files of before kept them (None: no such file).
+type Pairs = Option<Vec<(String, String)>>;
+
+/// What peers.json and shares.json held (they are never written by this version).
+fn before_of(config: &Config) -> (Pairs, Pairs) {
     let read = |name: &str, key: &str| -> Option<Vec<(String, String)>> {
         let text = std::fs::read_to_string(PathBuf::from(config.data_dir()).join(name)).ok()?;
         let data: Value = serde_json::from_str(&text).unwrap_or(Value::Null);

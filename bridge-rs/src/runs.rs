@@ -4168,7 +4168,7 @@ touche « Démarrer » pour reprendre."
             None => sha16(command.as_deref().filter(|c| !c.is_empty()).unwrap_or(&event.raw)),
         };
         let choices = match data.get("choices") {
-            Some(Value::Array(c)) => c.clone(),
+            Some(Value::Array(c)) => offered_choices(c),
             _ => vec![json!("once"), json!("deny")],
         };
         let mut item = Map::new();
@@ -4314,8 +4314,33 @@ pub fn wrapped_names(data: &serde_json::Map<String, Value>) -> Vec<String> {
     names.iter().map(|name| crate::loop_brake::bare(name).to_string()).collect()
 }
 
+/// What the apps are offered of Hermes' choices for an approval: never its « Oui, pour cette conversation » (`session`)
+/// nor its own « Toujours » (`always`) since 1.2 (Alex 29/11, inventaire l.20-21): « Oui » and « Non » (app.rs
+/// `approve` answers Hermes `once` for an older app's `session` or `always`).
+pub fn offered_choices(given: &[Value]) -> Vec<Value> {
+    let kept: Vec<Value> = given
+        .iter()
+        .filter(|c| !matches!(c.as_str().map(str::trim), Some("session") | Some("always")))
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        vec![json!("once"), json!("deny")]
+    } else {
+        kept
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_approval_offers_yes_and_no_only() {
+        use serde_json::json;
+        // 1.2 (red before: Hermes' « session » and « always » went to the apps as they came)
+        let hermes = [json!("once"), json!("session"), json!("always"), json!("deny")];
+        assert_eq!(super::offered_choices(&hermes), [json!("once"), json!("deny")]);
+        assert_eq!(super::offered_choices(&[json!("always")]), [json!("once"), json!("deny")]);
+    }
+
     use super::*;
 
     /// Review of fix-card-pay-elicitation (28/11, M1): the bridge's card payment is told from the hub's item
