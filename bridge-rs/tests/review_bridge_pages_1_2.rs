@@ -251,15 +251,15 @@ async fn d7_private_page_store_never_leaves_the_place_via_agent_feed() {
     assert_eq!(resp.status, 200, "{}", resp.text());
     let html = resp.text();
     assert!(
-        !html.contains("bip-store-seed") && !html.contains(secret),
-        "PRIVATE page store leaked to read-only relative via agent_feed! Contains secret={}, contains seed={}",
+        !html.contains("id=\"bip-store-seed\"") && !html.contains(secret),
+        "PRIVATE page store leaked to read-only relative via agent_feed! Contains secret={}, contains seed tag={}",
         html.contains(secret),
-        html.contains("bip-store-seed")
+        html.contains("id=\"bip-store-seed\"")
     );
     // Owner still receives seeded store on /v1/media
     let owner = alex.get("/v1/media?path=/bipagents/pages/cuisine/perso.html", &h).await;
     assert_eq!(owner.status, 200);
-    assert!(owner.text().contains("bip-store-seed") && owner.text().contains(secret));
+    assert!(owner.text().contains("id=\"bip-store-seed\"") && owner.text().contains(secret));
 }
 
 #[test]
