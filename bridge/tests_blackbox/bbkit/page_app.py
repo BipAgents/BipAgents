@@ -120,6 +120,7 @@ class Tab:
 
     def __init__(self, ws_url: str, door: Door):
         self.door = door
+        self.answer = ""   # what a page's prompt() gets
         self.ws = connect(ws_url, max_size=None, open_timeout=20)
         self.n = 0
         self.waiting: Dict[int, Any] = {}
@@ -152,7 +153,7 @@ class Tab:
                 threading.Thread(target=self._paused, args=(message["params"],), daemon=True).start()
             elif message.get("method") == "Page.javascriptDialogOpening":
                 # a page's alert / confirm (« Tout effacer ? »): answered as a person would, yes
-                threading.Thread(target=lambda: self.send("Page.handleJavaScriptDialog", {"accept": True, "promptText": ""}),
+                threading.Thread(target=lambda: self.send("Page.handleJavaScriptDialog", {"accept": True, "promptText": self.answer}),
                                  daemon=True).start()
             else:
                 with self.cv:

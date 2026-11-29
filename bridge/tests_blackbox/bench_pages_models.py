@@ -157,7 +157,7 @@ BUTTONS_JS = """(re, after) => { const all = [...document.querySelectorAll('inpu
   // the button of the form just filled: the first after its last field, else the first
   const next = last ? found.filter(b => last.compareDocumentPosition(b.b) & Node.DOCUMENT_POSITION_FOLLOWING) : [];
   return (next.length ? next.concat(found.filter(b => !next.includes(b))) : found).map(b => ({i: b.i, text: b.text})); }"""
-ADD = r"ajout|add|enregistr|valid|compter|^ok$|noter|nouvel|nouveau|^\+$|^＋$|➕"
+ADD = r"ajout|add|enregistr|valid|compter|^ok$|noter|nouvel|nouveau|^\s*[+＋]|➕"
 # a page that asks who you are first (« Ton prénom » then « C'est parti »)
 # never pressed by someone adding a line: what starts the page over
 NEVER = r"partie|recommenc|réinit|reinit|effacer|vider|supprim|annuler|reset|remettre|zéro"
@@ -172,7 +172,7 @@ FORM_JS = """(first, re, never) => { const all = [...document.querySelectorAll('
   const mine = all.map((f, i) => i).filter(i => all[i] === f0 || ((f0.compareDocumentPosition(all[i]) & Node.DOCUMENT_POSITION_FOLLOWING)
     && (all[i].compareDocumentPosition(pick.b) & Node.DOCUMENT_POSITION_FOLLOWING)));
   return {button: pick.i, fields: mine}; }"""
-GATE = r"c'est parti|c’est parti|commencer|continuer|^entrer|je suis|rejoindre|valider mon"
+GATE = r"c'est parti|c’est parti|c'est moi|c’est moi|commencer|continuer|^entrer|je suis|rejoindre|valider mon"
 NAME = re.compile(r"prénom|prenom|ton nom|votre nom|qui es|qui êtes|\bnom\b|name|payé par|qui a payé|qui paie", re.I)
 PLUS = r"^\s*(\+|＋|➕)\s*1?\s*$|\+1|plus un|ajouter un verre|un verre|^\+"
 NUMERIC = re.compile(r"montant|€|prix|points?|score|somme|combien|nombre|quantit|qty|total", re.I)
@@ -184,6 +184,7 @@ def buttons(tab, pattern, after=None):
 
 def act(tab, kind, who):
     """What a person does on the page: type in its fields and add, or tap its « + ». Returns how."""
+    tab.answer = NUMS[who]   # a page that asks with prompt() (« Points de l'équipe ? »)
     fields = tab.eval(FIELDS_JS) or []
     gate = buttons(tab, GATE)
     if gate:
