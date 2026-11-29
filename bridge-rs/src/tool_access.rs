@@ -245,7 +245,9 @@ pub fn never_why(config: &Config, agent: &AgentConfig) -> Option<&'static str> {
     if crate::vault::others_facing(config, &agent.name) {
         return Some("others_facing");
     }
-    if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) {
+    if agent.host_home.as_deref().is_some_and(|h| !h.is_empty())
+        || !crate::agent_shared_memory::runs_profile(config, &agent.name)
+    {
         return Some("by_hand");
     }
     if crate::agent_shared_memory::outside_restricted(config, agent).is_some() {
@@ -595,15 +597,9 @@ async fn put_access(State(state): State<AppState>, UrlPath(key): UrlPath<String>
             if let Some(a) = agents.iter().find(|a| {
                 config
                     .agent(Some(a))
-                    .is_some_and(|agent| crate::agent_shared_memory::outside_restricted(&config, agent).is_some())
+                    .is_some_and(|agent| crate::agent_shared_memory::private_tool_outside_blocked(&config, agent).is_some())
             }) {
-                return Err(HttpError::json(
-                    409,
-                    json!({
-                        "code": "outside_model",
-                        "detail": format!("{a} runs on an outside model: turn on « Outils privés » on its page first"),
-                    }),
-                ));
+                return Err(crate::agent_shared_memory::outside_refusal_http(&config, a));
             }
             let _one = SYNC.lock().await;
             // Apply to the connector (including phone tools currently at `[]`) BEFORE persisting `limited` so a 400

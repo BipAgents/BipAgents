@@ -217,6 +217,47 @@ pub fn outside_restricted(config: &Config, agent: &AgentConfig) -> Option<(Strin
     Some(outside)
 }
 
+/// Whether an outside/unknown model blocks explicit private-tool assignment or runtime access (Outlook, phone
+/// calendar/contacts/reminders, Google Calendar, mailboxes, Obsidian, Drives, Connections, `limited` tools).
+///
+/// On a self-hosted place (`!config.cloud`), an agent set up by hand (`!runs_profile`: unmanaged Hermes without
+/// `[hermes]` hub, `host_home`, or `hands_off`) that does not face other people (`!vault::others_facing`) has no
+/// « Outils privés » switch (`private_tools_view == None`, `PUT /v1/agents/{id}/private-tools` -> `400 by_hand`)
+/// and is already excluded from automatic `"for": "all"` tools (`tool_access::never_why` == `"by_hand"`). Returning
+/// `None` here avoids dead-end `409 outside_model` refusals for self-hosted by-hand installs (R0), while cloud
+/// (`config.cloud == true`), managed profiles (`runs_profile`), and `others_facing` agents always fail closed.
+pub fn private_tool_outside_blocked(config: &Config, agent: &AgentConfig) -> Option<(String, String)> {
+    if !config.cloud
+        && !runs_profile(config, &agent.name)
+        && !crate::vault::others_facing(config, &agent.name)
+    {
+        return None;
+    }
+    outside_restricted(config, agent)
+}
+
+/// Human-readable refusal message when `outside_restricted` blocks a private tool for `agent`.
+/// Only tells the person to turn on « Outils privés » when that switch actually exists for `agent`
+/// (`!config.cloud && has_setting`).
+pub fn outside_refusal_message(config: &Config, agent: &str) -> String {
+    if !config.cloud && has_setting(config, agent) {
+        format!("{agent} runs on an outside model: turn on « Outils privés » on its page first")
+    } else {
+        format!("{agent} runs on an outside model and cannot use private tools on this place")
+    }
+}
+
+/// Standard HTTP `409 outside_model` error for legacy/direct private-tool routes.
+pub fn outside_refusal_http(config: &Config, agent: &str) -> HttpError {
+    HttpError::json(
+        409,
+        json!({
+            "code": "outside_model",
+            "detail": outside_refusal_message(config, agent),
+        }),
+    )
+}
+
 /// Whether `agent` may be in the circle as far as this setting goes: it has the setting, the person did not turn it
 /// off, and it is not on an outside model the guard has not seen yet (the seconds between a model changed elsewhere
 /// and the next look: kept out already).
@@ -275,7 +316,7 @@ pub fn kept_from_cards(config: &Config, agent: &AgentConfig) -> bool {
 /// (`!config.cloud`) it is an eligible own agent with « Outils privés » switched ON for this provider.
 /// Never true on cloud for an outside/unknown model; legacy `outlook_ok` never bypasses this at runtime.
 pub fn outlook_allowed(config: &Config, agent: &AgentConfig) -> bool {
-    outside_restricted(config, agent).is_none()
+    private_tool_outside_blocked(config, agent).is_none()
 }
 
 /// The person took `agent` out of Outlook: clear any legacy `outlook_ok` note.
@@ -2016,15 +2057,23 @@ mod tests {
         apply_private_tools(&config, &gpt, true, 2.0).unwrap();
         assert!(private_tools_on(&config, &gpt));
 
-        // 1. Becoming by_hand (`host_home` set): all readers immediately treat private_tools as OFF.
+        // 1. Becoming by_hand (`host_home` set): private_tools switch is immediately OFF/absent and never in for_all
+        //    (`why: "by_hand"`), without dead-ending a self-hosted own by-hand agent on explicit tool assignment; on
+        //    cloud, by-hand still fails closed (`outside_restricted` = Some, `outlook_allowed` = false).
         let mut by_hand_cfg = config.clone();
         by_hand_cfg.agents.get_mut("gpt").unwrap().host_home = Some(dir.path().to_string_lossy().into_owned());
         let gpt_hand = by_hand_cfg.agent(Some("gpt")).unwrap().clone();
         assert!(!private_tools_on(&by_hand_cfg, &gpt_hand));
+        assert_eq!(private_tools_view(&by_hand_cfg, &gpt_hand), None);
         assert!(outside_restricted(&by_hand_cfg, &gpt_hand).is_some());
+        assert!(private_tool_outside_blocked(&by_hand_cfg, &gpt_hand).is_none());
         assert!(kept_from_cards(&by_hand_cfg, &gpt_hand));
-        assert!(!outlook_allowed(&by_hand_cfg, &gpt_hand));
+        assert!(outlook_allowed(&by_hand_cfg, &gpt_hand));
         assert_eq!(crate::tool_access::never_why(&by_hand_cfg, &gpt_hand), Some("by_hand"));
+        let mut cloud_hand = by_hand_cfg.clone();
+        cloud_hand.cloud = true;
+        assert!(private_tool_outside_blocked(&cloud_hand, &gpt_hand).is_some());
+        assert!(!outlook_allowed(&cloud_hand, &gpt_hand));
 
         // 2. Becoming shared with a relative: guard actively clears private_tools, disables Carnet & isolates;
         //    later un-sharing must keep private_tools OFF.

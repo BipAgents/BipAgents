@@ -613,11 +613,11 @@ fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> 
                 &format!("{name:?} is shared with others: it can't use a person's mail, calendar or contacts"),
             ));
         }
-        if crate::agent_shared_memory::outside_restricted(config, found).is_some() {
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, found).is_some() {
             return Err(coded(
                 409,
                 "outside_model",
-                &format!("{name:?} runs on an outside model: turn on « Outils privés » on its page first"),
+                &crate::agent_shared_memory::outside_refusal_message(config, &found.name),
             ));
         }
         if !out.contains(name) {
