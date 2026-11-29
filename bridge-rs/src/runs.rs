@@ -939,6 +939,16 @@ where
     tokio::task::spawn_blocking(move || CALL_SESSION.sync_scope(session, work))
 }
 
+/// Summary of a live run tracked in `RunHub` for chain fallback without `_meta`.
+#[derive(Debug, Clone)]
+pub struct LiveRun {
+    pub run_id: String,
+    pub session_id: Option<String>,
+    pub background: bool,
+    pub user_turn: bool,
+    pub followed_since: f64,
+}
+
 tokio::task_local! {
     /// The Hermes session a call of the bridge's tools comes from, as Hermes says it in the call's `_meta` (patch
     /// 0028, agent_tools.rs `mcp`): `turn_of` then takes that session's run instead of telling runs apart by their
@@ -3667,6 +3677,35 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             ([], [(_, only)]) => Some(only.clone()),
             _ => None,
         }
+    }
+
+    /// Snapshot of all currently active runs for `agent` (not finished, no terminal event, not braked):
+    /// used by `jobs::chain_run_for` when `_meta` is absent and multiple agent runs overlap (e.g., a
+    /// background task plus a `report_back` turn).
+    pub fn live_runs(&self, agent: &str) -> Vec<LiveRun> {
+        let inner = lock(&self.inner);
+        let mut out: Vec<LiveRun> = Vec::new();
+        for sub in inner.subs.values().filter(|sub| sub.agent.name == agent) {
+            let st = lock(&sub.state);
+            if st.finished || st.terminal.is_some() || st.braked || out.iter().any(|r| r.run_id == sub.run_id) {
+                continue;
+            }
+            out.push(LiveRun {
+                run_id: sub.run_id.clone(),
+                session_id: st.session_id.clone().filter(|s| !s.is_empty()),
+                background: st.background,
+                user_turn: st.end_push || st.go_on_of.is_some() || st.rescue_of.is_some() || st.restart_of.is_some(),
+                followed_since: st.followed_since,
+            });
+        }
+        out
+    }
+
+    /// The Hermes session id associated with `run_id` of `agent`, if followed in the hub.
+    pub fn run_session(&self, agent: &str, run_id: &str) -> Option<String> {
+        let sub = self.subscription(agent, run_id)?;
+        let st = lock(&sub.state);
+        st.session_id.clone().filter(|s| !s.is_empty())
     }
 
     /// The followed run a request of the bridge's `tool` by `agent` waits in until its call starts (`claim_call_with`):

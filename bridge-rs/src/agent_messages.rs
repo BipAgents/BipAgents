@@ -192,7 +192,7 @@ file with {} first, then write again with the path it reads it at.", crate::agen
         );
     }
     let jobs = crate::jobs::jobs_of(state);
-    let run = state.hub.turn_of(&agent.name, TOOL_NAME).map(|t| t.run_id);
+    let run = crate::jobs::chain_run_for(Some(&state.hub), &config, &agent.name, TOOL_NAME);
     // the person stopped this turn or its task (threads/send.rs `stop`, jobs.rs `stop_launched`): nothing more starts
     if crate::jobs::turn_stopped(Some(&state.hub), &config, &agent.name, run.as_deref()) {
         return tool_text("Not started: your person stopped this conversation. Stop here.", true);
@@ -414,7 +414,7 @@ with {} first (it tells you the path {shown} reads it at), then write again with
         );
     }
     // the hop cap (agent_hops.rs): this turn's chain of messages between agents, since the person last spoke
-    let run = hub.as_ref().and_then(|hub| hub.turn_of(&agent.name, TOOL_NAME)).map(|t| t.run_id);
+    let run = crate::jobs::chain_run_for(hub.as_ref(), config, &agent.name, TOOL_NAME);
     let chain = match crate::agent_hops::step(&agent.name, run.as_deref(), &target.name, crate::py::time_time()) {
         crate::agent_hops::Step::Go { chain, hop } => {
             tracing::info!(agent = %agent.name, target = %target.name, hop, "message to an agent");
@@ -532,7 +532,7 @@ household's agents get no files): write what it needs in the message itself."),
             true,
         );
     }
-    let run = hub.as_ref().and_then(|hub| hub.turn_of(&agent.name, TOOL_NAME)).map(|t| t.run_id);
+    let run = crate::jobs::chain_run_for(hub.as_ref(), config, &agent.name, TOOL_NAME);
     match crate::agent_hops::step(&agent.name, run.as_deref(), remote, crate::py::time_time()) {
         crate::agent_hops::Step::Go { hop, .. } => {
             tracing::info!(agent = %agent.name, target = %remote, hop, "message to another household's agent");

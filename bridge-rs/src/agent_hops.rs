@@ -74,6 +74,9 @@ pub struct Chain {
     /// Its card waiting for the person, if any.
     pub card: Option<String>,
     pub last: f64,
+    /// Set once « Continuer » (`reset`) has reset `hops` on this chain, so subsequent untracked hops still
+    /// count as `by_agents: true` (money limit stays shared across « Continuer »).
+    pub continued: bool,
 }
 
 #[derive(Default)]
@@ -146,9 +149,17 @@ pub fn step(agent: &str, run: Option<&str>, target: &str, now: f64) -> Step {
         chain.hops = 0;
         chain.agents.clear();
         chain.uid = new_uid();
+        chain.continued = false;
     }
     chain.last = now;
     if chain.hops >= MAX_HOPS {
+        if chain.agents.is_empty() {
+            for name in [agent, target] {
+                if !chain.agents.iter().any(|a| a == name) {
+                    chain.agents.push(name.to_string());
+                }
+            }
+        }
         return Step::Capped(chain.clone());
     }
     chain.hops += 1;
@@ -173,6 +184,11 @@ pub fn forget_run(run_id: &str) {
     book().runs.remove(run_id);
 }
 
+/// Whether `run_id` is currently followed as a run started for an active chain (a pair turn, task run, or report turn).
+pub fn is_followed(run_id: &str) -> bool {
+    !run_id.is_empty() && book().runs.contains_key(run_id)
+}
+
 /// The chain the turn `run` of `agent` belongs to, when it already wrote to an agent or was started for one (a task
 /// started there carries it on).
 pub fn chain_of_turn(agent: &str, run: Option<&str>) -> Option<String> {
@@ -195,17 +211,24 @@ pub struct Link {
     /// Started by agents among themselves: from a turn started for the chain (a target's answering turn, a task's run,
     /// a report's turn), not from the turn of the person that began it. The chain's money limit counts these.
     pub by_agents: bool,
+    /// The agents that have already exchanged in this chain (preserved across restarts for the cap card's sentence).
+    pub agents: Vec<String>,
 }
 
 impl Link {
     pub fn to_value(&self) -> Value {
         json!({"key": self.key, "uid": self.uid, "hops": self.hops, "root_agent": self.root_agent,
-               "root_run": self.root_run, "by_agents": self.by_agents})
+               "root_run": self.root_run, "by_agents": self.by_agents, "agents": self.agents})
     }
 
     pub fn of(value: &Value) -> Option<Link> {
         let text = |k: &str| value.get(k).and_then(Value::as_str).map(str::to_string);
         let (key, uid) = (text("key").filter(|k| !k.is_empty())?, text("uid").filter(|u| !u.is_empty())?);
+        let agents = value
+            .get("agents")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
         Some(Link {
             key,
             uid,
@@ -213,6 +236,7 @@ impl Link {
             root_agent: text("root_agent").unwrap_or_default(),
             root_run: text("root_run"),
             by_agents: value.get("by_agents").and_then(Value::as_bool).unwrap_or(false),
+            agents,
         })
     }
 }
@@ -223,9 +247,18 @@ pub fn link_for_task(agent: &str, run: Option<&str>, now: f64) -> Link {
     let mut book = book();
     prune(&mut book, now);
     let id = key_of(&book, agent, run);
-    let by_agents = run.is_some_and(|r| book.runs.contains_key(r));
+    let tracked_by_agents = run.is_some_and(|r| book.runs.contains_key(r));
     let chain = book.chains.entry(id.clone()).or_insert_with(|| new_chain(&id, agent, run, now));
+    if run.is_none() && chain.root_run.is_none() && now - chain.last >= UNTRACKED_IDLE {
+        chain.hops = 0;
+        chain.agents.clear();
+        chain.uid = new_uid();
+        chain.continued = false;
+    }
     chain.last = now;
+    // Tracked turns started for the chain (`book.runs`), or untracked chains past hop 1 (or continued after reset):
+    // direct person tasks (`hops == 0`, no agent exchange) stay `by_agents = false`.
+    let by_agents = tracked_by_agents || (run.is_none() && (chain.hops > 1 || (chain.hops >= 1 && chain.continued)));
     Link {
         key: chain.id.clone(),
         uid: chain.uid.clone(),
@@ -233,6 +266,7 @@ pub fn link_for_task(agent: &str, run: Option<&str>, now: f64) -> Link {
         root_agent: chain.root_agent.clone(),
         root_run: chain.root_run.clone(),
         by_agents,
+        agents: chain.agents.clone(),
     }
 }
 
@@ -264,9 +298,15 @@ pub fn rejoin(run_id: &str, link: &Link, now: f64) {
         hops: link.hops,
         root_agent: link.root_agent.clone(),
         root_run: link.root_run.clone(),
+        agents: link.agents.clone(),
         last: now,
         ..Chain::default()
     });
+    for name in &link.agents {
+        if !chain.agents.iter().any(|a| a == name) {
+            chain.agents.push(name.clone());
+        }
+    }
     chain.last = now;
     book.runs.insert(run_id.to_string(), key);
 }
@@ -280,6 +320,7 @@ pub fn reset(id: &str) {
     if let Some(chain) = book().chains.get_mut(id) {
         chain.hops = 0;
         chain.card = None;
+        chain.continued = true;
     }
 }
 

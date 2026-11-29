@@ -225,6 +225,50 @@ pub(crate) fn task_of_call(config: &crate::config::Config, agent: &str, run: Opt
         })
 }
 
+/// Resolve the calling turn's run id for chain / hop tracking:
+/// 1. Exact `hub.turn_of(agent, tool)` when unambiguous (or matched via `CALL_SESSION`).
+/// 2. If `CALL_SESSION` is set and matches an active task on disk (e.g. after SSE watch timeout),
+///    rejoin its chain in `agent_hops` and return its `run_id`.
+/// 3. If `CALL_SESSION` is absent (Hermes without `_meta`) and no person's conversation turn is live,
+///    pick the live chain-followed run (preferring non-background turns like `report_back` / `hand_back` / pair turns,
+///    then most recently followed) so a `report_back` alongside a background task never escapes its chain.
+pub(crate) fn chain_run_for(
+    hub: Option<&Arc<RunHub>>,
+    config: &crate::config::Config,
+    agent: &str,
+    tool: &str,
+) -> Option<String> {
+    if let Some(turn) = hub.and_then(|h| h.turn_of(agent, tool)) {
+        return Some(turn.run_id);
+    }
+    let call_session = crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten().filter(|s| !s.is_empty());
+    if call_session.is_some() {
+        let task = task_of_call(config, agent, None)?;
+        let run_id = tk::str_or_empty(task.get("run_id"));
+        if run_id.is_empty() {
+            return None;
+        }
+        if let Some(link) = chain_of(&task) {
+            if !crate::agent_hops::is_followed(&run_id) {
+                crate::agent_hops::rejoin(&run_id, &link, py::time_time());
+            }
+        }
+        return Some(run_id);
+    }
+    let live = hub?.live_runs(agent);
+    if live.iter().any(|r| r.user_turn) {
+        return None;
+    }
+    live.into_iter()
+        .filter(|r| crate::agent_hops::is_followed(&r.run_id))
+        .max_by(|a, b| {
+            (!a.background)
+                .cmp(&(!b.background))
+                .then_with(|| a.followed_since.partial_cmp(&b.followed_since).unwrap_or(std::cmp::Ordering::Equal))
+        })
+        .map(|r| r.run_id)
+}
+
 /// Whether the turn making a tool call (`agent`, `run`, or `CALL_SESSION`) has been stopped by the person
 /// — either directly in the hub, via its task / ancestor task on disk (`stop_launched`), or via the
 /// originating turn/task of an active `agent_pairs` turn.
@@ -1978,7 +2022,7 @@ or end your task saying what is left.",
         .ok()
         .flatten()
         .filter(|s| !s.is_empty());
-    let turn = jobs.hub.as_ref().and_then(|hub| hub.turn_of(&agent.name, tool)).map(|t| t.run_id);
+    let turn = chain_run_for(jobs.hub.as_ref(), &config, &agent.name, tool);
     if turn_stopped(jobs.hub.as_ref(), &config, &agent.name, turn.as_deref()) {
         return Ok(tool_text("Not started: your person stopped this conversation. Stop here.", true));
     }
@@ -2159,9 +2203,13 @@ fn handed_over_before(job: &str, ask: &Ask) -> Option<bool> {
 /// The call of `tool` comes from a background task's run, or can't be told from one while such a run goes on.
 pub fn from_background(jobs: &Jobs, agent: &AgentConfig, tool: &str) -> bool {
     let Some(hub) = jobs.hub.as_ref() else { return false };
-    // the call said its session (patch 0028): a task's own run, or not a task at all (every task runs in the hub)
+    // the call said its session (patch 0028): a task's own run, or not a task at all (every task runs in the hub;
+    // fallback to disk if the SSE watch expired after GIVE_UP_AFTER)
     if crate::runs::CALL_SESSION.try_with(|s| s.is_some()).unwrap_or(false) {
-        return hub.turn_of(&agent.name, tool).is_some_and(|turn| turn.background);
+        if let Some(turn) = hub.turn_of(&agent.name, tool) {
+            return turn.background;
+        }
+        return task_of_call(&jobs.config.get(), &agent.name, None).is_some();
     }
     // without it (an older or own Hermes): a task's only when it can be told; never the person's call refused by a guess
     hub.turn_of(&agent.name, tool).is_some_and(|turn| turn.background)
