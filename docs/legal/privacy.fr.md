@@ -2,7 +2,7 @@
 
 # Politique de confidentialité de BipAgents
 
-> Dernière mise à jour : 26 novembre 2026.
+> Dernière mise à jour : 29 novembre 2026.
 
 ## En bref
 
@@ -16,14 +16,16 @@
   aucun contenu (section 5.12). Sur Android, les services Google intégrés à l'app (cartes, scanner de documents)
   envoient à Google leurs propres données techniques (section 7). Pas de compte avec ton propre serveur ; un compte pour
   l'offre tout compris.
-- Avec ton propre serveur, Kerfy Studio ne peut recevoir que quatre choses :
+- Avec ton propre serveur, Kerfy Studio ne peut recevoir que cinq choses :
   1. de quoi acheminer tes **notifications** par son relais : un jeton d'appareil scellé, jamais le texte de tes
      messages en clair ;
   2. ce que tu choisis de nous envoyer : un **e-mail** au support, ou le **signalement** d'une réponse ou d'un message depuis l'app ;
   3. des **rapports de plantage**, seulement si tu as activé leur partage dans les réglages de ton téléphone ;
   4. si ton installation et celle d'un foyer relié ne peuvent pas se joindre directement, leurs échanges par son
      **relais**, chiffrés de bout en bout : le relais voit les adresses IP, qui appelle qui, quand, la taille des
-     échanges, et quand ton ordinateur est allumé (section 4.1 bis).
+     échanges, et quand ton ordinateur est allumé (section 4.1 bis) ;
+  5. sur Android, si tu connectes Google Drive « Par Kerfy », le code et les jetons de Google Drive, en passage
+     seulement : rien n'est gardé (section 7 bis).
 - Avec l'offre tout compris, Kerfy Studio traite aussi ton compte, l'état de ton abonnement, des données techniques
   sur ta place (jamais son contenu) et tes sauvegardes, illisibles sans leur clé, qui reste sur ta place et sur tes appareils (section 5.5) ; il héberge ta place
   sans y accéder (section 5). Si tu donnes à un agent sa propre adresse e-mail, Kerfy Studio garde aussi les e-mails
@@ -853,6 +855,8 @@ En plus de ton serveur, l'app fait appel à ces services, qui appliquent leurs p
 rien de ces échanges. Il a choisi de les confier à l'app et répond de ce qui part de ton téléphone ; chaque service
 est ensuite responsable de ce qu'il en fait.
 
+- **Code de récupération.** L'app en garde une copie dans ton trousseau iCloud (iPhone) ou dans la sauvegarde de ton
+  compte Google (Android, Block Store).
 - **Icônes des sites.** Pour afficher la petite icône des sites cités dans les réponses, l'app demande ces icônes à
   ton serveur, qui les récupère auprès de DuckDuckGo (icons.duckduckgo.com) : DuckDuckGo reçoit le **nom du site**
   (par exemple « exemple.fr ») et voit l'adresse de ton serveur, pas celle de ton téléphone. Il ne reçoit pas le
@@ -908,6 +912,8 @@ est ensuite responsable de ce qu'il en fait.
 ## 7 bis. Les données Google (Gmail, Google Agenda, Google Drive)
 
 Si tu connectes ton compte Google, ta place reçoit de Google seulement ce que tu autorises : tes agendas et leurs événements ; les fichiers que tes agents créent pour toi et ceux que tu leur choisis ; tes e-mails, pour les chercher, les lire, préparer des brouillons et ranger ta boîte à ta demande. Ces données restent sur ta place, chiffrées, et ne vont qu'au modèle d'IA qui répond à l'agent : avec l'offre, par EUrouter et ses hébergeurs dans l'Union européenne, avec la consigne de n'en rien garder et de ne rien entraîner ; sur ton propre serveur, ou si tu relies un agent à un autre modèle, au modèle que tu as choisi. Kerfy Studio ne les lit pas, ne les vend pas et ne s'en sert ni pour la publicité ni pour entraîner un modèle d'IA. Tu peux déconnecter Google à tout moment dans l'app : ta place efface alors ses jetons et révoque l'accès chez Google. L'utilisation et le transfert à toute autre application des informations reçues des API Google par BipAgents respectent la [Politique sur les données utilisateur des services API Google](https://developers.google.com/terms/api-services-user-data-policy), y compris les exigences d'usage limité (Limited Use).
+
+Sur Android avec ton propre serveur, si tu choisis « Par Kerfy », le code et les jetons de Google Drive passent par Kerfy Studio, qui les transmet à Google sans les garder ; avec ton propre projet Google, ils n'y passent pas.
 
 ## 8. La démo
 

@@ -11,7 +11,8 @@ L'app inscrit son jeton d'appareil et reçoit un *jeton de relais* (le jeton d'a
 le relais détient) ; son bridge envoie ce jeton de relais avec chaque notification. Aucun texte de message ne passe en
 clair : le nom de l'agent et le début de son message sont scellés pour la clé du téléphone (lui seul les ouvre), et le
 relais ne garde qu'une ligne neutre (« Nouveau message », « Approbation requise »…,
-`contracts/notifications/loc-keys.json`) et des identifiants courts (dont celui de l'agent).
+`contracts/notifications/loc-keys.json`) et les identifiants courts qu'envoient les bridges (dont celui de l'agent ;
+jamais un texte, ni les marques propres au guichet, que le relais pose lui-même).
 
 Toutes les installations passent par le relais : `[push] service_url = "https://push.bipagents.com"`, réglé par
 l'installateur et, sur les installations plus anciennes, par la mise à jour du 12/11/2026. Avec lui, le bridge

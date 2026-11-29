@@ -53,7 +53,7 @@ memory is a file on your server, which you can read and correct in the app.
 - What the apps guarantee is described in [what the apps send](app-data.md), with its limits.
 
 With your own computer or server, none of this goes through Kerfy Studio: only notifications go through its relay,
-sealed [26].
+sealed [26], and, on Android, Google Drive's tokens if you connect it « Through Kerfy » (nothing kept).
 
 ## Sources
 

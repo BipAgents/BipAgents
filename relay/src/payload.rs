@@ -1,9 +1,10 @@
 //! What a notification may carry through the relay: ids, never what the agent said, nor a title.
 //!
 //! A bridge's alert is a neutral line (`notif.<type>`, `NEUTRAL_KEYS`); the relay replaces any other body with
-//! `BRIDGE_FALLBACK` and keeps only short id-like values next to `aps`. The alert's title never passes (the apps name the agent
-//! from their own list); the guichet's texts (accounts, servers) pass only on a token sealed for the guichet, and
-//! `category`, `sound` and `interruption-level` only with the values the apps use.
+//! `BRIDGE_FALLBACK` and keeps next to `aps` only the short ids bridges send (`BRIDGE_KEYS`: never a `body`, a `title` or
+//! the guichet's `kind`, G-1). The alert's title never passes (the apps name the agent from their own list); the
+//! guichet's texts (accounts, servers) pass only on a token sealed for the guichet, which the relay marks itself
+//! (`aud`), and `category`, `sound` and `interruption-level` only with the values the apps use.
 //!
 //! Sealed notifications (refonte phase 5): a bridge seals what the agent said for each phone's own key (`enc`, opened
 //! by the phone only) and shows a neutral line in clear (`notif.<type>`, `NEUTRAL_KEYS`). The relay passes `enc` as it
@@ -96,6 +97,52 @@ const APS_KEYS: &[&str] = &[
     "relevance-score",
 ];
 
+/// What a bridge's push may carry next to `aps` (G-1, security review 26/11): the pointer and an approval's ids
+/// (bridge-rs push.rs `payload`, push_runs/notices.rs), a sealed text (`enc`), a silent push's reason and its ids
+/// (`silent_payload`: notifications.rs, jobs.rs, runs.rs), Android's progress (live_activities.rs `android_payload`),
+/// and the older bridges' `outbox_id`. Never what the apps read as words or as the guichet's (`body`, `title`, `kind`,
+/// `rshare`, `link`, `aud`), nor as what to do with it (`category`, `silent`: from `aps` only, `fcm_data`).
+pub const BRIDGE_KEYS: &[&str] = &[
+    "v",
+    "n",
+    "t",
+    "agent",
+    "c",
+    "m",
+    "r",
+    "run_id",
+    "request_id",
+    "choices",
+    "pay",
+    "urgent",
+    "test",
+    "session_id",
+    "enc",
+    "reason",
+    "status",
+    "unread",
+    "badge",
+    "card",
+    "job",
+    "why",
+    "live",
+    "phase",
+    "subtasks",
+    "subtasks_done",
+    "end",
+    "tool",
+    "detail",
+    "steps",
+    "steps_done",
+    "step",
+    "outbox_id",
+];
+/// The relay's own mark on a push the guichet sent with its key (`aud: "guichet"`): the Android app shows the guichet's
+/// words (a server's state, the account, a shared conversation) only with it. Whatever a sender says under it goes.
+pub const GUICHET_MARK: &str = "guichet";
+/// Firebase's fields made from `aps` (`fcm_data`): never taken from next to it.
+const FROM_APS: &[&str] = &["title", "body", "category", "silent"];
+
 fn id_like_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= 40 && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
@@ -184,7 +231,11 @@ pub fn scrub(payload: &Value, aud: Audience) -> Result<Value, &'static str> {
         out.insert("aps".into(), Value::Object(clean));
     }
     for (key, value) in object {
-        if key == "aps" || !id_like_key(key) {
+        if key == "aps"
+            || key == "aud"
+            || !id_like_key(key)
+            || (aud == Audience::Bridge && !BRIDGE_KEYS.contains(&key.as_str()))
+        {
             continue;
         }
         if key == "enc" {
@@ -196,6 +247,9 @@ pub fn scrub(payload: &Value, aud: Audience) -> Result<Value, &'static str> {
         if let Some(kept) = custom(value) {
             out.insert(key.clone(), kept);
         }
+    }
+    if aud == Audience::Guichet {
+        out.insert("aud".into(), Value::String(GUICHET_MARK.into()));
     }
     let out = Value::Object(out);
     if serde_json::to_vec(&out).map(|b| b.len()).unwrap_or(usize::MAX) > MAX_PAYLOAD_BYTES {
@@ -249,7 +303,8 @@ pub fn scrub_live(payload: &Value) -> Result<Value, &'static str> {
     Ok(Value::Object(out))
 }
 
-/// An (already scrubbed) APNs payload as Firebase data: strings only, as the Android app reads it.
+/// An (already scrubbed) APNs payload as Firebase data: strings only, as the Android app reads it. Its words and what
+/// to do with it (`title`, `body`, `category`, `silent`) from `aps` only (G-1).
 pub fn fcm_data(payload: &Value) -> Map<String, Value> {
     let mut data = Map::new();
     let aps = payload.get("aps").and_then(Value::as_object);
@@ -271,7 +326,7 @@ pub fn fcm_data(payload: &Value) -> Map<String, Value> {
     if let Some(object) = payload.as_object() {
         for (key, value) in object {
             match value {
-                _ if key == "aps" => {}
+                _ if key == "aps" || FROM_APS.contains(&key.as_str()) => {}
                 Value::Null => {}
                 Value::String(s) => {
                     data.insert(key.clone(), Value::String(s.clone()));
@@ -429,12 +484,15 @@ mod tests {
     fn only_short_ids_travel_next_to_aps() {
         let payload = json!({"aps": {"content-available": 1, "unknown": "x"}, "agent": "vie",
                              "choices": ["once", "deny"], "note": "line one\nline two", "big": "x".repeat(300),
-                             "nested": {"text": "secret"}, "bad key!": "x", "count": 3});
+                             "nested": {"text": "secret"}, "bad key!": "x", "unread": 3, "count": 3});
         let clean = scrub(&payload, Audience::Bridge).unwrap();
+        // a bridge's push: only the keys bridges send (`count` is none of them, G-1)
         assert_eq!(
             clean,
-            json!({"aps": {"content-available": 1}, "agent": "vie", "choices": ["once", "deny"], "count": 3})
+            json!({"aps": {"content-available": 1}, "agent": "vie", "choices": ["once", "deny"], "unread": 3})
         );
+        // the guichet's: any short id, and the relay's mark
+        assert_eq!(scrub(&payload, Audience::Guichet).unwrap()["count"], json!(3));
         assert!(scrub(&json!("text"), Audience::Bridge).is_err());
     }
 
@@ -471,8 +529,8 @@ mod tests {
         // the whole stays within APNs' limit
         let mut huge = push.clone();
         huge["enc"] = json!("A".repeat(ENC_MAX));
-        for i in 0..20 {
-            huge[format!("id{i}")] = json!("x".repeat(60));
+        for key in ["detail", "step", "card", "job", "why", "live"] {
+            huge[key] = json!("x".repeat(250));
         }
         assert_eq!(scrub(&huge, Audience::Bridge), Err("payload too large"));
     }

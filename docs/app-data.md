@@ -30,7 +30,8 @@ the bridge's interface contract, before the apps' code for it.
 - **Android** (`android/app/build.gradle.kts`, `android/gradle/libs.versions.toml`): AndroidX/Compose, OkHttp,
   kotlinx-serialization, CameraX, Media3, Glance, ZXing, ONNX Runtime, Health Connect client, and these Google
   libraries: Play Billing, Play Asset Delivery, Play Integrity, Play Install Referrer (`installreferrer`, read once,
-  below), Credential Manager + Google ID, ML Kit document scanner and text recognition
+  below), Credential Manager + Google ID, Block Store (`play-services-auth-blockstore`: the recovery code, §7),
+  ML Kit document scanner and text recognition
   (Play services), Play services location (the geofences of reminders by place), the **Google Maps SDK**
   (`maps-compose`: the map cards in replies, drawn only when the build has a Maps key, which release builds have) and **Firebase Cloud Messaging only** (`firebase-messaging`; no Analytics, no Crashlytics, no
   `google-services` plugin).
@@ -262,6 +263,10 @@ contacts,
 bridge keys in clear, the recovery code itself. The agents' mailboxes are asked for by the server's bridge, not by the
 apps (§1).
 
+**Google Drive « Through Kerfy »** (Android, the person's own server, chosen in the app): the server's bridge, not the
+app, sends Google's code and refresh token to `/v1/drive-exchange/token`, which passes them to Google and keeps nothing;
+the person's own Google project skips it.
+
 ## 3. Kerfy Studio's push relay (public: `relay/`)
 
 Used only when the build sets a relay host (`BIPPushRelayHost` / `push.relayHost`) (`App/Features/Push/PushRelay.swift`,
@@ -377,6 +382,8 @@ The apps play no part in it.
 - iOS Keychain, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (`App/Model/Keychain.swift`, `OfferVault` in
   `Guichet.swift`): the agents' keys, the guichet tokens, the account's P-256 private key, the escrow key, and the
   servers with their backup keys. These are not in iCloud Keychain or in backups that move to another device.
+- The account's recovery code, never sent to the guichet, is also kept for the person: iCloud Keychain on iOS
+  (`RecoveryCodeCloud.swift`), Google Block Store on Android (`RecoveryCodeCloud.kt`, with the Google account's backup).
 - Android: the same secrets in the app's private preferences, encrypted with an AES key that stays in the Android
   Keystore (`model/Secrets.kt`). `allowBackup="false"`.
 - Until the guichet has them: the install referrer's campaign name and the answer to « Comment nous as-tu connus ? »

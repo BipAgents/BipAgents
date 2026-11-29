@@ -55,7 +55,8 @@ BipAgents, la mémoire de tes agents est un fichier sur ta place, que tu peux li
 - Les garanties des apps sont décrites dans [ce que les apps envoient](app-data.fr.md), avec ses limites.
 
 Avec ton propre ordinateur ou serveur, rien de tout cela ne passe par Kerfy Studio : seules les notifications passent
-par son relais, scellées [26].
+par son relais, scellées [26], et, sur Android, les jetons de Google Drive si tu le connectes « Par Kerfy » (rien
+n'est gardé).
 
 ## Sources
 

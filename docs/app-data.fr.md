@@ -32,7 +32,8 @@ d’après le contrat d’interface du bridge, avant le code des apps qui s’en
 - **Android** (`android/app/build.gradle.kts`, `android/gradle/libs.versions.toml`) : AndroidX/Compose, OkHttp,
   kotlinx-serialization, CameraX, Media3, Glance, ZXing, ONNX Runtime, le client Health Connect, et ces bibliothèques
   Google : Play Billing, Play Asset Delivery, Play Integrity, Play Install Referrer (`installreferrer`, lu une fois,
-  ci-dessous), Credential Manager + Google ID, le scanner de documents et la lecture de texte
+  ci-dessous), Credential Manager + Google ID, Block Store (`play-services-auth-blockstore` : le code de récupération,
+  §7), le scanner de documents et la lecture de texte
   ML Kit (services Play), la localisation des services Play (les geofences des rappels par lieu), le **SDK Google Maps**
   (`maps-compose` : les cartes des réponses, dessinées seulement si le build a une clé Maps, ce qu’ont les builds de
   publication) et **Firebase Cloud Messaging seul** (`firebase-messaging` ; ni Analytics, ni Crashlytics, ni
@@ -280,6 +281,10 @@ la personne partage en lecture, ci-dessus), fichiers, mémoire, données
 de santé, rappels, contacts, clés de bridge en clair, le code de récupération lui-même. Les boîtes e-mail des agents
 sont demandées par le bridge de la place, pas par les apps (§1).
 
+**Google Drive « Par Kerfy »** (Android, son propre serveur, choisi dans l’app) : le bridge du serveur, pas l’app,
+envoie le code et le jeton de renouvellement de Google à `/v1/drive-exchange/token`, qui les passe à Google et ne garde
+rien ; son propre projet Google évite ce passage.
+
 ## 3. Le relais de notifications de Kerfy Studio (public : `relay/`)
 
 Il n’est utilisé que si la version de l’app définit un hôte de relais (`BIPPushRelayHost` / `push.relayHost`)
@@ -407,6 +412,9 @@ fournisseur des agents (ou `[notebook] base_url`), sous un plafond mensuel. Jama
   `Guichet.swift`) : les clés des agents, les jetons du guichet, la clé privée P-256 du compte, la clé du séquestre, et
   les places avec leurs clés de sauvegarde. Ces éléments ne vont ni dans le trousseau iCloud ni dans les sauvegardes
   transférables vers un autre appareil.
+- Le code de récupération du compte, jamais envoyé au guichet, est aussi gardé pour la personne : trousseau iCloud sur
+  iOS (`RecoveryCodeCloud.swift`), Google Block Store sur Android (`RecoveryCodeCloud.kt`, avec la sauvegarde du compte
+  Google).
 - Android : les mêmes secrets dans les préférences privées de l’app, chiffrés avec une clé AES qui reste dans
   l’Android Keystore (`model/Secrets.kt`). `allowBackup="false"`.
 - Jusqu’à ce que le guichet les ait : le nom de campagne du referrer d’installation et la réponse à « Comment nous
