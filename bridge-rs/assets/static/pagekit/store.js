@@ -240,12 +240,23 @@
       }
     }
 
+    // Capture the native UserActivation object and its prototype getter once before page scripts run, so a page
+    // cannot spoof `touched()` via Object.defineProperty(navigator, "userActivation", ...) or on UserActivation.prototype.
+    var nativeUA = navigator.userActivation;
+    var uaProto = nativeUA ? Object.getPrototypeOf(nativeUA) : null;
+    var uaDesc = uaProto ? Object.getOwnPropertyDescriptor(uaProto, "hasBeenActive") : null;
+    var uaActive = nativeUA && uaDesc && typeof uaDesc.get === "function" ? uaDesc.get.bind(nativeUA) : null;
+
     // Whether the person did something on the page yet. A browser that can't tell at all (no events: a test's
     // stand-in) writes as before.
     function touched() {
-      var ua = navigator.userActivation;
-      if (gesture || (ua && ua.hasBeenActive)) return true;
-      return !ua && typeof window.addEventListener !== "function";
+      if (gesture) return true;
+      if (uaActive) {
+        try { if (uaActive()) return true; } catch (e) {}
+      } else if (nativeUA && nativeUA.hasBeenActive) {
+        return true;
+      }
+      return !nativeUA && typeof window.addEventListener !== "function";
     }
 
     // Writes that could go now and haven't (those waiting for the person's first touch are not late).
@@ -504,9 +515,10 @@
       if (doc.addEventListener) doc.addEventListener("visibilitychange", function () { if (doc.visibilityState !== "hidden") poll(); });
     }
 
-    // The person's first touch: what the page wrote before it goes now.
+    // The person's first touch: what the page wrote before it goes now (never input/click: execCommand('insertText')
+    // fires a trusted input event without user activation).
     if (typeof window.addEventListener === "function") {
-      ["pointerdown", "touchstart", "mousedown", "keydown", "click", "input"].forEach(function (type) {
+      ["pointerdown", "touchstart", "mousedown", "keydown"].forEach(function (type) {
         window.addEventListener(type, function (e) {
           if (gesture || !e || e.isTrusted !== true) return;
           gesture = true;
