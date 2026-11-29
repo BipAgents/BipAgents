@@ -2221,4 +2221,31 @@ mod tests {
             private_tools_on(&config, &gpt)
         );
     }
+
+    #[test]
+    fn red_review2_r4_apply_private_tools_on_preserves_non_default_health_categories_in_days() {
+        let (_dir, mut config) = place();
+        config.cloud = false;
+        set_model(&config, "gpt", SPARK);
+        let gpt = config.agent(Some("gpt")).unwrap().clone();
+        crate::health::set_enabled(&config, "gpt", true).unwrap();
+        crate::health::set_categories(&config, "gpt", &["activity", "body"]).unwrap();
+        let days = PathBuf::from(config.data_dir()).join("health/days");
+        std::fs::create_dir_all(&days).unwrap();
+        let day_path = days.join("2026-11-28.json");
+        std::fs::write(&day_path, r#"{"date":"2026-11-28","steps":8400,"weight_kg":72.5}"#).unwrap();
+
+        set_model(&config, "gpt", CODEX);
+        guard_full_at(&config, &gpt, 1.0);
+        let kept_while_off: Value = serde_json::from_str(&std::fs::read_to_string(&day_path).unwrap()).unwrap();
+        assert_eq!(kept_while_off["weight_kg"], json!(72.5), "set_off_keeping_days kept weight_kg");
+
+        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&day_path).unwrap()).unwrap();
+        assert_eq!(
+            after.get("weight_kg"),
+            Some(&json!(72.5)),
+            "apply_private_tools(on=true) wiped non-default Health category `body` from kept day file: {after}"
+        );
+    }
 }

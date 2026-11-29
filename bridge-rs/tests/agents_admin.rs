@@ -1787,3 +1787,344 @@ async fn p5_cloud_and_self_hosted_off_refuse_all_legacy_reopen_routes() {
     assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": true})).await.status, 200);
     assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await.status, 200);
 }
+
+#[tokio::test]
+async fn red_review2_r0_by_hand_self_hosted_not_trapped_in_outside_model_dead_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = false;
+    // Unmanaged/by-hand self-hosted place: no [hermes] bin/hub_url, home set with no config.yaml (Place::Unknown),
+    // plus a host_home by-hand agent on OpenAI.
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    config.outlook = bipbridge::outlook::Settings { enabled: true };
+    config.drives.clients.insert(
+        "onedrive".into(),
+        bipbridge::drives::ClientSettings {
+            client_id: "ms-client".into(),
+            redirect_uri: "bipagents://oauth/callback".into(),
+            auth_url: Some("http://127.0.0.1:9/authorize".into()),
+            token_url: Some("http://127.0.0.1:9/token".into()),
+            api_url: Some("http://127.0.0.1:9/ms".into()),
+            ..Default::default()
+        },
+    );
+    let mut byhand = config.agents["wellness"].clone();
+    byhand.name = "byhand".into();
+    byhand.display_name = "byhand".into();
+    let hand_home = dir.path().join("hand-hermes");
+    let hand_profile = hand_home.join("profiles/byhand");
+    std::fs::create_dir_all(&hand_profile).unwrap();
+    std::fs::write(hand_profile.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
+    byhand.host_home = Some(hand_home.to_string_lossy().into_owned());
+    config.agents.insert("byhand".into(), byhand);
+
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+
+    // Both self-hosted by-hand agents have no « Outils privés » toggle (PUT -> 400 by_hand)
+    assert_eq!(app.send_json("PUT", "/v1/agents/wellness/private-tools", &h, &json!({"on": true})).await.status, 400);
+    assert_eq!(app.send_json("PUT", "/v1/agents/byhand/private-tools", &h, &json!({"on": true})).await.status, 400);
+
+    // Explicitly starting Outlook or setting limited access for a self-hosted by-hand own agent must NOT dead-end with 409 outside_model!
+    let start_unmanaged = app.send_json("POST", "/v1/outlook/start", &h, &json!({"agents": ["wellness"]})).await;
+    let start_host_home = app.send_json("POST", "/v1/outlook/start", &h, &json!({"agents": ["byhand"]})).await;
+    let limited_hand = app
+        .send_json("PUT", "/v1/tools/calendar/access", &h, &json!({"for": "limited", "agents": ["byhand"]}))
+        .await;
+    assert_eq!(
+        start_unmanaged.status, 200,
+        "self-hosted unmanaged by-hand agent trapped in outside_model dead-end on /v1/outlook/start: {}",
+        start_unmanaged.text()
+    );
+    assert_eq!(
+        start_host_home.status, 200,
+        "self-hosted host_home by-hand agent trapped in outside_model dead-end on /v1/outlook/start: {}",
+        start_host_home.text()
+    );
+    assert_eq!(
+        limited_hand.status, 200,
+        "self-hosted host_home by-hand agent trapped in outside_model dead-end on /v1/tools/calendar/access: {}",
+        limited_hand.text()
+    );
+
+    // Cloud remains strictly fail-closed and NEVER tells the user to toggle « Outils privés » (which doesn't exist on cloud).
+    let mut cloud_cfg = config.clone();
+    cloud_cfg.cloud = true;
+    let cloud_app = TestApp::new(cloud_cfg);
+    let cloud_refused = cloud_app.send_json("POST", "/v1/outlook/start", &h, &json!({"agents": ["byhand"]})).await;
+    assert_eq!(cloud_refused.status, 409, "cloud must still reject outside model: {}", cloud_refused.text());
+    assert!(
+        !cloud_refused.text().contains("Outils privés"),
+        "cloud refusal must not tell user to toggle non-existent Outils privés: {}",
+        cloud_refused.text()
+    );
+}
+
+#[tokio::test]
+async fn red_review2_r1_unlinking_household_must_reisolate_outside_receiver() {
+    let (hub, _) = fake_gateway().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = false;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = hub.clone();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    for (name, model) in [
+        ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
+    ] {
+        let mut a = config.agents["wellness"].clone();
+        a.name = name.into();
+        a.display_name = name.into();
+        a.hermes_url = format!("{hub}/p/{name}");
+        config.agents.insert(name.into(), a);
+        let folder = profiles(dir.path()).join(name);
+        std::fs::create_dir_all(folder.join("memories")).unwrap();
+        hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
+        std::fs::write(folder.join("config.yaml"), model).unwrap();
+    }
+    let gpt = config.agents["gpt"].clone();
+    bipbridge::agent_shared_memory::guard_full_at(&config, &gpt, 1.0);
+    let data = std::path::PathBuf::from(config.data_dir());
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("households.json"), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
+
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+
+    // 1. Enable private_tools ON for gpt
+    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 200);
+    assert!(bipbridge::agent_shared_memory::private_tools_on(&config, &gpt));
+
+    // 2. Make gpt a household_receiver (Way::In from lea) and enforce_ineligible_all (as rules_live does)
+    bipbridge::rules::change(&config, |r| {
+        let hh = r.households.entry("lea".into()).or_default();
+        hh.incoming = bipbridge::rules::Rule::only(["gpt"]);
+        hh.theirs = Some(bipbridge::rules::Theirs {
+            incoming: bipbridge::rules::Rule::only(["gpt"]),
+            ..Default::default()
+        });
+    })
+    .unwrap();
+    bipbridge::agent_shared_memory::enforce_ineligible_all(&app.app.state).await;
+    assert!(!bipbridge::agent_shared_memory::private_tools_on(&config, &gpt));
+    assert!(!bipbridge::rules::isolated(&config, "gpt"), "not isolated while household_receiver");
+
+    // 3. Unlink household lea via DELETE /v1/family/lea -> gpt leaves household_receivers while still on OpenAI!
+    assert_eq!(app.request("DELETE", "/v1/family/lea", &h, None).await.status, 204);
+    // Even after the periodic guard runs, gpt must be re-isolated and barred from messaging/rooms!
+    bipbridge::agent_shared_memory::guard_full_at(&config, &gpt, 10.0);
+
+    let isolated = bipbridge::rules::isolated(&config, "gpt");
+    let allows_out = bipbridge::rules::allows(&config, "gpt", "wellness");
+    let allows_in = bipbridge::rules::allows(&config, "wellness", "gpt");
+    let out_of_rooms = bipbridge::agent_shared_memory::out_of_rooms(&config, "gpt");
+    assert!(
+        isolated && !allows_out && !allows_in && out_of_rooms,
+        "after DELETE /v1/family/lea, outside-model agent with private_tools=OFF permanently escaped isolation: isolated={isolated}, allows(gpt->wellness)={allows_out}, allows(wellness->gpt)={allows_in}, out_of_rooms={out_of_rooms}"
+    );
+}
+
+#[tokio::test]
+async fn red_review2_r2_limited_tools_must_strip_agent_when_private_tools_off() {
+    let (hub, _) = fake_gateway().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = false;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = hub.clone();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    for (name, model) in [
+        ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
+    ] {
+        let mut a = config.agents["wellness"].clone();
+        a.name = name.into();
+        a.display_name = name.into();
+        a.hermes_url = format!("{hub}/p/{name}");
+        config.agents.insert(name.into(), a);
+        let folder = profiles(dir.path()).join(name);
+        std::fs::create_dir_all(folder.join("memories")).unwrap();
+        hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
+        std::fs::write(folder.join("config.yaml"), model).unwrap();
+    }
+    let gpt = config.agents["gpt"].clone();
+    bipbridge::agent_shared_memory::guard_full_at(&config, &gpt, 1.0);
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+
+    // 1. Enable private_tools ON for gpt, then limit phone calendar to ["wellness", "gpt"].
+    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 200);
+    assert_eq!(
+        app.send_json("PUT", "/v1/tools/calendar/access", &h, &json!({"for": "limited", "agents": ["wellness", "gpt"]})).await.status,
+        200
+    );
+    assert!(bipbridge::calendar::enabled(&config, "gpt"));
+
+    // 2. Switch « Outils privés » OFF: gpt must lose access to limited calendar too!
+    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": false})).await.status, 200);
+    let listing = app.get("/v1/tools/access", &h).await.json();
+    assert!(
+        !bipbridge::calendar::enabled(&config, "gpt"),
+        "switching private_tools OFF left outside-model agent `gpt` with access to limited `calendar`: listing={listing}"
+    );
+}
+
+#[tokio::test]
+async fn red_review2_r3_legacy_phone_agents_routes_bypass_outside_restricted_on_cloud_and_off() {
+    let (hub, _) = fake_gateway().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = true;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = hub.clone();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    let mut agent = config.agents["wellness"].clone();
+    agent.name = "gpt".into();
+    agent.display_name = "gpt".into();
+    agent.hermes_url = format!("{hub}/p/gpt");
+    config.agents.insert("gpt".into(), agent.clone());
+    let folder = profiles(dir.path()).join("gpt");
+    std::fs::create_dir_all(folder.join("memories")).unwrap();
+    hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
+    std::fs::write(folder.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
+    bipbridge::agent_shared_memory::guard_full_at(&config, &agent, 1.0);
+
+    let cloud_app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+
+    let r_cal = cloud_app.send_json("PUT", "/v1/calendar/agents", &h, &json!({"agents": ["gpt"]})).await;
+    let r_con = cloud_app.send_json("PUT", "/v1/contacts/agents", &h, &json!({"agents": ["gpt"]})).await;
+    let r_rem = cloud_app.send_json("PUT", "/v1/reminders/agents", &h, &json!({"agents": ["gpt"]})).await;
+    assert!(
+        r_cal.status != 200 && r_con.status != 200 && r_rem.status != 200
+            && !bipbridge::calendar::enabled(&config, "gpt")
+            && !bipbridge::contacts::enabled(&config, "gpt")
+            && !bipbridge::reminders::allowed(&config, "gpt"),
+        "cloud outside-model agent bypassed outside_restricted via legacy phone routes: cal={}({}), con={}({}), rem={}({})",
+        r_cal.status,
+        bipbridge::calendar::enabled(&config, "gpt"),
+        r_con.status,
+        bipbridge::contacts::enabled(&config, "gpt"),
+        r_rem.status,
+        bipbridge::reminders::allowed(&config, "gpt")
+    );
+}
+
+#[tokio::test]
+async fn red_review2_r3_other_legacy_connector_routes_and_tool_asks_reject_outside_restricted() {
+    let (hub, _) = fake_gateway().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = false;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = hub.clone();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    config.hermes.isolated = true;
+    config.hermes.python = vec!["/usr/bin/python3".into()];
+    config.google_calendar.enabled = true;
+    config.obsidian.enabled = true;
+    config.obsidian.folder = Some(dir.path().join("vault").to_string_lossy().into_owned());
+    std::fs::create_dir_all(dir.path().join("vault")).unwrap();
+    config.drives.enabled = true;
+    config.drives.clients.insert(
+        "onedrive".into(),
+        bipbridge::drives::ClientSettings {
+            client_id: "ms-client".into(),
+            redirect_uri: "bipagents://oauth/callback".into(),
+            auth_url: Some("http://127.0.0.1:9/authorize".into()),
+            token_url: Some("http://127.0.0.1:9/token".into()),
+            api_url: Some("http://127.0.0.1:9/ms".into()),
+            ..Default::default()
+        },
+    );
+    for (name, model) in [
+        ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
+    ] {
+        let mut a = config.agents["wellness"].clone();
+        a.name = name.into();
+        a.display_name = name.into();
+        a.hermes_url = format!("{hub}/p/{name}");
+        config.agents.insert(name.into(), a);
+        let folder = profiles(dir.path()).join(name);
+        std::fs::create_dir_all(folder.join("memories")).unwrap();
+        hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
+        std::fs::write(folder.join("config.yaml"), model).unwrap();
+    }
+    let gpt = config.agents["gpt"].clone();
+    bipbridge::agent_shared_memory::guard_full_at(&config, &gpt, 1.0);
+
+    // Pre-populate connected Google Calendar, OneDrive folder, Notion connection, and IMAP mailbox
+    let mut stored = bipbridge::connections::Stored {
+        google_calendar: Some(bipbridge::drives::Link {
+            state: "connected".into(),
+            agents: vec!["wellness".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    stored.drives.insert(
+        "onedrive".into(),
+        bipbridge::drives::Link {
+            state: "connected".into(),
+            folders: vec![bipbridge::drives::Folder {
+                id: "D".into(),
+                name: "Docs".into(),
+                agents: vec!["wellness".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    stored.connections.insert(
+        "notion".into(),
+        bipbridge::connections::Connection {
+            service: "notion".into(),
+            state: "connected".into(),
+            agents: vec!["wellness".into()],
+            ..Default::default()
+        },
+    );
+    bipbridge::connections::store_of(&config).write(&stored).unwrap();
+    let mut acct = serde_json::Map::new();
+    acct.insert("id".into(), json!("acc1"));
+    acct.insert("provider".into(), json!("imap"));
+    acct.insert("host".into(), json!("imap.example"));
+    acct.insert("port".into(), json!(993));
+    acct.insert("username".into(), json!("u@example"));
+    acct.insert("password".into(), json!("pw"));
+    acct.insert("label".into(), json!("Mail"));
+    acct.insert("agents".into(), json!(["wellness"]));
+    bipbridge::mailbox::of(&config).write(&[acct]).unwrap();
+
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+
+    let r_gcal = app.send_json("PUT", "/v1/google-calendar/agents", &h, &json!({"agents": ["gpt"]})).await;
+    let r_obs = app.send_json("PUT", "/v1/obsidian/agents", &h, &json!({"agents": ["gpt"]})).await;
+    let r_drv = app
+        .send_json("PUT", "/v1/drives/onedrive/folders", &h, &json!({"folders": [{"id": "D", "agents": ["gpt"]}]}))
+        .await;
+    let r_mail = app.send_json("PATCH", "/v1/mail/accounts/acc1", &h, &json!({"agents": ["gpt"]})).await;
+    let r_conn = app.send_json("PUT", "/v1/connections/notion/agents", &h, &json!({"agents": ["gpt"]})).await;
+    let askable_ids: Vec<String> = bipbridge::tool_asks::askable(&config, &gpt).into_iter().map(|i| i.id).collect();
+    let asks_phone = ["calendar", "contacts", "reminders"].iter().any(|t| askable_ids.iter().any(|id| id == t));
+
+    assert!(
+        r_gcal.status == 409
+            && r_obs.status == 409
+            && r_drv.status == 409
+            && r_mail.status == 409
+            && r_conn.status == 409
+            && r_conn.text().contains("outside_model")
+            && !asks_phone,
+        "legacy connector routes or tool_asks bypassed outside_restricted: gcal={}, obs={}, drv={}, mail={}, conn={}({}), askable={askable_ids:?}",
+        r_gcal.status, r_obs.status, r_drv.status, r_mail.status, r_conn.status, r_conn.text()
+    );
+}
