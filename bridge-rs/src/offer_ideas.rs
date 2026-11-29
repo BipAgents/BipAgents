@@ -2095,6 +2095,10 @@ async fn place_idea(
     if !crate::agent_proactive::proposes(config, &agent.name) {
         return Err("off".into());
     }
+    if offer.direct && offers::direct_turn_ready(config, agent).is_none() {
+        // its turn can't be closed to its reading tools here (review R-B): not told, not counted
+        return Err("its turn can't be closed".into());
+    }
     offers::keep_made(config, &mut offer, None, now)?;
     if offer.direct {
         tracing::info!(target: "bipbridge::offer_ideas", agent = %agent.name, offer = %offer.id, "a pass's idea told at once");

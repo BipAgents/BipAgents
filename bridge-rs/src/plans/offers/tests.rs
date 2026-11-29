@@ -1389,3 +1389,85 @@ fn review_the_contract_says_five_kinds_and_no_route_text() {
         assert!(c["texts"][t.lang].get("modes").is_none(), "{}: texts.modes, the 1.1 route's only", t.lang);
     }
 }
+
+// -- the fixes of the review (29/11) -----------------------------------------------------------------------------------
+
+/// Hermes' rule (patch 0024 `is_closed`): an exact name, or a start ending in « * ».
+fn hermes_closes(closed: &[String], name: &str) -> bool {
+    closed.iter().any(|c| c.strip_suffix('*').map_or(c == name, |start| name.starts_with(start)))
+}
+
+/// R-B (rien d'actif sans accord): the turn a pass starts for what only informs runs its reading tools only. Hermes
+/// gets every other tool it may have, as few starts as say it (under its 128), and the bridge refuses its own in that
+/// run.
+#[test]
+fn fix_the_turn_of_what_only_informs_closes_every_tool_but_its_reading_ones() {
+    let bridge: Vec<String> = ["start_task", "ask_agent", "message_agent", "create_page", "offer_act", "plan_propose",
+                               "calendar_add", "calendar_list", "mail_draft", "mail_search", "routine_schedule", "weather",
+                               "route", "map_image", "upcoming_dates", "reminders_add", "read_page", "contacts_add"]
+        .iter()
+        .map(|n| format!("{}{n}", crate::tool_diet::BRIDGE_PREFIX))
+        .chain(["mcp__notion__*".to_string(), "mcp__my_server__*".to_string()])
+        .collect();
+    let closed = closed_list(&bridge).unwrap();
+    assert!(closed.len() <= CLOSED_MAX && CLOSED_MAX < 128, "{}", closed.len());
+    for open in DIRECT_OPEN {
+        assert!(!hermes_closes(&closed, open), "{open} closed: {closed:?}");
+    }
+    for name in ["mcp__bipagents__start_task", "mcp__bipagents__ask_agent", "mcp__bipagents__message_agent",
+                 "mcp__bipagents__create_page", "mcp__bipagents__offer_act", "mcp__bipagents__plan_propose",
+                 "mcp__bipagents__calendar_add", "mcp__bipagents__calendar_update", "mcp__bipagents__calendar_delete",
+                 "mcp__bipagents__mail_draft", "mcp__bipagents__routine_schedule", "mcp__bipagents__reminders_add",
+                 "mcp__bipagents__heavy_work", "mcp__bipagents__notebook_write", "mcp__bipagents__route_later",
+                 "delegate_task", "browser_navigate", "browser_click", "computer_use", "terminal", "execute_code",
+                 "process", "write_file", "patch", "memory", "skill_manage", "send_message", "cronjob", "todo", "clarify",
+                 "session_search", "text_to_speech", "image_generate", "web_crawl", "mcp__stealth__browser_navigate",
+                 "mcp__bipconn_garmin__activities", "mcp__bipagents_pay__pay_with_card", "mcp__bipagents_vault__vault_login",
+                 "mcp__bipagents_files__shared_files_write", "mcp__bipagents_connectors__connector_register",
+                 "mcp__notion__create_page", "mcp__my_server__send", "mcp__acme__anything", "a_tool_hermes_adds_later"] {
+        assert!(hermes_closes(&closed, name), "{name} open: {closed:?}");
+    }
+    // every tool the apps know by its kind, but the open ones
+    for kind in crate::tool_kinds::KINDS {
+        for name in kind.names {
+            let bridge = format!("{}{name}", crate::tool_diet::BRIDGE_PREFIX);
+            for full in [name.to_string(), bridge] {
+                assert!(DIRECT_OPEN.contains(&full.as_str()) || hermes_closes(&closed, &full), "{full} open");
+            }
+        }
+    }
+    // the bridge's own gate, in that run only
+    direct_run("vie", "run_d", true);
+    for tool in ["start_task", "ask_agent", "create_page", "offer_act", "mail_draft", "calendar_add", "notebook_write"] {
+        let why = direct_gate("vie", Some("run_d"), tool).unwrap_or_default();
+        assert!(why.starts_with("Not done: this turn only informs"), "{tool}: {why}");
+    }
+    for tool in DIRECT_BRIDGE {
+        assert!(direct_gate("vie", Some("run_d"), tool).is_none(), "{tool}");
+    }
+    assert!(direct_gate("vie", Some("run_other"), "start_task").is_none());
+    assert!(direct_gate("budget", Some("run_d"), "start_task").is_none());
+    direct_run("vie", "run_d", false);
+    assert!(direct_gate("vie", Some("run_d"), "start_task").is_none());
+}
+
+/// R-B: a Hermes without patch 0024 (its file, its wiring) ignores `closed_tools`: no turn of what only informs there.
+#[test]
+fn fix_no_turn_of_what_only_informs_where_hermes_can_t_close_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_in(dir.path());
+    let code = dir.path().join("hermes-agent");
+    config.hermes.root = code.to_string_lossy().into_owned();
+    // (its profiles here: never this machine's own Hermes home)
+    config.hermes.home = dir.path().join("hermes").to_string_lossy().into_owned();
+    let vie = config.agents["vie"].clone();
+    assert!(!closes_tools(&config, &vie), "no code");
+    std::fs::create_dir_all(code.join("agent")).unwrap();
+    std::fs::write(code.join(CLOSED_TOOLS_FILE), "# 0024\n").unwrap();
+    assert!(!closes_tools(&config, &vie), "not wired");
+    std::fs::create_dir_all(code.join("gateway/platforms")).unwrap();
+    std::fs::write(code.join(CLOSED_TOOLS_WIRING.0), "from agent.closed_tools import apply\n").unwrap();
+    assert!(closes_tools(&config, &vie));
+    let closed = direct_turn_ready(&config, &vie).expect("its list");
+    assert!(hermes_closes(&closed, "mcp__bipagents__start_task") && !hermes_closes(&closed, "web_search"));
+}

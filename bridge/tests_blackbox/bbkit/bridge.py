@@ -93,11 +93,14 @@ CREATE TABLE IF NOT EXISTS watched_runs (
 
 
 def patched_hermes(root: Path) -> str:
-    """A Hermes code folder with patch 0018 on (its new file and its wiring in the run API): the bridge lets
-    relatives' turns run only on such a Hermes (agent_shares.rs `guest_turns_closed`). Returns the folder."""
+    """A Hermes code folder with patches 0018 and 0024 on (their new files and their wiring): the bridge lets
+    relatives' turns run only on such a Hermes (agent_shares.rs `guest_turns_closed`), and the turn of what only
+    informs only where its tools are closed (plans/offers.rs `closes_tools`). Returns the folder."""
     code = root / "hermes-agent"
     for file, text in (("agent/guest_turn.py", "# patch 0018\n"),
-                       ("gateway/platforms/api_server_runs.py", "from agent.guest_turn import parse\n")):
+                       ("gateway/platforms/api_server_runs.py", "from agent.guest_turn import parse\n"),
+                       ("agent/closed_tools.py", "# patch 0024\n"),
+                       ("gateway/platforms/api_server.py", "from agent.closed_tools import apply\n")):
         (code / file).parent.mkdir(parents=True, exist_ok=True)
         (code / file).write_text(text)
     return str(code)

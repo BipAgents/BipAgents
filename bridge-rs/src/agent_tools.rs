@@ -2306,6 +2306,13 @@ async fn mcp_call(
             return Ok(answer(closed));
         }
     }
+    // the turn a day's pass started for what only informs (plans/offers.rs `start_direct`): nobody read its words, so
+    // the bridge's reading tools of its list only, whatever Hermes closes (review R-B)
+    let direct_run = state.hub.turn_of(&agent.name, &name).map(|t| t.run_id);
+    if let Some(closed) = crate::plans::offers::direct_gate(&agent.name, direct_run.as_deref(), &name) {
+        tracing::info!(agent = %agent.name, tool = %name, "tool closed in the turn of what only informs");
+        return Ok(answer(tool_text(&closed, false)));
+    }
     // Whose turn this call is (shared_pages.rs, 2026-11-09): the person's own turns are open everywhere, conversations
     // shown to friends included; a relative's turn keeps the person's data closed (agent_shares.rs; Hermes closes its
     // own tools for that run, patch 0018) but may make a page, marked and counted; another household's agent or a
