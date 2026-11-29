@@ -280,7 +280,9 @@ pub const SEED_ID: &str = "bip-store-seed";
 /// JSON in a `<script type="application/json">` (never run), every `<`, `>` and `&` as `\u…`: what people typed can't
 /// close it. A page without the kit (made before it, or not one of ours) is served as it is.
 pub fn seeded(kept: &str, view: &Value) -> String {
-    let Some(at) = kept.find("<style id=\"bip-kit\">") else { return kept.to_string() };
+    let after_head = kept.find(HEAD.as_str()).map(|i| i + HEAD.len()).unwrap_or(0);
+    let Some(rel) = kept[after_head..].find("<style id=\"bip-kit\">") else { return kept.to_string() };
+    let at = after_head + rel;
     if !kept[at..].contains("window.Bip.store = store") {
         return kept.to_string();
     }

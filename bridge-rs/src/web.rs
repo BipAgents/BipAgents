@@ -855,8 +855,9 @@ mod tests {
 // -- files -----------------------------------------------------------------------------------------
 
 /// A body made here (a page with its store put in it, page_store.rs `served`) answered as [`file_response`] answers a
-/// file: an ETag of its content, and `modified` (seconds: the latest of what it is made of) as its Last-Modified; the
-/// apps ask again with them, a 304 when nothing changed (If-None-Match first). No ranges.
+/// file: an ETag of its content, and `modified` (seconds: the latest of what it is made of) as its Last-Modified; a 304
+/// is returned only on a matching `If-None-Match` SHA-256 ETag (never on `If-Modified-Since` alone, because the store
+/// may change twice within the same second). No ranges.
 pub fn content_response(
     body: String,
     modified: f64,
@@ -868,16 +869,15 @@ pub fn content_response(
     use sha2::{Digest, Sha256};
     let etag = format!("\"{}\"", &hex::encode(Sha256::digest(body.as_bytes()))[..32]);
     let last_modified = httpdate(modified as i64);
-    let unchanged = match request_headers.get("if-none-match").and_then(|v| v.to_str().ok()) {
-        Some(tags) => tags.split(',').any(|t| {
-            let t = t.trim();
-            t == "*" || t.trim_start_matches("W/") == etag
-        }),
-        None => request_headers
-            .get("if-modified-since")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|since| since.trim() == last_modified),
-    };
+    let unchanged = request_headers
+        .get("if-none-match")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|tags| {
+            tags.split(',').any(|t| {
+                let t = t.trim();
+                t == "*" || t.trim_start_matches("W/") == etag
+            })
+        });
     let length = body.len();
     let mut response =
         if unchanged { Response::new(axum::body::Body::empty()) } else { Response::new(axum::body::Body::from(body)) };

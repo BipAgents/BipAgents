@@ -199,6 +199,10 @@ pub fn served(config: &Config, path: &str, host: &str) -> Option<(String, f64)> 
         return None;
     }
     let html = std::fs::read_to_string(&file).ok()?;
+    let seeded = crate::pages::seeded(&html, &view(&read(config, &agent, &page), None, true));
+    if seeded == html {
+        return None;
+    }
     let modified = |f: &std::path::Path| {
         std::fs::metadata(f)
             .and_then(|m| m.modified())
@@ -207,7 +211,7 @@ pub fn served(config: &Config, path: &str, host: &str) -> Option<(String, f64)> 
             .map_or(0.0, |d| d.as_secs_f64())
     };
     let when = modified(&file).max(modified(&self::path(config, &agent, &page)));
-    Some((crate::pages::seeded(&html, &view(&read(config, &agent, &page), None, true)), when))
+    Some((seeded, when))
 }
 
 /// Whether a page is a group's (made in a shared conversation, for the family, at a relative's request): only those

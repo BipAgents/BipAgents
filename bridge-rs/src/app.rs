@@ -940,7 +940,7 @@ async fn get_outbox_audio(
 /// copy. An app that names no agent (before 2026-10-22) gets such a copy only when a single agent has that path.
 async fn get_media(State(state): State<AppState>, q: QueryMap, headers: HeaderMap) -> ApiResult<Response> {
     let path = web::query_str(&q, "path", true, Some(1024))?.unwrap_or_default();
-    let agent = web::query_str(&q, "agent", false, Some(64))?.filter(|a| !a.is_empty());
+    let agent = web::query_str(&q, "agent", false, Some(200))?.filter(|a| !a.is_empty());
     // a page of a relative's family agent: from its owner's bridge (agent_shares.rs)
     if let Some(answer) = crate::agent_shares::relay_page(&state, &path).await {
         return answer;
