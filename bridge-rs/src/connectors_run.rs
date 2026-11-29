@@ -978,7 +978,7 @@ mod tests {
     /// was opened by, never through a link, so no fingerprint and no copy ever holds the account's file.
     #[test]
     fn a_file_or_folder_swapped_for_a_link_is_never_pinned_through_it() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -1007,15 +1007,24 @@ mod tests {
         std::os::unix::fs::symlink(account.join("b_donnees"), &file_link).unwrap();
         std::os::unix::fs::symlink(&account, &dir_link).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        // the swaps that took place: none (a file system without RENAME_EXCHANGE, a path gone wrong) and the race below
+        // proves nothing (review of fix-agent-bypasses, 26/11)
+        let swapped = Arc::new(AtomicUsize::new(0));
         let swapper = {
-            let (stop, file, sub) = (stop.clone(), folder.join("b_donnees"), folder.join("d"));
+            let (stop, swapped) = (stop.clone(), swapped.clone());
+            let (file, sub) = (folder.join("b_donnees"), folder.join("d"));
             std::thread::spawn(move || {
+                let swap = |a: &std::path::Path, b: &std::path::Path| {
+                    if crate::beneath::exchange(a, b).is_ok() {
+                        swapped.fetch_add(1, Ordering::Relaxed);
+                    }
+                };
                 while !stop.load(Ordering::Relaxed) {
-                    let _ = crate::beneath::exchange(&file, &file_link);
-                    let _ = crate::beneath::exchange(&sub, &dir_link);
+                    swap(&file, &file_link);
+                    swap(&sub, &dir_link);
                     std::thread::yield_now();
-                    let _ = crate::beneath::exchange(&file, &file_link);
-                    let _ = crate::beneath::exchange(&sub, &dir_link);
+                    swap(&file, &file_link);
+                    swap(&sub, &dir_link);
                     std::thread::yield_now();
                 }
             })
@@ -1046,6 +1055,8 @@ mod tests {
         swapper.join().unwrap();
         assert!(through.is_empty(), "read through a link swapped in: {through:?}");
         assert!(pinned > 0 && copied > 0, "the race never let a read through: {pinned} {copied}");
+        let swapped = swapped.load(Ordering::Relaxed);
+        assert!(swapped >= 1, "no swap ever took place: the race tested nothing");
     }
 
     #[test]
