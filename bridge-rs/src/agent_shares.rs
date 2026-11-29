@@ -1102,10 +1102,13 @@ fn usage_of(run: &Dict) -> Option<(i64, i64)> {
     (input + output > 0).then_some((input, output))
 }
 
+/// A conversation's counters as a run's usage counts a turn (`usage_of`): its whole prompt, cache reads and writes
+/// included (background_turn.rs `TurnTokens::of_session`: Hermes 0.23.1 keeps the counters' `input_tokens` without
+/// the cache), and its output. Until 29/11 the fresh part alone: a relative's share of the family's credit then
+/// depended on which of the two her turn was counted by.
 pub(crate) fn counters_of(session: &Dict) -> (i64, i64) {
-    let counters = crate::jobs::counters(session);
-    let k = |key: &str| counters.get(key).and_then(Value::as_i64).unwrap_or(0);
-    (k("input"), k("output"))
+    let t = crate::background_turn::TurnTokens::of_session(session);
+    (t.input, t.output)
 }
 
 /// A relative's turn that ended (in her own conversation, or in the family conversation: family_thread.rs): its run
@@ -1998,6 +2001,21 @@ pub async fn drop_relative_conversations(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A relative's turn of a shared or family agent, counted for her household (`count_turn`): from its run's usage
+    /// (the whole prompt, cache reads included), else from what its conversation's counters grew by. Hermes 0.23.1
+    /// keeps the counters' `input_tokens` without the cache: until 29/11 the second way counted 950 for a turn that read
+    /// 19 000, and her share of the family's credit followed whichever way her turn was counted.
+    #[test]
+    fn a_conversation_s_counters_count_the_whole_prompt_as_a_run_s_usage_does() {
+        let session = |v: Value| v.as_object().cloned().unwrap();
+        let counters = session(json!({"input_tokens": 950, "cache_read_tokens": 17_650, "cache_write_tokens": 400,
+                                      "output_tokens": 500}));
+        let run = session(json!({"usage": {"input_tokens": 19_000, "output_tokens": 500, "cache_read_tokens": 17_650}}));
+        assert_eq!(counters_of(&counters), (19_000, 500));
+        assert_eq!(usage_of(&run), Some(counters_of(&counters)), "the same turn, the same count either way");
+        assert_eq!(counters_of(&session(json!({}))), (0, 0));
+    }
 
     /// Review of fix-question-closed (19/11): the relay dropped `answer` from a settled question, so a relative's other
     /// device drew her answered card « Question close · Sans réponse » after a replay. Only a settled question's

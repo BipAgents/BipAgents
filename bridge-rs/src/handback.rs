@@ -538,6 +538,8 @@ pub struct Outcome {
     pub text: String,
     /// Tokens the agent's turn took.
     pub tokens: i64,
+    /// The same, split as its euros are counted (a task counts its hand-back in its own: jobs.rs `count_turn`).
+    pub split: crate::background_turn::TurnTokens,
     pub why: Option<String>,
     /// The agent found nothing still worth telling (its later answers covered it): nothing delivered.
     pub superseded: bool,
@@ -663,7 +665,14 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
         Ok(ran) if ran.answered() && newer.messages > 0 && crate::background_turn::is_silent(&ran.text) => {
             // the agent's later answers covered it: nothing lands (the work's report stays in its own place)
             tracing::info!(agent = %agent.name, session = %request.session, "handback: superseded by newer messages");
-            Outcome { by_agent: true, text: String::new(), tokens: ran.tokens, why: Some("superseded".into()), superseded: true }
+            Outcome {
+                by_agent: true,
+                text: String::new(),
+                tokens: ran.tokens,
+                split: ran.split,
+                why: Some("superseded".into()),
+                superseded: true,
+            }
         }
         Ok(ran) if ran.answered() => {
             let delivery = Delivery {
@@ -678,12 +687,12 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
                 files: request.links.clone(),
             };
             pipeline.deliver(&delivery).await;
-            Outcome { by_agent: true, text: ran.text, tokens: ran.tokens, why: None, superseded: false }
+            Outcome { by_agent: true, text: ran.text, tokens: ran.tokens, split: ran.split, why: None, superseded: false }
         }
         ran => {
-            let (why, tokens) = match ran {
-                Ok(ran) => (format!("the agent's turn ended {}", ran.status), ran.tokens),
-                Err(why) => (why, 0),
+            let (why, tokens, split) = match ran {
+                Ok(ran) => (format!("the agent's turn ended {}", ran.status), ran.tokens, ran.split),
+                Err(why) => (why, 0, Default::default()),
             };
             tracing::info!(agent = %agent.name, session = %request.session, why = %why,
                 "handback: the agent did not write, template sent");
@@ -716,7 +725,7 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
                 files: request.links.clone(),
             };
             pipeline.deliver(&delivery).await;
-            Outcome { by_agent: false, text, tokens, why: Some(why), superseded: false }
+            Outcome { by_agent: false, text, tokens, split, why: Some(why), superseded: false }
         }
     };
     tracing::info!(agent = %agent.name, session = %request.session, by_agent = outcome.by_agent,

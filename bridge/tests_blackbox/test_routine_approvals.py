@@ -269,6 +269,9 @@ def test_toujours_on_a_service_write_is_per_service_and_hermes_only_hears_once(b
     hermes = fakes.hermes
     write = "MCP tool 'notion_create_page' on UNTRUSTED server '{s}' wants to run (no readOnlyHint=true annotation)."
 
+    # the gate WITH its key: the shape of a run without a conversation (gateway/platforms/api_server_runs.py), which
+    # the bridge never starts; in a conversation's run it comes without one and is a command, never « Toujours »
+    # (test_approval_level.py `test_hermes_approvals_in_a_conversation_s_run_are_all_asked`; review 28/11, M3)
     def watched(run, request, server):
         gate = threading.Event()
         hermes.runs[run] = [sse("approval.request", run_id=run, request_id=request, choices=["once", "deny"],

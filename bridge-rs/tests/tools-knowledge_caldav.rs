@@ -24,6 +24,8 @@ const TOKEN: &str = "caldav-agent-token";
 struct Dav {
     requests: Vec<(String, String)>,
     events: BTreeMap<String, String>,
+    /// (method, path) -> where it is sent instead (307)
+    redirects: BTreeMap<(String, String), String>,
 }
 
 type Shared = Arc<Mutex<Dav>>;
@@ -46,6 +48,9 @@ async fn serve(State(dav): State<Shared>, method: Method, uri: Uri, headers: Hea
     let expected = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("alex@exemple.org:app-pass"));
     if headers.get("authorization").and_then(|v| v.to_str().ok()) != Some(expected.as_str()) {
         return status(401);
+    }
+    if let Some(to) = dav.lock().unwrap().redirects.get(&(method.to_string(), path.clone())) {
+        return Response::builder().status(307).header("location", to.as_str()).body(Body::empty()).unwrap();
     }
     match (method.as_str(), path.as_str()) {
         ("PROPFIND", "/.well-known/caldav") => {
@@ -463,4 +468,112 @@ BEGIN:VTODO\r\nUID:b2\r\nSUMMARY:Deux\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"),
         tokio::join!(tool(&app, "calendar_delete", json!({"id": known})), common::answer_card(&app, "bip-ok-", "once"));
     assert!(!failed && said.contains("Deleted from Mail perso"), "{said}");
     assert!(card["bip_summary"].as_str().unwrap().ends_with("« Réunion client »"), "{card}");
+}
+
+/// The id `calendar_list` gave, the start of every other one made from it.
+async fn listed_id(app: &TestApp, title: &str) -> String {
+    let (_, text) = tool(app, "calendar_list", json!({"from": "2026-10-21", "to": "2026-10-31"})).await;
+    text.lines()
+        .find(|l| l.contains(title))
+        .unwrap_or_else(|| panic!("{title} not listed: {text}"))
+        .split(" · ")
+        .next()
+        .unwrap()
+        .trim_start_matches("- id ")
+        .to_string()
+}
+
+async fn with_calendar(dav_url: &str) -> (tempfile::TempDir, TestApp) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = with_mailboxes(dir.path());
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    let on = app
+        .send_json("PATCH", "/v1/mail/accounts/m1", &h, &json!({"calendar": true, "calendar_url": format!("{dav_url}/dav/")}))
+        .await;
+    assert_eq!(on.status, 200, "{}", on.text());
+    (dir, app)
+}
+
+fn event_ics(uid: &str, title: &str) -> String {
+    format!("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART:20261025T090000Z\r\nDTEND:20261025T100000Z\r\n\
+SUMMARY:{title}\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+}
+
+/// Review of fix-agent-bypasses (26/11, caldav.rs `directly_in`): the id was compared to its own normalized form, so
+/// an event's id written another way that names the same address (a space for `%20`, the scheme or host in capitals)
+/// was « unknown », and so was an event whose name holds an encoded slash (a UID with « / », which servers keep as
+/// `%2F`). Now the id's normalized address is checked, and that address is what the card reads and the DELETE goes to.
+#[tokio::test]
+async fn an_event_s_id_written_another_way_or_with_a_slash_in_its_uid_is_still_deleted_on_its_card() {
+    let (dav_url, dav) = fake_dav().await;
+    for (path, uid, title) in [("/dav/calendars/alex/work/r%20deux.ics", "r2", "Dentiste"),
+                               ("/dav/calendars/alex/work/abc%2Fdef.ics", "abc/def", "Garage")] {
+        dav.lock().unwrap().events.insert(path.into(), event_ics(uid, title));
+    }
+    let (_dir, app) = with_calendar(&dav_url).await;
+    let known = listed_id(&app, "Réunion client").await;
+    let base = known.strip_suffix("r1.ics").unwrap().to_string();
+    let garage = listed_id(&app, "Garage").await;
+    assert!(garage.ends_with("/abc%2Fdef.ics"), "{garage}");
+    for (id, title, path) in [
+        (format!("{base}r deux.ics"), "Dentiste", "/dav/calendars/alex/work/r%20deux.ics"),
+        (garage, "Garage", "/dav/calendars/alex/work/abc%2Fdef.ics"),
+        (known.replacen("http://", "HTTP://", 1), "Réunion client", "/dav/calendars/alex/work/r1.ics"),
+    ] {
+        let asked = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            async { tokio::join!(tool(&app, "calendar_delete", json!({"id": id})), common::answer_card(&app, "bip-ok-", "once")) },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{id}: no card"));
+        let ((failed, said), card) = asked;
+        assert!(!failed && said.contains("Deleted from Mail perso"), "{id}: {said}");
+        assert!(card["bip_summary"].as_str().unwrap().ends_with(&format!("« {title} »")), "{card}");
+        assert!(!dav.lock().unwrap().events.contains_key(path), "{path} not deleted");
+    }
+    let deletes: Vec<String> =
+        dav.lock().unwrap().requests.iter().filter(|(m, _)| m == "DELETE").map(|(_, p)| p.clone()).collect();
+    assert_eq!(deletes, ["/dav/calendars/alex/work/r%20deux.ics", "/dav/calendars/alex/work/abc%2Fdef.ics",
+                         "/dav/calendars/alex/work/r1.ics"]);
+}
+
+/// Review of fix-agent-bypasses (26/11, caldav.rs `dav`): the event's GET (what its card shows) and its DELETE followed
+/// the server's redirects, the same method with the mailbox's login: the card could show one event while the DELETE
+/// went to another address, a file of the same server included. Now neither is ever followed: an id that redirects is
+/// no event to delete (no card), and a DELETE that redirects deletes nothing.
+#[tokio::test]
+async fn an_event_s_read_and_its_deletion_never_follow_a_redirect() {
+    let (dav_url, dav) = fake_dav().await;
+    {
+        let mut d = dav.lock().unwrap();
+        d.events.insert("/dav/files/alex/contrat.pdf".into(), "%PDF-1.7 ceci n'est pas un agenda".into());
+        d.events.insert("/dav/calendars/alex/work/r2.ics".into(), event_ics("r2", "Dentiste"));
+        let to_file = "/dav/files/alex/contrat.pdf".to_string();
+        let ask = |m: &str, p: &str| (m.to_string(), p.to_string());
+        // its read shows a real event, its deletion goes to a file
+        d.redirects.insert(ask("GET", "/dav/calendars/alex/work/ailleurs.ics"), "/dav/calendars/alex/work/r1.ics".into());
+        d.redirects.insert(ask("DELETE", "/dav/calendars/alex/work/ailleurs.ics"), to_file.clone());
+        // read where it is, then its deletion sent elsewhere
+        d.redirects.insert(ask("DELETE", "/dav/calendars/alex/work/r2.ics"), to_file);
+    }
+    let (_dir, app) = with_calendar(&dav_url).await;
+    let known = listed_id(&app, "Réunion client").await;
+    let base = known.strip_suffix("r1.ics").unwrap().to_string();
+    let moved = format!("{base}ailleurs.ics");
+    let said = tokio::time::timeout(std::time::Duration::from_secs(10), tool(&app, "calendar_delete", json!({"id": moved})))
+        .await
+        .unwrap_or_else(|_| panic!("{moved}: a card was asked (the tool waited) for an address that redirects"));
+    assert!(said.0, "{said:?}");
+    let ((failed, said), _) = tokio::join!(
+        tool(&app, "calendar_delete", json!({"id": format!("{base}r2.ics")})),
+        common::answer_card(&app, "bip-ok-", "once")
+    );
+    assert!(failed && !said.contains("Deleted"), "{said}");
+    let d = dav.lock().unwrap();
+    assert!(d.events.contains_key("/dav/files/alex/contrat.pdf"), "a file deleted through a redirect");
+    assert!(d.events.contains_key("/dav/calendars/alex/work/r1.ics"));
+    let deletes: Vec<&String> = d.requests.iter().filter(|(m, _)| m == "DELETE").map(|(_, p)| p).collect();
+    assert_eq!(deletes, ["/dav/calendars/alex/work/r2.ics"], "{:?}", d.requests);
 }

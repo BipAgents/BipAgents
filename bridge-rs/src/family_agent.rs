@@ -1422,11 +1422,22 @@ async fn post_notebook(State(state): State<AppState>, body: Bytes) -> ApiResult<
     }
 }
 
-/// Tokens per member: the creator's own conversations (Hermes' sessions not opened for someone else) and each
-/// household's (agent_shares.rs counts them).
+/// The creator's own tokens on one family agent: its conversations' counters (`mine`) less the members' turns of the
+/// common conversation (`theirs`: counted for them by agent_shares.rs, and in its sessions too since 12/11). The
+/// counters read as a run's usage reads a turn, the whole prompt (agent_shares.rs `counters_of`): the members' turns
+/// are counted that way, and until 29/11 the creator's figure was the counters' fresh part less their whole prompts.
+fn creator_tokens(mine: &[&Dict], theirs: (i64, i64)) -> (i64, i64) {
+    let (mut i, mut o) = (0i64, 0i64);
+    for s in mine {
+        let (input, output) = crate::agent_shares::counters_of(s);
+        i += input;
+        o += output;
+    }
+    ((i - theirs.0).max(0), (o - theirs.1).max(0))
+}
+
 /// Tokens per member, the family agents of this place together: each member's turns (agent_shares.rs counts them,
-/// the common conversation's too: family_thread.rs) and the creator's, its sessions' counters less the members' turns
-/// of the common conversation (they are in its sessions too since 12/11).
+/// the common conversation's too: family_thread.rs) and the creator's (`creator_tokens`).
 async fn usage_of(state: &AppState, agents: &[AgentConfig]) -> Value {
     let config = state.config();
     let (mut input, mut output, mut count) = (0i64, 0i64, 0usize);
@@ -1437,23 +1448,19 @@ async fn usage_of(state: &AppState, agents: &[AgentConfig]) -> Value {
         let sessions = state.hermes.list_sessions(agent, 200).await.unwrap_or_default();
         let mine: Vec<&Dict> =
             sessions.iter().filter(|s| !tk::str_or_empty(s.get("title")).starts_with("BipAgents · ")).collect();
-        let (mut i, mut o) = (0i64, 0i64);
-        for s in &mine {
-            let c = crate::jobs::counters(s);
-            i += c.get("input").and_then(Value::as_i64).unwrap_or(0);
-            o += c.get("output").and_then(Value::as_i64).unwrap_or(0);
-        }
         // the members' turns in the common conversation, counted for them
         let data = crate::agent_shares::read(&crate::agent_shares::owner_path(&config));
+        let mut common = (0i64, 0i64);
         for c in crate::agent_shares::object(&data, "conversations").into_iter().flat_map(|all| all.values()) {
             if str_of(c, "agent") == agent.name && c.get("family").is_some_and(py::truthy) {
                 let t = c.get("tokens").cloned().unwrap_or(json!({}));
-                i -= n(&t, "input");
-                o -= n(&t, "output");
+                common.0 += n(&t, "input");
+                common.1 += n(&t, "output");
             }
         }
-        input += i.max(0);
-        output += o.max(0);
+        let (i, o) = creator_tokens(&mine, common);
+        input += i;
+        output += o;
         count += mine.len().min(1);
         let conversations = shares["conversations"].as_array().cloned().unwrap_or_default();
         for t in shares["tokens"].as_array().into_iter().flatten() {
@@ -1657,6 +1664,25 @@ mod tests {
 
     fn body(v: Value) -> Dict {
         v.as_object().cloned().unwrap()
+    }
+
+    /// The family's credit per member (`/v1/family-agent/usage`, « Alex 50 % · Marie 50 % »): a member's turn is
+    /// counted from its run's usage, the whole prompt (cache reads included), while Hermes 0.23.1 keeps a
+    /// conversation's `input_tokens` without the cache. Until 29/11 the creator's figure was his conversations'
+    /// counters as they say it, less the members' whole prompts: a typical turn of each (19 000 read, 95 % from the
+    /// cache, 500 written) left him 0 %, Marie 100 %.
+    #[test]
+    fn the_creator_and_a_member_doing_the_same_are_counted_alike() {
+        // the common conversation: Alex's turn and Marie's, 19 000 read each (950 fresh, 18 050 from the cache)
+        let common = body(json!({"input_tokens": 1_900, "cache_read_tokens": 36_100, "cache_write_tokens": 0,
+                                 "output_tokens": 1_000}));
+        // Marie's turn, counted for her from its run's usage (agent_shares.rs `count_turn`)
+        let marie = (19_000, 500);
+        assert_eq!(creator_tokens(&[&common], marie), marie, "Alex's own turn, as Marie's is counted");
+        // his own conversation alone, written to the cache too
+        let own = body(json!({"input_tokens": 950, "cache_read_tokens": 17_650, "cache_write_tokens": 400,
+                              "output_tokens": 500}));
+        assert_eq!(creator_tokens(&[&own], (0, 0)), (19_000, 500));
     }
 
     #[test]

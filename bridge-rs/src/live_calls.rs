@@ -845,6 +845,7 @@ mod tests {
             status: status.into(),
             text: text.into(),
             tokens: 1,
+            split: Default::default(),
             stopped: None,
             error: String::new(),
         };
