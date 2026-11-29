@@ -1,6 +1,6 @@
 //! « Initiative » smart (passation-pro briefs/design-agents-proactifs.md §3b, §6 row 12; Alex 22/11: D4 B, D5, D6 A;
 //! contracts/smart-offers/cases.json). An agent the person set to « Intelligente » may offer ANY action it can really do
-//! here, not only the seven kinds of the basic level (plans/offers.rs), and looks back over the person's day a few
+//! here, not only the five kinds of the basic level (plans/offers.rs), and looks back over the person's day a few
 //! times a day to suggest one idea.
 //!
 //! - **The free form of `offer_act`** (§3b.3): `{label, prompt, topic, uses: [...], later?: [...]}`. Each `use` names

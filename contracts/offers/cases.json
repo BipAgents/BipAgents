@@ -27,8 +27,8 @@
   },
   "refusals": [
    {"name": "off", "about": "« Initiative » off, or an agent other people talk to", "says": "Not done: your person turned your suggestions off"},
-   {"name": "kind", "about": "a kind not of the seven", "says": "Not done: kind:"},
-   {"name": "can_not", "about": "one of the seven it can't do here now", "says": "Not done: you can't"},
+   {"name": "kind", "about": "a kind not of the five", "says": "Not done: kind:"},
+   {"name": "can_not", "about": "one of the five it can't do here now", "says": "Not done: you can't"},
    {"name": "plain", "about": "markup, a line break or an http:// link in label, about, prompt or say", "says": "Not done:"},
    {"name": "prompt_or_params", "about": "a prompt for reminder or calendar; params for the others; either missing", "says": "Not done:"},
    {"name": "past", "about": "a reminder's `at` or an event's start not to come", "says": "Not done: params"},
@@ -165,8 +165,7 @@
    "detail_reminder": "Un rappel {when} : « {say} »",
    "detail_calendar": "Dans {calendar} : « {title} », {when}",
    "phone_calendar": "l’agenda de ton téléphone",
-   "outside": "Proposé en lisant un message reçu de l’extérieur.",
-   "modes": {"walking": "à pied", "driving": "en voiture", "transit": "en transports"}
+   "outside": "Proposé en lisant un message reçu de l’extérieur."
   },
   "en": {
    "top": "{agent} suggests · {about}",
@@ -182,8 +181,7 @@
    "detail_reminder": "A reminder {when}: “{say}”",
    "detail_calendar": "In {calendar}: “{title}”, {when}",
    "phone_calendar": "your phone’s calendar",
-   "outside": "Suggested while reading a message from outside.",
-   "modes": {"walking": "on foot", "driving": "by car", "transit": "by transit"}
+   "outside": "Suggested while reading a message from outside."
   },
   "de": {
    "top": "{agent} schlägt vor · {about}",
@@ -199,8 +197,7 @@
    "detail_reminder": "Eine Erinnerung {when}: „{say}“",
    "detail_calendar": "In {calendar}: „{title}“, {when}",
    "phone_calendar": "dem Kalender deines Telefons",
-   "outside": "Vorgeschlagen beim Lesen einer Nachricht von außen.",
-   "modes": {"walking": "zu Fuß", "driving": "mit dem Auto", "transit": "mit Bus und Bahn"}
+   "outside": "Vorgeschlagen beim Lesen einer Nachricht von außen."
   },
   "es": {
    "top": "{agent} propone · {about}",
@@ -216,8 +213,7 @@
    "detail_reminder": "Un recordatorio {when}: «{say}»",
    "detail_calendar": "En {calendar}: «{title}», {when}",
    "phone_calendar": "la agenda de tu teléfono",
-   "outside": "Propuesto al leer un mensaje recibido de fuera.",
-   "modes": {"walking": "a pie", "driving": "en coche", "transit": "en transporte público"}
+   "outside": "Propuesto al leer un mensaje recibido de fuera."
   }
  }
 }

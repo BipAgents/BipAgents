@@ -110,11 +110,9 @@ fn the_contract_s_kinds_and_texts_are_the_bridge_s() {
             assert_eq!(c[key].as_str().unwrap(), ours, "{} {key}", t.lang);
         }
         assert_eq!(c["buttons"], json!(t.buttons), "{}", t.lang);
-        // the first card's line and the modes are the plans' (one wording)
+        // the first card's line is the plans' (one wording); the 1.1 route's modes are gone with it (review R-J)
         assert_eq!(t.first_card, crate::plans::texts(t.lang).first_card);
-        for (i, mode) in crate::plans::MODES.iter().enumerate() {
-            assert_eq!(c["modes"][mode].as_str().unwrap(), crate::plans::texts(t.lang).modes[i], "{} {mode}", t.lang);
-        }
+        assert!(c.get("modes").is_none(), "{}", t.lang);
     }
     // the luggage example, as validated
     let bagages = example("bagages");
