@@ -537,7 +537,11 @@ pub fn allowed_url(url: &str) -> bool {
 }
 
 /// This machine or a private network: a loopback, private, shared (100.64/10: Tailscale's), link-local, unspecified
-/// or broadcast address, `localhost` and the names under it, a name without a dot or under `.local`.
+/// or broadcast address, `localhost` and the names under it, a name without a dot or under `.local`. In IPv6 also
+/// unique local (fc00::/7), site-local (fec0::/10), and an IPv4 one written inside (review 2 of bridge-money-sec-1-2,
+/// 29/11): mapped (`::ffff:127.0.0.1`), compatible (`::127.0.0.1`), or behind NAT64's well-known prefix
+/// (`64:ff9b::192.168.1.1`: a home router's NAT64 sends it on to 192.168.1.1); and NAT64's local-use prefix
+/// (64:ff9b:1::/48).
 fn private(url: &url::Url) -> bool {
     fn v4(ip: std::net::Ipv4Addr) -> bool {
         let [a, b, ..] = ip.octets();
@@ -552,12 +556,16 @@ fn private(url: &url::Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => v4(ip),
         Some(url::Host::Ipv6(ip)) => {
-            let first = ip.segments()[0];
+            let s = ip.segments();
+            let nat64 = std::net::Ipv4Addr::from((u32::from(s[6]) << 16) | u32::from(s[7]));
             ip.is_loopback()
                 || ip.is_unspecified()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80
-                || ip.to_ipv4_mapped().is_some_and(v4)
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
+                || ip.to_ipv4().is_some_and(v4)
+                || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && v4(nat64))
+                || s[..3] == [0x64, 0xff9b, 1]
         }
         Some(url::Host::Domain(name)) => {
             let name = name.trim_end_matches('.').to_ascii_lowercase();
@@ -1761,6 +1769,12 @@ SUMMARY:Dentiste\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         for there in ["https://caldav.icloud.com/", "https://8.8.8.8/", "https://100.200.0.1/", "https://[2a01:4f8::1]/"] {
             assert!(!private(&u(there)), "{there}");
         }
+        // (review 2) a public IPv4 behind NAT64's well-known prefix, or written inside as « compatible », is not
+        // private; NAT64's local-use prefix is
+        for there in ["https://[64:ff9b::8.8.8.8]/", "https://[::8.8.8.8]/"] {
+            assert!(!private(&u(there)), "{there}");
+        }
+        assert!(private(&u("https://[64:ff9b:1::a00:1]/")));
         let calendar = u("https://dav.example/cal/work/");
         let mut at = Login::at(calendar.as_str(), "alex@exemple.org", "app-pass");
         assert!(at.goes(&calendar, &u("https://dav.example/cal/elsewhere/"), false).is_ok());
@@ -1854,5 +1868,15 @@ SUMMARY:Dentiste\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let found = discover("alex@exemple.org", "imap.exemple.org", "app-pass", Some(&start)).await;
         eprintln!("REVIEW2 named: {found:?}; a got {} request(s)", seen_a.lock().unwrap().len());
         assert!(!any_login(&seen_b), "the login went where a server not logged in named: {:?}", seen_b.lock().unwrap());
+    }
+
+    /// RED (review 2, note): IPv6 forms of this machine or a private network that `private` misses: IPv4-compatible
+    /// (`::127.0.0.1`), NAT64's well-known prefix (`64:ff9b::/96`: a home router's NAT64 sends it on to 192.168.x),
+    /// site-local (`fec0::/10`).
+    #[test]
+    fn review2_red_other_ipv6_forms_of_a_private_address_are_private() {
+        for here in ["https://[::127.0.0.1]/", "https://[64:ff9b::192.168.1.1]/", "https://[fec0::1]/"] {
+            assert!(private(&url::Url::parse(here).unwrap()), "{here}");
+        }
     }
 }
