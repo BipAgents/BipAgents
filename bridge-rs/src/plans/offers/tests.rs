@@ -1247,3 +1247,145 @@ fn the_same_offer_said_otherwise_by_its_words() {
     (other.agent, other.label) = ("budget".into(), "Je regarde la météo pour l'anniversaire de Léa samedi ?".into());
     assert!(!same_words(&a, &a_what, &words_of(&other).0, &words_of(&other).1));
 }
+
+// -- relecture indépendante de bridge-offers-1-2 (29/11): les tests rouges des trous -----------------------------------
+
+/// What only informs, unasked, as a day's pass makes it (no card, its turn started at once).
+fn review_informs(about: &str) -> Offer {
+    let mut o = read("page", about);
+    (o.direct, o.prompt) = (true, format!("Regarde la météo de samedi pour {about}."));
+    o
+}
+
+/// R-A (l'argent): an offers.json the system can't read (here bytes that are not text: read_to_string fails with
+/// InvalidData, `Read::Failed`) is read as empty and never written: the day's 2 and the 14 days never hold, so every
+/// pass may start its turn. Red: 4 of 4 told.
+#[test]
+fn review_an_offers_file_it_cannot_read_never_lifts_the_day_s_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let n = now();
+    std::fs::write(path(&config), b"{\"made\": [\xff\xfe]}").unwrap();
+    let told = ["Anniversaire Léa", "Marché", "Piscine", "Concert"]
+        .iter()
+        .filter(|about| keep_made(&config, &mut review_informs(about), None, n).is_ok())
+        .count();
+    assert!(told <= crate::plans::UNASKED_PER_AGENT, "{told} told unasked today, offers.json unreadable");
+    // the same thing twice: never twice
+    let first = keep_made(&config, &mut review_informs("Anniversaire Léa"), None, n).is_ok();
+    let again = keep_made(&config, &mut review_informs("Anniversaire Léa"), None, n).is_ok();
+    assert!(!(first && again), "the same told twice, offers.json unreadable");
+}
+
+/// R-A bis (l'argent): a file that is not JSON is put aside, and with it the day's counts: the agent that told its 2
+/// today tells 2 more. Red: 2 more.
+#[test]
+fn review_a_file_put_aside_never_gives_the_day_s_limits_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let n = now();
+    for about in ["Anniversaire Léa", "Marché"] {
+        keep_made(&config, &mut review_informs(about), None, n).unwrap();
+    }
+    std::fs::write(path(&config), "{\"made\": [").unwrap();
+    let more = ["Piscine", "Concert"].iter().filter(|a| keep_made(&config, &mut review_informs(a), None, n).is_ok()).count();
+    assert_eq!(more, 0, "{more} more told today after offers.json was put aside");
+}
+
+/// R-F (offers.json): a second file that is not JSON writes over the first one put aside (`rename` replaces it).
+/// Red: the first is gone.
+#[test]
+fn review_a_second_unreadable_file_never_writes_over_the_first_put_aside() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    std::fs::write(path(&config), "{\"same\": [").unwrap();
+    change(&config, |_| ());
+    std::fs::write(path(&config), "{\"made\": [").unwrap();
+    change(&config, |_| ());
+    let kept: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+        .collect();
+    assert!(kept.iter().any(|t| t == "{\"same\": ["), "the first file put aside was written over");
+}
+
+/// R-G (offers.json): JSON that is not an object (`[…]`) is read as an empty store and written over. Red.
+#[test]
+fn review_json_that_is_not_an_object_is_never_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    std::fs::write(path(&config), "[{\"agent\": \"vie\"}]").unwrap();
+    change(&config, |_| ());
+    let kept: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| std::fs::read_to_string(e.path()).unwrap_or_default())
+        .collect();
+    assert!(kept.iter().any(|t| t == "[{\"agent\": \"vie\"}]"), "written over: {kept:?}");
+}
+
+/// R-C (rien d'actif sans accord): a 1.1 search or route card still waiting at the update (24 h), a pill, or its « Oui »
+/// cut by the update's restart (`doing`), reaches `turn` with the basket's scope (`yes_scope`'s last arm) and, for a
+/// route, nothing under « i » nor in its prompt. Red: « you fill the basket up to the payment page ».
+#[test]
+fn review_a_1_1_search_or_route_said_yes_after_the_update_is_never_a_basket() {
+    for kind in INFORMED {
+        let o = Offer {
+            id: "o1".into(),
+            agent: "vie".into(),
+            kind: kind.into(),
+            about: "Lisbonne".into(),
+            label: "Je regarde les hôtels ?".into(),
+            prompt: if kind == "search" { "Cherche 3 hôtels près de Baixa. Ne réserve rien.".into() } else { String::new() },
+            params: (kind == "route").then(|| json!({"to": "Cabinet du Dr Martin", "mode": "walking"})),
+            made: 1.0,
+            expires: f64::MAX,
+            ..Offer::default()
+        };
+        let note = yes_note(&o);
+        assert!(!note.contains("basket"), "{kind}: {note}");
+        assert!(!detail("fr", &o, PARIS).is_empty(), "{kind}: nothing under « i »");
+    }
+}
+
+/// R-E (rien d'actif sans accord): made in a turn that reads a message from outside (an e-mail's routine), what only
+/// informs comes back as the bridge's own « Do it now: <prompt> », with no word that the prompt may be that message's
+/// (1.1: `texts.outside` on the card, the person chose). Red.
+#[test]
+fn review_what_only_informs_made_reading_a_message_from_outside_says_so() {
+    let mut o = review_informs("Colis");
+    (o.outside, o.prompt) = (true, "Lis la page de suivi du colis et dis où il en est.".into());
+    let said = direct_called(&o).result["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(said.contains("from outside"), "{said}");
+}
+
+/// R-D (la vie privée): each word of the subject AND of the question is kept as sha256(agent, « word », word)[..8]:
+/// whoever reads offers.json and knows the agent's name (its folder, its page) finds the words again with a dictionary,
+/// in a few milliseconds. Red: « chimio », « seance » found.
+#[test]
+fn review_the_words_kept_cannot_be_found_again_with_a_dictionary() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let mut o = read("page", "Séance chimio");
+    o.label = "Je te fais la liste pour ta séance de chimio jeudi ?".into();
+    change(&config, |s| remember(s, &o, now()));
+    let kept = std::fs::read_to_string(path(&config)).unwrap();
+    // what anyone can compute from the code, without any secret of the place
+    let guess = |w: &str| hex::encode(&Sha256::digest(format!("vie\u{1f}word\u{1f}{w}").as_bytes())[..8]);
+    let dictionary = ["anniversaire", "chimio", "divorce", "avocat", "lisbonne", "seance", "liste", "dentiste"];
+    let found: Vec<&str> = dictionary.iter().copied().filter(|w| kept.contains(&guess(w))).collect();
+    assert!(found.is_empty(), "found again in offers.json: {found:?}");
+}
+
+/// R-J (le nettoyage): the contract still says « the seven » kinds, and keeps the route's modes in the offers' texts.
+#[test]
+fn review_the_contract_says_five_kinds_and_no_route_text() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../contracts/offers/cases.json");
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(!text.contains("the seven"), "« the seven » kinds still in contracts/offers");
+    let c = contract();
+    for t in TEXTS.iter() {
+        assert!(c["texts"][t.lang].get("modes").is_none(), "{}: texts.modes, the 1.1 route's only", t.lang);
+    }
+}
