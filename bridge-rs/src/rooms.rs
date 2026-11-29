@@ -2691,7 +2691,7 @@ fn participants_of(config: &Config, given: &[String]) -> ApiResult<Vec<String>> 
                 Some(_) => {
                     return Err(HttpError::new(
                         403,
-                        format!("{id}: allow it first in « Qui peut écrire à qui » (both of you)"),
+                        format!("{id}: allow it first between your households (both of you)"),
                     ))
                 }
                 None => return Err(HttpError::new(404, format!("unknown agent: {id}"))),

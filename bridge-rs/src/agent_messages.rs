@@ -153,10 +153,13 @@ async fn answer(
         // the family's agent: only its creator allows it (the member asking can't)
         let plain = match family {
             Some(f) => format!(
-                "I can't write to {shown}: {} can allow it in the app, under « Qui peut écrire à qui ».",
+                "I can't write to {shown}: {} can allow it in the app, with « Parle à tes agents ».",
                 f.creator_or("the member of the family who made me")
             ),
-            None => format!("I can't write to {shown} yet: you can allow it in the app, under « Qui peut écrire à qui »."),
+            None => format!(
+                "I can't write to {shown}: in the app it is kept apart (« Isoler » on, its health, or an agent other \
+                 people talk to)."
+            ),
         };
         return crate::tool_answers::lifted_in_the_app(tool_failure(&format!("The person hasn't let you write to {shown}."), &plain));
     }

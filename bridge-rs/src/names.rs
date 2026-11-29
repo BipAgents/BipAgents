@@ -228,13 +228,15 @@ static FRENCH: LazyLock<Regex> = LazyLock::new(|| {
 /// shows them (Localizable.xcstrings, values*/strings.xml), in `NAMES`' order: fr, en, de, es (Alex, 2026-11-01: an
 /// English agent told of the card « Essayer / Plus tard / Pas pour moi » said it so). Only a whole quote changes:
 /// « Santé » the switch, not « Domaines/Santé » a Carnet page.
-pub const LABELS: [[&str; 4]; 10] = [
+pub const LABELS: [[&str; 4]; 11] = [
     ["Essayer / Plus tard / Pas pour moi", "Try it / Later / Not for me", "Ausprobieren / Später / Nichts für mich",
         "Probar / Más tarde / No es para mí"],
     ["Essayer", "Try it", "Ausprobieren", "Probar"],
     ["Plus tard", "Later", "Später", "Más tarde"],
     ["Pas pour moi", "Not for me", "Nichts für mich", "No es para mí"],
-    ["Qui peut écrire à qui", "Who can write to whom", "Wer wem schreiben darf", "Quién puede escribir a quién"],
+    // 1.2 (Alex 28/11): « Isoler » in place of « Qui peut écrire à qui », and the family's agent's own switch
+    ["Isoler", "Isolate", "Isolieren", "Aislar"],
+    ["Parle à tes agents", "Talks to your agents", "Spricht mit deinen Agenten", "Habla con tus agentes"],
     ["Météo", "Weather", "Wetter", "Tiempo"],
     ["Santé", "Health", "Gesundheit", "Salud"],
     ["Envoyer", "Send", "Senden", "Enviar"],
@@ -435,19 +437,19 @@ mod tests {
 
     #[test]
     fn the_quoted_labels() {
-        let text = "A card « Essayer » / « Plus tard » / « Pas pour moi » waits. Allow it under « Qui peut écrire à \
-                    qui »; switch « Météo » or « Santé » on; it waits for their « Envoyer » (« Modifier le mot de \
+        let text = "A card « Essayer » / « Plus tard » / « Pas pour moi » waits. Turn « Isoler » off; switch « Météo » or \
+                    « Santé » on; it waits for their « Envoyer » (« Modifier le mot de \
                     passe », « Payer dans le navigateur de l'agent »). Their page « Domaines/Santé », « Envoyer \
                     avec… ».";
         assert_eq!(
             localize(text, "en"),
-            "A card « Try it » / « Later » / « Not for me » waits. Allow it under « Who can write to whom »; switch \
-             « Weather » or « Health » on; it waits for their « Send » (« Change the password », « Pay in the agent’s \
+            "A card « Try it » / « Later » / « Not for me » waits. Turn « Isolate » off; switch « Weather » or \
+             « Health » on; it waits for their « Send » (« Change the password », « Pay in the agent’s \
              browser »). Their page « Domaines/Santé », « Envoyer avec… »."
         );
         let german = localize(text, "de");
         assert!(german.contains("« Ausprobieren » / « Später » / « Nichts für mich »"), "{german}");
-        assert!(german.contains("« Wer wem schreiben darf »"), "{german}");
+        assert!(german.contains("« Isolieren »"), "{german}");
         assert!(localize(text, "es").contains("« Probar » / « Más tarde » / « No es para mí »"));
         assert_eq!(localize(text, "fr"), text);
         assert_eq!(localize("«\u{a0}Essayer\u{a0}»", "en"), "«\u{a0}Try it\u{a0}»", "its spaces kept");

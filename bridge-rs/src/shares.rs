@@ -293,9 +293,9 @@ pub async fn sync(config: &Config, run: &Run) -> anyhow::Result<Vec<(String, Str
     let _one = SYNC.lock().await;
     let wanted = load(config);
     let before = crate::rules::load(config).applied_reads.unwrap_or_else(|| wanted.clone());
-    if before != wanted {
-        mount(config, &before, &wanted, run).await?;
-    }
+    // every time, not only when the reads changed (1.2: they follow the rules, and what the start mounted,
+    // `heal_mounts` and sandbox.rs, is from the reads then): each agent looked at, set where it differs
+    mount(config, &before, &wanted, run).await?;
     if crate::rules::load(config).applied_reads.as_ref() != Some(&wanted) {
         let applied = wanted.clone();
         crate::rules::change(config, |rules| rules.applied_reads = Some(applied))?;
@@ -305,16 +305,24 @@ pub async fn sync(config: &Config, run: &Run) -> anyhow::Result<Vec<(String, Str
 
 /// The mounts of every agent concerned (now or before) for the reads `wanted` (`before`: what they were mounted for).
 async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, String)], run: &Run) -> anyhow::Result<()> {
-    let concerned: BTreeSet<String> =
-        before.iter().chain(wanted.iter()).flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
+    // every agent of this place, not only those of the reads before and after (1.2: the reads follow the rules, and
+    // a sandbox set up at start, sandbox.rs, may carry the mounts of reads changed since): each set when it differs
+    let concerned: BTreeSet<String> = config
+        .agents
+        .keys()
+        .cloned()
+        .chain(before.iter().chain(wanted.iter()).flat_map(|(a, b)| [a.clone(), b.clone()]))
+        .collect();
     let sources: BTreeSet<&String> = wanted.iter().map(|(_, s)| s).collect();
     for source in sources {
         let share = shares_root(config).join(source);
         std::fs::create_dir_all(&share)?;
         crate::py::chmod(&share.to_string_lossy(), DIR_MODE)?;
     }
-    // The volumes first: the sandboxes mount them by name.
-    ensure_volumes(config, run, wanted).await;
+    // The volumes first: the sandboxes mount them by name (when the reads changed: else they are there).
+    if before != wanted {
+        ensure_volumes(config, run, wanted).await;
+    }
     let mut changed_external: Vec<AgentConfig> = Vec::new();
     for name in &concerned {
         let agent = config.agent(Some(name));
@@ -339,8 +347,11 @@ async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, 
             crate::sandbox::drop_stale_copies(config, name, wanted);
             continue;
         }
-        let volumes = volumes_for(config, name, wanted, &docker_volumes(&folder));
-        set_volumes(config, name, &folder, &volumes, run).await?;
+        let current = docker_volumes(&folder);
+        let volumes = volumes_for(config, name, wanted, &current);
+        if volumes != current {
+            set_volumes(config, name, &folder, &volumes, run).await?;
+        }
         write_skill(&folder, linked, skill())?;
     }
     for agent in changed_external {
@@ -364,6 +375,13 @@ async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, 
 pub async fn heal_mounts(config: &Config, run: &Run) {
     let reads = load(config);
     let concerned: BTreeSet<String> = reads.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
+    // the folders it mounts are there before any sandbox starts on them (`mount` makes them too)
+    for source in reads.iter().map(|(_, s)| s).collect::<BTreeSet<_>>() {
+        let share = shares_root(config).join(source);
+        if std::fs::create_dir_all(&share).and_then(|_| crate::py::chmod(&share.to_string_lossy(), DIR_MODE)).is_err() {
+            tracing::warn!(target: "bipbridge::sandbox", agent = %source, "shared folder not made");
+        }
+    }
     for name in concerned {
         let Some(agent) = config.agent(Some(&name)) else { continue };
         if agent.shares == "external" || crate::sandbox::isolates(config, agent) {

@@ -346,7 +346,8 @@ pub fn call(config: &Config, agent: &AgentConfig, arguments: &Dict) -> Dict {
         return crate::tool_answers::lifted_in_the_app(tool_failure(
             &format!("The person hasn't let you write to {}.", shown(&target)),
             &format!(
-                "I can't pass things on to {} yet: you can allow it in the app, under « Qui peut écrire à qui ».",
+                "I can't pass things on to {}: in the app it is kept apart (« Isoler » on, its health, or an agent \
+                 other people talk to).",
                 shown(&target)
             ),
         ));

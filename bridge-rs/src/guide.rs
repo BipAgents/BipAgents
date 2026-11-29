@@ -773,7 +773,7 @@ fn room_participants(config: &Config, guide: &AgentConfig, given: &[String]) -> 
             Some(agent) => agent.name.clone(),
             None => match crate::rooms_remote::guest_id(wanted) {
                 Some(guest) if crate::rooms_remote::allowed_here(config, &guest) => guest,
-                Some(_) => return Err(format!("{wanted}: your person allows it first in « Qui peut écrire à qui »")),
+                Some(_) => return Err(format!("{wanted}: both people allow it first between their households")),
                 None => return Err(format!("{wanted}: no such agent among theirs")),
             },
         };
@@ -2088,7 +2088,7 @@ mod tests {
         assert!(room_participants(&config, &guide, &names(&["vie"])).is_err());
         assert!(room_participants(&config, &guide, &names(&["vie", "ghost"])).unwrap_err().contains("ghost"));
         // a relative's agent without the links: refused
-        assert!(room_participants(&config, &guide, &names(&["vie", "cuisine@lea"])).unwrap_err().contains("Qui peut"));
+        assert!(room_participants(&config, &guide, &names(&["vie", "cuisine@lea"])).unwrap_err().contains("between their households"));
     }
 
     /// Hermes' tool search, roughly: a tool matches a query when every word of the query is in its name or
