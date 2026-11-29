@@ -169,14 +169,30 @@ fn chain_ledger_path(config: &crate::config::Config) -> PathBuf {
     folder(config).join(CHAIN_LEDGER_FILE)
 }
 
-fn load_chain_ledger(config: &crate::config::Config) -> ChainLedger {
-    std::fs::read(chain_ledger_path(config))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+fn load_chain_ledger(config: &crate::config::Config) -> anyhow::Result<ChainLedger> {
+    let path = chain_ledger_path(config);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
+            tracing::error!(
+                path = %path.display(),
+                error = %err,
+                "chain-ledger.json corrupt: failing closed for by_agents chains"
+            );
+            anyhow::anyhow!("chain-ledger.json corrupt: {err}")
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(ChainLedger::default()),
+        Err(err) => {
+            tracing::error!(
+                path = %path.display(),
+                error = %err,
+                "chain-ledger.json unreadable: failing closed for by_agents chains"
+            );
+            Err(err.into())
+        }
+    }
 }
 
-fn save_chain_ledger(config: &crate::config::Config, ledger: &mut ChainLedger, now: f64) {
+fn save_chain_ledger(config: &crate::config::Config, ledger: &mut ChainLedger, now: f64) -> anyhow::Result<()> {
     ledger.chains.retain(|_, e| now - e.updated < CHAIN_LEDGER_DAYS * 86400.0);
     if ledger.chains.len() > CHAIN_LEDGER_MAX {
         let mut by_age: Vec<(String, f64)> = ledger.chains.iter().map(|(k, v)| (k.clone(), v.updated)).collect();
@@ -190,31 +206,36 @@ fn save_chain_ledger(config: &crate::config::Config, ledger: &mut ChainLedger, n
     let parent = folder(config);
     if !parent.is_dir() {
         if let Some(grand) = parent.parent() {
-            let _ = std::fs::create_dir_all(grand);
+            std::fs::create_dir_all(grand)?;
         }
-        let _ = std::fs::DirBuilder::new().mode(0o700).create(&parent);
-    }
-    if let Ok(bytes) = serde_json::to_vec(ledger) {
-        let tmp = path.with_extension("tmp");
-        if py::write_with_mode(&tmp.to_string_lossy(), &bytes, 0o600).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        match std::fs::DirBuilder::new().mode(0o700).create(&parent) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.into()),
+            _ => {}
         }
     }
+    let bytes = serde_json::to_vec(ledger)?;
+    let tmp = path.with_extension("tmp");
+    py::write_with_mode(&tmp.to_string_lossy(), &bytes, 0o600)?;
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.into());
+    }
+    Ok(())
 }
 
-fn record_trimmed_chains(config: &crate::config::Config, removed: &[(String, f64)]) {
+fn record_trimmed_chains(config: &crate::config::Config, removed: &[(String, f64)]) -> anyhow::Result<()> {
     if removed.is_empty() {
-        return;
+        return Ok(());
     }
     let now = py::time_time();
-    let mut ledger = load_chain_ledger(config);
+    let mut ledger = load_chain_ledger(config)?;
     for (uid, spent) in removed {
         let entry = ledger.chains.entry(uid.clone()).or_default();
         entry.spent_eur += *spent;
         entry.tasks = entry.tasks.saturating_add(1);
         entry.updated = now;
     }
-    save_chain_ledger(config, &mut ledger, now);
+    save_chain_ledger(config, &mut ledger, now)
 }
 
 /// A task's file read then written where the person's stop may land in between (`stop_launched`, the place's `stop`,
@@ -232,10 +253,13 @@ pub fn chain_of(job: &Dict) -> Option<crate::agent_hops::Link> {
 
 /// What the tasks agents started among themselves in the chain `uid` may still take, in euros: one task's limit
 /// (`limit_eur`, at home too) less what each took (kept on disk plus purged by `trim`), a task still under way
-/// counted at its whole limit.
+/// counted at its whole limit. Fails closed (`0.0`) if `chain-ledger.json` is unreadable or corrupt.
 pub fn chain_left(config: &crate::config::Config, uid: &str) -> f64 {
     let _ledger = CHAIN_LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let trimmed = load_chain_ledger(config).chains.get(uid).map(|e| e.spent_eur).unwrap_or(0.0);
+    let Ok(ledger) = load_chain_ledger(config) else {
+        return 0.0;
+    };
+    let trimmed = ledger.chains.get(uid).map(|e| e.spent_eur).unwrap_or(0.0);
     let taken: f64 = tasks(config)
         .iter()
         .filter(|j| chain_of(j).is_some_and(|l| l.uid == uid && l.by_agents))
@@ -248,9 +272,13 @@ pub fn chain_left(config: &crate::config::Config, uid: &str) -> f64 {
 }
 
 /// Total number of `by_agents` tasks started in chain `uid` (kept on disk plus purged by `trim`).
+/// Fails closed (`CHAIN_TASKS_MAX`) if `chain-ledger.json` is unreadable or corrupt.
 pub fn chain_tasks(config: &crate::config::Config, uid: &str) -> u32 {
     let _ledger = CHAIN_LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let trimmed = load_chain_ledger(config).chains.get(uid).map(|e| e.tasks).unwrap_or(0);
+    let Ok(ledger) = load_chain_ledger(config) else {
+        return CHAIN_TASKS_MAX;
+    };
+    let trimmed = ledger.chains.get(uid).map(|e| e.tasks).unwrap_or(0);
     let on_disk = tasks(config)
         .iter()
         .filter(|j| chain_of(j).is_some_and(|l| l.uid == uid && l.by_agents))
@@ -1167,18 +1195,28 @@ impl Jobs {
                 .partial_cmp(&first_number(a, &["finished", "created"]))
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let mut removed: Vec<(String, f64)> = Vec::new();
+        let mut to_remove: Vec<PathBuf> = Vec::new();
+        let mut to_record: Vec<(String, f64)> = Vec::new();
         for job in ended.iter().skip(KEPT_PER_AGENT) {
             if let Ok(path) = path_of(&config, &tk::str_or_empty(job.get("id"))) {
-                if std::fs::remove_file(path).is_ok() {
-                    if let Some(link) = chain_of(job).filter(|l| l.by_agents && !l.uid.is_empty()) {
-                        removed.push((link.uid, eur_spent(&config, job)));
-                    }
+                if let Some(link) = chain_of(job).filter(|l| l.by_agents && !l.uid.is_empty()) {
+                    to_record.push((link.uid, eur_spent(&config, job)));
                 }
+                to_remove.push(path);
             }
         }
-        if !removed.is_empty() {
-            record_trimmed_chains(&config, &removed);
+        if !to_record.is_empty() {
+            if let Err(err) = record_trimmed_chains(&config, &to_record) {
+                tracing::error!(
+                    agent = %agent,
+                    error = %format!("{err:#}"),
+                    "trim aborted: could not persist chain-ledger.json; keeping finished task files"
+                );
+                return;
+            }
+        }
+        for path in to_remove {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -3034,5 +3072,48 @@ mod tests {
         let flat = json!({"budget_eur": 0.2, "prices": task_cost::configured_on(&config, true).to_value(),
                           "tokens": {"input": 1_200_000, "output": 40_000, "cached": 1_140_000}});
         assert_eq!(task_view_on(flat.as_object().unwrap(), false)["tokens"], flat["tokens"]);
+    }
+
+    #[test]
+    fn trim_keeps_task_files_when_ledger_save_fails_even_if_ledger_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.jobs.limit_eur = 0.2; // 1.00 € at home (5x)
+        let coach = AgentConfig { name: "coach".into(), ..Default::default() };
+        let board = Jobs::new(SharedConfig::new(config.clone()), HermesClient::new(reqwest::Client::new()), None, None, None);
+        let link = crate::agent_hops::Link {
+            key: "r_root".into(),
+            uid: "cuid_save_fail".into(),
+            by_agents: true,
+            ..Default::default()
+        };
+        for n in 0..16u32 {
+            let mut t = board.new_task(&coach, &format!("Spend {n}"), &format!("Fais {n}."), None, "asked", None).unwrap();
+            t.insert("state".into(), json!("done"));
+            t.insert("finished".into(), json!(100.0 + f64::from(n)));
+            t.insert("chain".into(), link.to_value());
+            t.insert("prices".into(), json!({"input": 1.0, "cached": 0.1, "output": 1.0}));
+            t.insert("tokens".into(), json!({"input": 70_000, "output": 0, "cached": 0}));
+            save(&config, &t).unwrap();
+        }
+        // chain-ledger.json is absent (load returns Ok(default)), but chain-ledger.tmp is a directory so save fails!
+        std::fs::create_dir_all(chain_ledger_path(&config).with_extension("tmp")).unwrap();
+        for n in 0..40u32 {
+            let mut t = board.new_task(&coach, &format!("Other {n}"), &format!("Autre {n}."), None, "asked", None).unwrap();
+            t.insert("state".into(), json!("done"));
+            t.insert("finished".into(), json!(2000.0 + f64::from(n)));
+            save(&config, &t).unwrap();
+        }
+        let _ = board.new_task(&coach, "Trigger trim", "Force trim.", None, "asked", None).unwrap();
+        assert!(!chain_ledger_path(&config).exists(), "ledger was never created");
+        assert!(load_chain_ledger(&config).is_ok(), "absent ledger still loads Ok(default)");
+        let kept_in_chain = tasks(&config)
+            .iter()
+            .filter(|j| chain_of(j).is_some_and(|l| l.uid == "cuid_save_fail" && l.by_agents))
+            .count();
+        assert_eq!(kept_in_chain, 16, "all 16 by_agents task files stayed on disk when save_chain_ledger failed");
+        assert_eq!(chain_tasks(&config, "cuid_save_fail"), 16);
+        assert!(chain_left(&config, "cuid_save_fail") <= 0.0);
     }
 }
