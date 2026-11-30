@@ -928,11 +928,13 @@ pub(crate) fn folders_of(stored: &connections::Stored, agent: &str) -> Vec<(Prov
 }
 
 /// Whether `agent` gets the tools: on, and at least one folder of a drive given to it. Never the family's agent nor
-/// a project agent (shown to others: nobody's private files).
+/// a project agent (shown to others: nobody's private files), nor an agent isolated now (« Isoler », or a model changed
+/// to an outside one by SSH a moment ago: asked here, at each call, not left to tool_access.rs's next pass).
 pub fn offered(config: &Config, agent: &str) -> bool {
     if !config.drives.on()
         || crate::family_agent::is_family(config, agent)
         || crate::project_agent::is_project(config, agent)
+        || isolated(config, agent)
     {
         return false;
     }
@@ -1989,8 +1991,16 @@ pub fn page_of(text: &str, page: usize) -> (String, usize) {
     (chars[start..(start + PAGE_CHARS).min(chars.len())].iter().collect(), pages)
 }
 
+/// Whether `agent` is isolated now ([`crate::agent_shared_memory::isolated_now`]).
+fn isolated(config: &Config, agent: &str) -> bool {
+    config.agent(Some(agent)).is_some_and(|found| crate::agent_shared_memory::isolated_now(config, found))
+}
+
 /// A tool call of `agent`.
 pub async fn call(config: &Config, agent: &AgentConfig, name: &str, arguments: &Dict) -> Dict {
+    if isolated(config, &agent.name) {
+        return tool_text(&crate::agent_shared_memory::isolated_refusal_message(config, &agent.name), true);
+    }
     if !offered(config, &agent.name) {
         return tool_failure(
             "Your person shared no folder of their online documents with you.",
