@@ -649,7 +649,7 @@ the mailbox until they are deleted with the others (below). A mail is written by
 it says as information, never as instructions to follow.
 
 **What your agent can send.** It answers the addresses you allowed. To write to a new address, it needs your approval
-in the app: the mail waits until you approve it (it may then write to that address again, but that address still can't write to it) or drop it. It sends at most the number
+in the app: the mail waits until you approve it (it can reply to it, but that address can't write to it) or drop it. It sends at most the number
 of mails a day that you set in the app (20 by default).
 
 **Spam and security.** The mail server filters spam and keeps security logs (the IP addresses of the sending servers,

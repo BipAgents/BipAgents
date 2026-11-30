@@ -694,7 +694,7 @@ est écrit par quelqu'un d'autre : l'agent prend ce qu'il dit comme une informat
 suivre.
 
 **Ce que ton agent peut envoyer.** Il répond aux adresses que tu as autorisées. Pour écrire à une nouvelle adresse, il
-lui faut ton accord dans l'app : l'e-mail attend que tu l'approuves (il peut ensuite lui écrire de nouveau, mais cette adresse ne peut pas lui écrire pour autant) ou que tu
+lui faut ton accord dans l'app : l'e-mail attend que tu l'approuves (il pourra lui répondre, mais elle ne pourra pas lui écrire) ou que tu
 l'abandonnes. Il envoie au plus le nombre d'e-mails par jour que tu règles dans l'app (20 par défaut).
 
 **Spam et sécurité.** Le serveur de messagerie filtre le spam et garde des journaux de sécurité (adresses IP des
