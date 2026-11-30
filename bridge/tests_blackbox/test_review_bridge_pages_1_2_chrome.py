@@ -1,11 +1,14 @@
 """Permanent real-Chromium regression tests for the independent security review of bridge-pages-1-2."""
+import contextlib
+import http.server
+import threading
 import time
 
 import pytest
 
 from bbkit.common import AUTH
 from bbkit.mcp import call, give_token, media_of, not_done
-from bbkit.page_app import CHROME, Chrome, Door
+from bbkit.page_app import CHROME, Chrome, Door, wait_until
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="no Chromium on this machine")
 
@@ -173,8 +176,10 @@ def test_d12_2_chunk_split_seeded_radio_restores_and_respects_user_choice(bridge
         assert state["picked"] == ["vege"], f"change did not fire once on restored vege radio ({label}): {state}"
         assert door2.writes() == [], f"restoring chunk-split radio triggered spurious writes ({label}): {door2.writes()}"
 
-    # 2. Reverse case: on a seeded page ("vege"), if viande is already chosen before vege arrives in the next
-    # chunk (both unchecked-default change AND defaultChecked confirmation), late-arriving vege must NOT clobber it.
+    # 2. Reverse case: on a seeded page ("vege"), if the person already chose viande before vege arrives in the next
+    # chunk, late-arriving vege must NOT clobber it. The person's choice is a real click (DevTools input, trusted)
+    # while the page is cut in two (served in two parts, the second held until after the click): since the personal
+    # review's P4 (fix-perso-pages, 30/11) only the person's own events mark a field as chosen here, never the page's.
     for label, checked_attr in (("unchecked", ""), ("default_checked", " checked")):
         html_user = f"""<html lang="fr">
         <script>
@@ -184,14 +189,7 @@ def test_d12_2_chunk_split_seeded_radio_restores_and_respects_user_choice(bridge
           }});
         </script>
         <label><input type="radio" name="repas" value="viande"{checked_attr}> Viande</label>
-        <script>document.body.offsetHeight;</script>
-        <script>
-          if (window.Bip && Bip.store && Bip.store.keys().some(k => k.startsWith("bip.f."))) {{
-            const v = document.querySelector('input[name=repas][value=viande]');
-            v.checked = true;
-            v.dispatchEvent(new Event("change", {{ bubbles: true }}));
-          }}
-        </script>
+        <p>{"Choisis ton repas. " * 60}</p>
         <label><input type="radio" name="repas" value="vege"> Végé</label>"""
         path_u = made(bridge, html_user, f"RadiosUserChoice_{label}")
         t1 = chrome.tab(Door(bridge.url, AUTH, path_u))
@@ -201,8 +199,19 @@ def test_d12_2_chunk_split_seeded_radio_restores_and_respects_user_choice(bridge
         keys_u = kept(bridge, path_u)
         assert any(v.get("value") == {"f": "@repas", "v": "vege"} for v in keys_u.values()), keys_u
 
-        t2 = chrome.tab(Door(bridge.url, AUTH, path_u))
-        t2.open()
+        door_u = Door(bridge.url, AUTH, path_u)
+        t2 = chrome.tab(door_u)
+        html = door_u.html()
+        cut = html.index('<label><input type="radio" name="repas" value="vege"')
+        with two_parts(t2, html[:cut], html[cut:]) as rest:
+            wait_until(lambda: t2.eval("!!document.querySelector('input[name=repas][value=viande]')"), 10)
+            assert t2.eval("!!document.querySelector('input[name=repas][value=vege]')") is False, "the page came whole"
+            time.sleep(0.5)
+            assert t2.tap("input[name=repas][value=viande]"), "no viande to click"
+            time.sleep(0.6)
+            rest.set()
+            wait_until(lambda: t2.eval("document.readyState === 'complete' && !!document.querySelector('input[value=vege]')"), 10)
+        time.sleep(1.0)
         state_u = t2.eval("""({
           checked: document.querySelector('input[name=repas]:checked')?.value || null,
           vege: document.querySelector('input[name=repas][value=vege]').checked,
@@ -212,7 +221,44 @@ def test_d12_2_chunk_split_seeded_radio_restores_and_respects_user_choice(bridge
         assert state_u["viande"] is True and state_u["vege"] is False and state_u["checked"] == "viande", (
             f"late-arriving vege clobbered earlier user choice ({label}): {state_u}"
         )
-        assert state_u["picked"] == ["viande"], f"unexpected change events ({label}): {state_u}"
+        # a click on the radio already checked fires no change; on the other one, once
+        want = [] if checked_attr else ["viande"]
+        assert state_u["picked"] == want, f"unexpected change events ({label}): {state_u}"
+
+
+@contextlib.contextmanager
+def two_parts(tab, first: str, rest: str):
+    """The page opened in `tab` from a local server that sends `first`, then `rest` only once the yielded event is set
+    (the browser parses and shows the first part meanwhile: the page cut between two chunks)."""
+    go = threading.Event()
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if not self.path.startswith("/page.html"):
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(first.encode())
+            self.wfile.flush()
+            go.wait(30)
+            self.wfile.write(rest.encode())
+            self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        tab.send("Page.navigate", {"url": f"http://127.0.0.1:{server.server_address[1]}/page.html"})
+        yield go
+    finally:
+        go.set()
+        server.shutdown()
+        server.server_close()
 
 
 def test_d8a_whitespace_padded_input_type_is_refused(bridge, chrome):
