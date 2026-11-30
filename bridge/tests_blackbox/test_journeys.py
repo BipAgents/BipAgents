@@ -527,7 +527,8 @@ def test_j73_rich_reply_v4_and_page_change(journey):
     # « Modifier » follow-up carrying the hidden note: the bridge accepts it and strips the hidden note for display
     ask = "Sur la page « Résumé » : Ajoute le samedi\n<!--bip:page-change resume\nUpdate page \"resume\".\n-->"
     started(journey.send(cid(731), ask))
-    after = reply_done(journey, "Bien reçu")
+    # the hidden note reached the agent: the scripted model answers it by the page's id (bbkit/model.py)
+    after = reply_done(journey, "Page resume : je fais la modification demandée.")
     displayable.check(journey.bridge, after, AGENT)
     sent = [i for i in after["items"] if i.get("client_id") == cid(731)]
     assert sent and "Ajoute le samedi" in sent[0].get("text", ""), sent

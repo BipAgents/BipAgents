@@ -12,6 +12,7 @@ Installed as `FakeHermes.override`, it takes only the runs it starts (every othe
 | Marker | The turn |
 |---|---|
 | (none) | « Bien reçu » and what came: N photos, N documents |
+| `<!--bip:page-change <id>` | the hidden note of a page's « Modifier »: « Page <id> : je fais la modification demandée. » |
 | `#fichier` | writes a PDF in its files and names it (`MEDIA:` line) |
 | `#page` | makes a page with the bridge's `create_page` tool, names it |
 | `#riche` | answers with a V4 rich reply (intro, key figures, 4-column table, closing box) |
@@ -455,6 +456,10 @@ class ScriptedModel:
             opening += self.say(run, "Je prends le temps de bien tout vérifier, point par point. ", gap=0.25)
             self.tool(run, "web_search", {"query": "vérifier point par point"}, lambda: "Rien de neuf.", calls, results)
             lines.append(" ".join(["Je prends le temps de bien tout vérifier, point par point."] * 11))
+        change = re.search(r"<!--bip:page-change (\S+)", run.words)
+        if change:
+            # the hidden note of a page's « Modifier » reached the agent (J73): it says so, naming the page
+            lines.append(f"Page {change.group(1)} : je fais la modification demandée.")
         if not lines:
             what = []
             if run.photos:
