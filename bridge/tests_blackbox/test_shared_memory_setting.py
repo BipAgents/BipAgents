@@ -18,7 +18,8 @@ from test_agents_admin import hermes_args, managed
 CASES = json.loads((Path(__file__).resolve().parents[2] / "contracts" / "shared-memory" / "cases.json").read_text())
 EUROUTER = ("model:\n  provider: custom\n  default: glm-5.3-flash\n  base_url: https://api.eurouter.ai/api/v1\n"
             "  key_env: CUSTOM_MODEL_API_KEY\n")
-CODEX = "model:\n  provider: openai-codex\n  default: gpt-6.1\n"
+# OpenAI's API (not ChatGPT's sign-in: that one may train, so it never leaves isolation)
+CODEX = "model:\n  provider: openai\n  default: gpt-6.1\n"
 DAY_COPY = ".prompt-day.json"
 
 
@@ -153,7 +154,7 @@ def test_health_never_joins_the_common_memory(bridges, fakes):
 def test_an_agent_created_on_an_outside_model_starts_with_both_off(bridges, fakes):
     bridge, home = place(bridges, fakes, hub_model=CODEX, agents=("Coach",))
     shown = settings(bridge, "coach")
-    assert shared(shown) == {"on": False, "outside": {"provider": "openai-codex", "label": "OpenAI"}}
+    assert shared(shown) == {"on": False, "outside": {"provider": "openai", "label": "OpenAI"}}
     assert shown["notebook"] == {"on": False} and shown["health"]["on"] is False
     assert user_profile(home, "coach") is False
     rules = bridge.get("/v1/agent-rules", headers=AUTH).json()
@@ -386,3 +387,16 @@ def test_review3_fix_a_call_s_turns_close_session_search_for_a_protected_agent(b
                                                             "text": "Et maintenant ?"})
     assert sent.status_code == 200, sent.text
     assert "session_search" not in fakes.hermes.streams[-1]["model_options"]["closed_tools"]
+
+
+def test_a_model_that_may_train_never_leaves_isolation(bridges, fakes):
+    """Alex 30/11 (Google's « Limited Use »): an agent on DeepSeek's own API stays isolated: the route refuses
+    (409 may_train), its settings say `locked`, a restart keeps it so."""
+    bridge, home = place(bridges, fakes, hub_model="model:\n  provider: deepseek\n  default: deepseek-chat\n",
+                         agents=("Coach",))
+    shown = settings(bridge, "coach")
+    assert shown["isolation"]["on"] is True and shown["isolation"]["locked"] is True, shown["isolation"]
+    refused = bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "coach", "on": False})
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "may_train", refused.text
+    bridge.restart(write=False)
+    assert settings(bridge, "coach")["isolation"]["on"] is True
