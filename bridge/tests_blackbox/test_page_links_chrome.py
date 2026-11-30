@@ -49,6 +49,9 @@ class Page:
     def answer(self, op):
         return 404, {}
 
+    def touched(self) -> None:
+        """A tap or a keystroke (bbkit/page_app.py Door.touched, fix-perso-pages): nothing to keep here."""
+
 
 class LinkTab(Tab):
     """A tab whose every navigation away from the page is recorded and aborted (no error page, nothing fetched)."""
