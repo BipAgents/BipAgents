@@ -179,8 +179,13 @@ pub fn profile_home(config: &Config, agent: &AgentConfig) -> PathBuf {
 }
 
 pub fn listing(config: &Config, agent: &AgentConfig) -> Vec<Dict> {
-    let path = profile_home(config, agent).join("profiles").join(&agent.name).join("config.yaml");
-    let Ok(text) = std::fs::read_to_string(&path) else { return Vec::new() };
+    listing_at(&profile_home(config, agent).join("profiles").join(&agent.name).join("config.yaml"))
+}
+
+/// The MCP servers a profile's `config.yaml` lists (`listing`'s, read from any profile, e.g. the one an agent set up
+/// by hand runs: plans/offers.rs `direct_closed_tools`).
+pub fn listing_at(path: &std::path::Path) -> Vec<Dict> {
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
     let Ok(data) = pyyaml::load(&text) else { return Vec::new() };
     let servers = match data.get("mcp_servers") {
         Some(Yaml::Map(pairs)) => pairs.clone(),

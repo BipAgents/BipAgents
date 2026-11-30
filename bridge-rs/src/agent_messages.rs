@@ -25,9 +25,11 @@
 //! back to the asker's conversation too, as a note of its next word (jobs.rs `report_to`), and the target knows it
 //! (its task's words say so). Either agent decides, or the person asks it. Only this person's own agents start each
 //! other: never the family's agent (nor started by it), never another household's, never an agent whose conversations
-//! others read (a project agent's friends, a relative it is shared with: the task and its result land in its main
-//! conversation), even through a link of « Certains »; an agent holding its person's health data is started without
-//! `back` (its report never goes to another agent, jobs.rs `report_back`). The hop cap counts it (agent_hops.rs: the
+//! others read (a project agent's friends, a relative it is shared with, the people its main conversation is
+//! « Partagée en lecture » with: the task and its result land in its main conversation; `others_read`), even through a
+//! link of « Certains »; its report never goes back as a turn of the asker's in a conversation others read either
+//! (jobs.rs `report_back`); an agent holding its person's health data is started without `back` (its report never
+//! goes to another agent, jobs.rs `report_back`). The hop cap counts it (agent_hops.rs: the
 //! task's run and its report turns carry the chain on), the tasks agents start among themselves in a chain share one
 //! money limit (jobs.rs `chain_left`), a task an agent was started on never starts that agent in turn (no ping-pong
 //! between two agents), and the person's stop of the asker's conversation stops the task too (jobs.rs
@@ -179,7 +181,13 @@ async fn launched(
     }
     // its task works and tells in its main conversation: never one that others read (a link of « Certains » allows
     // writing to it, not this)
-    if let Some(why) = never_started(&config, &target.name) {
+    // where it works and tells: its main conversation with the person (its tip, the session a read share follows)
+    let threads = crate::threads::threads_of(state);
+    let tip = match threads.main(&target).await {
+        Ok(main) => threads.line(&target, &main).await.ok().and_then(|l| l.last().map(|s| s.session_id.clone())),
+        Err(_) => None,
+    };
+    if let Some(why) = others_read(&config, &target.name, tip.as_deref()) {
         tracing::info!(agent = %agent.name, target = %target.name, why, "start of another agent refused: others read it");
         return tool_text(
             &format!("Not started: {shown} {why}, so it is never started on a task. Ask it without start: its answer stays \
@@ -245,12 +253,6 @@ approvals; what you find goes to your person in your conversation with them.{goe
     }
     // the chain the task carries on (its run and report turns rejoin it: jobs.rs `launch`, `report_back`)
     let chain = crate::agent_hops::link_for_task(&agent.name, run.as_deref(), crate::py::time_time());
-    // where it works and tells: its main conversation with the person
-    let threads = crate::threads::threads_of(state);
-    let tip = match threads.main(&target).await {
-        Ok(main) => threads.line(&target, &main).await.ok().and_then(|l| l.last().map(|s| s.session_id.clone())),
-        Err(_) => None,
-    };
     let title = arguments
         .get("title")
         .map(crate::py::py_str)
@@ -330,17 +332,31 @@ Tell your person in one sentence what you asked {shown} to do."
     )
 }
 
-/// Why `target` is never started on a task by another agent (None: it may be): its main conversation, where the task
-/// works and its result lands, is read by others than its person.
-fn never_started(config: &Config, target: &str) -> Option<&'static str> {
-    if crate::family_agent::is_family(config, target) {
+/// Why no automatic turn may write in `agent`'s conversation `session` (None: it is not read by others): its
+/// conversations are read by others than its person — the family's agent, a project agent, an agent shared with a
+/// relative — or this very conversation is « Partagée en lecture » (read_shares.rs, a live share of it or of the
+/// agent's whole thread; `session` None, unknown: any live share of the agent counts, failing closed). Used for the
+/// conversation a started task works and tells in (the target's main one) and the one its report goes back to
+/// (jobs.rs `report_back`): the read share's rules hold for the person's own turns only.
+pub fn others_read(config: &Config, agent: &str, session: Option<&str>) -> Option<&'static str> {
+    if crate::family_agent::is_family(config, agent) {
         return Some("is your family's agent, whose conversation the whole family reads");
     }
-    if crate::project_agent::is_project(config, target) {
+    if crate::project_agent::is_project(config, agent) {
         return Some("is a project agent, whose conversation friends read");
     }
-    if !crate::agent_shares::shared_with(config, target).is_empty() {
+    if !crate::agent_shares::shared_with(config, agent).is_empty() {
         return Some("is shared with a relative, who reads its conversations");
+    }
+    let read_shared = match session {
+        Some(session) => {
+            !crate::read_shares::thread_shares(config, agent).is_empty()
+                || !crate::read_shares::shares_for(config, agent, session).is_empty()
+        }
+        None => crate::read_shares::has_live_share(config, agent),
+    };
+    if read_shared {
+        return Some("has its conversation shared read-only with other people");
     }
     None
 }

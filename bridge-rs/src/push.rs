@@ -1131,4 +1131,53 @@ mod tests {
             "task with explicit session_id was duplicated as a threadless outbox row in main when resolve failed: outbox={outbox:?}, notifs={notifs:?}"
         );
     }
+
+    /// Review perso (30/11), badges without the Boîte: a reply whose conversation could not be found —
+    /// Hermes unreachable at `threads.resolve`, the case N3 keeps threadless — stays `thread_id IS NULL`. It counts in
+    /// the badge and the agent's dot (`BOITE_MESSAGES`), but opening the agent's conversation reads only
+    /// `THREADLESS_NOTES` (family, scan, task, boite): nothing in 1.2 ever reads it, the badge stays up for good.
+    #[tokio::test]
+    async fn review_perso_a_threadless_reply_is_read_once_its_agent_is_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.push_message_wait_seconds = 0.0;
+        config.agents.insert(
+            "vie".into(),
+            crate::config::AgentConfig {
+                name: "vie".into(),
+                display_name: "Vie".into(),
+                hermes_url: "http://127.0.0.1:9".into(),
+                hermes_key: "x".into(),
+                ..Default::default()
+            },
+        );
+        let shared = SharedConfig::new(config);
+        let store = Store::open(":memory:").unwrap();
+        let hermes = crate::hermes::HermesClient::new(reqwest::Client::new());
+        let threads = Arc::new(crate::threads::Threads::new(shared.clone(), store.clone(), hermes));
+        let push = PushService::new(shared, store.clone(), None, None, None);
+        let _ = push.threads.set(Arc::downgrade(&threads));
+        for sql in [
+            "INSERT INTO threads (id, agent, kind, created_at, updated_at) VALUES ('t_vie', 'vie', 'main', 'x', 'x')",
+            "INSERT INTO thread_segments (agent, session_id, thread_id, position, linked, added_at) \
+             VALUES ('vie', 's_vie_main', 't_vie', 0, 'first', 'x')",
+        ] {
+            store.run(sql, vec![]).await.unwrap();
+        }
+
+        push.notify_reply("vie", "run_1", "Voilà ton résumé.", Some("sess_unknown")).await;
+        let rows = store
+            .run("SELECT id, type, thread_id FROM notifications WHERE agent = 'vie' AND read_at IS NULL", vec![])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0]["thread_id"].is_null(), "{rows:?}");
+        assert_eq!(crate::notifications::unread_total(&store).await.unwrap(), 1, "counted in the badge");
+
+        // what the apps do when Vie's conversation opens (ConversationModel+Timeline.swift, ChatTimeline.kt)
+        let (sql, params) = crate::notifications::read_query(None, Some("vie"), Some("t_vie"));
+        let read = store.run(&sql, params).await.unwrap();
+        assert_eq!(read.len(), 1, "a row nothing will ever read (badge and dot stuck): unread={rows:?}, read={read:?}");
+    }
 }
