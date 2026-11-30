@@ -2,7 +2,7 @@ English · [Français](offer.fr.md) · [Deutsch](offer.de.md) · [Español](offe
 
 # Terms of sale of the all-included offer
 
-> Last updated: 26 November 2026.
+> Last updated: 1 December 2026.
 
 ## 1. Purpose
 
@@ -15,9 +15,10 @@ over the terms of use if they contradict each other.
 Before the purchase, the app shows you the plan, what it includes, its price, the free week if there is one and the
 price that follows it, the 14-day period to withdraw from the contract, and links to these terms, the acceptable use
 policy, the terms of use and the privacy policy. **You accept them by confirming your purchase.** You then receive the
-confirmation of the contract by email, at your account's address: the plan, the start date, the end of the free week
-if there is one, the links to these terms, how to cancel, the deadline to withdraw from the contract and the withdrawal
-form (article L221-13 of the French Consumer Code). These terms remain available in Settings › About.
+confirmation of the contract by email, at your account's address: the plan, the start date, the end of the free week if
+there is one, how to cancel, the deadline to withdraw from the contract and, attached to the email, the PDF of these
+terms with the withdrawal form (article L221-13 of the French Consumer Code). These terms remain available in Settings ›
+About.
 
 **On the bipagents.com website**, before you pay, BipAgents' order page shows you the plan and what it includes, its
 price in the currency chosen and its taxes (included, or added in the United States and Canada), the free week if there
@@ -27,11 +28,11 @@ to pay"** (article L221-14 of the French Consumer Code). Stripe's payment page t
 the total to pay; there you tick the box accepting these terms (with their link) and it tells you: "Your service starts
 at once, at your request. You can withdraw from the contract within 14 days and be refunded in full." If you leave the
 payment, nothing is charged and no subscription is taken. After the payment, you receive the confirmation of the
-contract at the email address given at payment: the plan, its price, the start date, the links to these terms, how to
-get the app and sign in with that same address, a link to manage or cancel your subscription, the deadline to withdraw
-from the contract and the withdrawal form. The subscription joins your BipAgents account when you sign in in the app
-with that address (the code you receive by email proves it is yours). If that account already has a subscription, the
-second one is not attached to it and Kerfy Studio contacts you to refund one of them.
+contract at the email address given at payment: the plan, its price, the start date, how to get the app and sign in with
+that same address, a link to manage or cancel your subscription, the deadline to withdraw from the contract and,
+attached to the email, the PDF of these terms with the withdrawal form. The subscription joins your BipAgents account
+when you sign in in the app with that address (the code you receive by email proves it is yours). If that account
+already has a subscription, the second one is not attached to it and Kerfy Studio contacts you to refund one of them.
 
 Using BipAgents with your own computer or your own server stays free and is not covered by these terms.
 
@@ -362,10 +363,10 @@ the date and time of your decision.
   once; the money comes back to your payment method within 5 to 10 days. A full refund, for instance made by support,
   also stops the subscription.
 
-You can also withdraw from the contract with any clear statement: an email to support@bipagents.com or the form in
-the annex; or ask the store for the refund directly (App Store: your Apple account's purchase history; Google Play:
-the "Request a refund" page). In every case, your server is kept for 30 days so that you can get your data back, then
-it is erased with its backups (section 11).
+You can also withdraw from the contract with the form in the annex or with any other clear statement (article L221-21 of
+the French Consumer Code); or ask the store for the refund directly (App Store: your Apple account's purchase history;
+Google Play: the "Request a refund" page). In every case, your server is kept for 30 days so that you can get your data
+back, then it is erased with its backups (section 11).
 
 ## 13. Legal guarantee of conformity and updates
 
@@ -503,8 +504,8 @@ Kerfy Studio — [registered office address] — [phone number] — **support@bi
 
 ## Annex: withdrawal form
 
-Model withdrawal form (Annex I(B) of Directive 2011/83/EU), filled in for the offer. It is optional: a clear email is
-enough.
+Model withdrawal form (Annex I(B) of Directive 2011/83/EU), filled in for the offer. You can withdraw from the contract
+with this form or with any other clear statement (article L221-21 of the French Consumer Code).
 
 (complete and return this form only if you wish to withdraw from the contract)
 

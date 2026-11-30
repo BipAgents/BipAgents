@@ -2,7 +2,7 @@
 
 # Condiciones generales de venta de la oferta todo incluido
 
-> Última actualización: 26 de noviembre de 2026.
+> Última actualización: 1 de diciembre de 2026.
 
 ## 1. Objeto
 
@@ -17,8 +17,8 @@ Antes de la compra, la app te muestra el plan, lo que incluye, su precio, la sem
 la sigue, el plazo de 14 días para desistir del contrato, y enlaces a estas condiciones, a la política de uso
 aceptable, a las condiciones de uso y a la política de privacidad. **Las aceptas al confirmar tu compra.** Después
 recibes la confirmación del contrato por correo, en la dirección de tu cuenta: el plan, la fecha de inicio, el final
-de la semana gratis si la hay, los enlaces a estas condiciones, cómo cancelar, la fecha límite para desistir del
-contrato y el formulario de desistimiento (artículo L221-13 del Código de Consumo francés). Estas condiciones siguen
+de la semana gratis si la hay, cómo cancelar, la fecha límite para desistir del contrato y, adjunto al correo, el PDF
+de estas condiciones con el formulario de desistimiento (artículo L221-13 del Código de Consumo francés). Estas condiciones siguen
 disponibles en Ajustes › Acerca de.
 
 **En el sitio bipagents.com**, antes de pagar, la página de pedido de BipAgents te muestra el plan y lo que incluye, su
@@ -30,11 +30,12 @@ Defensa de los Consumidores y Usuarios). La página de pago de Stripe toma despu
 allí marcas la aceptación de estas condiciones (con su enlace) y te indica: «Tu servicio empieza enseguida, a petición
 tuya. Puedes desistir del contrato durante 14 días y se te reembolsa todo.» Si sales del pago, no se cobra nada y no se
 contrata ninguna suscripción. Después del pago, recibes la confirmación del contrato en la dirección de correo que diste
-al pagar: el plan, su precio, la fecha de inicio, los enlaces a estas condiciones, cómo conseguir la app e iniciar
-sesión en ella con esa misma dirección, un enlace para gestionar o cancelar tu suscripción, la fecha límite para
-desistir del contrato y el formulario de desistimiento. La suscripción pasa a tu cuenta de BipAgents cuando inicias
-sesión en la app con esa dirección (el código que recibes por correo demuestra que es tuya). Si esa cuenta ya tiene una
-suscripción, la segunda no se vincula a ella y Kerfy Studio se pone en contacto contigo para reembolsar una de las dos.
+al pagar: el plan, su precio, la fecha de inicio, cómo conseguir la app e iniciar sesión en ella con esa misma
+dirección, un enlace para gestionar o cancelar tu suscripción, la fecha límite para desistir del contrato y, adjunto al
+correo, el PDF de estas condiciones con el formulario de desistimiento. La suscripción pasa a tu cuenta de BipAgents
+cuando inicias sesión en la app con esa dirección (el código que recibes por correo demuestra que es tuya). Si esa
+cuenta ya tiene una suscripción, la segunda no se vincula a ella y Kerfy Studio se pone en contacto contigo para
+reembolsar una de las dos.
 
 Usar BipAgents con tu propio ordenador o tu propio servidor sigue siendo gratis y no está cubierto por estas
 condiciones.
@@ -372,10 +373,10 @@ hora de tu decisión.
   tus pagos; el dinero vuelve a tu medio de pago en un plazo de 5 a 10 días. Un reembolso completo, por ejemplo hecho
   por el soporte, también detiene la suscripción.
 
-También puedes desistir del contrato con cualquier declaración clara: un correo a support@bipagents.com o el
-formulario del anexo; o pedir directamente el reembolso a la tienda (App Store: historial de compras de tu cuenta de
-Apple; Google Play: página «Solicitar un reembolso»). En todos los casos, tu servidor se conserva 30 días para que
-recuperes tus datos, y después se borra con sus copias de seguridad (sección 11).
+También puedes desistir del contrato con el formulario del anexo o con cualquier otra declaración clara (artículo
+L221-21 del Código de Consumo francés); o pedir directamente el reembolso a la tienda (App Store: historial de compras
+de tu cuenta de Apple; Google Play: página «Solicitar un reembolso»). En todos los casos, tu servidor se conserva 30
+días para que recuperes tus datos, y después se borra con sus copias de seguridad (sección 11).
 
 ## 13. Garantía legal de conformidad y actualizaciones
 
@@ -492,8 +493,9 @@ Kerfy Studio — [dirección del domicilio social] — [número de teléfono] �
 
 ## Anexo: formulario de desistimiento
 
-Modelo de formulario de desistimiento (anexo I, letra B, del Real Decreto Legislativo 1/2007, según el anexo I, parte
-B, de la Directiva 2011/83/UE), rellenado para la oferta. Es facultativo: basta con un correo claro.
+Modelo de formulario de desistimiento (anexo I, letra B, del Real Decreto Legislativo 1/2007, según el anexo I, parte B,
+de la Directiva 2011/83/UE), rellenado para la oferta. Puedes desistir del contrato con este formulario o con cualquier
+otra declaración clara (artículo L221-21 del Código de Consumo francés).
 
 (sólo debe cumplimentar y enviar el presente formulario si desea desistir del contrato)
 
