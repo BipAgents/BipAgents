@@ -4162,68 +4162,6 @@ pub fn documents(config: &Config, part: Part) -> Vec<Value> {
     out
 }
 
-/// `Documents.md`: the index as a page of the vault (written for Obsidian; the app reads `documents`).
-pub fn documents_page(config: &Config, documents: &[Value]) -> String {
-    let w = words(&language(config));
-    let mut out = format!("---\ntype: documents\nupdated: {}\n---\n# {}\n", today(), w.documents);
-    let mut agents: Vec<String> = Vec::new();
-    for d in documents {
-        let a = tk::str_or_empty(d.get("agent_name"));
-        if !agents.contains(&a) {
-            agents.push(a);
-        }
-    }
-    for agent in agents {
-        out.push_str(&format!("\n## {agent}\n"));
-        for d in documents.iter().filter(|d| tk::str_or_empty(d.get("agent_name")) == agent) {
-            let subjects: Vec<String> = match d.get("subjects") {
-                Some(Value::Array(s)) => {
-                    s.iter().map(|s| format!("[[{}]]", tk::str_or_empty(s.get("title")))).collect()
-                }
-                _ => Vec::new(),
-            };
-            let date = tk::head(&tk::str_or_empty(d.get("date")), 10).to_string();
-            let mut line =
-                format!("- {} ({}, {date})", tk::str_or_empty(d.get("name")), tk::str_or_empty(d.get("type")));
-            if !subjects.is_empty() {
-                line.push_str(&format!(" · {}", subjects.join(" ")));
-            }
-            out.push_str(&line);
-            out.push('\n');
-        }
-    }
-    out
-}
-
-// -- export --------------------------------------------------------------------------------------------------------
-
-/// The vault as a zip, for Obsidian (its Documents page written fresh; the private health part only when asked, in a
-/// folder of its own).
-pub fn export_zip(config: &Config, with_health: bool) -> anyhow::Result<Vec<u8>> {
-    let w = words(&language(config));
-    let docs = documents(config, Part::Main);
-    let mut buffer = std::io::Cursor::new(Vec::new());
-    {
-        let mut zip = zip::ZipWriter::new(&mut buffer);
-        let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        let mut parts = vec![(Part::Main, String::new())];
-        if with_health {
-            parts.push((Part::Health, format!("{}/", w.private)));
-        }
-        for (part, prefix) in parts {
-            for (path, _) in all_pages(config, part) {
-                let Some(text) = read_page_text(config, part, &path) else { continue };
-                zip.start_file(format!("{prefix}{path}"), options)?;
-                zip.write_all(text.as_bytes())?;
-            }
-        }
-        zip.start_file(format!("{}.md", w.documents), options)?;
-        zip.write_all(documents_page(config, &docs).as_bytes())?;
-        zip.finish()?;
-    }
-    Ok(buffer.into_inner())
-}
-
 // -- seeding -------------------------------------------------------------------------------------------------------
 
 /// What the agents already knew (their Hermes memory: MEMORY.md and USER.md), copied once per agent into the « À

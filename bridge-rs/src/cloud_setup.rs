@@ -155,6 +155,8 @@ pub fn reopen(state: &AppState, name: &str) -> anyhow::Result<String> {
     let config = state.config();
     let keys = crate::device_keys::of(&config);
     keys.clear();
+    // an archive being sent to a device taken off stops at once (data_export.rs; review 27/11, R3)
+    crate::data_export::forget_all(&config);
     let (_, key) = keys.mint(name)?;
     rotate_bridge_key(state)?;
     // and any SSH key put in the account since the place started (security review 2026-11-26, E3; the app adds none

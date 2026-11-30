@@ -1,13 +1,11 @@
 """The Carnet (notebook/ in the Rust bridge, 2026-10-22): the agents' tools over MCP, the Markdown pages on disk, the
-app's routes (home, search with a short answer, page, edit, history and restore, export), tasks linked to the phone's
+app's routes (home, search with a short answer, page, edit, history and restore), tasks linked to the phone's
 reminders both ways, the private health part, and the nightly pass: its free pre-filter, one call to the small model,
 its cost and its monthly cap."""
 import hashlib
-import io
 import json
 import re
 import time
-import zipfile
 from datetime import datetime, timezone
 
 from bbkit.common import AUTH
@@ -223,12 +221,6 @@ def test_the_app_reads_searches_edits_and_restores(bridge):
     assert [(d["name"], d["type"], d["origin"], d["agent"]) for d in docs] == [
         ("devis-plombier.pdf", "pdf", "received", "wellness")]
     assert docs[0]["subjects"] == [{"title": "Rénovation cuisine", "path": "Sujets/Rénovation cuisine.md", "kind": "subject"}]
-    # Export for Obsidian: the vault as a zip, with its Documents page.
-    export = bridge.get("/v1/notebook/export", headers=AUTH)
-    assert export.status_code == 200 and export.headers["content-type"] == "application/zip"
-    assert export.headers["content-disposition"] == 'attachment; filename="Carnet.zip"'
-    names = sorted(zipfile.ZipFile(io.BytesIO(export.content)).namelist())
-    assert names == ["Documents.md", "Personnes/Marc Dupont.md", "Sujets/Rénovation cuisine.md", "Toi.md"]
     deleted = bridge.delete("/v1/notebook/page", params={"path": "Sujets/Rénovation cuisine.md"}, headers=AUTH)
     assert deleted.status_code == 200 and not (notebook(bridge) / "carnet" / "Sujets" / "Rénovation cuisine.md").exists()
     assert bridge.get("/v1/notebook", headers=AUTH).status_code == 200
@@ -438,10 +430,6 @@ def test_the_health_part_is_private_to_the_health_agent_and_the_person(bridge, f
     assert [p["title"] for p in private] == ["Santé"]
     found = text_of(call(bridge, "notebook_search", {"words": "pénicilline"}))
     assert "pénicilline" in found and "[private health part]" in found, found
-    export = zipfile.ZipFile(io.BytesIO(bridge.get("/v1/notebook/export", headers=AUTH).content)).namelist()
-    assert not any("Santé" in n for n in export)
-    with_health = bridge.get("/v1/notebook/export", params={"health": 1}, headers=AUTH).content
-    assert "Santé (privé)/Domaines/Santé.md" in zipfile.ZipFile(io.BytesIO(with_health)).namelist()
     # The health agent's conversations never go to the nightly pass's model.
     fakes.hermes.add_session("s1", [{"role": "user", "content": "Mon cardiologue Dr Martin me revoit le 12 décembre"},
                                     {"role": "assistant", "content": "Noté."}], last_active=time.time())
