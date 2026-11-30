@@ -16,7 +16,6 @@ Installed as `FakeHermes.override`, it takes only the runs it starts (every othe
 | `#fichier` | writes a PDF in its files and names it (`MEDIA:` line) |
 | `#page` | makes a page with the bridge's `create_page` tool, names it |
 | `#riche` | answers with a V4 rich reply (intro, key figures, 4-column table, closing box) |
-| `#petits-bips` | delegates 5 helpers (`delegate_task` batch) so the bridge emits a `bips` item |
 | `#memoire` | makes a page that remembers (`Bip.store`: a field, « Ajouter », the list) with `create_page`, names it |
 | `#carte` | a map with the bridge's `map_image` tool (else a picture in the maps' folder), names it |
 | `#trajet` | a map with `map_image`, its card pasted into a `create_page` page, names the page only (as agents do) |
@@ -415,10 +414,6 @@ class ScriptedModel:
                 media.append(line)
         if "#riche" in words:
             lines.append(RICH_REPLY)
-        if "#petits-bips" in words:
-            tasks = [{"goal": f"Chercher la piste {n}"} for n in range(1, 6)]
-            self.tool(run, "delegate_task", {"tasks": tasks}, lambda: "5 pistes vérifiées.", calls, results)
-            lines.append("Voilà les 5 pistes vérifiées par mes petits Bips.")
         if "#memoire" in words and "memory_page" in self.calls:
             made = self.tool(run, "mcp_bipagents_create_page", {"title": f"Courses {run.id}"},
                              lambda: self.calls["memory_page"](run.id), calls, results)

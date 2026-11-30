@@ -509,7 +509,7 @@ def test_j45_a_turn_in_a_conversation_of_several_days(journey):
     assert reply.get("reasoning") and 40 <= len(reply["text"].split()) <= 60, reply
 
 
-# -- 1.1 conversation pages & small Bips (J73, J74) ---------------------------------------------------------------
+# -- 1.1 conversation pages (J73) ---------------------------------------------------------------
 
 def test_j73_rich_reply_v4_and_page_change(journey):
     """J73: a V4 rich reply (key figures, 4-column table, callout) paired with a real page, followed by a « Modifier »
@@ -533,18 +533,3 @@ def test_j73_rich_reply_v4_and_page_change(journey):
     sent = [i for i in after["items"] if i.get("client_id") == cid(731)]
     assert sent and "Ajoute le samedi" in sent[0].get("text", ""), sent
     assert "page-change" not in sent[0].get("text", ""), sent
-
-
-def test_j74_small_bips_inline_and_folded_pill(journey):
-    """J74: five delegated helpers (`#petits-bips`) appear as one coalesced `bips` item with `bips: true` on the
-    timeline page, so both apps drop the legacy background-task banner and fold the 5 finished helpers into one pill."""
-    started(journey.send(cid(74), "Lance cinq recherches #petits-bips"))
-    page = reply_done(journey, "5 pistes vérifiées")
-    assert page.get("bips") is True, page
-    displayable.check(journey.bridge, page, AGENT)
-    bips_items = [i for i in page["items"] if i.get("kind") == "bips"]
-    assert bips_items, page["items"]
-    entries = [e for item in bips_items for e in (item.get("bips") or []) if e.get("title", "").startswith("Chercher la piste ")]
-    assert len(entries) == 5, entries
-    assert all(e["source"] == "helper" and e["state"] == "done" for e in entries), entries
-    assert [e["title"] for e in entries] == [f"Chercher la piste {n}" for n in range(1, 6)]

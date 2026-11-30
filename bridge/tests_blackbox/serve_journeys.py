@@ -25,7 +25,7 @@ def test_serve(bridges, fakes):
     # browser=True: Vie's own (fake) Chrome and screen, for the vault's journeys J64 (vault_login types, the line under
     # the turn) and J65 (« Je le taperai moi-même »: the Bureau, the hand taken and given back)
     # proactive="passes": J71, a smart pass over the day (bbkit/proactive_journeys.py), its idea the fake model's
-    # ScriptedModel also answers #riche (J73, V4 rich reply + page) and #petits-bips (J74, 5 helpers -> bips item).
+    # ScriptedModel also answers #riche (J73, V4 rich reply + page).
     journey = journey_bridge(bridges, fakes, word_gap=float(os.environ.get("JOURNEYS_WORD_GAP", "0.12")), browser=True,
                              proactive="passes")
     from bbkit import proactive_journeys
