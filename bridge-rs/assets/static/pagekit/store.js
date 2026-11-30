@@ -123,7 +123,7 @@
     if (canon(theirs) === b) return mine;
     if (isObj(mine) && isObj(theirs) && (base === undefined || isObj(base))) {
       var from = isObj(base) ? base : {}, out = {};
-      Object.keys(theirs).concat(Object.keys(mine).filter(function (k) { return !own(theirs, k); })).forEach(function (k) {
+      Object.keys(theirs).concat(Object.keys(mine).filter(k => !own(theirs, k))).forEach(k => {
         var r = merge3(own(from, k) ? from[k] : undefined, own(mine, k) ? mine[k] : undefined, own(theirs, k) ? theirs[k] : undefined);
         if (r !== undefined) setProp(out, k, r);
       });
@@ -163,7 +163,7 @@
     var cache = null, note = null, noteTimer = null, retry = null, saidLocal = false, saidReadonly = false;
     var refusals = [], remote = [];
     var readyResolve;
-    var ready = new Promise(function (resolve) { readyResolve = resolve; });
+    var ready = new Promise(resolve => { readyResolve = resolve; });
     var WORDS = {
       offline: { fr: "Pas encore enregistré — nouvel essai…", en: "Not saved yet — trying again…",
         de: "Noch nicht gespeichert — neuer Versuch…", es: "Aún no guardado — reintentando…", nl: "Nog niet bewaard — opnieuw…" },
@@ -181,15 +181,12 @@
         de: "Wartet: wird beim nächsten Durchgang gespeichert", es: "En espera: se guardará en la próxima ronda",
         nl: "Wacht: wordt bij de volgende ronde bewaard" },
     };
-    var word = function (key) { var w = WORDS[key]; return w[lang().slice(0, 2).toLowerCase()] || w.en; };
-    var copy = function (v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); };
-    var same = function (a, b) { return JSON.stringify(a) === JSON.stringify(b); };
-    var bytes = function (text) {
-      if (typeof TextEncoder === "function") return new TextEncoder().encode(text).length;
-      return unescape(encodeURIComponent(text)).length;
-    };
-    var jbytes = function (v) { return bytes(JSON.stringify(v)); };
-    var notify = function (cbs, run) { cbs.forEach(function (fn) { try { run(fn); } catch (e) { setTimeout(function () { throw e; }); } }); };
+    var word = key => { var w = WORDS[key]; return w[lang().slice(0, 2).toLowerCase()] || w.en; };
+    var copy = v => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+    var same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+    var bytes = text => typeof TextEncoder === "function" ? new TextEncoder().encode(text).length : unescape(encodeURIComponent(text)).length;
+    var jbytes = v => bytes(JSON.stringify(v));
+    var notify = (cbs, run) => cbs.forEach(fn => { try { run(fn); } catch (e) { setTimeout(() => { throw e; }); } });
 
     function newId() {
       var out = "";
@@ -220,7 +217,7 @@
       if (!kind) { note.style.display = "none"; return; }
       note.textContent = word(kind);
       note.style.display = "block";
-      if (kind === "refused" || kind === "full" || kind === "local") noteTimer = setTimeout(function () { say(null); }, 4000);
+      if (kind === "refused" || kind === "full" || kind === "local") noteTimer = setTimeout(() => say(null), 4000);
     }
 
     // A write not kept: its code noted (the bridge's check reads them: page_check.js), and a line in the page.
@@ -234,7 +231,7 @@
       mode = next;
       if (next === "offline") {
         clearTimeout(noteTimer);
-        noteTimer = setTimeout(function () { if (mode === "offline" && unsent()) say("offline"); }, 2000);
+        noteTimer = setTimeout(() => { if (mode === "offline" && unsent()) say("offline"); }, 2000);
       } else if (next === "saved" && note && (note.textContent === word("offline") || note.textContent === word("unloaded"))) {
         say(null);
       }
@@ -269,7 +266,7 @@
     // A localStorage write's value, merged with what the bridge has (`w.ls`); another write's, as written.
     function valueOf(w, entry) {
       if (!w.ls) return w.value;
-      var theirs = entry ? (entry.items ? entry.items.map(function (i) { return i.value; }) : entry.value) : undefined;
+      var theirs = entry ? (entry.items ? entry.items.map(i => i.value) : entry.value) : undefined;
       return merge3(w.ls.base, w.value, theirs);
     }
 
@@ -278,7 +275,7 @@
       if (cache) return cache;
       var keys = map();
       for (var k in server.keys) if (own(server.keys, k)) keys[k] = server.keys[k];
-      pending.forEach(function (w) {
+      pending.forEach(w => {
         var entry = keys[w.key];
         if (w.op === "set") { keys[w.key] = { value: valueOf(w, server.keys[w.key]), at: w.at / 1000, by: "" }; return; }
         if (w.op === "del") { delete keys[w.key]; return; }
@@ -286,11 +283,11 @@
         if (entry && !entry.items) return;
         var items = entry ? entry.items.slice() : [];
         if (w.op === "add") {
-          if (!items.some(function (i) { return i.id === w.id; })) items.push({ id: w.id, value: w.value, by: "", at: w.at / 1000 });
+          if (!items.some(i => i.id === w.id)) items.push({ id: w.id, value: w.value, by: "", at: w.at / 1000 });
         } else if (w.op === "edit") {
-          items = items.map(function (i) { return i.id === w.id ? { id: i.id, value: w.value, by: i.by, at: w.at / 1000 } : i; });
+          items = items.map(i => i.id === w.id ? { id: i.id, value: w.value, by: i.by, at: w.at / 1000 } : i);
         } else if (w.op === "drop") {
-          items = items.filter(function (i) { return i.id !== w.id; });
+          items = items.filter(i => i.id !== w.id);
         }
         keys[w.key] = { items: items, ver: entry && entry.ver, at: w.at / 1000, by: entry && entry.by };
       });
@@ -300,7 +297,7 @@
 
     function tell(keys, mine) {
       if (!loaded || !keys.length) return;
-      notify(listeners, function (cb) { cb({ keys: keys.slice(), mine: !!mine }); });
+      notify(listeners, cb => cb({ keys: keys.slice(), mine: !!mine }));
     }
 
     // After any change: what the page sees again, and who listens told which keys changed.
@@ -314,16 +311,16 @@
       for (var b in after) all[b] = 1;
       for (var k in all) if (!same(before[k], after[k])) keys.push(k);
       tell(keys, mine);
-      if (!mine && loaded && keys.length) notify(remote, function (fn) { fn(keys, before, after, false); });
+      if (!mine && loaded && keys.length) notify(remote, fn => fn(keys, before, after, false));
     }
 
     // The writes the store now lists (`acts`) or refused for good (`refused`: a friend's, after the owner's bridge
     // took it) leave the page's own copy. A friend's write on its way stays shown, « en attente », as long as it takes
     // (the owner's bridge may be asleep: it is still at the guichet, never announced lost).
     function prune() {
-      var acts = server.acts || [], refused = (server.refused || []).map(function (r) { return r && r.a; });
+      var acts = server.acts || [], refused = (server.refused || []).map(r => r && r.a);
       var now = Date.now(), lost = false, waiting = false;
-      pending = pending.filter(function (w) {
+      pending = pending.filter(w => {
         if (acts.indexOf(w.a) >= 0) return false;
         if (refused.indexOf(w.a) >= 0) { lost = true; if (w.done) w.done(false); return false; }
         if (w.sent && now - w.at > WAITING) waiting = true;
@@ -336,23 +333,23 @@
 
     function tooDeep(v, left) {
       if (left <= 0) return true;
-      if (Array.isArray(v)) return v.some(function (x) { return tooDeep(x, left - 1); });
-      if (isObj(v)) return Object.keys(v).some(function (k) { return tooDeep(v[k], left - 1); });
+      if (Array.isArray(v)) return v.some(x => tooDeep(x, left - 1));
+      if (isObj(v)) return Object.keys(v).some(k => tooDeep(v[k], left - 1));
       return false;
     }
 
     // A friend's writes still on their way when the page was closed: their app keeps them (the store's `pending`)
     // until the owner's bridge lists or refuses them; the page shows them again, « en attente » (second review).
     function adopt(waiting) {
-      (waiting || []).forEach(function (p) {
+      (waiting || []).forEach(p => {
         if (!p || !p.a || !p.op || p.op === "get") return;
         if ((server.acts || []).indexOf(p.a) >= 0) return;
-        if (pending.some(function (w) { return w.a === p.a; })) return;
+        if (pending.some(w => w.a === p.a)) return;
         var w = { op: p.op, key: p.key, a: p.a, at: Date.now(), sent: true };
         if ("value" in p) {
           var v = p.value;
           if (p.op === "set" && isObj(v) && v["bip.merge"] === 1 && "value" in v &&
-              Object.keys(v).every(function (k) { return k === "bip.merge" || k === "base" || k === "value"; })) {
+              Object.keys(v).every(k => k === "bip.merge" || k === "base" || k === "value")) {
             w.value = v.value;
             w.ls = { base: "base" in v ? v.base : undefined };
           } else w.value = v;
@@ -364,13 +361,11 @@
 
     function ask(op) {
       return fetch(DOOR + "?op=" + encodeURIComponent(JSON.stringify(op)), { cache: "no-store", credentials: "omit" })
-        .then(function (r) {
-          return r.text().then(function (t) {
-            var body = null;
-            try { body = JSON.parse(t); } catch (e) {}
-            return { status: r.status, body: body || {} };
-          });
-        });
+        .then(r => r.text().then(t => {
+          var body = null;
+          try { body = JSON.parse(t); } catch (e) {}
+          return { status: r.status, body: body || {} };
+        }));
     }
 
     // The page's writes as they can stand: read only, what the page keeps by itself (localStorage, its fields)
@@ -378,7 +373,7 @@
     function settle() {
       if (!canWrite) {
         var dropped = false;
-        pending = pending.filter(function (w) {
+        pending = pending.filter(w => {
           if (w.sent) return true;
           if (w.ls || w.field) { w.stay = true; return true; }
           if (w.done) w.done(false);
@@ -386,10 +381,10 @@
           return false;
         });
         cache = null;
-        if ((dropped || pending.some(function (w) { return w.stay; })) && !saidReadonly && touched()) refuse("read_only");
+        if ((dropped || pending.some(w => w.stay)) && !saidReadonly && touched()) refuse("read_only");
       }
       if (mode === "local" && pending.length) {
-        pending.forEach(function (w) { if (w.done) { w.done(false); w.done = null; } });
+        pending.forEach(w => { if (w.done) { w.done(false); w.done = null; } });
         if (!saidLocal && touched()) { saidLocal = true; say("local"); }
       }
     }
@@ -402,13 +397,13 @@
       if (mode === "offline") say("unloaded");
       settle();
       var keys = Object.keys(current());
-      notify(listeners, function (cb) { cb({ keys: keys, mine: false, first: true }); });
-      notify(remote, function (fn) { fn(keys, {}, current(), true); });
+      notify(listeners, cb => cb({ keys: keys, mine: false, first: true }));
+      notify(remote, fn => fn(keys, {}, current(), true));
     }
 
     function later() {
       if (retry) return;
-      retry = setTimeout(function () { retry = null; pump(); }, 3000);
+      retry = setTimeout(() => { retry = null; pump(); }, 3000);
     }
 
     function poll() {
@@ -417,7 +412,7 @@
       asking = true;
       var op = { op: "get" };
       if (server.rev >= 0) op.since = server.rev;
-      ask(op).then(function (r) {
+      ask(op).then(r => {
         asking = false;
         var b = r.body;
         if (r.status === 200 && typeof b.rev === "number") {
@@ -430,7 +425,7 @@
             stale = 0;
             // older for good: the store started again, taken as it is
             if (reset || b.rev < newest) newest = b.rev;
-            changed(function () {
+            changed(() => {
               server = { rev: b.rev, keys: b.keys, acts: b.acts || [], gen: b.gen || "", refused: b.refused || [] };
               adopt(b.pending);
               prune();
@@ -448,7 +443,7 @@
           setMode("offline");
         }
         if (again) { again = false; setTimeout(poll, 300); }
-      }, function () {
+      }, () => {
         asking = false;
         if (!loaded) { mode = "local"; first(); } else if (mode !== "local") setMode("offline");
       });
@@ -467,7 +462,7 @@
         merged = valueOf(w, have);
         if (have && !have.items && canon(have.value) === canon(merged)) {
           // the bridge has it already
-          changed(function () { pending.splice(pending.indexOf(w), 1); }, true);
+          changed(() => { pending.splice(pending.indexOf(w), 1); }, true);
           if (w.done) w.done(true);
           setTimeout(pump);
           return;
@@ -482,12 +477,12 @@
       if (w.id) op.id = w.id;
       sending = true;
       w.inflight = true;
-      ask(op).then(function (r) {
+      ask(op).then(r => {
         sending = false;
         w.inflight = false;
         var b = r.body;
         if (r.status === 200 && "entry" in b) {
-          changed(function () {
+          changed(() => {
             if (b.entry === null) delete server.keys[b.key]; else server.keys[b.key] = b.entry;
             if (b.rev === server.rev + 1 && (!b.gen || !server.gen || b.gen === server.gen)) { server.rev = b.rev; if (b.gen) server.gen = b.gen; }
             else setTimeout(poll);
@@ -518,12 +513,12 @@
         } else {
           var code = String(b.code || "refused");
           // what the page keeps by itself stays in the page (it goes on with it); a Bip.store write leaves
-          if (w.ls || w.field) { w.stay = true; cache = null; } else changed(function () { pending.splice(pending.indexOf(w), 1); });
+          if (w.ls || w.field) { w.stay = true; cache = null; } else changed(() => { pending.splice(pending.indexOf(w), 1); });
           if (!(w.op === "drop" && code === "no_line")) refuse(code);
           if (w.done) w.done(false);
         }
         pump();
-      }, function () {
+      }, () => {
         sending = false;
         w.inflight = false;
         setMode("offline");
@@ -934,7 +929,7 @@
     var put = (f, v) => {
       var el = f.el, k = f.kind;
       if (k === "checkbox") el.checked = v === true;
-      else if (k === "radio") radios(f.name).forEach(r => { r.checked = r.value === v; });
+      else if (k === "radio") { var rs = radios(f.name); if (v === null || rs.some(r => r.value === v)) rs.forEach(r => { r.checked = r.value === v; }); }
       else if (k === "many") { if (Array.isArray(v)) arr(el.options).forEach(o => { o.selected = v.indexOf(o.value) >= 0; }); }
       else if (k === "select") { if (arr(el.options).some(o => o.value === v)) el.value = v; }
       else if (k === "range") { if (typeof v === "string" && NUM.test(v)) el.value = v; }
@@ -949,32 +944,40 @@
     };
     var canon = v => JSON.stringify(v === undefined ? null : v);
     // a box, a choice, a list (values the page's own HTML fixes): the page hears the change
+    var telling = null;
     var told = f => {
       if (f.kind === "text" || f.kind === "editable") return;
-      var target = f.kind === "radio" ? (radios(f.name).filter(r => r.checked)[0] || f.el) : f.el;
-      ["input", "change"].forEach(type => {
-        var ev;
-        try { ev = new Event(type, { bubbles: true }); } catch (e) { ev = doc.createEvent("Event"); ev.initEvent(type, true, false); }
-        target.dispatchEvent(ev);
-      });
+      var target = f.kind === "radio" ? (radios(f.name).filter(r => r.checked)[0] || f.el) : f.el, prev = telling;
+      telling = f;
+      try {
+        ["input", "change"].forEach(type => {
+          var ev;
+          try { ev = new Event(type, { bubbles: true }); } catch (e) { ev = doc.createEvent("Event"); ev.initEvent(type, true, false); }
+          target.dispatchEvent(ev);
+        });
+      } finally { telling = prev; }
     };
     var storedOf = (f, e) => e && !e.items && isObj(e.value) && e.value.f === f.id ? { v: e.value.v } : null;
     // what was kept, put back while the field is still as the page's HTML wrote it
     var restore = (f, tell) => {
-      if (!ok(f)) return;
-      var got = storedOf(f, kit.entry(f.key));
-      if (got) {
-        var now = read(f);
-        if (canon(now) === canon(plain(f)) && canon(now) !== canon(got.v)) {
-          put(f, got.v);
-          if (tell && canon(read(f)) !== canon(now)) told(f);
-        }
-      }
+      if (!ok(f) || f.u) return;
+      var got = storedOf(f, kit.entry(f.key)), now = read(f);
+      if (got && canon(now) === canon(plain(f)) && canon(now) !== canon(got.v)) put(f, got.v);
       f.last = read(f);
+      if (tell && canon(f.last) !== canon(now)) told(f);
     };
     var add = (el, id, name, fixed) => {
       var kind = kindOf(el);
-      if (!kind || (fixed && kind !== fixed) || own(byId, id) || list.length >= MAX) return;
+      if (!kind || (fixed && kind !== fixed)) return;
+      if (own(byId, id)) {
+        var cur = byId[id];
+        if (kind === "radio" && cur.kind === "radio" && !cur.u) {
+          if (kit.loaded()) restore(cur, true);
+          else cur.last = read(cur);
+        }
+        return;
+      }
+      if (list.length >= MAX) return;
       var f = { el: el, id: id, name: name, kind: kind, key: "bip.f." + kit.hash(id) };
       f.initial = kind === "editable" || kind === "range" ? read(f) : null;
       list.push(f);
@@ -1048,15 +1051,21 @@
     };
     on("input", e => {
       var f = fieldOf(e.target);
-      if (!f) return;
+      if (!f || telling === f) return;
+      f.u = 1;
       clearTimeout(timers[f.id]);
       if (f.kind === "text" || f.kind === "editable" || f.kind === "range") timers[f.id] = setTimeout(() => save(f), 400);
       else save(f);
     });
-    on("change", e => { var f = fieldOf(e.target); if (f) save(f); });
+    on("change", e => { var f = fieldOf(e.target); if (f && telling !== f) { f.u = 1; save(f); } });
     // and what the page did to them after a tap (« Ajouter » empties its field): kept as it is then
-    var sweep = () => list.forEach(f => { if (!timers[f.id] && ok(f) && canon(read(f)) !== canon(f.last)) save(f); });
-    ["click", "keyup"].forEach(t => on(t, e => { if (e.isTrusted) setTimeout(sweep, 80); }));
+    var sweep = () => list.forEach(f => { if (!timers[f.id] && ok(f) && canon(read(f)) !== canon(f.last)) { f.u = 1; save(f); } });
+    ["click", "keyup"].forEach(t => on(t, e => {
+      if (!e.isTrusted) return;
+      var el = e.target, f = t === "click" && (fieldOf(el) || (el && el.closest && (el = el.closest("label")) && fieldOf(el.control)));
+      if (f && f.kind === "radio") f.u = 1;
+      setTimeout(sweep, 80);
+    }));
 
     // the data came (no snapshot in the page), or someone else changed a field: put in those not being typed in
     kit.remote.push((keys, before, after, firstLoad) => {
