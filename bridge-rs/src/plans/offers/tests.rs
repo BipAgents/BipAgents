@@ -1780,3 +1780,45 @@ fn fix2_closed_list_enforces_hermes_0024_invariants_and_weird_mcp_names() {
     std::fs::write(profile.join("config.yaml"), "mcp_servers: [unterminated").unwrap();
     assert!(direct_closed_tools(&config, &vie).is_none(), "broken config.yaml must fail closed");
 }
+
+// -- relecture indépendante perso (30/11): les tests rouges -----------------------------------------------------------
+
+/// A by-hand agent (`host_home`: the HERMES_HOME of the gateway serving it, « its tools stay with its administrator »)
+/// runs ANOTHER Hermes than the hub's. Its code folder is unknown here, so its turn of what only informs must count as
+/// open (`closes_tools` doc: « a code folder the bridge can't find counts as open »). Red: the hub's patched code
+/// (`[hermes] root`) is taken for it, so a gateway without patch 0024 would ignore `closed_tools` and run every tool.
+#[test]
+fn review_perso_a_by_hand_agent_s_own_hermes_is_never_taken_for_the_hub_s() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_in(dir.path());
+    let code = dir.path().join("hub-hermes-agent");
+    std::fs::create_dir_all(code.join("agent")).unwrap();
+    std::fs::create_dir_all(code.join("gateway/platforms")).unwrap();
+    std::fs::write(code.join(CLOSED_TOOLS_FILE), "# 0024\n").unwrap();
+    std::fs::write(code.join(CLOSED_TOOLS_WIRING.0), "from agent.closed_tools import apply\n").unwrap();
+    config.hermes.root = code.to_string_lossy().into_owned();
+    config.hermes.home = dir.path().join("hub-home").to_string_lossy().into_owned();
+    let mut vie = config.agents["vie"].clone();
+    vie.host_home = Some(dir.path().join("admin-home").to_string_lossy().into_owned());
+    assert!(!closes_tools(&config, &vie), "a by-hand agent's own Hermes taken for the hub's patched one");
+}
+
+/// A by-hand agent's MCP servers live in `<host_home>/profiles/<name>/config.yaml` (config.rs `host_home`), never in
+/// the hub's home: `direct_closed_tools` reads the hub's (services.rs `profile_home` ignores `host_home`), so its
+/// servers are not named, and the sweep never closes a server starting like an open tool (`mcp__b…`, as
+/// `mcp__bipagents__weather`). Red: `mcp__bluesky__post_status` stays open in the turn nobody asked for.
+#[test]
+fn review_perso_a_by_hand_agent_s_own_mcp_servers_are_closed_in_the_turn_of_what_only_informs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config_in(dir.path());
+    config.hermes.home = dir.path().join("hub-home").to_string_lossy().into_owned();
+    let admin = dir.path().join("admin-home");
+    let profile = admin.join("profiles/vie");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("config.yaml"), "mcp_servers:\n  bluesky:\n    url: https://example.com/mcp\n").unwrap();
+    let mut vie = config.agents["vie"].clone();
+    vie.host_home = Some(admin.to_string_lossy().into_owned());
+    let closed = direct_closed_tools(&config, &vie).expect("its list");
+    assert!(hermes_closes(&closed, "mcp__bluesky__post_status"), "a by-hand agent's own server left open: {closed:?}");
+}
+
