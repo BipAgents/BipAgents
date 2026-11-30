@@ -58,6 +58,7 @@ def test_seat_nudge_200_403_without_ban_and_429(bridges):
     assert bridge.get("/v1/agents", headers=AUTH).status_code == 200
 
     # Valid signed nudge: 200 and `<seat>` updated with current unix timestamp
+    now = int(time.time())
     valid = _sign(key, SERVER_ID, SEAT, now)
     ok = bridge.post("/v1/seat/nudge", json=valid)
     assert ok.status_code == 200, ok.text
