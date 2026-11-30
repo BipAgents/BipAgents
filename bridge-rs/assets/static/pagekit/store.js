@@ -1052,13 +1052,14 @@
     on("input", e => {
       var f = fieldOf(e.target);
       if (!f || telling === f) return;
-      // the person's (the page's own event at load, drawing a slider's value, never stops what was kept coming back)
-      f.u |= e.isTrusted;
+      // the person's (the page's own event at load, drawing a slider's value, never stops what was kept coming back);
+      // a choice among radios: anyone's, the page's own included (reprise n° 5: a group cut between two chunks)
+      f.u |= e.isTrusted || f.kind === "radio";
       clearTimeout(timers[f.id]);
       if (f.kind === "text" || f.kind === "editable" || f.kind === "range") timers[f.id] = setTimeout(() => save(f), 400);
       else save(f);
     });
-    on("change", e => { var f = fieldOf(e.target); if (f && telling !== f) { f.u |= e.isTrusted; save(f); } });
+    on("change", e => { var f = fieldOf(e.target); if (f && telling !== f) { f.u |= e.isTrusted || f.kind === "radio"; save(f); } });
     // and what the page did to them after a tap (« Ajouter » empties its field): kept as it is then
     var sweep = () => list.forEach(f => { if (!timers[f.id] && ok(f) && canon(read(f)) !== canon(f.last)) { f.u = 1; save(f); } });
     ["click", "keyup"].forEach(t => on(t, e => {
