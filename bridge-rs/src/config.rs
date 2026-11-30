@@ -1967,7 +1967,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         }
     }
 
-    Ok(Config {
+    let mut config = Config {
         bridge_key,
         host: s(data, "host", "127.0.0.1"),
         port: narrow(i(data, "port", 8643)?, "port")?,
@@ -2059,7 +2059,12 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         setup_file: opt_s(setup_t, "file").map(|p| expand(&p)),
         setup_progress: opt_s(setup_t, "progress").map(|p| expand(&p)),
         source_path: source_path.map(str::to_string),
-    })
+    };
+    // `[phone_exit] enabled` written wins; else on for a pre-test place of the offer only (phone_exit/pretest.rs)
+    let written = table(data, "phone_exit").get("enabled").and_then(Value::as_bool);
+    config.phone_exit.enabled =
+        crate::phone_exit::pretest::enabled(written, config.place_home.as_deref(), &config.data_dir());
+    Ok(config)
 }
 
 /// [`Config::place_home`]: the absolute `place_home` given, else the home of the installer's layout around this file;
