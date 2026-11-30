@@ -83,6 +83,9 @@
     for (var i = 0; i < texts.length && low.length < 5; i++) {
       var el = texts[i][0], s = getComputedStyle(el);
       if (s.textShadow !== "none" || el.disabled || el.closest(".map-card") || status.indexOf(s.color) >= 0) continue;
+      // a mark alone (« ✓ » of a box not ticked yet, white on white until it is): drawn hidden on purpose
+      var t = words(el);
+      if (t.length <= 2 && !/[\p{L}\p{N}]/u.test(t)) continue;
       var under = ground(el, canvas);
       if (!under) continue;
       var ink = over(rgba(s.webkitTextFillColor || s.color), under);

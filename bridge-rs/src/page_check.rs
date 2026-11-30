@@ -1201,7 +1201,8 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
 
     /// With a real Chromium (as above): a page of its own look, readable in light, its text gone in dark mode (dark
     /// ink set by hand on the kit's ground, which turns dark), is told; the same page with its colours set for both
-    /// modes, and a page in the kit's parts (its orange chip, muted lines), is not.
+    /// modes (and a box's « ✓ » hidden white on white until ticked), and a page in the kit's parts (its orange chip,
+    /// muted lines), is not.
     #[test]
     fn a_real_browser_tells_text_unreadable_in_dark_mode() {
         let Some(config) = real_config() else { return };
@@ -1210,7 +1211,8 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
 <h1>Budget de décembre</h1><p class=\"total\">Reste 1 748 €</p><p>Courses, cadeaux, sorties.</p>";
         let both = "<html lang=\"fr\"><style>body{background:#fdf6e3;color:#1d1d1f;font-family:Georgia,serif}\
 @media (prefers-color-scheme:dark){body{background:#1b1b1f;color:#f5f0e6}}</style><h1>Budget de décembre</h1>\
-<p class=\"total\">Reste 1 748 €</p><p>Courses, cadeaux, sorties.</p>";
+<p class=\"total\">Reste 1 748 €</p><p>Courses, cadeaux, sorties.</p><p><span style=\"color:#fff;background:#fff;\
+border:1px solid #999\">✓</span> Payé</p>";
         let kit = "<html lang=\"fr\"><h1>Mutuelles</h1><p class=\"sub\">Devis du 12/10</p><div class=\"card\">\
 <span class=\"chip warn\">Délai 3 mois</span> <span class=\"chip good\">Optique</span> <span class=\"chip bad\">Cher</span>\
 <p class=\"muted\">Alan, MGEN</p><p class=\"note\">Alan : le moins cher.</p><p class=\"warn\">À renouveler</p></div>\
