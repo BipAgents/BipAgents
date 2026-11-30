@@ -227,8 +227,12 @@ pub async fn set_push(store: &Store, id: &str, push: &str) -> anyhow::Result<()>
 /// row: never counted.
 pub const BOITE_MESSAGES: [&str; 7] = ["boite", "reply", "subtask", "task", "scan", "family", "question"];
 pub const BOITE_CARDS: [&str; 6] = ["approval", "site", "login", "connector", "secret", "mail_card"];
-/// Threadless notes whose home is now their agent's main conversation (1.2: no Boîte left to mark them read).
-const THREADLESS_NOTES: [&str; 4] = ["family", "scan", "task", "boite"];
+/// Threadless notes whose home is now their agent's main conversation (1.2: no Boîte left to mark them read). A reply
+/// or a sub-task's line too: left without a conversation when Hermes was unreachable at `threads.resolve` or the run
+/// had no session yet (push.rs `notify_reply`), it counts in the badge and the agent's dot, and nothing else reads it
+/// (relecture perso 30/11, P1). Read, not moved: the conversation it belongs to is unknown, and a guess would light
+/// the wrong one.
+const THREADLESS_NOTES: [&str; 6] = ["family", "scan", "task", "boite", "reply", "subtask"];
 
 fn quoted(types: &[&str]) -> String {
     types.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(",")
@@ -404,7 +408,7 @@ impl Validate for ReadBody {
 
 /// Builds the unread-row selection for `POST /v1/notifications/read`. When reading a conversation of an agent
 /// (never a group room, never an explicit `ids` list), also includes that agent's threadless notes (`family`, `scan`,
-/// `task`, `boite` with `thread_id IS NULL`), older rows included (1.2: no Boîte left to read them).
+/// `task`, `boite`, `reply`, `subtask` with `thread_id IS NULL`), older rows included (1.2: no Boîte left to read them).
 pub(crate) fn read_query(ids: Option<&[String]>, agent: Option<&str>, thread: Option<&str>) -> (String, Vec<Param>) {
     let mut sql = "SELECT id, agent, thread_id FROM notifications WHERE read_at IS NULL".to_string();
     let mut params = Vec::new();
