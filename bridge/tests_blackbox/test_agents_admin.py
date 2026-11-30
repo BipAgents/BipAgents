@@ -239,7 +239,7 @@ def test_settings_and_delete(bridges, fakes):
     # « Initiative » (agent_proactive.rs): « Intelligente », fixed
     assert data["proactive"] == {"level": "smart", "smart_ok": False}
     # « Isoler » (rules.rs, with « Mémoire partagée »): not isolated, no model set (not outside)
-    assert data["isolation"] == {"on": False, "outside": None}
+    assert data["isolation"] == {"on": False, "outside": None, "locked": False}
     assert fakes.hermes.seen("/p/budget/v1/toolsets")
     bridge.commands.clear()
     # (1.2: web search is the socle's, never turned off: refused, nothing changed)
@@ -425,7 +425,7 @@ def test_an_agent_set_up_by_hand_gets_its_personality_and_thinking_changed(bridg
                                "answer_style": {"style": "short", "custom": "", "custom_max": 300},
                                "proactive": {"level": "smart", "smart_ok": False},   # 1.2: always « Intelligente »
                                # « Isoler » for an agent set up by hand too (Alex 30/11); its model the person's own
-                               "isolation": {"on": False, "outside": None}}
+                               "isolation": {"on": False, "outside": None, "locked": False}}
     assert not fakes.hermes.seen("/p/vie/v1/toolsets")   # its gateway isn't asked for its tools
     assert bridge.put("/v1/agents/vie/language", headers=AUTH, json={"lang": "fr"}).json() == {"id": "vie", "language": "fr"}
     bridge.patch("/v1/agents/vie/settings", headers=AUTH, json={"soul": "Tu es Vie, brève."})
