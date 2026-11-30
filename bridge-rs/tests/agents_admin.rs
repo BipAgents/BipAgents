@@ -2030,7 +2030,7 @@ async fn red_review2_r3_other_legacy_connector_routes_and_tool_asks_reject_outsi
     config.obsidian.enabled = true;
     config.obsidian.folder = Some(dir.path().join("vault").to_string_lossy().into_owned());
     std::fs::create_dir_all(dir.path().join("vault")).unwrap();
-    config.drives.enabled = true;
+    config.drives.enabled = Some(true);
     config.drives.clients.insert(
         "onedrive".into(),
         bipbridge::drives::ClientSettings {

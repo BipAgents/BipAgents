@@ -31,7 +31,7 @@ fn off_by_default_and_on_by_its_own_switch() {
     assert!(parts_for(&config_with(false, dir.path()), "vie").is_none());
     // drives stay off: Outlook needs only Microsoft's client (Kerfy's by default)
     let on = config_with(true, dir.path());
-    assert!(!on.drives.enabled);
+    assert_eq!(on.drives.enabled, None, "not switched on by this one");
     assert!(drives::endpoints(&on, Provider::Microsoft).is_some());
 }
 
