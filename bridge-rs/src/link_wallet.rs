@@ -557,6 +557,11 @@ async fn access_token(config: &Config) -> Option<Zeroizing<String>> {
 
 /// Whether `agent` is listed in Link's connection (used by `agent_shared_memory` to detect tool changes on model
 /// switch or share transitions).
+/// The agents chosen for Link now (none when it is not connected).
+pub fn agents(config: &Config) -> Vec<String> {
+    connection(config).map(|c| c.agents).unwrap_or_default()
+}
+
 pub fn chosen(config: &Config, agent: &str) -> bool {
     available(config)
         && connection(config).is_some_and(|c| c.state == "connected" && c.agents.iter().any(|a| a == agent))

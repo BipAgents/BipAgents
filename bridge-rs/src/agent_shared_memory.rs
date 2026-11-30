@@ -155,6 +155,36 @@ pub struct Guarded {
     /// the Health categories it read when the bridge turned Health off, given back on the return (review 2, C9)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub health: Vec<String>,
+    /// the tools given to it alone when isolation took them (« limité » lists: a mailbox, a calendar… and Link, as
+    /// tool_access.rs keys and [`LINK_TOOL`]): given back when it leaves isolation (Alex 30/11: « oui il les retrouve »)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+}
+
+/// Link Agent Wallet among the tools isolation took ([`Guarded::tools`]).
+pub const LINK_TOOL: &str = "link";
+
+/// The tools given to `agent` alone now ([`Guarded::tools`]): the « limité » lists it is in, and Link when chosen.
+fn own_tools(config: &Config, agent: &str) -> Vec<String> {
+    let limited = crate::tool_access::load(config).limited;
+    let mut out: Vec<String> = crate::tool_access::connected(config)
+        .into_iter()
+        .filter(|t| limited.contains(&t.key) && t.agents.iter().any(|a| a == agent))
+        .map(|t| t.key)
+        .collect();
+    if crate::link_wallet::chosen(config, agent) {
+        out.push(LINK_TOOL.into());
+    }
+    out
+}
+
+fn merged(mut a: Vec<String>, b: impl IntoIterator<Item = String>) -> Vec<String> {
+    for x in b {
+        if !a.contains(&x) {
+            a.push(x);
+        }
+    }
+    a
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -193,6 +223,42 @@ pub struct Stored {
     /// The one-time migration to the single « Isoler » switch (Alex 30/11) ran.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub isolation_migrated: bool,
+    /// The tools to give back to an agent that left isolation ([`Guarded::tools`]): tool_access::sync puts it back in
+    /// those lists, then forgets them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools_back: BTreeMap<String, Vec<String>>,
+    /// The « limité » lists tool_access::sync took an isolated agent out of (whenever that happened, a model changed
+    /// by SSH before the guard saw it included): given back with the rest when it leaves isolation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub taken: BTreeMap<String, Vec<String>>,
+}
+
+/// tool_access::sync took isolated `agent` out of the « limité » list `key`: noted to give back ([`Stored::taken`]).
+pub fn note_taken(config: &Config, agent: &str, key: &str) {
+    if let Err(err) = update(config, |s| {
+        let keys = s.taken.entry(agent.to_string()).or_default();
+        if !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+        }
+    }) {
+        tracing::warn!(agent = %agent, error = %err, "a tool taken by isolation not noted");
+    }
+}
+
+/// The tools to give back now (tool_access::sync): agent → keys, for the agents no longer isolated.
+pub fn tools_back(config: &Config) -> BTreeMap<String, Vec<String>> {
+    read(config)
+        .tools_back
+        .into_iter()
+        .filter(|(agent, _)| config.agent(Some(agent)).is_some_and(|found| !isolated_now(config, found)))
+        .collect()
+}
+
+/// tool_access::sync gave these agents their tools back: forgotten.
+pub fn tools_given_back(config: &Config, agents: &[String]) {
+    if let Err(err) = update(config, |s| s.tools_back.retain(|a, _| !agents.contains(a))) {
+        tracing::warn!(error = %err, "tools given back not noted");
+    }
 }
 
 fn path(config: &Config) -> PathBuf {
@@ -631,7 +697,7 @@ fn enforce_ineligible_place(
             let at = s.outside.get(name).filter(|g| g.provider == provider).map(|g| g.at).unwrap_or(now);
             s.outside.insert(
                 name.to_string(),
-                Guarded { provider: provider.clone(), label, at, off, health: categories },
+                Guarded { provider: provider.clone(), label, at, off, health: categories, tools: Vec::new() },
             );
         })?;
         out.changed.shared = shared_was_on || was_private_on;
@@ -779,6 +845,7 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
             (Some((provider, label)), before) => {
                 // what was turned off for an earlier provider stays noted (a return gives it back)
                 let before_categories = before.as_ref().map(|g| g.health.clone()).unwrap_or_default();
+                let before_tools = before.as_ref().map(|g| g.tools.clone()).unwrap_or_default();
                 let mut off: Vec<String> = before.map(|g| g.off).unwrap_or_default();
                 let mut note = |what: &str| {
                     if !off.iter().any(|w| w == what) {
@@ -789,6 +856,11 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
                 if shared_on {
                     note(SHARED);
                 }
+                // what was given to it alone, taken by the tools' sync now that it is isolated: noted to give back
+                let tools = merged(
+                    before_tools.clone(),
+                    own_tools(config, name).into_iter().chain(stored.tools_back.get(name).cloned().unwrap_or_default()),
+                );
                 if crate::notebook::enabled(config, name) && crate::notebook::set_enabled(config, name, false)? {
                     out.changed.notebook = true;
                     note(NOTEBOOK);
@@ -826,7 +898,8 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
                     // out of isolation for another provider: isolated again on this new one
                     s.outlook_ok.retain(|a, p| a != name || *p == provider);
                     s.private_tools.retain(|a, p| a != name || *p == provider);
-                    s.outside.insert(name.to_string(), Guarded { provider: provider.clone(), label, at: now, off, health: categories });
+                    s.tools_back.remove(name);
+                    s.outside.insert(name.to_string(), Guarded { provider: provider.clone(), label, at: now, off, health: categories, tools });
                 })?;
                 out.changed.shared = shared_on;
                 out.outlook = crate::outlook::chosen(config, name);
@@ -859,6 +932,11 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
                         out.changed.shared = true;
                     }
                     s.outside.remove(name);
+                    let given = merged(g.tools.clone(), s.taken.remove(name).unwrap_or_default());
+                    if !given.is_empty() {
+                        let back = merged(s.tools_back.remove(name).unwrap_or_default(), given);
+                        s.tools_back.insert(name.to_string(), back);
+                    }
                     s.outlook_ok.remove(name); // a next outside model asks again (choice B)
                     s.private_tools.remove(name); // a next outside model starts isolated
                 })?;
@@ -974,6 +1052,12 @@ pub fn apply_isolation(config: &Config, agent: &AgentConfig, isolated: bool, now
             .map(|g| g.health.clone())
             .or_else(|| stored.kept.get(name).map(|g| g.health.clone()))
             .unwrap_or_default();
+        // what was given to it alone (« limité » lists, Link), taken by the tools' sync once it is isolated: noted to
+        // give back when it leaves isolation (Alex 30/11)
+        let tools = merged(
+            record.map(|g| g.tools.clone()).or_else(|| stored.kept.get(name).map(|g| g.tools.clone())).unwrap_or_default(),
+            own_tools(config, name).into_iter().chain(stored.tools_back.get(name).cloned().unwrap_or_default()),
+        );
         let shared_on = isolate_parts(config, agent, &stored, &mut off, &mut categories, &mut out, now)?;
         let consent = stored.private_tools.contains_key(name);
         let fresh = shared_on || out.changed.notebook || out.health || out.links.is_some() || consent;
@@ -987,16 +1071,17 @@ pub fn apply_isolation(config: &Config, agent: &AgentConfig, isolated: bool, now
             }
             s.private_tools.remove(name);
             s.outlook_ok.remove(name);
+            s.tools_back.remove(name);
             match &outside {
                 Some((provider, label)) => {
                     let at = s.outside.get(name).filter(|g| g.provider == *provider).map(|g| g.at).unwrap_or(now);
                     s.outside.insert(
                         name.to_string(),
-                        Guarded { provider: provider.clone(), label: label.clone(), at, off, health: categories },
+                        Guarded { provider: provider.clone(), label: label.clone(), at, off, health: categories, tools },
                     );
                 }
                 None => {
-                    s.kept.insert(name.to_string(), Guarded { off, health: categories, at: now, ..Guarded::default() });
+                    s.kept.insert(name.to_string(), Guarded { off, health: categories, at: now, tools, ..Guarded::default() });
                 }
             }
         })?;
@@ -1005,8 +1090,13 @@ pub fn apply_isolation(config: &Config, agent: &AgentConfig, isolated: bool, now
     } else {
         let mut off: Vec<String> = record.map(|g| g.off.clone()).unwrap_or_default();
         let mut categories: Vec<String> = record.map(|g| g.health.clone()).unwrap_or_default();
+        let mut tools: Vec<String> = merged(
+            record.map(|g| g.tools.clone()).unwrap_or_default(),
+            stored.taken.get(name).cloned().unwrap_or_default(),
+        );
         if let Some(k) = stored.kept.get(name) {
             off.extend(k.off.iter().cloned());
+            tools = merged(tools, k.tools.iter().cloned());
             if categories.is_empty() {
                 categories = k.health.clone();
             }
@@ -1041,12 +1131,18 @@ pub fn apply_isolation(config: &Config, agent: &AgentConfig, isolated: bool, now
                 out.changed.shared = was_off;
                 s.outlook_ok.remove(name);
                 s.kept.remove(name);
+                s.taken.remove(name);
+                // the tools given to it alone come back at the tools' next sync (follow, right after)
+                if !tools.is_empty() {
+                    let back = merged(s.tools_back.remove(name).unwrap_or_default(), tools.iter().cloned());
+                    s.tools_back.insert(name.to_string(), back);
+                }
                 if let Some((provider, label)) = &outside {
                     s.private_tools.insert(name.to_string(), provider.clone());
                     let at = s.outside.get(name).filter(|g| g.provider == *provider).map(|g| g.at).unwrap_or(now);
                     s.outside.insert(
                         name.to_string(),
-                        Guarded { provider: provider.clone(), label: label.clone(), at, off: Vec::new(), health: Vec::new() },
+                        Guarded { provider: provider.clone(), label: label.clone(), at, ..Guarded::default() },
                     );
                 }
             })?;
@@ -1250,6 +1346,8 @@ pub fn forget(config: &Config, agent: &str) {
         s.outlook_ok.remove(agent);
         s.private_tools.remove(agent);
         s.kept.remove(agent);
+        s.tools_back.remove(agent);
+        s.taken.remove(agent);
     });
     if let Err(err) = done {
         tracing::warn!(agent = %agent, error = %err, "shared memory switch not removed");
@@ -2138,8 +2236,8 @@ mod tests {
         // Case 1: gpt has everything back on EXCEPT Outlook is still held -> must migrate OFF
         // Case 2: budget has EVERYTHING back on (including Outlook) -> must migrate ON
         update(&config, |s| {
-            s.outside.insert("gpt".into(), Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] });
-            s.outside.insert("budget".into(), Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] });
+            s.outside.insert("gpt".into(), Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] });
+            s.outside.insert("budget".into(), Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] });
             s.outlook_ok.insert("budget".into(), "openai-codex".into());
         })
         .unwrap();
@@ -2262,7 +2360,7 @@ mod tests {
         update(&config, |s| {
             s.outside.insert(
                 "gpt".into(),
-                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] },
+                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] },
             );
         })
         .unwrap();
@@ -2304,7 +2402,7 @@ mod tests {
         update(&config, |s| {
             s.outside.insert(
                 "gpt".into(),
-                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] },
+                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] },
             );
         })
         .unwrap();
@@ -2332,7 +2430,7 @@ mod tests {
         update(&config, |s| {
             s.outside.insert(
                 "gpt".into(),
-                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] },
+                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] },
             );
         })
         .unwrap();
