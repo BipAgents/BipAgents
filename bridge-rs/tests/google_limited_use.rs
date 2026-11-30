@@ -1,0 +1,215 @@
+//! Google's « Limited Use » (OAuth verification refused 30/11, Alex: option 2): an agent whose model may train on what
+//! it receives (DeepSeek direct, OpenRouter, a model the bridge cannot tell…) never gets Google's data, by any door,
+//! even taken out of « Isoler » (limited_use.rs). Black box: the bridge's own functions and its routes.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use bipbridge::agents_admin::Run;
+use bipbridge::config::{AgentConfig, Config};
+use bipbridge::drives::{Folder, Link};
+use common::{auth, TestApp, Urls};
+use serde_json::json;
+
+/// A self-hosted place: the install on the person's own model (Ollama), Google Calendar and Drive on, three agents:
+/// `vie` (own model), `gpt` (OpenAI's API), `ds` (DeepSeek direct).
+fn place(dir: &std::path::Path) -> Config {
+    let mut config = common::config(dir, &Urls::default());
+    config.cloud = false;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = "http://127.0.0.1:9".into();
+    let hub = dir.join(".hermes");
+    std::fs::create_dir_all(&hub).unwrap();
+    std::fs::write(hub.join("config.yaml"), "model:\n  provider: ollama\n  default: qwen3\n").unwrap();
+    config.hermes.home = hub.to_string_lossy().into_owned();
+    config.google_calendar = bipbridge::google_calendar::Settings::from_table(&json!({"enabled": true}));
+    config.drives = bipbridge::drives::Settings::from_table(&json!({
+        "enabled": true,
+        "google_drive": {"client_id": "g-1", "redirect_uri": "com.googleusercontent.apps.g-1:/oauth2redirect"},
+        "dropbox": {"client_id": "d-1"},
+    }));
+    for name in ["vie", "gpt", "ds"] {
+        let agent =
+            AgentConfig { name: name.into(), hermes_url: format!("http://127.0.0.1:9/p/{name}"), ..Default::default() };
+        config.agents.insert(name.into(), agent);
+    }
+    set_model(&config, "gpt", "openai", "gpt-6.1");
+    set_model(&config, "ds", "deepseek", "deepseek-chat");
+    config
+}
+
+/// `agent`'s own model, as the app or SSH writes it.
+fn set_model(config: &Config, agent: &str, provider: &str, model: &str) {
+    let folder = std::path::PathBuf::from(&config.hermes.home).join("profiles").join(agent);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("config.yaml"), format!("model:\n  provider: {provider}\n  default: {model}\n")).unwrap();
+}
+
+fn link(agents: &[&str], folders: Vec<Folder>) -> Link {
+    Link {
+        account: Some("alex@example.com".into()),
+        connected_at: 1.0,
+        state: "connected".into(),
+        agents: agents.iter().map(|a| a.to_string()).collect(),
+        folders,
+        ..Default::default()
+    }
+}
+
+fn folder(id: &str, agents: &[&str]) -> Folder {
+    Folder { id: id.into(), name: id.into(), agents: agents.iter().map(|a| a.to_string()).collect(), ..Default::default() }
+}
+
+/// Google Calendar given to `calendar`, a Google Drive folder and a Dropbox folder given to `drive` (as an earlier
+/// version, or a model changed since, left them).
+fn connect(config: &Config, calendar: &[&str], drive: &[&str]) {
+    let store = bipbridge::connections::store_of(config);
+    let mut stored = store.read().unwrap();
+    stored.google_calendar = Some(link(calendar, vec![]));
+    stored.drives.insert("google_drive".into(), link(&[], vec![folder("gdocs", drive)]));
+    stored.drives.insert("dropbox".into(), link(&[], vec![folder("dbox", drive)]));
+    store.write(&stored).unwrap();
+}
+
+fn calendar_agents(config: &Config) -> Vec<String> {
+    let mut a = bipbridge::connections::store_of(config).read().unwrap().google_calendar.map(|l| l.agents).unwrap_or_default();
+    a.sort();
+    a
+}
+
+fn folder_agents(config: &Config, drive: &str) -> Vec<String> {
+    let stored = bipbridge::connections::store_of(config).read().unwrap();
+    let mut a = stored.drives.get(drive).map(|l| l.folders[0].agents.clone()).unwrap_or_default();
+    a.sort();
+    a
+}
+
+fn quiet_run() -> Run {
+    Arc::new(|_args: Vec<String>, _env: BTreeMap<String, String>| Box::pin(async { Ok(String::new()) }))
+}
+
+/// « Ne plus isoler » — the person's yes for that provider.
+fn out_of_isolation(config: &Config, agent: &str) {
+    let found = config.agent(Some(agent)).unwrap().clone();
+    bipbridge::agent_shared_memory::guard_full_at(config, &found, 1.0);
+    bipbridge::agent_shared_memory::apply_isolation(config, &found, false, 2.0).unwrap();
+    assert!(!bipbridge::agent_shared_memory::isolated_now(config, &found), "{agent} out of isolation");
+}
+
+/// The tools (Hermes' MCP list, `calendar_list`, its writes, plans' and offers' sources, routines all ask
+/// `google_calendar::offered`; the drive tools `drives::offered` and their folders): never on DeepSeek direct, taken
+/// out of isolation or not; OpenAI's API, out of isolation, keeps them; a model changed by SSH counts at once.
+#[tokio::test]
+async fn an_agent_on_a_provider_that_may_train_never_gets_googles_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = place(dir.path());
+    connect(&config, &["vie", "gpt", "ds"], &["vie", "gpt", "ds"]);
+    out_of_isolation(&config, "ds");
+    out_of_isolation(&config, "gpt");
+    assert!(!bipbridge::google_calendar::offered(&config, "ds"), "DeepSeek direct, out of isolation, has Google Calendar");
+    assert!(bipbridge::google_calendar::offered(&config, "gpt") && bipbridge::google_calendar::offered(&config, "vie"));
+    // Drive: Google's folder never, Dropbox's still
+    let ds = config.agent(Some("ds")).unwrap().clone();
+    let listed = bipbridge::drives::call(&config, &ds, "drive_folders", &serde_json::Map::new()).await;
+    let text = serde_json::to_string(&listed).unwrap();
+    assert!(!text.contains("gdocs") && !text.contains("Google Drive"), "a Google Drive folder for DeepSeek: {text}");
+    assert!(text.contains("dbox"), "its Dropbox folder stays: {text}");
+    let read = bipbridge::drives::call(&config, &ds, "drive_read", &json!({"file": "google_drive:gdocs"}).as_object().unwrap().clone()).await;
+    assert_eq!(read.get("isError").and_then(|v| v.as_bool()), Some(true), "{read:?}");
+    // by SSH, without any window: OpenAI → DeepSeek, at once (before any look or sync)
+    set_model(&config, "gpt", "deepseek", "deepseek-chat");
+    assert!(!bipbridge::google_calendar::offered(&config, "gpt"), "a model changed by SSH keeps Google Calendar");
+    // a fallback on DeepSeek is enough (Hermes switches to it mid-conversation)
+    let folder = std::path::PathBuf::from(&config.hermes.home).join("profiles/gpt");
+    std::fs::write(
+        folder.join("config.yaml"),
+        "model:\n  provider: openai\n  default: gpt-6.1\nfallback_providers:\n- provider: deepseek\n  model: deepseek-chat\n",
+    )
+    .unwrap();
+    assert!(!bipbridge::google_calendar::offered(&config, "gpt"), "a DeepSeek fallback keeps Google Calendar");
+    // OpenRouter, a server nobody knows, an unreadable model: kept from it too
+    for yaml in [
+        "model:\n  provider: openrouter\n  default: x\n",
+        "model:\n  provider: custom\n  base_url: https://llm.example.org/v1\n  default: x\n",
+        "model:\n  provider: mistral\n  default: mistral-large\n",
+    ] {
+        std::fs::write(folder.join("config.yaml"), yaml).unwrap();
+        assert!(!bipbridge::google_calendar::offered(&config, "gpt"), "{yaml}");
+    }
+    // EUrouter (no training, no retention asked on every call): kept
+    std::fs::write(folder.join("config.yaml"), "model:\n  provider: custom\n  base_url: https://api.eurouter.ai/api/v1\n  default: glm\n").unwrap();
+    assert!(bipbridge::google_calendar::offered(&config, "gpt"), "EUrouter loses Google Calendar");
+}
+
+/// The routes choosing agents for Google's tools refuse with `409 google_limited_use` (before « isolated »: taking
+/// it out of isolation would change nothing), the Dropbox route does not.
+#[tokio::test]
+async fn the_routes_refuse_an_agent_on_a_provider_that_may_train() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = place(dir.path());
+    connect(&config, &["vie"], &["vie"]);
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    for ds_isolated in [true, false] {
+        if !ds_isolated {
+            out_of_isolation(&config, "ds");
+        }
+        let r = app.send_json("PUT", "/v1/google-calendar/agents", &h, &json!({"agents": ["vie", "ds"]})).await;
+        assert_eq!((r.status.as_u16(), r.json()["detail"]["code"].as_str()), (409, Some("google_limited_use")), "{}", r.text());
+        let r = app.send_json("POST", "/v1/google-calendar/start", &h, &json!({"agents": ["ds"], "client": "ios"})).await;
+        assert_eq!((r.status.as_u16(), r.json()["detail"]["code"].as_str()), (409, Some("google_limited_use")), "{}", r.text());
+        let r = app.send_json("POST", "/v1/drives/google_drive/start", &h, &json!({"agents": ["ds"]})).await;
+        assert_eq!((r.status.as_u16(), r.json()["detail"]["code"].as_str()), (409, Some("google_limited_use")), "{}", r.text());
+        let r = app.send_json("PUT", "/v1/tools/google_calendar/access", &h, &json!({"for": "limited", "agents": ["ds"]})).await;
+        assert_eq!((r.status.as_u16(), r.json()["detail"]["code"].as_str()), (409, Some("google_limited_use")), "{}", r.text());
+        let r = app
+            .send_json("PUT", "/v1/tools/drive:google_drive:gdocs/access", &h, &json!({"for": "limited", "agents": ["ds"]}))
+            .await;
+        assert_eq!((r.status.as_u16(), r.json()["detail"]["code"].as_str()), (409, Some("google_limited_use")), "{}", r.text());
+    }
+    assert_eq!(calendar_agents(&config), ["vie"]);
+    // Dropbox is not Google's: no such refusal
+    let r = app.send_json("POST", "/v1/drives/dropbox/start", &h, &json!({"agents": ["ds"]})).await;
+    assert_ne!(r.json()["detail"]["code"].as_str(), Some("google_limited_use"), "{}", r.text());
+}
+
+/// Already in that case (a list of before, a model changed since): the look takes it out of Google's lists for good
+/// (« pour tous » and « limité »), never gives it back while it lasts, keeps its other tools; its conversations go on
+/// in a new session (Hermes replays their history). The model routes' sync and the 15 s look do the same.
+#[tokio::test]
+async fn an_agent_already_in_that_case_is_cut_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = place(dir.path());
+    connect(&config, &["vie", "ds"], &["vie", "ds"]);
+    out_of_isolation(&config, "ds");
+    assert!(bipbridge::limited_use::needs_cut(&config));
+    let run = quiet_run();
+    bipbridge::tool_access::sync(&config, &run).await;
+    assert!(!calendar_agents(&config).contains(&"ds".to_string()), "{:?}", calendar_agents(&config));
+    assert!(calendar_agents(&config).contains(&"vie".to_string()));
+    assert!(!folder_agents(&config, "google_drive").contains(&"ds".to_string()), "{:?}", folder_agents(&config, "google_drive"));
+    assert!(folder_agents(&config, "dropbox").contains(&"ds".to_string()), "its Dropbox folder stays");
+    assert!(!bipbridge::limited_use::needs_cut(&config));
+    assert!(bipbridge::agent_shared_memory::read(&config).fresh.contains_key("ds"), "its conversations keep their history");
+    // « pour tous » again: still never it
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    let r = app.send_json("PUT", "/v1/tools/google_calendar/access", &h, &json!({"for": "all"})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    bipbridge::tool_access::sync(&config, &run).await;
+    assert!(!calendar_agents(&config).contains(&"ds".to_string()), "« pour tous » gave DeepSeek Google Calendar");
+    assert!(calendar_agents(&config).contains(&"gpt".to_string()) || bipbridge::agent_shared_memory::isolated_now(&config, config.agent(Some("gpt")).unwrap()));
+}
+
+/// No in-conversation ask grants a Google tool (tool_asks.rs: the person gives them on their screen only, with the
+/// routes above).
+#[test]
+fn no_ask_in_a_conversation_grants_a_google_tool() {
+    for entry in bipbridge::tool_asks::REGISTRY {
+        assert!(!bipbridge::limited_use::is_google_key(entry.id) && !entry.id.starts_with("drive"), "{}", entry.id);
+    }
+}

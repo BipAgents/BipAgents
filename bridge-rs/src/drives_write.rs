@@ -812,7 +812,7 @@ pub async fn plan(config: &Config, agent: &AgentConfig, asked: &str, replace: bo
     let label = provider.label();
     let stored =
         drives::read_stored(config).map_err(|e| refused(&format!("The online documents can't be read now: {e}")))?;
-    let mine = drives::of_provider(&drives::folders_of(&stored, &agent.name), provider);
+    let mine = drives::of_provider(&drives::folders_for(config, &stored, &agent.name), provider);
     if mine.is_empty() {
         return Err(refused(&format!("You may read no folder of {label}.")));
     }

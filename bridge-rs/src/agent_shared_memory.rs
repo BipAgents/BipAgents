@@ -464,6 +464,16 @@ fn iso_now() -> String {
     crate::store::iso(crate::store::utcnow())
 }
 
+/// `agent`'s conversations go on in a new session each from their next turn ([`fresh_sessions`]): what they were
+/// given must not go with every new turn (limited_use.rs: Google's data, the model now one that may train). Once.
+pub fn fresh_later(config: &Config, agent: &str) {
+    if let Err(err) = update(config, |s| {
+        s.fresh.entry(agent.to_string()).or_insert_with(iso_now);
+    }) {
+        tracing::warn!(error = %err, agent = %agent, "conversations not marked for a new session");
+    }
+}
+
 /// The person's switch; whether it changed. Clears the bridge's note that it had turned it off. Off: its conversations
 /// go on in a new session (review B2, [`fresh_sessions`]).
 pub fn set(config: &Config, agent: &str, on: bool) -> std::io::Result<bool> {

@@ -927,6 +927,16 @@ pub(crate) fn folders_of(stored: &connections::Stored, agent: &str) -> Vec<(Prov
         .collect()
 }
 
+/// [`folders_of`], without Google Drive's for an agent whose model may train on what it receives (limited_use.rs,
+/// read now: a model changed by SSH too). What every agent's tool reads.
+pub(crate) fn folders_for(config: &Config, stored: &connections::Stored, agent: &str) -> Vec<(Provider, Folder)> {
+    let mut mine = folders_of(stored, agent);
+    if mine.iter().any(|(p, _)| *p == Provider::Google) && crate::limited_use::kept(config, agent) {
+        mine.retain(|(p, _)| *p != Provider::Google);
+    }
+    mine
+}
+
 /// Whether `agent` gets the tools: on, and at least one folder of a drive given to it. Never the family's agent nor
 /// a project agent (shown to others: nobody's private files), nor an agent isolated now (« Isoler », or a model changed
 /// to an outside one by SSH a moment ago: asked here, at each call, not left to tool_access.rs's next pass).
@@ -938,7 +948,7 @@ pub fn offered(config: &Config, agent: &str) -> bool {
     {
         return false;
     }
-    read_stored(config).map(|s| !folders_of(&s, agent).is_empty()).unwrap_or(false)
+    read_stored(config).map(|s| !folders_for(config, &s, agent).is_empty()).unwrap_or(false)
 }
 
 // -- sign-in -----------------------------------------------------------------------------------------------------------
@@ -967,7 +977,7 @@ pub(crate) fn http() -> reqwest::Client {
         .unwrap_or_default()
 }
 
-fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> {
+fn agents_checked(config: &Config, provider: Provider, agents: &[String]) -> ApiResult<Vec<String>> {
     let mut out = Vec::new();
     for name in agents {
         let Some(found) = config.agent(Some(name)) else {
@@ -982,6 +992,10 @@ fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> 
                 "agent",
                 &format!("{name:?} is shared with others: it can't read a person's drive"),
             ));
+        }
+        // Google's « Limited Use » first: taking it out of isolation would change nothing (limited_use.rs)
+        if provider == Provider::Google && crate::limited_use::kept(config, &found.name) {
+            return Err(crate::limited_use::refusal(config, &found.name));
         }
         if crate::agent_shared_memory::isolated_now(config, found) {
             return Err(coded(
@@ -1058,7 +1072,7 @@ pub(crate) fn keep_flow(state: &str, flow: Flow) {
 /// what the phone's AuthorizationClient needs instead of an address (the code it gets is for the Web client).
 pub fn start(config: &Config, id: &str, agents: &[String], pick: Pick, client: &str) -> ApiResult<Value> {
     let (provider, ep) = ready(config, id)?;
-    let agents = agents_checked(config, agents)?;
+    let agents = agents_checked(config, provider, agents)?;
     let state = py::token_hex(16);
     let started = std::time::Instant::now();
     if provider == Provider::Google && client == "android" {
@@ -2011,7 +2025,7 @@ pub async fn call(config: &Config, agent: &AgentConfig, name: &str, arguments: &
         Ok(s) => s,
         Err(e) => return tool_text(&format!("The online documents can't be read now: {e}"), true),
     };
-    let mine = folders_of(&stored, &agent.name);
+    let mine = folders_for(config, &stored, &agent.name);
     if name == "drive_folders" {
         let lines: Vec<String> = mine
             .iter()
@@ -2541,7 +2555,7 @@ pub async fn set_folders(config: &Config, id: &str, chosen: &[Chosen]) -> ApiRes
         // an agent deleted since the app listed the folders: left out, never a refusal (review 18/11)
         let present: Vec<String> =
             c.agents.iter().filter(|a| config.agent(Some(a.as_str())).is_some()).cloned().collect();
-        let agents = agents_checked(config, &present)?;
+        let agents = agents_checked(config, provider, &present)?;
         let old = previous.iter().find(|f| f.id == c.id);
         // who may also write: as the app says, else as before (a 1.0 app sends none); always readers too
         let writers: Vec<String> = match &c.writers {
@@ -2610,7 +2624,7 @@ pub(crate) async fn set_folder_agents(config: &Config, id: &str, folder_id: &str
     let (provider, _) = ready(config, id)?;
     let present: Vec<String> =
         wanted.iter().filter(|a| config.agent(Some(a.as_str())).is_some()).cloned().collect();
-    let agents = agents_checked(config, &present)?;
+    let agents = agents_checked(config, provider, &present)?;
     let _guard = connections::LOCK.lock().await;
     let store = connections::store_of(config);
     let mut stored = store.read()?;
