@@ -319,16 +319,41 @@ pub fn copied(config: &Config) -> bool {
 }
 
 /// `names` allowed too (a « Oui » on a tool card, tool_asks.rs), the agents allowed before kept.
+/// Defense in depth (F3): refuses unknown agents, agents facing others, and agents restricted by an outside model.
 pub fn allow(config: &Config, names: &[String]) -> std::io::Result<()> {
+    let mut verified: Vec<String> = Vec::new();
+    for name in names {
+        let Some(agent) = config.agent(Some(name)) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unknown agent: {name}")));
+        };
+        if crate::family_agent::is_family(config, &agent.name)
+            || crate::project_agent::is_project(config, &agent.name)
+            || crate::tool_access::faces_others(config, &agent.name)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "never an agent other people talk to",
+            ));
+        }
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                crate::agent_shared_memory::outside_refusal_message(config, &agent.name),
+            ));
+        }
+        if !verified.contains(&agent.name) {
+            verified.push(agent.name.clone());
+        }
+    }
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut data = read(config);
     let mut agents: Vec<String> = match data.get("agents") {
         Some(Value::Array(v)) => v.iter().filter_map(|n| n.as_str().map(str::to_string)).collect(),
         _ => Vec::new(),
     };
-    for name in names {
-        if !agents.contains(name) {
-            agents.push(name.clone());
+    for name in verified {
+        if !agents.contains(&name) {
+            agents.push(name);
         }
     }
     set_agents_in(&mut data, &agents);
