@@ -16,7 +16,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use futures::StreamExt;
 use regex::Regex;
@@ -316,12 +316,23 @@ impl AppState {
         crate::held_approvals::start(self); // what turns nobody follows ask: kept as cards, never waited for
         self.spawn(crate::door_tls::announce_forever(self.clone())); // our door's certificate to linked households
         self.spawn(crate::rules_live::run_forever(self.clone())); // our side of « Entre tes agents » to them
+        // « le socle » (1.2): the 1.1 switches dropped, web search and memory back on in each profile, once; then the
+        // connected tools « pour tous », every minute
+        let base = self.config.clone();
+        let me = self.clone();
+        self.spawn(async move {
+            if base.get().hermes.enabled() {
+                crate::tool_access::at_start(&base.get(), &crate::agents_admin::default_run()).await;
+            }
+            crate::tool_access::run_forever(me).await;
+        });
         // a household that can't be reached (a home) and one that can (a place): the calls kept for it, fetched by it
         self.spawn(crate::family_relay::serve_loopback(self.clone()));
         self.spawn(crate::family_relay::pull_forever(self.clone()));
         // two households that can't reach each other: their calls through Kerfy Studio's relay (family_rendezvous.rs)
         self.spawn(crate::family_rendezvous::poll_forever(self.clone()));
         self.spawn(crate::notebook::tidy::scheduler(self.clone()));
+        self.spawn(crate::pages::expire_forever(self.clone())); // 7 days, no signet: gone (1.2)
         self.spawn(crate::dates::run_forever(self.clone()));
         self.spawn(crate::read_shares::run_forever(self.clone())); // shared conversations' encrypted copies
         self.spawn(crate::project_agent::run_forever(self.clone())); // projects past their end: archived
@@ -1013,7 +1024,8 @@ async fn list_pages(State(state): State<AppState>, q: QueryMap) -> ApiResult<Res
     let agent = web::query_required(&q, "agent")?;
     let config = state.config();
     let agent_cfg = agent_or_404(&config, Some(&agent))?;
-    let found = tokio::task::spawn_blocking(move || crate::pages::list_pages(&config, &agent_cfg.name))
+    let (c, name) = (config.clone(), agent_cfg.name.clone());
+    let found = tokio::task::spawn_blocking(move || crate::pages::list_pages(&c, &name))
         .await
         .map_err(anyhow::Error::from)?;
     let pages: Vec<Value> = found
@@ -1029,10 +1041,40 @@ async fn list_pages(State(state): State<AppState>, q: QueryMap) -> ApiResult<Res
                     out.insert(k.into(), v.clone());
                 }
             }
+            // 1.2: a page goes by itself 7 days after its last change unless it stays (pages.rs `stays`): its signet,
+            // why it stays, and when it goes
+            let page = crate::tools_knowledge::str_or_empty(p.get("page"));
+            out.insert("kept".into(), json!(p.get("kept").map(crate::py::truthy).unwrap_or(false)));
+            out.insert("kept_by".into(), p.get("kept_by").cloned().unwrap_or(Value::Null));
+            out.insert("stays".into(), json!(crate::pages::stays(&config, &agent_cfg.name, &page, p)));
+            out.insert("expires_at".into(), json!(crate::pages::expires_at(&config, &agent_cfg.name, &page, p)));
             Value::Object(out)
         })
         .collect();
     Ok(web::ok(json!({"pages": pages})))
+}
+
+/// The signet of a page (1.2, `{kept: bool}`): kept, it never goes by itself; taken off, it goes 7 days after its last
+/// change unless something else keeps it (pages.rs `stays`).
+async fn keep_page(
+    State(state): State<AppState>,
+    Path(page): Path<String>,
+    q: QueryMap,
+    crate::web::JsonObject(body): crate::web::JsonObject,
+) -> ApiResult<Response> {
+    let agent = web::query_required(&q, "agent")?;
+    let config = state.config();
+    let agent_cfg = agent_or_404(&config, Some(&agent))?;
+    let kept = body.get("kept").and_then(Value::as_bool).ok_or_else(|| HttpError::new(400, "kept: true or false"))?;
+    let (c, name, p) = (config.clone(), agent_cfg.name.clone(), page.clone());
+    let done = tokio::task::spawn_blocking(move || crate::pages::set_kept(&c, &name, &p, kept.then_some("person")))
+        .await
+        .map_err(anyhow::Error::from)?;
+    if done.is_err() {
+        return Err(HttpError::not_found());
+    }
+    tracing::info!(agent = %agent_cfg.name, page = %page, kept, "agent page: signet");
+    Ok(web::ok(json!({"page": page, "kept": kept})))
 }
 
 async fn delete_page(State(state): State<AppState>, Path(page): Path<String>, q: QueryMap) -> ApiResult<Response> {
@@ -1523,28 +1565,15 @@ pub(crate) async fn answer_bridge_card(state: &AppState, agent: &AgentConfig, ru
     }
 }
 
-/// The « Toujours » kind card `run_id` offers (its `bip_always_kind`, set by the bridge: approval_level.rs), among
-/// `items` (the cards, or the Hermes approvals, waiting).
-fn always_kind_of(items: Vec<crate::Dict>, run_id: &str) -> Option<String> {
-    let item = items.into_iter().find(|i| i.get("run_id").and_then(Value::as_str) == Some(run_id))?;
-    let key = item.get("bip_always_kind").and_then(Value::as_str)?.to_string();
-    crate::approval_level::offers_always(&key).then_some(key)
-}
-
-/// The person's « Toujours » kept, and told to the agent's personality.
-async fn grant(config: &Config, agent: &str, key: &str) {
-    match crate::approval_level::grant_always(config, agent, key) {
-        Ok(()) => crate::approval_level::granted_now(config, agent).await,
-        Err(why) => tracing::warn!(agent, key, why = %why, "always not kept"),
-    }
-}
-
 async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>) -> ApiResult<Response> {
     let config = state.config();
     if config.agent(Some(&body.agent)).is_none() && crate::agent_shares::is_shared_with_me(&config, &body.agent) {
         // an agent a relative shares with this person: her answer goes to their bridge (agent_shares.rs)
         let run_id = check_run_id(&body.run_id)?;
-        let choice = body.choice.trim().to_lowercase();
+        let mut choice = body.choice.trim().to_lowercase();
+        if body.answer.is_none() && (choice == "session" || choice == "always") {
+            choice = "once".into();
+        }
         let (answer, request) = (body.answer.as_deref(), body.request_id.as_deref());
         return crate::agent_shares::approve_mine(&state, &body.agent, &run_id, &choice, answer, request).await;
     }
@@ -1560,8 +1589,8 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
         let choice = body.choice.trim().to_lowercase();
         // the cards as shown, before the answer takes them away: what each asked is kept with its decision
         let cards = crate::card_place::bridge_cards(&state, &config, Some(&agent.name));
-        // « Toujours autoriser… »: the kind the card offers it for, read from the card itself (never from the body)
-        let always = (choice == "always").then(|| always_kind_of(cards.clone(), &run_id)).flatten();
+        // (1.2: no card offers « Toujours » any more, Alex 29/11: an older app's `always` is a plain « Oui » there,
+        // nothing kept for good)
         let mut first: Option<ApiResult<Option<Response>>> = None;
         for member in &members {
             let shown = cards.iter().find(|c| c.get("run_id").and_then(Value::as_str) == Some(member.as_str()));
@@ -1576,9 +1605,6 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
             }
         }
         if let Some(response) = first.transpose()?.flatten() {
-            if let (Some(key), true) = (always, response.status().is_success()) {
-                grant(&config, &agent.name, &key).await;
-            }
             return Ok(response);
         }
     }
@@ -1587,18 +1613,11 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
         Some(answer) => ("clarify", answer.trim().to_string()),
         None => ("approval", body.choice.trim().to_lowercase()),
     };
-    // « Toujours autoriser… » on a Hermes approval that offers it: Hermes answered « once » (never its own « always »,
-    // which nothing here could take back), the « Toujours » kept by the bridge
-    let mut always = None;
-    if kind == "approval" && value == "always" {
-        let asked = state.hub.pending_approvals(Some(&agent.name)).into_iter().filter(|p| {
-            p.get("run_id").and_then(Value::as_str) == Some(run_id.as_str())
-                && (request_id.is_none() || p.get("request_id").and_then(Value::as_str) == request_id)
-        });
-        always = always_kind_of(asked.collect(), &run_id);
-        if always.is_some() {
-            value = "once".into();
-        }
+    // 1.2 (Alex 29/11): no « Oui, pour cette conversation » nor « Toujours » any more: an older app's `session` or
+    // `always` is a plain « Oui », nothing kept for good, neither by Hermes nor here (runs.rs `offered_choices`,
+    // `without_always`)
+    if kind == "approval" && (value == "session" || value == "always") {
+        value = "once".into();
     }
     let (status, payload) =
         match state.hermes.answer_prompt(&agent, &run_id, kind, &value, request_id).await {
@@ -1622,9 +1641,6 @@ async fn approve(State(state): State<AppState>, Json(body): Json<ApproveRequest>
         let session = asked.and_then(|q| q.get("session_id").and_then(Value::as_str).map(str::to_string));
         crate::threads::threads_of(&state).touch(&agent.name, session.as_deref(), "answered").await;
     } else if (200..300).contains(&status) {
-        if let Some(key) = &always {
-            grant(&state.config(), &agent.name, key).await;
-        }
         // kept for the conversation, with the request as it was shown (approvals_log.rs)
         let shown = state.hub.pending_approvals(Some(&agent.name)).into_iter().find(waiting);
         let session = shown.as_ref().and_then(|p| p.get("session_id").and_then(Value::as_str).map(str::to_string));
@@ -1719,6 +1735,7 @@ pub fn build_router() -> Router<AppState> {
         .route("/media", get(get_media))
         .route("/pages", get(list_pages))
         .route("/pages/{page}", delete(delete_page))
+        .route("/pages/{page}/kept", put(keep_page))
         .route("/status", get(status))
         .route("/pairing", get(pairing))
         .route("/watch", post(watch_run))
@@ -1913,6 +1930,9 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     if let Err(exc) = crate::rules::at_start(&config) {
         tracing::warn!(error = %exc, "agent rules not made from the pairs (every link closed until they are)");
     }
+    // Self-hosted outside-model « Outils privés » one-time migration (Alex 29/11 13:12): ON iff everything was
+    // already explicitly turned back on, otherwise OFF (fail-closed).
+    let migrated_private_tools = crate::agent_shared_memory::migrate_private_tools(&config);
     crate::peers::drop_bot_mode(&config, &state.links); // Hermes' Bot Mode off everywhere (Alex 21/11)
     if let Err(exc) = crate::peers::refresh(&config, &state.links, Some(&state.households)) {
         tracing::warn!(error = %exc, "agent contacts not written");
@@ -1925,6 +1945,9 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     if options.start_background {
         state.start_background();
         state.spawn(queues.run_forever()); // the queues kept before a restart, and looked at again every 10 s
+        if !migrated_private_tools.is_empty() {
+            state.spawn(crate::agent_shared_memory::follow_migrated(state.clone(), migrated_private_tools));
+        }
     }
     let mut agent_names: Vec<&String> = config.agents.keys().collect();
     agent_names.sort();
@@ -1942,9 +1965,6 @@ fn assemble(state: &AppState) -> Router {
         .merge(build_router())
         .merge(agents_admin::router())
         .merge(crate::agent_groups::router())
-        .merge(crate::agent_notify::router())
-        .merge(crate::agent_proactive::router())
-        .merge(crate::agent_shared_memory::router())
         .merge(crate::offer_ideas::router())
         .merge(crate::msg_queue::router())
         .merge(crate::threads::router())
@@ -2011,7 +2031,10 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::google_calendar::router()) // « Google Calendar », 404 while `[google_calendar]` is off
         .merge(crate::outlook::router()) // « Outlook », 404 while `[outlook]` is off
         .merge(crate::live_activities::router())
-        .merge(crate::skill_library::router());
+        .merge(crate::skill_library::router())
+        .merge(crate::tool_access::router()) // « pour tous » or « Limiter » (1.2)
+        .merge(crate::agent_shared_memory::router()) // « Outils privés » for self-hosted outside models (1.2)
+        .merge(crate::accords::router()); // what was allowed for good, one list (1.2)
     authed = authed
         .merge(crate::peers::household_admin_router())
         .merge(crate::rules_live::router())
@@ -2055,7 +2078,6 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::family_relay::household_router()) // a home's bridge fetching our calls for it, the same key
         .merge(crate::agent_shares::household_router()) // the agents shared with them, the same key
         .merge(crate::family_agent::household_router()) // the family's agent and its Carnet, the same key
-        .merge(crate::family_calendar::household_router()) // the family agent and the members' calendars, the same key
         .merge(crate::family_thread::household_router()) // the family conversation changed: this person told
         .merge(crate::rooms_remote::household_router()) // their agents in this person's discussions, the same key
         .merge(crate::meet::household_router()) // a date to find together, the same key

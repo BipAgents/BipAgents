@@ -93,7 +93,7 @@ def test_the_benchs_notes_are_kept(bridge):
 def test_refusals_and_policy_answers_are_plain_on_every_server_of_the_bridge(bridge):
     give_token(bridge)
     for name, arguments, says in [
-        ("weather", {"place": "Lyon"}, "Weather"),                         # off for this agent
+        ("calendar_list", {}, "hasn't shared"),                            # off for this agent (1.2: the weather is every agent's)
         ("no_such_tool", {}, "unknown tool"),                              # not a tool of the bridge
         ("notebook_read", {"page": "Personne Inconnue"}, "No such page"),  # not found
         ("notebook_write", {"page": "Marc Dupont", "facts": ["x"], "private": True}, "health"),  # health filter

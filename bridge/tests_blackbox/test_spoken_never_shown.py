@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from bbkit.common import AUTH, boite_items, sse
+from bbkit.common import AUTH, boite_items, sse, set_links
 from bbkit.mcp import call, give_token
 from bbkit.servers import wait_until
 from test_households_and_peers import household
@@ -137,8 +137,8 @@ def test_a_guest_agents_words_in_a_group_discussion(bridges, fakes):
     a = household(bridges, fakes, "alex", ["vie"])
     b = household(bridges, fakes, "marie", ["cuisine"])
     link(a, b)
-    assert a.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "vie", "to": "cuisine__marie"}]}).status_code == 200
-    assert b.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "vie__alex", "to": "cuisine"}]}).status_code == 200
+    assert set_links(a, [{"from": "vie", "to": "cuisine__marie"}]).status_code == 200
+    assert set_links(b, [{"from": "vie__alex", "to": "cuisine"}]).status_code == 200
     made = a.post("/v1/rooms", headers=AUTH, json={"participants": ["vie", "cuisine@marie"], "title": "Tickets"})
     assert made.status_code == 200, made.text
     rid = made.json()["id"]

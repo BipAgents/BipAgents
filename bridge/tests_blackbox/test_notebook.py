@@ -78,8 +78,7 @@ def test_an_agent_files_facts_that_read_well_in_obsidian(bridge):
     refused = call(bridge, "notebook_write", {"page": "Marc Dupont", "facts": ["Passeport : 12AB34567"]})
     assert not_done(refused) and text_of(refused) == ("Not saved: ID numbers are never kept, and fact 1 holds one. "
                                                      "Write it again without the number (an e-mail address, a login or a date is fine).")
-    # The person turned the « Noté » lines off: nothing changes for the agent.
-    bridge.patch("/v1/notebook/settings", json={"mentions": False}, headers=AUTH)
+    # (1.2: « Me dire quand c'est noté » always on, no switch: nothing of it reaches the agent anyway)
     quiet = call(bridge, "notebook_write", {"page": "Rénovation cuisine", "kind": "subject", "section": "decisions",
                                             "facts": ["Devis plombier accepté : 480 € [[Marc Dupont]]"]})
     assert text_of(quiet) == "Saved: Rénovation cuisine › decisions (1 fact, new page)."
@@ -511,8 +510,8 @@ def test_the_monthly_cap_stops_the_nightly_pass(bridges, fakes):
     assert run["reason"] == "monthly cap reached" and run["model_called"] is False and fakes.model.chats == []
     settings = bridge.get("/v1/notebook/settings", headers=AUTH).json()
     assert settings["monthly_cap"] == 0.00001 and settings["nightly"] == "nightly" and settings["mentions"] is True
-    assert bridge.patch("/v1/notebook/settings", json={"nightly": "weekly"}, headers=AUTH).json()["nightly"] == "weekly"
-    assert bridge.patch("/v1/notebook/settings", json={"nightly": "hourly"}, headers=AUTH).status_code == 422
+    # 1.2: each night, no choice any more (Alex 28/11): what an older app sends changes nothing
+    assert bridge.patch("/v1/notebook/settings", json={"nightly": "weekly"}, headers=AUTH).json()["nightly"] == "nightly"
 
 
 def test_the_agents_memories_are_copied_once_for_the_nightly_pass_to_sort(bridges, fakes):

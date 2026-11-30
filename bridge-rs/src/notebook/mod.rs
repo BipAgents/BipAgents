@@ -481,19 +481,17 @@ fn fix_language(config: &Config) -> std::io::Result<String> {
     Ok(lang)
 }
 
-/// Whether the agents tell the person in one line when they file something (on by default; the app's switch).
-pub fn mentions(config: &Config) -> bool {
-    read_state(config).get("mentions").map(py::truthy).unwrap_or(true)
+/// Whether the agents tell the person in one line when they file something: always (1.2, Alex 28/11: the Carnet's
+/// settings gone, « c'est comme ça par défaut »).
+pub fn mentions(_config: &Config) -> bool {
+    true
 }
 
 pub const NIGHTLY: [&str; 3] = ["nightly", "weekly", "never"];
 
-/// How often the nightly pass runs: « nightly » (the default), « weekly » or « never ».
-pub fn nightly(config: &Config) -> String {
-    match read_state(config).get("nightly").and_then(Value::as_str) {
-        Some(n) if NIGHTLY.contains(&n) => n.to_string(),
-        _ => "nightly".into(),
-    }
+/// How often the nightly pass runs: each night (1.2: no choice any more), within `[notebook] monthly_cap`.
+pub fn nightly(_config: &Config) -> String {
+    "nightly".into()
 }
 
 /// Whether `agent` has the Carnet's tools (on by default, at creation and for the agents made before it).

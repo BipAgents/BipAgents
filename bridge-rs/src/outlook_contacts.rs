@@ -600,12 +600,10 @@ pub async fn write_call(state: &AppState, agent: &AgentConfig, name: &str, argum
             command: format!("{name} {} {}", outlook::mailbox_key(account), hex::encode(&digest[..8])),
             summary: summary.clone(),
             detail: detail(&lang, &planned.body),
-            always: crate::approval_level::always_button(&lang, kind),
-            always_key: None,
         };
         use crate::person_ok::Answer;
         match crate::person_ok::ask(state, agent, card).await {
-            Answer::Once | Answer::Always => {}
+            Answer::Once => {}
             Answer::Deny => return Some(tool_text("Your person said no: their Outlook contacts are not changed. Ask what they want instead.", true)),
             Answer::NoAnswer => {
                 return Some(tool_text("Your person didn't answer the card in time: nothing was written in their Outlook contacts. Say it waits for their OK.", true))

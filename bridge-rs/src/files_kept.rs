@@ -5,7 +5,8 @@
 //!     GET   /v1/files/settings     {kept_days, choices, used_bytes, measured_at, allowance_bytes}   (kept_days 0:
 //!                                  always; used_bytes and measured_at null before the place's first measure;
 //!                                  allowance_bytes on the offer only)
-//!     PATCH /v1/files/settings     {kept_days} → the same
+//!     (1.2: no choice in the apps any more, Alex 28/11: 30 days for a new place; a year or always, chosen before,
+//!     stays: going back to 30 days would erase files)
 //!     data_dir/files.json          {"kept_days": N}
 //!     data_dir/sent-photos.json    [{agent, path, at}]: the photos sent in a conversation (threads/send.rs
 //!                                  `keep_photos`), each erased after `PHOTO_DAYS` unless the Carnet holds it
@@ -25,13 +26,12 @@ use axum::extract::State;
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
-use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::app::AppState;
 use crate::config::Config;
 use crate::py;
-use crate::web::{self, ApiResult, FieldError, Json, Validate};
+use crate::web::{self, ApiResult};
 
 static LOCK: Mutex<()> = Mutex::new(());
 /// 30 days, a year, always (0).
@@ -178,49 +178,15 @@ fn settings(config: &Config) -> Value {
     settings_body(kept_days(config), usage.as_ref(), offer)
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct FilesSettings {
-    #[serde(default, deserialize_with = "web::lax::opt_int")]
-    pub kept_days: Option<i64>,
-}
-
-impl Validate for FilesSettings {
-    fn validate(&self, errors: &mut Vec<FieldError>) {
-        if let Some(days) = self.kept_days.filter(|d| !CHOICES.contains(d)) {
-            errors.push(FieldError::new(
-                "literal_error",
-                vec![json!("body"), json!("kept_days")],
-                "Input should be 30, 365 or 0",
-                json!(days),
-            ));
-        }
-    }
-}
-
 async fn get_settings(State(state): State<AppState>) -> ApiResult<Response> {
     let config = state.config();
     let out = tokio::task::spawn_blocking(move || settings(&config)).await.map_err(anyhow::Error::from)?;
     Ok(web::ok(out))
 }
 
-async fn patch_settings(State(state): State<AppState>, Json(body): Json<FilesSettings>) -> ApiResult<Response> {
-    let config = state.config();
-    let out = tokio::task::spawn_blocking(move || -> std::io::Result<Value> {
-        if let Some(days) = body.kept_days {
-            set_kept_days(&config, days)?;
-            tracing::info!(days = days, "files kept changed");
-        }
-        Ok(settings(&config))
-    })
-    .await
-    .map_err(anyhow::Error::from)?
-    .map_err(anyhow::Error::from)?;
-    Ok(web::ok(out))
-}
-
 /// Mounted under /v1 with the bridge key.
 pub fn router() -> Router<AppState> {
-    Router::new().route("/files/settings", get(get_settings).patch(patch_settings))
+    Router::new().route("/files/settings", get(get_settings))
 }
 
 #[cfg(test)]

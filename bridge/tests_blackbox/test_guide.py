@@ -115,17 +115,18 @@ def test_the_placeholder_becomes_the_guide_that_proposes_and_hands_over(bridges,
 def test_only_the_guide_proposes_and_the_switch_moves_the_role(bridges, fakes):
     bridge, home = place(bridges, fakes, agents=("coach", "maison"))
     give_token(bridge, "coach", COACH_TOKEN)
-    # any own agent proposes an agent its person asks for (2026-10-30), with the « only when asked » description;
-    # switches stay the guide's
+    # any own agent proposes an agent (2026-10-30; 1.2, Alex 28/11: not only when its person asks, rarely, once per
+    # subject); switches stay the guide's
     names = tool_names(bridge, COACH_TOKEN)
     assert "propose_agent" in names and "suggest_switch" not in names
-    assert "Only when they ask" in tool(bridge, COACH_TOKEN, "propose_agent")["description"]
+    described = tool(bridge, COACH_TOKEN, "propose_agent")["description"]
+    assert "Only when they ask" not in described and "Rarely, once per subject" in described
     refused = call(bridge, "suggest_switch", {"agent": "Maison", "summary": "y"}, token=COACH_TOKEN)
     assert not_done(refused)
     assert bridge.put("/v1/agents/coach/guide", headers=AUTH, json={"on": True}).json() == {"guide": "coach"}
     give_token(bridge, "coach", COACH_TOKEN)   # its entry was registered again (another tools list)
     assert "suggest_switch" in tool_names(bridge, COACH_TOKEN)
-    assert "Only when they ask" not in tool(bridge, COACH_TOKEN, "propose_agent")["description"]
+    assert "Rarely, once per subject" not in tool(bridge, COACH_TOKEN, "propose_agent")["description"]   # the guide's own
     assert "- Maison (daily): Le quotidien" in (home / "profiles" / "coach" / "SOUL.md").read_text()
     assert bridge.put("/v1/agents/maison/guide", headers=AUTH, json={"on": True}).json() == {"guide": "maison"}
     assert "bipagents:guide" not in (home / "profiles" / "coach" / "SOUL.md").read_text()

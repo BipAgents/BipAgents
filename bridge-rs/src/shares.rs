@@ -47,11 +47,6 @@ use crate::beneath;
 use crate::config::{AgentConfig, Config, SharedConfig};
 use crate::Dict;
 
-/// Python's `ValueError` of `apply`: an unknown agent, or one that cannot share (safe to show).
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{0}")]
-pub struct InvalidShare(pub String);
-
 /// Shared folders are open to the sandboxes' own users: in a rootless sandbox this account is « root », the agent
 /// another user, which a 700 folder or a 644 file shuts out (its own agent couldn't change what the bridge copied).
 /// Nothing else reaches them: the person's home is closed to other accounts, and only these sandboxes mount them.
@@ -112,18 +107,6 @@ pub fn share_dir(config: &Config, agent: &str) -> PathBuf {
 /// The read links the rules allow: (reader, shared agent) (rules.rs `reads_of`).
 pub fn load(config: &Config) -> Vec<(String, String)> {
     crate::rules::reads_of(config)
-}
-
-/// These reads, as the rules' explicit ones under « Certains » (no mount: `apply` mounts).
-#[cfg(test)]
-pub(crate) fn save(config: &Config, reads: &[(String, String)]) -> std::io::Result<()> {
-    let wanted = reads.to_vec();
-    crate::rules::change(config, |rules| {
-        rules.read = crate::rules::Mode::Some;
-        rules.reads = wanted;
-    })
-    .map(|_| ())
-    .map_err(std::io::Error::other)
 }
 
 /// The agent's Hermes profile, when this install manages it (its hub, or its own space).
@@ -301,35 +284,6 @@ fn write_skill(folder: &Path, linked: bool, text: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The reads an older app sends (« Qui peut lire quoi », the whole list): the rules' explicit ones under « Certains »,
-/// set up in every agent concerned (`sync`). `InvalidShare` (Python's `ValueError`) for an unknown agent, or one that
-/// cannot share (see `why_not`).
-pub async fn apply(config: &Config, wanted: &[(String, String)], run: &Run) -> anyhow::Result<Vec<(String, String)>> {
-    for (reader, source) in wanted {
-        if reader == source {
-            return Err(InvalidShare("an agent always reads its own files".into()).into());
-        }
-        for name in [reader, source] {
-            let Some(agent) = config.agent(Some(name)) else {
-                return Err(InvalidShare(format!("unknown agent {name}")).into());
-            };
-            if let Some(reason) = why_not(config, agent) {
-                return Err(InvalidShare(format!("{name}: {reason}")).into());
-            }
-        }
-    }
-    let before = load(config);
-    let reads = wanted.to_vec();
-    crate::rules::change(config, |rules| {
-        if rules.applied_reads.is_none() {
-            rules.applied_reads = Some(before);
-        }
-        rules.read = crate::rules::Mode::Some;
-        rules.reads = reads;
-    })?;
-    sync(config, run).await
-}
-
 /// One `sync` at a time.
 static SYNC: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -351,8 +305,14 @@ pub async fn sync(config: &Config, run: &Run) -> anyhow::Result<Vec<(String, Str
 
 /// The mounts of every agent concerned (now or before) for the reads `wanted` (`before`: what they were mounted for).
 async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, String)], run: &Run) -> anyhow::Result<()> {
-    let concerned: BTreeSet<String> =
-        before.iter().chain(wanted.iter()).flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
+    // every agent of this place, not only those of the reads before and after (1.2: the reads follow the rules, and
+    // a sandbox set up at start, sandbox.rs, may carry the mounts of reads changed since): each set when it differs
+    let concerned: BTreeSet<String> = config
+        .agents
+        .keys()
+        .cloned()
+        .chain(before.iter().chain(wanted.iter()).flat_map(|(a, b)| [a.clone(), b.clone()]))
+        .collect();
     let sources: BTreeSet<&String> = wanted.iter().map(|(_, s)| s).collect();
     for source in sources {
         let share = shares_root(config).join(source);
@@ -385,8 +345,12 @@ async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, 
             crate::sandbox::drop_stale_copies(config, name, wanted);
             continue;
         }
-        let volumes = volumes_for(config, name, wanted, &docker_volumes(&folder));
-        set_volumes(config, name, &folder, &volumes, run).await?;
+        let current = docker_volumes(&folder);
+        let volumes = volumes_for(config, name, wanted, &current);
+        let paired = before.iter().chain(wanted.iter()).any(|(a, b)| a == name || b == name);
+        if paired || volumes != current {
+            set_volumes(config, name, &folder, &volumes, run).await?;
+        }
         write_skill(&folder, linked, skill())?;
     }
     for agent in changed_external {
@@ -405,13 +369,28 @@ async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, 
     Ok(())
 }
 
-/// At start: the shared folders' mounts of the agents the bridge sets up without isolating them (an install that
-/// stepped back from isolation, a sandbox holding its desktop), where they differ from what the links want.
+/// At start: the shared folders' mounts of every managed agent the bridge sets up without isolating them (an install
+/// that stepped back from isolation, a sandbox holding its desktop), where they differ from what the links want
+/// (including agents that no longer read or share anything, so stale `/lecture/<source>` mounts are dropped).
 pub async fn heal_mounts(config: &Config, run: &Run) {
+    heal_mounts_with(config, run, true).await;
+}
+
+/// [`heal_mounts`], told whether the isolated sandboxes (`sandbox::isolate` via `agents_admin::mount_all_uploads`) all
+/// succeeded; `applied_reads` is updated only when every agent's mounts were reconciled without error.
+pub async fn heal_mounts_with(config: &Config, run: &Run, isolated_ok: bool) {
     let reads = load(config);
-    let concerned: BTreeSet<String> = reads.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).collect();
-    for name in concerned {
-        let Some(agent) = config.agent(Some(&name)) else { continue };
+    let mut all_ok = isolated_ok;
+    // the folders it mounts are there before any sandbox starts on them (`mount` makes them too)
+    for source in reads.iter().map(|(_, s)| s).collect::<BTreeSet<_>>() {
+        let share = shares_root(config).join(source);
+        if std::fs::create_dir_all(&share).and_then(|_| crate::py::chmod(&share.to_string_lossy(), DIR_MODE)).is_err() {
+            tracing::warn!(target: "bipbridge::sandbox", agent = %source, "shared folder not made");
+            all_ok = false;
+        }
+    }
+    for agent in config.agents.values() {
+        let name = &agent.name;
         if agent.shares == "external" || crate::sandbox::isolates(config, agent) {
             continue;
         }
@@ -419,20 +398,44 @@ pub async fn heal_mounts(config: &Config, run: &Run) {
         if terminal_backend(&folder).as_deref() != Some("docker") {
             continue;
         }
+        let linked = reads.iter().any(|(a, b)| a == name || b == name);
         let current = docker_volumes(&folder);
-        let volumes = volumes_for(config, &name, &reads, &current);
+        let volumes = volumes_for(config, name, &reads, &current);
         if volumes != current {
-            match set_volumes(config, &name, &folder, &volumes, run).await {
+            match set_volumes(config, name, &folder, &volumes, run).await {
                 Ok(()) => {
                     tracing::info!(target: "bipbridge::sandbox", agent = %name, mounts = %volumes.join(" "), "shared folders mounted again")
                 }
                 Err(exc) => {
+                    all_ok = false;
                     tracing::warn!(target: "bipbridge::sandbox", agent = %name, error = %crate::agents_admin::tail(&exc.to_string(), 200), "shared folders not mounted")
                 }
             }
         }
-        if let Err(exc) = write_skill(&folder, true, skill()) {
+        if let Err(exc) = write_skill(&folder, linked, skill()) {
             tracing::warn!(agent = %name, error = %exc, "shared-data skill not written");
+        }
+    }
+    // what the start mounts is for the reads now (here, and the isolated sandboxes from the same reads, sandbox.rs
+    // `isolate_all`): `sync` compares with them from now on (1.2: an agent isolated a moment after the start, before
+    // any sync, lost its mounts only then). An agent set up by hand is told first when what it mounts changed.
+    let applied = crate::rules::load(config).applied_reads;
+    if let Some(before) = applied.as_ref().filter(|before| **before != reads) {
+        for agent in config.agents.values().filter(|a| a.shares == "external") {
+            if mounts(config, &agent.name, Some(before)) == mounts(config, &agent.name, Some(&reads)) {
+                continue;
+            }
+            if let Some(command) = agent.shares_apply.as_deref().filter(|c| !c.is_empty()) {
+                if let Err(exc) = run(args(&["sh", "-c", &format_agent(command, &agent.name)]), BTreeMap::new()).await {
+                    all_ok = false;
+                    tracing::warn!(agent = %agent.name, error = %crate::agents_admin::tail(&exc.to_string(), 200), "shares not applied");
+                }
+            }
+        }
+    }
+    if all_ok && applied.as_ref() != Some(&reads) {
+        if let Err(exc) = crate::rules::change(config, |rules| rules.applied_reads = Some(reads.clone())) {
+            tracing::warn!(error = %crate::agents_admin::tail(&exc.to_string(), 200), "the mounted reads not kept");
         }
     }
 }
@@ -978,5 +981,76 @@ mod tests {
         // Isolation turned off: nothing to bring back here (no podman in tests), the volume forgotten.
         revert_volumes(&config);
         assert!(volume_folders(&config).is_empty() && host.join("semaine.md").exists());
+    }
+
+    #[tokio::test]
+    async fn red_review_b_heal_mounts_drops_stale_mounts_of_isolated_agent() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(40));
+        config.outbox.db_path = dir.path().join("data/bridge.db").to_string_lossy().into_owned();
+        config.hermes.bin = "/opt/hermes".into();
+        config.hermes.hub_url = "http://127.0.0.1:9".into();
+        config.hermes.home = dir.path().join("hub").to_string_lossy().into_owned();
+        config.sandbox.isolate = "off".into();
+        for name in ["vie", "budget"] {
+            let agent = AgentConfig {
+                name: name.into(),
+                hermes_url: format!("http://127.0.0.1:9/p/{name}"),
+                ..Default::default()
+            };
+            config.agents.insert(name.into(), agent);
+        }
+        let data = PathBuf::from(config.data_dir());
+        std::fs::create_dir_all(&data).unwrap();
+        let root = shares_root(&config).to_string_lossy().into_owned();
+        let vie_dir = dir.path().join("hub/profiles/vie");
+        let budget_dir = dir.path().join("hub/profiles/budget");
+        std::fs::create_dir_all(&vie_dir).unwrap();
+        std::fs::create_dir_all(&budget_dir).unwrap();
+        std::fs::write(
+            vie_dir.join("config.yaml"),
+            format!("terminal:\n  backend: docker\n  docker_volumes:\n    - \"{root}/vie:/partage:z\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            budget_dir.join("config.yaml"),
+            format!("terminal:\n  backend: docker\n  docker_volumes:\n    - \"{root}/vie:/lecture/vie:ro,z\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            data.join("agent-rules.json"),
+            r#"{"version": 2, "isolated": ["budget"], "applied_reads": [["budget", "vie"], ["vie", "budget"]]}"#,
+        )
+        .unwrap();
+        let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let kept = seen.clone();
+        let run: Run = Arc::new(move |args: Vec<String>, _env: BTreeMap<String, String>| {
+            kept.lock().unwrap().push(args);
+            Box::pin(async { Ok(String::new()) })
+        });
+        heal_mounts(&config, &run).await;
+        sync(&config, &run).await.unwrap();
+        let cmds = seen.lock().unwrap().clone();
+        let budget_updated = cmds.iter().any(|c| {
+            c.windows(2).any(|w| w == ["-p", "budget"]) && c.iter().any(|a| a == "terminal.docker_volumes")
+        });
+        assert!(
+            budget_updated,
+            "isolated agent 'budget' kept stale /lecture/vie mount and applied_reads was overwritten to {:?}; cmds={cmds:?}",
+            crate::rules::load(&config).applied_reads
+        );
+        // When isolated sandboxes failed (`isolated_ok = false`), `applied_reads` must NOT be overwritten
+        std::fs::write(
+            data.join("agent-rules.json"),
+            r#"{"version": 2, "isolated": ["budget"], "applied_reads": [["budget", "vie"]]}"#,
+        )
+        .unwrap();
+        heal_mounts_with(&config, &run, false).await;
+        assert_eq!(
+            crate::rules::load(&config).applied_reads,
+            Some(vec![("budget".to_string(), "vie".to_string())]),
+            "applied_reads overwritten despite failed isolated sandbox mount"
+        );
     }
 }

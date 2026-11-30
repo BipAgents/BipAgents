@@ -912,7 +912,6 @@ async fn approved(state: &AppState, agent: &AgentConfig, tool: &'static str, wha
                   summary: String, detail: String) -> Option<Dict> {
     let config = state.config();
     let kind = if what == Write::Edit { KIND_CHANGE } else { KIND_WRITE };
-    let lang = crate::mail_tidy::language(&config, &agent.name);
     if kind == KIND_WRITE && !crate::family_agent::is_family(&config, &agent.name) {
         let level = crate::approval_level::auto_for(&config, &agent.name, KIND_WRITE);
         let always = crate::approval_level::granted(&config, &agent.name, ALWAYS_KEY);
@@ -924,7 +923,6 @@ async fn approved(state: &AppState, agent: &AgentConfig, tool: &'static str, wha
             return None;
         }
     }
-    let always = (kind == KIND_WRITE).then(|| crate::approval_level::always_button(&lang, ALWAYS_KEY)).flatten();
     let digest = {
         use sha2::{Digest, Sha256};
         // the whole note as it would be written: a kept « Oui » lets exactly this write through, nothing else
@@ -940,17 +938,9 @@ async fn approved(state: &AppState, agent: &AgentConfig, tool: &'static str, wha
         command: format!("{tool} {relative} {digest}"),
         summary,
         detail,
-        always,
-        always_key: None,
     };
     match crate::person_ok::ask(state, agent, card).await {
         crate::person_ok::Answer::Once => None,
-        crate::person_ok::Answer::Always => {
-            if let Err(e) = crate::approval_level::grant_always(&config, &agent.name, ALWAYS_KEY) {
-                tracing::warn!(agent = %agent.name, error = %e, "obsidian: « Toujours » not kept");
-            }
-            None
-        }
         crate::person_ok::Answer::Deny => Some(tool_text("Your person said no: nothing was written. Ask what they want instead.", true)),
         crate::person_ok::Answer::NoAnswer => Some(tool_text(
             "Your person didn't answer the card in time: nothing was written. Say you'll do it when they agree.", true)),
@@ -1345,7 +1335,7 @@ pub fn apply_skills(config: &Config, agent: &AgentConfig) -> anyhow::Result<bool
     Ok(changed)
 }
 
-fn agents_changed(config: &Config, names: &[String]) {
+pub(crate) fn agents_changed(config: &Config, names: &[String]) {
     for name in names {
         if let Some(agent) = config.agent(Some(name)) {
             if let Err(e) = apply_skills(config, agent) {
@@ -1461,14 +1451,24 @@ fn refused(code: &str, said: &str) -> HttpError {
     }
 }
 
-fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> {
+pub(crate) fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> {
     let mut out = Vec::new();
     for name in agents {
-        if config.agent(Some(name)).is_none() {
+        let Some(found) = config.agent(Some(name)) else {
             return Err(coded(422, "agent", &format!("no agent {name:?}")));
-        }
-        if crate::family_agent::is_family(config, name) || crate::project_agent::is_project(config, name) {
+        };
+        if crate::family_agent::is_family(config, &found.name)
+            || crate::project_agent::is_project(config, &found.name)
+            || crate::tool_access::faces_others(config, &found.name)
+        {
             return Err(coded(422, "agent", &format!("{name:?} is shared with others: it can't use a person's notes")));
+        }
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, found).is_some() {
+            return Err(coded(
+                409,
+                "outside_model",
+                &crate::agent_shared_memory::outside_refusal_message(config, &found.name),
+            ));
         }
         if !out.contains(name) {
             out.push(name.clone());

@@ -236,6 +236,36 @@ pub fn set_enabled(config: &Config, agent: &str, on: bool) -> std::io::Result<bo
     Ok(changed)
 }
 
+/// Turns `agent`'s Health switch ON with explicit `wanted` categories (or `DEFAULT_CATEGORIES` when `wanted` is empty)
+/// in a single locked write BEFORE any `prune_days`, so restoring Health after outside-model protection never wipes
+/// non-default categories (`body`, `food`, `wellbeing`, `glucose`, `cycle`) from kept day files (R4).
+/// Returns whether `agent` transitioned from off to on.
+pub fn set_enabled_with_categories<S: AsRef<str>>(
+    config: &Config,
+    agent: &str,
+    wanted: &[S],
+) -> std::io::Result<bool> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state = read_state(config);
+    let mut categories = categories_map(&state);
+    let mut names = agents_of(&state);
+    let was_on = names.iter().any(|a| a == agent);
+    names.retain(|a| a != agent);
+    names.push(agent.to_string());
+    let kept = if wanted.is_empty() {
+        if was_on {
+            categories_in(&state, agent)
+        } else {
+            DEFAULT_CATEGORIES.to_vec()
+        }
+    } else {
+        known_categories(wanted)
+    };
+    categories.insert(agent.into(), json!(kept));
+    save_state(config, state, names, categories)?;
+    Ok(!was_on)
+}
+
 /// `agent`'s switch turned off by the outside-model protection (agent_shared_memory.rs, review 2 C9): the days kept
 /// stay (nothing more goes to it; the person's own « off » deletes them as before). Its categories, to give back
 /// (None: it was off). Returns them and whether it changed.

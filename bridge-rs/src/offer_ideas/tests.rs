@@ -445,6 +445,8 @@ fn basic_agents_never_get_free_form_offers() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(dir.path());
     let arguments = semi(&day(30)).as_object().unwrap().clone();
+    // (1.2: every agent of the person's is « Intelligente »; « Basique » stays only as a stored level of before)
+    crate::agent_proactive::set_level(&config, "vie", crate::agent_proactive::Level::Basic).unwrap();
     assert!(!free_form(&config, "vie", &arguments), "basic: the basic way, refused there");
     crate::agent_proactive::set_level(&config, "vie", crate::agent_proactive::Level::Smart).unwrap();
     assert!(free_form(&config, "vie", &arguments));
@@ -455,6 +457,7 @@ fn basic_agents_never_get_free_form_offers() {
     let tool = offer_tool(&config, &agent, &["search"], &[]).unwrap();
     assert!(tool["inputSchema"]["properties"]["uses"].is_object());
     let coach = config.agent(Some("coach")).cloned().unwrap();
+    crate::agent_proactive::set_level(&config, "coach", crate::agent_proactive::Level::Basic).unwrap();
     let tool = offer_tool(&config, &coach, &["search"], &[]).unwrap();
     assert!(tool["inputSchema"]["properties"].get("uses").is_none(), "basic: no free form");
     assert!(offer_tool(&config, &coach, &[], &[]).is_none());
@@ -537,6 +540,7 @@ fn an_event_counts_only_for_a_smart_agent_and_only_reports_and_moments() {
     let config = config_in(dir.path());
     assert!(event_key("watch:c1") && event_key("trigger:t:run") && event_key("routine:r1:said:1") && event_key("plan:p:1"));
     assert!(!event_key("offer:o1:1") && !event_key("handback:offer-r"));
+    crate::agent_proactive::set_level(&config, "vie", crate::agent_proactive::Level::Basic).unwrap();
     noted(&config, "vie", "watch:c1");
     assert!(!load(&config).agents.contains_key("vie"), "basic: nothing kept");
     crate::agent_proactive::set_level(&config, "vie", crate::agent_proactive::Level::Smart).unwrap();

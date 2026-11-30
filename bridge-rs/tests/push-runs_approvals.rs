@@ -144,7 +144,8 @@ async fn watch_pushes_approval_when_nobody_follows() {
         (&payload["run_id"], &payload["request_id"], &payload["agent"]),
         (&json!("run_w"), &json!("req_1"), &json!("wellness"))
     );
-    assert_eq!(payload["choices"], json!(["once", "session", "deny"]));
+    // 1.2: never Hermes' « Oui, pour cette conversation » (runs.rs `offered_choices`)
+    assert_eq!(payload["choices"], json!(["once", "deny"]));
     assert_eq!(c.apns.requests.lock().unwrap()[0].header("apns-collapse-id").as_deref(), Some("req_1"));
 
     let pending = c.get("/v1/approvals").await.json()["items"].clone();

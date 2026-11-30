@@ -1,8 +1,8 @@
 """Asking another agent from any conversation (`message_agent` of the bridge's MCP, bridge-rs/src/agent_messages.rs).
 
-Real-day bench 2026-10-28: Quotidien, linked to Coach with `PUT /v1/agent-links` (200), never had `message_agent`:
-Hermes injects its own only in an agent's « Bot Chat ». The bridge's tool is offered once a link lets the agent write
-to another one, kept out of Hermes' tool search, checks the link, asks the target in the two agents' own conversation
+Real-day bench 2026-10-28: Quotidien, linked to Coach, never had `message_agent`: Hermes injects its own only in an
+agent's « Bot Chat ». The bridge's tool is offered while the agent may write to another one (1.2: the person's own
+agents by default, « Isoler » aside), kept out of Hermes' tool search, checks the link, asks the target in the two agents' own conversation
 (not its Bot Chat any more, 2026-10-29) signed like a peer's message and brings its answer back in the same call."""
 import hashlib
 import json
@@ -41,7 +41,9 @@ def ask(bridge, who, **arguments):
     return result["content"][0]["text"], not_done(result)
 
 
-def test_a_linked_agent_gets_message_agent_and_its_call_brings_the_answer(bridges, fakes):
+def test_the_persons_agents_get_message_agent_and_its_call_brings_the_answer(bridges, fakes):
+    """1.2 (« Isoler », rules.rs; before: a link ticked in « Qui peut écrire à qui »): the person's own agents write to
+    each other by default, so each has `message_agent` at once; an isolated agent writes to none and none to it."""
     bridge = bridges.new()
     bridge.config["agents"].pop("Wellness", None)
     hub = managed_install(bridge, fakes, agents=("quotidien", "coach", "budget"))
@@ -50,14 +52,8 @@ def test_a_linked_agent_gets_message_agent_and_its_call_brings_the_answer(bridge
     bridge.start()
     wait_registered(bridge, ["quotidien", "coach", "budget"])
     give_tokens(bridge, TOKENS)
-    assert "message_agent" not in names(bridge, "quotidien")       # it may write to nobody yet
-    refused, failed = ask(bridge, "quotidien", target="bip/coach", message="Combien d'heures ?")
-    assert failed and "hasn't let you write to Coach" in refused
-    links = [{"from": "quotidien", "to": "coach"}]
-    assert bridge.put("/v1/agent-links", headers=AUTH, json={"links": links}).status_code == 200
-    give_tokens(bridge, TOKENS)                                     # registered again (its list changed)
-    assert "message_agent" in names(bridge, "quotidien")
-    assert "message_agent" not in names(bridge, "coach") and "message_agent" not in names(bridge, "budget")
+    for name in ("quotidien", "coach", "budget"):
+        assert "message_agent" in names(bridge, name), name   # 1.2: no link to tick
     # its Hermes was given the new list (a new tools URL) and keeps the tool out of the tool search
     config = yaml.safe_load((profile(hub, "quotidien") / "config.yaml").read_text())
     assert "!mcp__bipagents__message_agent" in config["tools"]["tool_search"]["defer"]
@@ -87,9 +83,14 @@ def test_a_linked_agent_gets_message_agent_and_its_call_brings_the_answer(bridge
     assert not failed and len([b for a, b in fakes.hermes.created if a == "coach"]) == 1
     runs = [r for r in fakes.hermes.started.values() if r["agent"] == "coach"]
     assert runs[-1]["session_id"] == runs[-2]["session_id"]
-    # the other way round stays closed
+    # Coach isolated (« Isoler »): nobody writes to it any more, it writes to nobody
+    assert bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "coach", "on": True}).status_code == 200
+    give_tokens(bridge, TOKENS)                                     # registered again (its list changed)
+    refused, failed = ask(bridge, "quotidien", target="bip/coach", message="Salut")
+    assert failed, refused
     refused, failed = ask(bridge, "coach", target="bip/quotidien", message="Salut")
-    assert failed
+    assert failed, refused
+    assert wait_until(lambda: "message_agent" not in names(bridge, "coach"), timeout=10)
     # another household's agent: only where both people's rules allow it (here no household is linked)
     text, failed = ask(bridge, "quotidien", target="bip/coach__lea", message="Salut")
     assert failed and "hasn't let you write to Coach (lea)" in text, text

@@ -150,7 +150,7 @@ async fn hermes_cron_routine_does_not_leak_hidden_cron_session() {
     let dir = tempfile::tempdir().unwrap();
     let (config, quotidien, _) = setup(dir.path(), &url);
     bipbridge::rules::change(&config, |r| {
-        r.write = bipbridge::rules::Mode::All;
+        r.isolated.clear();
     })
     .unwrap();
     let app = TestApp::new(config.clone());

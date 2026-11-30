@@ -3,17 +3,16 @@
 //!
 //! - **a form sent to a site not allowed yet** (audit 1.2, Alex « Oui, 1re fois par site »): the agent's browser
 //!   refuses the first form it would send to a site (browser_mcp.rs `guard`), the agent calls `ask_to_send`
-//!   (form_send.rs) and the card asks « Envoyer sur ce site ? » with « Oui » (this time) and « Toujours autoriser »
-//!   (kept in « Sites autorisés »);
+//!   (form_send.rs) and the card asks « Envoyer sur ce site ? » with « Oui » (for ten minutes there) or « Non »; a
+//!   site for good is the person's own choice in « Sites autorisés »;
 //! - **an event deleted from the person's calendar** (audit 1.3, Alex: `calendar_delete` critical, as `mail_trash`):
-//!   the phone's calendar or a mailbox's (CalDAV, deleted at once there, no trash). A family agent's deletion asks the
-//!   calendar's OWNER instead (Alex 18/11, family_calendar.rs `owner_card`): `ask_owner`, a card under one of her own
-//!   agents that holds no call, waits a day at most and, on her « Oui », does its `Then` itself.
+//!   the phone's calendar or a mailbox's (CalDAV, deleted at once there, no trash).
 //!
 //! Each card is listed with the approvals (`GET /v1/approvals`, run id `bip-ok-<id>`, choices `once` / `deny`, its
-//! kind in `bip_ok.kind`, the plain sentence in `bip_summary`, what it is about in `bip_detail`, and when « Toujours »
-//! is offered its words in `bip_always`): the apps draw it as any approval, the « Toujours » button under it, and
-//! answer it with `POST /v1/approve` (`once`, `always`, `deny`). It is placed in the turn's conversation and pushed.
+//! kind in `bip_ok.kind`, the plain sentence in `bip_summary`, what it is about in `bip_detail`): the apps draw it as
+//! any approval and answer it with `POST /v1/approve` (`once`, `deny`; 1.2, Alex 29/11: no « Toujours » on a card any
+//! more, an older app's `always` or `session` is a plain « Oui »; the « Toujours » given before still apply,
+//! approval_level.rs). It is placed in the turn's conversation and pushed.
 //! No answer within `[browser] consent_seconds`: nothing done, the agent says it waits. A turn nobody follows (a
 //! routine…): the card is held as the night's other approvals (held_approvals.rs) and its « Oui » later lets that very
 //! call (its command and what it showed) through once.
@@ -23,10 +22,8 @@
 //!   by obsidian.rs before asking), or text already there changed (`notes_change`, critical).
 //!
 //! - **an event added or changed in the person's Google Calendar** (google_calendar.rs, Alex 20/11: never silently):
-//!   « Oui », « Toujours autoriser » or « Non » (Alex 23/11: in place of « Oui, pour cette conversation », gone): its
-//!   « Toujours » (`bip_always_kind` `calendar_write`, kept by app.rs `approve`) lets that agent's adds and changes in
-//!   the primary calendar through from then on (approval_level.rs); its deletions are `calendar_delete` cards, asked
-//!   each time.
+//!   « Oui » or « Non »; a « Toujours » given before 1.2 (`calendar_write`) still lets that agent's adds and changes
+//!   in the primary calendar through (approval_level.rs); its deletions are `calendar_delete` cards, asked each time.
 //!
 //! - **Outlook** (outlook.rs, Alex 23/11): an event added or changed in its calendar (`calendar_write:outlook`, as
 //!   Google Calendar's, its « Toujours » kept apart, and each account's apart: `calendar_write:outlook:<id>`), an event
@@ -93,31 +90,17 @@ pub struct Card {
     pub command: String,
     pub summary: String,
     pub detail: String,
-    /// The « Toujours » button's words, when it is offered (approval_level.rs `always_button`).
-    pub always: Option<String>,
-    /// What that « Toujours » is kept under when it is not the card's kind (`bip_always_kind`): another Outlook
-    /// account's calendar (`calendar_write:outlook:<id>`, outlook.rs `always_key`).
-    pub always_key: Option<String>,
 }
 
 /// The person's answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     Once,
-    Always,
     Deny,
     /// Nobody answered in time.
     NoAnswer,
     /// Nobody follows this turn: the card waits for the person (held_approvals.rs).
     Held,
-}
-
-/// What the bridge does itself on the person's « Oui » to a card that holds no call (`ask_owner`).
-#[derive(Debug, Clone, PartialEq)]
-pub enum Then {
-    /// The event `id` of the phone's calendar deleted, as `agent`'s request there (calendar.rs `call`: its rights
-    /// checked again then).
-    DeleteEvent { agent: String, id: String },
 }
 
 struct Ask {
@@ -128,9 +111,6 @@ struct Ask {
     at: f64,
     answer: Option<Answer>,
     notify: Arc<Notify>,
-    /// A card that holds no call (`ask_owner`): what its « Oui » does, and until when it waits.
-    then: Option<Then>,
-    until: f64,
 }
 
 static ASKS: LazyLock<Mutex<HashMap<String, Ask>>> = LazyLock::new(Default::default);
@@ -172,23 +152,18 @@ fn data_of(card: &Card) -> Dict {
 /// The cards waiting, in Hermes' approvals' shape (`GET /v1/approvals`), oldest first.
 pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
     let place = config.data_dir();
-    let now = py::time_time();
-    let mut table = asks();
-    table.retain(|_, a| a.until > now); // an owner's card nobody answered in time: gone, nothing done
+    let table = asks();
     let mut items: Vec<(f64, Dict)> = table
         .iter()
         .filter(|(_, a)| a.place == place && a.answer.is_none() && agent.is_none_or(|n| n == a.agent))
         .filter_map(|(id, a)| {
-            let mut item = json!({
+            let item = json!({
                 "agent": a.agent, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id,
                 "command": a.card.command, "description": a.card.summary, "bip_summary": a.card.summary,
                 "bip_detail": a.card.detail, "choices": ["once", "deny"], "created_at": a.at, "session_id": null,
                 "bip_ok": {"kind": a.card.kind},
             });
-            if let Some(always) = &a.card.always {
-                item["bip_always"] = json!(always);
-                item["bip_always_kind"] = json!(a.card.always_key.as_deref().unwrap_or(a.card.kind));
-            }
+            // (1.2, Alex 29/11: « Toujours autoriser » no longer offered on a card; those given before still apply)
             item.as_object().cloned().map(|d| (a.at, d))
         })
         .collect();
@@ -196,49 +171,32 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
     items.into_iter().map(|(_, d)| d).collect()
 }
 
-/// The answer a choice word means here (the card's choices are `once` and `deny`, « Toujours » comes as
-/// `bip_always`): `always` only where the card offers it; anything not a yes is a no (an older app's `session`: a
-/// plain « Oui »).
-fn answer_of(choice: &str, offers_always: bool) -> Answer {
+/// The answer a choice word means here (the card's choices are `once` and `deny`): a yes is « Oui » (an older app's
+/// `session` or `always` too), anything else a no.
+fn answer_of(choice: &str) -> Answer {
     let word = choice.trim().to_lowercase();
-    if word == "always" && offers_always {
-        Answer::Always
-    } else if crate::card_place::allowed(&word) {
+    if crate::card_place::allowed(&word) {
         Answer::Once
     } else {
         Answer::Deny
     }
 }
 
-/// A card answered (`POST /v1/approve`): the choice it was taken as and whether its `Then` was done, None when no
-/// such card waits.
+/// A card answered (`POST /v1/approve`): the choice it was taken as (and false: a card does nothing itself, its call
+/// does), None when no such card waits.
 pub fn answer(config: &Config, agent: &str, id: &str, choice: &str, via: &str) -> Option<(&'static str, bool)> {
-    let card = {
+    let (card, taken) = {
         let mut table = asks();
         let place = config.data_dir();
-        let now = py::time_time();
-        let ask = table
-            .get_mut(id)
-            .filter(|a| a.place == place && a.agent == agent && a.answer.is_none() && a.until > now)?;
-        let taken = answer_of(choice, ask.card.always.is_some());
+        let ask = table.get_mut(id).filter(|a| a.place == place && a.agent == agent && a.answer.is_none())?;
+        // never « Toujours » any more (1.2): an older app's `always` is a plain « Oui »
+        let taken = answer_of(choice);
         ask.answer = Some(taken);
         ask.notify.notify_waiters();
-        let found = (ask.card.clone(), taken, ask.then.clone());
-        if found.2.is_some() {
-            table.remove(id); // nobody waits on it: answered, gone
-        }
-        found
+        (ask.card.clone(), taken)
     };
-    let (card, taken, then) = card;
-    let word = match taken {
-        Answer::Always => "always",
-        Answer::Once => "once",
-        _ => "deny",
-    };
-    let done = match (&then, taken) {
-        (Some(then), Answer::Once | Answer::Always) => run(config, then),
-        _ => false,
-    };
+    let word = if taken == Answer::Once { "once" } else { "deny" };
+    let done = false;
     let fields = json!({
         "session_id": null, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id, "command": card.command,
         "description": card.summary, "topic": card.kind, "choice": word, "via": via,
@@ -250,39 +208,6 @@ pub fn answer(config: &Config, agent: &str, id: &str, choice: &str, via: &str) -
     }
     tracing::info!(agent, kind = card.kind, choice = word, done, "person's card answered");
     Some((word, done))
-}
-
-/// A `Then` done on the person's « Oui »: whether it was.
-fn run(config: &Config, then: &Then) -> bool {
-    match then {
-        Then::DeleteEvent { agent, id } => {
-            let mut arguments = Dict::new();
-            arguments.insert("id".into(), json!(id));
-            let result = crate::calendar::call(config, agent, "calendar_delete", &arguments, None,
-                                               &crate::caldav::Remote::default());
-            let failed = result.as_ref().map_or(true, |r| r.get("isError").is_some_and(py::truthy));
-            tracing::info!(agent = %agent, failed, "event deletion asked of the phone, with its owner's « Oui »");
-            !failed
-        }
-    }
-}
-
-/// A card for the person who owns what an agent's call would change (Alex 18/11: the family agent deletes an event
-/// only with the « Oui » of the person whose calendar it is, never of whoever asked): listed under `owner` (one of
-/// her own agents, so her phone shows it), holding no call: the call goes on at once, the card waits for her
-/// `held_approvals::KEEP_SECONDS` at most, its « Oui » does `then`, « Non » or no answer nothing. Its run id (the
-/// caller pushes it).
-pub fn ask_owner(config: &Config, owner: &str, card: Card, then: Then) -> String {
-    let id = py::uuid4_hex()[..12].to_string();
-    let now = py::time_time();
-    let mut table = asks();
-    table.retain(|_, a| a.until > now);
-    table.insert(
-        id.clone(),
-        Ask { place: config.data_dir(), agent: owner.to_string(), card, at: now, answer: None,
-              notify: Arc::new(Notify::new()), then: Some(then), until: now + crate::held_approvals::KEEP_SECONDS },
-    );
-    format!("{RUN_PREFIX}{id}")
 }
 
 /// Takes the card away when the call ends, whatever way.
@@ -321,7 +246,7 @@ pub async fn ask(state: &AppState, agent: &AgentConfig, card: Card) -> Answer {
     asks().insert(
         id.clone(),
         Ask { place: config.data_dir(), agent: agent.name.clone(), card, at: py::time_time(), answer: None,
-              notify: notify.clone(), then: None, until: f64::INFINITY },
+              notify: notify.clone() },
     );
     let _gone = CardGone(id.clone());
     let run = format!("{RUN_PREFIX}{id}");
@@ -386,29 +311,29 @@ pub fn pick<'a>(lang: &str, fr: &'a str, en: &'a str, de: &'a str, es: &'a str) 
 mod tests {
     use super::*;
 
+    /// 1.2 (Alex 29/11): never « Toujours » on a card, an older app's `always` or `session` is a plain « Oui ».
     #[test]
-    fn always_only_where_the_card_offers_it_and_anything_else_is_a_no() {
-        assert_eq!(answer_of("always", true), Answer::Always);
-        assert_eq!(answer_of("always", false), Answer::Once);
-        assert_eq!(answer_of("once", true), Answer::Once);
-        assert_eq!(answer_of("deny", true), Answer::Deny);
-        assert_eq!(answer_of("whatever", true), Answer::Deny);
+    fn a_yes_is_once_whatever_word_says_it_and_anything_else_is_a_no() {
+        assert_eq!(answer_of("always"), Answer::Once);
+        assert_eq!(answer_of("session"), Answer::Once);
+        assert_eq!(answer_of("once"), Answer::Once);
+        assert_eq!(answer_of("deny"), Answer::Deny);
+        assert_eq!(answer_of("whatever"), Answer::Deny);
         let item = |kind: &str| json!({"bip_ok": {"kind": kind}}).as_object().cloned().unwrap();
         assert_eq!(kind_of(&item("calendar_delete")), CALENDAR_DELETE);
         assert_eq!(kind_of(&item("x")), SITE_FORM);
     }
 
     #[test]
-    fn a_waiting_card_is_listed_with_its_always_and_answered_once() {
+    fn a_waiting_card_is_listed_and_answered_once() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::with_key("k");
         config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
         let card = Card { kind: SITE_FORM, tool: crate::form_send::TOOL, command: "ask_to_send shop.example".into(),
                           summary: "Envoyer sur ce site ? Vie veut envoyer un formulaire à shop.example".into(),
-                          detail: "message".into(), always: Some("Toujours autoriser".into()), always_key: None };
+                          detail: "message".into() };
         asks().insert("t1abc".into(), Ask { place: config.data_dir(), agent: "vie".into(), card, at: 1.0,
-                                            answer: None, notify: Arc::new(Notify::new()), then: None,
-                                            until: f64::INFINITY });
+                                            answer: None, notify: Arc::new(Notify::new()) });
         let mut elsewhere = Config::with_key("k");
         elsewhere.outbox.db_path = dir.path().join("other").join("bridge.db").to_string_lossy().into_owned();
         assert!(pending_items(&elsewhere, None).iter().all(|i| i["request_id"] != "t1abc"), "another bridge's");
@@ -417,32 +342,28 @@ mod tests {
         let item = items.iter().find(|i| i["request_id"] == "t1abc").unwrap();
         assert_eq!(item["run_id"], "bip-ok-t1abc");
         assert_eq!(item["choices"], json!(["once", "deny"]));
-        assert_eq!(item["bip_always"], "Toujours autoriser");
+        assert!(item.get("bip_always").is_none(), "1.2: never « Toujours » on a card");
         assert_eq!(crate::approval_level::classify_card(item), SITE_FORM);
         assert!(crate::approval_level::rule_of(SITE_FORM).critical);
         assert!(pending_items(&config, Some("coach")).iter().all(|i| i["request_id"] != "t1abc"));
         assert_eq!(answer(&config, "coach", "t1abc", "always", "test"), None, "another agent's card");
-        assert_eq!(answer(&config, "vie", "t1abc", "always", "test"), Some(("always", false)));
+        assert_eq!(answer(&config, "vie", "t1abc", "always", "test"), Some(("once", false)), "an older app's: a plain « Oui »");
         assert_eq!(answer(&config, "vie", "t1abc", "once", "test"), None, "answered once");
         asks().remove("t1abc");
     }
 
-    /// Google Calendar's adds and changes (Alex 23/11): no « Oui, pour cette conversation » any more, its
-    /// « Toujours autoriser » in its place (`bip_always`, kind `calendar_write`: app.rs `approve` keeps it for that
-    /// agent); a card without it (another calendar) offers none, and an older app's « session » is a plain « Oui ».
+    /// Google Calendar's adds and changes: no « Oui, pour cette conversation » (Alex 23/11), and since 1.2 no
+    /// « Toujours autoriser » either (Alex 29/11): an older app's « always » or « session » is a plain « Oui ».
     #[test]
-    fn a_calendar_card_offers_toujours_autoriser_never_for_this_conversation() {
+    fn a_calendar_card_offers_neither_toujours_nor_for_this_conversation() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::with_key("k");
         config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
-        let card = |always: Option<&str>| Card { kind: CALENDAR_WRITE, tool: "calendar_add", command: "calendar_add x".into(),
-                                                 summary: "Vie veut ajouter un événement".into(), detail: String::new(),
-                                                 always: always.map(str::to_string), always_key: None };
-        let label = crate::approval_level::always_button("fr", CALENDAR_WRITE);
-        for (id, always) in [("w1", label.as_deref()), ("w2", None), ("w3", label.as_deref())] {
-            asks().insert(id.into(), Ask { place: config.data_dir(), agent: "vie".into(), card: card(always), at: 1.0,
-                                           answer: None, notify: Arc::new(Notify::new()), then: None,
-                                           until: f64::INFINITY });
+        let card = || Card { kind: CALENDAR_WRITE, tool: "calendar_add", command: "calendar_add x".into(),
+                             summary: "Vie veut ajouter un événement".into(), detail: String::new() };
+        for id in ["w1", "w2", "w3"] {
+            asks().insert(id.into(), Ask { place: config.data_dir(), agent: "vie".into(), card: card(), at: 1.0,
+                                           answer: None, notify: Arc::new(Notify::new()) });
         }
         let items = pending_items(&config, Some("vie"));
         let of = |id: &str| items.iter().find(|i| i["request_id"] == id).unwrap().clone();
@@ -450,46 +371,17 @@ mod tests {
             assert_eq!(of(id)["choices"], json!(["once", "deny"]), "{id}");
             assert_eq!(crate::approval_level::classify_card(&of(id)), CALENDAR_WRITE);
         }
-        assert_eq!(of("w1")["bip_always"], "Toujours autoriser");
-        assert_eq!(of("w1")["bip_always_kind"], CALENDAR_WRITE);
-        assert!(crate::approval_level::offers_always(of("w1")["bip_always_kind"].as_str().unwrap()), "kept by app.rs");
-        // another calendar's card: none, and the bridge adds none to it (card_place.rs `bridge_cards`)
-        let other = crate::approval_level::with_always(&config, of("w2"));
-        assert!(other.get("bip_always").is_none() && other.get("bip_always_kind").is_none(), "{other:?}");
-        assert_eq!(answer(&config, "vie", "w1", "always", "test"), Some(("always", false)));
-        assert_eq!(answer(&config, "vie", "w2", "always", "test"), Some(("once", false)), "not offered: once");
+        // 1.2 (Alex 29/11): no « Toujours » on any card any more, the calendar's neither
+        for id in ["w1", "w2"] {
+            assert!(of(id).get("bip_always").is_none() && of(id).get("bip_always_kind").is_none(), "{id}");
+            let shown = crate::approval_level::with_always(&config, of(id));
+            assert!(shown.get("bip_always").is_none() && shown.get("bip_always_kind").is_none(), "{shown:?}");
+        }
+        assert_eq!(answer(&config, "vie", "w1", "always", "test"), Some(("once", false)), "an older app's: a plain « Oui »");
+        assert_eq!(answer(&config, "vie", "w2", "always", "test"), Some(("once", false)), "the same");
         assert_eq!(answer(&config, "vie", "w3", "session", "test"), Some(("once", false)), "an older app's word");
         for id in ["w1", "w2", "w3"] {
             asks().remove(id);
         }
-    }
-
-    /// Alex 18/11: an owner's card holds no call, waits for her alone, and only her « Oui » does what it says.
-    #[test]
-    fn an_owners_card_waits_for_her_and_only_her_yes_does_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = Config::with_key("k");
-        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
-        let card = |title: &str| Card { kind: CALENDAR_DELETE, tool: "calendar_delete", command: format!("x {title}"),
-                                        summary: format!("Famille veut supprimer « {title} » de ton agenda ?"),
-                                        detail: String::new(), always: None, always_key: None };
-        let then = Then::DeleteEvent { agent: "famille__alex".into(), id: "m1".into() };
-        let run = ask_owner(&config, "vie", card("Dentiste"), then.clone());
-        let id = run.strip_prefix(RUN_PREFIX).unwrap().to_string();
-        let items = pending_items(&config, None);
-        let item = items.iter().find(|i| i["run_id"] == json!(run)).unwrap();
-        assert_eq!((item["agent"].as_str(), item["bip_ok"]["kind"].as_str()), (Some("vie"), Some(CALENDAR_DELETE)));
-        assert!(item.get("bip_always").is_none());
-        assert!(crate::approval_level::rule_of(CALENDAR_DELETE).critical);
-        // only her agent's card answers it; « Non »: nothing done, gone
-        assert_eq!(answer(&config, "coach", &id, "once", "test"), None);
-        assert_eq!(answer(&config, "vie", &id, "deny", "test"), Some(("deny", false)));
-        assert!(pending_items(&config, None).iter().all(|i| i["run_id"] != json!(run)));
-        // past its time: gone, a late « Oui » does nothing
-        let late = ask_owner(&config, "vie", card("Garage"), then);
-        let late_id = late.strip_prefix(RUN_PREFIX).unwrap().to_string();
-        asks().get_mut(&late_id).unwrap().until = py::time_time() - 1.0;
-        assert!(pending_items(&config, None).iter().all(|i| i["run_id"] != json!(late)));
-        assert_eq!(answer(&config, "vie", &late_id, "once", "test"), None);
     }
 }

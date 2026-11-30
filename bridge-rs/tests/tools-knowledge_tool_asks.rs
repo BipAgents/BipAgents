@@ -27,6 +27,9 @@ fn app(dir: &std::path::Path, backend: &FakeBackend, on: bool, wait: f64) -> Tes
     paul["display_name"] = json!("Paul");
     data["agents"]["paul"] = paul;
     let config = bipbridge::config::parse_config(&data, None).expect("valid config");
+    // a tool the bridge turns on alone: the Carnet switched off before (the weather of before is the socle's now,
+    // always there: tool_access.rs)
+    bipbridge::notebook::set_enabled(&config, "wellness", false).unwrap();
     let mut tokens = IndexMap::new();
     tokens.insert("wellness".to_string(), agent_tools::digest(TOKEN));
     agent_tools::save_tokens(&config, &tokens).unwrap();
@@ -86,9 +89,10 @@ async fn the_tool_is_listed_only_where_the_place_offers_it_with_what_the_agent_l
     assert!(text.contains("isn't available"), "{text}");
     let on = app(dir.path(), &backend, true, 0.3);
     let ids = enum_of(&rpc(&on, "tools/list", json!({})).await).expect("listed");
-    for id in ["reminders", "calendar", "contacts", "health", "mail", "weather"] {
+    for id in ["reminders", "calendar", "contacts", "health", "mail", "notebook"] {
         assert!(ids.contains(&id.to_string()), "{id} in {ids:?}");
     }
+    assert!(!ids.iter().any(|i| i == "weather" || i == "cronjob"), "the socle is never asked for: {ids:?}");
     assert!(!ids.iter().any(|i| i == "apple_notes" || i == "custom"), "never askable: {ids:?}");
 }
 
@@ -139,7 +143,7 @@ async fn the_waiting_call_gets_the_answer_and_the_agent_goes_on_in_the_same_turn
     let backend = FakeBackend::start().await;
     let app = app(dir.path(), &backend, true, 20.0);
     let _turn = followed(&app, &backend).await;
-    let asking = ask(&app, "weather", "Pour savoir s'il pleut demain");
+    let asking = ask(&app, "notebook", "Pour savoir s'il pleut demain");
     let answering = async {
         for _ in 0..100 {
             if let Some(card) = cards(&app).await.first() {
@@ -152,8 +156,8 @@ async fn the_waiting_call_gets_the_answer_and_the_agent_goes_on_in_the_same_turn
     };
     let (text, status) = tokio::join!(asking, answering);
     assert_eq!(status, 200);
-    assert!(text.contains("is on for you now") && (text.contains("Météo") || text.contains("Weather")), "{text}");
-    assert!(bipbridge::weather::enabled(&app.app.state.config(), "wellness"));
+    assert!(text.contains("is on for you now") && (text.contains("Carnet") || text.contains("Notebook")), "{text}");
+    assert!(bipbridge::notebook::enabled(&app.app.state.config(), "wellness"));
 }
 
 #[tokio::test]
@@ -163,7 +167,7 @@ async fn non_holds_for_the_conversation_and_one_card_waits_at_a_time() {
     let app = app(dir.path(), &backend, true, 0.3);
     let _turn = followed(&app, &backend).await;
     ask(&app, "contacts", "Pour trouver le numéro de Marc").await;
-    let other = ask(&app, "weather", "Pour la pluie").await;
+    let other = ask(&app, "notebook", "Pour la pluie").await;
     assert!(other.contains("already waits"), "{other}");
     let id = cards(&app).await[0]["request_id"].as_str().unwrap().to_string();
     let refused = answer(&app, &id, json!({"allow": false})).await;
@@ -181,11 +185,11 @@ async fn an_older_app_turns_on_what_the_bridge_can_alone_and_is_told_where_to_go
     let _turn = followed(&app, &backend).await;
     let (k, v) = auth();
     // a server tool: on from the generic card's « Oui, vas-y »
-    ask(&app, "weather", "Pour la pluie").await;
+    ask(&app, "notebook", "Pour la pluie").await;
     let run = cards(&app).await[0]["run_id"].as_str().unwrap().to_string();
     let ok = app.send_json("POST", "/v1/approve", &[(k, v.as_str())], &json!({"agent": "wellness", "run_id": run, "choice": "once"})).await;
     assert_eq!(ok.status, 200, "{}", ok.text());
-    assert!(bipbridge::weather::enabled(&app.app.state.config(), "wellness"));
+    assert!(bipbridge::notebook::enabled(&app.app.state.config(), "wellness"));
     // the phone's calendar no phone shares yet: plain words, the card stays
     ask(&app, "calendar", "Pour ton rendez-vous").await;
     let run = cards(&app).await[0]["run_id"].as_str().unwrap().to_string();
@@ -206,7 +210,7 @@ async fn after_arreter_a_late_oui_turns_the_tool_on_but_never_starts_the_agent_a
     let backend = FakeBackend::start().await;
     let app = app(dir.path(), &backend, true, 0.3);
     let _turn = followed(&app, &backend).await;
-    ask(&app, "weather", "Pour la pluie").await;
+    ask(&app, "notebook", "Pour la pluie").await;
     let card = cards(&app).await[0].clone();
     let id = card["request_id"].as_str().unwrap().to_string();
     let run_id = card["run_id"].as_str().unwrap().to_string();
@@ -216,7 +220,7 @@ async fn after_arreter_a_late_oui_turns_the_tool_on_but_never_starts_the_agent_a
     assert_eq!(cards(&app).await.len(), 1, "still answerable");
     let done = answer(&app, &id, json!({"allow": true})).await;
     assert_eq!(done.status, 200, "{}", done.text());
-    assert!(bipbridge::weather::enabled(&config, "wellness"), "« Oui » still turns it on");
+    assert!(bipbridge::notebook::enabled(&config, "wellness"), "« Oui » still turns it on");
     let place = bipbridge::card_place::of(&config, &run_id).expect("placed where it was asked");
     assert!(place.taken, "kept for no turn: nothing resumes the agent after a stop");
 }

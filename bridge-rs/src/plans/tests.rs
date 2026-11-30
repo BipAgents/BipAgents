@@ -354,9 +354,6 @@ fn no_plan_for_an_agent_others_use_or_turned_off() {
     set_level(&config, "vie", Level::Off).unwrap();
     set_level(&config, "budget", Level::Smart).unwrap();
     assert!(!proposes(&config, "vie") && proposes(&config, "budget") && proposes(&config, "coach"));
-    // its routines off: no plan either (its moments are routines)
-    crate::routines::set_enabled(&config, "coach", false);
-    assert!(proposes(&config, "coach") && !offered(&config, "coach"));
     // an agent other people talk to (a project agent): never
     let projects = PathBuf::from(config.data_dir()).join("project-agents.json");
     std::fs::write(&projects, json!({"projects": {"budget": {"name": "Lisbonne", "ends": 1.0e10, "archived": null}}}).to_string())

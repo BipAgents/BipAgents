@@ -746,14 +746,11 @@ pub async fn write_call(state: &AppState, agent: &AgentConfig, name: &str, argum
         command: planned.command(),
         summary,
         detail,
-        always: if may_always { crate::approval_level::always_button(&lang, &key) } else { None },
-        // another account's « Toujours »: under its own key (outlook.rs `always_key`)
-        always_key: (may_always && key != outlook::ALWAYS_KEY).then(|| key.clone()),
     };
     use crate::person_ok::Answer;
     let refused = |a: &'static str, b: &'static str| if delete { a } else { b };
     match crate::person_ok::ask(state, agent, card).await {
-        Answer::Once | Answer::Always => {
+        Answer::Once => {
             // the account, the agenda and the agent still there (review C4): else nothing written
             let now = state.config();
             if let Err(why) = outlook::still_allowed(&now, &agent.name, "calendar", account, address.as_deref()) {

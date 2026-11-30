@@ -232,7 +232,7 @@ def test_an_agent_another_household_writes_to_stays_in_the_hub_and_the_hub_stays
     bridge.state_dir.mkdir(parents=True, exist_ok=True)
     # a relative's agents may write to Cuisine, both sides agreeing (« Entre tes agents », rules.rs)
     (bridge.state_dir / "households.json").write_text(json.dumps({"households": {"lea": {"name": "Léa"}}}))
-    (bridge.state_dir / "agent-rules.json").write_text(json.dumps({"households": {"lea": {
+    (bridge.state_dir / "agent-rules.json").write_text(json.dumps({"version": 2, "households": {"lea": {
         "in": {"mode": "only", "agents": ["cuisine"]}, "theirs": {"in": {"mode": "all"}}}}}))
     bridge.start()
     wait_registered(bridge, ["coach", "cuisine"])

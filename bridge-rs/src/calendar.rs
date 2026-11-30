@@ -15,10 +15,8 @@
 //! The calendars of the agent's mailboxes, read by CalDAV (caldav.rs), come in the same tools: listed with their
 //! source, and written there directly when `calendar_add` names one of them.
 //! The tools are listed only for the agents allowed (as `health`): the tools' entry of an agent changes when it is
-//! allowed or not, so its Hermes fetches the list again.
-//! The family agents the person is in (`<agent>__<household>`, living on their creator's place) may be allowed too,
-//! with the same rights: their creator's bridge asks this one at each use, and gets only what these tools would show
-//! them (family_calendar.rs).
+//! allowed or not, so its Hermes fetches the list again. Never the family's agent, here or another household's (1.2,
+//! Alex 28/11: it has only the socle).
 //!
 //! App routes (the bridge key):
 //!
@@ -321,16 +319,41 @@ pub fn copied(config: &Config) -> bool {
 }
 
 /// `names` allowed too (a « Oui » on a tool card, tool_asks.rs), the agents allowed before kept.
+/// Defense in depth (F3): refuses unknown agents, agents facing others, and agents restricted by an outside model.
 pub fn allow(config: &Config, names: &[String]) -> std::io::Result<()> {
+    let mut verified: Vec<String> = Vec::new();
+    for name in names {
+        let Some(agent) = config.agent(Some(name)) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unknown agent: {name}")));
+        };
+        if crate::family_agent::is_family(config, &agent.name)
+            || crate::project_agent::is_project(config, &agent.name)
+            || crate::tool_access::faces_others(config, &agent.name)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "never an agent other people talk to",
+            ));
+        }
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                crate::agent_shared_memory::outside_refusal_message(config, &agent.name),
+            ));
+        }
+        if !verified.contains(&agent.name) {
+            verified.push(agent.name.clone());
+        }
+    }
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut data = read(config);
     let mut agents: Vec<String> = match data.get("agents") {
         Some(Value::Array(v)) => v.iter().filter_map(|n| n.as_str().map(str::to_string)).collect(),
         _ => Vec::new(),
     };
-    for name in names {
-        if !agents.contains(name) {
-            agents.push(name.clone());
+    for name in verified {
+        if !agents.contains(&name) {
+            agents.push(name);
         }
     }
     set_agents_in(&mut data, &agents);
@@ -356,13 +379,13 @@ pub fn writes(config: &Config, agent: &str) -> bool {
         && crate::phone_rights::allows(&data, agent, crate::phone_rights::WRITE)
 }
 
-/// An agent the person may offer the calendar to: one of this place's (its name), or a family agent she is in
-/// (`<agent>__<household>`, family_calendar.rs).
+/// An agent of this place the calendar may be given to: never the family's agent or any agent other people talk to
+/// (1.2, Alex 28/11: the family's agent has only the socle; project/shared/household-facing agents never get tools).
 fn chosen(config: &Config, given: &str) -> Option<String> {
-    match config.agent(Some(given)) {
-        Some(agent) => Some(agent.name.clone()),
-        None => crate::family_calendar::is_member_agent(config, given).then(|| given.to_string()),
-    }
+    config
+        .agent(Some(given))
+        .filter(|a| !crate::tool_access::faces_others(config, &a.name))
+        .map(|a| a.name.clone())
 }
 
 /// « 12 min », « 3 h », « 2 days ».
@@ -529,8 +552,8 @@ pub fn new_event(arguments: &Dict) -> Result<Value, String> {
 
 /// One of the calendar tools, for `agent`: the phone's copy (when the person shared it with the agent) and its
 /// mailboxes' calendars (`remote`, read by caldav.rs). The phone's requests go to its queue. Err: a file that cannot
-/// be written. A deletion comes here only once its card was answered « Oui » (agent_tools.rs `delete_card`,
-/// family_calendar.rs `owner_card`); when the card found nothing to ask about, `call_unasked`.
+/// be written. A deletion comes here only once its card was answered « Oui » (agent_tools.rs `delete_card`); when the
+/// card found nothing to ask about, `call_unasked`.
 pub fn call(
     config: &Config,
     agent: &str,
@@ -1099,6 +1122,7 @@ async fn status(State(state): State<AppState>) -> ApiResult<Response> {
         "agents": data.get("agents").cloned().unwrap_or(json!([])), "at": get("at"), "checked": get("checked"),
         "from": get("from"), "to": get("to"),
         "rights": crate::phone_rights::listed(&data, &crate::phone_rights::CALENDAR),
+        "rights_all": crate::phone_rights::all_view(&data),
         "calendars": list_of(&data, "calendars").len(), "events": list_of(&data, "events").len(),
         "pending": list_of(&data, "queue").iter().filter(|op| pending(op)).count(),
     })))
@@ -1149,10 +1173,28 @@ pub fn forget(config: &Config, agent: &str) {
     }
 }
 
+/// The agents allowed now, under the file's lock (tool_access.rs: « pour tous », « Limiter »). The tools follow at
+/// the caller's.
+/// « Peut modifier » for every agent (phone_rights.rs `set_all`): the agents whose right to change changed.
+pub(crate) fn set_write_all(config: &Config, on: bool) -> std::io::Result<Vec<String>> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = read(config);
+    let changed = crate::phone_rights::set_all(&mut data, on);
+    write(config, &data)?;
+    Ok(changed)
+}
+
+pub(crate) fn set_agents_locked(config: &Config, names: &[String]) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = read(config);
+    set_agents_in(&mut data, names);
+    write(config, &data)
+}
+
 /// The agents allowed now. Shared with no agent any more, the copy goes too, as the address book's (contacts.rs): the
 /// events with their places and notes are not kept once nobody may read them (legal review of 2026-11-01, C4); the
 /// agents' requests stay their 14 days. The phone stops sending it.
-fn set_agents_in(data: &mut Dict, names: &[String]) {
+pub(crate) fn set_agents_in(data: &mut Dict, names: &[String]) {
     data.insert("agents".into(), json!(names));
     if names.is_empty() {
         for key in ["calendars", "events", "from", "to", "at"] {
@@ -1166,13 +1208,20 @@ async fn set_agents(State(state): State<AppState>, Json(body): Json<Agents>) -> 
     let config = state.config();
     let mut names: Vec<String> = Vec::new();
     for a in &body.agents {
-        match chosen(&config, a) {
-            Some(name) => {
-                if !names.contains(&name) {
-                    names.push(name)
-                }
-            }
-            None => return Err(HttpError::new(400, "unknown agent")),
+        let Some(agent) = config.agent(Some(a)) else {
+            return Err(HttpError::new(400, "unknown agent"));
+        };
+        if crate::family_agent::is_family(&config, &agent.name) {
+            return Err(HttpError::new(400, "the family's agent has only the socle"));
+        }
+        if crate::tool_access::faces_others(&config, &agent.name) {
+            return Err(HttpError::new(400, "never an agent other people talk to"));
+        }
+        if crate::agent_shared_memory::private_tool_outside_blocked(&config, agent).is_some() {
+            return Err(crate::agent_shared_memory::outside_refusal_http(&config, &agent.name));
+        }
+        if !names.contains(&agent.name) {
+            names.push(agent.name.clone());
         }
     }
     let config_c = config.clone();
@@ -1184,15 +1233,6 @@ async fn set_agents(State(state): State<AppState>, Json(body): Json<Agents>) -> 
             _ => Vec::<String>::new(),
         };
         set_agents_in(&mut data, &names);
-        // a family agent picked for the first time reads only: changing her events is a choice of its own (others in
-        // the family may ask it), given in her picker (family_calendar.rs)
-        let family = |n: &String| n.contains(crate::households::SEPARATOR) || crate::family_agent::is_family(&config_c, n);
-        for name in names.iter().filter(|n| family(n) && !before.contains(n)) {
-            if data.get("rights").and_then(|r| r.get(name)).is_none() {
-                let only_read: std::collections::BTreeMap<String, bool> = [(phone_rights::WRITE.to_string(), false)].into();
-                phone_rights::set(&mut data, name, &phone_rights::CALENDAR, &only_read);
-            }
-        }
         write(&config_c, &data)?;
         Ok((before, names))
     })
@@ -1201,8 +1241,6 @@ async fn set_agents(State(state): State<AppState>, Json(body): Json<Agents>) -> 
     let run = crate::agents_admin::default_run();
     let changed: Vec<String> =
         agents.iter().filter(|a| !before.contains(a)).chain(before.iter().filter(|a| !agents.contains(a))).cloned().collect();
-    // a family agent's creator told at once what this person allows it now (family_calendar.rs)
-    crate::family_calendar::tell_owners(&state, &changed);
     for name in &changed {
         if let Some(agent) = config.agent(Some(name)) {
             if let Err(exc) = crate::agent_tools::register(&config, agent, &run).await {
@@ -1234,14 +1272,10 @@ async fn set_rights(State(state): State<AppState>, Json(body): Json<Rights>) -> 
         Ok(rights)
     })
     .await?;
-    match &agent {
-        Some(agent) => {
-            if let Err(exc) = crate::agent_tools::register(&config, agent, &crate::agents_admin::default_run()).await {
-                tracing::warn!(agent = %agent.name, error = %exc, "agent tools not registered");
-            }
+    if let Some(agent) = &agent {
+        if let Err(exc) = crate::agent_tools::register(&config, agent, &crate::agents_admin::default_run()).await {
+            tracing::warn!(agent = %agent.name, error = %exc, "agent tools not registered");
         }
-        // a family agent: its creator's bridge told (family_calendar.rs)
-        None => crate::family_calendar::tell_owners(&state, std::slice::from_ref(&name)),
     }
     Ok(web::ok(json!({"agent": name, "rights": rights})))
 }

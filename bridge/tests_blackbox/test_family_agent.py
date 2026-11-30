@@ -59,6 +59,13 @@ def test_every_member_gets_the_familys_agent(bridges, fakes):
     assert not names & {"mail_search", "propose_task", "notebook_read", "upcoming_dates", "list_pages", "read_page"}
     closed = call(a, "mail_search", {"query": "x"}, token=TOKEN)
     assert not_done(closed) and "family's agent" in closed["content"][0]["text"]
+    # 1.2 (Alex 28/11: only the socle): no calendar either, not even one a member's list still names for it from
+    # before (family_calendar.rs is gone): closed, never read, never an event deleted
+    (a.state_dir / "calendar.json").write_text(json.dumps({"agents": ["famille"], "calendars": [], "events": []}))
+    assert not {"calendar_list", "calendar_delete"} & {t["name"] for t in rpc(a, "tools/list", token=TOKEN).json()["result"]["tools"]}
+    for tool, arguments in (("calendar_list", {}), ("calendar_delete", {"id": "e1"})):
+        closed = call(a, tool, arguments, token=TOKEN)
+        assert not_done(closed) and "family's agent" in closed["content"][0]["text"], (tool, closed)
     read = call(a, "family_notebook_read", {}, token=TOKEN)
     assert read["isError"] is False and "Lait" in read["content"][0]["text"]
     wrote = call(a, "family_notebook_write", {"op": "item_add", "list": lid, "text": "Pain"}, token=TOKEN)

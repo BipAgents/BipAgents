@@ -778,6 +778,17 @@ fn agents_of(config: &Config, given: &[String], svc: &Service, ours: &[String]) 
         if out.iter().any(|a| a.name == agent.name) {
             continue;
         }
+        if crate::family_agent::is_family(config, &agent.name) {
+            return Err(HttpError::new(400, "the family's agent has only the socle"));
+        }
+        if crate::project_agent::is_project(config, &agent.name)
+            || crate::tool_access::faces_others(config, &agent.name)
+        {
+            return Err(HttpError::new(400, "never an agent other people talk to"));
+        }
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, &agent).is_some() {
+            return Err(crate::agent_shared_memory::outside_refusal_http(config, &agent.name));
+        }
         if let Some(why) = crate::vault::holder(config, &agent) {
             cannot.insert(agent.name.clone(), why);
         }
@@ -914,13 +925,25 @@ pub async fn finish(
     let store = store_of(config);
     let mut stored = store.read().map_err(|e| err(fail(500, "store_failed", e.to_string())))?;
     let previous = stored.connections.get(&flow.service).map(|c| c.agents.clone()).unwrap_or_default();
+    let active_agents: Vec<String> = flow
+        .agents
+        .into_iter()
+        .filter(|name| {
+            config.agent(Some(name)).is_some_and(|agent| {
+                !crate::family_agent::is_family(config, &agent.name)
+                    && !crate::project_agent::is_project(config, &agent.name)
+                    && !crate::tool_access::faces_others(config, &agent.name)
+                    && crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_none()
+            })
+        })
+        .collect();
     let conn = Connection {
         service: flow.service.clone(),
         client: flow.client.clone(),
         server: flow.server.clone(),
         tokens,
         account,
-        agents: flow.agents.clone(),
+        agents: active_agents,
         connected_at: py::time_time(),
         refreshed_at: None,
         state: "connected".into(),
@@ -1161,20 +1184,23 @@ async fn set_agents(
     if id == crate::link_wallet::SERVICE {
         return Ok(web::ok(crate::link_wallet::set_agents(&state.config(), &body.agents, &default_run()).await?));
     }
-    let svc = service_or_404(&id)?;
-    let config = state.config();
-    let run = default_run();
+    Ok(web::ok(set_agents_of(&state.config(), &id, &body.agents, &default_run()).await?))
+}
+
+/// The agents that use service `id` now (the whole list): wired in their profiles, the others unwired. Its view.
+pub async fn set_agents_of(config: &Config, id: &str, wanted: &[String], run: &Run) -> ApiResult<Value> {
+    let svc = service_or_404(id)?;
     let _guard = LOCK.lock().await;
-    let store = store_of(&config);
+    let store = store_of(config);
     let mut stored = store.read()?;
     let Some(conn) = stored.connections.get(&svc.id).cloned() else {
         return Err(HttpError::new(404, "not connected"));
     };
-    let agents = agents_of(&config, &body.agents, svc, &conn.agents)?;
+    let agents = agents_of(config, wanted, svc, &conn.agents)?;
     let names: Vec<String> = agents.iter().map(|a| a.name.clone()).collect();
     for name in conn.agents.iter().filter(|a| !names.contains(a)) {
         if let Some(agent) = config.agent(Some(name)) {
-            unwire(&config, agent, &svc.id, &run).await.map_err(|e| not_wired(&config, e))?;
+            unwire(config, agent, &svc.id, run).await.map_err(|e| not_wired(config, e))?;
         }
     }
     let mut conn = conn;
@@ -1183,10 +1209,10 @@ async fn set_agents(
     store.write(&stored)?;
     if conn.state == "connected" {
         for agent in &agents {
-            wire(&config, agent, &conn, &run).await.map_err(|e| not_wired(&config, e))?;
+            wire(config, agent, &conn, run).await.map_err(|e| not_wired(config, e))?;
         }
     }
-    Ok(web::ok(view(svc, Some(&conn))))
+    Ok(view(svc, Some(&conn)))
 }
 
 /// The agent's settings could not take the service: why, on a self-installed computer; a plain sentence on the offer

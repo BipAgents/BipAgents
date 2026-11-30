@@ -1527,6 +1527,19 @@ async fn add(
     if !unknown.is_empty() {
         return Err(HttpError::new(400, format!("unknown agents: {}", unknown.join(", "))));
     }
+    for a in &body.agents {
+        if let Some(agent) = config.agent(Some(a)) {
+            if crate::family_agent::is_family(&config, &agent.name) {
+                return Err(HttpError::new(400, "the family's agent has only the socle"));
+            }
+            if crate::tool_access::faces_others(&config, &agent.name) {
+                return Err(HttpError::new(400, "never an agent other people talk to"));
+            }
+            if crate::agent_shared_memory::private_tool_outside_blocked(&config, agent).is_some() {
+                return Err(crate::agent_shared_memory::outside_refusal_http(&config, &agent.name));
+            }
+        }
+    }
     let preset_str = |k: &str| py::py_str(preset.get(k).unwrap_or(&json!("")));
     let host =
         tk::strip(&body.host.clone().filter(|h| !h.is_empty()).unwrap_or_else(|| preset_str("host"))).to_string();
@@ -1591,9 +1604,24 @@ async fn register_agents(config: &Config, mut names: Vec<String>) {
     }
 }
 
+/// Account `id`'s agents now, under the store's lock (tool_access.rs: « pour tous », « Limiter »); their replies-due
+/// watch follows. Their tools follow at the caller's.
+pub(crate) async fn set_account_agents(config: &Config, id: &str, names: &[String]) -> anyhow::Result<()> {
+    let store = Arc::new(of(config));
+    let _guard = LOCK.lock().await;
+    let reader = store.clone();
+    let mut found = tokio::task::spawn_blocking(move || reader.read()).await??;
+    let Some(account) = found.iter_mut().find(|a| field(a, "id") == id) else { anyhow::bail!("no such mailbox") };
+    account.insert("agents".into(), json!(names));
+    tokio::task::spawn_blocking(move || store.write(&found)).await??;
+    let c = config.clone();
+    let _ = tokio::task::spawn_blocking(move || crate::plans::sources::mailboxes_gone(&c)).await;
+    Ok(())
+}
+
 /// Each of these agents' profile brought up to date (profile_files.rs `reconcile`): its mail tools in view when it has
 /// a mailbox, behind the search when it has none (tool_diet.rs `MAIL_DIRECT`). Its tool list itself doesn't change.
-async fn reconcile_agents(config: &Config, mut names: Vec<String>) {
+pub(crate) async fn reconcile_agents(config: &Config, mut names: Vec<String>) {
     names.sort();
     names.dedup();
     let agents: Vec<_> = names.iter().filter_map(|name| config.agent(Some(name)).cloned()).collect();
@@ -1636,10 +1664,24 @@ async fn change(
     };
     let (agents_before, calendar_before) = (agents_of(&found[index]), found[index].contains_key("calendar"));
     if let Some(agents) = &body.agents {
-        if agents.iter().any(|a| config.agent(Some(a)).is_none()) {
-            return Err(HttpError::new(400, "unknown agent"));
+        let mut names: Vec<String> = Vec::new();
+        for a in agents {
+            let Some(agent) = config.agent(Some(a)) else {
+                return Err(HttpError::new(400, "unknown agent"));
+            };
+            if crate::family_agent::is_family(&config, &agent.name) {
+                return Err(HttpError::new(400, "the family's agent has only the socle"));
+            }
+            if crate::tool_access::faces_others(&config, &agent.name) {
+                return Err(HttpError::new(400, "never an agent other people talk to"));
+            }
+            if crate::agent_shared_memory::private_tool_outside_blocked(&config, agent).is_some() {
+                return Err(crate::agent_shared_memory::outside_refusal_http(&config, &agent.name));
+            }
+            if !names.contains(&agent.name) {
+                names.push(agent.name.clone());
+            }
         }
-        let names: Vec<String> = agents.iter().filter_map(|a| config.agent(Some(a)).map(|c| c.name.clone())).collect();
         found[index].insert("agents".into(), json!(names));
     }
     if let Some(label) = &body.label {

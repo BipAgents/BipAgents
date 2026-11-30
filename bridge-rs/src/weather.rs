@@ -1,7 +1,6 @@
 //! The `weather` tool (decided 2026-10-22): the forecast for a place — the conditions now, the next 24 hours hour by
 //! hour, the next days, and heads-ups (heavy rain, heat, thunder, strong wind, snow) — for « do I need an umbrella this
-//! morning? » in a reply or a routine. Switched per agent (« Météo » in the app, on at creation for the everyday and
-//! home agents): `PATCH /v1/agents/{id}/settings {"weather": bool}` (agents_admin.rs).
+//! morning? » in a reply or a routine. Every agent has it (« le socle » of 1.2, tool_access.rs): no switch.
 //!
 //! Providers, both free and without a key, both reached from this place's server with nothing but the place:
 //!
@@ -32,7 +31,7 @@ use serde_json::{json, Value};
 
 use crate::config::Config;
 use crate::tools_knowledge::{self as tk, tool_text};
-use crate::{py, Dict};
+use crate::Dict;
 
 pub const TOOL_NAME: &str = "weather";
 /// The days the tool gives at most (MET's forecast goes about 9 days ahead).
@@ -67,58 +66,27 @@ pub fn http() -> &'static reqwest::Client {
     &HTTP
 }
 
-// --- the switch ---------------------------------------------------------------------------------------------------
+// --- always there (1.2) ---------------------------------------------------------------------------------------
 
-static LOCK: Mutex<()> = Mutex::new(());
-
-fn root(config: &Config) -> PathBuf {
-    PathBuf::from(config.data_dir()).join("weather")
-}
-
-/// The agents with « Météo » on.
-pub fn agents(config: &Config) -> Vec<String> {
-    let text = tk::read_text(&root(config).join("agents.json")).unwrap_or_default();
-    match serde_json::from_str::<Value>(&text).ok().as_ref().and_then(|v| v.get("agents")) {
-        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(str::to_string).collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Whether `agent` has the `weather` tool.
+/// Whether `agent` has the `weather` tool: always, for every agent of the place (« le socle », Alex 28/11:
+/// tool_access.rs). The switch of before (`weather/agents.json`) is gone: `forget_switches` drops its file once.
 pub fn enabled(config: &Config, agent: &str) -> bool {
-    agents(config).iter().any(|a| a == agent)
+    config.agent(Some(agent)).is_some()
 }
 
-/// The switch of `agent`. Returns whether it changed.
-pub fn set_enabled(config: &Config, agent: &str, on: bool) -> std::io::Result<bool> {
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut names = agents(config);
-    let before = names.clone();
-    names.retain(|a| a != agent);
-    if on {
-        names.push(agent.to_string());
+/// The 1.1 switch's file, dropped (tool_access.rs `at_start`). Whether there was one.
+pub fn forget_switches(config: &Config) -> bool {
+    let folder = PathBuf::from(config.data_dir()).join("weather");
+    let file = folder.join("agents.json");
+    let had = file.exists();
+    if had {
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&folder); // only when empty
     }
-    if names == before {
-        return Ok(false);
-    }
-    let path = root(config).join("agents.json");
-    std::fs::create_dir_all(root(config))?;
-    let temporary = path.with_extension("tmp");
-    py::write_with_mode(&temporary.to_string_lossy(), py::dumps(&json!({"agents": names})).as_bytes(), 0o600)?;
-    std::fs::rename(&temporary, &path)?;
-    Ok(true)
+    had
 }
 
-/// A deleted agent: off.
-pub fn forget(config: &Config, agent: &str) {
-    if enabled(config, agent) {
-        if let Err(err) = set_enabled(config, agent, false) {
-            tracing::warn!(agent = %agent, error = %err, "weather switch not removed");
-        }
-    }
-}
-
-/// The tool's definition (listed only for an agent whose switch is on).
+/// The tool's definition (every agent).
 pub fn weather_tool() -> Value {
     json!({
         "name": TOOL_NAME,

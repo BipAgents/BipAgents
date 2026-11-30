@@ -2778,10 +2778,10 @@ mod tests {
             ("family", "family-agent.json", r#"{"agent": "fete"}"#, true),
             ("shared", "agent-shares.json", r#"{"shared": {"fete": ["lea"]}}"#, true),
             ("written to", "agent-rules.json",
-             r#"{"households": {"lea": {"in": {"mode": "only", "agents": ["fete"]}, "theirs": {"in": {"mode": "all"}}}}}"#,
+             r#"{"version": 2, "households": {"lea": {"in": {"mode": "only", "agents": ["fete"]}, "theirs": {"in": {"mode": "all"}}}}}"#,
              crate::rules::RECEIVERS_FACE_OTHERS),
             ("writing", "agent-rules.json",
-             r#"{"households": {"lea": {"out": {"mode": "all"}, "theirs": {"out": {"mode": "all"}}}}}"#, false),
+             r#"{"version": 2, "households": {"lea": {"out": {"mode": "all"}, "theirs": {"out": {"mode": "all"}}}}}"#, false),
         ];
         for (which, file, text, facing) in cases {
             let dir = tempfile::tempdir().unwrap();
@@ -2811,7 +2811,7 @@ mod tests {
                        r#"{"households": {"lea": {"name": "Léa"}, "marc": {"name": "Marc"}, "anon": {}}}"#).unwrap();
         std::fs::write(data.join("agent-shares.json"), r#"{"shared": {"coach": ["lea", "gone"]}}"#).unwrap();
         // Marc's agents and the unnamed household's write to Cuisine, both sides agreeing (rules.rs)
-        std::fs::write(data.join("agent-rules.json"), r#"{"write": "some", "pairs": [["coach", "notes"]], "households": {
+        std::fs::write(data.join("agent-rules.json"), r#"{"version": 2, "households": {
             "marc": {"in": {"mode": "only", "agents": ["cuisine"]}, "theirs": {"in": {"mode": "all"}}},
             "anon": {"in": {"mode": "only", "agents": ["cuisine"]}, "theirs": {"in": {"mode": "all"}}}}}"#).unwrap();
         assert!(others_facing(&config, "coach"));

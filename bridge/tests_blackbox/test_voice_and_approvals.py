@@ -41,7 +41,7 @@ def test_watch_pushes_approval_when_nobody_follows(bridge, fakes):
                                "thread-id": "wellness", "mutable-content": 1, "category": "APPROVAL", "sound": "default",
                                "badge": 1},
                        "v": 2, "t": "approval", "agent": "wellness", "r": "req_1", "run_id": "run_w",
-                       "request_id": "req_1", "choices": ["once", "session", "deny"]}
+                       "request_id": "req_1", "choices": ["once", "deny"]}   # 1.2: never « session »
     first = apns.pushes()[0]
     assert first.header("apns-collapse-id") == "req_1" and first.header("apns-push-type") == "alert"
     assert first.header("apns-priority") == "10" and first.header("apns-topic") == "io.github.bipagents"
@@ -54,7 +54,7 @@ def test_watch_pushes_approval_when_nobody_follows(bridge, fakes):
                                "session_id", "bip_summary", "bip_detail"}
     assert pending[0]["bip_summary"] == "Wellness wants to delete the folder “build” and everything in it"
     assert "rm -rf build/" in pending[0]["bip_detail"]
-    assert pending[0]["created_at"].endswith("Z") and pending[0]["choices"] == ["once", "session", "deny"]
+    assert pending[0]["created_at"].endswith("Z") and pending[0]["choices"] == ["once", "deny"]
     assert bridge.get("/v1/approvals?agent=wellness", headers=AUTH).json()["items"] == pending
     assert bridge.get("/v1/approvals?agent=ghost", headers=AUTH).status_code == 404
 
@@ -233,40 +233,6 @@ def test_reply_ready_pushed_when_the_app_left(bridge, fakes):
     assert reply.status_code == 200 and reply.json()["preview"] == "Le train de 9h est à 19 €."
     assert bridge.get("/v1/notifications/nope", headers=AUTH).status_code == 404
     assert bridge.get(f"/v1/notifications/{payload['n']}").status_code == 401
-
-
-def test_an_agent_told_not_to_notify_stays_quiet_until_turned_back_on(bridge, fakes):
-    """« Me prévenir quand il a fini ou qu'il t'attend » off on its page: its reply waits in the app, silent."""
-    register(bridge)
-    assert bridge.put("/v1/agents/wellness/notify", headers=AUTH, json={"on": False}).json() == {"id": "wellness", "on": False}
-    assert bridge.put("/v1/agents/nope/notify", headers=AUTH, json={"on": False}).status_code == 404
-    for run_id, session in (("run_quiet", "api_q1"), ("run_loud", "api_q2")):
-        gate = threading.Event()
-        fakes.hermes.runs[run_id] = [gate, sse("run.completed", run_id=run_id, output="Fini.")]
-        follow_then_leave(bridge, run_id, session)
-        gate.set()
-        if run_id == "run_quiet":
-            # its end is seen by the bridge (the run's replay is over), then the switch goes back on
-            with bridge.stream("GET", f"/v1/runs/{run_id}/events?agent=wellness", headers=AUTH) as resp:
-                assert read_sse(resp)[-1][0] == "run.completed"
-            time.sleep(0.5)
-            assert bridge.put("/v1/agents/wellness/notify", headers=AUTH, json={"on": True}).json()["on"] is True
-    apns = fakes.apns
-    assert wait_until(lambda: len(apns.pushes()) >= 1)
-    time.sleep(0.5)
-    assert [p["r"] for p in apns.payloads()] == ["run_loud"]
-
-
-def test_an_approval_is_pushed_even_when_the_agent_is_told_not_to_notify(bridge, fakes):
-    """The switch never hides what the agent is stuck on: an approval always notifies (Alex, 2026-11-02)."""
-    register(bridge)
-    assert bridge.put("/v1/agents/wellness/notify", headers=AUTH, json={"on": False}).json()["on"] is False
-    gate = threading.Event()
-    fakes.hermes.runs["run_ap"] = [gate, approval_event("run_ap", "req_ap"), threading.Event()]
-    follow_then_leave(bridge, "run_ap", "api_ap")
-    gate.set()
-    assert wait_until(lambda: any(p["aps"].get("category") == "APPROVAL" for p in fakes.apns.payloads()))
-    assert [p["request_id"] for p in fakes.apns.payloads()] == ["req_ap"]
 
 
 def test_replay_backlog_merges_deltas_so_long_replies_keep_their_start(bridge, fakes):

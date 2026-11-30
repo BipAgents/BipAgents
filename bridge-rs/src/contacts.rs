@@ -221,16 +221,41 @@ pub fn copied(config: &Config) -> bool {
 }
 
 /// `names` allowed too (a « Oui » on a tool card, tool_asks.rs), the agents allowed before kept.
+/// Defense in depth (F3): refuses unknown agents, agents facing others, and agents restricted by an outside model.
 pub fn allow(config: &Config, names: &[String]) -> std::io::Result<()> {
+    let mut verified: Vec<String> = Vec::new();
+    for name in names {
+        let Some(agent) = config.agent(Some(name)) else {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("unknown agent: {name}")));
+        };
+        if crate::family_agent::is_family(config, &agent.name)
+            || crate::project_agent::is_project(config, &agent.name)
+            || crate::tool_access::faces_others(config, &agent.name)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "never an agent other people talk to",
+            ));
+        }
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                crate::agent_shared_memory::outside_refusal_message(config, &agent.name),
+            ));
+        }
+        if !verified.contains(&agent.name) {
+            verified.push(agent.name.clone());
+        }
+    }
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut data = read(config);
     let mut agents: Vec<String> = match data.get("agents") {
         Some(Value::Array(v)) => v.iter().filter_map(|n| n.as_str().map(str::to_string)).collect(),
         _ => Vec::new(),
     };
-    for name in names {
-        if !agents.contains(name) {
-            agents.push(name.clone());
+    for name in verified {
+        if !agents.contains(&name) {
+            agents.push(name);
         }
     }
     set_agents_in(&mut data, &agents);
@@ -913,7 +938,8 @@ async fn status(State(state): State<AppState>) -> ApiResult<Response> {
     Ok(web::ok(json!({
         "agents": data.get("agents").cloned().unwrap_or(json!([])), "at": data.get("at").cloned().unwrap_or(Value::Null),
         "checked": data.get("checked").cloned().unwrap_or(Value::Null),
-        "rights": rights::listed(&data, &rights::CONTACTS), "shared": rights::shared(&data, &rights::CONTACT_FIELDS),
+        "rights": rights::listed(&data, &rights::CONTACTS), "rights_all": rights::all_view(&data),
+        "shared": rights::shared(&data, &rights::CONTACT_FIELDS),
         "scope": dump(&scope_of(&data)),
         "groups": list_of(&data, "groups").len(), "contacts": list_of(&data, "contacts").len(),
         "pending": list_of(&data, "queue").iter().filter(|op| pending(op)).count(),
@@ -966,9 +992,27 @@ async fn set_scope(State(state): State<AppState>, Json(body): Json<Scope>) -> Ap
     Ok(web::ok(json!({"scope": dump(&scope)})))
 }
 
+/// The agents allowed now, under the file's lock (tool_access.rs: « pour tous », « Limiter »). The tools follow at
+/// the caller's.
+/// « Peut modifier » for every agent (phone_rights.rs `set_all`): the agents whose right to change changed.
+pub(crate) fn set_write_all(config: &Config, on: bool) -> std::io::Result<Vec<String>> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = read(config);
+    let changed = crate::phone_rights::set_all(&mut data, on);
+    write(config, &data)?;
+    Ok(changed)
+}
+
+pub(crate) fn set_agents_locked(config: &Config, names: &[String]) -> std::io::Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut data = read(config);
+    set_agents_in(&mut data, names);
+    write(config, &data)
+}
+
 /// The agents allowed now. Shared with no agent any more, the copy goes too (the phone stops sending it); otherwise
 /// the details no agent here sees any more go at once.
-fn set_agents_in(data: &mut Dict, names: &[String]) {
+pub(crate) fn set_agents_in(data: &mut Dict, names: &[String]) {
     data.insert("agents".into(), json!(names));
     data.remove("hash");   // narrowed or dropped here: the phone sends it whole next time (phone_copy.rs)
     if names.is_empty() {
@@ -1005,6 +1049,15 @@ async fn set_agents(State(state): State<AppState>, Json(body): Json<Agents>) -> 
     for a in &body.agents {
         match config.agent(Some(a)) {
             Some(agent) => {
+                if crate::family_agent::is_family(&config, &agent.name) {
+                    return Err(HttpError::new(400, "the family's agent has only the socle"));
+                }
+                if crate::tool_access::faces_others(&config, &agent.name) {
+                    return Err(HttpError::new(400, "never an agent other people talk to"));
+                }
+                if crate::agent_shared_memory::private_tool_outside_blocked(&config, agent).is_some() {
+                    return Err(crate::agent_shared_memory::outside_refusal_http(&config, &agent.name));
+                }
                 if !names.contains(&agent.name) {
                     names.push(agent.name.clone())
                 }

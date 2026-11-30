@@ -376,8 +376,8 @@ fn two_no_thanks_in_a_row_quiet_that_kind_for_30_days_not_off() {
     record(&mut store, "vie", "draft", "B", YES, n + 1.0);
     record(&mut store, "vie", "draft", "C", NO, n + 2.0);
     assert!(!quiet(&store, "vie", "draft", n + 3.0));
-    // never « Éteinte »
-    assert_eq!(crate::agent_proactive::level(&config, "vie"), crate::agent_proactive::Level::Basic);
+    // never « Éteinte » (1.2: « Intelligente », fixed)
+    assert_eq!(crate::agent_proactive::level(&config, "vie"), crate::agent_proactive::Level::Smart);
 }
 
 #[test]

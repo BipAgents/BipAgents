@@ -1995,7 +1995,7 @@ impl RunHub {
         // (0.0s elapsed). ») never reach the conversation, its stream nor its end (27/11, Alex's aibox)
         let Some(event) = (if st.braked { after_the_brake(event) } else { Some(event) }) else { return };
         let event = if event.r#type == "approval.request" {
-            self.with_always(sub, self.in_plain_words(sub, &st, event))
+            Self::without_always(self.in_plain_words(sub, &st, event))
         } else {
             event
         };
@@ -4086,19 +4086,25 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         SSEEvent::new(event.r#type, data, raw)
     }
 
-    /// An approval whose kind a « Toujours » may cover (approval_level.rs): its answer `bip_always` (the button's words)
-    /// and `bip_always_kind` added before anyone sees it. A relative's turn never.
-    fn with_always(&self, sub: &RunSubscription, event: SSEEvent) -> SSEEvent {
-        let Some(shared) = &self.config else { return event };
-        if event.data.contains_key("bip_always") || self.someone_elses(&sub.run_id) {
+    /// A Hermes approval as the apps get it (1.2, Alex 29/11): never a « Toujours » or « Oui, pour cette conversation »
+    /// answer, whatever said it (`bip_always`, `bip_always_kind` taken off and `choices` filtered through
+    /// `offered_choices`), so neither the SSE stream, the backlog nor `crossing_fields` ever offer `always`/`session`;
+    /// the « Toujours » given before still apply (approval_level.rs `auto_for`).
+    fn without_always(event: SSEEvent) -> SSEEvent {
+        let has_always_meta = event.data.contains_key("bip_always") || event.data.contains_key("bip_always_kind");
+        let filtered_choices = event.data.get("choices").and_then(Value::as_array).and_then(|c| {
+            let kept = offered_choices(c);
+            (&kept != c).then_some(kept)
+        });
+        if !has_always_meta && filtered_choices.is_none() {
             return event;
         }
-        let config = shared.get();
-        let agent = config.agent(Some(&sub.agent.name)).cloned().unwrap_or_else(|| sub.agent.clone());
-        let Some((label, key)) = crate::approval_level::hermes_always(&config, &agent, &event.data) else { return event };
         let mut data = event.data;
-        data.insert("bip_always".into(), json!(label));
-        data.insert("bip_always_kind".into(), json!(key));
+        data.remove("bip_always");
+        data.remove("bip_always_kind");
+        if let Some(choices) = filtered_choices {
+            data.insert("choices".into(), Value::Array(choices));
+        }
         let raw = crate::py::Dumps::new().unicode().dumps(&Value::Object(data.clone()));
         SSEEvent::new(event.r#type, data, raw)
     }
@@ -4205,7 +4211,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             None => sha16(command.as_deref().filter(|c| !c.is_empty()).unwrap_or(&event.raw)),
         };
         let choices = match data.get("choices") {
-            Some(Value::Array(c)) => c.clone(),
+            Some(Value::Array(c)) => offered_choices(c),
             _ => vec![json!("once"), json!("deny")],
         };
         let mut item = Map::new();
@@ -4351,8 +4357,33 @@ pub fn wrapped_names(data: &serde_json::Map<String, Value>) -> Vec<String> {
     names.iter().map(|name| crate::loop_brake::bare(name).to_string()).collect()
 }
 
+/// What the apps are offered of Hermes' choices for an approval: never its « Oui, pour cette conversation » (`session`)
+/// nor its own « Toujours » (`always`) since 1.2 (Alex 29/11, inventaire l.20-21): « Oui » and « Non » (app.rs
+/// `approve` answers Hermes `once` for an older app's `session` or `always`).
+pub fn offered_choices(given: &[Value]) -> Vec<Value> {
+    let kept: Vec<Value> = given
+        .iter()
+        .filter(|c| !matches!(c.as_str().map(|s| s.trim().to_ascii_lowercase()).as_deref(), Some("session") | Some("always")))
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        vec![json!("once"), json!("deny")]
+    } else {
+        kept
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_approval_offers_yes_and_no_only() {
+        use serde_json::json;
+        // 1.2 (red before: Hermes' « session » and « always » went to the apps as they came)
+        let hermes = [json!("once"), json!("session"), json!("always"), json!("deny")];
+        assert_eq!(super::offered_choices(&hermes), [json!("once"), json!("deny")]);
+        assert_eq!(super::offered_choices(&[json!("always")]), [json!("once"), json!("deny")]);
+    }
+
     use super::*;
 
     /// Review of fix-card-pay-elicitation (28/11, M1): the bridge's card payment is told from the hub's item
@@ -6084,5 +6115,34 @@ mod review_fix_brake_network {
                 "preview": "{\"content\": \"     1|def add(name):\\n     2|    raise ValueError(f'{name} already exists in the table')\"}"})));
         }
         assert!(lock(&run.state).braked, "the same read 6 times: stopped at same_lookup (5), as for any read");
+    }
+
+    #[tokio::test]
+    async fn red_review_g_approval_sse_event_never_offers_session_or_always() {
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
+        let agent = AgentConfig { name: "vie".into(), ..Default::default() };
+        let sub = Arc::new(RunSubscription::new(agent, "run_g_red"));
+        let data = json!({
+            "event": "approval.request",
+            "run_id": "run_g_red",
+            "request_id": "req_1",
+            "command": "rm -rf /tmp/x",
+            "choices": ["once", "session", "always", "deny"],
+            "bip_always": "Toujours autoriser",
+            "bip_always_kind": "shell",
+        })
+        .as_object()
+        .cloned()
+        .unwrap();
+        let raw = crate::py::Dumps::new().unicode().dumps(&Value::Object(data.clone()));
+        hub.dispatch(&sub, SSEEvent::new("approval.request", data, raw));
+        let sent = lock(&sub.state).backlog.front().expect("approval in backlog").clone();
+        assert!(sent.data.get("bip_always").is_none());
+        assert_eq!(
+            sent.data["choices"],
+            json!(["once", "deny"]),
+            "SSE approval.request still offers session/always: {}",
+            sent.raw
+        );
     }
 }

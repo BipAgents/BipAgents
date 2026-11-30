@@ -395,10 +395,7 @@ pub async fn create(state: &AppState, new: NewProject) -> ApiResult<(AgentConfig
         agent
     };
     let config = state.config();
-    // the weather is one of its open tools (off by default for other agents)
-    if let Err(err) = crate::weather::set_enabled(&config, &agent.name, true) {
-        tracing::warn!(error = %err, "project agent: the weather not switched on");
-    }
+    // (the weather is every agent's: tool_access.rs)
     // its personality with its block
     let soul = crate::agents_admin::editable_soul(&config, &agent).unwrap_or_default();
     if let Err(err) = crate::agents_admin::write_soul(&config, &agent, &soul) {

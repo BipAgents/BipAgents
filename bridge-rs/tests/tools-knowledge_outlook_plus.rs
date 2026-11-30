@@ -94,16 +94,17 @@ async fn tidying_follows_the_level_as_the_imap_boxes_and_its_line_undoes_it() {
     assert_eq!(card["bip_ok"]["kind"], "mail_trash");
     assert!(card.get("bip_always").is_none(), "« Toujours » offered for the trash: {card}");
 
-    // « Tout demander »: a card, with « Toujours autoriser » for that kind, as the IMAP boxes' cards
+    // « Tout demander »: a card (1.2: never « Toujours autoriser » on it; an `always` is a plain « Oui »)
     level(&app, &h, "all").await;
     let ((failed, said), card) = tokio::join!(
         tool(&app, "mail_bulk", json!({"action": "mark_read", "domain": "shop.example"}), "h1"),
         common::answer_card(&app, "bip-ok-", "always")
     );
     assert!(!failed && said.contains("marked read"), "{said}");
-    assert_eq!((card["bip_ok"]["kind"].as_str(), card["bip_always_kind"].as_str()), (Some("mail_mark_read"), Some("mail_mark_read")), "{card}");
-    assert_eq!(card["bip_always"], "Always allow");
-    // that « Toujours » lets the next one through, its line marked
+    assert_eq!((card["bip_ok"]["kind"].as_str(), card["bip_always_kind"].as_str()), (Some("mail_mark_read"), None), "{card}");
+    assert!(card.get("bip_always").is_none());
+    // a « Toujours » given before 1.2 lets the next one through, its line marked
+    bipbridge::approval_level::grant_always(&app.app.state.config(), "coach", "mail_mark_read").unwrap();
     graph.lock().unwrap().messages.get_mut("m2").unwrap()["isRead"] = json!(false);
     let (failed, said) = tool(&app, "mail_bulk", json!({"action": "mark_read", "from": "news@shop.example"}), "h2").await;
     assert!(!failed && said.contains("marked read"), "{said}");
@@ -289,13 +290,14 @@ async fn two_accounts_each_its_own_and_one_disconnected() {
     let (_, listed) = tool(&app, "calendar_list", json!({"from": "2026-11-23", "to": "2026-11-29"}), "h1").await;
     assert!(listed.contains("Dentiste") && listed.contains("Match de Sam"), "{listed}");
     assert!(listed.contains(SECOND), "{listed}");
-    // « Toujours » for the second account's default calendar: the first's still asked
+    // « Toujours » for the second account's default calendar (given before 1.2: kept): the first's still asked
     let ((failed, _), card) = tokio::join!(
         tool(&app, "calendar_add", json!({"title": "Vélo", "start": "2026-12-01", "calendar": SECOND}), "h1"),
         common::answer_card(&app, "bip-ok-", "always")
     );
     assert!(!failed);
     assert!(card["bip_summary"].as_str().unwrap().contains(SECOND), "the card names the account: {card}");
+    bipbridge::approval_level::grant_always(&app.app.state.config(), "coach", &bipbridge::outlook::always_key(2)).unwrap();
     let (failed, said) = tool(&app, "calendar_add", json!({"title": "Piscine", "start": "2026-12-02", "calendar": SECOND}), "h2").await;
     assert!(!failed && !said.contains("card"), "{said}");
     assert!(second.lock().unwrap().events.values().any(|e| e["subject"] == "Piscine"), "the « Toujours » did nothing");
@@ -393,7 +395,7 @@ async fn a_contact_created_then_changed_on_cards_by_the_level() {
     assert!(failed && said.contains("said no"), "{said}");
     assert_eq!(card["bip_ok"]["kind"], "contacts_write", "{card}");
     assert!(card["bip_summary"].as_str().unwrap().contains("Nina Durand"), "{card}");
-    assert!(card["bip_always"].is_string(), "{card}");
+    assert!(card.get("bip_always").is_none(), "1.2: never « Toujours »: {card}");
     // its fields by their plain names in the agent's language (English here), never Microsoft's keys (Alex 25/11)
     let lines = card["bip_detail"].as_str().unwrap();
     assert!(lines.contains("Mobile: +33 6 00 00 00 01") && lines.contains("Company: Kerfy"), "{lines}");

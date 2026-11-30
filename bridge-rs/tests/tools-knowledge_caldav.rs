@@ -126,7 +126,10 @@ DURATION:PT30M\r\nSUMMARY:Point hebdo\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
 
 fn with_mailboxes(dir: &std::path::Path) -> Config {
     let mut dict = config_dict(dir, &Urls::default());
-    dict["hermes"] = json!({"bin": "/opt/hermes", "home": dir.join(".hermes").to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
+    let home = dir.join(".hermes");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
+    dict["hermes"] = json!({"bin": "/opt/hermes", "home": home.to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
     dict["agents"]["coach"] =
         json!({"display_name": "Coach", "hermes_url": "http://127.0.0.1:8642/p/coach", "hermes_key": "k"});
     let config = parse_config(&dict, None).unwrap();

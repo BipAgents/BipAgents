@@ -165,8 +165,8 @@ async fn connected_once_mail_read_searched_drafted_and_tidied_after_a_card() {
     assert_eq!(card["bip_ok"]["kind"], "mail_archive");
     assert_eq!(card["bip_summary"], "Coach wants to archive 2 e-mails (from shop.example)");
     assert_eq!(card["choices"], json!(["once", "deny"]));
-    // « Toujours autoriser » for that kind, as on the IMAP boxes' cards (1.1)
-    assert_eq!(card["bip_always_kind"], "mail_archive", "{card}");
+    // 1.2: no « Toujours autoriser » any more (Alex 29/11)
+    assert!(card.get("bip_always_kind").is_none(), "{card}");
     assert!(!card["bip_detail"].as_str().unwrap().contains(">>>"), "{card}");
     assert_eq!(writes(&graph).len(), before, "moved with no « Oui »");
     // « Oui » (under « Seulement le critique » it goes through at once: tools-knowledge_outlook_plus.rs)
@@ -238,7 +238,7 @@ async fn the_calendars_listed_beside_the_others_and_every_write_asked_first() {
     assert!(failed && said.contains("said no"), "{said}");
     assert_eq!(card["bip_summary"], "Coach wants to add an event to your Outlook calendar: « Coiffeur »");
     assert_eq!(card["choices"], json!(["once", "deny"]));
-    assert_eq!((card["bip_always"].as_str(), card["bip_always_kind"].as_str()), (Some("Always allow"), Some("calendar_write:outlook")));
+    assert_eq!((card["bip_always"].as_str(), card["bip_always_kind"].as_str()), (None, None), "1.2: never « Toujours »");
     assert!(card["bip_detail"].as_str().unwrap().contains("2026-11-27 15:00–15:30 (Outlook)"), "{card}");
     assert!(writes(&graph).is_empty(), "written with no « Oui »");
     // « Oui »: added in UTC, from the place's time
@@ -296,10 +296,13 @@ async fn the_calendars_listed_beside_the_others_and_every_write_asked_first() {
     let all_day: Value = serde_json::from_str(&writes(&graph).last().unwrap().3).unwrap();
     assert_eq!((all_day["isAllDay"].clone(), all_day["end"]["dateTime"].clone()), (json!(true), json!("2026-11-29T00:00:00")));
 
-    // « Toujours autoriser »: kept under Outlook's key, then no card for adds and changes in the default calendar
+    // a « Toujours » given before 1.2 (an `always` now is a plain « Oui »), kept under Outlook's key: no card for adds
+    // and changes in the default calendar
     let ((failed, _), _) =
         tokio::join!(tool(&app, "calendar_add", add.clone(), "h2"), common::answer_card(&app, "bip-ok-", "always"));
     assert!(!failed);
+    assert!(app.get("/v1/approval-level", &h).await.json()["always"].get("coach").is_none(), "nothing granted");
+    bipbridge::approval_level::grant_always(&app.app.state.config(), "coach", "calendar_write:outlook").unwrap();
     let always = app.get("/v1/approval-level", &h).await.json()["always"]["coach"].clone();
     assert!(always.to_string().contains("calendar_write:outlook") && !always.to_string().contains("\"calendar_write\""), "{always}");
     let before = writes(&graph).len();
@@ -382,10 +385,15 @@ async fn choice_b_an_agent_on_openai_codex_has_no_outlook_until_the_person_turns
     assert_eq!(coach_outside(&shown), json!({"coach": "OpenAI"}), "{shown}");
     let (_, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
     assert!(!found.contains("Léa Martin"), "{found}");
-    // « Rallumer Outlook ? » → « Rallumer »
+    // 1.2: legacy PUT /v1/outlook/agents cannot reopen Outlook while « Outils privés » is OFF
     let again = json!({"agents": ["coach"], "parts": {"mail": true, "calendar": false, "contacts": true}});
-    let shown = app.send_json("PUT", "/v1/outlook/agents", &h, &again).await.json();
+    assert_eq!(app.send_json("PUT", "/v1/outlook/agents", &h, &again).await.status, 409);
+    let (_, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
+    assert!(!found.contains("Léa Martin"), "{found}");
+    // Unified « Outils privés » ON unlocks Outlook for OpenAI
+    assert_eq!(app.send_json("PUT", "/v1/agents/coach/private-tools", &h, &json!({"on": true})).await.status, 200);
     keep_key();
+    let shown = app.get("/v1/outlook", &h).await.json();
     assert_eq!((&shown["agents"], &coach_outside(&shown)), (&json!(["coach"]), &json!({})), "{shown}");
     let (failed, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
     assert!(!failed && found.contains("Léa Martin"), "{found}");
@@ -396,10 +404,10 @@ async fn choice_b_an_agent_on_openai_codex_has_no_outlook_until_the_person_turns
     assert_eq!(coach_outside(&app.get("/v1/outlook", &h).await.json()), json!({"coach": "Anthropic"}));
 }
 
-/// Review C5 of outlook-plus (with shared-memory-1.1's « Rallumer Outlook ? »), two accounts: Coach on OpenAI has
-/// nothing of either (no Outlook tool, listed under `outside`, in neither account's `agents`); « Rallumer » is Coach's on
-/// its provider, so a second account added asks nothing again; disconnecting one account while the other still has
-/// Coach chosen keeps it; the last one disconnected takes it back (asked again).
+/// Review C5 of outlook-plus (updated for 1.2 unified « Outils privés »), two accounts: Coach on OpenAI has
+/// nothing of either (no Outlook tool, listed under `outside`, in neither account's `agents`, and legacy
+/// PUT /v1/outlook/agents is refused with 409); once « Outils privés » is switched ON for OpenAI, Coach can be
+/// added to both accounts; switching « Outils privés » OFF re-engages the restriction across accounts.
 #[tokio::test]
 async fn review_c5_two_accounts_an_agent_on_an_outside_model_and_rallumer_outlook() {
     let (url, graph) = fake_graph().await;
@@ -417,7 +425,7 @@ async fn review_c5_two_accounts_an_agent_on_an_outside_model_and_rallumer_outloo
     let profile = dir.path().join(".hermes/profiles/coach");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
-    // both accounts connected without Coach (an agent off for its model sent with a sign-in is « Rallumer » answered)
+    // both accounts connected without Coach
     assert_eq!(connect_with(&app, &h, "good", json!({"agents": []})).await.0, 200);
     let (status, shown) = connect_with(&app, &h, "second", json!({"agents": []})).await;
     keep_key();
@@ -429,12 +437,17 @@ async fn review_c5_two_accounts_an_agent_on_an_outside_model_and_rallumer_outloo
     assert!(tools_named(&app, "calendar_").await.is_empty() && tools_named(&app, "contacts_").await.is_empty());
     let (_, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
     assert!(!found.contains("Léa Martin"), "an account read on OpenAI: {found}");
-    // « Rallumer Outlook ? » → « Rallumer » in the first account: Coach's, both accounts
+    // Legacy PUT /v1/outlook/agents is refused while « Outils privés » is OFF
+    assert_eq!(
+        app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"account": 1, "agents": ["coach"]})).await.status,
+        409
+    );
+    // Turning « Outils privés » ON allows adding Coach to both accounts
+    assert_eq!(app.send_json("PUT", "/v1/agents/coach/private-tools", &h, &json!({"on": true})).await.status, 200);
     let shown = app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"account": 1, "agents": ["coach"]})).await.json();
     keep_key();
     assert_eq!(coach_outside(&shown), json!({}), "{shown}");
     assert!(!tools_named(&app, "contacts_").await.is_empty(), "Coach allowed, no contacts tool");
-    // chosen in the second account too: nothing asked again (« Rallumer » is Coach's on OpenAI)
     let shown = app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"account": 2, "agents": ["coach"]})).await.json();
     keep_key();
     assert_eq!(coach_outside(&shown), json!({}), "{shown}");
@@ -444,7 +457,9 @@ async fn review_c5_two_accounts_an_agent_on_an_outside_model_and_rallumer_outloo
     keep_key();
     let shown = app.get("/v1/outlook", &h).await.json();
     assert_eq!((&shown["agents"], &coach_outside(&shown)), (&json!(["coach"]), &json!({})), "{shown}");
-    // the last one disconnected: asked again next time
+    // switching « Outils privés » OFF puts Coach back under `outside`
+    assert_eq!(app.send_json("PUT", "/v1/agents/coach/private-tools", &h, &json!({"on": false})).await.status, 200);
+    keep_key();
     assert_eq!(app.send_json("DELETE", "/v1/outlook?account=1", &h, &json!({})).await.status, 200);
     keep_key();
     assert_eq!(coach_outside(&app.get("/v1/outlook", &h).await.json()), json!({"coach": "OpenAI"}));
@@ -525,13 +540,15 @@ async fn tokens_renewed_refused_and_the_account_disconnected() {
     let (_, listed) = tool(&app, "calendar_list", json!({"from": "2026-11-23", "to": "2026-11-29"}), "h1").await;
     assert!(listed.contains("Not reached") && listed.contains("connection to Outlook ended"), "{listed}");
 
-    // signed in again: the same account keeps its agents; a « Toujours » given, then disconnected
+    // signed in again: the same account keeps its agents; a « Toujours » given before 1.2, then disconnected
     assert_eq!(connect(&app, &h, "good").await.0, 200);
     let ((failed, _), _) = tokio::join!(
         tool(&app, "calendar_add", json!({"title": "Vélo", "start": "2026-12-01", "calendar": "Outlook"}), "h1"),
         common::answer_card(&app, "bip-ok-", "always")
     );
     assert!(!failed);
+    assert!(app.get("/v1/approval-level", &h).await.json()["always"].get("coach").is_none(), "1.2: an `always` grants nothing");
+    bipbridge::approval_level::grant_always(&app.app.state.config(), "coach", "calendar_write:outlook").unwrap();
     assert!(app.get("/v1/approval-level", &h).await.json()["always"].get("coach").is_some());
     let gone = app.send_json("DELETE", "/v1/outlook", &h, &json!({})).await;
     assert_eq!(gone.status, 200, "{}", gone.text());
@@ -676,8 +693,6 @@ async fn no_card_that_holds_its_call_is_answered_by_another_calls_level() {
         command: format!("{tool} {what}"),
         summary: format!("Coach wants to {what}"),
         detail: String::new(),
-        always: None,
-        always_key: None,
     };
     let cards = vec![
         card(bipbridge::obsidian::KIND_WRITE, "obsidian_create", "write a note"),

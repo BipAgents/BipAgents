@@ -310,7 +310,7 @@ mod tests {
         room(&config, "g000000000003", "Sport et santé", &["coach", "dev"]);
         say(&config, "g000000000003", "person", "On fait le point ?");
         say(&config, "g000000000003", "coach", "Ta rééducation du genou avance bien.");
-        crate::rules::change(&config, |r| r.aside.push("dev".into())).unwrap();
+        crate::rules::change(&config, |r| r.isolated.push("dev".into())).unwrap();
         let note = take_note(&config, "dev");
         assert!(note.as_deref().is_none_or(|n| !n.contains("rééducation")), "{note:?}");
     }

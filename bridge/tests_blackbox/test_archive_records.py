@@ -94,6 +94,7 @@ def test_a_sample_reports_without_writing_then_the_full_pass_fills_the_records(b
     assert sampled.status_code == 202 and sampled.json()["state"] == "sampling"
     assert wait_until(lambda: records_state(bridge)["sample"] is not None, timeout=30)
     sample = records_state(bridge)["sample"]
+    assert sample.get("error") is None and "sent" in sample, sample
     assert (sample["sent"], sample["new"], sample["rejected"]) == (4, 4, 2)
     assert sample["records"]["booking"]["new"] == 2 and sample["estimate"]["documents"] == 4
     titles = {e["title"] for e in sample["examples"]}
@@ -178,8 +179,9 @@ def test_the_cap_pauses_the_job_and_a_new_pass_with_a_bigger_one_finishes_it(bri
     assert offer.status_code == 200, offer.text
     assert wait_until(lambda: job_of(bridge, offer.json()["id"])["state"] == "done", timeout=30)
     assert job_of(bridge, offer.json()["id"])["model"] == "small-model"
+    # 1.2: the nightly pass's switch is gone from the apps (on once a full pass ends; off stays off)
     switched = bridge.patch(f"/v1/agents/{AGENT}/archives/mails/records", json={"nightly": False}, headers=AUTH)
-    assert switched.status_code == 200 and switched.json()["nightly"] is False
+    assert switched.status_code == 405
 
 
 def test_a_resume_or_a_new_pass_while_the_end_is_told_runs(bridges, fakes):

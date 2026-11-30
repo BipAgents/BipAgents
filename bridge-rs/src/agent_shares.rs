@@ -1000,6 +1000,12 @@ fn crossing_fields(kind: &str, data: &Map<String, Value>) -> Map<String, Value> 
     out.retain(|k, _| {
         FIELDS.contains(&k.as_str()) || (k == "answer" && kind == crate::hermes_prompts::CLARIFY_SETTLED)
     });
+    if kind == "approval.request" {
+        if let Some(Value::Array(c)) = out.get("choices") {
+            let filtered = crate::runs::offered_choices(c);
+            out.insert("choices".into(), Value::Array(filtered));
+        }
+    }
     out
 }
 
@@ -1206,10 +1212,15 @@ async fn served_approval(
     let (household, agent) = talking_agent(&state, &headers, &agent)?;
     let body = body_json(&body)?;
     let run_id = tk::str_or_empty(body.get("run_id"));
-    let (kind, value) = match body.get("answer").and_then(Value::as_str) {
+    let (kind, mut value) = match body.get("answer").and_then(Value::as_str) {
         Some(answer) => ("clarify", answer.trim().to_string()),
         None => ("approval", tk::str_or_empty(body.get("choice")).trim().to_lowercase()),
     };
+    // 1.2 (Alex 29/11): never forward « always » or « session » to Hermes on the owner bridge (defense against older
+    // member apps/bridges or direct calls)
+    if kind == "approval" && (value == "session" || value == "always") {
+        value = "once".into();
+    }
     let request_id = Some(tk::str_or_empty(body.get("request_id"))).filter(|r| !r.is_empty());
     let config = state.config();
     if let Some(fix) = run_id.strip_prefix(crate::task_frame::RUN_PREFIX) {
@@ -1326,7 +1337,6 @@ pub fn receive_offer(config: &Config, household: &str, body: &Dict) -> ApiResult
 /// The family's agent of `household` is gone (it answered it has none, or handed it over).
 /// The family agents of `household` this person is in are only `kept` now (none: it has none for her, or handed it
 /// over): the others go.
-/// Her calendar isn't offered to those any more (family_calendar.rs; their creator's place stops at once).
 pub fn drop_family_offers(config: &Config, household: &str, kept: &[String]) {
     let gone = update(&mine_path(config), |data| {
         let agents = object_mut(data, "agents");
@@ -1461,6 +1471,13 @@ async fn put_shares(
     if health {
         stamp_health_consent(&config, &agent.name, &widened)?;
     }
+    if !added.is_empty() || !removed.is_empty() {
+        // An outside-model agent that just became shared loses « Outils privés » and re-engages protections immediately;
+        // removing a share also re-isolates any outside-restricted agent that is no longer a household_receiver (R1).
+        crate::agent_shared_memory::enforce_ineligible_all(&state).await;
+    }
+    // shared with a relative: no tool « pour tous » any more, before she is told (tool_access.rs); no longer: they come
+    crate::tool_access::sync(&config, &crate::agents_admin::default_run()).await;
     let mut told = Map::new();
     for (household, shared) in added.iter().map(|h| (h, true)).chain(removed.iter().map(|h| (h, false))) {
         told.insert(household.clone(), json!(tell_relative(&state, household, &agent, shared).await));
@@ -1560,8 +1577,6 @@ async fn drop_mine(State(state): State<AppState>, UrlPath(id): UrlPath<String>) 
     mine(&config, &id, false)?;
     // the files she sent it go with her (shared_files.rs): asked of its owner's bridge while she still may
     crate::shared_files::forget_mine(&state, &id).await;
-    // a family agent: her calendar isn't offered to it any more, its creator's place told (family_calendar.rs)
-    crate::family_calendar::left(&state, &id);
     update(&mine_path(&config), |data| {
         object_mut(data, "agents").shift_remove(&id);
     })?;
@@ -1854,6 +1869,11 @@ pub async fn approve_mine(
     if read_only(&state.config(), id) {
         return Err(read_only_refused(&state.config()));
     }
+    let choice = if answer.is_none() && matches!(choice.trim().to_ascii_lowercase().as_str(), "session" | "always") {
+        "once"
+    } else {
+        choice
+    };
     let mut body = json!({"run_id": run_id, "choice": choice, "request_id": request_id});
     if let Some(answer) = answer {
         body["answer"] = json!(answer);

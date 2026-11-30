@@ -2,7 +2,7 @@
 links both people ticked; its turn runs on its own bridge, in a hidden conversation there, and comes back as text."""
 import time
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_links
 from test_households_and_peers import household
 from test_rooms import messages, send
 from test_shared_agents import link
@@ -15,8 +15,8 @@ def test_a_relatives_agent_answers_in_the_room(bridges, fakes):
     room = {"participants": ["vie", "cuisine@marie"], "title": "Dîner"}
     refused = a.post("/v1/rooms", headers=AUTH, json=room)
     assert refused.status_code == 403
-    assert a.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "vie", "to": "cuisine__marie"}]}).status_code == 200
-    assert b.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "vie__alex", "to": "cuisine"}]}).status_code == 200
+    assert set_links(a, [{"from": "vie", "to": "cuisine__marie"}]).status_code == 200
+    assert set_links(b, [{"from": "vie__alex", "to": "cuisine"}]).status_code == 200
     made = a.post("/v1/rooms", headers=AUTH, json=room)
     assert made.status_code == 200, made.text
     guest = made.json()["participants"][1]

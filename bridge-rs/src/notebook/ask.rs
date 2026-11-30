@@ -111,8 +111,8 @@ pub fn is_quiet(config: &Config, now: f64) -> bool {
 }
 
 /// « Questions pour le Carnet » (on by default).
-pub fn questions_on(state: &Dict) -> bool {
-    state.get("questions").map(py::truthy).unwrap_or(true)
+pub fn questions_on(_state: &Dict) -> bool {
+    true // 1.2: always (one a day at most, never in the quiet hours); the switch is gone with the Carnet's settings
 }
 
 /// Whether the day's Carnet card is still free.
@@ -712,13 +712,13 @@ mod tests {
         assert_eq!(ask_in(&config, "r7", &q(7), &["Oui", "Non"], at(18, 14)), NO);
         let state = super::super::read_state(&config);
         assert_eq!(super::super::strings(state["ask"].get("declined")), vec!["person:tastes".to_string()]);
-        // the setting off: never
+        // (1.2: no switch any more: a 1.1 « off » kept in the state changes nothing, the day's one question goes)
         super::super::update_state(&config, |s| {
             s.insert("ask".into(), json!({}));
             s.insert("questions".into(), json!(false));
         })
         .unwrap();
-        assert_eq!(ask_in(&config, "r8", &q(8), &["Oui", "Non"], at(19, 14)), NO);
+        assert_ne!(ask_in(&config, "r8", &q(8), &["Oui", "Non"], at(19, 14)), NO);
     }
 
     #[test]

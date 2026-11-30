@@ -193,18 +193,29 @@ fn not_connected() -> HttpError {
     coded(404, "not_connected", "not connected")
 }
 
-/// The agents the person may choose: this place's own, never the family's nor a project's.
+/// The agents the person may choose: this place's own, never the family's, a project's, shared with others,
+/// nor restricted by an outside/unknown model (R3).
 fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> {
     let mut out = Vec::new();
     for name in agents {
-        if config.agent(Some(name)).is_none() {
+        let Some(found) = config.agent(Some(name)) else {
             return Err(coded(422, "agent", &format!("no agent {name:?}")));
-        }
-        if crate::family_agent::is_family(config, name) || crate::project_agent::is_project(config, name) {
+        };
+        if crate::family_agent::is_family(config, &found.name)
+            || crate::project_agent::is_project(config, &found.name)
+            || crate::tool_access::faces_others(config, &found.name)
+        {
             return Err(coded(
                 422,
                 "agent",
                 &format!("{name:?} is shared with others: it can't use a person's calendar"),
+            ));
+        }
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, found).is_some() {
+            return Err(coded(
+                409,
+                "outside_model",
+                &crate::agent_shared_memory::outside_refusal_message(config, &found.name),
             ));
         }
         if !out.contains(name) {
@@ -1174,18 +1185,11 @@ pub async fn write_call(state: &AppState, agent: &AgentConfig, name: &str, argum
         command: planned.command(),
         summary,
         detail,
-        // « Toujours autoriser »: kept for this agent by the person's answer (app.rs `approve`, its `bip_always_kind`)
-        always: if may_always {
-            crate::approval_level::always_button(&lang, crate::person_ok::CALENDAR_WRITE)
-        } else {
-            None
-        },
-        always_key: None,
     };
     use crate::person_ok::Answer;
     let refused = |a: &'static str, b: &'static str| if delete { a } else { b };
     match crate::person_ok::ask(state, agent, card).await {
-        Answer::Once | Answer::Always => Some(apply(&config, &api, &planned).await),
+        Answer::Once => Some(apply(&config, &api, &planned).await),
         Answer::Deny => Some(tool_text(refused(crate::calendar::DELETE_REFUSED, WRITE_REFUSED), true)),
         Answer::NoAnswer => Some(tool_text(refused(crate::calendar::DELETE_NO_ANSWER, WRITE_NO_ANSWER), true)),
         Answer::Held => Some(tool_text(refused(crate::calendar::DELETE_HELD, WRITE_HELD), false)),

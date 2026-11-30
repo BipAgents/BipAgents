@@ -43,11 +43,10 @@ def made_by_bip(bridges, fakes):
     # its launch turn over
     assert wait_until(lambda: any(r["agent"] == chasseur for r in fakes.hermes.started.values()), timeout=30)
     give_token(bridge, chasseur, CHASSEUR_TOKEN)
-    # « Qui peut écrire à qui » as the app sets it: neither agent « à l'écart » (an outside model's default), all write
+    # 1.2: the person's agents write to each other by default; neither isolated (an outside model's default)
     for agent in (bip, chasseur):
-        assert bridge.put("/v1/agent-rules/aside", headers=AUTH, json={"agent": agent, "on": False}).status_code == 200
-    screen = bridge.put("/v1/agent-rules/write", headers=AUTH, json={"mode": "all"})
-    assert screen.status_code == 200, screen.text
+        screen = bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": agent, "on": False})
+        assert screen.status_code == 200, screen.text
     give_token(bridge, bip, GUIDE_TOKEN)   # registered again (its tools changed)
     give_token(bridge, chasseur, CHASSEUR_TOKEN)
     return bridge, bip, chasseur

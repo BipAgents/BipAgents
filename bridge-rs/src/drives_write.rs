@@ -1320,11 +1320,9 @@ Read it again and ask again if it still needs a new version."
             command,
             summary: card_sentence(&lang, replacing, &shown_name, &first.place),
             detail: card_detail(&lang, replacing, label, &content),
-            always: None,
-            always_key: None,
         };
         match crate::person_ok::ask(state, agent, card).await {
-            crate::person_ok::Answer::Once | crate::person_ok::Answer::Always => {}
+            crate::person_ok::Answer::Once => {}
             crate::person_ok::Answer::Deny => {
                 return refused("Your person said no: nothing was saved. Ask what they want instead.")
             }

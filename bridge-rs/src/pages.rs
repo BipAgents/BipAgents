@@ -24,6 +24,11 @@ pub const PREFIX: &str = "/bipagents/pages";
 pub const MAX_BYTES: usize = 1_000_000;
 /// Per agent.
 pub const MAX_PAGES: usize = 100;
+/// A page goes by itself this long after it last changed, unless it stays (`stays`; Alex 28/11: « 7 jours sans
+/// signet »). The pages made before 1.2 count from their own last change (Alex: « on s'en fiche »).
+pub const KEEP_DAYS: f64 = 7.0;
+/// How often the pages are looked at.
+pub const EXPIRE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 /// One door for the interactive maps (map_tiles.rs, 2026-10-23): `bipmap:` (the iPhone's web view serves it) and
 /// `https://bipmap.invalid` (Android's web view answers it before any network: `.invalid` never resolves anywhere
 /// else), for the map library the apps ship and the files the bridge keeps for it; MapLibre's worker is a blob. Outside
@@ -483,8 +488,8 @@ pub fn save_marked(
     meta.insert("updated".into(), json!(now));
     meta.insert("version".into(), json!(version));
     meta.insert("bytes".into(), json!(locked.len()));
-    // its place in the Carnet stays across versions (set_link)
-    for key in ["notebook", "private"] {
+    // its place in the Carnet and its signet stay across versions (set_link, set_kept)
+    for key in ["notebook", "private", "kept", "kept_by"] {
         if let Some(v) = known.get(key) {
             meta.insert(key.into(), v.clone());
         }
@@ -557,6 +562,103 @@ pub fn link(meta: &Dict) -> Option<(String, String)> {
     let n = meta.get("notebook")?;
     let id = tk::str_or_empty(n.get("id"));
     (!id.is_empty()).then(|| (id, tk::str_or_empty(n.get("part"))))
+}
+
+/// The signet (`by`: « person » from the app, « agent » when its agent keeps it), or none (`None`). Nothing else of
+/// the page changes. Err: no such page.
+pub fn set_kept(config: &Config, agent: &str, page: &str, by: Option<&str>) -> anyhow::Result<()> {
+    let page = normalize(page);
+    if !ID.is_match(&page) {
+        return Err(unknown(&page));
+    }
+    let folder = root(config).join(agent);
+    let path = meta_path(&folder, &page);
+    let mut meta = read_meta(&path);
+    if meta.is_empty() {
+        return Err(unknown(&page));
+    }
+    match by {
+        Some(by) => {
+            let already_person = meta.get("kept").map(py::truthy).unwrap_or(false)
+                && meta.get("kept_by").and_then(Value::as_str) == Some("person");
+            meta.insert("kept".into(), json!(true));
+            if !(by == "agent" && already_person) {
+                meta.insert("kept_by".into(), json!(by));
+            }
+        }
+        None => {
+            meta.remove("kept");
+            meta.remove("kept_by");
+        }
+    }
+    let record = py::dumps(&Value::Object(meta)) + "\n";
+    tk::replace_with(&folder.join(format!(".{page}.json.part")), &path, record.as_bytes())?;
+    Ok(())
+}
+
+/// Why page `page` of `agent` never goes by itself (None: it goes `KEEP_DAYS` after it last changed):
+/// - `kept`: a signet (the person's, from the app) or its agent kept it (`create_page` with `keep`);
+/// - `notebook`: linked to the Carnet (a page of it, or its private health part);
+/// - `shared`: made in a shared conversation (a group), or its agent is one other people talk to (the family's, a
+///   project's, one shared with a relative), or a conversation of its agent is shared read-only (read_shares.rs);
+/// - `typed`: people typed in its store (page_store.rs; Alex 29/11);
+/// - `live`: its agent keeps it up to date, with `page_data` or from a routine that names it.
+pub fn stays(config: &Config, agent: &str, page: &str, meta: &Dict) -> Option<&'static str> {
+    if meta.get("kept").map(py::truthy).unwrap_or(false) {
+        return Some("kept");
+    }
+    if link(meta).is_some() || private(meta) {
+        return Some("notebook");
+    }
+    if meta.get("group").map(py::truthy).unwrap_or(false)
+        || crate::vault::others_facing(config, agent)
+        || crate::read_shares::has_live_share(config, agent)
+    {
+        return Some("shared");
+    }
+    if crate::page_store::typed_by_people(config, agent, page) {
+        return Some("typed");
+    }
+    let named = |text: &str| text.contains(page) || text.contains(&media_path(agent, page));
+    if crate::page_store::written_by_agent(config, agent, page)
+        || crate::routines::load(config).routines.iter().any(|r| r.agent == agent && named(&r.prompt))
+        || crate::triggers::load(config).triggers.iter().any(|t| t.agent == agent && named(&t.prompt))
+    {
+        return Some("live");
+    }
+    None
+}
+
+/// When page `page` goes by itself (Unix time), None while it stays (`stays`).
+pub fn expires_at(config: &Config, agent: &str, page: &str, meta: &Dict) -> Option<f64> {
+    if stays(config, agent, page, meta).is_some() {
+        return None;
+    }
+    timestamp(&py::py_str(meta.get("updated").unwrap_or(&Value::Null))).map(|t| t + KEEP_DAYS * 86400.0)
+}
+
+/// The pages past their time, deleted (with their store): (agent, page) of each.
+pub fn expire(config: &Config, now: f64) -> Vec<(String, String)> {
+    let mut gone = Vec::new();
+    for agent in config.agents.keys() {
+        for item in list_pages(config, agent) {
+            let page = tk::str_or_empty(item.get("page"));
+            if expires_at(config, agent, &page, &item).is_some_and(|at| at <= now) && delete(config, agent, &page) {
+                tracing::info!(agent = %agent, page = %page, "agent page gone by itself (7 days, no signet)");
+                gone.push((agent.clone(), page));
+            }
+        }
+    }
+    gone
+}
+
+/// Every `EXPIRE_EVERY`, the pages past their time go (app.rs `start_background`).
+pub async fn expire_forever(state: crate::app::AppState) {
+    loop {
+        let config = state.config();
+        let _ = tokio::task::spawn_blocking(move || expire(&config, py::time_time())).await;
+        tokio::time::sleep(EXPIRE_EVERY).await;
+    }
 }
 
 /// A `MEDIA:` path that names a page of this bridge (`/bipagents/pages/<agent>/<page>.html`) not kept here: a name
@@ -688,6 +790,76 @@ pub fn age(meta: &Dict, now: Option<f64>) -> String {
 mod tests {
     use super::*;
 
+    /// Obligatory (1.2, Alex 28/11 and 29/11): a page goes 7 days after its last change, unless it stays: a signet
+    /// (the person's) or its agent kept it, linked to the Carnet, shared (a group's, an agent other people talk to),
+    /// typed in by a person, kept up to date by its agent (page_data, a routine that names it). Red before: no page
+    /// ever went by itself.
+    #[test]
+    fn a_page_goes_after_7_days_but_never_a_kept_live_shared_linked_or_typed_one() {
+        use crate::config::AgentConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        for name in ["vie", "cuisine"] {
+            let agent = AgentConfig { name: name.into(), display_name: name.to_uppercase(), ..Default::default() };
+            config.agents.insert(name.into(), agent);
+        }
+        let html = "<h1>Page</h1><p>Une page.</p>";
+        let make = |agent: &str, page: &str, mark: Option<&Mark>| {
+            save_marked(&config, agent, html, page, Some(page), mark).unwrap();
+        };
+        for page in ["vieille", "signet", "gardee", "carnet", "sante", "typee", "vivante", "routine", "recente"] {
+            make("vie", page, None);
+        }
+        make("vie", "groupe", Some(&Mark { group: true, asked_by: None, lang: "fr".into() }));
+        make("cuisine", "partagee", None);
+        set_kept(&config, "vie", "signet", Some("person")).unwrap();
+        set_kept(&config, "vie", "gardee", Some("agent")).unwrap();
+        set_link(&config, "vie", "carnet", Some(("p-1", "main")), false).unwrap();
+        set_link(&config, "vie", "sante", None, true).unwrap();
+        // a line typed by the person in its store, and one the agent wrote in another
+        let add = crate::page_store::Op::Add { key: "notes".into(), id: "l1".into(), value: json!("ok") };
+        crate::page_store::apply(&config, "vie", "typee", &add, None, "Alex").unwrap();
+        crate::page_store::agent_write(&config, &config.agents["vie"], "vivante", &json!([{"op": "set", "key": "total", "value": 3}]))
+            .unwrap();
+        let maker = crate::routines::Maker::Person { muted: false };
+        crate::routines::create(&config, "vie", "Point", "every day at 7:00", "Mets à jour la page routine.", None, maker).unwrap();
+        // Cuisine is shared with a relative
+        std::fs::write(PathBuf::from(config.data_dir()).join("households.json"), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
+        std::fs::write(PathBuf::from(config.data_dir()).join("agent-shares.json"), r#"{"shared": {"cuisine": ["lea"]}}"#).unwrap();
+        // their last change 8 days ago, but for « recente »
+        for (agent, page) in [("vie", "vieille"), ("vie", "signet"), ("vie", "gardee"), ("vie", "carnet"), ("vie", "sante"),
+            ("vie", "typee"), ("vie", "vivante"), ("vie", "routine"), ("vie", "groupe"), ("cuisine", "partagee")] {
+            let path = meta_path(&root(&config).join(agent), page);
+            let mut meta = read_meta(&path);
+            meta.insert("updated".into(), json!("2026-11-20T10:00:00+00:00"));
+            std::fs::write(&path, py::dumps(&Value::Object(meta))).unwrap();
+        }
+        let now = timestamp("2026-11-28T10:00:01+00:00").unwrap();
+        let gone = expire(&config, now);
+        assert_eq!(gone, vec![("vie".to_string(), "vieille".to_string())]);
+        let kept: Vec<String> = list_pages(&config, "vie").iter().map(|p| tk::str_or_empty(p.get("page"))).collect();
+        for page in ["signet", "gardee", "carnet", "sante", "typee", "vivante", "routine", "groupe", "recente"] {
+            assert!(kept.contains(&page.to_string()), "{page} went: {kept:?}");
+        }
+        assert!(!list_pages(&config, "cuisine").is_empty(), "a shared agent's page stays");
+        let why = |agent: &str, page: &str| {
+            let meta = read_meta(&meta_path(&root(&config).join(agent), page));
+            stays(&config, agent, page, &meta)
+        };
+        assert_eq!(
+            ["signet", "gardee", "carnet", "sante", "typee", "vivante", "routine", "groupe"].map(|p| why("vie", p)),
+            [Some("kept"), Some("kept"), Some("notebook"), Some("notebook"), Some("typed"), Some("live"), Some("live"), Some("shared")]
+        );
+        assert_eq!(why("cuisine", "partagee"), Some("shared"));
+        // the signet off: it goes at the next look; a new version keeps the signet
+        make("vie", "signet", None);
+        assert_eq!(why("vie", "signet"), Some("kept"), "kept across versions");
+        set_kept(&config, "vie", "signet", None).unwrap();
+        assert_eq!(why("vie", "signet"), None);
+        assert!(expires_at(&config, "vie", "recente", &read_meta(&meta_path(&root(&config).join("vie"), "recente"))).is_some());
+    }
+
     #[test]
     fn a_pages_maps_are_its_cards_ids() {
         let dir = tempfile::tempdir().unwrap();
@@ -806,5 +978,56 @@ your hats</li><li>Back by 18:00, they have school on Monday</li></ol><script>var
         assert_eq!(page_language("<HTML class=x lang='de'>"), Some("de".to_string()));
         assert_eq!(page_language("<html lang=\"xx\">"), None);
         assert_eq!(page_language("<p>no html tag</p>"), None);
+    }
+
+    #[test]
+    fn red_review_k_page_of_single_conversation_read_share_never_expires() {
+        use crate::config::AgentConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), ..Default::default() });
+        save_marked(&config, "vie", "<h1>Vacances</h1>", "vacances", Some("vacances"), None).unwrap();
+        let far_future = py::time_time() + 30.0 * 86400.0;
+        std::fs::write(
+            PathBuf::from(config.data_dir()).join("read-shares.json"),
+            json!({"shares": {"sh1": {"id": "sh1", "agent": "vie", "session": "s1", "thread": false, "ends": far_future}}}).to_string(),
+        )
+        .unwrap();
+        let path = meta_path(&root(&config).join("vie"), "vacances");
+        let mut meta = read_meta(&path);
+        meta.insert("updated".into(), json!("2026-11-20T10:00:00+00:00"));
+        std::fs::write(&path, py::dumps(&Value::Object(meta))).unwrap();
+        let meta = read_meta(&path);
+        assert_eq!(
+            stays(&config, "vie", "vacances", &meta),
+            Some("shared"),
+            "single-conversation read share ignored by stays()"
+        );
+        let now = timestamp("2026-11-28T10:00:01+00:00").unwrap();
+        assert!(expire(&config, now).is_empty(), "shared page expired after 7 days");
+    }
+
+    #[test]
+    fn red_review_k_trigger_referenced_page_never_expires() {
+        use crate::config::AgentConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), ..Default::default() });
+        save_marked(&config, "vie", "<h1>Tableau</h1>", "suivi-colis", Some("suivi-colis"), None).unwrap();
+        std::fs::write(
+            PathBuf::from(config.data_dir()).join("triggers.json"),
+            json!({"triggers": [{"id": "t1", "agent": "vie", "name": "Colis", "prompt": "Mets à jour la page suivi-colis.", "kind": "mail", "enabled": true}]}).to_string(),
+        )
+        .unwrap();
+        let path = meta_path(&root(&config).join("vie"), "suivi-colis");
+        let mut meta = read_meta(&path);
+        meta.insert("updated".into(), json!("2026-11-20T10:00:00+00:00"));
+        std::fs::write(&path, py::dumps(&Value::Object(meta))).unwrap();
+        let meta = read_meta(&path);
+        assert_eq!(stays(&config, "vie", "suivi-colis", &meta), Some("live"), "trigger-referenced page ignored by stays()");
+        let now = timestamp("2026-11-28T10:00:01+00:00").unwrap();
+        assert!(expire(&config, now).is_empty(), "trigger-referenced page expired after 7 days");
     }
 }

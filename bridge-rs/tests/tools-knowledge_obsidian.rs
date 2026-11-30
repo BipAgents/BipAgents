@@ -18,7 +18,10 @@ fn fake_ob() -> String {
 
 fn with_agent(dir: &std::path::Path, obsidian: Value) -> Config {
     let mut dict = config_dict(dir, &Urls::default());
-    dict["hermes"] = json!({"bin": "/opt/hermes", "home": dir.join(".hermes").to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
+    let home = dir.join(".hermes");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
+    dict["hermes"] = json!({"bin": "/opt/hermes", "home": home.to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
     dict["agents"]["coach"] =
         json!({"display_name": "Coach", "hermes_url": "http://127.0.0.1:8642/p/coach", "hermes_key": "k"});
     dict["obsidian"] = obsidian;
@@ -120,7 +123,7 @@ async fn a_local_vault_is_read_at_once_and_written_only_after_the_persons_yes() 
     assert_eq!(card["bip_summary"], "Coach wants to create the note « Cadeaux » in Obsidian");
     assert_eq!(card["bip_detail"], "Folder: Idées\nNew note:\n- un livre pour Chi");
     assert_eq!(card["bip_ok"]["kind"], "service_write");
-    assert_eq!(card["bip_always"], "Always allow", "the « Toujours » button of every card (Alex 23/11)");
+    assert!(card.get("bip_always").is_none(), "1.2: no « Toujours » on any card (Alex 29/11)");
     assert_eq!(std::fs::read_to_string(vault.join("Idées/Cadeaux.md")).unwrap(), "- un livre pour Chi");
     let (failed, said) = tool(&app, "obsidian_create", json!({"note": "Idées/Cadeaux", "text": "x"})).await;
     assert!(failed && said.contains("exists already"), "{said}");

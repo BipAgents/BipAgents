@@ -160,8 +160,7 @@ async fn a_relatives_agent_takes_part_only_where_both_people_allowed_it() {
     // Not before Alex ticks a link with Cuisine.
     let room = json!({"participants": ["vie", "cuisine@lea"], "title": "Dîner"});
     assert_eq!(a.send_json("POST", "/v1/rooms", &h, &room).await.status, 403);
-    let links = json!({"links": [{"from": "vie", "to": "cuisine__lea"}]});
-    assert_eq!(a.send_json("PUT", "/v1/agent-links", &h, &links).await.status, 200);
+    assert_eq!(common::set_links(&a, &h, &[("vie", "cuisine__lea")]).await, 200);
     assert_eq!(a.send_json("POST", "/v1/rooms", &h, &json!({"participants": ["cuisine@lea"]})).await.status, 422);
     let made = a.send_json("POST", "/v1/rooms", &h, &room).await;
     assert_eq!(made.status, 200, "{}", made.text());
@@ -185,8 +184,7 @@ async fn a_relatives_agent_takes_part_only_where_both_people_allowed_it() {
     assert!(fake.runs.lock().unwrap().iter().all(|(p, _)| !p.starts_with("/b/")));
 
     // She allows « Vie (Alex) → Cuisine »: Cuisine answers from her bridge, text only, on her credit.
-    let theirs = json!({"links": [{"from": "vie__alex", "to": "cuisine"}]});
-    assert_eq!(b.send_json("PUT", "/v1/agent-links", &h, &theirs).await.status, 200);
+    assert_eq!(common::set_links(&b, &h, &[("vie__alex", "cuisine")]).await, 200);
     let posted = a.send_json("POST", &path, &h, &json!({"text": "@cuisine et maintenant ?", "client_id": "guest-0002"})).await;
     assert_eq!(posted.status, 200);
     let messages = settled(&a, &id).await;
@@ -251,10 +249,8 @@ async fn a_relatives_agents_turn_is_capped_on_its_own_bridge() {
     let invitation = a.send_json("POST", "/v1/family/invite", &h, &json!({})).await.json();
     let joined = b.send_json("POST", "/v1/family/join", &h, &json!({"url": invitation["url"], "code": invitation["code"]})).await;
     assert_eq!(joined.status, 200, "{}", joined.text());
-    let links = json!({"links": [{"from": "vie", "to": "cuisine__lea"}]});
-    assert_eq!(a.send_json("PUT", "/v1/agent-links", &h, &links).await.status, 200);
-    let theirs = json!({"links": [{"from": "vie__alex", "to": "cuisine"}]});
-    assert_eq!(b.send_json("PUT", "/v1/agent-links", &h, &theirs).await.status, 200);
+    assert_eq!(common::set_links(&a, &h, &[("vie", "cuisine__lea")]).await, 200);
+    assert_eq!(common::set_links(&b, &h, &[("vie__alex", "cuisine")]).await, 200);
     let made = a.send_json("POST", "/v1/rooms", &h, &json!({"participants": ["vie", "cuisine@lea"], "title": "Dîner"})).await;
     assert_eq!(made.status, 200, "{}", made.text());
     let id = made.json()["id"].as_str().unwrap().to_string();

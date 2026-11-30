@@ -37,11 +37,6 @@ pub use crate::households::SEPARATOR;
 /// What agents see in their contacts: message_agent target "bip/<agent>".
 pub const PEER_NAME: &str = "bip";
 
-/// Python's `ValueError` of `apply` and `manual_token` (safe to show).
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{0}")]
-pub struct InvalidLink(pub String);
-
 /// The tokens given to the gateways (`peers.json`). Its `links`, the pairs of before the rules (rules.rs), stay as the
 /// migration found them (a bridge rolled back finds them), never read again.
 pub struct Links {
@@ -103,57 +98,6 @@ pub fn managed_home(config: &Config, agent: &AgentConfig) -> Option<PathBuf> {
 pub static SIGNATURE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^Message from .{0,200}? \(@([A-Za-z0-9_-]{1,64})\):").expect("valid regex"));
 
-
-/// The pairs an older app sends (« Qui peut écrire à qui », the whole list), as rules (rules.rs `from_pairs`), then
-/// what follows from them ([`refresh`]). Returns `{"manual": {}, "changed": [household…]}`: the households whose rules
-/// changed (to tell them); `manual` stays for the older apps' `needs_setup` (no token to give any more: no Bot Mode).
-/// `InvalidLink` (Python's `ValueError`) for a link that cannot be.
-pub fn apply(
-    config: &Config,
-    links: &Links,
-    wanted: &[(String, String)],
-    households: Option<&Households>,
-) -> anyhow::Result<Dict> {
-    let linked: BTreeSet<String> = match households {
-        Some(h) => h
-            .load()
-            .get("households")
-            .and_then(Value::as_object)
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default(),
-        None => BTreeSet::new(),
-    };
-    let known = |name: &str| match split(name) {
-        Some((_, household)) => linked.contains(&household),
-        None => config.agent(Some(name)).is_some(),
-    };
-    for (sender, target) in wanted {
-        // Between two households, one end is ours: « vie → cuisine__lea » (ours writes) or « vie__alex → cuisine ».
-        if sender == target || !known(sender) || !known(target) || (split(sender).is_some() && split(target).is_some())
-        {
-            return Err(InvalidLink(format!("unknown link {sender} → {target}")).into());
-        }
-    }
-    // the family's agent reaches only this place's agents (agent_messages.rs, Alex 21/11): a link of it to another
-    // household's agent is not kept (an older app may still send one; rules.rs leaves it out anyway)
-    let unique: BTreeSet<(String, String)> = wanted
-        .iter()
-        .filter(|(sender, target)| !(split(target).is_some() && crate::family_agent::is_family(config, sender)))
-        .cloned()
-        .collect();
-    let pairs: Vec<(String, String)> = unique.into_iter().collect();
-    let world = crate::rules::World::of(config, false);
-    let mut changed = Vec::new();
-    crate::rules::change(config, |rules| {
-        changed = crate::rules::from_pairs(&world, rules, &pairs, crate::py::time_time());
-    })?;
-    let manual = refresh(config, links, households)?;
-    tracing::info!(links = pairs.len(), "agent links set (as rules)");
-    let mut out = Dict::new();
-    out.insert("manual".into(), Value::Object(manual));
-    out.insert("changed".into(), json!(changed));
-    Ok(out)
-}
 
 /// What the rules give, set up: the skills that list whom each agent may write to ([`write_contacts`]). Returns
 /// what `apply` passes on as `manual` (nothing any more).
@@ -1073,8 +1017,10 @@ async fn unlink(state: &AppState, household: &str) -> ApiResult<Response> {
     }
     // the family's agent held here: that member gets what is the family's (family_agent.rs)
     crate::family_agent::after_unlink(state, household, entry);
-    // its rules go, and what they gave (Bot Mode, the contacts)
+    // its rules go, and what they gave (Bot Mode, the contacts); any outside-restricted agent that just stopped
+    // being a household receiver regains `rules.isolated` before contacts/tools refresh (R1).
     crate::rules::forget_household(&state.config(), household);
+    crate::agent_shared_memory::enforce_ineligible_all(state).await;
     refresh(&state.config(), &state.links, Some(&state.households))?;
     family_tools_changed(state);
     Ok(web::no_content())

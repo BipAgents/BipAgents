@@ -3,7 +3,7 @@ promet (passation-pro/liste-1-2.md) ; tous rouges sur 180e77a68, verts depuis br
 import json
 import threading
 
-from bbkit.common import AUTH, sse, tasks
+from bbkit.common import AUTH, set_links, sse, tasks
 from bbkit.mcp import not_done, text_of
 from bbkit.servers import wait_until
 from conftest import managed_install, profile, wait_registered
@@ -20,7 +20,7 @@ def linked(bridge, fakes, links):
         (profile(hub, name) / "config.yaml").write_text("model:\n  provider: custom\n  base_url: http://gpu:8888/v1\n")
     bridge.start()
     wait_registered(bridge, ["quotidien", "coach", "budget"])
-    assert bridge.put("/v1/agent-links", headers=AUTH, json={"links": links}).status_code == 200
+    assert set_links(bridge, links).status_code == 200
     give_tokens(bridge, TOKENS)
     return hub
 
@@ -101,7 +101,7 @@ def test_red_a_start_never_reaches_an_agent_shared_with_a_relative(bridges, fake
     link(a, b)
     assert a.put("/v1/agents/coach/shares", headers=AUTH, json={"households": ["marie"], "confirmed": True}).status_code == 200
     assert b.post("/v1/shared-agents/coach__alex/add", headers=AUTH).status_code == 200
-    assert a.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "quotidien", "to": "coach"}]}).status_code == 200
+    assert set_links(a, [{"from": "quotidien", "to": "coach"}]).status_code == 200
     give_tokens(a, TOKENS)
     fakes.hermes.rounds = 1000
     text, failed = ask(a, "quotidien", target="bip/coach", start=True, message="Prépare les menus sans gluten d'Alex (son intolérance).")

@@ -176,6 +176,7 @@ fn create_page_tool() -> Value {
                 "title": {"type": "string", "description": "A short title, shown on the page's card.", "maxLength": 80},
                 "page": {"type": "string", "description": "To update a page: its id (from a previous result or list_pages)."},
                 "notebook": {"type": "string", "description": "The Carnet page it is about: its name, its path (« Domaines/Santé ») or its id. Kept when you update the page without it."},
+                "keep": {"type": "boolean", "description": "true for a page worth keeping (a reference the person will come back to); say so in your reply. Otherwise a page goes by itself 7 days after its last change, unless the person marks it, it is linked to the Carnet, shared, or people typed in it."},
             },
             "required": ["html", "title"],
         },
@@ -1380,9 +1381,14 @@ pub fn page_tool_marked(
         let lines: Vec<String> = found
             .iter()
             .map(|p| {
+                let page = py::py_str(p.get("page").unwrap_or(&Value::Null));
+                let stays = match pages::stays(config, &agent.name, &page, p) {
+                    Some(why) => format!(", kept: {why}"),
+                    None => ", goes 7 days after its last change".to_string(),
+                };
                 format!(
-                    "{}: {} (changed {} ago, version {})",
-                    py::py_str(p.get("page").unwrap_or(&Value::Null)),
+                    "{}: {} (changed {} ago, version {}{stays})",
+                    page,
                     tk::str_or_empty(p.get("title")),
                     pages::age(p, None),
                     py::py_str(p.get("version").unwrap_or(&Value::Null))
@@ -1480,6 +1486,10 @@ inline, or do without, and update the page.",
     if link.is_some() || health {
         pages::set_link(config, &agent.name, &id, link.as_ref().map(|(i, p)| (i.as_str(), *p)), health)?;
     }
+    // kept by its agent (1.2: else it goes 7 days after its last change, pages.rs `stays`); the person's signet stays
+    if arguments.get("keep").map(py::truthy).unwrap_or(false) {
+        pages::set_kept(config, &agent.name, &id, Some("agent"))?;
+    }
     // its layout at a phone's and a tablet's width, in this turn (page_check.rs): never in the way of the page
     let layout = std::fs::read_to_string(pages::root(config).join(&agent.name).join(format!("{id}.html")))
         .ok()
@@ -1529,8 +1539,7 @@ fn carnet_turn(state: &AppState, agent: &str, turn: Option<&crate::loop_brake::T
 
 /// What `calendar_delete` may do once its card is settled (`delete_card`).
 enum Deletion {
-    /// Go on: the person said « Oui » to this very event (or a family agent's: its calendar's owner is asked instead,
-    /// family_calendar.rs `owner_card`).
+    /// Go on: the person said « Oui » to this very event.
     Go,
     /// Not deleted: their « Non », no answer in time, or held for later.
     Answered(Dict),
@@ -1540,13 +1549,8 @@ enum Deletion {
 }
 
 /// Before `calendar_delete` (audit 1.3, Alex 17/11: critical, as `mail_trash`): the person's card « Oui / Non » for
-/// an event that would be deleted now (the phone's copy, a mailbox's calendar: deleted at once there, no trash). A
-/// family agent's: the card goes to the calendar's owner instead, never to whoever asked (family_calendar.rs
-/// `owner_card`, Alex 18/11).
-async fn delete_card(state: &AppState, agent: &AgentConfig, arguments: &Dict, family: bool) -> Deletion {
-    if family {
-        return Deletion::Go;
-    }
+/// an event that would be deleted now (the phone's copy, a mailbox's calendar: deleted at once there, no trash).
+async fn delete_card(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Deletion {
     let config = state.config();
     let id = tk::strip(&tk::str_or_empty(arguments.get("id"))).to_string();
     let (c, a) = (config.clone(), agent.name.clone());
@@ -1584,11 +1588,9 @@ async fn delete_card(state: &AppState, agent: &AgentConfig, arguments: &Dict, fa
         command: format!("calendar_delete {id}"),
         summary: crate::calendar::delete_sentence(&lang, &shown, &title),
         detail: format!("{when}\n{}", crate::cards::quoted(&title, 300)),
-        always: None,
-        always_key: None,
     };
     match crate::person_ok::ask(state, agent, card).await {
-        crate::person_ok::Answer::Once | crate::person_ok::Answer::Always => Deletion::Go,
+        crate::person_ok::Answer::Once => Deletion::Go,
         crate::person_ok::Answer::Deny => Deletion::Answered(tool_text(crate::calendar::DELETE_REFUSED, true)),
         crate::person_ok::Answer::NoAnswer => Deletion::Answered(tool_text(crate::calendar::DELETE_NO_ANSWER, true)),
         crate::person_ok::Answer::Held => Deletion::Answered(tool_text(crate::calendar::DELETE_HELD, false)),
@@ -2245,11 +2247,9 @@ async fn mcp_call(
         return Ok(answer(tool_text(crate::sealed_keys::closed_text(&state.config(), &lang), false)));
     }
     if crate::family_agent::is_family(&state.config(), &agent.name) {
-        // the family's agent: only the family's tools, in every turn, its creator's too (family_agent.rs)
-        // the calendars family members share with it are answered below, once whose turn it is is known
-        let calendar = crate::calendar::TOOL_NAMES.contains(&name.as_str());
-        let closed = crate::family_agent::closed_call(&state.config(), &agent.name, &name);
-        if let Some(closed) = closed.filter(|_| !calendar) {
+        // the family's agent: only the family's tools, in every turn, its creator's too (family_agent.rs); no
+        // calendar any more (1.2, Alex 28/11: it has only the socle; family_calendar.rs is gone)
+        if let Some(closed) = crate::family_agent::closed_call(&state.config(), &agent.name, &name) {
             tracing::info!(agent = %agent.name, tool = %name, "tool closed for the family's agent");
             return Ok(answer(closed));
         }
@@ -2408,20 +2408,6 @@ async fn mcp_call(
         let mut result = crate::live_calls::after_call(&state, &agent, &arguments);
         wrote(&agent.name, &name, &arguments, &mut result);
         return Ok(answer(result));
-    }
-    if name == crate::agent_proactive::OFF_TOOL {
-        // « arrête de me proposer des choses »: its person's own words only (`persons_own_call`)
-        let persons_turn = persons_own_call(&state, &agent.name, &name, turn_run.as_deref());
-        let config = state.config();
-        let (was, tools_before) =
-            (crate::agent_proactive::level(&config, &agent.name), crate::agent_tools::tools_for(&config, &agent));
-        let result = crate::agent_proactive::off_call(&config, &agent.name, persons_turn);
-        if was != crate::agent_proactive::level(&config, &agent.name) {
-            // its personality's block and its tools follow, once this answer is on its way
-            let (config, name) = (config.clone(), agent.name.clone());
-            tokio::spawn(async move { crate::agent_proactive::after_change(config, &name, Some(tools_before)).await });
-        }
-        return Ok(answer(or_failure(&name, result)));
     }
     if name == crate::agent_messages::TOOL_NAME {
         // the family's agent asks for the member whose turn it is (None: its creator's): the target is told so
@@ -2657,7 +2643,7 @@ async fn mcp_call(
     }
     if name == "calendar_delete" {
         // critical (audit 1.3, Alex 17/11: as mail_trash): a card before each event deleted (person_ok.rs)
-        match delete_card(&state, &agent, &arguments, family).await {
+        match delete_card(&state, &agent, &arguments).await {
             Deletion::Go => {}
             Deletion::Answered(said) => return Ok(answer(said)),
             Deletion::Nothing(mut said) => {
@@ -2665,13 +2651,6 @@ async fn mcp_call(
                 return Ok(answer(said));
             }
         }
-    }
-    if family && crate::calendar::TOOL_NAMES.contains(&name.as_str()) {
-        // the calendars its members chose to share with it, each asked on her own place (family_calendar.rs); `who`
-        // defaults to the person writing in this turn (the creator's, a routine's: None)
-        let mut result = or_failure(&name, crate::family_calendar::call(&state, &agent, &name, &arguments, member.as_ref()).await);
-        wrote(&agent.name, &name, &arguments, &mut result);
-        return Ok(answer(result));
     }
     if crate::family_news::TOOL_NAMES.contains(&name.as_str()) {
         let mut result = or_failure(&name, crate::family_news::call_tool(&state.http, &state.config(), &agent, &name, &arguments).await);

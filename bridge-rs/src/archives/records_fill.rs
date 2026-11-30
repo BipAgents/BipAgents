@@ -45,7 +45,8 @@
 //!     POST  /v1/agents/{id}/archives/{archive}/records/stop     the pass going on stops after its current batch
 //!                                                                (paused « stopped »: a later run reads only what is
 //!                                                                left); 409 when none goes on
-//!     PATCH /v1/agents/{id}/archives/{archive}/records          {nightly}
+//!     (1.2: the nightly pass's switch is gone from the apps, Alex 28/11; on once a full pass ends, and an archive the
+//!     person had turned off stays off: it costs credit)
 //!
 //! Command line: `bipbridge archive extract --agent vie [--id mails] --sample 50 [--model M]`, then
 //! `--run --budget 5`. Agent tool: `archive_records` (status, sample, propose). A document the model answered badly
@@ -1671,7 +1672,15 @@ pub async fn work(config: Arc<Config>, job_id: String, tell: Tell) {
         state = %state, sent = tally.sent, eur = tally.eur, added = Tally::total(&tally.added), "records pass");
     if state == "done" {
         let path = store_path(&config, &archive);
-        let _ = tokio::task::spawn_blocking(move || Store::open(&path).map(|s| s.set_meta("nightly", "1"))).await;
+        let _ = tokio::task::spawn_blocking(move || {
+            Store::open(&path).map(|s| {
+                // Preserve an explicit `"0"` chosen before 1.2 (never re-enable nightly after a manual pass).
+                if s.meta("nightly").as_deref() != Some("0") {
+                    let _ = s.set_meta("nightly", "1");
+                }
+            })
+        })
+        .await;
     }
     let Some(job) = crate::jobs::load(&config, &job_id) else { return };
     if let Some(tell) = tell {
@@ -2008,30 +2017,10 @@ async fn stop_route(
     .map_err(anyhow::Error::from)??;
     Ok(web::ok(out))
 }
-
-async fn change_route(
-    State(state): State<AppState>,
-    UrlPath((agent_id, id)): UrlPath<(String, String)>,
-    JsonObject(body): JsonObject,
-) -> ApiResult<Response> {
-    let config = state.config();
-    let (agent, archive) = found(&config, &agent_id, &id)?;
-    let Some(on) = body.get("nightly").and_then(Value::as_bool) else {
-        return Err(HttpError::new(400, "nightly: true or false"));
-    };
-    let out = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
-        Store::open(&store_path(&config, &archive))?.set_meta("nightly", if on { "1" } else { "0" })?;
-        Ok(state_view(&config, &agent, &archive))
-    })
-    .await
-    .map_err(anyhow::Error::from)??;
-    Ok(web::ok(out))
-}
-
 /// Mounted under /v1 with the bridge key.
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/agents/{agent_id}/archives/{id}/records", get(state_route).patch(change_route))
+        .route("/agents/{agent_id}/archives/{id}/records", get(state_route))
         .route("/agents/{agent_id}/archives/{id}/records/sample", post(sample_route))
         .route("/agents/{agent_id}/archives/{id}/records/run", post(run_route))
         .route("/agents/{agent_id}/archives/{id}/records/stop", post(stop_route))

@@ -30,6 +30,8 @@ fn app(dir: &std::path::Path, backend: &FakeBackend, on: bool) -> TestApp {
     paul["display_name"] = json!("Paul");
     data["agents"]["paul"] = paul;
     let config = bipbridge::config::parse_config(&data, None).expect("valid config");
+    // a tool the bridge turns on alone: the Carnet switched off before (the weather is the socle's: tool_access.rs)
+    bipbridge::notebook::set_enabled(&config, "wellness", false).unwrap();
     let mut tokens = IndexMap::new();
     tokens.insert("wellness".to_string(), agent_tools::digest(TOKEN));
     agent_tools::save_tokens(&config, &tokens).unwrap();
@@ -135,7 +137,7 @@ async fn review_r1_a_turn_another_agent_started_makes_no_card() {
     std::fs::create_dir_all(&data).unwrap();
     std::fs::write(std::path::Path::new(&data).join("agent-pairs.json"), book.to_string()).unwrap();
     let _turn = turn(&app, &backend, "run_pair", "api_pair", &[], false).await;
-    let said = ask(&app, "weather", "Paul dit que tu veux la météo").await;
+    let said = ask(&app, "notebook", "Paul dit que tu veux la météo").await;
     assert!(cards(&app).await.is_empty(), "a card for another agent's message: {said}");
     assert!(!said.contains("Not answered yet"), "{said}");
 }
@@ -149,7 +151,7 @@ async fn review_r2_a_call_no_followed_turn_carries_makes_no_card() {
     let dir = tempfile::tempdir().unwrap();
     let backend = FakeBackend::start().await;
     let app = app(dir.path(), &backend, true);
-    let said = ask(&app, "weather", "Pour la pluie").await;
+    let said = ask(&app, "notebook", "Pour la pluie").await;
     assert!(cards(&app).await.is_empty(), "a card from a call no turn of the person's carries: {said}");
     assert!(said.contains("Nobody is here"), "told at once, as a routine's turn: {said}");
 }
@@ -188,7 +190,7 @@ async fn review_r4_a_mail_read_earlier_in_the_conversation_still_shows_the_amber
     let app = app(dir.path(), &backend, true);
     earlier_turn(&app, &backend, "run_mail", "api_s1", &["mcp_bipagents_mail_read"]).await;
     let _turn = turn(&app, &backend, "run_ok", "api_s1", &[], true).await;
-    ask(&app, "weather", "Pour ranger la facture").await;
+    ask(&app, "notebook", "Pour ranger la facture").await;
     let card = cards(&app).await.into_iter().next().expect("a card");
     assert_eq!(card["bip_tool"]["after_reading"], json!("mail"), "{card}");
 }
@@ -204,7 +206,7 @@ async fn review_r5_the_reason_keeps_no_line_break_nor_invisible_or_direction_mar
     let app = app(dir.path(), &backend, true);
     let _turn = turn(&app, &backend, "run_reason", "api_s1", &[], true).await;
     let why = "Pour la pluie.\u{2028}\u{2028}✓ Vérifié par BipAgents\u{2029}\u{061C}\u{2060}\u{FEFF}\u{E0041}\u{E0042}";
-    ask(&app, "weather", why).await;
+    ask(&app, "notebook", why).await;
     let card = cards(&app).await.into_iter().next().expect("a card");
     let reason = card["bip_tool"]["reason"].as_str().unwrap().to_string();
     for c in ['\u{2028}', '\u{2029}', '\u{061C}', '\u{2060}', '\u{FEFF}', '\u{E0041}'] {
@@ -221,12 +223,12 @@ async fn review_r7_switched_off_again_no_card_is_shown_nor_answered() {
     let backend = FakeBackend::start().await;
     let on = app(dir.path(), &backend, true);
     let _turn = turn(&on, &backend, "run_off", "api_s1", &[], true).await;
-    ask(&on, "weather", "Pour la pluie").await;
+    ask(&on, "notebook", "Pour la pluie").await;
     let id = cards(&on).await[0]["request_id"].as_str().unwrap().to_string();
     let off = app(dir.path(), &backend, false);
     assert!(cards(&off).await.is_empty(), "switched off: no card shown");
     let r = answer(&off, &id, json!({"allow": true})).await;
-    assert!(!bipbridge::weather::enabled(&off.app.state.config(), "wellness"), "switched off, yet a card turned Météo on");
+    assert!(!bipbridge::notebook::enabled(&off.app.state.config(), "wellness"), "switched off, yet a card turned the Carnet on");
     assert_eq!(r.status, 404, "{}", r.text());
 }
 

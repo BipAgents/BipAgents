@@ -118,7 +118,6 @@ pub mod family_agent;
 /// The family Carnet's sommaire: its categories, its copy, kept searches, relayed (brick S6, no Python counterpart).
 pub mod family_carnet;
 /// The family agent and its members' calendars, each on her own place (no Python counterpart).
-pub mod family_calendar;
 /// « L'agent de projet »: an agent for one occasion whose thread friends follow (no Python counterpart).
 pub mod friends_cards; // friends tap a shared project's votes and checklists
 pub mod shared_expenses; // a shared project's account: who paid what, balances, the fewest transfers
@@ -159,6 +158,7 @@ pub mod steps;
 /// The styled documents skills (decks and Word documents), in place of Hermes' `powerpoint` and `docx`.
 pub mod style_skills;
 /// What each kind of agent keeps in view of Hermes' tools (token diet, phase 2).
+pub mod tool_access;
 pub mod tool_asks;
 pub mod tool_diet;
 pub mod turn_thinking;
@@ -190,6 +190,7 @@ pub mod archives;
 pub mod whatsapp_import;
 pub mod assistant_import;
 pub mod favicons;
+pub mod accords;
 pub mod agent_create;
 pub mod guide;
 pub mod guide_team;

@@ -473,7 +473,11 @@ pub fn arrives(graph: &Shared, id: &str, from: (&str, &str), subject: &str, body
 
 pub fn config_for(dir: &std::path::Path, graph: &str, enabled: bool) -> Config {
     let mut dict = config_dict(dir, &Urls::default());
-    dict["hermes"] = json!({"bin": "/opt/hermes", "home": dir.join(".hermes").to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
+    let home = dir.join(".hermes");
+    std::fs::create_dir_all(&home).unwrap();
+    // Local default model for the hub (matching agents_admin.rs and conftest.py) so Coach is not Place::Unknown.
+    std::fs::write(home.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
+    dict["hermes"] = json!({"bin": "/opt/hermes", "home": home.to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
     dict["agents"]["coach"] = json!({
         "display_name": "Coach", "hermes_url": "http://127.0.0.1:8642/p/coach", "hermes_key": "k",
         "upload_dir_host": dir.join("uploads").join("coach").to_string_lossy(),

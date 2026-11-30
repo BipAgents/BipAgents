@@ -159,7 +159,7 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-fn env_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+pub fn env_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
@@ -392,10 +392,11 @@ pub struct AgentSettings {
     /// What it reads of that data (health::CATEGORIES), its switch on (set after `health`).
     #[serde(default)]
     pub health_categories: Option<Vec<String>>,
-    /// « Météo »: the `weather` tool (weather.rs).
+    /// « Météo »: always there (tool_access.rs); `false` is refused, `true` changes nothing.
     #[serde(default, deserialize_with = "web::lax::opt_bool")]
     pub weather: Option<bool>,
-    /// « Carnet »: the notebook tools and their rule (notebook/), on by default.
+    /// « Carnet »: always there (tool_access.rs), `false` refused; `true` brings it back for an agent on an outside
+    /// model, knowingly (agent_shared_memory.rs).
     #[serde(default, deserialize_with = "web::lax::opt_bool")]
     pub notebook: Option<bool>,
     /// How it answers (answer_style.rs): short, balanced, detailed or custom, and the person's own style.
@@ -549,6 +550,9 @@ pub fn run_hermes_blocking(args: &[String], env: &BTreeMap<String, String>) -> a
 
 /// Tools that read this machine's files: off by default where the agents are not isolated from the bridge. The
 /// browser too: Hermes' local Chromium opens file:// pages (checked: it read a file next to the bridge's keys).
+/// What the settings answer when asked to turn off one of « le socle » (tool_access.rs).
+pub const BASE_REFUSED: &str = "always there: this tool is one of every agent's";
+
 pub const DISK_TOOLS: [&str; 4] = ["terminal", "file", "code_execution", "browser"];
 
 fn load_yaml_file(path: &Path) -> anyhow::Result<Yaml> {
@@ -1718,12 +1722,13 @@ pub async fn mount_uploads(
     if !crate::agent_restart::existing_hermes(&config) {
         crate::sandbox::label_hermes_folders(&folder, run).await;
     }
-    if host.is_empty() {
-        return Ok(agent.clone());
-    }
     if crate::sandbox::isolates(&config, agent) {
         // Linux with podman: no folder of this machine in the sandbox, its uploads copied into a volume (sandbox.rs).
+        // Runs even when `upload_dir_host` is empty so stale share mounts are still reconciled.
         return crate::sandbox::isolate(shared, agent, run, save).await;
+    }
+    if host.is_empty() {
+        return Ok(agent.clone());
     }
     // Isolated before (an install stepping back): what isolation set taken out first.
     crate::sandbox::revert(&config, agent, &folder, run).await?;
@@ -1800,13 +1805,17 @@ pub async fn give_tools(config: &Config, agent: &AgentConfig, run: &Run) -> anyh
 }
 
 /// At start: every sandboxed agent's uploads mounted (agents made before this, or moved since).
-pub async fn mount_all_uploads(config: SharedConfig, run: Run) {
+/// Returns true iff every agent's mounts succeeded without error.
+pub async fn mount_all_uploads(config: SharedConfig, run: Run) -> bool {
     let agents: Vec<AgentConfig> = config.get().agents.values().cloned().collect();
+    let mut all_ok = true;
     for agent in agents {
         if let Err(exc) = mount_uploads(&config, &agent, &run, true).await {
+            all_ok = false;
             tracing::warn!(target: "bipbridge::agents", agent = %agent.name, error = %tail(&exc.to_string(), 200), "uploads not mounted");
         }
     }
+    all_ok
 }
 
 /// The agent's section of the bridge's config file rewritten (after a move, a browser): what the bridge sets is
@@ -2362,12 +2371,11 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
     let record = soul_record(config, agent)?;
     let (soul, lang) = (record.personality.unwrap_or_default(), record.language);
     let guide = json!({"on": crate::guide::is_guide(config, &agent.name)});
-    let notify = json!({"on": crate::agent_notify::notifies(config, &agent.name)});
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) {
         // set up by hand: its tools are its administrator's
         return Ok(with_proactive(config, agent, json!({"id": agent.name, "name": agent.display_name, "soul": soul.trim(), "language": lang,
                          "thinking": shown_thinking(config, agent), "model": null, "by_hand": true, "toolsets": [],
-                         "isolated": agent.isolated, "guide": guide, "notify": notify,
+                         "isolated": agent.isolated, "guide": guide,
                          "answer_style": crate::answer_style::view(agent),
                          "protected": true, "services": []})));
     }
@@ -2413,10 +2421,10 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
               "browser": browser_settings(config, agent),
               "health": {"on": crate::health::enabled(config, agent.name.as_str()),
                          "categories": crate::health::categories(config, agent.name.as_str())},
-              "weather": {"on": crate::weather::enabled(config, agent.name.as_str())},
+              // « le socle » (tool_access.rs): always there, the apps no longer list them
+              "base": crate::tool_access::BASE,
               "notebook": {"on": crate::notebook::enabled(config, agent.name.as_str())},
               "guide": guide,
-              "notify": notify,
               "answer_style": crate::answer_style::view(agent),
               // the per-agent model at home (model_choice.rs): its presence tells the apps this bridge offers it
               "model_choice": crate::model_choice::view(config, agent),
@@ -2424,13 +2432,18 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
 }
 
 /// « Initiative » (agent_proactive.rs) in `settings`, except for an agent other people talk to (no such setting); and
-/// « Mémoire partagée » (agent_shared_memory.rs), for an agent of the person's own that this bridge runs.
+/// « Isoler » (`isolation`, agent_shared_memory.rs `view`), for an agent of the person's own.
 fn with_proactive(config: &Config, agent: &AgentConfig, mut settings: Value) -> Value {
     if let (Some(proactive), Value::Object(map)) = (crate::agent_proactive::view(config, agent), &mut settings) {
         map.insert("proactive".into(), proactive);
     }
-    if let (Some(shared), Value::Object(map)) = (crate::agent_shared_memory::view(config, agent), &mut settings) {
-        map.insert("shared_memory".into(), shared);
+    // (`isolated` is the sandbox's, an older key: « Isoler » is `isolation`)
+    if let (Some(isolation), Value::Object(map)) = (crate::agent_shared_memory::view(config, agent), &mut settings) {
+        map.insert("isolation".into(), isolation);
+    }
+    // « Outils privés » (Alex 29/11 13:12): self-hosted (`!config.cloud`) outside/unknown model only
+    if let (Some(private_tools), Value::Object(map)) = (crate::agent_shared_memory::private_tools_view(config, agent), &mut settings) {
+        map.insert("private_tools".into(), private_tools);
     }
     settings
 }
@@ -2455,8 +2468,12 @@ pub async fn write_settings(
     // what its conversations read now: a change of it is told to them at the end (`refresh_prompts`)
     let soul_before = read_soul(&config, agent).unwrap_or_default();
     let mut toolsets = lax_map(&body.toolsets);
-    // the « Routines » tile drives the bridge's routines, never Hermes' cron (tool_diet.rs keeps it off)
-    let routines_on = toolsets.shift_remove(crate::tool_diet::CRON_TOOLSET);
+    // « le socle » (tool_access.rs): never turned off from here
+    if let Some(why) = crate::tool_access::refused(&toolsets, body.weather, body.notebook) {
+        return Err(AgentError(why.into()).into());
+    }
+    // the « Routines » tile was the bridge's routines, never Hermes' cron (tool_diet.rs keeps it off): always on now
+    toolsets.shift_remove(crate::tool_diet::CRON_TOOLSET);
     let skills = lax_map(&body.skills);
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty())
         && (!toolsets.is_empty()
@@ -2487,8 +2504,10 @@ pub async fn write_settings(
     {
         return Err(AgentError("a project agent is shown to friends: these tools stay off".into()).into());
     }
-    if let Some(on) = routines_on {
-        crate::routines::set_enabled(&config, &agent.name, on);
+    if (body.notebook == Some(true) || body.health == Some(true))
+        && crate::agent_shared_memory::private_tool_outside_blocked(&config, agent).is_some()
+    {
+        return Err(AgentError(crate::agent_shared_memory::outside_refusal_message(&config, &agent.name)).into());
     }
     if !skills.is_empty() {
         if let Err(exc) = crate::own_skills::set_enabled(&profile_folder(&config, agent), &skills) {
@@ -2528,19 +2547,11 @@ pub async fn write_settings(
     if let Some(categories) = &body.health_categories {
         set_health_categories(&config, agent, categories, run).await?;
     }
-    if let Some(on) = body.weather {
-        if crate::weather::set_enabled(&config, &agent.name, on)? {
-            // Its tools' entry changes (`weather` listed or not): its Hermes fetches the list again.
-            if let Err(exc) = crate::agent_tools::register(&config, agent, run).await {
-                let error = tail(&exc.to_string(), 200);
-                tracing::warn!(target: "bipbridge::agents", agent = %agent.name, error = %error, "agent tools not registered");
-            }
-        }
-    }
-    if let Some(on) = body.notebook {
-        // the person's own choice from now on (an outside model's default no longer brings it back: agent_shared_memory.rs)
+    if body.notebook == Some(true) {
+        // back on, knowingly (an outside model's default turned it off, agent_shared_memory.rs): the person's own
+        // choice from now on. It is never turned off from here (`tool_access::refused`).
         crate::agent_shared_memory::person_set_notebook(&config, &agent.name);
-        if crate::notebook::set_enabled(&config, &agent.name, on)? {
+        if crate::notebook::set_enabled(&config, &agent.name, true)? {
             // Its tools' entry changes (the notebook tools listed or not) and its rule with them.
             if let Err(exc) = crate::agent_tools::register(&config, agent, run).await {
                 let error = tail(&exc.to_string(), 200);
@@ -2760,7 +2771,6 @@ pub async fn delete_agent(shared: &SharedConfig, agent: &AgentConfig, run: &Run)
     crate::calendar::forget(&config, &agent.name);
     crate::reminders::forget(&config, &agent.name);
     crate::contacts::forget(&config, &agent.name);
-    crate::weather::forget(&config, &agent.name);
     crate::guide::forget(&config, &agent.name);
     crate::family_agent::forget(&config, &agent.name);
     crate::project_agent::forget(&config, &agent.name);
@@ -2794,31 +2804,6 @@ async fn request_json(request: Request) -> ApiResult<Value> {
         .await
         .map_err(|_| HttpError::new(400, "There was an error parsing the body"))?;
     serde_json::from_slice(&bytes).map_err(|e| HttpError::from(anyhow::anyhow!("JSONDecodeError: {e}")))
-}
-
-/// `[(str(x.get(a, "")).lower(), str(x.get(b, "")).lower()) for x in body.get(list_key, []) if isinstance(x, dict)]`.
-fn pairs_of(body: &Value, list_key: &str, a: &str, b: &str) -> ApiResult<Vec<(String, String)>> {
-    let Value::Object(body) = body else {
-        return Err(HttpError::from(anyhow::anyhow!("AttributeError: object has no attribute 'get'")));
-    };
-    let items = match body.get(list_key) {
-        None => return Ok(Vec::new()),
-        Some(Value::Array(items)) => items,
-        Some(Value::String(_)) | Some(Value::Object(_)) => return Ok(Vec::new()),
-        Some(_) => return Err(HttpError::from(anyhow::anyhow!("TypeError: object is not iterable"))),
-    };
-    let text = |x: &Dict, k: &str| x.get(k).map(crate::py::py_str).unwrap_or_default().to_lowercase();
-    Ok(items.iter().filter_map(Value::as_object).map(|x| (text(x, a), text(x, b))).collect())
-}
-
-/// « Qui peut écrire à qui » for an older app: the pairs the rules give, your side of each household's way
-/// (rules.rs `own_side_pairs`).
-fn links_json(config: &Config) -> Vec<Value> {
-    let world = crate::rules::World::of(config, false);
-    crate::rules::own_side_pairs(&world, &crate::rules::load(config))
-        .into_iter()
-        .map(|(from, to)| json!({"from": from, "to": to}))
-        .collect()
 }
 
 fn created(config: &Config, agent: &AgentConfig) -> Value {
@@ -2971,27 +2956,34 @@ async fn put_model(
     let config = state.config();
     let agent = editable(&config, &agent_id).map_err(|_| not_managed())?;
     // a model that runs outside (an Ollama cloud model on the person's Ollama: review R3): the protection before the
-    // model is written (review R2)
+    // model is written (review R2, F1)
+    let mut pending = None;
     if read_model(&config, &agent).is_some() {
         let name = body.name.clone();
         if let Some((p, l)) = crate::outside_model::outside_after(&config, &agent, |m| {
             m.insert("default".into(), json!(name));
         }) {
-            crate::agent_shared_memory::guard_before_and_follow(config.clone(), &agent, &p, &l).await;
+            pending = Some(crate::agent_shared_memory::guard_before_and_follow(config.clone(), &agent, &p, &l).await);
         }
     }
-    let model = {
+    let result = {
         let _guard = LOCK.lock().await;
-        match set_model(&config, &agent, &body.name, body.vision) {
-            Ok(model) => model,
-            Err(exc) if exc.downcast_ref::<LookupError>().is_some() => {
-                return Err(HttpError::new(409, "this agent's model can't be switched from here"))
-            }
-            Err(exc) => return Err(exc.into()),
+        set_model(&config, &agent, &body.name, body.vision)
+    };
+    drop(pending);
+    let model = match result {
+        Ok(model) => model,
+        Err(exc) => {
+            crate::agent_shared_memory::guard_after_model_change(config.clone(), &agent).await;
+            return if exc.downcast_ref::<LookupError>().is_some() {
+                Err(HttpError::new(409, "this agent's model can't be switched from here"))
+            } else {
+                Err(exc.into())
+            };
         }
     };
     tracing::info!(target: "bipbridge::agents", agent = %agent.name, model = %body.name, "agent model changed");
-    crate::agent_shared_memory::guard_and_follow(config.clone(), &agent).await;
+    crate::agent_shared_memory::guard_after_model_change(config.clone(), &agent).await;
     crate::agent_shared_memory::fresh_sessions(&state).await;
     Ok(web::ok(json!({"id": agent.name, "model": model})))
 }
@@ -3033,137 +3025,6 @@ async fn patch_settings(
                               "answer_style": crate::answer_style::view(&agent)})))
         }
         Err(exc) => Err(exc.into()),
-    }
-}
-
-async fn agent_links(State(state): State<AppState>) -> ApiResult<Response> {
-    let config = state.config();
-    let mut agents: Vec<Value> = config
-        .agents
-        .values()
-        .map(|a| {
-            let mut agent = json!({"id": a.name, "name": a.display_name, "managed": crate::peers::managed_home(&config, a).is_some()});
-            // the family's agent (Alex 21/11): the apps say under its row that the whole family reads its answers, and
-            // offer it only this place's agents
-            if crate::family_agent::is_family(&config, &a.name) {
-                agent["family"] = json!(true);
-            }
-            agent
-        })
-        .collect();
-    // The agents of the linked households, as their bridges list them (a household that does not answer is
-    // left out for now; its links stay).
-    for household in state.households.public() {
-        let id = household.get("id").map(crate::py::py_str).unwrap_or_default();
-        let hname = household.get("name").map(crate::py::py_str).unwrap_or_default();
-        let entry = state.households.get(&id).unwrap_or_default();
-        let url = crate::family_relay::reach_url(&entry);
-        let key_out = entry.get("key_out").map(crate::py::py_str).unwrap_or_default();
-        let listed: Vec<Value> = match crate::door_tls::household_client(&state.http, &entry)
-            .get(format!("{url}/family/agents"))
-            .timeout(Duration::from_secs(4))
-            .header("Authorization", format!("Bearer {key_out}"))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().as_u16() == 200 => {
-                match resp.bytes().await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
-                    Some(Value::Object(answer)) => match answer.get("agents") {
-                        Some(Value::Array(items)) => items.clone(),
-                        _ => Vec::new(),
-                    },
-                    _ => Vec::new(),
-                }
-            }
-            _ => Vec::new(),
-        };
-        let mut theirs = Vec::new();
-        for remote in listed {
-            let rid = remote.get("id").map(crate::py::py_str).unwrap_or_default();
-            let rname = remote.get("name").map(crate::py::py_str).unwrap_or_default();
-            agents.push(
-                json!({"id": format!("{rid}{}{id}", crate::peers::SEPARATOR), "name": format!("{rname} ({hname})"),
-                               "managed": false, "household": id}),
-            );
-            if !rid.is_empty() {
-                theirs.push((rid, rname));
-            }
-        }
-        if !theirs.is_empty() {
-            crate::rules::remember_agents(&config, &id, &theirs); // the rules' listings name them
-        }
-    }
-    Ok(web::ok(json!({"agents": agents, "links": links_json(&config)})))
-}
-
-async fn set_agent_links(State(state): State<AppState>, request: Request) -> ApiResult<Response> {
-    let body = request_json(request).await?;
-    let wanted = pairs_of(&body, "links", "from", "to")?;
-    let result = {
-        let _guard = LOCK.lock().await;
-        match crate::peers::apply(&state.config(), &state.links, &wanted, Some(&state.households)) {
-            Ok(result) => result,
-            Err(exc) => {
-                if let Some(e) = exc.downcast_ref::<crate::peers::InvalidLink>() {
-                    return Err(HttpError::new(400, e.0.clone()));
-                }
-                return Err(hermes_failed(exc, 502, "Hermes could not be set up"));
-            }
-        }
-    };
-    // Agents set up by hand need their token added by the administrator: say which, never the token itself.
-    let mut manual: Vec<String> = match result.get("manual") {
-        Some(Value::Object(m)) => m.keys().cloned().collect(),
-        Some(Value::Array(items)) => items.iter().map(crate::py::py_str).collect(),
-        _ => Vec::new(),
-    };
-    manual.sort();
-    let config = state.config();
-    // Who may write to whom decides who gets send_files_to_agent (agent_files.rs): their tools' list follows.
-    let run = default_run();
-    for agent in config.agents.values() {
-        give_tools(&config, agent, &run).await?;
-    }
-    // the households whose rules changed get our side (rules_live.rs)
-    let told: Vec<String> = result
-        .get("changed")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
-    crate::rules_live::tell_all(&state, &told).await;
-    Ok(web::ok(json!({"links": links_json(&config), "needs_setup": manual})))
-}
-
-/// Who may read what another agent shares (read-only), and which agents can take part.
-async fn agent_shares(State(state): State<AppState>) -> ApiResult<Response> {
-    let config = state.config();
-    let agents: Vec<Value> = config
-        .agents
-        .values()
-        .map(|a| json!({"id": a.name, "name": a.display_name, "why_not": crate::shares::why_not(&config, a), "external": a.shares == "external"}))
-        .collect();
-    let reads: Vec<Value> =
-        crate::shares::load(&config).into_iter().map(|(r, s)| json!({"reader": r, "source": s})).collect();
-    Ok(web::ok(json!({"agents": agents, "reads": reads})))
-}
-
-async fn set_agent_shares(State(state): State<AppState>, request: Request) -> ApiResult<Response> {
-    let body = request_json(request).await?;
-    let wanted = pairs_of(&body, "reads", "reader", "source")?;
-    let _guard = LOCK.lock().await;
-    match crate::shares::apply(&state.config(), &wanted, &default_run()).await {
-        Ok(reads) => Ok(web::ok(
-            json!({"reads": reads.into_iter().map(|(r, s)| json!({"reader": r, "source": s})).collect::<Vec<_>>()}),
-        )),
-        Err(exc) => {
-            if let Some(e) = exc.downcast_ref::<crate::shares::InvalidShare>() {
-                return Err(HttpError::new(400, e.0.clone()));
-            }
-            Err(hermes_failed(exc, 502, "Hermes could not be set up"))
-        }
     }
 }
 
@@ -3396,8 +3257,6 @@ pub fn router() -> Router<AppState> {
         .route("/agents/{agent_id}/language", put(put_language))
         .route("/agents/{agent_id}/thinking", get(get_thinking).put(put_thinking))
         .route("/agents/{agent_id}/model", put(put_model))
-        .route("/agent-links", get(agent_links).put(set_agent_links))
-        .route("/agent-shares", get(agent_shares).put(set_agent_shares))
         .route("/tool-catalog", get(tool_catalog))
         .route("/agents/{agent_id}/services", post(connect_service))
         .route("/agents/{agent_id}/services/{name}", axum::routing::delete(disconnect_service))

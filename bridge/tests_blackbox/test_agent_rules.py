@@ -1,12 +1,12 @@
 """« Entre tes agents » as rules (bridge-rs rules.rs, rules_live.rs; Alex 21/11, piste A): the screen and its small
-changes, a new account's defaults, the migration at start, and two households agreeing way by way — a home (reached
+changes (1.2: « Isoler »), a new account's defaults, the migration at start, and two households agreeing way by way — a home (reached
 only through its own long poll, family_relay.rs) and a place — each bridge telling the other its side (`POST
 /family/rules`, signed with the link's own key), a proposal a card in the other person's Boîte, and their agents
 asking each other with the bridge's message_agent through both bridges (`POST /family/ask`), never Bot Mode."""
 import json
 import os
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_links
 from bbkit.servers import wait_until
 from test_family_relay import RECEIVED, echo, households, install, named
 from test_households_and_peers import agent_token, ask_agent
@@ -27,54 +27,46 @@ def rule_cards(bridge):
     return [i for i in items if i["run_id"].startswith("bip-rules-")]
 
 
-def test_a_new_account_writes_to_all_and_reads_nothing(bridges, fakes):
-    """Its first start with one agent at most: its agents (the next ones too) all write to each other."""
+def test_a_new_account_s_agents_read_and_write_each_other(bridges, fakes):
+    """1.2: a place's own agents read and write each other by default, the next ones too; nothing to tick."""
     bridge = bridges.new("alex").start()
     view = screen(bridge)
-    assert (view["write"], view["read"], view["default"]) == ("all", "none", {"write": "all", "read": "none"})
+    assert (view["version"], view["isolated"], view["family_talks"]) == (2, [], False)
     assert oct(os.stat(bridge.state_dir / "agent-rules.json").st_mode & 0o777) == "0o600"
 
 
-def test_a_place_with_agents_and_no_pairs_keeps_nothing_allowed_then_small_changes(bridges, fakes):
+def test_isolate_and_what_is_gone_with_1_2(bridges, fakes):
     def change(c):
         c["agents"] = {a.title(): {"hermes_url": f"{fakes.hermes.url}/p/{a}", "hermes_key": f"{a}-key-" + "x" * 24}
                        for a in ("vie", "budget", "compta")}
     bridge = bridges.new("alex", change=change).start()
     view = screen(bridge)
-    assert (view["write"], view["read"]) == ("none", "none") and links(view) == set()   # as before (review 1, B2)
-    view = bridge.put("/v1/agent-rules/write", headers=AUTH, json={"mode": "all"}).json()
-    assert len(links(view)) == 6 and view["effective"]["reads"] == []
-    view = bridge.put("/v1/agent-rules/aside", headers=AUTH, json={"agent": "compta", "on": True}).json()
-    assert links(view) == {("vie", "budget"), ("budget", "vie")} and view["aside"] == ["compta"]
-    view = bridge.put("/v1/agent-rules/write", headers=AUTH, json={"mode": "some"}).json()
-    assert links(view) == set()
-    view = bridge.put("/v1/agent-rules/pairs", headers=AUTH, json={"from": "vie", "to": "budget", "on": True}).json()
-    assert links(view) == {("vie", "budget")}
-    # an older app reads and writes through the rules
-    assert bridge.get("/v1/agent-links", headers=AUTH).json()["links"] == [{"from": "vie", "to": "budget"}]
-    assert bridge.put("/v1/agent-links", headers=AUTH, json={"links": [{"from": "budget", "to": "vie"}]}).status_code == 200
-    assert links(screen(bridge)) == {("budget", "vie")}
-    assert bridge.put("/v1/agent-rules/write", headers=AUTH, json={"mode": "most"}).status_code == 400
+    assert len(links(view)) == 6
+    view = bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "compta", "on": True}).json()
+    assert links(view) == {("vie", "budget"), ("budget", "vie")} and view["isolated"] == ["compta"]
+    assert {(r["reader"], r["source"]) for r in view["effective"]["reads"]} <= {("vie", "budget"), ("budget", "vie")}
+    assert bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "nobody", "on": True}).status_code == 400
+    for gone in ("/v1/agent-rules/write", "/v1/agent-rules/pairs", "/v1/agent-rules/aside", "/v1/agent-links",
+                 "/v1/agent-shares"):
+        assert bridge.put(gone, headers=AUTH, json={"mode": "all"}).status_code in (404, 405), gone
 
 
-def test_the_pairs_of_before_become_rules_once_at_start(bridges, fakes):
+def test_the_rules_of_1_1_become_version_2_once_at_start(bridges, fakes):
+    """What protected stays: « à l'écart » and an agent with no link under « Certains » isolated; the others open."""
     def change(c):
         c["agents"] = {a.title(): {"hermes_url": f"{fakes.hermes.url}/p/{a}", "hermes_key": f"{a}-key-" + "x" * 24}
-                       for a in ("vie", "wellness")}
+                       for a in ("vie", "wellness", "budget", "compta")}
     bridge = bridges.new("alex", change=change)
     bridge.state_dir.mkdir(parents=True, exist_ok=True)
-    before = {"links": [["vie", "wellness"]], "tokens": {}}
-    (bridge.state_dir / "peers.json").write_text(json.dumps(before))
-    (bridge.state_dir / "shares.json").write_text(json.dumps({"reads": [["vie", "wellness"]]}))
+    before = {"version": 1, "write": "some", "pairs": [["vie", "wellness"]], "read": "none", "aside": ["compta"]}
+    (bridge.state_dir / "agent-rules.json").write_text(json.dumps(before))
     bridge.start()
     view = screen(bridge)
-    assert (view["write"], view["pairs"]) == ("some", [{"from": "vie", "to": "wellness"}])
-    assert (view["read"], view["reads"]) == ("some", [{"reader": "vie", "source": "wellness"}])
+    assert view["isolated"] == ["budget", "compta"]
+    assert links(view) == {("vie", "wellness"), ("wellness", "vie")}
     made = json.loads((bridge.state_dir / "agent-rules.json").read_text())
-    assert made["migrated"]["links"] == 1 and made["migrated"]["reads"] == 1
-    assert "agent rules made from the pairs" in bridge.log_tail(20000)
-    # the files of before stay as they were (a bridge rolled back finds them)
-    assert json.loads((bridge.state_dir / "peers.json").read_text())["links"] == before["links"]
+    assert made["version"] == 2 and "pairs" not in made and made["migrated"]["to"] == 2
+    assert "agent rules: version 2" in bridge.log_tail(20000)
     text = (bridge.state_dir / "agent-rules.json").read_text()
     bridge.stop()
     bridge.start()

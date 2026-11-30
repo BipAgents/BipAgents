@@ -478,14 +478,13 @@ pub fn askable(config: &Config, agent: &AgentConfig) -> Vec<Item> {
         return Vec::new();
     }
     let sets = ProfileSets::new();
-    // on an outside model, the Carnet and Health are never asked for from a conversation: a « Oui » there would send
-    // the person's notes or health to it without the app's explanation (agent_shared_memory.rs, 2026-11-23); the
-    // person turns them on in the app, knowingly
-    let outside = crate::agent_shared_memory::kept_from_cards(config, agent);
+    // on an outside model or for an agent facing others (shared / household receiver / family / project), private
+    // personal tools are never asked for from a conversation (agent_shared_memory.rs, 2026-11-23 + 1.2 R3 + F3).
+    let (faces, outside) = blocked_flags(config, agent);
     let mut out: Vec<Item> = REGISTRY
         .iter()
         .map(Entry::item)
-        .filter(|item| !(outside && matches!(item.switch, Switch::Notebook | Switch::Health)))
+        .filter(|item| !blocked_with(faces, outside, item))
         .filter(|item| is_on_with(config, agent, item, &sets) == Some(false))
         .collect();
     // Hermes' toolsets this file doesn't name, as the app last read them (the generic way: a new toolset is askable)
@@ -529,8 +528,8 @@ fn item_of_ask(config: &Config, agent: &AgentConfig, ask: &Ask) -> Option<Item> 
     })
 }
 
-/// The person's other agents `item` could be given to as well: their own, eligible, with it off (D3 A). Never the
-/// Carnet or Health for an agent on an outside model (review C3: only from the app, with its explanation).
+/// The person's other agents `item` could be given to as well: their own, eligible, with it off (D3 A). Never
+/// private tools for an agent on an outside model or one that faces other people (review C3, 1.2 R3, F3).
 pub fn also_for(config: &Config, asking: &AgentConfig, item: &Item) -> Vec<AgentConfig> {
     if !item.also {
         return Vec::new();
@@ -539,14 +538,39 @@ pub fn also_for(config: &Config, asking: &AgentConfig, item: &Item) -> Vec<Agent
         .agents
         .values()
         .filter(|a| a.name != asking.name && eligible(config, a) && is_on(config, a, item) == Some(false))
-        .filter(|a| !(guarded_item(item) && crate::agent_shared_memory::kept_from_cards(config, a)))
+        .filter(|a| !blocked_for(config, a, item))
         .cloned()
         .collect()
 }
 
-/// The tools an outside model never gets from a card (review C3).
+/// Private personal tools never offered or switched on from a conversation card for an outside-restricted agent
+/// (review C3, 1.2 R3) or an agent that faces other people (F3: shared with a relative, household receiver, family,
+/// project): Carnet, Health, phone calendar/contacts/reminders, connected accounts (mail, Notion, Finary), and Link.
 fn guarded_item(item: &Item) -> bool {
-    matches!(item.switch, Switch::Notebook | Switch::Health)
+    matches!(
+        item.switch,
+        Switch::Notebook | Switch::Health | Switch::Calendar | Switch::Contacts | Switch::Reminders
+    ) || item.kind == Account
+        || item.id == "link"
+}
+
+fn blocked_flags(config: &Config, agent: &AgentConfig) -> (bool, bool) {
+    let faces = crate::tool_access::faces_others(config, &agent.name);
+    let outside = crate::agent_shared_memory::kept_from_cards(config, agent)
+        || crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some();
+    (faces, outside)
+}
+
+fn blocked_with(faces: bool, outside: bool, item: &Item) -> bool {
+    (faces && item.id == "whatsapp_import") || ((faces || outside) && guarded_item(item))
+}
+
+fn blocked_for(config: &Config, agent: &AgentConfig, item: &Item) -> bool {
+    if !guarded_item(item) && item.id != "whatsapp_import" {
+        return false;
+    }
+    let (faces, outside) = blocked_flags(config, agent);
+    blocked_with(faces, outside, item)
 }
 
 // -- the agent's tool ---------------------------------------------------------------------------------------------------
@@ -994,7 +1018,7 @@ fn card_of(config: &Config, ask: &Ask) -> Dict {
             .also
             .iter()
             .filter_map(|n| config.agent(Some(n)))
-            .filter(|a| is_on(config, a, item) == Some(false))
+            .filter(|a| !blocked_for(config, a, item) && is_on(config, a, item) == Some(false))
             .map(|a| json!({"agent": a.name, "name": shown_name(config, &a.name)}))
             .collect(),
         _ => Vec::new(),
@@ -1279,6 +1303,9 @@ fn phone_shares(config: &Config, switch: &Switch) -> bool {
 /// What the bridge turns on itself for `agents` (the app's screens do the rest).
 async fn switch_on(state: &AppState, item: &Item, agents: &[AgentConfig]) -> Result<(), Refusal> {
     let config = state.config();
+    if agents.iter().any(|a| blocked_for(&config, a, item)) {
+        return Err(Refusal::ScreenOnly);
+    }
     let names: Vec<String> = agents.iter().map(|a| a.name.clone()).collect();
     let failed = |e: anyhow::Error| Refusal::Failed(crate::tools_knowledge::head(&e.to_string(), 200).to_string());
     match &item.switch {
@@ -1360,14 +1387,14 @@ pub async fn answer(state: &AppState, id: &str, answer: &Answer, via: &str) -> R
     if answer.also.iter().any(|n| !ask.also.contains(n)) {
         return Err(Refusal::BadAlso);
     }
-    // looked at again now (review C3): an agent gone to an outside model since the card was shown gets neither the
-    // Carnet nor Health from it, only from the app
-    if guarded_item(&item) && crate::agent_shared_memory::kept_from_cards(&config, &agent) {
+    // looked at again now (review C3, 1.2 R3, F3): an agent gone to an outside model or facing others since the card
+    // was shown never gets private tools from a card
+    if blocked_for(&config, &agent, &item) {
         return Err(Refusal::ScreenOnly);
     }
     let mut targets = vec![agent.clone()];
     targets.extend(answer.also.iter().filter_map(|n| config.agent(Some(n)).cloned()));
-    targets.retain(|a| !(guarded_item(&item) && crate::agent_shared_memory::kept_from_cards(&config, a)));
+    targets.retain(|a| !blocked_for(&config, a, &item));
     // what still needs turning on (the asking agent may have got it meanwhile)
     let off: Vec<AgentConfig> = targets.iter().filter(|a| is_on(&config, a, &item) != Some(true)).cloned().collect();
     if !off.is_empty() {
@@ -1598,8 +1625,15 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
         let now = ids(&config);
-        assert!(!now.contains(&"notebook".to_string()) && !now.contains(&"health".to_string()), "{now:?}");
-        assert!(now.contains(&"weather".to_string()), "the others stay askable: {now:?}");
+        assert!(
+            !now.contains(&"notebook".to_string())
+                && !now.contains(&"health".to_string())
+                && !now.contains(&"calendar".to_string())
+                && !now.contains(&"contacts".to_string())
+                && !now.contains(&"reminders".to_string()),
+            "{now:?}"
+        );
+        assert!(now.contains(&"archives".to_string()), "non-private screen items stay askable: {now:?}");
     }
 
     /// Review 23/11 (red): « Aussi pour… » on another agent's Carnet card never lists an agent on an outside model; a
@@ -1630,7 +1664,8 @@ mod tests {
         assert!(tool(&config, &agent(&config, "vie")).is_none(), "not listed at all: no token spent");
         let config = config_in(&dir, true);
         let ids: Vec<String> = askable(&config, &agent(&config, "vie")).into_iter().map(|i| i.id).collect();
-        assert!(ids.contains(&"reminders".to_string()) && ids.contains(&"weather".to_string()), "{ids:?}");
+        // (« le socle », 1.2: never asked for, always there)
+        assert!(ids.contains(&"reminders".to_string()) && !ids.contains(&"weather".to_string()), "{ids:?}");
         // set up by hand: its tools are changed where it runs
         let mut by_hand = agent(&config, "vie");
         by_hand.host_home = Some("/srv/hermes".into());
@@ -1644,11 +1679,13 @@ mod tests {
         let vie = agent(&config, "vie");
         let schema = tool(&config, &vie).unwrap();
         let ids = schema["inputSchema"]["properties"]["tool"]["enum"].as_array().unwrap().clone();
-        assert!(ids.contains(&json!("weather")));
+        // « le socle » is never asked for (1.2: always there, tool_access.rs)
+        assert!(!ids.contains(&json!("weather")) && !ids.contains(&json!("cronjob")), "{ids:?}");
+        assert!(ids.contains(&json!("health")));
         assert_eq!(schema["inputSchema"]["required"], json!(["tool", "why"]));
-        crate::weather::set_enabled(&config, "vie", true).unwrap();
+        crate::health::set_enabled(&config, "vie", true).unwrap();
         let ids = tool(&config, &vie).unwrap()["inputSchema"]["properties"]["tool"]["enum"].clone();
-        assert!(!ids.as_array().unwrap().contains(&json!("weather")), "on: not asked any more");
+        assert!(!ids.as_array().unwrap().contains(&json!("health")), "on: not asked any more");
         // the description cost: a few hundred tokens at most
         assert!(serde_json::to_string(&schema).unwrap().len() < 2400);
     }

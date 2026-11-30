@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from bbkit.common import AUTH, boite_items, sse
+from bbkit.common import AUTH, boite_items, sse, set_initiative
 from bbkit.mcp import call, give_token, not_done, rpc, text_of
 from bbkit.servers import wait_until
 from test_plans import answer, done, epoch, home_place, local, place, plan_cards, plan_jobs, propose, trip, TOKEN
@@ -188,7 +188,7 @@ def test_a_page_offer_starts_one_turn_with_its_prompt_and_drafts_only(bridges, f
     assert len(turns()) == 1 and len(fakes.hermes.started) == 1
 
 
-def test_two_no_thanks_in_a_row_quiet_the_kind_and_initiative_stays_basic(bridges, fakes):
+def test_two_no_thanks_in_a_row_quiet_the_kind_and_initiative_stays_on(bridges, fakes):
     bridge = place(bridges, fakes)
     for about in ("Bagages", "Courses"):
         make(bridge, {"kind": "page", "label": "Je te fais la liste ?", "about": about,
@@ -200,9 +200,9 @@ def test_two_no_thanks_in_a_row_quiet_the_kind_and_initiative_stays_basic(bridge
     refused = call(bridge, "offer_act", {"kind": "page", "label": "Je te fais les menus ?", "about": "Menus",
                                          "prompt": "Fais une page des menus de la semaine."}, token=TOKEN)
     assert not_done(refused) and "said no thanks" in text_of(refused), text_of(refused)
-    # « Non merci » is never « Éteinte »
+    # « Non merci » is never « Éteinte » (1.2: always « Intelligente »)
     settings = bridge.get("/v1/agents/coach/settings", headers=AUTH).json()
-    assert settings["proactive"]["level"] == "basic", settings["proactive"]
+    assert settings["proactive"]["level"] == "smart", settings["proactive"]
     # no text of those offers kept, counters only
     kept = (bridge.state_dir / "offers.json").read_text()
     assert "Bagages" not in kept and "liste" not in kept
@@ -294,7 +294,7 @@ def test_only_the_person_answers_an_offer(bridges, fakes):
     assert not [a for a in autos if a.get("run_id") == card["run_id"]]
     assert fakes.hermes.started == {}
     # « Initiative » off: the card waiting goes without a word, the tool is gone, a call refused
-    assert bridge.put("/v1/agents/coach/proactive", headers=AUTH, json={"level": "off"}).status_code == 200
+    assert set_initiative(bridge, 'coach', "off").status_code == 200
     give_token(bridge, "coach", TOKEN)
     assert wait_until(lambda: offer_cards(bridge) == [], timeout=20)
     assert offer_tool(bridge) is None

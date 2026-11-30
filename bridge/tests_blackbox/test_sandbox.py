@@ -124,11 +124,16 @@ def test_an_isolated_sandbox_mounts_no_folder_and_reaches_only_the_registries(br
     bridge, hub, volumes = isolated(bridges, fakes)
     started(bridge, hub, ["vie", "wellness"])
     vie = terminal(hub, "vie")
-    # The person's own mount stays (Hermes keeps asking because of it); the bridge's folders are gone.
-    assert vie["docker_volumes"] == ["/home/x/photos:/photos:ro", "bipagents-files-vie:/fichiers:ro",
-                                     "bipagents-envoi-vie:/envoi"]
+    # The person's own mount stays (Hermes keeps asking because of it); the bridge's folders are gone. (1.2: the
+    # person's own agents read each other's shared folder by default, « Isoler » aside: named volumes too.)
+    assert wait_until(lambda: terminal(hub, "vie")["docker_volumes"] == [
+        "/home/x/photos:/photos:ro", "bipagents-files-vie:/fichiers:ro", "bipagents-envoi-vie:/envoi",
+        "bipagents-share-vie:/partage", "bipagents-share-wellness:/lecture/wellness:ro"], timeout=15), terminal(hub, "vie")
+    vie = terminal(hub, "vie")
     assert terminal(hub, "wellness")["docker_volumes"] == ["bipagents-files-wellness:/fichiers:ro",
-                                                           "bipagents-envoi-wellness:/envoi"]
+                                                           "bipagents-envoi-wellness:/envoi",
+                                                           "bipagents-share-wellness:/partage",
+                                                           "bipagents-share-vie:/lecture/vie:ro"]
     assert vie["docker_extra_args"] == ["--network=bipagents-sandbox", "--dns=127.0.0.1"]
     assert vie.get("docker_network", True) is True     # Hermes' default: not written
     # The code it writes runs without asking (Hermes' own permanent approvals), its risky commands still ask.
@@ -197,7 +202,7 @@ def test_an_isolated_sandbox_mounts_no_folder_and_reaches_only_the_registries(br
     bridge.stop()
     bridge.commands.clear()
     bridge.start()
-    assert wait_until(lambda: sum(a[:2] == ["volume", "inspect"] for a in bridge.commands.of("podman")) == 4, timeout=10)
+    assert wait_until(lambda: sum(a[:2] == ["volume", "inspect"] for a in bridge.commands.of("podman")) >= 4, timeout=10)
     time.sleep(1)
     assert not any("terminal." in " ".join(a) for a in bridge.commands.of("hermes"))
 
@@ -308,20 +313,24 @@ def test_a_bridge_restart_keeps_the_proxy_started_out_of_its_unit(bridges, fakes
 
 
 def test_the_shared_folders_are_volumes_and_the_file_tools_follow_the_links(bridges, fakes):
+    """1.2 (« Isoler », rules.rs): the person's own agents read each other's shared folder by default (`/v1/agent-shares`
+    is gone); an isolated agent reads none and none reads it (here Budget, then Vie)."""
     bridge, hub, volumes = isolated(bridges, fakes, agents=("vie", "wellness", "budget"))
     started(bridge, hub, ["vie", "wellness", "budget"])
+    assert bridge.get("/v1/agent-shares", headers=AUTH).status_code == 404
     bridge.commands.clear()
-    reads = bridge.put("/v1/agent-shares", headers=AUTH, json={"reads": [{"reader": "vie", "source": "wellness"}]})
-    assert reads.json() == {"reads": [{"reader": "vie", "source": "wellness"}]}
-    # Named volumes (the sandbox stays isolated): Wellness writes in /partage, Vie reads it at /lecture/wellness.
-    assert ["volume", "create", "--ignore", "bipagents-share-wellness"] in bridge.commands.of("podman")
-    assert terminal(hub, "wellness")["docker_volumes"] == ["bipagents-files-wellness:/fichiers:ro",
-                                                           "bipagents-envoi-wellness:/envoi",
-                                                           "bipagents-share-wellness:/partage"]
+    isolate = bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "budget", "on": True})
+    assert isolate.status_code == 200, isolate.text
+    # Named volumes (the sandbox stays isolated): Wellness writes in /partage, Vie reads it at /lecture/wellness (and
+    # the other way round).
+    assert wait_until(lambda: terminal(hub, "wellness")["docker_volumes"] == [
+        "bipagents-files-wellness:/fichiers:ro", "bipagents-envoi-wellness:/envoi", "bipagents-share-wellness:/partage",
+        "bipagents-share-vie:/lecture/vie:ro"], timeout=15), terminal(hub, "wellness")
     assert terminal(hub, "vie")["docker_volumes"] == ["/home/x/photos:/photos:ro", "bipagents-files-vie:/fichiers:ro",
-                                                      "bipagents-envoi-vie:/envoi",
+                                                      "bipagents-envoi-vie:/envoi", "bipagents-share-vie:/partage",
                                                       "bipagents-share-wellness:/lecture/wellness:ro"]
-    assert "bipagents-share" not in " ".join(terminal(hub, "budget")["docker_volumes"])
+    assert wait_until(lambda: "bipagents-share" not in " ".join(terminal(hub, "budget")["docker_volumes"]), timeout=15), \
+        terminal(hub, "budget")
     assert oct(os.stat(volumes[("share", "wellness")]).st_mode & 0o777) == "0o777"   # its agent writes there
     skill = (hub / "profiles" / "vie" / "skills" / "shared-data" / "SKILL.md").read_text()
     assert "/lecture/<agent>" in skill and "shared_files_get" in skill and "nobody needs to approve" in skill
@@ -385,12 +394,14 @@ def test_the_shared_folders_are_volumes_and_the_file_tools_follow_the_links(brid
     assert got.status_code == 200 and got.content == b"nuit;7h"
     assert bridge.get("/v1/media", params={"path": "/lecture/wellness/graphe.png", "agent": "budget"},
                       headers=AUTH).status_code == 404
-    # The link taken back: vie's mount and copies go, and it can't fetch any more; the volume stays its source's.
-    bridge.put("/v1/agent-shares", headers=AUTH, json={"reads": []})
+    # Vie isolated: its mounts and copies go, and it can't fetch any more; the volume stays its source's.
+    assert bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "vie", "on": True}).status_code == 200
     assert terminal(hub, "vie")["docker_volumes"][-1] == "bipagents-envoi-vie:/envoi"
     assert terminal(hub, "wellness")["docker_volumes"][-1] == "bipagents-envoi-wellness:/envoi"
     assert not (volumes[("files", "vie")] / "partages" / "wellness").exists()
-    assert call(bridge, "vie", "shared_files_get", agent="wellness", path="graphe.png")[1] is True
+    refused = rpc(bridge, "vie", "tools/call", {"name": "shared_files_get",
+                                                "arguments": {"agent": "wellness", "path": "graphe.png"}}).json()
+    assert "result" not in refused or not_done(refused["result"]), refused   # (isolated: its file tools may be gone too)
     assert not (hub / "profiles" / "vie" / "skills" / "shared-data").exists()
     assert (volume / "graphe.png").exists()
 
@@ -412,13 +423,16 @@ def test_an_update_moves_the_shared_folders_into_their_volumes(bridges, fakes):
     assert (old / "export" / "sommeil.csv").read_text() == "nuit;7h"         # the folder kept in step with the volume
     assert wait_until(lambda: "old folder is kept as a backup" in bridge.log_tail(4000), timeout=10)
     state = json.loads((bridge.state_dir / "sandbox.json").read_text())
-    assert state["shares"] == {"wellness": {"folder": str(volumes[("share", "wellness")])}}
+    # (1.2: Wellness reads Vie's too, the person's own agents read each other by default)
+    assert state["shares"] == {"vie": {"folder": str(volumes[("share", "vie")])},
+                               "wellness": {"folder": str(volumes[("share", "wellness")])}}
     # Started again: nothing copied twice, no second backup; the agent's changes in the volume win.
     (volumes[("share", "wellness")] / "export" / "sommeil.csv").write_text("nuit;8h")
     bridge.stop()
     bridge.start()
     assert wait_until(lambda: (old / "export" / "sommeil.csv").read_text() == "nuit;8h", timeout=15)
-    assert sorted(p.name for p in (bridge.state_dir / "shares").iterdir()) == ["wellness", "wellness.before-volume"]
+    assert {"wellness", "wellness.before-volume"} <= {p.name for p in (bridge.state_dir / "shares").iterdir()}
+    assert not any(p.name.endswith(".before-volume.1") for p in (bridge.state_dir / "shares").iterdir())
     # The command line of the update says it too.
     bridge.stop()
     out = bridge.cli("sandbox")
@@ -439,11 +453,13 @@ def test_turning_isolation_off_gives_the_sandboxes_their_folders_back(bridges, f
     bridge.start()
     root = bridge.state_dir / "shares"
     uploads = profile(hub, "vie") / "uploads"
+    # (1.2: each reads the other's, the person's own agents read each other by default)
     assert wait_until(lambda: terminal(hub, "vie")["docker_volumes"] == [
-        "/home/x/photos:/photos:ro", f"{uploads}:/fichiers:ro,z", f"{root}/wellness:/lecture/wellness:ro,z"],
-        timeout=15), terminal(hub, "vie")
+        "/home/x/photos:/photos:ro", f"{uploads}:/fichiers:ro,z", f"{root}/vie:/partage:z",
+        f"{root}/wellness:/lecture/wellness:ro,z"], timeout=15), terminal(hub, "vie")
     assert wait_until(lambda: terminal(hub, "wellness")["docker_volumes"] == [
-        f"{profile(hub, 'wellness') / 'uploads'}:/fichiers:ro,z", f"{root}/wellness:/partage:z"], timeout=15)
+        f"{profile(hub, 'wellness') / 'uploads'}:/fichiers:ro,z", f"{root}/wellness:/partage:z",
+        f"{root}/vie:/lecture/vie:ro,z"], timeout=15), terminal(hub, "wellness")
     for name in ("vie", "wellness"):
         settings = terminal(hub, name)
         assert settings.get("docker_extra_args", []) == []

@@ -3,6 +3,9 @@
 # token or on a personal account (`personal: true`) needs the agent to have its own space.
 #
 # fields: what the app asks. `url` is built from them ({address}); `token` is the secret.
+# « Autre service » (« Une adresse à toi », any MCP server by its address) is gone with 1.2 (Alex 28/11): a person
+# asks their agent for a service (a connector it makes), who hosts sets their own MCP servers in Hermes. Those already
+# connected keep working; `catalog_of` still names them `custom`.
 - id: home_assistant
   label: Maison connectée (Home Assistant)
   description: Allume, éteint et lit tes appareils. Dans Home Assistant, ajoute l'intégration « Model Context Protocol Server », puis crée un jeton (Profil › Sécurité › Jetons d'accès longue durée).
@@ -27,21 +30,3 @@
     - id: token
       label: Jeton personnel GitHub
       secret: true
-
-- id: custom
-  label: Autre service (adresse MCP)
-  description: N'importe quel serveur MCP joignable par une adresse web. Un jeton, s'il en faut un, est envoyé comme « Bearer ».
-  icon: puzzlepiece.extension
-  url: "{address}"
-  personal: false
-  fields:
-    - id: name
-      label: Nom du service
-      placeholder: agenda
-    - id: address
-      label: Adresse du serveur MCP
-      placeholder: https://exemple.org/mcp
-    - id: token
-      label: Jeton (facultatif)
-      secret: true
-      optional: true

@@ -195,8 +195,8 @@ pub struct Book {
     pub routines: Vec<Routine>,
     #[serde(default)]
     pub migrated: Vec<String>,
-    /// The agents whose « Routines » tile is off: no `routine_schedule` for them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// The 1.1 « Routines » tile's agents switched off: read once, dropped (1.2: always there, tool_access.rs).
+    #[serde(default, skip_serializing)]
     pub off: Vec<String>,
 }
 
@@ -254,23 +254,23 @@ pub(crate) fn is_routine_session(config: &Config, agent: &str, session: &str) ->
     book.routines.iter().any(|r| r.agent == agent && !r.last_session.is_empty() && r.last_session == session)
 }
 
-/// The apps' « Routines » tile, shown as Hermes' `cronjob` toolset (which the bridge keeps off for every agent):
-/// whether `agent` is offered `routine_schedule`. On unless switched off.
+/// Whether `agent` is offered `routine_schedule`: always (« le socle » of 1.2, tool_access.rs; Hermes' own cron stays
+/// off for every agent).
 pub fn enabled(config: &Config, agent: &str) -> bool {
-    !load(config).off.iter().any(|a| a == agent)
+    config.agent(Some(agent)).is_some()
 }
 
-pub fn set_enabled(config: &Config, agent: &str, on: bool) {
-    change(config, |b| {
-        b.off.retain(|a| a != agent);
-        if !on {
-            b.off.push(agent.to_string());
-        }
-    })
+/// The 1.1 tile's switches, dropped once (tool_access.rs `at_start`): whether there were any.
+pub fn forget_switches(config: &Config) -> bool {
+    if load(config).off.is_empty() {
+        return false;
+    }
+    change(config, |b| b.off.clear()); // (`off` is never written again)
+    true
 }
 
-/// Read, change, write (0600), under one lock. An agent that gets its first routine, or loses its last one (or has
-/// « Routines » switched), gets `routine_schedule` in view or back behind the search (`in_view`, tool_diet.rs).
+/// Read, change, write (0600), under one lock. An agent that gets its first routine, or loses its last one, gets
+/// `routine_schedule` in view or back behind the search (`in_view`, tool_diet.rs).
 pub fn change<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> T {
     let (out, flipped) = {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -289,12 +289,12 @@ pub fn change<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> T {
     out
 }
 
-/// The agents with a routine of their own (not a plan's moment) and « Routines » on: `routine_schedule` in their view
+/// The agents with a routine of their own (not a plan's moment): `routine_schedule` in their view
 /// (tool_diet.rs `current`).
 fn with_routines(book: &Book) -> std::collections::BTreeSet<String> {
     book.routines
         .iter()
-        .filter(|r| r.plan.is_none() && !book.off.contains(&r.agent))
+        .filter(|r| r.plan.is_none())
         .map(|r| r.agent.clone())
         .collect()
 }

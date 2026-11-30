@@ -299,9 +299,6 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
         command: format!("{TOOL} {host}"),
         summary: sentence(&lang, &shown, &host),
         detail: if what.is_empty() { host.clone() } else { detail(&lang, &what) },
-        // every card's « Toujours » words (approval_level.rs): this site, for good (« Sites autorisés »)
-        always: Some(crate::approval_level::always_label(&lang).to_string()),
-        always_key: None,
     };
     tracing::info!(agent = %agent.name, site = %host, "a form's sending asked of the person");
     // the asking conversation, when the call said it (Hermes patch 0028): its « Oui » is that one's
@@ -315,17 +312,6 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
                 false,
             ),
             Err(exc) => tool_text(&format!("Your person said yes, but it could not be noted ({exc}): try again."), true),
-        },
-        Answer::Always => match crate::sandbox_sites::add(&config, &agent.name, &host, "request") {
-            Ok(_) => {
-                refresh(&config, &agent.name);
-                tool_text(
-                    &format!("Your person allowed {host} for good (« Sites autorisés »): do the same step again now; \
-                              later sendings there go through by themselves."),
-                    false,
-                )
-            }
-            Err(why) => tool_text(&format!("Your person said yes, but {host} could not be kept ({why}): try again."), true),
         },
         Answer::Deny => tool_text(REFUSED, true),
         Answer::NoAnswer => tool_text(NO_ANSWER, true),
@@ -348,9 +334,6 @@ mod tests {
         assert!(sentence("es", "Vie", "x.example").contains("10 minutos"));
         assert!(sentence("de", "Vie", "x.example").starts_with("An diese Website senden?"));
         assert!(sentence("es", "Vie", "x.example").starts_with("¿Enviar a este sitio?"));
-        // the « Toujours » button of every card (Alex 23/11)
-        assert_eq!(crate::approval_level::always_label("fr"), "Toujours autoriser");
-        assert_eq!(crate::approval_level::always_label("es"), "Permitir siempre");
         assert_eq!(detail("fr", "un message"), "Ce que l’agent dit envoyer : « un message »");
         assert_eq!(detail("en", "a message"), "What the agent says it sends: « a message »");
         let tool = tool();

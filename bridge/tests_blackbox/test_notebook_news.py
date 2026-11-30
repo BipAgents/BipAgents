@@ -4,7 +4,7 @@ get it as one hidden note at the top of their next turn, once, without any model
 (« Passed on to Budget. »); an agent other people talk to (the family's agent) never gets the person's news."""
 import json
 
-from bbkit.common import AUTH
+from bbkit.common import AUTH, set_links
 from bbkit.fakes import taken_notes
 from conftest import managed_install, profile, wait_registered
 from test_agent_messages import TOKENS, ask, give_tokens, rpc
@@ -61,8 +61,7 @@ def test_a_fact_on_budget_s_area_reaches_budget_s_next_turn_once(bridges, fakes)
 
 def test_a_turn_the_bridge_starts_carries_the_note_too(bridges, fakes):
     bridge = team(bridges, fakes)
-    assert bridge.put("/v1/agent-links", headers=AUTH,
-                      json={"links": [{"from": "quotidien", "to": "budget"}]}).status_code == 200
+    assert set_links(bridge, [{"from": "quotidien", "to": "budget"}]).status_code == 200
     give_tokens(bridge, TOKENS)
     # a person's page: nobody concerned at first; Budget writes it, then Quotidien adds to it
     assert "Passed on" not in note(bridge, "budget", {"page": "Léa", "facts": ["Anniversaire : 12 mars"]})

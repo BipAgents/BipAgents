@@ -442,3 +442,23 @@ fn a_pass_uses_the_agent_s_model_and_older_apps_may_still_name_one() {
     let view = state_view(&config, &agent, &archive);
     assert_eq!((view["model"]["connector"].as_str(), view["model"]["local"].as_bool()), (Some("openrouter"), Some(false)));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn red_review_l_manual_pass_preserves_nightly_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = fake_model(Arc::new(Mutex::new(Vec::new()))).await;
+    let (config, agent, archive) = setup(dir.path(), &base, "nightly0");
+    // Explicitly turned off by the person in 1.1: must stay "0" after a manual pass completes
+    Store::open(&store_path(&config, &archive)).unwrap().set_meta("nightly", "0").unwrap();
+    assert!(!nightly_on(&config, &archive));
+    let model = model_for(&config, &agent, "a-strong-one", Some((0.0, 0.0))).unwrap();
+    let job = new_job(&config, &archive, &model, 5.0, "proposed", "person").unwrap();
+    let id = tk::str_or_empty(job.get("id"));
+    set_running(&config, job).unwrap();
+    work(config.clone(), id.clone(), None).await;
+    assert_eq!(crate::jobs::load(&config, &id).unwrap()["state"], json!("done"));
+    assert!(
+        !nightly_on(&config, &archive),
+        "manual pass overwrote explicit nightly='0' back to '1'"
+    );
+}

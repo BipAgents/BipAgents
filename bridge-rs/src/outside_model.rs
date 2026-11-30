@@ -1,8 +1,10 @@
 //! « Modèle extérieur » (Alex 2026-11-23: « la mémoire partagée et le Carnet sont désactivés par défaut pour un modèle
 //! connecté »): an agent whose model is neither one of our European providers nor the person's own. What it is told
 //! (its prompt, its tools' results) leaves for a company outside the European Union, or for a server nobody vouches
-//! for: agent_shared_memory.rs turns its shared memory, Carnet, Health and links to the other agents off by default,
-//! once per provider. **In doubt, it protects** (coordinator 23/11, review C1): a model it cannot tell counts as outside.
+//! for: agent_shared_memory.rs turns its shared memory, Carnet, Health, Outlook, links to the other agents, and
+//! « pour tous » tools off by default, once per provider; on self-hosted places (`!config.cloud`), one unified switch
+//! « Outils privés » (`PUT /v1/agents/{id}/private-tools`) lifts or restores all of them together (Alex 29/11 13:12).
+//! **In doubt, it protects** (coordinator 23/11, review C1): a model it cannot tell counts as outside.
 //!
 //! Read from the agent's Hermes profile's `config.yaml` (else the install's, the hub's, as health::model_of): every
 //! model Hermes may send the prompt to (review C7), **one outside is enough**: `model` (the main one), `fallback_model`

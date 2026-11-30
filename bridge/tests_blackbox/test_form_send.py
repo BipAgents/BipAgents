@@ -1,9 +1,9 @@
 """The bridge's side of the first form sent to a site (security audit 1.2, 17/11; Alex « Oui, 1re fois par site »):
 `ask_to_send` on the vault's entry, after the agent's browser refused a form (test_form_send_chrome.py). One card
-« Envoyer sur ce site ? » listed with the approvals (`bip-ok-…`, « Oui » / « Non » and « Toujours autoriser »):
+« Envoyer sur ce site ? » listed with the approvals (`bip-ok-…`, « Oui » / « Non »; 1.2: no « Toujours autoriser »):
 
 - « Oui »: one sending granted to the agent's browser (`send-sites.json` beside its `busy`), nothing kept for good;
-- « Toujours autoriser »: the site in « Sites autorisés » (validated for sending), and in the browser's file;
+- a site in « Sites autorisés » (the person's own choice there): sent without a card, in the browser's file;
 - « Non »: nothing granted, the agent told to stop.
 
 No Chromium needed: the call only needs the agent's browser set up (its ports)."""
@@ -58,7 +58,7 @@ def test_oui_grants_one_sending_toujours_keeps_the_site_and_non_nothing(bridges,
         "Send to this site? Vie wants to send a form to contact.example: if you say yes, its sendings to "
         "contact.example go through without asking you again for 10 minutes"), card
     assert card["choices"] == ["once", "deny"], card
-    assert card["bip_always"] in ("Toujours autoriser", "Always allow"), card   # every card's words (Alex 23/11)
+    assert "bip_always" not in card, card   # 1.2: no « Toujours » on any card (Alex 29/11)
     assert card["bip_detail"].endswith("« un message au service client »"), card
     assert result["isError"] is False and "do the same step again" in result["content"][0]["text"], result
     file = allowed(bridge)
@@ -73,9 +73,16 @@ def test_oui_grants_one_sending_toujours_keeps_the_site_and_non_nothing(bridges,
     result, _ = answered(bridge, "forum.example", "deny")
     assert not_done(result) and "said no" in result["content"][0]["text"], result
     assert "forum.example" not in json.dumps(allowed(bridge))
-    # « Toujours autoriser »: in « Sites autorisés » and in the browser's file; asked again, no card
+    # an older app's « Toujours autoriser » (1.2: no card offers it any more, Alex 29/11): a plain « Oui », for now
     result, _ = answered(bridge, "forum.example", "always")
-    assert result["isError"] is False and "for good" in result["content"][0]["text"], result
+    assert result["isError"] is False and "for now" in result["content"][0]["text"], result
+    assert "forum.example" not in allowed(bridge).get("always", []), allowed(bridge)
+    sites = bridge.get("/v1/agents/vie/sandbox/sites", headers=AUTH).json()
+    assert "forum.example" not in json.dumps(sites["sites"]), sites
+    # for good, it is the person's own choice in « Sites autorisés » (the one list of accords, accords.rs): in the
+    # browser's file; asked again, no card
+    added = bridge.post("/v1/agents/vie/sandbox/sites", headers=AUTH, json={"host": "forum.example"})
+    assert added.status_code == 200, added.text
     assert "forum.example" in allowed(bridge)["always"]
     sites = bridge.get("/v1/agents/vie/sandbox/sites", headers=AUTH).json()
     assert "forum.example" in json.dumps(sites["sites"]), sites

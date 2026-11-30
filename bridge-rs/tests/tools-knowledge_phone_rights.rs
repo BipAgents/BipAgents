@@ -14,7 +14,10 @@ const TOKEN: &str = "rights-agent-token";
 
 fn with_agents(dir: &std::path::Path) -> Config {
     let mut dict = config_dict(dir, &Urls::default());
-    dict["hermes"] = json!({"bin": "/opt/hermes", "home": dir.join(".hermes").to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
+    let home = dir.join(".hermes");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
+    dict["hermes"] = json!({"bin": "/opt/hermes", "home": home.to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
     for (name, display) in [("coach", "Coach"), ("chef", "Chef")] {
         dict["agents"][name] = json!({"display_name": display, "hermes_url": format!("http://127.0.0.1:8642/p/{name}"),
                                       "hermes_key": "k"});
@@ -195,4 +198,42 @@ async fn the_contacts_details_shown_as_the_person_lets_each_agent() {
     let status = app.get("/v1/contacts", &h).await.json();
     assert_eq!(status["shared"], json!({"addresses": false, "birthdays": false, "emails": true, "phones": false}));
     assert_eq!(status["rights"]["chef"]["addresses"], false); // its choice kept for next time
+}
+
+#[tokio::test]
+async fn red_review_j_legacy_phone_agents_routes_reject_family_and_others_facing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut dict = config_dict(dir.path(), &Urls::default());
+    let home = dir.path().join(".hermes");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
+    dict["hermes"] = json!({"bin": "/opt/hermes", "home": home.to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
+    for (name, display) in [("coach", "Coach"), ("famille", "Famille"), ("projet", "Projet"), ("cuisine", "Cuisine")] {
+        dict["agents"][name] = json!({"display_name": display, "hermes_url": format!("http://127.0.0.1:8642/p/{name}"), "hermes_key": "k"});
+    }
+    let config = parse_config(&dict, None).unwrap();
+    let data = std::path::PathBuf::from(config.data_dir());
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("family-agent.json"), r#"{"agent": "famille"}"#).unwrap();
+    std::fs::write(
+        data.join("project-agents.json"),
+        r#"{"projects": {"projet": {"name": "Lisbonne", "ends": 1.0e10, "archived": null}}}"#,
+    )
+    .unwrap();
+    std::fs::write(data.join("households.json"), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
+    std::fs::write(data.join("agent-shares.json"), r#"{"shared": {"cuisine": ["lea"]}}"#).unwrap();
+    let app = TestApp::new(config);
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    for route in ["/v1/contacts/agents", "/v1/reminders/agents", "/v1/calendar/agents"] {
+        for forbidden in ["famille", "projet", "cuisine"] {
+            let resp = app.send_json("PUT", route, &h, &json!({"agents": [forbidden]})).await;
+            assert_eq!(
+                resp.status, 400,
+                "{route} accepted forbidden agent '{forbidden}': {} {}",
+                resp.status,
+                resp.text()
+            );
+        }
+    }
 }

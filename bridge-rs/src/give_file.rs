@@ -492,10 +492,8 @@ mod tests {
     /// refusal now says give_file was the wrong tool, and which tool the arguments are when one takes them.
     #[test]
     fn bench_give_file_called_for_another_tool_says_so() {
-        let tools = vec![tool(), crate::agent_proactive::off_tool(), json!({"name": "routine_schedule", "inputSchema":
+        let tools = vec![tool(), json!({"name": "routine_schedule", "inputSchema":
             {"type": "object", "properties": {"action": {}, "name": {}, "schedule": {}, "prompt": {}}, "required": ["action"]}})];
-        let off = no_path(&tools, &args(json!({"reason": "Ton utilisateur t'a demandé d'arrêter."})));
-        assert!(off.contains("proactive_off's: call proactive_off itself") && off.contains("only hands your person a file"), "{off}");
         let routine = no_path(&tools, &args(json!({"action": "create", "name": "Veille", "schedule": "every day at 9:00"})));
         assert!(routine.contains("routine_schedule's"), "{routine}");
         let none = no_path(&tools, &Dict::new());
@@ -556,10 +554,6 @@ mod tests {
         let missing = call_with(&config, &agent, &args(json!({"path": "/envoi/routine-nuit.md"})), &[]).await;
         assert!(!missing.contains_key(crate::tool_answers::FINAL_MARK));
         assert!(text(&missing).contains("no file I can give") && text(&missing).contains("routine_schedule"), "{}", text(&missing));
-        // never a tool the agent lacks: « Routines » off, no routine_schedule named
-        crate::routines::set_enabled(&config, "wellness", false);
-        let off = text(&call_with(&config, &agent, &args(json!({"path": hidden[0]})), &[]).await);
-        assert!(!off.contains("routine_schedule") && off.contains("Don't call give_file for it again"), "{off}");
         // a file it may give still goes
         let given = call_with(&config, &agent, &args(json!({"path": "/envoi/devis.pdf"})), &[]).await;
         assert_eq!(given["isError"], false, "{}", text(&given));

@@ -322,9 +322,17 @@ fn push_account(stored: &mut connections::Stored, account: Account) {
     }
 }
 
+/// Every account kept, the first one first; propagates store read/decrypt errors (fail-closed callers such as
+/// migration must never treat a sealed/unreadable `connections.json.enc` as "no Outlook accounts").
+pub fn all_checked(config: &Config) -> anyhow::Result<Vec<Account>> {
+    connections::store_of(config)
+        .read()
+        .map(|s| accounts_in(&s).into_iter().cloned().collect())
+}
+
 /// Every account kept, the first one first.
 pub fn all(config: &Config) -> Vec<Account> {
-    connections::store_of(config).read().map(|s| accounts_in(&s).into_iter().cloned().collect()).unwrap_or_default()
+    all_checked(config).unwrap_or_default()
 }
 
 /// Account `id`.
@@ -375,7 +383,9 @@ pub fn always_account(key: &str) -> Option<AccountId> {
 }
 
 fn shared_with_others(config: &Config, agent: &str) -> bool {
-    crate::family_agent::is_family(config, agent) || crate::project_agent::is_project(config, agent)
+    crate::family_agent::is_family(config, agent)
+        || crate::project_agent::is_project(config, agent)
+        || crate::tool_access::faces_others(config, agent)
 }
 
 /// Whether what `agent` reads of the account stays with a model that keeps nothing (review R13; choice B, Alex 24/11):
@@ -388,15 +398,29 @@ pub fn kept_on_the_place(config: &Config, agent: &str) -> bool {
     crate::agent_shared_memory::outlook_allowed(config, found)
 }
 
-/// Whether `agent` is chosen in at least one account (whether it uses it now or not).
-pub fn chosen(config: &Config, agent: &str) -> bool {
-    all(config).iter().any(|a| a.link.agents.iter().any(|x| x == agent))
+/// Whether `agent` is chosen in at least one account, propagating store read/decrypt errors.
+pub fn chosen_checked(config: &Config, agent: &str) -> anyhow::Result<bool> {
+    Ok(all_checked(config)?.iter().any(|a| a.link.agents.iter().any(|x| x == agent)))
 }
 
-/// Whether `agent` is chosen but off for its model ([`kept_on_the_place`] false): the apps say why, and ask
-/// « Rallumer Outlook ? » before choosing it again.
+/// Whether `agent` is chosen in at least one account (whether it uses it now or not).
+pub fn chosen(config: &Config, agent: &str) -> bool {
+    chosen_checked(config, agent).unwrap_or(false)
+}
+
+/// Whether `agent` is chosen but off for its model ([`kept_on_the_place`] false), propagating store read/decrypt errors
+/// so callers never treat an unreadable/sealed `connections.json.enc` as "not held".
+pub fn held_checked(config: &Config, agent: &str) -> anyhow::Result<bool> {
+    if !config.outlook.enabled || config.agent(Some(agent)).is_none() || kept_on_the_place(config, agent) {
+        return Ok(false);
+    }
+    chosen_checked(config, agent)
+}
+
+/// Whether `agent` is chosen but off for its model ([`kept_on_the_place`] false): fails closed (`true`) when Outlook is
+/// enabled and `connections.json.enc` cannot be read/decrypted.
 pub fn held(config: &Config, agent: &str) -> bool {
-    config.outlook.enabled && config.agent(Some(agent)).is_some() && !kept_on_the_place(config, agent) && chosen(config, agent)
+    held_checked(config, agent).unwrap_or(true)
 }
 
 /// An agent of the place off for its model now (outside or unknown, not allowed by the person: [`kept_on_the_place`]).
@@ -415,21 +439,11 @@ fn outside_agents(config: &Config) -> serde_json::Map<String, Value> {
         .collect()
 }
 
-/// After the person's choice (`set_agents`, `finish`): each agent of `chosen` still off for its model was chosen with
-/// « Rallumer Outlook ? » answered (the apps never send one otherwise): allowed on its provider. Each of `removed`
-/// loses what was allowed. The agents allowed now.
-fn person_chose(config: &Config, chosen: &[String], removed: &[String]) -> Vec<String> {
-    let mut allowed = Vec::new();
-    for name in chosen {
-        if let Some(agent) = config.agent(Some(name)).filter(|_| held_now(config, name)) {
-            crate::agent_shared_memory::outlook_turned_on(config, agent);
-            allowed.push(name.clone());
-        }
-    }
+/// Clean up any legacy `outlook_ok` entry for agents removed from every Outlook account.
+fn clear_removed_notes(config: &Config, removed: &[String]) {
     for name in removed {
         crate::agent_shared_memory::outlook_turned_off(config, name);
     }
-    allowed
 }
 
 /// After the person's « Oui » (review C4): account `id` still connected and the same one as when the card was made
@@ -586,18 +600,26 @@ fn not_configured() -> HttpError {
     coded(409, "not_configured", "no Microsoft client on this bridge")
 }
 
-/// The agents the person may choose: this place's own, never the family's nor a project's.
+/// The agents the person may choose: this place's own, never the family's nor a project's, nor an agent currently
+/// restricted by an outside/unknown model (on cloud, or self-hosted with « Outils privés » OFF).
 fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> {
     let mut out = Vec::new();
     for name in agents {
-        if config.agent(Some(name)).is_none() {
+        let Some(found) = config.agent(Some(name)) else {
             return Err(coded(422, "agent", &format!("no agent {name:?}")));
-        }
+        };
         if shared_with_others(config, name) {
             return Err(coded(
                 422,
                 "agent",
                 &format!("{name:?} is shared with others: it can't use a person's mail, calendar or contacts"),
+            ));
+        }
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, found).is_some() {
+            return Err(coded(
+                409,
+                "outside_model",
+                &crate::agent_shared_memory::outside_refusal_message(config, &found.name),
             ));
         }
         if !out.contains(name) {
@@ -760,9 +782,6 @@ pub async fn finish(config: &Config, query: HashMap<String, String>) -> ApiResul
             let kept_max = accounts_in(&stored).iter().map(|a| a.id).max().unwrap_or(0);
             kept_max.max(stored.outlook_last).max(highest_number_set(config)) + 1
         });
-        // chosen in the app while off for its model: « Rallumer Outlook ? » answered (an account added asks nothing
-        // again of the others: what the person allowed is the agent's, on its provider)
-        let answered: Vec<String> = flow.agents.iter().filter(|a| held_now(config, a)).cloned().collect();
         stored.outlook_last = stored.outlook_last.max(id);
         let mut agents = kept.and_then(|id| account_in(&stored, id)).map(|a| a.link.agents.clone()).unwrap_or_default();
         for a in &flow.agents {
@@ -787,7 +806,6 @@ pub async fn finish(config: &Config, query: HashMap<String, String>) -> ApiResul
             None => push_account(&mut stored, account),
         }
         store.write(&stored)?;
-        person_chose(config, &answered, &[]);
         (accounts_in(&stored).into_iter().cloned().collect::<Vec<_>>(), id, added)
     };
     tracing::info!(account = id, added, accounts = accounts.len(), "outlook: connected");
@@ -815,8 +833,7 @@ pub async fn set_agents(
         let id = id.or_else(|| stored.outlook.as_ref().map(|a| a.id)).ok_or_else(not_connected)?;
         let account = account_in_mut(&mut stored, id).ok_or_else(not_connected)?;
         // one off for its model, that the app showed off and so left out: still chosen in this account (back on a
-        // model that is not outside, it has it again as the person had it; choice B)
-        let asked = agents.clone();
+        // model that is not outside, it has it again as the person had it)
         let mut agents = agents.clone();
         for a in &account.link.agents {
             if !agents.contains(a) && held_now(config, a) {
@@ -841,15 +858,9 @@ pub async fn set_agents(
         }
         let calendar_off = before_parts.calendar && !account.parts.calendar;
         store.write(&stored)?;
-        // « Rallumer Outlook ? » answered for an agent on an outside model: its tools change too; what one taken out of
-        // this account was allowed goes only when no other account has it chosen (review C5 of outlook-plus)
         let elsewhere: Vec<String> = accounts_in(&stored).iter().flat_map(|a| a.link.agents.clone()).collect();
         let gone: Vec<String> = removed.iter().filter(|a| !elsewhere.contains(a)).cloned().collect();
-        for a in person_chose(config, &asked, &gone) {
-            if !changed.contains(&a) {
-                changed.push(a);
-            }
-        }
+        clear_removed_notes(config, &gone);
         let shown = view(config, &accounts_in(&stored).into_iter().cloned().collect::<Vec<_>>());
         (shown, changed, removed, calendar_off, id)
     };

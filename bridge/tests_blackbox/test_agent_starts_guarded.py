@@ -11,6 +11,8 @@ from test_agent_messages import ask
 
 
 def test_a_health_agent_is_started_without_back(bridges, fakes):
+    """1.2 (rules.rs v2): a health agent is kept completely closed (never written to nor started by another agent,
+    even stronger than starting without `back`)."""
     bridge = two_agents(bridges, fakes)
     health = bridge.state_dir / "health"
     health.mkdir(exist_ok=True)
@@ -18,11 +20,8 @@ def test_a_health_agent_is_started_without_back(bridges, fakes):
     fakes.hermes.rounds = 1000
     fakes.hermes.runs["r1"] = []
     text, failed = ask(bridge, "quotidien", target="bip/coach", start=True, back=True, message=PLAN)
-    assert not failed and "Its report won't come back to you" in text and "health" in text, text
-    [task] = tasks(bridge, "coach")
-    assert not task.get("report_to"), task
-    said = fakes.hermes.started[task["run_id"]]["input"]
-    assert "goes back to Quotidien" not in said, said
+    assert failed and "health" in text, text
+    assert tasks(bridge, "coach") == []
 
 
 def test_a_project_agent_is_never_started(bridges, fakes):
@@ -30,7 +29,7 @@ def test_a_project_agent_is_never_started(bridges, fakes):
     (bridge.state_dir / "project-agents.json").write_text(
         json.dumps({"projects": {"coach": {"created": 1.0, "ends": 4102444800.0, "lang": "fr"}}}))
     text, failed = ask(bridge, "quotidien", target="bip/coach", start=True, message=PLAN)
-    assert failed and "project agent" in text, text
+    assert failed and ("project agent" in text or "other people talk to" in text), text
     assert tasks(bridge, "coach") == []
 
 
