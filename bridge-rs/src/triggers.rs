@@ -664,6 +664,18 @@ pub struct Fields {
     pub budget_tokens: Option<i64>,
 }
 
+/// Whether `agent` may read mailbox `account` now (review perso D1, 30/11): the mailbox is given to it, and it is not
+/// isolated (« Isoler », agent_shared_memory::isolated_now, by the person or by default for an outside model). Asked
+/// when a new mail is offered to its routines (triggers_mail::offer, for an IMAP box and Outlook alike) and when a
+/// routine fires: an agent that lost the mailbox (isolated, shared with a relative, linked with another household, the
+/// tool « limité » without it) gets no more of its mails.
+pub fn reads_mailbox(config: &Config, agent: &str, account: &str) -> bool {
+    let Some(found) = config.agent(Some(agent)) else { return false };
+    !crate::agent_shared_memory::isolated_now(config, found)
+        && !crate::tool_access::faces_others(config, agent)
+        && check_account(config, agent, account).is_ok()
+}
+
 /// The mailbox `account` exists and `agent` may read it. Err: plain words.
 fn check_account(config: &Config, agent: &str, account: &str) -> Result<(), String> {
     if let Some(n) = crate::outlook::key_account(account) {
@@ -1027,6 +1039,20 @@ pub async fn fire(state: &AppState, id: &str) {
     let config = state.config();
     let Some(t) = get(&config, id) else { return };
     let Some(agent) = config.agent(Some(&t.agent)).cloned() else { return };
+    // its agent lost the mailbox since the mails were queued (review perso D1): they never reach its model
+    if let Some(m) = t.mail.as_ref().filter(|_| t.kind == MAIL) {
+        if !t.pending.is_empty() && !reads_mailbox(&config, &t.agent, &m.account) {
+            let dropped = t.pending.len();
+            change(&config, |store| {
+                if let Some(slot) = store.triggers.iter_mut().find(|o| o.id == id) {
+                    slot.pending.clear();
+                }
+            });
+            tracing::info!(target: "bipbridge::triggers", agent = %t.agent, trigger = id, dropped,
+                "e-mails dropped: the agent no longer reads this mailbox");
+            return;
+        }
+    }
     let settings = config.triggers.clone();
     let events: Vec<Event> = t.pending.iter().take(settings.events_per_run).cloned().collect();
     if events.is_empty() {
@@ -1621,7 +1647,11 @@ mod tests {
     #[test]
     fn a_plans_watch_reads_headers_only_and_matches_the_senders_address() {
         let dir = tempfile::tempdir().unwrap();
-        let config = config_in(dir.path());
+        let mut config = config_in(dir.path());
+        config.agents.insert("vie".into(), crate::config::AgentConfig { name: "vie".into(), ..Default::default() });
+        // mailbox « a », given to Vie (a mail is offered only to a routine whose agent reads the mailbox: review perso D1)
+        let account: Dict = serde_json::from_value(json!({"id": "a", "label": "Perso", "agents": ["vie"]})).unwrap();
+        crate::mailbox::of(&config).write(&[account]).unwrap();
         let watch = |id: &str, by: &str| Trigger {
             id: id.into(),
             agent: "vie".into(),
