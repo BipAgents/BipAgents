@@ -879,13 +879,15 @@
       return out;
     }));
 
-    var SENSITIVE = /(?:^|[^\p{L}])(?:(?:pass|mdp|pin|otp|iban|cvv|cvc|secret|token)(?:[^\p{L}]|$)|cc-)|password|mot[\s_-]*de[\s_-]*passe|one-time-code/iu;
+    // a password, a card or a code in the apps' languages and Dutch (personal review of 30/11, P2), wherever a page
+    // says it: name, id, autocomplete, label, placeholder (« cardNumber », « card_no » read as words)
+    var SENSITIVE = /(?:^|[^\p{L}])(?:(?:pass|pwd|mdp|pin|nip|otp|iban|cv[vcn]|csc|secret|token|clave)\d?(?:[^\p{L}]|$)|cc-)|pass(?:w|code|phrase)|kennwort|contrase|wachtwoord|pincode|mot\W*de\W*passe|one-time-code|card\W*(?:n|exp)|cr[ée]dit\W*card|kreditkarte|tarjeta|carte\W*(?:bancaire|de\W*cr)|(?:num[ée]ro|n°)\W*de\W*carte|k(?:arte|aart)n*nummer|api\W*key|crypto|pr[üu]fnummer|seguridad|security\W*code|beveiligingscode/iu;
     var NUM = /^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i;
     var ga = (el, k) => el.getAttribute(k);
     var sensitive = el => {
       var p = [ga(el, "autocomplete"), el.name, el.id, ga(el, "placeholder"), ga(el, "aria-label")];
       if (el.labels && el.labels[0]) p.push(el.labels[0].textContent);
-      return SENSITIVE.test(p.filter(Boolean).join(" ").replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2").replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, "$1 $2"));
+      return SENSITIVE.test(p.filter(Boolean).join(" ").replace(/_/g, " ").replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2").replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, "$1 $2"));
     };
     var typeOf = el => String(el.type || ga(el, "type") || "").toLowerCase();
     var kindOf = el => {
@@ -895,7 +897,7 @@
         if (/^(password|hidden|file|submit|button|reset|image)$/.test(t) || sensitive(el)) return null;
         return t === "checkbox" || t === "radio" || t === "range" ? t : ctrl ? null : "text";
       }
-      if (tag === "SELECT") return el.multiple ? "many" : "select";
+      if (tag === "SELECT") return sensitive(el) ? null : el.multiple ? "many" : "select";
       if (tag === "TEXTAREA") return ctrl || sensitive(el) ? null : "text";
       return !ctrl && el.isContentEditable && !sensitive(el) ? "editable" : null;
     };
