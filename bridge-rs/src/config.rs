@@ -2061,9 +2061,9 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         source_path: source_path.map(str::to_string),
     };
     // `[phone_exit] enabled` written wins; else on for a pre-test place of the offer only (phone_exit/pretest.rs)
-    let written = table(data, "phone_exit").get("enabled").and_then(Value::as_bool);
-    config.phone_exit.enabled =
-        crate::phone_exit::pretest::enabled(written, config.place_home.as_deref(), &config.data_dir());
+    // (a value written that isn't a boolean counts as false, as before)
+    let written = table(data, "phone_exit").get("enabled").map(|v| v.as_bool().unwrap_or(false));
+    config.phone_exit.enabled = crate::phone_exit::pretest::enabled(written, config.place_home.as_deref());
     Ok(config)
 }
 
