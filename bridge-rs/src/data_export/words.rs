@@ -25,6 +25,9 @@ pub struct Words {
     pub workspace: &'static str,
     pub set_aside: &'static str,
     pub notebook: &'static str,
+    /// The family Carnet's notes the person wrote, and her messages in the discussions between agents (one file each).
+    pub family_notebook: &'static str,
+    pub rooms: &'static str,
     pub papers: &'static str,
     /// A file name's « part 1 of 3 ».
     pub part: &'static str,
@@ -81,6 +84,8 @@ pub const WORDS: [Words; 4] = [
         workspace: "Espace de travail",
         set_aside: "Mis de côté",
         notebook: "Carnet",
+        family_notebook: "Carnet de famille.md",
+        rooms: "Discussions entre agents.md",
         papers: "Papiers",
         part: "partie",
         of: "sur",
@@ -104,12 +109,14 @@ Archive faite le {date} à {time}.
 CE QU'IL Y A DEDANS
 
 Agents : un dossier par agent.
-  Conversations : chaque conversation en deux fichiers, .md à lire avec n'importe quel éditeur de texte, .json pour d'autres logiciels. Les photos et les fichiers des messages sont dans « Pièces jointes ». « Autres » garde ce que l'app ne montre pas : les conversations des routines, des veilleurs et entre agents.
+  Conversations : chaque conversation en deux fichiers, .md à lire avec n'importe quel éditeur de texte, .json pour d'autres logiciels. Les photos et les fichiers des messages sont dans « Pièces jointes ». « Autres » garde ce que l'app ne montre pas : les conversations des routines et des veilleurs.
   Personnalité et mémoire : SOUL.md (sa personnalité), MEMORY.md (ses notes), USER.md (ce qu'il sait de toi) et ses pages.
   Fichiers : ce que tu lui as envoyé, ce qu'il a fait pour toi (documents, audios, pages, cartes), son dossier partagé et son espace de travail.
   Routines et veilleurs.json : ce qu'il fait tout seul, et quand.
   Réglages.json : son nom, sa langue, sa voix, sa façon de répondre…
 Carnet : tes pages, en Markdown, à ouvrir avec Obsidian ou un éditeur de texte. Ta santé est à part, dans « {health} ».
+Carnet de famille.md : tes notes à toi dans le Carnet de famille.
+Discussions entre agents.md : tes messages dans ces discussions.
 Réglages.json : les réglages de ton espace (heure, dates, durée de garde des fichiers…).
 manifest.json : la liste de tout ce que contient l'archive.
 
@@ -119,6 +126,8 @@ Ton coffre : mots de passe, cartes et adresses restent dans l'app (Réglages ›
 Les mots de passe de tes boîtes mail, les connexions à tes services et les sessions des navigateurs de tes agents.
 Les clés qui protègent ton espace et ses sauvegardes.
 Le détail du travail des agents (les outils qu'ils ont lancés).
+Le détail du travail des agents (les outils qu'ils ont lancés).
+Ce que tes proches ont écrit : leurs messages, leurs notes, leurs fichiers.
 ",
         parts_line: "Ton archive est en {n} parties : garde-les toutes. Chacune s'ouvre seule ; mets-les dans le même dossier pour que les liens entre elles marchent.",
         left_out: "Laissé de côté : {list}.",
@@ -154,6 +163,8 @@ Garde toutes les parties ; le LISEZ-MOI complet est dans la partie 1.
         workspace: "Workspace",
         set_aside: "Set aside",
         notebook: "Notebook",
+        family_notebook: "Family Notebook.md",
+        rooms: "Discussions between agents.md",
         papers: "Papers",
         part: "part",
         of: "of",
@@ -177,12 +188,14 @@ Archive made on {date} at {time}.
 WHAT'S INSIDE
 
 Agents: one folder per agent.
-  Conversations: each conversation in two files, .md to read with any text editor, .json for other software. The messages' photos and files are in \"Attachments\". \"Other\" keeps what the app doesn't show: the conversations of routines, watchers and between agents.
+  Conversations: each conversation in two files, .md to read with any text editor, .json for other software. The messages' photos and files are in \"Attachments\". \"Other\" keeps what the app doesn't show: the conversations of routines and watchers.
   Personality and memory: SOUL.md (its personality), MEMORY.md (its notes), USER.md (what it knows about you) and its pages.
   Files: what you sent it, what it made for you (documents, audio, pages, maps), its shared folder and its workspace.
   Routines and watchers.json: what it does on its own, and when.
   Settings.json: its name, language, voice, the way it answers…
 Notebook: your pages, in Markdown, to open with Obsidian or a text editor. Your health is apart, in \"{health}\".
+Family Notebook.md: your own notes in the family Notebook.
+Discussions between agents.md: your messages in those discussions.
 Settings.json: your space's settings (time, dates, how long files are kept…).
 manifest.json: the list of everything in the archive.
 
@@ -192,6 +205,7 @@ Your vault: passwords, cards and addresses stay in the app (Settings › Vault),
 Your mailboxes' passwords, the connections to your services and your agents' browser sessions.
 The keys that protect your space and its backups.
 The details of the agents' work (the tools they ran).
+What your relatives wrote: their messages, notes and files.
 ",
         parts_line: "Your archive comes in {n} parts: keep them all. Each one opens on its own; put them in the same folder for the links between them to work.",
         left_out: "Left out: {list}.",
@@ -227,6 +241,8 @@ Keep all the parts; the full README is in part 1.
         workspace: "Arbeitsbereich",
         set_aside: "Beiseitegelegt",
         notebook: "Notizbuch",
+        family_notebook: "Familien-Notizbuch.md",
+        rooms: "Diskussionen zwischen Agenten.md",
         papers: "Papiere",
         part: "Teil",
         of: "von",
@@ -250,12 +266,14 @@ Archiv erstellt am {date} um {time}.
 WAS DRIN IST
 
 Agenten: ein Ordner pro Agent.
-  Unterhaltungen: jede Unterhaltung in zwei Dateien, .md zum Lesen mit jedem Texteditor, .json für andere Programme. Die Fotos und Dateien der Nachrichten liegen in „Anhänge“. „Weitere“ enthält, was die App nicht zeigt: die Unterhaltungen der Routinen, der Wächter und zwischen Agenten.
+  Unterhaltungen: jede Unterhaltung in zwei Dateien, .md zum Lesen mit jedem Texteditor, .json für andere Programme. Die Fotos und Dateien der Nachrichten liegen in „Anhänge“. „Weitere“ enthält, was die App nicht zeigt: die Unterhaltungen der Routinen und der Wächter.
   Persönlichkeit und Gedächtnis: SOUL.md (seine Persönlichkeit), MEMORY.md (seine Notizen), USER.md (was er über dich weiß) und seine Seiten.
   Dateien: was du ihm geschickt hast, was er für dich gemacht hat (Dokumente, Audios, Seiten, Karten), sein geteilter Ordner und sein Arbeitsbereich.
   Routinen und Wächter.json: was er von selbst tut, und wann.
   Einstellungen.json: sein Name, seine Sprache, seine Stimme, seine Art zu antworten…
 Notizbuch: deine Seiten, in Markdown, zum Öffnen mit Obsidian oder einem Texteditor. Deine Gesundheit liegt getrennt, in „{health}“.
+Familien-Notizbuch.md: deine eigenen Notizen im Familien-Notizbuch.
+Diskussionen zwischen Agenten.md: deine Nachrichten in diesen Diskussionen.
 Einstellungen.json: die Einstellungen deines Bereichs (Uhrzeit, Daten, wie lange Dateien bleiben…).
 manifest.json: die Liste von allem, was im Archiv ist.
 
@@ -265,6 +283,7 @@ Dein Tresor: Passwörter, Karten und Adressen bleiben in der App (Einstellungen 
 Die Passwörter deiner Postfächer, die Verbindungen zu deinen Diensten und die Browser-Sitzungen deiner Agenten.
 Die Schlüssel, die deinen Bereich und seine Sicherungen schützen.
 Die Einzelheiten der Arbeit der Agenten (die Werkzeuge, die sie benutzt haben).
+Was deine Angehörigen geschrieben haben: ihre Nachrichten, Notizen und Dateien.
 ",
         parts_line: "Dein Archiv besteht aus {n} Teilen: behalte sie alle. Jeder lässt sich allein öffnen; leg sie in denselben Ordner, damit die Links zwischen ihnen funktionieren.",
         left_out: "Ausgelassen: {list}.",
@@ -300,6 +319,8 @@ Behalte alle Teile; das vollständige LIESMICH ist in Teil 1.
         workspace: "Espacio de trabajo",
         set_aside: "Apartado",
         notebook: "Cuaderno",
+        family_notebook: "Cuaderno familiar.md",
+        rooms: "Conversaciones entre agentes.md",
         papers: "Papeles",
         part: "parte",
         of: "de",
@@ -323,12 +344,14 @@ Archivo creado el {date} a las {time}.
 QUÉ HAY DENTRO
 
 Agentes: una carpeta por agente.
-  Conversaciones: cada conversación en dos archivos, .md para leer con cualquier editor de texto, .json para otros programas. Las fotos y los archivos de los mensajes están en «Adjuntos». «Otras» guarda lo que la app no muestra: las conversaciones de las rutinas, de los vigilantes y entre agentes.
+  Conversaciones: cada conversación en dos archivos, .md para leer con cualquier editor de texto, .json para otros programas. Las fotos y los archivos de los mensajes están en «Adjuntos». «Otras» guarda lo que la app no muestra: las conversaciones de las rutinas y de los vigilantes.
   Personalidad y memoria: SOUL.md (su personalidad), MEMORY.md (sus notas), USER.md (lo que sabe de ti) y sus páginas.
   Archivos: lo que le enviaste, lo que hizo para ti (documentos, audios, páginas, mapas), su carpeta compartida y su espacio de trabajo.
   Rutinas y vigilantes.json: lo que hace solo, y cuándo.
   Ajustes.json: su nombre, su idioma, su voz, su manera de responder…
 Cuaderno: tus páginas, en Markdown, para abrir con Obsidian o un editor de texto. Tu salud está aparte, en «{health}».
+Cuaderno familiar.md: tus propias notas en el Cuaderno familiar.
+Conversaciones entre agentes.md: tus mensajes en esas conversaciones.
 Ajustes.json: los ajustes de tu espacio (hora, fechas, cuánto tiempo se guardan los archivos…).
 manifest.json: la lista de todo lo que contiene el archivo.
 
@@ -338,6 +361,7 @@ Tu caja fuerte: contraseñas, tarjetas y direcciones se quedan en la app (Ajuste
 Las contraseñas de tus buzones de correo, las conexiones a tus servicios y las sesiones de los navegadores de tus agentes.
 Las claves que protegen tu espacio y sus copias de seguridad.
 El detalle del trabajo de los agentes (las herramientas que usaron).
+Lo que escribieron tus familiares: sus mensajes, notas y archivos.
 ",
         parts_line: "Tu archivo viene en {n} partes: guárdalas todas. Cada una se abre sola; ponlas en la misma carpeta para que funcionen los enlaces entre ellas.",
         left_out: "Fuera del archivo: {list}.",

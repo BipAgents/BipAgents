@@ -160,7 +160,7 @@ fn state_path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("family-agent.json")
 }
 
-fn notebook_path(config: &Config) -> PathBuf {
+pub(crate) fn notebook_path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("family-notebook.json")
 }
 

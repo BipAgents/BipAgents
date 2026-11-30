@@ -102,6 +102,10 @@ pub struct AgentFolder {
     pub folder: String,
     /// Its Hermes profile, when this bridge manages it.
     pub profile: Option<PathBuf>,
+    /// Other people write to it (the family's agent, a project agent, one a relative's agents message): what it keeps
+    /// mixes their words with the person's, so only her own sent files and her own turns go in the archive (Alex 30/11:
+    /// « jamais ce que ses proches ont écrit »).
+    pub others_write: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -314,7 +318,7 @@ fn sources(config: &Config, agents: &[AgentFolder], w: &Words) -> Vec<Source> {
     let mut out = Vec::new();
     // what the agents are: their personality and memory first, with the Carnet (the first part)
     for a in agents {
-        let Some(profile) = &a.profile else { continue };
+        let Some(profile) = a.profile.as_ref().filter(|_| !a.others_write) else { continue };
         let memory = format!("{}/{}", a.folder, clean(w.memory));
         let only = ["SOUL.md", "memories/MEMORY.md", "memories/USER.md"]
             .iter()
@@ -371,6 +375,9 @@ fn sources(config: &Config, agents: &[AgentFolder], w: &Words) -> Vec<Source> {
                     label: label("received"),
                 });
             }
+        }
+        if a.others_write {
+            continue; // its made files, pages, workspace…: from everyone's turns
         }
         let name = agent.name.as_str();
         out.push(Source {
@@ -449,6 +456,7 @@ pub fn agents_of(config: &Config, w: &Words) -> Vec<AgentFolder> {
     let mut agents: Vec<&AgentConfig> = config.agents.values().collect();
     agents.sort_by_key(|a| (shown_name(a).to_lowercase(), a.name.clone()));
     let mut names = Names::default();
+    let others = others_write(config);
     agents
         .into_iter()
         .map(|a| {
@@ -460,9 +468,23 @@ pub fn agents_of(config: &Config, w: &Words) -> Vec<AgentFolder> {
             let profile = crate::agents_admin::editable(config, &a.name)
                 .ok()
                 .map(|m| crate::agents_admin::profile_folder(config, &m));
-            AgentFolder { agent: a.name.clone(), name: shown_name(a), folder, profile }
+            AgentFolder { agent: a.name.clone(), name: shown_name(a), folder, profile, others_write: others.contains(&a.name.to_lowercase()) }
         })
         .collect()
+}
+
+/// The agents other people write to: the family's, the project agents, those a relative's agents message (a personal
+/// agent shared read-only is not one: the relative only reads it).
+pub fn others_write(config: &Config) -> HashSet<String> {
+    let mut out: HashSet<String> = crate::family_agent::owns(config).into_iter().map(|a| a.to_lowercase()).collect();
+    let world = crate::rules::World::of(config, false);
+    out.extend(crate::rules::household_receivers(&world, &crate::rules::load(config)).into_iter().map(|a| a.to_lowercase()));
+    for name in config.agents.keys() {
+        if crate::project_agent::is_project(config, name) {
+            out.insert(name.to_lowercase());
+        }
+    }
+    out
 }
 
 pub fn shown_name(agent: &AgentConfig) -> String {
@@ -705,7 +727,7 @@ pub fn make_seeing(config: &Config, w: &Words, home: &Path, limits: Limits, max_
         .map(|m| m.len())
         .sum::<u64>()
         + 64 * 1024;
-    let first_entries = 4 + 2 * agents.len();
+    let first_entries = 6 + 2 * agents.len(); // README, settings, manifest, family notes, discussions…
     let parts = split(&walker.files, essentials, first_entries, limits.part_bytes, PART_ENTRIES);
     Plan {
         home: home_real,

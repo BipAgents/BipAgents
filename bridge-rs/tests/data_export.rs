@@ -521,43 +521,66 @@ async fn only_the_app_asks_and_one_archive_at_a_time() {
 
 // -- review of export-my-data (27/11): what the branch doesn't do yet (red until fixed) ------------------------------
 
-/// The family's agent (family_agent.rs, family_thread.rs): its one conversation holds every member's words, each
-/// framed with its writer for Hermes. The app shows who wrote (`with_by`); the archive must too — never a member's
-/// words as « Toi », never the frame meant for the agent.
+/// Only what the person wrote, never what her relatives did (Alex 30/11): a member's turn in the family's
+/// conversation (her words and the agent's answer to her), a relative's notes in the family Carnet, a relative's
+/// agent in a discussion. Her own turn after it, her notes and her messages are there.
 #[tokio::test]
-async fn review_a_family_members_words_are_never_written_as_the_persons_own() {
+async fn nothing_a_relative_wrote_is_in_the_archive() {
     let (place, config) = place();
     write(&place.data.join("family-agent.json"), r#"{"agent": "vie"}"#);
-    // Marie's household linked to this place (an unlinked one shows as « Ancien membre », in the app as here)
     write(
         &place.data.join("households.json"),
-        r#"{"households": {"marie": {"name": "Marie", "url": "http://127.0.0.1:9", "key_out": "o"}}}"#,
+        r#"{"name": "Alex", "households": {"marie": {"name": "Marie", "url": "http://127.0.0.1:9", "key_out": "o"}}}"#,
     );
     let db = rusqlite::Connection::open(place.profile.join("state.db")).unwrap();
-    db.execute(
-        "INSERT INTO messages (session_id, role, content, timestamp, message_uid, active, compacted, _compressed_summary, display_order)
-         VALUES ('api_main', 'user', ?1, 1762117400.0, 'u9', 1, 0, 0, 9)",
-        ["[Marie, a member of the family (household « marie »), writes to you:]\nOn fait quoi pour Noël ?"],
-    )
-    .unwrap();
+    for (role, content, at, uid, order) in [
+        ("user", "[Marie, a member of the family (household « marie »), writes to you:]\nMOT-DE-MARIE pour Noël ?", 1762117400.0, "u9", 9),
+        ("assistant", "REPONSE-A-MARIE : une bûche.", 1762117410.0, "u10", 10),
+        ("user", "MOT-D-ALEX : et le Nouvel An ?", 1762117500.0, "u11", 11),
+        ("assistant", "REPONSE-A-ALEX : des huîtres.", 1762117510.0, "u12", 12),
+    ] {
+        db.execute(
+            "INSERT INTO messages (session_id, role, content, timestamp, message_uid, active, compacted, _compressed_summary, display_order)
+             VALUES ('api_main', ?1, ?2, ?3, ?4, 1, 0, 0, ?5)",
+            rusqlite::params![role, content, at, uid, order],
+        )
+        .unwrap();
+    }
     drop(db);
+    write(
+        &place.data.join("family-notebook.json"),
+        json!({"pages": [{"id": "p1", "title": "PAGE-D-ALEX", "text": "TEXTE-D-ALEX", "by": "Alex"},
+                         {"id": "p2", "title": "PAGE-DE-MARIE", "text": "TEXTE-DE-MARIE", "by": "Marie"}],
+               "lists": [{"id": "l1", "title": "LISTE-DE-MARIE", "kind": "shopping", "by": "Marie",
+                          "items": [{"id": "i1", "text": "ARTICLE-D-ALEX", "by": "Alex"},
+                                    {"id": "i2", "text": "ARTICLE-DE-MARIE", "by": "Marie"}]}]})
+        .to_string(),
+    );
+    write(
+        &place.data.join("rooms/g0123456789ab.json"),
+        json!({"id": "g0123456789ab", "title": "Vacances", "participants": ["vie", "cuisine__marie"],
+               "messages": [{"id": 1, "at": 1762117600.0, "from": "person", "kind": "person", "text": "SALON-ALEX"},
+                            {"id": 2, "at": 1762117610.0, "from": "cuisine__marie", "kind": "agent", "text": "SALON-MARIE"}]})
+        .to_string(),
+    );
     let app = TestApp::new(config);
     let (k, v) = auth();
     let plan = app.send_json("POST", "/v1/export", &[(k, &v)], &json!({"lang": "fr"})).await.json();
     let id = plan["id"].as_str().unwrap().to_string();
-    let got = app.get(&format!("/v1/export/{id}/parts/1"), &[(k, &v)]).await;
-    assert_eq!(got.status, 200, "{}", got.text());
-    let files = entries(&got.body);
-    let (name, md) = files
-        .iter()
-        .filter(|(n, _)| n.ends_with(".md"))
-        .map(|(n, b)| (n.clone(), String::from_utf8_lossy(b).into_owned()))
-        .find(|(_, md)| md.contains("On fait quoi pour Noël ?"))
-        .unwrap_or_else(|| panic!("Marie's message in no conversation: {:?}", files.keys()));
-    let block = md.split("\n\n").find(|b| b.contains("On fait quoi pour Noël ?")).unwrap();
-    assert!(!block.contains("writes to you:]"), "the frame meant for the agent is in the archive ({name}):\n{block}");
-    assert!(!block.starts_with("**Toi**"), "Marie's words written as the person's own ({name}):\n{block}");
-    assert!(block.starts_with("**Marie**"), "her name as the app shows it ({name}):\n{block}");
+    let mut all = String::new();
+    for n in 1..=plan["parts"].as_array().unwrap().len() {
+        let got = app.get(&format!("/v1/export/{id}/parts/{n}"), &[(k, &v)]).await;
+        assert_eq!(got.status, 200, "{}", got.text());
+        for (name, bytes) in entries(&got.body) {
+            all.push_str(&format!("\n=== {name}\n{}", String::from_utf8_lossy(&bytes)));
+        }
+    }
+    for theirs in ["MOT-DE-MARIE", "REPONSE-A-MARIE", "TEXTE-DE-MARIE", "PAGE-DE-MARIE", "LISTE-DE-MARIE", "ARTICLE-DE-MARIE", "SALON-MARIE"] {
+        assert!(!all.contains(theirs), "« {theirs} » (a relative's) is in the archive");
+    }
+    for hers in ["MOT-D-ALEX", "REPONSE-A-ALEX", "PAGE-D-ALEX", "TEXTE-D-ALEX", "ARTICLE-D-ALEX", "SALON-ALEX"] {
+        assert!(all.contains(hers), "« {hers} » (hers) is not in the archive");
+    }
 }
 
 /// The phone's network went away without a word (Wi-Fi to 4G, the iPhone locked and the app suspended): the place

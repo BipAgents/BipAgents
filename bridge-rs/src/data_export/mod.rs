@@ -720,6 +720,17 @@ async fn produce(
     if !send(w.settings.to_string(), pretty(&place_settings(&config, &plan, lang)), at).await {
         return;
     }
+    let person = state.households.name();
+    if let Some(notes) = family_notes(&config, &person, w) {
+        if !send(w.family_notebook.to_string(), notes.into_bytes(), at).await {
+            return;
+        }
+    }
+    if let Some(rooms) = rooms_of(&config, w, zone) {
+        if !send(w.rooms.to_string(), rooms.into_bytes(), at).await {
+            return;
+        }
+    }
     for folder in &plan.agents {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -1014,10 +1025,16 @@ impl Conversations {
                     continue;
                 }
             };
-            if !items.iter().any(render::kept) {
+            let config = state.config();
+            // the agents' own exchanges (with a relative's agents too) and the discussions' sessions (the person's
+            // words there come from the rooms' file, `rooms_of`): not hers to keep
+            let title = thread.title.as_deref().unwrap_or("");
+            if thread.kind == "pair"
+                || title.starts_with(crate::agent_pairs::SESSION_TITLE)
+                || title.starts_with(crate::rooms::SESSION_TITLE)
+            {
                 continue;
             }
-            let config = state.config();
             if thread.kind == "main" && crate::family_thread::is_common(&config, &agent.name) {
                 // the family's conversation: who wrote each message, the frames meant for the agent taken off, as
                 // the app shows it (threads/mod.rs `timeline_route`)
@@ -1028,6 +1045,10 @@ impl Conversations {
                     &state.households.name(),
                     &former,
                 );
+            }
+            only_hers(&config, &mut items);
+            if !items.iter().any(render::kept) {
+                continue;
             }
             let hidden = thread.hidden || !matches!(thread.kind.as_str(), "main" | "side" | "family");
             let title = thread
@@ -1051,6 +1072,78 @@ impl Conversations {
         }
         None
     }
+}
+
+/// What a conversation keeps of others' words: nothing (Alex 30/11). A turn a relative started (a member's message in
+/// the family's conversation, `by.mine` false; a message of another household's agent) goes whole, with what the agent
+/// answered in it, until the person writes again.
+pub fn only_hers(config: &Config, items: &mut Vec<crate::threads::timeline::Item>) {
+    let own = |from: &str| config.agents.keys().any(|a| a.eq_ignore_ascii_case(from));
+    let mut theirs = false;
+    items.retain(|item| {
+        if item.kind() == "message" {
+            match item.body.get("role").and_then(Value::as_str) {
+                Some("person") => {
+                    theirs = item.body.get("by").and_then(|b| b.get("mine")).and_then(Value::as_bool) == Some(false);
+                }
+                Some("peer") => {
+                    let from = item.body.get("from").and_then(Value::as_str).unwrap_or("");
+                    theirs = !own(from);
+                }
+                _ => {}
+            }
+        }
+        // the Boîte's lines are the agent's own, to the person
+        item.kind() == "boite" || !theirs
+    });
+}
+
+/// Her own notes of the family Carnet (`by`: her household's name), when this place holds it; None without any.
+fn family_notes(config: &Config, person: &str, w: &Words) -> Option<String> {
+    if person.trim().is_empty() {
+        return None;
+    }
+    let data: Value = serde_json::from_str(&std::fs::read_to_string(crate::family_agent::notebook_path(config)).ok()?).ok()?;
+    let mine = |v: &Value| v.get("by").and_then(Value::as_str) == Some(person);
+    let text = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let mut out = String::new();
+    for page in data.get("pages").and_then(Value::as_array).into_iter().flatten().filter(|p| mine(p)) {
+        out.push_str(&format!("## {}\n\n{}\n\n", text(page, "title"), text(page, "text")));
+    }
+    for list in data.get("lists").and_then(Value::as_array).into_iter().flatten() {
+        let items: Vec<String> = list
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|i| mine(i))
+            .map(|i| format!("- [{}] {}", if i.get("done").and_then(Value::as_bool) == Some(true) { "x" } else { " " }, text(i, "text")))
+            .collect();
+        if items.is_empty() && !mine(list) {
+            continue;
+        }
+        // a list a relative made: its title is theirs
+        let title = if mine(list) { text(list, "title") } else { "…".to_string() };
+        out.push_str(&format!("## {title}\n\n{}\n\n", items.join("\n")));
+    }
+    (!out.is_empty()).then(|| format!("# {}\n\n{out}", w.family_notebook.trim_end_matches(".md")))
+}
+
+/// Her own messages in the discussions between agents (the agents' and relatives' agents' words left out).
+fn rooms_of(config: &Config, w: &Words, zone: Tz) -> Option<String> {
+    let mut out = String::new();
+    for room in crate::rooms::all(config) {
+        let mine: Vec<String> = room
+            .messages
+            .iter()
+            .filter(|m| m.kind == "person" && m.from == "person" && !m.text.trim().is_empty())
+            .map(|m| format!("**{}** · {}\n{}\n", w.you, render::day(m.at, zone), m.text.trim()))
+            .collect();
+        if !mine.is_empty() {
+            out.push_str(&format!("## {}\n\n{}\n", room.title.trim(), mine.join("\n")));
+        }
+    }
+    (!out.is_empty()).then(|| format!("# {}\n\n{out}", w.rooms.trim_end_matches(".md")))
 }
 
 /// A photo's name in the archive: beside its conversation, by its day and time.
