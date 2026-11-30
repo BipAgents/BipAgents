@@ -29,14 +29,16 @@ fn p1_a_page_drawing_typed_text_as_kit_chart_colours_is_safe() {
     assert!(!kit.contains("div.innerHTML"), "the legend is made element by element");
 }
 
-/// D1, what is left: two people who set the same small number (a wizard's step, a rating) get one nobody chose.
+/// D1, what is left. Alex's decision of 30/11: only ±1 steps add up (a shared counter: two +1 at once give +2),
+/// anything else is the last value (the page's). A step 1 -> 2 on both sides IS two +1 (nothing tells it from a
+/// counter's), so it gives 3; a rating 3 -> 5 / 3 -> 4, or a step 1 -> 3 / 1 -> 2, is the page's.
 #[test]
-fn d1_rest_the_same_small_value_set_by_both_is_not_summed() {
-    let step = page_store::merge3(Some(&json!(1)), Some(&json!(2)), Some(&json!(2)));
-    assert_eq!(step, Some(json!(2)), "step 1 -> 2 on both sides became {step:?}");
+fn d1_rest_only_steps_of_one_add_up() {
+    assert_eq!(page_store::merge3(Some(&json!(1)), Some(&json!(2)), Some(&json!(2))), Some(json!(3)));
+    let step = page_store::merge3(Some(&json!(1)), Some(&json!(3)), Some(&json!(2)));
+    assert_eq!(step, Some(json!(3)), "step 1 -> 3 here, 1 -> 2 there became {step:?}");
     let rating = page_store::merge3(Some(&json!({"stars": 3})), Some(&json!({"stars": 5})), Some(&json!({"stars": 4})));
-    assert!(
-        rating == Some(json!({"stars": 5})) || rating == Some(json!({"stars": 4})),
-        "a 1-5 rating became {rating:?}"
-    );
+    assert_eq!(rating, Some(json!({"stars": 5})), "a 1-5 rating became {rating:?}");
+    assert_eq!(page_store::merge3(Some(&json!(5)), Some(&json!(6)), Some(&json!(9))), Some(json!(6)));
+    assert_eq!(page_store::merge3(Some(&json!(5)), Some(&json!(4)), Some(&json!(6))), Some(json!(5)));
 }

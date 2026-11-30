@@ -98,12 +98,14 @@ test("P4 (JS): a page's own input event at load doesn't stop the kept value from
   assert.equal(vol.value, "8", `the kept value never came back (slider at ${vol.value})`);
 });
 
-// D1, what is left (also in bridge-rs/tests/review_perso_pages_1_2.rs, the bridge's merge3): same small value set by
-// both sides is summed.
-test("D1 rest (JS): the same small value set by both is not summed", () => {
+// D1, what is left (also in bridge-rs/tests/review_perso_pages_1_2.rs, the bridge's merge3). Alex's decision of 30/11:
+// only ±1 steps add up (a shared counter: two +1 at once give +2), anything else the last value. A step 1 -> 2 on both
+// sides IS two +1 (nothing tells it from a counter's), so it gives 3; a rating 3 -> 5 / 3 -> 4 is the page's.
+test("D1 rest (JS): only ±1 steps add up, anything else is the last value", () => {
   const p = page(() => ({ status: 404, body: {} }));
   const merge = p.store._merge;
-  assert.equal(merge(1, 2, 2), 2, `step 1 -> 2 on both sides became ${merge(1, 2, 2)}`);
+  assert.equal(merge(1, 2, 2), 3, "two +1 (a counter's, or a step's: the same) give +2");
+  assert.equal(merge(1, 3, 2), 3, `a step 1 -> 3 here, 1 -> 2 there became ${merge(1, 3, 2)}`);
   const r = JSON.parse(JSON.stringify(merge({ stars: 3 }, { stars: 5 }, { stars: 4 })));
-  assert.ok([4, 5].includes(r.stars), `a 1-5 rating became ${r.stars}`);
+  assert.equal(r.stars, 5, `a 1-5 rating became ${r.stars}`);
 });

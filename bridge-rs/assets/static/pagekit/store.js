@@ -19,7 +19,8 @@
   // cases: tests_kit/merge-vectors.json) ----------------------------------------------------------------------------
   // base: what the page last read or wrote of a key; mine: what it writes now; theirs: what the bridge has. Each
   // side's changes are kept: an object key by key, lines by their id (else as values; colliding new ids both stay),
-  // a small counter step (|delta| <= 10, |n| < 1e9), anything else the page's. `undefined`: no such key.
+  // a counter's step when both sides moved it by one (+1 or -1, |n| < 1e9: two +1 at once give +2; Alex 30/11), anything
+  // else the page's (the last value: a wizard's step, a rating, a setting). `undefined`: no such key.
   function canon(v) {
     if (v === undefined) return "~";
     if (v === null || typeof v !== "object") return JSON.stringify(v);
@@ -132,7 +133,7 @@
     if (Array.isArray(mine) && Array.isArray(theirs) && (base === undefined || Array.isArray(base))) {
       return mergeLists(Array.isArray(base) ? base : [], mine, theirs);
     }
-    if (whole(base, 1e9) && whole(mine, 1e9) && whole(theirs, 1e9) && Math.abs(mine - base) <= 10 && Math.abs(theirs - base) <= 10) return theirs + (mine - base);
+    if (whole(base, 1e9) && whole(mine, 1e9) && whole(theirs, 1e9) && Math.abs(mine - base) === 1 && Math.abs(theirs - base) === 1) return theirs + mine - base;
     return mine;
   }
 

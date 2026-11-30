@@ -1,5 +1,5 @@
 // Fixes of the personal review of bridge-pages-1-2 (30/11, fix-perso-pages): P2 (passwords and cards in the app's
-// languages never kept). `node --test` (Mac); STORE_JS=<path> runs them on another store.js.
+// languages never kept), D1 (only ±1 steps add up). `node --test` (Mac); STORE_JS=<path> runs them on another store.js.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -120,4 +120,19 @@ test("P2: the usual fields still keep what is typed", async () => {
   await p.flush();
   const kept = new Set(p.asked.filter((o) => o.op === "set").map((o) => o.value.f));
   assert.deepEqual([...kept].sort(), plain.map((el) => (el.id ? "#" + el.id : "@" + el.name)).sort());
+});
+
+test("D1 (JS): only ±1 steps add up; anything else, the last value", () => {
+  const merge = page().store._merge;
+  assert.equal(merge(5, 6, 6), 7, "two +1: +2");
+  assert.equal(merge(5, 4, 4), 3, "two -1: -2");
+  assert.equal(merge(5, 6, 4), 5, "+1 and -1: back");
+  assert.equal(merge(3, 5, 4), 5, "a rating 3 -> 5 here, 3 -> 4 there: the page's");
+  assert.equal(merge(3, 4, 5), 4, "a rating 3 -> 4 here, 3 -> 5 there: the page's");
+  assert.equal(merge(5, 6, 9), 6, "+1 here, +4 there: the page's");
+  assert.equal(merge(1, 3, 3), 3, "a step of 2 on both sides: the page's");
+  assert.equal(merge(100, 150, 120), 150, "a setting: the page's");
+  assert.equal(merge(1.5, 2.5, 0.5), 2.5, "a decimal: the page's");
+  assert.equal(JSON.parse(JSON.stringify(merge({ n: 0, s: 3 }, { n: 1, s: 5 }, { n: 1, s: 4 }))).n, 2, "a counter in an object");
+  assert.equal(JSON.parse(JSON.stringify(merge({ n: 0, s: 3 }, { n: 1, s: 5 }, { n: 1, s: 4 }))).s, 5, "a rating in an object");
 });
