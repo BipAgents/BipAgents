@@ -375,7 +375,18 @@ pub fn outside_restricted(config: &Config, agent: &AgentConfig) -> Option<(Strin
 /// it (mails, calendars, contacts, reminders, Drive, Notion, Finary, Link, Outlook, Obsidian, Health, the Carnet), and
 /// tool_access.rs takes an isolated agent out of the tools' lists.
 pub fn isolated_now(config: &Config, agent: &AgentConfig) -> bool {
-    crate::rules::isolated(config, &agent.name) || outside_restricted(config, agent).is_some()
+    crate::rules::isolated(config, &agent.name) || outside_restricted(config, agent).is_some() || locked(config, agent)
+}
+
+/// What a 409 says: one of the agent's models may train on what it receives, so it never leaves isolation.
+pub const MAY_TRAIN: &str = "may_train";
+
+/// Whether `agent` never leaves isolation (Alex 30/11, Google's « Limited Use »): it has « Isoler » and one of its
+/// models is at a provider that may train on what it receives (outside_model::trainer, read now: a model changed by
+/// SSH counts at once). Its `PUT /v1/agent-rules/isolated {on: false}` is refused (409 [`MAY_TRAIN`]); taken out
+/// before, the guard isolates it again (at the start, every 15 s, at each model change).
+pub fn locked(config: &Config, agent: &AgentConfig) -> bool {
+    can_isolate(config, &agent.name) && crate::outside_model::trainer(config, agent).is_some()
 }
 
 /// What a refusal says when [`isolated_now`] keeps a private tool from `agent`.
@@ -822,6 +833,20 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
             s.outlook_ok.remove(name);
         });
     }
+    // A model that may train never leaves isolation (Alex 30/11, [`locked`]): taken out before (or on a model of ours
+    // then switched by SSH), it is isolated again now, as the person's « Isoler » would
+    if locked(config, agent)
+        && (stored.private_tools.contains_key(name)
+            || (!crate::rules::isolated(config, name) && outside_restricted(config, agent).is_none()))
+    {
+        match isolation_noted(config, agent, true, now, false) {
+            Ok(out) => {
+                tracing::info!(agent = name, "« Isoler »: back on, its model may train on what it receives");
+                return out;
+            }
+            Err(err) => tracing::warn!(agent = name, error = %err, "« Isoler » not applied again (next look)"),
+        }
+    }
     let record = stored.outside.get(name).cloned();
     // Defense in depth (R1): never take the same-provider fast path when an outside-restricted managed agent is no
     // longer a household_receiver yet still escaped `rules.isolated` (e.g. after household unlink or share removal).
@@ -978,7 +1003,7 @@ pub fn view(config: &Config, agent: &AgentConfig) -> Option<Value> {
         let since = stored.outside.get(&agent.name).filter(|g| g.provider == provider).map(|g| g.at);
         json!({"provider": provider, "label": label, "since": since})
     });
-    Some(json!({"on": isolated_now(config, agent), "outside": outside}))
+    Some(json!({"on": isolated_now(config, agent), "outside": outside, "locked": locked(config, agent)}))
 }
 
 /// Turns `what` off for `agent` and notes it in `off` when it was on (an isolation's own write).
@@ -1056,6 +1081,9 @@ fn isolation_noted(config: &Config, agent: &AgentConfig, isolated: bool, now: f6
     let outside = outside_now(config, agent);
     if !isolated && config.cloud && outside.is_some() {
         anyhow::bail!("{name} runs on an outside model: it stays isolated on this place");
+    }
+    if !isolated && locked(config, agent) {
+        anyhow::bail!("{name} uses a model that may train on what it receives: it stays isolated");
     }
     let stored = read_checked(config)?;
     if crate::rules::load(config).closed {
@@ -1712,7 +1740,7 @@ mod tests {
         std::fs::write(folder.join("config.yaml"), model).unwrap();
     }
 
-    const CODEX: &str = "model:\n  provider: openai-codex\n  default: gpt-6.1\n";
+    const CODEX: &str = "model:\n  provider: openai\n  default: gpt-6.1\n";
     const ANTHROPIC: &str = "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n";
     const EUROUTER: &str = "model:\n  provider: custom\n  base_url: https://api.eurouter.ai/api/v1\n  default: glm-5.3\n";
     const SPARK: &str = "model:\n  provider: custom\n  base_url: http://192.168.1.123:8888/v1\n  default: qwen\n";
@@ -1734,7 +1762,7 @@ mod tests {
         // 1.2: « Isoler » shows it (rules.rs: the guard isolated it, out of the shared memory with it)
         assert_eq!(
             view(&config, &gpt),
-            Some(json!({"on": true, "outside": {"provider": "openai-codex", "label": "OpenAI", "since": 1.0}}))
+            Some(json!({"on": true, "outside": {"provider": "openai", "label": "OpenAI", "since": 1.0}}))
         );
         assert_eq!(view(&config, &budget), Some(json!({"on": false, "outside": null})));
         // once: the person takes it out of isolation knowingly (1.2); the next start leaves them on
@@ -2117,7 +2145,7 @@ mod tests {
         list.iter().map(|a| a.to_string()).collect()
     }
 
-    /// Choice B (Alex 24/11): an agent on openai-codex has no Outlook (`mail_for`), at once, before any guard; the
+    /// Choice B (Alex 24/11): an agent on openai has no Outlook (`mail_for`), at once, before any guard; the
     /// person may turn it back on (« Rallumer Outlook ? »), for that provider only; a return to the person's own model
     /// gives it back as they had it.
     #[tokio::test]
@@ -2208,7 +2236,7 @@ mod tests {
         // 1.2: legacy Outlook reopen is refused while it is isolated, and stale outlook_ok never opens it
         assert_eq!(outlook::set_agents(&config, &names(&["budget", "gpt"]), None, None).await.unwrap_err().status.as_u16(), 409);
         update(&config, |s| {
-            s.outlook_ok.insert("gpt".into(), "openai-codex".into());
+            s.outlook_ok.insert("gpt".into(), "openai".into());
         })
         .unwrap();
         assert!(!outlook::mail_for(&config, "gpt"), "legacy outlook_ok must not bypass private_tools");
@@ -2241,7 +2269,7 @@ mod tests {
         guard_full_at(&config, &gpt, 1.0);
         // Isolated by default on an outside model; not on a local/EU model
         assert_eq!(view(&config, &gpt).unwrap()["on"], json!(true));
-        assert_eq!(view(&config, &gpt).unwrap()["outside"]["provider"], json!("openai-codex"));
+        assert_eq!(view(&config, &gpt).unwrap()["outside"]["provider"], json!("openai"));
         assert_eq!(view(&config, &budget), Some(json!({"on": false, "outside": null})));
         assert!(!out_of_isolation(&config, &gpt));
         assert!(!enabled(&config, "gpt") && !crate::notebook::enabled(&config, "gpt"));
@@ -2312,9 +2340,9 @@ mod tests {
         // Case 1: gpt has everything back on EXCEPT Outlook is still held -> must migrate OFF
         // Case 2: budget has EVERYTHING back on (including Outlook) -> must migrate ON
         update(&config, |s| {
-            s.outside.insert("gpt".into(), Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] });
-            s.outside.insert("budget".into(), Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] });
-            s.outlook_ok.insert("budget".into(), "openai-codex".into());
+            s.outside.insert("gpt".into(), Guarded { provider: "openai".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] });
+            s.outside.insert("budget".into(), Guarded { provider: "openai".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] });
+            s.outlook_ok.insert("budget".into(), "openai".into());
         })
         .unwrap();
         let tightened = migrate_isolation(&config);
@@ -2436,7 +2464,7 @@ mod tests {
         update(&config, |s| {
             s.outside.insert(
                 "gpt".into(),
-                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] },
+                Guarded { provider: "openai".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] },
             );
         })
         .unwrap();
@@ -2478,7 +2506,7 @@ mod tests {
         update(&config, |s| {
             s.outside.insert(
                 "gpt".into(),
-                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] },
+                Guarded { provider: "openai".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] },
             );
         })
         .unwrap();
@@ -2506,7 +2534,7 @@ mod tests {
         update(&config, |s| {
             s.outside.insert(
                 "gpt".into(),
-                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] },
+                Guarded { provider: "openai".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] },
             );
         })
         .unwrap();
