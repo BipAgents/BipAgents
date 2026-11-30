@@ -196,3 +196,60 @@ fn perso_isoler_a_normal_agent_closes_its_private_tools_and_gives_them_back() {
     assert_ne!(bipbridge::tool_access::never_why(&config, &vie), Some("isolated"));
     assert_eq!(bipbridge::triggers_mail::offer(&config, "acc1", &a_mail(2)), 1, "its routine gets the mail again");
 }
+
+/// Review R2 of fix-perso-isoler, from rules as a place made before 21/11 had them (no agent-rules.json: its pairs in
+/// peers.json, « Certains »): at the update, an agent with no pair, the health agent and an agent whose shared memory
+/// was off keep Health, Carnet and their tools (none of them chose « Isoler »); only « à l'écart » (a version 1
+/// file's choice) is isolated in the new sense. The health agent stays out of the links by its own rule.
+#[test]
+fn perso_r2_bis_the_update_from_rules_of_before_21_11_isolates_only_what_the_person_chose() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = own_model_place(dir.path());
+    for name in ["budget", "sante", "maison", "secret"] {
+        config.agents.insert(name.into(), AgentConfig { name: name.into(), ..Default::default() });
+    }
+    let data = std::path::PathBuf::from(config.data_dir());
+    std::fs::write(data.join("peers.json"), r#"{"links": [["vie", "budget"], ["budget", "vie"], ["vie", "secret"]]}"#).unwrap();
+    std::fs::write(data.join("shares.json"), r#"{"reads": [["vie", "budget"]]}"#).unwrap();
+    std::fs::write(data.join("agent_shared_memory.json"), r#"{"off": ["secret"]}"#).unwrap();
+    bipbridge::health::set_enabled(&config, "sante", true).unwrap();
+    bipbridge::mailbox::of(&config)
+        .write(&[dict(json!({"id": "acc1", "label": "Perso", "agents": ["maison", "sante", "secret"]}))])
+        .unwrap();
+    bipbridge::rules::at_start(&config).unwrap();
+    bipbridge::agent_shared_memory::migrate_isolation(&config);
+    for name in ["vie", "budget", "sante", "maison", "secret"] {
+        let agent = config.agent(Some(name)).unwrap().clone();
+        assert!(!bipbridge::agent_shared_memory::isolated_now(&config, &agent), "{name} isolated though nobody chose it");
+        assert!(bipbridge::notebook::enabled(&config, name), "{name} lost its Carnet");
+        assert!(bipbridge::triggers::reads_mailbox(&config, name, "acc1") || !["maison", "sante", "secret"].contains(&name),
+            "{name} lost its mailbox");
+    }
+    assert!(bipbridge::health::enabled(&config, "sante"), "the health agent lost Health");
+    assert!(!bipbridge::rules::allows(&config, "vie", "sante"), "the health agent stays out of the links (its rule)");
+    assert!(bipbridge::rules::allows(&config, "vie", "maison"), "1.2: the person's agents talk to each other");
+    assert!(bipbridge::agent_shared_memory::read(&config).off.contains(&"secret".to_string()), "its shared memory off as before");
+}
+
+/// The same from a version 1 file: « à l'écart » was the person's choice, so that agent is isolated in the new sense
+/// (its Carnet off); the others keep what they had.
+#[test]
+fn perso_r2_ter_a_version_1_file_isolates_the_agent_a_l_ecart_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = own_model_place(dir.path());
+    for name in ["budget", "coin", "maison"] {
+        config.agents.insert(name.into(), AgentConfig { name: name.into(), ..Default::default() });
+    }
+    let data = std::path::PathBuf::from(config.data_dir());
+    std::fs::write(
+        data.join("agent-rules.json"),
+        r#"{"version": 1, "write": "some", "pairs": [["vie", "budget"]], "read": "none", "reads": [], "aside": ["coin"]}"#,
+    )
+    .unwrap();
+    bipbridge::rules::at_start(&config).unwrap();
+    bipbridge::agent_shared_memory::migrate_isolation(&config);
+    let coin = config.agent(Some("coin")).unwrap().clone();
+    assert!(bipbridge::agent_shared_memory::isolated_now(&config, &coin) && !bipbridge::notebook::enabled(&config, "coin"));
+    let maison = config.agent(Some("maison")).unwrap().clone();
+    assert!(!bipbridge::agent_shared_memory::isolated_now(&config, &maison) && bipbridge::notebook::enabled(&config, "maison"));
+}

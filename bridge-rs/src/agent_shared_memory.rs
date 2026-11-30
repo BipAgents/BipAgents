@@ -493,7 +493,8 @@ pub fn set(config: &Config, agent: &str, on: bool) -> std::io::Result<bool> {
 /// (rooms.rs `candidates`), its hidden room conversation made anew ([`crate::rooms::drop_sessions`]), no room note
 /// joined to its own conversation and no `room_history` (rooms_memory.rs), no room mate's folder.
 pub fn out_of_rooms(config: &Config, agent: &str) -> bool {
-    config.agent(Some(agent)).is_some() && crate::rules::load(config).is_isolated(agent)
+    // isolated by the person, or by an outside model the guard has not seen yet (review R4: at once)
+    config.agent(Some(agent)).is_some_and(|found| crate::rules::isolated(config, agent) || outside_restricted(config, found).is_some())
 }
 
 /// Hermes' tool that reads the agent's earlier conversations.
@@ -1030,6 +1031,14 @@ fn isolate_parts(
 /// Errors: an agent other people talk to, an outside model on the offer, an unreadable `agent-rules.json` or
 /// `agent_shared_memory.json` (nothing changed then).
 pub fn apply_isolation(config: &Config, agent: &AgentConfig, isolated: bool, now: f64) -> anyhow::Result<Guard> {
+    isolation_noted(config, agent, isolated, now, true)
+}
+
+/// [`apply_isolation`]; `by_person`: the person's own « Isoler » (the route, a migrated « à l'écart »), noted in `kept`
+/// whatever the model, so that only their own « Ne plus isoler » undoes it, never a return to a model that is not
+/// outside (review R3); else an outside model's default (the migration), noted in its `outside` record as the guard
+/// does.
+fn isolation_noted(config: &Config, agent: &AgentConfig, isolated: bool, now: f64, by_person: bool) -> anyhow::Result<Guard> {
     let name = agent.name.as_str();
     if !can_isolate(config, name) {
         anyhow::bail!("{name} is an agent other people talk to: it is apart already");
@@ -1046,16 +1055,20 @@ pub fn apply_isolation(config: &Config, agent: &AgentConfig, isolated: bool, now
     // the notes of this isolation: an outside model's record (its provider), else the person's own (`kept`)
     let record = outside.as_ref().and_then(|(provider, _)| stored.outside.get(name).filter(|g| g.provider == *provider));
     if isolated {
-        let mut off: Vec<String> =
-            record.map(|g| g.off.clone()).or_else(|| stored.kept.get(name).map(|g| g.off.clone())).unwrap_or_default();
+        let kept = stored.kept.get(name);
+        let mut off: Vec<String> = merged(
+            record.map(|g| g.off.clone()).unwrap_or_default(),
+            kept.map(|g| g.off.clone()).unwrap_or_default(),
+        );
         let mut categories: Vec<String> = record
             .map(|g| g.health.clone())
-            .or_else(|| stored.kept.get(name).map(|g| g.health.clone()))
+            .filter(|c| !c.is_empty())
+            .or_else(|| kept.map(|g| g.health.clone()))
             .unwrap_or_default();
         // what was given to it alone (« limité » lists, Link), taken by the tools' sync once it is isolated: noted to
         // give back when it leaves isolation (Alex 30/11)
         let tools = merged(
-            record.map(|g| g.tools.clone()).or_else(|| stored.kept.get(name).map(|g| g.tools.clone())).unwrap_or_default(),
+            merged(record.map(|g| g.tools.clone()).unwrap_or_default(), kept.map(|g| g.tools.clone()).unwrap_or_default()),
             own_tools(config, name).into_iter().chain(stored.tools_back.get(name).cloned().unwrap_or_default()),
         );
         let shared_on = isolate_parts(config, agent, &stored, &mut off, &mut categories, &mut out, now)?;
@@ -1073,14 +1086,23 @@ pub fn apply_isolation(config: &Config, agent: &AgentConfig, isolated: bool, now
             s.outlook_ok.remove(name);
             s.tools_back.remove(name);
             match &outside {
-                Some((provider, label)) => {
+                Some((provider, label)) if !by_person => {
                     let at = s.outside.get(name).filter(|g| g.provider == *provider).map(|g| g.at).unwrap_or(now);
                     s.outside.insert(
                         name.to_string(),
                         Guarded { provider: provider.clone(), label: label.clone(), at, off, health: categories, tools },
                     );
                 }
-                None => {
+                _ => {
+                    // the person's: in `kept` only (an outside record keeps no note a return to the person's own
+                    // model would give back)
+                    if let Some((provider, label)) = &outside {
+                        let at = s.outside.get(name).filter(|g| g.provider == *provider).map(|g| g.at).unwrap_or(now);
+                        s.outside.insert(
+                            name.to_string(),
+                            Guarded { provider: provider.clone(), label: label.clone(), at, ..Guarded::default() },
+                        );
+                    }
                     s.kept.insert(name.to_string(), Guarded { off, health: categories, at: now, tools, ..Guarded::default() });
                 }
             }
@@ -1226,6 +1248,48 @@ pub fn migrate_isolation(config: &Config) -> Vec<String> {
     let now = py::time_time();
     let mut to_follow = Vec::new();
     let mut all_ok = true;
+    // Review R2: the version 2 rules made from 1.1's (rules.rs `migrate_v1`) isolated, besides « à l'écart » (the
+    // person's choice), every agent with no pair and every agent whose shared memory was off: « no links » then, never
+    // « no private tool ». Those come out of `isolated` here, keeping their Health, Carnet and tools (the health agent
+    // stays out of the links by its own rule, rules.rs `may_write`); the shared memory the migration turned off comes
+    // back for an agent that had it on.
+    let notes: Vec<String> = rules
+        .migrated
+        .as_ref()
+        .and_then(|m| m.get("notes"))
+        .and_then(Value::as_array)
+        .map(|n| n.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let noted = |name: &str, what: &str| notes.iter().any(|n| n.starts_with(&format!("{name}: ")) && n.contains(what));
+    let aside = |name: &str| noted(name, "« à l'écart » before");
+    let links_only: Vec<(String, bool)> = config
+        .agents
+        .values()
+        .map(|a| a.name.clone())
+        .filter(|name| can_isolate(config, name) && rules.is_isolated(name) && !aside(name))
+        .filter_map(|name| {
+            let memory_off = noted(&name, "its shared memory was off");
+            (memory_off || noted(&name, "no link with another")).then_some((name, memory_off))
+        })
+        .collect();
+    if !links_only.is_empty() {
+        let names: Vec<String> = links_only.iter().map(|(n, _)| n.clone()).collect();
+        if let Err(err) = crate::rules::change(config, |r| r.isolated.retain(|a| !names.contains(a))) {
+            tracing::warn!(error = %format!("{err:#}"), "isolation migration deferred: agent-rules.json not written");
+            return Vec::new();
+        }
+        let back_on: Vec<String> = links_only.iter().filter(|(_, off)| !off).map(|(n, _)| n.clone()).collect();
+        if let Err(err) = update(config, |s| s.off.retain(|a| !back_on.contains(a))) {
+            tracing::warn!(error = %err, "isolation migration: shared memory not turned back on");
+        }
+        for (name, _) in &links_only {
+            tracing::info!(target: "bipbridge::agents", agent = %name,
+                "isolation migration: isolated by 1.1's rules for its links only, not isolated (its tools kept)");
+            to_follow.push(name.clone());
+        }
+    }
+    let rules = crate::rules::load(config);
+    let stored = read(config);
     let mut names: Vec<&AgentConfig> = config.agents.values().collect();
     names.sort_by(|a, b| a.name.cmp(&b.name));
     for agent in names {
@@ -1259,7 +1323,9 @@ pub fn migrate_isolation(config: &Config) -> Vec<String> {
             }
             continue;
         }
-        match apply_isolation(config, agent, true, now) {
+        // « à l'écart » in 1.1, or isolated by the person in 1.2: theirs; else an outside model's default
+        let by_person = rules.is_isolated(name) && (aside(name) || outside.is_none() || !stored.outside.contains_key(name));
+        match isolation_noted(config, agent, true, now, by_person) {
             Ok(guard) => {
                 if guard.any() || stored.private_tools.contains_key(name) || stored.outlook_ok.contains_key(name) {
                     to_follow.push(name.to_string());
