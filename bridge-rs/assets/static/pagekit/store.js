@@ -184,19 +184,14 @@
     var word = key => { var w = WORDS[key]; return w[lang().slice(0, 2).toLowerCase()] || w.en; };
     var copy = v => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
     var same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-    var bytes = text => typeof TextEncoder === "function" ? new TextEncoder().encode(text).length : unescape(encodeURIComponent(text)).length;
+    // UTF-8 bytes of JSON text (never a lone surrogate: JSON.stringify escapes them)
+    var bytes = text => unescape(encodeURIComponent(text)).length;
     var jbytes = v => bytes(JSON.stringify(v));
     var notify = (cbs, run) => cbs.forEach(fn => { try { run(fn); } catch (e) { setTimeout(() => { throw e; }); } });
 
     function newId() {
-      var out = "";
-      if (window.crypto && crypto.getRandomValues) {
-        var raw = new Uint8Array(12);
-        crypto.getRandomValues(raw);
-        for (var i = 0; i < raw.length; i++) out += (raw[i] % 36).toString(36);
-      } else {
-        out = Math.random().toString(36).slice(2, 14);
-      }
+      var out = "", raw = crypto.getRandomValues(new Uint8Array(12));
+      for (var i = 0; i < raw.length; i++) out += (raw[i] % 36).toString(36);
       return out + Date.now().toString(36);
     }
 
@@ -207,10 +202,11 @@
         note = doc.createElement("div");
         note.id = "bip-store-note";
         note.setAttribute("role", "status");
-        note.style.cssText = "position:fixed!important;left:50%!important;bottom:12px!important;transform:translateX(-50%)!important;" +
-          "z-index:2147483647!important;max-width:86vw!important;padding:6px 14px!important;border-radius:999px!important;" +
-          "background:rgba(60,60,67,.9)!important;color:#fff!important;font:600 12.5px/1.35 -apple-system,system-ui,sans-serif!important;" +
-          "text-align:center!important;pointer-events:none!important;display:none";
+        // each rule !important (a page's own CSS never hides it), but `display`, set here
+        note.style.cssText = ("position:fixed;left:50%;bottom:12px;transform:translateX(-50%);z-index:2147483647;max-width:86vw;" +
+          "padding:6px 14px;border-radius:999px;background:rgba(60,60,67,.9);color:#fff;" +
+          "font:600 12.5px/1.35 -apple-system,system-ui,sans-serif;text-align:center;pointer-events:none;").replace(/;/g, "!important;") +
+          "display:none";
         doc.body.appendChild(note);
       }
       clearTimeout(noteTimer);
@@ -701,10 +697,6 @@
     var METHODS = ["getItem", "setItem", "removeItem", "clear", "key"];
     // A Storage as pages use it: its methods, `length`, and each key as a property (localStorage.theme = "dark").
     function storage(api, names, has) {
-      if (typeof Proxy !== "function") {
-        Object.defineProperty(api, "length", { get: function () { return names().length; } });
-        return api;
-      }
       return new Proxy(Object.create(null), {
         get: (t, p) => {
           if (typeof p === "symbol") return undefined;
@@ -785,7 +777,7 @@
         start();
         if (typeof cb !== "function") return;
         listeners.push(cb);
-        if (loaded) setTimeout(() => { try { cb({ keys: Object.keys(current()), mine: false, first: true }); } catch (e) { throw e; } });
+        if (loaded) setTimeout(() => cb({ keys: Object.keys(current()), mine: false, first: true }));
       },
       get ready() { start(); return ready; },
       get state() { return mode; },
