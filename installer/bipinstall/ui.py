@@ -22,30 +22,42 @@ RED = _rgb(229, 72, 77, 167)
 BOLD = "\033[1m" if _COLOR else ""
 RESET = "\033[0m" if _COLOR else ""
 
-# A Bip, as the apps draw it: the body's grid in scripts/pixel/pixel.json (BODIES.standard, 6 × 6), one cell = two
-# terminal columns, the eyes on row 2, columns 1 and 4, in the « Quotidien » colour (COLORS.peche.body, #F4B5A3) and
-# INK (#16181D). Without colour the eyes are holes.
-_BODY = ('.####.', '######', '######', '######', '######', '.####.')
-_EYES = (2, (1, 4))
-_PECHE = _rgb(244, 181, 163, 217)
-_INK = _rgb(22, 24, 29, 234)
+# A Bip, as the apps draw it since 1.1: the Goutte, in the « Quotidien » palette (Corail Solaire: light, mid, rich) with
+# its eyes and smile in the ink, sampled on 16 × 16 square pixels by scripts/goutte/terminal.py from the pack's drop
+# (goutte-design-tokens.json). Two pixel rows per line (« ▀ » in the top one's colour on the bottom one's). Without
+# colour the shape alone, the face as holes.
+_GOUTTE = ('......mmmm......', '....mllmmmmmm...', '...lllllmmmmmm..', '..mllllllmmmmmm.', '.mmllllllmmmmmm.',
+           '.mmllllllmmmmmm.', '.mmlkklllmkkmmmr', 'mmmmkklmmmkkmmmr', 'mmmmmmmmmmmmmmrr', 'mmmmmmmmmmmmmmr.',
+           '.mmmmkkmmkkmmrr.', '.mmmmmmkkmmmrrr.', '.mmmmmmmmmmrrr..', '..rrmmmmrrrrrr..', '...rrrrrrrrrr...',
+           '......rrrr......')
+_TONES = {"l": (255, 204, 184, 223), "m": (244, 143, 118, 210), "r": (222, 98, 70, 167), "k": (22, 20, 23, 233)}
+
+
+def _cell(top: str, bottom: str) -> str:
+    """One terminal cell: two pixels, the top one over the bottom one."""
+    if not _COLOR:
+        up, down = top in "lmr", bottom in "lmr"
+        return "█" if up and down else "▀" if up else "▄" if down else " "
+    if top == "." and bottom == ".":
+        return " "
+    fg = lambda tone: f"\033[38;2;{tone[0]};{tone[1]};{tone[2]}m" if _TRUE else f"\033[38;5;{tone[3]}m"
+    bg = lambda tone: f"\033[48;2;{tone[0]};{tone[1]};{tone[2]}m" if _TRUE else f"\033[48;5;{tone[3]}m"
+    if bottom == ".":
+        return f"{fg(_TONES[top])}▀{RESET}"
+    if top == ".":
+        return f"{fg(_TONES[bottom])}▄{RESET}"
+    return f"{fg(_TONES[top])}{bg(_TONES[bottom])}▀{RESET}"
 
 
 def bip(mood: str = "hello", says: str = "") -> str:
-    """The Bip, saying `says` (the mood is kept for the callers: the apps' still Bip has one face)."""
+    """The Bip, saying `says` beside its eyes (the mood is kept for the callers: the apps' still Goutte has one face)."""
     del mood
     bubble = f"  {BOLD}{says}{RESET}" if says else ""
     lines = []
-    for row, cells in enumerate(_BODY):
-        line = ""
-        for col, cell in enumerate(cells):
-            if cell != "#":
-                line += "  "
-            elif row == _EYES[0] and col in _EYES[1]:
-                line += f"{_INK}██{RESET}" if _COLOR else "  "
-            else:
-                line += f"{_PECHE}██{RESET}"
-        lines.append(" " + line + (bubble if row == _EYES[0] else ""))
+    for row in range(0, len(_GOUTTE), 2):
+        top, bottom = _GOUTTE[row], _GOUTTE[row + 1] if row + 1 < len(_GOUTTE) else "." * len(_GOUTTE[row])
+        line = "".join(_cell(a, b) for a, b in zip(top, bottom))
+        lines.append(" " + line + (bubble if row == 6 else ""))
     return "\n".join(lines)
 
 
