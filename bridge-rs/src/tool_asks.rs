@@ -557,7 +557,7 @@ fn guarded_item(item: &Item) -> bool {
 fn blocked_flags(config: &Config, agent: &AgentConfig) -> (bool, bool) {
     let faces = crate::tool_access::faces_others(config, &agent.name);
     let outside = crate::agent_shared_memory::kept_from_cards(config, agent)
-        || crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some();
+        || crate::agent_shared_memory::isolated_now(config, agent);
     (faces, outside)
 }
 
@@ -1617,6 +1617,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_in(&dir, true);
         config.hermes.home = dir.path().join("hub").to_string_lossy().into_owned(); // (never the machine's ~/.hermes)
+        // the hub on the person's own model (a model nobody can tell is isolated: « Isoler », Alex 30/11)
+        std::fs::create_dir_all(dir.path().join("hub")).unwrap();
+        std::fs::write(dir.path().join("hub/config.yaml"), "model:\n  provider: ollama\n  default: qwen3\n").unwrap();
         let vie = agent(&config, "vie");
         crate::notebook::set_enabled(&config, "vie", false).unwrap();
         let ids = |c: &Config| askable(c, &vie).into_iter().map(|i| i.id).collect::<Vec<String>>();
@@ -1643,6 +1646,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_in(&dir, true);
         config.hermes.home = dir.path().join("hub").to_string_lossy().into_owned(); // (never the machine's ~/.hermes)
+        // the hub on the person's own model (a model nobody can tell is isolated: « Isoler », Alex 30/11)
+        std::fs::create_dir_all(dir.path().join("hub")).unwrap();
+        std::fs::write(dir.path().join("hub/config.yaml"), "model:\n  provider: ollama\n  default: qwen3\n").unwrap();
         for name in ["vie", "paul", "maison"] {
             crate::notebook::set_enabled(&config, name, false).unwrap();
         }

@@ -16,6 +16,9 @@ use serde_json::{json, Value};
 fn with_agent(dir: &std::path::Path) -> (Config, std::path::PathBuf) {
     let mut dict = config_dict(dir, &Urls::default());
     dict["hermes"] = json!({"bin": "/opt/hermes", "home": dir.join(".hermes").to_string_lossy(), "hub_url": "http://127.0.0.1:8642"});
+    // the hub on the person's own model: a model nobody can tell is isolated (« Isoler », Alex 30/11)
+    std::fs::create_dir_all(dir.join(".hermes")).unwrap();
+    std::fs::write(dir.join(".hermes/config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
     dict["agents"]["coach"] =
         json!({"display_name": "Coach", "hermes_url": "http://127.0.0.1:8642/p/coach", "hermes_key": "k"});
     (parse_config(&dict, None).unwrap(), dir.join(".hermes/profiles/coach"))

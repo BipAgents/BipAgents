@@ -1105,6 +1105,11 @@ impl Scans {
             };
             let todo: Vec<String> = uids.into_iter().filter(|u| !done.contains(u)).collect();
             for batch in todo.chunks(self.batch.max(1)) {
+                // the agent isolated (« Isoler »), or out of this mailbox, while the step runs: it stops before the next
+                // batch, nothing more read for it (review perso of fix-perso-isoler)
+                if !crate::triggers::reads_mailbox(config, &agent.name, &account_id) {
+                    return Err(scan_error("this mailbox was removed or taken from this agent"));
+                }
                 if crate::credit::now_at(self.credit_file.as_deref()).paused() {
                     // the month's AI credit used: paused after the batch done, resumed when the credit is back
                     job.insert("state".into(), json!("paused"));

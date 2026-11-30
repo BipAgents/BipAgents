@@ -350,6 +350,13 @@ pub fn offer(config: &Config, account: &str, event: &Event) -> usize {
         if !t.enabled || t.kind != MAIL {
             continue;
         }
+        // its agent may still read this mailbox (review perso D1): isolated, shared, or left out of a « limité » list,
+        // it gets nothing of it, not even the headers
+        if !triggers::reads_mailbox(config, &t.agent, account) {
+            tracing::info!(target: "bipbridge::triggers", agent = %t.agent, trigger = %t.id,
+                "e-mail not offered: the agent no longer reads this mailbox");
+            continue;
+        }
         if triggers::replies_watch(&t) {
             // a replies-due watch: its headers kept by plans/sources.rs (no turn, no queue)
             if crate::plans::sources::seen_mail(config, &t, event) {

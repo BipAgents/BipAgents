@@ -1275,25 +1275,50 @@ pub fn at_start(config: &Config) -> anyhow::Result<bool> {
 
 // -- for the gates of the other modules -------------------------------------------------------------------------------
 
+/// The rules as the gates read them (review R4): `load`, plus every agent on an outside or unknown model the person
+/// never took out of isolation for (agent_shared_memory::outside_restricted, read from where its model runs at each
+/// call: a model changed by SSH counts at once, before the guard writes it in `isolated`). A household receiver is
+/// left as it is (it is out of the circle already; `isolated` would close its household's way in).
+pub fn gated(config: &Config) -> Rules {
+    let mut rules = load(config);
+    if rules.closed {
+        return rules;
+    }
+    let receivers = if RECEIVERS_FACE_OTHERS {
+        household_receivers(&World::of(config, false), &rules)
+    } else {
+        Default::default()
+    };
+    for agent in config.agents.values() {
+        if !rules.is_isolated(&agent.name)
+            && !receivers.contains(&agent.name)
+            && crate::agent_shared_memory::outside_restricted(config, agent).is_some()
+        {
+            rules.isolated.push(agent.name.clone());
+        }
+    }
+    rules
+}
+
 /// Whether `from` may write to `to` on this place (the one gate: `may_write`).
 pub fn allows(config: &Config, from: &str, to: &str) -> bool {
-    may_write(&World::of(config, false), &load(config), from, to)
+    may_write(&World::of(config, false), &gated(config), from, to)
 }
 
 /// Every link the rules allow on this place (`effective_links`).
 pub fn links_of(config: &Config) -> Vec<(String, String)> {
-    effective_links(&World::of(config, false), &load(config))
+    effective_links(&World::of(config, false), &gated(config))
 }
 
 /// Every (reader, source) the rules allow on this place (`effective_reads`).
 pub fn reads_of(config: &Config) -> Vec<(String, String)> {
-    effective_reads(&World::of(config, true), &load(config))
+    effective_reads(&World::of(config, true), &gated(config))
 }
 
 /// The agents of this place `agent` may write to.
 pub fn local_targets(config: &Config, agent: &str) -> Vec<String> {
     let world = World::of(config, false);
-    let rules = load(config);
+    let rules = gated(config);
     world.agents.iter().filter(|b| may_write(&world, &rules, agent, &b.id)).map(|b| b.id.clone()).collect()
 }
 

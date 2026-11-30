@@ -141,10 +141,10 @@ pub fn allow(config: &Config, names: &[String]) -> std::io::Result<()> {
                 "never an agent other people talk to",
             ));
         }
-        if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
+        if crate::agent_shared_memory::isolated_now(config, agent) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                crate::agent_shared_memory::outside_refusal_message(config, &agent.name),
+                crate::agent_shared_memory::isolated_refusal_message(config, &agent.name),
             ));
         }
         if !verified.contains(&agent.name) {
@@ -1089,8 +1089,8 @@ async fn set_agents(State(state): State<AppState>, Json(body): Json<Agents>) -> 
                 if crate::tool_access::faces_others(&config, &agent.name) {
                     return Err(HttpError::new(400, "never an agent other people talk to"));
                 }
-                if crate::agent_shared_memory::private_tool_outside_blocked(&config, agent).is_some() {
-                    return Err(crate::agent_shared_memory::outside_refusal_http(&config, &agent.name));
+                if crate::agent_shared_memory::isolated_now(&config, agent) {
+                    return Err(crate::agent_shared_memory::isolated_refusal_http(&config, &agent.name));
                 }
                 if !names.contains(&agent.name) {
                     names.push(agent.name.clone());

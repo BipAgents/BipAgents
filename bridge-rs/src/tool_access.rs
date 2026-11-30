@@ -19,9 +19,9 @@
 //!
 //! **« Pour tous » never reaches** an agent other people talk to (the family's agent, which has only the socle, a
 //! project agent, an agent shared with a relative or one another household writes to: vault::others_facing_agents),
-//! an agent on an outside model or one the bridge cannot tell (agent_shared_memory::outside_now: « in doubt, it
-//! protects »), nor an agent set up by hand ([`takes_all`]). Health is never a tool for all: it stays agent by agent
-//! (health.rs).
+//! an isolated agent (« Isoler », agent_shared_memory::isolated_now: by the person, or by default for a model outside
+//! or one the bridge cannot tell; an isolated agent is taken out of the « limité » lists too), nor an agent set up by
+//! hand ([`takes_all`]). Health is never a tool for all: it stays agent by agent (health.rs).
 //!
 //! **The migration** (once, `migrated`): a tool whose agents were exactly those that take « pour tous » becomes « pour
 //! tous »; any other is « limité » to the very agents it had (« ce qu'une personne a limité ou coupé reste limité »).
@@ -245,13 +245,14 @@ pub fn never_why(config: &Config, agent: &AgentConfig) -> Option<&'static str> {
     if crate::vault::others_facing(config, &agent.name) {
         return Some("others_facing");
     }
+    // « Isoler » (Alex 30/11): by the person, or by default for an outside model; nothing then, even « limité »
+    if crate::agent_shared_memory::isolated_now(config, agent) {
+        return Some("isolated");
+    }
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty())
         || !crate::agent_shared_memory::runs_profile(config, &agent.name)
     {
         return Some("by_hand");
-    }
-    if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
-        return Some("outside_model");
     }
     None
 }
@@ -464,27 +465,50 @@ fn all_for(config: &Config, tool: &Tool, every: &[String]) -> Vec<String> {
 /// to every agent that takes it (and taken from the others). What changed.
 pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
     let _one = SYNC.lock().await;
+    // `agent-rules.json` unreadable: every agent reads as isolated (rules.rs `closed`), the gates refuse at each call;
+    // the lists stay as they are, so a « limité » list is not emptied for good by a file being written
+    if crate::rules::load(config).closed {
+        tracing::warn!("access: agent-rules.json unreadable, the tools' lists left as they are");
+        return Vec::new();
+    }
     let stored = load(config);
     let every = for_all(config);
     let (tools, complete) = connected_checked(config);
+    // the tools an agent had alone before isolation took them (agent_shared_memory `tools_back`, Alex 30/11: « oui il
+    // les retrouve »): back in their « limité » lists now that it left isolation
+    let back = crate::agent_shared_memory::tools_back(config);
+    let back_for = |key: &str| -> Vec<String> {
+        back.iter().filter(|(_, keys)| keys.iter().any(|k| k == key)).map(|(a, _)| a.clone()).collect()
+    };
     let mut limited = stored.limited.clone();
     let mut seen = stored.seen.clone();
     let mut done = Vec::new();
     for tool in &tools {
         let wanted = all_for(config, tool, &every);
         // its list, but never an agent other people talk to (the family's, which has only the socle, a project's, a
-        // shared one), here or another household's, nor an agent restricted by an outside/unknown model (R2)
+        // shared one), here or another household's, nor an isolated agent (« Isoler », by default on an outside model)
         let restricted = |a: &str| {
             config
                 .agent(Some(a))
-                .is_some_and(|agent| crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some())
+                .is_some_and(|agent| crate::agent_shared_memory::isolated_now(config, agent))
         };
-        let theirs: Vec<String> = tool
+        let mut theirs: Vec<String> = tool
             .agents
             .iter()
             .filter(|a| !faces_others(config, a) && !restricted(a))
             .cloned()
             .collect();
+        if limited.contains(&tool.key) {
+            // an agent of the person's own taken out because it is isolated: noted, given back when it leaves isolation
+            for a in tool.agents.iter().filter(|a| !faces_others(config, a) && restricted(a)) {
+                crate::agent_shared_memory::note_taken(config, a, &tool.key);
+            }
+            for a in back_for(&tool.key) {
+                if !theirs.contains(&a) && !faces_others(config, &a) && !restricted(&a) {
+                    theirs.push(a);
+                }
+            }
+        }
         if !stored.migrated && !seen.contains(&tool.key) && theirs != wanted {
             // 1.1's list, not every agent that takes it: the person's choice, kept (« limité »)
             limited.insert(tool.key.clone());
@@ -505,6 +529,26 @@ pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
     // agents on every sync so revoked payment access disappears from disk and from the agent's profile immediately (F2).
     if crate::link_wallet::sync(config, run).await {
         done.push(crate::link_wallet::SERVICE.to_string());
+    }
+    let link_back = back_for(crate::agent_shared_memory::LINK_TOOL);
+    if !link_back.is_empty() && crate::link_wallet::available(config) {
+        let mut agents = crate::link_wallet::agents(config);
+        let before = agents.len();
+        for a in link_back {
+            if !agents.contains(&a) {
+                agents.push(a);
+            }
+        }
+        if agents.len() != before {
+            match crate::link_wallet::set_agents(config, &agents, run).await {
+                Ok(_) => done.push(crate::link_wallet::SERVICE.to_string()),
+                Err(exc) => tracing::warn!(error = %exc.message, "access: Link not given back (again at the next look)"),
+            }
+        }
+    }
+    if !back.is_empty() && complete {
+        let given: Vec<String> = back.keys().cloned().collect();
+        crate::agent_shared_memory::tools_given_back(config, &given);
     }
     // Keep `limited` entries even if a tool's agent list became empty (e.g. a phone tool cut to `[]`) or a store
     // was temporarily absent, so a limited tool never silently widens to « pour tous ».
@@ -601,9 +645,9 @@ async fn put_access(State(state): State<AppState>, UrlPath(key): UrlPath<String>
             if let Some(a) = agents.iter().find(|a| {
                 config
                     .agent(Some(a))
-                    .is_some_and(|agent| crate::agent_shared_memory::private_tool_outside_blocked(&config, agent).is_some())
+                    .is_some_and(|agent| crate::agent_shared_memory::isolated_now(&config, agent))
             }) {
-                return Err(crate::agent_shared_memory::outside_refusal_http(&config, a));
+                return Err(crate::agent_shared_memory::isolated_refusal_http(&config, a));
             }
             let _one = SYNC.lock().await;
             // Apply to the connector (including phone tools currently at `[]`) BEFORE persisting `limited` so a 400
@@ -782,7 +826,7 @@ mod tests {
             .iter()
             .map(|n| (n["id"].as_str().unwrap().to_string(), n["why"].as_str().unwrap().to_string()))
             .collect();
-        for (id, why) in [("famille", "family"), ("projet", "project"), ("cuisine", "others_facing"), ("gpt", "outside_model")] {
+        for (id, why) in [("famille", "family"), ("projet", "project"), ("cuisine", "others_facing"), ("gpt", "isolated")] {
             assert!(never.contains(&(id.to_string(), why.to_string())), "{id}: {never:?}");
         }
         // 1.1's contacts were every one of them: « pour tous »; the calendar only Vie's: kept « limité »
@@ -831,6 +875,77 @@ mod tests {
         sync(&config, &run).await;
         assert_eq!(agents_of(&config, "reminders"), ["vie"], "never « pour tous » first");
         assert!(load(&config).limited.contains("reminders") && load(&config).seen.contains("reminders"));
+    }
+
+    /// Alex 30/11 (« oui il les retrouve »): an agent given a tool alone (a « limité » list) loses it while isolated and
+    /// gets it back when taken out, whether the person isolated it or a model changed it.
+    #[tokio::test]
+    async fn isoler_takes_a_limited_tool_and_taking_out_gives_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_in(dir.path());
+        agent(&mut config, "maison");
+        let (run, _) = recorder();
+        change(&config, |s| {
+            s.limited.insert("reminders".into());
+        })
+        .unwrap();
+        crate::reminders::set_agents_locked(&config, &["vie".into(), "budget".into()]).unwrap();
+        sync(&config, &run).await;
+        assert_eq!(agents_of(&config, "reminders"), ["budget", "vie"]);
+        let vie = config.agent(Some("vie")).unwrap().clone();
+        // isolated by the person: out of the list
+        crate::agent_shared_memory::apply_isolation(&config, &vie, true, 1.0).unwrap();
+        sync(&config, &run).await;
+        assert_eq!(agents_of(&config, "reminders"), ["budget"], "isolated, it keeps a tool given to it alone");
+        // taken out: back in the list, and only there (« pour tous » or other lists untouched)
+        crate::agent_shared_memory::apply_isolation(&config, &vie, false, 2.0).unwrap();
+        sync(&config, &run).await;
+        let mut back = agents_of(&config, "reminders");
+        back.sort();
+        assert_eq!(back, ["budget", "vie"], "taken out of isolation, it doesn't get its tool back");
+        assert!(crate::agent_shared_memory::read(&config).tools_back.is_empty(), "given back once");
+        // its model goes outside by SSH: the sync takes it out before the guard ever sees it, the person's yes gives
+        // it back (« Oui »)
+        let profile = PathBuf::from(&config.hermes.home).join("profiles/vie");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(profile.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
+        sync(&config, &run).await;
+        assert_eq!(agents_of(&config, "reminders"), ["budget"]);
+        crate::agent_shared_memory::guard_full_at(&config, &vie, 3.0);
+        sync(&config, &run).await;
+        assert_eq!(agents_of(&config, "reminders"), ["budget"]);
+        crate::agent_shared_memory::apply_isolation(&config, &vie, false, 4.0).unwrap();
+        sync(&config, &run).await;
+        let mut back = agents_of(&config, "reminders");
+        back.sort();
+        assert_eq!(back, ["budget", "vie"], "the yes gives back what it had");
+    }
+
+    /// The yes never gives what was not given before (Alex 30/11): an agent on an outside model from its start, never
+    /// in a « limité » list, taken out of isolation, is in no list it was not in.
+    #[tokio::test]
+    async fn the_yes_gives_back_nothing_that_was_not_given_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_in(dir.path());
+        agent(&mut config, "gpt");
+        let gpt_profile = PathBuf::from(&config.hermes.home).join("profiles/gpt");
+        std::fs::create_dir_all(&gpt_profile).unwrap();
+        std::fs::write(gpt_profile.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
+        let (run, _) = recorder();
+        change(&config, |s| {
+            s.limited.insert("reminders".into());
+        })
+        .unwrap();
+        crate::reminders::set_agents_locked(&config, &["vie".into()]).unwrap();
+        let gpt = config.agent(Some("gpt")).unwrap().clone();
+        crate::agent_shared_memory::guard_full_at(&config, &gpt, 1.0);
+        sync(&config, &run).await;
+        crate::agent_shared_memory::apply_isolation(&config, &gpt, false, 2.0).unwrap();
+        sync(&config, &run).await;
+        assert_eq!(agents_of(&config, "reminders"), ["vie"], "the yes gave a tool that was never given");
+        assert!(crate::agent_shared_memory::read(&config).tools_back.is_empty());
+        // a tool « pour tous » it takes now, as any agent out of isolation
+        assert!(for_all(&config).contains(&"gpt".to_string()));
     }
 
     /// Obligatory (1.2, coordinator 29/11): the family's agent has only the socle (Alex 28/11). A member's calendar,

@@ -19,8 +19,10 @@ use serde_json::{json, Value};
 
 
 /// The view's `outside` without Wellness (the shared fake's other agent, on no model the bridge can tell): Coach's line.
+/// What `GET /v1/outlook` says of the agents off for their model: nothing since « Isoler » (Alex 30/11: no « Rallumer
+/// Outlook ? » any more, the `outside` listing is gone); an isolated agent is only left out of `agents`.
 fn coach_outside(shown: &Value) -> Value {
-    let mut outside = shown["outside"].clone();
+    let mut outside = shown.get("outside").cloned().unwrap_or_else(|| json!({}));
     if let Some(o) = outside.as_object_mut() {
         o.remove("wellness");
     }
@@ -377,21 +379,21 @@ async fn choice_b_an_agent_on_openai_codex_has_no_outlook_until_the_person_turns
     let (_, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
     assert!(!found.contains("Léa Martin") && !found.contains("read now from Outlook"), "Outlook still read: {found}");
     let shown = app.get("/v1/outlook", &h).await.json();
-    assert_eq!((&shown["agents"], &coach_outside(&shown)), (&json!([]), &json!({"coach": "OpenAI"})), "{shown}");
+    assert_eq!((&shown["agents"], &coach_outside(&shown)), (&json!([]), &json!({})), "{shown}");
     // what they use changed from the app (Coach shown off, left out): Coach stays chosen, still off
     let mail_only = json!({"agents": [], "parts": {"mail": true, "calendar": false, "contacts": true}});
     let shown = app.send_json("PUT", "/v1/outlook/agents", &h, &mail_only).await.json();
     keep_key();
-    assert_eq!(coach_outside(&shown), json!({"coach": "OpenAI"}), "{shown}");
+    assert_eq!(coach_outside(&shown), json!({}), "{shown}");
     let (_, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
     assert!(!found.contains("Léa Martin"), "{found}");
-    // 1.2: legacy PUT /v1/outlook/agents cannot reopen Outlook while « Outils privés » is OFF
+    // 1.2: legacy PUT /v1/outlook/agents cannot reopen Outlook while Coach is isolated
     let again = json!({"agents": ["coach"], "parts": {"mail": true, "calendar": false, "contacts": true}});
     assert_eq!(app.send_json("PUT", "/v1/outlook/agents", &h, &again).await.status, 409);
     let (_, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
     assert!(!found.contains("Léa Martin"), "{found}");
-    // Unified « Outils privés » ON unlocks Outlook for OpenAI
-    assert_eq!(app.send_json("PUT", "/v1/agents/coach/private-tools", &h, &json!({"on": true})).await.status, 200);
+    // « Oui »: Coach taken out of isolation unlocks Outlook for OpenAI
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "coach", "on": false})).await.status, 200);
     keep_key();
     let shown = app.get("/v1/outlook", &h).await.json();
     assert_eq!((&shown["agents"], &coach_outside(&shown)), (&json!(["coach"]), &json!({})), "{shown}");
@@ -401,13 +403,13 @@ async fn choice_b_an_agent_on_openai_codex_has_no_outlook_until_the_person_turns
     std::fs::write(profile.join("config.yaml"), "model:\n  provider: anthropic\n  default: claude-sonnet-5-5\n").unwrap();
     let (_, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
     assert!(!found.contains("Léa Martin"), "{found}");
-    assert_eq!(coach_outside(&app.get("/v1/outlook", &h).await.json()), json!({"coach": "Anthropic"}));
+    assert_eq!(coach_outside(&app.get("/v1/outlook", &h).await.json()), json!({}));
 }
 
-/// Review C5 of outlook-plus (updated for 1.2 unified « Outils privés »), two accounts: Coach on OpenAI has
+/// Review C5 of outlook-plus (updated for « Isoler », Alex 30/11), two accounts: Coach on OpenAI has
 /// nothing of either (no Outlook tool, listed under `outside`, in neither account's `agents`, and legacy
-/// PUT /v1/outlook/agents is refused with 409); once « Outils privés » is switched ON for OpenAI, Coach can be
-/// added to both accounts; switching « Outils privés » OFF re-engages the restriction across accounts.
+/// PUT /v1/outlook/agents is refused with 409); once the person takes it out of isolation for OpenAI, Coach can be
+/// added to both accounts; isolating it again re-engages the restriction across accounts.
 #[tokio::test]
 async fn review_c5_two_accounts_an_agent_on_an_outside_model_and_rallumer_outlook() {
     let (url, graph) = fake_graph().await;
@@ -430,20 +432,20 @@ async fn review_c5_two_accounts_an_agent_on_an_outside_model_and_rallumer_outloo
     let (status, shown) = connect_with(&app, &h, "second", json!({"agents": []})).await;
     keep_key();
     assert_eq!((status, shown["accounts"].as_array().map(Vec::len)), (200, Some(2)), "{shown}");
-    assert_eq!(coach_outside(&shown), json!({"coach": "OpenAI"}), "{shown}");
+    assert_eq!(coach_outside(&shown), json!({}), "{shown}");
     for account in shown["accounts"].as_array().unwrap() {
         assert_eq!(account["agents"], json!([]), "Coach shown using an account: {shown}");
     }
     assert!(tools_named(&app, "calendar_").await.is_empty() && tools_named(&app, "contacts_").await.is_empty());
     let (_, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
     assert!(!found.contains("Léa Martin"), "an account read on OpenAI: {found}");
-    // Legacy PUT /v1/outlook/agents is refused while « Outils privés » is OFF
+    // Legacy PUT /v1/outlook/agents is refused while Coach is isolated
     assert_eq!(
         app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"account": 1, "agents": ["coach"]})).await.status,
         409
     );
-    // Turning « Outils privés » ON allows adding Coach to both accounts
-    assert_eq!(app.send_json("PUT", "/v1/agents/coach/private-tools", &h, &json!({"on": true})).await.status, 200);
+    // Taking Coach out of isolation allows adding Coach to both accounts
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "coach", "on": false})).await.status, 200);
     let shown = app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"account": 1, "agents": ["coach"]})).await.json();
     keep_key();
     assert_eq!(coach_outside(&shown), json!({}), "{shown}");
@@ -457,12 +459,12 @@ async fn review_c5_two_accounts_an_agent_on_an_outside_model_and_rallumer_outloo
     keep_key();
     let shown = app.get("/v1/outlook", &h).await.json();
     assert_eq!((&shown["agents"], &coach_outside(&shown)), (&json!(["coach"]), &json!({})), "{shown}");
-    // switching « Outils privés » OFF puts Coach back under `outside`
-    assert_eq!(app.send_json("PUT", "/v1/agents/coach/private-tools", &h, &json!({"on": false})).await.status, 200);
+    // isolating Coach again leaves it out
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "coach", "on": true})).await.status, 200);
     keep_key();
     assert_eq!(app.send_json("DELETE", "/v1/outlook?account=1", &h, &json!({})).await.status, 200);
     keep_key();
-    assert_eq!(coach_outside(&app.get("/v1/outlook", &h).await.json()), json!({"coach": "OpenAI"}));
+    assert_eq!(coach_outside(&app.get("/v1/outlook", &h).await.json()), json!({}));
 }
 
 /// Only the rights of what the person switched on (as OneDrive asks its write right only once an agent writes): the

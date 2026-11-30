@@ -95,7 +95,7 @@ precise question, and for whom in the family. Then answer here with what it said
 pub fn offered(config: &Config, agent: &str) -> bool {
     crate::agent_files::offered(config, agent) || {
         let world = crate::rules::World::of(config, false);
-        crate::rules::writes_to_households(&world, &crate::rules::load(config), agent)
+        crate::rules::writes_to_households(&world, &crate::rules::gated(config), agent)
     }
 }
 

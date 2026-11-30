@@ -423,7 +423,9 @@ def test_an_agent_set_up_by_hand_gets_its_personality_and_thinking_changed(bridg
                                "model": None, "by_hand": True, "toolsets": [], "isolated": True, "protected": True,
                                "services": [], "guide": {"on": False},   # 1.2: « notify » always on, no key
                                "answer_style": {"style": "short", "custom": "", "custom_max": 300},
-                               "proactive": {"level": "smart", "smart_ok": False}}   # 1.2: always « Intelligente »
+                               "proactive": {"level": "smart", "smart_ok": False},   # 1.2: always « Intelligente »
+                               # « Isoler » for an agent set up by hand too (Alex 30/11); its model the person's own
+                               "isolation": {"on": False, "outside": None}}
     assert not fakes.hermes.seen("/p/vie/v1/toolsets")   # its gateway isn't asked for its tools
     assert bridge.put("/v1/agents/vie/language", headers=AUTH, json={"lang": "fr"}).json() == {"id": "vie", "language": "fr"}
     bridge.patch("/v1/agents/vie/settings", headers=AUTH, json={"soul": "Tu es Vie, brève."})

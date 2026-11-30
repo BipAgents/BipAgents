@@ -971,11 +971,11 @@ fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> 
                 &format!("{name:?} is shared with others: it can't read a person's drive"),
             ));
         }
-        if crate::agent_shared_memory::private_tool_outside_blocked(config, found).is_some() {
+        if crate::agent_shared_memory::isolated_now(config, found) {
             return Err(coded(
                 409,
-                "outside_model",
-                &crate::agent_shared_memory::outside_refusal_message(config, &found.name),
+                "isolated",
+                &crate::agent_shared_memory::isolated_refusal_message(config, &found.name),
             ));
         }
         if !out.contains(name) {
