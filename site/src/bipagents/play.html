@@ -1,5 +1,6 @@
 <!doctype html>
-<!-- The Bips to play with: the same engine and the same numbers as the apps (assets/bips.js, scripts/pixel/pixel.json). -->
+<!-- The Bips to play with: the Goutte, the same renderer and the same numbers as the apps (assets/bips.js, assets/goutte.js
+     from internal/design/goutte/). -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -91,11 +92,13 @@ function draw() {
   }
 }
 const moods = document.getElementById("moods");
+// « Happy » plays the apps' « Content » (its hop and heart); the others are the states of the same names.
+const MOOD = { happy: "content" };
 const buttons = ["idle", "think", "talk", "listen", "work", "happy", "sleep", "error"].map(m => {
   const btn = document.createElement("button");
-  btn.type = "button"; btn.textContent = L[m]; btn.setAttribute("aria-pressed", String(m === mood));
+  btn.type = "button"; btn.textContent = L[m]; btn.setAttribute("aria-pressed", String((MOOD[m] || m) === mood));
   btn.addEventListener("click", () => {
-    mood = m;
+    mood = MOOD[m] || m;
     buttons.forEach(x => x.setAttribute("aria-pressed", String(x === btn)));
     for (const b of bips) b.bip.mood = m;
   });

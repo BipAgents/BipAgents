@@ -355,27 +355,27 @@ h1 { font-size: clamp(38px, 4.7vw, 70px); line-height: 1; letter-spacing: -.04em
   .salon-stage *, .salon-stage *::after { animation: none !important; }
   .salon-tag, .salon-bip, .salon-coins, .salon-coin { transition: none; }
 }
-/* salon-sprites:begin (written by scripts/salon-sprites/make.mjs) */
-.b-dinners { left: 13.047%; top: 32.639%; width: 13.281%; height: 27.083%; --hop: -9.092%; }
-.b-dinners .bip-body { transform-origin: 50% 89.744%; }
-.b-dinners .bip-b { left: 37.647%; top: 38.974%; width: 42.941%; height: 17.949%; }
-.b-dinners + .salon-shade { left: 19.688%; top: 57.466%; width: 12.384%; height: 5.504%; }
-.salon-tag:nth-child(1) { left: 19.688%; top: 34.06%; --c: #ff6a48; }
-.b-budget { left: 37.5%; top: 58.75%; width: 11.875%; height: 24.444%; --hop: -8.969%; }
-.b-budget .bip-body { transform-origin: 50% 89.205%; }
-.b-budget .bip-b { left: 38.158%; top: 39.773%; width: 42.763%; height: 17.614%; }
-.b-budget + .salon-shade { left: 43.438%; top: 81.02%; width: 11.027%; height: 4.901%; }
-.salon-tag:nth-child(2) { left: 43.438%; top: 60.179%; --c: #ffc01c; }
-.b-wellness { left: 43.516%; top: 39.861%; width: 10.469%; height: 19.722%; --hop: -4.105%; }
-.b-wellness .bip-body { transform-origin: 52.985% 88.028%; }
-.b-wellness .bip-b { left: 44.03%; top: 38.028%; width: 36.567%; height: 18.31%; }
-.b-wellness + .salon-shade { left: 49.063%; top: 57.587%; width: 8.652%; height: 3.845%; }
-.salon-tag:nth-child(3) { left: 49.063%; top: 41.234%; --c: #1fcb7c; }
-.b-trips { left: 74.063%; top: 54.861%; width: 16.25%; height: 31.806%; --hop: -7.848%; }
-.b-trips .bip-body { transform-origin: 50% 91.266%; }
-.b-trips .bip-b { left: 25%; top: 46.725%; width: 36.058%; height: 15.284%; }
-.b-trips + .salon-shade { left: 82.188%; top: 84.417%; width: 12.554%; height: 5.579%; }
-.salon-tag:nth-child(4) { left: 82.188%; top: 55.698%; --c: #4677ff; }
+/* salon-sprites:begin (the Bips' lines written by scripts/salon-sprites/make.mjs) */
+.b-dinners { left: 11.075%; top: 28.811%; width: 17.224%; height: 30.621%; --hop: -8.028%; }
+.b-dinners .bip-body { transform-origin: 50% 91.875%; }
+.b-dinners .bip-b { left: 25%; top: 40%; width: 50%; height: 17.5%; }
+.b-dinners + .salon-shade { left: 19.688%; top: 56.944%; width: 10.679%; height: 4.746%; }
+.salon-tag:nth-child(1) { left: 19.688%; top: 32.639%; --c: #DE6246; }
+.b-budget { left: 35.662%; top: 55.155%; width: 15.551%; height: 27.647%; --hop: -7.938%; }
+.b-budget .bip-body { transform-origin: 50% 91.875%; }
+.b-budget .bip-b { left: 25%; top: 40%; width: 50%; height: 17.5%; }
+.b-budget + .salon-shade { left: 43.438%; top: 80.556%; width: 9.642%; height: 4.285%; }
+.salon-tag:nth-child(2) { left: 43.438%; top: 58.611%; --c: #DBA82A; }
+.b-wellness { left: 42.911%; top: 37.127%; width: 12.303%; height: 21.872%; --hop: -3.683%; }
+.b-wellness .bip-body { transform-origin: 50% 91.875%; }
+.b-wellness .bip-b { left: 25%; top: 40%; width: 50%; height: 17.5%; }
+.b-wellness + .salon-shade { left: 49.063%; top: 57.222%; width: 7.628%; height: 3.39%; }
+.salon-tag:nth-child(3) { left: 49.063%; top: 39.861%; --c: #38B372; }
+.b-trips { left: 73.083%; top: 54.148%; width: 18.209%; height: 32.371%; --hop: -7.723%; }
+.b-trips .bip-body { transform-origin: 50% 91.875%; }
+.b-trips .bip-b { left: 25%; top: 40%; width: 50%; height: 17.5%; }
+.b-trips + .salon-shade { left: 82.188%; top: 83.889%; width: 11.289%; height: 5.017%; }
+.salon-tag:nth-child(4) { left: 82.188%; top: 58.194%; --c: #DC5A95; }
 .salon-coins { left: 37.578%; top: 79.583%; width: 15.078%; height: 4.722%; }
 .salon-shade.cs1 { left: 48.906%; top: 82.708%; width: 3.187%; height: 1.417%; }
 .salon-shade.cs2 { left: 51.25%; top: 83.542%; width: 3.187%; height: 1.417%; }
@@ -1120,10 +1120,12 @@ body[data-checkout="off"] .sec .plan::after { display: none; }
 .glance-art::before { content: ""; position: absolute; left: 2%; right: 2%; bottom: 0; height: 22%; border-radius: 50%;
   background: radial-gradient(closest-side, rgba(255, 214, 170, .30), rgba(255, 214, 170, 0)); }
 .g-bip { position: relative; margin: 0; flex: 0 1 auto; display: grid; justify-items: center; animation: g-bob 5s ease-in-out infinite; }
-.g-bip img { width: 100%; height: auto; filter: drop-shadow(0 18px 18px rgba(0, 0, 0, .38)); }
+/* each figure is as wide as its label: the Goutte (its sprite square, the drop filling most of it) a little narrower */
+.g-bip img { width: 84%; height: auto; filter: drop-shadow(0 18px 18px rgba(0, 0, 0, .38)); }
 .g-dinners { width: 21.5%; }
 .g-budget { width: 18.5%; animation-delay: -1.2s; }
 .g-wellness { width: 16.5%; animation-delay: -2.6s; }
+.g-wellness img { width: 74%; }
 .g-trips { width: 24%; animation-delay: -3.8s; }
 .g-bip figcaption { width: max-content; max-width: 150%; margin-bottom: 14px; padding: 9px 13px 10px; border-radius: 14px; background: #FFFFFF; color: #1D1F24;
   font-size: clamp(12px, 1vw, 14.5px); line-height: 1.3; text-align: left; box-shadow: 0 12px 28px -14px rgba(0, 0, 0, .7); position: relative; }
