@@ -120,3 +120,31 @@ def test_p3_a_page_calling_the_door_itself_writes_nothing_before_a_touch(bridge,
     writes = door.writes()
     store = kept(bridge, path)
     assert writes == [] and "opened" not in store, f"written at load, with no touch: {writes} -> {store}"
+
+
+# P3 fixed (fix-perso-pages, Alex 30/11): the door is the app's (PageTouches; here the harness's Door, fed by the tab's
+# real input as the app's web view is). A write the page's program makes long after the person's touch (a timer) is
+# refused there (`no_touch`): the kit keeps it in the page, says nothing, and sends it at the person's next touch.
+def test_p3_a_write_long_after_a_touch_waits_for_the_next_one(bridge, chrome):
+    html = """<html lang="fr"><button id="go">Go</button><p id="out"></p><script>
+      document.getElementById("go").addEventListener("click", () => {
+        setTimeout(() => { localStorage.setItem("late", "1"); document.getElementById("out").textContent = "written"; }, 2500);
+      });
+    </script>"""
+    path = made(bridge, html, "Tard")
+    door = Door(bridge.url, AUTH, path)
+    door.WINDOW = 1.0
+    tab = chrome.tab(door)
+    tab.open()
+    tab.tap("#go")
+    time.sleep(4.0)
+    assert tab.eval("document.getElementById('out').textContent") == "written"
+    assert door.writes() == [] and [o.get("key") for o in door.refused] == ["late"], (door.writes(), door.refused)
+    assert "late" not in kept(bridge, path)
+    assert tab.eval("localStorage.getItem('late')") == "1", "the page still shows it"
+    assert tab.eval("document.getElementById('bip-store-note') ? getComputedStyle(document.getElementById('bip-store-note')).display : 'none'") == "none"
+    tab.tap_at(5, 300)
+    time.sleep(1.5)
+    assert [o.get("key") for o in door.writes()] == ["late"], door.writes()
+    assert door.writes()[0]["a"] == door.refused[0]["a"], "under its same id"
+    assert "late" in kept(bridge, path)

@@ -1,8 +1,9 @@
 """An agent's page opened as the apps open it, in a real Chromium through its DevTools protocol (1.2, 29/11: pages
 keep their data by default). Its HTML is asked of the bridge as the apps ask it (`GET /v1/media`: the page with its
 store put in it, pages.rs `seeded`), its one door (`https://bipstore.invalid/?op=…`, Android's) is answered as
-PageStoreDoor.kt answers it — the page's own path added, GET for a read, POST for a write — and the person's taps and
-typing are the browser's own (trusted) input events. Used by test_page_keeps_chrome.py and the models' bench.
+PageStoreDoor.kt answers it — the page's own path added, GET for a read, POST for a write, a write only just after the
+person's touch or typing (PageTouches: 403 `no_touch` else, Alex 30/11) — and the person's taps and typing are the
+browser's own (trusted) input events, seen by the door as the app's web view sees them. Used by test_page_keeps_chrome.py and the models' bench.
 
 Needs a Chromium: `BIP_CHROME` (the build server's ~/bin/bip-chrome), else one where it usually is."""
 from __future__ import annotations
@@ -42,13 +43,39 @@ def free_port() -> int:
 class Door:
     """The app's side for one page: its HTML and its store, from the bridge at `url` with the app's key (`auth`), for
     the page at `path` (`/bipagents/pages/<agent>/<page>.html`). `readonly`: a share that can't be written (every
-    read says `write: false`, every write 403 `shared_read_only`, as a personal agent's share answers)."""
+    read says `write: false`, every write 403 `shared_read_only`, as a personal agent's share answers). A write goes
+    only within `WINDOW` seconds of the person's last tap or keystroke (`touched`, from the Tab's input), or again under
+    an id it took (PageTouches in the apps); else 403 `no_touch`, kept in `refused`, never in `ops`."""
+
+    #: PageTouches.window (HermesKit) / WINDOW_MS (Android)
+    WINDOW = 15.0
 
     def __init__(self, url: str, auth: Dict[str, str], path: str, readonly: bool = False):
         self.http = httpx.Client(base_url=url, headers=auth, timeout=20.0)
         self.path, self.readonly = path, readonly
         self.ops: List[Dict[str, Any]] = []
+        self.refused: List[Dict[str, Any]] = []
         self.lock = threading.Lock()
+        self.last_input: Optional[float] = None
+        self.admitted: List[str] = []
+
+    def touched(self) -> None:
+        """A real tap or keystroke of the person in the page (the app's web view sees it; the page's script can't)."""
+        with self.lock:
+            self.last_input = time.time()
+
+    def admits(self, op: Dict[str, Any]) -> bool:
+        if op.get("op") == "get":
+            return True
+        act = op.get("a") if isinstance(op.get("a"), str) and op.get("a") else None
+        with self.lock:
+            if act and act in self.admitted:
+                return True
+            if self.last_input is None or not 0 <= time.time() - self.last_input <= self.WINDOW:
+                return False
+            if act:
+                self.admitted = (self.admitted + [act])[-256:]
+            return True
 
     def html(self) -> str:
         agent = self.path.split("/")[3]
@@ -57,6 +84,10 @@ class Door:
         return got.text
 
     def answer(self, op: Dict[str, Any]) -> tuple:
+        if not self.admits(op):
+            with self.lock:
+                self.refused.append(op)
+            return 403, {"code": "no_touch", "detail": "a page writes only just after a touch or typing in it"}
         with self.lock:
             self.ops.append(op)
         if op.get("op") == "get":
@@ -236,6 +267,7 @@ class Tab:
                     for e in self.events if e.get("method") == "Runtime.exceptionThrown"]
 
     def tap_at(self, x: float, y: float) -> None:
+        self.door.touched()
         for kind in ("mousePressed", "mouseReleased"):
             self.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1})
         time.sleep(0.15)
@@ -251,11 +283,13 @@ class Tab:
         return True
 
     def type(self, text: str) -> None:
+        self.door.touched()
         self.send("Input.insertText", {"text": text})
         time.sleep(0.1)
 
     def key(self, key: str = "Enter") -> None:
         code = {"Enter": 13}.get(key, 0)
+        self.door.touched()
         for kind in ("rawKeyDown", "keyUp"):
             self.send("Input.dispatchKeyEvent", {"type": kind, "key": key, "code": key, "windowsVirtualKeyCode": code,
                                                  "nativeVirtualKeyCode": code})

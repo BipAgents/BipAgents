@@ -160,7 +160,7 @@
     var listeners = [];
     var mode = "idle", canWrite = true, loaded = false, sending = false, asking = false, again = false, started = false;
     // latest rev from a write, consecutive older reads, trusted gesture, remote listeners
-    var newest = -1, stale = 0, gesture = false;
+    var newest = -1, stale = 0, gesture = false, held = false;
     var cache = null, note = null, noteTimer = null, retry = null, saidLocal = false, saidReadonly = false;
     var refusals = [], remote = [];
     var readyResolve;
@@ -253,9 +253,9 @@
       return !nativeUA && typeof window.addEventListener !== "function";
     }
 
-    // Writes that could go now and haven't (those waiting for the person's first touch are not late).
+    // Writes that could go now and haven't (those waiting for the person's touch are not late).
     function unsent() {
-      if (!touched()) return false;
+      if (!touched() || held) return false;
       for (var i = 0; i < pending.length; i++) if (!pending[i].sent && !pending[i].stay) return true;
       return false;
     }
@@ -447,7 +447,7 @@
     }
 
     function pump() {
-      if (sending || mode === "local" || mode === "readonly" || !loaded || !touched()) return;
+      if (sending || held || mode === "local" || mode === "readonly" || !loaded || !touched()) return;
       var w = null;
       for (var i = 0; i < pending.length; i++) if (!pending[i].sent && !pending[i].stay) { w = pending[i]; break; }
       if (!w) return;
@@ -504,6 +504,9 @@
           setMode("readonly");
           settle();
           if (!saidReadonly) refuse("read_only");
+        } else if (b.code === "no_touch") {
+          // the app saw no touch nor typing in the page just before (Alex 30/11): it goes at the person's next one
+          held = true;
         } else if (wrapped && b.code === "too_big" && jbytes(merged) < jbytes(op.value)) {
           // friend 1 KB sealed cap may reject bip.merge while plain merged fits: retry once unwrapped
           w.plain = true;
@@ -532,13 +535,15 @@
       if (doc.addEventListener) doc.addEventListener("visibilitychange", () => { if (doc.visibilityState !== "hidden") poll(); });
     }
 
-    // The person's first touch: what the page wrote before it goes now (never input/click: execCommand('insertText')
-    // fires a trusted input event without user activation).
+    // The person's touch: what the page wrote before it goes now (never input/click: execCommand('insertText') fires a
+    // trusted input event without user activation). The app's door takes a write only just after a real touch or typing
+    // in the page (PageStoreDoor, Alex 30/11): one it refused (`held`) goes at the next.
     if (typeof window.addEventListener === "function") {
       ["pointerdown", "touchstart", "mousedown", "keydown"].forEach(type => {
         window.addEventListener(type, e => {
-          if (gesture || !e || e.isTrusted !== true) return;
+          if (!e || e.isTrusted !== true) return;
           gesture = true;
+          held = false;
           setTimeout(pump);
         }, true);
       });

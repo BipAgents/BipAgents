@@ -136,3 +136,30 @@ test("D1 (JS): only ±1 steps add up; anything else, the last value", () => {
   assert.equal(JSON.parse(JSON.stringify(merge({ n: 0, s: 3 }, { n: 1, s: 5 }, { n: 1, s: 4 }))).n, 2, "a counter in an object");
   assert.equal(JSON.parse(JSON.stringify(merge({ n: 0, s: 3 }, { n: 1, s: 5 }, { n: 1, s: 4 }))).s, 5, "a rating in an object");
 });
+
+// P3 / D5: the app's door takes a write only just after a real touch or typing in the page (PageStoreDoor, Alex
+// 30/11). A write it refused for that (`no_touch`) is neither lost nor said « not saved »: it waits in the page and goes
+// at the person's next touch, under its same id; a page's own (untrusted) event never sends it.
+test("P3: a write the door refused for want of a touch goes at the next real touch, once", async () => {
+  let touched = false;
+  const door = (op) => op.op === "get" ? { status: 200, body: { rev: 1, keys: {}, acts: [], refused: [], write: true } }
+    : touched ? { status: 200, body: { rev: 2, key: op.key, entry: { value: op.value }, acts: [op.a] } }
+    : { status: 403, body: { code: "no_touch", detail: "no touch" } };
+  const p = page(door);
+  p.loaded();
+  const done = p.store.set("opened", 1);
+  await p.flush();
+  const writes = () => p.asked.filter((o) => o.op !== "get");
+  assert.equal(writes().length, 1, "sent once (store.js thinks the page was touched)");
+  p.touch(false);
+  await p.flush();
+  assert.equal(writes().length, 1, "a page's own event sends nothing");
+  assert.equal(p.store.get("opened"), 1, "the page still shows it");
+  assert.equal(p.store.refusals.length, 0, "not said refused");
+  touched = true;
+  p.touch(true);
+  await p.flush();
+  assert.equal(writes().length, 2, "sent again at the real touch");
+  assert.equal(writes()[1].a, writes()[0].a, "under its same id");
+  assert.equal(await done, true);
+});
