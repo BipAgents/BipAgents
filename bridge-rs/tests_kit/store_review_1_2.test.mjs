@@ -369,7 +369,11 @@ function makeFieldPage(door, { seed = undefined, initialElements = [], controlsO
     }
     querySelectorAll() { return []; }
     contains(other) { return other === this; }
-    dispatchEvent(ev) { this.events.push(ev.type); return true; }
+    dispatchEvent(ev) {
+      this.events.push(ev.type);
+      (docListeners[ev.type] || []).forEach((fn) => fn({ type: ev.type, target: this, isTrusted: false }));
+      return true;
+    }
   }
   class HTMLInputElement extends Element {
     constructor(attrs = {}) {
@@ -462,6 +466,11 @@ function makeFieldPage(door, { seed = undefined, initialElements = [], controlsO
   };
   const parseEl = (spec) => {
     const el = (spec.tag || "input").toLowerCase() === "input" ? new HTMLInputElement(spec) : new Element(spec.tag, spec);
+    if (el.tagName === "INPUT" && el.type === "radio" && el.name && el.checked) {
+      allEls.forEach((other) => {
+        if (other.tagName === "INPUT" && other.type === "radio" && other.name === el.name) other.checked = false;
+      });
+    }
     allEls.push(el);
     observers.forEach((o) => { if (o.active) o.cb([{ addedNodes: [el] }]); });
     return el;
@@ -706,4 +715,86 @@ test("D8-C2 (JS): <template> range mutated via removeAttributeNS, toggleAttribut
       `D8-C2 (${label} via <template>) persisted free text: ${JSON.stringify(saved)}`
     );
   }
+});
+
+test("D12.2 (JS): chunk-split seeded radios restore late-arriving radio with change event and never clobber user choice", async () => {
+  const mkDoor = (saved) => (op) => {
+    if (op.op === "get") return { status: 200, body: { rev: 1, keys: saved, acts: [], refused: [], write: true } };
+    if (op.op === "set") saved[op.key] = { value: op.value };
+    if (op.op === "del") delete saved[op.key];
+    return { status: 200, body: { rev: 2, key: op.key, entry: saved[op.key] || null, acts: [op.a] } };
+  };
+
+  const probe = makeFieldPage(mkDoor({}), { seed: { rev: 1, keys: {}, acts: [], write: true } });
+  const key = "bip.f." + probe.hashOf("@repas");
+
+  // 1. First radio has defaultChecked=true, second radio arrives in next parser chunk; seed wants "vege"
+  const saved1 = { [key]: { value: { f: "@repas", v: "vege" } } };
+  const p1 = makeFieldPage(mkDoor(saved1), { seed: { rev: 1, keys: JSON.parse(JSON.stringify(saved1)), acts: [], write: true } });
+  const v1 = p1.parseEl({ type: "radio", name: "repas", value: "viande", checked: true });
+  assert.equal(v1.checked, true, "chunk 1 must not uncheck defaultChecked radio before target radio arrives");
+  assert.deepEqual(v1.events, [], "no change event before target radio arrives");
+  const g1 = p1.parseEl({ type: "radio", name: "repas", value: "vege" });
+  p1.finishLoad();
+  await p1.flush();
+  assert.equal(g1.checked, true, "late-arriving target radio must be checked");
+  assert.equal(v1.checked, false, "previous defaultChecked radio must be unchecked once target arrives");
+  assert.ok(g1.events.includes("change"), `change must fire on checked radio vege, got ${JSON.stringify(g1.events)}`);
+  assert.deepEqual(v1.events, [], `change must not fire on unchecked radio viande, got ${JSON.stringify(v1.events)}`);
+  assert.deepEqual(p1.writes(), [], `restore must not trigger spurious store writes: ${JSON.stringify(p1.writes())}`);
+  const changeCount = g1.events.filter((t) => t === "change").length;
+  const f1 = p1.parseEl({ type: "radio", name: "repas", value: "poisson" });
+  assert.equal(g1.checked, true);
+  assert.equal(f1.checked, false);
+  assert.equal(g1.events.filter((t) => t === "change").length, changeCount, "extra radio must not re-dispatch change");
+
+  // 2. Neither radio has defaultChecked (same markup as test_d12_2), split across chunks; seed wants "vege"
+  const saved2 = { [key]: { value: { f: "@repas", v: "vege" } } };
+  const p2 = makeFieldPage(mkDoor(saved2), { seed: { rev: 1, keys: JSON.parse(JSON.stringify(saved2)), acts: [], write: true } });
+  const v2 = p2.parseEl({ type: "radio", name: "repas", value: "viande" });
+  const g2 = p2.parseEl({ type: "radio", name: "repas", value: "vege" });
+  p2.finishLoad();
+  await p2.flush();
+  assert.equal(g2.checked, true, "unchecked-default chunk-split radio vege must be checked");
+  assert.equal(v2.checked, false);
+  assert.ok(g2.events.includes("change"), `change must fire on vege, got ${JSON.stringify(g2.events)}`);
+  assert.deepEqual(v2.events, []);
+  assert.deepEqual(p2.writes(), []);
+
+  // 3. Second radio has defaultChecked=true and arrives after first radio was already restored to seed "viande"
+  const saved3 = { [key]: { value: { f: "@repas", v: "viande" } } };
+  const p3 = makeFieldPage(mkDoor(saved3), { seed: { rev: 1, keys: JSON.parse(JSON.stringify(saved3)), acts: [], write: true } });
+  const v3 = p3.parseEl({ type: "radio", name: "repas", value: "viande" });
+  assert.equal(v3.checked, true);
+  const g3 = p3.parseEl({ type: "radio", name: "repas", value: "vege", checked: true });
+  p3.finishLoad();
+  await p3.flush();
+  assert.equal(v3.checked, true, "late defaultChecked radio must not steal seeded selection from earlier radio");
+  assert.equal(g3.checked, false);
+  assert.ok(v3.events.includes("change"), `change must fire on re-checked radio viande, got ${JSON.stringify(v3.events)}`);
+
+  // 4a. Reverse case (unchecked default): user selects viande before vege arrives -> vege must NOT clobber viande
+  const saved4 = { [key]: { value: { f: "@repas", v: "vege" } } };
+  const p4 = makeFieldPage(mkDoor(saved4), { seed: { rev: 1, keys: JSON.parse(JSON.stringify(saved4)), acts: [], write: true } });
+  const v4 = p4.parseEl({ type: "radio", name: "repas", value: "viande" });
+  v4.checked = true;
+  await p4.fireField(v4, "change");
+  const g4 = p4.parseEl({ type: "radio", name: "repas", value: "vege" });
+  p4.finishLoad();
+  await p4.flush();
+  assert.equal(v4.checked, true, "late-arriving vege clobbered user selection of viande");
+  assert.equal(g4.checked, false);
+  assert.deepEqual(g4.events, [], "late-arriving vege must not fire change after user picked viande");
+
+  // 4b. Reverse case (defaultChecked): user clicks already-checked viande before vege arrives -> vege must NOT clobber viande
+  const saved5 = { [key]: { value: { f: "@repas", v: "vege" } } };
+  const p5 = makeFieldPage(mkDoor(saved5), { seed: { rev: 1, keys: JSON.parse(JSON.stringify(saved5)), acts: [], write: true } });
+  const v5 = p5.parseEl({ type: "radio", name: "repas", value: "viande", checked: true });
+  await p5.fireField(v5, "click");
+  const g5 = p5.parseEl({ type: "radio", name: "repas", value: "vege" });
+  p5.finishLoad();
+  await p5.flush();
+  assert.equal(v5.checked, true, "late-arriving vege clobbered trusted click on defaultChecked viande");
+  assert.equal(g5.checked, false);
+  assert.deepEqual(g5.events, [], "late-arriving vege must not fire change after user clicked viande");
 });

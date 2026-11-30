@@ -136,6 +136,85 @@ def test_d12_2_restored_radio_dispatches_change_on_checked_button(bridge, chrome
     assert "vege" in picked, f"told(f) dispatched change on wrong radio button! picked={picked}"
 
 
+def test_d12_2_chunk_split_seeded_radio_restores_and_respects_user_choice(bridge, chrome):
+    # 1. Seeded page where an inline <script> deterministically splits two radios of the same name across
+    # parser chunks / MutationObserver microtasks (both with and without defaultChecked on the first radio).
+    for label, checked_attr in (("default_checked", " checked"), ("unchecked", "")):
+        html_split = f"""<html lang="fr">
+        <script>
+          window.__picked = [];
+          document.addEventListener("change", (e) => {{
+            if (e.target && e.target.name === "repas") window.__picked.push(e.target.value);
+          }});
+        </script>
+        <label><input type="radio" name="repas" value="viande"{checked_attr}> Viande</label>
+        <script>document.body.offsetHeight;</script>
+        <label><input type="radio" name="repas" value="vege"> Végé</label>"""
+        path = made(bridge, html_split, f"RadiosChunkSplit_{label}")
+        tab1 = chrome.tab(Door(bridge.url, AUTH, path))
+        tab1.open()
+        tab1.tap("input[value=vege]")
+        time.sleep(1.2)
+        keys = kept(bridge, path)
+        assert any(v.get("value") == {"f": "@repas", "v": "vege"} for v in keys.values()), f"vege not saved ({label}): {keys}"
+
+        door2 = Door(bridge.url, AUTH, path)
+        tab2 = chrome.tab(door2)
+        tab2.open()
+        state = tab2.eval("""({
+          checked: document.querySelector('input[name=repas]:checked')?.value || null,
+          vege: document.querySelector('input[name=repas][value=vege]').checked,
+          viande: document.querySelector('input[name=repas][value=viande]').checked,
+          picked: window.__picked,
+        })""")
+        assert state["vege"] is True and state["viande"] is False and state["checked"] == "vege", (
+            f"chunk-split seeded radio failed to restore vege ({label}): {state}"
+        )
+        assert state["picked"] == ["vege"], f"change did not fire once on restored vege radio ({label}): {state}"
+        assert door2.writes() == [], f"restoring chunk-split radio triggered spurious writes ({label}): {door2.writes()}"
+
+    # 2. Reverse case: on a seeded page ("vege"), if viande is already chosen before vege arrives in the next
+    # chunk (both unchecked-default change AND defaultChecked confirmation), late-arriving vege must NOT clobber it.
+    for label, checked_attr in (("unchecked", ""), ("default_checked", " checked")):
+        html_user = f"""<html lang="fr">
+        <script>
+          window.__picked = [];
+          document.addEventListener("change", (e) => {{
+            if (e.target && e.target.name === "repas") window.__picked.push(e.target.value);
+          }});
+        </script>
+        <label><input type="radio" name="repas" value="viande"{checked_attr}> Viande</label>
+        <script>document.body.offsetHeight;</script>
+        <script>
+          if (window.Bip && Bip.store && Bip.store.keys().some(k => k.startsWith("bip.f."))) {{
+            const v = document.querySelector('input[name=repas][value=viande]');
+            v.checked = true;
+            v.dispatchEvent(new Event("change", {{ bubbles: true }}));
+          }}
+        </script>
+        <label><input type="radio" name="repas" value="vege"> Végé</label>"""
+        path_u = made(bridge, html_user, f"RadiosUserChoice_{label}")
+        t1 = chrome.tab(Door(bridge.url, AUTH, path_u))
+        t1.open()
+        t1.tap("input[value=vege]")
+        time.sleep(1.2)
+        keys_u = kept(bridge, path_u)
+        assert any(v.get("value") == {"f": "@repas", "v": "vege"} for v in keys_u.values()), keys_u
+
+        t2 = chrome.tab(Door(bridge.url, AUTH, path_u))
+        t2.open()
+        state_u = t2.eval("""({
+          checked: document.querySelector('input[name=repas]:checked')?.value || null,
+          vege: document.querySelector('input[name=repas][value=vege]').checked,
+          viande: document.querySelector('input[name=repas][value=viande]').checked,
+          picked: window.__picked,
+        })""")
+        assert state_u["viande"] is True and state_u["vege"] is False and state_u["checked"] == "viande", (
+            f"late-arriving vege clobbered earlier user choice ({label}): {state_u}"
+        )
+        assert state_u["picked"] == ["viande"], f"unexpected change events ({label}): {state_u}"
+
+
 def test_d8a_whitespace_padded_input_type_is_refused(bridge, chrome):
     html = """<html lang="fr"><input type=" range " id="note"><div id="out"></div>
     <script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>"""
