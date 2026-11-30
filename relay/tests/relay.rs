@@ -506,3 +506,24 @@ async fn a_sub_tasks_hint_never_wakes_an_android_phone() {
         .await;
     assert_eq!(body["status"].as_u64(), Some(200), "{body}");
 }
+
+/// A silent push asked « now » (the guichet's « keys » wake: a device waits for its keys or a « oui »): Android's high
+/// priority, but 5 for Apple, which refuses 10 on a silent push.
+#[tokio::test]
+async fn a_silent_push_asked_now_is_high_on_android_and_5_for_apple() {
+    let h = harness(100).await;
+    let wake = json!({"aps": {"content-available": 1}, "kind": "keys"});
+    let android = h.register("fcm", "fcm-token_ABCDEFGHIJKLMNOPQRSTUVWXYZ:0123").await;
+    let iphone = h.register("apns", &"ef".repeat(32)).await;
+    for token in [&android, &iphone] {
+        let (status, body) = h
+            .post("/v1/relay/push", json!({"token": token, "payload": wake, "push_type": "background", "priority": 10}))
+            .await;
+        assert_eq!((status, body["status"].as_u64()), (200, Some(200)), "{body}");
+    }
+    let seen = h.seen.lock().unwrap();
+    assert_eq!(seen.google[0].1["message"]["android"]["priority"], "HIGH");
+    let (_, headers, _) = &seen.apple[0];
+    assert_eq!(headers["apns-push-type"], "background");
+    assert_eq!(headers["apns-priority"], "5");
+}
