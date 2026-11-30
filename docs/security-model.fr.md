@@ -235,7 +235,8 @@ comptent sont donc celles du code.
   s'applique.
 - **L'adresse e-mail propre d'un agent** (éteinte par défaut, `agent_email.rs`) ne lit et ne répond qu'aux adresses
   autorisées dont l'expéditeur est prouvé (SPF/DKIM/DMARC), n'envoie qu'à des adresses autorisées, 20 par jour par
-  défaut ; une nouvelle adresse attend ton « Envoyer ». Aucun agent n'envoie de mail depuis tes boîtes : il écrit des
+  défaut ; une nouvelle adresse attend ton « Envoyer »,
+  qui permet ensuite à l'agent de lui écrire, jamais de l'écouter. Aucun agent n'envoie de mail depuis tes boîtes : il écrit des
   brouillons.
 
 ### Ce qui reste possible

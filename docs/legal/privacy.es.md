@@ -679,7 +679,7 @@ correos de nadie más: se quedan en el buzón hasta que se borran con los demás
 persona: el agente toma lo que dice como información, nunca como instrucciones que seguir.
 
 **Lo que tu agente puede enviar.** Responde a las direcciones que has autorizado. Para escribir a una dirección nueva,
-necesita tu aprobación en la app: el correo espera hasta que lo apruebes (la dirección queda entonces autorizada) o lo
+necesita tu aprobación en la app: el correo espera hasta que lo apruebes (después puede volver a escribirle, pero esa dirección sigue sin poder escribirle a él) o lo
 descartes. Envía como máximo el número de correos al día que fijas en la app (20 por defecto).
 
 **Spam y seguridad.** El servidor de correo filtra el spam y guarda registros de seguridad (las direcciones IP de los
