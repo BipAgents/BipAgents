@@ -735,6 +735,31 @@ mod tests {
         assert_eq!(args[3..].to_vec(), browser.get_args().collect::<Vec<_>>());
     }
 
+    /// Review page-check-leak (30/11): in the container, Chromium's profile holds none of the container's mounts. The
+    /// pages are mounted at the host's own path (`{dir}/c`), so the runtime makes `{dir}` inside the container, as its
+    /// root: a profile there (`/tmp/<name>` while the bridge's temporary folder is /tmp, as on the places) is not the
+    /// image user's, Chromium cannot write its SingletonLock (« Permission denied »), aborts, and every check is
+    /// « Broken » (measured on the build server with the agents' image: the six real-browser tests red, the check
+    /// paused for every page).
+    #[test]
+    fn review_the_container_profile_holds_no_mount() {
+        let dir = Path::new("/tmp/bip-page-check-7-x");
+        for engine in ["/usr/bin/podman", "/usr/bin/docker"] {
+            let c = command(&Runner::Image { engine: engine.into(), image: "img".into() }, dir, "bip-page-check-7-x");
+            let args: Vec<String> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let profile = args.iter().find_map(|a| a.strip_prefix("--user-data-dir=")).expect("a profile").to_string();
+            for (flag, spec) in args.iter().zip(args.iter().skip(1)) {
+                if flag == "-v" {
+                    let target = spec.split(':').nth(1).unwrap_or_default();
+                    assert!(
+                        !Path::new(target).starts_with(&profile),
+                        "{engine}: the profile {profile} holds the mount {target} (made by the runtime as root)"
+                    );
+                }
+            }
+        }
+    }
+
     /// With a real Chromium (the build server: `BIP_PAGE_CHECK_IMAGE=<the agents' browser image>`, or
     /// `BIP_PAGE_CHROME`): Alex's page of 20/11 as a model wrote it (its own pills that never wrap, its own boxes that
     /// cut their words) is caught at 390 px, the same page in the kit's parts passes, each check within the deadline.
@@ -953,6 +978,24 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
             assert_eq!(settled(), Vec::<String>::new(), "{script}: processes left behind");
             assert_eq!(left_containers(), Vec::<String>::new(), "{script}: containers left behind");
         }
+    }
+
+    /// Review page-check-leak (30/11): what a looping page leaves is counted on a browser that answers. With a runner
+    /// that aborts at once (the container's profile, see `review_the_container_profile_holds_no_mount`, with the
+    /// agents' image), the test above passed with nothing ever started (« spin for(;;){}: 166 ms None »). A plain page
+    /// is checked first; the looping one then costs its deadline, and leaves nothing.
+    #[test]
+    fn review_a_looping_page_is_counted_on_a_browser_that_answers() {
+        let Some(config) = real_config() else { return };
+        let _one = fresh();
+        let (plain, _) = crate::pages::lock_with("<h1>Liste</h1><p>Pain</p>", "Liste", None);
+        assert!(check(&config, &plain).is_some(), "the browser never answered: no count below would mean anything");
+        let (looping, _) = crate::pages::lock_with("<h1>Boucle</h1><script>while(true){}</script>", "Boucle", None);
+        let started = Instant::now();
+        assert!(check(&config, &looping).is_none());
+        assert!(started.elapsed() >= DEADLINE, "the looping page ended before its deadline: {:?}", started.elapsed());
+        assert_eq!(settled(), Vec::<String>::new(), "processes left behind");
+        assert_eq!(left_containers(), Vec::<String>::new(), "containers left behind");
     }
 
     /// A Chromium on the host (a Mac mini, a Linux desktop: chosen before the agents' browser container) runs the
