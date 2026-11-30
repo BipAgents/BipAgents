@@ -34,7 +34,9 @@ fn left() -> Vec<String> {
     let mark = format!("bip-page-check-{}-", std::process::id());
     // SAFETY: getuid cannot fail.
     let uid = unsafe { libc::getuid() };
-    let out = std::process::Command::new("ps").args(["-U", &uid.to_string(), "-o", "pid=,args="]).output().unwrap();
+    // -ww: whole lines, whatever COLUMNS says
+    let out =
+        std::process::Command::new("ps").args(["-ww", "-U", &uid.to_string(), "-o", "pid=,args="]).output().unwrap();
     String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains(&mark)).map(|l| l.trim().to_string()).collect()
 }
 

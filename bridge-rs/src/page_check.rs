@@ -14,7 +14,7 @@
 //! Nothing of a check outlives it (30/11: ~500 Chromium processes of checks left on the build server, some at 95 % CPU
 //! for a day, a page looping for ever in each). The browser runs in a process group of its own, stopped whole when the
 //! check ends, however it ends (TERM, then KILL); a guard in that group stops it too when the bridge itself is gone;
-//! the container is removed in every case and stops by itself after `HARD_LIMIT`. See `run_within`.
+//! the container goes in every case (`--rm`, else removed) and stops by itself after `HARD_LIMIT`. See `run_within`.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -222,15 +222,16 @@ pub fn command(runner: &Runner, dir: &Path, name: &str) -> Command {
             // the image's own policies refuse file:// pages (browser/policies.json): none in this throwaway one
             c.args(["-v", &format!("{dir_s}/empty:/etc/opt/chrome/policies/managed:ro,Z")]);
             c.args(["-v", &format!("{dir_s}/empty:/etc/chromium/policies/managed:ro,Z")]);
-            // the pages read only; the profile in the container's own /tmp, gone with it (named as the check: whatever
-            // is left of it says whose it is)
+            // the pages read only; the profile in the container's own /tmp, gone with it, named as the check (whatever
+            // is left of it says whose it is) but never the folder of a mount: the engine makes that one as its root,
+            // and Chromium (the image's user) could not write its lock there (review 30/11: every check « Broken »)
             c.args(["-v", &format!("{dir_s}/c:{dir_s}/c:ro,Z"), "--entrypoint", "sh", image, "-c"]);
             c.arg(format!(
                 "c=\"$(command -v google-chrome-stable || command -v chromium-browser || command -v chromium)\"; \
 if command -v timeout >/dev/null 2>&1; then exec timeout -s KILL {hard} \"$c\" \"$@\"; fi; exec \"$c\" \"$@\""
             ));
             c.arg("sh");
-            c.args(chrome_args(&Path::new("/tmp").join(name), &url, false));
+            c.args(chrome_args(&Path::new("/tmp").join(format!("{name}-profile")), &url, false));
             c
         }
     }
@@ -462,11 +463,12 @@ fn run_within(runner: &Runner, dir: &Path, name: &str, locked: &str, deadline: D
         let _ = sent.send(String::from_utf8_lossy(&bytes).into_owned());
     });
     let deadline = Instant::now() + deadline;
+    // Some(clean exit) once it ended, None past the deadline
     let ended = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break true,
+            Ok(Some(status)) => break Some(status.success()),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
-            _ => break false,
+            _ => break None,
         }
     };
     // Ended or not, nothing of it stays: what the browser left running (a renderer of a page that loops, a launcher's
@@ -475,15 +477,18 @@ fn run_within(runner: &Runner, dir: &Path, name: &str, locked: &str, deadline: D
     stop_group(&mut child);
     drop(child.stdin.take());
     if let Runner::Image { engine, .. } = runner {
-        if ended {
-            // `--rm` removed it as it ended: only in case (a client gone before its container), off the person's turn
-            let (engine, name) = (engine.clone(), name.to_string());
-            std::thread::spawn(move || remove_container(&engine, &name));
-        } else {
-            remove_container(engine, name);
+        match ended {
+            // the client said its container ended: `--rm` removed it
+            Some(true) => {}
+            // it failed (a client gone before its container?): removed in case, off the person's turn
+            Some(false) => {
+                let (engine, name) = (engine.clone(), name.to_string());
+                std::thread::spawn(move || remove_container(&engine, &name));
+            }
+            None => remove_container(engine, name),
         }
     }
-    if !ended {
+    if ended.is_none() {
         return Err(Skip::Slow);
     }
     // the group gone, its output ends: a process outside it still holding it (a launcher's own) never holds the check
@@ -718,7 +723,7 @@ mod tests {
             assert!(joined.starts_with("run --rm --init "), "{joined}");
             assert_eq!(joined.contains("--timeout 30"), engine.ends_with("podman"), "{joined}");
             assert!(joined.contains("exec timeout -s KILL 30 \"$c\""), "{joined}");
-            assert!(joined.contains("--user-data-dir=/tmp/bip-page-check-7-x "), "{joined}");
+            assert!(joined.contains("--user-data-dir=/tmp/bip-page-check-7-x-profile "), "{joined}");
         }
     }
 
@@ -916,7 +921,8 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
         let mark = format!("bip-page-check-{}-", std::process::id());
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
-        let out = Command::new("ps").args(["-U", &uid.to_string(), "-o", "pid=,args="]).output().expect("ps");
+        // -ww: whole lines, whatever COLUMNS says (cut at 80 columns, the mark was gone: review 30/11)
+        let out = Command::new("ps").args(["-ww", "-U", &uid.to_string(), "-o", "pid=,args="]).output().expect("ps");
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter(|l| l.contains(&mark))
