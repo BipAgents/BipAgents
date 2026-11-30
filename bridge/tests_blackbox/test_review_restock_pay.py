@@ -1,7 +1,7 @@
 """Review of fix-restock-pay-loop (b975de3e7): its tests, kept (the « finding » ones failed on b975de3e7).
 
 R*: pay_with_card / confirm_payment / cancel_payment in view (tool_diet.rs PAY_DIRECT).
-D*: propose_task never proposes the same task twice (jobs.rs same_task).
+D*: start_task never starts the same task twice (jobs.rs same_task).
 Tests named *_finding_* failed on b975de3e7 (each one a finding, fixed since); the others were evidence."""
 import json
 import time
@@ -9,11 +9,11 @@ import time
 import pytest
 import yaml
 
-from bbkit.common import AUTH
-from bbkit.mcp import call, give_token, text_of
+from bbkit.common import AUTH, tasks
+from bbkit.mcp import call, text_of
 from bbkit.servers import wait_until
 from test_card_payments import CARD
-from test_jobs import TASK, view, with_device
+from test_jobs import TASK, with_device
 from test_vault_contacts import VIE, contacts_bridge
 from conftest import wait_registered
 
@@ -138,58 +138,53 @@ def test_R1_finding_a_closed_agent_never_has_the_payment_tools_in_view(bridges, 
         f"the {closed} agent (SOUL without payments) has the payment tools in view: {visible_pay_tools(bridge, space)}"
 
 
-# --- D: the same task never proposed twice ------------------------------------------------------------------------------
+# --- D: the same task never started twice (proposed twice until 1.2: `propose_task` is gone, Alex 28/11) -------------
 
-def proposed(bridge):
-    return [j for j in bridge.get("/v1/jobs", headers=AUTH).json()["jobs"] if j["state"] == "proposed"]
+def under_way(bridge):
+    return [j for j in tasks(bridge) if j["state"] in ("new", "running", "paused")]
 
 
-def test_D1_finding_a_long_task_proposed_again_is_proposed_twice(bridges, fakes):
-    """propose_tool stores tk::head(prompt, 8000) but same_task compares the whole prompt: a task over 8000
-    characters never matches the one already waiting."""
+def test_D1_finding_a_long_task_started_again_is_started_twice(bridges, fakes):
+    """start_tool stores tk::head(prompt, 8000) but same_task compares the whole prompt: a task over 8000 characters
+    would never match the one already under way."""
     bridge = with_device(bridges)
-    give_token(bridge)
+    fakes.hermes.rounds = 1000
     long = "Prépare le dossier de location complet. " + "Détaille chaque pièce justificative. " * 260
     assert len(long) > 8000
-    args = {"title": "Dossier location", "prompt": long, "budget": "small"}
-    first = call(bridge, "propose_task", args)
-    assert text_of(first).startswith("Proposed"), first
-    again = call(bridge, "propose_task", args)
-    assert text_of(again).startswith("Already proposed"), f"proposed twice: {text_of(again)[:80]}"
-    assert len(proposed(bridge)) == 1
+    args = {"title": "Dossier location", "instructions": long}
+    first = call(bridge, "start_task", args)
+    assert text_of(first).startswith("Started in the background"), first
+    again = call(bridge, "start_task", args)
+    assert text_of(again).startswith("Already under way"), f"started twice: {text_of(again)[:80]}"
+    assert len(under_way(bridge)) == 1
 
 
 def test_D2_evidence_the_lab_loop_is_cut(bridges, fakes):
     """Evidence: the lab's exact call five times: one task, never isError."""
     bridge = with_device(bridges)
-    give_token(bridge)
-    args = {"title": "Supprimer la page", "prompt": "Delete the page with id paiement-de-la-place-stromae.",
-            "budget": "small"}
-    answers = [call(bridge, "propose_task", args) for _ in range(5)]
-    assert text_of(answers[0]).startswith("Proposed")
-    assert all(not a["isError"] and text_of(a).startswith("Already proposed") for a in answers[1:]), answers
-    assert len(proposed(bridge)) == 1
+    fakes.hermes.rounds = 1000
+    args = {"title": "Supprimer la page", "instructions": "Delete the page with id paiement-de-la-place-stromae."}
+    answers = [call(bridge, "start_task", args) for _ in range(5)]
+    assert text_of(answers[0]).startswith("Started in the background")
+    assert all(not a["isError"] and text_of(a).startswith("Already under way") for a in answers[1:]), answers
+    assert len(under_way(bridge)) == 1
 
 
 @pytest.mark.slow
-def test_D3_finding_a_paused_task_is_proposed_again(bridges, fakes):
-    """A task the person paused (or that reached its budget) is still in « Tâches de fond », waiting for their
-    « Reprendre »: the agent proposing the very same words makes a second task (and a push) next to it."""
+def test_D3_a_task_under_way_is_never_started_again(bridges, fakes):
+    """The very same words while the task still runs: no second task next to it."""
     bridge = with_device(bridges)
-    give_token(bridge)
     fakes.hermes.rounds, fakes.hermes.step = 1000, 10
-    job = bridge.post("/v1/agents/wellness/jobs", headers=AUTH, json={**TASK, "title": "Long", "prompt": TASK["prompt"]}).json()
-    assert bridge.post(f"/v1/jobs/{job['id']}/pause", headers=AUTH).status_code == 200
-    assert wait_until(lambda: view(bridge, job["id"])["state"] == "paused", timeout=25)
-    again = call(bridge, "propose_task", {"title": "Écoles", "prompt": TASK["prompt"], "budget": "small"})
-    assert text_of(again).startswith("Already proposed"), f"a second task next to the paused one: {text_of(again)[:90]}"
+    assert not call(bridge, "start_task", {"title": "Long", "instructions": TASK["instructions"]})["isError"]
+    again = call(bridge, "start_task", {"title": "Écoles", "instructions": TASK["instructions"]})
+    assert text_of(again).startswith("Already under way"), f"a second task next to the first: {text_of(again)[:90]}"
 
 
 def test_D4_note_a_trailing_full_stop_makes_another_task(bridges, fakes):
     """Not counted as a finding: « slightly reworded » (here only a final full stop) is a new task."""
     bridge = with_device(bridges)
-    give_token(bridge)
-    args = {"title": "Supprimer la page", "prompt": "Delete the page with id paiement-de-la-place", "budget": "small"}
-    assert text_of(call(bridge, "propose_task", args)).startswith("Proposed")
-    second = call(bridge, "propose_task", {**args, "prompt": args["prompt"] + "."})
+    fakes.hermes.rounds = 1000
+    args = {"title": "Supprimer la page", "instructions": "Delete the page with id paiement-de-la-place"}
+    assert text_of(call(bridge, "start_task", args)).startswith("Started in the background")
+    second = call(bridge, "start_task", {**args, "instructions": args["instructions"] + "."})
     print(f"\n[review] with a final full stop: {text_of(second)[:60]}")

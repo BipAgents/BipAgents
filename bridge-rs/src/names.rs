@@ -26,18 +26,12 @@ pub struct Names {
     pub inbox: &'static str,
     /// « Tâches de fond ».
     pub background_tasks: &'static str,
-    /// « Tâche de fond terminée », « … en pause », « … proposée » (the pushes, jobs.rs).
+    /// « Tâche de fond terminée », « … en pause » (an archive's extraction's pushes, archives/records_fill.rs).
     pub task_done: &'static str,
     pub task_paused: &'static str,
-    pub task_proposed: &'static str,
-    /// « Tâche de fond en attente », and why in plain words (a task waiting long for room, jobs.rs `tell_long_waits`).
+    /// The agent's word in the conversation that asked, for a task waiting long for room (jobs.rs `tell_long_waits`):
+    /// `{title}`, the task's.
     pub task_waiting: &'static str,
-    pub task_waiting_why: &'static str,
-    /// A task whose starting budget paid for one model call and no more (jobs.rs `tell_end`): `{total}`, the budget in
-    /// all that pays for a few more steps (`needed_eur`).
-    pub task_budget_short: &'static str,
-    /// « jetons »: a home install's budgets, in tokens.
-    pub tokens: &'static str,
     /// « Rappels » (the phone's reminders).
     pub reminders: &'static str,
     /// « Réglages ».
@@ -77,11 +71,7 @@ pub const NAMES: [Names; 4] = [
         background_tasks: "Tâches de fond",
         task_done: "Tâche de fond terminée",
         task_paused: "Tâche de fond en pause",
-        task_proposed: "Tâche de fond proposée",
-        task_waiting: "Tâche de fond en attente",
-        task_waiting_why: "Trop de choses tournent en ce moment : elle partira toute seule dès qu'il y aura de la place. Tu peux aussi l'annuler.",
-        task_budget_short: "Son budget de départ ne paie même pas une étape de ce travail : pour continuer, il lui faut au moins {total} en tout.",
-        tokens: "jetons",
+        task_waiting: "Je n'ai pas encore pu commencer « {title} » : trop de choses tournent en ce moment. Ça partira tout seul dès qu'il y aura de la place.",
         reminders: "Rappels",
         settings: "Réglages",
         mailboxes: "Boîtes mail",
@@ -105,11 +95,7 @@ pub const NAMES: [Names; 4] = [
         background_tasks: "Background tasks",
         task_done: "Background task done",
         task_paused: "Background task paused",
-        task_proposed: "Background task suggested",
-        task_waiting: "Background task waiting",
-        task_waiting_why: "Too much is running right now: it will start by itself as soon as there's room. You can also cancel it.",
-        task_budget_short: "Its starting budget doesn't pay for even one step of this work: to go on, it needs at least {total} in all.",
-        tokens: "tokens",
+        task_waiting: "I couldn't start « {title} » yet: too much is running right now. It will start by itself as soon as there's room.",
         reminders: "Reminders",
         settings: "Settings",
         mailboxes: "Mailboxes",
@@ -133,11 +119,7 @@ pub const NAMES: [Names; 4] = [
         background_tasks: "Hintergrundaufgaben",
         task_done: "Hintergrundaufgabe erledigt",
         task_paused: "Hintergrundaufgabe pausiert",
-        task_proposed: "Hintergrundaufgabe vorgeschlagen",
-        task_waiting: "Hintergrundaufgabe wartet",
-        task_waiting_why: "Gerade läuft zu viel: sie startet von selbst, sobald wieder Platz ist. Du kannst sie auch abbrechen.",
-        task_budget_short: "Ihr Startbudget reicht nicht einmal für einen Schritt dieser Arbeit: um weiterzumachen, braucht sie mindestens {total} insgesamt.",
-        tokens: "Tokens",
+        task_waiting: "Ich konnte „{title}“ noch nicht anfangen: Gerade läuft zu viel. Es startet von selbst, sobald wieder Platz ist.",
         reminders: "Erinnerungen",
         settings: "Einstellungen",
         mailboxes: "Postfächer",
@@ -161,11 +143,7 @@ pub const NAMES: [Names; 4] = [
         background_tasks: "Tareas en segundo plano",
         task_done: "Tarea en segundo plano terminada",
         task_paused: "Tarea en segundo plano en pausa",
-        task_proposed: "Tarea en segundo plano propuesta",
-        task_waiting: "Tarea en segundo plano en espera",
-        task_waiting_why: "Ahora mismo hay demasiado en marcha: empezará sola en cuanto haya sitio. También puedes cancelarla.",
-        task_budget_short: "Su presupuesto inicial no alcanza ni para un paso de este trabajo: para seguir, necesita al menos {total} en total.",
-        tokens: "tokens",
+        task_waiting: "Todavía no he podido empezar «{title}»: ahora mismo hay demasiado en marcha. Empezará sola en cuanto haya sitio.",
         reminders: "Recordatorios",
         settings: "Ajustes",
         mailboxes: "Buzones",
@@ -403,24 +381,17 @@ mod tests {
         }
     }
 
-    /// Alex 25/11 (texts lot 2, nt-tache-en-attente B): no « serveur » (wrong at home), a sentence that ends.
+    /// Alex 25/11 (texts lot 2, nt-tache-en-attente B): no « serveur » (wrong at home), a sentence that ends; since 1.2
+    /// the agent's own word in its conversation (the task is never shown), its title in it.
     #[test]
     fn a_long_wait_in_plain_words() {
+        for lang in ["fr", "en", "de", "es"] {
+            let said = names(lang).task_waiting;
+            assert!(said.contains("{title}") && !said.contains("serv") && said.ends_with('.'), "{lang}: {said}");
+        }
         assert_eq!(
-            names("fr").task_waiting_why,
-            "Trop de choses tournent en ce moment : elle partira toute seule dès qu'il y aura de la place. Tu peux aussi l'annuler."
-        );
-        assert_eq!(
-            names("en").task_waiting_why,
-            "Too much is running right now: it will start by itself as soon as there's room. You can also cancel it."
-        );
-        assert_eq!(
-            names("de").task_waiting_why,
-            "Gerade läuft zu viel: sie startet von selbst, sobald wieder Platz ist. Du kannst sie auch abbrechen."
-        );
-        assert_eq!(
-            names("es").task_waiting_why,
-            "Ahora mismo hay demasiado en marcha: empezará sola en cuanto haya sitio. También puedes cancelarla."
+            names("fr").task_waiting.replace("{title}", "Mutuelles"),
+            "Je n'ai pas encore pu commencer « Mutuelles » : trop de choses tournent en ce moment. Ça partira tout seul dès qu'il y aura de la place."
         );
     }
 

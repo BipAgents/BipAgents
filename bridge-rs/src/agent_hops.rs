@@ -13,15 +13,24 @@
 //! - **A hop** is one message from an agent to another one (one `message_agent` call; the answer comes back in that
 //!   call). The turn the target answers in is a run started for the chain (agent_pairs.rs): its own messages are hops
 //!   of the same chain, so A → B → A → B… counts up, as do A asking B again and again in one turn. A background task an
-//!   agent of a chain starts (jobs.rs `start_task`) carries the chain on.
+//!   agent of a chain starts (jobs.rs `start_task`, agent_messages.rs `start`) carries the chain on, and so do the
+//!   turns that tell its end (its report in its agent's conversation, the report sent back to the agent that started
+//!   it: jobs.rs `hand_back`, `report_back`): what an agent starts again from them counts in the same chain (review of
+//!   bridge-work-1-2, 29/11: A started B with `back`, B's report came back in a new turn of A, which started B again,
+//!   from zero hops each time).
+//! - **A task keeps its chain** (`Link`, in its file: jobs.rs `chain`): the chain's key, its own mark (`uid`, new for
+//!   each chain), its hops then, its root. The task's runs and its report turns rejoin it (`rejoin`), after a restart
+//!   too (the chain is made again from the task's file). The tasks agents start among themselves in a chain (from a
+//!   turn started for it, `Link::by_agents`) share one money limit (jobs.rs `chain_left`), at home too.
 //! - **At the cap** the call is refused at once, with a clear error for the agent (« Limite d'échanges entre agents
 //!   atteinte… »: answer your person, or ask them whether to go on), and the person gets ONE card in the conversation
 //!   the chain started from (a bridge card, `bip-hops-<id>`: « Quotidien et Coach ont échangé 4 messages entre eux.
 //!   Continuer l'échange ? »). « Oui » resets the chain (its turns still going may write again) and the agent goes on
 //!   (card_place.rs `settle`: a turn of its own with the answer, a new chain); « Non » leaves it there.
 //!
-//! The chains live in memory (a restart ends their turns too); the cards in `<data>/agent-hops.json` (0600), the last
-//! `CARDS_KEPT`, until answered or `CARD_DAYS` old.
+//! The chains live in memory (a restart ends their turns too; a task's runs and report turns make theirs again from
+//! the task's `Link`); the cards in `<data>/agent-hops.json` (0600), the last `CARDS_KEPT`, until answered or
+//! `CARD_DAYS` old.
 //!
 //! No Python counterpart.
 
@@ -52,6 +61,9 @@ const DENIED: &str = "denied";
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Chain {
     pub id: String,
+    /// This chain's own mark, new for each chain (an agent's untracked chain gets another when it starts again): its
+    /// tasks carry it (`Link`), their money counted together (jobs.rs `chain_left`).
+    pub uid: String,
     /// Messages between agents since the person last spoke (or tapped « Continuer »).
     pub hops: u32,
     /// The agent whose turn started it, and that turn (None: one the hub doesn't follow).
@@ -62,6 +74,9 @@ pub struct Chain {
     /// Its card waiting for the person, if any.
     pub card: Option<String>,
     pub last: f64,
+    /// Set once « Continuer » (`reset`) has reset `hops` on this chain, so subsequent untracked hops still
+    /// count as `by_agents: true` (money limit stays shared across « Continuer »).
+    pub continued: bool,
 }
 
 #[derive(Default)]
@@ -90,6 +105,29 @@ fn untracked(agent: &str) -> String {
     format!("agent:{agent}")
 }
 
+fn new_uid() -> String {
+    format!("c{}", &py::uuid4_hex()[..16])
+}
+
+/// A new chain for `agent`'s turn `run`, keyed `id`, at `now`.
+fn new_chain(id: &str, agent: &str, run: Option<&str>, now: f64) -> Chain {
+    Chain {
+        id: id.to_string(),
+        uid: new_uid(),
+        root_agent: agent.to_string(),
+        root_run: run.map(str::to_string),
+        last: now,
+        ..Chain::default()
+    }
+}
+
+/// The chains not written in for `CHAIN_KEEP` forgotten, and the runs started for them.
+fn prune(book: &mut Book, now: f64) {
+    book.chains.retain(|_, c| now - c.last < CHAIN_KEEP);
+    let live: std::collections::HashSet<String> = book.chains.keys().cloned().collect();
+    book.runs.retain(|_, chain| live.contains(chain));
+}
+
 /// What `step` decided.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -103,24 +141,25 @@ pub enum Step {
 /// the cap.
 pub fn step(agent: &str, run: Option<&str>, target: &str, now: f64) -> Step {
     let mut book = book();
-    book.chains.retain(|_, c| now - c.last < CHAIN_KEEP);
-    let live: std::collections::HashSet<String> = book.chains.keys().cloned().collect();
-    book.runs.retain(|_, chain| live.contains(chain));
+    prune(&mut book, now);
     let id = key_of(&book, agent, run);
-    let chain = book.chains.entry(id.clone()).or_insert_with(|| Chain {
-        id: id.clone(),
-        root_agent: agent.to_string(),
-        root_run: run.map(str::to_string),
-        last: now,
-        ..Chain::default()
-    });
+    let chain = book.chains.entry(id.clone()).or_insert_with(|| new_chain(&id, agent, run, now));
     if run.is_none() && chain.root_run.is_none() && now - chain.last >= UNTRACKED_IDLE {
-        // an untracked turn: quiet long enough, the person spoke in between
+        // an untracked turn: quiet long enough, the person spoke in between (a new chain: its tasks' money apart)
         chain.hops = 0;
         chain.agents.clear();
+        chain.uid = new_uid();
+        chain.continued = false;
     }
     chain.last = now;
     if chain.hops >= MAX_HOPS {
+        if chain.agents.is_empty() {
+            for name in [agent, target] {
+                if !chain.agents.iter().any(|a| a == name) {
+                    chain.agents.push(name.to_string());
+                }
+            }
+        }
         return Step::Capped(chain.clone());
     }
     chain.hops += 1;
@@ -145,12 +184,131 @@ pub fn forget_run(run_id: &str) {
     book().runs.remove(run_id);
 }
 
+/// Whether `run_id` is currently followed as a run started for an active chain (a pair turn, task run, or report turn).
+pub fn is_followed(run_id: &str) -> bool {
+    !run_id.is_empty() && book().runs.contains_key(run_id)
+}
+
 /// The chain the turn `run` of `agent` belongs to, when it already wrote to an agent or was started for one (a task
 /// started there carries it on).
 pub fn chain_of_turn(agent: &str, run: Option<&str>) -> Option<String> {
     let book = book();
     let id = key_of(&book, agent, run);
-    book.chains.get(&id).filter(|c| c.hops > 0).map(|c| c.id.clone())
+    let started_for = run.is_some_and(|r| book.runs.contains_key(r));
+    book.chains.get(&id).filter(|c| c.hops > 0 || started_for).map(|c| c.id.clone())
+}
+
+/// What a task keeps of the chain it was started in (jobs.rs `chain`): enough to rejoin it, after a restart too.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Link {
+    /// The chain's key (a root run, an agent's untracked turns, or its `uid` when made again).
+    pub key: String,
+    pub uid: String,
+    /// Its hops when the task started (a chain made again starts there).
+    pub hops: u32,
+    pub root_agent: String,
+    pub root_run: Option<String>,
+    /// Started by agents among themselves: from a turn started for the chain (a target's answering turn, a task's run,
+    /// a report's turn), not from the turn of the person that began it. The chain's money limit counts these.
+    pub by_agents: bool,
+    /// The agents that have already exchanged in this chain (preserved across restarts for the cap card's sentence).
+    pub agents: Vec<String>,
+}
+
+impl Link {
+    pub fn to_value(&self) -> Value {
+        json!({"key": self.key, "uid": self.uid, "hops": self.hops, "root_agent": self.root_agent,
+               "root_run": self.root_run, "by_agents": self.by_agents, "agents": self.agents})
+    }
+
+    pub fn of(value: &Value) -> Option<Link> {
+        let text = |k: &str| value.get(k).and_then(Value::as_str).map(str::to_string);
+        let (key, uid) = (text("key").filter(|k| !k.is_empty())?, text("uid").filter(|u| !u.is_empty())?);
+        let agents = value
+            .get("agents")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        Some(Link {
+            key,
+            uid,
+            hops: value.get("hops").and_then(Value::as_u64).unwrap_or(0).min(u64::from(u32::MAX)) as u32,
+            root_agent: text("root_agent").unwrap_or_default(),
+            root_run: text("root_run"),
+            by_agents: value.get("by_agents").and_then(Value::as_bool).unwrap_or(false),
+            agents,
+        })
+    }
+}
+
+/// The chain a task started now from `agent`'s turn `run` carries on (made when the turn has none yet: a task the
+/// person's turn starts begins one, so what its report turns start again counts in it).
+pub fn link_for_task(agent: &str, run: Option<&str>, now: f64) -> Link {
+    let mut book = book();
+    prune(&mut book, now);
+    let id = key_of(&book, agent, run);
+    let tracked_by_agents = run.is_some_and(|r| book.runs.contains_key(r));
+    let chain = book.chains.entry(id.clone()).or_insert_with(|| new_chain(&id, agent, run, now));
+    if run.is_none() && chain.root_run.is_none() && now - chain.last >= UNTRACKED_IDLE {
+        chain.hops = 0;
+        chain.agents.clear();
+        chain.uid = new_uid();
+        chain.continued = false;
+    }
+    chain.last = now;
+    // Tracked turns started for the chain (`book.runs`), or untracked chains past hop 1 (or continued after reset):
+    // direct person tasks (`hops == 0`, no agent exchange) stay `by_agents = false`.
+    let by_agents = tracked_by_agents || (run.is_none() && (chain.hops > 1 || (chain.hops >= 1 && chain.continued)));
+    Link {
+        key: chain.id.clone(),
+        uid: chain.uid.clone(),
+        hops: chain.hops,
+        root_agent: chain.root_agent.clone(),
+        root_run: chain.root_run.clone(),
+        by_agents,
+        agents: chain.agents.clone(),
+    }
+}
+
+/// A chain of its own for a task started by nobody's turn (the safety net, the Carnet's fill, a test).
+pub fn link_alone(agent: &str, now: f64) -> Link {
+    let mut book = book();
+    prune(&mut book, now);
+    let uid = new_uid();
+    book.chains.insert(uid.clone(), Chain { uid: uid.clone(), ..new_chain(&uid, agent, None, now) });
+    Link { key: uid.clone(), uid, root_agent: agent.to_string(), ..Link::default() }
+}
+
+/// Run `run_id` (a task's run, a turn telling its end) belongs to the chain of `link`: made again from it when it is
+/// gone (a restart, six hours quiet), apart under its own mark when its key is another chain's now (an agent's
+/// untracked turns started again).
+pub fn rejoin(run_id: &str, link: &Link, now: f64) {
+    if run_id.is_empty() || link.uid.is_empty() {
+        return;
+    }
+    let mut book = book();
+    prune(&mut book, now);
+    let key = match book.chains.get(&link.key) {
+        Some(chain) if chain.uid != link.uid => link.uid.clone(),
+        _ => link.key.clone(),
+    };
+    let chain = book.chains.entry(key.clone()).or_insert_with(|| Chain {
+        id: key.clone(),
+        uid: link.uid.clone(),
+        hops: link.hops,
+        root_agent: link.root_agent.clone(),
+        root_run: link.root_run.clone(),
+        agents: link.agents.clone(),
+        last: now,
+        ..Chain::default()
+    });
+    for name in &link.agents {
+        if !chain.agents.iter().any(|a| a == name) {
+            chain.agents.push(name.clone());
+        }
+    }
+    chain.last = now;
+    book.runs.insert(run_id.to_string(), key);
 }
 
 pub fn chain(id: &str) -> Option<Chain> {
@@ -162,6 +320,7 @@ pub fn reset(id: &str) {
     if let Some(chain) = book().chains.get_mut(id) {
         chain.hops = 0;
         chain.card = None;
+        chain.continued = true;
     }
 }
 
@@ -361,6 +520,49 @@ mod tests {
         assert!(matches!(step(&a, None, &b, 20.0 + UNTRACKED_IDLE), Step::Go { hop: 1, .. }));
         assert_eq!(chain_of_turn(&a, None), Some(untracked(&a)));
         assert_eq!(chain_of_turn(&b, None), None);
+    }
+
+    /// Review of bridge-work-1-2 (29/11): A starts B with `back`; B's report comes back in a new turn of A, which
+    /// starts B again. That turn rejoins the task's chain (`rejoin`): its start is a hop of the same chain, by agents
+    /// among themselves, and the cap comes. A chain gone (a restart) is made again from the task's link.
+    #[test]
+    fn a_report_turn_carries_the_tasks_chain() {
+        let (a, b) = fresh("rb");
+        let root = format!("run-{}", py::uuid4_hex());
+        assert!(matches!(step(&a, Some(&root), &b, 1.0), Step::Go { hop: 1, .. }));
+        let link = link_for_task(&a, Some(&root), 1.0);
+        assert_eq!((link.key.as_str(), link.hops, link.by_agents), (root.as_str(), 1, false), "the person's own turn");
+        // the task's run, then A's report turn
+        rejoin("task-run-1", &link, 2.0);
+        let report = format!("report-{}", py::uuid4_hex());
+        rejoin(&report, &link, 3.0);
+        assert_eq!(step(&a, Some(&report), &b, 4.0), Step::Go { chain: root.clone(), hop: 2 });
+        let again = link_for_task(&a, Some(&report), 4.0);
+        assert!(again.by_agents && again.uid == link.uid, "started among agents, in the same chain");
+        assert_eq!(Link::of(&again.to_value()), Some(again.clone()));
+        for hop in 3..=MAX_HOPS {
+            assert!(matches!(step(&a, Some(&report), &b, 4.0 + hop as f64), Step::Go { hop: h, .. } if h == hop));
+        }
+        assert!(matches!(step(&a, Some(&report), &b, 10.0), Step::Capped(_)), "the cap counts the report turns");
+        // the chain forgotten (a restart): made again from the link, its hops then
+        book().chains.remove(&root);
+        let later = format!("report-{}", py::uuid4_hex());
+        rejoin(&later, &again, 11.0);
+        let made = chain(&root).expect("made again");
+        assert_eq!((made.uid.as_str(), made.hops), (link.uid.as_str(), again.hops));
+        // an agent's untracked chain started again: a new mark, the old link rejoins apart under its own
+        let (c, d) = fresh("ut");
+        step(&c, None, &d, 100.0);
+        let old = link_for_task(&c, None, 100.0);
+        step(&c, None, &d, 100.0 + UNTRACKED_IDLE);
+        assert_ne!(chain(&untracked(&c)).unwrap().uid, old.uid);
+        let run = format!("report-{}", py::uuid4_hex());
+        rejoin(&run, &old, 101.0 + UNTRACKED_IDLE);
+        assert_eq!(chain(&old.uid).map(|ch| ch.uid), Some(old.uid.clone()));
+        assert_eq!(chain_of_turn(&c, Some(&run)), Some(old.uid.clone()));
+        // a task nobody's turn started: a chain of its own
+        let alone = link_alone(&c, 200.0);
+        assert!(alone.key == alone.uid && !alone.by_agents && chain(&alone.key).is_some());
     }
 
     #[test]

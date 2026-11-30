@@ -22,7 +22,7 @@
 //! 4. **Sample first**: `sample` reads N documents spread over the archive (50 by default) and writes nothing: a report
 //!    of what it would record (per type, with the documents' titles), the tokens and euros it took, and the estimate for
 //!    the whole archive (the pre-filter's count × the sample's cost per document, its time too). Then the **full pass**
-//!    runs as a background job (« Tâches de fond », jobs.rs lists it) with a hard cap in euros: before each call the
+//!    runs as a background job (kept with the tasks, jobs.rs) with a hard cap in euros: before each call the
 //!    bridge counts what it may cost at most (its prompt, its longest answer, at the model's prices) and pauses rather
 //!    than pass the cap; the person resumes with a bigger one. At the end a report and a notification.
 //! 5. **Model**: the agent's own model, the one its conversations use (on the offer the offer's, at home the one set
@@ -42,6 +42,9 @@
 //!     POST  /v1/agents/{id}/archives/{archive}/records/sample   {size?, model?, price_in?, price_out?}  (202)
 //!     POST  /v1/agents/{id}/archives/{archive}/records/run      {budget_eur, model?, price_in?, price_out?,
 //!                                                                retry_given_up?}
+//!     POST  /v1/agents/{id}/archives/{archive}/records/stop     the pass going on stops after its current batch
+//!                                                                (paused « stopped »: a later run reads only what is
+//!                                                                left); 409 when none goes on
 //!     PATCH /v1/agents/{id}/archives/{archive}/records          {nightly}
 //!
 //! Command line: `bipbridge archive extract --agent vie [--id mails] --sample 50 [--model M]`, then
@@ -1716,7 +1719,7 @@ pub fn running_for(config: &Config, agent: &str) -> Option<Dict> {
     })
 }
 
-/// The person's controls on an extraction job (jobs.rs sends them here).
+/// The person's stop of an extraction job (`stop_route`): it stops after its current batch.
 pub fn pause(config: &Config, job_id: &str) -> anyhow::Result<Dict> {
     let _guard = job_lock();
     let Some(mut job) = crate::jobs::load(config, job_id) else {
@@ -1984,6 +1987,28 @@ async fn run_route(
     Ok(web::ok(Value::Object(out)))
 }
 
+/// The pass going on in this archive stopped (its cap is the person's, up to 500 €: since 1.2 the tasks' own pause
+/// and resume routes are gone, review of bridge-work-1-2, 29/11): 409 when none goes on.
+async fn stop_route(
+    State(state): State<AppState>,
+    UrlPath((agent_id, id)): UrlPath<(String, String)>,
+) -> ApiResult<Response> {
+    let config = state.config();
+    let (agent, archive) = found(&config, &agent_id, &id)?;
+    let out = tokio::task::spawn_blocking(move || -> ApiResult<Value> {
+        let going = running_for(&config, &agent.name)
+            .filter(|j| j.get("archive").and_then(Value::as_str) == Some(archive.id.as_str()))
+            .ok_or_else(|| HttpError::new(409, "no pass goes on in this archive"))?;
+        let id = tk::str_or_empty(going.get("id"));
+        let job = pause(&config, &id).map_err(|e| HttpError::new(409, e.to_string()))?;
+        tracing::info!(target: "bipbridge::archives", archive = %archive.id, job = %id, "records: the pass stopped by the person");
+        Ok(Value::Object(job))
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(web::ok(out))
+}
+
 async fn change_route(
     State(state): State<AppState>,
     UrlPath((agent_id, id)): UrlPath<(String, String)>,
@@ -2009,6 +2034,7 @@ pub fn router() -> Router<AppState> {
         .route("/agents/{agent_id}/archives/{id}/records", get(state_route).patch(change_route))
         .route("/agents/{agent_id}/archives/{id}/records/sample", post(sample_route))
         .route("/agents/{agent_id}/archives/{id}/records/run", post(run_route))
+        .route("/agents/{agent_id}/archives/{id}/records/stop", post(stop_route))
 }
 
 // -- the agent's tool ------------------------------------------------------------------------------------------------
@@ -2022,8 +2048,8 @@ pub fn tool(config: &Config, agent: &str) -> Value {
     action status: what was read, the last sample's report and the pass running. action sample: tries it on {SAMPLE_SIZE} \
     documents spread over the archive WITHOUT writing anything (a few cents at most) and keeps a report: what it would \
     record, what it cost, the estimate for the whole archive; it takes a minute or two: call status after. action \
-    propose: proposes the whole pass to your person as a background task with a cap (from the sample's estimate); they \
-    start it in « Tâches de fond » or in « Archives ». Never start the whole pass yourself. Tell your person that the \
+    propose: proposes the whole pass to your person with a cap (from the sample's estimate); they start it in \
+    « Archives ». Never start the whole pass yourself. Tell your person that the \
     documents' text is sent to the model's provider (unless the model runs at home).", names.join(", ")),
         "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["status", "sample", "propose"]},
@@ -2133,7 +2159,7 @@ pub async fn tool_call(config: Arc<Config>, agent: &AgentConfig, arguments: &Dic
                 Ok(m) => m,
                 Err(why) => return Ok(tool_text(&why, true)),
             };
-            let cap = config.archive_records.sample_cap_eur.min(config.jobs.direct_budget_eur);
+            let cap = config.archive_records.sample_cap_eur.min(config.jobs.limit_eur);
             match start_sample(config.clone(), archive.clone(), model.clone(), SAMPLE_SIZE, cap) {
                 Ok(()) => Ok(tool_text(
                     &format!(
@@ -2168,7 +2194,7 @@ found and what the whole archive would cost. {}",
             let job = tokio::task::spawn_blocking(move || new_job(&c, &a, &m, cap, "proposed", "agent")).await??;
             Ok(tool_text(
                 &format!(
-                    "Proposed: « {} », capped at {} with your model. It starts only when your person starts it in « Tâches de fond » (or in « Archives »): tell them so, with the sample's numbers.",
+                    "Proposed: « {} », capped at {} with your model. It starts only when your person starts it in « Archives »: tell them so, with the sample's numbers.",
                     tk::str_or_empty(job.get("title")),
                     crate::jobs::euros_text(cap)
                 ),
@@ -2274,7 +2300,7 @@ pub fn cli(config: &Config, agent: &AgentConfig, options: &HashMap<String, Strin
             return 2;
         }
         if running_for(&config, &agent.name).is_some() {
-            eprintln!("{}: a pass is running already (see « Tâches de fond »)", agent.name);
+            eprintln!("{}: a pass is running already", agent.name);
             return 1;
         }
         if options.contains_key("retry-given-up") {
@@ -2296,7 +2322,7 @@ pub fn cli(config: &Config, agent: &AgentConfig, options: &HashMap<String, Strin
             }
         };
         let job_id = tk::str_or_empty(job.get("id"));
-        println!("Job {job_id} running (it shows in « Tâches de fond »; pause it there, or Ctrl-C here and resume it there).");
+        println!("Job {job_id} running.");
         let (c, id) = (config.clone(), job_id.clone());
         runtime.block_on(async move {
             let ticker = {

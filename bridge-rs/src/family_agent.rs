@@ -1856,7 +1856,6 @@ mod tests {
             "read_page",
             "list_pages",
             "routine_trigger",
-            "propose_task",
             "tell_family",
             "archives_search",
             "upcoming_dates",

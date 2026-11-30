@@ -5,7 +5,6 @@ replayed; on by default since 21/11, off with `[status] enabled = false`."""
 import json
 
 from bbkit.common import AUTH, read_sse, sse
-from bbkit.servers import wait_until
 
 from test_threads_send import SESSION, agent, send, user
 
@@ -72,26 +71,6 @@ def test_on_by_default(bridges, fakes):
     """21/11: both apps read them since rc-1118 and the review's points before switching on are done."""
     bridge = start(bridges, fakes, enabled=None)
     assert "turn.status" in [name for name, _ in events(bridge, asked=True)]
-
-
-def test_a_background_tasks_activity_says_what_it_does_now(bridges, fakes):
-    """The task's card: the same status as a conversation's working line, its `started` for « depuis 12 min »."""
-    bridge = bridges.new(change=lambda c: c.update(status={"enabled": True})).start()
-    fakes.hermes.rounds = 1000
-    fakes.hermes.runs["r1"] = [sse("tool.started", tool="mcp__bipagents__mail_read", tool_call_id="m",
-                                   preview="Objet : résultats d'analyses")]
-    task = {"title": "Trier les e-mails", "prompt": "Trie mes e-mails de 2025.", "budget_eur": 0.5}
-    job = bridge.post("/v1/agents/wellness/jobs", headers=AUTH, json=task).json()
-
-    def status():
-        jobs = bridge.get("/v1/jobs?agent=wellness", headers=AUTH).json()["jobs"]
-        return ((jobs[0].get("activity") or {}).get("status") or {}) if jobs else {}
-
-    assert wait_until(lambda: status().get("state") == "tool", timeout=15)
-    found = status()
-    assert found["kind"] == "mailRead" and found["site"] is None
-    assert "analyses" not in json.dumps(found, ensure_ascii=False), "never a call's arguments"
-    assert bridge.delete(f"/v1/jobs/{job['id']}", headers=AUTH).status_code == 200
 
 
 def test_the_brake_route_answers_plainly(bridges, fakes):

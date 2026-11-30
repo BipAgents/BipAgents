@@ -7,8 +7,9 @@ import time
 
 import pytest
 
-from bbkit.common import AUTH
+from bbkit.common import tasks
 from bbkit.servers import wait_until
+from bbkit.mcp import call, give_token
 from test_jobs import TASK, view
 from test_sandbox import isolated, started
 
@@ -24,9 +25,10 @@ def test_a_tasks_drafts_are_gone_after_it_ends_and_the_persons_files_remain(brid
     (home / ".cache" / "pip" / "wheel.whl").write_bytes(b"PK wheel")   # a recent cache: kept (two weeks)
     started(bridge, hub, ["wellness"])
     fakes.hermes.rounds = 1
-    started_job = bridge.post("/v1/agents/wellness/jobs", headers=AUTH, json=TASK)
-    assert started_job.status_code == 200, started_job.text
-    job = started_job.json()
+    give_token(bridge)
+    made = call(bridge, "start_task", TASK)
+    assert not made["isError"], made
+    job = tasks(bridge)[-1]
     # the task's rules name its own drafts folder
     run = fakes.hermes.seen("/p/wellness/v1/runs", "POST")[0].json()
     assert f"go in /workspace/brouillons/{job['id']}: it is emptied a day after the task ends" in run["input"]

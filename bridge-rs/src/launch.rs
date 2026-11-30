@@ -147,7 +147,7 @@ pub fn note(from: &str) -> String {
          language, plain words: what you understood (one sentence) and what you are doing first; then do that first \
          step with your tools. Your usual rules hold: a card for their OK before anything sensitive, nothing sent, \
          paid or deleted without it. Work that takes long: one background task. What they do themselves: \
-         notebook_task proposals; later work: propose_task cards. A watch (« préviens-moi quand… ») is YOUR watcher: \
+         notebook_task proposals. A watch (« préviens-moi quand… ») is YOUR watcher: \
          connector_register with watch {{every, notify}}; a regular job, routine_schedule. Not in view: tool_search \
          for it first, never say you can't. Don't answer {from}.\n-->"
     )

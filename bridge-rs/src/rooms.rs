@@ -177,7 +177,7 @@ new. Reply now, briefly: what you did and what is left, then the DONE and NEXT l
 /// The same, to a turn before a goal (a discussion: no DONE line there).
 pub const WRAP_STEER_DISCUSSION: &str = "[BipAgents] This turn is close to its limit. Call no more tools: give your \
 person your answer now from what you already have (do the reasoning and the sums now, here), never « next turn » or \
-« later ». If real work is truly left, propose a background task (propose_task) and say so plainly. Then the NEXT \
+« later ». If real work is truly left, start a background task (start_task) and say so plainly. Then the NEXT \
 line.";
 /// Told to a turn past this share of its limit (%): team work early (its next turns go on), a discussion later (its
 /// answer is the person's only one: 2026-11-03, Wellness read Oura and Garmin, was told at 60 % to stop and say « what
@@ -187,8 +187,8 @@ pub const STEER_PERCENT_DISCUSSION: i64 = 80;
 /// In a room turn the agent finishes what it was asked: there is no « next turn » unless the person writes again.
 pub const NO_DEFERRAL: &str = "Finish what your person asked within this turn, with the data you have (the reasoning, \
 the sums, the opinion): never end by promising to do it later or « at the next turn », there is none unless your \
-person writes again. If it truly needs long work, propose a background task (propose_task) and say plainly that it \
-waits for their go in « Tâches de fond ».";
+person writes again. If it truly needs long work, start a background task (start_task) and say plainly what you \
+started: its report comes back here.";
 /// A follow-up within this long after an agent's answer goes to that agent (`continuity`).
 pub const CONTINUITY_SECONDS: f64 = 3600.0;
 /// Another agent's rule score from which a follow-up clearly concerns it rather than the one who just answered.

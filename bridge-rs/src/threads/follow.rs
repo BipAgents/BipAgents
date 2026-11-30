@@ -124,6 +124,11 @@ fn files(item: &Item) -> Vec<String> {
 /// (22/11), so one asked before a message added to that turn is placed after it too: it is not that message's, and a
 /// quick talk sent into the turn is never held by it (22/11 relecture 2, R1).
 fn of_this_turn(row: &Value, items: &[Item], at: usize) -> bool {
+    // a card of the place itself (a tip, the space, the time zone: card_place.rs `MAIN_ONLY`, in the main conversation
+    // since 1.2) never answers a message: no turn asked it
+    if row.get("run_id").and_then(Value::as_str).is_some_and(crate::card_place::main_only) {
+        return false;
+    }
     let placed = match row.get("after").and_then(Value::as_str) {
         Some(after) => items.iter().position(|i| i.id == after).is_some_and(|k| k >= at),
         None => false,
@@ -302,6 +307,19 @@ mod tests {
         assert_eq!(state_of(&items, &[untimed], &[], None, false, "QT-1", "t")["needs"], "approval");
         let question = json!({"after": "m_4", "created_at": "1970-01-01T00:02:30Z"});
         assert_eq!(state_of(&items, &[], &[question], None, false, "QT-1", "t")["state"], "reply");
+    }
+
+    /// 1.2: the place's own cards show in the main conversation (a tip proposed with the very message, the space, the
+    /// time zone): none is that message's, the quick talk goes on.
+    #[test]
+    fn a_card_of_the_place_never_holds_the_quick_talk() {
+        let items = thread();
+        for run_id in ["bip-tip-0123456789ab", "bip-space-0123456789ab", "bip-time-1790000000"] {
+            let card = json!({"run_id": run_id, "command": "Essayer", "after": "m_3", "created_at": 205.0});
+            assert_eq!(state_of(&items, &[card], &[], None, false, "QT-1", "t")["state"], "running", "{run_id}");
+        }
+        let asked = json!({"run_id": "bip-site-0123456789ab", "command": "exemple.fr", "after": "m_3", "created_at": 205.0});
+        assert_eq!(state_of(&items, &[asked], &[], None, false, "QT-1", "t")["needs"], "approval");
     }
 
     #[test]

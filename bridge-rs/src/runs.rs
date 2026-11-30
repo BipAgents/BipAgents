@@ -57,16 +57,16 @@ pub const GIVE_UP_AFTER: u32 = 40;
 pub const UNREACHABLE_AFTER: u32 = 3;
 /// The safety net's steer starts with this (the apps hide such rows: HermesKit SteerMarker, Android Hermes.kt).
 pub const HANDOFF_MARK: &str = "[bipagents:handoff]";
-pub const HANDOFF_TEXT: &str = "This is long: hand the rest over to a background task now (start_task, within the \
-default budget, or propose_task), tell your person in one sentence, and stop here.";
+pub const HANDOFF_TEXT: &str = "This is long: hand the rest over to a background task now (start_task), tell your \
+person in one sentence what you started, and stop here: they may talk to you meanwhile.";
 /// Tools that hand work over already (the agent's MCP tools, maybe with Hermes' `mcp_<server>_` prefix).
-pub const HANDOFF_TOOLS: [&str; 3] = ["start_task", "propose_task", "notebook_fill"];
+pub const HANDOFF_TOOLS: [&str; 2] = ["start_task", "notebook_fill"];
 /// Hermes' sub-agents: the tool, and the lifecycle events its children send on the parent's run.
 pub const DELEGATE_TOOL: &str = "delegate_task";
 pub const SUBAGENT_START: &str = "subagent.start";
 pub const SUBAGENT_DONE: &str = "subagent.complete";
 /// The bridge's own words in a run's stream (after the safety net's rescue): `{code, text, job_id?, title?}`; the
-/// apps show them as a notice. Codes: `handoff_started`, `handoff_proposed`, `handoff_failed`; the brake's
+/// apps show them as a notice. Codes: `handoff_started`, `handoff_failed`; the brake's
 /// (loop_brake.rs) `loop_stopped` (`rescue: true` when a rescue turn follows), `loop_rescue_started` (`run_id`: the
 /// rescue turn's, whose events follow in this same stream; nothing shown) and `loop_rescue_failed`.
 pub const NOTICE: &str = "bridge.notice";
@@ -273,23 +273,19 @@ fn keep_calls(calls: &mut Vec<BridgeCall>) {
     }
 }
 
-/// A handing-over tool that answered it did not (start_task's « Not started: … », a refused budget, no jobs here): its
-/// event's `error` (Hermes', or the bridge's for a refusal it said plainly: `RunHub::with_refused`), a refusal kept
-/// in its preview (`{"result": "Not …"}`), or the words of one.
+/// A handing-over tool that answered it did not (start_task's « Not started: … », no jobs here): its event's `error`
+/// (Hermes', or the bridge's for a refusal it said plainly: `RunHub::with_refused`), a refusal kept in its preview
+/// (`{"result": "Not …"}`), or the words of one.
 fn handoff_refused(event: &SSEEvent) -> bool {
     let preview = event.data.get("preview").and_then(Value::as_str).unwrap_or("");
     event.data.get("error").and_then(Value::as_bool).unwrap_or(false)
         || crate::tool_answers::rendered_not_done(preview)
         || preview.contains("Not started")
         || preview.contains("aren't available here")
-        || preview.contains("may take without your person's go")
-        || preview.contains("enough of your proposals")
 }
 
 /// A steered run whose final words are at least this long answered after all: no rescue.
 pub const RESCUE_REPLY_CHARS: usize = 600;
-/// The push of a task the bridge started for a stopped run.
-pub const RESCUE_BODY: &str = "Continue en tâche de fond";
 
 /// The person's request in a conversation: its last message from them that is theirs (not the safety net's steer,
 /// another bridge marker or a sub-task's report), with the words they added during its turn after it.
@@ -656,7 +652,7 @@ pub struct SubscriptionState {
     /// What was pushed already (approvals by request, questions by `clarify:<id>`).
     pub pushed: HashSet<String>,
     /// The long-work safety net (`handoff`): when the hub began following the run, its tool calls so far, whether the
-    /// agent already handed work over (start_task, propose_task, notebook_fill), and whether the bridge steered.
+    /// agent already handed work over (start_task, notebook_fill), and whether the bridge steered.
     pub followed_since: f64,
     pub tool_calls: u32,
     /// The run's tool steps (the calls started together before any ended count once: one model answer each), and
@@ -691,6 +687,10 @@ pub struct SubscriptionState {
     pub used_browser: bool,
     /// A background task's run (jobs.rs): the brake's higher limits (loop_brake.rs).
     pub background: bool,
+    /// A resumed turn running in a hidden thread (e.g. a card or offer answered on an older routine session whose
+    /// `last_session` was later superseded): keeps `Kind::Card` semantics, never a visible conversation for
+    /// `jobs::caller_session`.
+    pub hidden_thread: bool,
     /// A turn nobody started from an app (background_turn.rs: a routine, a watcher's, a task, a resumed one): while no
     /// app follows it, what it asks is kept by the bridge, never waited for inside Hermes (held_approvals.rs).
     pub unattended: bool,
@@ -810,6 +810,7 @@ impl Default for SubscriptionState {
             phone: None,
             used_browser: false,
             background: false,
+            hidden_thread: false,
             unattended: false,
             turn: crate::loop_brake::TurnCount::default(),
             braked: false,
@@ -959,6 +960,16 @@ where
 {
     let session = CALL_SESSION.try_with(|s| s.clone()).ok().flatten();
     tokio::task::spawn_blocking(move || CALL_SESSION.sync_scope(session, work))
+}
+
+/// Summary of a live run tracked in `RunHub` for chain fallback without `_meta`.
+#[derive(Debug, Clone)]
+pub struct LiveRun {
+    pub run_id: String,
+    pub session_id: Option<String>,
+    pub background: bool,
+    pub user_turn: bool,
+    pub followed_since: f64,
 }
 
 tokio::task_local! {
@@ -3386,6 +3397,14 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         }
     }
 
+    /// A turn running in a hidden thread (e.g. a card or offer resumed on a routine's hidden session).
+    pub fn mark_hidden_thread(&self, agent: &str, run_id: &str) {
+        let inner = lock(&self.inner);
+        if let Some(sub) = inner.subs.get(&(agent.to_string(), run_id.to_string())) {
+            lock(&sub.state).hidden_thread = true;
+        }
+    }
+
     /// The agent's runs going on that are inside a call of the bridge's tool `tool` right now (their last
     /// `tool.started` was it, not yet completed): who a tool call may belong to when several people's turns go on at
     /// once (shared_pages.rs `who`). Empty when the hub has not seen the call start yet.
@@ -3691,6 +3710,48 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         }
     }
 
+    /// Snapshot of all currently active runs for `agent` (not finished, no terminal event, not braked):
+    /// used by `jobs::chain_run_for` when `_meta` is absent and multiple agent runs overlap (e.g., a
+    /// background task plus a `report_back` turn).
+    pub fn live_runs(&self, agent: &str) -> Vec<LiveRun> {
+        let inner = lock(&self.inner);
+        let mut out: Vec<LiveRun> = Vec::new();
+        for sub in inner.subs.values().filter(|sub| sub.agent.name == agent) {
+            let st = lock(&sub.state);
+            if st.finished || st.terminal.is_some() || st.braked || out.iter().any(|r| r.run_id == sub.run_id) {
+                continue;
+            }
+            out.push(LiveRun {
+                run_id: sub.run_id.clone(),
+                session_id: st.session_id.clone().filter(|s| !s.is_empty()),
+                background: st.background,
+                user_turn: st.end_push || st.go_on_of.is_some() || st.rescue_of.is_some() || st.restart_of.is_some(),
+                followed_since: st.followed_since,
+            });
+        }
+        out
+    }
+
+    /// The Hermes session id associated with `run_id` of `agent`, if followed in the hub.
+    pub fn run_session(&self, agent: &str, run_id: &str) -> Option<String> {
+        let sub = self.subscription(agent, run_id)?;
+        let st = lock(&sub.state);
+        st.session_id.clone().filter(|s| !s.is_empty())
+    }
+
+    /// Whether `agent` has an active (non-finished, non-terminal) run on `session` that is a background,
+    /// room, or guest turn (i.e. not a visible user conversation of `agent`).
+    pub(crate) fn is_hidden_session(&self, agent: &str, session: &str) -> bool {
+        let inner = lock(&self.inner);
+        inner.subs.values().filter(|sub| sub.agent.name == agent).any(|sub| {
+            let st = lock(&sub.state);
+            !st.finished
+                && st.terminal.is_none()
+                && st.session_id.as_deref() == Some(session)
+                && (st.background || st.room_id.is_some() || st.guest || st.hidden_thread)
+        })
+    }
+
     /// The followed run a request of the bridge's `tool` by `agent` waits in until its call starts (`claim_call_with`):
     /// the run of the session the call says (Hermes patch 0028, `CALL_SESSION`), or none; without one (a connector's
     /// entry), the one whose last call was that tool, else the most recent: only a step's mark rides on it.
@@ -3721,7 +3782,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
     /// The long-work safety net (decided 2026-10-22, independent of the model): a run in a person's conversation (not a
     /// background task's own, whose watch has no end push) that passes `[jobs] handoff_tool_calls` tool calls or
     /// `handoff_seconds` is steered once, at a tool boundary, to hand the rest over to a background task. Not when the
-    /// agent already did (start_task, propose_task, notebook_fill); never while a sub-agent works for the run (the
+    /// agent already did (start_task, notebook_fill); never while a sub-agent works for the run (the
     /// steer reached the agent with the sub-agent's result and stopped it there, 2026-10-24); a browsing run (a
     /// browser tool among its last `handoff_browser_window` calls) by `handoff_browser_*` only (never by default), and
     /// neither the calls nor the time spent browsing or delegating count for the others. The apps hide the steered
@@ -3819,12 +3880,11 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
     }
 
     /// The safety net's second half (2026-10-24: never end silently): a run it steered that ends (completed or failed)
-    /// without handing over (no start_task, propose_task or notebook_fill that worked) and without a real answer (its
-    /// final text shorter than `RESCUE_REPLY_CHARS`: « je continue en arrière-plan » said but not done, or nothing) has
-    /// its task started by the bridge: the person's request (the conversation's last message from them) and what the
-    /// run did so far (its tool steps, its words), within `[jobs] direct_budget_eur`. Refused (another task runs, too
-    /// many at once…): proposed instead, the card with « Démarrer » in the conversation; that refused too: said. The
-    /// conversation is told by a `bridge.notice` event (before the run's end, so a follower shows it), and a push.
+    /// without handing over (no start_task or notebook_fill that worked) and without a real answer (its final text
+    /// shorter than `RESCUE_REPLY_CHARS`: « je continue en arrière-plan » said but not done, or nothing) has its task
+    /// started by the bridge: the person's request (the conversation's last message from them) and what the run did so
+    /// far (its tool steps, its words), under the hidden limit (jobs.rs `limit_eur`). Refused (too many at once…): said,
+    /// with a push. The conversation is told by a `bridge.notice` event (before the run's end, so a follower shows it).
     async fn rescue(self: &Arc<Self>, sub: &Arc<RunSubscription>, terminal: &SSEEvent) {
         if !matches!(terminal.r#type.as_str(), "run.completed" | "run.failed") {
             return;
@@ -3891,10 +3951,15 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         };
         let title = rescue_title(&request);
         let prompt = rescue_prompt(&request, &steps, &said);
-        let budget = crate::jobs::direct_budget_eur(&config);
+        // the turn's chain carried on (agent_hops.rs): a report's turn moved to a task still counts in its chain
+        let launch = crate::jobs::Launch {
+            chain: Some(crate::agent_hops::link_for_task(&agent.name, Some(&sub.run_id), crate::py::time_time())),
+            launched: Some(json!({"agent": agent.name, "session": session, "job": null, "run": sub.run_id})),
+            report_to: None,
+        };
         let started = tokio::time::timeout(
             Duration::from_secs(45),
-            jobs.create_from(&agent, &title, &prompt, budget, None, "asked", session.as_deref()),
+            jobs.create_launched(&agent, &title, &prompt, None, "rescue", session.as_deref(), launch),
         )
         .await
         .unwrap_or_else(|_| Err(crate::jobs::JobError("the agent did not answer in time".into()).into()));
@@ -3906,57 +3971,29 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                 let job_id = crate::tools_knowledge::str_or_empty(job.get("id"));
                 tracing::info!(agent = %agent.name, run_id = %sub.run_id, job = %job_id,
                     "long run: the bridge started the background task");
+                // what the agent launched, said in its conversation (1.2: no task shown, its result comes back there)
                 notice.insert("code".into(), json!("handoff_started"));
-                notice.insert("job_id".into(), json!(job_id));
                 notice.insert(
                     "text".into(),
-                    json!(format!(
-                        "La suite continue en tâche de fond : « {title} ». Je te préviens quand c'est fini."
-                    )),
+                    json!(format!("Je continue en arrière-plan : « {title} ». Je te dis quand c'est prêt.")),
                 );
-                if let Some(push) = self.push.clone() {
-                    let (name, session) = (agent.name.clone(), session.clone());
-                    let line = format!("{RESCUE_BODY} : {title}");
-                    self.spawn(async move {
-                        push.notify_job(&name, session.as_deref(), &line, &job_id, RESCUE_BODY).await;
-                    });
-                }
             }
             Err(err) => {
                 let reason = format!("{err:#}");
-                tracing::info!(agent = %agent.name, run_id = %sub.run_id, error = %reason,
-                    "long run: the background task could not start, proposed");
-                match jobs.propose_from(&agent, &title, &prompt, "small", session.as_deref()).await {
-                    Ok(job) => {
-                        notice.insert("code".into(), json!("handoff_proposed"));
-                        notice.insert("job_id".into(), json!(crate::tools_knowledge::str_or_empty(job.get("id"))));
-                        notice.insert("reason".into(), json!(reason));
-                        notice.insert(
-                            "text".into(),
-                            json!(format!(
-                                "Je n'ai pas pu continuer en tâche de fond ({reason}). La tâche « {title} » t'attend : \
-touche « Démarrer » pour reprendre."
-                            )),
-                        );
-                    }
-                    Err(again) => {
-                        let reason = format!("{again:#}");
-                        tracing::warn!(agent = %agent.name, run_id = %sub.run_id, error = %reason,
-                            "long run: the background task could not be proposed either");
-                        notice.insert("code".into(), json!("handoff_failed"));
-                        notice.insert("reason".into(), json!(reason));
-                        let text = format!(
-                            "Je me suis arrêté avant la fin et je n'ai pas pu continuer en tâche de fond ({reason}). \
-Écris « Reprends » pour que je continue."
-                        );
-                        notice.insert("text".into(), json!(text));
-                        if let Some(push) = self.push.clone() {
-                            let (name, run_id, session) = (agent.name.clone(), sub.run_id.clone(), session.clone());
-                            self.spawn(async move {
-                                push.notify_reply(&name, &run_id, &text, session.as_deref()).await;
-                            });
-                        }
-                    }
+                tracing::warn!(agent = %agent.name, run_id = %sub.run_id, error = %reason,
+                    "long run: the background task could not start");
+                notice.insert("code".into(), json!("handoff_failed"));
+                notice.insert("reason".into(), json!(reason));
+                let text = format!(
+                    "Je me suis arrêté avant la fin et je n'ai pas pu continuer en arrière-plan ({reason}). Écris \
+« Reprends » pour que je continue."
+                );
+                notice.insert("text".into(), json!(text));
+                if let Some(push) = self.push.clone() {
+                    let (name, run_id, session) = (agent.name.clone(), sub.run_id.clone(), session.clone());
+                    self.spawn(async move {
+                        push.notify_reply(&name, &run_id, &text, session.as_deref()).await;
+                    });
                 }
             }
         }
@@ -4868,8 +4905,7 @@ mod tests {
     #[test]
     fn a_refused_hand_over_said_plainly_is_still_refused() {
         for (tool, text) in [
-            ("mcp_bipagents_propose_task", crate::jobs::NOT_A_TASK),
-            ("mcp_bipagents_start_task", "budget_eur must be a number of euros"),
+            ("mcp_bipagents_start_task", crate::jobs::NOT_A_TASK),
             ("mcp_bipagents_notebook_fill", "Your Carnet tools are off: the person turns them on in your page of the app."),
         ] {
             let mut wire = crate::tools_knowledge::tool_text(text, true);
@@ -5846,7 +5882,7 @@ mod tests {
         assert!(browser_tool("mcp_bipagents_vault_create_login"));
         assert!(!browser_tool("web_search") && !browser_tool("mcp_bipagents_create_page"));
         assert!(delegate_tool("delegate_task") && !delegate_tool("delegate"));
-        assert!(handoff_tool("mcp_bipagents_start_task") && handoff_tool("propose_task"));
+        assert!(handoff_tool("mcp_bipagents_start_task") && !handoff_tool("propose_task"));
         let refused =
             |data: Value| handoff_refused(&SSEEvent::new("tool.completed", data.as_object().cloned().unwrap(), ""));
         assert!(refused(json!({"tool": "start_task", "error": true})));

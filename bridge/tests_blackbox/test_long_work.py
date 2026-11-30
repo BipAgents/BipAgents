@@ -1,10 +1,9 @@
-"""Long work handed to background tasks (decided 2026-10-22): `start_task` within the direct budget (`[jobs]
-direct_budget_eur`, ≈ 0.20 € at the `[notebook]` prices), refused above it, the budget told to the agent in tokens on
-a home install like this suite's and in euros too only on a place of the offer (2026-11-01: at home the model is the
-person's own, nobody pays those euros); `notebook_fill`; « Remplir mon Carnet »
-for every agent in turn (`/v1/notebook/fill`); and the bridge's safety net, which steers a long conversation run once
-to hand the rest over (`[jobs] handoff…`): never while a sub-agent works or the agent browses (2026-10-24), and a
-steered run that stops without handing over gets its task from the bridge (started, or proposed), said in the run."""
+"""Long work handed to background tasks (decided 2026-10-22; invisible since 1.2, Alex 28/11): `start_task` under the
+hidden money limit (`[jobs] limit_eur`, 1 € at the `[notebook]` prices, five times that at home), never a budget said
+to the agent; `notebook_fill`; « Remplir mon Carnet » for every agent in turn (`/v1/notebook/fill`); and the bridge's
+safety net, which steers a long conversation run once to hand the rest over (`[jobs] handoff…`): never while a
+sub-agent works (2026-10-24), browsing included since 1.2 (its own thresholds, the same by default), and a steered run
+that stops without handing over gets its task from the bridge, said in the run (or why it couldn't)."""
 import itertools
 import json
 import threading
@@ -14,16 +13,17 @@ import httpx
 
 import pytest
 
-from bbkit.common import AUTH, read_sse, sse, in_session, boite_items
+from bbkit.common import AUTH, read_sse, sse, in_session, boite_items, tasks
 from bbkit.mcp import call, give_token, not_done, rpc, text_of
 from bbkit.servers import wait_until
 
-# 0.20 € five times at home (jobs.rs HOME_BUDGET_SCALE) at 0.95 × 0.50 € + 0.05 × 1.50 € per million tokens
-DEFAULT_TOKENS = 1_818_181
+# the hidden limit: 1 € five times at home (jobs.rs HOME_LIMIT_SCALE)
+LIMIT_EUR = 5.0
 
 
 def jobs(bridge):
-    return bridge.get("/v1/jobs", headers=AUTH).json()["jobs"]
+    """The tasks as the bridge keeps them (no route since 1.2)."""
+    return tasks(bridge)
 
 
 def offer_place(bridge):
@@ -33,77 +33,66 @@ def offer_place(bridge):
     settings.write_text(json.dumps({"url": "https://guichet.test/v1/backup", "token": "t1"}))
 
 
-def test_start_task_starts_a_task_within_the_direct_budget(bridges, fakes):
+def test_start_task_starts_a_task_under_the_hidden_limit(bridges, fakes):
     bridge = bridges.new().start()
     give_token(bridge)
     fakes.hermes.rounds = 1000
     names = [t["name"] for t in rpc(bridge, "tools/list").json()["result"]["tools"]]
-    assert "start_task" in names and "notebook_fill" in names and "propose_task" in names
+    assert "start_task" in names and "notebook_fill" in names and "propose_task" not in names
     result = call(bridge, "start_task", {"title": "Tri des mails", "instructions": "Trie mes mails de la semaine."})
     assert not result["isError"], text_of(result)
-    # at home, in tokens only (the euros are counted at the `[notebook]` prices, not the person's own model's)
-    assert text_of(result).startswith("Started in the background (budget about 1,818,181 tokens)")
-    assert "€" not in text_of(result) and "« Background tasks »" in text_of(result)
+    # never a budget said (1.2): the agent tells its person what it started, its report comes back here
+    assert text_of(result).startswith("Started in the background: it works on its own while you go on with your person")
+    assert "€" not in text_of(result) and "token" not in text_of(result) and "Background tasks" not in text_of(result)
     job = jobs(bridge)[0]
-    assert (job["state"], job["proposed_by"], job["max_tokens"]) == ("running", "asked", DEFAULT_TOKENS)
+    assert (job["state"], job["proposed_by"], job["budget_eur"]) == ("running", "asked", LIMIT_EUR)
     assert job["title"] == "Tri des mails" and job["prompt"] == "Trie mes mails de la semaine."
     run = fakes.hermes.started["r1"]
     assert run["input"].startswith("Tri des mails\n\nTrie mes mails de la semaine.\n\n<!--bip:task-rules\nThis is a background task")
     assert not run.get("instructions")
     # five tasks of one agent at once (three 19/11, five 24/11): the sixth is refused, with what to do instead (asked
     # from the person's conversation, which says its session: patch 0028)
-    more = [call(bridge, "start_task", {"title": f"Autre {n}", "instructions": "Encore."}, session="api_person")
-            for n in (2, 3, 4, 5, 6)]
+    more = [call(bridge, "start_task", {"title": f"Autre {n}", "instructions": f"Encore une, la n° {n}."},
+                 session="api_person") for n in (2, 3, 4, 5, 6)]
     assert [not_done(m) for m in more] == [False, False, False, False, True]
     assert text_of(more[4]) == ("Not started: this agent already has five background tasks running. "
-                                "Propose it with propose_task instead, and tell your person so.")
-    for one in jobs(bridge):
-        assert bridge.delete(f"/v1/jobs/{one['id']}", headers=AUTH).status_code == 200
+                                "Do what you can here, or tell your person it has to wait.")
 
 
-def test_start_task_refuses_more_than_the_direct_budget(bridges, fakes):
+def test_start_task_takes_no_budget(bridges, fakes):
+    """1.2: the tool has no budget any more (Alex 28/11); one a model still names is ignored: every task stops at the
+    same hidden limit."""
     bridge = bridges.new().start()
     give_token(bridge)
     fakes.hermes.rounds = 1000
-    above = call(bridge, "start_task", {"title": "Grosse recherche", "instructions": "Cherche.", "budget_eur": 1.5})
-    assert not_done(above)
-    assert "more than the 1,818,181 tokens a task may take without your person's go" in text_of(above)
-    assert "propose_task" in text_of(above)
-    assert not fakes.hermes.seen("/v1/runs", "POST") and jobs(bridge) == []
-    # a smaller one the agent names (Alex 26/11: the tool never says the default's amount, a model makes one up, a few
-    # cents, and its task may not pay for its first step): the default
-    for smaller in (0.5, 0.01, 0):
-        made = call(bridge, "start_task", {"title": f"Petite recherche {smaller}", "instructions": "Cherche.",
-                                           "budget_eur": smaller})
-        assert not made["isError"], text_of(made)
-        assert text_of(made).startswith("Started in the background (budget about 1,818,181 tokens)")
-        task = next(j for j in jobs(bridge) if j["title"] == f"Petite recherche {smaller}")
-        assert (task["budget_eur"], task["max_tokens"]) == (1.0, DEFAULT_TOKENS)
-        assert bridge.delete(f"/v1/jobs/{task['id']}", headers=AUTH).status_code == 200
+    for named in (1.5, 0.01, 0):
+        made = call(bridge, "start_task", {"title": f"Recherche {named}", "instructions": f"Cherche les mutuelles ({named}).",
+                                           "budget_eur": named}, session="api_person")
+        assert not made["isError"] and text_of(made).startswith("Started in the background"), text_of(made)
+        task = next(j for j in jobs(bridge) if j["title"] == f"Recherche {named}")
+        assert task["budget_eur"] == LIMIT_EUR
 
 
-def test_on_a_place_of_the_offer_the_direct_budget_is_told_in_euros(bridges, fakes):
-    # (a task started there waits for the place's room, read from this machine's disk and memory (heavy_work.rs): its
-    # « Started… (budget about 0.20 €) » is jobs.rs' unit test `a_budget_in_euros_on_the_offer…`)
+def test_on_a_place_of_the_offer_the_limit_is_the_offers(bridges, fakes):
+    # (a task started there waits for the place's room, read from this machine's disk and memory, heavy_work.rs)
     bridge = bridges.new()
     offer_place(bridge)
     bridge.start()
     give_token(bridge)
-    above = call(bridge, "start_task", {"title": "Grosse recherche", "instructions": "Cherche.", "budget_eur": 1.5})
-    assert not_done(above) and "more than the 0.20 € a task may take without your person's go" in text_of(above)
-    assert "tokens" not in text_of(above)
-    assert not fakes.hermes.seen("/v1/runs", "POST") and jobs(bridge) == []
+    made = call(bridge, "start_task", {"title": "Grosse recherche", "instructions": "Cherche les mutuelles."})
+    assert not made["isError"] and "€" not in text_of(made) and "token" not in text_of(made), text_of(made)
+    assert jobs(bridge)[0]["budget_eur"] == 1.0
 
 
-def test_the_direct_budget_is_configured(bridges, fakes):
+def test_the_limit_is_configured(bridges, fakes):
     bridge = bridges.new()
-    bridge.config["jobs"] = {"direct_budget_eur": 0.55}
+    bridge.config["jobs"] = {"limit_eur": 0.55}
     bridge.start()
     give_token(bridge)
     fakes.hermes.rounds = 1000
     result = call(bridge, "start_task", {"title": "Comparatif", "instructions": "Compare 10 appartements."})
-    assert text_of(result).startswith("Started in the background (budget about 5,000,000 tokens)")   # 0.55 €, five times at home
-    assert bridge.delete(f"/v1/jobs/{jobs(bridge)[0]['id']}", headers=AUTH).status_code == 200
+    assert text_of(result).startswith("Started in the background")
+    assert jobs(bridge)[0]["budget_eur"] == 2.75   # 0.55 €, five times at home
 
 
 def test_notebook_fill_starts_the_carnets_task(bridges, fakes):
@@ -112,14 +101,13 @@ def test_notebook_fill_starts_the_carnets_task(bridges, fakes):
     fakes.hermes.rounds = 1000
     result = call(bridge, "notebook_fill", {})
     assert not result["isError"]
-    assert text_of(result).startswith("Started in the background (budget about 1,818,181 tokens)")
+    assert text_of(result).startswith("Started in the background")
     job = jobs(bridge)[0]
     assert (job["title"], job["template"], job["proposed_by"]) == ("Fill the Notebook", "notebook_fill", "asked")
     # the Carnet by its English name, as the agent's person reads it (names.rs)
     assert job["prompt"].startswith("Fill your person's Notebook from what you already know about them")
     assert "session_search" in fakes.hermes.started["r1"]["input"]
     assert fakes.hermes.created == [("", {"title": "🧩 Fill the Notebook"})]
-    assert bridge.delete(f"/v1/jobs/{job['id']}", headers=AUTH).status_code == 200
 
 
 @pytest.mark.slow
@@ -157,8 +145,6 @@ def test_fill_my_carnet_stops(bridges, fakes):
     assert bridge.post("/v1/notebook/fill", headers=AUTH, json={"agents": ["wellness"]}).json()["total"] == 1
     stopped = bridge.delete("/v1/notebook/fill", headers=AUTH).json()
     assert stopped["state"] == "stopped"
-    for job in jobs(bridge):
-        bridge.delete(f"/v1/jobs/{job['id']}", headers=AUTH)
 
 
 PREVIEWS = itertools.count()
@@ -214,12 +200,11 @@ def test_a_background_tasks_own_run_is_never_steered(bridges, fakes):
     bridge.start()
     fakes.hermes.rounds = 1000
     fakes.hermes.runs["r1"] = tools("r1", 8)
-    job = bridge.post("/v1/agents/wellness/jobs", headers=AUTH,
-                      json={"title": "Long", "prompt": "Fais-le.", "budget_eur": 0.50}).json()
+    give_token(bridge)
+    assert not call(bridge, "start_task", {"title": "Long", "instructions": "Fais-le en entier."})["isError"]
     assert wait_until(lambda: len(fakes.hermes.seen("/v1/runs/r1/events")) >= 1)
     time.sleep(1.5)
     assert fakes.hermes.steers == []
-    assert bridge.delete(f"/v1/jobs/{job['id']}", headers=AUTH).status_code == 200
 
 
 @pytest.mark.slow
@@ -278,9 +263,11 @@ def test_no_steer_while_a_sub_agent_works_for_the_run(bridges, fakes):
     assert jobs(bridge) == []
 
 
-def test_a_browsing_run_is_left_alone_unless_its_own_thresholds_say(bridges, fakes):
+def test_a_browsing_run_follows_its_own_thresholds(bridges, fakes):
+    """Since 1.2 a browsing run goes to the background too (Alex 28/11), by its own thresholds (by default the same
+    as the others': test_subtasks_hidden.py); none set: left alone."""
     bridge = bridges.new()
-    bridge.config["jobs"] = {"handoff_tool_calls": 3}
+    bridge.config["jobs"] = {"handoff_tool_calls": 3, "handoff_browser_tool_calls": 0, "handoff_browser_seconds": 0}
     bridge.start()
     fakes.hermes.runs["run_b"] = (tools("run_b", 1) + tools("run_b", 10, "mcp_stealth_navigate")
                                   + [sse("run.completed", run_id="run_b", output="ok")])
@@ -288,7 +275,7 @@ def test_a_browsing_run_is_left_alone_unless_its_own_thresholds_say(bridges, fak
     time.sleep(1.5)
     assert fakes.hermes.steers == []
     other = bridges.new()
-    other.config["jobs"] = {"handoff_tool_calls": 3, "handoff_browser_tool_calls": 6}
+    other.config["jobs"] = {"handoff_tool_calls": 3, "handoff_browser_tool_calls": 6, "handoff_browser_seconds": 0}
     other.start()
     fakes.hermes.runs["run_b2"] = tools("run_b2", 10, "mcp_stealth_click_element")
     other.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_b2"})
@@ -309,22 +296,21 @@ def test_a_steered_run_that_stops_without_handing_over_gets_its_task_started(bri
     assert wait_until(lambda: len(fakes.hermes.steers) == 1)
     assert [name for name, _ in events][-2:] == ["bridge.notice", "run.completed"]
     notice = events[-2][1]
-    assert notice["code"] == "handoff_started"
+    assert notice["code"] == "handoff_started" and "job_id" not in notice
     assert notice["title"] == "Cherche-moi une veste en laine bleue, taille M, moins de 150…"
+    assert notice["text"].startswith("Je continue en arrière-plan : « Cherche-moi"), notice
     job = jobs(bridge)[0]
-    assert (job["id"], job["state"], job["proposed_by"], job["max_tokens"]) == (
-        notice["job_id"], "running", "asked", DEFAULT_TOKENS)
+    assert (job["state"], job["proposed_by"], job["budget_eur"], job["from_session"]) == (
+        "running", "rescue", LIMIT_EUR, "api_c")
     assert ASKED in job["prompt"] and "- web_search: x" in job["prompt"]
     assert "Je continue en arrière-plan." in job["prompt"]
     assert ASKED in fakes.hermes.started["r1"]["input"]
-    assert wait_until(lambda: fakes.apns.pushes())
-    payload = fakes.apns.payloads()[0]
-    assert payload["aps"]["alert"]["body"] == "notif.task" and payload["r"] == job["id"]
-    assert in_session(bridge, payload, "api_c")
+    # no task's push of its own (1.2): the notice is in the conversation, the result will come as its message
+    time.sleep(1.0)
+    assert not [p for p in fakes.apns.payloads() if p.get("t") == "task"]
     assert bridge.logged("long run: the bridge started the background task")
     # replayed to an app that comes back
     assert [name for name, _ in follow(bridge, "run_r")][-2:] == ["bridge.notice", "run.completed"]
-    assert bridge.delete(f"/v1/jobs/{job['id']}", headers=AUTH).status_code == 200
 
 
 # Hermes v0.23.1's own wrapper of a steer (agent/prompt_builder.py `STEER_MARKER_OPEN`), as it stores one
@@ -369,21 +355,23 @@ def test_a_rescued_task_takes_the_persons_words_never_hermes_wrapper(bridges, fa
     assert f"« {ASKED}\nEn noir plutôt »" in job["prompt"], job["prompt"]
     assert "<!--" not in job["title"] + job["prompt"], job
     assert ASKED in fakes.hermes.started["r1"]["input"]
-    assert wait_until(lambda: fakes.apns.pushes())
-    row = bridge.get(f"/v1/notifications/{fakes.apns.payloads()[0]['n']}", headers=AUTH).json()
     for said in (json.dumps(notice, ensure_ascii=False), json.dumps(job, ensure_ascii=False),
-                 json.dumps(row, ensure_ascii=False), fakes.hermes.started["r1"]["input"]):
+                 fakes.hermes.started["r1"]["input"]):
         assert "OUT-OF-BAND" not in said and "<!--bip:answered" not in said, said
-    assert bridge.delete(f"/v1/jobs/{job['id']}", headers=AUTH).status_code == 200
 
 
-def test_a_refused_start_task_is_proposed_and_said(bridges, fakes):
+def test_a_refused_start_task_is_said(bridges, fakes):
+    """The agent's start_task refused (five tasks already): the bridge's own start refused too; said in the
+    conversation, with a push, never a proposal (1.2: nobody could start it)."""
     bridge = with_device(bridges, {"handoff_tool_calls": 3})
+    give_token(bridge)
     fakes.hermes.rounds = 1000
     fakes.hermes.add_session("api_c", [{"role": "user", "content": ASKED}])
-    busy = [bridge.post("/v1/agents/wellness/jobs", headers=AUTH,
-                        json={"title": f"Tri des mails {n}", "prompt": "Trie.", "budget_eur": 0.50}).json() for n in (1, 2, 3, 4, 5)]
-    refused = "Not started: this agent already has five background tasks running. Propose it with propose_task instead."
+    for n in (1, 2, 3, 4, 5):   # (asked from the person's conversation, which says its session: patch 0028)
+        made = call(bridge, "start_task", {"title": f"Tri des mails {n}", "instructions": f"Trie la boîte n° {n}."},
+                    session="api_person")
+        assert text_of(made).startswith("Started in the background"), made
+    refused = "Not started: this agent already has five background tasks running. Do what you can here."
     fakes.hermes.runs["run_f"] = (tools("run_f", 3)
                                   + [sse("tool.started", run_id="run_f", tool="mcp_bipagents_start_task", preview="x"),
                                      sse("tool.completed", run_id="run_f", tool="mcp_bipagents_start_task", error=True,
@@ -391,13 +379,10 @@ def test_a_refused_start_task_is_proposed_and_said(bridges, fakes):
                                      sse("run.completed", run_id="run_f", output="")])
     events = follow(bridge, "run_f")
     notice = dict(events)["bridge.notice"]
-    assert notice["code"] == "handoff_proposed" and "already has five background tasks" in notice["reason"]
-    assert "Démarrer" in notice["text"]
-    proposed = [j for j in jobs(bridge) if j["state"] == "proposed"]
-    assert len(proposed) == 1 and proposed[0]["id"] == notice["job_id"] and ASKED in proposed[0]["prompt"]
+    assert notice["code"] == "handoff_failed" and "already has five background tasks" in notice["reason"]
+    assert "Reprends" in notice["text"] and "Démarrer" not in notice["text"]
+    assert not [j for j in jobs(bridge) if j["state"] == "proposed"] and len(jobs(bridge)) == 5
     assert bridge.logged("long run: hand-over refused")
-    for one in busy:
-        assert bridge.delete(f"/v1/jobs/{one['id']}", headers=AUTH).status_code == 200
 
 
 def test_a_steered_run_that_answered_after_all_is_not_rescued(bridges, fakes):
@@ -630,11 +615,11 @@ def test_a_task_its_conversation_already_answered_lands_nothing(bridges, fakes):
     assert not [p for p in fakes.apns.payloads() if p.get("r") == "r2"]
     assert not [p for p in fakes.apns.payloads() if p.get("r") != "run_c"]
     assert not boite_items(bridge) and not [e for e in bridge.logged("reply push") if e.get("run_id") == "r2"]
-    assert jobs(bridge)[0]["state"] == "done", "its report stays with the task (« Tâches de fond »)"
+    assert jobs(bridge)[0]["state"] == "done", "its report stays with the task"
 
 
 def test_review2_the_persons_start_task_beside_a_followed_task_is_never_refused(bridges, fakes):
-    """Review 2 (subtasks-redesign, 20/11): the flaky `test_start_task_starts_a_task_within_the_direct_budget`, made
+    """Review 2 (subtasks-redesign, 20/11): the flaky `test_start_task_starts_a_task_under_the_hidden_limit`, made
     deterministic. The person's start_task says its session (patch 0028), but agent_tools.rs runs the tool in a spawned
     task (`let work = tokio::spawn(… call_tool …)`) where `runs::CALL_SESSION` is gone: `from_background` guesses, and
     while the first task's run is followed live by the hub (here its event stream stays open, as Hermes' does) the
@@ -647,9 +632,5 @@ def test_review2_the_persons_start_task_beside_a_followed_task_is_never_refused(
     first = call(bridge, "start_task", {"title": "Tri des mails", "instructions": "Trie mes mails."}, session="api_person")
     assert not first["isError"], text_of(first)
     time.sleep(1.0)   # the hub follows its run
-    second = call(bridge, "start_task", {"title": "Comparer", "instructions": "Compare."}, session="api_person")
-    try:
-        assert not second["isError"], text_of(second)
-    finally:
-        for one in jobs(bridge):
-            bridge.delete(f"/v1/jobs/{one['id']}", headers=AUTH)
+    second = call(bridge, "start_task", {"title": "Comparer", "instructions": "Compare les offres."}, session="api_person")
+    assert not second["isError"], text_of(second)

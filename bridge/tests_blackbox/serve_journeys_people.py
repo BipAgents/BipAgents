@@ -145,11 +145,10 @@ def test_serve_people(bridges, fakes, tmp_path):
     journey.model.calls["routine"] = lambda run: mcp_as(bridge, journey.token, "/v1/agent-tools/mcp", "routine_schedule", {
         "action": "create", "name": "Le point du soir", "schedule": "every day at 19:00",
         "prompt": "Fais le point de la journée."})
-    # each journey's task its own (the journey's tag in its prompt): one bridge serves every journey on both apps, and a
-    # task like one already there (J39's, paused by « Annuler ») is not proposed again (jobs.rs `same_task`)
-    journey.model.calls["task"] = lambda run: mcp_as(bridge, journey.token, "/v1/agent-tools/mcp", "propose_task", {
-        "title": "Dossier location", "prompt": f"Prépare le dossier de location {journey_tag(run)} #lent",
-        "budget": "small"})
+    # each journey's task its own (the journey's tag in its instructions): one bridge serves every journey on both apps,
+    # and a task like one under way is not started again (jobs.rs `same_task`)
+    journey.model.calls["task"] = lambda run: mcp_as(bridge, journey.token, "/v1/agent-tools/mcp", "start_task", {
+        "title": "Dossier location", "instructions": f"Prépare le dossier de location {journey_tag(run)} #lent"})
     # J59–J62, a tool asked on a card (tool_asks.rs): Vie's call waits for the app's answer. One bridge for every
     # journey: J61 asks for Calendrier, as J59 turned Rappels on already
     from bbkit.model import tool_asked

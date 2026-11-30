@@ -51,7 +51,7 @@
 //!
 //!     GET    /v1/shared-agents                    {agents: [{id, agent, household, owner, name, category, color,
 //!                                                  state: "offered"|"added", since, family?, read_only, new}]}
-//!     POST   /v1/shared-agents/{id}/add           {ok}   « Ajouter » (the card in her Boîte)
+//!     POST   /v1/shared-agents/{id}/add           {ok}   « Ajouter » (1.2: its line on her home, « Partagés avec toi »)
 //!     DELETE /v1/shared-agents/{id}               {ok}   « Non merci » / « Ne plus l'utiliser »
 //!
 //! A shared agent's conversations are threads of her own bridge's routes with `agent=<id>` (threads/mod.rs), relayed
@@ -2066,7 +2066,7 @@ mod tests {
         for friend in [true, false] {
             assert!(closed_tool("knowledge_read", friend).is_none());
             assert!(closed_tool("weather", friend).is_none());
-            for name in ["mail_search", "health_data", "calendar_events", "propose_task", "contacts_search", "read_page",
+            for name in ["mail_search", "health_data", "calendar_events", "contacts_search", "read_page",
                          "list_pages", "delete_page", "notebook_search"]
             {
                 assert_eq!(closed_tool(name, friend).unwrap()["isError"], true, "{name}");

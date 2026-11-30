@@ -40,7 +40,7 @@ fn day(days: i64) -> String {
 /// Vie with Garmin, pages, the web, Gmail, the phone's calendar in writing, its browser, routines and watchers.
 fn vie() -> Have {
     Have {
-        tools: ["create_page", "web_search", "web_extract", "mail_draft", "mail_search", "weather", "propose_task"]
+        tools: ["create_page", "web_search", "web_extract", "mail_draft", "mail_search", "weather", "start_task"]
             .iter()
             .map(|s| s.to_string())
             .collect(),
@@ -58,7 +58,6 @@ fn vie() -> Have {
         routines: true,
         watchers: true,
         tasks: true,
-        task_budget: 0.20,
         credit: true,
     }
 }

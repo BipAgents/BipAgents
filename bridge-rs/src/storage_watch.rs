@@ -12,8 +12,9 @@
 //!   using the most space, about its biggest kind, and a note joined to its next turn with the person (the
 //!   message sending path (threads/send.rs): never in a routine's own run): it tells them in plain words. Choices: keep the last N
 //!   (also kept as a rule), move them to the Archives (audio made lighter), send them to the phone (« Te l'envoyer »:
-//!   a Boîte message with the files, then a second card « efface-les d'ici ? »), delete them, later. The bridge applies
-//!   the choice, logs it (approvals_log.rs, topic « space ») and tells the agent.
+//!   the agent's message with the files, then a second card « efface-les d'ici ? »), delete them, later. The bridge
+//!   applies the choice, logs it (approvals_log.rs, topic « space », with what it freed: `result`, « 230 Mo libérés »)
+//!   and tells the agent. Since 1.2 the card is in its agent's main conversation (card_place.rs `MAIN_ONLY`).
 //! - **Rules** per agent and kind (`keep_last`), set from the app, the card or the agent's `space_estimate` tool once
 //!   the person chose; applied at once and by the purge (app.rs `purge_loop`).
 //! - **Never silent when full**: an upload or a file the bridge makes refused for space gets a plain tool result and
@@ -980,8 +981,8 @@ pub fn answer(config: &Config, agent: &str, id: &str, choice: &str, via: &str) -
                     ..card.clone()
                 });
                 told = format!(
-                    "Your person asked to get {} of your {kind_words} on their phone: they are in their Boîte; once they \
-saved them, a card lets them delete them here.",
+                    "Your person asked to get {} of your {kind_words} on their phone: they are in your conversation \
+with them, as your message; once they saved them, a card lets them delete them here.",
                     done.sent.len()
                 );
             }
@@ -1012,10 +1013,13 @@ saved them, a card lets them delete them here.",
     if !decided {
         return Ok(None);
     }
+    // with what it freed, the line under its answer in its conversation (« 230 Mo libérés »: Alex 29/11, the Boîte's
+    // notice before), which card_place.rs `answered_via` copies into the decision it keeps there
     let fields = json!({
         "session_id": null, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id,
         "command": format!("{} · {}", card.kind, if word == "keep_last" { format!("keep_last {}", number.unwrap_or(card.keep_last)) } else { word.clone() }),
         "description": sentence(config, &card), "topic": "space", "choice": word, "via": via,
+        "result": freed_line(&crate::mail_tidy::language(config, agent), done.freed),
     });
     if let Some(map) = fields.as_object() {
         if let Err(exc) = crate::approvals_log::record(config, agent, map) {
@@ -1027,7 +1031,23 @@ saved them, a card lets them delete them here.",
     Ok(Some(done))
 }
 
-/// The Boîte message carrying the files sent to the phone (« Te l'envoyer »), in the agent's language.
+/// What a space card's answer freed, as the line under it in its conversation (« 230 Mo libérés »), in `lang`; None
+/// when it freed nothing (« Plus tard », the files sent and kept).
+pub fn freed_line(lang: &str, freed: u64) -> Option<String> {
+    if freed == 0 {
+        return None;
+    }
+    let fr = size_fr(freed);
+    Some(match crate::names::names(lang).lang {
+        "fr" => format!("{fr} libérés"),
+        "de" => format!("{} frei", fr.replace("Mo", "MB").replace("Go", "GB").replace("Ko", "KB")),
+        "es" => format!("{} liberados", fr.replace("Mo", "MB").replace("Go", "GB").replace("Ko", "KB")),
+        _ => format!("{} freed", size_en(freed)),
+    })
+}
+
+/// The agent's message carrying the files sent to the phone (« Te l'envoyer »), in its language: in its main
+/// conversation (the outbox's messages show there, 1.2), the card to delete them here right after.
 pub fn send_message(config: &Config, agent: &AgentConfig, paths: &[String]) -> crate::outbox::BoiteMessage {
     let lead = match crate::handback::language_of(config, agent).as_str() {
         "en" => "Here are the files to save on your phone. Once they're saved, tell me on the card and I'll delete them from your space.",
@@ -1393,7 +1413,8 @@ space_estimate again with keep_last.",
 
 // --- routes ---------------------------------------------------------------------------------------------------------
 
-/// `POST /v1/approve` for a `bip-space-` card (app.rs): the choice applied; « send » puts the files in the Boîte.
+/// `POST /v1/approve` for a `bip-space-` card (app.rs): the choice applied; « send » puts the files in the agent's
+/// message (its main conversation).
 pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &str) -> ApiResult<Response> {
     let (config, name, id_owned, choice_owned) =
         (state.config(), agent.name.clone(), id.to_string(), choice.to_string());
@@ -1405,7 +1426,7 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
     if !done.sent.is_empty() {
         let message = send_message(&state.config(), agent, &done.sent);
         if let Err(err) = state.outbox.ingest(agent, message, true).await {
-            tracing::warn!(target: "bipbridge::storage", agent = %agent.name, error = %format!("{err:#}"), "files to send: the Boîte refused them");
+            tracing::warn!(target: "bipbridge::storage", agent = %agent.name, error = %format!("{err:#}"), "files to send: the outbox refused them");
         }
     }
     Ok(web::ok(done.json()))

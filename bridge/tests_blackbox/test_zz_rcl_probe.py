@@ -59,9 +59,11 @@ def test_rcl_a_task_report_is_never_hermes_interrupt_line(bridges, fakes):
     bridge = with_device(bridges)
     fakes.hermes.rounds = 1
     fakes.hermes.run_output = "[interrupt: no assistant output for this turn]"
-    started = bridge.post("/v1/agents/wellness/jobs", headers=AUTH, json=TASK)
-    assert started.status_code == 200, started.text
-    job = started.json()
+    from bbkit.common import tasks
+    from bbkit.mcp import call
+    made = call(bridge, "start_task", TASK)
+    assert not made["isError"], made
+    job = tasks(bridge)[-1]
     assert wait_until(lambda: view(bridge, job["id"])["state"] != "running", timeout=30)
     ended = view(bridge, job["id"])
     assert "[interrupt" not in str(ended.get("report") or ""), ended

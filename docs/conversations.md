@@ -240,6 +240,7 @@ Answer:
   "pending": {
     "run": {"run_id": "r_123", "status": "running", "started": 1762117440.2},
     "queue": {"version": 3, "paused": false, "items": [{"id": "q_…", "text": "…", "created_at": "…"}]},
+    "tasks": 1,
     "approvals": [{"id": "a_…", "run_id": "r_123", "request_id": "p_9", "command": "…", "choices": ["once", "deny"],
                    "session_id": "api_ccc", "created_at": 1762117450.5}],
     "questions": [{"id": "a_…", "kind": "question", "run_id": "r_123", "request_id": "c_2", "questions": […],
@@ -293,8 +294,10 @@ Answer:
   of then, never says a day twice (7/11: a second « Vendredi 6 novembre » while the phone's copy gave way to the page).
 - `pending` is what is not a stored message yet: the run going on (attach to `/v1/runs/{run_id}/events` for its live
   text, as today; `started`: when the bridge began following it, Unix seconds, the working line's clock on every
-  phone), the agent's queue for this thread (msg_queue.rs, each item with its `client_id`), the approvals and
-  the questions waiting (the run hub's). Each card carries `id`: the item it becomes once answered (`a_…`, also
+  phone), the agent's queue for this thread (msg_queue.rs, each item with its `client_id`), `tasks` (1.2: how many
+  background tasks launched from this conversation are still under way, in this agent or in another one it started
+  there: jobs.rs `launched_from`; `POST /v1/threads/{t}/stop` stops them, so the apps keep the stop button while it is
+  above 0, after the turn too), the approvals and the questions waiting (the run hub's). Each card carries `id`: the item it becomes once answered (`a_…`, also
   `item_id` in the run's `approval.request` / `clarify.request` events), so a card is one row on every device and
   an answer given on one replaces it in place on the others (the answer bumps the thread: `thread` hint). Once a run ends
   its messages are items; the app reads the page again and draws them in place of its live rows. Items carry no

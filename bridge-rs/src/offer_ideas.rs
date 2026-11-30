@@ -5,7 +5,7 @@
 //!
 //! - **The free form of `offer_act`** (§3b.3): `{label, prompt, topic, uses: [...], later?: [...]}`. Each `use` names
 //!   what it will work with: a tool of its current list, a connector, a skill, a mailbox, a calendar, its browser (a
-//!   site), a routine or a watcher (their rhythm and end), a background task (its budget). The bridge checks every one
+//!   site), a routine or a watcher (their rhythm and end), a background task (never an amount). The bridge checks every one
 //!   against what this agent has here, now (`have`, `check`): one missing and no card, the agent reads what is
 //!   missing (« Not done: missing … here; don't offer it »). The card says with what (« Avec : Garmin · une page · une
 //!   routine le dimanche vers 19 h, jusqu'au 12/4 »), what will ask its own OK later (« Il te demandera ton accord
@@ -269,7 +269,6 @@ pub struct Texts {
     pub mail: &'static str,
     pub calendar: &'static str,
     pub task: &'static str,
-    pub task_budget: &'static str,
     pub phone_calendar: &'static str,
     pub other: &'static str,
 }
@@ -291,7 +290,6 @@ pub static TEXTS: [Texts; 4] = [
         mail: "tes e-mails",
         calendar: "ton agenda",
         task: "une tâche de fond",
-        task_budget: "une tâche de fond (jusqu’à {eur} €)",
         phone_calendar: "l’agenda de ton téléphone",
         other: "un de ses outils",
     },
@@ -311,7 +309,6 @@ pub static TEXTS: [Texts; 4] = [
         mail: "your e-mails",
         calendar: "your calendar",
         task: "a background task",
-        task_budget: "a background task (up to €{eur})",
         phone_calendar: "your phone’s calendar",
         other: "one of its tools",
     },
@@ -331,7 +328,6 @@ pub static TEXTS: [Texts; 4] = [
         mail: "deine E-Mails",
         calendar: "dein Kalender",
         task: "eine Hintergrundaufgabe",
-        task_budget: "eine Hintergrundaufgabe (bis {eur} €)",
         phone_calendar: "der Kalender deines Telefons",
         other: "eines seiner Werkzeuge",
     },
@@ -351,7 +347,6 @@ pub static TEXTS: [Texts; 4] = [
         mail: "tus correos",
         calendar: "tu agenda",
         task: "una tarea en segundo plano",
-        task_budget: "una tarea en segundo plano (hasta {eur} €)",
         phone_calendar: "la agenda de tu teléfono",
         other: "una de sus herramientas",
     },
@@ -445,10 +440,8 @@ pub struct Have {
     pub routines: bool,
     /// It may write connectors (a watcher is one).
     pub watchers: bool,
-    /// Background tasks (propose_task).
+    /// Background tasks (start_task).
     pub tasks: bool,
-    /// A task's budget without a word (€).
-    pub task_budget: f64,
     /// The month's AI credit not used up.
     pub credit: bool,
 }
@@ -540,8 +533,7 @@ pub fn have(config: &Config, agent: &AgentConfig, bridge_tools: &BTreeSet<String
         sites,
         routines: crate::routines::enabled(config, name),
         watchers: crate::connectors::offered(config, agent),
-        tasks: bridge_tools.contains("propose_task") || bridge_tools.contains("start_task"),
-        task_budget: config.jobs.direct_budget_eur,
+        tasks: bridge_tools.contains("start_task"),
         credit: !crate::credit::now_at(None).paused(),
     }
 }
@@ -902,19 +894,13 @@ a skill, a mailbox, a calendar, your browser, a routine, a watcher or a task)"))
             let end = end_words(lang, crate::task_frame::Task::Watcher, until, count, zone);
             add(fill(t.watcher, &[("when", &every_words(lang, every)), ("end", &end)]));
             kept.push(json!({"watcher": {"every": text_arg(w.get("every")), "ends": w.get("ends").cloned().unwrap_or(Value::Null)}}));
-        } else if let Some(task) = obj.get("task") {
+        } else if obj.contains_key("task") {
             if !have.tasks {
                 return Err(not_done("missing background tasks here; don't offer one."));
             }
-            let budget = task.get("budget").and_then(Value::as_f64).filter(|b| *b > 0.0);
-            match budget {
-                Some(b) if b > 50.0 => return Err(not_done("uses.task.budget: 50 € at most")),
-                Some(b) if b > have.task_budget + 1e-9 => {
-                    add(fill(t.task_budget, &[("eur", &format!("{b:.2}").replace('.', if lang == "en" { "." } else { "," }))]))
-                }
-                _ => add(t.task.to_string()),
-            }
-            kept.push(json!({"task": budget.map_or(json!({}), |b| json!({"budget": b}))}));
+            // never an amount on the card (1.2: no budget shown, a task stops at its hidden limit, jobs.rs)
+            add(t.task.to_string());
+            kept.push(json!({"task": {}}));
         } else {
             return Err(not_done("uses: each item one of tool, connector, skill, mailbox, calendar, browser, routine, watcher, task"));
         }
@@ -1011,7 +997,7 @@ pub fn capabilities(have: &Have) -> Vec<String> {
         out.push("{\"watcher\": {\"every\": \"1h\", \"ends\": \"YYYY-MM-DD\"}} a watcher (a small program, its own card)".into());
     }
     if have.tasks {
-        out.push("{\"task\": {}} a background task (\"budget\" in euros when more than the usual)".into());
+        out.push("{\"task\": {}} a background task".into());
     }
     let skills: Vec<&String> = have.skills.iter().take(8).collect();
     for s in skills {
@@ -1028,7 +1014,7 @@ short, in their language), prompt (exactly what you'll do at their yes, plain te
 (1 to 3 words), uses (what you'll do it with: each item one of {\"tool\": <one of your tools>}, {\"connector\": <id>}, \
 {\"skill\": <name>}, {\"mailbox\": <name>, \"do\": \"read\"|\"draft\"}, {\"calendar\": \"phone\"|\"google\"|\"caldav\", \"do\": \
 \"read\"|\"write\"}, {\"browser\": true, \"site\": <host>}, {\"routine\": {\"schedule\", \"ends\"}}, {\"watcher\": {\"every\", \
-\"ends\"}}, {\"task\": {\"budget\"?}}), later (the steps that will ask them on their own card: pay, send, book, delete, \
+\"ends\"}}, {\"task\": {}}), later (the steps that will ask them on their own card: pay, send, book, delete, \
 share). One offer per reply at most; none if they just refused, or when it isn't clearly useful. Say what you would \
 do, not how. Never offer to pay, book, send in their name, delete for good, run a command on their machine or share \
 with others: those are only later steps. The app checks every use: one you don't have and nothing is shown.";

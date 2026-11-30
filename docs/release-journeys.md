@@ -97,7 +97,7 @@ la bêta.
 | J24 | Une notification ouvre le bon endroit | La conversation, sur le bon message, les plus récents dessous | existant : `test_notifications_journal.py`, iOS `RealBridgeTimelineTests`, Android `NotificationOpenTest` |
 | J25 | Les salons (plusieurs agents) | Les messages de chacun, qui répond, les fichiers | existant : `test_rooms*.py` ; apps : manuel |
 | J26 | Partager avec un ami (lecture) | Le lien s'ouvre chez l'ami ; « Vu par N personnes » ; la carte partagée | parcours J32, J33 ; existant : `test_read_shares.py`, `test_read_share_live_count.py` |
-| J27 | Une tâche de fond | Sa progression, puis son rapport dans la conversation | existant : `test_jobs.py`, `test_long_work.py` ; apps : manuel |
+| J27 | Une tâche de fond (1.2 : invisible) | L'agent dit ce qu'il lance et répond pendant qu'elle tourne ; rien d'elle à l'écran (ni ligne, ni pastille, ni budget) ; son résultat arrive comme un message de l'agent, avec la notification ; à sa limite d'argent, une ligne de l'agent (ce qu'il a trouvé) | existant : `test_jobs.py`, `test_long_work.py`, `test_subtasks_hidden.py` ; apps : manuel |
 | J28 | Les routines | Créer, « Mode silencieux », glisser → 🗑 « Supprimer ? » | existant : `test_routines.py` ; iOS démo `AutonomousDelete/SwipeTests` ; réel : manuel |
 | J29 | La copie hors ligne | La conversation s'ouvre sans réseau, telle qu'elle était | Android `OfflineCopyTest` (unitaire) ; iPhone : manuel |
 | J30 | Changer d'agent | La conversation du bon agent, son nom, sa couleur | manuel |
@@ -121,12 +121,12 @@ la bêta.
 
 | N° | Parcours | Ce que la personne doit voir | Automatisé |
 |---|---|---|---|
-| J39 | « Seulement le critique » : validé pour toi | Une petite tâche de fond lancée sans carte ni notification ; rien dans la Boîte ; dans « Ce que tes agents font tout seuls », « Validé pour toi » dit ce qui a été fait, « Annuler » → « Annulé » (la tâche en pause) | P, i, A |
+| J39 | L'agent lance sa tâche lui-même (1.2) | Une tâche de fond lancée sans carte ni notification à elle ; rien dans « Routines et veilleurs » (ni « En ce moment », ni « Validé pour toi ») | P, i, A |
 | J40 | « Seulement le critique » : le critique reste demandé | La carte d'une commande qui supprime (ce qu'elle fait), « Oui, vas-y », l'agent continue ; rien validé à sa place | P |
 | J41 | Une routine créée, puis une question | La routine en marche tout de suite ; UNE carte dans la conversation : « Veux-tu être au courant de ce que cette routine trouve ? », « Oui, préviens-moi » ; elle s'en va, la routine reste en marche | P, i, A |
 | J42 | Les « Étapes » | Pendant le travail, les étapes viennent de ce que fait l'agent ; dès qu'il écrit sa liste, c'est la sienne : une carte pour le tour, ses lignes et leur état (fait, en cours) | P, i, A |
 | J43 | La limite d'échanges entre agents | Au 5e message entre deux agents : UNE carte « Continuer l'échange ? » dans la conversation ; « Oui, vas-y » : la carte part, l'agent continue | P ; apps : manuel |
-| J46 | Oublier une tâche depuis la Boîte | Une tâche lancée par l'agent, dans « En cours » de la Boîte ; un toucher : SA page ; « Oublier cette tâche » : la question près du bouton (jamais en haut de l'écran) ; « Oublier » : la tâche quitte le pont et la Boîte (et y reste absente) | P, i, A |
+| J46 | Le stop de la conversation arrête la tâche (1.2) | Une tâche lancée par l'agent ; le bouton stop de la conversation : l'agent et sa tâche s'arrêtent, rien ne revient pour elle | P, i, A |
 | J44 | Quick Talk suit la réponse | Le message suivi jusqu'à sa réponse (`GET /v1/threads/{t}/sends/{client_id}`) : en cours, puis les mots à dire ; une carte : passé à l'écran | P (le pont seulement) |
 | J45 | L'écran pendant le tour | Dans une conversation de plusieurs jours (`#jours`), une réponse au rythme d'un vrai modèle (`#reel`), l'écran regardé PENDANT le tour : jamais une date (« Hier », « Jeudi 5 novembre ») sans rien dessous, jamais une date sous son message ; la réponse grandit (jamais un seul mot plus d'1 s) ; ses mots ne disparaissent jamais, même quand elle devient le message gardé | P, i, A — ⚠️ attendu tant que `turn-layout` n'est pas fusionné (`known=` dans `scripts/release-journeys.sh`) |
 | J47 | Le Carnet sous la réponse | Sous la réponse de Vie : « A consulté 1 page · Noté dans Léa » (pas d'« Étapes » pour le Carnet) et UNE question du jour ; un toucher sur « 36 » écrit « Pointure : 36 » au nom de la personne, sans relancer l'agent ; « Annuler » ne retire que cette réponse ; « Oublie ça » depuis l'app (aperçu puis confirmation) efface le fait, la conversation garde ce qui a été dit | P, i, A |

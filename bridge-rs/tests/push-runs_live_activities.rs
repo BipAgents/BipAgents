@@ -91,12 +91,14 @@ async fn registration_is_checked() {
     assert_eq!(ok.json()["state"], json!({"phase": "working", "subtasks": 0, "subtasksDone": 0}));
     assert_eq!(c.state().push.live.len(), 1);
     // the same token again replaces its registration
-    c.post("/v1/live-activities", json!({"agent": "wellness", "job_id": "t0123456789ab", "token": ACTIVITY})).await;
+    c.post("/v1/live-activities", json!({"agent": "wellness", "run_id": "run_2", "token": ACTIVITY})).await;
     assert_eq!(c.state().push.live.len(), 1);
 
     let refused = [
         (json!({"agent": "wellness", "token": ACTIVITY}), 400),
-        (json!({"agent": "wellness", "run_id": "r", "job_id": "t0123456789ab", "token": ACTIVITY}), 400),
+        // a background task has no activity since 1.2 (invisible, Alex 28/11): `job_id` is no target any more
+        (json!({"agent": "wellness", "job_id": "t0123456789ab", "token": ACTIVITY}), 400),
+        (json!({"agent": "wellness", "run_id": "r", "room_id": "room_1", "token": ACTIVITY}), 400),
         (json!({"agent": "wellness", "run_id": "run 1", "token": ACTIVITY}), 400),
         (json!({"agent": "wellness", "run_id": "r", "token": "not-hex"}), 400),
         (json!({"agent": "wellness", "run_id": "r", "token": ACTIVITY, "environment": "elsewhere"}), 400),
@@ -175,22 +177,11 @@ async fn steps_are_throttled_phases_and_the_end_go_at_once() {
     c.close().await;
 }
 
+/// A run followed to its end, its helpers counted, a dead token dropped at its first refusal (1.2: a background task's
+/// own activity is gone with the tasks on screen; the run's stays).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_background_task_is_followed_through_its_run_and_dead_tokens_are_dropped() {
+async fn a_run_is_followed_to_its_end_and_dead_tokens_are_dropped() {
     let c = client().await;
-    let config = c.state().config();
-    let mut job = serde_json::Map::new();
-    for (k, v) in [
-        ("id", json!("t0123456789ab")),
-        ("kind", json!("task")),
-        ("agent", json!("wellness")),
-        ("title", json!("Restaurants à Bordeaux")),
-        ("state", json!("running")),
-        ("run_id", json!("run_job")),
-    ] {
-        job.insert(k.into(), v);
-    }
-    bipbridge::jobs::save(&config, &job).unwrap();
     let start = Flag::new();
     c.script(
         "run_job",
@@ -203,7 +194,7 @@ async fn a_background_task_is_followed_through_its_run_and_dead_tokens_are_dropp
     c.apns.responses.lock().unwrap().insert(OTHER.into(), (410, Some("Unregistered".into())));
     for token in [ACTIVITY, OTHER] {
         let resp = c
-            .post("/v1/live-activities", json!({"agent": "wellness", "job_id": "t0123456789ab", "token": token}))
+            .post("/v1/live-activities", json!({"agent": "wellness", "run_id": "run_job", "token": token}))
             .await;
         assert_eq!(resp.status, StatusCode::OK);
     }

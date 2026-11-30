@@ -6,7 +6,7 @@ subject from coming back; only the guide may propose it."""
 import threading
 import time
 
-from bbkit.common import AUTH, sse
+from bbkit.common import AUTH, sse, tasks
 from bbkit.fakes import CLOSE
 from bbkit.mcp import call, give_token, not_done, rpc, text_of
 from bbkit.servers import wait_until
@@ -107,13 +107,12 @@ def test_a_team_card_creates_the_ticked_agents_with_their_mission_and_first_turn
     assert "Pour commencer :\n1. Lire la partie Ventes\n2. Proposer un premier point\n" in ventes
     # in its main conversation (no « Premiers pas » conversation of its own any more)
     assert not [agent for agent, body in fakes.hermes.created if agent in ids and body["title"] == "Premiers pas"]
-    # its first actions as cards: what the agent proposes lands in « Tâches de fond »
+    # its first actions: it starts its long work itself (1.2: no proposal to approve, nothing shown)
     give_token(bridge, "ventes", VENTES_TOKEN)
-    proposed = call(bridge, "propose_task", {"title": "Lire la partie Ventes", "prompt": "Lis la partie ventes."},
-                    token=VENTES_TOKEN)
-    assert not proposed["isError"]
-    jobs = bridge.get("/v1/jobs", headers=AUTH).json()["jobs"]
-    assert [(j["agent"], j["state"]) for j in jobs] == [("ventes", "proposed")]
+    started = call(bridge, "start_task", {"title": "Lire la partie Ventes", "instructions": "Lis la partie ventes."},
+                   token=VENTES_TOKEN)
+    assert not started["isError"], started
+    assert [(j["agent"], j["state"]) for j in tasks(bridge)] == [("ventes", "running")]
 
 
 def test_a_declined_team_is_not_proposed_again_and_only_the_guide_proposes(bridges, fakes):

@@ -6,10 +6,10 @@
 //!
 //! - **« Tout valider moi-même »** (`all`, the default, what every place did before): every card is asked.
 //! - **« Seulement le critique »** (`critical`): what is not critical is approved by the bridge at once, as the person's
-//!   « Oui » would be (the same code: the same caps, brakes, sandbox and undo), not pushed, and logged as an « auto »
-//!   line (what, which agent, when, « Annuler » when it can be undone) listed in « Ce que tes agents font tout seuls »
-//!   › « Validé pour toi » (`groups`, in `GET /v1/autonomous`), never in the Boîte (Alex 13/11: « Rien dans la
-//!   Boîte »: no line, no daily message there). The agents are told, in their
+//!   « Oui » would be (the same code: the same caps, brakes and sandbox), not pushed, its answer kept in the
+//!   conversation that asked (card_place.rs: « Validé pour toi » is gone since 1.2, Alex 28/11: « déjà dans la
+//!   conversation »), and logged as an « auto » line (`record`, `KEEP_DAYS`; its routes kept for the levels' and
+//!   « Toujours »' own work: no app reads them since 1.2). The agents are told, in their
 //!   personality (`RULE`), to go ahead without asking « shall I…? » for what is not critical: the confirmation questions
 //!   that are really validations go too.
 //!
@@ -17,7 +17,7 @@
 //! login, sends anything in the person's name, deletes for good, runs new code with secrets (a connector), shares with
 //! other people or lets them in, runs a command on the person's machine, uses their home connection (the phone exit),
 //! or goes past a budget. Everything the bridge asks is classified with it: its own cards (`classify_card`), Hermes'
-//! approvals (`classify_hermes`), and the steps that are not cards (`task_start`, `task_more`, `guide_proposal`…).
+//! approvals (`classify_hermes`), and the steps that are not cards (`guide_proposal`…).
 //!
 //! An older app knows nothing of this: the level stays « Tout valider » until a newer app sets it (`chosen`).
 //!
@@ -25,7 +25,7 @@
 //!     PUT  /v1/approval-level                  {level}                                  → the same
 //!     PUT  /v1/agents/{agent}/approval-level   {level | null (follows the person's)}    → the same
 //!     GET  /v1/approvals/auto?agent=&limit=    {items: [{id, agent, kind, summary, at, run_id, session_id, undo,
-//!                                                        undone}]}   newest first
+//!                                                        undone}]}   newest first (no app reads it since 1.2)
 //!     POST /v1/approvals/auto/{id}/undo        {ok, item} | 409 {code: not_undoable | undone, detail} | 404
 //!
 //!     DELETE /v1/agents/{agent}/approval-always/{key}                    → the same (that « Toujours » gone)
@@ -71,8 +71,6 @@ use crate::{py, Dict};
 const FILE: &str = "approval-level.json";
 /// Auto lines kept this long.
 const KEEP_DAYS: f64 = 30.0;
-/// A background task an agent proposes starts by itself up to this budget (`jobs::BUDGETS` « medium »).
-pub const TASK_AUTO_MAX_EUR: f64 = 0.50;
 
 // -- the table ---------------------------------------------------------------------------------------------------------
 
@@ -109,7 +107,6 @@ pub const TABLE: &[Rule] = &[
     rule("mail_mark_read", false, true, "bip-mail- mark_read", "only a flag; undone by marking them unread"),
     rule("mail_move", false, true, "bip-mail- move", "moved to a folder, nothing deleted; undone by moving them back"),
     rule("mail_rule", false, true, "bip-mailrule- (not trash)", "a sort rule that files or marks read, never deletes; stopped and its last run put back"),
-    rule("task_start", false, true, "propose_task (≤ 0,50 €)", "a background task within a small budget of the month's credit; paused from its line"),
     rule("service_write", false, false, "Hermes: MCP tool that creates or changes, on a service the person connected", "writes in the person's own service (a Notion page, a note): nothing sent to anyone, nothing deleted"),
     rule("files_write", false, false, "Hermes: bipagents_files (not delete)", "files in the agent's own space"),
     rule("contacts_write", false, false, "bip-ok- contacts_write (outlook_contacts.rs)", "Alex 24/11: adds a contact to the person's Outlook contacts or changes one (only the fields given, phones and e-mails added, never removed); never deletes; as a write in their own service"),
@@ -145,8 +142,6 @@ pub const TABLE: &[Rule] = &[
     rule("routine_change", true, false, "bip-rout- (no bip_routine)", "the agent proposes new words or a new time for a routine, or wants it back on: it then runs unattended with all its tools (PI-6, 11/11)"),
     rule("phone_exit", true, false, "bip-exit-", "uses the person's phone and home connection"),
     rule("agent_hops", true, false, "bip-hops-", "agents went on writing to each other past the cap (« Continuer l'échange ? »): more model calls, no person in the loop"),
-    rule("task_large", true, false, "propose_task (> 0,50 €)", "a big part of the month's credit"),
-    rule("task_more", true, false, "a task's « Continuer (+…) »", "spends past the budget the person agreed"),
     rule("guide_proposal", true, false, "propose_agent, propose_team, propose_room, suggest_switch, propose_profile", "creates new agents or rooms (new voices that cost credit, named by the person) or rewrites an agent's role"),
     rule("space", true, false, "bip-space-", "the place is full: which files to delete or send"),
     rule("tip", true, false, "bip-tip-", "not a validation: a tip the person reads"),
@@ -344,7 +339,7 @@ fn level_word(text: &str) -> Option<&'static str> {
     }
 }
 
-/// An approved-by-itself line (« Ce que tes agents font tout seuls » › « Validé pour toi »).
+/// An approved-by-itself line (the auto log, `record`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Line {
     pub id: String,
@@ -387,8 +382,6 @@ pub enum Undo {
     MailJob { job: String },
     /// mail_rules' rule: stopped, its last run put back.
     MailRule { rule: String },
-    /// jobs.rs' task: paused.
-    Task { job: String },
     /// An Outlook tidying done at once (outlook_mail.rs, 1.1): its mails put back, those still where it put them.
     /// (A bridge before it reads this line as having nothing to undo: `known_undo`.)
     OutlookJob { job: String },
@@ -438,6 +431,19 @@ fn change<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> T {
         tracing::warn!(target: "bipbridge::approval_level", error = %err, "approval level not kept");
     }
     out
+}
+
+/// 1.2 (the sub-tasks hidden, Alex 28/11): the auto lines of background tasks started at once (« task_start », with
+/// their « Annuler ») forgotten once at start: no task is approved any more, and nothing undoes them. How many.
+pub fn forget_task_lines(config: &Config) -> usize {
+    if !load(config).lines.iter().any(|l| l.kind == "task_start") {
+        return 0;
+    }
+    change(config, |book| {
+        let before = book.lines.len();
+        book.lines.retain(|l| l.kind != "task_start");
+        before - book.lines.len()
+    })
 }
 
 /// The person's level (« all » until a newer app set it).
@@ -853,7 +859,7 @@ fn render_souls(config: &std::sync::Arc<Config>, agents: &[String]) {
 
 // -- the auto lines ------------------------------------------------------------------------------------------------------
 
-/// One approval made by the bridge at once: kept for the history (« Validé pour toi »), logged.
+/// One approval made by the bridge at once: kept in the auto log (`KEEP_DAYS`), logged.
 pub fn record(config: &Config, line: Line) -> Line {
     let line = Line { id: if line.id.is_empty() { py::token_hex(6) } else { line.id }, at: py::time_time(), ..line };
     tracing::info!(target: "bipbridge::approval_level", agent = %line.agent, kind = %line.kind, summary = %line.summary, "approved by the level");
@@ -950,9 +956,6 @@ pub async fn undo(state: &AppState, id: &str) -> Result<Line, UndoRefused> {
             .map_err(|e| UndoRefused::Failed(e.to_string()))?
             .map_err(UndoRefused::Failed)?;
         }
-        Undo::Task { job } => {
-            crate::jobs::jobs_of(state).pause(&job).await.map_err(|e| UndoRefused::Failed(e.to_string()))?;
-        }
         Undo::OutlookJob { job } => {
             crate::outlook_mail::undo_line(&config, &agent, &job).await.map_err(UndoRefused::Failed)?;
         }
@@ -965,19 +968,6 @@ pub async fn undo(state: &AppState, id: &str) -> Result<Line, UndoRefused> {
     });
     tracing::info!(target: "bipbridge::approval_level", agent = %line.agent, kind = %line.kind, "auto approval undone");
     done.ok_or(UndoRefused::NotFound)
-}
-
-/// A task forgotten (« Oublier cette tâche », jobs.rs `forget`): its « Tâche de fond lancée » line says « Annulé »,
-/// never an « Annuler » left on a task that is gone (9/11: the line kept it, the task seemed to stay).
-pub fn task_forgotten(config: &Config, job_id: &str) {
-    let now = py::time_time();
-    change(config, |b| {
-        for line in b.lines.iter_mut().filter(|l| l.undone_at.is_none()) {
-            if matches!(&line.undo, Some(Undo::Task { job }) if job == job_id) {
-                line.undone_at = Some(now);
-            }
-        }
-    });
 }
 
 // -- what the bridge approves at once ---------------------------------------------------------------------------------
@@ -1014,7 +1004,7 @@ pub fn at_once(config: &Config, agent: &str, kind: &str) -> Option<bool> {
     auto_for(config, agent, kind).then(|| level_for(config, agent) != CRITICAL)
 }
 
-/// The line of what `at_once` let through (« Validé pour toi », marked when a « Toujours » did), in the call's
+/// The line of what `at_once` let through (the auto log, marked when a « Toujours » did), in the call's
 /// conversation's row.
 pub fn record_at_once(config: &Config, agent: &str, kind: &str, summary: &str, always: bool, undo: Option<Undo>,
                       count: Option<u64>) -> Line {
@@ -1124,74 +1114,9 @@ async fn approve_item(state: &AppState, agent: &AgentConfig, item: &Dict, sessio
 pub fn told(summaries: &[String]) -> String {
     format!(
         "Approved at once (your person lets these through without asking), being done now: {}. No need to wait for \
-         their OK; tell them in a few words what you did (the app shows it with « Annuler »).",
+         their OK; tell them in a few words what you did.",
         summaries.iter().map(|s| format!("« {s} »")).collect::<Vec<_>>().join(", ")
     )
-}
-
-/// `propose_task` under « Seulement le critique » with a budget up to `TASK_AUTO_MAX_EUR`: the task started at once
-/// (the same start as the person's « Lancer »: credit, one task per agent, the place's room), logged in the history.
-/// None: asked as usual (the caller proposes it).
-pub async fn auto_task(jobs: &std::sync::Arc<crate::jobs::Jobs>, agent: &AgentConfig, arguments: &Dict) -> Option<Dict> {
-    let config = jobs.config.get();
-    if !auto_for(&config, &agent.name, "task_start") {
-        return None;
-    }
-    let budget = match arguments.get("budget") {
-        Some(v) if py::truthy(v) => py::py_str(v),
-        _ => "medium".into(),
-    };
-    let euros = crate::jobs::BUDGETS.iter().find(|(n, _)| *n == budget).map(|(_, e)| *e).unwrap_or(0.5);
-    let prompt = crate::tools_knowledge::str_or_empty(arguments.get("prompt"));
-    if euros > TASK_AUTO_MAX_EUR || prompt.trim().chars().count() < crate::jobs::MIN_PROMPT {
-        return None; // a big one: proposed; no task in it: propose_tool says so
-    }
-    let title = crate::tools_knowledge::str_or_empty(arguments.get("title"));
-    let from = jobs.hub.as_ref().and_then(|hub| hub.asking_session(&agent.name));
-    let job = match jobs.propose_quiet(agent, &title, crate::tools_knowledge::head(&prompt, 8000), &budget, from.as_deref()).await {
-        Ok(job) => job,
-        Err(_) => return None, // too many waiting…: propose_tool says why
-    };
-    let id = crate::tools_knowledge::str_or_empty(job.get("id"));
-    match jobs.start(&id, None).await {
-        Ok(_) => {
-            let shown = if title.trim().is_empty() { crate::tools_knowledge::head(&prompt, 80).to_string() } else { title.clone() };
-            record(
-                &config,
-                Line {
-                    agent: agent.name.clone(),
-                    kind: "task_start".into(),
-                    summary: task_line(&crate::mail_tidy::language(&config, &agent.name), &shown, &crate::jobs::euros_text(euros)),
-                    session_id: from,
-                    undo: Some(Undo::Task { job: id }),
-                    ..Line::default()
-                },
-            );
-            Some(crate::tools_knowledge::tool_text(
-                "Started at once (your person lets background tasks within a small budget start by themselves): it \
-                 works in the background and reports when done. Tell them so in a few words.",
-                false,
-            ))
-        }
-        Err(err) => {
-            // not startable now (credit used, another task running…): proposed as usual, told to the person
-            jobs.tell_proposed(agent, &job).await;
-            Some(crate::tools_knowledge::tool_text(
-                &format!("Proposed (it could not start by itself now: {err}). It starts when the person starts it in « Tâches de fond »: tell them so."),
-                false,
-            ))
-        }
-    }
-}
-
-/// The history line of a background task started at once: « Tâche de fond lancée : Tri des factures (0,50 €) ».
-fn task_line(lang: &str, title: &str, euros: &str) -> String {
-    match crate::names::names(lang).lang {
-        "fr" => format!("Tâche de fond lancée : {title} ({euros})"),
-        "de" => format!("Hintergrundaufgabe gestartet: {title} ({euros})"),
-        "es" => format!("Tarea en segundo plano iniciada: {title} ({euros})"),
-        _ => format!("Background task started: {title} ({euros})"),
-    }
 }
 
 /// A Hermes approval (runs.rs `on_approval`) the person's level approves at once: true when it does (the caller
@@ -1244,99 +1169,6 @@ pub fn record_always(config: &Config, agent: &str, kind: &str, summary: &str, se
     let line =
         Line { agent: agent.into(), kind: kind.into(), summary, session_id: session, always: true, ..Line::default() };
     record(config, line)
-}
-
-// -- the history's rows ---------------------------------------------------------------------------------------------
-
-/// The history's rows (« Ce que tes agents font tout seuls » › « Validé pour toi », `GET /v1/autonomous`'s
-/// `approved`; never the Boîte, Alex 13/11: « Rien dans la Boîte »): the lines of one agent, one kind, one conversation
-/// (a routine's run, a chat) and one local day folded into ONE row (« 12 e-mails rangés », its lines below, each with
-/// « Annuler » while it can be undone), newest first. A row of one line is that line.
-///
-///     {id, agent, kind, title, at, count, undo, undone, items: [line_view…]}
-pub fn groups(config: &Config, agent: Option<&str>, limit: usize) -> Vec<Value> {
-    let all = lines(config, agent, usize::MAX);
-    let mut rows: Vec<(String, Vec<&Line>)> = Vec::new();
-    for line in &all {
-        let day = chrono::DateTime::<chrono::Utc>::from_timestamp(line.at as i64, 0)
-            .unwrap_or_default()
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d")
-            .to_string();
-        let key = format!("{}|{}|{}|{day}", line.agent, line.kind, line.session_id.as_deref().unwrap_or(""));
-        match rows.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, members)) => members.push(line),
-            None => rows.push((key, vec![line])),
-        }
-    }
-    rows.truncate(limit);
-    rows.into_iter()
-        .map(|(_, members)| {
-            let newest = members[0];
-            let title = if members.len() == 1 {
-                newest.summary.clone()
-            } else {
-                // e-mails: how many the cards handled (« 12 e-mails rangés »); else how many lines
-                let n: u64 = if newest.kind.starts_with("mail_") && newest.kind != "mail_rule" {
-                    members.iter().map(|l| l.count.unwrap_or(1).max(1)).sum()
-                } else {
-                    members.len() as u64
-                };
-                folded_title(&crate::mail_tidy::language(config, &newest.agent), &newest.kind, n)
-            };
-            json!({
-                "id": format!("approved:{}", newest.id),
-                "agent": newest.agent, "kind": newest.kind, "title": title, "at": iso(newest.at),
-                "count": members.len(),
-                "undo": members.iter().any(|l| (l.undo.is_some() || l.drive_undo) && l.undone_at.is_none()),
-                "undone": members.iter().all(|l| l.undone_at.is_some()),
-                "items": members.iter().map(|l| line_view(l)).collect::<Vec<_>>(),
-            })
-        })
-        .collect()
-}
-
-/// A folded row's words (`n` > 1): « 12 e-mails rangés », « 3 tâches de fond lancées ».
-fn folded_title(lang: &str, kind: &str, n: u64) -> String {
-    match (crate::names::names(lang).lang, kind) {
-        ("fr", "mail_archive") => format!("{n} e-mails archivés"),
-        ("fr", "mail_mark_read") => format!("{n} e-mails marqués comme lus"),
-        ("fr", "mail_move") => format!("{n} e-mails rangés"),
-        ("fr", "mail_rule") => format!("{n} règles de tri ajoutées"),
-        ("fr", "task_start") => format!("{n} tâches de fond lancées"),
-        ("fr", "service_write") => format!("{n} changements dans tes services"),
-        ("fr", "files_write") => format!("{n} fichiers enregistrés"),
-        ("fr", "drive_write") => format!("{n} fichiers enregistrés dans tes documents en ligne"),
-        ("fr", _) => format!("{n} actions validées pour toi"),
-        ("de", "mail_archive") => format!("{n} E-Mails archiviert"),
-        ("de", "mail_mark_read") => format!("{n} E-Mails als gelesen markiert"),
-        ("de", "mail_move") => format!("{n} E-Mails einsortiert"),
-        ("de", "mail_rule") => format!("{n} Sortierregeln hinzugefügt"),
-        ("de", "task_start") => format!("{n} Hintergrundaufgaben gestartet"),
-        ("de", "service_write") => format!("{n} Änderungen in deinen Diensten"),
-        ("de", "files_write") => format!("{n} Dateien gespeichert"),
-        ("de", "drive_write") => format!("{n} Dateien in deinen Online-Dokumenten gespeichert"),
-        ("de", _) => format!("{n} Aktionen für dich bestätigt"),
-        ("es", "mail_archive") => format!("{n} correos archivados"),
-        ("es", "mail_mark_read") => format!("{n} correos marcados como leídos"),
-        ("es", "mail_move") => format!("{n} correos ordenados"),
-        ("es", "mail_rule") => format!("{n} reglas de orden añadidas"),
-        ("es", "task_start") => format!("{n} tareas en segundo plano iniciadas"),
-        ("es", "service_write") => format!("{n} cambios en tus servicios"),
-        ("es", "files_write") => format!("{n} archivos guardados"),
-        ("es", "drive_write") => format!("{n} archivos guardados en tus documentos en línea"),
-        ("es", _) => format!("{n} acciones validadas para ti"),
-        (_, "mail_archive") => format!("{n} e-mails archived"),
-        (_, "mail_mark_read") => format!("{n} e-mails marked as read"),
-        (_, "mail_move") => format!("{n} e-mails filed"),
-        (_, "mail_rule") => format!("{n} sort rules added"),
-        (_, "task_start") => format!("{n} background tasks started"),
-        (_, "service_write") => format!("{n} changes in your services"),
-        (_, "files_write") => format!("{n} files saved"),
-        ("nl", "drive_write") => format!("{n} bestanden opgeslagen in je online documenten"),
-        (_, "drive_write") => format!("{n} files saved in your online documents"),
-        _ => format!("{n} actions approved for you"),
-    }
 }
 
 // -- routes --------------------------------------------------------------------------------------------------------------
@@ -1472,16 +1304,16 @@ mod tests {
         assert_eq!(kinds.len(), n, "a kind twice");
         // what Alex named critical
         for kind in ["payment", "secret", "vault_login", "held_mail", "family_send", "mail_trash", "files_delete",
-                     "connector", "meet", "command", "phone_exit", "agent_hops", "task_more", "guide_proposal",
+                     "connector", "meet", "command", "phone_exit", "agent_hops", "guide_proposal",
                      "routine_change", "routine_way", "site_send", "plan"] {
             assert!(rule_of(kind).critical, "{kind}");
         }
-        for kind in ["mail_archive", "mail_move", "mail_mark_read", "mail_rule", "task_start", "files_write"] {
+        for kind in ["mail_archive", "mail_move", "mail_mark_read", "mail_rule", "files_write"] {
             assert!(!rule_of(kind).critical, "{kind}");
         }
         assert!(rule_of("never heard of").critical);
         // an undo only where one exists
-        assert!(rule_of("mail_archive").undo && rule_of("task_start").undo && !rule_of("routine_way").undo);
+        assert!(rule_of("mail_archive").undo && rule_of("mail_rule").undo && !rule_of("routine_way").undo);
         assert!(!rule_of("site_send").undo, "the data has left");
     }
 
@@ -1717,22 +1549,6 @@ mod tests {
     }
 
     #[test]
-    fn a_forgotten_task_s_line_says_annule() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config_in(&dir);
-        // a task forgotten: its line « Annulé », no « Annuler »; another task's line untouched
-        record(&config, Line { agent: "vie".into(), kind: "task_start".into(), summary: "T1".into(),
-                               undo: Some(Undo::Task { job: "t000000000001".into() }), ..Line::default() });
-        record(&config, Line { agent: "vie".into(), kind: "task_start".into(), summary: "T2".into(),
-                               undo: Some(Undo::Task { job: "t000000000002".into() }), ..Line::default() });
-        task_forgotten(&config, "t000000000001");
-        let tasks: Vec<Value> = lines(&config, Some("vie"), 10).iter().filter(|l| l.kind == "task_start").map(line_view).collect();
-        let of = |s: &str| tasks.iter().find(|v| v["summary"] == s).cloned().unwrap();
-        assert_eq!((of("T1")["undo"].as_bool(), of("T1")["undone"].as_bool()), (Some(false), Some(true)));
-        assert_eq!((of("T2")["undo"].as_bool(), of("T2")["undone"].as_bool()), (Some(true), Some(false)));
-    }
-
-    #[test]
     fn lines_are_kept_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(&dir);
@@ -1740,45 +1556,26 @@ mod tests {
                                undo: Some(Undo::MailJob { job: "j".into() }), ..Line::default() });
         std::thread::sleep(std::time::Duration::from_millis(5));
         record(&config, Line { agent: "vie".into(), kind: "routine_way".into(), summary: "B".into(), ..Line::default() });
-        record(&config, Line { agent: "coach".into(), kind: "task_start".into(), summary: "C".into(), ..Line::default() });
+        record(&config, Line { agent: "coach".into(), kind: "mail_rule".into(), summary: "C".into(), ..Line::default() });
         let mine = lines(&config, Some("vie"), 10);
         assert_eq!(mine.iter().map(|l| l.summary.as_str()).collect::<Vec<_>>(), ["B", "A"]);
         let v = line_view(&mine[1]);
         assert_eq!((v["undo"].as_bool(), v["undone"].as_bool(), v["kind"].as_str()), (Some(true), Some(false), Some("mail_archive")));
         assert_eq!(line_view(&mine[0])["undo"], false);
-        assert_eq!(task_line("es", "Facturas", "0,50 €"), "Tarea en segundo plano iniciada: Facturas (0,50 €)");
     }
 
-    /// Alex 13/11 (« Rien dans la Boîte », fold bulk approvals): one run's same-kind lines are ONE row of the history,
-    /// « 12 e-mails rangés », each line below with its own « Annuler »; another kind, conversation or agent: its own row.
     #[test]
-    fn a_runs_same_kind_lines_fold_into_one_row() {
+    fn the_task_lines_are_forgotten_once() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(&dir);
-        let mv = |summary: &str, count: u64, session: &str| Line {
-            agent: "vie".into(), kind: "mail_move".into(), summary: summary.into(), count: Some(count),
-            session_id: Some(session.into()), undo: Some(Undo::MailJob { job: summary.into() }), ..Line::default()
-        };
-        record(&config, mv("Vie veut déplacer 5 e-mails vers « Archive »", 5, "routine-1"));
-        record(&config, mv("Vie veut déplacer 7 e-mails vers « Pub »", 7, "routine-1"));
-        record(&config, mv("Vie veut déplacer 1 e-mail vers « Archive »", 1, "chat"));
-        record(&config, Line { agent: "vie".into(), kind: "task_start".into(), summary: "Tâche".into(),
-                               session_id: Some("routine-1".into()), ..Line::default() });
-        record(&config, Line { agent: "coach".into(), kind: "mail_move".into(), summary: "Coach".into(), ..Line::default() });
-        let rows = groups(&config, Some("vie"), 50);
-        let titled: Vec<(&str, u64)> =
-            rows.iter().map(|r| (r["title"].as_str().unwrap(), r["count"].as_u64().unwrap())).collect();
-        assert_eq!(titled.len(), 3, "{rows:?}");
-        assert!(titled.contains(&("12 e-mails rangés", 2)), "{titled:?}");
-        assert!(titled.contains(&("Vie veut déplacer 1 e-mail vers « Archive »", 1)), "a row of one line is that line");
-        assert!(titled.contains(&("Tâche", 1)));
-        let folded = rows.iter().find(|r| r["count"] == 2).unwrap();
-        assert_eq!(folded["items"].as_array().unwrap().len(), 2);
-        assert!(folded["items"].as_array().unwrap().iter().all(|i| i["undo"] == true && i["id"].as_str().is_some()));
-        assert_eq!((folded["undo"].as_bool(), folded["undone"].as_bool()), (Some(true), Some(false)));
-        assert_eq!(groups(&config, None, 50).len(), 4, "another agent: its own row");
-        assert_eq!(folded_title("de", "mail_archive", 3), "3 E-Mails archiviert");
-        assert_eq!(folded_title("en", "task_start", 2), "2 background tasks started");
+        assert_eq!(forget_task_lines(&config), 0, "no file: nothing written");
+        assert!(!path(&config).exists());
+        for kind in ["task_start", "mail_rule", "task_start"] {
+            record(&config, Line { agent: "vie".into(), kind: kind.into(), summary: "x".into(), ..Line::default() });
+        }
+        assert_eq!(forget_task_lines(&config), 2);
+        assert_eq!(forget_task_lines(&config), 0, "once");
+        assert_eq!(load(&config).lines.iter().map(|l| l.kind.as_str()).collect::<Vec<_>>(), ["mail_rule"]);
     }
 
     #[test]

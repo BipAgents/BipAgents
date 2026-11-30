@@ -3,8 +3,8 @@
 //! `create_podcast` makes a conversation between hosts, each with a voice of their own (the person's voice model when
 //! it reads, else Bips); `list_voices` lists the voices the agent may give them; `create_page` and its kin keep the
 //! small web pages the agent makes for the person (pages.py); `mail_search`, `mail_read`, `mail_attachment` and
-//! `mail_draft` reach the mailboxes the person connected for it (mailbox.py); `propose_task` proposes a background
-//! task the person starts in the app (jobs.py); `tell_family` proposes to pass something on to the family's agents, which the person sends
+//! `mail_draft` reach the mailboxes the person connected for it (mailbox.py); `start_task` starts a background task
+//! (jobs.rs); `tell_family` proposes to pass something on to the family's agents, which the person sends
 //! or not from the app (family_news.rs, only for an install with a linked household).
 //!
 //! The agent's own Hermes calls it (an MCP server entry `bipagents` in its profile, with a token of its own), not its
@@ -81,7 +81,6 @@ pub const READ_PAGE: &str = "read_page";
 pub const DELETE_PAGE: &str = "delete_page";
 pub const KNOWLEDGE_READ: &str = "knowledge_read";
 pub const KNOWLEDGE_SEARCH: &str = "knowledge_search";
-pub const PROPOSE_TASK: &str = "propose_task";
 pub const KNOWLEDGE_TOOLS: [&str; 2] = [KNOWLEDGE_READ, KNOWLEDGE_SEARCH];
 pub const PAGE_TOOLS: [&str; 4] = [CREATE_PAGE, LIST_PAGES, READ_PAGE, DELETE_PAGE];
 /// The tools that make files in the place: refused plainly when it is full (storage_watch.rs).
@@ -228,25 +227,6 @@ fn knowledge_search_tool() -> Value {
 
 // The mail tools are listed for every agent (Hermes reads the list once, when its gateway starts): an agent the person
 // gave no mailbox is told so when it tries one.
-fn propose_task_tool() -> Value {
-    json!({
-        "name": "propose_task",
-        "description": "Propose a background task to the person: long work (a deep research, a file to prepare, many pages or \
-    mails to go through) that would take far more than a reply. It does not start: the person sees it in the \
-    app's « Tâches de fond » with its cost and starts it, then you do it in a conversation of its own and your \
-    report is sent to them. Use it when the person asks for something that big; then tell them in your reply \
-    that it waits for their go in « Tâches de fond ».",
-        "inputSchema": {"type": "object", "properties": {
-            "title": {"type": "string", "description": "a few words, in the person's language"},
-            "prompt": {"type": "string", "description": "everything needed to do the task without this conversation: \
-    the goal, what the person said, where to look, what to make"},
-            "budget": {"type": "string", "enum": ["small", "medium", "large"],
-                       "description": "small: a few searches; medium: a real research or file; large: hundreds of \
-    pages or documents"}},
-            "required": ["title", "prompt"]},
-    })
-}
-
 static TOOL_LIST: LazyLock<Vec<Value>> = LazyLock::new(|| {
     let mut tools = vec![
         create_audio_tool(),
@@ -262,7 +242,6 @@ static TOOL_LIST: LazyLock<Vec<Value>> = LazyLock::new(|| {
     tools.extend(crate::mail_tidy::tools()); // a big mailbox tidied by headers and approved cards (mail_tidy.rs)
     tools.extend([knowledge_read_tool(), knowledge_search_tool()]);
     tools.extend(reminders::reminder_tools());
-    tools.push(propose_task_tool());
     tools.push(crate::live_calls::after_call_tool()); // what to make once a voice call ends (live_calls.rs)
     tools.push(crate::jobs::start_task_tool());
     tools.push(crate::routes::route_tool());
@@ -1628,26 +1607,6 @@ pub async fn call_tool(
     asking: Option<String>,
     carnet: crate::notebook::reads::Turn,
 ) -> anyhow::Result<Dict> {
-    if name == PROPOSE_TASK {
-        // the same task already waiting or under way: never a second one, nor a second push (jobs.rs `same_task`)
-        if let Some((title, state)) = jobs
-            .as_ref()
-            .and_then(|j| crate::jobs::same_task(&j.config.get(), &agent.name, &tk::str_or_empty(arguments.get("prompt"))))
-        {
-            return Ok(crate::jobs::already_there(&title, &state));
-        }
-        // a small task under « Seulement le critique »: started at once (approval_level.rs)
-        // (never from a background task: it proposes, the person starts, jobs.rs `from_background`)
-        if let Some(started) = match jobs.as_ref() {
-            Some(jobs) if !crate::jobs::from_background(jobs, agent, PROPOSE_TASK) => {
-                crate::approval_level::auto_task(jobs, agent, arguments).await
-            }
-            _ => None,
-        } {
-            return Ok(started);
-        }
-        return crate::jobs::propose_tool(jobs.as_deref(), agent, arguments).await;
-    }
     if name == crate::jobs::START_TASK {
         return crate::jobs::start_tool(jobs.as_ref(), agent, arguments).await;
     }
@@ -2470,15 +2429,20 @@ async fn mcp_call(
             member: member.as_ref().map(|m| m.name.clone()),
             creator: state.households.name(),
         });
-        let called = crate::agent_messages::call(
-            &state.http,
-            Some(state.hub.clone()),
-            &state.config(),
-            &agent,
-            &arguments,
-            asking.as_ref(),
-        )
-        .await;
+        // `start: true`: the target starts a background task of its own (Alex 28/11), no answer awaited here
+        let called = if crate::agent_messages::starts(&arguments) {
+            crate::agent_messages::launch(&state, &agent, &arguments, asking.is_some()).await
+        } else {
+            crate::agent_messages::call(
+                &state.http,
+                Some(state.hub.clone()),
+                &state.config(),
+                &agent,
+                &arguments,
+                asking.as_ref(),
+            )
+            .await
+        };
         let mut result = called.result;
         if let Some(card) = called.card {
             // the agents at their cap (agent_hops.rs): « Continuer » in the conversation their chain started from

@@ -187,22 +187,27 @@ le modèle des agents, chez leur fournisseur), `base_url` et `key` pour une autr
 `price_in`/`price_out` (€ par million de tokens), `monthly_cap` (€, 0,10 par défaut) et `hour` (3 par défaut). Chaque
 passage écrit `notebook pass` dans le journal avec ses tokens et son coût ; les réglages du Carnet montrent la dépense du mois.
 
-Les travaux longs passent en tâche de fond, jamais dans la conversation. Un agent en lance une de lui-même seulement
-quand la personne l'a demandé, dans la limite de `[jobs] direct_budget_eur` (€, 0,20 par défaut) ; au-delà, il propose
-la tâche et la personne la lance d'un geste. Sur ta propre installation, ce budget, ceux des tâches et donc le pas de
-« Continuer » valent cinq fois ceux de l'offre (1 € par défaut), comptés aux prix `[jobs] price_in` / `price_cached` /
-`price_out` s'ils sont donnés, sinon à ceux de `[notebook]` ; un jeton relu dans le cache du modèle compte pour un
-dixième d'un jeton neuf, sauf si `price_cached` dit autre chose. Un tour de conversation qui dépasse
+Les travaux longs passent en tâche de fond, jamais dans la conversation, et rien n'en est montré : l'agent dit ce
+qu'il a lancé, son résultat revient comme un message de l'agent dans la conversation qui l'a demandé, et le stop de
+cette conversation l'arrête (ce que l'agent a lancé chez un autre agent aussi ; la page de la conversation compte ce
+qui tourne encore, `pending.tasks`). Un agent en lance une pour un travail que la personne a demandé, ou un autre
+agent de la personne la lui lance (`message_agent` avec `start`). Chaque tâche s'arrête à une limite cachée et dure,
+`[jobs] limit_eur` (€, 1 par défaut ; cinq fois plus sur ta propre installation), et les tâches que les agents se
+lancent entre eux pour une même demande (depuis leurs rapports, par exemple) se partagent une seule de ces limites.
+Un fichier de la 1.1 qui avait baissé `[jobs] direct_budget_eur` sous ses 0,20 garde cette limite plus basse. Les
+tâches sont comptées aux prix `[jobs] price_in` / `price_cached` / `price_out` s'ils sont donnés, sinon à ceux de
+`[notebook]` ; un jeton relu dans le cache du modèle compte pour un dixième d'un jeton neuf, sauf si `price_cached`
+dit autre chose. Un tour de conversation qui dépasse
 `handoff_tool_calls` (15 par défaut) appels d'outils ou `handoff_seconds` (180 par défaut) reçoit une fois la consigne
 de passer la suite en tâche de fond (`handoff = false` le coupe) ; le pont écrit
 `long run: handing over to a background task (steer)` dans le journal. Jamais pendant qu'un sous-agent
 (`delegate_task`) travaille pour ce tour, et ni ses appels ni son temps ne comptent. Un tour qui navigue avec le
 navigateur visible de l'agent (un outil de navigateur parmi ses `handoff_browser_window` derniers appels, 5 par défaut)
 se regarde en direct : seuls ses propres seuils comptent, `handoff_browser_tool_calls` et `handoff_browser_seconds`
-(0 par défaut : jamais). Un tour qui a reçu la consigne et se termine quand même sans passer la main (ni vraie réponse)
-voit sa tâche de fond lancée par le pont, avec la demande de la personne et ce qui a déjà été fait, dans la limite de
-`direct_budget_eur` (`handoff_rescue = false` le coupe) ; si elle ne peut pas démarrer, elle est proposée
-(« Démarrer » dans la conversation), et la conversation comme une notification le disent.
+(par défaut les mêmes que les autres ; 0 : jamais). Un tour qui a reçu la consigne et se termine quand même sans
+passer la main (ni vraie réponse) voit sa tâche de fond lancée par le pont, avec la demande de la personne et ce qui a
+déjà été fait (`handoff_rescue = false` le coupe) ; si elle ne peut pas démarrer, la conversation comme une
+notification le disent.
 
 Dans une discussion entre les agents de la personne (« Discussion entre agents »), chaque agent répond dans son propre
 Hermes, dans une conversation cachée propre à cette discussion. Qui répond : les agents nommés avec `@`, sinon ceux dont

@@ -912,7 +912,7 @@ pub fn call(config: &Config, agent: &AgentConfig, arguments: &Dict) -> Dict {
     match draft(config, &ask, now()) {
         Ok(m) => tool_text(
             &format!(
-                "A card with {} free slots is in your person's Boîte: they choose what to offer to {}. Say so in one \
+                "A card with {} free slots waits for your person: they choose what to offer to {}. Say so in one \
 sentence; nothing is sent until they do.",
                 slots_of(&m, "offered").len(),
                 str_of(&m, "household_name")

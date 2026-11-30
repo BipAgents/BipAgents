@@ -97,7 +97,7 @@ async fn requests_without_x_bip_app_still_work() {
         app_with(Some(json!({"ios": {"min": 209912311200i64}, "android": {"min": 999999999}})));
     let (code, status_bare, bytes_bare) = status(&bare, None).await;
     assert_eq!(code, StatusCode::OK);
-    assert_eq!(status_bare, json!({"agents": {"wellness": {"ok": false, "error": "ConnectError"}}, "model": null, "protected": false, "jobs": []}));
+    assert_eq!(status_bare, json!({"agents": {"wellness": {"ok": false, "error": "ConnectError"}}, "model": null, "protected": false}));
     let (_, _, bytes_floored) = status(&floored, None).await;
     assert_eq!(bytes_floored, bytes_bare);
     let (health_bare, hb) = health(&bare, None).await;

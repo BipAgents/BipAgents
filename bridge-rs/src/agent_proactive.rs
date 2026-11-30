@@ -95,8 +95,8 @@ pub const OTHERS_FACING: &str = "others_facing";
 static LOCK: Mutex<()> = Mutex::new(());
 
 /// The personality's block while « Éteinte » (« Il ne propose rien de lui-même. Il fait ce que tu lui demandes. »):
-/// the bridge's rules that let it propose of its own idea (souls.rs LONG_WORK_RULE « or the idea comes from you »,
-/// FAMILY_RULE, PROJECT_RULE, the compact rules' « your own idea: propose_task », the guide's suggest_switch and
+/// the bridge's rules that let it propose of its own idea (souls.rs LONG_WORK_RULE « the idea comes from you »,
+/// FAMILY_RULE, PROJECT_RULE, the compact rules' « your own idea: ask first », the guide's suggest_switch and
 /// propose_profile) held back; what the person asks, as usual. Alex 22/11 (« Oui, les 4 »): a follow-up tied to what
 /// they just asked stays (« Je l'envoie ? »), only unrelated offers go; a routine they wrote to get ideas is their
 /// request; the app's feature suggestions (feature_tips.rs) are the app's, passed on. Review 2: it never holds back
@@ -104,7 +104,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 pub const BLOCK_START: &str = "<!-- bipagents:initiative -->";
 pub const BLOCK_END: &str = "<!-- /bipagents:initiative -->";
 pub const OFF_RULE: &str = "Your person turned your « Initiative » off: you suggest nothing on your own. Only when they \
-ask for it, never as your own idea: a background task (propose_task), a message for their family (tell_family), a \
+ask for it, never as your own idea: a background task (start_task), a message for their family (tell_family), a \
 project agent, another agent to continue with (suggest_switch), a role for yourself (propose_profile), or anything \
 unrelated to what they asked. Everything they ask, you still do as usual, and you may still ask a follow-up question \
 tied to it (« Je l'envoie ? », « Je le mets aussi dans ton agenda ? »). Their own requests count, a routine they \
@@ -472,7 +472,7 @@ mod tests {
         let off = with_block(&config, "vie", soul);
         assert!(off.starts_with(soul.trim_end()) && off.ends_with(&format!("{BLOCK_START}\n{OFF_RULE}\n{BLOCK_END}\n")));
         assert_eq!(with_block(&config, "vie", &off), off, "once");
-        for own_idea in ["propose_task", "tell_family", "project agent", "Only when they", "never as your own idea"] {
+        for own_idea in ["start_task", "tell_family", "project agent", "Only when they", "never as your own idea"] {
             assert!(OFF_RULE.contains(own_idea), "{own_idea}");
         }
         assert!(OFF_RULE.contains("Everything they ask, you still do"));

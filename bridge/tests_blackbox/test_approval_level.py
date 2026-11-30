@@ -12,7 +12,7 @@ import threading
 import time
 
 from bbkit.common import AUTH, boite_items, sse
-from bbkit.mcp import call, give_token, text_of
+from bbkit.mcp import call, give_token, not_done, text_of
 from bbkit.servers import wait_until
 from test_mailbox import TOKEN as MAIL_TOKEN, add_mailbox, mail_bridge
 
@@ -162,29 +162,24 @@ def test_mail_moves_and_rules_go_alone_with_an_undo_and_a_trash_is_asked(bridges
     assert [c["bip_mail"]["action"] for c in cards(bridge, "bip-mail-", "coach")] == ["trash", "archive"]
 
 
-def test_a_small_background_task_starts_alone_and_a_big_one_is_proposed(bridges, fakes):
+def test_a_background_task_is_started_by_the_agent_whatever_the_level(bridges, fakes):
+    """1.2 (Alex 28/11): no proposal to approve any more (`propose_task` gone, no budget shown): the agent starts its
+    person's long work itself (`start_task`, under the hidden limit) at every level, and no auto line is kept for
+    it (« Validé pour toi » is gone too)."""
+    from bbkit.common import tasks
     bridge = with_device(bridges).start()
     give_token(bridge)
     level(bridge, "critical")
-    small = call(bridge, "propose_task", {"title": "Dossier location", "prompt": "Prépare le dossier.", "budget": "small"})
-    assert not small["isError"] and text_of(small).startswith("Started at once"), small
-    jobs = bridge.get("/v1/jobs", headers=AUTH).json()["jobs"]
-    [task] = [j for j in jobs if j["title"].endswith("Dossier location")]
-    assert task["state"] == "running" and task["budget_eur"] == 1.0   # « small » at home
+    made = call(bridge, "start_task", {"title": "Dossier location", "instructions": "Prépare le dossier de location."})
+    assert not made["isError"] and text_of(made).startswith("Started in the background"), made
+    [task] = tasks(bridge)
+    assert task["state"] == "running" and task["budget_eur"] == 5.0   # 1 €, five times at home
     assert wait_until(lambda: fakes.hermes.seen("/v1/runs"), timeout=10)
-    [line] = auto_lines(bridge)
-    assert (line["kind"], line["undo"]) == ("task_start", True) and "Dossier location" in line["summary"]
+    assert auto_lines(bridge) == []
     assert not [p for p in fakes.apns.payloads() if p.get("t") == "task"]
-    # « Annuler »: paused
-    assert bridge.post(f"/v1/approvals/auto/{line['id']}/undo", headers=AUTH).status_code == 200
-    assert wait_until(lambda: next(j for j in bridge.get("/v1/jobs", headers=AUTH).json()["jobs"]
-                                   if j["id"] == task["id"])["state"] != "running", timeout=10)
-    # a big one: proposed and told, as before
-    big = call(bridge, "propose_task", {"title": "Grand dossier", "prompt": "Compare tout le marché.", "budget": "large"})
-    assert not big["isError"] and text_of(big).startswith("Proposed"), big
-    assert next(j for j in bridge.get("/v1/jobs", headers=AUTH).json()["jobs"]
-                if j["title"].endswith("Grand dossier"))["state"] == "proposed"
-    assert wait_until(lambda: [p for p in fakes.apns.payloads() if p.get("t") == "task"], timeout=10)
+    gone = call(bridge, "propose_task", {"title": "Grand dossier", "prompt": "Compare tout le marché.", "budget": "large"})
+    assert gone["isError"] or not_done(gone), gone
+    assert len(tasks(bridge)) == 1
 
 
 def hermes_approval(bridge, fakes, run_id, prompt_id, command, description, choices):
@@ -248,33 +243,22 @@ def test_hermes_approvals_in_a_conversation_s_run_are_all_asked(bridges, fakes):
         gate.set()
 
 
-def test_nothing_in_the_boite_the_history_lists_it_with_annuler(bridges, fakes):
+def test_nothing_in_the_boite_and_no_validated_for_you_any_more(bridges, fakes):
     """Alex 13/11 (« Rien dans la Boîte »): what went through without asking never reaches the Boîte (no line, no
-    daily message); « Ce que tes agents font tout seuls » lists it (`GET /v1/autonomous`'s `approved`) with
-    « Annuler »."""
-    bridge = with_device(bridges).start()
-    give_token(bridge)
+    daily message). 1.2 (Alex 28/11: « Validé pour toi » n'est plus nécessaire, « déjà dans la conversation »):
+    `GET /v1/autonomous` has no `approved` any more; the auto line is still kept (the levels' own log)."""
+    bridge, _ = mail_bridge(bridges, fakes)
+    assert add_mailbox(bridge, fakes).status_code == 201
     level(bridge, "critical")
-    # (a small background task: the routines' cards are asked at every level since 11/11, PI-6)
-    small = call(bridge, "propose_task", {"title": "Dossier location", "prompt": "Prépare le dossier.", "budget": "small"})
-    assert not small["isError"] and text_of(small).startswith("Started at once"), small
-
-    def approved():
-        return bridge.get("/v1/autonomous", headers=AUTH).json().get("approved", [])
-
-    assert wait_until(lambda: [r for r in approved() if r["kind"] == "task_start"], timeout=15), approved()
-    [row] = [r for r in approved() if r["kind"] == "task_start"]
-    assert "Dossier location" in row["title"] and row["count"] == 1 and row["undo"] is True, row
-    [line] = row["items"]
-    assert line["undo"] is True and line["id"], line
+    moved = call(bridge, "mail_bulk", {"action": "move:Tri", "domain": "banque.example"}, token=MAIL_TOKEN)
+    assert not moved.get("isError") and "Approved at once" in text_of(moved), moved
+    assert wait_until(lambda: auto_lines(bridge, "coach"), timeout=15)
+    autonomous = bridge.get("/v1/autonomous", headers=AUTH).json()
+    assert "approved" not in autonomous, autonomous.keys()
     time.sleep(1.5)
     told = [m for m in boite_items(bridge) if "sans te demander" in m.get("text", "") or
             "without asking" in m.get("text", "") or "Validé pour toi" in str(m)]
     assert not told, told
-    undone = bridge.post(f"/v1/approvals/auto/{line['id']}/undo", headers=AUTH)
-    assert undone.status_code == 200, undone.text
-    [row] = [r for r in approved() if r["kind"] == "task_start"]
-    assert row["undo"] is False and row["undone"] is True and row["items"][0]["undone"] is True, row
 
 
 def test_sites_are_asked_of_the_person_at_every_level(bridges, fakes):

@@ -769,7 +769,7 @@ other tools."
             Warning::Searches(count, hard) => format!(
                 "you have made {count} web searches in this turn; past {hard} the turn is stopped. Searching again with \
 other words rarely settles it: answer the person now with what you found and say plainly what is still uncertain, or, \
-for a long research, offer to carry it on as a background task (propose_task)"
+for a long research, offer to carry it on as a background task (start_task, once they say yes)"
             ),
             Warning::Browser(count, hard) => {
                 format!("you have made {count} browser steps in this turn; past {hard} the turn is stopped")
@@ -1365,7 +1365,7 @@ fn rescue_input_alone(over: &Over, lang: &str) -> String {
             "Don't search your tools again in this turn: if none you have does it, say so plainly.".to_string()
         }
         Over::Searches => "Don't search the web again in this turn. Give what you found, with what is still \
-uncertain, and offer to carry the research on as a background task (propose_task) if it needs more."
+uncertain, and offer to carry the research on as a background task (start_task, once they say yes) if it needs more."
             .to_string(),
         Over::Failing(tool) => format!("Don't call {tool} again in this turn, nor work around it with another tool."),
         Over::Offline(_) => "Don't call any tool that needs the internet again in this turn.".to_string(),
@@ -2821,7 +2821,7 @@ exactly the same session_search call 3 times in this turn; at 5 the turn is stop
             }
         }
         assert_eq!(warned, Some((13, Warning::Searches(13, 20))));
-        assert!(Warning::Searches(13, 20).text().contains("propose_task"));
+        assert!(Warning::Searches(13, 20).text().contains("start_task"));
         assert_eq!(turn.note("web_search", Some("jeu DJ PS1 21"), false, &limits), Some(Over::Searches));
         // a call: the seventh
         let live = Settings::default().live;
