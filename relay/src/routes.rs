@@ -371,7 +371,9 @@ async fn push(
     let outcome = match device.platform {
         Platform::Apns => match &relay.apns {
             Some(apns) => {
-                apns.send(&device.token, &device.environment, &payload, &body.push_type, body.priority, collapse).await
+                // Apple refuses 10 on a silent push: the guichet's « keys » wake asks 10 for Android's high priority
+                let priority = if body.push_type == "background" { 5 } else { body.priority };
+                apns.send(&device.token, &device.environment, &payload, &body.push_type, priority, collapse).await
             }
             None => return refuse(StatusCode::SERVICE_UNAVAILABLE, "Apple notifications are not set up on this relay"),
         },
