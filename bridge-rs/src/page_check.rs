@@ -10,11 +10,17 @@
 //! wrapper), one on the host, else the agents' browser image (`[browser] image`) in a throwaway container with no
 //! network at all. Each width is an iframe of a small frame page of ours (one browser, one load for both); the page's
 //! copy carries `assets/page_check.js`, which posts its findings to the frame; `--dump-dom` prints them.
+//!
+//! Nothing of a check outlives it (30/11: ~500 Chromium processes of checks left on the build server, some at 95 % CPU
+//! for a day, a page looping for ever in each). The browser runs in a process group of its own, stopped whole when the
+//! check ends, however it ends (TERM, then KILL); a guard in that group stops it too when the bridge itself is gone;
+//! the container is removed in every case and stops by itself after `HARD_LIMIT`. See `run_within`.
 
 use std::collections::HashMap;
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -43,6 +49,12 @@ const ITEM_CHARS: usize = 120;
 const LIST_CHARS: usize = 1000;
 /// What is read of Chromium's output.
 const DUMP_BYTES: u64 = 1 << 20;
+/// Between the TERM to the browser's group and the KILL: a `podman run` passes the TERM to its container (a KILL to
+/// it leaves the container running under conmon), Chromium closes its own processes.
+const GRACE: Duration = Duration::from_millis(300);
+/// The container of a check stops by itself after this, whatever happens to the bridge (stopped or killed during a
+/// check, a kill while the container was starting): podman's own limit, kept by conmon, and `timeout` in it.
+const HARD_LIMIT: Duration = Duration::from_secs(30);
 
 /// What one width's measure found (page_check.js `out`).
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -191,14 +203,17 @@ pub fn command(runner: &Runner, dir: &Path, name: &str) -> Command {
             c
         }
         Runner::Image { engine, image } => {
-            let podman = Path::new(engine).file_name().is_some_and(|n| n == "podman");
+            let podman = is_podman(engine);
             let dir_s = dir.display().to_string();
+            let hard = HARD_LIMIT.as_secs().to_string();
             let mut c = Command::new(engine);
-            c.args(["run", "--rm", "--pull=never", "--name", name, "--network", "none", "--cap-drop", "ALL"]);
+            // --init: catatonit is the container's first process, passes it the TERM, and the whole container ends with
+            // Chromium (places install it: installer/cloud/user-data.yaml, Hermes' sandboxes need it too)
+            c.args(["run", "--rm", "--init", "--pull=never", "--name", name, "--network", "none", "--cap-drop", "ALL"]);
             c.args(["--security-opt", "no-new-privileges", "--memory", "1g", "--shm-size", "256m", "-e", "HOME=/tmp"]);
             if podman {
                 // the image runs as its user bip (1000): the host user is them (as browsers.rs)
-                c.args(["--userns", "keep-id:uid=1000,gid=1000"]);
+                c.args(["--userns", "keep-id:uid=1000,gid=1000", "--timeout", &hard]);
             } else {
                 // SAFETY: getuid/getgid cannot fail.
                 let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -210,12 +225,63 @@ pub fn command(runner: &Runner, dir: &Path, name: &str) -> Command {
             // the pages read only; the profile in the container's own /tmp, gone with it (named as the check: whatever
             // is left of it says whose it is)
             c.args(["-v", &format!("{dir_s}/c:{dir_s}/c:ro,Z"), "--entrypoint", "sh", image, "-c"]);
-            c.arg("exec \"$(command -v google-chrome-stable || command -v chromium-browser || command -v chromium)\" \"$@\"");
+            c.arg(format!(
+                "c=\"$(command -v google-chrome-stable || command -v chromium-browser || command -v chromium)\"; \
+if command -v timeout >/dev/null 2>&1; then exec timeout -s KILL {hard} \"$c\" \"$@\"; fi; exec \"$c\" \"$@\""
+            ));
             c.arg("sh");
             c.args(chrome_args(&Path::new("/tmp").join(name), &url, false));
             c
         }
     }
+}
+
+fn is_podman(engine: &str) -> bool {
+    Path::new(engine).file_name().is_some_and(|n| n == "podman")
+}
+
+/// The check's container removed now, its processes killed (`-t 0`: podman would wait 10 s for them; docker's `rm`
+/// has no `-t`, and refused the whole command with it).
+fn remove_container(engine: &str, name: &str) {
+    let mut c = Command::new(engine);
+    c.args(["rm", "-f"]);
+    if is_podman(engine) {
+        c.args(["-t", "0"]);
+    }
+    let _ = c.arg(name).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+}
+
+/// Started in a process group of its own, with a guard in it: `command` runs as long as the bridge holds the pipe on
+/// the guard's stdin. Its end — the check done, or the bridge gone (stopped, killed, a test killed midway: none of its
+/// threads left to stop anything) — stops the whole group: TERM (which a `podman run` passes to its container), then
+/// KILL. `$$` is the group's first process (the shell, then the browser it became): never the bridge's own group.
+/// The guard holds none of the browser's output (the dump is read to its end); the pipe reaches it on fd 3 (a job in
+/// the background gets /dev/null on its stdin).
+fn guarded(command: &Command) -> Command {
+    let mut c = Command::new("/bin/sh");
+    c.arg("-c").arg(
+        "exec 3<&0; (trap '' TERM INT HUP; cat <&3 >/dev/null; kill -TERM -$$; sleep 1; kill -KILL -$$) >/dev/null 2>&1 & \
+exec \"$0\" \"$@\" </dev/null 3<&-",
+    );
+    c.arg(command.get_program()).args(command.get_args());
+    c.process_group(0);
+    c
+}
+
+/// The whole group of the check's browser (its leader `child`, alive or ended), stopped: TERM, a moment for it
+/// ([`GRACE`], only while the leader runs), then KILL; the leader reaped. The guard keeps the group, so its number is
+/// never anyone else's meanwhile.
+fn stop_group(child: &mut Child) {
+    let group = child.id() as libc::pid_t;
+    // SAFETY: killpg only sends a signal; the group is the check's own (process_group(0) at spawn).
+    unsafe { libc::killpg(group, libc::SIGTERM) };
+    let until = Instant::now() + GRACE;
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: as above.
+    unsafe { libc::killpg(group, libc::SIGKILL) };
+    let _ = child.wait();
 }
 
 /// What Chromium printed: the findings in the frame's `<pre id="bip-check">` (HTML-escaped text). Anything else the
@@ -377,40 +443,51 @@ fn run_within(runner: &Runner, dir: &Path, name: &str, locked: &str, deadline: D
         .and_then(|_| write_new(&pages.join("p.html"), &checked_copy(locked, &token)))
         .and_then(|_| write_new(&pages.join("f.html"), &frame(&token)));
     written.map_err(|_| Skip::Broken)?;
-    let mut child = command(runner, dir, name)
-        .stdin(Stdio::null())
+    let mut child = guarded(&command(runner, dir, name))
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| Skip::Broken)?;
-    let mut out = child.stdout.take().ok_or(Skip::Broken)?;
-    let reader = std::thread::spawn(move || {
+    let Some(mut out) = child.stdout.take() else {
+        stop_group(&mut child);
+        return Err(Skip::Broken);
+    };
+    let (sent, dumped) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut bytes = Vec::new();
         let _ = (&mut out).take(DUMP_BYTES).read_to_end(&mut bytes);
         // the rest unread would block Chromium on a full pipe: drained, not kept
         let _ = std::io::copy(&mut out, &mut std::io::sink());
-        String::from_utf8_lossy(&bytes).into_owned()
+        let _ = sent.send(String::from_utf8_lossy(&bytes).into_owned());
     });
     let deadline = Instant::now() + deadline;
-    loop {
+    let ended = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => break true,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(15)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Runner::Image { engine, .. } = runner {
-                    let _ = Command::new(engine)
-                        .args(["rm", "-f", "-t", "0", name])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status();
-                }
-                return Err(Skip::Slow);
-            }
+            _ => break false,
+        }
+    };
+    // Ended or not, nothing of it stays: what the browser left running (a renderer of a page that loops, a launcher's
+    // child) and, past the deadline, the browser itself (30/11: a KILL to the first process only left whole browsers,
+    // ten processes each, in their containers for good). The guard's pipe closed with it.
+    stop_group(&mut child);
+    drop(child.stdin.take());
+    if let Runner::Image { engine, .. } = runner {
+        if ended {
+            // `--rm` removed it as it ended: only in case (a client gone before its container), off the person's turn
+            let (engine, name) = (engine.clone(), name.to_string());
+            std::thread::spawn(move || remove_container(&engine, &name));
+        } else {
+            remove_container(engine, name);
         }
     }
-    let dump = reader.join().map_err(|_| Skip::Broken)?;
+    if !ended {
+        return Err(Skip::Slow);
+    }
+    // the group gone, its output ends: a process outside it still holding it (a launcher's own) never holds the check
+    let dump = dumped.recv_timeout(Duration::from_secs(1)).map_err(|_| Skip::Broken)?;
     if dump.trim().is_empty() {
         return Err(Skip::Broken);
     }
@@ -630,6 +707,34 @@ mod tests {
         assert!(joined.ends_with("--dump-dom file:///tmp/bip-page-check-1-0/c/f.html"), "{joined}");
     }
 
+    /// 30/11: whatever happens to the bridge, a check's container stops by itself (podman's limit kept by conmon,
+    /// `timeout` in it for docker), catatonit first in it, its profile named as the check (what is left says whose).
+    #[test]
+    fn the_container_stops_by_itself_and_says_whose_it_is() {
+        let dir = Path::new("/tmp/bip-page-check-7-x");
+        for engine in ["/usr/bin/podman", "/usr/bin/docker"] {
+            let c = command(&Runner::Image { engine: engine.into(), image: "img".into() }, dir, "bip-page-check-7-x");
+            let joined = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" ");
+            assert!(joined.starts_with("run --rm --init "), "{joined}");
+            assert_eq!(joined.contains("--timeout 30"), engine.ends_with("podman"), "{joined}");
+            assert!(joined.contains("exec timeout -s KILL 30 \"$c\""), "{joined}");
+            assert!(joined.contains("--user-data-dir=/tmp/bip-page-check-7-x "), "{joined}");
+        }
+    }
+
+    /// The browser runs in a group of its own behind the guard, as given (the guard's shell becomes it).
+    #[test]
+    fn the_browser_runs_as_given_behind_its_guard() {
+        let browser = command(&Runner::Binary("/usr/bin/chromium".into()), Path::new("/tmp/x"), "n");
+        let c = guarded(&browser);
+        assert_eq!(c.get_program(), "/bin/sh");
+        let args: Vec<_> = c.get_args().collect();
+        assert_eq!(args[0], "-c");
+        assert!(args[1].to_string_lossy().contains("kill -TERM -$$"));
+        assert_eq!(args[2], "/usr/bin/chromium");
+        assert_eq!(args[3..].to_vec(), browser.get_args().collect::<Vec<_>>());
+    }
+
     /// With a real Chromium (the build server: `BIP_PAGE_CHECK_IMAGE=<the agents' browser image>`, or
     /// `BIP_PAGE_CHROME`): Alex's page of 20/11 as a model wrote it (its own pills that never wrap, its own boxes that
     /// cut their words) is caught at 390 px, the same page in the kit's parts passes, each check within the deadline.
@@ -775,7 +880,7 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
                 }
             }
             for name in left_containers() {
-                let _ = Command::new("podman").args(["rm", "-f", "-t", "0", &name]).status();
+                remove_container("podman", &name);
             }
         }
     }
