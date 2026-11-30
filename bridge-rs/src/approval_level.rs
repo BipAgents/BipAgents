@@ -130,7 +130,7 @@ pub const TABLE: &[Rule] = &[
     rule("mail_rule_trash", true, false, "bip-mailrule- trash", "deletes every new matching mail"),
     rule("held_mail", true, false, "agent_email held", "sends an e-mail in the person's name to a new address"),
     rule("family_send", true, false, "tell_family", "sends a message to the family"),
-    rule("meet", true, false, "meet", "shares the person's free time with another household"),
+    rule("meet", true, false, "bip-meet-", "shares the person's free time with another household"),
     rule("files_delete", true, false, "Hermes: bipagents_files shared_files_delete", "deletes files for good (a shared folder others read)"),
     rule("service_send", true, false, "Hermes: MCP tool that sends, deletes, pays, or isn't recognised", "sends, deletes or pays in an outside service in the person's name"),
     rule("elicitation", true, false, "Hermes: an MCP server's own question", "an outside server asks the person directly"),
@@ -196,7 +196,7 @@ pub fn classify_card(item: &Dict) -> &'static str {
     if run.starts_with(crate::routines::RUN_PREFIX) && item.get("bip_routine").is_none() {
         return "routine_change"; // an agent's proposal for a routine (routines.rs): asked at every level
     }
-    const PREFIXES: [(&str, &str); 13] = [
+    const PREFIXES: [(&str, &str); 14] = [
         (crate::routines::RUN_PREFIX, "routine_way"),
         (crate::plans::RUN_PREFIX, "plan"),
         (crate::task_frame::RUN_PREFIX, crate::task_frame::KIND),
@@ -209,6 +209,7 @@ pub fn classify_card(item: &Dict) -> &'static str {
         (crate::triggers::RUN_PREFIX, "trigger"),
         (crate::phone_exit::store::RUN_PREFIX, "phone_exit"),
         (crate::agent_hops::RUN_PREFIX, "agent_hops"),
+        (crate::meet::RUN_PREFIX, "meet"),
         ("bip-", "unknown"),
     ];
     PREFIXES.iter().find(|(p, _)| run.starts_with(p)).map(|(_, k)| *k).unwrap_or("unknown")

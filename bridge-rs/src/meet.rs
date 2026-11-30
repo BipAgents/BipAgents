@@ -772,79 +772,101 @@ async fn create_route(State(state): State<AppState>, body: Bytes) -> ApiResult<R
 }
 
 async fn send_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>, body: Bytes) -> ApiResult<Response> {
-    let body = body_of(&body)?;
+    send(&state, &id, &body_of(&body)?).await
+}
+
+async fn answer_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>, body: Bytes) -> ApiResult<Response> {
+    answer(&state, &id, &body_of(&body)?).await
+}
+
+async fn choose_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>, body: Bytes) -> ApiResult<Response> {
+    choose(&state, &id, &body_of(&body)?).await
+}
+
+async fn accept_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
+    accept(&state, &id).await
+}
+
+async fn decline_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
+    decline(&state, &id).await
+}
+
+/// The host's slots kept, sent (`send`): `{slots}`.
+async fn send(state: &AppState, id: &str, body: &Value) -> ApiResult<Response> {
     let config = state.config();
-    let m = mine(&config, &id)?;
+    let m = mine(&config, id)?;
     at_step(&m, "host", &["draft", "failed"])?;
-    let slots = picked(&body, &slots_of(&m, "offered"))?;
+    let slots = picked(body, &slots_of(&m, "offered"))?;
     if slots.is_empty() {
         return Err(HttpError::new(422, "at least one slot"));
     }
     let household = str_of(&m, "household");
     let message = json!({"id": id, "title": str_of(&m, "title"), "minutes": m["minutes"], "slots": slots});
-    let sent = tell(&state, &household, "", message).await;
-    changed(&config, &id, |m| {
+    let sent = tell(state, &household, "", message).await;
+    changed(&config, id, |m| {
         set(m, "offered", json!(slots));
         set(m, "state", json!(if sent.is_ok() { "sent" } else { "failed" }));
     })?;
     sent.map_err(refused)?;
-    Ok(web::ok(view(&mine(&config, &id)?)))
+    Ok(web::ok(view(&mine(&config, id)?)))
 }
 
-async fn answer_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>, body: Bytes) -> ApiResult<Response> {
-    let body = body_of(&body)?;
+/// The guest's slots that suit, maybe none (`answer`): `{slots}`.
+async fn answer(state: &AppState, id: &str, body: &Value) -> ApiResult<Response> {
     let config = state.config();
-    let m = mine(&config, &id)?;
+    let m = mine(&config, id)?;
     at_step(&m, "guest", &["offered"])?;
-    let slots = picked(&body, &slots_of(&m, "offered"))?;
-    tell(&state, &str_of(&m, "household"), &format!("/{id}/answer"), json!({"slots": slots})).await.map_err(refused)?;
-    changed(&config, &id, |m| {
+    let slots = picked(body, &slots_of(&m, "offered"))?;
+    tell(state, &str_of(&m, "household"), &format!("/{id}/answer"), json!({"slots": slots})).await.map_err(refused)?;
+    changed(&config, id, |m| {
         set(m, "answer", json!(slots));
         set(m, "state", json!("answered"));
     })
 }
 
-async fn choose_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>, body: Bytes) -> ApiResult<Response> {
-    let body = body_of(&body)?;
+/// One of the common slots kept by the host (`choose`): `{slot}`.
+async fn choose(state: &AppState, id: &str, body: &Value) -> ApiResult<Response> {
     let config = state.config();
-    let m = mine(&config, &id)?;
+    let m = mine(&config, id)?;
     at_step(&m, "host", &["answered"])?;
-    let slot = str_of(&body, "slot");
+    let slot = str_of(body, "slot");
     let common = slots_of(&view(&m), "common");
     let Some(slot) = common.iter().find(|s| same(s, &slot)).cloned() else {
         return Err(HttpError::new(422, "one of the slots you both have"));
     };
-    tell(&state, &str_of(&m, "household"), &format!("/{id}/confirm"), json!({"slot": slot})).await.map_err(refused)?;
-    changed(&config, &id, |m| {
+    tell(state, &str_of(&m, "household"), &format!("/{id}/confirm"), json!({"slot": slot})).await.map_err(refused)?;
+    changed(&config, id, |m| {
         set(m, "chosen", json!(slot));
         set(m, "state", json!("confirmed"));
     })
 }
 
-async fn accept_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
+/// The guest's yes to the slot the host kept (`accept`): booked, asked to the phone's calendar.
+async fn accept(state: &AppState, id: &str) -> ApiResult<Response> {
     let config = state.config();
-    let m = mine(&config, &id)?;
+    let m = mine(&config, id)?;
     at_step(&m, "guest", &["asked"])?;
-    tell(&state, &str_of(&m, "household"), &format!("/{id}/accept"), json!({})).await.map_err(refused)?;
+    tell(state, &str_of(&m, "household"), &format!("/{id}/accept"), json!({})).await.map_err(refused)?;
     let booked = book(&config, &m);
-    changed(&config, &id, |m| {
+    changed(&config, id, |m| {
         set(m, "state", json!("booked"));
         set(m, "booked", json!(booked));
     })
 }
 
-async fn decline_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
+/// No, at any open step (`decline`).
+async fn decline(state: &AppState, id: &str) -> ApiResult<Response> {
     let config = state.config();
-    let m = mine(&config, &id)?;
+    let m = mine(&config, id)?;
     if !is_open(&m) && str_of(&m, "state") != "failed" {
         return Err(HttpError::new(409, "already ended"));
     }
     // a draft never left: nobody to tell
     if !["draft", "failed"].contains(&str_of(&m, "state").as_str()) {
         // told when it can be; no is no, here, either way
-        let _ = tell(&state, &str_of(&m, "household"), &format!("/{id}/decline"), json!({})).await;
+        let _ = tell(state, &str_of(&m, "household"), &format!("/{id}/decline"), json!({})).await;
     }
-    changed(&config, &id, |m| set(m, "state", json!("declined")))
+    changed(&config, id, |m| set(m, "state", json!("declined")))
 }
 
 async fn forget_route(State(state): State<AppState>, UrlPath(id): UrlPath<String>) -> ApiResult<Response> {
@@ -867,6 +889,93 @@ pub fn router() -> Router<AppState> {
         .route("/meet/{id}/choose", post(choose_route))
         .route("/meet/{id}/accept", post(accept_route))
         .route("/meet/{id}/decline", post(decline_route))
+}
+
+// -- the card in the conversation (1.2) -----------------------------------------------------------------------------
+
+/// Each step that waits for the person is a card of the bridge (1.2, Alex 29/11: it lived in the Boîte only) in the
+/// main conversation of a personal agent (card_place.rs `MAIN_ONLY`): `bip-meet-<id>-<state>`, so the next step is a
+/// new card and the one answered stays answered there. `bip_meet`: the request's view (its slots, never the calendar).
+pub const RUN_PREFIX: &str = "bip-meet-";
+
+/// The step a request waits on its person for (`send`, `answer`, `choose`, `accept`), None when it waits for nobody here.
+fn waits_for(m: &Value) -> Option<&'static str> {
+    match (str_of(m, "role").as_str(), str_of(m, "state").as_str()) {
+        ("host", "draft" | "failed") => Some("send"),
+        ("guest", "offered") => Some("answer"),
+        ("host", "answered") if !slots_of(&view(m), "common").is_empty() => Some("choose"),
+        ("guest", "asked") => Some("accept"),
+        _ => None,
+    }
+}
+
+/// One of the person's own agents: never the family's agent (every member reads its conversation), a project's, nor a
+/// relative's shared one (PersonalCardPlace in the apps: review R1, 29/11).
+fn personal(config: &Config, agent: &str) -> bool {
+    config.agent(Some(agent)).is_some()
+        && !agent.contains("__")
+        && !crate::family_agent::is_family(config, agent)
+        && !crate::project_agent::is_project(config, agent)
+}
+
+/// Whose main conversation shows the card: the agent that asked (`find_date`) when it is a personal one, else the first
+/// personal agent that reads the calendar, else the first personal agent; None: no personal agent, no card.
+pub fn card_agent(config: &Config, m: &Value) -> Option<String> {
+    let asked = str_of(m, "agent");
+    if !asked.is_empty() && personal(config, &asked) {
+        return Some(asked);
+    }
+    let mine: Vec<&String> = config.agents.keys().filter(|a| personal(config, a)).collect();
+    mine.iter().find(|a| crate::calendar::reads(config, a)).or(mine.first()).map(|a| a.to_string())
+}
+
+/// The steps waiting for the person, as cards of the bridge (card_place.rs `bridge_cards`): « Oui » (`once`, with the
+/// slots ticked: approve's `slots`) does the step, « Non merci » (`deny`) declines.
+pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
+    load(config)
+        .iter()
+        .filter_map(|m| {
+            let step = waits_for(m)?;
+            let shown = card_agent(config, m)?;
+            if agent.is_some_and(|a| a != shown) {
+                return None;
+            }
+            let request = format!("{}-{}", str_of(m, "id"), str_of(m, "state"));
+            let words = format!("{} · {}", str_of(m, "title"), str_of(m, "household_name"));
+            json!({
+                "agent": shown, "run_id": format!("{RUN_PREFIX}{request}"), "request_id": request,
+                "command": words, "description": words, "bip_summary": words, "choices": ["once", "deny"],
+                "created_at": m.get("updated").and_then(Value::as_f64).unwrap_or(0.0), "session_id": null,
+                "bip_meet": view(m), "bip_meet_step": step,
+            })
+            .as_object()
+            .cloned()
+        })
+        .collect()
+}
+
+/// `POST /v1/approve` for a `bip-meet-` card (app.rs): `once` does its step with `slots` (one to keep a date, none for
+/// « Aucune ne me va »), anything else declines; 404 when that step waits no more (answered on another device).
+pub async fn approve(state: &AppState, card: &str, choice: &str, slots: &[String]) -> ApiResult<Response> {
+    let Some((id, at)) = card.split_once('-') else { return Err(HttpError::not_found()) };
+    checked_id(id)?;
+    let m = mine(&state.config(), id).map_err(|_| HttpError::new(404, "no such request (answered already?)"))?;
+    let Some(step) = waits_for(&m).filter(|_| str_of(&m, "state") == at) else {
+        return Err(HttpError::new(404, "no such request (answered already?)"));
+    };
+    let yes = crate::card_place::allowed(choice);
+    if !yes {
+        decline(state, id).await?;
+    } else {
+        match step {
+            "send" => send(state, id, &json!({"slots": slots})).await?,
+            "answer" => answer(state, id, &json!({"slots": slots})).await?,
+            "choose" => choose(state, id, &json!({"slot": slots.first().cloned().unwrap_or_default()})).await?,
+            _ => accept(state, id).await?,
+        };
+    }
+    let now = view(&mine(&state.config(), id)?);
+    Ok(web::ok(json!({"ok": true, "choice": if yes { "once" } else { "deny" }, "meet": now})))
 }
 
 // -- the agents' tool -----------------------------------------------------------------------------------------------
@@ -926,6 +1035,70 @@ sentence; nothing is sent until they do.",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn place(dir: &tempfile::TempDir, meets: Value) -> Config {
+        let one = |port: u16| json!({"hermes_url": format!("http://127.0.0.1:{port}"), "hermes_key": "h".repeat(32)});
+        let agents = json!({"famille": one(8601), "vie": one(8602), "coach": one(8603)});
+        let config = crate::config::parse_config(
+            &json!({"bridge_key": "k".repeat(32), "data_dir": dir.path().to_string_lossy(), "agents": agents}),
+            None,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("family-agent.json"), r#"{"agent": "famille"}"#).unwrap();
+        std::fs::write(path(&config), json!({"meets": meets}).to_string()).unwrap();
+        config
+    }
+
+    fn a_meet(id: &str, role: &str, state: &str, agent: Value) -> Value {
+        json!({"id": id, "role": role, "household": "lea", "household_name": "Léa", "title": "Dîner", "minutes": 120,
+               "state": state, "created": now(), "updated": now(), "agent": agent,
+               "offered": ["2030-01-04T19:00:00+00:00", "2030-01-05T19:00:00+00:00"],
+               "answer": ["2030-01-05T19:00:00+00:00"]})
+    }
+
+    /// 1.2 (Alex 29/11): each step waiting for the person is a card of the bridge in a personal agent's main
+    /// conversation, never the family's agent's (every member reads it), the next step a new card.
+    #[test]
+    fn each_step_for_the_person_is_a_card_of_a_personal_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = place(&dir, json!([
+            a_meet("m000000000001", "guest", "offered", Value::Null),
+            a_meet("m000000000002", "host", "answered", json!("coach")),
+            a_meet("m000000000003", "host", "draft", json!("famille")),
+            a_meet("m000000000004", "host", "sent", json!("vie")),
+            a_meet("m000000000005", "guest", "asked", Value::Null),
+        ]));
+        let cards = pending_items(&config, None);
+        let seen: Vec<(String, String, String)> = cards
+            .iter()
+            .map(|c| Value::Object(c.clone()))
+            .map(|c| (str_of(&c, "agent"), str_of(&c, "run_id"), str_of(&c, "bip_meet_step")))
+            .collect();
+        assert_eq!(seen, vec![
+            ("vie".into(), "bip-meet-m000000000001-offered".into(), "answer".into()),  // a relative's: the first personal
+            ("coach".into(), "bip-meet-m000000000002-answered".into(), "choose".into()),  // the agent that asked
+            ("vie".into(), "bip-meet-m000000000003-draft".into(), "send".into()),  // never the family's agent
+            ("vie".into(), "bip-meet-m000000000005-asked".into(), "accept".into()),
+        ]);
+        assert!(pending_items(&config, Some("famille")).is_empty());
+        let card = &cards[1];
+        assert_eq!(card["choices"], json!(["once", "deny"]));
+        assert_eq!(card["bip_meet"]["common"], json!(["2030-01-05T19:00:00+00:00"]));
+        assert_eq!(card["command"], json!("Dîner · Léa"));
+        assert!(crate::card_place::main_only("bip-meet-m000000000001-offered"));
+        assert_eq!(crate::approval_level::classify_card(card), "meet");
+        assert!(crate::approval_level::rule_of("meet").critical);
+    }
+
+    /// No common slot: nothing to choose, no card (the home's card says it).
+    #[test]
+    fn no_card_when_nothing_waits_for_the_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut none = a_meet("m000000000006", "host", "answered", Value::Null);
+        none["answer"] = json!([]);
+        let config = place(&dir, json!([none, a_meet("m000000000007", "guest", "booked", Value::Null)]));
+        assert!(pending_items(&config, None).is_empty());
+    }
 
     #[test]
     fn the_notifications_line_in_the_agents_language() {

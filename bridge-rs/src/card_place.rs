@@ -57,11 +57,12 @@ const FRESH_SECONDS: f64 = 120.0;
 const STALE_DAYS: f64 = 3.0;
 /// The cards of the place itself, asked by no conversation: placed in their agent's main conversation (1.2: they were
 /// the Boîte's only), never in a turn of theirs.
-const MAIN_ONLY: [&str; 4] = [
+const MAIN_ONLY: [&str; 5] = [
     crate::storage_watch::RUN_PREFIX,
     crate::feature_tips::RUN_PREFIX,
     crate::rules_live::RUN_PREFIX,
     crate::dates::RUN_PREFIX,
+    crate::meet::RUN_PREFIX,
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -190,6 +191,7 @@ pub fn bridge_cards(state: &AppState, config: &Config, agent: Option<&str>) -> V
     items.extend(crate::tool_asks::pending_items(config, agent));
     items.extend(crate::rules_live::pending_items(config, agent));
     items.extend(crate::dates::pending_items(config, agent));
+    items.extend(crate::meet::pending_items(config, agent));
     // the kinds a « Toujours » may cover offer it (approval_level.rs)
     items.into_iter().map(|item| crate::approval_level::with_always(config, item)).collect()
 }
