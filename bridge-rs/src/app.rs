@@ -1948,9 +1948,9 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     if let Err(exc) = crate::rules::at_start(&config) {
         tracing::warn!(error = %exc, "agent rules not made from the pairs (every link closed until they are)");
     }
-    // Self-hosted outside-model « Outils privés » one-time migration (Alex 29/11 13:12): ON iff everything was
-    // already explicitly turned back on, otherwise OFF (fail-closed).
-    let migrated_private_tools = crate::agent_shared_memory::migrate_private_tools(&config);
+    // « Isoler », one switch (Alex 30/11), once: out of isolation only an agent that had everything (a model that is
+    // not outside, or the person's yes for its outside provider), every other one isolated (fail-closed).
+    let migrated_isolation = crate::agent_shared_memory::migrate_isolation(&config);
     crate::peers::drop_bot_mode(&config, &state.links); // Hermes' Bot Mode off everywhere (Alex 21/11)
     if let Err(exc) = crate::peers::refresh(&config, &state.links, Some(&state.households)) {
         tracing::warn!(error = %exc, "agent contacts not written");
@@ -1963,8 +1963,8 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     if options.start_background {
         state.start_background();
         state.spawn(queues.run_forever()); // the queues kept before a restart, and looked at again every 10 s
-        if !migrated_private_tools.is_empty() {
-            state.spawn(crate::agent_shared_memory::follow_migrated(state.clone(), migrated_private_tools));
+        if !migrated_isolation.is_empty() {
+            state.spawn(crate::agent_shared_memory::follow_migrated(state.clone(), migrated_isolation));
         }
     }
     let mut agent_names: Vec<&String> = config.agents.keys().collect();
@@ -2051,7 +2051,6 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::live_activities::router())
         .merge(crate::skill_library::router())
         .merge(crate::tool_access::router()) // « pour tous » or « Limiter » (1.2)
-        .merge(crate::agent_shared_memory::router()) // « Outils privés » for self-hosted outside models (1.2)
         .merge(crate::accords::router()); // what was allowed for good, one list (1.2)
     authed = authed
         .merge(crate::peers::household_admin_router())

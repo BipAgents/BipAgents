@@ -19,9 +19,9 @@
 //!
 //! **« Pour tous » never reaches** an agent other people talk to (the family's agent, which has only the socle, a
 //! project agent, an agent shared with a relative or one another household writes to: vault::others_facing_agents),
-//! an agent on an outside model or one the bridge cannot tell (agent_shared_memory::outside_now: « in doubt, it
-//! protects »), nor an agent set up by hand ([`takes_all`]). Health is never a tool for all: it stays agent by agent
-//! (health.rs).
+//! an isolated agent (« Isoler », agent_shared_memory::isolated_now: by the person, or by default for a model outside
+//! or one the bridge cannot tell; an isolated agent is taken out of the « limité » lists too), nor an agent set up by
+//! hand ([`takes_all`]). Health is never a tool for all: it stays agent by agent (health.rs).
 //!
 //! **The migration** (once, `migrated`): a tool whose agents were exactly those that take « pour tous » becomes « pour
 //! tous »; any other is « limité » to the very agents it had (« ce qu'une personne a limité ou coupé reste limité »).
@@ -245,13 +245,14 @@ pub fn never_why(config: &Config, agent: &AgentConfig) -> Option<&'static str> {
     if crate::vault::others_facing(config, &agent.name) {
         return Some("others_facing");
     }
+    // « Isoler » (Alex 30/11): by the person, or by default for an outside model; nothing then, even « limité »
+    if crate::agent_shared_memory::isolated_now(config, agent) {
+        return Some("isolated");
+    }
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty())
         || !crate::agent_shared_memory::runs_profile(config, &agent.name)
     {
         return Some("by_hand");
-    }
-    if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
-        return Some("outside_model");
     }
     None
 }
@@ -464,6 +465,12 @@ fn all_for(config: &Config, tool: &Tool, every: &[String]) -> Vec<String> {
 /// to every agent that takes it (and taken from the others). What changed.
 pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
     let _one = SYNC.lock().await;
+    // `agent-rules.json` unreadable: every agent reads as isolated (rules.rs `closed`), the gates refuse at each call;
+    // the lists stay as they are, so a « limité » list is not emptied for good by a file being written
+    if crate::rules::load(config).closed {
+        tracing::warn!("access: agent-rules.json unreadable, the tools' lists left as they are");
+        return Vec::new();
+    }
     let stored = load(config);
     let every = for_all(config);
     let (tools, complete) = connected_checked(config);
@@ -473,11 +480,11 @@ pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
     for tool in &tools {
         let wanted = all_for(config, tool, &every);
         // its list, but never an agent other people talk to (the family's, which has only the socle, a project's, a
-        // shared one), here or another household's, nor an agent restricted by an outside/unknown model (R2)
+        // shared one), here or another household's, nor an isolated agent (« Isoler », by default on an outside model)
         let restricted = |a: &str| {
             config
                 .agent(Some(a))
-                .is_some_and(|agent| crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some())
+                .is_some_and(|agent| crate::agent_shared_memory::isolated_now(config, agent))
         };
         let theirs: Vec<String> = tool
             .agents
@@ -601,9 +608,9 @@ async fn put_access(State(state): State<AppState>, UrlPath(key): UrlPath<String>
             if let Some(a) = agents.iter().find(|a| {
                 config
                     .agent(Some(a))
-                    .is_some_and(|agent| crate::agent_shared_memory::private_tool_outside_blocked(&config, agent).is_some())
+                    .is_some_and(|agent| crate::agent_shared_memory::isolated_now(&config, agent))
             }) {
-                return Err(crate::agent_shared_memory::outside_refusal_http(&config, a));
+                return Err(crate::agent_shared_memory::isolated_refusal_http(&config, a));
             }
             let _one = SYNC.lock().await;
             // Apply to the connector (including phone tools currently at `[]`) BEFORE persisting `limited` so a 400
@@ -782,7 +789,7 @@ mod tests {
             .iter()
             .map(|n| (n["id"].as_str().unwrap().to_string(), n["why"].as_str().unwrap().to_string()))
             .collect();
-        for (id, why) in [("famille", "family"), ("projet", "project"), ("cuisine", "others_facing"), ("gpt", "outside_model")] {
+        for (id, why) in [("famille", "family"), ("projet", "project"), ("cuisine", "others_facing"), ("gpt", "isolated")] {
             assert!(never.contains(&(id.to_string(), why.to_string())), "{id}: {never:?}");
         }
         // 1.1's contacts were every one of them: « pour tous »; the calendar only Vie's: kept « limité »

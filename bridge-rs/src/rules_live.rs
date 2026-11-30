@@ -70,7 +70,7 @@ pub async fn follow(state: &AppState, told: &[String]) {
 async fn take_effect(state: &AppState) {
     let config = state.config();
     let run = crate::agents_admin::default_run();
-    // an outside-model agent that became household-facing loses « Outils privés » before tools/contacts refresh
+    // an outside-model agent that became household-facing loses the yes that took it out of isolation before tools/contacts refresh
     crate::agent_shared_memory::enforce_ineligible_all(state).await;
     // an agent another household now writes to is one other people talk to: strip « pour tous » tools first
     crate::tool_access::sync(&config, &run).await;
@@ -216,7 +216,7 @@ async fn received(state: &AppState, household: &str, theirs: &Wire, told_at: Opt
     let receivers = |r: &Rules| rules::household_receivers(&world, r);
     if works(&before) != works(&after) || receivers(&before) != receivers(&after) {
         tracing::info!(household, "agent rules: what works with them changed");
-        // strip « Outils privés » and « pour tous » tools from any newly household-exposed agent BEFORE replying
+        // strip the yes out of isolation and « pour tous » tools from any newly household-exposed agent BEFORE replying
         // to the other household (matching agent_shares.rs:1474), and re-isolate any outside-restricted agent that
         // just left household_receivers (R1).
         crate::agent_shared_memory::enforce_ineligible_all(state).await;
@@ -607,55 +607,45 @@ async fn changed(
     Ok(web::ok(screen(state, false).await))
 }
 
-/// « Isoler » for `agent`, from the app: its links (rules.rs) and its shared memory (agent_shared_memory.rs) at once;
-/// the person's own choice from now on (an outside model's default no longer brings it back). Then what follows: the
-/// households told (their `all` leaves it out), the contacts, the tools, the mounts, the shared memory's circle and
-/// its conversations' prompts. Errors: 400 unknown agent, 409 an agent other people talk to (it is apart already).
+/// « Isoler » for `agent`, from the app (Alex 30/11: the one switch): isolated, it has no private tool, no shared
+/// memory, Carnet or Health, and no link with the other agents (agent_shared_memory::apply_isolation); taken out, it
+/// gets back what isolation had turned off. On an outside (or unknown) model, `on: false` is the person's yes (the
+/// apps ask Oui / Non first), kept for that provider. Then what follows: the households told (their `all` leaves it
+/// out), the contacts, the tools, the mounts, the shared memory's circle and its conversations' prompts. Errors: 400
+/// unknown agent, 409 `others_facing` an agent other people talk to (it is apart already), 409 `outside_model` an
+/// outside model on the offer (it stays isolated).
 pub async fn isolate(state: &AppState, agent: &str, on: bool) -> ApiResult<()> {
     let config = state.config();
     let world = World::of(&config, false);
     let seen = own_agent(&world, agent)?;
     let current = rules::load(&config);
-    if !current.is_isolated(agent) && !rules::in_circle(&world, &current, seen) {
+    if !crate::agent_shared_memory::can_isolate(&config, agent)
+        || (!current.is_isolated(agent) && !rules::in_circle(&world, &current, seen))
+    {
         return Err(HttpError::json(409, json!({"code": crate::agent_shared_memory::OTHERS_FACING})));
     }
+    let found = config.agent(Some(agent)).cloned().ok_or_else(|| HttpError::new(400, format!("unknown agent {agent}")))?;
     // the outside model's defaults first: a model changed a moment ago never makes the person's choice undone later
-    if let Some(found) = config.agent(Some(agent)).cloned() {
-        crate::agent_shared_memory::guard_and_follow(config.clone(), &found).await;
+    crate::agent_shared_memory::guard_and_follow(config.clone(), &found).await;
+    if !on && config.cloud && crate::agent_shared_memory::outside_now(&config, &found).is_some() {
+        return Err(HttpError::json(
+            409,
+            json!({"code": crate::agent_shared_memory::OUTSIDE_MODEL,
+                   "detail": crate::agent_shared_memory::isolated_refusal_message(&config, agent)}),
+        ));
     }
-    if !on
-        && crate::agent_shared_memory::runs_profile(&config, agent)
-        && config
-            .agent(Some(agent))
-            .is_some_and(|found| crate::agent_shared_memory::outside_restricted(&config, found).is_some())
-    {
-        return Err(crate::agent_shared_memory::outside_refusal_http(&config, agent));
-    }
-    let shared_memory = crate::agent_shared_memory::has_setting(&config, agent);
-    crate::agent_shared_memory::person_set(&config, agent, crate::agent_shared_memory::LINKS);
     let told: Vec<String> = world.linked.iter().cloned().collect();
-    let now = py::time_time();
-    let (before, after) = {
+    let guard = {
         let _guard = crate::agents_admin::LOCK.lock().await;
-        let name = agent.to_string();
-        rules::change(&config, |r| {
-            r.isolated.retain(|a| *a != name);
-            if on {
-                r.isolated.push(name);
-            }
-            for h in r.households.values_mut() {
-                h.changed = now;
-            }
-        })?
+        crate::agent_shared_memory::apply_isolation(&config, &found, on, py::time_time())?
     };
-    let memory_changed =
-        shared_memory && crate::agent_shared_memory::set(&config, agent, !on).map_err(anyhow::Error::from)?;
-    if before != after {
-        tracing::info!(agent, isolated = on, "agent rules: « Isoler »");
+    tracing::info!(agent, isolated = on, "agent rules: « Isoler »");
+    if guard.links.is_some() {
         follow(state, &told).await;
     }
-    if memory_changed {
-        crate::agent_shared_memory::after_change(state.config(), agent, false).await;
+    // its circle, its tools (Carnet, Health, the connected tools' lists: tool_access::sync) and its prompts
+    crate::agent_shared_memory::after_change(state.config(), agent, true).await;
+    if on {
         crate::agent_shared_memory::fresh_sessions(state).await; // isolated: its conversations go on in a new session
     }
     Ok(())

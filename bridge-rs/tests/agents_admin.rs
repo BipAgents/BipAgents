@@ -1539,7 +1539,8 @@ async fn red_review_n_delete_accord_normalizes_agent_name() {
 }
 
 #[tokio::test]
-async fn red_review_private_tools_toggle_and_migration() {
+/// « Isoler », one switch (Alex 30/11): the migration from 1.1, then taking an agent on OpenAI out and back in.
+async fn isoler_toggle_and_migration() {
     let (hub, _) = fake_gateway().await;
     let dir = tempfile::tempdir().unwrap();
     let mut config = common::config(dir.path(), &Urls::default());
@@ -1593,35 +1594,27 @@ async fn red_review_private_tools_toggle_and_migration() {
 
     // 1. Settings exposure & migration result
     let full_s = app.get("/v1/agents/full/settings", &h).await.json();
+    assert!(full_s.get("private_tools").is_none(), "« Outils privés » is gone: {full_s}");
     assert_eq!(
-        full_s.get("private_tools"),
-        Some(&json!({"on": true, "provider": "openai-codex", "label": "OpenAI"})),
-        "agent with everything explicitly turned back on must migrate with private_tools=true: {full_s}"
+        full_s["isolation"]["on"],
+        json!(false),
+        "agent with everything explicitly turned back on must migrate out of isolation: {full_s}"
     );
+    assert_eq!(full_s["isolation"]["outside"]["label"], json!("OpenAI"));
     let gpt_s = app.get("/v1/agents/gpt/settings", &h).await.json();
-    assert_eq!(
-        gpt_s.get("private_tools"),
-        Some(&json!({"on": false, "provider": "openai-codex", "label": "OpenAI"})),
-        "partially open agent must migrate with private_tools=false (fail-closed): {gpt_s}"
-    );
+    assert_eq!(gpt_s["isolation"]["on"], json!(true), "partially open agent must migrate isolated (fail-closed): {gpt_s}");
     let own_s = app.get("/v1/agents/wellness/settings", &h).await.json();
-    assert!(
-        own_s.get("private_tools").is_none(),
-        "local-model agent must not expose private_tools: {own_s}"
-    );
+    assert_eq!(own_s["isolation"], json!({"on": false, "outside": null}), "local-model agent not isolated: {own_s}");
 
     // 2. tool_access: "full" takes for_all tools, "gpt" does NOT
     let access = app.get("/v1/tools/access", &h).await.json();
     let for_all: Vec<&str> = access["for_all"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(for_all.contains(&"full") && !for_all.contains(&"gpt"), "for_all={for_all:?}");
 
-    // 3. Toggle "gpt" private-tools ON: treated like a normal own agent
-    let on = app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await;
+    // 3. « Oui »: "gpt" taken out of isolation, treated like a normal own agent
+    let on = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await;
     assert_eq!(on.status, 200, "{}", on.text());
-    assert_eq!(on.json()["on"], json!(true));
-    assert_eq!(on.json()["label"], json!("OpenAI"));
     let gpt_after = app.get("/v1/agents/gpt/settings", &h).await.json();
-    assert_eq!(gpt_after["private_tools"]["on"], json!(true));
     assert_eq!(gpt_after["isolation"]["on"], json!(false));
     assert_eq!(gpt_after["notebook"]["on"], json!(true));
     let for_all_after: Vec<String> = app
@@ -1633,23 +1626,25 @@ async fn red_review_private_tools_toggle_and_migration() {
         .iter()
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
-    assert!(for_all_after.contains(&"gpt".to_string()), "gpt should take for-all tools when private_tools=true: {for_all_after:?}");
+    assert!(for_all_after.contains(&"gpt".to_string()), "gpt should take for-all tools out of isolation: {for_all_after:?}");
 
-    // 4. Toggle "gpt" private-tools OFF: all protections back on
-    let off = app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": false})).await;
+    // 4. "gpt" isolated again: all protections back on
+    let off = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": true})).await;
     assert_eq!(off.status, 200, "{}", off.text());
-    assert_eq!(off.json()["on"], json!(false));
     let gpt_off = app.get("/v1/agents/gpt/settings", &h).await.json();
-    assert_eq!(gpt_off["private_tools"]["on"], json!(false));
     assert_eq!(gpt_off["isolation"]["on"], json!(true));
     assert_eq!(gpt_off["notebook"]["on"], json!(false));
 
-    // 5. On cloud (`config.cloud == true`), never exposed and route returns 404
+    // 5. On cloud (`config.cloud == true`), an outside model never leaves isolation (409 outside_model); the old
+    //    route is gone
     let mut cloud_cfg = config.clone();
     cloud_cfg.cloud = true;
     let cloud_app = TestApp::new(cloud_cfg);
-    assert!(cloud_app.get("/v1/agents/gpt/settings", &h).await.json().get("private_tools").is_none());
-    assert_eq!(cloud_app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 404);
+    assert_eq!(cloud_app.get("/v1/agents/gpt/settings", &h).await.json()["isolation"]["on"], json!(true));
+    let refused = cloud_app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await;
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert!(refused.text().contains("outside_model"), "{}", refused.text());
+    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 404);
 }
 
 #[tokio::test]
@@ -1754,10 +1749,9 @@ async fn p5_cloud_and_self_hosted_off_refuse_all_legacy_reopen_routes() {
     assert_eq!(cloud_app.send_json("PATCH", "/v1/agents/gpt/settings", &h, &json!({"health": true})).await.status, 400);
     assert!(!bipbridge::outlook::mail_for(&cloud_cfg, "gpt"));
 
-    // 2. Self-hosted with « Outils privés » OFF: every legacy reopen route refuses; turning OFF still works;
+    // 2. Self-hosted, isolated by default: every legacy reopen route refuses; isolating again still works;
     //    local/EU-model agent ("wellness") is completely unaffected.
     let app = TestApp::new(config.clone());
-    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await.status, 409);
     assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": true})).await.status, 200);
     assert_eq!(app.send_json("PATCH", "/v1/agents/gpt/settings", &h, &json!({"notebook": true})).await.status, 400);
     assert_eq!(app.send_json("PATCH", "/v1/agents/gpt/settings", &h, &json!({"health": true})).await.status, 400);
@@ -1780,8 +1774,8 @@ async fn p5_cloud_and_self_hosted_off_refuse_all_legacy_reopen_routes() {
     assert_eq!(app.send_json("PATCH", "/v1/agents/wellness/settings", &h, &json!({"health": true})).await.status, 200);
     assert_eq!(app.send_json("PATCH", "/v1/agents/wellness/settings", &h, &json!({"health": false})).await.status, 200);
 
-    // 3. Once « Outils privés » is switched ON on self-hosted, the routes work normally for "gpt".
-    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 200);
+    // 3. Once the person takes "gpt" out of isolation (« Oui ») on self-hosted, the routes work normally for it.
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await.status, 200);
     assert_eq!(app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"agents": ["wellness", "gpt"]})).await.status, 200);
     assert!(bipbridge::outlook::mail_for(&config, "gpt"));
     assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": true})).await.status, 200);
@@ -1789,6 +1783,8 @@ async fn p5_cloud_and_self_hosted_off_refuse_all_legacy_reopen_routes() {
 }
 
 #[tokio::test]
+/// Alex 30/11 (no more R0 exception): an agent set up by hand on a model outside or unknown is isolated by default, and
+/// never trapped: « Isoler » is on its page, and the person's yes takes it out.
 async fn red_review2_r0_by_hand_self_hosted_not_trapped_in_outside_model_dead_end() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = common::config(dir.path(), &Urls::default());
@@ -1822,11 +1818,24 @@ async fn red_review2_r0_by_hand_self_hosted_not_trapped_in_outside_model_dead_en
     let (k, v) = auth();
     let h = [(k, v.as_str())];
 
-    // Both self-hosted by-hand agents have no « Outils privés » toggle (PUT -> 400 by_hand)
-    assert_eq!(app.send_json("PUT", "/v1/agents/wellness/private-tools", &h, &json!({"on": true})).await.status, 400);
-    assert_eq!(app.send_json("PUT", "/v1/agents/byhand/private-tools", &h, &json!({"on": true})).await.status, 400);
+    // Both self-hosted by-hand agents are isolated by default: nothing private before the person's yes
+    for agent in ["wellness", "byhand"] {
+        // (its settings' `isolation`, read without its Hermes: none answers in this test)
+        let shown = bipbridge::agent_shared_memory::view(&config, &config.agents[agent]);
+        assert_eq!(shown.as_ref().map(|v| v["on"].clone()), Some(json!(true)), "{agent} isolated by default: {shown:?}");
+        let refused = app.send_json("POST", "/v1/outlook/start", &h, &json!({"agents": [agent]})).await;
+        assert_eq!(refused.status, 409, "{agent} isolated yet given Outlook: {}", refused.text());
+    }
+    let refused = app.send_json("PUT", "/v1/tools/calendar/access", &h, &json!({"for": "limited", "agents": ["byhand"]})).await;
+    assert_eq!(refused.status, 409, "{}", refused.text());
+    assert!(refused.text().contains("isolated"), "{}", refused.text());
+    // « Oui »: taken out of isolation, knowingly (no dead end)
+    for agent in ["wellness", "byhand"] {
+        let out = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": agent, "on": false})).await;
+        assert_eq!(out.status, 200, "{agent}: {}", out.text());
+    }
 
-    // Explicitly starting Outlook or setting limited access for a self-hosted by-hand own agent must NOT dead-end with 409 outside_model!
+    // Then explicitly starting Outlook or setting limited access for a self-hosted by-hand own agent works
     let start_unmanaged = app.send_json("POST", "/v1/outlook/start", &h, &json!({"agents": ["wellness"]})).await;
     let start_host_home = app.send_json("POST", "/v1/outlook/start", &h, &json!({"agents": ["byhand"]})).await;
     let limited_hand = app
@@ -1895,8 +1904,8 @@ async fn red_review2_r1_unlinking_household_must_reisolate_outside_receiver() {
     let h = [(k, v.as_str())];
 
     // 1. Enable private_tools ON for gpt
-    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 200);
-    assert!(bipbridge::agent_shared_memory::private_tools_on(&config, &gpt));
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await.status, 200);
+    assert!(!bipbridge::agent_shared_memory::isolated_now(&config, &gpt));
 
     // 2. Make gpt a household_receiver (Way::In from lea) and enforce_ineligible_all (as rules_live does)
     bipbridge::rules::change(&config, |r| {
@@ -1909,7 +1918,7 @@ async fn red_review2_r1_unlinking_household_must_reisolate_outside_receiver() {
     })
     .unwrap();
     bipbridge::agent_shared_memory::enforce_ineligible_all(&app.app.state).await;
-    assert!(!bipbridge::agent_shared_memory::private_tools_on(&config, &gpt));
+    assert!(bipbridge::agent_shared_memory::isolated_now(&config, &gpt));
     assert!(!bipbridge::rules::isolated(&config, "gpt"), "not isolated while household_receiver");
 
     // 3. Unlink household lea via DELETE /v1/family/lea -> gpt leaves household_receivers while still on OpenAI!
@@ -1957,7 +1966,7 @@ async fn red_review2_r2_limited_tools_must_strip_agent_when_private_tools_off() 
     let h = [(k, v.as_str())];
 
     // 1. Enable private_tools ON for gpt, then limit phone calendar to ["wellness", "gpt"].
-    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 200);
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await.status, 200);
     assert_eq!(
         app.send_json("PUT", "/v1/tools/calendar/access", &h, &json!({"for": "limited", "agents": ["wellness", "gpt"]})).await.status,
         200
@@ -1965,7 +1974,7 @@ async fn red_review2_r2_limited_tools_must_strip_agent_when_private_tools_off() 
     assert!(bipbridge::calendar::enabled(&config, "gpt"));
 
     // 2. Switch « Outils privés » OFF: gpt must lose access to limited calendar too!
-    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": false})).await.status, 200);
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": true})).await.status, 200);
     let listing = app.get("/v1/tools/access", &h).await.json();
     assert!(
         !bipbridge::calendar::enabled(&config, "gpt"),
@@ -2122,7 +2131,7 @@ async fn red_review2_r3_other_legacy_connector_routes_and_tool_asks_reject_outsi
             && r_drv.status == 409
             && r_mail.status == 409
             && r_conn.status == 409
-            && r_conn.text().contains("outside_model")
+            && r_conn.text().contains("isolated")
             && !asks_phone,
         "legacy connector routes or tool_asks bypassed outside_restricted: gcal={}, obs={}, drv={}, mail={}, conn={}({}), askable={askable_ids:?}",
         r_gcal.status, r_obs.status, r_drv.status, r_mail.status, r_conn.status, r_conn.text()
@@ -2165,7 +2174,7 @@ async fn r1_shared_plus_receiver_then_unlink_and_unshare_reisolates() {
     let (k, v) = auth();
     let h = [(k, v.as_str())];
 
-    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 200);
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await.status, 200);
     // Make gpt BOTH a household_receiver (lea) AND shared with bob
     bipbridge::rules::change(&config, |r| {
         let hh = r.households.entry("lea".into()).or_default();
@@ -2193,7 +2202,7 @@ async fn r1_shared_plus_receiver_then_unlink_and_unshare_reisolates() {
     );
     assert!(bipbridge::rules::isolated(&config, "gpt"));
     assert!(!bipbridge::rules::allows(&config, "gpt", "wellness"));
-    assert!(!bipbridge::agent_shared_memory::private_tools_on(&config, &gpt));
+    assert!(bipbridge::agent_shared_memory::isolated_now(&config, &gpt));
     assert!(bipbridge::agent_shared_memory::out_of_rooms(&config, "gpt"));
 }
 
@@ -2250,14 +2259,11 @@ async fn red_review3_f1_put_model_local_to_outside_must_sync_limited_and_all_too
     let (k, v) = auth();
     let h = [(k, v.as_str())];
 
-    // `gpt` is already isolated with Carnet OFF; `norm` is a normal agent with Carnet ON & Health ON.
+    // `gpt` has its Carnet OFF; `norm` is a normal agent with Carnet ON & Health ON. (Neither is isolated: since
+    // 30/11 an isolated agent has no private tool at all, so there would be nothing left to close.)
     bipbridge::notebook::set_enabled(&config, "gpt", false).unwrap();
     bipbridge::notebook::set_enabled(&config, "norm", true).unwrap();
     bipbridge::health::set_enabled(&config, "norm", true).unwrap();
-    assert_eq!(
-        app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": true})).await.status,
-        200
-    );
     assert_eq!(
         app.send_json(
             "PUT",
@@ -2287,7 +2293,7 @@ async fn red_review3_f1_put_model_local_to_outside_must_sync_limited_and_all_too
         assert_eq!(switched.status, 200, "{target}: {}", switched.text());
         let agent = config.agents[target].clone();
         assert!(
-            bipbridge::agent_shared_memory::private_tool_outside_blocked(&config, &agent).is_some(),
+            bipbridge::agent_shared_memory::isolated_now(&config, &agent),
             "{target} must now be blocked as outside (ollama-cloud)"
         );
         let cal_on = bipbridge::calendar::enabled(&config, target);
@@ -2301,6 +2307,7 @@ async fn red_review3_f1_put_model_local_to_outside_must_sync_limited_and_all_too
         );
     }
     assert!(bipbridge::rules::isolated(&config, "norm"), "norm must be isolated after switching to outside model");
+    assert!(bipbridge::rules::isolated(&config, "gpt"), "gpt must be isolated after switching to outside model");
 }
 
 #[tokio::test]
@@ -2372,12 +2379,6 @@ async fn red_review3_f1_put_model_choice_local_to_outside_must_sync_tools_and_li
     bipbridge::notebook::set_enabled(&config, "gpt", false).unwrap();
     bipbridge::notebook::set_enabled(&config, "def_iso", false).unwrap();
     bipbridge::notebook::set_enabled(&config, "norm", true).unwrap();
-    for iso in ["gpt", "def_iso"] {
-        assert_eq!(
-            app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": iso, "on": true})).await.status,
-            200
-        );
-    }
     assert_eq!(
         app.send_json(
             "PUT",
@@ -2424,7 +2425,7 @@ async fn red_review3_f1_put_model_choice_local_to_outside_must_sync_tools_and_li
         );
     }
 
-    // 2. `back_to_default` path: local -> hub's outside Anthropic model on already-isolated agent `def_iso`
+    // 2. `back_to_default` path: local -> hub's outside Anthropic model on agent `def_iso` (Carnet off)
     let r_def = app
         .send_json("PUT", "/v1/agents/def_iso/model-choice", &h, &json!({"provider": "default"}))
         .await;
@@ -2603,13 +2604,13 @@ async fn red_review3_f2_connections_and_link_wallet_block_faces_others_and_revok
 
     // (c) Link granted while private_tools=ON must be revoked immediately when private_tools switches OFF:
     //     offered()==false, GET /v1/link hides gpt, config.yaml drops bipagents_link, and MCP pay_with_link refuses.
-    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 200);
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await.status, 200);
     assert_eq!(
         app.send_json("PUT", "/v1/connections/link/agents", &h, &json!({"agents": ["wellness", "gpt"]})).await.status,
         200
     );
     assert!(bipbridge::link_wallet::offered(&config, &gpt));
-    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": false})).await.status, 200);
+    assert_eq!(app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": true})).await.status, 200);
     let link_still_offered = bipbridge::link_wallet::offered(&config, &gpt);
     let link_status = app.get("/v1/link", &h).await.json();
     let listed_agents: Vec<String> = link_status["connection"]["agents"]

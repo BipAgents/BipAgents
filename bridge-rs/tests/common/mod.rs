@@ -94,9 +94,15 @@ pub fn patched_hermes(dir: &Path) -> String {
 pub fn config_dict(dir: &Path, urls: &Urls) -> Value {
     let p8 = write_p8(dir);
     let hermes_root = patched_hermes(dir);
+    // the agents' Hermes home, on the person's own model (LM Studio): a model nobody can tell is isolated by default
+    // (« Isoler », Alex 30/11), which would cut every agent off its tools and the others; a test that wants an outside
+    // or unknown model sets its own home or profile
+    let hermes_home = dir.join("hermes-home");
+    std::fs::create_dir_all(&hermes_home).expect("hermes home");
+    std::fs::write(hermes_home.join("config.yaml"), "model:\n  provider: lmstudio\n  default: qwen3\n").expect("hub model");
     json!({
         // its Hermes has patch 0018 (relatives' turns closed): without a known code folder, none would run
-        "hermes": {"root": hermes_root},
+        "hermes": {"root": hermes_root, "home": hermes_home.to_string_lossy()},
         "bridge_key": BRIDGE_KEY,
         "data_dir": dir.join("data").to_string_lossy(),
         // the place's home (its SSH keys, when a test makes it a place of the offer): the test's own folder, never the

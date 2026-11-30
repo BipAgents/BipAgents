@@ -225,8 +225,17 @@ def install(bridges, fakes, microsoft, **more):
         for k, v in more.items():
             config[k] = v
     bridge = bridges.new(change=change)
+    (bridge.home / ".hermes" / "config.yaml").unlink()   # Wellness on a model nobody can tell
     bridge.start()
     give_token(bridge)
+    # Wellness is an agent this bridge doesn't run, on a model nobody can tell: isolated by default (« Isoler », Alex
+    # 30/11; the R0 exception is gone), so no Outlook until the person takes it out of isolation, knowingly (« Oui »)
+    never = bridge.get("/v1/tools/access", headers=AUTH).json()["never"]
+    assert {"id": "wellness", "why": "isolated"} in never, never
+    refused = bridge.post("/v1/outlook/start", headers=AUTH, json={"agents": ["wellness"]})
+    assert refused.status_code == 409 and "isolated" in refused.text, refused.text
+    out = bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "wellness", "on": False})
+    assert out.status_code == 200, out.text
     return bridge
 
 

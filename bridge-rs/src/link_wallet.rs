@@ -198,7 +198,7 @@ fn blocked_agent(config: &Config, agent: &AgentConfig) -> bool {
     crate::family_agent::is_family(config, &agent.name)
         || crate::project_agent::is_project(config, &agent.name)
         || crate::tool_access::faces_others(config, &agent.name)
-        || crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some()
+        || crate::agent_shared_memory::isolated_now(config, agent)
 }
 
 fn checked_agents(config: &Config, agents: &[String]) -> Result<Vec<String>, ConnectError> {
@@ -223,11 +223,11 @@ fn checked_agents(config: &Config, agents: &[String]) -> Result<Vec<String>, Con
                 message: "never an agent other people talk to".into(),
             });
         }
-        if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
+        if crate::agent_shared_memory::isolated_now(config, agent) {
             return Err(ConnectError {
                 status: 409,
-                code: "outside_model",
-                message: crate::agent_shared_memory::outside_refusal_message(config, &agent.name),
+                code: "isolated",
+                message: crate::agent_shared_memory::isolated_refusal_message(config, &agent.name),
             });
         }
         if !out.contains(&agent.name) {

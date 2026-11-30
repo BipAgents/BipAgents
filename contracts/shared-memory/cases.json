@@ -1,23 +1,23 @@
 {
- "about": "« Mémoire partagée », per agent, at the bottom of its page, and the defaults for an agent on an outside model (Alex 23/11: « on construit et on met un pop-up explicatif quand c'est un modèle externe : la mémoire partagée et le Carnet sont désactivés par défaut pour un modèle connecté »; passation-pro briefs/status-shared-memory.md). The bridge keeps it (bridge-rs/src/agent_shared_memory.rs, outside_model.rs, shared_memory.rs) and tells it in the agent's settings; the apps draw it (AgentPageView.swift, AgentPageScreen.kt). Read by bridge/tests_blackbox/test_shared_memory_setting.py (the bridge's answers), HermesKit AgentSharedMemoryTests and Android AgentSharedMemoryTest (what the apps read and draw). Additions only: an app 1.0 ignores `shared_memory` and draws nothing; the bridge applies the defaults and the cleaning all the same.",
+ "about": "« Isoler » on an agent's page (since 30/11 the one switch: it took « Mémoire partagée » and « Outils privés »), and the defaults for an agent on an outside model (Alex 23/11: « on construit et on met un pop-up explicatif quand c'est un modèle externe : la mémoire partagée et le Carnet sont désactivés par défaut pour un modèle connecté »; passation-pro briefs/status-shared-memory.md). The bridge keeps it (bridge-rs/src/agent_shared_memory.rs, outside_model.rs, shared_memory.rs) and tells it in the agent's settings; the apps draw it (AgentPageView.swift, AgentPageScreen.kt). Read by bridge/tests_blackbox/test_shared_memory_setting.py (the bridge's answers), HermesKit AgentSharedMemoryTests and Android AgentSharedMemoryTest (what the apps read and draw). Additions only: an app 1.0 ignores `shared_memory` and draws nothing; the bridge applies the defaults and the cleaning all the same.",
  "routes": {
-  "settings": "GET /v1/agents/{agent_id}/settings: + `shared_memory: {on, circle, outside: {provider, label, since} | null}`; absent for an agent without the setting (other people talk to it: the family's agent, a project agent, an agent shared with a relative or linked with another household's agents; set up by hand; a profile of a Hermes the person brought). `on`: its switch; `circle`: it receives the common memory now (its switch on and its Carnet on); `outside.since`: when the protection applied (the pop-up is shown again after a new one). `outside.provider` « unknown »: a model the bridge cannot tell (protected as outside), `label` then says so in the person's language. Its presence is the capability: the apps draw the switch only then.",
-  "put": "PUT /v1/agents/{agent_id}/shared-memory {on} → {id, on}. 404: not an agent of this place. 409 {\"detail\": \"others_facing\"}: an agent other people talk to. 400 {\"detail\": \"by_hand\"}: set up by hand, or a brought Hermes' profile. 422: no `on`, or not a boolean.",
-  "file": "<data>/agent_shared_memory.json (0600): {\"off\": [agent], \"outside\": {agent: {provider, label, at, off: [\"shared_memory\" | \"notebook\"]}}}. An agent absent from `off` has it on, unless it is on an outside model the bridge has not seen yet.",
+  "settings": "GET /v1/agents/{agent_id}/settings: + `isolation: {on, outside: {provider, label, since} | null}` (« Isoler », the one switch of Alex 30/11, which replaced « Mémoire partagée » and « Outils privés »); absent for an agent other people talk to (the family's agent, a project agent, an agent shared with a relative or linked with another household's agents: apart already). An agent set up by hand, unmanaged or from the person's own Hermes has it too. `on`: isolated now, by the person or by default on a model outside or unknown; `outside.since`: when the protection applied (the pop-up is shown again after a new one). `outside.provider` « unknown »: a model the bridge cannot tell (protected as outside), `label` then says so in the person's language. Its presence is the capability: the apps draw the switch only then. No `private_tools` any more.",
+  "put": "PUT /v1/agent-rules/isolated {agent, on} → the rules' screen (rules_live.rs). `on: true` isolates; `on: false` takes it out of isolation, and on an outside or unknown model it is the person's yes (the apps ask Oui / Non first), kept for that provider. 400: not an agent of this place. 409 {\"code\": \"others_facing\"}: an agent other people talk to. 409 {\"code\": \"outside_model\"}: on the offer, an outside model stays isolated. PUT /v1/agents/{agent_id}/private-tools and PUT /v1/agents/{agent_id}/shared-memory: gone (404).",
+  "file": "<data>/agent_shared_memory.json (0600): {\"off\": [agent], \"outside\": {agent: {provider, label, at, off: [\"shared_memory\" | \"notebook\" | \"health\" | \"links\"], health: [category]}}, \"private_tools\": {agent: provider}, \"kept\": {agent: {off, health}}}. `private_tools`: the person's yes out of isolation for that outside provider (the key's name is the switch of 29/11); `kept`: what the person's isolation turned off on a model that is not outside, given back when they take it out.",
   "off": "Out of the shared memory's circle; what it received from the common list taken out of its USER.md (the keys the bridge wrote there; for what it received before 23/11, the common entries learnt by someone else and what was in the list once), what it wrote itself kept; the handovers another agent left in its MEMORY.md (« ↪ Passé par … ») taken out too; memories/.prompt-day.json removed; `memory.user_profile_enabled: false` in its profile's config.yaml (a `false` the person wrote stays); no Carnet news; no handover into its MEMORY.md; no imported facts in its USER.md; each of its conversations goes on in a new Hermes session (the same thread: the apps keep showing what was said; Hermes no longer replays the history); its conversations' prompts refreshed. The same cleaning when it leaves the circle for any other reason (its Carnet off, shared with a relative).",
-  "outside": "« Modèle extérieur »: one of the models of its profile's config.yaml (else the hub's) — `model`, `fallback_model`, `fallback_providers`, `auxiliary.*`, `delegation`, `smart_model_routing` — is neither the person's own (an address of this machine, the local network, their Tailscale network; Ollama, LM Studio, llama.cpp, vLLM named without an address, but never an Ollama `…:cloud` model) nor one of our European providers (exactly eurouter.ai or mistral.ai); a provider Hermes knows by name (OpenAI, Anthropic…) counts whatever address is beside it; `custom` without its address follows the profile's CUSTOM_BASE_URL / OPENROUTER_BASE_URL, else OpenRouter. A model the bridge cannot tell is protected as outside when nothing is noted yet. Then, once per provider: shared memory, Carnet, Health off and the agent « à l'écart » of the other agents (rules.rs `aside`), its conversations in new sessions; at its creation (a model of the catalogue too), before a model route writes an outside model, at the bridge's start and every 15 s. Its in-conversation asks for the Carnet and Health are not offered, nor « Aussi pour… » for it, nor an older card's « Oui ». The person may turn each back on (the apps ask first for the shared memory and the Carnet); back on a model that is not outside, what the bridge had turned off and the person never touched comes back on. Agents other people talk to get the same protection (no shared memory setting).",
-  "outlook": "GET /v1/outlook: + `outside: {agent: label}`; `agents` lists only those that use it now. PUT /v1/outlook/agents and the sign-in: an agent of `outside` sent among the agents is allowed for its provider (the apps send one only after « Rallumer »); one left out stays chosen while it is off. GET /v1/agents/{agent_id}/settings: `shared_memory.outside.outlook: true` (absent otherwise) while the agent is chosen in Outlook and off for its model."
+  "isolated": "Isolated: none of the person's private tools (mails, the phone's and Google's calendars, contacts, reminders, Drive, Notion, Finary, Link, Outlook, Obsidian, Health: every gate refuses 409 {\"code\": \"isolated\"}, the tools' lists leave it out, `GET /v1/tools/access` says `never: {id, why: \"isolated\"}`), out of the shared memory, its Carnet and Health off, no exchange with the other agents either way (rules.rs `isolated`), and its conversations go on in new sessions. A mail routine of an isolated agent gets no more mail (triggers_mail.rs `offer`, triggers.rs `fire`). Taken out of isolation, what isolation turned off comes back.",
+  "outside": "« Modèle extérieur »: one of the models of its profile's config.yaml (else the hub's) — `model`, `fallback_model`, `fallback_providers`, `auxiliary.*`, `delegation`, `smart_model_routing` — is neither the person's own (an address of this machine, the local network, their Tailscale network; Ollama, LM Studio, llama.cpp, vLLM named without an address, but never an Ollama `…:cloud` model) nor one of our European providers (exactly eurouter.ai or mistral.ai); a provider Hermes knows by name (OpenAI, Anthropic…) counts whatever address is beside it; `custom` without its address follows the profile's CUSTOM_BASE_URL / OPENROUTER_BASE_URL, else OpenRouter. A model the bridge cannot tell is protected as outside when nothing is noted yet. Then, once per provider: isolated by default (see `isolated`), an agent set up by hand, unmanaged or from the person's own Hermes included; at its creation (a model of the catalogue too), before a model route writes an outside model, at the bridge's start and every 15 s; a model changed by SSH counts at once (every gate reads where its model runs). Its in-conversation asks for the Carnet and Health are not offered, nor « Aussi pour… » for it, nor an older card's « Oui ». The person may take it out of isolation, knowingly (the apps ask Oui / Non), for that provider only; another outside provider isolates it again. Back on a model that is not outside, what the bridge had turned off and the person never touched comes back on. On the offer, an outside model never leaves isolation.",
+  "outlook": "GET /v1/outlook: `agents` lists only those that use it now; an isolated agent stays chosen, left out of `agents`, and gets it back once taken out of isolation. No `outside` listing any more (no « Rallumer Outlook ? »). PUT /v1/outlook/agents and the sign-in refuse an isolated agent (409 {\"code\": \"isolated\"})."
  },
  "settings": [
   {
    "name": "own_agent_default",
-   "about": "One of the person's own agents on our provider: on.",
+   "about": "One of the person's own agents on our provider: not isolated.",
    "agent": "own",
    "model": "eurouter",
-   "stored": null,
-   "shared_memory": {
-    "on": true,
-    "circle": true,
+   "isolated_by_person": false,
+   "isolation": {
+    "on": false,
     "outside": null
    },
    "notebook": {
@@ -25,29 +25,27 @@
    }
   },
   {
-   "name": "own_agent_off",
-   "about": "Turned off on its page.",
+   "name": "own_agent_isolated",
+   "about": "Isolated by the person: no private tool, Carnet off too (Alex 30/11).",
    "agent": "own",
    "model": "eurouter",
-   "stored": false,
-   "shared_memory": {
-    "on": false,
-    "circle": false,
+   "isolated_by_person": true,
+   "isolation": {
+    "on": true,
     "outside": null
    },
    "notebook": {
-    "on": true
+    "on": false
    }
   },
   {
    "name": "outside_default",
-   "about": "Created on an outside model (a hub on ChatGPT through Codex): both off by default.",
+   "about": "Created on an outside model (a hub on ChatGPT through Codex), self-hosted: isolated by default.",
    "agent": "outside",
    "model": "openai-codex",
-   "stored": null,
-   "shared_memory": {
-    "on": false,
-    "circle": false,
+   "isolated_by_person": null,
+   "isolation": {
+    "on": true,
     "outside": {
      "provider": "openai-codex",
      "label": "OpenAI"
@@ -58,14 +56,30 @@
    }
   },
   {
-   "name": "outside_on_knowingly",
-   "about": "Turned back on by the person, knowingly: stays on.",
+   "name": "outside_taken_out",
+   "about": "Taken out of isolation by the person, knowingly (Oui), for OpenAI: treated like the others.",
    "agent": "outside",
    "model": "openai-codex",
-   "stored": true,
-   "shared_memory": {
+   "isolated_by_person": false,
+   "isolation": {
+    "on": false,
+    "outside": {
+     "provider": "openai-codex",
+     "label": "OpenAI"
+    }
+   },
+   "notebook": {
+    "on": true
+   }
+  },
+  {
+   "name": "by_hand_outside",
+   "about": "Set up by hand (its own Hermes) on OpenAI: isolated by default too (no more R0 exception).",
+   "agent": "by_hand",
+   "model": "openai-codex",
+   "isolated_by_person": null,
+   "isolation": {
     "on": true,
-    "circle": false,
     "outside": {
      "provider": "openai-codex",
      "label": "OpenAI"
@@ -77,71 +91,85 @@
   },
   {
    "name": "project_agent",
-   "about": "An agent other people talk to: no `shared_memory` at all.",
+   "about": "An agent other people talk to: no `isolation` at all (apart already).",
    "agent": "others_facing",
    "model": "eurouter",
-   "stored": null,
-   "shared_memory": null,
+   "isolated_by_person": null,
+   "isolation": null,
    "notebook": null
   }
  ],
  "put": [
   {
-   "name": "to_off",
+   "name": "isolate",
    "agent": "own",
    "body": {
+    "agent": "own",
+    "on": true
+   },
+   "status": 200,
+   "isolation": {
+    "on": true
+   }
+  },
+  {
+   "name": "take_out",
+   "agent": "own",
+   "body": {
+    "agent": "own",
     "on": false
    },
    "status": 200,
-   "answer": {
+   "isolation": {
     "on": false
    }
   },
   {
-   "name": "back_on",
-   "agent": "own",
+   "name": "take_out_outside_self_hosted",
+   "about": "The person's yes (the apps asked Oui / Non).",
+   "agent": "outside",
    "body": {
-    "on": true
+    "agent": "outside",
+    "on": false
    },
    "status": 200,
+   "isolation": {
+    "on": false
+   }
+  },
+  {
+   "name": "take_out_outside_on_the_offer",
+   "agent": "outside",
+   "cloud": true,
+   "body": {
+    "agent": "outside",
+    "on": false
+   },
+   "status": 409,
    "answer": {
-    "on": true
+    "code": "outside_model"
    }
   },
   {
    "name": "others_facing",
    "agent": "others_facing",
    "body": {
+    "agent": "others_facing",
     "on": true
    },
    "status": 409,
    "answer": {
-    "detail": "others_facing"
+    "code": "others_facing"
    }
   },
   {
    "name": "unknown_agent",
    "agent": "nobody",
    "body": {
+    "agent": "nobody",
     "on": false
    },
-   "status": 404,
-   "answer": null
-  },
-  {
-   "name": "no_on",
-   "agent": "own",
-   "body": {},
-   "status": 422,
-   "answer": null
-  },
-  {
-   "name": "not_a_boolean",
-   "agent": "own",
-   "body": {
-    "on": "yes"
-   },
-   "status": 422,
+   "status": 400,
    "answer": null
   }
  ],

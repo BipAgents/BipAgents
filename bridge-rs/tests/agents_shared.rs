@@ -196,7 +196,8 @@ async fn a_relative_reads_a_shared_agent_and_never_writes_to_it() {
     // Alex's Hermes without patch 0018: a personal share needs none (no relative's turn)
     let code = dir.path().join("alex").join("hermes-agent");
     std::fs::create_dir_all(code.join("agent")).unwrap();
-    let extra = json!({"hermes": {"root": s(&code)}});
+    // (its agents on the person's own model, as config_dict's: a model nobody can tell would isolate them)
+    let extra = json!({"hermes": {"root": s(&code), "home": s(&dir.path().join("hermes-home"))}});
     let (_, a) = serve_bridge_with(dir.path(), "a", &["cuisine", "budget"], &hermes_url, extra).await;
     let (_, b) = serve_bridge(dir.path(), "b", &["vie"], &hermes_url).await;
     let (k, v) = auth();
