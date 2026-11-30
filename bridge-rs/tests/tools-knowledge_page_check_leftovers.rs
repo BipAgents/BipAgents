@@ -25,7 +25,8 @@ static ONE: Mutex<()> = Mutex::new(());
 /// The probe that follows a slow check (an empty page, `<p>ok</p>`) gets an answer at once from every stand-in.
 const PROBE: &str = "for a in \"$@\"; do case \"$a\" in --user-data-dir=*) d=\"${a#--user-data-dir=}\";; esac; done\n\
 grep -q '<p>ok</p>' \"$d/c/p.html\" && exit 0\n";
-const ANSWER: &str = "printf '<pre id=\"bip-check\">[{\"width\":390,\"page\":390},{\"width\":820,\"page\":820}]</pre>'\n";
+const ANSWER: &str =
+    "printf '<pre id=\"bip-check\">[{\"width\":390,\"page\":390},{\"width\":820,\"page\":820}]</pre>'\n";
 
 /// The processes of this account still running one of this test process's checks: their command line holds its
 /// folder (`bip-page-check-<pid>-…`). Only those are ever counted or stopped here.

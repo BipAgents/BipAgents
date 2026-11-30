@@ -892,7 +892,11 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
         // SAFETY: getuid cannot fail.
         let uid = unsafe { libc::getuid() };
         let out = Command::new("ps").args(["-U", &uid.to_string(), "-o", "pid=,args="]).output().expect("ps");
-        String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains(&mark)).map(|l| l.trim().to_string()).collect()
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.contains(&mark))
+            .map(|l| l.trim().to_string())
+            .collect()
     }
 
     /// What this process's checks left once they are over (the probe after a slow check included): none, within a few
