@@ -41,9 +41,9 @@
 //!
 //! The log says « shared memory on → off · agent X », nothing else. No Python counterpart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use axum::extract::{Path as UrlPath, State};
 use axum::response::Response;
@@ -72,6 +72,77 @@ pub const HEALTH: &str = "health";
 pub const LINKS: &str = "links";
 
 static LOCK: Mutex<()> = Mutex::new(());
+
+struct PendingOutside {
+    count: usize,
+    provider: String,
+    label: String,
+}
+
+type PendingMap = HashMap<(String, String), PendingOutside>;
+
+/// Agents currently mid-transition into an outside model (`guard_before_and_follow`, before `config.yaml` is written).
+/// Keyed by `(data_dir, agent_name)` so concurrent test bridges never collide; refcounted so nested transitions clean
+/// up reliably on `Drop`.
+static PENDING_OUTSIDE: LazyLock<Mutex<PendingMap>> = LazyLock::new(Default::default);
+
+/// Keeps an in-flight outside-model transition visible to `guard_full`, `outside_now`, and `tool_access::sync` until
+/// `config.yaml` has been written, so `follow()` (`agent_tools::register` -> `guard_full`) or the background loop
+/// cannot undo `guard_before` against the still-old local/EU `config.yaml` (F1).
+#[must_use]
+pub struct PendingSwitch {
+    data_dir: String,
+    agent: String,
+}
+
+impl Drop for PendingSwitch {
+    fn drop(&mut self) {
+        let mut map = PENDING_OUTSIDE.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (self.data_dir.clone(), self.agent.clone());
+        if let Some(entry) = map.get_mut(&key) {
+            if entry.count <= 1 {
+                map.remove(&key);
+            } else {
+                entry.count -= 1;
+            }
+        }
+    }
+}
+
+fn begin_pending(config: &Config, agent: &str, provider: &str, label: &str) -> PendingSwitch {
+    let data_dir = config.data_dir();
+    let mut map = PENDING_OUTSIDE.lock().unwrap_or_else(|e| e.into_inner());
+    let key = (data_dir.clone(), agent.to_string());
+    match map.get_mut(&key) {
+        Some(entry) => {
+            entry.count += 1;
+            entry.provider = provider.to_string();
+            entry.label = label.to_string();
+        }
+        None => {
+            map.insert(
+                key,
+                PendingOutside { count: 1, provider: provider.to_string(), label: label.to_string() },
+            );
+        }
+    }
+    PendingSwitch { data_dir, agent: agent.to_string() }
+}
+
+fn pending_outside(config: &Config, agent: &str) -> Option<(String, String)> {
+    PENDING_OUTSIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(config.data_dir(), agent.to_string()))
+        .map(|entry| (entry.provider.clone(), entry.label.clone()))
+}
+
+fn effective_place(config: &Config, agent: &AgentConfig) -> crate::outside_model::Place {
+    if let Some((provider, label)) = pending_outside(config, &agent.name) {
+        return crate::outside_model::Place::Outside { provider, label };
+    }
+    crate::outside_model::place(config, agent)
+}
 
 /// The defaults applied for an outside model.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -178,7 +249,7 @@ pub fn has_setting(config: &Config, agent: &str) -> bool {
 /// Where `agent`'s model runs as the protection sees it: `Some((provider, label))` outside, a model it cannot tell
 /// included (« in doubt, it protects »: review C1); None on our providers or the person's own.
 pub fn outside_now(config: &Config, agent: &AgentConfig) -> Option<(String, String)> {
-    match crate::outside_model::place(config, agent) {
+    match effective_place(config, agent) {
         crate::outside_model::Place::Outside { provider, label } => Some((provider, label)),
         crate::outside_model::Place::Unknown => {
             Some((crate::outside_model::UNKNOWN.into(), crate::outside_model::unknown_label(config)))
@@ -276,7 +347,7 @@ pub fn switched_on(config: &Config, agent: &AgentConfig, stored: &Stored) -> boo
     if stored.off.contains(&agent.name) || crate::rules::isolated(config, &agent.name) {
         return false;
     }
-    match crate::outside_model::place(config, agent) {
+    match effective_place(config, agent) {
         crate::outside_model::Place::Outside { .. } | crate::outside_model::Place::Unknown => {
             private_tools_on_in(config, agent, stored)
         }
@@ -304,7 +375,7 @@ pub fn kept_from_cards(config: &Config, agent: &AgentConfig) -> bool {
     if private_tools_on(config, agent) {
         return false;
     }
-    match crate::outside_model::place(config, agent) {
+    match effective_place(config, agent) {
         crate::outside_model::Place::Outside { .. } => true,
         crate::outside_model::Place::Unknown => read(config).outside.contains_key(&agent.name),
         _ => false,
@@ -456,7 +527,7 @@ pub fn guard_at(config: &Config, agent: &AgentConfig, now: f64) -> Changed {
 
 /// The defaults for where `agent`'s model runs now (outside_model::place), and what changed.
 pub fn guard_full_at(config: &Config, agent: &AgentConfig, now: f64) -> Guard {
-    guard_place(config, agent, crate::outside_model::place(config, agent), now)
+    guard_place(config, agent, effective_place(config, agent), now)
 }
 
 /// [`guard_full_at`] for a provider the agent is about to use (review R2: the protection is in place before the model
@@ -644,7 +715,7 @@ pub async fn enforce_ineligible(state: &AppState, agent: &AgentConfig) {
     if !needs_tighten {
         return;
     }
-    let place = crate::outside_model::place(&config, agent);
+    let place = effective_place(&config, agent);
     let guard = enforce_ineligible_place(&config, agent, place, py::time_time());
     if guard.any() {
         follow(config, &agent.name, true, guard.links).await;
@@ -1220,16 +1291,56 @@ pub async fn guard_and_follow(config: std::sync::Arc<Config>, agent: &AgentConfi
     any
 }
 
-/// [`guard_before`] for a provider an agent's model is about to go to, then what follows (review R2).
-pub async fn guard_before_and_follow(config: std::sync::Arc<Config>, agent: &AgentConfig, provider: &str, label: &str) {
+/// [`guard_before`] for a provider an agent's model is about to go to, then what follows (review R2, F1).
+/// Keeps an in-flight [`PendingSwitch`] override active so `follow()` (`agent_tools::register` -> `guard_full`) and
+/// background loops never undo `guard_before` against the still-old local/EU `config.yaml`, and so `tool_access::sync`
+/// and `link_wallet::register` already observe the target outside provider. Drop the returned guard after writing
+/// `config.yaml` and before calling [`guard_after_model_change`].
+pub async fn guard_before_and_follow(
+    config: std::sync::Arc<Config>,
+    agent: &AgentConfig,
+    provider: &str,
+    label: &str,
+) -> PendingSwitch {
+    let pending = begin_pending(&config, &agent.name, provider, label);
     let before = read(&config).outside.get(&agent.name).map(|g| g.provider.clone());
     let guard = guard_before(&config, agent, provider, label);
     let after = read(&config).outside.get(&agent.name).map(|g| g.provider.clone());
     if guard.any() {
         follow(config, &agent.name, guard.tools(), guard.links).await;
     } else if before != after {
-        crate::tool_access::sync(&config, &crate::agents_admin::default_run()).await;
+        let run = crate::agents_admin::default_run();
+        if crate::link_wallet::available(&config) {
+            if let Err(exc) = crate::link_wallet::register(&config, agent, &run).await {
+                tracing::warn!(target: "bipbridge::agents", agent = %agent.name, error = %exc, "Link tools not registered");
+            }
+        }
+        crate::tool_access::sync(&config, &run).await;
     }
+    pending
+}
+
+/// After a model-change route (`put_model`, `put_choice`) has written `config.yaml` and dropped any [`PendingSwitch`]:
+/// runs `guard_full` against the newly written `config.yaml` and ALWAYS synchronizes connected tools
+/// (`tool_access::sync`) and Link (`link_wallet::register`), even when `guard_before_and_follow` already populated
+/// `outside[agent]` so `before == after` (F1).
+pub async fn guard_after_model_change(config: std::sync::Arc<Config>, agent: &AgentConfig) -> bool {
+    let before = read(&config).outside.get(&agent.name).map(|g| g.provider.clone());
+    let guard = guard_full(&config, agent);
+    let after = read(&config).outside.get(&agent.name).map(|g| g.provider.clone());
+    let any = guard.any();
+    if any {
+        follow(config, &agent.name, guard.tools(), guard.links).await;
+    } else {
+        let run = crate::agents_admin::default_run();
+        if crate::link_wallet::available(&config) {
+            if let Err(exc) = crate::link_wallet::register(&config, agent, &run).await {
+                tracing::warn!(target: "bipbridge::agents", agent = %agent.name, error = %exc, "Link tools not registered");
+            }
+        }
+        crate::tool_access::sync(&config, &run).await;
+    }
+    any || before != after
 }
 
 /// Review B2: the conversations of an agent whose shared memory went off (the person, or an outside model) go on in a

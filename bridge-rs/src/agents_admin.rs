@@ -2956,27 +2956,34 @@ async fn put_model(
     let config = state.config();
     let agent = editable(&config, &agent_id).map_err(|_| not_managed())?;
     // a model that runs outside (an Ollama cloud model on the person's Ollama: review R3): the protection before the
-    // model is written (review R2)
+    // model is written (review R2, F1)
+    let mut pending = None;
     if read_model(&config, &agent).is_some() {
         let name = body.name.clone();
         if let Some((p, l)) = crate::outside_model::outside_after(&config, &agent, |m| {
             m.insert("default".into(), json!(name));
         }) {
-            crate::agent_shared_memory::guard_before_and_follow(config.clone(), &agent, &p, &l).await;
+            pending = Some(crate::agent_shared_memory::guard_before_and_follow(config.clone(), &agent, &p, &l).await);
         }
     }
-    let model = {
+    let result = {
         let _guard = LOCK.lock().await;
-        match set_model(&config, &agent, &body.name, body.vision) {
-            Ok(model) => model,
-            Err(exc) if exc.downcast_ref::<LookupError>().is_some() => {
-                return Err(HttpError::new(409, "this agent's model can't be switched from here"))
-            }
-            Err(exc) => return Err(exc.into()),
+        set_model(&config, &agent, &body.name, body.vision)
+    };
+    drop(pending);
+    let model = match result {
+        Ok(model) => model,
+        Err(exc) => {
+            crate::agent_shared_memory::guard_after_model_change(config.clone(), &agent).await;
+            return if exc.downcast_ref::<LookupError>().is_some() {
+                Err(HttpError::new(409, "this agent's model can't be switched from here"))
+            } else {
+                Err(exc.into())
+            };
         }
     };
     tracing::info!(target: "bipbridge::agents", agent = %agent.name, model = %body.name, "agent model changed");
-    crate::agent_shared_memory::guard_and_follow(config.clone(), &agent).await;
+    crate::agent_shared_memory::guard_after_model_change(config.clone(), &agent).await;
     crate::agent_shared_memory::fresh_sessions(&state).await;
     Ok(web::ok(json!({"id": agent.name, "model": model})))
 }
