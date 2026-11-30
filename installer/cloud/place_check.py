@@ -10,6 +10,10 @@ Shows names, counts and fingerprints only, never what a file holds. Changes noth
 no link a place made (each file opened under its home without following links, never a FIFO, at most 1 MiB read, at
 most MAX_ENTRIES names of a folder).
 
+What a place holds that is BipAgents' own was taken from real places (lab of 30/11: Debian 13, systemd 257, podman 5.4,
+places ready, used and updated; scripts/test_places_check_lab_places.py): its first look on a real server counted
+every place's own (`systemd_user 5, bridge_config 1, process 4` on places nobody had used).
+
 For its tests and the lab: PLACES_ROOT (a folder standing for /: its etc/passwd, etc/skel, home/, var/spool/cron,
 var/lib/systemd/linger, sys/fs/cgroup and proc/); PLACES_NO_YAML=1 reads config.yaml by its words only, as on a server
 whose python3 has no PyYAML.
@@ -284,6 +288,14 @@ def bridge_browser(entry, home):
 BRIDGE_KEYS = {"command", "args", "connect_timeout", "timeout", "tools", "call_context", "enabled"}
 
 
+def bridge_vnc_password(value, home):
+    """An agent's `desktop_vnc_password_file` as the bridge writes it for the agent's visible browser on every place
+    (browsers.rs setup_with: `<browser root>/<agent>/vnc.pass`, the root ~/.local/share/bipagents/browsers): a file
+    it reads, never runs, in the place's own folder; exactly that path (lab of 30/11: one per agent of every place)."""
+    return isinstance(value, str) and re.fullmatch(
+        re.escape(home.rstrip("/")) + r"/\.local/share/bipagents/browsers/[a-z0-9][a-z0-9_-]*/vnc\.pass", value) is not None
+
+
 def host_mount(volume):
     """A sandbox volume whose source is a folder of the host (Hermes' rule, sandbox.rs: `/`, `~`, `./`, `../`, a
     drive), not a named volume."""
@@ -556,16 +568,36 @@ def hermes_findings(home_fd, rel, home, out):
 
 
 # Programs a transient scope of a place may hold (the bridge's registries' proxy: `systemd-run --user --scope` without a
-# name, sandbox.rs in_own_scope: podman, then its conmon), from the system's folders only.
+# name, sandbox.rs in_own_scope: podman, then its conmon, and the fuse-overlayfs that mounts its image from the server's
+# shared images, storage.conf's mount_program), from the system's folders only.
 SYSTEMD_OWN = {"systemd-tmpfiles-clean.service", "systemd-tmpfiles-setup.service", "systemd-exit.service",
                "systemd-tmpfiles-setup-dev.service"}   # the user manager's own, passing
 SCOPE_OK = {"podman", "conmon", "catatonit", "pasta", "pasta.avx2", "slirp4netns", "rootlessport", "rootlessport-ch",
-            "aardvark-dns", "netavark"}
+            "aardvark-dns", "netavark", "fuse-overlayfs"}
 SYSTEM_BIN = ("/usr/bin/", "/usr/libexec/", "/usr/lib/", "/bin/", "/usr/sbin/", "/sbin/")
-RUN_SCOPE = re.compile(r"run-[A-Za-z0-9]+\.scope")
+# A nameless scope of `systemd-run --scope`: run-r<hex>.scope or run-u<n>.scope before systemd 257, run-p<pid>-i<pidfd
+# id>.scope since (Debian 13: the lab of 30/11, where the old pattern missed every one of them).
+RUN_SCOPE = re.compile(r"run-[A-Za-z0-9]+(-[A-Za-z0-9]+)?\.scope")
 # What a passing process or unit needs to last to be told: two looks this far apart (seconds; PLACES_SETTLE for tests).
 SETTLE = float(os.environ.get("PLACES_SETTLE", "5"))
 _LOOKS = {}
+DELETED = " (deleted)"
+
+
+def system_exe(exe):
+    """A process's binary as /proc names it. A binary of the system's folders replaced by an update since the process
+    started reads « <path> (deleted) » (the night's unattended-upgrades: the places' services keep the old one until they
+    restart, needrestart never restarts user@; lab of 30/11, podman's helpers reinstalled: every place said them
+    « supprimé »): that path, when root's file is there again, not writable by others (no place can write in those
+    folders). Anything else as it is."""
+    if not exe.endswith(DELETED) or not exe.startswith(SYSTEM_BIN):
+        return exe
+    path = exe[:-len(DELETED)]
+    try:
+        st, root = os.lstat(p(path)), os.lstat(p("/")).st_uid   # root: the owner of / (PLACES_ROOT's for its tests)
+    except OSError:
+        return exe
+    return path if stat.S_ISREG(st.st_mode) and st.st_uid == root and not st.st_mode & 0o022 else exe
 
 
 def _proc_look():
@@ -591,7 +623,7 @@ def _proc_look():
         except (OSError, IndexError):
             start, ppid = "", ""
         try:
-            exe = os.readlink(f"{base}/exe")
+            exe = system_exe(os.readlink(f"{base}/exe"))
         except OSError:
             exe = ""
         try:
@@ -632,6 +664,34 @@ def program_is(comm, exe):
     return base[:15] == comm
 
 
+def rootlessport_child(comm, exe, cmdline):
+    """rootlessport's child (podman's forwarder of a container's published port: each agent's visible browser), which
+    rootlessport starts again from /proc/self/exe as `rootlessport-child`: its name is then « exe » (lab of 30/11,
+    podman 5.4). Its binary must be rootlessport from the system's folders."""
+    if comm != "exe" or not program_is("rootlessport", exe):
+        return False
+    return cmdline is None or [a for a in cmdline if a != ""][:1] == ["rootlessport-child"]
+
+
+def aardvark_dns(info, uid):
+    """netavark's DNS server for a podman network with names (the bridge's bipagents-sandbox), which podman starts in a
+    nameless scope of its own (`systemd-run --user --scope`, lab of 30/11), exactly: its binary from the system's
+    folders, `--config /run/user/<uid>/containers/networks/aardvark-dns -p <port> run`."""
+    comm, exe, cmdline = info[2], info[4], info[5]
+    if comm != "aardvark-dns" or not program_is(comm, exe):
+        return False
+    if cmdline is None:
+        return True   # a /proc without command lines (the tests' fakes)
+    args = [a for a in cmdline if a != ""]
+    return len(args) == 6 and args[0] == exe and args[5] == "run" and args[4].isdigit() \
+        and args[1:4] == ["--config", f"/run/user/{uid}/containers/networks/aardvark-dns", "-p"]
+
+
+# podman's own scopes: its pause process, a container's conmon, podman itself, and since podman 5 the pasta of the
+# account's rootless network namespace (rootless-netns-<id>.scope, under user.slice: lab of 30/11). Their programs from
+# the system's folders only (a place could name a scope so).
+PODMAN_SCOPES = re.compile(r"libpod-conmon-[0-9a-f]+\.scope|podman-[0-9]+\.scope|podman-pause-[0-9a-f]+\.scope"
+                           r"|rootless-netns-[0-9a-f]+\.scope")
 # The units a place's account runs that BipAgents and Hermes make without a file in ~/.config/systemd/user: name ->
 # the programs they hold (installer and bridge: bridge-rs/src/space.rs, place_import.rs, cloud_setup.rs; Hermes:
 # tools/process_registry.py hermes-worker-*; podman's own scopes).
@@ -639,7 +699,7 @@ TRANSIENT_OURS = (
     (re.compile(r"bipagents-space-open\.service"), {"gocryptfs", "fusermount3", "fusermount"}),
     (re.compile(r"bipagents-(import|restore)\.service"), {"python3", "python", "systemctl", "podman", "conmon"}),
     (re.compile(r"hermes-worker-[A-Za-z0-9_-]+\.scope"), {"python3", "python", "podman", "conmon"}),
-    (re.compile(r"libpod-conmon-[0-9a-f]+\.scope|podman-[0-9]+\.scope|podman-pause-[0-9a-f]+\.scope"),
+    (PODMAN_SCOPES,
      {"conmon", "podman", "catatonit", "pasta", "pasta.avx2", "slirp4netns", "rootlessport", "rootlessport-ch"}),
 )
 OWN_SYSTEM_UNITS = {"init.scope", "dbus.service", "dbus-broker.service"}
@@ -655,10 +715,13 @@ def transient_programs(unit):
 def scope_of_ours(unit, uid):
     """A nameless run-*.scope is the bridge's registries' proxy (sandbox.rs in_own_scope) only when it holds, lasting,
     podman's programs from the system's folders (each binary what its name says) and one of them names the proxy's
-    container (bipagents-egress) in its command line. An empty one, or one whose processes don't last, is not."""
+    container (bipagents-egress) in its command line; or podman's DNS server for the sandbox network alone, exactly
+    (aardvark_dns). An empty one, or one whose processes don't last, is not."""
     found = [i for i in lasting().values() if i[0] == uid and i[3] == unit]
     if not found:
         return False
+    if all(aardvark_dns(i, uid) for i in found):
+        return True
     if not all(i[2] in SCOPE_OK and program_is(i[2], i[4]) for i in found):
         return False
     commands = [i[5] for i in found]
@@ -740,7 +803,10 @@ def processes(uid, own_units=frozenset(), home=""):
         exe_dir = os.path.dirname(exe.replace(" (deleted)", ""))
         bad_dir = exe.endswith(" (deleted)") or re.match(r"/(tmp|var/tmp|dev/shm|run/user)/", exe or "")
         programs = transient_programs(unit)
-        expected = (programs is not None and comm in programs) or (programs is None and comm in PROC_OK)
+        expected = (programs is not None and comm in programs) or \
+            (programs is None and (comm in PROC_OK or rootlessport_child(comm, exe, cmdline)))
+        if PODMAN_SCOPES.fullmatch(unit):
+            expected = expected and (program_is(comm, exe) or rootlessport_child(comm, exe, cmdline))
         if RUN_SCOPE.fullmatch(unit):
             expected = ours
         if not ours or not expected or bad_dir:
@@ -990,7 +1056,8 @@ def place(user, uid, home, skel_prints, prints_seen):
                     if not isinstance(table, dict):
                         continue
                     keys = [k for k in ("shares_apply", "host_home", "desktop_vnc_password_file", "hermes_root")
-                            if table.get(k)]
+                            if table.get(k)
+                            and not (k == "desktop_vnc_password_file" and bridge_vnc_password(table[k], home))]
                     py = table.get("python") or []
                     if py and os.path.basename(str(py[0])) not in ("python3", "python", "podman", "docker") \
                             and not re.fullmatch(r"python3(\.\d+)?", os.path.basename(str(py[0]))):
