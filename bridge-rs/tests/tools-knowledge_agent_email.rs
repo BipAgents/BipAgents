@@ -514,5 +514,49 @@ async fn e6_envoyer_lets_the_agent_write_to_someone_but_never_listen_to_them() {
     assert_eq!(view["recipients"], json!(["x@attacker.test"]));
     let env = std::fs::read_to_string(dir.path().join(".hermes/profiles/lea/.env")).unwrap();
     assert!(env.lines().any(|l| l == "EMAIL_ALLOWED_USERS=alex@example.com,chi@example.com"), "{env}");
+    // the recipients the app sends back: only taken back, never added (that goes through « Envoyer »)
+    let (status, view) = send(state, &deps, "PATCH", "/v1/agents/lea/email",
+                              Some(json!({"recipients": ["X@attacker.test", "other@elsewhere.test"]}))).await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["recipients"], json!(["x@attacker.test"]));
+    assert_eq!(view["allowed"], json!(["alex@example.com", "chi@example.com"]));
+    c.say("QUIT").await;
+}
+
+/// Review of E6 (30/11): the person takes back an OK they gave with « Envoyer ». Before E6 the address showed in
+/// « Qui peut lui écrire » and went with « Retirer l'adresse ». Since E6 it lands in `recipients`, which no app shows
+/// and no route changes: the agent may write there without asking for as long as its address lives.
+#[tokio::test]
+async fn e6_review_the_person_can_take_back_an_envoyer() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = hub_config(dir.path());
+    let app = TestApp::new(config.clone());
+    let state = &app.app.state;
+    let ran: Ran = Default::default();
+    let deps = deps(dir.path(), &ran);
+    let (smtp_port, _received) = fake_smtp().await;
+    let own = json!({"kind": "own", "address": "lea@own.test", "password": "app-pw", "imap_host": "imap.own.test",
+                     "smtp_host": "127.0.0.1", "smtp_port": smtp_port, "smtp_security": "plain",
+                     "authserv_id": "mx.own.test", "allowed": ["alex@example.com"]});
+    assert_eq!(send(state, &deps, "POST", "/v1/agents/lea/email", Some(own)).await.0, 201);
+    let guard = Guard { folder: agent_email::folder(&config), notify: Arc::new(|_, _, _| {}) };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(agent_email_smtp::run(guard, listener));
+    let mut c = Client::open(port).await;
+    assert!(c.login("lea@own.test", "app-pw").await.starts_with("235"));
+    assert!(c.mail("lea@own.test", &["x@attacker.test"], "Bonjour").await.starts_with("550 5.7.1 Not sent yet"));
+    let (_, view) = send(state, &deps, "GET", "/v1/agents/lea/email", None).await;
+    let id = view["held"][0]["id"].as_str().unwrap().to_string();
+    let (status, _) =
+        send(state, &deps, "POST", &format!("/v1/agents/lea/email/held/{id}"), Some(json!({"send": true}))).await;
+    assert_eq!(status, 200);
+
+    // the person takes it back (whatever the route: here the PATCH that already edits the other list)
+    let (status, view) = send(state, &deps, "PATCH", "/v1/agents/lea/email", Some(json!({"recipients": []}))).await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["recipients"], json!([]), "the OK can't be taken back: {view}");
+    let again = c.mail("lea@own.test", &["x@attacker.test"], "Re: Bonjour").await;
+    assert!(again.starts_with("550 5.7.1 Not sent yet"), "{again}");
     c.say("QUIT").await;
 }

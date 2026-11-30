@@ -5,11 +5,13 @@
 //! address and its mailbox password, as it would at the real server; then a mail goes on only when
 //!
 //! - it comes from that address,
-//! - every recipient is one the person allowed (the same list as the senders the agent answers),
+//! - every recipient is one the person allowed, or one of the agent's `recipients` (the held mails the person sent;
+//!   the agent never listens to those: security review E6),
 //! - the agent sent fewer than its daily limit today.
 //!
 //! A mail to an address not allowed yet is held, the person is told (a push), and Hermes gets « 550 held for the
-//! person's approval »: the agent says so, it doesn't retry. The app's « Envoyer » sends it and allows the address.
+//! person's approval »: the agent says so, it doesn't retry. The app's « Envoyer » sends it and puts the address in
+//! `recipients`: the agent may write to it again, never listen to it; the person can take that back (PATCH).
 
 use std::path::PathBuf;
 use std::sync::Arc;

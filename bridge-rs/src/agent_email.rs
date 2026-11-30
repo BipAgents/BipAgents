@@ -25,7 +25,8 @@
 //!
 //!     GET    /v1/agents/{agent}/email                 the view (below)
 //!     POST   /v1/agents/{agent}/email                 {kind: bipagents|own, start_again?, …}   turned on
-//!     PATCH  /v1/agents/{agent}/email                 {allowed?}   (1.2: no `daily_limit` any more)
+//!     PATCH  /v1/agents/{agent}/email                 {allowed?, recipients?}   (1.2: no `daily_limit` any more;
+//!                                                     `recipients`: only some taken back, none added)
 //!     DELETE /v1/agents/{agent}/email                 turned off (a Kerfy Studio address deleted with its mail)
 //!     POST   /v1/agents/{agent}/email/held/{id}       {send: bool}                   a held mail sent or dropped
 //!
@@ -653,11 +654,15 @@ impl Validate for TurnOn {
 pub struct Change {
     #[serde(default)]
     pub allowed: Option<Vec<String>>,
+    /// the « Envoyer » the person takes back: those of `recipients` kept (nothing new is added here)
+    #[serde(default)]
+    pub recipients: Option<Vec<String>>,
 }
 
 impl Validate for Change {
     fn validate(&self, errors: &mut Vec<FieldError>) {
         limits(errors, self.allowed.as_ref());
+        check_max_items(errors, "recipients", self.recipients.as_deref(), MAX_ALLOWED);
     }
 }
 
@@ -806,6 +811,11 @@ async fn change(
                 clean_allowed(given).map_err(|a| HttpError::new(400, format!("not an e-mail address: {a}")))?;
             changed = allowed != record.allowed;
             record.allowed = allowed;
+        }
+        if let Some(given) = &body.recipients {
+            // only taking back: an address the person didn't send to with « Envoyer » isn't added here (E6)
+            let kept: Vec<String> = given.iter().map(|a| a.trim().to_lowercase()).collect();
+            record.recipients.retain(|r| kept.contains(r));
         }
         save(&dir, &record)?;
         (record, changed)
