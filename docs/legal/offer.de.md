@@ -2,7 +2,7 @@
 
 # Allgemeine Verkaufsbedingungen des Alles-inklusive-Angebots
 
-> Zuletzt aktualisiert: 26. November 2026.
+> Zuletzt aktualisiert: 1. Dezember 2026.
 
 ## 1. Gegenstand
 
@@ -17,9 +17,9 @@ Vor dem Kauf zeigt dir die App den Tarif, was er umfasst, seinen Preis, die kost
 den Preis danach, die Frist von 14 Tagen, um den Vertrag zu widerrufen, und Links zu diesen Bedingungen, zur Richtlinie
 zur zulässigen Nutzung, zu den Nutzungsbedingungen und zur Datenschutzerklärung. **Du akzeptierst sie, indem du deinen
 Kauf bestätigst.** Danach erhältst du die Bestätigung des Vertrags per E-Mail an die Adresse deines Kontos: den Tarif,
-das Datum des Beginns, das Ende der kostenlosen Woche, falls es eine gibt, die Links zu diesen Bedingungen, wie du
-kündigst, das Datum, bis zu dem du den Vertrag widerrufen kannst, und das Widerrufsformular (Art. L221-13 des
-französischen Verbrauchergesetzbuchs). Diese Bedingungen bleiben unter Einstellungen › Über abrufbar.
+das Datum des Beginns, das Ende der kostenlosen Woche, falls es eine gibt, wie du kündigst, das Datum, bis zu dem du den
+Vertrag widerrufen kannst, und, an die E-Mail angehängt, das PDF dieser Bedingungen mit dem Widerrufsformular (Art.
+L221-13 des französischen Verbrauchergesetzbuchs). Diese Bedingungen bleiben unter Einstellungen › Über abrufbar.
 
 **Auf der Website bipagents.com** zeigt dir vor der Zahlung die Bestellseite von BipAgents den Tarif und was er umfasst,
 seinen Preis in der gewählten Währung und seine Steuern (enthalten oder, in den USA und Kanada, hinzugerechnet), die
@@ -30,12 +30,12 @@ Zahlungsseite von Stripe nimmt danach dein Zahlungsmittel auf und zeigt den zu z
 du diese Bedingungen akzeptierst (mit ihrem Link), und sie sagt dir: „Dein Dienst beginnt sofort, auf deinen Wunsch. Du
 kannst den Vertrag 14 Tage lang widerrufen und bekommst alles erstattet.“ Verlässt du die Zahlung, wird nichts abgebucht
 und kein Abo abgeschlossen. Nach der Zahlung erhältst du die Bestätigung des Vertrags an die E-Mail-Adresse, die du bei
-der Zahlung angegeben hast: den Tarif, seinen Preis, das Datum des Beginns, die Links zu diesen Bedingungen, wie du die
-App bekommst und dich darin mit derselben Adresse anmeldest, einen Link, um dein Abo zu verwalten oder zu kündigen, das
-Datum, bis zu dem du den Vertrag widerrufen kannst, und das Widerrufsformular. Das Abo kommt zu deinem BipAgents-Konto,
-wenn du dich in der App mit dieser Adresse anmeldest (der Code, den du per E-Mail erhältst, beweist, dass sie dir
-gehört). Hat dieses Konto schon ein Abo, wird das zweite nicht damit verbunden, und Kerfy Studio meldet sich bei dir, um
-eines davon zu erstatten.
+der Zahlung angegeben hast: den Tarif, seinen Preis, das Datum des Beginns, wie du die App bekommst und dich darin mit
+derselben Adresse anmeldest, einen Link, um dein Abo zu verwalten oder zu kündigen, das Datum, bis zu dem du den Vertrag
+widerrufen kannst, und, an die E-Mail angehängt, das PDF dieser Bedingungen mit dem Widerrufsformular. Das Abo kommt zu
+deinem BipAgents-Konto, wenn du dich in der App mit dieser Adresse anmeldest (der Code, den du per E-Mail erhältst,
+beweist, dass sie dir gehört). Hat dieses Konto schon ein Abo, wird das zweite nicht damit verbunden, und Kerfy Studio
+meldet sich bei dir, um eines davon zu erstatten.
 
 BipAgents mit deinem eigenen Computer oder deinem eigenen Server zu nutzen, bleibt kostenlos und fällt nicht unter
 diese Bedingungen.
@@ -387,10 +387,10 @@ E-Mail, mit Datum und Uhrzeit deiner Entscheidung.
   vollständig; das Geld kommt innerhalb von 5 bis 10 Tagen auf dein Zahlungsmittel zurück. Eine vollständige Erstattung,
   zum Beispiel durch den Support, beendet das Abo ebenfalls.
 
-Du kannst den Vertrag auch mit jeder eindeutigen Erklärung widerrufen: einer E-Mail an support@bipagents.com oder dem
-Formular im Anhang; oder die Erstattung direkt beim Store beantragen (App Store: Kaufhistorie deines Apple-Kontos;
-Google Play: Seite „Erstattung beantragen“). In jedem Fall wird dein Server 30 Tage aufbewahrt, damit du deine Daten
-herunterladen kannst, und dann mit seinen Sicherungen gelöscht (Abschnitt 11).
+Du kannst den Vertrag auch mit dem Formular im Anhang oder mit jeder anderen eindeutigen Erklärung widerrufen (Art.
+L221-21 des französischen Verbrauchergesetzbuchs); oder die Erstattung direkt beim Store beantragen (App Store:
+Kaufhistorie deines Apple-Kontos; Google Play: Seite „Erstattung beantragen“). In jedem Fall wird dein Server 30 Tage
+aufbewahrt, damit du deine Daten herunterladen kannst, und dann mit seinen Sicherungen gelöscht (Abschnitt 11).
 
 ## 13. Gesetzliche Gewährleistung der Vertragsmäßigkeit und Updates
 
@@ -512,8 +512,9 @@ Kerfy Studio — [Adresse des Sitzes] — [Telefonnummer] — **support@bipagent
 
 ## Anhang: Widerrufsformular
 
-Muster-Widerrufsformular (Anlage 2 zu Art. 246a EGBGB, nach Anhang I Teil B der Richtlinie 2011/83/EU), für das
-Angebot ausgefüllt. Es ist freiwillig: Eine eindeutige E-Mail genügt.
+Muster-Widerrufsformular (Anlage 2 zu Art. 246a EGBGB, nach Anhang I Teil B der Richtlinie 2011/83/EU), für das Angebot
+ausgefüllt. Du kannst den Vertrag mit diesem Formular oder mit jeder anderen eindeutigen Erklärung widerrufen (Art.
+L221-21 des französischen Verbrauchergesetzbuchs).
 
 (Wenn Sie den Vertrag widerrufen wollen, dann füllen Sie bitte dieses Formular aus und senden Sie es zurück.)
 

@@ -2,7 +2,7 @@
 
 # Conditions générales de vente de l'offre tout compris
 
-> Dernière mise à jour : 26 novembre 2026.
+> Dernière mise à jour : 1er décembre 2026.
 
 ## 1. Objet
 
@@ -17,9 +17,9 @@ Avant l'achat, l'app te montre le forfait, ce qu'il comprend, son prix, la semai
 qui la suivra, le délai de 14 jours pour renoncer au contrat, et des liens vers ces conditions, la politique d'usage
 acceptable, les conditions d'utilisation et la politique de confidentialité. **Tu les acceptes en confirmant ton
 achat.** Tu reçois ensuite la confirmation du contrat par e-mail, à l'adresse de ton compte : le forfait, la date de
-début, la fin de la semaine gratuite s'il y en a une, les liens vers ces conditions, la façon de résilier, la date
-limite pour renoncer au contrat et le formulaire de rétractation (article L221-13 du Code de la consommation). Ces
-conditions restent accessibles dans Réglages › À propos.
+début, la fin de la semaine gratuite s'il y en a une, la façon de résilier, la date limite pour renoncer au contrat et,
+joint à l'e-mail, le PDF de ces conditions avec le formulaire de rétractation (article L221-13 du Code de la
+consommation). Ces conditions restent accessibles dans Réglages › À propos.
 
 **Sur le site bipagents.com**, avant de payer, la page de commande de BipAgents te montre le forfait et ce qu'il
 comprend, son prix dans la monnaie choisie et ses taxes (comprises, ou ajoutées aux États-Unis et au Canada), la semaine
@@ -30,11 +30,11 @@ de paiement de Stripe prend ensuite ton moyen de paiement et affiche le total à
 conditions (avec leur lien) et elle t'indique : « Ton service commence tout de suite, à ta demande. Tu peux renoncer au
 contrat pendant 14 jours et être remboursé entièrement. » Si tu quittes le paiement, rien n'est prélevé et aucun
 abonnement n'est pris. Après le paiement, tu reçois la confirmation du contrat à l'adresse e-mail donnée au paiement :
-le forfait, son prix, la date de début, les liens vers ces conditions, comment installer l'app et t'y connecter avec
-cette même adresse, un lien pour gérer ou résilier ton abonnement, la date limite pour renoncer au contrat et le
-formulaire de rétractation. L'abonnement rejoint ton compte BipAgents quand tu te connectes dans l'app avec cette
-adresse (le code reçu par e-mail prouve qu'elle est à toi). Si ce compte a déjà un abonnement, le second n'y est pas
-rattaché et Kerfy Studio te contacte pour en rembourser un.
+le forfait, son prix, la date de début, comment installer l'app et t'y connecter avec cette même adresse, un lien pour
+gérer ou résilier ton abonnement, la date limite pour renoncer au contrat et, joint à l'e-mail, le PDF de ces conditions
+avec le formulaire de rétractation. L'abonnement rejoint ton compte BipAgents quand tu te connectes dans l'app avec
+cette adresse (le code reçu par e-mail prouve qu'elle est à toi). Si ce compte a déjà un abonnement, le second n'y est
+pas rattaché et Kerfy Studio te contacte pour en rembourser un.
 
 Utiliser BipAgents avec ton propre ordinateur ou ton propre serveur reste gratuit et n'est pas concerné par ces
 conditions.
@@ -378,10 +378,10 @@ l'heure de ta décision.
   paiements ; l'argent revient sur ton moyen de paiement sous 5 à 10 jours. Un remboursement entier, par exemple fait
   par le support, arrête aussi l'abonnement.
 
-Tu peux aussi renoncer au contrat par toute déclaration claire : un e-mail à support@bipagents.com ou le formulaire
-en annexe ; ou demander directement le remboursement au store (App Store : historique des achats de ton compte Apple ;
-Google Play : page « Demander un remboursement »). Dans tous les cas, ta place est gardée 30 jours pour que tu
-récupères tes données, puis elle est effacée avec ses sauvegardes (section 11).
+Tu peux aussi renoncer au contrat avec le formulaire en annexe ou par toute autre déclaration claire (article L221-21 du
+Code de la consommation) ; ou demander directement le remboursement au store (App Store : historique des achats de ton
+compte Apple ; Google Play : page « Demander un remboursement »). Dans tous les cas, ta place est gardée 30 jours pour
+que tu récupères tes données, puis elle est effacée avec ses sauvegardes (section 11).
 
 ## 13. Garantie légale de conformité et mises à jour
 
@@ -527,8 +527,9 @@ Kerfy Studio — [adresse du siège] — [numéro de téléphone] — **support@
 
 ## Annexe : formulaire de rétractation
 
-Modèle de formulaire de rétractation (annexe à l'article R221-1 du Code de la consommation), rempli pour l'offre. Il est
-facultatif : un e-mail clair suffit.
+Modèle de formulaire de rétractation (annexe à l'article R221-1 du Code de la consommation), rempli pour l'offre. Tu
+peux renoncer au contrat avec ce formulaire ou par toute autre déclaration claire (article L221-21 du Code de la
+consommation).
 
 (Veuillez compléter et renvoyer le présent formulaire uniquement si vous souhaitez vous rétracter du contrat.)
 
