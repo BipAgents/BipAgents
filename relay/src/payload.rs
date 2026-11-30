@@ -48,6 +48,9 @@ const GUICHET_BODIES: &[&str] = &[
     "Ton serveur répond de nouveau.",
     "Ton abonnement ne sera pas renouvelé : pense à utiliser ton crédit d’IA.",
     "Ton abonnement annuel se renouvelle bientôt : la date, le prix et comment l’arrêter sont dans tes e-mails.",
+    // the same, said shorter (the guichet's emails-minimal, Alex 30/11: no « how to stop it » in a notification); the
+    // three older wordings go once that guichet is out everywhere
+    "Ton abonnement annuel se renouvelle bientôt : la date et le prix sont dans tes e-mails.",
     "Un nouvel appareil veut rejoindre ton compte : approuve-le ou refuse-le dans l’app.",
     "Ton compte est en cours de récupération sur un autre appareil : si ce n’est pas toi, arrête-la dans l’app.",
     // a device let in by an e-mail code (the guichet's account_otp.rs)
@@ -56,6 +59,8 @@ const GUICHET_BODIES: &[&str] = &[
     // a free week ends in two days (the guichet's trial_notices.rs): bought on the website, then in a store
     "Ta semaine gratuite finit après-demain : rien n’est prélevé si tu l’arrêtes avant. Le prix et le lien pour l’arrêter sont dans tes e-mails.",
     "Ta semaine gratuite finit après-demain, puis ton forfait devient payant. Pour arrêter : Réglages › Offre tout compris.",
+    "Ta semaine gratuite finit après-demain, puis ton forfait devient payant : le prix est dans tes e-mails.",
+    "Ta semaine gratuite finit après-demain, puis ton forfait devient payant.",
     // a beta place ends in [beta] notice_days (the guichet's beta.rs tick)
     "Ta place de bêta s’arrête bientôt : merci d’avoir testé ! Ta semaine gratuite reste à toi pour la suite.",
     // the beta ended and the place goes on free for [beta] gift_days, then that gift month ends in [beta] notice_days
@@ -394,6 +399,21 @@ mod tests {
         assert!(PLACE_IDLE_SOON.ends_with("Écris-leur, ou touche « Garder ma place »."));
         assert!(PLACE_PARKED.starts_with("Ta place a été libérée : personne n’a écrit à tes agents pendant 7 jours."));
         assert!(PLACE_PARKED.ends_with("Tes données sont gardées 30 jours : ouvre l’app pour la reprendre."));
+    }
+
+    // the guichet's shorter wordings of 30/11 (emails-minimal: no « how to stop it »), beside the older ones still sent
+    // by the guichet in place
+    #[test]
+    fn the_shorter_renewal_and_free_week_words_pass_for_the_guichet() {
+        for text in [
+            "Ton abonnement annuel se renouvelle bientôt : la date et le prix sont dans tes e-mails.",
+            "Ta semaine gratuite finit après-demain, puis ton forfait devient payant : le prix est dans tes e-mails.",
+            "Ta semaine gratuite finit après-demain, puis ton forfait devient payant.",
+            "Ta semaine gratuite finit après-demain, puis ton forfait devient payant. Pour arrêter : Réglages › Offre tout compris.",
+        ] {
+            let push = json!({"aps": {"alert": {"body": text, "loc-key": text}}, "kind": "server"});
+            assert_eq!(scrub(&push, Audience::Guichet).unwrap()["aps"]["alert"]["body"], text);
+        }
     }
 
     #[test]
