@@ -589,12 +589,16 @@ pub struct ApproveRequest {
     /// A plan's « Prévoir » (plans.rs): the moments the person unticked (an app 1.0 sends none: the whole plan).
     #[serde(default)]
     pub skip: Option<Vec<String>>,
+    /// A « Trouver une date » card's « Oui » (meet.rs `approve`): the slots the person ticked (one to keep a date).
+    #[serde(default)]
+    pub slots: Option<Vec<String>>,
 }
 
 impl Validate for ApproveRequest {
     fn validate(&self, errors: &mut Vec<FieldError>) {
         check_max_len(errors, "choice", Some(&self.choice), 32);
         crate::web::check_max_items(errors, "skip", self.skip.as_deref(), crate::plans::MAX_MOMENTS);
+        crate::web::check_max_items(errors, "slots", self.slots.as_deref(), crate::meet::SLOTS_MAX);
         check_max_len(errors, "answer", self.answer.as_deref(), 20_000);
         check_max_len(errors, "request_id", self.request_id.as_deref(), 256);
     }
@@ -1374,6 +1378,11 @@ async fn bridge_card(
     if let Some(id) = run_id.strip_prefix(crate::dates::RUN_PREFIX) {
         return Ok(Some(crate::dates::approve(state, id, &body.choice).await?));
     }
+    // « Trouver une date » (meet.rs, 1.2: a card in the main conversation, the Boîte's before): its step with the
+    // slots ticked, or « Non merci »
+    if let Some(id) = run_id.strip_prefix(crate::meet::RUN_PREFIX) {
+        return Ok(Some(crate::meet::approve(state, id, &body.choice, body.slots.as_deref().unwrap_or_default()).await?));
+    }
     // a household's proposal of « Entre tes agents » (rules_live.rs): « D'accord » or « Non merci »
     if let Some(id) = run_id.strip_prefix(crate::rules_live::RUN_PREFIX) {
         return Ok(Some(crate::rules_live::approve(state, id, &body.choice).await?));
@@ -1566,6 +1575,7 @@ pub(crate) async fn answer_bridge_card(state: &AppState, agent: &AgentConfig, ru
         request_id: None,
         answer: None,
         skip: None,
+        slots: None,
     };
     let config = state.config();
     let cards = crate::card_place::bridge_cards(state, &config, Some(&agent.name));
