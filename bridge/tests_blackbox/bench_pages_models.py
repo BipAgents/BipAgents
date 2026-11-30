@@ -12,7 +12,14 @@ may not have seen it (« nobody's change lost »). A run passes when all three h
 
 The lab key (~/.config/bipagents-dev/lab-model.json, Alex's, the token lab's: EUrouter) is read from BENCH_KEY_FILE,
 never printed; the Spark (Alex's own model) needs none. Test requests only, no personal data. One line per run
-`BENCHJSON {...}` on stdout (its page included), a summary at the end."""
+`BENCHJSON {...}` on stdout (its page included), a summary at the end.
+
+BENCH_DESIGN=1: the design bench (Alex 30/11, pages all alike): six pages of different subjects (`DESIGN`), the bridge's
+layout check on (BENCH_PAGE_CHROME: a command run like Chromium), and for each page made what it looks like (its fonts,
+its ground, its colours, the kit's parts it uses, side by side or not: `LOOK_JS`), what the check said of its first
+version, and the final page checked again at 390 px in light and in dark and at 820 px (`page_check.js`), with its
+pictures (BENCH_OUT/<label>-<model>-<n>-<kind>-light|dark.png). BENCH_DESCRIPTION=<file>: create_page's description
+read from that file instead of the bridge's (the one before a change); BENCH_LABEL names the run."""
 import json
 import os
 import re
@@ -59,6 +66,20 @@ WORDS = {"A": ["Kiwi", "Ananas"], "B": ["Mangue", "Litchi"], "C": ["Figue", "Gre
 NAMES = {"A": "Alex", "B": "Léa", "C": "Sam"}
 NUMS = {"A": "12", "B": "7", "C": "5"}
 TAPS = {"A": 3, "B": 2, "C": 1}
+# the design bench: subjects that call for different looks
+DESIGN = {
+    "budget": "Fais-moi un tableau de bord de notre budget de décembre : 2 400 € de revenus ; loyer 950 €, courses "
+              "420 €, cadeaux 300 €, sorties 150 €, transport 120 €.",
+    "lisbonne": "Prépare une page pour notre week-end à Lisbonne du 12 au 14 décembre : les trois jours, ce qu'on "
+                "visite et où on mange.",
+    "tatin": "Fais une page recette pour une tarte tatin pour 6 personnes, avec les étapes à cocher.",
+    "aspirateurs": "Compare ces trois aspirateurs robots : Roborock Q7 à 299 € (180 min, 67 dB, cartographie laser), "
+                   "Dreame L10 à 349 € (150 min, 65 dB, laser), Roomba j7 à 449 € (75 min, 62 dB, caméra).",
+    "course": "Fais-moi un plan d'entraînement de course à pied sur 4 semaines pour préparer un 10 km, 3 sorties par "
+              "semaine.",
+    "anniversaire": "Fais une page d'invitation pour l'anniversaire de Léa, 8 ans, samedi 19 décembre à 14 h à la "
+                    "maison, thème licornes, réponse avant le 12.",
+}
 
 
 def visual_rule():
@@ -93,9 +114,10 @@ def ask(model, messages, tools, key):
 
 def turn(bridge, model, kind, key, tools):
     """One agent turn: the model, its create_page calls answered by the bridge, until it stops (4 calls at most)."""
-    messages = [{"role": "system", "content": SYSTEM.format(rule=visual_rule())}, {"role": "user", "content": REQUESTS[kind]}]
+    messages = [{"role": "system", "content": SYSTEM.format(rule=visual_rule())}, {"role": "user", "content": REQUESTS.get(kind) or DESIGN[kind]}]
     usage = {"in": 0, "out": 0, "calls": 0}
     path, notes, nudged = None, [], False
+    usage["checks"] = []
     for _ in range(5):
         got = ask(model, messages, tools, key)
         if "error" in got:
@@ -129,6 +151,7 @@ def turn(bridge, model, kind, key, tools):
                         notes.append("refused: " + text[:160])
                     if "Layout check" in text:
                         notes.append("layout: " + text.split("Layout check", 1)[1][:200])
+                    usage["checks"].append(text.split("Layout check", 1)[1][:1200] if "Layout check" in text else "")
                 except (ValueError, KeyError) as e:
                     text = f"bad arguments: {e}"
                     notes.append(text)
@@ -388,3 +411,148 @@ def test_bench(bridge):
               f"${sum(r['usd'] for r in mine):.3f}, " +
               ", ".join(f"{k}: {sum(r['ok'] for r in mine if r['kind'] == k)}/{sum(1 for r in mine if r['kind'] == k)}"
                         for k in REQUESTS), flush=True)
+
+
+# What a page looks like, measured in the browser: its fonts and grounds as drawn, its own colours, the kit's parts it
+# uses, and whether boxes stand side by side at 390 px.
+LOOK_JS = r"""(() => {
+  const seen = el => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'; };
+  const els = [...document.body.querySelectorAll('*')].filter(el => !/^(SCRIPT|STYLE|BR)$/.test(el.tagName) && seen(el));
+  const own = el => [...el.childNodes].some(n => n.nodeType === 3 && n.nodeValue.trim());
+  const fonts = new Set(), grounds = new Set();
+  for (const el of els) {
+    const s = getComputedStyle(el);
+    if (own(el)) fonts.add(s.fontFamily.split(',')[0].replace(/["']/g, '').trim());
+    if (s.backgroundImage !== 'none') grounds.add('image');
+    else if (!/rgba\(0, 0, 0, 0\)|transparent/.test(s.backgroundColor)) grounds.add(s.backgroundColor);
+  }
+  const body = getComputedStyle(document.body), html = getComputedStyle(document.documentElement);
+  const parts = ['card','kpi','chip','note','big','grid','row','table-wrap','timeline','check','tabs','bar','flow','diagram','sub','best','field','toggle']
+    .filter(c => document.querySelector('.' + c));
+  if (document.querySelector('svg.bip-chart, .bip-chart, [id] > svg')) parts.push('chart');
+  const blocks = els.filter(el => { const r = el.getBoundingClientRect(); return r.width > 60 && r.height > 30 && r.width < innerWidth * 0.7; });
+  const side = blocks.some(a => blocks.some(b => a !== b && !a.contains(b) && !b.contains(a) &&
+    Math.abs(a.getBoundingClientRect().top - b.getBoundingClientRect().top) < 4 && Math.abs(a.getBoundingClientRect().left - b.getBoundingClientRect().left) > 40));
+  const h1 = document.querySelector('h1');
+  return {fonts: [...fonts].slice(0, 6), h1: h1 ? getComputedStyle(h1).fontFamily.split(',')[0].replace(/["']/g, '') : '',
+          ground: body.backgroundImage !== 'none' ? 'image' : body.backgroundColor, grounds: grounds.size, parts, side};
+})()"""
+CHECK_JS = (ROOT / "bridge-rs/assets/page_check.js").read_text()
+
+
+def look_of(source):
+    """What the page's own code changes of the kit's look (its source): fonts, ground, colours, dark mode."""
+    css = " ".join(re.findall(r"<style[^>]*>(.*?)</style>", source, re.S) + re.findall(r'style="([^"]*)"', source))
+    fonts = sorted({f.strip()[:40] for f in re.findall(r"font-family\s*:\s*([^;}]+)", css) if "var(--font)" not in f})
+    ground = bool(re.search(r"(^|[}\s,])(body|html|:root)[^{]*\{[^}]*(background|--bg\s*:)", css))
+    colours = len(set(re.findall(r"#[0-9a-fA-F]{3,8}\b|rgba?\([^)]*\)|hsla?\([^)]*\)|oklch\([^)]*\)", css)))
+    return {"own_fonts": fonts, "own_ground": ground, "own_colours": colours,
+            "dark_rule": "prefers-color-scheme" in source, "style_chars": len(css)}
+
+
+def recheck(tab):
+    """The final page checked again as the bridge does (page_check.js), at 390 px light, 390 px dark, 820 px light."""
+    out = {}
+    for label, width, dark in (("390", 390, False), ("390 dark", 390, True), ("820", 820, False)):
+        tab.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": 900, "deviceScaleFactor": 1, "mobile": width < 600})
+        tab.send("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "dark" if dark else "light"}]})
+        tab.open(wait=1.0)
+        found = tab.eval("(() => { const t = document.createElement('script'); t.textContent = " + json.dumps(CHECK_JS) +
+                         "; document.head.appendChild(t); __bipCheck(); const p = document.getElementById('bip-check');"
+                         " return p ? JSON.parse(p.textContent) : null; })()") or {}
+        out[label] = {k: found.get(k) for k in ("wide", "cut", "overlap", "split", "markup", "low") if found.get(k)}
+        if found.get("page", 0) > width + 2 and not found.get("wide"):
+            out[label]["scrolls"] = found["page"]
+    tab.send("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "light"}]})
+    return out
+
+
+def shoot(tab, where):
+    """The page at 390 px, light then dark, its first 1 100 px (what the planche shows)."""
+    tab.send("Emulation.setDeviceMetricsOverride", {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True})
+    for scheme in ("light", "dark"):
+        tab.send("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": scheme}]})
+        tab.open(wait=1.2)
+        height = min(1100, int(tab.eval("document.documentElement.scrollHeight") or 844))
+        shot = tab.send("Page.captureScreenshot", {"format": "png", "captureBeyondViewport": True,
+                                                   "clip": {"x": 0, "y": 0, "width": 390, "height": height, "scale": 1}})
+        Path(f"{where}-{scheme}.png").write_bytes(__import__("base64").b64decode(shot["data"]))
+
+
+@pytest.mark.skipif(CHROME is None or not os.environ.get("BENCH_DESIGN"), reason="the design bench: BENCH_DESIGN=1")
+def test_design_bench(bridges):
+    models = [m for m in os.environ.get("BENCH_MODELS", "glm,deepseek,spark").split(",") if m]
+    key_file = Path(os.environ.get("BENCH_KEY_FILE") or "/nonexistent")
+    key = key_file.read_text().strip() if key_file.exists() else ""
+    label = os.environ.get("BENCH_LABEL", "run")
+    out = Path(os.environ.get("BENCH_OUT", "bench-design"))
+    out.mkdir(parents=True, exist_ok=True)
+    budget = float(os.environ.get("BENCH_MAX_USD", "0.5"))
+    plan = os.environ.get("BENCH_PLAN", ",".join(DESIGN)).split(",")
+    bridge = bridges.new()
+    if os.environ.get("BENCH_PAGE_CHROME"):
+        bridge.env_extra["BIP_PAGE_CHROME"] = os.environ["BENCH_PAGE_CHROME"]
+    bridge.start()
+    give_token(bridge)
+    listed = {t["name"]: t for t in rpc(bridge, "tools/list").json()["result"]["tools"]}["create_page"]
+    description = listed["description"]
+    if os.environ.get("BENCH_DESCRIPTION"):
+        description = Path(os.environ["BENCH_DESCRIPTION"]).read_text()
+    tools = [{"type": "function", "function": {"name": "create_page", "description": description,
+                                               "parameters": listed["inputSchema"]}}]
+    results, lock, spent = [], threading.Lock(), [0.0]
+    chrome = Chrome()
+
+    def run(model, n, kind):
+        with lock:
+            if spent[0] >= budget:
+                print(f"BENCHSKIP {model} {kind}: budget ${spent[0]:.3f} reached", flush=True)
+                return
+        started = time.time()
+        path, used, notes = turn(bridge, model, kind, key, tools)
+        price = PRICES[model]
+        usd = round(used["in"] * price[0] / 1e6 + used["out"] * price[1] / 1e6, 4)
+        row = {"label": label, "model": model, "n": n, "kind": kind, "path": path, "calls": used["calls"],
+               "pages_made": len(used["checks"]), "first_check": (used["checks"] or [""])[0],
+               "last_check": (used["checks"] or [""])[-1], "notes": notes[:6], "usd": usd,
+               "tokens": {"in": used["in"], "out": used["out"]}}
+        if path:
+            page = path.rsplit("/", 1)[1][:-5]
+            agent = path.split("/")[3]
+            source = bridge.state_dir / "agent-pages" / agent / f"{page}.source"
+            row["source"] = source.read_text() if source.exists() else ""
+            row["look_source"] = look_of(row["source"])
+            (out / f"{label}-{model}-{n}-{kind}.html").write_text(row["source"])
+            with lock:   # one page in the browser at a time
+                tab = chrome.tab(Door(bridge.url, AUTH, path))
+                try:
+                    tab.open()
+                    row["look"] = tab.eval(LOOK_JS)
+                    shoot(tab, out / f"{label}-{model}-{n}-{kind}")
+                    row["final"] = recheck(tab)
+                except Exception as e:  # a page that broke the harness
+                    row["harness"] = str(e)[:200]
+                finally:
+                    tab.close()
+        row["seconds"] = round(time.time() - started)
+        with lock:
+            spent[0] += usd
+            results.append(row)
+            print("BENCHJSON " + json.dumps(row, ensure_ascii=False), flush=True)
+
+    threads = []
+    for model in models:
+        jobs = [(model, n, kind) for n, kind in enumerate(plan)]
+        if model == "spark":   # one request at a time on Alex's machine
+            threads.append(threading.Thread(target=lambda jobs=jobs: [run(*j) for j in jobs]))
+        else:   # two at a time per model (the router's 25 a minute, the check's two browsers)
+            for chunk in (jobs[0::2], jobs[1::2]):
+                threads.append(threading.Thread(target=lambda chunk=chunk: [run(*j) for j in chunk]))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    chrome.close()
+    (out / f"{label}.json").write_text(json.dumps(results, ensure_ascii=False, indent=1))
+    print(f"BENCHCOST {label}: ${spent[0]:.4f}", flush=True)

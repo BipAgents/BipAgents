@@ -33,6 +33,67 @@
     var r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0;
   }
+  // Text a person can't read on its ground (Alex 30/11: a page's look is free, so the check says when it fails in
+  // light or in dark): the text's colour over the backgrounds under it, down to the canvas, as WCAG's contrast ratio.
+  // Under 2:1 is unreadable (dark ink on a dark ground: ~1.2). The kit's status colours (--good, --warn, --bad: its
+  // orange on a tinted ground goes down to 1.7 in light) are its own choice, not the page's: not measured, nor a
+  // ground that is a picture or a gradient, text with a shadow or clipped to its background.
+  var MIN_CONTRAST = 2, paint = null, colours = {};
+  function rgba(css) {
+    // any CSS colour (color-mix, oklch… as Chromium serializes them) in sRGB bytes, through a canvas
+    if (colours[css]) return colours[css];
+    if (!paint) { var cv = document.createElement("canvas"); cv.width = cv.height = 1; paint = cv.getContext("2d", { willReadFrequently: true }); }
+    paint.clearRect(0, 0, 1, 1); paint.fillStyle = "#000"; paint.fillStyle = css; paint.fillRect(0, 0, 1, 1);
+    var d = paint.getImageData(0, 0, 1, 1).data;
+    return (colours[css] = [d[0], d[1], d[2], d[3] / 255]);
+  }
+  function over(top, under) {
+    var a = top[3];
+    return [top[0] * a + under[0] * (1 - a), top[1] * a + under[1] * (1 - a), top[2] * a + under[2] * (1 - a), 1];
+  }
+  function luminance(c) {
+    var v = c.slice(0, 3).map(function (x) { x /= 255; return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); });
+    return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+  }
+  function hex(c) { return "#" + c.slice(0, 3).map(function (x) { return ("0" + Math.round(x).toString(16)).slice(-2); }).join(""); }
+  // each background from the element up to the first opaque one, over the canvas (dark in dark mode unless the page
+  // says it is light only); null: a ground that can't be measured
+  function ground(el, canvas) {
+    var layers = [];
+    for (var n = el; n; n = n.parentElement) {
+      var s = getComputedStyle(n);
+      if (s.backgroundImage !== "none" || s.backgroundClip === "text") return null;
+      var c = rgba(s.backgroundColor);
+      if (c[3] > 0) { layers.push(c); if (c[3] >= 1) break; }
+    }
+    var under = canvas;
+    for (var i = layers.length - 1; i >= 0; i--) under = over(layers[i], under);
+    return under;
+  }
+  function unreadable(texts) {
+    var low = [], probe = document.createElement("i");
+    probe.style.cssText = "position:absolute;background:Canvas";
+    document.documentElement.appendChild(probe);
+    var canvas = rgba(getComputedStyle(probe).backgroundColor);
+    var root = getComputedStyle(document.documentElement), status = ["--good", "--warn", "--bad"].map(function (v) {
+      probe.style.color = root.getPropertyValue(v).trim() || "transparent";
+      return getComputedStyle(probe).color;
+    });
+    probe.remove();
+    for (var i = 0; i < texts.length && low.length < 5; i++) {
+      var el = texts[i][0], s = getComputedStyle(el);
+      if (s.textShadow !== "none" || el.disabled || el.closest(".map-card") || status.indexOf(s.color) >= 0) continue;
+      // a mark alone (« ✓ » of a box not ticked yet, white on white until it is): drawn hidden on purpose
+      var t = words(el);
+      if (t.length <= 2 && !/[\p{L}\p{N}]/u.test(t)) continue;
+      var under = ground(el, canvas);
+      if (!under) continue;
+      var ink = over(rgba(s.webkitTextFillColor || s.color), under);
+      var a = luminance(ink), b = luminance(under), ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      if (ratio < MIN_CONTRAST) low.push(name(el) + " (text " + hex(ink) + " on " + hex(under) + ", " + ratio.toFixed(1) + ":1)");
+    }
+    return low;
+  }
   function check() {
     var width = innerWidth, wide = [], cut = [], overlap = [], empty = [], all = document.body ? document.body.querySelectorAll("*") : [];
     var texts = [], stored = !!(window.Bip && Bip.store);
@@ -86,6 +147,7 @@
         if (broken) split.push(name(up2));
       }
     }
+    var low = unreadable(texts);
     // the first button pressed once: what breaks at the first tap (a script error) is heard too, and what it writes
     // past the store's limits (no person pressed it: its writes wait in the page, store.js, never sent from here)
     var first = document.querySelector("button:not([disabled])");
@@ -94,7 +156,8 @@
     var out = {
       width: width, page: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight, wide: wide.slice(0, 5), cut: cut.slice(0, 5),
       overlap: overlap, empty: empty.slice(0, 5), errors: errors.slice(0, 5), text: words(document.body || document.documentElement).length,
-      split: split, markup: markup, refused: refused, token: TOKEN,
+      split: split, markup: markup, refused: refused, low: low,
+      dark: matchMedia("(prefers-color-scheme: dark)").matches, token: TOKEN,
     };
     // the checker's frame (page_check.rs) hears it; alone, the page shows it
     if (frameWin !== window) return frameWin.postMessage(out, "*");

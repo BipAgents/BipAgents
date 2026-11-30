@@ -143,13 +143,17 @@ fn list_voices_tool() -> Value {
     })
 }
 
-/// create_page's description: what a page is for, its locks, and the page kit with short examples to copy (the
-/// quality lever: a small model writes a polished page in a few lines of HTML; pages.rs puts the kit inline).
-pub const CREATE_PAGE_DESCRIPTION: &str = r##"Make a small live web page for the person, shown INSIDE your reply where you put its MEDIA: line (and kept in their Carnet): a plan, a trip, a comparison, a dashboard, a budget, a checklist, a calculator, a quiz. Always use this for a page (never an .html file of your own: it would not open). Write <html lang="en"> (or fr, de, es, nl: the kit formats numbers and dates in it) then the page's body, no <head>; its data once, in a JS constant in a <script>, and every total, average or count worked out there from it, never typed by you. It runs locked, with no network at all: no CDN, no fetch, no external images or fonts (emoji, inline SVG, CSS or data: URIs), no <form> (buttons with onclick). A clear title and the date or source of the data in a .sub line; its first 260 px are all the conversation shows until it's opened (some phones before its script runs): put the answer there, in the HTML itself. Write all its words (title, labels, days, months, dates, buttons) in the language of the conversation it is for (the one the person writes in), never the examples' language (they are French). To change it later, call again with its page id. Link it to the Carnet page of its subject (notebook; search the Carnet first).
-DESIGN EACH PAGE FOR ITS CONTENT, not from a template: what the person needs first is the biggest thing; pick its form from the content (days → a column of days, prices → a ladder, steps → a list to tick, one figure → one big number in context): not every block is a card, not every fact a chip. Write it in one go, small: one short <style> for what the kit doesn't do (no reset, no :root, no restyling of body, headings or fonts). Colours only from the kit's variables (so dark mode and the agent's colour follow): var(--bg) --card --field --ink --ink2 --muted --line --accent --deep --tint --good --warn --bad --c1…--c6, mixes like color-mix(in srgb,var(--accent) 15%,transparent); var(--font), var(--r).
-PHONE FIRST (360–430 px; the bridge opens the page at 390 and 820 px and the result says what overflowed or was cut): one column by default; side by side only with grid-template-columns:repeat(auto-fit,minmax(140px,1fr)) or flex-wrap:wrap; no width over 300px, no white-space:nowrap or text-overflow:ellipsis on words, no position:absolute for layout; every word stays visible. Tables: 3 columns at most. Amounts via Bip.fmt, never cut; the best: tr.best or .best (light green, no bar).
-THE KIT is always there (no link needed): the app's look for text, inputs, buttons, tables, and these parts (your CSS wins):
-- h1, .sub, .muted, .good/.warn/.bad, .note (a tinted tip), .chip, .card, .grid (.two), .row (.between), .big (a huge number), .bar progress <div class="bar" style="--v:64%"></div>
+/// create_page's description: what a page is for, the three rules its look keeps (Alex 30/11: light and dark, a 390 px
+/// phone, no network; everything else is the model's own), and the page kit as a help, with short examples of its API.
+/// What a page gets wrong is caught after, by the bridge's check (page_check.rs), not forbidden here.
+pub const CREATE_PAGE_DESCRIPTION: &str = r##"Make a small live web page for the person, shown INSIDE your reply where you put its MEDIA: line (and kept in their Carnet): a plan, a trip, a comparison, a dashboard, a budget, a checklist, a calculator, a quiz. Always use this for a page (never an .html file of your own: it would not open). Write <html lang="en"> (or fr, de, es, nl: the kit formats numbers and dates in it) then the page's body, no <head>; its data once, in a JS constant in a <script>, and every total, average or count worked out there from it, never typed by you. A clear title and the date or source of the data; its first 260 px are all the conversation shows until it's opened (some phones before its script runs): put the answer there, in the HTML itself. Write all its words (title, labels, days, months, dates, buttons) in the language of the conversation it is for (the one the person writes in), never the examples' language (they are French). To change it later, call again with its page id. Link it to the Carnet page of its subject (notebook; search the Carnet first).
+THE LOOK IS YOURS: design each page for its content, not from a template (fonts, background, colours, layout, in your own <style>; what the person needs first is the biggest thing; in one go, small). Three rules only:
+1. It reads in light AND in dark mode (the phone picks): set your colours for both (@media (prefers-color-scheme:dark)), or use the kit's variables, which follow by themselves.
+2. It reads on a 390 px phone with nothing cut or past the edge: text wraps, boxes stack when they don't fit side by side, a wide table scrolls in <div class="table-wrap">, amounts are never cut.
+3. No network at all (it runs locked): no CDN, no fetch, no external images or fonts (system fonts, emoji, inline SVG, CSS or data: URIs), no <form> (buttons with onclick).
+The bridge opens it at 390 and 820 px, in light and in dark, and the result says what overflowed, was cut or can't be read: then fix that.
+THE KIT, a help to use or not (always there, no link needed; your CSS wins): plain styles for text, inputs, buttons, tables, its colour variables if you want them (var(--bg) --card --field --ink --ink2 --muted --line --accent: the agent's colour, --deep --tint --good --warn --bad --c1…--c6, var(--font), var(--r)), and these parts:
+- h1, .sub, .muted, .good/.warn/.bad, .note (a tinted tip), .chip, .card, .grid (.two), .row (.between), .big (a huge number), .best or tr.best (light green), .bar progress <div class="bar" style="--v:64%"></div>
 - .kpi tiles: <div class="kpi"><span class="l">Label</span><span class="v">42<small>km</small></span><span class="d up">+12 %</span></div> (.kpi.main: the one that matters)
 - <table class="sort"> (a tap on a header sorts; td.n right-aligned), wrapped in <div class="table-wrap">; <ol class="timeline"><li class="done"><b>Step</b> text<span class="when">date</span></li> (li.now); <ul class="check"><li class="done">
 - diagrams: <pre class="diagram">A -> B
@@ -2835,32 +2839,36 @@ mod tests {
         assert!(d.contains("<html lang="));
     }
 
-    /// Alex 20/11 (« moins standard à chaque fois ? laisser le modèle plus de liberté ? »): the model designs each
-    /// page for its content with its own CSS in the kit's colours, the kit kept for what must hold (charts, maps, the
-    /// store), and it hears what the bridge's layout check measures; its examples are shapes, not one card pattern.
+    /// Alex 20/11 (« moins standard à chaque fois ? laisser le modèle plus de liberté ? »), then 29-30/11 (the pages
+    /// still all alike on OpenAI: the 20/11 text forbade fonts, headings and the ground, allowed the kit's colours and
+    /// one column only): three wide rules — light and dark, a 390 px phone, no network — everything else the model's
+    /// own; the kit a help, not a rule; the check (page_check.rs, dark mode included) catches what fails.
     #[test]
-    fn a_page_is_designed_for_its_content_and_for_a_phone() {
+    fn a_page_keeps_three_rules_and_its_look_is_free() {
         let d = CREATE_PAGE_DESCRIPTION;
-        assert!(d.contains("DESIGN EACH PAGE FOR ITS CONTENT") && d.contains("not every block is a card"), "{d}");
-        assert!(d.contains("var(--accent)") && d.contains("--tint") && d.contains("(so dark mode"));
-        assert!(d.contains("390 and 820 px") && d.contains("no white-space:nowrap"));
-        // review 20/11: a layout example is copied as the template (the trip's day grid became the menus' and the
-        // training plan's): the examples teach the kit's API only, the form comes from the content
-        assert!(!d.contains("<style>.day{") && d.contains("pick its form from the content") && d.contains("in one go"));
-        // second bench 20/11: totals typed by hand were wrong, starting expenses written on open were refused, the
-        // store's lines read without .value, HTML given to Bip.set shown as tags (since 1.2 a write on open is kept)
+        assert!(d.contains("THE LOOK IS YOURS") && d.contains("Three rules only"), "{d}");
+        assert!(d.contains("1. It reads in light AND in dark mode") && d.contains("prefers-color-scheme:dark"));
+        assert!(d.contains("2. It reads on a 390 px phone with nothing cut"));
+        assert!(d.contains("3. No network at all"));
+        assert!(d.contains("in light and in dark, and the result says") && d.contains("390 and 820 px"));
+        assert!(d.contains("a help to use or not") && d.contains("your CSS wins"));
+        // the 20/11 style locks are gone
+        for gone in ["no restyling", "Colours only from the kit", "one column by default", "no width over 300px", "no :root"] {
+            assert!(!d.contains(gone), "{gone}");
+        }
+        // review 20/11: a layout example is copied as the template: the examples teach the kit's API only
+        assert!(!d.contains("<style>.day{") && d.contains("not from a template") && d.contains("in one go"));
+        // second bench 20/11: totals typed by hand were wrong, the store's lines read without .value, HTML given to
+        // Bip.set shown as tags
         assert!(d.contains("never typed by you") && d.contains("in a JS constant") && d.contains("r.value.cents"));
         assert!(d.contains("HTML given to it shows as raw tags") && d.contains("no <head>"));
-        // (« Bip.esc » until 1.2: what people typed is drawn as text, textContent, Bip.rows, Bip.set)
-        for robust in ["Bip.bars(", "map_image", "Bip.store.add(", "textContent", "no network at all"] {
+        for robust in ["Bip.bars(", "map_image", "Bip.store.add(", "textContent", "page_data", "--accent: the agent's colour"] {
             assert!(d.contains(robust), "{robust}");
         }
-        // the A-page rules of 26/11 (internal/next/conversation-pages-bips.md): the top the thread shows, 3 columns,
-        // amounts never cut, the best one in green
-        assert!(d.contains("first 260 px") && d.contains("3 columns at most") && d.contains("never cut") && d.contains(".best"));
-        // what it costs in every request where it is in view: about what it was (7 783 characters before 20/11, 8 071
-        // before the A-page rules of 27/11)
-        assert!(d.len() < 8_400, "{}", d.len());
+        // the conversation's top (26/11), amounts never cut, the best one in green
+        assert!(d.contains("first 260 px") && d.contains("never cut") && d.contains(".best"));
+        // what it costs in every request where it is in view: no more than before (8 071 characters until 30/11)
+        assert!(d.len() < 8_100, "{}", d.len());
     }
 
     /// Alex, 2026-11-01: an English person's agents said « in your Carnet (Notebook) ». What an agent writing in
