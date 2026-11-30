@@ -308,7 +308,7 @@ fn off_by_default_and_a_client_needs_its_id() {
     let s = Settings::from_table(
         &json!({"enabled": true, "onedrive": {"client_id": " ms "}, "dropbox": {"client_id": ""}, "google_drive": {"client_id": " "}}),
     );
-    assert!(s.enabled);
+    assert_eq!(s.enabled, Some(true));
     // an empty id leaves the service out, Kerfy's included
     assert_eq!(s.clients.keys().collect::<Vec<_>>(), ["onedrive"]);
     assert_eq!(s.clients["onedrive"].client_id, "ms");
@@ -316,11 +316,12 @@ fn off_by_default_and_a_client_needs_its_id() {
     assert!(s.clients["onedrive"].client_secret.is_none());
 }
 
-/// Kerfy's public clients (20/11) without a line in bridge.toml, still off; bridge.toml's own fields win.
+/// Kerfy's public clients (20/11) without a line in bridge.toml, `enabled` not written (on only on a place of the
+/// offer, 30/11); bridge.toml's own fields win.
 #[test]
 fn kerfy_clients_by_default_still_off() {
     let s = Settings::default();
-    assert!(!s.enabled);
+    assert_eq!(s.enabled, None);
     // OneDrive too since Kerfy's Entra app (23/11, public: code + PKCE, Files.ReadWrite)
     assert_eq!(s.clients.keys().collect::<Vec<_>>(), ["google_drive", "onedrive", "dropbox"]);
     assert_eq!(s.clients["onedrive"].client_id, "7a6cdda3-8fba-493e-9bf6-dc2c3506365a");
@@ -349,7 +350,7 @@ fn kerfy_clients_by_default_still_off() {
         "google_drive": {"web_client_id": "own-web", "web_client_secret": "own-secret"},
         "dropbox": {"client_id": "own-key"},
     }));
-    assert!(s.enabled);
+    assert_eq!(s.enabled, Some(true));
     // Kerfy's iOS client with an install's own Web client (Android)
     assert_eq!(s.clients["google_drive"].client_id, KERFY_CLIENTS[0].1);
     assert_eq!(s.clients["google_drive"].web_client_id.as_deref(), Some("own-web"));
@@ -579,11 +580,11 @@ async fn off_means_no_routes_no_tools() {
     set_folders(&config, "onedrive", &[Chosen { id: "D".into(), agents: vec!["vie".into()], writers: None }])
         .await
         .unwrap();
-    config.drives.enabled = false;
+    config.drives.enabled = Some(false);
     assert!(!offered(&config, "vie"));
     assert_eq!(start(&config, "onedrive", &[], Pick::Folders, "").unwrap_err().status.as_u16(), 404);
     assert_eq!(finish(&config, "bipagents://oauth/callback?code=x&state=y").await.unwrap_err().status.as_u16(), 404);
-    config.drives.enabled = true;
+    config.drives.enabled = Some(true);
     // a denied or replayed sign-in
     assert_eq!(
         finish(&config, "bipagents://oauth/callback?error=access_denied").await.unwrap_err().status.as_u16(),
@@ -895,7 +896,7 @@ async fn disconnect_works_with_the_switch_off_and_a_new_sign_in_ends_the_old_dro
     let after = seen.lock().unwrap().iter().filter(|(_, p, _)| p == "/dbx/auth/token/revoke").count();
     assert_eq!(after, before + 1);
     // the switch turned off with keys kept: still disconnected and revoked
-    config.drives.enabled = false;
+    config.drives.enabled = Some(false);
     let gone = disconnect(&config, "dropbox").await.unwrap();
     assert_eq!(gone["revoked"], true);
     assert!(read_stored(&config).unwrap().drives.is_empty());
@@ -966,7 +967,7 @@ async fn the_switch_turned_off_ends_the_connections_kept() {
     let (_dir, mut config) = setup(&base);
     connect(&config, "dropbox", &[], "").await;
     connect(&config, "onedrive", &[], "").await;
-    config.drives.enabled = false;
+    config.drives.enabled = Some(false);
     assert_eq!(ended_when_off(&config).await, 2);
     assert!(read_stored(&config).unwrap().drives.is_empty());
     assert!(seen.lock().unwrap().iter().any(|(_, p, _)| p == "/dbx/auth/token/revoke"));
@@ -977,7 +978,7 @@ async fn the_switch_turned_off_ends_the_connections_kept() {
 }
 
 async fn connect_on(config: &mut Config) {
-    config.drives.enabled = true;
+    config.drives.enabled = Some(true);
     connect(config, "onedrive", &[], "").await;
 }
 
@@ -1227,5 +1228,30 @@ async fn review5_an_offer_place_never_renews_through_kerfy_s_exchange() {
     assert!(read_stored(&config).unwrap().drives_google_android.is_some());
     ask_place_web(&config, true).await;
     assert!(read_stored(&config).unwrap().drives_google_android.is_none());
+    TEST_OFFER.with(|o| *o.borrow_mut() = None);
+}
+
+/// Alex 30/11: on a place of the offer « Documents en ligne » is on without a line in bridge.toml (Kerfy's clients,
+/// no key kept by Kerfy); a value written in `[drives]` always wins; a self-hosted install stays off unless written.
+#[tokio::test]
+async fn on_by_default_on_a_place_of_the_offer_a_written_value_wins() {
+    let (_dir, mut config) = setup("http://127.0.0.1:9");
+    let on = |c: &Config| listing(c).unwrap()["enabled"] == json!(true);
+    let starts = |c: &Config| start(c, "onedrive", &[], Pick::Folders, "ios").is_ok();
+    let offer = || TEST_OFFER.with(|o| *o.borrow_mut() = Some(Some(("http://127.0.0.1:9".into(), "place-tok".into()))));
+    let home = || TEST_OFFER.with(|o| *o.borrow_mut() = Some(None));
+    // nothing written
+    config.drives = Settings::from_table(&json!({}));
+    offer();
+    assert!(on(&config) && starts(&config), "a place of the offer: on by default");
+    home();
+    assert!(!on(&config) && !starts(&config), "a self-hosted install: off unless written");
+    // written off wins on the offer, written on wins at home
+    config.drives = Settings::from_table(&json!({"enabled": false}));
+    offer();
+    assert!(!on(&config) && !starts(&config), "written off wins on the offer");
+    config.drives = Settings::from_table(&json!({"enabled": true}));
+    home();
+    assert!(on(&config) && starts(&config), "written on, self-hosted");
     TEST_OFFER.with(|o| *o.borrow_mut() = None);
 }

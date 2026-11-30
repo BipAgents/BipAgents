@@ -776,7 +776,7 @@ pub struct Config {
     /// `[connections]` (connections.rs): not in the serialized form either.
     #[serde(skip)]
     pub connections: crate::connections::Settings,
-    /// `[drives]` (drives.rs, off by default): not in the serialized form either.
+    /// `[drives]` (drives.rs, on by default on a place of the offer only): not in the serialized form either.
     #[serde(skip)]
     pub drives: crate::drives::Settings,
     /// `[obsidian]` (obsidian.rs, off by default): not in the serialized form either.

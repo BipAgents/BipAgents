@@ -26,7 +26,7 @@ fn off_by_default_and_on_by_its_own_switch() {
     assert!(on.google_calendar.enabled);
     assert_eq!(on.google_calendar.api_url.as_deref(), Some("http://127.0.0.1:9/cal"));
     // drives itself stays off: the calendar needs only its Google client
-    assert!(!on.drives.enabled);
+    assert_eq!(on.drives.enabled, None, "not switched on by this one");
     assert_eq!(start(&config_with(false), &[], "ios").unwrap_err().status.as_u16(), 404);
     assert!(!offered(&config_with(false), "vie"));
 }

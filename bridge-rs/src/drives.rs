@@ -35,8 +35,9 @@
 //! drive `expired` (the app shows « Reconnecter », the agents are told). A service asking to slow down (429, Google's
 //! 403 rate limits, a 503 with Retry-After) is waited for once when it asks for at most 5 s, else said in plain words.
 //!
-//! Off by default: `[drives] enabled = true` switches it on, with Kerfy's clients (below) or the owner's own (the apps
-//! they register: Google Cloud, Microsoft Entra, Dropbox), e.g.
+//! On by default on a place of the offer (Alex 30/11: Kerfy keeps no key, the consent text is the person's), off by
+//! default on any other install; `[drives] enabled = true / false` written in bridge.toml always wins ([`Settings::on`]).
+//! With Kerfy's clients (below) or the owner's own (the apps they register: Google Cloud, Microsoft Entra, Dropbox), e.g.
 //!
 //!     [drives]
 //!     enabled = true
@@ -166,7 +167,8 @@ pub const KERFY_CLIENTS: [(&str, &str, &str); 3] = [
 /// `[drives]` of bridge.toml.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
-    pub enabled: bool,
+    /// `enabled` as written in bridge.toml; None: not written (on a place of the offer, off elsewhere: [`Settings::on`]).
+    pub enabled: Option<bool>,
     /// service id → its client.
     pub clients: IndexMap<String, ClientSettings>,
 }
@@ -186,7 +188,7 @@ pub struct ClientSettings {
     pub revoke_url: Option<String>,
 }
 
-/// Off, with Kerfy's clients (as an empty `[drives]`).
+/// Not written (on on the offer, off elsewhere), with Kerfy's clients (as an empty `[drives]`).
 impl Default for Settings {
     fn default() -> Settings {
         Settings::from_table(&Value::Null)
@@ -199,7 +201,7 @@ impl Settings {
             t.get(k).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
         };
         let mut out = Settings {
-            enabled: table.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            enabled: table.get("enabled").and_then(Value::as_bool),
             clients: IndexMap::new(),
         };
         let empty = serde_json::Map::new();
@@ -235,6 +237,14 @@ impl Settings {
             );
         }
         out
+    }
+}
+
+impl Settings {
+    /// Whether « Documents en ligne » is on: the value written in bridge.toml, else on a place of the offer only (its
+    /// guichet token, read at each call: a place claimed after the bridge started has them at once).
+    pub fn on(&self) -> bool {
+        self.enabled.unwrap_or_else(|| offer_guichet().is_some())
     }
 }
 
@@ -551,7 +561,7 @@ const ASK_AGAIN: Duration = Duration::from_secs(600);
 pub async fn ask_place_web(config: &Config, force: bool) -> bool {
     let own = config.drives.clients.get(Provider::Google.id()).is_some_and(|c| c.web_client_id.is_some());
     // the Google calendar signs in with the same clients (google_calendar.rs): asked for it too
-    let wanted = config.drives.enabled || config.google_calendar.enabled;
+    let wanted = config.drives.on() || config.google_calendar.enabled;
     if !wanted || own || !config.drives.clients.contains_key(Provider::Google.id()) {
         return place_web(config).is_some();
     }
@@ -920,7 +930,7 @@ pub(crate) fn folders_of(stored: &connections::Stored, agent: &str) -> Vec<(Prov
 /// Whether `agent` gets the tools: on, and at least one folder of a drive given to it. Never the family's agent nor
 /// a project agent (shown to others: nobody's private files).
 pub fn offered(config: &Config, agent: &str) -> bool {
-    if !config.drives.enabled
+    if !config.drives.on()
         || crate::family_agent::is_family(config, agent)
         || crate::project_agent::is_project(config, agent)
     {
@@ -1001,7 +1011,7 @@ fn not_connected() -> HttpError {
 }
 
 fn ready(config: &Config, id: &str) -> ApiResult<(Provider, Endpoints)> {
-    if !config.drives.enabled {
+    if !config.drives.on() {
         return Err(off());
     }
     let provider = Provider::of(id).ok_or_else(|| coded(404, "unknown_service", "no such drive"))?;
@@ -1115,7 +1125,7 @@ pub async fn finish(config: &Config, url: &str) -> ApiResult<Value> {
 
 /// The same from the callback's parameters (Android's Google sign-in hands them over without an address).
 pub async fn finish_query(config: &Config, query: HashMap<String, String>) -> ApiResult<Value> {
-    if !config.drives.enabled {
+    if !config.drives.on() {
         return Err(off());
     }
     if query.contains_key("error") {
@@ -2391,7 +2401,7 @@ pub fn listing(config: &Config) -> anyhow::Result<Value> {
             v
         })
         .collect();
-    Ok(json!({"enabled": config.drives.enabled, "drives": drives}))
+    Ok(json!({"enabled": config.drives.on(), "drives": drives}))
 }
 
 /// `PUT /v1/drives/google_drive/android`: the person's choice for Google Drive on Android on an install without
@@ -2428,7 +2438,7 @@ fn https_or_local(url: &str) -> bool {
 }
 
 pub async fn set_android(config: &Config, body: &AndroidBody) -> ApiResult<Value> {
-    if !config.drives.enabled {
+    if !config.drives.on() {
         return Err(off());
     }
     if offer_guichet().is_some() {
@@ -2624,7 +2634,7 @@ pub async fn set_carnet(config: &Config, id: &str, on: bool) -> ApiResult<Value>
 /// agents, as Carnet items (sommaire.json `OnlineDocs`, kind `drive`, « Papiers » by default). None: no drive
 /// allowed. Nothing of them is kept or copied.
 pub async fn carnet_search(config: &Config, words: &str, lang: &str) -> Option<Value> {
-    if !config.drives.enabled {
+    if !config.drives.on() {
         return None;
     }
     let stored = read_stored(config).ok()?;
@@ -2729,7 +2739,7 @@ pub async fn browse(config: &Config, id: &str, folder: Option<&str>) -> ApiResul
 pub async fn disconnect(config: &Config, id: &str) -> ApiResult<Value> {
     let provider = Provider::of(id).ok_or_else(|| coded(404, "unknown_service", "no such drive"))?;
     if !read_stored(config)?.drives.contains_key(provider.id()) {
-        return Err(if config.drives.enabled { not_connected() } else { off() });
+        return Err(if config.drives.on() { not_connected() } else { off() });
     }
     let ep = endpoints(config, provider);
     // an ended Dropbox access token can't be revoked: renewed first (best effort)
@@ -2771,7 +2781,7 @@ pub(crate) async fn revoke(provider: Provider, url: Option<&str>, tokens: &Token
 /// disconnect them): at the bridge's start, every one is forgotten here and revoked where the service allows it.
 /// Returns how many ended.
 pub async fn ended_when_off(config: &Config) -> usize {
-    if config.drives.enabled {
+    if config.drives.on() {
         return 0;
     }
     let links = {
@@ -2829,7 +2839,7 @@ pub async fn forget_agent(config: &Config, agent: &str) {
 
 async fn listing_route(State(state): State<AppState>) -> ApiResult<Response> {
     let config = state.config();
-    if !config.drives.enabled {
+    if !config.drives.on() {
         return Err(off());
     }
     if place_web(&config).is_none() && offer_guichet().is_some() {
