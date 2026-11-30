@@ -207,11 +207,12 @@ pub fn command(runner: &Runner, dir: &Path, name: &str) -> Command {
             // the image's own policies refuse file:// pages (browser/policies.json): none in this throwaway one
             c.args(["-v", &format!("{dir_s}/empty:/etc/opt/chrome/policies/managed:ro,Z")]);
             c.args(["-v", &format!("{dir_s}/empty:/etc/chromium/policies/managed:ro,Z")]);
-            // the pages read only; the profile in the container's own /tmp, gone with it
+            // the pages read only; the profile in the container's own /tmp, gone with it (named as the check: whatever
+            // is left of it says whose it is)
             c.args(["-v", &format!("{dir_s}/c:{dir_s}/c:ro,Z"), "--entrypoint", "sh", image, "-c"]);
             c.arg("exec \"$(command -v google-chrome-stable || command -v chromium-browser || command -v chromium)\" \"$@\"");
             c.arg("sh");
-            c.args(chrome_args(Path::new("/tmp/profile"), &url, false));
+            c.args(chrome_args(&Path::new("/tmp").join(name), &url, false));
             c
         }
     }
@@ -265,10 +266,11 @@ impl Drop for Slot {
 
 /// The check's own folder: a new random name made by this call alone (never one that exists: another account on the
 /// same server could have made it in the shared temporary folder), readable by the bridge's account only (review
-/// 20/11). Its files are made new inside it, so nothing there is anyone else's.
+/// 20/11). Its files are made new inside it, so nothing there is anyone else's. The bridge's pid first: what a check
+/// left running (its profile, its container) says which bridge or test it is of (30/11), the random part stays.
 pub fn private_folder() -> std::io::Result<(PathBuf, String)> {
     use std::os::unix::fs::DirBuilderExt;
-    let name = format!("bip-page-check-{}", uuid::Uuid::new_v4().simple());
+    let name = format!("bip-page-check-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
     let dir = std::env::temp_dir().join(&name);
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     Ok((dir, name))
@@ -740,14 +742,66 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
     static REAL: Mutex<()> = Mutex::new(());
 
     /// One real-browser test at a time, after the last one's probe, with no pause left from it.
-    fn fresh() -> std::sync::MutexGuard<'static, ()> {
-        let one = REAL.lock().unwrap_or_else(|e| e.into_inner());
+    fn fresh() -> One {
+        let lock = REAL.lock().unwrap_or_else(|e| e.into_inner());
+        wait_probe();
+        FAILED.lock().unwrap().clear();
+        One { _sweep: Sweep, _lock: lock }
+    }
+
+    fn wait_probe() {
         let waited = Instant::now();
         while PROBING.load(std::sync::atomic::Ordering::SeqCst) && waited.elapsed() < Duration::from_secs(15) {
             std::thread::sleep(Duration::from_millis(50));
         }
-        FAILED.lock().unwrap().clear();
-        one
+    }
+
+    /// A real-browser test's turn; its leftovers swept as it ends (first: fields drop in order).
+    struct One {
+        _sweep: Sweep,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    /// The harness's own cleanup (30/11): what a real-browser test leaves running — its assertion failed, the check
+    /// broken — is stopped as the test ends, so a run never leaves browsers on the build server. Only this test
+    /// process's checks (their folder's name holds its pid), never another run's.
+    struct Sweep;
+    impl Drop for Sweep {
+        fn drop(&mut self) {
+            for line in left_processes() {
+                if let Some(pid) = line.split_whitespace().next().and_then(|p| p.parse::<libc::pid_t>().ok()) {
+                    // SAFETY: kill only sends a signal, to a process of this account running one of this process's checks.
+                    unsafe { libc::kill(pid, libc::SIGKILL) };
+                }
+            }
+            for name in left_containers() {
+                let _ = Command::new("podman").args(["rm", "-f", "-t", "0", &name]).status();
+            }
+        }
+    }
+
+    /// The processes of this account still running one of this test process's checks: their command line holds its
+    /// folder (`bip-page-check-<pid>-…`, the profile and the pages), whatever started them — a launcher, a container.
+    fn left_processes() -> Vec<String> {
+        let mark = format!("bip-page-check-{}-", std::process::id());
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let out = Command::new("ps").args(["-U", &uid.to_string(), "-o", "pid=,args="]).output().expect("ps");
+        String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains(&mark)).map(|l| l.trim().to_string()).collect()
+    }
+
+    /// What this process's checks left once they are over (the probe after a slow check included): none, within a few
+    /// seconds (a container stopping), else what is still there.
+    fn settled() -> Vec<String> {
+        wait_probe();
+        let waited = Instant::now();
+        loop {
+            let left = left_processes();
+            if left.is_empty() || waited.elapsed() > Duration::from_secs(5) {
+                return left;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn real_config() -> Option<Config> {
@@ -771,20 +825,25 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
 
     /// A page that never stops drawing (a model's `for(;;)` or `while(true)` by mistake): the check gives up at its
     /// deadline — create_page waits no longer than that, as the status says (« abandonné après 2,5 s ») — and leaves no
-    /// browser or container behind on the place.
+    /// browser or container behind on the place. 30/11: counted by process, whatever runs Chromium (the build server's
+    /// bip-chrome, the agents' image, a Chromium on the host): ~500 were left on the build server, 10 to 15 per check.
     #[test]
     fn review_a_page_that_never_stops_costs_the_deadline_and_leaves_nothing() {
         let Some(config) = real_config() else { return };
         let _one = fresh();
-        let (locked, _) = crate::pages::lock_with("<h1>Boucle</h1><script>for(;;){}</script>", "Boucle", Some("home"));
-        let started = Instant::now();
-        let found = check(&config, &locked);
-        let took = started.elapsed();
-        eprintln!("spin: {took:?} {found:?}");
-        assert!(found.is_none());
-        assert!(took < DEADLINE + Duration::from_millis(1500), "create_page waited {took:?}");
-        std::thread::sleep(Duration::from_secs(2));
-        assert_eq!(left_containers(), Vec::<String>::new(), "containers left behind");
+        for script in ["for(;;){}", "while(true){}", "setTimeout(function(){while(true){}},0)"] {
+            let html = format!("<h1>Boucle</h1><script>{script}</script>");
+            let (locked, _) = crate::pages::lock_with(&html, "Boucle", Some("home"));
+            let started = Instant::now();
+            let found = check(&config, &locked);
+            let took = started.elapsed();
+            eprintln!("spin {script}: {took:?} {found:?}");
+            // (the loop after the first drawing may let the measure come first: only what is left counts there)
+            assert!(found.is_none() || script.starts_with("setTimeout"), "{found:?}");
+            assert!(took < DEADLINE + Duration::from_millis(1500), "create_page waited {took:?}");
+            assert_eq!(settled(), Vec::<String>::new(), "{script}: processes left behind");
+            assert_eq!(left_containers(), Vec::<String>::new(), "{script}: containers left behind");
+        }
     }
 
     /// A Chromium on the host (a Mac mini, a Linux desktop: chosen before the agents' browser container) runs the
