@@ -130,7 +130,7 @@ fn perso_r3_the_persons_isoler_on_an_outside_model_is_undone_by_a_return_to_the_
     let dir = tempfile::tempdir().unwrap();
     let mut config = own_model_place(dir.path(), &["vie"]);
     config.agents.insert("gpt".into(), AgentConfig { name: "gpt".into(), ..Default::default() });
-    set_model(&config, "gpt", "openai-codex", "gpt-6.1");
+    set_model(&config, "gpt", "openai", "gpt-6.1");
     let gpt = config.agent(Some("gpt")).unwrap().clone();
     bipbridge::agent_shared_memory::guard_full(&config, &gpt);
     assert!(bipbridge::agent_shared_memory::isolated_now(&config, &gpt), "isolated by default on OpenAI");
@@ -160,7 +160,7 @@ fn perso_r4_another_outside_provider_keeps_the_exchanges_open_until_the_guard() 
     let dir = tempfile::tempdir().unwrap();
     let mut config = own_model_place(dir.path(), &["vie"]);
     config.agents.insert("gpt".into(), AgentConfig { name: "gpt".into(), ..Default::default() });
-    set_model(&config, "gpt", "openai-codex", "gpt-6.1");
+    set_model(&config, "gpt", "openai", "gpt-6.1");
     let gpt = config.agent(Some("gpt")).unwrap().clone();
     bipbridge::agent_shared_memory::guard_full(&config, &gpt);
     bipbridge::agent_shared_memory::apply_isolation(&config, &gpt, false, 1.0).unwrap();

@@ -68,7 +68,7 @@ fn perso_d2_by_hand_agent_on_outside_model_gets_outlook_with_no_question() {
     config.hermes.home = dir.path().join("hub").to_string_lossy().into_owned();
     let home = dir.path().join("own-hermes");
     std::fs::create_dir_all(home.join("profiles/perso")).unwrap();
-    std::fs::write(home.join("profiles/perso/config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
+    std::fs::write(home.join("profiles/perso/config.yaml"), "model:\n  provider: openai\n  default: gpt-6.1\n").unwrap();
     config.agents.insert(
         "perso".into(),
         AgentConfig { name: "perso".into(), host_home: Some(home.to_string_lossy().into_owned()), ..Default::default() },
@@ -188,7 +188,7 @@ fn perso_isoler_a_normal_agent_closes_its_private_tools_and_gives_them_back() {
     assert!(!bipbridge::agent_shared_memory::outlook_allowed(&config, &vie), "no Outlook");
     assert_eq!(bipbridge::tool_access::never_why(&config, &vie), Some("isolated"), "no tool « pour tous »");
     assert_eq!(bipbridge::triggers_mail::offer(&config, "acc1", &a_mail(1)), 0, "isolated: its routine gets no mail");
-    assert_eq!(bipbridge::agent_shared_memory::view(&config, &vie), Some(json!({"on": true, "outside": null})));
+    assert_eq!(bipbridge::agent_shared_memory::view(&config, &vie), Some(json!({"on": true, "outside": null, "locked": false})));
     // taken out (no question: its model is the person's own)
     bipbridge::agent_shared_memory::apply_isolation(&config, &vie, false, 2.0).unwrap();
     assert!(!bipbridge::agent_shared_memory::isolated_now(&config, &vie));

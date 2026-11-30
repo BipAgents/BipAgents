@@ -386,7 +386,13 @@ pub const MAY_TRAIN: &str = "may_train";
 /// SSH counts at once). Its `PUT /v1/agent-rules/isolated {on: false}` is refused (409 [`MAY_TRAIN`]); taken out
 /// before, the guard isolates it again (at the start, every 15 s, at each model change).
 pub fn locked(config: &Config, agent: &AgentConfig) -> bool {
-    can_isolate(config, &agent.name) && crate::outside_model::trainer(config, agent).is_some()
+    // a provider named (DeepSeek, OpenRouter, Gemini, Mistral's own API, ChatGPT…), not a model it cannot tell nor a
+    // server of the person's on the Internet (`custom:<host>`): those leave isolation on the person's yes, and Google's
+    // data still never goes to them (limited_use.rs)
+    can_isolate(config, &agent.name)
+        && crate::outside_model::trainer(config, agent).is_some_and(|(provider, _)| {
+            provider != crate::outside_model::UNKNOWN && !provider.starts_with("custom:")
+        })
 }
 
 /// What a refusal says when [`isolated_now`] keeps a private tool from `agent`.
@@ -1762,9 +1768,9 @@ mod tests {
         // 1.2: « Isoler » shows it (rules.rs: the guard isolated it, out of the shared memory with it)
         assert_eq!(
             view(&config, &gpt),
-            Some(json!({"on": true, "outside": {"provider": "openai", "label": "OpenAI", "since": 1.0}}))
+            Some(json!({"on": true, "outside": {"provider": "openai", "label": "OpenAI", "since": 1.0}, "locked": false}))
         );
-        assert_eq!(view(&config, &budget), Some(json!({"on": false, "outside": null})));
+        assert_eq!(view(&config, &budget), Some(json!({"on": false, "outside": null, "locked": false})));
         // once: the person takes it out of isolation knowingly (1.2); the next start leaves them on
         take_out(&config, &gpt, true, 2.0).unwrap();
         assert_eq!(guard_at(&config, &gpt, 2.0), Changed::default());
@@ -2270,7 +2276,7 @@ mod tests {
         // Isolated by default on an outside model; not on a local/EU model
         assert_eq!(view(&config, &gpt).unwrap()["on"], json!(true));
         assert_eq!(view(&config, &gpt).unwrap()["outside"]["provider"], json!("openai"));
-        assert_eq!(view(&config, &budget), Some(json!({"on": false, "outside": null})));
+        assert_eq!(view(&config, &budget), Some(json!({"on": false, "outside": null, "locked": false})));
         assert!(!out_of_isolation(&config, &gpt));
         assert!(!enabled(&config, "gpt") && !crate::notebook::enabled(&config, "gpt"));
         assert!(!crate::health::enabled(&config, "gpt") && crate::rules::isolated(&config, "gpt"));

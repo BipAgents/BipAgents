@@ -352,7 +352,7 @@ async fn the_contacts_read_never_written() {
     assert!(failed && said.contains("read only"), "{said}");
 }
 
-/// Choice B (Alex 24/11): Coach moved to ChatGPT (openai-codex) has no Outlook at once: its contacts' read is the
+/// Choice B (Alex 24/11): Coach moved to ChatGPT (openai) has no Outlook at once: its contacts' read is the
 /// phone's again, the Outlook screen lists it under `outside` (not among the agents that use it). The person chooses it
 /// again (« Rallumer Outlook ? » answered): Outlook is back for it, on OpenAI only.
 #[tokio::test]
@@ -375,7 +375,7 @@ async fn choice_b_an_agent_on_openai_codex_has_no_outlook_until_the_person_turns
     // its model goes outside (by SSH: no route, no guard yet)
     let profile = dir.path().join(".hermes/profiles/coach");
     std::fs::create_dir_all(&profile).unwrap();
-    std::fs::write(profile.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
+    std::fs::write(profile.join("config.yaml"), "model:\n  provider: openai\n  default: gpt-6.1\n").unwrap();
     let (_, found) = tool(&app, "contacts_search", json!({"query": "léa"}), "h1").await;
     assert!(!found.contains("Léa Martin") && !found.contains("read now from Outlook"), "Outlook still read: {found}");
     let shown = app.get("/v1/outlook", &h).await.json();
@@ -426,7 +426,7 @@ async fn review_c5_two_accounts_an_agent_on_an_outside_model_and_rallumer_outloo
     let h = [(k, v.as_str())];
     let profile = dir.path().join(".hermes/profiles/coach");
     std::fs::create_dir_all(&profile).unwrap();
-    std::fs::write(profile.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
+    std::fs::write(profile.join("config.yaml"), "model:\n  provider: openai\n  default: gpt-6.1\n").unwrap();
     // both accounts connected without Coach
     assert_eq!(connect_with(&app, &h, "good", json!({"agents": []})).await.0, 200);
     let (status, shown) = connect_with(&app, &h, "second", json!({"agents": []})).await;
