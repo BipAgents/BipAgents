@@ -2374,4 +2374,39 @@ mod tests {
             "rollback wiped non-default Health category `body` from kept day file: {after_rollback}"
         );
     }
+
+    #[tokio::test]
+    async fn red_review3_f1_guard_before_and_follow_must_not_be_undone_before_config_write() {
+        let (_dir, mut config) = place();
+        config.cloud = false;
+        set_model(&config, "budget", SPARK);
+        set_model(&config, "gpt", SPARK);
+        let gpt = config.agent(Some("gpt")).unwrap().clone();
+        // Normal agent with Carnet ON, Health ON, limited calendar, for-all contacts, and NOT isolated.
+        crate::notebook::set_enabled(&config, "gpt", true).unwrap();
+        crate::health::set_enabled(&config, "gpt", true).unwrap();
+        crate::calendar::set_agents_locked(&config, &["budget".into(), "gpt".into()]).unwrap();
+        crate::contacts::set_agents_locked(&config, &["budget".into(), "gpt".into()]).unwrap();
+        crate::tool_access::change(&config, |s| {
+            s.migrated = true;
+            s.limited.insert("calendar".into());
+            s.seen.insert("calendar".into());
+            s.seen.insert("contacts".into());
+        })
+        .unwrap();
+
+        // Call `guard_before_and_follow` while config.yaml STILL holds local SPARK (before model write).
+        // `follow()` calling `agent_tools::register` -> `guard_full` must NOT undo `guard_before`!
+        let _pending = guard_before_and_follow(std::sync::Arc::new(config.clone()), &gpt, "anthropic", "Anthropic").await;
+
+        let nb_on = crate::notebook::enabled(&config, "gpt");
+        let health_on = crate::health::enabled(&config, "gpt");
+        let isolated = crate::rules::isolated(&config, "gpt");
+        let cal_on = crate::calendar::enabled(&config, "gpt");
+        let con_on = crate::contacts::enabled(&config, "gpt");
+        assert!(
+            !nb_on && !health_on && isolated && !cal_on && !con_on,
+            "guard_before_and_follow was undone or failed to sync before config.yaml write: notebook={nb_on}, health={health_on}, isolated={isolated}, calendar={cal_on}, contacts={con_on}"
+        );
+    }
 }

@@ -2196,3 +2196,647 @@ async fn r1_shared_plus_receiver_then_unlink_and_unshare_reisolates() {
     assert!(!bipbridge::agent_shared_memory::private_tools_on(&config, &gpt));
     assert!(bipbridge::agent_shared_memory::out_of_rooms(&config, "gpt"));
 }
+
+#[tokio::test]
+async fn red_review3_f1_put_model_local_to_outside_must_sync_limited_and_all_tools() {
+    let (hub, _) = fake_gateway().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = false;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = hub.clone();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    let link_secret = dir.path().join("link-secret");
+    std::fs::write(&link_secret, "sec_test_f1").unwrap();
+    config.link = bipbridge::link_wallet::Settings::from_table(&json!({
+        "enabled": true,
+        "client_id": "lnkcli_test",
+        "client_secret_file": link_secret.to_string_lossy(),
+        "publishable_key": "pk_test_123",
+    }));
+    for (name, model) in [
+        ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
+        ("gpt", "model:\n  provider: custom\n  default: qwen3\n  base_url: http://127.0.0.1:11434/v1\n"),
+        ("norm", "model:\n  provider: custom\n  default: qwen3\n  base_url: http://127.0.0.1:11434/v1\n"),
+    ] {
+        let mut a = config.agents["wellness"].clone();
+        a.name = name.into();
+        a.display_name = name.into();
+        a.hermes_url = format!("{hub}/p/{name}");
+        config.agents.insert(name.into(), a);
+        let folder = profiles(dir.path()).join(name);
+        std::fs::create_dir_all(folder.join("memories")).unwrap();
+        hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
+        std::fs::write(folder.join("config.yaml"), model).unwrap();
+    }
+    let data = PathBuf::from(config.data_dir());
+    std::fs::create_dir_all(&data).unwrap();
+    let link_store = bipbridge::connections::Store::new(&data.join("link"));
+    let mut link_stored = bipbridge::connections::Stored::default();
+    link_stored.connections.insert(
+        "link".into(),
+        bipbridge::connections::Connection {
+            service: "link".into(),
+            state: "connected".into(),
+            agents: vec!["wellness".into(), "gpt".into(), "norm".into()],
+            ..Default::default()
+        },
+    );
+    link_store.write(&link_stored).unwrap();
+
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+
+    // `gpt` is already isolated with Carnet OFF; `norm` is a normal agent with Carnet ON & Health ON.
+    bipbridge::notebook::set_enabled(&config, "gpt", false).unwrap();
+    bipbridge::notebook::set_enabled(&config, "norm", true).unwrap();
+    bipbridge::health::set_enabled(&config, "norm", true).unwrap();
+    assert_eq!(
+        app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": true})).await.status,
+        200
+    );
+    assert_eq!(
+        app.send_json(
+            "PUT",
+            "/v1/tools/calendar/access",
+            &h,
+            &json!({"for": "limited", "agents": ["wellness", "gpt", "norm"]}),
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        app.send_json("PUT", "/v1/contacts/agents", &h, &json!({"agents": ["wellness", "gpt", "norm"]})).await.status,
+        200
+    );
+    assert_eq!(app.send_json("PUT", "/v1/tools/contacts/access", &h, &json!({"for": "all"})).await.status, 200);
+    assert!(bipbridge::calendar::enabled(&config, "gpt") && bipbridge::contacts::enabled(&config, "gpt"));
+    assert!(bipbridge::calendar::enabled(&config, "norm") && bipbridge::contacts::enabled(&config, "norm"));
+    assert!(bipbridge::link_wallet::offered(&config, &config.agents["gpt"]));
+    assert!(bipbridge::link_wallet::offered(&config, &config.agents["norm"]));
+
+    // Switch BOTH `gpt` (isolated, notebook off) and `norm` (normal, notebook+health on) local -> Ollama Cloud.
+    for target in ["gpt", "norm"] {
+        let switched = app
+            .send_json("PUT", &format!("/v1/agents/{target}/model"), &h, &json!({"name": "gpt-oss:120b-cloud"}))
+            .await;
+        assert_eq!(switched.status, 200, "{target}: {}", switched.text());
+        let agent = config.agents[target].clone();
+        assert!(
+            bipbridge::agent_shared_memory::private_tool_outside_blocked(&config, &agent).is_some(),
+            "{target} must now be blocked as outside (ollama-cloud)"
+        );
+        let cal_on = bipbridge::calendar::enabled(&config, target);
+        let con_on = bipbridge::contacts::enabled(&config, target);
+        let link_on = bipbridge::link_wallet::offered(&config, &agent);
+        let nb_on = bipbridge::notebook::enabled(&config, target);
+        let health_on = bipbridge::health::enabled(&config, target);
+        assert!(
+            !cal_on && !con_on && !link_on && !nb_on && !health_on,
+            "PUT /v1/agents/{target}/model (local -> outside) left private tools open immediately: calendar={cal_on}, contacts={con_on}, link={link_on}, notebook={nb_on}, health={health_on}"
+        );
+    }
+    assert!(bipbridge::rules::isolated(&config, "norm"), "norm must be isolated after switching to outside model");
+}
+
+#[tokio::test]
+async fn red_review3_f1_put_model_choice_local_to_outside_must_sync_tools_and_link() {
+    let (hub, _) = fake_gateway().await;
+    let fake_llm = common::spawn_fake(Router::new().fallback(any(|| async {
+        (axum::http::StatusCode::OK, axum::Json(json!({"choices": [{"message": {"content": "ok"}}]})))
+    })))
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = false;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = hub.clone();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    let link_secret = dir.path().join("link-secret");
+    std::fs::write(&link_secret, "sec_test_f1_mc").unwrap();
+    config.link = bipbridge::link_wallet::Settings::from_table(&json!({
+        "enabled": true,
+        "client_id": "lnkcli_test",
+        "client_secret_file": link_secret.to_string_lossy(),
+        "publishable_key": "pk_test_123",
+    }));
+    // Hub's default model is Anthropic (outside), so `provider: "default"` (`back_to_default`) moves an agent
+    // with a local custom override back to an outside model without any network call.
+    std::fs::create_dir_all(dir.path().join(".hermes")).unwrap();
+    std::fs::write(
+        dir.path().join(".hermes/config.yaml"),
+        "model:\n  provider: anthropic\n  default: claude-sonnet-4-6\n",
+    )
+    .unwrap();
+    for (name, model) in [
+        ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
+        ("gpt", "model:\n  provider: custom\n  default: qwen3\n  base_url: http://127.0.0.1:11434/v1\n"),
+        ("norm", "model:\n  provider: custom\n  default: qwen3\n  base_url: http://127.0.0.1:11434/v1\n"),
+        ("def_iso", "model:\n  provider: custom\n  default: qwen3\n  base_url: http://127.0.0.1:11434/v1\n"),
+    ] {
+        let mut a = config.agents["wellness"].clone();
+        a.name = name.into();
+        a.display_name = name.into();
+        a.hermes_url = format!("{hub}/p/{name}");
+        config.agents.insert(name.into(), a);
+        let folder = profiles(dir.path()).join(name);
+        std::fs::create_dir_all(folder.join("memories")).unwrap();
+        hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
+        std::fs::write(folder.join("config.yaml"), model).unwrap();
+    }
+    let data = PathBuf::from(config.data_dir());
+    std::fs::create_dir_all(&data).unwrap();
+    let link_store = bipbridge::connections::Store::new(&data.join("link"));
+    let mut link_stored = bipbridge::connections::Stored::default();
+    link_stored.connections.insert(
+        "link".into(),
+        bipbridge::connections::Connection {
+            service: "link".into(),
+            state: "connected".into(),
+            agents: vec!["wellness".into(), "gpt".into(), "norm".into(), "def_iso".into()],
+            ..Default::default()
+        },
+    );
+    link_store.write(&link_stored).unwrap();
+
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+
+    bipbridge::notebook::set_enabled(&config, "gpt", false).unwrap();
+    bipbridge::notebook::set_enabled(&config, "def_iso", false).unwrap();
+    bipbridge::notebook::set_enabled(&config, "norm", true).unwrap();
+    for iso in ["gpt", "def_iso"] {
+        assert_eq!(
+            app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": iso, "on": true})).await.status,
+            200
+        );
+    }
+    assert_eq!(
+        app.send_json(
+            "PUT",
+            "/v1/tools/calendar/access",
+            &h,
+            &json!({"for": "limited", "agents": ["wellness", "gpt", "norm", "def_iso"]}),
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        app.send_json(
+            "PUT",
+            "/v1/contacts/agents",
+            &h,
+            &json!({"agents": ["wellness", "gpt", "norm", "def_iso"]}),
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(app.send_json("PUT", "/v1/tools/contacts/access", &h, &json!({"for": "all"})).await.status, 200);
+
+    // 1. `use_model` path: local -> Ollama Cloud (`:cloud` tag on custom local endpoint)
+    let custom_url = format!("{fake_llm}/v1");
+    for target in ["gpt", "norm"] {
+        let r = app
+            .send_json(
+                "PUT",
+                &format!("/v1/agents/{target}/model-choice"),
+                &h,
+                &json!({"provider": "custom", "base_url": custom_url, "model": "gpt-oss:120b-cloud"}),
+            )
+            .await;
+        assert_eq!(r.status, 200, "model-choice use_model {target}: {}", r.text());
+        let agent = config.agents[target].clone();
+        let cal_on = bipbridge::calendar::enabled(&config, target);
+        let con_on = bipbridge::contacts::enabled(&config, target);
+        let link_on = bipbridge::link_wallet::offered(&config, &agent);
+        assert!(
+            !cal_on && !con_on && !link_on,
+            "PUT /v1/agents/{target}/model-choice (use_model local -> outside) left tools open: calendar={cal_on}, contacts={con_on}, link={link_on}"
+        );
+    }
+
+    // 2. `back_to_default` path: local -> hub's outside Anthropic model on already-isolated agent `def_iso`
+    let r_def = app
+        .send_json("PUT", "/v1/agents/def_iso/model-choice", &h, &json!({"provider": "default"}))
+        .await;
+    assert_eq!(r_def.status, 200, "model-choice default: {}", r_def.text());
+    let def_agent = config.agents["def_iso"].clone();
+    let cal_on = bipbridge::calendar::enabled(&config, "def_iso");
+    let con_on = bipbridge::contacts::enabled(&config, "def_iso");
+    let link_on = bipbridge::link_wallet::offered(&config, &def_agent);
+    assert!(
+        !cal_on && !con_on && !link_on,
+        "PUT /v1/agents/def_iso/model-choice (back_to_default -> outside) left tools open: calendar={cal_on}, contacts={con_on}, link={link_on}"
+    );
+}
+
+#[tokio::test]
+async fn red_review3_f2_connections_and_link_wallet_block_faces_others_and_revoke_link_when_off() {
+    let (hub, _) = fake_gateway().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = false;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = hub.clone();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    config.hermes.isolated = true;
+    config.hermes.python = vec!["/usr/bin/python3".into()];
+    let link_secret = dir.path().join("link-secret");
+    std::fs::write(&link_secret, "sec_test_123").unwrap();
+    config.link = bipbridge::link_wallet::Settings::from_table(&json!({
+        "enabled": true,
+        "client_id": "lnkcli_test",
+        "client_secret_file": link_secret.to_string_lossy(),
+        "publishable_key": "pk_test_123",
+    }));
+
+    for (name, model) in [
+        ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
+        ("famille", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
+        ("projet", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
+        ("cuisine", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
+        ("recv", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
+    ] {
+        let folder = profiles(dir.path()).join(name);
+        std::fs::create_dir_all(folder.join("memories")).unwrap();
+        hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
+        std::fs::write(folder.join("config.yaml"), model).unwrap();
+        let mut a = config.agents["wellness"].clone();
+        a.name = name.into();
+        a.display_name = name.into();
+        a.hermes_url = format!("{hub}/p/{name}");
+        a.isolated = true;
+        a.python = vec!["/usr/bin/python3".into()];
+        a.hermes_home = Some(folder.to_string_lossy().into_owned());
+        config.agents.insert(name.into(), a);
+    }
+
+    let data = PathBuf::from(config.data_dir());
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("family-agent.json"), r#"{"agent": "famille"}"#).unwrap();
+    std::fs::write(
+        data.join("project-agents.json"),
+        r#"{"projects": {"projet": {"name": "Lisbonne", "ends": 1.0e10, "archived": null}}}"#,
+    )
+    .unwrap();
+    std::fs::write(data.join("households.json"), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
+    std::fs::write(data.join("agent-shares.json"), r#"{"shared": {"cuisine": ["lea"]}}"#).unwrap();
+    bipbridge::rules::change(&config, |r| {
+        let hh = r.households.entry("lea".into()).or_default();
+        hh.incoming = bipbridge::rules::Rule::only(["recv"]);
+        hh.theirs = Some(bipbridge::rules::Theirs {
+            incoming: bipbridge::rules::Rule::only(["recv"]),
+            ..Default::default()
+        });
+    })
+    .unwrap();
+
+    // Pre-populate Notion, Finary, and Link connections (with a legacy restricted agent so removal is also verified).
+    let mut stored = bipbridge::connections::Stored::default();
+    for svc in ["notion", "finary"] {
+        stored.connections.insert(
+            svc.into(),
+            bipbridge::connections::Connection {
+                service: svc.into(),
+                state: "connected".into(),
+                agents: vec!["wellness".into(), "cuisine".into()],
+                ..Default::default()
+            },
+        );
+    }
+    bipbridge::connections::store_of(&config).write(&stored).unwrap();
+
+    let link_store = bipbridge::connections::Store::new(&data.join("link"));
+    let mut link_stored = bipbridge::connections::Stored::default();
+    link_stored.connections.insert(
+        "link".into(),
+        bipbridge::connections::Connection {
+            service: "link".into(),
+            state: "connected".into(),
+            agents: vec!["wellness".into(), "cuisine".into()],
+            ..Default::default()
+        },
+    );
+    link_store.write(&link_stored).unwrap();
+
+    // Mint an MCP token for `gpt` to test `pay_with_link` refusal at runtime via POST /v1/agent-tools/link.
+    let gpt_token = "agent-token-for-gpt-link-0123456789";
+    let mut tokens = indexmap::IndexMap::new();
+    tokens.insert("gpt".to_string(), bipbridge::agent_tools::digest(gpt_token));
+    bipbridge::agent_tools::save_tokens(&config, &tokens).unwrap();
+
+    let gpt = config.agents["gpt"].clone();
+    let cuisine = config.agents["cuisine"].clone();
+    bipbridge::agent_shared_memory::guard_full_at(&config, &gpt, 1.0);
+
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+
+    // (a) Notion and Finary must refuse family, project, shared, and household_receiver on BOTH /start and /agents,
+    //     while still allowing removing restricted agents (`["wellness"]` and `[]`).
+    for svc in ["notion", "finary"] {
+        for bad in ["famille", "projet", "cuisine", "recv"] {
+            let r_start = app
+                .send_json("POST", &format!("/v1/connections/{svc}/start"), &h, &json!({"agents": [bad]}))
+                .await;
+            let r_agents = app
+                .send_json("PUT", &format!("/v1/connections/{svc}/agents"), &h, &json!({"agents": [bad]}))
+                .await;
+            assert!(
+                r_start.status == 400 && r_agents.status == 400,
+                "{svc} must refuse faces_others agent `{bad}` with 400: start={} ({}), agents={} ({})",
+                r_start.status,
+                r_start.text(),
+                r_agents.status,
+                r_agents.text()
+            );
+        }
+        assert_eq!(
+            app.send_json("PUT", &format!("/v1/connections/{svc}/agents"), &h, &json!({"agents": ["wellness"]}))
+                .await
+                .status,
+            200,
+            "{svc} must still allow removing restricted agent"
+        );
+    }
+
+    // (b) Link Agent Wallet must refuse family, project, shared, household_receiver, unknown, and outside_blocked on
+    //     BOTH /start and /agents, and offered() must be false for faces_others even if pre-populated on disk.
+    assert!(
+        !bipbridge::link_wallet::offered(&config, &cuisine),
+        "link_wallet::offered must be false for faces_others agent `cuisine` even if pre-populated in store"
+    );
+    for bad in ["famille", "projet", "cuisine", "recv"] {
+        let r_start = app.send_json("POST", "/v1/connections/link/start", &h, &json!({"agents": [bad]})).await;
+        let r_agents = app.send_json("PUT", "/v1/connections/link/agents", &h, &json!({"agents": [bad]})).await;
+        assert!(
+            r_start.status == 400 && r_agents.status == 400,
+            "link must refuse faces_others agent `{bad}` with 400: start={} ({}), agents={} ({})",
+            r_start.status,
+            r_start.text(),
+            r_agents.status,
+            r_agents.text()
+        );
+    }
+    assert_eq!(
+        app.send_json("PUT", "/v1/connections/link/agents", &h, &json!({"agents": ["nobody"]})).await.status,
+        404,
+        "link/agents must reject unknown agent"
+    );
+    assert_eq!(
+        app.send_json("PUT", "/v1/connections/link/agents", &h, &json!({"agents": ["gpt"]})).await.status,
+        409,
+        "link/agents must reject outside-restricted agent"
+    );
+    assert_eq!(
+        app.send_json("PUT", "/v1/connections/link/agents", &h, &json!({"agents": ["wellness"]})).await.status,
+        200,
+        "link/agents must still allow removing restricted agent"
+    );
+
+    // (c) Link granted while private_tools=ON must be revoked immediately when private_tools switches OFF:
+    //     offered()==false, GET /v1/link hides gpt, config.yaml drops bipagents_link, and MCP pay_with_link refuses.
+    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": true})).await.status, 200);
+    assert_eq!(
+        app.send_json("PUT", "/v1/connections/link/agents", &h, &json!({"agents": ["wellness", "gpt"]})).await.status,
+        200
+    );
+    assert!(bipbridge::link_wallet::offered(&config, &gpt));
+    assert_eq!(app.send_json("PUT", "/v1/agents/gpt/private-tools", &h, &json!({"on": false})).await.status, 200);
+    let link_still_offered = bipbridge::link_wallet::offered(&config, &gpt);
+    let link_status = app.get("/v1/link", &h).await.json();
+    let listed_agents: Vec<String> = link_status["connection"]["agents"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let gpt_cfg = std::fs::read_to_string(profiles(dir.path()).join("gpt/config.yaml")).unwrap_or_default();
+    let bearer = format!("Bearer {gpt_token}");
+    let pay_resp = app
+        .send_json(
+            "POST",
+            bipbridge::link_wallet::PATH,
+            &[("authorization", bearer.as_str()), ("accept", "application/json")],
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": bipbridge::link_wallet::PAY,
+                    "arguments": {
+                        "amount": "19.90",
+                        "currency": "USD",
+                        "merchant_name": "Shop",
+                        "merchant_url": "https://shop.example/pay",
+                        "items": "Book"
+                    }
+                }
+            }),
+        )
+        .await
+        .json();
+    let pay_text = pay_resp["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        !link_still_offered
+            && !listed_agents.contains(&"gpt".to_string())
+            && !gpt_cfg.contains(bipbridge::link_wallet::SERVER_NAME)
+            && pay_text.contains("Link isn't connected for you"),
+        "Link stayed active after private_tools OFF: offered={link_still_offered}, status_agents={listed_agents:?}, has_mcp_entry={}, pay_text={pay_text:?}",
+        gpt_cfg.contains(bipbridge::link_wallet::SERVER_NAME)
+    );
+}
+
+#[tokio::test]
+async fn red_review3_f3_tool_asks_and_phone_allow_block_faces_others_private_tools() {
+    let (hub, _) = fake_gateway().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = common::config(dir.path(), &Urls::default());
+    config.cloud = false;
+    config.hermes.bin = "/opt/hermes".into();
+    config.hermes.hub_url = hub.clone();
+    config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
+    config.tool_asks.ask_in_conversation = true;
+    let link_secret = dir.path().join("link-secret");
+    std::fs::write(&link_secret, "sec_test_f3").unwrap();
+    config.link = bipbridge::link_wallet::Settings::from_table(&json!({
+        "enabled": true,
+        "client_id": "lnkcli_test",
+        "client_secret_file": link_secret.to_string_lossy(),
+        "publishable_key": "pk_test_123",
+    }));
+
+    for (name, model) in [
+        ("wellness", "model:\n  provider: lmstudio\n"),
+        ("cuisine", "model:\n  provider: lmstudio\n"),
+        ("recv", "model:\n  provider: lmstudio\n"),
+        ("famille", "model:\n  provider: lmstudio\n"),
+        ("projet", "model:\n  provider: lmstudio\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
+    ] {
+        let mut a = config.agents["wellness"].clone();
+        a.name = name.into();
+        a.display_name = name.into();
+        a.hermes_url = format!("{hub}/p/{name}");
+        config.agents.insert(name.into(), a);
+        let folder = profiles(dir.path()).join(name);
+        std::fs::create_dir_all(folder.join("memories")).unwrap();
+        hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
+        std::fs::write(folder.join("config.yaml"), model).unwrap();
+    }
+    let data = PathBuf::from(config.data_dir());
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("family-agent.json"), r#"{"agent": "famille"}"#).unwrap();
+    std::fs::write(
+        data.join("project-agents.json"),
+        r#"{"projects": {"projet": {"name": "Lisbonne", "ends": 1.0e10, "archived": null}}}"#,
+    )
+    .unwrap();
+    std::fs::write(data.join("households.json"), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
+    std::fs::write(data.join("agent-shares.json"), r#"{"shared": {"cuisine": ["lea"]}}"#).unwrap();
+    bipbridge::rules::change(&config, |r| {
+        let hh = r.households.entry("lea".into()).or_default();
+        hh.incoming = bipbridge::rules::Rule::only(["recv"]);
+        hh.theirs = Some(bipbridge::rules::Theirs {
+            incoming: bipbridge::rules::Rule::only(["recv"]),
+            ..Default::default()
+        });
+    })
+    .unwrap();
+    // Turn off notebook for cuisine/recv so notebook would be askable if not blocked.
+    bipbridge::notebook::set_enabled(&config, "cuisine", false).unwrap();
+    bipbridge::notebook::set_enabled(&config, "recv", false).unwrap();
+    bipbridge::agent_shared_memory::guard_full_at(&config, &config.agents["gpt"], 1.0);
+
+    let wellness = config.agents["wellness"].clone();
+    let cuisine = config.agents["cuisine"].clone();
+    let recv = config.agents["recv"].clone();
+    let gpt = config.agents["gpt"].clone();
+
+    // (a) `askable` must not expose any private personal tool to shared agent (`cuisine`) or household_receiver (`recv`)
+    let forbidden_faces = [
+        "calendar", "contacts", "reminders", "health", "notebook", "mail", "notion", "finary", "link",
+        "whatsapp_import",
+    ];
+    for (label, agent) in [("cuisine", &cuisine), ("recv", &recv)] {
+        let ids: Vec<String> = bipbridge::tool_asks::askable(&config, agent).into_iter().map(|i| i.id).collect();
+        let leaked: Vec<&str> =
+            forbidden_faces.iter().copied().filter(|t| ids.iter().any(|id| id == t)).collect();
+        assert!(
+            leaked.is_empty(),
+            "tool_asks::askable exposed private tools to faces_others agent `{label}`: leaked={leaked:?} (all={ids:?})"
+        );
+        assert!(
+            ids.contains(&"archives".to_string()),
+            "non-private screen item `archives` should stay askable for `{label}`: {ids:?}"
+        );
+    }
+    // Outside-restricted `gpt` must also not be offered private Account/Link items in askable.
+    let gpt_ids: Vec<String> = bipbridge::tool_asks::askable(&config, &gpt).into_iter().map(|i| i.id).collect();
+    for t in ["calendar", "contacts", "reminders", "health", "notebook", "mail", "notion", "finary", "link"] {
+        assert!(!gpt_ids.iter().any(|id| id == t), "outside agent `gpt` offered `{t}` in askable: {gpt_ids:?}");
+    }
+
+    // (b) `also_for` from `wellness` must never offer `cuisine` or `recv` for private tools.
+    for tool_id in ["calendar", "contacts", "reminders", "notebook", "mail", "notion", "finary"] {
+        let item = bipbridge::tool_asks::item_of(&config, &wellness, tool_id).unwrap();
+        let also: Vec<String> = bipbridge::tool_asks::also_for(&config, &wellness, &item)
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert!(
+            !also.contains(&"cuisine".to_string()) && !also.contains(&"recv".to_string()),
+            "tool_asks::also_for({tool_id}) offered faces_others agent: {also:?}"
+        );
+    }
+
+    // (c) Answering a `wellness` ask that had `cuisine`/`recv` in `also` must NOT enable private tools for them.
+    let app = TestApp::new(config.clone());
+    let cal_item = bipbridge::tool_asks::item_of(&config, &wellness, "calendar").unwrap();
+    let ask_cal = bipbridge::tool_asks::open(
+        &config,
+        "wellness",
+        &cal_item,
+        "Pour ton agenda",
+        Some("s1"),
+        None,
+        None,
+        vec!["cuisine".into(), "recv".into()],
+    )
+    .unwrap();
+    let ans_cal = bipbridge::tool_asks::answer(
+        &app.app.state,
+        &ask_cal.id,
+        &bipbridge::tool_asks::Answer { allow: true, also: vec!["cuisine".into(), "recv".into()], phone_ready: true },
+        "app",
+    )
+    .await
+    .unwrap();
+    assert_eq!(ans_cal.agents, vec!["wellness".to_string()], "only wellness should be enabled");
+    assert!(bipbridge::calendar::enabled(&config, "wellness"));
+    assert!(!bipbridge::calendar::enabled(&config, "cuisine"));
+    assert!(!bipbridge::calendar::enabled(&config, "recv"));
+
+    // (d) Answering a pre-existing card opened directly for `cuisine` (calendar / health / notebook) must refuse.
+    for tool_id in ["calendar", "health", "notebook"] {
+        let item = bipbridge::tool_asks::item_of(&config, &cuisine, tool_id).unwrap();
+        let ask = bipbridge::tool_asks::open(
+            &config,
+            "cuisine",
+            &item,
+            "Pour tester",
+            Some(&format!("s_{tool_id}")),
+            None,
+            None,
+            vec![],
+        )
+        .unwrap();
+        let ans = bipbridge::tool_asks::answer(
+            &app.app.state,
+            &ask.id,
+            &bipbridge::tool_asks::Answer { allow: true, also: vec![], phone_ready: true },
+            "app",
+        )
+        .await;
+        assert!(ans.is_err(), "tool_asks::answer must refuse `{tool_id}` for faces_others `cuisine`: {ans:?}");
+        // Close the waiting card via `allow: false` so the next tool's card can be opened for `cuisine`.
+        let _ = bipbridge::tool_asks::answer(
+            &app.app.state,
+            &ask.id,
+            &bipbridge::tool_asks::Answer { allow: false, also: vec![], phone_ready: false },
+            "app",
+        )
+        .await;
+    }
+    assert!(!bipbridge::calendar::enabled(&config, "cuisine"));
+    assert!(!bipbridge::health::enabled(&config, "cuisine"));
+    assert!(!bipbridge::notebook::enabled(&config, "cuisine"));
+
+    // (e) Defense in depth: direct `calendar::allow`, `contacts::allow`, `reminders::allow` refuse faces_others and
+    //     outside_restricted agents.
+    for bad in ["cuisine", "recv", "famille", "projet", "gpt"] {
+        assert!(
+            bipbridge::calendar::allow(&config, &[bad.into()]).is_err()
+                && !bipbridge::calendar::enabled(&config, bad),
+            "calendar::allow must refuse `{bad}`"
+        );
+        assert!(
+            bipbridge::contacts::allow(&config, &[bad.into()]).is_err()
+                && !bipbridge::contacts::enabled(&config, bad),
+            "contacts::allow must refuse `{bad}`"
+        );
+        assert!(
+            bipbridge::reminders::allow(&config, &[bad.into()]).is_err()
+                && !bipbridge::reminders::allowed(&config, bad),
+            "reminders::allow must refuse `{bad}`"
+        );
+    }
+}
