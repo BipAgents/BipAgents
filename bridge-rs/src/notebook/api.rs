@@ -83,7 +83,6 @@
 //!     PATCH  /v1/notebook/settings             {mentions?, nightly?, questions?, quiet? {from, to}, language? (a Carnet
 //!                                              with pages: its folders and pages moved to the new names, relanguage.rs),
 //!                                              separate_spaces? (« Séparer Perso, Pro et Famille », spaces.rs)}
-//!     GET    /v1/notebook/export?health=       a zip of the vault, for Obsidian
 //!     POST   /v1/notebook/tidy                 the nightly pass now; GET /v1/notebook/runs its runs and this month's cost
 //!     GET    /v1/notebook/fill                 « Remplir mon Carnet »: where it is; POST starts it {agents?}, DELETE stops
 //!                                              it (each agent's task in turn, fill.rs)
@@ -1513,34 +1512,6 @@ async fn set_settings(State(state): State<AppState>, Json(body): Json<Settings>)
     Ok(web::ok(view))
 }
 
-async fn export(State(state): State<AppState>, q: QueryMap) -> ApiResult<Response> {
-    let config = state.config();
-    let with_health = part_of(&QueryMap {
-        pairs: q.get("health").map(|h| vec![("private".to_string(), h.to_string())]).unwrap_or_default(),
-    }) == Part::Health;
-    let lang = super::language(&config);
-    let data = blocking(move || super::export_zip(&config, with_health)).await?;
-    let name = format!(
-        "{}.zip",
-        if lang == "fr" {
-            "Carnet"
-        } else if lang == "de" {
-            "Notizbuch"
-        } else if lang == "es" {
-            "Cuaderno"
-        } else {
-            "Notebook"
-        }
-    );
-    let mut response = Response::new(Body::from(data));
-    response.headers_mut().insert("content-type", HeaderValue::from_static("application/zip"));
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
-        response.headers_mut().insert("content-disposition", v);
-    }
-    response.headers_mut().insert("cache-control", HeaderValue::from_static("no-store"));
-    Ok(response)
-}
-
 async fn tidy_now(State(state): State<AppState>) -> ApiResult<Response> {
     let config = state.config();
     let record = super::tidy::run(&config, &state.hermes, &state.http).await;
@@ -1626,7 +1597,6 @@ pub fn router() -> Router<AppState> {
         .route("/notebook/records/archive", post(archive_record))
         .route("/notebook/check", post(check))
         .route("/notebook/settings", get(get_settings).patch(set_settings))
-        .route("/notebook/export", get(export))
         .route("/notebook/tidy", post(tidy_now))
         .route("/notebook/fill", get(fill_view).post(fill_all).delete(fill_stop))
         .layer(axum::middleware::map_response(stored_nowhere))
