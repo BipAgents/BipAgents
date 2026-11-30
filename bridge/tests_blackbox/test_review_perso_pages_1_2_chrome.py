@@ -1,0 +1,122 @@
+"""Red tests of the personal account's independent review of bridge-pages-1-2 (30/11), in a real Chromium.
+
+Each test states what should hold; on 02eed4a4e they fail (see passation-pro/briefs/review-perso-bridge-pages-1-2.md)."""
+import time
+
+import pytest
+
+from bbkit.common import AUTH
+from bbkit.mcp import call, give_token, media_of
+from bbkit.page_app import CHROME, Chrome, Door
+
+pytestmark = pytest.mark.skipif(CHROME is None, reason="no Chromium on this machine")
+
+
+@pytest.fixture
+def chrome():
+    browser = Chrome()
+    yield browser
+    browser.close()
+
+
+def made(bridge, html, title):
+    give_token(bridge)
+    result = call(bridge, "create_page", {"html": html, "title": title})
+    assert result["isError"] is False, result
+    return media_of(result)
+
+
+def kept(bridge, path):
+    return bridge.get("/v1/page-store", headers=AUTH, params={"path": path}).json()["keys"]
+
+
+# P1: a page that remembers typed text and draws it only through the kit's own charts (no innerHTML of its own, so
+# create_page's `draws_typed_html` lets it through): the kit puts `spec.colors` raw into SVG markup
+# (kit.js `color()` -> `insertAdjacentHTML`), so what one person typed runs as a script in another person's page.
+COLOUR_PAGE = """<html lang="fr"><h1>Budget</h1>
+<input id="cat" placeholder="Catégorie"> <input id="col" placeholder="Couleur (ex. #e66)">
+<button id="add">Ajouter</button>
+<div id="chart"></div>
+<script>
+  const cats = JSON.parse(localStorage.getItem("cats") || "[]");
+  function draw() {
+    if (!cats.length) return;
+    Bip.donut("#chart", { labels: cats.map(c => c.name), values: cats.map(() => 1), colors: cats.map(c => c.color) });
+  }
+  document.getElementById("add").addEventListener("click", () => {
+    cats.push({ name: document.getElementById("cat").value, color: document.getElementById("col").value });
+    localStorage.setItem("cats", JSON.stringify(cats));
+    draw();
+  });
+  draw();
+</script>"""
+
+PAYLOAD = ('#e66"/><animate attributeName="x" dur="1s" onbegin="window.__pwned=1"/>'
+           '<image href="x" onerror="window.__pwned=2"/><path style="')
+
+
+def test_p1_kit_chart_colour_typed_by_one_person_never_runs_in_another_persons_page(bridge, chrome):
+    path = made(bridge, COLOUR_PAGE, "Couleurs")
+    alex = chrome.tab(Door(bridge.url, AUTH, path))
+    alex.open()
+    alex.tap("#cat")
+    alex.type("Courses")
+    alex.tap("#col")
+    alex.type(PAYLOAD)
+    alex.tap("#add")
+    time.sleep(1.5)
+    assert "onbegin" in str(kept(bridge, path)), "setup: the line was not kept"
+    lea = chrome.tab(Door(bridge.url, AUTH, path))
+    lea.open(wait=2.0)
+    pwned = lea.eval("window.__pwned || 0")
+    assert not pwned, f"text typed by Alex ran as a script in Léa's page (window.__pwned={pwned})"
+
+
+# P2: fields whose words say password or card number, but with no `type="password"` / `autocomplete`, and a card
+# expiry `<select autocomplete="cc-exp-month">` (kindOf never asks `sensitive()` for a <select>): kept in the store,
+# seen by everyone who sees the page and by the agent (page_data).
+SENSITIVE_PAGE = """<html lang="fr">
+<input id="f1" name="pwd" placeholder="Code">
+<input id="f2" placeholder="Passwort">
+<input id="f3" placeholder="Contraseña">
+<input id="f4" placeholder="Numéro de carte" inputmode="numeric">
+<input id="f5" name="cardNumber" placeholder="Card">
+<select id="f6" autocomplete="cc-exp-month"><option value="">Mois</option><option value="07">07</option></select>
+"""
+
+
+def test_p2_password_and_card_fields_are_never_kept(bridge, chrome):
+    path = made(bridge, SENSITIVE_PAGE, "Sensibles")
+    tab = chrome.tab(Door(bridge.url, AUTH, path))
+    tab.open()
+    secrets = {"f1": "S3cret-pwd-111", "f2": "S3cret-de-222", "f3": "S3cret-es-333", "f4": "4970101234567890",
+               "f5": "4970109876543210"}
+    for field, text in secrets.items():
+        tab.tap("#" + field)
+        tab.type(text)
+    tab.tap("#f6")
+    tab.eval("""(() => { const s = document.getElementById("f6"); s.value = "07";
+        s.dispatchEvent(new Event("change", { bubbles: true })); })()""")
+    tab.tap_at(5, 400)
+    time.sleep(1.5)
+    store = str(kept(bridge, path))
+    leaked = [f for f, text in secrets.items() if text in store]
+    if "'07'" in store or '"07"' in store:
+        leaked.append("f6 (cc-exp-month)")
+    assert leaked == [], f"sensitive fields kept in the page's store: {leaked} — {store[:600]}"
+
+
+# P3 (known since 15/11, still open: « à trancher » in Claude's D5): the gate « nothing leaves before the person's
+# first touch » lives only in store.js, in the page's own realm. A page that calls the door itself at load writes
+# « opened at » with no touch at all: neither PageStoreDoor (iPhone, Android) nor the bridge checks a gesture.
+def test_p3_a_page_calling_the_door_itself_writes_nothing_before_a_touch(bridge, chrome):
+    html = """<html lang="fr"><p>Bonjour</p><script>
+      fetch("https://bipstore.invalid/?op=" + encodeURIComponent(JSON.stringify({ op: "set", key: "opened", value: Date.now() })));
+    </script>"""
+    path = made(bridge, html, "Ouverte")
+    door = Door(bridge.url, AUTH, path)
+    tab = chrome.tab(door)
+    tab.open(wait=2.0)
+    writes = door.writes()
+    store = kept(bridge, path)
+    assert writes == [] and "opened" not in store, f"written at load, with no touch: {writes} -> {store}"
