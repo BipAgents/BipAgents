@@ -277,6 +277,7 @@ pub mod page_total;
 pub mod pay_line;
 pub mod handover;
 pub mod script_shape; // what an agent's script does, from its syntax (browser_mcp.rs)
+pub mod limited_use;
 pub mod link_wallet;
 pub mod cards;
 pub mod cloud_setup;

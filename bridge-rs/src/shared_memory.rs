@@ -1104,6 +1104,11 @@ pub async fn run_forever(state: AppState) {
         for agent in config.agents.values() {
             crate::agent_shared_memory::guard_and_follow(config.clone(), agent).await;
         }
+        // an agent still in a Google list whose model may now train on it (a model changed by SSH, an earlier
+        // version's list): taken out (limited_use.rs; the gates already refuse it meanwhile)
+        if crate::limited_use::needs_cut(&config) {
+            crate::tool_access::sync(&config, &crate::agents_admin::default_run()).await;
+        }
         let c = config.clone();
         if let Err(err) = tokio::task::spawn_blocking(move || sync_if_changed(&c)).await {
             tracing::warn!(error = %err, "shared memory round failed");

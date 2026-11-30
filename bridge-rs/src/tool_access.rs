@@ -28,6 +28,7 @@
 //! A tool connected later is « pour tous ».
 //!
 //!     GET /v1/tools/access          {tools: [{tool, kind, for: "all"|"limited", agents}], for_all: [agent],
+//!                                   google_limited_use: [agent] (never Google's tools: limited_use.rs),
 //!                                    never: [{id, why}]}   (`agents`: who has it now, for « all » too)
 //!     PUT /v1/tools/{tool}/access   {for: "all"} | {for: "limited", agents: [...]}   → the same listing
 //!     PUT /v1/{calendar,contacts,reminders}/rights/all   {write: bool}  → {write, agents}   (« Peut modifier »,
@@ -449,8 +450,11 @@ static SYNC: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::
 /// The agents a tool « pour tous » goes to: those that take it, and for a service with keys (Notion…) those that can
 /// hold them (vault::holder).
 fn all_for(config: &Config, tool: &Tool, every: &[String]) -> Vec<String> {
+    let google = crate::limited_use::is_google_key(&tool.key);
     every
         .iter()
+        // Google's « Limited Use »: never an agent whose model may train on what it receives (limited_use.rs)
+        .filter(|a| !(google && crate::limited_use::kept(config, a)))
         .filter(|a| {
             tool.kind != "service"
                 || config.agent(Some(a.as_str())).is_some_and(|agent| {
@@ -486,11 +490,20 @@ pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
     for tool in &tools {
         let wanted = all_for(config, tool, &every);
         // its list, but never an agent other people talk to (the family's, which has only the socle, a project's, a
-        // shared one), here or another household's, nor an isolated agent (« Isoler », by default on an outside model)
+        // shared one), here or another household's, nor an isolated agent (« Isoler », by default on an outside model),
+        // nor, for Google's tools, an agent whose model may train on what it receives (limited_use.rs)
+        let google = crate::limited_use::is_google_key(&tool.key);
+        let kept_from_google = |a: &str| google && crate::limited_use::kept(config, a);
+        for a in tool.agents.iter().filter(|a| kept_from_google(a)) {
+            // what it was told of Google's data stays out of its next turns (Hermes replays a conversation's history)
+            crate::agent_shared_memory::fresh_later(config, a);
+            tracing::info!(tool = %tool.key, agent = %a, "access: Google's data kept from a model that may train on it");
+        }
         let restricted = |a: &str| {
-            config
-                .agent(Some(a))
-                .is_some_and(|agent| crate::agent_shared_memory::isolated_now(config, agent))
+            kept_from_google(a)
+                || config
+                    .agent(Some(a))
+                    .is_some_and(|agent| crate::agent_shared_memory::isolated_now(config, agent))
         };
         let mut theirs: Vec<String> = tool
             .agents
@@ -588,7 +601,11 @@ pub fn listing(config: &Config) -> Value {
         .values()
         .filter_map(|a| never_why(config, a).map(|why| json!({"id": a.name, "why": why})))
         .collect();
-    json!({"tools": tools, "for_all": for_all(config), "never": never})
+    // the agents Google's tools never reach (limited_use.rs: their model may train on what it receives), sorted
+    let mut google: Vec<String> =
+        config.agents.keys().filter(|a| crate::limited_use::kept(config, a)).cloned().collect();
+    google.sort();
+    json!({"tools": tools, "for_all": for_all(config), "never": never, "google_limited_use": google})
 }
 
 async fn get_listing(State(state): State<AppState>) -> ApiResult<Response> {
@@ -641,6 +658,12 @@ async fn put_access(State(state): State<AppState>, UrlPath(key): UrlPath<String>
             }
             if agents.iter().any(|a| faces_others(&config, a)) {
                 return Err(HttpError::new(400, "never an agent other people talk to"));
+            }
+            // Google's « Limited Use » before « isolated »: taking it out of isolation would change nothing
+            if crate::limited_use::is_google_key(&key) {
+                if let Some(a) = agents.iter().find(|a| crate::limited_use::kept(&config, a)) {
+                    return Err(crate::limited_use::refusal_detail(&config, a));
+                }
             }
             if let Some(a) = agents.iter().find(|a| {
                 config

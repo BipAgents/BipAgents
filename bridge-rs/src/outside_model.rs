@@ -296,7 +296,7 @@ fn labelled(config: &Config, (place, stand_in): (Place, bool)) -> Place {
 
 /// Whether a profile's config names where its model runs (a `model` with a provider or an address; `model: <name>`,
 /// Hermes' short form, takes the install's).
-fn names_a_model(data: &serde_json::Map<String, Value>) -> bool {
+pub(crate) fn names_a_model(data: &serde_json::Map<String, Value>) -> bool {
     endpoints(data).first().is_some_and(|m| !m.provider.is_empty() || !m.base_url.is_empty())
 }
 
@@ -323,6 +323,64 @@ pub fn place(config: &Config, agent: &AgentConfig) -> Place {
         return labelled(config, profile_place_of(&hub, &folder));
     }
     Place::Unknown
+}
+
+/// The providers whose public API terms say they never train on what they receive (checked 30/11, limited_use.rs):
+/// OpenAI's API, Anthropic's API, xAI's API. Not ChatGPT's own sign-in (`openai-codex`, `codex`: a consumer plan).
+pub const NO_TRAINING: [&str; 3] = ["openai", "anthropic", "xai"];
+
+/// Whether one model's provider may train on what it is sent (limited_use.rs): `Some((provider, label))` for any
+/// provider but the person's own machine, EUrouter (every call says `data_collection: deny`: model_route::privacy)
+/// and [`NO_TRAINING`]; Mistral's own API included (its free plan trains). The label is empty for a model it cannot
+/// tell.
+pub fn endpoint_trainer(endpoint: &Endpoint, folder: &Path) -> Option<(String, String)> {
+    let mut endpoint = endpoint.clone();
+    if endpoint.provider.trim().eq_ignore_ascii_case("custom") && endpoint.base_url.trim().is_empty() {
+        if let Some(url) = ["CUSTOM_BASE_URL", "OPENROUTER_BASE_URL"].iter().find_map(|k| env_value(folder, k)) {
+            endpoint.base_url = url;
+        }
+    }
+    match model_place(&endpoint, folder) {
+        Place::Own => None,
+        Place::Europe => {
+            let eurouter = match host_of(&endpoint.base_url) {
+                Some(host) => within(&host, "eurouter.ai"),
+                None => endpoint.provider.trim().eq_ignore_ascii_case("eurouter"),
+            };
+            (!eurouter).then(|| ("mistral".to_string(), "Mistral".to_string()))
+        }
+        Place::Outside { provider, label } => (!NO_TRAINING.contains(&provider.as_str())).then_some((provider, label)),
+        Place::Unknown => Some((UNKNOWN.to_string(), String::new())),
+    }
+}
+
+/// The first of `agent`'s models (its profile's, else the install's, as [`place`]) whose provider may train on what
+/// it is sent ([`endpoint_trainer`]); a model it cannot tell counts as one. None: none of them may.
+pub fn trainer(config: &Config, agent: &AgentConfig) -> Option<(String, String)> {
+    let home_given = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.is_empty());
+    let own_home = !config.hermes.home.is_empty() || home_given(&agent.space) || home_given(&agent.host_home);
+    if cfg!(test) && !own_home {
+        return None;
+    }
+    let unknown = || Some((UNKNOWN.to_string(), unknown_label(config)));
+    let folder = crate::agents_admin::profile_folder(config, agent);
+    let own = crate::shares::profile_config(&folder);
+    let data = if names_a_model(&own) {
+        own
+    } else {
+        if cfg!(test) && config.hermes.home.is_empty() {
+            return unknown();
+        }
+        let hub = crate::shares::profile_config(Path::new(&crate::agents_admin::install_home(config)));
+        if !names_a_model(&hub) {
+            return unknown();
+        }
+        hub
+    };
+    match endpoints(&data).iter().find_map(|e| endpoint_trainer(e, &folder)) {
+        Some((provider, _)) if provider == UNKNOWN => unknown(),
+        found => found,
+    }
 }
 
 /// Where `agent`'s model will run once `change` is written into its profile's `model` section (review R2: the

@@ -169,7 +169,8 @@ pub fn offered(config: &Config, agent: &str) -> bool {
     {
         return false;
     }
-    stored(config).is_some_and(|l| l.agents.iter().any(|a| a == agent))
+    // never an agent whose model may train on what it receives (limited_use.rs, read now: a model changed by SSH too)
+    stored(config).is_some_and(|l| l.agents.iter().any(|a| a == agent)) && !crate::limited_use::kept(config, agent)
 }
 
 /// The person's view of it (the app's screen).
@@ -210,6 +211,10 @@ fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> 
                 "agent",
                 &format!("{name:?} is shared with others: it can't use a person's calendar"),
             ));
+        }
+        // Google's « Limited Use » first: taking it out of isolation would change nothing (limited_use.rs)
+        if crate::limited_use::kept(config, &found.name) {
+            return Err(crate::limited_use::refusal(config, &found.name));
         }
         if crate::agent_shared_memory::isolated_now(config, found) {
             return Err(coded(
