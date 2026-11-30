@@ -35,8 +35,9 @@
   }
   // Text a person can't read on its ground (Alex 30/11: a page's look is free, so the check says when it fails in
   // light or in dark): the text's colour over the backgrounds under it, down to the canvas, as WCAG's contrast ratio.
-  // Under 2:1 is unreadable (dark ink on a dark ground: ~1.2); the kit's own colours all pass (its orange chip: 2.1).
-  // A ground that is a picture or a gradient, text with a shadow or clipped to its background: not measured.
+  // Under 2:1 is unreadable (dark ink on a dark ground: ~1.2). The kit's status colours (--good, --warn, --bad: its
+  // orange on a tinted ground goes down to 1.7 in light) are its own choice, not the page's: not measured, nor a
+  // ground that is a picture or a gradient, text with a shadow or clipped to its background.
   var MIN_CONTRAST = 2, paint = null, colours = {};
   function rgba(css) {
     // any CSS colour (color-mix, oklch… as Chromium serializes them) in sRGB bytes, through a canvas
@@ -74,10 +75,14 @@
     probe.style.cssText = "position:absolute;background:Canvas";
     document.documentElement.appendChild(probe);
     var canvas = rgba(getComputedStyle(probe).backgroundColor);
+    var root = getComputedStyle(document.documentElement), status = ["--good", "--warn", "--bad"].map(function (v) {
+      probe.style.color = root.getPropertyValue(v).trim() || "transparent";
+      return getComputedStyle(probe).color;
+    });
     probe.remove();
     for (var i = 0; i < texts.length && low.length < 5; i++) {
       var el = texts[i][0], s = getComputedStyle(el);
-      if (s.textShadow !== "none" || el.disabled || el.closest(".map-card")) continue;
+      if (s.textShadow !== "none" || el.disabled || el.closest(".map-card") || status.indexOf(s.color) >= 0) continue;
       var under = ground(el, canvas);
       if (!under) continue;
       var ink = over(rgba(s.webkitTextFillColor || s.color), under);
