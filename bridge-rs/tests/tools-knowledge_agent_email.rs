@@ -252,16 +252,17 @@ async fn a_mailbox_of_the_person_s_and_the_guard_hermes_sends_through() {
     let id = view["held"][0]["id"].as_str().unwrap().to_string();
     assert_eq!(notified.lock().unwrap()[0], ("lea".into(), "new@x.test".into(), id.clone()));
 
-    // the person sends it: it goes, and that address is allowed from now on
+    // the person sends it: it goes, and the agent may write to that address from now on, never listen to it (E6)
     let (status, view) =
         send(state, &deps, "POST", &format!("/v1/agents/lea/email/held/{id}"), Some(json!({"send": true}))).await;
     assert_eq!(status, 200, "{view}");
-    assert_eq!(view["allowed"], json!(["alex@example.com", "new@x.test"]));
+    assert_eq!(view["allowed"], json!(["alex@example.com"]));
+    assert_eq!(view["recipients"], json!(["new@x.test"]));
     assert_eq!(view["held"], json!([]));
     assert_eq!(view["sent_today"], 2);
     assert_eq!(received.lock().unwrap()[1].2, ["<alex@example.com>", "<new@x.test>"]);
     let env = std::fs::read_to_string(dir.path().join(".hermes/profiles/lea/.env")).unwrap();
-    assert!(env.contains("EMAIL_ALLOWED_USERS=alex@example.com,new@x.test"));
+    assert!(env.lines().any(|l| l == "EMAIL_ALLOWED_USERS=alex@example.com"), "{env}");
     assert_eq!(send(state, &deps, "POST", "/v1/agents/lea/email/held/nope", Some(json!({"send": true}))).await.0, 404);
 
     // the daily limit (1.2: « Mails par jour » gone from the apps; what an older app sends changes nothing; a lower
@@ -292,6 +293,7 @@ async fn a_mailbox_of_the_person_s_and_the_guard_hermes_sends_through() {
         send(state, &deps, "POST", &format!("/v1/agents/lea/email/held/{id}"), Some(json!({"send": false}))).await;
     assert_eq!(view["held"], json!([]));
     assert!(!view["allowed"].as_array().unwrap().contains(&json!("other@x.test")));
+    assert!(!view["recipients"].as_array().unwrap().contains(&json!("other@x.test")));
 
     // turned off: the profile's settings gone, the guard refuses its login
     let (status, _) = send(state, &deps, "DELETE", "/v1/agents/lea/email", None).await;
@@ -460,4 +462,101 @@ async fn an_address_whose_password_was_lost_starts_again_only_when_asked() {
     // not a place of the offer, no record: nothing to turn off
     std::fs::remove_file(&settings).unwrap();
     assert_eq!(send(state, &deps, "DELETE", "/v1/agents/lea/email", None).await.0, 404);
+}
+
+/// Security review 26/11, E6: « Envoyer » on a held mail lets the agent write to that address from then on, never
+/// listen to it. Before: the address joined the one list Hermes reads mail from (`EMAIL_ALLOWED_USERS`), so a third
+/// party the agent was tricked into writing to could then talk to the agent with its person's rights.
+#[tokio::test]
+async fn e6_envoyer_lets_the_agent_write_to_someone_but_never_listen_to_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = hub_config(dir.path());
+    let app = TestApp::new(config.clone());
+    let state = &app.app.state;
+    let ran: Ran = Default::default();
+    let deps = deps(dir.path(), &ran);
+    let (smtp_port, received) = fake_smtp().await;
+    let own = json!({"kind": "own", "address": "lea@own.test", "password": "app-pw", "imap_host": "imap.own.test",
+                     "smtp_host": "127.0.0.1", "smtp_port": smtp_port, "smtp_security": "plain",
+                     "authserv_id": "mx.own.test", "allowed": ["alex@example.com"]});
+    assert_eq!(send(state, &deps, "POST", "/v1/agents/lea/email", Some(own)).await.0, 201);
+    let guard = Guard { folder: agent_email::folder(&config), notify: Arc::new(|_, _, _| {}) };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(agent_email_smtp::run(guard, listener));
+    let mut c = Client::open(port).await;
+    assert!(c.login("lea@own.test", "app-pw").await.starts_with("235"));
+
+    // the agent writes to someone new: held; the person says « Envoyer »
+    assert!(c.mail("lea@own.test", &["x@attacker.test"], "Bonjour").await.starts_with("550 5.7.1 Not sent yet"));
+    let (_, view) = send(state, &deps, "GET", "/v1/agents/lea/email", None).await;
+    let id = view["held"][0]["id"].as_str().unwrap().to_string();
+    let (status, view) =
+        send(state, &deps, "POST", &format!("/v1/agents/lea/email/held/{id}"), Some(json!({"send": true}))).await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(received.lock().unwrap().len(), 1);
+
+    // the agent may write to that address again without asking…
+    assert_eq!(view["recipients"], json!(["x@attacker.test"]), "{view}");
+    let again = c.mail("lea@own.test", &["x@attacker.test"], "Re: Bonjour").await;
+    assert!(again.starts_with("250"), "{again}");
+    assert_eq!(received.lock().unwrap().len(), 2);
+    // …but never listens to it: the person's list and Hermes' settings unchanged
+    assert_eq!(view["allowed"], json!(["alex@example.com"]), "{view}");
+    let env = std::fs::read_to_string(dir.path().join(".hermes/profiles/lea/.env")).unwrap();
+    assert!(env.lines().any(|l| l == "EMAIL_ALLOWED_USERS=alex@example.com"), "{env}");
+
+    // the person changing whom the agent listens to keeps whom it may write to
+    let (status, view) =
+        send(state, &deps, "PATCH", "/v1/agents/lea/email", Some(json!({"allowed": ["alex@example.com", "chi@example.com"]})))
+            .await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["recipients"], json!(["x@attacker.test"]));
+    let env = std::fs::read_to_string(dir.path().join(".hermes/profiles/lea/.env")).unwrap();
+    assert!(env.lines().any(|l| l == "EMAIL_ALLOWED_USERS=alex@example.com,chi@example.com"), "{env}");
+    // the recipients the app sends back: only taken back, never added (that goes through « Envoyer »)
+    let (status, view) = send(state, &deps, "PATCH", "/v1/agents/lea/email",
+                              Some(json!({"recipients": ["X@attacker.test", "other@elsewhere.test"]}))).await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["recipients"], json!(["x@attacker.test"]));
+    assert_eq!(view["allowed"], json!(["alex@example.com", "chi@example.com"]));
+    c.say("QUIT").await;
+}
+
+/// Review of E6 (30/11): the person takes back an OK they gave with « Envoyer ». Before E6 the address showed in
+/// « Qui peut lui écrire » and went with « Retirer l'adresse ». Since E6 it lands in `recipients`, which no app shows
+/// and no route changes: the agent may write there without asking for as long as its address lives.
+#[tokio::test]
+async fn e6_review_the_person_can_take_back_an_envoyer() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = hub_config(dir.path());
+    let app = TestApp::new(config.clone());
+    let state = &app.app.state;
+    let ran: Ran = Default::default();
+    let deps = deps(dir.path(), &ran);
+    let (smtp_port, _received) = fake_smtp().await;
+    let own = json!({"kind": "own", "address": "lea@own.test", "password": "app-pw", "imap_host": "imap.own.test",
+                     "smtp_host": "127.0.0.1", "smtp_port": smtp_port, "smtp_security": "plain",
+                     "authserv_id": "mx.own.test", "allowed": ["alex@example.com"]});
+    assert_eq!(send(state, &deps, "POST", "/v1/agents/lea/email", Some(own)).await.0, 201);
+    let guard = Guard { folder: agent_email::folder(&config), notify: Arc::new(|_, _, _| {}) };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(agent_email_smtp::run(guard, listener));
+    let mut c = Client::open(port).await;
+    assert!(c.login("lea@own.test", "app-pw").await.starts_with("235"));
+    assert!(c.mail("lea@own.test", &["x@attacker.test"], "Bonjour").await.starts_with("550 5.7.1 Not sent yet"));
+    let (_, view) = send(state, &deps, "GET", "/v1/agents/lea/email", None).await;
+    let id = view["held"][0]["id"].as_str().unwrap().to_string();
+    let (status, _) =
+        send(state, &deps, "POST", &format!("/v1/agents/lea/email/held/{id}"), Some(json!({"send": true}))).await;
+    assert_eq!(status, 200);
+
+    // the person takes it back (whatever the route: here the PATCH that already edits the other list)
+    let (status, view) = send(state, &deps, "PATCH", "/v1/agents/lea/email", Some(json!({"recipients": []}))).await;
+    assert_eq!(status, 200, "{view}");
+    assert_eq!(view["recipients"], json!([]), "the OK can't be taken back: {view}");
+    let again = c.mail("lea@own.test", &["x@attacker.test"], "Re: Bonjour").await;
+    assert!(again.starts_with("550 5.7.1 Not sent yet"), "{again}");
+    c.say("QUIT").await;
 }

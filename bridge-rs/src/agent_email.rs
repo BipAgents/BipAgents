@@ -14,8 +14,10 @@
 //!   more added by them), and only mail whose sender is proved (SPF/DKIM/DMARC, `EMAIL_AUTHSERV_ID`): Hermes drops
 //!   the rest without a word;
 //! - it sends through this bridge's guard (agent_email_smtp.rs), never straight to the server: to allowed addresses
-//!   only, at most `daily_limit` mails a day (20 unless the person says otherwise); a mail to a new address waits for
-//!   the person's « Envoyer » in the app, which then allows that address;
+//!   and `recipients` only, at most `daily_limit` mails a day (20 unless the person says otherwise); a mail to a new
+//!   address waits for the person's « Envoyer » in the app, which then puts that address in `recipients`: the agent may
+//!   write to it again, it never listens to it (security review 26/11, E6: before, « Envoyer » allowed the address,
+//!   and a third party the agent was tricked into writing to could then talk to the agent with its person's rights);
 //! - what a mail says is someone else's text: the agents' SOUL content rule (souls.rs) covers it, as for pages.
 //!
 //! Kerfy Studio's mailboxes keep `retention_days` (the guichet's setting, 90): older messages in INBOX and Sent are
@@ -23,7 +25,8 @@
 //!
 //!     GET    /v1/agents/{agent}/email                 the view (below)
 //!     POST   /v1/agents/{agent}/email                 {kind: bipagents|own, start_again?, …}   turned on
-//!     PATCH  /v1/agents/{agent}/email                 {allowed?}   (1.2: no `daily_limit` any more)
+//!     PATCH  /v1/agents/{agent}/email                 {allowed?, recipients?}   (1.2: no `daily_limit` any more;
+//!                                                     `recipients`: only some taken back, none added)
 //!     DELETE /v1/agents/{agent}/email                 turned off (a Kerfy Studio address deleted with its mail)
 //!     POST   /v1/agents/{agent}/email/held/{id}       {send: bool}                   a held mail sent or dropped
 //!
@@ -100,7 +103,10 @@ pub struct Record {
     pub smtp_security: String,
     /// the receiving server's Authentication-Results id: senders are proved by it
     pub authserv_id: String,
+    /// whom the agent listens to (Hermes' `EMAIL_ALLOWED_USERS`) and may write to: the person's list, only theirs
     pub allowed: Vec<String>,
+    /// whom the agent may write to and never listens to: the addresses of the held mails the person sent (E6)
+    pub recipients: Vec<String>,
     /// at most `DEFAULT_DAILY_LIMIT` (1.2, inventory 38: a lower limit the person chose before stays, a higher one is
     /// back to 20)
     #[serde(deserialize_with = "at_most_the_default")]
@@ -118,9 +124,10 @@ impl Record {
         self.username.as_deref().filter(|u| !u.is_empty()).unwrap_or(&self.address)
     }
 
+    /// Whether the agent may write to `address` without asking: allowed, or a recipient the person sent to.
     pub fn allows(&self, address: &str) -> bool {
         let address = address.trim().to_lowercase();
-        self.allowed.contains(&address)
+        self.allowed.contains(&address) || self.recipients.contains(&address)
     }
 
     pub fn roll_day(&mut self) {
@@ -552,7 +559,8 @@ pub struct Deps {
 pub fn view(folder: &Path, agent: &str, offered: bool) -> Value {
     match load(folder, agent) {
         None => json!({
-            "enabled": false, "kind": null, "address": null, "allowed": [], "daily_limit": DEFAULT_DAILY_LIMIT,
+            "enabled": false, "kind": null, "address": null, "allowed": [], "recipients": [],
+            "daily_limit": DEFAULT_DAILY_LIMIT,
             "sent_today": 0, "offered": offered, "retention_days": null, "held": [], "last_error": null,
         }),
         Some(mut r) => {
@@ -567,6 +575,7 @@ pub fn view(folder: &Path, agent: &str, offered: bool) -> Value {
             }
             json!({
                 "enabled": true, "kind": r.kind, "address": r.address, "allowed": r.allowed,
+                "recipients": r.recipients,
                 "daily_limit": r.daily_limit, "sent_today": r.sent_today, "offered": offered,
                 "retention_days": r.retention_days, "held": held, "last_error": last_error,
             })
@@ -645,11 +654,15 @@ impl Validate for TurnOn {
 pub struct Change {
     #[serde(default)]
     pub allowed: Option<Vec<String>>,
+    /// the « Envoyer » the person takes back: those of `recipients` kept (nothing new is added here)
+    #[serde(default)]
+    pub recipients: Option<Vec<String>>,
 }
 
 impl Validate for Change {
     fn validate(&self, errors: &mut Vec<FieldError>) {
         limits(errors, self.allowed.as_ref());
+        check_max_items(errors, "recipients", self.recipients.as_deref(), MAX_ALLOWED);
     }
 }
 
@@ -799,6 +812,11 @@ async fn change(
             changed = allowed != record.allowed;
             record.allowed = allowed;
         }
+        if let Some(given) = &body.recipients {
+            // only taking back: an address the person didn't send to with « Envoyer » isn't added here (E6)
+            let kept: Vec<String> = given.iter().map(|a| a.trim().to_lowercase()).collect();
+            record.recipients.retain(|r| kept.contains(r));
+        }
         save(&dir, &record)?;
         (record, changed)
     };
@@ -869,16 +887,17 @@ async fn decide_held(
         record = load(&dir, &agent.name).unwrap_or(record);
         record.roll_day();
         record.sent_today += 1;
+        // the agent may write to them again, never listen to them: Hermes' list (`allowed`) is unchanged, so its
+        // gateway isn't restarted (E6)
         for to in &meta.to {
-            let to = to.to_lowercase();
-            if !record.allowed.contains(&to) && record.allowed.len() < MAX_ALLOWED {
-                record.allowed.push(to);
+            let to = to.trim().to_lowercase();
+            if !record.allows(&to) && record.recipients.len() < MAX_ALLOWED {
+                record.recipients.push(to);
             }
         }
         save(&dir, &record)?;
         drop_held(&dir, &agent.name, &id);
     }
-    apply(&config, &agent, Some(&record), &deps).await?;
     Ok(web::ok(view(&dir, &agent.name, place_token(&deps.home).is_some())))
 }
 
@@ -1033,6 +1052,8 @@ mod tests {
             smtp_security: "tls".into(),
             authserv_id: "mail.test".into(),
             allowed: vec!["alex@example.com".into(), "chi@example.com".into()],
+            // written to, never listened to (E6)
+            recipients: vec!["x@elsewhere.test".into()],
             daily_limit: 20,
             ..Record::default()
         };

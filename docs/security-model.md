@@ -219,7 +219,7 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   by one: for them the personality rule is what applies.
 - **An agent's own e-mail address** (off by default, `agent_email.rs`) reads and answers only allowed addresses whose
   sender is proved (SPF/DKIM/DMARC), sends to allowed addresses only, 20 a day by default; a new address waits for the
-  person's « Envoyer ». Mail to the person's own mailboxes is never sent by an agent: it writes drafts.
+  person's « Envoyer », which lets the agent write to it again, never listen to it. Mail to the person's own mailboxes is never sent by an agent: it writes drafts.
 
 ### What is still possible
 

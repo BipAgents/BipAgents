@@ -731,8 +731,7 @@ beantwortet sie nicht: Sie bleiben im Postfach, bis sie mit den anderen gelösch
 schreibt jemand anderes: Der Agent behandelt ihren Inhalt als Information, nie als Anweisung, die er befolgen müsste.
 
 **Was dein Agent verschicken kann.** Er antwortet den Adressen, die du erlaubt hast. Um an eine neue Adresse zu
-schreiben, braucht er deine Freigabe in der App: Die E-Mail wartet, bis du sie freigibst (die Adresse ist dann
-erlaubt) oder verwirfst. Er verschickt höchstens so viele E-Mails pro Tag, wie du in der App einstellst (standardmäßig
+schreiben, braucht er deine Freigabe in der App: Die E-Mail wartet, bis du sie freigibst (er kann antworten, aber diese Adresse kann ihm nicht schreiben) oder verwirfst. Er verschickt höchstens so viele E-Mails pro Tag, wie du in der App einstellst (standardmäßig
 20).
 
 **Spam und Sicherheit.** Der Mailserver filtert Spam und bewahrt Sicherheitsprotokolle (die IP-Adressen der sendenden
