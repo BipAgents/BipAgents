@@ -75,7 +75,23 @@ def test_s4_the_summary_is_ready_to_show(bridges):
     assert line(s, "health") == {"id": "health", "title": "Santé", "count": None, "hint": "", "locked": True}
     for id in order[:-1]:
         got = line(s, id)
-        rows = category(bridge, id)["pages"]
+        cat = category(bridge, id)
+        if id == "dates":
+            # Dates (1.2): counts dates still to come (`dates_of`), soonest dates as grey words (`dates_hint`),
+            # listed in `recent` (mirrors summary_tests.rs `dates_lists_each_date_not_its_page`).
+            recent = cat["recent"]
+            assert got and got["locked"] is False and got["hint"] and len(got["hint"].split(", ")) <= 3, got
+            assert got["count"] <= len(recent) and got["first"]["id"] == recent[0]["id"], (got, recent[:3])
+            expected = []
+            for r in recent:
+                label = (r.get("label") or "").strip()
+                word = f"{label} · {r['title']}" if label and r["kind"] != "record" else (
+                    r["title"] if r["kind"] == "record" else r["line"])
+                if word and word not in expected:
+                    expected.append(word)
+            assert all(t in expected for t in got["hint"].split(", ")), (id, got["hint"], expected)
+            continue
+        rows = cat["pages"]
         assert (got["count"] if got else 0) == len(rows), (id, got, rows)
         if got:
             assert got["locked"] is False and got["hint"] and len(got["hint"].split(", ")) <= 3, got

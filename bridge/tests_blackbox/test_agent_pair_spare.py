@@ -23,7 +23,11 @@ def made_by_bip(bridges, fakes):
     pool = bridge.root / "spare-agents.json"
     spares = lambda: [s["id"] for s in json.loads(pool.read_text())] if pool.exists() else []   # noqa: E731
     assert wait_until(lambda: len(spares()) == 2, timeout=30)
-    claimed = bridge.post("/v1/setup/claim", json=claim_body(cloud.challenge()))
+    # A place of the offer runs on an EU provider (EUrouter): `outside_model.rs` protects non-EU hosts on cloud places.
+    eu_claim = json.dumps({"model": {"provider": "custom", "name": "glm-5.3", "key": "sk-eu-0123456789",
+                                     "base_url": "https://api.eurouter.ai/v1"},
+                           "agents": [{"name": "Quotidien", "kind": "daily"}], "language": "fr"})
+    claimed = bridge.post("/v1/setup/claim", json=claim_body(cloud.challenge(), request=eu_claim))
     assert claimed.status_code == 200, claimed.text
     bip = claimed.json()["agents"][0]["id"]
     assert bridge.get("/v1/guide", headers=AUTH).json()["guide"] == bip

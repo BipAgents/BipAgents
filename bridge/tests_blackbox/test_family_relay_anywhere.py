@@ -185,6 +185,15 @@ def test_two_homes_link_through_the_relay_whichever_scans(bridges, fakes, relay,
     assert RECEIVED[-1][0] == "/p/vie/v1/runs"
     assert "Message from Cuisine (Léa) (@cuisine__lea): oui, à 20 h" in RECEIVED[-1][1]["input"]
 
+    # seed Cuisine's main session before family_news (1.2 D4: notify_family adopts Cuisine's main thread)
+    fakes.hermes.override = None
+    fakes.hermes.v0225 = True
+    now = time.time()
+    fakes.hermes.add_session("api_main", [
+        {"id": 1, "role": "user", "content": "Un menu pour samedi ?", "timestamp": now + 60},
+        {"id": 2, "role": "assistant", "content": "Des lasagnes.", "timestamp": now + 61},
+    ], title="Bot Chat", agent="cuisine", last_active=now + 61, started_at=now - 10)
+
     # family news, both ways
     propose(alex, "n1", [{"id": "lea", "name": "Léa"}], "Je rentre tard")
     told = alex.post("/v1/family/proposals/n1/send", headers=AUTH, json={"text": "Je rentre vers 21 h"})
@@ -196,13 +205,6 @@ def test_two_homes_link_through_the_relay_whichever_scans(bridges, fakes, relay,
         "sent": ["Alex"], "failed": []}
 
     # a shared agent: Léa shares Cuisine, Alex reads its conversations through the relay
-    fakes.hermes.override = None
-    fakes.hermes.v0225 = True
-    now = time.time()
-    fakes.hermes.add_session("api_main", [
-        {"id": 1, "role": "user", "content": "Un menu pour samedi ?", "timestamp": now + 60},
-        {"id": 2, "role": "assistant", "content": "Des lasagnes.", "timestamp": now + 61},
-    ], title="Bot Chat", agent="cuisine", last_active=now + 61, started_at=now - 10)
     shared = lea.put("/v1/agents/cuisine/shares", headers=AUTH, json={"households": ["alex"], "confirmed": True})
     assert shared.status_code == 200 and shared.json()["told"] == {"alex": True}, shared.text
     offered = alex.get("/v1/shared-agents", headers=AUTH).json()["agents"]

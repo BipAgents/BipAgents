@@ -218,8 +218,10 @@ def test_j36_telling_the_family_waits_for_the_persons_send(homes):
     assert not shown.family_news_problems(received, received=1), shown.family_news_problems(received, received=1)
     note = received["received"][0]
     assert (note["from"], note["from_agent"], note["text"]) == ("Alex", "Vie", "Pizzas ce midi, tu en veux une ?")
-    rows = b.get("/v1/notifications", headers=AUTH, params={"limit": 50}).json()["notifications"]
-    assert [r for r in rows if r["type"] == "family"], [r["type"] for r in rows]
+    assert wait_until(
+        lambda: any(r["type"] == "family" for r in b.get("/v1/notifications", headers=AUTH, params={"limit": 50}).json()["notifications"]),
+        timeout=10,
+    ), [r["type"] for r in b.get("/v1/notifications", headers=AUTH, params={"limit": 50}).json()["notifications"]]
     assert b.post(f"/v1/family/received/{note['id']}/seen", headers=AUTH).status_code == 200   # « OK »
     assert b.get("/v1/family/news", headers=AUTH, params={"agent": "coach"}).json()["received"] == []
 
