@@ -19,7 +19,8 @@
   // cases: tests_kit/merge-vectors.json) ----------------------------------------------------------------------------
   // base: what the page last read or wrote of a key; mine: what it writes now; theirs: what the bridge has. Each
   // side's changes are kept: an object key by key, lines by their id (else as values; colliding new ids both stay),
-  // a small counter step (|delta| <= 10, |n| < 1e9), anything else the page's. `undefined`: no such key.
+  // a counter's step when both sides moved it by one (+1 or -1, |n| < 1e9: two +1 at once give +2; Alex 30/11), anything
+  // else the page's (the last value: a wizard's step, a rating, a setting). `undefined`: no such key.
   function canon(v) {
     if (v === undefined) return "~";
     if (v === null || typeof v !== "object") return JSON.stringify(v);
@@ -132,7 +133,7 @@
     if (Array.isArray(mine) && Array.isArray(theirs) && (base === undefined || Array.isArray(base))) {
       return mergeLists(Array.isArray(base) ? base : [], mine, theirs);
     }
-    if (whole(base, 1e9) && whole(mine, 1e9) && whole(theirs, 1e9) && Math.abs(mine - base) <= 10 && Math.abs(theirs - base) <= 10) return theirs + (mine - base);
+    if (whole(base, 1e9) && whole(mine, 1e9) && whole(theirs, 1e9) && Math.abs(mine - base) === 1 && Math.abs(theirs - base) === 1) return theirs + mine - base;
     return mine;
   }
 
@@ -159,7 +160,7 @@
     var listeners = [];
     var mode = "idle", canWrite = true, loaded = false, sending = false, asking = false, again = false, started = false;
     // latest rev from a write, consecutive older reads, trusted gesture, remote listeners
-    var newest = -1, stale = 0, gesture = false;
+    var newest = -1, stale = 0, gesture = false, held = false;
     var cache = null, note = null, noteTimer = null, retry = null, saidLocal = false, saidReadonly = false;
     var refusals = [], remote = [];
     var readyResolve;
@@ -184,19 +185,14 @@
     var word = key => { var w = WORDS[key]; return w[lang().slice(0, 2).toLowerCase()] || w.en; };
     var copy = v => v === undefined ? undefined : JSON.parse(JSON.stringify(v));
     var same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-    var bytes = text => typeof TextEncoder === "function" ? new TextEncoder().encode(text).length : unescape(encodeURIComponent(text)).length;
+    // UTF-8 bytes of JSON text (never a lone surrogate: JSON.stringify escapes them)
+    var bytes = text => unescape(encodeURIComponent(text)).length;
     var jbytes = v => bytes(JSON.stringify(v));
     var notify = (cbs, run) => cbs.forEach(fn => { try { run(fn); } catch (e) { setTimeout(() => { throw e; }); } });
 
     function newId() {
-      var out = "";
-      if (window.crypto && crypto.getRandomValues) {
-        var raw = new Uint8Array(12);
-        crypto.getRandomValues(raw);
-        for (var i = 0; i < raw.length; i++) out += (raw[i] % 36).toString(36);
-      } else {
-        out = Math.random().toString(36).slice(2, 14);
-      }
+      var out = "", raw = crypto.getRandomValues(new Uint8Array(12));
+      for (var i = 0; i < raw.length; i++) out += (raw[i] % 36).toString(36);
       return out + Date.now().toString(36);
     }
 
@@ -207,10 +203,11 @@
         note = doc.createElement("div");
         note.id = "bip-store-note";
         note.setAttribute("role", "status");
-        note.style.cssText = "position:fixed!important;left:50%!important;bottom:12px!important;transform:translateX(-50%)!important;" +
-          "z-index:2147483647!important;max-width:86vw!important;padding:6px 14px!important;border-radius:999px!important;" +
-          "background:rgba(60,60,67,.9)!important;color:#fff!important;font:600 12.5px/1.35 -apple-system,system-ui,sans-serif!important;" +
-          "text-align:center!important;pointer-events:none!important;display:none";
+        // each rule !important (a page's own CSS never hides it), but `display`, set here
+        note.style.cssText = ("position:fixed;left:50%;bottom:12px;transform:translateX(-50%);z-index:2147483647;max-width:86vw;" +
+          "padding:6px 14px;border-radius:999px;background:rgba(60,60,67,.9);color:#fff;" +
+          "font:600 12.5px/1.35 -apple-system,system-ui,sans-serif;text-align:center;pointer-events:none;").replace(/;/g, "!important;") +
+          "display:none";
         doc.body.appendChild(note);
       }
       clearTimeout(noteTimer);
@@ -256,9 +253,9 @@
       return !nativeUA && typeof window.addEventListener !== "function";
     }
 
-    // Writes that could go now and haven't (those waiting for the person's first touch are not late).
+    // Writes that could go now and haven't (those waiting for the person's touch are not late).
     function unsent() {
-      if (!touched()) return false;
+      if (!touched() || held) return false;
       for (var i = 0; i < pending.length; i++) if (!pending[i].sent && !pending[i].stay) return true;
       return false;
     }
@@ -450,7 +447,7 @@
     }
 
     function pump() {
-      if (sending || mode === "local" || mode === "readonly" || !loaded || !touched()) return;
+      if (sending || held || mode === "local" || mode === "readonly" || !loaded || !touched()) return;
       var w = null;
       for (var i = 0; i < pending.length; i++) if (!pending[i].sent && !pending[i].stay) { w = pending[i]; break; }
       if (!w) return;
@@ -507,6 +504,9 @@
           setMode("readonly");
           settle();
           if (!saidReadonly) refuse("read_only");
+        } else if (b.code === "no_touch") {
+          // the app saw no touch nor typing in the page just before (Alex 30/11): it goes at the person's next one
+          held = true;
         } else if (wrapped && b.code === "too_big" && jbytes(merged) < jbytes(op.value)) {
           // friend 1 KB sealed cap may reject bip.merge while plain merged fits: retry once unwrapped
           w.plain = true;
@@ -535,13 +535,15 @@
       if (doc.addEventListener) doc.addEventListener("visibilitychange", () => { if (doc.visibilityState !== "hidden") poll(); });
     }
 
-    // The person's first touch: what the page wrote before it goes now (never input/click: execCommand('insertText')
-    // fires a trusted input event without user activation).
+    // The person's touch: what the page wrote before it goes now (never input/click: execCommand('insertText') fires a
+    // trusted input event without user activation). The app's door takes a write only just after a real touch or typing
+    // in the page (PageStoreDoor, Alex 30/11): one it refused (`held`) goes at the next.
     if (typeof window.addEventListener === "function") {
       ["pointerdown", "touchstart", "mousedown", "keydown"].forEach(type => {
         window.addEventListener(type, e => {
-          if (gesture || !e || e.isTrusted !== true) return;
+          if (!e || e.isTrusted !== true) return;
           gesture = true;
+          held = false;
           setTimeout(pump);
         }, true);
       });
@@ -701,10 +703,6 @@
     var METHODS = ["getItem", "setItem", "removeItem", "clear", "key"];
     // A Storage as pages use it: its methods, `length`, and each key as a property (localStorage.theme = "dark").
     function storage(api, names, has) {
-      if (typeof Proxy !== "function") {
-        Object.defineProperty(api, "length", { get: function () { return names().length; } });
-        return api;
-      }
       return new Proxy(Object.create(null), {
         get: (t, p) => {
           if (typeof p === "symbol") return undefined;
@@ -785,7 +783,7 @@
         start();
         if (typeof cb !== "function") return;
         listeners.push(cb);
-        if (loaded) setTimeout(() => { try { cb({ keys: Object.keys(current()), mine: false, first: true }); } catch (e) { throw e; } });
+        if (loaded) setTimeout(() => cb({ keys: Object.keys(current()), mine: false, first: true }));
       },
       get ready() { start(); return ready; },
       get state() { return mode; },
@@ -887,13 +885,15 @@
       return out;
     }));
 
-    var SENSITIVE = /(?:^|[^\p{L}])(?:(?:pass|mdp|pin|otp|iban|cvv|cvc|secret|token)(?:[^\p{L}]|$)|cc-)|password|mot[\s_-]*de[\s_-]*passe|one-time-code/iu;
+    // a password, a card or a code in the apps' languages and Dutch (personal review of 30/11, P2), wherever a page
+    // says it: name, id, autocomplete, label, placeholder (« cardNumber », « card_no » read as words)
+    var SENSITIVE = /(?:^|[^\p{L}])(?:(?:pass|pwd|mdp|pin|nip|otp|iban|cv[vcn]|csc|secret|token|clave)\d?(?:[^\p{L}]|$)|cc-)|pass(?:w|code|phrase)|kennwort|contrase|wachtwoord|pincode|mot\W*de\W*passe|one-time-code|card\W*(?:n|exp)|cr[ée]dit\W*card|kreditkarte|tarjeta|carte\W*(?:bancaire|de\W*cr)|(?:num[ée]ro|n°)\W*de\W*carte|k(?:arte|aart)n*nummer|api\W*key|crypto|pr[üu]fnummer|seguridad|security\W*code|beveiligingscode/iu;
     var NUM = /^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i;
     var ga = (el, k) => el.getAttribute(k);
     var sensitive = el => {
       var p = [ga(el, "autocomplete"), el.name, el.id, ga(el, "placeholder"), ga(el, "aria-label")];
       if (el.labels && el.labels[0]) p.push(el.labels[0].textContent);
-      return SENSITIVE.test(p.filter(Boolean).join(" ").replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2").replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, "$1 $2"));
+      return SENSITIVE.test(p.filter(Boolean).join(" ").replace(/_/g, " ").replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, "$1 $2").replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, "$1 $2"));
     };
     var typeOf = el => String(el.type || ga(el, "type") || "").toLowerCase();
     var kindOf = el => {
@@ -903,7 +903,7 @@
         if (/^(password|hidden|file|submit|button|reset|image)$/.test(t) || sensitive(el)) return null;
         return t === "checkbox" || t === "radio" || t === "range" ? t : ctrl ? null : "text";
       }
-      if (tag === "SELECT") return el.multiple ? "many" : "select";
+      if (tag === "SELECT") return sensitive(el) ? null : el.multiple ? "many" : "select";
       if (tag === "TEXTAREA") return ctrl || sensitive(el) ? null : "text";
       return !ctrl && el.isContentEditable && !sensitive(el) ? "editable" : null;
     };
@@ -1052,12 +1052,14 @@
     on("input", e => {
       var f = fieldOf(e.target);
       if (!f || telling === f) return;
-      f.u = 1;
+      // the person's only (the page's own event at load, drawing a slider's value or choosing a radio, never stops what
+      // was kept coming back; a radio the person chose while its group was cut between two chunks: reprise n° 5)
+      f.u |= e.isTrusted;
       clearTimeout(timers[f.id]);
       if (f.kind === "text" || f.kind === "editable" || f.kind === "range") timers[f.id] = setTimeout(() => save(f), 400);
       else save(f);
     });
-    on("change", e => { var f = fieldOf(e.target); if (f && telling !== f) { f.u = 1; save(f); } });
+    on("change", e => { var f = fieldOf(e.target); if (f && telling !== f) { f.u |= e.isTrusted; save(f); } });
     // and what the page did to them after a tap (« Ajouter » empties its field): kept as it is then
     var sweep = () => list.forEach(f => { if (!timers[f.id] && ok(f) && canon(read(f)) !== canon(f.last)) { f.u = 1; save(f); } });
     ["click", "keyup"].forEach(t => on(t, e => {

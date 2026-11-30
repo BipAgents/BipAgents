@@ -23,21 +23,22 @@
 //!   the person never touched is turned on again. Until the guard ran (a model changed by SSH a few seconds ago), the
 //!   agent is already kept out of the circle ([`enabled`]). Its in-conversation asks for the Carnet and Health are not
 //!   offered (tool_asks.rs `askable`);
-//! - **Outlook** (1.2 unified « Outils privés », Alex 29/11 13:12): an agent on an outside model, or one the bridge
-//!   cannot tell, doesn't get the person's Outlook (outlook.rs `kept_on_the_place`, read from where its model runs at
-//!   every call: a model changed by SSH counts at once), until the person switches « Outils privés » ON on a
-//!   self-hosted place (`PUT /v1/agents/{id}/private-tools`, kept for that provider only). It stays chosen meanwhile,
-//!   so a return to a model that is not outside gives it back as the person had it; a new outside provider starts OFF.
+//! - **« Isoler », one switch** (Alex 30/11, replacing « Outils privés » of 29/11): an isolated agent has none of the
+//!   person's private tools (mails, the phone's and Google's calendars, contacts, reminders, Drive, Notion, Finary,
+//!   Link, Outlook, Obsidian, Health: every gate asks [`isolated_now`]), nothing of what the other agents know of the
+//!   person (shared memory, Carnet), and no exchange with the other agents either way (rules.rs `isolated`). An agent
+//!   on an outside model, or one the bridge cannot tell, is isolated by default on a self-hosted place (an agent set
+//!   up by hand, unmanaged or from the person's own Hermes included: [`can_isolate`]); the person takes it out of
+//!   isolation knowingly (the apps ask Oui / Non: `PUT /v1/agent-rules/isolated {on: false}` is that yes), for that
+//!   provider only ([`apply_isolation`]): another outside provider isolates it again, at once ([`outside_restricted`],
+//!   read from where its model runs at every call). Any other agent is not isolated by default; isolating it takes its
+//!   private tools, Carnet and Health too, and taking it out gives back what isolation had turned off.
 //!
 //!     data_dir/agent_shared_memory.json   {"off": [agent], "outside": {agent: {"provider", "label", "at", "off": [what]}},
-//!                                          "outlook_ok": {agent: provider}}  (0600)
-//!     PUT /v1/agents/{agent_id}/shared-memory {on} → {id, on}   404 unknown agent, 409 others_facing, 400 by_hand
+//!                                          "private_tools": {agent: provider}, "kept": {agent: {"off": [what]}}}  (0600)
 //!
-//! `GET /v1/agents/{agent_id}/settings` gives `shared_memory: {on, outside: {provider, label, since, outlook?} | null}`
-//! (agents_admin.rs; `outlook: true` while it is chosen in Outlook and off for this model),
-//! absent for an agent without the setting: its presence tells the apps this bridge has it
-//! (contracts/shared-memory/cases.json). An app 1.0 doesn't show it: the bridge applies the defaults and the cleaning
-//! all the same.
+//! `GET /v1/agents/{agent_id}/settings` gives `isolation: {on, outside: {provider, label, since} | null}`
+//! (agents_admin.rs), absent for an agent other people talk to (contracts/shared-memory/cases.json).
 //!
 //! The log says « shared memory on → off · agent X », nothing else. No Python counterpart.
 
@@ -45,10 +46,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
-use axum::extract::{Path as UrlPath, State};
-use axum::response::Response;
-use axum::routing::put;
-use axum::Router;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -56,14 +53,14 @@ use crate::agents_admin::pyyaml::Yaml;
 use crate::app::AppState;
 use crate::config::{AgentConfig, Config};
 use crate::py;
-use crate::web::{self, ApiResult, HttpError, JsonObject};
+use crate::web::HttpError;
 
 /// What a 409 says: an agent other people talk to has no shared memory.
 pub const OTHERS_FACING: &str = "others_facing";
-/// What a 400 says: an agent set up by hand keeps its own memory.
-pub const BY_HAND: &str = "by_hand";
-/// What a 400 says: « Outils privés » only applies to an agent on an outside (or unknown) model.
-pub const NOT_OUTSIDE: &str = "not_outside";
+/// What a 409 says: the agent is isolated (« Isoler »), so a private tool is refused until the person takes it out.
+pub const ISOLATED: &str = "isolated";
+/// What a 409 says: on the offer, an agent on an outside model can't leave isolation.
+pub const OUTSIDE_MODEL: &str = "outside_model";
 /// What the bridge turns off for an outside model (`Guarded::off`).
 pub const SHARED: &str = "shared_memory";
 pub const NOTEBOOK: &str = "notebook";
@@ -158,6 +155,36 @@ pub struct Guarded {
     /// the Health categories it read when the bridge turned Health off, given back on the return (review 2, C9)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub health: Vec<String>,
+    /// the tools given to it alone when isolation took them (« limité » lists: a mailbox, a calendar… and Link, as
+    /// tool_access.rs keys and [`LINK_TOOL`]): given back when it leaves isolation (Alex 30/11: « oui il les retrouve »)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<String>,
+}
+
+/// Link Agent Wallet among the tools isolation took ([`Guarded::tools`]).
+pub const LINK_TOOL: &str = "link";
+
+/// The tools given to `agent` alone now ([`Guarded::tools`]): the « limité » lists it is in, and Link when chosen.
+fn own_tools(config: &Config, agent: &str) -> Vec<String> {
+    let limited = crate::tool_access::load(config).limited;
+    let mut out: Vec<String> = crate::tool_access::connected(config)
+        .into_iter()
+        .filter(|t| limited.contains(&t.key) && t.agents.iter().any(|a| a == agent))
+        .map(|t| t.key)
+        .collect();
+    if crate::link_wallet::chosen(config, agent) {
+        out.push(LINK_TOOL.into());
+    }
+    out
+}
+
+fn merged(mut a: Vec<String>, b: impl IntoIterator<Item = String>) -> Vec<String> {
+    for x in b {
+        if !a.contains(&x) {
+            a.push(x);
+        }
+    }
+    a
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -179,14 +206,59 @@ pub struct Stored {
     /// B, Alex 24/11; [`outlook_allowed`])
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outlook_ok: BTreeMap<String, String>,
-    /// Self-hosted only (`!config.cloud`, Alex 29/11 13:12): agents on an outside (or unknown) model for which the
-    /// person explicitly switched « Outils privés » ON, keyed by agent → provider id. Switching to another outside
-    /// provider or returning to Own/Europe clears it so a new outside provider starts OFF by default.
+    /// Self-hosted only (`!config.cloud`): agents on an outside (or unknown) model the person took out of isolation,
+    /// knowingly (Oui / Non in the apps), keyed by agent → provider id (the key's name is the « Outils privés » switch
+    /// of 29/11 that « Isoler » replaced). Another outside provider or a return to Own/Europe clears it, so a new
+    /// outside provider starts isolated.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub private_tools: BTreeMap<String, String>,
-    /// One-time migration to the unified « Outils privés » switch (Alex 29/11 13:12) completed.
+    /// The one-time migration to « Outils privés » (29/11) ran: its state is what [`migrate_isolation`] reads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private_tools_migrated: bool,
+    /// What isolation turned off for an agent the person isolated while its model is not outside ([`SHARED`],
+    /// [`NOTEBOOK`], [`HEALTH`], [`LINKS`], Health's categories): given back when they take it out (an outside model's
+    /// own notes stay in `outside`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub kept: BTreeMap<String, Guarded>,
+    /// The one-time migration to the single « Isoler » switch (Alex 30/11) ran.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolation_migrated: bool,
+    /// The tools to give back to an agent that left isolation ([`Guarded::tools`]): tool_access::sync puts it back in
+    /// those lists, then forgets them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools_back: BTreeMap<String, Vec<String>>,
+    /// The « limité » lists tool_access::sync took an isolated agent out of (whenever that happened, a model changed
+    /// by SSH before the guard saw it included): given back with the rest when it leaves isolation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub taken: BTreeMap<String, Vec<String>>,
+}
+
+/// tool_access::sync took isolated `agent` out of the « limité » list `key`: noted to give back ([`Stored::taken`]).
+pub fn note_taken(config: &Config, agent: &str, key: &str) {
+    if let Err(err) = update(config, |s| {
+        let keys = s.taken.entry(agent.to_string()).or_default();
+        if !keys.iter().any(|k| k == key) {
+            keys.push(key.to_string());
+        }
+    }) {
+        tracing::warn!(agent = %agent, error = %err, "a tool taken by isolation not noted");
+    }
+}
+
+/// The tools to give back now (tool_access::sync): agent → keys, for the agents no longer isolated.
+pub fn tools_back(config: &Config) -> BTreeMap<String, Vec<String>> {
+    read(config)
+        .tools_back
+        .into_iter()
+        .filter(|(agent, _)| config.agent(Some(agent)).is_some_and(|found| !isolated_now(config, found)))
+        .collect()
+}
+
+/// tool_access::sync gave these agents their tools back: forgotten.
+pub fn tools_given_back(config: &Config, agents: &[String]) {
+    if let Err(err) = update(config, |s| s.tools_back.retain(|a, _| !agents.contains(a))) {
+        tracing::warn!(error = %err, "tools given back not noted");
+    }
 }
 
 fn path(config: &Config) -> PathBuf {
@@ -246,6 +318,20 @@ pub fn has_setting(config: &Config, agent: &str) -> bool {
     runs_profile(config, agent) && !crate::vault::others_facing(config, agent)
 }
 
+/// Whether `agent` has « Isoler » (Alex 30/11): an agent of this place's person that no one else talks to, one set up
+/// by hand, unmanaged or from the person's own Hermes included (the family's agent, a project agent, one shared with a
+/// relative or another household writes to are apart already: vault::others_facing).
+pub fn can_isolate(config: &Config, agent: &str) -> bool {
+    config.agent(Some(agent)).is_some()
+        && !agent.contains(crate::households::SEPARATOR)
+        && !crate::vault::others_facing(config, agent)
+}
+
+/// Whether the outside model's protection looks after `agent`: the bridge runs its profile, or it has « Isoler ».
+fn guarded(config: &Config, agent: &str) -> bool {
+    runs_profile(config, agent) || can_isolate(config, agent)
+}
+
 /// Where `agent`'s model runs as the protection sees it: `Some((provider, label))` outside, a model it cannot tell
 /// included (« in doubt, it protects »: review C1); None on our providers or the person's own.
 pub fn outside_now(config: &Config, agent: &AgentConfig) -> Option<(String, String)> {
@@ -258,16 +344,11 @@ pub fn outside_now(config: &Config, agent: &AgentConfig) -> Option<(String, Stri
     }
 }
 
-/// Whether « Outils privés » is explicitly turned ON for `agent` on a self-hosted place (`!config.cloud`) for its
-/// current outside (or unknown) provider (Alex 29/11 13:12). Never true on cloud (`config.cloud == true`) or when the
-/// agent is no longer eligible (`!has_setting`: others-facing or by-hand).
-pub fn private_tools_on(config: &Config, agent: &AgentConfig) -> bool {
-    private_tools_on_in(config, agent, &read(config))
-}
-
+/// Whether the person took `agent` out of isolation for this outside (or unknown) provider, on a self-hosted place
+/// (`!config.cloud`). Never on the offer, nor for an agent other people talk to.
 fn private_tools_on_for(config: &Config, agent: &AgentConfig, provider: &str, stored: &Stored) -> bool {
     !config.cloud
-        && has_setting(config, &agent.name)
+        && can_isolate(config, &agent.name)
         && stored.private_tools.get(&agent.name).map(String::as_str) == Some(provider)
 }
 
@@ -278,8 +359,8 @@ fn private_tools_on_in(config: &Config, agent: &AgentConfig, stored: &Stored) ->
     private_tools_on_for(config, agent, &provider, stored)
 }
 
-/// Whether `agent` is currently restricted by an outside (or unknown) model: on an outside/unknown model AND
-/// « Outils privés » is NOT turned on (or on cloud / ineligible agent, where the switch cannot be active).
+/// Whether `agent` is currently restricted by an outside (or unknown) model: on an outside/unknown model the person
+/// never took it out of isolation for (or on the offer, or an agent other people talk to).
 pub fn outside_restricted(config: &Config, agent: &AgentConfig) -> Option<(String, String)> {
     let outside = outside_now(config, agent)?;
     if private_tools_on_for(config, agent, &outside.0, &read(config)) {
@@ -288,45 +369,28 @@ pub fn outside_restricted(config: &Config, agent: &AgentConfig) -> Option<(Strin
     Some(outside)
 }
 
-/// Whether an outside/unknown model blocks explicit private-tool assignment or runtime access (Outlook, phone
-/// calendar/contacts/reminders, Google Calendar, mailboxes, Obsidian, Drives, Connections, `limited` tools).
-///
-/// On a self-hosted place (`!config.cloud`), an agent set up by hand (`!runs_profile`: unmanaged Hermes without
-/// `[hermes]` hub, `host_home`, or `hands_off`) that does not face other people (`!vault::others_facing`) has no
-/// « Outils privés » switch (`private_tools_view == None`, `PUT /v1/agents/{id}/private-tools` -> `400 by_hand`)
-/// and is already excluded from automatic `"for": "all"` tools (`tool_access::never_why` == `"by_hand"`). Returning
-/// `None` here avoids dead-end `409 outside_model` refusals for self-hosted by-hand installs (R0), while cloud
-/// (`config.cloud == true`), managed profiles (`runs_profile`), and `others_facing` agents always fail closed.
-pub fn private_tool_outside_blocked(config: &Config, agent: &AgentConfig) -> Option<(String, String)> {
-    if !config.cloud
-        && !runs_profile(config, &agent.name)
-        && !crate::vault::others_facing(config, &agent.name)
-    {
-        return None;
-    }
-    outside_restricted(config, agent)
+/// Whether `agent` is isolated now (« Isoler », Alex 30/11): the person's switch (rules.rs `isolated`, every agent
+/// when `agent-rules.json` can't be read), or an outside (or unknown) model the person never took it out of isolation
+/// for ([`outside_restricted`]: a model changed by SSH a moment ago counts at once). Every gate of a private tool asks
+/// it (mails, calendars, contacts, reminders, Drive, Notion, Finary, Link, Outlook, Obsidian, Health, the Carnet), and
+/// tool_access.rs takes an isolated agent out of the tools' lists.
+pub fn isolated_now(config: &Config, agent: &AgentConfig) -> bool {
+    crate::rules::isolated(config, &agent.name) || outside_restricted(config, agent).is_some()
 }
 
-/// Human-readable refusal message when `outside_restricted` blocks a private tool for `agent`.
-/// Only tells the person to turn on « Outils privés » when that switch actually exists for `agent`
-/// (`!config.cloud && has_setting`).
-pub fn outside_refusal_message(config: &Config, agent: &str) -> String {
-    if !config.cloud && has_setting(config, agent) {
-        format!("{agent} runs on an outside model: turn on « Outils privés » on its page first")
-    } else {
+/// What a refusal says when [`isolated_now`] keeps a private tool from `agent`.
+pub fn isolated_refusal_message(config: &Config, agent: &str) -> String {
+    let outside = config.agent(Some(agent)).and_then(|found| outside_now(config, found)).is_some();
+    if config.cloud && outside {
         format!("{agent} runs on an outside model and cannot use private tools on this place")
+    } else {
+        format!("{agent} is isolated: take it out of « Isoler » on its page first")
     }
 }
 
-/// Standard HTTP `409 outside_model` error for legacy/direct private-tool routes.
-pub fn outside_refusal_http(config: &Config, agent: &str) -> HttpError {
-    HttpError::json(
-        409,
-        json!({
-            "code": "outside_model",
-            "detail": outside_refusal_message(config, agent),
-        }),
-    )
+/// `409 isolated` for a private tool's route.
+pub fn isolated_refusal_http(config: &Config, agent: &str) -> HttpError {
+    HttpError::json(409, json!({"code": ISOLATED, "detail": isolated_refusal_message(config, agent)}))
 }
 
 /// Whether `agent` may be in the circle as far as this setting goes: it has the setting, the person did not turn it
@@ -362,32 +426,22 @@ pub fn turned_off(config: &Config, agent: &str) -> bool {
 }
 
 /// Whether what the person's other agents hold stays away from `agent` (an agent whose profile the bridge runs): its
-/// shared memory off, or a model outside or that it cannot tell (unless « Outils privés » is ON). No handover into
+/// shared memory off, or a model outside or that it cannot tell (unless the person took it out of isolation for it). No handover into
 /// its memory, no imported facts, no Carnet or Health offered on a card (tool_asks.rs).
 pub fn protected(config: &Config, agent: &AgentConfig) -> bool {
     runs_profile(config, &agent.name) && (turned_off(config, &agent.name) || outside_restricted(config, agent).is_some())
 }
 
 /// Whether the Carnet and Health are kept off `agent`'s cards (tool_asks.rs: its own asks, « Aussi pour… », an answer
-/// to a card waiting from before; review C3): a model outside, or one the bridge cannot tell once the protection
-/// applied, unless « Outils privés » is ON. They come back on only from the app, with its explanation.
+/// to a card waiting from before; review C3): it is isolated ([`isolated_now`]). They come back with « Isoler » only.
 pub fn kept_from_cards(config: &Config, agent: &AgentConfig) -> bool {
-    if private_tools_on(config, agent) {
-        return false;
-    }
-    match effective_place(config, agent) {
-        crate::outside_model::Place::Outside { .. } => true,
-        crate::outside_model::Place::Unknown => read(config).outside.contains_key(&agent.name),
-        _ => false,
-    }
+    isolated_now(config, agent)
 }
 
-/// Whether `agent` may use the person's Outlook as far as the protection goes (outlook.rs `kept_on_the_place`;
-/// unified « Outils privés », Alex 29/11 13:12): its model is ours or the person's own, OR on a self-hosted place
-/// (`!config.cloud`) it is an eligible own agent with « Outils privés » switched ON for this provider.
-/// Never true on cloud for an outside/unknown model; legacy `outlook_ok` never bypasses this at runtime.
+/// Whether `agent` may use the person's Outlook as far as isolation goes (outlook.rs `kept_on_the_place`): not
+/// isolated ([`isolated_now`]). A legacy `outlook_ok` never opens it.
 pub fn outlook_allowed(config: &Config, agent: &AgentConfig) -> bool {
-    private_tool_outside_blocked(config, agent).is_none()
+    !isolated_now(config, agent)
 }
 
 /// The person took `agent` out of Outlook: clear any legacy `outlook_ok` note.
@@ -439,7 +493,8 @@ pub fn set(config: &Config, agent: &str, on: bool) -> std::io::Result<bool> {
 /// (rooms.rs `candidates`), its hidden room conversation made anew ([`crate::rooms::drop_sessions`]), no room note
 /// joined to its own conversation and no `room_history` (rooms_memory.rs), no room mate's folder.
 pub fn out_of_rooms(config: &Config, agent: &str) -> bool {
-    config.agent(Some(agent)).is_some() && crate::rules::load(config).is_isolated(agent)
+    // isolated by the person, or by an outside model the guard has not seen yet (review R4: at once)
+    config.agent(Some(agent)).is_some_and(|found| crate::rules::isolated(config, agent) || outside_restricted(config, found).is_some())
 }
 
 /// Hermes' tool that reads the agent's earlier conversations.
@@ -552,8 +607,8 @@ fn is_household_receiver(config: &Config, agent: &str) -> bool {
     crate::rules::household_receivers(&world, &rules).contains(agent)
 }
 
-/// Actively strips a stale `private_tools` entry and re-engages outside-model protections when an agent is no longer
-/// eligible (`!has_setting`: shared with a relative, opened to a household, family/project, or set up by hand).
+/// Actively strips a stale `private_tools` entry and re-engages outside-model protections when an agent no longer has
+/// « Isoler » (`!can_isolate`: shared with a relative, opened to a household, family/project).
 fn enforce_ineligible_place(
     config: &Config,
     agent: &AgentConfig,
@@ -563,7 +618,7 @@ fn enforce_ineligible_place(
     use crate::outside_model::Place;
     let name = agent.name.as_str();
     let stored = read(config);
-    if !runs_profile(config, name) {
+    if !guarded(config, name) {
         if stored.private_tools.contains_key(name) || stored.outlook_ok.contains_key(name) {
             let _ = update(config, |s| {
                 s.private_tools.remove(name);
@@ -643,7 +698,7 @@ fn enforce_ineligible_place(
             let at = s.outside.get(name).filter(|g| g.provider == provider).map(|g| g.at).unwrap_or(now);
             s.outside.insert(
                 name.to_string(),
-                Guarded { provider: provider.clone(), label, at, off, health: categories },
+                Guarded { provider: provider.clone(), label, at, off, health: categories, tools: Vec::new() },
             );
         })?;
         out.changed.shared = shared_was_on || was_private_on;
@@ -653,7 +708,7 @@ fn enforce_ineligible_place(
             target: "bipbridge::agents",
             agent = %name,
             provider = %provider,
-            "outside model: agent no longer eligible for « Outils privés », protections re-engaged"
+            "outside model: agent no longer has « Isoler », protections re-engaged"
         );
         Ok(())
     })();
@@ -699,11 +754,11 @@ fn reisolate_outside(config: &Config, name: &str, now: f64) -> Option<Vec<(Strin
 /// (e.g. just shared with a relative or opened to another household).
 pub async fn enforce_ineligible(state: &AppState, agent: &AgentConfig) {
     let config = state.config();
-    if has_setting(&config, &agent.name) {
+    if can_isolate(&config, &agent.name) {
         return;
     }
     let stored = read(&config);
-    let escaped_isolation = runs_profile(&config, &agent.name)
+    let escaped_isolation = guarded(&config, &agent.name)
         && outside_restricted(&config, agent).is_some()
         && !is_household_receiver(&config, &agent.name)
         && {
@@ -713,7 +768,7 @@ pub async fn enforce_ineligible(state: &AppState, agent: &AgentConfig) {
     let needs_tighten = stored.private_tools.contains_key(&agent.name)
         || stored.outlook_ok.contains_key(&agent.name)
         || escaped_isolation
-        || (runs_profile(&config, &agent.name)
+        || (guarded(&config, &agent.name)
             && outside_restricted(&config, agent).is_some()
             && (crate::notebook::enabled(&config, &agent.name) || crate::health::enabled(&config, &agent.name)));
     if !needs_tighten {
@@ -734,9 +789,9 @@ pub async fn enforce_ineligible_all(state: &AppState) {
     let config = state.config();
     let agents: Vec<AgentConfig> = config.agents.values().cloned().collect();
     for agent in &agents {
-        if !has_setting(&config, &agent.name) {
+        if !can_isolate(&config, &agent.name) {
             enforce_ineligible(state, agent).await;
-        } else if runs_profile(&config, &agent.name) && outside_restricted(&config, agent).is_some() {
+        } else if outside_restricted(&config, agent).is_some() {
             let _ = reisolate_outside(&config, &agent.name, py::time_time());
         }
     }
@@ -746,9 +801,9 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
     use crate::outside_model::Place;
     let name = agent.name.as_str();
     let stored = read(config);
-    // An agent that became ineligible (`others_facing` or `by_hand`) while `private_tools` was stored must lose it
+    // An agent that no longer has « Isoler » (`others_facing`) while `private_tools` was stored must lose it
     // immediately instead of hitting the same-provider fast path.
-    if !has_setting(config, name) && stored.private_tools.contains_key(name) {
+    if !can_isolate(config, name) && stored.private_tools.contains_key(name) {
         if matches!(place, Place::Outside { .. } | Place::Unknown) {
             return enforce_ineligible_place(config, agent, place, now);
         }
@@ -765,7 +820,7 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
         (Place::Outside { provider, .. }, Some(g)) if g.provider == *provider
     ) || matches!((&place, &record), (Place::Unknown, Some(_)));
     if same_outside {
-        if runs_profile(config, name) && outside_restricted(config, agent).is_some() {
+        if guarded(config, name) && outside_restricted(config, agent).is_some() {
             if let Some(before_links) = reisolate_outside(config, name, now) {
                 return Guard { links: Some(before_links), ..Guard::default() };
             }
@@ -780,7 +835,9 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
         (Place::Own | Place::Europe, Some(_)) => None,
         _ => unreachable!(),
     };
-    if !runs_profile(config, name) {
+    // an agent set up by hand, unmanaged or from the person's own Hermes is isolated by default too (Alex 30/11: no
+    // more R0 exception); one other people talk to is apart already
+    if !guarded(config, name) {
         return Guard::default();
     }
     let mut out = Guard::default();
@@ -789,6 +846,7 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
             (Some((provider, label)), before) => {
                 // what was turned off for an earlier provider stays noted (a return gives it back)
                 let before_categories = before.as_ref().map(|g| g.health.clone()).unwrap_or_default();
+                let before_tools = before.as_ref().map(|g| g.tools.clone()).unwrap_or_default();
                 let mut off: Vec<String> = before.map(|g| g.off).unwrap_or_default();
                 let mut note = |what: &str| {
                     if !off.iter().any(|w| w == what) {
@@ -799,6 +857,11 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
                 if shared_on {
                     note(SHARED);
                 }
+                // what was given to it alone, taken by the tools' sync now that it is isolated: noted to give back
+                let tools = merged(
+                    before_tools.clone(),
+                    own_tools(config, name).into_iter().chain(stored.tools_back.get(name).cloned().unwrap_or_default()),
+                );
                 if crate::notebook::enabled(config, name) && crate::notebook::set_enabled(config, name, false)? {
                     out.changed.notebook = true;
                     note(NOTEBOOK);
@@ -833,16 +896,17 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
                     }
                     // its conversations go on in a new session, without what was said there (review B2)
                     s.fresh.insert(name.to_string(), iso_now());
-                    // Outlook & « Outils privés » allowed on another provider: reset on this new provider
+                    // out of isolation for another provider: isolated again on this new one
                     s.outlook_ok.retain(|a, p| a != name || *p == provider);
                     s.private_tools.retain(|a, p| a != name || *p == provider);
-                    s.outside.insert(name.to_string(), Guarded { provider: provider.clone(), label, at: now, off, health: categories });
+                    s.tools_back.remove(name);
+                    s.outside.insert(name.to_string(), Guarded { provider: provider.clone(), label, at: now, off, health: categories, tools });
                 })?;
                 out.changed.shared = shared_on;
                 out.outlook = crate::outlook::chosen(config, name);
                 out.link = crate::link_wallet::chosen(config, name);
                 tracing::info!(target: "bipbridge::agents", agent = %name, provider = %provider,
-                    "outside model: shared memory, Carnet, Health, Outlook and links off by default");
+                    "outside model: isolated by default (private tools, shared memory, Carnet, Health, links)");
             }
             (None, Some(g)) => {
                 // back on our providers or the person's own model (read as such: never « in doubt »)
@@ -869,8 +933,13 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
                         out.changed.shared = true;
                     }
                     s.outside.remove(name);
+                    let given = merged(g.tools.clone(), s.taken.remove(name).unwrap_or_default());
+                    if !given.is_empty() {
+                        let back = merged(s.tools_back.remove(name).unwrap_or_default(), given);
+                        s.tools_back.insert(name.to_string(), back);
+                    }
                     s.outlook_ok.remove(name); // a next outside model asks again (choice B)
-                    s.private_tools.remove(name); // a next outside model starts with « Outils privés » OFF
+                    s.private_tools.remove(name); // a next outside model starts isolated
                 })?;
                 out.outlook = crate::outlook::chosen(config, name); // back, as the person had it
                 out.link = crate::link_wallet::chosen(config, name);
@@ -886,67 +955,180 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
     out
 }
 
-/// `isolation` in the agent's settings (agents_admin.rs `read_settings`, 1.2: « Isoler » took the place of « Mémoire
-/// partagée »): `on` (rules.rs: no links, out of the shared memory), `outside.since`: when the protection of an outside
-/// model applied (the apps say it, and ask before « Ne plus isoler »). None for an agent other people talk to (it is
-/// apart already: no « Isoler »), or one set up by hand (its links still follow the rules' screen).
+/// `isolation` in the agent's settings (agents_admin.rs `read_settings`; « Isoler », the one switch of Alex 30/11):
+/// `on` whether it is isolated now ([`isolated_now`]: by the person, or by default for an outside model), `outside`
+/// where its model runs when that is outside or unknown (`since`: when the protection applied; the apps say it once,
+/// and ask Oui / Non before taking it out of isolation). None for an agent other people talk to (apart already).
 pub fn view(config: &Config, agent: &AgentConfig) -> Option<Value> {
-    if !has_setting(config, &agent.name) {
+    if !can_isolate(config, &agent.name) {
         return None;
     }
     let stored = read(config);
     let outside = outside_now(config, agent).map(|(provider, label)| {
         let since = stored.outside.get(&agent.name).filter(|g| g.provider == provider).map(|g| g.at);
-        let mut shown = json!({"provider": provider, "label": label, "since": since});
-        if crate::outlook::held(config, &agent.name) {
-            shown["outlook"] = json!(true); // chosen in Outlook, off for it (« Rallumer Outlook ? », choice B)
-        }
-        shown
+        json!({"provider": provider, "label": label, "since": since})
     });
-    Some(json!({"on": crate::rules::isolated(config, &agent.name), "outside": outside}))
+    Some(json!({"on": isolated_now(config, agent), "outside": outside}))
 }
 
-/// `private_tools` in the agent's settings (agents_admin.rs `read_settings`; Alex 29/11 13:12):
-/// ONLY for self-hosted (`!config.cloud`) own agents (`has_setting`) running on an outside or unknown model.
-/// Absent on cloud (« Tout compris »), on local/European models, on others-facing agents, and on by-hand agents.
-pub fn private_tools_view(config: &Config, agent: &AgentConfig) -> Option<Value> {
-    if config.cloud || !has_setting(config, &agent.name) {
-        return None;
-    }
-    let (provider, label) = outside_now(config, agent)?;
-    let on = read(config).private_tools.get(&agent.name) == Some(&provider);
-    Some(json!({"on": on, "provider": provider, "label": label}))
-}
-
-/// Turns « Outils privés » ON or OFF for `agent` (self-hosted outside/unknown model, Alex 29/11 13:12):
-/// - ON: lifts shared memory, Carnet, previously-guarded Health (restoring categories), inter-agent links, Outlook,
-///   and « pour tous » tools together so the agent is treated like any normal own agent;
-/// - OFF: re-engages all those protections together and marks conversations for fresh sessions.
-pub fn apply_private_tools(config: &Config, agent: &AgentConfig, on: bool, now: f64) -> anyhow::Result<Guard> {
-    if config.cloud {
-        anyhow::bail!("not available on cloud");
-    }
-    if on && !has_setting(config, &agent.name) {
-        anyhow::bail!("this agent cannot enable private tools");
-    }
-    let Some((provider, label)) = outside_now(config, agent) else {
-        anyhow::bail!("this agent is not on an outside model");
-    };
+/// Turns `what` off for `agent` and notes it in `off` when it was on (an isolation's own write).
+fn isolate_parts(
+    config: &Config,
+    agent: &AgentConfig,
+    stored: &Stored,
+    off: &mut Vec<String>,
+    categories: &mut Vec<String>,
+    out: &mut Guard,
+    now: f64,
+) -> anyhow::Result<bool> {
     let name = agent.name.as_str();
-    let stored = read_checked(config)?;
-    let mut out = Guard::default();
-    if on {
-        let rules_now = crate::rules::load(config);
-        if rules_now.closed {
-            anyhow::bail!("agent-rules.json can't be read: fix or remove it first");
+    let mut note = |what: &str| {
+        if !off.iter().any(|w| w == what) {
+            off.push(what.into());
         }
-        let before = stored.outside.get(name).cloned();
-        let had = |what: &str| before.as_ref().is_some_and(|g| g.off.iter().any(|w| w == what));
+    };
+    let shared_on = has_setting(config, name) && !stored.off.iter().any(|a| a == name);
+    if shared_on {
+        note(SHARED);
+    }
+    if crate::notebook::enabled(config, name) && crate::notebook::set_enabled(config, name, false)? {
+        out.changed.notebook = true;
+        note(NOTEBOOK);
+    }
+    if let Some(read_cats) = crate::health::set_off_keeping_days(config, name)? {
+        *categories = read_cats.iter().map(|c| c.to_string()).collect();
+        out.health = true;
+        note(HEALTH);
+    }
+    if is_household_receiver(config, name) {
+        note(LINKS);
+        crate::rooms::drop_sessions(config, name);
+    } else if !crate::rules::load(config).is_isolated(name) {
+        let before_links = crate::rules_live::offered_now(config);
+        crate::rules::change(config, |r| {
+            r.isolated.retain(|a| a != name);
+            r.isolated.push(name.to_string());
+            for h in r.households.values_mut() {
+                h.changed = now;
+            }
+        })?;
+        out.links = Some(before_links);
+        note(LINKS);
+        crate::rooms::drop_sessions(config, name);
+    }
+    Ok(shared_on)
+}
+
+/// « Isoler » for `agent` (Alex 30/11), the person's switch or a migration's write:
+/// - `isolated`: its private tools close (every gate asks [`isolated_now`]; tool_access::sync takes it out of the
+///   tools' lists), its shared memory, Carnet and Health go off, it leaves the other agents (rules.rs `isolated`), and
+///   its conversations go on in new sessions; what was turned off is noted (in `outside` on an outside model, else in
+///   `kept`) to give back;
+/// - not `isolated`: what isolation had turned off comes back, it joins the other agents and the shared memory again,
+///   and on an outside (or unknown) model the person's yes is kept for that provider (self-hosted only: refused on the
+///   offer).
+///
+/// Errors: an agent other people talk to, an outside model on the offer, an unreadable `agent-rules.json` or
+/// `agent_shared_memory.json` (nothing changed then).
+pub fn apply_isolation(config: &Config, agent: &AgentConfig, isolated: bool, now: f64) -> anyhow::Result<Guard> {
+    isolation_noted(config, agent, isolated, now, true)
+}
+
+/// [`apply_isolation`]; `by_person`: the person's own « Isoler » (the route, a migrated « à l'écart »), noted in `kept`
+/// whatever the model, so that only their own « Ne plus isoler » undoes it, never a return to a model that is not
+/// outside (review R3); else an outside model's default (the migration), noted in its `outside` record as the guard
+/// does.
+fn isolation_noted(config: &Config, agent: &AgentConfig, isolated: bool, now: f64, by_person: bool) -> anyhow::Result<Guard> {
+    let name = agent.name.as_str();
+    if !can_isolate(config, name) {
+        anyhow::bail!("{name} is an agent other people talk to: it is apart already");
+    }
+    let outside = outside_now(config, agent);
+    if !isolated && config.cloud && outside.is_some() {
+        anyhow::bail!("{name} runs on an outside model: it stays isolated on this place");
+    }
+    let stored = read_checked(config)?;
+    if crate::rules::load(config).closed {
+        anyhow::bail!("agent-rules.json can't be read: fix or remove it first");
+    }
+    let mut out = Guard::default();
+    // the notes of this isolation: an outside model's record (its provider), else the person's own (`kept`)
+    let record = outside.as_ref().and_then(|(provider, _)| stored.outside.get(name).filter(|g| g.provider == *provider));
+    if isolated {
+        let kept = stored.kept.get(name);
+        let mut off: Vec<String> = merged(
+            record.map(|g| g.off.clone()).unwrap_or_default(),
+            kept.map(|g| g.off.clone()).unwrap_or_default(),
+        );
+        let mut categories: Vec<String> = record
+            .map(|g| g.health.clone())
+            .filter(|c| !c.is_empty())
+            .or_else(|| kept.map(|g| g.health.clone()))
+            .unwrap_or_default();
+        // what was given to it alone (« limité » lists, Link), taken by the tools' sync once it is isolated: noted to
+        // give back when it leaves isolation (Alex 30/11)
+        let tools = merged(
+            merged(record.map(|g| g.tools.clone()).unwrap_or_default(), kept.map(|g| g.tools.clone()).unwrap_or_default()),
+            own_tools(config, name).into_iter().chain(stored.tools_back.get(name).cloned().unwrap_or_default()),
+        );
+        let shared_on = isolate_parts(config, agent, &stored, &mut off, &mut categories, &mut out, now)?;
+        let consent = stored.private_tools.contains_key(name);
+        let fresh = shared_on || out.changed.notebook || out.health || out.links.is_some() || consent;
+        update(config, |s| {
+            if shared_on {
+                s.off.retain(|a| a != name);
+                s.off.push(name.to_string());
+            }
+            if fresh {
+                s.fresh.insert(name.to_string(), iso_now());
+            }
+            s.private_tools.remove(name);
+            s.outlook_ok.remove(name);
+            s.tools_back.remove(name);
+            match &outside {
+                Some((provider, label)) if !by_person => {
+                    let at = s.outside.get(name).filter(|g| g.provider == *provider).map(|g| g.at).unwrap_or(now);
+                    s.outside.insert(
+                        name.to_string(),
+                        Guarded { provider: provider.clone(), label: label.clone(), at, off, health: categories, tools },
+                    );
+                }
+                _ => {
+                    // the person's: in `kept` only (an outside record keeps no note a return to the person's own
+                    // model would give back)
+                    if let Some((provider, label)) = &outside {
+                        let at = s.outside.get(name).filter(|g| g.provider == *provider).map(|g| g.at).unwrap_or(now);
+                        s.outside.insert(
+                            name.to_string(),
+                            Guarded { provider: provider.clone(), label: label.clone(), at, ..Guarded::default() },
+                        );
+                    }
+                    s.kept.insert(name.to_string(), Guarded { off, health: categories, at: now, tools, ..Guarded::default() });
+                }
+            }
+        })?;
+        out.changed.shared = shared_on || consent;
+        tracing::info!(target: "bipbridge::agents", agent = %name, "« Isoler »: isolated");
+    } else {
+        let mut off: Vec<String> = record.map(|g| g.off.clone()).unwrap_or_default();
+        let mut categories: Vec<String> = record.map(|g| g.health.clone()).unwrap_or_default();
+        let mut tools: Vec<String> = merged(
+            record.map(|g| g.tools.clone()).unwrap_or_default(),
+            stored.taken.get(name).cloned().unwrap_or_default(),
+        );
+        if let Some(k) = stored.kept.get(name) {
+            off.extend(k.off.iter().cloned());
+            tools = merged(tools, k.tools.iter().cloned());
+            if categories.is_empty() {
+                categories = k.health.clone();
+            }
+        }
+        let had = |what: &str| off.iter().any(|w| w == what);
         let mut isolated_removed = false;
         let mut notebook_enabled_now = false;
         let mut health_enabled_now = false;
         let res: anyhow::Result<()> = (|| {
-            if rules_now.is_isolated(name) {
+            if crate::rules::load(config).is_isolated(name) {
                 let before_links = crate::rules_live::offered_now(config);
                 crate::rules::change(config, |r| {
                     r.isolated.retain(|a| a != name);
@@ -957,33 +1139,39 @@ pub fn apply_private_tools(config: &Config, agent: &AgentConfig, on: bool, now: 
                 isolated_removed = true;
                 out.links = Some(before_links);
             }
-            if !crate::notebook::enabled(config, name) && crate::notebook::set_enabled(config, name, true)? {
+            if had(NOTEBOOK) && !crate::notebook::enabled(config, name) && crate::notebook::set_enabled(config, name, true)? {
                 notebook_enabled_now = true;
                 out.changed.notebook = true;
             }
-            if had(HEALTH) {
-                let cats: &[String] = before.as_ref().map(|g| g.health.as_slice()).unwrap_or(&[]);
-                if crate::health::set_enabled_with_categories(config, name, cats)? {
-                    health_enabled_now = true;
-                    out.health = true;
-                }
+            if had(HEALTH) && crate::health::set_enabled_with_categories(config, name, &categories)? {
+                health_enabled_now = true;
+                out.health = true;
             }
             update(config, |s| {
                 let was_off = s.off.iter().any(|a| a == name);
                 s.off.retain(|a| a != name);
                 out.changed.shared = was_off;
-                s.private_tools.insert(name.to_string(), provider.clone());
                 s.outlook_ok.remove(name);
-                let at = s.outside.get(name).filter(|g| g.provider == provider).map(|g| g.at).unwrap_or(now);
-                s.outside.insert(
-                    name.to_string(),
-                    Guarded { provider: provider.clone(), label: label.clone(), at, off: Vec::new(), health: Vec::new() },
-                );
+                s.kept.remove(name);
+                s.taken.remove(name);
+                // the tools given to it alone come back at the tools' next sync (follow, right after)
+                if !tools.is_empty() {
+                    let back = merged(s.tools_back.remove(name).unwrap_or_default(), tools.iter().cloned());
+                    s.tools_back.insert(name.to_string(), back);
+                }
+                if let Some((provider, label)) = &outside {
+                    s.private_tools.insert(name.to_string(), provider.clone());
+                    let at = s.outside.get(name).filter(|g| g.provider == *provider).map(|g| g.at).unwrap_or(now);
+                    s.outside.insert(
+                        name.to_string(),
+                        Guarded { provider: provider.clone(), label: label.clone(), at, ..Guarded::default() },
+                    );
+                }
             })?;
             Ok(())
         })();
         if let Err(err) = res {
-            // Roll back every partial mutation so a failed ON never leaves Carnet, Health, or links open on disk.
+            // nothing left open on disk by a take-out that failed half-way
             if health_enabled_now {
                 let _ = crate::health::set_off_keeping_days(config, name);
             }
@@ -999,101 +1187,58 @@ pub fn apply_private_tools(config: &Config, agent: &AgentConfig, on: bool, now: 
             }
             return Err(err);
         }
-        out.outlook = crate::outlook::chosen(config, name);
-        out.link = crate::link_wallet::chosen(config, name);
-        tracing::info!(target: "bipbridge::agents", agent = %name, provider = %provider, "outside model: « Outils privés » turned ON");
-    } else {
-        let before = stored.outside.get(name).cloned();
-        let before_categories = before.as_ref().map(|g| g.health.clone()).unwrap_or_default();
-        let mut off: Vec<String> = before.map(|g| g.off).unwrap_or_default();
-        let mut note = |what: &str| {
-            if !off.iter().any(|w| w == what) {
-                off.push(what.into());
-            }
-        };
-        let shared_on = has_setting(config, name) && !stored.off.iter().any(|a| a == name);
-        if shared_on {
-            note(SHARED);
-        }
-        if crate::notebook::enabled(config, name) && crate::notebook::set_enabled(config, name, false)? {
-            out.changed.notebook = true;
-            note(NOTEBOOK);
-        }
-        let mut categories: Vec<String> = before_categories;
-        if let Some(read_cats) = crate::health::set_off_keeping_days(config, name)? {
-            categories = read_cats.iter().map(|c| c.to_string()).collect();
-            out.health = true;
-            note(HEALTH);
-        }
-        if !crate::rules::load(config).is_isolated(name) {
-            let before_links = crate::rules_live::offered_now(config);
-            crate::rules::change(config, |r| {
-                r.isolated.retain(|a| a != name);
-                r.isolated.push(name.to_string());
-                for h in r.households.values_mut() {
-                    h.changed = now;
-                }
-            })?;
-            out.links = Some(before_links);
-            note(LINKS);
-            crate::rooms::drop_sessions(config, name);
-        }
-        update(config, |s| {
-            if shared_on {
-                s.off.retain(|a| a != name);
-                s.off.push(name.to_string());
-            }
-            s.fresh.insert(name.to_string(), iso_now());
-            s.private_tools.remove(name);
-            s.outlook_ok.remove(name);
-            let at = s.outside.get(name).filter(|g| g.provider == provider).map(|g| g.at).unwrap_or(now);
-            s.outside.insert(
-                name.to_string(),
-                Guarded { provider: provider.clone(), label: label.clone(), at, off, health: categories },
-            );
-        })?;
-        out.changed.shared = shared_on;
-        out.outlook = crate::outlook::chosen(config, name);
-        out.link = crate::link_wallet::chosen(config, name);
-        tracing::info!(target: "bipbridge::agents", agent = %name, provider = %provider, "outside model: « Outils privés » turned OFF");
+        tracing::info!(target: "bipbridge::agents", agent = %name, outside = outside.is_some(), "« Isoler »: taken out");
     }
+    out.outlook = crate::outlook::chosen(config, name);
+    out.link = crate::link_wallet::chosen(config, name);
     Ok(out)
 }
 
-/// One-time migration at start to the unified « Outils privés » switch (validated by Alex 29/11 13:12):
-/// - Self-hosted (`!config.cloud`) only.
-/// - For each own agent on an outside/unknown model: ON iff EVERYTHING was already explicitly turned back on for its
-///   current provider (shared memory, inter-agent links, Carnet, Health if guarded, Outlook if chosen); otherwise OFF
-///   (fail-closed, re-engaging unified protection for partially re-opened agents).
+/// Whether everything an outside model's protection turns off had been turned back on for `agent`'s provider, the way
+/// 1.1 let the person do it switch by switch (read once, by [`migrate_isolation`], on a place that never ran the
+/// « Outils privés » migration of 29/11).
+fn all_back_on_1_1(config: &Config, stored: &Stored, rules: &crate::rules::Rules, name: &str, provider: &str, outlook_chosen: bool) -> bool {
+    stored.outside.get(name).is_some_and(|g| {
+        g.provider == provider
+            && !stored.off.iter().any(|a| a == name)
+            && !rules.is_isolated(name)
+            && crate::notebook::enabled(config, name)
+            && !g.off.iter().any(|w| matches!(w.as_str(), SHARED | NOTEBOOK | HEALTH | LINKS))
+            && (!outlook_chosen || stored.outlook_ok.get(name).map(String::as_str) == Some(provider))
+    })
+}
+
+/// One-time migration at start to the single « Isoler » switch (Alex 30/11), from the state as it is:
+/// - an agent that had everything (not isolated, and on an outside model the person's yes for its provider:
+///   « Outils privés » on, or everything turned back on in 1.1) stays out of isolation;
+/// - any other agent with « Isoler » on an outside or unknown model (« Outils privés » off, an agent set up by hand
+///   the R0 exception let through included), or isolated, becomes isolated in the new sense: no private tools, no
+///   shared memory, Carnet or Health, no links ([`apply_isolation`]).
 ///
-/// Returns the names of agents whose state was tightened so background startup can sync their memory/tools/sessions.
-pub fn migrate_private_tools(config: &Config) -> Vec<String> {
-    if config.cloud {
-        return Vec::new();
-    }
-    // P3a: never overwrite a corrupted/unreadable agent_shared_memory.json with defaults.
+/// Fails closed: an unreadable `agent_shared_memory.json`, `agent-rules.json` or (Outlook on) connections store
+/// defers it to the next start, nothing written. The names of the agents changed (their tools, memory and sessions
+/// follow in the background: [`follow_migrated`]).
+pub fn migrate_isolation(config: &Config) -> Vec<String> {
     let stored = match read_checked(config) {
         Ok(s) => s,
         Err(err) => {
-            tracing::warn!(error = %err, "private_tools migration deferred: agent_shared_memory.json unreadable");
+            tracing::warn!(error = %err, "isolation migration deferred: agent_shared_memory.json unreadable");
             return Vec::new();
         }
     };
-    if stored.private_tools_migrated {
+    if stored.isolation_migrated {
         return Vec::new();
     }
-    // P3b: never finalize migration or disable tools when agent-rules.json is unreadable (`Rules::closed()`).
     let rules = crate::rules::load(config);
     if rules.closed {
-        tracing::warn!("private_tools migration deferred: agent-rules.json unreadable");
+        tracing::warn!("isolation migration deferred: agent-rules.json unreadable");
         return Vec::new();
     }
-    // P2: when Outlook is enabled, never treat an unreadable/sealed connections.json.enc as "not held".
     let outlook_accounts = if config.outlook.enabled {
         match crate::outlook::all_checked(config) {
             Ok(accounts) => accounts,
             Err(err) => {
-                tracing::warn!(error = %err, "private_tools migration deferred: connections store unreadable");
+                tracing::warn!(error = %err, "isolation migration deferred: connections store unreadable");
                 return Vec::new();
             }
         }
@@ -1103,72 +1248,109 @@ pub fn migrate_private_tools(config: &Config) -> Vec<String> {
     let now = py::time_time();
     let mut to_follow = Vec::new();
     let mut all_ok = true;
-    for agent in config.agents.values() {
-        if !has_setting(config, &agent.name) {
+    // Review R2: the version 2 rules made from 1.1's (rules.rs `migrate_v1`) isolated, besides « à l'écart » (the
+    // person's choice), every agent with no pair and every agent whose shared memory was off: « no links » then, never
+    // « no private tool ». Those come out of `isolated` here, keeping their Health, Carnet and tools (the health agent
+    // stays out of the links by its own rule, rules.rs `may_write`); the shared memory the migration turned off comes
+    // back for an agent that had it on.
+    let notes: Vec<String> = rules
+        .migrated
+        .as_ref()
+        .and_then(|m| m.get("notes"))
+        .and_then(Value::as_array)
+        .map(|n| n.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let noted = |name: &str, what: &str| notes.iter().any(|n| n.starts_with(&format!("{name}: ")) && n.contains(what));
+    let aside = |name: &str| noted(name, "« à l'écart » before");
+    let links_only: Vec<(String, bool)> = config
+        .agents
+        .values()
+        .map(|a| a.name.clone())
+        .filter(|name| can_isolate(config, name) && rules.is_isolated(name) && !aside(name))
+        .filter_map(|name| {
+            let memory_off = noted(&name, "its shared memory was off");
+            (memory_off || noted(&name, "no link with another")).then_some((name, memory_off))
+        })
+        .collect();
+    if !links_only.is_empty() {
+        let names: Vec<String> = links_only.iter().map(|(n, _)| n.clone()).collect();
+        if let Err(err) = crate::rules::change(config, |r| r.isolated.retain(|a| !names.contains(a))) {
+            tracing::warn!(error = %format!("{err:#}"), "isolation migration deferred: agent-rules.json not written");
+            return Vec::new();
+        }
+        let back_on: Vec<String> = links_only.iter().filter(|(_, off)| !off).map(|(n, _)| n.clone()).collect();
+        if let Err(err) = update(config, |s| s.off.retain(|a| !back_on.contains(a))) {
+            tracing::warn!(error = %err, "isolation migration: shared memory not turned back on");
+        }
+        for (name, _) in &links_only {
+            tracing::info!(target: "bipbridge::agents", agent = %name,
+                "isolation migration: isolated by 1.1's rules for its links only, not isolated (its tools kept)");
+            to_follow.push(name.clone());
+        }
+    }
+    let rules = crate::rules::load(config);
+    let stored = read(config);
+    let mut names: Vec<&AgentConfig> = config.agents.values().collect();
+    names.sort_by(|a, b| a.name.cmp(&b.name));
+    for agent in names {
+        let name = agent.name.as_str();
+        if !can_isolate(config, name) {
             continue;
         }
-        let Some((provider, _)) = outside_now(config, agent) else {
-            continue;
-        };
-        let name = agent.name.as_str();
-        let outlook_chosen = outlook_accounts.iter().any(|a| a.link.agents.iter().any(|x| x == name));
-        let outlook_was_held = outlook_chosen
-            && stored.private_tools.get(name) != Some(&provider)
-            && stored.outlook_ok.get(name) != Some(&provider);
-        let all_back_on = stored.outside.get(name).is_some_and(|g| {
-            g.provider == provider
-                && !stored.off.iter().any(|a| a == name)
-                && !rules.is_isolated(name)
-                && crate::notebook::enabled(config, name)
-                && !g.off.iter().any(|w| matches!(w.as_str(), SHARED | NOTEBOOK | HEALTH | LINKS))
-                && !outlook_was_held
-        });
-        if all_back_on {
-            if let Err(err) = update(config, |s| {
-                s.private_tools.insert(name.to_string(), provider.clone());
-                s.outlook_ok.remove(name);
-            }) {
-                all_ok = false;
-                tracing::warn!(agent = %name, error = %err, "private_tools migration not written");
-            } else {
-                tracing::info!(target: "bipbridge::agents", agent = %name, provider = %provider,
-                    "outside model migration: all protections already lifted, « Outils privés » ON");
-            }
-        } else if stored.outside.contains_key(name) {
-            let had_outlook_ok = stored.outlook_ok.contains_key(name);
-            match apply_private_tools(config, agent, false, now) {
-                Ok(guard) => {
-                    if guard.any() || had_outlook_ok {
-                        to_follow.push(name.to_string());
+        let outside = outside_now(config, agent);
+        let had_all = !rules.is_isolated(name)
+            && match &outside {
+                None => true,
+                Some((provider, _)) => {
+                    let outlook_chosen = outlook_accounts.iter().any(|a| a.link.agents.iter().any(|x| x == name));
+                    !config.cloud
+                        && (stored.private_tools.get(name) == Some(provider)
+                            || (!stored.private_tools_migrated
+                                && all_back_on_1_1(config, &stored, &rules, name, provider, outlook_chosen)))
+                }
+            };
+        if had_all {
+            if let Some((provider, _)) = &outside {
+                if stored.private_tools.get(name) != Some(provider) {
+                    if let Err(err) = update(config, |s| {
+                        s.private_tools.insert(name.to_string(), provider.clone());
+                        s.outlook_ok.remove(name);
+                    }) {
+                        all_ok = false;
+                        tracing::warn!(agent = %name, error = %err, "isolation migration not written");
                     }
-                    tracing::info!(target: "bipbridge::agents", agent = %name, provider = %provider,
-                        "outside model migration: partial or protected state, « Outils privés » OFF");
-                }
-                Err(err) => {
-                    all_ok = false;
-                    tracing::warn!(agent = %name, error = %format!("{err:#}"), "private_tools migration OFF failed");
                 }
             }
-        } else if stored.outlook_ok.contains_key(name) {
-            if let Err(err) = update(config, |s| {
-                s.outlook_ok.remove(name);
-            }) {
+            continue;
+        }
+        // « à l'écart » in 1.1, or isolated by the person in 1.2: theirs; else an outside model's default
+        let by_person = rules.is_isolated(name) && (aside(name) || outside.is_none() || !stored.outside.contains_key(name));
+        match isolation_noted(config, agent, true, now, by_person) {
+            Ok(guard) => {
+                if guard.any() || stored.private_tools.contains_key(name) || stored.outlook_ok.contains_key(name) {
+                    to_follow.push(name.to_string());
+                }
+                tracing::info!(target: "bipbridge::agents", agent = %name, outside = outside.is_some(),
+                    "isolation migration: isolated (private tools, shared memory, Carnet, Health, links)");
+            }
+            Err(err) => {
                 all_ok = false;
-                tracing::warn!(agent = %name, error = %err, "private_tools migration outlook_ok cleanup failed");
+                tracing::warn!(agent = %name, error = %format!("{err:#}"), "isolation migration not applied");
             }
         }
     }
     if all_ok {
         if let Err(err) = update(config, |s| {
+            s.isolation_migrated = true;
             s.private_tools_migrated = true;
         }) {
-            tracing::warn!(error = %err, "private_tools migration flag not written");
+            tracing::warn!(error = %err, "isolation migration flag not written");
         }
     }
     to_follow
 }
 
-/// Background follow-up for agents tightened during `migrate_private_tools`.
+/// Background follow-up for the agents [`migrate_isolation`] changed.
 pub async fn follow_migrated(state: AppState, agents: Vec<String>) {
     for name in agents {
         follow(state.config(), &name, true, None).await;
@@ -1229,6 +1411,9 @@ pub fn forget(config: &Config, agent: &str) {
         s.profile_off.retain(|a| a != agent);
         s.outlook_ok.remove(agent);
         s.private_tools.remove(agent);
+        s.kept.remove(agent);
+        s.tools_back.remove(agent);
+        s.taken.remove(agent);
     });
     if let Err(err) = done {
         tracing::warn!(agent = %agent, error = %err, "shared memory switch not removed");
@@ -1472,71 +1657,24 @@ async fn make_fresh(
 /// seeing it yet (changed by SSH, the bridge just started or updated) is protected now, not at the next round, so its
 /// conversation goes on in a new session at once.
 pub async fn guard_on_send(config: std::sync::Arc<Config>, agent: &AgentConfig) {
-    if !runs_profile(&config, &agent.name) {
+    if !guarded(&config, &agent.name) {
         return;
     }
     let _ = guard_and_follow(config, agent).await;
 }
 
-// --- the app's route ---------------------------------------------------------------------------------------------------
-
-/// `PUT /v1/agents/{agent_id}/private-tools` `{"on": true|false}` → `{"id", "on", "provider", "label"}`.
-/// Self-hosted (`!config.cloud`) only (404 on cloud, 404 unknown agent, 409 `others_facing`, 400 `by_hand` /
-/// `not_outside` / invalid `on`).
-async fn put_private_tools(
-    State(state): State<AppState>,
-    UrlPath(agent_id): UrlPath<String>,
-    JsonObject(body): JsonObject,
-) -> ApiResult<Response> {
-    let config = state.config();
-    if config.cloud {
-        return Err(HttpError::not_found());
-    }
-    let on = body
-        .get("on")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| HttpError::new(400, "on: true or false"))?;
-    let agent = config.agent(Some(&agent_id)).cloned().ok_or_else(HttpError::not_found)?;
-    if crate::vault::others_facing(&config, &agent.name) {
-        return Err(HttpError::json(409, json!({"code": OTHERS_FACING})));
-    }
-    if !runs_profile(&config, &agent.name) {
-        return Err(HttpError::json(400, json!({"code": BY_HAND})));
-    }
-    let Some((provider, label)) = outside_now(&config, &agent) else {
-        return Err(HttpError::json(400, json!({"code": NOT_OUTSIDE, "detail": "this agent is not on an outside model"})));
-    };
-    let guard = {
-        let _lock = crate::agents_admin::LOCK.lock().await;
-        apply_private_tools(&config, &agent, on, py::time_time())?
-    };
-    let links_changed = guard.links.is_some();
-    follow(state.config(), &agent.name, true, guard.links).await;
-    if !on {
-        fresh_sessions(&state).await;
-    }
-    if links_changed {
-        let told: Vec<String> = crate::rules::World::of(&state.config(), false).linked.into_iter().collect();
-        if !told.is_empty() {
-            crate::rules_live::tell_all(&state, &told).await;
-        }
-    }
-    Ok(web::ok(json!({
-        "id": agent.name,
-        "on": on,
-        "provider": provider,
-        "label": label,
-    })))
-}
-
-/// Mounted under /v1 with the bridge key.
-pub fn router() -> Router<AppState> {
-    Router::new().route("/agents/{agent_id}/private-tools", put(put_private_tools))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// « Oui »: the person takes `agent` out of isolation (`true`), or isolates it (`false`) (Alex 30/11).
+    fn take_out(config: &Config, agent: &AgentConfig, out: bool, now: f64) -> anyhow::Result<Guard> {
+        apply_isolation(config, agent, !out, now)
+    }
+
+    fn out_of_isolation(config: &Config, agent: &AgentConfig) -> bool {
+        !isolated_now(config, agent)
+    }
 
     pub(crate) fn place() -> (tempfile::TempDir, Config) {
         let dir = tempfile::tempdir().unwrap();
@@ -1589,8 +1727,8 @@ mod tests {
             Some(json!({"on": true, "outside": {"provider": "openai-codex", "label": "OpenAI", "since": 1.0}}))
         );
         assert_eq!(view(&config, &budget), Some(json!({"on": false, "outside": null})));
-        // once: the person turns « Outils privés » ON knowingly (1.2); the next start leaves them on
-        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
+        // once: the person takes it out of isolation knowingly (1.2); the next start leaves them on
+        take_out(&config, &gpt, true, 2.0).unwrap();
         assert_eq!(guard_at(&config, &gpt, 2.0), Changed::default());
         assert!(enabled(&config, "gpt") && crate::notebook::enabled(&config, "gpt"));
         // another outside provider: the defaults again
@@ -1640,8 +1778,9 @@ mod tests {
         // but the outside model's protection all the same (review C5): its Carnet off
         assert_eq!(guard_at(&config, &budget, 1.0), Changed { shared: false, notebook: true });
         assert!(!crate::notebook::enabled(&config, "budget") && protected(&config, &budget));
+        // set up by hand: « Isoler » all the same (Alex 30/11, no more R0 exception)
         config.agents.get_mut("gpt").unwrap().host_home = Some(dir.path().to_string_lossy().into_owned());
-        assert_eq!(view(&config, config.agent(Some("gpt")).unwrap()), None, "set up by hand");
+        assert!(view(&config, config.agent(Some("gpt")).unwrap()).is_some(), "set up by hand");
     }
 
     /// Off: no handover of what another agent knew into its memory; « Ce que tes agents savent de toi » shows it,
@@ -1794,8 +1933,8 @@ mod tests {
         let shown = view(&config, &gpt).unwrap();
         assert_eq!(shown["outside"]["provider"], "unknown");
         assert!(shown["outside"]["label"].as_str().is_some_and(|l| !l.is_empty()));
-        // the person turns « Outils privés » ON knowingly (1.2): still doubt, it stays on
-        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
+        // the person takes it out of isolation knowingly (1.2): still doubt, it stays on
+        take_out(&config, &gpt, true, 2.0).unwrap();
         assert_eq!(guard_at(&config, &gpt, 2.0), Changed::default());
         assert!(enabled(&config, "gpt") && crate::notebook::enabled(&config, "gpt"));
         // its model readable again, the person's own: outside note and private_tools cleared
@@ -1986,24 +2125,25 @@ mod tests {
         let guarded = guard_full_at(&config, &gpt, 1.0);
         assert!(guarded.outlook && guarded.tools(), "its tools given again without Outlook");
         assert!(!outlook::mail_for(&config, "gpt") && outlook::held(&config, "gpt") && !outlook::held(&config, "budget"));
-        // its page says so (and the pop-up names Outlook), the Outlook screen too
-        assert_eq!(view(&config, &gpt).unwrap()["outside"]["outlook"], json!(true));
+        // its page says it is isolated (« Isoler », Alex 30/11: no « Rallumer Outlook ? » any more); the Outlook
+        // screen leaves it out of the agents that use it
+        assert_eq!(view(&config, &gpt).unwrap()["on"], json!(true));
         let shown = outlook::view(&config, &outlook::all(&config));
-        assert_eq!((&shown["agents"], &shown["outside"]), (&json!(["budget"]), &json!({"gpt": "OpenAI"})));
+        assert_eq!((&shown["agents"], shown.get("outside")), (&json!(["budget"]), None));
         // the app changes what they use (gpt shown off, so left out): gpt stays chosen, still off
         let mail_only = crate::outlook::PartsBody { mail: Some(true), calendar: Some(false), contacts: Some(false), contacts_write: None };
         let (shown, _) = outlook::set_agents(&config, &names(&["budget"]), Some(mail_only), None).await.unwrap();
         assert_eq!(shown["agents"], json!(["budget"]));
         assert!(outlook::chosen(&config, "gpt") && !outlook::mail_for(&config, "gpt"));
-        // 1.2: legacy per-item Outlook reopen is refused while « Outils privés » is OFF
+        // 1.2: legacy per-item Outlook reopen is refused while it is isolated
         let refused = outlook::set_agents(&config, &names(&["budget", "gpt"]), None, None).await.unwrap_err();
         assert_eq!(refused.status.as_u16(), 409);
         assert!(!outlook::mail_for(&config, "gpt"));
-        // Turning « Outils privés » ON unlocks Outlook for OpenAI
-        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
+        // Taking it out of isolation unlocks Outlook for OpenAI
+        take_out(&config, &gpt, true, 2.0).unwrap();
         assert!(outlook::mail_for(&config, "gpt"));
         let shown = outlook::view(&config, &outlook::all(&config));
-        assert_eq!((&shown["agents"], &shown["outside"]), (&json!(["budget", "gpt"]), &json!({})));
+        assert_eq!((&shown["agents"], shown.get("outside")), (&json!(["budget", "gpt"]), None));
         assert!(view(&config, &gpt).unwrap()["outside"].get("outlook").is_none());
         assert_eq!(guard_full_at(&config, &gpt, 2.0), Guard::default(), "the same provider: as the person set it");
         assert!(outlook::mail_for(&config, "gpt"));
@@ -2012,15 +2152,15 @@ mod tests {
         assert!(!outlook::mail_for(&config, "gpt"), "off before the guard sees Anthropic");
         assert!(guard_full_at(&config, &gpt, 3.0).outlook);
         assert!(!outlook::mail_for(&config, "gpt") && read(&config).private_tools.is_empty());
-        // back on the person's own model: Outlook again, as they had it
+        // back on the person's own model: Outlook again, as they had it, once the guard took it out of the isolation
+        // it had put it in (« Isoler », Alex 30/11: within 15 s, closed meanwhile)
         set_model(&config, "gpt", SPARK);
-        assert!(outlook::mail_for(&config, "gpt"));
         assert!(guard_full_at(&config, &gpt, 4.0).outlook);
         assert!(outlook::mail_for(&config, "gpt") && read(&config).private_tools.is_empty());
-        // turned back on via « Outils privés », then taken out by the person while outside: not given back on the return
+        // taken out of isolation, then taken out by the person while outside: not given back on the return
         set_model(&config, "gpt", CODEX);
         guard_full_at(&config, &gpt, 5.0);
-        apply_private_tools(&config, &gpt, true, 5.5).unwrap();
+        take_out(&config, &gpt, true, 5.5).unwrap();
         outlook::set_agents(&config, &names(&["budget", "gpt"]), None, None).await.unwrap();
         outlook::set_agents(&config, &names(&["budget"]), None, None).await.unwrap();
         assert!(!outlook::chosen(&config, "gpt") && read(&config).outlook_ok.is_empty());
@@ -2055,7 +2195,7 @@ mod tests {
         set_model(&config, "gpt", CODEX);
         let gpt = config.agent(Some("gpt")).unwrap().clone();
         guard_full_at(&config, &gpt, 1.0);
-        // 1.2: legacy Outlook reopen is refused while « Outils privés » is OFF, and stale outlook_ok never opens it
+        // 1.2: legacy Outlook reopen is refused while it is isolated, and stale outlook_ok never opens it
         assert_eq!(outlook::set_agents(&config, &names(&["budget", "gpt"]), None, None).await.unwrap_err().status.as_u16(), 409);
         update(&config, |s| {
             s.outlook_ok.insert("gpt".into(), "openai-codex".into());
@@ -2066,18 +2206,19 @@ mod tests {
         outlook_for(&mut config, &["budget", "gpt"]);
         outlook::disconnect(&config, None).await.unwrap();
         let shown = outlook::view(&config, &outlook::all(&config));
-        assert_eq!(shown["outside"], json!({"gpt": "OpenAI"}), "not listed under outside after disconnection: {shown}");
+        assert!(shown.get("outside").is_none(), "no `outside` listing any more: {shown}");
         assert!(read(&config).outlook_ok.is_empty(), "stale outlook_ok kept after disconnection: {:?}", read(&config).outlook_ok);
         outlook_for(&mut config, &["gpt"]);
         assert!(!outlook::mail_for(&config, "gpt"), "gpt reads the reconnected mailbox on OpenAI while private_tools is OFF");
     }
 
-    /// Alex 29/11 13:12: unified « Outils privés » switch on self-hosted (`!config.cloud`) outside models:
-    /// OFF by default; ON lifts shared memory, Carnet, Health (with its saved categories), Outlook, inter-agent links,
-    /// `kept_from_cards`, `session_search` and « pour tous » tools together; OFF re-engages them all; changing to a
-    /// different outside provider or returning to a local model resets it OFF; on cloud it is never exposed or active.
+    /// Alex 30/11: one switch, « Isoler », on self-hosted (`!config.cloud`) outside models: isolated by default; taken
+    /// out (« Oui ») lifts shared memory, Carnet, Health (with its saved categories), Outlook, inter-agent links,
+    /// `kept_from_cards`, `session_search` and « pour tous » tools together; isolated again re-engages them all;
+    /// changing to a different outside provider or returning to a local model isolates it again; on cloud an outside
+    /// model never leaves isolation.
     #[test]
-    fn outils_prives_unified_switch_and_provider_reset() {
+    fn isoler_one_switch_and_provider_reset() {
         let (_dir, mut config) = place();
         config.cloud = false;
         outlook_for(&mut config, &["gpt", "budget"]);
@@ -2088,19 +2229,20 @@ mod tests {
         let gpt = config.agent(Some("gpt")).unwrap().clone();
         let budget = config.agent(Some("budget")).unwrap().clone();
         guard_full_at(&config, &gpt, 1.0);
-        // Default OFF on outside model; absent on local/EU model
-        assert_eq!(private_tools_view(&config, &gpt), Some(json!({"on": false, "provider": "openai-codex", "label": "OpenAI"})));
-        assert_eq!(private_tools_view(&config, &budget), None);
-        assert!(!private_tools_on(&config, &gpt));
+        // Isolated by default on an outside model; not on a local/EU model
+        assert_eq!(view(&config, &gpt).unwrap()["on"], json!(true));
+        assert_eq!(view(&config, &gpt).unwrap()["outside"]["provider"], json!("openai-codex"));
+        assert_eq!(view(&config, &budget), Some(json!({"on": false, "outside": null})));
+        assert!(!out_of_isolation(&config, &gpt));
         assert!(!enabled(&config, "gpt") && !crate::notebook::enabled(&config, "gpt"));
         assert!(!crate::health::enabled(&config, "gpt") && crate::rules::isolated(&config, "gpt"));
         assert!(!crate::outlook::mail_for(&config, "gpt") && kept_from_cards(&config, &gpt) && protected(&config, &gpt));
         assert!(!crate::tool_access::takes_all(&config, &gpt));
 
         // Flip ON: everything lifted together, Health categories restored, treated like a normal own agent
-        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
-        assert!(private_tools_on(&config, &gpt));
-        assert_eq!(private_tools_view(&config, &gpt), Some(json!({"on": true, "provider": "openai-codex", "label": "OpenAI"})));
+        take_out(&config, &gpt, true, 2.0).unwrap();
+        assert!(out_of_isolation(&config, &gpt));
+        assert_eq!(view(&config, &gpt).unwrap()["on"], json!(false));
         assert!(enabled(&config, "gpt") && crate::notebook::enabled(&config, "gpt"));
         assert!(crate::health::enabled(&config, "gpt") && crate::health::categories(&config, "gpt") == ["activity"]);
         assert!(!crate::rules::isolated(&config, "gpt"));
@@ -2109,7 +2251,7 @@ mod tests {
 
         // Switching to a DIFFERENT outside provider (Anthropic): resets OFF immediately, guard re-engages everything
         set_model(&config, "gpt", ANTHROPIC);
-        assert!(!private_tools_on(&config, &gpt), "bound to OpenAI, immediately false on Anthropic");
+        assert!(!out_of_isolation(&config, &gpt), "bound to OpenAI, immediately false on Anthropic");
         assert!(!crate::outlook::mail_for(&config, "gpt") && !crate::tool_access::takes_all(&config, &gpt));
         guard_full_at(&config, &gpt, 3.0);
         assert!(!enabled(&config, "gpt") && !crate::notebook::enabled(&config, "gpt"));
@@ -2117,35 +2259,38 @@ mod tests {
         assert!(read(&config).private_tools.is_empty());
 
         // Turn ON for Anthropic, then flip back OFF: all protections restored and fresh session marked
-        apply_private_tools(&config, &gpt, true, 4.0).unwrap();
-        assert!(private_tools_on(&config, &gpt) && crate::health::categories(&config, "gpt") == ["activity"]);
-        apply_private_tools(&config, &gpt, false, 5.0).unwrap();
-        assert!(!private_tools_on(&config, &gpt));
+        take_out(&config, &gpt, true, 4.0).unwrap();
+        assert!(out_of_isolation(&config, &gpt) && crate::health::categories(&config, "gpt") == ["activity"]);
+        take_out(&config, &gpt, false, 5.0).unwrap();
+        assert!(!out_of_isolation(&config, &gpt));
         assert!(!enabled(&config, "gpt") && !crate::notebook::enabled(&config, "gpt"));
         assert!(!crate::health::enabled(&config, "gpt") && crate::rules::isolated(&config, "gpt"));
         assert!(!crate::outlook::mail_for(&config, "gpt") && !crate::tool_access::takes_all(&config, &gpt));
         assert!(read(&config).fresh.contains_key("gpt"));
 
         // Turn ON for Anthropic, return to Spark, then back to Anthropic: must start OFF again
-        apply_private_tools(&config, &gpt, true, 6.0).unwrap();
+        take_out(&config, &gpt, true, 6.0).unwrap();
         set_model(&config, "gpt", SPARK);
         guard_full_at(&config, &gpt, 7.0);
         assert!(read(&config).private_tools.is_empty());
         set_model(&config, "gpt", ANTHROPIC);
-        assert!(!private_tools_on(&config, &gpt));
+        assert!(!out_of_isolation(&config, &gpt));
 
-        // On cloud (`config.cloud = true`): never exposed, refused, and outside_restricted stays fail-closed
-        apply_private_tools(&config, &gpt, true, 8.0).unwrap();
+        // On cloud (`config.cloud = true`): an outside model never leaves isolation, and outside_restricted stays
+        // fail-closed
+        take_out(&config, &gpt, true, 8.0).unwrap();
         let mut cloud = config.clone();
         cloud.cloud = true;
-        assert!(!private_tools_on(&cloud, &gpt));
-        assert_eq!(private_tools_view(&cloud, &gpt), None);
+        assert!(!out_of_isolation(&cloud, &gpt));
+        assert_eq!(view(&cloud, &gpt).unwrap()["on"], json!(true));
         assert!(outside_restricted(&cloud, &gpt).is_some());
-        assert!(apply_private_tools(&cloud, &gpt, true, 9.0).is_err());
+        assert!(take_out(&cloud, &gpt, true, 9.0).is_err());
     }
 
+    /// The migration to « Isoler » (Alex 30/11) from a 1.1 place (no « Outils privés » migration yet): out of
+    /// isolation only when everything was explicitly turned back on.
     #[test]
-    fn outils_prives_migration_on_only_when_everything_was_explicitly_re_enabled() {
+    fn isolation_migration_out_only_when_everything_was_explicitly_re_enabled() {
         let (_dir, mut config) = place();
         config.cloud = false;
         outlook_for(&mut config, &["gpt", "budget"]);
@@ -2157,20 +2302,20 @@ mod tests {
         // Case 1: gpt has everything back on EXCEPT Outlook is still held -> must migrate OFF
         // Case 2: budget has EVERYTHING back on (including Outlook) -> must migrate ON
         update(&config, |s| {
-            s.outside.insert("gpt".into(), Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] });
-            s.outside.insert("budget".into(), Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] });
+            s.outside.insert("gpt".into(), Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] });
+            s.outside.insert("budget".into(), Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] });
             s.outlook_ok.insert("budget".into(), "openai-codex".into());
         })
         .unwrap();
-        let tightened = migrate_private_tools(&config);
+        let tightened = migrate_isolation(&config);
         assert!(tightened.contains(&"gpt".to_string()) && !tightened.contains(&"budget".to_string()), "{tightened:?}");
-        assert!(private_tools_on(&config, &budget), "everything was back on -> ON");
-        assert!(!private_tools_on(&config, &gpt), "Outlook was still held -> OFF");
+        assert!(out_of_isolation(&config, &budget), "everything was back on -> ON");
+        assert!(!out_of_isolation(&config, &gpt), "Outlook was still held -> OFF");
         assert!(!crate::notebook::enabled(&config, "gpt") && crate::rules::isolated(&config, "gpt"), "partial state cleanly closed");
         assert!(crate::notebook::enabled(&config, "budget") && !crate::rules::isolated(&config, "budget"));
-        assert!(read(&config).private_tools_migrated);
+        assert!(read(&config).private_tools_migrated && read(&config).isolation_migrated);
         // Idempotent second run
-        assert!(migrate_private_tools(&config).is_empty());
+        assert!(migrate_isolation(&config).is_empty());
     }
 
     #[test]
@@ -2181,19 +2326,19 @@ mod tests {
         set_model(&config, "gpt", CODEX);
         let gpt = config.agent(Some("gpt")).unwrap().clone();
         guard_full_at(&config, &gpt, 1.0);
-        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
-        assert!(private_tools_on(&config, &gpt));
+        take_out(&config, &gpt, true, 2.0).unwrap();
+        assert!(out_of_isolation(&config, &gpt));
 
-        // Now gpt is shared with a relative (becomes others_facing): private_tools disappears from settings
-        // and PUT /v1/agents/gpt/private-tools returns 409, yet the stored private_tools entry must not stay active.
+        // Now gpt is shared with a relative (becomes others_facing): « Isoler » disappears from settings, yet the
+        // stored yes must not stay active.
         let data = PathBuf::from(config.data_dir());
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("households.json"), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
         std::fs::write(data.join("agent-shares.json"), r#"{"shared": {"gpt": ["lea"]}}"#).unwrap();
         assert!(crate::vault::others_facing(&config, "gpt"));
-        assert_eq!(private_tools_view(&config, &gpt), None);
+        assert_eq!(view(&config, &gpt), None);
 
-        let on = private_tools_on(&config, &gpt);
+        let on = out_of_isolation(&config, &gpt);
         let restricted = outside_restricted(&config, &gpt).is_some();
         let is_protected = protected(&config, &gpt);
         let cards_guarded = kept_from_cards(&config, &gpt);
@@ -2212,25 +2357,21 @@ mod tests {
         set_model(&config, "gpt", CODEX);
         let gpt = config.agent(Some("gpt")).unwrap().clone();
         guard_full_at(&config, &gpt, 1.0);
-        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
-        assert!(private_tools_on(&config, &gpt));
+        take_out(&config, &gpt, true, 2.0).unwrap();
+        assert!(out_of_isolation(&config, &gpt));
 
-        // 1. Becoming by_hand (`host_home` set): private_tools switch is immediately OFF/absent and never in for_all
-        //    (`why: "by_hand"`), without dead-ending a self-hosted own by-hand agent on explicit tool assignment; on
-        //    cloud, by-hand still fails closed (`outside_restricted` = Some, `outlook_allowed` = false).
+        // 1. Becoming by_hand (`host_home` set): it keeps « Isoler » (Alex 30/11: no more R0 exception) and the
+        //    person's yes for this provider, never in for_all (`why: "by_hand"`); on cloud it fails closed.
         let mut by_hand_cfg = config.clone();
         by_hand_cfg.agents.get_mut("gpt").unwrap().host_home = Some(dir.path().to_string_lossy().into_owned());
         let gpt_hand = by_hand_cfg.agent(Some("gpt")).unwrap().clone();
-        assert!(!private_tools_on(&by_hand_cfg, &gpt_hand));
-        assert_eq!(private_tools_view(&by_hand_cfg, &gpt_hand), None);
-        assert!(outside_restricted(&by_hand_cfg, &gpt_hand).is_some());
-        assert!(private_tool_outside_blocked(&by_hand_cfg, &gpt_hand).is_none());
-        assert!(kept_from_cards(&by_hand_cfg, &gpt_hand));
+        assert!(view(&by_hand_cfg, &gpt_hand).is_some());
+        assert!(out_of_isolation(&by_hand_cfg, &gpt_hand));
         assert!(outlook_allowed(&by_hand_cfg, &gpt_hand));
         assert_eq!(crate::tool_access::never_why(&by_hand_cfg, &gpt_hand), Some("by_hand"));
         let mut cloud_hand = by_hand_cfg.clone();
         cloud_hand.cloud = true;
-        assert!(private_tool_outside_blocked(&cloud_hand, &gpt_hand).is_some());
+        assert!(isolated_now(&cloud_hand, &gpt_hand));
         assert!(!outlook_allowed(&cloud_hand, &gpt_hand));
 
         // 2. Becoming shared with a relative: guard actively clears private_tools, disables Carnet & isolates;
@@ -2244,12 +2385,12 @@ mod tests {
         assert!(crate::rules::isolated(&config, "gpt"));
         assert!(!read(&config).private_tools.contains_key("gpt"));
         std::fs::write(data.join("agent-shares.json"), r#"{"shared": {}}"#).unwrap();
-        assert!(!private_tools_on(&config, &gpt), "un-sharing must not silently restore private_tools");
+        assert!(!out_of_isolation(&config, &gpt), "un-sharing must not silently restore private_tools");
 
         // 3. Re-enable private_tools, then become a household receiver (Way::In): readers treat private_tools
         //    as OFF immediately, and guard strips Carnet & private_tools without breaking rules::opens_to.
-        apply_private_tools(&config, &gpt, true, 4.0).unwrap();
-        assert!(private_tools_on(&config, &gpt) && crate::notebook::enabled(&config, "gpt"));
+        take_out(&config, &gpt, true, 4.0).unwrap();
+        assert!(out_of_isolation(&config, &gpt) && crate::notebook::enabled(&config, "gpt"));
         crate::rules::change(&config, |r| {
             let h = r.households.entry("lea".into()).or_default();
             h.incoming = crate::rules::Rule::only(["gpt"]);
@@ -2260,7 +2401,7 @@ mod tests {
         })
         .unwrap();
         assert!(crate::vault::others_facing(&config, "gpt"));
-        assert!(!private_tools_on(&config, &gpt));
+        assert!(!out_of_isolation(&config, &gpt));
         assert!(outside_restricted(&config, &gpt).is_some());
         assert!(protected(&config, &gpt) && kept_from_cards(&config, &gpt) && !outlook_allowed(&config, &gpt));
         let _ = guard_full_at(&config, &gpt, 5.0);
@@ -2285,7 +2426,7 @@ mod tests {
         update(&config, |s| {
             s.outside.insert(
                 "gpt".into(),
-                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] },
+                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] },
             );
         })
         .unwrap();
@@ -2293,11 +2434,11 @@ mod tests {
         std::fs::create_dir_all(&conn_dir).unwrap();
         std::fs::write(conn_dir.join("connections.json.enc"), "not-decryptable-yet").unwrap();
 
-        let _ = migrate_private_tools(&config);
+        let _ = migrate_isolation(&config);
         assert!(
-            !private_tools_on(&config, &gpt) && !read(&config).private_tools_migrated,
+            !out_of_isolation(&config, &gpt) && !read(&config).private_tools_migrated,
             "unreadable connections.json.enc caused Outlook::held=false and silently enabled private_tools={}, migrated={}",
-            private_tools_on(&config, &gpt),
+            out_of_isolation(&config, &gpt),
             read(&config).private_tools_migrated
         );
     }
@@ -2311,7 +2452,7 @@ mod tests {
         let broken = "{corrupted-shared-memory-json";
         std::fs::write(&file, broken).unwrap();
 
-        let _ = migrate_private_tools(&config);
+        let _ = migrate_isolation(&config);
         let after = std::fs::read_to_string(&file).unwrap();
         assert_eq!(
             after, broken,
@@ -2327,7 +2468,7 @@ mod tests {
         update(&config, |s| {
             s.outside.insert(
                 "gpt".into(),
-                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] },
+                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] },
             );
         })
         .unwrap();
@@ -2336,7 +2477,7 @@ mod tests {
         std::fs::write(&rules_file, "{corrupted-rules").unwrap();
         assert!(crate::rules::load(&config).closed);
 
-        let _ = migrate_private_tools(&config);
+        let _ = migrate_isolation(&config);
         assert!(
             !read(&config).private_tools_migrated && crate::notebook::enabled(&config, "gpt"),
             "migrate_private_tools finalized migration and disabled Carnet on unreadable agent-rules.json: migrated={}, notebook={}",
@@ -2355,7 +2496,7 @@ mod tests {
         update(&config, |s| {
             s.outside.insert(
                 "gpt".into(),
-                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![] },
+                Guarded { provider: "openai-codex".into(), label: "OpenAI".into(), at: 1.0, off: vec![], health: vec![], tools: vec![] },
             );
         })
         .unwrap();
@@ -2364,14 +2505,14 @@ mod tests {
         std::fs::write(conn_dir.join("connections.json.enc"), "not-decryptable-yet").unwrap();
         // Unreadable connections: held() fails closed (true), migration defers.
         assert!(crate::outlook::held(&config, "gpt"));
-        assert!(migrate_private_tools(&config).is_empty());
+        assert!(migrate_isolation(&config).is_empty());
         assert!(!read(&config).private_tools_migrated);
 
         // Next start: connections.json.enc is readable and lists gpt (without outlook_ok) -> migrates OFF cleanly.
         outlook_for(&mut config, &["gpt"]);
-        let tightened = migrate_private_tools(&config);
+        let tightened = migrate_isolation(&config);
         assert!(tightened.contains(&"gpt".to_string()));
-        assert!(!private_tools_on(&config, &gpt));
+        assert!(!out_of_isolation(&config, &gpt));
         assert!(read(&config).private_tools_migrated);
     }
 
@@ -2388,14 +2529,14 @@ mod tests {
 
         let rules_file = PathBuf::from(config.data_dir()).join(crate::rules::FILE);
         std::fs::write(&rules_file, "{corrupted-rules").unwrap();
-        let res = apply_private_tools(&config, &gpt, true, 2.0);
+        let res = take_out(&config, &gpt, true, 2.0);
         assert!(res.is_err(), "expected Err when agent-rules.json is unreadable");
         assert!(
             !crate::notebook::enabled(&config, "gpt") && !crate::health::enabled(&config, "gpt"),
-            "failed apply_private_tools(on=true) leaked Carnet={} and Health={} ON while private_tools_on={}",
+            "failed take_out(on=true) leaked Carnet={} and Health={} ON while private_tools_on={}",
             crate::notebook::enabled(&config, "gpt"),
             crate::health::enabled(&config, "gpt"),
-            private_tools_on(&config, &gpt)
+            out_of_isolation(&config, &gpt)
         );
     }
 
@@ -2416,16 +2557,16 @@ mod tests {
         let health_file = PathBuf::from(config.data_dir()).join("health/agents.json");
         let _ = std::fs::remove_file(&health_file);
         std::fs::create_dir_all(&health_file).unwrap();
-        let res = apply_private_tools(&config, &gpt, true, 2.0);
+        let res = take_out(&config, &gpt, true, 2.0);
         assert!(res.is_err(), "expected Err when health/agents.json cannot be written");
         assert!(
             crate::rules::isolated(&config, "gpt")
                 && !crate::notebook::enabled(&config, "gpt")
-                && !private_tools_on(&config, &gpt),
+                && !out_of_isolation(&config, &gpt),
             "rollback failed: isolated={}, notebook={}, private_tools_on={}",
             crate::rules::isolated(&config, "gpt"),
             crate::notebook::enabled(&config, "gpt"),
-            private_tools_on(&config, &gpt)
+            out_of_isolation(&config, &gpt)
         );
     }
 
@@ -2447,12 +2588,12 @@ mod tests {
         let kept_while_off: Value = serde_json::from_str(&std::fs::read_to_string(&day_path).unwrap()).unwrap();
         assert_eq!(kept_while_off["weight_kg"], json!(72.5), "set_off_keeping_days kept weight_kg");
 
-        apply_private_tools(&config, &gpt, true, 2.0).unwrap();
+        take_out(&config, &gpt, true, 2.0).unwrap();
         let after: Value = serde_json::from_str(&std::fs::read_to_string(&day_path).unwrap()).unwrap();
         assert_eq!(
             after.get("weight_kg"),
             Some(&json!(72.5)),
-            "apply_private_tools(on=true) wiped non-default Health category `body` from kept day file: {after}"
+            "take_out(on=true) wiped non-default Health category `body` from kept day file: {after}"
         );
     }
 
@@ -2477,13 +2618,13 @@ mod tests {
         let after_return: Value = serde_json::from_str(&std::fs::read_to_string(&day_path).unwrap()).unwrap();
         assert_eq!(after_return.get("weight_kg"), Some(&json!(72.5)), "{after_return}");
 
-        // 2. Back to CODEX, then fail apply_private_tools(on=true) at `update` (make shared_memory file unreadable/corrupt
+        // 2. Back to CODEX, then fail take_out(on=true) at `update` (make shared_memory file unreadable/corrupt
         //    after pre-read? Better: make agent_shared_memory.json directory? Instead make data_dir/agent_shared_memory.tmp a dir so rename fails!)
         set_model(&config, "gpt", CODEX);
         guard_full_at(&config, &gpt, 3.0);
         let tmp_blocker = path(&config).with_extension("tmp");
         std::fs::create_dir_all(&tmp_blocker).unwrap();
-        assert!(apply_private_tools(&config, &gpt, true, 4.0).is_err());
+        assert!(take_out(&config, &gpt, true, 4.0).is_err());
         let _ = std::fs::remove_dir_all(&tmp_blocker);
         assert!(!crate::health::enabled(&config, "gpt"));
         let after_rollback: Value = serde_json::from_str(&std::fs::read_to_string(&day_path).unwrap()).unwrap();

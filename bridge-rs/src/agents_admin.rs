@@ -2441,10 +2441,6 @@ fn with_proactive(config: &Config, agent: &AgentConfig, mut settings: Value) -> 
     if let (Some(isolation), Value::Object(map)) = (crate::agent_shared_memory::view(config, agent), &mut settings) {
         map.insert("isolation".into(), isolation);
     }
-    // « Outils privés » (Alex 29/11 13:12): self-hosted (`!config.cloud`) outside/unknown model only
-    if let (Some(private_tools), Value::Object(map)) = (crate::agent_shared_memory::private_tools_view(config, agent), &mut settings) {
-        map.insert("private_tools".into(), private_tools);
-    }
     settings
 }
 
@@ -2505,9 +2501,9 @@ pub async fn write_settings(
         return Err(AgentError("a project agent is shown to friends: these tools stay off".into()).into());
     }
     if (body.notebook == Some(true) || body.health == Some(true))
-        && crate::agent_shared_memory::private_tool_outside_blocked(&config, agent).is_some()
+        && crate::agent_shared_memory::isolated_now(&config, agent)
     {
-        return Err(AgentError(crate::agent_shared_memory::outside_refusal_message(&config, &agent.name)).into());
+        return Err(AgentError(crate::agent_shared_memory::isolated_refusal_message(&config, &agent.name)).into());
     }
     if !skills.is_empty() {
         if let Err(exc) = crate::own_skills::set_enabled(&profile_folder(&config, agent), &skills) {

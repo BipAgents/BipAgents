@@ -15,7 +15,10 @@
     });
   };
   var COLORS = ["var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)", "var(--c5)", "var(--c6)"];
-  var color = function (spec, i) { return (spec.colors && spec.colors[i]) || COLORS[i % COLORS.length]; };
+  // A page's colour (maybe typed, then kept) goes in markup: only a colour's strict forms, else the kit's (30/11, P1)
+  var COLOR = /^(?:#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})|[a-z]{3,20}|var\(--[a-z0-9-]{1,40}\)|(?:rgb|hsl)a?\([0-9 .,%/+-]{1,60}\))$/i;
+  var paint = function (c, fallback) { return typeof c === "string" && COLOR.test(c) ? c : fallback; };
+  var color = function (spec, i) { return paint(spec.colors && spec.colors[i], COLORS[i % COLORS.length]); };
 
   function fmt(n, digits, unit) {
     if (typeof n !== "number" || !isFinite(n)) return n == null ? "" : String(n);
@@ -51,7 +54,11 @@
     if (!names || names.length < 2) return;
     var div = doc.createElement("div");
     div.className = "legend";
-    div.innerHTML = names.map(function (n, i) { return '<span><i style="background:' + color(spec, i) + '"></i>' + esc(n) + "</span>"; }).join("");
+    names.forEach(function (n, i) {
+      var span = div.appendChild(doc.createElement("span"));
+      span.appendChild(doc.createElement("i")).style.background = color(spec, i);
+      span.appendChild(doc.createTextNode(n == null ? "" : n));
+    });
     c.host.tagName.toLowerCase() === "svg" ? c.host.after(div) : c.host.appendChild(div);
   }
   function grid(c, top, bottom, left, max, unit) {
@@ -173,7 +180,7 @@
     if (!c) return;
     var lo = Math.min.apply(null, values), hi = Math.max.apply(null, values), step = c.w / Math.max(1, values.length - 1);
     var path = values.map(function (v, i) { return (i ? "L" : "M") + (i * step).toFixed(1) + " " + (c.h - 3 - (c.h - 6) * (v - lo) / (hi - lo || 1)).toFixed(1); }).join("");
-    draw(c.svg, '<path d="' + path + '" style="fill:none;stroke:' + (spec.color || "var(--accent)") + ';stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round"/>');
+    draw(c.svg, '<path d="' + path + '" style="fill:none;stroke:' + paint(spec.color, "var(--accent)") + ';stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round"/>');
   }
 
   // Diagram: lines « A -> B » (or « A -> B: label »), top-down layers of boxes, each label whole on up to 3 lines
@@ -524,7 +531,7 @@
       var holder = doc.createElement("div"), pin = doc.createElement("span");
       holder.className = "map-pin";
       pin.textContent = String(i + 1);
-      if (p.color) pin.style.background = p.color;
+      if (p.color) pin.style.background = paint(p.color, "");
       holder.appendChild(pin);
       holder.addEventListener("click", function (event) { event.stopPropagation(); p.li.click(); });
       new ml.Marker({ element: holder }).setLngLat([p.lon, p.lat]).addTo(map);

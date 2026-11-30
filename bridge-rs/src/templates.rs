@@ -889,7 +889,7 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
             notebook: tools
                 .get("notebook")
                 .and_then(Value::as_bool)
-                .filter(|_| crate::agent_shared_memory::outside_restricted(&state.config(), &agent).is_none()),
+                .filter(|_| !crate::agent_shared_memory::isolated_now(&state.config(), &agent)),
             ..AgentSettings::default()
         };
         if let Err(exc) = agents_admin::write_settings(&state.config, &agent, &settings, &run).await {

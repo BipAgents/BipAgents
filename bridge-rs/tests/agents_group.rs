@@ -75,6 +75,9 @@ async fn an_agent_moves_into_its_own_space_and_keeps_everything() {
     let dir = tempfile::tempdir().unwrap();
     let tmp = dir.path();
     let hub = tmp.join(".hermes");
+    // the person's own model: a model nobody can tell is isolated (« Isoler », Alex 30/11)
+    std::fs::create_dir_all(&hub).unwrap();
+    std::fs::write(hub.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
     let folder = hub.join("profiles/budget");
     std::fs::create_dir_all(folder.join("memories")).unwrap();
     std::fs::write(folder.join("memories/MEMORY.md"), "Aime les tableaux.").unwrap();
@@ -193,6 +196,9 @@ async fn an_agent_comes_back_into_the_hub_and_keeps_everything() {
     let dir = tempfile::tempdir().unwrap();
     let tmp = dir.path();
     let hub = tmp.join(".hermes");
+    // the person's own model: a model nobody can tell is isolated (« Isoler », Alex 30/11)
+    std::fs::create_dir_all(&hub).unwrap();
+    std::fs::write(hub.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
     std::fs::create_dir_all(hub.join("profiles/.deleted")).unwrap();
     std::fs::write(hub.join("profiles/.deleted/budget"), "deleted\n").unwrap(); // Hermes' mark from the move out
     let space = tmp.join("spaces/budget");
@@ -347,6 +353,9 @@ async fn an_agent_comes_back_into_the_hub_and_keeps_everything() {
 /// configuration in `bridge.toml`; `spaces`: the `[spaces]` table.
 fn budget_in_its_space(tmp: &Path, hub_url: &str, spaces: Value) -> (SharedConfig, PathBuf, PathBuf) {
     let hub = tmp.join(".hermes");
+    // the person's own model: a model nobody can tell is isolated (« Isoler », Alex 30/11)
+    std::fs::create_dir_all(&hub).unwrap();
+    std::fs::write(hub.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
     std::fs::create_dir_all(hub.join("profiles/.deleted")).unwrap();
     std::fs::write(hub.join("profiles/.deleted/budget"), "deleted\n").unwrap();
     let space = tmp.join("spaces/budget");
@@ -593,6 +602,9 @@ async fn settings_show_and_change_the_agents_skills() {
 
 fn services_setup(dir: &Path) -> (Config, PathBuf) {
     let hub = dir.join(".hermes");
+    // the person's own model: a model nobody can tell is isolated (« Isoler », Alex 30/11)
+    std::fs::create_dir_all(&hub).unwrap();
+    std::fs::write(hub.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
     std::fs::create_dir_all(hub.join("profiles/maison")).unwrap();
     let mut d = config_dict(dir, &Urls::default());
     d["hermes"] = json!({"bin": "/opt/hermes", "home": s(&hub), "hub_url": "http://127.0.0.1:8642", "isolated": true});
@@ -701,6 +713,9 @@ fn what_the_form_must_hold() {
 
 fn shares_setup(tmp: &Path) -> (SharedConfig, PathBuf) {
     let hub = tmp.join(".hermes");
+    // the person's own model: a model nobody can tell is isolated (« Isoler », Alex 30/11)
+    std::fs::create_dir_all(&hub).unwrap();
+    std::fs::write(hub.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
     for (name, terminal) in [("vie", "docker"), ("wellness", "docker"), ("budget", "local")] {
         let folder = hub.join("profiles").join(name);
         std::fs::create_dir_all(&folder).unwrap();
@@ -913,6 +928,9 @@ struct PeersSetup {
 
 fn peers_setup(tmp: &Path) -> PeersSetup {
     let hub = tmp.join(".hermes");
+    // the person's own model: a model nobody can tell is isolated (« Isoler », Alex 30/11)
+    std::fs::create_dir_all(&hub).unwrap();
+    std::fs::write(hub.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
     let space = tmp.join("spaces/jardin");
     for folder in [hub.join("profiles/budget"), hub.join("profiles/maison"), space.join("profiles/jardin")] {
         std::fs::create_dir_all(folder).unwrap();
@@ -958,7 +976,7 @@ fn bot_mode_is_off_even_towards_another_household() {
         std::fs::write(profile.join("profile.yaml"), "description: x\nui_meta:\n  hermes-bots: {}\n").unwrap();
     }
     for gateway in [&p.hub, &p.space] {
-        std::fs::write(gateway.join("config.yaml"), "model:\n  default: glm\nbot_peers:\n  bip:\n    url: http://127.0.0.1:1/peer\n").unwrap();
+        std::fs::write(gateway.join("config.yaml"), "model:\n  provider: lmstudio\n  default: glm\nbot_peers:\n  bip:\n    url: http://127.0.0.1:1/peer\n").unwrap();
         std::fs::write(gateway.join(".env"), "HERMES_PEER_BIP_KEY=old\nOTHER=1\n").unwrap();
     }
     let digest = |t: &str| {
@@ -999,7 +1017,7 @@ fn at_start_a_place_loses_bot_mode_between_its_own_agents() {
     let p = peers_setup(dir.path());
     let budget = p.hub.join("profiles/budget");
     std::fs::write(budget.join("profile.yaml"), "ui_meta:\n  hermes-bots: {}\n").unwrap();
-    std::fs::write(p.hub.join("config.yaml"), "bot_peers:\n  bip:\n    url: http://127.0.0.1:1/peer\n").unwrap();
+    std::fs::write(p.hub.join("config.yaml"), "model:\n  provider: lmstudio\nbot_peers:\n  bip:\n    url: http://127.0.0.1:1/peer\n").unwrap();
     std::fs::write(p.hub.join(".env"), "HERMES_PEER_BIP_KEY=old\n").unwrap();
     let digest = {
         use sha2::Digest;

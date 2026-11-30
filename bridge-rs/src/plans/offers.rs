@@ -2466,8 +2466,9 @@ pub fn closed_list(names: &[String]) -> Option<Vec<String>> {
 /// bridge's (sanitized as Hermes names them `mcp__<plain>__*`, plus raw `mcp__<name>__*` only when valid for patch
 /// 0024's parser: review R-B2). Returns `None` (fail closed) if the profile's `config.yaml` exists but can't be read.
 pub fn direct_closed_tools(config: &Config, agent: &AgentConfig) -> Option<Vec<String>> {
-    let profile_config =
-        crate::services::profile_home(config, agent).join("profiles").join(&agent.name).join("config.yaml");
+    // the profile its gateway reads: its space's, its administrator's for an agent set up by hand (`host_home`), else
+    // the hub's (agents_admin.rs `home_root`)
+    let profile_config = crate::agents_admin::profile_folder(config, agent).join("config.yaml");
     if let Err(e) = crate::profile_files::load(&profile_config) {
         tracing::warn!(target: "bipbridge::offers", agent = %agent.name, error = %e,
                        "profile config unreadable: direct turn refused");
@@ -2480,7 +2481,7 @@ pub fn direct_closed_tools(config: &Config, agent: &AgentConfig) -> Option<Vec<S
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .filter(|n| !DIRECT_BRIDGE.contains(n))
         .map(|n| format!("{prefix}{n}"));
-    let servers = crate::services::listing(config, agent)
+    let servers = crate::services::listing_at(&profile_config)
         .into_iter()
         .filter_map(|s| s.get("name").and_then(Value::as_str).map(str::to_string))
         .filter(|n| n != crate::agent_tools::SERVER_NAME)
@@ -2509,15 +2510,18 @@ pub const CLOSED_TOOLS_WIRING: (&str, &str) = ("gateway/platforms/api_server.py"
 /// Whether `agent`'s Hermes closes a turn's tools (patch 0024), read on disk as agent_shares.rs `guest_turns_closed`
 /// reads 0018: the offer's places, yes (their Hermes is built with every patch); a self-install, only when the code
 /// its agent runs has the patch's file and its wiring. A code folder the bridge can't find counts as open: then no
-/// turn of what only informs (in doubt, closed).
+/// turn of what only informs (in doubt, closed). An agent set up by hand (`host_home`) runs its administrator's
+/// gateway, another Hermes than the hub's: only its own `hermes_root` says whether that one has the patch, never the
+/// hub's code (relecture perso 30/11, D1).
 pub fn closes_tools(config: &Config, agent: &AgentConfig) -> bool {
+    let own_root = agent.hermes_root.clone().filter(|r| !r.is_empty());
+    if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) && own_root.is_none() {
+        return false;
+    }
     if config.cloud {
         return true;
     }
-    let root = agent
-        .hermes_root
-        .clone()
-        .filter(|r| !r.is_empty())
+    let root = own_root
         .or_else(|| Some(config.hermes.root.clone()).filter(|r| !r.is_empty()))
         .or_else(|| Some(config.hermes.home.clone()).filter(|h| !h.is_empty()).map(|h| py::join(&h, "hermes-agent")));
     let Some(root) = root else { return false };

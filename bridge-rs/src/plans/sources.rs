@@ -294,9 +294,9 @@ pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> T {
 
 /// « Modèle extérieur » (`outside_model::place`, read at every call: a change of model counts at once): an agent whose
 /// model is outside our European providers and the person's own, or one the bridge cannot tell, never has their
-/// calendar or e-mails read to propose.
+/// calendar or e-mails read to propose. Nor an isolated one (« Isoler », Alex 30/11).
 pub fn outside(config: &Config, agent: &str) -> bool {
-    config.agent(Some(agent)).is_some_and(|a| crate::agent_shared_memory::outside_restricted(config, a).is_some())
+    config.agent(Some(agent)).is_some_and(|a| crate::agent_shared_memory::isolated_now(config, a))
 }
 
 /// The sources are read for `agent`: it exists, proposes (« Initiative » not off, never an agent other people talk

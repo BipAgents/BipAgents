@@ -1696,9 +1696,10 @@ pub fn candidates(answer: &str) -> Vec<Value> {
 // -- the model and where it is -------------------------------------------------------------------------------------------
 
 /// Whether `agent`'s model sends what it reads outside our European providers or the person's own machine
-/// (`outside_model::place`, read at every call): one the bridge cannot tell counts as outside (« in doubt, it protects »).
+/// (`outside_model::place`, read at every call): one the bridge cannot tell counts as outside (« in doubt, it protects »). An
+/// isolated agent (« Isoler ») too.
 pub fn outside_model(config: &Config, agent: &AgentConfig) -> bool {
-    crate::agent_shared_memory::outside_restricted(config, agent).is_some()
+    crate::agent_shared_memory::isolated_now(config, agent)
 }
 
 /// Whether a pass may send to this address: the person's own machine or network (their Tailscale network too), or our

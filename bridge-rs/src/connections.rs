@@ -786,8 +786,8 @@ fn agents_of(config: &Config, given: &[String], svc: &Service, ours: &[String]) 
         {
             return Err(HttpError::new(400, "never an agent other people talk to"));
         }
-        if crate::agent_shared_memory::private_tool_outside_blocked(config, &agent).is_some() {
-            return Err(crate::agent_shared_memory::outside_refusal_http(config, &agent.name));
+        if crate::agent_shared_memory::isolated_now(config, &agent) {
+            return Err(crate::agent_shared_memory::isolated_refusal_http(config, &agent.name));
         }
         if let Some(why) = crate::vault::holder(config, &agent) {
             cannot.insert(agent.name.clone(), why);
@@ -933,7 +933,7 @@ pub async fn finish(
                 !crate::family_agent::is_family(config, &agent.name)
                     && !crate::project_agent::is_project(config, &agent.name)
                     && !crate::tool_access::faces_others(config, &agent.name)
-                    && crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_none()
+                    && !crate::agent_shared_memory::isolated_now(config, agent)
             })
         })
         .collect();

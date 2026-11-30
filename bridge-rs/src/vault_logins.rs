@@ -1046,6 +1046,12 @@ pub async fn call(
     arguments: &Dict,
     _asker: &Asker,
 ) -> anyhow::Result<Dict> {
+    // « Isoler » (Alex 30/11, isolated = out of everything): no login nor contact detail of the person's vault
+    if [LOGIN, CREATE, CONFIRM, crate::vault_contacts::READ, crate::vault_contacts::SAVE].contains(&name)
+        && crate::agent_shared_memory::isolated_now(&state.config(), agent)
+    {
+        return Ok(refusal(&crate::agent_shared_memory::isolated_refusal_message(&state.config(), &agent.name)));
+    }
     // a background task with a browser of its own never logs in there (Alex 20/11): handed over to the agent's main
     // conversation, which does it in the agent's browser with the person's usual approval
     if [LOGIN, CREATE].contains(&name) {

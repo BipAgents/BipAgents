@@ -48,7 +48,7 @@
 //! App routes (the bridge key; 404 while off). Errors `{"detail": {"code", "message"}}` as drives.rs':
 //!
 //!     GET    /v1/outlook             {enabled, configured, state, account, connected_at, agents, parts, missing,
-//!                                      outside: {agent: provider's label}, accounts: [{id, mailbox, state, account, connected_at, agents, parts,
+//!                                      accounts: [{id, mailbox, state, account, connected_at, agents, parts,
 //!                                      missing}], max_accounts}   (the old fields: the first account)
 //!     POST   /v1/outlook/start       {agents, parts?, account?} → {authorize_url, state, redirect_uri, expires_in}
 //!     POST   /v1/outlook/callback    {url} → as listed  (400 denied | admin_consent | unknown_state | bad_callback,
@@ -388,11 +388,10 @@ fn shared_with_others(config: &Config, agent: &str) -> bool {
         || crate::tool_access::faces_others(config, agent)
 }
 
-/// Whether what `agent` reads of the account stays with a model that keeps nothing (review R13; choice B, Alex 24/11):
-/// false for a model outside or one the bridge cannot tell (`outside_model::place`, read at every call: a model
-/// changed by SSH counts at once, before the shared memory's guard has seen it), unless the person turned Outlook back
-/// on for it on that provider (« Rallumer Outlook ? », agent_shared_memory::outlook_allowed). An agent off this way
-/// stays chosen: back on a model that is not outside, it has Outlook again as the person had it.
+/// Whether `agent` may read the account as far as « Isoler » goes (Alex 30/11, agent_shared_memory::outlook_allowed):
+/// false while it is isolated, by the person or by default for a model outside or one the bridge cannot tell (read at
+/// every call: a model changed by SSH counts at once). An agent isolated this way stays chosen: taken out of
+/// isolation, it has Outlook again as the person had it.
 pub fn kept_on_the_place(config: &Config, agent: &str) -> bool {
     let Some(found) = config.agent(Some(agent)) else { return false };
     crate::agent_shared_memory::outlook_allowed(config, found)
@@ -426,17 +425,6 @@ pub fn held(config: &Config, agent: &str) -> bool {
 /// An agent of the place off for its model now (outside or unknown, not allowed by the person: [`kept_on_the_place`]).
 fn held_now(config: &Config, agent: &str) -> bool {
     config.agent(Some(agent)).is_some() && !kept_on_the_place(config, agent)
-}
-
-/// The agents the person may choose that are on an outside model and don't get Outlook for it: {name: provider's
-/// label} (the apps' line under its row, and « Rallumer Outlook ? » before choosing it).
-fn outside_agents(config: &Config) -> serde_json::Map<String, Value> {
-    config
-        .agents
-        .values()
-        .filter(|a| !shared_with_others(config, &a.name) && !crate::agent_shared_memory::outlook_allowed(config, a))
-        .filter_map(|a| crate::agent_shared_memory::outside_now(config, a).map(|(_, label)| (a.name.clone(), json!(label))))
-        .collect()
 }
 
 /// Clean up any legacy `outlook_ok` entry for agents removed from every Outlook account.
@@ -549,7 +537,7 @@ pub fn label(config: &Config, id: AccountId) -> String {
     }
 }
 
-/// The agents of `account` that use it now: one chosen but off for its model is in the view's `outside` (choice B).
+/// The agents of `account` that use it now: one chosen but isolated (« Isoler ») is left out, still chosen.
 fn using_now(config: &Config, account: &Account) -> Vec<String> {
     account.link.agents.iter().filter(|x| !held_now(config, x)).cloned().collect()
 }
@@ -578,9 +566,8 @@ pub fn view(config: &Config, accounts: &[Account]) -> Value {
         "state": first.map(|a| a.link.state.as_str()).unwrap_or("not_connected"),
         "account": first.and_then(|a| a.link.account.clone()),
         "connected_at": first.map(|a| a.link.connected_at),
-        // the agents that use it now: one chosen but off for its model is in `outside` (choice B)
+        // the agents that use it now: one chosen but isolated (« Isoler ») stays chosen, left out here
         "agents": first.map(|a| using_now(config, a)).unwrap_or_default(),
-        "outside": outside_agents(config),
         "parts": first.map(|a| a.parts).unwrap_or_default(),
         "missing": first.map(|a| a.parts.missing(granted(&a.link.tokens))).unwrap_or_default(),
         "accounts": accounts.iter().map(|a| account_view(config, a)).collect::<Vec<_>>(),
@@ -601,7 +588,7 @@ fn not_configured() -> HttpError {
 }
 
 /// The agents the person may choose: this place's own, never the family's nor a project's, nor an agent currently
-/// restricted by an outside/unknown model (on cloud, or self-hosted with « Outils privés » OFF).
+/// isolated (« Isoler »: by the person, or by default on a model outside or unknown).
 fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> {
     let mut out = Vec::new();
     for name in agents {
@@ -615,11 +602,11 @@ fn agents_checked(config: &Config, agents: &[String]) -> ApiResult<Vec<String>> 
                 &format!("{name:?} is shared with others: it can't use a person's mail, calendar or contacts"),
             ));
         }
-        if crate::agent_shared_memory::private_tool_outside_blocked(config, found).is_some() {
+        if crate::agent_shared_memory::isolated_now(config, found) {
             return Err(coded(
                 409,
-                "outside_model",
-                &crate::agent_shared_memory::outside_refusal_message(config, &found.name),
+                "isolated",
+                &crate::agent_shared_memory::isolated_refusal_message(config, &found.name),
             ));
         }
         if !out.contains(name) {

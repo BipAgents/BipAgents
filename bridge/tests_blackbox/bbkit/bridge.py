@@ -160,6 +160,12 @@ class Bridge:
         self.fakebin = fakebin
         self.home = root / "home"
         self.home.mkdir(parents=True, exist_ok=True)
+        # the install's model the person's own (as conftest.managed_install): an agent on a model nobody can tell is
+        # isolated by default (« Isoler », Alex 30/11: no private tool, no link with the others); a test that wants an
+        # unknown or outside model removes or rewrites it
+        (self.home / ".hermes").mkdir(exist_ok=True)
+        if not (self.home / ".hermes" / "config.yaml").exists():
+            (self.home / ".hermes" / "config.yaml").write_text("model:\n  provider: lmstudio\n")
         self.config_path = root / "bridge.toml"
         self.log_path = root / f"{name}.log"
         self.commands = Commands(root / "commands.jsonl", root / "rules.json")

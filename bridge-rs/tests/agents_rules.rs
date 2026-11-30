@@ -269,6 +269,9 @@ fn volumes(commands: &Commands, agent: &str) -> Option<Value> {
 async fn the_shared_folders_are_mounted_again_once_per_change() {
     let dir = tempfile::tempdir().unwrap();
     let hub = dir.path().join(".hermes");
+    // the person's own model: a model nobody can tell is isolated (« Isoler », Alex 30/11)
+    std::fs::create_dir_all(&hub).unwrap();
+    std::fs::write(hub.join("config.yaml"), "model:\n  provider: lmstudio\n").unwrap();
     for name in ["vie", "wellness"] {
         let folder = hub.join("profiles").join(name);
         std::fs::create_dir_all(&folder).unwrap();

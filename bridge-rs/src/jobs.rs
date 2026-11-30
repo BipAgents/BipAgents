@@ -1686,7 +1686,9 @@ impl Jobs {
     /// in the conversation it asked from (else its main one), as a note of its own short turn there; the pair's
     /// thread keeps it as the answer (its exchange's line counts it). That turn carries the task's chain on (what the
     /// asker starts again from it counts there). An agent that holds its person's health data never sends a report to
-    /// another agent: the asker only hears that the task is over, its result stays with the person.
+    /// another agent: the asker only hears that the task is over, its result stays with the person. No turn at all when
+    /// others read that conversation of the asker's (agent_messages.rs `others_read`): the report stays in the pair's
+    /// thread.
     async fn report_back(
         &self,
         handback: &crate::background_turn::Pipeline,
@@ -1718,6 +1720,13 @@ impl Jobs {
         };
         if let Err(err) = crate::agent_pairs::record(&config, &agent.name, &asker.name, "answer", &said, py::time_time()) {
             tracing::warn!(agent = %agent.name, error = %format!("{err:#}"), "a started task's report not kept in the pair's thread");
+        }
+        // never an automatic turn in a conversation others read (« Partagée en lecture », a project agent's, one
+        // shared with a relative): the report stays in the pair's thread, the result in the task's own conversation
+        if let Some(why) = crate::agent_messages::others_read(&config, &asker.name, Some(&session)) {
+            tracing::info!(agent = %agent.name, asker = %asker.name, job = %tk::str_or_empty(job.get("id")), why,
+                "a started task's report not told: others read the asker's conversation");
+            return;
         }
         let note = if health {
             format!(

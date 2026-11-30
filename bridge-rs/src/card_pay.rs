@@ -2624,6 +2624,10 @@ pub async fn call(
     arguments: &Dict,
     asker: &Asker,
 ) -> anyhow::Result<Dict> {
+    // « Isoler » (Alex 30/11, isolated = out of everything): none of the person's cards (cancelling stays possible)
+    if name != CANCEL && crate::agent_shared_memory::isolated_now(&state.config(), agent) {
+        return Ok(refusal(&crate::agent_shared_memory::isolated_refusal_message(&state.config(), &agent.name)));
+    }
     match name {
         LIST => Ok(list(state, agent)),
         PAY => pay(state, agent, arguments, asker).await,

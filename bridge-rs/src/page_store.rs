@@ -338,7 +338,8 @@ pub fn parse_op(body: &Map<String, Value>, extra: &[&str]) -> Result<(Op, Option
 // the key holds then, under the store's lock — whatever way it came (the app's door, a relative's bridge, a friend's
 // sealed write applied later). The rules are the kit's (store.js `merge3`, which shows the same in the page): each
 // side's changes kept; an object key by key; lines by their id (`id`, `uuid`, `key`, `_id`), else as values; a whole
-// number by its step (a counter, a score: both taps count); anything else the page's. The shared cases:
+// number both sides moved by one (+1 or -1: a counter, two taps at once give +2; Alex 30/11); anything else the
+// page's (the last value). The shared cases:
 // tests_kit/merge-vectors.json (both sides' tests read them).
 
 /// A value as the merge compares it: its JSON with sorted keys (`~` for none).
@@ -569,7 +570,8 @@ pub fn merge3(base: Option<&Value>, mine: Option<&Value>, theirs: Option<&Value>
             Some(Value::Array(merge_lists(from, m, t)))
         }
         _ => match (whole(base), whole(mine), whole(theirs)) {
-            (Some(b), Some(m), Some(t)) if (m - b).abs() <= 10 && (t - b).abs() <= 10 => Some(json!(t + (m - b))),
+            // a counter's step: both sides moved it by one (+1 or -1); anything else, the page's (Alex 30/11)
+            (Some(b), Some(m), Some(t)) if (m - b).abs() == 1 && (t - b).abs() == 1 => Some(json!(t + (m - b))),
             _ => mine.cloned(),
         },
     }

@@ -52,7 +52,9 @@ def test_isolate_and_what_is_gone_with_1_2(bridges, fakes):
 
 
 def test_the_rules_of_1_1_become_version_2_once_at_start(bridges, fakes):
-    """What protected stays: « à l'écart » and an agent with no link under « Certains » isolated; the others open."""
+    """What the person chose stays: « à l'écart » isolated; an agent with no link under « Certains » is not isolated
+    any more (« Isoler », the one switch, Alex 30/11: isolated would cut its private tools too, review R2), so the
+    person's agents open to each other as 1.2 does."""
     def change(c):
         c["agents"] = {a.title(): {"hermes_url": f"{fakes.hermes.url}/p/{a}", "hermes_key": f"{a}-key-" + "x" * 24}
                        for a in ("vie", "wellness", "budget", "compta")}
@@ -62,8 +64,8 @@ def test_the_rules_of_1_1_become_version_2_once_at_start(bridges, fakes):
     (bridge.state_dir / "agent-rules.json").write_text(json.dumps(before))
     bridge.start()
     view = screen(bridge)
-    assert view["isolated"] == ["budget", "compta"]
-    assert links(view) == {("vie", "wellness"), ("wellness", "vie")}
+    assert view["isolated"] == ["compta"]
+    assert links(view) == {(a, b) for a in ("vie", "wellness", "budget") for b in ("vie", "wellness", "budget") if a != b}
     made = json.loads((bridge.state_dir / "agent-rules.json").read_text())
     assert made["version"] == 2 and "pairs" not in made and made["migrated"]["to"] == 2
     assert "agent rules: version 2" in bridge.log_tail(20000)
