@@ -1,15 +1,18 @@
 # Le nom et l'icône de BipAgents
 
-Tout ce dépôt est sous [licence MIT](LICENSE) : le code, et aussi les Bips (leurs dessins, le moteur pixel et ses
-données, leur babil, leurs voix et leurs échantillons, les enregistrements, les captures d'écran). Les éléments de tiers
+Tout ce dépôt est sous [licence MIT](LICENSE) : le code, et aussi les Bips (la Goutte, ses dessins, son moteur et ses
+données, les anciens Bips en pixels, leur babil, leurs voix et leurs échantillons, les enregistrements, les captures
+d'écran). Les éléments de tiers
 gardent leurs propres licences, indiquées là où ils servent. Deux choses ne sont pas couvertes par la licence MIT, parce
 que ce sont les marques du projet : son nom et son icône.
 
 ## Les marques
 
 - Le nom **BipAgents** (écrit aussi **Bip Agents**).
-- L'icône de l'app : `App/Assets.xcassets/AppIcon.appiconset/`, `android/app/src/main/res/mipmap-*/`,
-  `android/app/src/main/res/values/ic_launcher_background.xml`, et ce que dessine `scripts/pixel/icon.py`.
+- L'icône de l'app, « G1-A » : la Goutte corail qui regarde trois ondes Live sur un fond graphite
+  (`App/Assets.xcassets/AppIcon.appiconset/`, `android/app/src/main/res/mipmap-*/`,
+  `android/app/src/main/res/values/ic_launcher_background.xml`, l'icône des sites), et les anciennes icônes de l'app
+  (ce que dessine `scripts/pixel/icon.py`).
 
 ## Ce que tu peux faire
 
@@ -26,7 +29,8 @@ que ce sont les marques du projet : son nom et son icône.
 - Laisser croire que Kerfy Studio, l'éditeur de BipAgents, a fait, approuve ou soutient ce que tu publies quand ce
   n'est pas le cas.
 
-Un fork que tu distribues (sur un store, comme service, en téléchargement) prend son propre nom et sa propre icône. Il
-peut garder les Bips, leurs voix et tout le reste : c'est sous MIT.
+Un fork que tu distribues (sur un store, comme service, en téléchargement) prend son propre nom et sa propre icône
+(une Goutte seule comme icône serait trop proche de la nôtre). Il peut garder les Bips, la Goutte comprise, leurs voix
+et tout le reste dans l'app : c'est sous MIT.
 
 Questions : contact@kerfystudio.com.
