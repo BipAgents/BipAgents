@@ -8,15 +8,17 @@ Run as root by the seat agent (seat-agent.py `place_check`: `--json`, numbers pe
 its beat), and by scripts/places-check-persistence.sh for the lab and the tests (a line per place, names escaped).
 Shows names, counts and fingerprints only, never what a file holds. Changes nothing, starts nothing as a place, follows
 no link a place made (each file opened under its home without following links, never a FIFO, at most 1 MiB read, at
-most MAX_ENTRIES names of a folder).
+most MAX_ENTRIES names of a folder). Its look at the processes is a heuristic: a real system binary run with LD_PRELOAD
+or under ptrace reads as itself, so « rien » there proves nothing against someone who has read this (public) script.
 
 What a place holds that is BipAgents' own was taken from real places (lab of 30/11: Debian 13, systemd 257, podman 5.4,
 places ready, used and updated; scripts/test_places_check_lab_places.py): its first look on a real server counted
 every place's own (`systemd_user 5, bridge_config 1, process 4` on places nobody had used).
 
 For its tests and the lab: PLACES_ROOT (a folder standing for /: its etc/passwd, etc/skel, home/, var/spool/cron,
-var/lib/systemd/linger, sys/fs/cgroup and proc/); PLACES_NO_YAML=1 reads config.yaml by its words only, as on a server
-whose python3 has no PyYAML.
+var/lib/systemd/linger, sys/fs/cgroup and proc/, whose exe links may point under it); PLACES_NO_YAML=1 reads
+config.yaml by its words only, as on a server whose python3 has no PyYAML; PLACES_ROOT_UID: whose its system's files are
+(the owner of PLACES_ROOT by default).
 """
 import hashlib, json, os, re, stat, sys, time
 
@@ -584,20 +586,31 @@ _LOOKS = {}
 DELETED = " (deleted)"
 
 
-def system_exe(exe):
+def root_uid():
+    """Whose the system's files are: root's; in its tests the owner of their PLACES_ROOT, or PLACES_ROOT_UID."""
+    if not ROOT:
+        return 0
+    return int(os.environ.get("PLACES_ROOT_UID") or os.lstat(p("/")).st_uid)
+
+
+def system_exe(exe, real=None):
     """A process's binary as /proc names it. A binary of the system's folders replaced by an update since the process
     started reads « <path> (deleted) » (the night's unattended-upgrades: the places' services keep the old one until they
     restart, needrestart never restarts user@; lab of 30/11, podman's helpers reinstalled: every place said them
-    « supprimé »): that path, when root's file is there again, not writable by others (no place can write in those
-    folders). Anything else as it is."""
-    if not exe.endswith(DELETED) or not exe.startswith(SYSTEM_BIN):
+    « supprimé »): that path, when the binary the process runs (`real`: /proc/<pid>/exe's own inode, which /proc keeps
+    even deleted) was root's and root's file is there again, neither writable by others nor a link. The name alone is
+    not enough: in a mount namespace of its own (`unshare -Urm`, a bind mount over /usr/bin/false) a place's copy, then
+    deleted, reads « /usr/bin/false (deleted) » too (relecture of 30/11); that copy is the place's. Anything else as
+    it is."""
+    if not exe.endswith(DELETED) or not exe.startswith(SYSTEM_BIN) or real is None:
         return exe
     path = exe[:-len(DELETED)]
     try:
-        st, root = os.lstat(p(path)), os.lstat(p("/")).st_uid   # root: the owner of / (PLACES_ROOT's for its tests)
-    except OSError:
+        st, root = os.lstat(p(path)), root_uid()
+    except (OSError, ValueError):
         return exe
-    return path if stat.S_ISREG(st.st_mode) and st.st_uid == root and not st.st_mode & 0o022 else exe
+    roots = all(stat.S_ISREG(s.st_mode) and s.st_uid == root and not s.st_mode & 0o022 for s in (real, st))
+    return path if roots else exe
 
 
 def _proc_look():
@@ -623,9 +636,17 @@ def _proc_look():
         except (OSError, IndexError):
             start, ppid = "", ""
         try:
-            exe = system_exe(os.readlink(f"{base}/exe"))
+            exe = os.readlink(f"{base}/exe")
         except OSError:
             exe = ""
+        if ROOT and exe.startswith(ROOT + "/"):
+            exe = exe[len(ROOT):]   # a /proc of PLACES_ROOT (its tests) names its binaries under it
+        if exe.endswith(DELETED):
+            try:
+                real = os.stat(f"{base}/exe")   # the binary the process runs, deleted or not
+            except OSError:
+                real = None
+            exe = system_exe(exe, real)
         try:
             with open(f"{base}/cmdline", "rb") as fh:
                 cmdline = fh.read(65536).decode("utf-8", "replace").split("\0")
@@ -639,14 +660,18 @@ def _proc_look():
 
 
 def looks():
-    """(first, second, lasting) of every process, two looks SETTLE apart; once for all the places of the server."""
+    """(first, second, lasting) of every process, two looks SETTLE apart; once for all the places of the server. A
+    lasting one is told by what it is at the second look."""
     if "procs" not in _LOOKS:
         first = _proc_look()
         if SETTLE > 0:
             time.sleep(SETTLE)
         second = _proc_look()
         _LOOKS["first"], _LOOKS["second"] = first, second
-        _LOOKS["procs"] = {pid: info for pid, info in second.items() if first.get(pid) == info}
+        # the same process at both looks: its uid and start time, never its name, unit or command line (a process
+        # changes its own name at will, /proc/self/comm: judged on the whole, one renaming itself every second was
+        # never lasting, so never looked at in a unit of ours; relecture of 30/11)
+        _LOOKS["procs"] = {pid: info for pid, info in second.items() if pid in first and first[pid][:2] == info[:2]}
     return _LOOKS["first"], _LOOKS["second"], _LOOKS["procs"]
 
 
@@ -687,11 +712,14 @@ def aardvark_dns(info, uid):
         and args[1:4] == ["--config", f"/run/user/{uid}/containers/networks/aardvark-dns", "-p"]
 
 
-# podman's own scopes: its pause process, a container's conmon, podman itself, and since podman 5 the pasta of the
-# account's rootless network namespace (rootless-netns-<id>.scope, under user.slice: lab of 30/11). Their programs from
-# the system's folders only (a place could name a scope so).
-PODMAN_SCOPES = re.compile(r"libpod-conmon-[0-9a-f]+\.scope|podman-[0-9]+\.scope|podman-pause-[0-9a-f]+\.scope"
-                           r"|rootless-netns-[0-9a-f]+\.scope")
+# podman's own scopes: its pause process, a container's conmon, podman itself. Their programs from the system's
+# folders only (a place could name a scope so).
+PODMAN_SCOPES = re.compile(r"libpod-conmon-[0-9a-f]+\.scope|podman-[0-9]+\.scope|podman-pause-[0-9a-f]+\.scope")
+# The account's rootless network namespace's scope (under user.slice: pasta with podman 5.4 on Debian 13, slirp4netns
+# with podman 4.9 on Ubuntu 24.04; lab of 30/11). Ours only by what it holds, never by its name: a place can make one
+# (`systemd-run --user --scope --unit=rootless-netns-<hex>.scope`; relecture of 30/11).
+NETNS_SCOPE = re.compile(r"rootless-netns-[0-9a-f]+\.scope")
+NETNS_PROGRAMS = {"pasta", "pasta.avx2", "slirp4netns"}
 # The units a place's account runs that BipAgents and Hermes make without a file in ~/.config/systemd/user: name ->
 # the programs they hold (installer and bridge: bridge-rs/src/space.rs, place_import.rs, cloud_setup.rs; Hermes:
 # tools/process_registry.py hermes-worker-*; podman's own scopes).
@@ -710,6 +738,13 @@ def transient_programs(unit):
         if pattern.fullmatch(unit):
             return programs
     return None
+
+
+def netns_of_ours(unit, uid):
+    """A rootless-netns-<hex>.scope is podman's when it holds, lasting, only the network namespace's program, each
+    from the system's folders (its binary what its name says). An empty one, or one holding anything else, is not."""
+    found = [i for i in lasting().values() if i[0] == uid and i[3] == unit]
+    return bool(found) and all(i[2] in NETNS_PROGRAMS and program_is(i[2], i[4]) for i in found)
 
 
 def scope_of_ours(unit, uid):
@@ -733,9 +768,11 @@ def scope_of_ours(unit, uid):
 
 def unit_of_ours(unit, uid, own_units):
     """A unit of the place's manager BipAgents or Hermes made: a file of ours in ~/.config/systemd/user (checked
-    above), the user manager's own, or one of TRANSIENT_OURS by its exact name."""
+    above), the user manager's own, one of TRANSIENT_OURS by its exact name, or a scope of podman's by what it holds
+    (scope_of_ours, netns_of_ours)."""
     return unit in own_units or unit in OWN_SYSTEM_UNITS or unit in SYSTEMD_OWN or transient_programs(unit) is not None \
-        or (RUN_SCOPE.fullmatch(unit) is not None and scope_of_ours(unit, uid))
+        or (RUN_SCOPE.fullmatch(unit) is not None and scope_of_ours(unit, uid)) \
+        or (NETNS_SCOPE.fullmatch(unit) is not None and netns_of_ours(unit, uid))
 
 
 # Root's units that run work as a place (seat-agent.py: its round, the check, the clean-up, the planned moves), by
@@ -802,11 +839,11 @@ def processes(uid, own_units=frozenset(), home=""):
             continue
         exe_dir = os.path.dirname(exe.replace(" (deleted)", ""))
         bad_dir = exe.endswith(" (deleted)") or re.match(r"/(tmp|var/tmp|dev/shm|run/user)/", exe or "")
-        programs = transient_programs(unit)
+        programs = transient_programs(unit) or (NETNS_PROGRAMS if NETNS_SCOPE.fullmatch(unit) else None)
         expected = (programs is not None and comm in programs) or \
             (programs is None and (comm in PROC_OK or rootlessport_child(comm, exe, cmdline)))
-        if PODMAN_SCOPES.fullmatch(unit):
-            expected = expected and (program_is(comm, exe) or rootlessport_child(comm, exe, cmdline))
+        if PODMAN_SCOPES.fullmatch(unit) or NETNS_SCOPE.fullmatch(unit):
+            expected = expected and program_is(comm, exe)
         if RUN_SCOPE.fullmatch(unit):
             expected = ours
         if not ours or not expected or bad_dir:
@@ -1027,7 +1064,9 @@ def place(user, uid, home, skel_prints, prints_seen):
         for name in transient_units(uid):
             if re.search(r"\.(timer|path|socket)$", name) or not (transient_programs(name) is not None
                                                                    or RUN_SCOPE.fullmatch(name)
-                                                                   or re.fullmatch(r"libpod-[0-9a-f]+\.scope", name)):
+                                                                   or re.fullmatch(r"libpod-[0-9a-f]+\.scope", name)
+                                                                   or (NETNS_SCOPE.fullmatch(name)
+                                                                       and netns_of_ours(name, uid))):
                 out.append(f"systemd transitoire {name}")
         # autostart
         for name in listdir(home_fd, ".config/autostart"):
