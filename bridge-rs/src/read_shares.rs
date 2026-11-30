@@ -48,6 +48,8 @@ pub const WATCH_SECONDS: u64 = 2;
 /// A map picture or a page bigger than this stays out: sealed, its base64 in JSON in base64 again stays under the
 /// 4.2 MB the guichet takes per item.
 pub const ITEM_MAX: usize = 1_500_000;
+/// Maximum sealed item length kept comfortably under the guichet's 4.2 MB per-item cap.
+const SEALED_ITEM_MAX: usize = 4_000_000;
 /// A photo the person sent, at most (bigger ones stay out: the apps send theirs smaller).
 pub const PHOTO_MAX: usize = 1_500_000;
 /// Items sent to the guichet in one request, by size and by number (it takes 300 at once).
@@ -302,6 +304,12 @@ pub fn split_media(text: &str) -> (String, Vec<String>) {
     (kept.join("\n").trim().to_string(), paths)
 }
 
+/// Approximate sealed size (`seal_item` base64 length, with headroom for the `"s"` field added in `sync`).
+fn sealed_len(item: &Value) -> usize {
+    let raw = serde_json::to_string(item).map_or(usize::MAX, |s| s.len());
+    raw.saturating_add(128).saturating_add(2) / 3 * 4
+}
+
 /// The item a `MEDIA:` path of this agent becomes: a page (not a health one, not the Carnet's; a group's page with
 /// its store, page_store.rs, `writable` in a project's thread share where the friends' actions are taken), a map
 /// picture.
@@ -333,10 +341,20 @@ fn media_item(config: &Config, agent: &str, path: &str, writable: bool) -> Optio
         // `bipmap:`: every kept page carries the kit, which names it (J57, 15/11: every shared page was a « map »)
         let map = html.contains("class=\"map-data\"");
         let mut item = json!({"id": id, "kind": "page", "title": title, "html": html, "map": map});
-        // what people typed in it, seen by everyone who sees it (and written back by the friends, as their votes)
+        // what people typed in it, seen by everyone who sees it (and written back by the friends, as their votes); in
+        // its HTML too, for a read when it opens (pages.rs `seeded`), unless seeding pushes the sealed item past the
+        // guichet's 4.2 MB limit (then the friend app reads `item["store"]` through PageStoreDoor)
         if let Some((store, write)) = crate::page_store::for_friends(config, agent, page, writable) {
+            let seeded = crate::pages::seeded(&html, &store);
             item["store"] = store;
             item["store_write"] = json!(write);
+            item["html"] = json!(seeded);
+            if sealed_len(&item) > SEALED_ITEM_MAX {
+                item["html"] = json!(html);
+            }
+        }
+        if sealed_len(&item) > SEALED_ITEM_MAX {
+            return None;
         }
         return Some((id.clone(), item));
     }
@@ -753,6 +771,10 @@ pub async fn sync(state: &AppState, id: &str, notify: bool) -> Result<Option<Val
             let kind = s(&item, "kind");
             item["s"] = json!(id);
             let data = seal_item(&key, &item).map_err(|e| HttpError::new(500, e.to_string()))?;
+            if data.len() > 4_150_000 {
+                tracing::warn!(share = %id, item = %item_id, bytes = data.len(), "read share: skipping item above guichet cap");
+                continue;
+            }
             if !batch.is_empty() && (size + data.len() > BATCH_BYTES || batch.len() >= BATCH_ITEMS) {
                 batches.push(std::mem::take(&mut batch));
                 size = 0;

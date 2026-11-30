@@ -44,7 +44,9 @@ def test_an_agent_makes_a_page_and_the_app_gets_it_locked(bridge):
     assert "Chart.js v4" in page.text
     # The policy comes before anything the agent wrote, the doctype stays first; Chart.js inline instead of the CDN's.
     kept = (pages_dir(bridge) / "prises-de-sang.html").read_text()
-    assert kept == page.text
+    # (served with its store as it stands put in it, since 1.2: pages.rs `seeded`; the file kept never has it)
+    assert kept == re.sub(r'<script type="application/json" id="bip-store-seed">[^<]*</script>', "", page.text)
+    assert 'id="bip-store-seed"' not in kept
     assert kept.startswith("<!DOCTYPE html>\n<meta http-equiv=\"Content-Security-Policy\"")
     assert kept.index("Content-Security-Policy") < kept.index("<style id=\"bip-kit\">") < kept.index("<html") < kept.index("<canvas")
     # the network only through the maps' door (bipmap:), which the apps answer themselves

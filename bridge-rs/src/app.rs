@@ -951,17 +951,24 @@ async fn get_outbox_audio(
 /// copy. An app that names no agent (before 2026-10-22) gets such a copy only when a single agent has that path.
 async fn get_media(State(state): State<AppState>, q: QueryMap, headers: HeaderMap) -> ApiResult<Response> {
     let path = web::query_str(&q, "path", true, Some(1024))?.unwrap_or_default();
-    let agent = web::query_str(&q, "agent", false, Some(64))?.filter(|a| !a.is_empty());
+    let agent = web::query_str(&q, "agent", false, Some(200))?.filter(|a| !a.is_empty());
     // a page of a relative's family agent: from its owner's bridge (agent_shares.rs)
     if let Some(answer) = crate::agent_shares::relay_page(&state, &path).await {
         return answer;
     }
-    media_file(&state, &path, agent, &headers).await
+    media_file(&state, &path, agent, &headers, true).await
 }
 
 /// The file `/v1/media` serves for `path` (of agent `agent`): also what a relative opens of a personal agent shared
-/// with her, once agent_feed.rs found it in a message she may read.
-pub async fn media_file(state: &AppState, path: &str, agent: Option<String>, headers: &HeaderMap) -> ApiResult<Response> {
+/// with her, once agent_feed.rs found it in a message she may read (`seed` is false there: a private page's store
+/// never leaves the place).
+pub async fn media_file(
+    state: &AppState,
+    path: &str,
+    agent: Option<String>,
+    headers: &HeaderMap,
+    seed: bool,
+) -> ApiResult<Response> {
     let path = path.to_string();
     let config = state.config();
     let host = match crate::agent_tools::served_media(&config, &path) {
@@ -1016,6 +1023,17 @@ pub async fn media_file(state: &AppState, path: &str, agent: Option<String>, hea
         extra.push(("content-security-policy", "sandbox; default-src 'none'".into()));
     }
     let media_type = crate::media::content_type(&host);
+    // one of this bridge's pages for its owner: with its store as it stands (page_store.rs `served`: a read when it
+    // opens answers at once, before its first read through the door). Never for a read-only shared agent (`seed == false`).
+    if seed {
+        let (c, p, h) = (config.clone(), path.clone(), host.clone());
+        let seeded = tokio::task::spawn_blocking(move || crate::page_store::served(&c, &p, &h))
+            .await
+            .map_err(anyhow::Error::from)?;
+        if let Some((page, modified)) = seeded {
+            return Ok(web::content_response(page, modified, &media_type, Some(&py::basename(&host)), &extra, headers));
+        }
+    }
     Ok(web::file_response(&host, &media_type, Some(&py::basename(&host)), &extra, headers).await)
 }
 

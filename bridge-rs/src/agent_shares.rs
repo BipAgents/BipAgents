@@ -808,6 +808,11 @@ async fn served_page(
     }
     let file = crate::pages::root(&config).join(&agent.name).join(format!("{page}.html"));
     let html = tokio::fs::read_to_string(&file).await.map_err(|_| HttpError::not_found())?;
+    // with its store as it stands, as the household sees it (page_store.rs `relative_view`): it reads at once
+    let html = match crate::page_store::relative_view(&config, &agent.name, &page, &household) {
+        Some(view) => crate::pages::seeded(&html, &view),
+        None => html,
+    };
     Ok(web::ok(json!({"page": page, "html": html})))
 }
 

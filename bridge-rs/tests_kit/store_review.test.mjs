@@ -193,7 +193,12 @@ test("nothing is written before the person does anything on the page (no « who 
       : { status: 200, body: { rev: 1, key: op.key, entry: { value: op.value }, acts: [op.a] } };
   }, { activation: { hasBeenActive: false, isActive: false } });
   await p.advance(100);
-  assert.equal(await p.store.set("opened", Date.now()), false);
-  await p.advance(1000);
+  // (since 1.2, 29/11: such a write waits in the page, shown there, and goes at the person's first touch; never
+  // before it: store_default.test.mjs)
+  let answered = null;
+  p.store.set("opened", 1_000_100).then((ok) => { answered = ok; });
+  await p.advance(30_000);
   assert.deepEqual(writes, []);
+  assert.equal(answered, null, "still waiting for a touch");
+  assert.equal(p.store.get("opened"), 1_000_100, "shown in the page meanwhile");
 });

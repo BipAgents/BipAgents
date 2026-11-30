@@ -238,8 +238,9 @@ fn only_a_page_that_remembers_carries_the_kit_s_store() {
     for not in ["myBip.store", "Bipper", "<p>x</p>"] {
         assert!(!pages::uses_store(not), "{not}");
     }
-    // (18 000 since the review of 15/11: refusals, waiting, a new store generation, the person's touch)
-    assert!(pages::store_js().len() < 18_000 && pages::kit_js().contains("esc: esc"));
+    // (18 000 since the review of 15/11: refusals, waiting, a new store generation, the person's touch; 40 000 since
+    // 1.2, 29/11, without its comment lines: localStorage, the merge of whole values, the fields kept by themselves)
+    assert!(pages::store_js().len() < 40_000 && pages::kit_js().contains("esc: esc"));
 }
 
 #[test]
@@ -275,6 +276,55 @@ fn a_page_that_remembers_never_builds_html_from_strings() {
         "<table id=t></table><script>Bip.store.onChange(function(){ Bip.rows('#t', Bip.store.items('l'), function(r){ return [r.value.what] }) })</script>",
         "<div id=c></div><script>c.innerHTML = '<b>Total</b>'; Bip.bars('#c', {labels: ['a'], values: [1]})</script>",
         "<p>The store opens at 9</p><script>el.innerHTML = '<i>x</i>'</script>",
+    ] {
+        assert!(pages::draws_typed_html(kept).is_none(), "{kept}");
+    }
+}
+
+#[test]
+fn any_page_that_may_keep_something_carries_the_store_and_its_snapshot_goes_first() {
+    // 1.2 (29/11): localStorage and the fields are kept by default: the store's kit comes with them too
+    for keeps in ["<script>localStorage.setItem('n', 1)</script>", "<script>window.sessionStorage.x = 1</script>",
+                  "<input id=nom>", "<TEXTAREA></TEXTAREA>", "<select><option>a</select>", "<div contenteditable>x</div>"] {
+        assert!(pages::uses_store(keeps), "{keeps}");
+        let (kept, _) = pages::lock_with(keeps, "x", None);
+        assert!(kept.contains("window.Bip.store = store"), "{keeps}");
+    }
+    for not in ["<p>input</p>", "<h1>Mon stockage local</h1>", "<p>x</p>"] {
+        assert!(!pages::uses_store(not), "{not}");
+    }
+    // its comment lines and indentation left out of the page (a third of it)
+    assert!(!pages::store_js().lines().any(|l| l.starts_with("//") || l.starts_with(' ')));
+    assert!(pages::store_js().len() < 40_000, "{}", pages::store_js().len());
+    // the snapshot of the store before the kit, its text unable to close its element
+    let (kept, _) = pages::lock_with("<input id=nom><script>Bip.fmt(1)</script>", "x", None);
+    let seeded = pages::seeded(&kept, &json!({"rev": 2, "keys": {"k": {"value": "</script><b>&</b>"}}, "write": true}));
+    let at = |t: &str| seeded.find(t).unwrap_or_else(|| panic!("{t} missing"));
+    assert!(at("Content-Security-Policy") < at("bip-store-seed") && at("bip-store-seed") < at("<style id=\"bip-kit\">"));
+    assert!(seeded.contains("\\u003c/script\\u003e\\u003cb\\u003e\\u0026\\u003c/b\\u003e"), "{seeded}");
+    assert_eq!(seeded.matches("</script>").count(), 3);
+    // a page without the store's kit (made before it): as it is
+    let (plain, _) = pages::lock_with("<p>x</p>", "x", None);
+    assert_eq!(pages::seeded(&plain, &json!({"rev": 1, "keys": {}})), plain);
+}
+
+#[test]
+fn a_page_that_keeps_its_localstorage_never_builds_html_from_strings() {
+    // what a friend typed in a shared page's localStorage would run as a script in everyone's page (rule of 15/11)
+    for refused in [
+        "<script>var l = JSON.parse(localStorage.getItem('l') || '[]'); t.innerHTML = l.map(x => '<li>' + x + '</li>').join('')</script>",
+        "<script>localStorage.setItem('n', v); el.insertAdjacentHTML('beforeend', localStorage.getItem('n'))</script>",
+        "<script>el.innerHTML = '' + localStorage.getItem('n');</script>",
+        "<script>el.innerHTML = ''\n + localStorage.getItem('n');</script>",
+    ] {
+        assert_eq!(pages::draws_typed_html(refused), Some(pages::TYPED_AS_HTML), "{refused}");
+    }
+    assert_eq!(pages::draws_typed_html("<script>a.href = localStorage.getItem('u')</script>"), Some(pages::TYPED_AS_LINK));
+    for kept in [
+        // emptied then drawn with createElement: no HTML from anything
+        "<ul id=t></ul><script>function draw(){ t.innerHTML = ''; JSON.parse(localStorage.getItem('l') || '[]').forEach(x => { const li = document.createElement('li'); li.textContent = x; t.appendChild(li) }) }</script>",
+        "<script>function draw(){ t.innerHTML = \"\"; }</script>",
+        "<p>Rien de gardé</p><script>el.innerHTML = '<b>x</b>'</script>",
     ] {
         assert!(pages::draws_typed_html(kept).is_none(), "{kept}");
     }

@@ -14,9 +14,6 @@
   var errors = [];
   addEventListener("error", function (e) { errors.push(String(e.message || e.type).slice(0, 120)); });
   addEventListener("unhandledrejection", function (e) { errors.push(String(e.reason && e.reason.message || e.reason).slice(0, 120)); });
-  // the store's writes made when the page opened (refused: only what the person does is written, store.js)
-  var unsaved = 0, opening = true, warn = console.warn;
-  console.warn = function (m) { if (opening && /^Bip\.store: not saved/.test(String(m))) unsaved++; return warn.apply(console, arguments); };
   function words(el) { return (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim(); }
   function name(el) {
     var cls = typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".") : "";
@@ -89,15 +86,15 @@
         if (broken) split.push(name(up2));
       }
     }
-    // the first button pressed once: what breaks at the first tap (a script error) is heard too. Only the opening's
-    // store writes count (a « +1 » button writes, rightly, and is refused here: no person pressed it; review 2)
-    opening = false;
+    // the first button pressed once: what breaks at the first tap (a script error) is heard too, and what it writes
+    // past the store's limits (no person pressed it: its writes wait in the page, store.js, never sent from here)
     var first = document.querySelector("button:not([disabled])");
     if (first) try { first.click(); } catch (e) { errors.push(String(e && e.message || e).slice(0, 120)); }
+    var refused = window.Bip && Bip.store && Array.isArray(Bip.store.refusals) ? Bip.store.refusals.slice(0, 5).map(String) : [];
     var out = {
       width: width, page: document.documentElement.scrollWidth, height: document.documentElement.scrollHeight, wide: wide.slice(0, 5), cut: cut.slice(0, 5),
       overlap: overlap, empty: empty.slice(0, 5), errors: errors.slice(0, 5), text: words(document.body || document.documentElement).length,
-      split: split, markup: markup, unsaved: unsaved, token: TOKEN,
+      split: split, markup: markup, refused: refused, token: TOKEN,
     };
     // the checker's frame (page_check.rs) hears it; alone, the page shows it
     if (frameWin !== window) return frameWin.postMessage(out, "*");

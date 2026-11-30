@@ -769,3 +769,82 @@ fn what_people_wrote_changed_by_the_agent_is_kept_as_a_copy_first() {
     agent_write(&config, &agent, &p, &json!([{"op": "set", "key": "budget", "value": 0}])).unwrap();
     assert!(snapshots(&config, "queens", &p).len() >= 2);
 }
+
+// -- 1.2 (29/11): what a page keeps is kept by default -----------------------------------------------------------
+
+/// A case of tests_kit/merge-vectors.json: a missing field is no such key.
+fn vector_field(case: &Value, name: &str) -> Option<Value> {
+    case.get(name).cloned()
+}
+
+#[test]
+fn a_whole_value_is_merged_as_the_kit_merges_it() {
+    let vectors: Value = serde_json::from_str(include_str!("../../tests_kit/merge-vectors.json")).unwrap();
+    let cases = vectors["cases"].as_array().unwrap();
+    assert!(cases.len() >= 20);
+    for case in cases {
+        let (base, mine, theirs) = (vector_field(case, "base"), vector_field(case, "mine"), vector_field(case, "theirs"));
+        let got = merge3(base.as_ref(), mine.as_ref(), theirs.as_ref());
+        assert_eq!(got, vector_field(case, "want"), "{}", case["name"]);
+    }
+}
+
+#[test]
+fn a_page_s_whole_value_is_merged_with_what_the_key_holds_then() {
+    let (_dir, config, _) = setup();
+    let sheet = page(&config, "queens", "Dépenses", true);
+    let set = |value: Value, a: &str, by: &str| apply(&config, "queens", &sheet, &op(json!({"op": "set", "key": "depenses", "value": value})), Some(a), by);
+    // Alex's page and Léa's both opened on [Gîte]; each adds one and writes the whole list
+    set(json!(["Gîte"]), "a0", "Alex").unwrap();
+    set(json!({"bip.merge": 1, "base": ["Gîte"], "value": ["Gîte", "Resto"]}), "a1", "Alex").unwrap();
+    let done = set(json!({"bip.merge": 1, "base": ["Gîte"], "value": ["Gîte", "Essence"]}), "a2", "Léa").unwrap();
+    assert_eq!(done["entry"]["value"], json!(["Gîte", "Essence", "Resto"]), "nobody's line lost");
+    assert_eq!(read(&config, "queens", &sheet)["keys"]["depenses"]["value"], json!(["Gîte", "Essence", "Resto"]));
+    // a counter: both taps count; the key empty for the page (no base): what both wrote
+    let count = |value: Value, a: &str| apply(&config, "queens", &sheet, &op(json!({"op": "set", "key": "n", "value": value})), Some(a), "Léa");
+    count(json!({"bip.merge": 1, "value": 5}), "c0").unwrap();
+    count(json!({"bip.merge": 1, "base": 5, "value": 6}), "c1").unwrap();
+    assert_eq!(count(json!({"bip.merge": 1, "base": 5, "value": 6}), "c2").unwrap()["entry"]["value"], json!(7));
+    // only that form is a merge: anything else is a value as it is
+    let other = json!({"bip.merge": 1, "value": 1, "extra": true});
+    assert_eq!(count(other.clone(), "c3").unwrap()["entry"]["value"], other);
+    // merged past a value's limit: refused, nothing written
+    let half = "x".repeat(MAX_VALUE_BYTES / 2 + 100);
+    set(json!([half.clone()]), "b0", "Alex").unwrap();
+    let rev = read(&config, "queens", &sheet)["rev"].clone();
+    let refused = set(json!({"bip.merge": 1, "base": [], "value": [half.clone() + "y"]}), "b1", "Léa").unwrap_err();
+    assert_eq!((refused.status, refused.code), (413, "too_big"));
+    assert_eq!(read(&config, "queens", &sheet)["rev"], rev);
+}
+
+#[test]
+fn a_page_is_served_with_its_store_as_it_stands_and_only_to_whom_sees_it() {
+    let (_dir, config, _) = setup();
+    let sheet = page(&config, "queens", "Dépenses", true);
+    let media = format!("/bipagents/pages/queens/{sheet}.html");
+    let file = crate::pages::root(&config).join("queens").join(format!("{sheet}.html"));
+    let host = std::fs::canonicalize(&file).unwrap().to_string_lossy().into_owned();
+    apply(&config, "queens", &sheet, &op(json!({"op": "set", "key": "note", "value": "</script><img src=x onerror=alert(1)>&"})), Some("n1"), "Léa").unwrap();
+    let (served, _) = served(&config, &media, &host).expect("one of its pages");
+    let (seed, kit) = (served.find("id=\"bip-store-seed\"").unwrap(), served.find("<style id=\"bip-kit\">").unwrap());
+    assert!(served.find("Content-Security-Policy").unwrap() < seed && seed < kit, "the policy first, then the data, then the kit");
+    let start = served[..seed].rfind("<script").unwrap();
+    let end = seed + served[seed..].find("</script>").unwrap();
+    let json_text = &served[served[start..].find('>').unwrap() + start + 1..end];
+    assert!(!json_text.contains('<') && !json_text.contains('>') && !json_text.contains('&'), "{json_text}");
+    let view: Value = serde_json::from_str(json_text).unwrap();
+    assert_eq!(view["keys"]["note"]["value"], json!("</script><img src=x onerror=alert(1)>&"));
+    assert_eq!((view["rev"].clone(), view["write"].clone()), (json!(1), json!(true)));
+    assert_eq!(served.matches("<script").count(), 3, "the seed, the kit, the page's own");
+    // the file as kept never carries it (exports, the Carnet's Documents, a friend's page without its store)
+    assert!(!std::fs::read_to_string(&host).unwrap().contains("id=\"bip-store-seed\""));
+    // not one of its pages: as it is
+    assert_eq!(served_none(&config, "/bipagents/pages/queens/absente.html", &host), None);
+    assert_eq!(served_none(&config, &media, "/tmp/other.html"), None);
+    // a relative: the pages she sees, writable only for the family's agent (relative_access)
+    assert_eq!(relative_view(&config, "queens", &sheet, "home2"), None);
+}
+
+fn served_none(config: &Config, path: &str, host: &str) -> Option<String> {
+    served(config, path, host).map(|(page, _)| page)
+}

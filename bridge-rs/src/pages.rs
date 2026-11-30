@@ -93,14 +93,29 @@ pub fn kit_js() -> &'static str {
     crate::assets::text(&crate::assets::STATIC, "pagekit/kit.js").unwrap_or("")
 }
 
-/// The kit's store (`Bip.store`, page_store.rs): put inline after the kit only in a page that uses it, as Chart.js.
+/// The kit's store (`Bip.store`, window.localStorage, the fields kept by themselves: page_store.rs), put inline after
+/// the kit in a page that may keep something, as Chart.js: without its comment lines and indentation (a third of it).
 pub fn store_js() -> &'static str {
-    crate::assets::text(&crate::assets::STATIC, "pagekit/store.js").unwrap_or("")
+    static COMPACT: LazyLock<String> = LazyLock::new(|| {
+        let source = crate::assets::text(&crate::assets::STATIC, "pagekit/store.js").unwrap_or("");
+        source
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    COMPACT.as_str()
 }
 
-/// A page that may keep what is typed in it: any page that uses the kit at all (`Bip.store`, `const {store} = Bip`,
-/// `Bip?.store`, an alias of `window.Bip`: review of 15/11). Its store's kit starts nothing until it is used.
-static USES_STORE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bBip\b").expect("valid regex"));
+/// A page that may keep something (1.2, 29/11: what a page keeps is kept by default): one that uses the kit at all
+/// (`Bip.store`, `const {store} = Bip`, `Bip?.store`, an alias of `window.Bip`: review of 15/11), the browser's
+/// storage (the kit's store stands for it) or has fields (kept by themselves). Its store's kit starts nothing until
+/// something is read, written or typed.
+static USES_STORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bBip\b|\b(?:local|session)Storage\b|<(?:input|textarea|select)\b|\bcontenteditable\b")
+        .expect("valid regex")
+});
 
 pub fn uses_store(source: &str) -> bool {
     USES_STORE.is_match(source)
@@ -109,12 +124,363 @@ pub fn uses_store(source: &str) -> bool {
 /// A page that keeps what people type (its store) and builds HTML from strings: what a friend types there would run
 /// as a script in everyone's page, writing under their names (second review of 15/11). Refused whatever the model:
 /// such a page draws typed text as text (Bip.rows, Bip.set, textContent, createElement).
+/// (Since 1.2, 29/11, a page's localStorage is its store too: kept, and seen by everyone who sees the page.)
 static REMEMBERS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\bBip\s*(?:\?\.|\.|\[\s*["'`])\s*store\b|\.\s*store\s*(?:\?\.|\.)\s*(?:get|set|del|list|keys|add|items|edit|drop|onChange|ready)\b|\{\s*store\b[^}]*\}\s*=\s*(?:window\s*\.\s*)?Bip\b"#)
+    Regex::new(r#"\bBip\s*(?:\?\.|\.|\[\s*["'`])\s*store\b|\.\s*store\s*(?:\?\.|\.)\s*(?:get|set|del|list|keys|add|items|edit|drop|onChange|ready)\b|\{\s*store\b[^}]*\}\s*=\s*(?:window\s*\.\s*)?Bip\b|\blocalStorage\b"#)
         .expect("valid regex")
 });
+/// Free-text editable elements persisted by store.js (`bip.f.*`): `<textarea>`, `contenteditable`, or any `<input>`
+/// whose `type` attribute is not strictly an exact ASCII case-insensitive `range`, `checkbox`, or `radio` (no
+/// whitespace trimming: browsers treat `<input type=" range ">` as `type="text"`).
+static EDITABLE_FIELD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<textarea\b|\bcontenteditable\b").expect("valid regex"));
+
+fn is_html_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+}
+
+fn starts_with_tag_boundary(bytes: &[u8], i: usize, pat: &[u8]) -> bool {
+    i + pat.len() <= bytes.len()
+        && bytes[i..i + pat.len()].eq_ignore_ascii_case(pat)
+        && (i + pat.len() == bytes.len()
+            || is_html_space(bytes[i + pat.len()])
+            || matches!(bytes[i + pat.len()], b'/' | b'>'))
+}
+
+fn contains_input_tag(slice: &[u8]) -> bool {
+    (0..slice.len()).any(|i| slice[i] == b'<' && starts_with_tag_boundary(slice, i, b"<input"))
+}
+
+/// Fail-closed fallback used when a document enters foreign or special HTML5 contexts (`<svg>`, `<math>`, `<select>`,
+/// `<colgroup>`, `<frameset>`, `<plaintext>`, `<template>`, or a self-closing script/rawtext tag): checks every raw
+/// `<input` tag occurrence (stepping by 1 byte so a quoted attribute cannot hide a real `<input`).
+fn any_raw_input_unsafe(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' && starts_with_tag_boundary(bytes, i, b"<input") {
+            let mut j = i + 6;
+            let (closed, input_unsafe, _) = parse_tag_attrs(bytes, &mut j, true);
+            if !closed || input_unsafe {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parses HTML tag attributes from `bytes[*i..]` until `>` or EOF following the HTML5 attribute tokenizer states.
+/// Returns `(closed, input_unsafe, self_closing)`.
+fn parse_tag_attrs(bytes: &[u8], i: &mut usize, is_input: bool) -> (bool, bool, bool) {
+    let len = bytes.len();
+    let mut saw_type = false;
+    let mut bad_type = false;
+    let mut closed = false;
+    let mut self_closing = false;
+
+    while *i < len {
+        while *i < len && is_html_space(bytes[*i]) {
+            *i += 1;
+        }
+        if *i >= len {
+            break;
+        }
+        if bytes[*i] == b'/' {
+            *i += 1;
+            if *i < len && bytes[*i] == b'>' {
+                self_closing = true;
+                closed = true;
+                *i += 1;
+                break;
+            }
+            continue;
+        }
+        if bytes[*i] == b'>' {
+            closed = true;
+            *i += 1;
+            break;
+        }
+        // HTML5 before-attribute-name: a leading '=' begins an attribute name starting with '='.
+        let name_start = *i;
+        *i += 1;
+        while *i < len && !is_html_space(bytes[*i]) && !matches!(bytes[*i], b'=' | b'/' | b'>') {
+            *i += 1;
+        }
+        let name = &bytes[name_start..*i];
+        while *i < len && is_html_space(bytes[*i]) {
+            *i += 1;
+        }
+        let mut val: Option<&[u8]> = None;
+        if *i < len && bytes[*i] == b'=' {
+            *i += 1;
+            while *i < len && is_html_space(bytes[*i]) {
+                *i += 1;
+            }
+            if *i < len && (bytes[*i] == b'"' || bytes[*i] == b'\'') {
+                let q = bytes[*i];
+                *i += 1;
+                let vs = *i;
+                while *i < len && bytes[*i] != q {
+                    *i += 1;
+                }
+                if *i >= len {
+                    return (false, true, false);
+                }
+                val = Some(&bytes[vs..*i]);
+                *i += 1;
+            } else if *i < len && bytes[*i] != b'>' {
+                let vs = *i;
+                while *i < len && !is_html_space(bytes[*i]) && bytes[*i] != b'>' {
+                    *i += 1;
+                }
+                val = Some(&bytes[vs..*i]);
+            } else {
+                val = Some(b"");
+            }
+        }
+        if is_input && name.eq_ignore_ascii_case(b"type") {
+            let safe_type = val.is_some_and(|v| {
+                v.eq_ignore_ascii_case(b"range")
+                    || v.eq_ignore_ascii_case(b"checkbox")
+                    || v.eq_ignore_ascii_case(b"radio")
+            });
+            if !safe_type {
+                bad_type = true;
+            }
+            saw_type = true;
+        }
+    }
+    let input_unsafe = is_input && (!closed || !saw_type || bad_type);
+    (closed, input_unsafe, self_closing)
+}
+
+/// Advances `i` past a `<script>` body and its closing tag, tracking HTML5 escaped and double-escaped states.
+fn skip_script_body(bytes: &[u8], i: &mut usize) {
+    #[derive(Clone, Copy)]
+    enum ScriptState {
+        Data,
+        Escaped,
+        DoubleEscaped,
+    }
+    let len = bytes.len();
+    let mut state = ScriptState::Data;
+    while *i < len {
+        match state {
+            ScriptState::Data => {
+                if bytes[*i..].starts_with(b"<!-->") {
+                    *i += 5;
+                    continue;
+                }
+                if bytes[*i..].starts_with(b"<!--->") {
+                    *i += 6;
+                    continue;
+                }
+                if bytes[*i..].starts_with(b"<!--") {
+                    *i += 4;
+                    state = ScriptState::Escaped;
+                    continue;
+                }
+                if starts_with_tag_boundary(bytes, *i, b"</script") {
+                    *i += 8;
+                    let _ = parse_tag_attrs(bytes, i, false);
+                    return;
+                }
+            }
+            ScriptState::Escaped => {
+                if bytes[*i..].starts_with(b"-->") {
+                    *i += 3;
+                    state = ScriptState::Data;
+                    continue;
+                }
+                if starts_with_tag_boundary(bytes, *i, b"<script") {
+                    *i += 7;
+                    state = ScriptState::DoubleEscaped;
+                    continue;
+                }
+                if starts_with_tag_boundary(bytes, *i, b"</script") {
+                    *i += 8;
+                    let _ = parse_tag_attrs(bytes, i, false);
+                    return;
+                }
+            }
+            ScriptState::DoubleEscaped => {
+                if bytes[*i..].starts_with(b"-->") {
+                    *i += 3;
+                    state = ScriptState::Data;
+                    continue;
+                }
+                if starts_with_tag_boundary(bytes, *i, b"</script") {
+                    *i += 8;
+                    state = ScriptState::Escaped;
+                    continue;
+                }
+            }
+        }
+        *i += 1;
+    }
+}
+
+/// Advances `i` past a RAWTEXT/RCDATA body until its matching `</tag>` end tag (or EOF).
+fn skip_rawtext_body(bytes: &[u8], i: &mut usize, tag: &[u8]) {
+    let len = bytes.len();
+    while *i < len {
+        if bytes[*i] == b'<'
+            && *i + 2 + tag.len() <= len
+            && bytes[*i + 1] == b'/'
+            && bytes[*i + 2..*i + 2 + tag.len()].eq_ignore_ascii_case(tag)
+        {
+            let after = *i + 2 + tag.len();
+            if after == len || is_html_space(bytes[after]) || matches!(bytes[after], b'/' | b'>') {
+                *i = after;
+                let _ = parse_tag_attrs(bytes, i, false);
+                return;
+            }
+        }
+        *i += 1;
+    }
+}
+
+fn remembers_fields(source: &str) -> bool {
+    if EDITABLE_FIELD.is_match(source) {
+        return true;
+    }
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        // HTML5 comment (`<!-- ... -->`, including abrupt `<!-->` / `<!--->` and `--!>`).
+        if bytes[i..].starts_with(b"<!--") {
+            i += 4;
+            if i < len && bytes[i] == b'>' {
+                i += 1;
+                continue;
+            }
+            if bytes[i..].starts_with(b"->") {
+                i += 2;
+                continue;
+            }
+            while i < len {
+                if bytes[i..].starts_with(b"-->") {
+                    i += 3;
+                    break;
+                }
+                if bytes[i..].starts_with(b"--!>") {
+                    i += 4;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Fail closed on CDATA sections (foreign-content tokenizer rules).
+        if i + 9 <= len && bytes[i..i + 9].eq_ignore_ascii_case(b"<![cdata[") {
+            return true;
+        }
+        // Bogus comments, DOCTYPE, processing instructions: ended by the first '>'.
+        if i + 1 < len && matches!(bytes[i + 1], b'!' | b'?') {
+            i += 2;
+            while i < len && bytes[i] != b'>' {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            continue;
+        }
+        // End tag `</name ...>` or bogus end comment `</...>`
+        if i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            if i < len && bytes[i] == b'>' {
+                i += 1;
+                continue;
+            }
+            if i < len && bytes[i].is_ascii_alphabetic() {
+                while i < len && !is_html_space(bytes[i]) && !matches!(bytes[i], b'/' | b'>') {
+                    i += 1;
+                }
+                let (closed, _, _) = parse_tag_attrs(bytes, &mut i, false);
+                if !closed {
+                    return true;
+                }
+            } else {
+                while i < len && bytes[i] != b'>' {
+                    i += 1;
+                }
+                if i < len {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Start tag `<name ...>`
+        if i + 1 < len && bytes[i + 1].is_ascii_alphabetic() {
+            let name_start = i + 1;
+            i += 2;
+            while i < len && !is_html_space(bytes[i]) && !matches!(bytes[i], b'/' | b'>') {
+                i += 1;
+            }
+            let tag = &bytes[name_start..i];
+            let is_input = tag.eq_ignore_ascii_case(b"input");
+            let (closed, input_unsafe, self_closing) = parse_tag_attrs(bytes, &mut i, is_input);
+            if !closed || input_unsafe {
+                return true;
+            }
+            if tag.eq_ignore_ascii_case(b"svg")
+                || tag.eq_ignore_ascii_case(b"math")
+                || tag.eq_ignore_ascii_case(b"select")
+                || tag.eq_ignore_ascii_case(b"colgroup")
+                || tag.eq_ignore_ascii_case(b"frameset")
+                || tag.eq_ignore_ascii_case(b"plaintext")
+                || tag.eq_ignore_ascii_case(b"template")
+            {
+                return any_raw_input_unsafe(bytes);
+            }
+            if tag.eq_ignore_ascii_case(b"script") {
+                if self_closing {
+                    return any_raw_input_unsafe(bytes);
+                }
+                skip_script_body(bytes, &mut i);
+            } else if tag.eq_ignore_ascii_case(b"style")
+                || tag.eq_ignore_ascii_case(b"title")
+                || tag.eq_ignore_ascii_case(b"xmp")
+                || tag.eq_ignore_ascii_case(b"iframe")
+                || tag.eq_ignore_ascii_case(b"noembed")
+                || tag.eq_ignore_ascii_case(b"noframes")
+                || tag.eq_ignore_ascii_case(b"noscript")
+            {
+                if self_closing {
+                    return any_raw_input_unsafe(bytes);
+                }
+                let body_start = i;
+                skip_rawtext_body(bytes, &mut i, tag);
+                if contains_input_tag(&bytes[body_start..i]) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+/// An element emptied (`list.innerHTML = '';`, the usual first line of a model's drawing with createElement): no
+/// HTML from anything, not a sink. Only a whole statement with nothing after the empty string.
+static EMPTIED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\.\s*innerHTML\s*=\s*(?:""|''|``)\s*(?:;|\}|\))"#).expect("valid regex")
+});
 static HTML_SINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b|(?:\.\s*|\[\s*['\x22`])write(?:ln)?\b|\{[^}]*\bwrite(?:ln)?\b[^}]*\}\s*=|\bcreateContextualFragment\b|\bsrcdoc\b|\bDOMParser\b|\bsetHTMLUnsafe\b|\bparseHTMLUnsafe\b")
+    Regex::new(r"(?i)\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b|(?:\.\s*|\[\s*['\x22`])write(?:ln)?\b|\{[^}]*\bwrite(?:ln)?\b[^}]*\}\s*=|\bcreateContextualFragment\b|\bsrcdoc\b|\bDOMParser\b|\bsetHTMLUnsafe\b|\bparseHTMLUnsafe\b|\binsertHTML\b")
+        .expect("valid regex")
+});
+/// HTML-insertion APIs that write directly into the parser stream or bypass store.js's DOM hooks: refused on any page
+/// that receives store.js (even a range/checkbox/radio-only page) so scripts cannot inject an unmarked text field.
+static UNHOOKED_HTML_SINK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:\.\s*|\[\s*['\x22`])write(?:ln)?\b|\{[^}]*\bwrite(?:ln)?\b[^}]*\}\s*=|\bparseHTMLUnsafe\b|\binsertHTML\b")
         .expect("valid regex")
 });
 
@@ -126,22 +492,28 @@ static LINK_SINK: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
-pub const TYPED_AS_LINK: &str = "No page: it keeps what people type (Bip.store) and makes links or goes to addresses \
+pub const TYPED_AS_LINK: &str = "No page: it keeps what people type (localStorage, Bip.store) and makes links or goes to addresses \
 from strings (a.href =, setAttribute('href', …), location =…): a friend's « javascript:… » would run when someone taps \
 it. Show an address that was typed as TEXT (el.textContent = text, Bip.rows); write a link only with its address in the \
 page's HTML itself (<a href=\"https://…\">); then call create_page again.";
 
-pub const TYPED_AS_HTML: &str = "No page: it keeps what people type (Bip.store) and builds HTML from strings (innerHTML, \
+pub const TYPED_AS_HTML: &str = "No page: it keeps what people type (localStorage, Bip.store) and builds HTML from strings (innerHTML, \
 outerHTML, insertAdjacentHTML, document.write…): what a friend types would run as a script in everyone's page. Draw \
 what was typed as TEXT: Bip.rows(el, items, r => [cells…]) for lines, Bip.set(el, text) or el.textContent = text for one \
 value, document.createElement for the structure; then call create_page again.";
 
 /// Why a page that remembers is refused for building HTML, or a link, from strings (None: it may be kept).
 pub fn draws_typed_html(source: &str) -> Option<&'static str> {
-    if !(USES_STORE.is_match(source) && REMEMBERS.is_match(source)) {
+    if !USES_STORE.is_match(source) {
         return None;
     }
-    if HTML_SINK.is_match(source) {
+    if UNHOOKED_HTML_SINK.is_match(source) {
+        return Some(TYPED_AS_HTML);
+    }
+    if !(REMEMBERS.is_match(source) || remembers_fields(source)) {
+        return None;
+    }
+    if HTML_SINK.is_match(&EMPTIED.replace_all(source, ";")) {
         Some(TYPED_AS_HTML)
     } else {
         LINK_SINK.is_match(source).then_some(TYPED_AS_LINK)
@@ -162,6 +534,33 @@ pub fn kit_with(tint: Option<&str>, store: bool) -> String {
         kit_css().replace("</style", "<\\/style"),
         script.replace("__BIP_TINT__", tint).replace("</script", "<\\/script")
     )
+}
+
+/// The id of the store's snapshot in a page (store.js reads it before the page's scripts run).
+pub const SEED_ID: &str = "bip-store-seed";
+/// Emitted in `<head>` before `store.js` when a page carries the store without any static free-text field:
+/// locks `store.js` field persistence to fixed/numeric controls (`checkbox`, `radio`, `range`, `select`) only.
+pub const CONTROLS_META: &str = "<meta name=\"bip-fields\" content=\"controls\">";
+
+/// The page as served (`kept`: its HTML as kept), with its store as it stands (`view`: page_store.rs `view`) put in
+/// it before the kit (1.2, 29/11): a read when the page opens answers at once (`localStorage.getItem`, Bip.store.get).
+/// JSON in a `<script type="application/json">` (never run), every `<`, `>` and `&` as `\u…`: what people typed can't
+/// close it. A page without the kit (made before it, or not one of ours) is served as it is.
+pub fn seeded(kept: &str, view: &Value) -> String {
+    let after_head = kept.find(HEAD.as_str()).map(|i| i + HEAD.len()).unwrap_or(0);
+    let Some(rel) = kept[after_head..].find("<style id=\"bip-kit\">") else { return kept.to_string() };
+    let at = after_head + rel;
+    if !kept[at..].contains("window.Bip.store = store") {
+        return kept.to_string();
+    }
+    let json = serde_json::to_string(view)
+        .unwrap_or_else(|_| "{}".into())
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    format!("{}<script type=\"application/json\" id=\"{SEED_ID}\">{json}</script>{}", &kept[..at], &kept[at..])
 }
 
 pub fn root(config: &Config) -> PathBuf {
@@ -217,8 +616,10 @@ pub fn lock_with(source: &str, title: &str, tint: Option<&str>) -> (String, Vec<
     let found = DOCTYPE.captures(&body).expect("always matches");
     let doctype = found.get(1).map(|m| m.as_str().to_string()).unwrap_or_else(|| "<!doctype html>".into());
     let rest = &body[found.get(0).map(|m| m.end()).unwrap_or(0)..];
+    let has_store = uses_store(source);
+    let controls = if has_store && !remembers_fields(source) { CONTROLS_META } else { "" };
     // A <meta> before <html> opens the head: the policy is in force before the agent's first tag.
-    (format!("{doctype}\n{}{}{named}\n{rest}", *HEAD, kit_with(tint, uses_store(source))), outside)
+    (format!("{doctype}\n{}{controls}{}{named}\n{rest}", *HEAD, kit_with(tint, has_store)), outside)
 }
 
 static MAP_SRC: LazyLock<Regex> =

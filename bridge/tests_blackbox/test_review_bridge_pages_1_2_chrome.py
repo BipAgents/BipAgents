@@ -1,0 +1,428 @@
+"""Permanent real-Chromium regression tests for the independent security review of bridge-pages-1-2."""
+import time
+
+import pytest
+
+from bbkit.common import AUTH
+from bbkit.mcp import call, give_token, media_of, not_done
+from bbkit.page_app import CHROME, Chrome, Door
+
+pytestmark = pytest.mark.skipif(CHROME is None, reason="no Chromium on this machine")
+
+
+@pytest.fixture
+def chrome():
+    browser = Chrome()
+    yield browser
+    browser.close()
+
+
+def made(bridge, html, title):
+    give_token(bridge)
+    result = call(bridge, "create_page", {"html": html, "title": title})
+    assert result["isError"] is False, result
+    return media_of(result)
+
+
+def kept(bridge, path):
+    return bridge.get("/v1/page-store", headers=AUTH, params={"path": path}).json()["keys"]
+
+
+def test_d5a_execcommand_inserttext_cannot_fake_user_gesture(bridge, chrome):
+    html = """<html lang="fr"><textarea id="t"></textarea><script>
+      localStorage.setItem("opened", String(Date.now()));
+      const t = document.getElementById("t");
+      t.focus();
+      window.__execOk = document.execCommand("insertText", false, "a");
+      window.__ua = navigator.userActivation ? navigator.userActivation.hasBeenActive : null;
+    </script>"""
+    path = made(bridge, html, "ExecCmd")
+    door = Door(bridge.url, AUTH, path)
+    tab = chrome.tab(door)
+    tab.open(wait=2.5)
+    exec_ok = tab.eval("window.__execOk")
+    ua = tab.eval("window.__ua")
+    val = tab.eval("document.getElementById('t').value")
+    writes = door.writes()
+    assert writes == [], f"execCommand('insertText') bypassed gesture gate! execOk={exec_ok} ua={ua} val={val!r} writes={writes}"
+
+
+def test_d5b_user_activation_override_cannot_fake_user_gesture(bridge, chrome):
+    html = """<html lang="fr"><p>Test</p><script>
+      if (window.UserActivation) {
+        Object.defineProperty(UserActivation.prototype, "hasBeenActive", { get: () => true, configurable: true });
+      }
+      if (navigator.userActivation) {
+        Object.defineProperty(navigator.userActivation, "hasBeenActive", { value: true, configurable: true });
+      }
+      Object.defineProperty(navigator, "userActivation", { value: { hasBeenActive: true, isActive: true }, configurable: true });
+      localStorage.setItem("opened", "spoofed");
+    </script>"""
+    path = made(bridge, html, "SpoofUA")
+    door = Door(bridge.url, AUTH, path)
+    tab = chrome.tab(door)
+    tab.open(wait=2.5)
+    writes = door.writes()
+    assert writes == [], f"userActivation override bypassed gesture gate! writes={writes}"
+
+
+def test_d8_fields_only_page_stored_xss_is_refused(bridge, chrome):
+    html = """<html lang="fr"><input id="note" placeholder="Note"><div id="out"></div>
+    <script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>"""
+    give_token(bridge)
+    result = call(bridge, "create_page", {"html": html, "title": "FieldsXSS"})
+    text = result["content"][0]["text"]
+    assert not_done(result) and "No page:" in text and "MEDIA:" not in text, (
+        f"fields-only innerHTML page was accepted by create_page: {result}"
+    )
+
+
+def test_d6_input_switched_to_password_or_sensitive_is_not_kept(bridge, chrome):
+    html = """<html lang="fr">
+    <input id="dyn" type="text" placeholder="Champ">
+    <input id="pin" type="text" placeholder="PIN">
+    <script>document.addEventListener("DOMContentLoaded", () => { document.getElementById("dyn").type = "password"; });</script>"""
+    path = made(bridge, html, "DynPass")
+    door = Door(bridge.url, AUTH, path)
+    tab = chrome.tab(door)
+    tab.open()
+    tab.tap("#dyn")
+    tab.type("987654")
+    tab.tap("#pin")
+    tab.type("123456")
+    time.sleep(1.2)
+    keys = kept(bridge, path)
+    assert "987654" not in str(keys), f"Dynamic password field was saved to store! keys={keys}"
+    assert "123456" not in str(keys), f"Sensitive PIN field was saved to store! keys={keys}"
+
+
+def test_d12_2_restored_radio_dispatches_change_on_checked_button(bridge, chrome):
+    html = """<html lang="fr">
+    <label><input type="radio" name="repas" value="viande"> Viande</label>
+    <label><input type="radio" name="repas" value="vege"> Végé</label>
+    <script>
+      window.__picked = [];
+      document.addEventListener("change", (e) => { if (e.target && e.target.name === "repas") window.__picked.push(e.target.value); });
+    </script>"""
+    path = made(bridge, html, "Radios")
+    door = Door(bridge.url, AUTH, path)
+    tab = chrome.tab(door)
+    tab.open()
+    tab.tap("input[value=vege]")
+    time.sleep(1.2)
+    # Reopen via door without seed (triggers remote firstLoad restore -> told(f) after opening)
+    # Also simulate a second viewer receiving a live radio update from another person
+    tab2 = chrome.tab(Door(bridge.url, AUTH, path))
+    tab2.open()
+    assert tab2.eval("document.querySelector('input[name=repas]:checked')?.value") == "vege"
+    # Live update from tab -> tab2: switch back to viande, then to vege, check e.target.value on tab2
+    tab.tap("input[value=viande]")
+    time.sleep(1.0)
+    tab2.focus() if hasattr(tab2, "focus") else None
+    deadline = time.time() + 10
+    picked = []
+    while time.time() < deadline:
+        picked = tab2.eval("window.__picked") or []
+        if "viande" in picked:
+            break
+        time.sleep(0.3)
+    tab.tap("input[value=vege]")
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        picked = tab2.eval("window.__picked") or []
+        if "vege" in picked:
+            break
+        time.sleep(0.3)
+    assert "vege" in picked, f"told(f) dispatched change on wrong radio button! picked={picked}"
+
+
+def test_d12_2_chunk_split_seeded_radio_restores_and_respects_user_choice(bridge, chrome):
+    # 1. Seeded page where an inline <script> deterministically splits two radios of the same name across
+    # parser chunks / MutationObserver microtasks (both with and without defaultChecked on the first radio).
+    for label, checked_attr in (("default_checked", " checked"), ("unchecked", "")):
+        html_split = f"""<html lang="fr">
+        <script>
+          window.__picked = [];
+          document.addEventListener("change", (e) => {{
+            if (e.target && e.target.name === "repas") window.__picked.push(e.target.value);
+          }});
+        </script>
+        <label><input type="radio" name="repas" value="viande"{checked_attr}> Viande</label>
+        <script>document.body.offsetHeight;</script>
+        <label><input type="radio" name="repas" value="vege"> Végé</label>"""
+        path = made(bridge, html_split, f"RadiosChunkSplit_{label}")
+        tab1 = chrome.tab(Door(bridge.url, AUTH, path))
+        tab1.open()
+        tab1.tap("input[value=vege]")
+        time.sleep(1.2)
+        keys = kept(bridge, path)
+        assert any(v.get("value") == {"f": "@repas", "v": "vege"} for v in keys.values()), f"vege not saved ({label}): {keys}"
+
+        door2 = Door(bridge.url, AUTH, path)
+        tab2 = chrome.tab(door2)
+        tab2.open()
+        state = tab2.eval("""({
+          checked: document.querySelector('input[name=repas]:checked')?.value || null,
+          vege: document.querySelector('input[name=repas][value=vege]').checked,
+          viande: document.querySelector('input[name=repas][value=viande]').checked,
+          picked: window.__picked,
+        })""")
+        assert state["vege"] is True and state["viande"] is False and state["checked"] == "vege", (
+            f"chunk-split seeded radio failed to restore vege ({label}): {state}"
+        )
+        assert state["picked"] == ["vege"], f"change did not fire once on restored vege radio ({label}): {state}"
+        assert door2.writes() == [], f"restoring chunk-split radio triggered spurious writes ({label}): {door2.writes()}"
+
+    # 2. Reverse case: on a seeded page ("vege"), if viande is already chosen before vege arrives in the next
+    # chunk (both unchecked-default change AND defaultChecked confirmation), late-arriving vege must NOT clobber it.
+    for label, checked_attr in (("unchecked", ""), ("default_checked", " checked")):
+        html_user = f"""<html lang="fr">
+        <script>
+          window.__picked = [];
+          document.addEventListener("change", (e) => {{
+            if (e.target && e.target.name === "repas") window.__picked.push(e.target.value);
+          }});
+        </script>
+        <label><input type="radio" name="repas" value="viande"{checked_attr}> Viande</label>
+        <script>document.body.offsetHeight;</script>
+        <script>
+          if (window.Bip && Bip.store && Bip.store.keys().some(k => k.startsWith("bip.f."))) {{
+            const v = document.querySelector('input[name=repas][value=viande]');
+            v.checked = true;
+            v.dispatchEvent(new Event("change", {{ bubbles: true }}));
+          }}
+        </script>
+        <label><input type="radio" name="repas" value="vege"> Végé</label>"""
+        path_u = made(bridge, html_user, f"RadiosUserChoice_{label}")
+        t1 = chrome.tab(Door(bridge.url, AUTH, path_u))
+        t1.open()
+        t1.tap("input[value=vege]")
+        time.sleep(1.2)
+        keys_u = kept(bridge, path_u)
+        assert any(v.get("value") == {"f": "@repas", "v": "vege"} for v in keys_u.values()), keys_u
+
+        t2 = chrome.tab(Door(bridge.url, AUTH, path_u))
+        t2.open()
+        state_u = t2.eval("""({
+          checked: document.querySelector('input[name=repas]:checked')?.value || null,
+          vege: document.querySelector('input[name=repas][value=vege]').checked,
+          viande: document.querySelector('input[name=repas][value=viande]').checked,
+          picked: window.__picked,
+        })""")
+        assert state_u["viande"] is True and state_u["vege"] is False and state_u["checked"] == "viande", (
+            f"late-arriving vege clobbered earlier user choice ({label}): {state_u}"
+        )
+        assert state_u["picked"] == ["viande"], f"unexpected change events ({label}): {state_u}"
+
+
+def test_d8a_whitespace_padded_input_type_is_refused(bridge, chrome):
+    html = """<html lang="fr"><input type=" range " id="note"><div id="out"></div>
+    <script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>"""
+    give_token(bridge)
+    result = call(bridge, "create_page", {"html": html, "title": "D8A"})
+    text = result["content"][0]["text"]
+    assert not_done(result) and "No page:" in text and "MEDIA:" not in text, (
+        f"D8-A whitespace-padded input type bypassed draws_typed_html: {result}"
+    )
+
+
+def test_d8b_html_comment_quoted_attr_cannot_hide_text_input(bridge, chrome):
+    html = """<html lang="fr"><!-- <input type="range" a=" --><input id="note"><div id="out"></div><!-- "> -->
+    <script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>"""
+    give_token(bridge)
+    result = call(bridge, "create_page", {"html": html, "title": "D8B"})
+    text = result["content"][0]["text"]
+    assert not_done(result) and "No page:" in text and "MEDIA:" not in text, (
+        f"D8-B HTML comment bypassed draws_typed_html: {result}"
+    )
+
+
+def test_d8c_range_switched_to_text_and_document_write_are_blocked(bridge, chrome):
+    # 1. document.write on a range-only page (which receives store.js) must be refused
+    docwrite_html = """<html lang="fr"><input type="range" id="r" min="0" max="10">
+    <script>document.write('<in' + 'put id="note">');</script>"""
+    give_token(bridge)
+    res = call(bridge, "create_page", {"html": docwrite_html, "title": "D8CWrite"})
+    text = res["content"][0]["text"]
+    assert not_done(res) and "No page:" in text and "MEDIA:" not in text, (
+        f"D8-C document.write on range page bypassed draws_typed_html: {res}"
+    )
+
+    # 2. Range input mutated to text (both id'd and anonymous) must NEVER persist free text,
+    # while a genuine range input keeps numeric values and ignores poisoned non-numeric values.
+    html = """<html lang="fr">
+    <input type="range" id="r1" min="0" max="10" value="3">
+    <input type="range" min="0" max="10" value="4" aria-label="Curseur">
+    <input type="range" id="good" min="0" max="10" value="3">
+    <script>
+      document.querySelector('input[aria-label="Curseur"]').type = "text";
+      document.addEventListener("DOMContentLoaded", () => {
+        document.getElementById("r1").type = "text";
+      });
+    </script>"""
+    path = made(bridge, html, "D8CRange")
+    door = Door(bridge.url, AUTH, path)
+    tab = chrome.tab(door)
+    tab.open()
+    tab.tap("#r1")
+    tab.type("<img src=x onerror=window.__xss=1>")
+    tab.tap('input[aria-label="Curseur"]')
+    tab.type("<img src=x onerror=window.__xss=2>")
+    tab.eval("""(() => {
+      const g = document.getElementById("good");
+      g.value = "8";
+      g.dispatchEvent(new Event("change", { bubbles: true }));
+    })()""")
+    time.sleep(1.2)
+    keys = kept(bridge, path)
+    assert "<img" not in str(keys), f"D8-C mutated range persisted free text! keys={keys}"
+    good_entries = [(k, v) for k, v in keys.items() if v.get("value", {}).get("f") == "#good"]
+    assert good_entries and good_entries[0][1]["value"]["v"] == "8", f"valid range not kept: {keys}"
+
+    # Inject a poisoned non-numeric string into #good's store key and reload
+    good_key = good_entries[0][0]
+    r = bridge.post(
+        "/v1/page-store",
+        headers=AUTH,
+        json={"path": path, "op": "set", "key": good_key, "value": {"f": "#good", "v": "<img src=x>"}, "a": "poison-1"},
+    )
+    assert r.status_code == 200, r.text
+    tab2 = chrome.tab(Door(bridge.url, AUTH, path))
+    tab2.open()
+    assert tab2.eval("document.getElementById('good').value") == "3", "poisoned non-numeric value altered range"
+
+
+def test_d6_sensitive_accents_and_remote_update_recheck(bridge, chrome):
+    # 1. Liban / dépassé must NOT be dropped as false positives; IBAN must still be dropped
+    html = """<html lang="fr">
+    <input id="trip" type="text" placeholder="Voyage au Liban">
+    <input id="over" type="text" placeholder="Budget dépassé">
+    <input id="bankIban" type="text" placeholder="IBAN">
+    <input id="live" type="text" placeholder="Note">"""
+    path = made(bridge, html, "D6Minors")
+    tab1 = chrome.tab(Door(bridge.url, AUTH, path))
+    tab2 = chrome.tab(Door(bridge.url, AUTH, path))
+    tab1.open()
+    tab2.open()
+
+    tab1.tap("#trip")
+    tab1.type("Beyrouth")
+    tab1.tap("#over")
+    tab1.type("150 euros")
+    tab1.tap("#bankIban")
+    tab1.type("FR7630006000011234567890189")
+    time.sleep(1.2)
+    keys = kept(bridge, path)
+    fields = {v["value"]["f"]: v["value"]["v"] for k, v in keys.items() if k.startswith("bip.f.")}
+    assert fields.get("#trip") == "Beyrouth", f"D6 false positive dropped 'Voyage au Liban': {fields}"
+    assert fields.get("#over") == "150 euros", f"D6 false positive dropped 'Budget dépassé': {fields}"
+    assert "#bankIban" not in fields and "FR76" not in str(keys), f"IBAN leaked into store: {keys}"
+
+    # 2. Live remote update (!firstLoad) must NOT overwrite a field switched to password after load
+    # Keep value unchanged ("") so canon(read(f)) == canon(f.last) and !firstLoad reaches put(f, v) unless re-checked.
+    tab2.eval('document.getElementById("live").type = "password";')
+    tab1.tap("#live")
+    tab1.type("remote-overwrite")
+    time.sleep(1.2)
+    tab2.focus() if hasattr(tab2, "focus") else None
+    time.sleep(6.0)
+    assert tab2.eval("document.getElementById('live').value") == "", (
+        "D6 remote live update (!firstLoad) overwrote a field switched to password!"
+    )
+
+
+def _run_d8b2_xss_check(bridge, chrome, html, title):
+    give_token(bridge)
+    res = call(bridge, "create_page", {"html": html, "title": title})
+    text = res["content"][0]["text"]
+    if not_done(res) and "No page:" in text and "MEDIA:" not in text:
+        return "refused", None, {}, None
+    path = media_of(res)
+    t1 = chrome.tab(Door(bridge.url, AUTH, path))
+    t1.open()
+    input_type = t1.eval("document.getElementById('note')?.type")
+    t1.tap("#note")
+    t1.type('<img src=x onerror="window.__xss=\'pwned\'">')
+    time.sleep(1.5)
+    keys = kept(bridge, path)
+    t2 = chrome.tab(Door(bridge.url, AUTH, path))
+    t2.open(wait=1.5)
+    xss = t2.eval("window.__xss || null")
+    return "accepted", input_type, keys, xss
+
+
+@pytest.mark.parametrize("label,html", [
+    (
+        "svg_script",
+        '<html lang="fr"><svg><script><div title="</script><!-- "><input id="note"><div id="out"></div>'
+        '<script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>'
+        '<div title="-->">',
+    ),
+    (
+        "svg_script_selfclose",
+        '<html lang="fr"><svg><script/><div title="</script><!-- "><input id="note"><div id="out"></div>'
+        '<script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>'
+        '<div title="-->">',
+    ),
+    (
+        "svg_style",
+        '<html lang="fr"><svg><style><div title="</style><!-- "><input id="note"><div id="out"></div>'
+        '<script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>'
+        '<div title="-->">',
+    ),
+    (
+        "svg_title",
+        '<html lang="fr"><svg><title><div title="</title><!-- "><input id="note"><div id="out"></div>'
+        '<script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>'
+        '<div title="-->">',
+    ),
+    (
+        "math_style",
+        '<html lang="fr"><math><style><div title="</style><!-- "><input id="note"><div id="out"></div>'
+        '<script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>'
+        '<div title="-->">',
+    ),
+])
+def test_d8b2_foreign_content_desync_stored_xss_is_refused(bridge, chrome, label, html):
+    status, input_type, keys, xss = _run_d8b2_xss_check(bridge, chrome, html, f"D8B2_{label}")
+    assert status == "refused", (
+        f"D8-B2 ({label}) bypassed create_page! input_type={input_type!r} xss={xss!r} keys={keys}"
+    )
+
+
+@pytest.mark.parametrize("label,mutator", [
+    ("removeAttributeNS", 'r.removeAttributeNS(null, "type");'),
+    ("toggleAttribute", 'r.toggleAttribute("type", false);'),
+    ("removeNamedItem", 'r.attributes.removeNamedItem("type");'),
+    ("attrNodeValue", 'r.getAttributeNode("type").value = "text";'),
+    ("propType_control", 'r.type = "text";'),
+])
+def test_d8c2_template_unhooked_type_mutation_stored_xss_is_blocked(bridge, chrome, label, mutator):
+    html = f'''<html lang="fr"><template id="t"><input type="range" id="r" value="50"></template><div id="out"></div>
+<script>
+  const t = document.getElementById("t");
+  const r = t.content.querySelector("#r");
+  {mutator}
+  document.body.appendChild(t.content);
+  document.addEventListener("DOMContentLoaded", () => {{
+    document.getElementById("out").innerHTML = document.getElementById("r").value;
+  }});
+</script>'''
+    give_token(bridge)
+    res = call(bridge, "create_page", {"html": html, "title": f"D8C2_{label}"})
+    assert not not_done(res), f"unexpectedly refused: {res}"
+    path = media_of(res)
+    t1 = chrome.tab(Door(bridge.url, AUTH, path))
+    t1.open()
+    input_type = t1.eval("document.getElementById('r')?.type")
+    t1.tap("#r")
+    t1.type('<img src=x onerror="window.__xss=\'pwned\'">')
+    time.sleep(1.5)
+    keys = kept(bridge, path)
+    t2 = chrome.tab(Door(bridge.url, AUTH, path))
+    t2.open(wait=1.5)
+    xss = t2.eval("window.__xss || null")
+    assert xss is None and "<img" not in str(keys), (
+        f"D8-C2 ({label} via <template>) persisted free text and executed stored XSS! "
+        f"input_type={input_type!r} xss={xss!r} keys={keys}"
+    )

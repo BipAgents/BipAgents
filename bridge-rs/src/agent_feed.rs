@@ -180,7 +180,7 @@ async fn served_attachment(
     let att = item.body.get("attachments").and_then(|a| a.get(n)).cloned().ok_or_else(HttpError::not_found)?;
     tracing::info!(agent = %agent.name, household = %household, "shared agent: a relative opens a file of a conversation");
     if let Some(path) = att.get("path").and_then(Value::as_str) {
-        return crate::app::media_file(&state, path, Some(agent.name.clone()), &headers).await;
+        return crate::app::media_file(&state, path, Some(agent.name.clone()), &headers, false).await;
     }
     let (mime, bytes) = crate::threads::photo_of(&state, &agent, item, n).await?;
     let mut response = Response::new(Body::from(bytes));
