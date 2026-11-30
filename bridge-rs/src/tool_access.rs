@@ -28,7 +28,7 @@
 //! A tool connected later is « pour tous ».
 //!
 //!     GET /v1/tools/access          {tools: [{tool, kind, for: "all"|"limited", agents}], for_all: [agent],
-//!                                   google_limited_use: [agent] (never Google's tools: limited_use.rs),
+//!                                   google_limited_use: [{agent, provider}] (never Google's tools: limited_use.rs),
 //!                                    never: [{id, why}]}   (`agents`: who has it now, for « all » too)
 //!     PUT /v1/tools/{tool}/access   {for: "all"} | {for: "limited", agents: [...]}   → the same listing
 //!     PUT /v1/{calendar,contacts,reminders}/rights/all   {write: bool}  → {write, agents}   (« Peut modifier »,
@@ -601,10 +601,17 @@ pub fn listing(config: &Config) -> Value {
         .values()
         .filter_map(|a| never_why(config, a).map(|why| json!({"id": a.name, "why": why})))
         .collect();
-    // the agents Google's tools never reach (limited_use.rs: their model may train on what it receives), sorted
-    let mut google: Vec<String> =
-        config.agents.keys().filter(|a| crate::limited_use::kept(config, a)).cloned().collect();
-    google.sort();
+    // the agents Google's tools never reach (limited_use.rs: their model may train on what it receives), sorted,
+    // with the provider's name the apps show (« {agent} utilise {provider} : pas de données Google. »)
+    let mut names: Vec<&String> = config.agents.keys().collect();
+    names.sort();
+    let google: Vec<Value> = names
+        .into_iter()
+        .filter_map(|a| {
+            let found = config.agent(Some(a))?;
+            crate::limited_use::trainer(config, found).map(|(_, label)| json!({"agent": a, "provider": label}))
+        })
+        .collect();
     json!({"tools": tools, "for_all": for_all(config), "never": never, "google_limited_use": google})
 }
 
