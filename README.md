@@ -20,7 +20,7 @@
 
 ---
 
-Every agent is a **Bip**: a little pixel mascot with its own color, mood and **voice**. One looks after your day,
+Every agent is a **Bip**: a little drop with its own color, mood and **voice**. One looks after your day,
 another your sleep, another your budget… Text them, talk to them, or call them in **Live**, hands-free. They read
 your mail, keep your calendar, browse the web in a real browser you can watch, and **ask you before they act**.
 

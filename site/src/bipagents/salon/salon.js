@@ -1,5 +1,5 @@
-// bipagents.com, the home's living room: a painted room (salon-bg.webp, 1280×720) and four Bips drawn once from the
-// former 3D scene (sprites/, scripts/salon-sprites/). They breathe and blink in CSS; this only says whose turn it is
+// bipagents.com, the home's living room: a painted room (salon-bg.webp, 1280×720) and four Bips, the Goutte drawn
+// once by the apps' renderer (sprites/, scripts/salon-sprites/). They breathe and blink in CSS; this only says whose turn it is
 // (every 3.6 s one Bip hops and shows what it just did; the labels are the page's own HTML, in its language), pauses
 // everything off screen or in a background tab, and fits the easel's words. The room fills the hero and is cropped
 // at its edges (on a phone, to the coffee table): only the Bips in view take their turn. With reduced motion nothing

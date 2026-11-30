@@ -19,7 +19,8 @@ for (const el of $$("[data-bip]")) {
   const live = el.hasAttribute("data-interactive");
   bips.set(el, new Bip(el, el.dataset.bip, { interactive: live, lines: data.lines, costume: live || null }));
 }
-for (const el of $$("[data-bip-static]")) el.innerHTML = staticBip(el.dataset.bipStatic);
+// the still ones drawn at the size they show (the renderer's tier: under 28 px, the apps' small Goutte)
+for (const el of $$("[data-bip-static]")) el.innerHTML = staticBip(el.dataset.bipStatic, "happy", null, el.clientWidth || 48);
 for (const el of $$("[data-bip-icon]")) el.innerHTML = iconSVG();   // the app's icon (the brand)
 
 // -- Header, progress, reveals, parallax ---------------------------------------------------------------------------
@@ -77,7 +78,7 @@ if (clips) {
     $("source", video).src = `${d.src}.mp4`;
     video.setAttribute("aria-label", `${d.name} ${d.title}`);
     video.load();
-    $("i", cap).innerHTML = staticBip(d.cat);
+    $("i", cap).innerHTML = staticBip(d.cat, "happy", null, 44);
     $("span", cap).innerHTML = `<b>${esc(d.name)}</b> ${esc(d.title)}`;
     $("small", cap).textContent = d.cap;
     $("#clip-alt", clip).textContent = d.alt;
@@ -373,7 +374,7 @@ const region = (function () {
     tiles.forEach(t => t.classList.toggle("in-team", picked.has(t.dataset.id)));
     const count = d => (n ? (n > 1 ? d.many : d.one) : d.none).replace("{n}", n);
     if (dock) {
-      bench.innerHTML = n ? team.map(t => `<i title="${esc(t.dataset.name)}">${staticBip(t.dataset.cat)}</i>`).join("")
+      bench.innerHTML = n ? team.map(t => `<i title="${esc(t.dataset.name)}">${staticBip(t.dataset.cat, "happy", null, 40)}</i>`).join("")
         : '<i class="empty"></i><i class="empty"></i><i class="empty"></i>';
       dockN.textContent = count(dock.dataset);
     }

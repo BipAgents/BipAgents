@@ -20,7 +20,7 @@
 
 ---
 
-Chaque agent est un **Bip** : une petite mascotte en pixels avec sa couleur, son humeur et **sa voix**. L'un veille
+Chaque agent est un **Bip** : une petite goutte avec sa couleur, son humeur et **sa voix**. L'un veille
 sur ta journée, un autre sur ton sommeil, un autre sur ton budget… Tu leur écris, tu leur parles, ou tu les appelles
 en **Live**, mains libres. Ils lisent tes mails, tiennent ton agenda, naviguent sur le web dans un vrai navigateur que
 tu peux regarder, et **te demandent avant d'agir**.

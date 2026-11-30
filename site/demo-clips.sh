@@ -35,7 +35,7 @@ record)
             xcrun simctl io "$udid" recordVideo --codec=h264 --force "$raw/$s-$lang.mp4" >/dev/null 2>&1 &
             rec=$!
             sleep 1
-            xcrun simctl launch "$udid" $app -demoRecord "$s" -AppleLanguages "($lang)" -AppleLocale $loc >/dev/null
+            xcrun simctl launch "$udid" $app -demoRecord "$s" -eventCostumes NO -AppleLanguages "($lang)" -AppleLocale $loc >/dev/null
             sleep 45   # the longest (the Lisbon weekend) ends in about 35 s; the recording stops at the last change
             kill -INT $rec; wait $rec || true
             echo "$raw/$s-$lang.mp4"

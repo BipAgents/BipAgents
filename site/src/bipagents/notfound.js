@@ -1,52 +1,47 @@
-// The 404 page (src/bipagents/404.html): « Un Bip a mangé la page ». A chubby, guilty Bip has swallowed the page; shake
-// it (drag it back and forth, tap it, or Space/Enter on it) and it spits out « 4 », « 0 », « 4 » one by one, then burps
-// out the link home. Shaken too hard, too fast: dizzy (« Tout tourne… »), then grumpy (« Hé ! Doucement… »).
-// No library, no request of its own: the site's Bip engine, drawn from scripts/pixel/pixel.json.
-import { Bip, REDUCED, audioContext, iconSVG } from "./bips.js";
-import D from "./pixel-data.js";
+// The 404 page (src/bipagents/404.html): « Un Bip a mangé la page ». A chubby, guilty Goutte has swallowed the page;
+// shake it (drag it back and forth, tap it, or Space/Enter on it) and it spits out « 4 », « 0 », « 4 » one by one, then
+// burps out the link home. Shaken too hard, too fast: dizzy (« Tout tourne… »), then grumpy (« Hé ! Doucement… »).
+// No library, no request of its own: the site's Bip engine (the apps' Goutte), with the page's own motions below.
+import { Bip, REDUCED, COSTUMES, addMotion, audioContext, durationOf, iconSVG } from "./bips.js";
 
 const data = JSON.parse(document.getElementById("nf-data").textContent);
 const $ = (id) => document.getElementById(id);
 const pick = (a) => a[Math.floor(Math.random() * a.length)];
 
-// -- The page's own looks, added to the engine's data (the same object bips.js reads) -----------------------------
-// A chubby body (8 × 7 instead of 6 × 6) with a paler belly, and a corner of the eaten page sticking out of its mouth.
-const BELLY = "#F9D2C6";
-const chubby = (paper) => ({
-  name: "Repu", body: { rows: ["..####..", ".######.", "########", "########", "##bbbb##", "##bbbb##", ".######."],
-    eyeRow: 2, eyeCols: [2, 5], mouthRow: 3 },
-  palette: { b: BELLY, w: ["#FFFFFF", "#D3CFC8"], g: "#B9B4AC" },
-  items: paper ? [{ id: "page", layer: "top", at: "mouth", dx: 1.4, dy: -1.6, scale: 1.15, rot: 14,
-    rows: ["wwww", "wggw", "wwww", "wggw"] }] : [],
-});
-D.COSTUMES.nf_full = chubby(true);
-D.COSTUMES.nf_empty = chubby(false);
-// A frown: the engine's own when it has one (branch bip-grumpy-face), else the smile upside down.
-if (!D.MOUTHS.frown) D.MOUTHS.frown = { g: [".###.", "#...#"] };
-const wave = { y: [0.8, 2.5], sy: [0.012, 2.5] };
-// At rest: guilty — eyes darting left and right, worried brows, the mouth pushed to one side.
-D.STATES.nf_guilty = { dur: 4.2, still: 0.5, wave, tracks: {
-  eyes: [[0, "open"], [3.3, "closed"], [3.42, "open"]],
-  gaze: [[0, [-1, 0]], [0.9, [1, 0]], [1.5, [-1, 0]], [2.3, [0, 1]], [3.0, [1, 0]], [3.6, [0, 0]]],
-  brows: [[0, [0, -1]]], mouth: [[0, "hmm"]] } };
+// -- The page's own looks, added to the engine's motions and costumes (goutte-motion.json's and FORMATS.md's formats) --
+// A corner of the eaten page sticking out of its mouth (gone once it has burped). It is chubby by its CSS (404.html).
+COSTUMES.nf_full = { id: "nf_full", items: [{ id: "page", anchor: "mouth", layer: "face", dx: 5, dy: 2, rot: 14, rigid: true, shapes: [
+  { rect: [-6.5, -7, 13, 14, 1.5], fill: "#FFFFFF", stroke: "#D3CFC8", width: 1.2 },
+  { line: [-3.8, -3, 3.8, -3], stroke: "#B9B4AC", width: 1.2 }, { line: [-3.8, 0.5, 2.2, 0.5], stroke: "#B9B4AC", width: 1.2 },
+  { line: [-3.8, 4, 3.2, 4], stroke: "#B9B4AC", width: 1.2 }] }] };
+COSTUMES.nf_empty = { id: "nf_empty", items: [] };
+// At rest: guilty — eyes darting left and right, the mouth flat.
+addMotion("nf_guilty", { dur: 4.2, loop: true, still: 0.5, blink: true, tracks: {
+  gx: [[0, -3], [0.21, 3], [0.36, -3], [0.55, 0], [0.71, 3], [0.86, 0], [1, -3]], gy: [[0, 0], [0.55, 2], [0.71, 0]],
+  dy: [[0, 0], [0.5, -1.5], [1, 0]] }, eyes: [[0, "open"]], mouth: [[0, "flat"]] });
 // Done: happy eyes, a big grin, swaying.
-D.STATES.nf_full = { dur: 3, still: 0.5, wave: { ...wave, rot: [3, 3] }, tracks: { eyes: [[0, "happy"]], mouth: [[0, "grin"]] } };
-D.REACTIONS.nf_shake = { dur: 0.45, still: 0.12, tracks: {
-  eyes: [[0, "wide"], [0.12, "closed"], [0.3, "open"]], mouth: [[0, "o"], [0.12, "wavy"], [0.36, "hmm"]],
-  brows: [[0, [0, -1]]], sx: [[0, 1], [0.06, 1.08], [0.18, 0.95], [0.32, 1]], sy: [[0, 1], [0.06, 0.92], [0.18, 1.05], [0.32, 1]] } };
-D.REACTIONS.nf_spit = { dur: 1.0, still: 0.2, tracks: {
-  eyes: [[0, "closed"], [0.12, "wide"], [0.5, "happy"], [0.9, "open"]], mouth: [[0, "flat"], [0.12, "obig"], [0.45, "grin"], [0.9, "hmm"]],
-  y: [[0, 0], [0.12, -6], [0.3, 0]], sy: [[0, 1], [0.08, 0.86], [0.16, 1.1], [0.32, 1]], sx: [[0, 1], [0.08, 1.12], [0.16, 0.94], [0.32, 1]] } };
-D.REACTIONS.nf_burp = { dur: 1.3, still: 0.3, tracks: {
-  eyes: [[0, "closed"], [0.2, "wide"], [0.8, "happy"]], mouth: [[0, "flat"], [0.2, "obig"], [0.8, "grin"]],
-  y: [[0, 0], [0.18, 2], [0.32, -10], [0.55, 0]], sy: [[0, 1], [0.18, 0.84], [0.32, 1.14], [0.55, 1]],
-  sx: [[0, 1], [0.18, 1.14], [0.32, 0.92], [0.55, 1]], sparks: [[0.3, 0], [0.45, 1], [0.6, 2], [0.75, 3], [0.95, -1]] } };
-// Grumpy: the engine's when it has one, else frowning brows, the frown, a « ! », and it turns a little away.
-const GRUMPY = D.REACTIONS.grumpy ? "grumpy" : D.REACTIONS.grognon ? "grognon" : "nf_grumpy";
-D.REACTIONS.nf_grumpy = { dur: 2.8, still: 1.0, tracks: {
-  eyes: [[0, "open"], [2.2, "closed"], [2.32, "open"]],
-  brows: [[0, [1, 1]]], mouth: [[0, "frown"]], bang: [[0, 1], [1.6, -1]],
-  rot: [[0, 0], [0.2, -5], [2.4, -5], [2.8, 0]], x: [[0, 0], [0.12, 2], [0.24, -2], [0.36, 1], [0.48, 0]] } };
+addMotion("nf_full", { dur: 3, loop: true, still: 0.5, blink: false, tracks: {
+  rot: [[0, -3], [0.5, 3], [1, -3]], dy: [[0, 0], [0.5, -1.5], [1, 0]] }, eyes: [[0, "happy"]], mouth: [[0, "grin"]] });
+// Shaken: squashed, eyes squeezed shut.
+addMotion("nf_shake", { dur: 0.45, loop: false, still: 0.27, blink: false, tracks: {
+  er: [[0, 5], [0.27, 4]], sx: [[0, 1], [0.13, 1.08], [0.4, 0.95], [0.71, 1]], sy: [[0, 1], [0.13, 0.92], [0.4, 1.05], [0.71, 1]] },
+  eyes: [[0, "wide"], [0.27, "squeeze"], [0.67, "open"]], mouth: [[0, "ooh"], [0.27, "wavy"], [0.8, "flat"]] }, true);
+// A digit spat out: a jump, an « ooh », then pleased.
+addMotion("nf_spit", { dur: 1.0, loop: false, still: 0.2, blink: false, tracks: {
+  er: [[0, 4], [0.12, 5], [0.5, 4]], dy: [[0, 0], [0.12, -6], [0.3, 0]],
+  sx: [[0, 1], [0.08, 1.12], [0.16, 0.94], [0.32, 1]], sy: [[0, 1], [0.08, 0.86], [0.16, 1.1], [0.32, 1]] },
+  eyes: [[0, "closed"], [0.12, "wide"], [0.5, "happy"], [0.9, "open"]], mouth: [[0, "flat"], [0.12, "ooh"], [0.45, "grin"], [0.9, "flat"]] }, true);
+// The burp: gathers, jumps up stretched, stars.
+addMotion("nf_burp", { dur: 1.3, loop: false, still: 0.3, blink: false, tracks: {
+  er: [[0, 4], [0.2, 5], [0.8, 4]], dy: [[0, 0], [0.18, 2], [0.32, -10], [0.55, 0]],
+  sx: [[0, 1], [0.18, 1.14], [0.32, 0.92], [0.55, 1]], sy: [[0, 1], [0.18, 0.84], [0.32, 1.14], [0.55, 1]] },
+  eyes: [[0, "closed"], [0.2, "wide"], [0.8, "happy"]], mouth: [[0, "flat"], [0.2, "ooh"], [0.8, "grin"]],
+  fx: [{ k: "stars", from: 0.3, to: 0.95 }] }, true);
+// Grumpy: slanted lids, the frown, it looks and turns a little away.
+const GRUMPY = "nf_grumpy";
+addMotion(GRUMPY, { dur: 2.8, loop: false, still: 0.35, blink: false, tracks: {
+  gx: [[0, -3]], rot: [[0, 0], [0.07, -5], [0.86, -5], [1, 0]], dx: [[0, 0], [0.04, 2], [0.09, -2], [0.13, 1], [0.17, 0]] },
+  eyes: [[0, "grumpy"], [0.79, "closed"], [0.83, "grumpy"]], mouth: [[0, "frown"]] }, true);
 
 // -- Language: ?lang=, else the address's (/fr/…), else the browser's ----------------------------------------------
 const LANGS = Object.keys(data.texts);
@@ -97,13 +92,9 @@ for (const [x, r] of [[8, 20], [19, -30], [74, 12], [86, -18], [93, 40]]) {
   crumbs.append(c);
 }
 
-// The digits, in pixels like the Bips (5 × 7).
-const GLYPH = { 4: ["...#.", "..##.", ".#.#.", "#..#.", "#####", "...#.", "...#."],
-  0: [".###.", "#...#", "#..##", "#.#.#", "##..#", "#...#", ".###."] };
+// The digits, round like the Goutte: the site's own font (Nunito), at its heaviest.
 function digitSVG(d) {
-  let s = "";
-  GLYPH[d].forEach((row, y) => [...row].forEach((ch, x) => { if (ch === "#") s += `<rect x="${x * 10 + 0.5}" y="${y * 10 + 0.5}" width="9" height="9" rx="2"/>`; }));
-  return `<svg class="nf-digit" viewBox="0 0 50 70" aria-hidden="true">${s}</svg>`;
+  return `<svg class="nf-digit" viewBox="0 0 50 70" aria-hidden="true"><text x="25" y="60" text-anchor="middle">${d}</text></svg>`;
 }
 
 const mouth = () => { const r = el.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height * 0.5 }; };
@@ -196,8 +187,8 @@ function dizzy() {
   setTimeout(() => {
     bip.react(GRUMPY);
     bip.say(pick(t.grumpy));
-    setTimeout(() => { busy = false; recent = []; }, (D.REACTIONS[GRUMPY].dur || 2.8) * 1000);
-  }, (D.REACTIONS.vertige.dur || 2.2) * 1000);
+    setTimeout(() => { busy = false; recent = []; }, durationOf(GRUMPY) * 1000);
+  }, durationOf("vertige") * 1000);
 }
 
 // -- Input: drag (mouse, touch, pen), tap, keyboard ---------------------------------------------------------------

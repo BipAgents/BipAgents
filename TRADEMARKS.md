@@ -1,15 +1,18 @@
 # BipAgents' name and icon
 
-Everything in this repository is under the [MIT license](LICENSE): the code, and also the Bips (their drawings, the
-pixel engine and its data, their babble, their voices and samples, the recordings, the screenshots). Third-party pieces
+Everything in this repository is under the [MIT license](LICENSE): the code, and also the Bips (the Goutte, its
+drawings, its engine and its data, the earlier pixel Bips, their babble, their voices and samples, the recordings, the
+screenshots). Third-party pieces
 keep their own licences, listed where they are used. Two things are not covered by the MIT license, because they are
 the project's marks: its name and its icon.
 
 ## The marks
 
 - The name **BipAgents** (also written **Bip Agents**).
-- The app's icon: `App/Assets.xcassets/AppIcon.appiconset/`, `android/app/src/main/res/mipmap-*/`,
-  `android/app/src/main/res/values/ic_launcher_background.xml`, and what `scripts/pixel/icon.py` draws.
+- The app's icon, « G1-A »: the coral Goutte looking up at three Live waves on a graphite ground
+  (`App/Assets.xcassets/AppIcon.appiconset/`, `android/app/src/main/res/mipmap-*/`,
+  `android/app/src/main/res/values/ic_launcher_background.xml`, the websites' icon), and the app's earlier icons
+  (what `scripts/pixel/icon.py` draws).
 
 ## What you may do
 
@@ -24,7 +27,8 @@ the project's marks: its name and its icon.
 - Use the icon, or one close enough to be confused with it, for anything other than this project.
 - Suggest that Kerfy Studio, BipAgents' publisher, made, endorses or supports what you publish when it does not.
 
-A fork you distribute (on a store, as a service, as downloads) needs its own name and its own icon. It may keep the
-Bips, their voices and everything else: they are MIT.
+A fork you distribute (on a store, as a service, as downloads) needs its own name and its own icon (a Goutte alone as
+its icon would be too close to ours). It may keep the Bips, the Goutte included, their voices and everything else
+inside the app: they are MIT.
 
 Questions: contact@kerfystudio.com.

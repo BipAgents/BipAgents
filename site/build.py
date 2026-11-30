@@ -3,6 +3,7 @@
     python3 site/build.py            # everything
     python3 site/build.py --serve    # then serves site/dist/<site> on http://127.0.0.1:8770 (bipagents) and :8771 (kerfy)
     python3 site/build.py --serve --port 8785   # the same on 8785 and 8786 (another checkout serving beside)
+    python3 site/build.py --engine DIR          # only the Bips' engine (bips.js + goutte.js) into DIR, for Node scripts
 
 Standard library only (the legal texts' Markdown is converted here). Texts come from site/src/<site>/i18n/*.json, the
 demo page's clips are recordings of the app itself (site/src/bipagents/demo/, made by site/demo-clips.sh): nothing is
@@ -76,16 +77,43 @@ def copy(source: Path, target: Path) -> None:
     shutil.copyfile(source, target)
 
 
-PIXEL = REPO / "scripts" / "pixel" / "pixel.json"   # the Bips' one source (the apps' too: scripts/pixel/gen.py)
+PIXEL = REPO / "scripts" / "pixel" / "pixel.json"   # the apps' seasons (PixelCostumes.season: which event, which costumes)
+GOUTTE = REPO / "internal" / "design" / "goutte"    # the Goutte's reference renderer, its data and costumes (scripts/goutte/)
+
+
+def goutte_module() -> str:
+    """goutte.js, the module bips.js draws with: the apps' reference renderer (goutte-render.js) and its data
+    (goutte-data.js, written by scripts/goutte/gen.py), as they are, on an object of their own instead of the page's
+    globals; the costumes (costumes/*.json, without their notes) and the apps' seasons (scripts/pixel/pixel.json)."""
+    data = (GOUTTE / "goutte-data.js").read_text(encoding="utf-8")
+    data, n = re.subn(r"^var (GOUTTE_TOKENS|GOUTTE_MOTION|PIXEL_COLORS) = ", r"root.\1 = ", data, flags=re.M)
+    render = (GOUTTE / "goutte-render.js").read_text(encoding="utf-8").rstrip()
+    tail = "})(typeof window !== 'undefined' ? window : globalThis);"
+    if n != 3 or not render.endswith(tail):
+        raise ValueError("internal/design/goutte: goutte-data.js or goutte-render.js no longer has the shape goutte_module() expects")
+    render = render[:-len(tail)] + "})(root);"
+    keep = ("id", "season", "reach", "smallReach", "body", "items")
+    costumes = {}
+    for path in sorted((GOUTTE / "costumes").glob("*.json")):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        costumes[doc["id"]] = {k: doc[k] for k in keep if k in doc}
+    seasons = json.loads(PIXEL.read_text(encoding="utf-8"))["SEASONS"]
+    compact = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return ("// The Goutte for the websites, written by site/build.py from internal/design/goutte/ (goutte-data.js,\n"
+            "// goutte-render.js, costumes/*.json) and scripts/pixel/pixel.json's SEASONS: do not edit, build again.\n"
+            "const root = {};\n" + data + "\n" + render + "\n"
+            f"root.GOUTTE_COSTUMES = {compact(costumes)};\n"
+            f"root.GOUTTE_TOUCHES = {compact(json.loads((GOUTTE / 'touches.json').read_text(encoding='utf-8')))};\n"
+            "export default root.Goutte;\n"
+            "export const COSTUMES = root.GOUTTE_COSTUMES;\n"
+            f"export const SEASONS = {compact(seasons)};\n")
 
 
 def bips_engine(assets: Path) -> None:
-    """The Bips' engine for a site: site/src/shared/bips.js and, next to it, pixel-data.js (scripts/pixel/pixel.json as
-    a module), so the site draws the Bips from the same numbers as the apps."""
+    """The Bips' engine for a site: site/src/shared/bips.js and, next to it, goutte.js (goutte_module), so the site
+    draws the Goutte from the same renderer and numbers as the apps."""
     copy(SRC / "shared" / "bips.js", assets / "bips.js")
-    data = json.dumps(json.loads(PIXEL.read_text(encoding="utf-8")), ensure_ascii=False, separators=(",", ":"))
-    (assets / "pixel-data.js").write_text("// scripts/pixel/pixel.json (written by site/build.py)\nexport default "
-                                          + data + ";\n", encoding="utf-8")
+    (assets / "goutte.js").write_text(goutte_module(), encoding="utf-8")
 
 
 def node_draw(expression: str) -> str | None:
@@ -95,7 +123,8 @@ def node_draw(expression: str) -> str | None:
     if not node:
         return None
     engine = DIST / ".engine"
-    if not (engine / "bips.js").exists() or (engine / "bips.js").read_bytes() != (SRC / "shared" / "bips.js").read_bytes():
+    if (not (engine / "bips.js").exists() or (engine / "bips.js").read_bytes() != (SRC / "shared" / "bips.js").read_bytes()
+            or (engine / "goutte.js").read_text(encoding="utf-8") != goutte_module()):
         bips_engine(engine)
     script = (f"const m=await import({json.dumps((engine / 'bips.js').as_uri())});"
               f"process.stdout.write({expression});")
@@ -103,9 +132,10 @@ def node_draw(expression: str) -> str | None:
     return out.stdout if out.returncode == 0 and out.stdout.startswith("<svg") else None
 
 
-def node_bip(category: str, mood: str = "idle", costume: str | None = None) -> str | None:
-    """A still Bip (the apps' pixel design) as SVG; None without Node."""
-    return node_draw(f"m.staticBip({json.dumps(category)},{json.dumps(mood)},{json.dumps(costume)},230)")
+def node_bip(category: str, mood: str = "idle", costume: str | None = None, prefix: str = "") -> str | None:
+    """A still Goutte (the apps' mascot) as SVG, its ids made unique with `prefix`; None without Node."""
+    options = {"category": category, "mood": mood, "costume": costume, "size": 230, "still": True, "prefix": prefix or None}
+    return node_draw(f"m.bipSVG({json.dumps(options)})")
 
 
 def favicon(category: str = "daily") -> str:
@@ -155,7 +185,7 @@ def og_image(t: Dict[str, Any], lang: str, target: Path) -> None:
     font = (REPO / "android" / "app" / "src" / "main" / "res" / "font" / "nunito.ttf").as_uri()
     icon = node_draw("m.iconSVG(26)") or ""
     row = (("daily", "idle"), ("wellness", "content"), ("work", "think"), ("home", "listen"), ("learning", "idle"))
-    bips = "".join(f'<div class="b b{i}">{node_bip(c, mood) or ""}</div>' for i, (c, mood) in enumerate(row))
+    bips = "".join(f'<div class="b b{i}">{node_bip(c, mood, prefix=f"og{i}") or ""}</div>' for i, (c, mood) in enumerate(row))
     page = target.with_suffix(".html")
     page.write_text(f"""<!doctype html><meta charset="utf-8"><style>
 @font-face {{ font-family: N; src: url("{font}"); font-weight: 200 1000; }}
@@ -611,6 +641,9 @@ def links(src: Path, out: Path) -> None:
 
 
 def main(argv: List[str]) -> int:
+    if "--engine" in argv:   # only the Bips' engine, into a folder (Node scripts import it: check-motions.mjs, banner.mjs)
+        bips_engine(Path(argv[argv.index("--engine") + 1]))
+        return 0
     version = time.strftime("%Y%m%d%H%M%S")
     built = [bipagents(version)]
     kerfy = SRC / "kerfystudio"

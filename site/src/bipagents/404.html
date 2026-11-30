@@ -28,12 +28,13 @@ body { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: col
   background-size: 12px 12px; background-position: center; transition: box-shadow .3s, background-color .3s; }
 .nf-slot.full { box-shadow: none; background: none; }
 .nf-digit { width: 50px; height: 70px; display: block; }
-.nf-digit rect { fill: currentColor; }
+.nf-digit text { fill: currentColor; font-family: Nunito, ui-rounded, system-ui, sans-serif; font-weight: 1000; font-size: 74px; }
 .nf-stage { position: relative; width: min(260px, 70vw); aspect-ratio: 1; margin: 34px 0 8px; }
 .nf-bip { width: 100%; height: 100%; touch-action: none; cursor: grab; border-radius: 40px; }
 .nf-bip.dragging { cursor: grabbing; }
 .nf-bip.back { transition: transform .45s cubic-bezier(.3, 1.8, .5, 1); }
 .nf-bip .bip-bubble { font-size: 16px; }
+.nf-bip .bip-svg { transform: scale(1.12, .94); transform-origin: 50% 85%; }   /* chubby: it has eaten a page */
 .nf-crumbs { position: absolute; inset: auto 0 2% 0; height: 0; pointer-events: none; }
 .nf-crumb { position: absolute; bottom: 0; width: 9px; height: 9px; border-radius: 2px; background: var(--card);
   box-shadow: 0 0 0 1.5px var(--line); }
