@@ -111,6 +111,7 @@ pub mod agent_pool;
 /// How each agent answers: short, balanced, detailed or the person's own style (no Python counterpart).
 pub mod answer_style;
 /// The person's time zone and standard dates (no Python counterpart).
+pub mod data_export; // « Télécharger mes données »: the person's archive, from the app (26/11)
 pub mod dates;
 pub mod device_keys;
 pub mod door_tls;

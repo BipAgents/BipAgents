@@ -355,13 +355,13 @@ impl Source {
         }
     }
 
-    /// A row's content with its photos inline (`data:` URIs), for the attachment route.
+    /// A row's content with its photos inline (`data:` URIs), for the attachment route and the person's archive
+    /// (data_export: every photo of a conversation, one row read for each, never the whole session again).
     pub async fn content_with_images(&self, session: &str, row: i64) -> anyhow::Result<Option<Value>> {
         match self {
             Source::Db(path) => {
                 let (path, id) = (path.clone(), session.to_string());
-                let rows = tokio::task::spawn_blocking(move || db_rows(&path, &id)).await??;
-                Ok(rows.into_iter().find(|r| r.row == row).map(|r| r.content))
+                Ok(tokio::task::spawn_blocking(move || db_content(&path, &id, row)).await??)
             }
             Source::Api(hermes, agent, _) => {
                 Ok(api_rows(hermes, agent, session, true).await?.into_iter().find(|r| r.row == row).map(|r| r.content))
@@ -499,6 +499,15 @@ fn db_children(path: &PathBuf, parent: &str) -> anyhow::Result<Vec<Session>> {
     let mut statement = conn.prepare(&sql)?;
     let found = statement.query_map([parent], |r| session_of(r, has_end))?.collect::<Result<Vec<_>, _>>()?;
     Ok(found)
+}
+
+/// One row's content, as `db_rows` reads it (None: no such row in that session).
+fn db_content(path: &PathBuf, session: &str, row: i64) -> anyhow::Result<Option<Value>> {
+    let conn = open(path)?;
+    let sql = "SELECT content FROM messages WHERE session_id = ?1 AND id = ?2";
+    let content: Option<Option<String>> =
+        conn.query_row(sql, rusqlite::params![session, row], |r| r.get(0)).optional()?;
+    Ok(content.map(|c| c.map_or(Value::Null, stored_content)))
 }
 
 fn db_rows(path: &PathBuf, session: &str) -> anyhow::Result<Vec<Row>> {

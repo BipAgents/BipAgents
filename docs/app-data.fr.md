@@ -193,6 +193,13 @@ de l’offre tout compris. Tout ce qui est personnel va ici, avec la clé de ce 
   modèle, **la clé d’IA que le guichet a créée pour cette place** (transmise par le téléphone), les agents à créer et la
   langue. Pour une restauration, elle contient à la place la clé de sauvegarde que le téléphone a gardée.
 - **Sauvegardes :** le téléphone lit la clé et l’état de sauvegarde de la place (`/v1/backup`) et garde la clé (§7).
+- **« Télécharger mes données »** (Réglages › Confidentialité, derrière Face ID ou le verrou du téléphone) : le
+  téléphone demande à son serveur une archive des données de la personne (`POST /v1/export`, puis
+  `GET /v1/export/{id}/parts/{n}`, le module `data_export` du pont ; `GET /v1/export` tant que le serveur la prépare) et
+  la garde dans le stockage de l’app (temporaire sur iOS, hors cache sur Android) jusqu’à ce que la personne l’enregistre
+  ou la partage avec la feuille de partage (iOS) ou le sélecteur de fichier (Android) ; sans la place pour toute
+  l’archive, chaque partie est enregistrée dès qu’elle est arrivée, puis effacée du téléphone avant la suivante. Rien ne
+  va ailleurs. L’archive ne contient aucune clé, aucun jeton, aucun mot de passe.
 - **Nouvel appareil sur le compte :** le téléphone demande à chacune de ses places une nouvelle clé pour cet appareil
   (`/v1/device-keys`), puis les scelle (§2).
 
