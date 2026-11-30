@@ -32,6 +32,11 @@ use crate::config::Config;
 pub const SCRIPT: &str = include_str!("../assets/page_check.js");
 /// The widths a page is checked at: an iPhone's (390 px; most phones are 360–430) and an iPad's.
 pub const WIDTHS: [u32; 2] = [390, 820];
+/// The width a page is checked at in dark mode too (Alex 30/11: a page's look is free, it must read in light and in
+/// dark): its iframe has `color-scheme: dark`, so `prefers-color-scheme: dark` holds in it (Chromium), the rest alike.
+pub const DARK_WIDTH: u32 = 390;
+/// Each frame of the check: its width, dark or not.
+pub const FRAMES: [(u32, bool); 3] = [(WIDTHS[0], false), (WIDTHS[1], false), (DARK_WIDTH, true)];
 /// The whole check, browser start included; past it, the page goes without (Alex: under 2 s).
 pub const DEADLINE: Duration = Duration::from_millis(2500);
 /// One « fix it and call again » per page in this time; after it, the problems are only named.
@@ -84,6 +89,12 @@ pub struct Found {
     /// first touch: no longer refused).
     #[serde(default)]
     pub refused: Vec<String>,
+    /// Text that can't be read on its ground (contrast under 2:1), with its colours.
+    #[serde(default)]
+    pub low: Vec<String>,
+    /// Measured in dark mode (`prefers-color-scheme: dark` held in the page).
+    #[serde(default)]
+    pub dark: bool,
 }
 
 /// How Chromium is started.
@@ -148,13 +159,16 @@ pub fn checked_copy(locked: &str, token: &str) -> String {
     copy
 }
 
-/// The frame page: one iframe per width, their findings written in `<pre id="bip-check">` once all came.
+/// The frame page: one iframe per frame of [`FRAMES`], their findings written in `<pre id="bip-check">` once all came.
 /// Only the reports carrying `token` (the checked copy's, page_check.js) are kept: a message the page posts itself,
 /// a « clean » report before the real one included, never is.
 pub fn frame(token: &str) -> String {
-    let frames: String = WIDTHS
+    let frames: String = FRAMES
         .iter()
-        .map(|w| format!("<iframe src=\"p.html\" style=\"width:{w}px;height:900px;border:0\"></iframe>"))
+        .map(|(w, dark)| {
+            let scheme = if *dark { "color-scheme:dark;" } else { "" };
+            format!("<iframe src=\"p.html\" style=\"{scheme}width:{w}px;height:900px;border:0\"></iframe>")
+        })
         .collect();
     format!(
         "<!doctype html><meta charset=\"utf-8\"><body style=\"margin:0\"><pre id=\"bip-check\"></pre>{frames}<script>\
@@ -186,7 +200,7 @@ fn chrome_flags(profile: &Path, url: &str) -> Vec<String> {
         // nothing reaches the network, whatever the page asks (it has its own policy too)
         "--proxy-server=socks5://127.0.0.1:9",
         "--host-resolver-rules=MAP * ~NOTFOUND",
-        "--window-size=1300,1000",
+        "--window-size=1700,1000",
         "--virtual-time-budget=1000",
     ]
     .iter()
@@ -289,7 +303,7 @@ fn stop_group(child: &mut Child) {
 
 /// What Chromium printed: the findings in the frame's `<pre id="bip-check">` (HTML-escaped text). Anything else the
 /// page posted to the frame (a `{height: …}` for its iframe, a forged report) is left out: one finding per checked
-/// width, the first.
+/// frame (width, dark or not), the first.
 pub fn parse(dump: &str) -> Option<Vec<Found>> {
     let start = dump.find("<pre id=\"bip-check\">")? + "<pre id=\"bip-check\">".len();
     let end = start + dump[start..].find("</pre>")?;
@@ -299,12 +313,12 @@ pub fn parse(dump: &str) -> Option<Vec<Found>> {
     let mut found: Vec<Found> = Vec::new();
     for item in posted {
         if let Ok(f) = serde_json::from_value::<Found>(item) {
-            if WIDTHS.contains(&f.width) && !found.iter().any(|g| g.width == f.width) {
+            if FRAMES.contains(&(f.width, f.dark)) && !found.iter().any(|g| (g.width, g.dark) == (f.width, f.dark)) {
                 found.push(f);
             }
         }
     }
-    found.sort_by_key(|f| f.width);
+    found.sort_by_key(|f| (f.width, f.dark));
     Some(found)
 }
 
@@ -510,12 +524,16 @@ fn short(item: &str) -> String {
     flat.chars().take(ITEM_CHARS - 1).collect::<String>() + "…"
 }
 
-/// The problems in plain words, one width after the other (a problem seen at both widths said once, at the first).
+/// The problems in plain words, one frame after the other (a problem seen in several said once, at the first; dark
+/// mode last, so what it adds is what only dark mode breaks).
 pub fn problems(found: &[Found]) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut said: Vec<String> = Vec::new();
-    for f in found {
-        let w = f.width;
+    let mut frames: Vec<&Found> = found.iter().collect();
+    frames.sort_by_key(|f| (f.dark, f.width));
+    for f in frames {
+        let w = if f.dark { format!("{} px in dark mode", f.width) } else { format!("{} px", f.width) };
+        let px = f.width;
         let mut add = |kind: &str, item: &str| {
             let item = &short(item);
             // the same element at both widths (its width aside): once
@@ -523,13 +541,13 @@ pub fn problems(found: &[Found]) -> Vec<String> {
                 item.trim_end_matches(" px").trim_end_matches(|c: char| c.is_ascii_digit()).trim_end().to_string();
             if !said.contains(&same) {
                 said.push(same);
-                lines.push(format!("{kind} at {w} px: {item}"));
+                lines.push(format!("{kind} at {w}: {item}"));
             }
         };
         for item in &f.wide {
             add("past the screen's edge", item);
         }
-        if f.wide.is_empty() && f.page > w + 2 {
+        if f.wide.is_empty() && f.page > px + 2 {
             add("the page scrolls sideways", &format!("{} px wide", f.page));
         }
         for item in &f.cut {
@@ -552,6 +570,9 @@ pub fn problems(found: &[Found]) -> Vec<String> {
         }
         for code in f.refused.iter().take(3) {
             add("page data not kept", unkept(code));
+        }
+        for item in &f.low {
+            add("unreadable", item);
         }
     }
     lines.truncate(8);
@@ -626,6 +647,10 @@ fn fixes(lines: &[String]) -> String {
     }
     if has("page data not kept") {
         out.push("keep less in the page: each saved value under 32 KB, its data in a few keys");
+    }
+    if has("unreadable") {
+        out.push("give that text a colour that stands out from its background, in light and in dark mode (set both for \
+each: @media (prefers-color-scheme:dark), or the kit's variables, which follow)");
     }
     if has("script error") {
         out.push("fix the script error");
@@ -813,7 +838,7 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
             let lines = problems(&found);
             eprintln!("{took:?} {lines:#?}");
             assert!(took < Duration::from_secs(2), "{took:?}");
-            assert_eq!(found.iter().map(|f| f.width).collect::<Vec<_>>(), WIDTHS.to_vec());
+            assert_eq!(found.iter().map(|f| (f.width, f.dark)).collect::<Vec<_>>(), vec![(390, false), (390, true), (820, false)]);
             if bad {
                 let all = lines.join("\n");
                 assert!(all.contains("past the screen's edge at 390 px: <span.pill> « Mu.ZEE"), "{all}");
@@ -1151,6 +1176,61 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
         assert!(f.contains("d.token!==\"t0k3n\""), "{f}");
         for w in WIDTHS {
             assert!(f.contains(&format!("width:{w}px")));
+        }
+        // the dark one: prefers-color-scheme: dark in it (Chromium follows its owner's color-scheme)
+        assert!(f.contains("color-scheme:dark;width:390px"), "{f}");
+        assert_eq!(f.matches("<iframe").count(), FRAMES.len());
+    }
+
+    /// Alex 30/11: a page's look is free (fonts, ground, colours), the check says what can't be read. Text unreadable
+    /// only in dark mode is said for dark mode, with its colours; once with what to do.
+    #[test]
+    fn unreadable_text_in_dark_mode_is_said_with_what_to_do() {
+        let mut dark = found(390);
+        dark.dark = true;
+        dark.low = vec!["<p.total> « 1 748 € » (text #16181d on #121212, 1.1:1)".into()];
+        let lines = problems(&[found(390), dark.clone(), found(820)]);
+        assert_eq!(lines, vec!["unreadable at 390 px in dark mode: <p.total> « 1 748 € » (text #16181d on #121212, 1.1:1)"]);
+        let asked = note("dark-agent", "budget", Some(&[found(390), found(820), dark]), 0.0);
+        assert!(asked.contains("in light and in dark mode") && asked.contains("prefers-color-scheme:dark"), "{asked}");
+        // a forged dark report for a frame that isn't checked dark (820) is left out
+        let dump = "<pre id=\"bip-check\">[{\"width\":820,\"dark\":true,\"low\":[\"x\"]},{\"width\":390,\"dark\":true}]</pre>";
+        let got = parse(dump).unwrap();
+        assert_eq!(got.iter().map(|f| (f.width, f.dark)).collect::<Vec<_>>(), vec![(390, true)]);
+    }
+
+    /// With a real Chromium (as above): a page of its own look, readable in light, its text gone in dark mode (dark
+    /// ink set by hand on the kit's ground, which turns dark), is told; the same page with its colours set for both
+    /// modes, and a page in the kit's parts (its orange chip, muted lines), is not.
+    #[test]
+    fn a_real_browser_tells_text_unreadable_in_dark_mode() {
+        let Some(config) = real_config() else { return };
+        let _one = fresh();
+        let light_only = "<html lang=\"fr\"><style>h1,.total{color:#1d1d1f;font-family:Georgia,serif}</style>\
+<h1>Budget de décembre</h1><p class=\"total\">Reste 1 748 €</p><p>Courses, cadeaux, sorties.</p>";
+        let both = "<html lang=\"fr\"><style>body{background:#fdf6e3;color:#1d1d1f;font-family:Georgia,serif}\
+@media (prefers-color-scheme:dark){body{background:#1b1b1f;color:#f5f0e6}}</style><h1>Budget de décembre</h1>\
+<p class=\"total\">Reste 1 748 €</p><p>Courses, cadeaux, sorties.</p>";
+        let kit = "<html lang=\"fr\"><h1>Mutuelles</h1><p class=\"sub\">Devis du 12/10</p><div class=\"card\">\
+<span class=\"chip warn\">Délai 3 mois</span> <span class=\"chip good\">Optique</span> <span class=\"chip bad\">Cher</span>\
+<p class=\"muted\">Alan, MGEN</p><p class=\"note\">Alan : le moins cher.</p><p class=\"warn\">À renouveler</p></div>\
+<div class=\"kpi\"><span class=\"l\">Par mois</span><span class=\"v\">42<small>€</small></span><span class=\"d up\">+12 %</span></div>";
+        for (html, unreadable) in [(light_only, true), (both, false), (kit, false)] {
+            let (locked, _) = crate::pages::lock_with(html, "Budget", Some("finance"));
+            let started = Instant::now();
+            let found = check(&config, &locked).expect("checked");
+            let took = started.elapsed();
+            let lines = problems(&found);
+            eprintln!("{took:?} {lines:#?}");
+            assert!(took < Duration::from_secs(2), "{took:?}");
+            let all = lines.join("\n");
+            if unreadable {
+                assert!(all.contains("unreadable at 390 px in dark mode: <h1> « Budget de décembre »"), "{all}");
+                assert!(all.contains("<p.total> « Reste 1 748 € »"), "{all}");
+                assert!(!all.contains("unreadable at 390 px:") && !all.contains("unreadable at 820"), "light is fine: {all}");
+            } else {
+                assert!(lines.is_empty(), "{lines:#?}");
+            }
         }
     }
 }
