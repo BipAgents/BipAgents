@@ -148,3 +148,35 @@ def test_p3_a_write_long_after_a_touch_waits_for_the_next_one(bridge, chrome):
     assert [o.get("key") for o in door.writes()] == ["late"], door.writes()
     assert door.writes()[0]["a"] == door.refused[0]["a"], "under its same id"
     assert "late" in kept(bridge, path)
+
+
+# P4 for radios too (fix-perso-pages, coordinator 30/11): only the person's own events mark a field as chosen here.
+# A page whose script announces its radios at load with a `change` (the one checked in its HTML checked again, or
+# none) never beats what was kept, the group cut between two chunks (reprise n° 5). (A script that moves a field off
+# what its HTML says keeps its value, as for any field: the kept value comes back only to a field still as written.)
+RADIO_PAGE = """<html lang="fr">
+<script>window.__picked = []; document.addEventListener("change", (e) => { if (e.target.name === "repas") window.__picked.push(e.target.value); });</script>
+<label><input type="radio" name="repas" value="viande"{checked}> Viande</label>
+<script>document.body.offsetHeight;</script>
+<script>
+  const v = document.querySelector('input[name=repas][value=viande]');
+  if (v.defaultChecked) v.checked = true;
+  v.dispatchEvent(new Event("change", { bubbles: true }));
+</script>
+<label><input type="radio" name="repas" value="vege"> Végé</label>"""
+
+
+@pytest.mark.parametrize("checked", ["", " checked"])
+def test_p4_a_radio_the_page_chose_at_load_never_beats_the_kept_choice(bridge, chrome, checked):
+    path = made(bridge, RADIO_PAGE.replace("{checked}", checked), "Repas" + checked.strip())
+    alex = chrome.tab(Door(bridge.url, AUTH, path))
+    alex.open()
+    alex.tap("input[value=vege]")
+    time.sleep(1.2)
+    assert any(v.get("value") == {"f": "@repas", "v": "vege"} for v in kept(bridge, path).values()), kept(bridge, path)
+    door = Door(bridge.url, AUTH, path)
+    lea = chrome.tab(door)
+    lea.open(wait=2.0)
+    state = lea.eval("({checked: document.querySelector('input[name=repas]:checked')?.value || null})")
+    assert state["checked"] == "vege", f"the page's own choice at load beat the kept one: {state}"
+    assert door.writes() == [], door.writes()
