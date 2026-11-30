@@ -2214,6 +2214,8 @@ async fn red_review3_f1_put_model_local_to_outside_must_sync_limited_and_all_too
         "client_secret_file": link_secret.to_string_lossy(),
         "publishable_key": "pk_test_123",
     }));
+    config.connections.urls.insert("notion".into(), "http://127.0.0.1:9/mcp".into());
+    config.connections.urls.insert("finary".into(), "http://127.0.0.1:9/mcp".into());
     for (name, model) in [
         ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
         ("gpt", "model:\n  provider: custom\n  default: qwen3\n  base_url: http://127.0.0.1:11434/v1\n"),
@@ -2322,6 +2324,8 @@ async fn red_review3_f1_put_model_choice_local_to_outside_must_sync_tools_and_li
         "client_secret_file": link_secret.to_string_lossy(),
         "publishable_key": "pk_test_123",
     }));
+    config.connections.urls.insert("notion".into(), "http://127.0.0.1:9/mcp".into());
+    config.connections.urls.insert("finary".into(), "http://127.0.0.1:9/mcp".into());
     // Hub's default model is Anthropic (outside), so `provider: "default"` (`back_to_default`) moves an agent
     // with a local custom override back to an outside model without any network call.
     std::fs::create_dir_all(dir.path().join(".hermes")).unwrap();
@@ -2454,6 +2458,8 @@ async fn red_review3_f2_connections_and_link_wallet_block_faces_others_and_revok
         "client_secret_file": link_secret.to_string_lossy(),
         "publishable_key": "pk_test_123",
     }));
+    config.connections.urls.insert("notion".into(), "http://127.0.0.1:9/mcp".into());
+    config.connections.urls.insert("finary".into(), "http://127.0.0.1:9/mcp".into());
 
     for (name, model) in [
         ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
@@ -2524,12 +2530,6 @@ async fn red_review3_f2_connections_and_link_wallet_block_faces_others_and_revok
         },
     );
     link_store.write(&link_stored).unwrap();
-
-    // Mint an MCP token for `gpt` to test `pay_with_link` refusal at runtime via POST /v1/agent-tools/link.
-    let gpt_token = "agent-token-for-gpt-link-0123456789";
-    let mut tokens = indexmap::IndexMap::new();
-    tokens.insert("gpt".to_string(), bipbridge::agent_tools::digest(gpt_token));
-    bipbridge::agent_tools::save_tokens(&config, &tokens).unwrap();
 
     let gpt = config.agents["gpt"].clone();
     let cuisine = config.agents["cuisine"].clone();
@@ -2620,8 +2620,13 @@ async fn red_review3_f2_connections_and_link_wallet_block_faces_others_and_revok
         .filter_map(|v| v.as_str().map(str::to_string))
         .collect();
     let gpt_cfg = std::fs::read_to_string(profiles(dir.path()).join("gpt/config.yaml")).unwrap_or_default();
+    // Save a known MCP token after `register` rotated tokens during `private-tools`, then call `pay_with_link` via MCP.
+    let gpt_token = "agent-token-for-gpt-link-0123456789";
+    let mut tokens = indexmap::IndexMap::new();
+    tokens.insert("gpt".to_string(), bipbridge::agent_tools::digest(gpt_token));
+    bipbridge::agent_tools::save_tokens(&config, &tokens).unwrap();
     let bearer = format!("Bearer {gpt_token}");
-    let pay_resp = app
+    let pay_http = app
         .send_json(
             "POST",
             bipbridge::link_wallet::PATH,
@@ -2642,15 +2647,16 @@ async fn red_review3_f2_connections_and_link_wallet_block_faces_others_and_revok
                 }
             }),
         )
-        .await
-        .json();
+        .await;
+    assert_eq!(pay_http.status, 200, "MCP pay_with_link status: {}", pay_http.text());
+    let pay_resp = pay_http.json();
     let pay_text = pay_resp["result"]["content"][0]["text"].as_str().unwrap_or("");
     assert!(
         !link_still_offered
             && !listed_agents.contains(&"gpt".to_string())
             && !gpt_cfg.contains(bipbridge::link_wallet::SERVER_NAME)
             && pay_text.contains("Link isn't connected for you"),
-        "Link stayed active after private_tools OFF: offered={link_still_offered}, status_agents={listed_agents:?}, has_mcp_entry={}, pay_text={pay_text:?}",
+        "Link stayed active after private_tools OFF: offered={link_still_offered}, status_agents={listed_agents:?}, has_mcp_entry={}, pay_text={pay_text:?} (resp={pay_resp})",
         gpt_cfg.contains(bipbridge::link_wallet::SERVER_NAME)
     );
 }
@@ -2673,6 +2679,8 @@ async fn red_review3_f3_tool_asks_and_phone_allow_block_faces_others_private_too
         "client_secret_file": link_secret.to_string_lossy(),
         "publishable_key": "pk_test_123",
     }));
+    config.connections.urls.insert("notion".into(), "http://127.0.0.1:9/mcp".into());
+    config.connections.urls.insert("finary".into(), "http://127.0.0.1:9/mcp".into());
 
     for (name, model) in [
         ("wellness", "model:\n  provider: lmstudio\n"),

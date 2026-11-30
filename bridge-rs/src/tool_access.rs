@@ -501,6 +501,11 @@ pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
                 "access: « pour tous » not applied (again at the next look)"),
         }
     }
+    // Link Agent Wallet is opt-in per agent (not « pour tous »), yet still strips faces_others / outside-restricted
+    // agents on every sync so revoked payment access disappears from disk and from the agent's profile immediately (F2).
+    if crate::link_wallet::sync(config, run).await {
+        done.push(crate::link_wallet::SERVICE.to_string());
+    }
     // Keep `limited` entries even if a tool's agent list became empty (e.g. a phone tool cut to `[]`) or a store
     // was temporarily absent, so a limited tool never silently widens to « pour tous ».
     if let Err(err) = change(config, |s| {

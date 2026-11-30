@@ -778,6 +778,14 @@ fn agents_of(config: &Config, given: &[String], svc: &Service, ours: &[String]) 
         if out.iter().any(|a| a.name == agent.name) {
             continue;
         }
+        if crate::family_agent::is_family(config, &agent.name) {
+            return Err(HttpError::new(400, "the family's agent has only the socle"));
+        }
+        if crate::project_agent::is_project(config, &agent.name)
+            || crate::tool_access::faces_others(config, &agent.name)
+        {
+            return Err(HttpError::new(400, "never an agent other people talk to"));
+        }
         if crate::agent_shared_memory::private_tool_outside_blocked(config, &agent).is_some() {
             return Err(crate::agent_shared_memory::outside_refusal_http(config, &agent.name));
         }
@@ -917,13 +925,25 @@ pub async fn finish(
     let store = store_of(config);
     let mut stored = store.read().map_err(|e| err(fail(500, "store_failed", e.to_string())))?;
     let previous = stored.connections.get(&flow.service).map(|c| c.agents.clone()).unwrap_or_default();
+    let active_agents: Vec<String> = flow
+        .agents
+        .into_iter()
+        .filter(|name| {
+            config.agent(Some(name)).is_some_and(|agent| {
+                !crate::family_agent::is_family(config, &agent.name)
+                    && !crate::project_agent::is_project(config, &agent.name)
+                    && !crate::tool_access::faces_others(config, &agent.name)
+                    && crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_none()
+            })
+        })
+        .collect();
     let conn = Connection {
         service: flow.service.clone(),
         client: flow.client.clone(),
         server: flow.server.clone(),
         tokens,
         account,
-        agents: flow.agents.clone(),
+        agents: active_agents,
         connected_at: py::time_time(),
         refreshed_at: None,
         state: "connected".into(),

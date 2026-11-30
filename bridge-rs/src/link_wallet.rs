@@ -192,6 +192,51 @@ fn texts() -> Value {
     })
 }
 
+/// Whether `agent` is barred from using Link Agent Wallet: family, project, shared/household-facing, or restricted
+/// by an outside/unknown model (F2).
+fn blocked_agent(config: &Config, agent: &AgentConfig) -> bool {
+    crate::family_agent::is_family(config, &agent.name)
+        || crate::project_agent::is_project(config, &agent.name)
+        || crate::tool_access::faces_others(config, &agent.name)
+        || crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some()
+}
+
+fn checked_agents(config: &Config, agents: &[String]) -> Result<Vec<String>, ConnectError> {
+    let mut out = Vec::new();
+    for name in agents {
+        let Some(agent) = config.agent(Some(name)) else {
+            return Err(ConnectError { status: 404, code: "unknown_agent", message: format!("no agent {name}") });
+        };
+        if crate::family_agent::is_family(config, &agent.name) {
+            return Err(ConnectError {
+                status: 400,
+                code: "agent",
+                message: "the family's agent has only the socle".into(),
+            });
+        }
+        if crate::project_agent::is_project(config, &agent.name)
+            || crate::tool_access::faces_others(config, &agent.name)
+        {
+            return Err(ConnectError {
+                status: 400,
+                code: "agent",
+                message: "never an agent other people talk to".into(),
+            });
+        }
+        if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
+            return Err(ConnectError {
+                status: 409,
+                code: "outside_model",
+                message: crate::agent_shared_memory::outside_refusal_message(config, &agent.name),
+            });
+        }
+        if !out.contains(&agent.name) {
+            out.push(agent.name.clone());
+        }
+    }
+    Ok(out)
+}
+
 /// Its row in `GET /v1/connections`, None when Link is off here.
 pub fn listing_row(config: &Config) -> Option<Value> {
     if !available(config) {
@@ -199,6 +244,15 @@ pub fn listing_row(config: &Config) -> Option<Value> {
     }
     let conn = connection(config);
     let conn = conn.as_ref();
+    let agents: Vec<String> = conn
+        .map(|c| {
+            c.agents
+                .iter()
+                .filter(|a| config.agent(Some(a)).is_some_and(|ag| !blocked_agent(config, ag)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
     Some(json!({
         "service": SERVICE,
         "label": "Link",
@@ -209,7 +263,7 @@ pub fn listing_row(config: &Config) -> Option<Value> {
         "connected": conn.is_some_and(|c| c.state == "connected"),
         "state": conn.map(|c| c.state.as_str()).unwrap_or("not_connected"),
         "account": conn.and_then(|c| c.account.clone()),
-        "agents": conn.map(|c| c.agents.clone()).unwrap_or_default(),
+        "agents": agents,
         "connected_at": conn.map(|c| c.connected_at),
     }))
 }
@@ -256,24 +310,13 @@ pub fn start(config: &Config, agents: &[String]) -> Result<Value, ConnectError> 
     if !available(config) {
         return Err(unavailable());
     }
-    for name in agents {
-        let Some(agent) = config.agent(Some(name)) else {
-            return Err(ConnectError { status: 404, code: "unknown_agent", message: format!("no agent {name}") });
-        };
-        if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
-            return Err(ConnectError {
-                status: 409,
-                code: "outside_model",
-                message: crate::agent_shared_memory::outside_refusal_message(config, &agent.name),
-            });
-        }
-    }
+    let agents = checked_agents(config, agents)?;
     let state = py::uuid4_hex();
     let verifier = Zeroizing::new(format!("{}{}", py::uuid4_hex(), py::uuid4_hex()));
     let url = authorize_url(&config.link, &state, &crate::connections::pkce_challenge(&verifier));
     let mut table = flows();
     table.retain(|_, f| f.started.elapsed().as_secs() < FLOW_SECONDS);
-    table.insert(state.clone(), Flow { verifier, agents: agents.to_vec(), started: Instant::now() });
+    table.insert(state.clone(), Flow { verifier, agents, started: Instant::now() });
     Ok(json!({"authorize_url": url, "state": state, "redirect_uri": config.link.redirect_uri,
               "expires_in": FLOW_SECONDS}))
 }
@@ -353,6 +396,11 @@ pub async fn finish(
     let _guard = LOCK.lock().await;
     let store = store(config);
     let mut stored = store.read().map_err(|e| ConnectError { status: 500, code: "store", message: e.to_string() })?;
+    let active_agents: Vec<String> = flow
+        .agents
+        .into_iter()
+        .filter(|name| config.agent(Some(name)).is_some_and(|ag| !blocked_agent(config, ag)))
+        .collect();
     let conn = Connection {
         service: SERVICE.into(),
         client: Client {
@@ -364,7 +412,7 @@ pub async fn finish(
         server: settings.server(),
         tokens,
         account: None,
-        agents: flow.agents.clone(),
+        agents: active_agents,
         connected_at: py::time_time(),
         refreshed_at: None,
         state: "connected".into(),
@@ -382,17 +430,7 @@ pub async fn set_agents(config: &Config, agents: &[String], run: &Run) -> Result
     if !available(config) {
         return Err(unavailable());
     }
-    for name in agents {
-        if let Some(agent) = config.agent(Some(name)) {
-            if crate::agent_shared_memory::private_tool_outside_blocked(config, agent).is_some() {
-                return Err(ConnectError {
-                    status: 409,
-                    code: "outside_model",
-                    message: crate::agent_shared_memory::outside_refusal_message(config, &agent.name),
-                });
-            }
-        }
-    }
+    let agents = checked_agents(config, agents)?;
     let before = {
         let _guard = LOCK.lock().await;
         let store = store(config);
@@ -401,14 +439,49 @@ pub async fn set_agents(config: &Config, agents: &[String], run: &Run) -> Result
         let Some(conn) = stored.connections.get_mut(SERVICE) else {
             return Err(ConnectError { status: 404, code: "not_connected", message: "not connected".into() });
         };
-        let before = std::mem::replace(&mut conn.agents, agents.to_vec());
+        let before = std::mem::replace(&mut conn.agents, agents.clone());
         store.write(&stored).map_err(|e| ConnectError { status: 500, code: "store", message: e.to_string() })?;
         before
     };
     let mut touched = before;
-    touched.extend(agents.iter().cloned());
+    touched.extend(agents);
     wire_all(config, &touched, run).await;
     Ok(listing_row(config).unwrap_or(Value::Null))
+}
+
+/// Strips any family/project/shared/outside-restricted agent from Link's persisted list and unregisters its MCP
+/// entry (called from `tool_access::sync`, F2). Returns whether any agent was removed.
+pub async fn sync(config: &Config, run: &Run) -> bool {
+    if !available(config) {
+        return false;
+    }
+    let removed = {
+        let _guard = LOCK.lock().await;
+        let store = store(config);
+        let Ok(mut stored) = store.read() else { return false };
+        let Some(conn) = stored.connections.get_mut(SERVICE) else { return false };
+        let mut kept = Vec::with_capacity(conn.agents.len());
+        let mut removed = Vec::new();
+        for name in &conn.agents {
+            let ok = config.agent(Some(name)).is_some_and(|ag| !blocked_agent(config, ag));
+            if ok {
+                kept.push(name.clone());
+            } else {
+                removed.push(name.clone());
+            }
+        }
+        if removed.is_empty() {
+            return false;
+        }
+        conn.agents = kept;
+        if let Err(e) = store.write(&stored) {
+            tracing::warn!(error = %e, "Link: blocked agents not stripped from store");
+            return false;
+        }
+        removed
+    };
+    wire_all(config, &removed, run).await;
+    true
 }
 
 /// Disconnected: the agents' entries removed, the authorization revoked at Link, the tokens deleted.
@@ -482,10 +555,17 @@ async fn access_token(config: &Config) -> Option<Zeroizing<String>> {
 
 // -- the agents' entry ------------------------------------------------------------------------------------------------
 
-/// Whether `agent` gets the Link tools: Link on here, connected, and this agent chosen.
-pub fn offered(config: &Config, agent: &AgentConfig) -> bool {
+/// Whether `agent` is listed in Link's connection (used by `agent_shared_memory` to detect tool changes on model
+/// switch or share transitions).
+pub fn chosen(config: &Config, agent: &str) -> bool {
     available(config)
-        && connection(config).is_some_and(|c| c.state == "connected" && c.agents.iter().any(|a| a == &agent.name))
+        && connection(config).is_some_and(|c| c.state == "connected" && c.agents.iter().any(|a| a == agent))
+}
+
+/// Whether `agent` gets the Link tools: Link on here, connected, this agent chosen, not facing others, and not
+/// restricted by an outside/unknown model (F2).
+pub fn offered(config: &Config, agent: &AgentConfig) -> bool {
+    chosen(config, &agent.name) && !blocked_agent(config, agent)
 }
 
 pub fn tools() -> Vec<Value> {
@@ -826,7 +906,14 @@ pub async fn call(
 ) -> anyhow::Result<Dict> {
     match name {
         PAY => pay(state, agent, arguments, asker).await,
-        CONFIRM => crate::card_pay::confirm_held(state, agent, arguments).await,
+        CONFIRM => {
+            if !offered(&state.config(), agent) {
+                return Ok(refusal(
+                    "Link isn't connected for you: the person connects it in the app (your tools, « Link »).",
+                ));
+            }
+            crate::card_pay::confirm_held(state, agent, arguments).await
+        }
         CANCEL => Ok(crate::card_pay::cancel_held(state, agent, arguments).await),
         other => Ok(refusal(&format!("unknown tool: {other}"))),
     }

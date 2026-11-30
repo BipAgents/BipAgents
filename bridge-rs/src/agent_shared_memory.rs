@@ -498,16 +498,19 @@ pub struct Guard {
     /// it is chosen in Outlook, which it loses or gets back with the model (outlook.rs `kept_on_the_place`): its
     /// tools are given again
     pub outlook: bool,
+    /// it is chosen in Link Agent Wallet, which it loses when restricted (link_wallet.rs `offered`): its tools are
+    /// registered again (F2)
+    pub link: bool,
 }
 
 impl Guard {
     pub fn any(&self) -> bool {
-        self.changed.any() || self.health || self.links.is_some() || self.outlook
+        self.changed.any() || self.health || self.links.is_some() || self.outlook || self.link
     }
 
-    /// Its tools change (its Carnet, Health or Outlook): given again.
+    /// Its tools change (its Carnet, Health, Outlook, or Link): given again.
     pub fn tools(&self) -> bool {
-        self.changed.notebook || self.health || self.outlook
+        self.changed.notebook || self.health || self.outlook || self.link
     }
 }
 
@@ -645,6 +648,7 @@ fn enforce_ineligible_place(
         })?;
         out.changed.shared = shared_was_on || was_private_on;
         out.outlook = crate::outlook::chosen(config, name);
+        out.link = crate::link_wallet::chosen(config, name);
         tracing::info!(
             target: "bipbridge::agents",
             agent = %name,
@@ -836,6 +840,7 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
                 })?;
                 out.changed.shared = shared_on;
                 out.outlook = crate::outlook::chosen(config, name);
+                out.link = crate::link_wallet::chosen(config, name);
                 tracing::info!(target: "bipbridge::agents", agent = %name, provider = %provider,
                     "outside model: shared memory, Carnet, Health, Outlook and links off by default");
             }
@@ -868,6 +873,7 @@ fn guard_place(config: &Config, agent: &AgentConfig, place: crate::outside_model
                     s.private_tools.remove(name); // a next outside model starts with « Outils privés » OFF
                 })?;
                 out.outlook = crate::outlook::chosen(config, name); // back, as the person had it
+                out.link = crate::link_wallet::chosen(config, name);
                 tracing::info!(target: "bipbridge::agents", agent = %name, "no longer on an outside model");
             }
             (None, None) => {}
@@ -994,6 +1000,7 @@ pub fn apply_private_tools(config: &Config, agent: &AgentConfig, on: bool, now: 
             return Err(err);
         }
         out.outlook = crate::outlook::chosen(config, name);
+        out.link = crate::link_wallet::chosen(config, name);
         tracing::info!(target: "bipbridge::agents", agent = %name, provider = %provider, "outside model: « Outils privés » turned ON");
     } else {
         let before = stored.outside.get(name).cloned();
@@ -1047,6 +1054,7 @@ pub fn apply_private_tools(config: &Config, agent: &AgentConfig, on: bool, now: 
         })?;
         out.changed.shared = shared_on;
         out.outlook = crate::outlook::chosen(config, name);
+        out.link = crate::link_wallet::chosen(config, name);
         tracing::info!(target: "bipbridge::agents", agent = %name, provider = %provider, "outside model: « Outils privés » turned OFF");
     }
     Ok(out)
