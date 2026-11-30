@@ -491,6 +491,18 @@ async fn onedrive_folder_by_folder() {
     let listing = listing(&config).unwrap().to_string();
     assert!(!listing.contains("at-1") && !listing.contains("rt-1"));
     assert!(!read.contains("at-1") && !saved.contains("at-1"));
+    // its model changed to an outside one by SSH a moment ago (no route, no guard pass yet): isolated at once, so no
+    // drive tool and no call goes through, whatever the folder still says (review of fix-perso-connecteurs-offre)
+    let space = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(space.path().join("profiles/vie")).unwrap();
+    std::fs::write(space.path().join("profiles/vie/config.yaml"), "model:\n  provider: openrouter\n  default: x\n").unwrap();
+    let mut moved = config.clone();
+    moved.agents.get_mut("vie").unwrap().space = Some(space.path().to_string_lossy().into_owned());
+    assert!(crate::agent_shared_memory::isolated_now(&moved, &moved.agents["vie"]), "not isolated on an outside model");
+    assert!(!offered(&moved, "vie"), "the drive tools offered to an isolated agent");
+    let shut = call(&moved, &moved.agents["vie"], "drive_read", &args(json!({"file": "onedrive:F1"}))).await;
+    assert_eq!(shut["isError"], true, "{}", text(&shut));
+    assert!(text(&shut).contains("outside model") || text(&shut).contains("isolated"), "{}", text(&shut));
     // disconnected: forgotten, no tools
     let gone = disconnect(&config, "onedrive").await.unwrap();
     assert_eq!(gone["revoked"], false, "Microsoft has no revocation for a delegated grant");
