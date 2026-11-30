@@ -451,7 +451,7 @@ class ScriptedModel:
             opening += self.say(run, "Je prends le temps de bien tout vérifier, point par point. ", gap=0.25)
             self.tool(run, "web_search", {"query": "vérifier point par point"}, lambda: "Rien de neuf.", calls, results)
             lines.append(" ".join(["Je prends le temps de bien tout vérifier, point par point."] * 11))
-        change = re.search(r"<!--bip:page-change (\S+)", run.words)
+        change = re.search(r"<!--bip:page-change (\S+)", getattr(run, "raw", run.words))
         if change:
             # the hidden note of a page's « Modifier » reached the agent (J73): it says so, naming the page
             lines.append(f"Page {change.group(1)} : je fais la modification demandée.")
