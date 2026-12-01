@@ -503,7 +503,7 @@ fn own_tools(config: &Config, agent: &AgentConfig, offer: bool) -> Vec<Value> {
         tools.extend(crate::heavy_work::tools());
     }
     // a site refusing servers, opened through the person's own phone after a card (phone_exit)
-    if crate::phone_exit::agent::offered(config, &agent.name) {
+    if crate::phone_exit::agent::listed(config, &agent.name) {
         tools.push(crate::phone_exit::agent::tool());
     }
     // a plan it proposes on its own (plans.rs): « Initiative » not off, its own person's agent, its routines on; with

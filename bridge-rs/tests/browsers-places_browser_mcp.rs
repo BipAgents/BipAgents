@@ -2426,11 +2426,14 @@ fn the_looks_verdict() {
     assert_eq!(probe_verdict(&widget_page("turnstile", 0, 300, false)), Some(Verdict::Blocking("Cloudflare Turnstile")));
     assert_eq!(probe_verdict(&widget_page("turnstile", 0, 5000, false)), Some(Verdict::Present("Cloudflare Turnstile")));
     assert_eq!(probe_verdict("<title>Just a moment...</title>"), None);
-    // 01/12, vinted.fr from a place: « Access Denied », no card. The block pages that say it, as the look sees them
-    // (the first 400 characters of a short page's text)
+    // 01/12, vinted.fr from a place: « Access Denied », no card. The refusal pages that say it, as the look sees them
+    // (the first 400 characters of a short page's text; Akamai's « Reference #18.… » looked for in all of it): bans of
+    // the server's address, nothing a person can pass in the agent's browser (Alex 01/12, review point A)
     let look = |title: &str, text: &str| {
         let body: String = text.chars().take(400).collect();
-        json!({"title": title, "marks": [], "widgets": [], "inputs": 0, "length": text.chars().count(), "body": body})
+        let reference = regex::Regex::new(r"Reference #\d+\.[0-9a-f]+").unwrap().is_match(text);
+        let marks: Vec<&str> = if reference { vec!["akamai-reference"] } else { vec![] };
+        json!({"title": title, "marks": marks, "widgets": [], "inputs": 0, "length": text.chars().count(), "body": body})
             .to_string()
     };
     // Cloudflare's own (error 1005: the server's network banned; 1020: a firewall rule), by its title, else its words
@@ -2439,18 +2442,24 @@ fn the_looks_verdict() {
 owner of this website (www.vinted.fr) has banned the autonomous system number (ASN) your IP address is in (16276) from \
 accessing this website.\nWas this page helpful? Yes No\nCloudflare Ray ID: 8e6f0a1b2c3d4e5f • Your IP: Click to reveal";
     let title = "Access denied | www.vinted.fr used Cloudflare to restrict access";
-    assert_eq!(probe_verdict(&look(title, cloudflare)), Some(Verdict::Blocking("Cloudflare challenge")));
-    assert_eq!(probe_verdict(&look("", cloudflare)), Some(Verdict::Blocking("Cloudflare challenge")));
+    assert_eq!(probe_verdict(&look(title, cloudflare)), Some(Verdict::Banned("Cloudflare challenge")));
+    assert_eq!(probe_verdict(&look("", cloudflare)), Some(Verdict::Banned("Cloudflare challenge")));
     // Akamai's, its reference link past the first 400 characters (a long address) or missing (an older page)
     let long = format!(
         "Access Denied\nYou don't have permission to access \"https://www.vinted.fr/catalog?search_text={}\" on this \
 server.\nReference #18.6b2d1402.1796113600.3c1f9a2\nhttps://errors.edgesuite.net/18.6b2d1402.1796113600.3c1f9a2",
         "veste%20jean%20".repeat(30)
     );
-    assert_eq!(probe_verdict(&look("Access Denied", &long)), Some(Verdict::Blocking("Akamai « Access Denied »")));
+    assert_eq!(probe_verdict(&look("Access Denied", &long)), Some(Verdict::Banned("Akamai « Access Denied »")));
     let older = "Access Denied\nYou don't have permission to access \"http://www.vinted.fr/\" on this server.\n\
 Reference #18.6b2d1402.1796113600.3c1f9a2";
-    assert_eq!(probe_verdict(&look("Access Denied", older)), Some(Verdict::Blocking("Akamai « Access Denied »")));
+    assert_eq!(probe_verdict(&look("Access Denied", older)), Some(Verdict::Banned("Akamai « Access Denied »")));
+    // Imperva's
+    let imperva = "Request unsuccessful. Incapsula incident ID: 1234000560012345678-901234567890123456";
+    assert_eq!(probe_verdict(&look("", imperva)), Some(Verdict::Banned("Imperva")));
+    // the site's own « Access Denied » page (review, minor 1): no Akamai reference, not a refusal of servers
+    let own = "Access Denied\nYou don't have permission to access this order. Sign in with the account that placed it.";
+    assert_eq!(probe_verdict(&look("Access Denied", own)), Some(Verdict::Clear));
     // pages that only say it
     let film = "Access Denied (2026) is a thriller about a hacker who loses access to everything.";
     assert_eq!(probe_verdict(&look("Access Denied (film) - Wikipedia", film)), Some(Verdict::Clear));
@@ -2519,6 +2528,62 @@ async fn the_phones_card_once_never_before_the_check_stays_a_refusal_ends_the_of
     assert_eq!(lines.iter().filter(|l| l.starts_with("STATE")).count(), 1, "asked once, refused: {lines:?}");
     let last = said(&out).last().unwrap().clone();
     assert_eq!(last, browser_mcp::check_stop_text("decathlon.fr", "Cloudflare challenge"), "no phone offered any more");
+    proxy.stop_child().await;
+}
+
+/// What the guard's look answers on Cloudflare's own block page (error 1005: the server's network banned by the site).
+fn cloudflare_ban() -> String {
+    let body = "Error 1005\nRay ID: 8e6f0a1b2c3d4e5f\nAccess denied\nWhat happened?\nThe owner of this website \
+(www.vinted.fr) has banned the autonomous system number (ASN) your IP address is in (16276) from accessing this website.";
+    json!({"title": "Access denied | www.vinted.fr used Cloudflare to restrict access", "marks": [], "widgets": [],
+           "inputs": 0, "length": 690, "body": body, "form": false})
+    .to_string()
+}
+
+/// Alex 01/12 (review point A): a ban of the server's address (Cloudflare 1005/1020, Akamai, Imperva) has nothing a
+/// person can pass in the agent's browser, which drives from the same address: never « Prendre la main », its Boîte
+/// line and push, nor its wait. Without the phone exit the agent is told at once that the site refuses servers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ban_without_the_phone_exit_is_said_at_once_never_handed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    std::fs::write(tmp.join("page.txt"), cloudflare_ban()).unwrap();
+    let out = Out::default();
+    let proxy = Proxy::new(checking(tmp, 5.0, 30.0), Box::new(out.clone()));
+    proxy.handle(init()).await;
+    let started = std::time::Instant::now();
+    proxy.handle(go(1, "https://www.vinted.fr/catalog?search_text=veste")).await;
+    assert!(started.elapsed() < Duration::from_secs(3), "no wait: {:?}", started.elapsed());
+    let last = said(&out).last().unwrap().clone();
+    assert!(last.contains("vinted.fr") && last.contains("refuses servers"), "{last}");
+    assert!(!last.contains("Prendre la main") && !last.starts_with(browser_mcp::CHECK_STOP_START), "{last}");
+    assert!(!tmp.join(browser_mcp::CHECK_FILE).exists(), "no Boîte line, no push");
+    proxy.stop_child().await;
+}
+
+/// The same ban where the phone exit is offered: its card asked at once, still no hand nor wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ban_with_the_phone_exit_asks_its_card_and_waits_for_no_hand() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().to_path_buf();
+    let (_short, sock, asked) = fake_hub(|line| match line.split_whitespace().next() {
+        Some("ASK") => "CARD",
+        _ => "NONE",
+    });
+    let mut settings = checking(&tmp, 5.0, 30.0);
+    settings.insert("exit_sock".into(), json!(sock.to_string_lossy()));
+    std::fs::write(tmp.join("page.txt"), cloudflare_ban()).unwrap();
+    let out = Out::default();
+    let proxy = Proxy::new(settings, Box::new(out.clone()));
+    proxy.handle(init()).await;
+    let started = std::time::Instant::now();
+    proxy.handle(go(1, "https://www.vinted.fr/catalog")).await;
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    let last = said(&out).last().unwrap().clone();
+    assert!(last.contains("got a card") && !last.contains("Prendre la main"), "{last}");
+    assert!(!tmp.join(browser_mcp::CHECK_FILE).exists());
+    let asks: Vec<String> = asked.lock().unwrap().iter().filter(|l| l.starts_with("ASK")).cloned().collect();
+    assert_eq!(asks, vec!["ASK vie www.vinted.fr Cloudflare challenge".to_string()]);
     proxy.stop_child().await;
 }
 

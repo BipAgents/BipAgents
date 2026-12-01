@@ -188,6 +188,12 @@ pub fn offered(config: &Config, agent: &str) -> bool {
     config.phone_exit.enabled && store::owned(config, agent)
 }
 
+/// In the agent's tool list: offered, and the person's « Autoriser » on (review 01/12, minor 3: about 300 tokens a call
+/// for a tool that only answers « switched off »). A call from a list taken before is still answered (`offered`).
+pub fn listed(config: &Config, agent: &str) -> bool {
+    offered(config, agent) && store::load(config).settings.allowed
+}
+
 pub fn tool() -> Value {
     json!({
         "name": TOOL_NAME,
@@ -356,6 +362,46 @@ pub const CLOUDFLARE_BLOCK_TITLE: &str = "used Cloudflare to restrict access";
 /// its link to errors.edgesuite.net missing on older pages.
 pub const AKAMAI_DENIED_WORDS: &str = "You don't have permission to access";
 
+/// A page that bans the server's address, with nothing a person could pass (Cloudflare's block page 1005/1020,
+/// Akamai's « Access Denied », Imperva's « Request unsuccessful »): its kind, as `challenge_kind` names it (None: not
+/// one). Never handed to the person: their hand drives the agent's browser from the same address (Alex, 01/12).
+pub fn ban_kind(text: &str) -> Option<&'static str> {
+    let has = |s: &str| text.contains(s);
+    if has(CLOUDFLARE_BLOCK_TITLE) {
+        return Some("Cloudflare challenge");
+    }
+    if has("Access Denied") && (has("errors.edgesuite.net") || (has(AKAMAI_DENIED_WORDS) && has("Reference"))) {
+        return Some("Akamai « Access Denied »");
+    }
+    if has("Incapsula incident") || (has("Request unsuccessful") && has("Incapsula")) {
+        return Some("Imperva");
+    }
+    None
+}
+
+/// The line the agent reads when its page bans the server's address (`ban_kind`): the phone exit's `ASK` answer where
+/// it is offered (`answer`; None: not offered here), never « Prendre la main » nor a wait (Alex, 01/12).
+pub fn ban_text(site: &str, answer: Option<&str>) -> String {
+    let start = format!(
+        "{site} refuses servers: its « Access denied » page bans the address you browse from, and nobody can get past \
+         it from here (not even your person in your browser). Don't retry and don't go round it (no other browser, \
+         headless script, proxy or identity)."
+    );
+    let rest = match answer.and_then(|a| a.split_whitespace().next()) {
+        Some("CARD") => {
+            "Your person just got a card asking whether you may open this site through their phone. Tell them in \
+             one short sentence and wait for their answer."
+        }
+        Some("WAITING") => "Your person already has a card about it: wait for their answer.",
+        Some("LIVE") => {
+            "It already goes through your person's phone and still refuses: tell them in one short sentence and do \
+             without this site."
+        }
+        _ => "Tell your person in one short sentence that this site refuses servers, and do without it.",
+    };
+    format!("{start} {rest}")
+}
+
 /// A page that is a challenge or block page for servers: its kind (None: an ordinary page). Markers of the pages
 /// themselves, not of the scripts ordinary pages load (DataDome's tag is on leboncoin's every page). Since
 /// antibot-guard (22/11) the widgets a person must answer too, wherever the page is (Turnstile, hCaptcha, a reCAPTCHA
@@ -438,6 +484,32 @@ mod tests {
         assert!(no.contains("don't open vinted.fr again") && no.contains("without their phone"), "{no}");
         // another kind of card: not these words
         assert_eq!(resume_words(&config, "vie", "bip-site-x", true), None);
+    }
+
+    /// Alex, 01/12 (review point A): the bans of the server's address, never the checks a person can pass.
+    #[test]
+    fn bans_of_servers_not_checks_a_person_can_pass() {
+        let cloudflare = "<title>Access denied | www.vinted.fr used Cloudflare to restrict access</title>";
+        assert_eq!(ban_kind(cloudflare), Some("Cloudflare challenge"));
+        let akamai = "Access Denied\nYou don't have permission to access \"http://www.vinted.fr/\" on this server.\n\
+Reference #18.6b2d1402.1796113600.3c1f9a2";
+        assert_eq!(ban_kind(akamai), Some("Akamai « Access Denied »"));
+        assert_eq!(ban_kind("Request unsuccessful. Incapsula incident ID: 1234-5678"), Some("Imperva"));
+        let checks = [
+            "<title>Just a moment...</title>",
+            "<iframe src=\"https://geo.captcha-delivery.com/captcha/?x\">",
+            "<div id=\"px-captcha\">",
+            "<div class=\"cf-turnstile\" data-sitekey=\"0x4AAA\"></div>",
+        ];
+        for check in checks {
+            assert_eq!(ban_kind(check), None, "{check}");
+            assert!(challenge_kind(check).is_some(), "{check}");
+        }
+        // never « Prendre la main »; the phone's card when it was asked
+        let alone = ban_text("vinted.fr", None);
+        assert!(alone.contains("vinted.fr refuses servers") && !alone.contains("Prendre la main"), "{alone}");
+        assert!(ban_text("vinted.fr", Some("CARD")).contains("just got a card"));
+        assert!(ban_text("vinted.fr", Some("NO never")).contains("do without it"));
     }
 
     #[test]

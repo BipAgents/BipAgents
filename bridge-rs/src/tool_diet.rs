@@ -693,6 +693,12 @@ pub fn current(config: &Config, agent: &AgentConfig) -> Option<Diet> {
             out.defer.push(entry);
         }
     }
+    // the phone exit's tool wherever it is offered, its « Autoriser » off for now or not (phone_exit/agent.rs `listed`):
+    // in view again as soon as the person allows it, without waiting for the next registration
+    let phone_exit = format!("!{BRIDGE_PREFIX}{}", crate::phone_exit::agent::TOOL_NAME);
+    if crate::phone_exit::agent::offered(config, &agent.name) && !out.defer.contains(&phone_exit) {
+        out.defer.push(phone_exit);
+    }
     // the connectors the person approved are called like any tool (connectors.rs)
     for entry in crate::connectors::direct_entries(config, agent) {
         if !out.defer.contains(&entry) {

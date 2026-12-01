@@ -793,3 +793,19 @@ def test_yes_seen_by_the_browser_waiting_on_the_block_page_starts_no_other_turn(
     assert asyncio.run(hub_line(sock(bridge), f"STATE vie www.{SITE}")) == "LIVE"
     gate.set()
     none_for_a_while(fakes, "api_block")
+
+
+def test_the_tool_is_listed_only_while_the_person_allows_it(bridges):
+    """The review's minor 3 (01/12): « Autoriser » off in the app, the agent isn't shown ask_phone_exit (≈ 300 tokens a
+    call for nothing); on again, it is. A call from a list taken before is told it is off."""
+    bridge = exit_bridge(bridges)
+
+    def listed():
+        return "ask_phone_exit" in [t["name"] for t in rpc(bridge, "tools/list").json()["result"]["tools"]]
+
+    assert listed()
+    assert bridge.put("/v1/exit/settings", headers=AUTH, json={"allowed": False}).status_code == 200
+    assert not listed()
+    assert "switched off" in text_of(call(bridge, "ask_phone_exit", {"site": SITE}))
+    assert bridge.put("/v1/exit/settings", headers=AUTH, json={"allowed": True}).status_code == 200
+    assert listed()
