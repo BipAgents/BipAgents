@@ -422,7 +422,9 @@ call (cursor `<segment>.<row>.99`).
 **Live.** While the turn runs, each change reaches the apps in its run's stream as the bridge's `steps.updated`
 (`{"event": "steps.updated", "run_id", "steps": {…as above}}`), made from Hermes' `todo.updated` (Hermes patch 0026;
 Hermes' own event is not passed on). The apps draw it as the live turn's card (at the bottom of the turn, above the
-reply being written); once the run ends the page has the stored item in its place. The open screens of that thread
+reply being written; with a `turn.status` bridge, folded under the working line, a tap unfolds it). Once the run ends,
+both apps draw nothing of the steps under the reply (1.2: the iPhone with « Détail du travail » gone, Android since
+1/12, Alex): the stored item stays in the page for the tasks' screens and older apps. The open screens of that thread
 also get a `thread` hint with `reason: "steps"`, the `steps` and the `run_id`, **without a new version** (nothing to
 fetch: apps from before 6/11 skip a hint whose version they hold). Without patch 0026 there is no live list: the item
 appears with the turn's rows when the run ends (state.db has the calls).
