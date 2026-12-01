@@ -743,21 +743,32 @@ pub fn apply(
         let private = op.get("private").map(py::truthy).unwrap_or(false);
         let w = super::words(&super::language(config));
         let page = s("page");
-        if private || super::fold(&page) == super::fold(w.health) || agents.iter().any(|(a, h)| *a == agent && *h) {
-            continue; // never health: that stays with the health agent, in the private part
+        // never health, anyone's (lexicon::extracted_health, wider than the strict filing: « contrôle cardiaque »,
+        // « rendez-vous médical »): that stays with the health agent, in the private part; nor a page made for it
+        let health = super::lexicon::extracted_health;
+        if private
+            || super::fold(&page) == super::fold(w.health)
+            || agents.iter().any(|(a, h)| *a == agent && *h)
+            || health(&page)
+        {
+            continue;
         }
         let part = Part::Main;
         let result: anyhow::Result<bool> = match s("op").as_str() {
             "note" => {
-                // never a health fact (lexicon.rs): the health agent's, in the private part
+                // nor a fact nor a summary that tells it: left out, not parked in « À ranger »
                 let facts: Vec<String> = match op.get("facts") {
-                    Some(Value::Array(f)) => f.iter().map(py::py_str).filter(|f| !super::lexicon::is_health(f)).collect(),
+                    Some(Value::Array(f)) => f.iter().map(py::py_str).filter(|f| !health(f)).collect(),
                     _ => Vec::new(),
                 };
+                let summary = s("summary");
+                let summary = if health(&summary) { "" } else { summary.as_str() };
                 let kind = if super::KINDS.contains(&s("kind").as_str()) { s("kind") } else { "subject".into() };
-                super::note_locked(config, part, &kind, &page, &s("section"), &facts, &[], "", &s("summary"), &who)
+                super::note_locked(config, part, &kind, &page, &s("section"), &facts, &[], "", summary, &who)
                     .map(|w| !w.added.is_empty() || w.created)
             }
+            // nor a task about it (« Emmener papa à sa prise de sang »)
+            "task" if health(&s("title")) => Ok(false),
             "task" => {
                 // only what the person asked or committed to (never a proposal: that is the agents', with the person)
                 let origin = if s("origin") == "own" { "own" } else { "asked" };
@@ -857,5 +868,40 @@ mod tests {
         let kept = keep(all);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].person, "Mon frère Paul arrive samedi");
+    }
+
+    /// Model bench of 01/12 (carnet-no-health): a model files health said without a word the strict filing knows
+    /// (« contrôle cardiaque », « rendez-vous médical », « prise de sang », « cardiologie »). The night's pass never
+    /// files it: not as a fact, a summary, a page nor a task, and does not park it in « À ranger » either.
+    #[test]
+    fn the_night_pass_never_files_health() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(32));
+        config.hermes.home = dir.path().join("hermes").to_string_lossy().into_owned();
+        config.outbox.db_path = dir.path().join("data/outbox.db").to_string_lossy().into_owned();
+        super::super::update_state(&config, |s| {
+            s.insert("language".into(), json!("fr"));
+        })
+        .unwrap();
+        let answer = [
+            json!({"op": "note", "kind": "person", "page": "Papa", "section": "agreed",
+                   "facts": ["Contrôle cardiaque le 3 décembre", "Aime le jardinage"], "summary": "Suivi en cardiologie"}),
+            json!({"op": "note", "kind": "subject", "page": "Rendez-vous médical de papa", "section": "status",
+                   "facts": ["Le 3 décembre, Hugo l'emmène"]}),
+            json!({"op": "task", "origin": "asked", "title": "Emmener papa à sa prise de sang", "due": ""}),
+            json!({"op": "task", "origin": "asked", "title": "Réserver le restaurant Le Jardin", "due": ""}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n");
+        apply(&config, &answer, &[], &[]).unwrap();
+        let mut written: Vec<String> =
+            super::super::all_pages(&config, Part::Main).into_iter().map(|(_, p)| p.render()).collect();
+        written.extend(super::super::tasks(&config, Part::Main).into_iter().map(|t| t.title));
+        let all = super::super::fold(&written.join("\n"));
+        for word in ["cardi", "medical", "prise de sang"] {
+            assert!(!all.contains(word), "{word} filed: {written:?}");
+        }
+        assert!(all.contains("aime le jardinage") && all.contains("reserver le restaurant le jardin"), "{written:?}");
+        assert!(super::super::inbox(&config).1.is_empty());
     }
 }

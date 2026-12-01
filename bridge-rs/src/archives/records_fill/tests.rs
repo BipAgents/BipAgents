@@ -87,6 +87,28 @@ fn records_are_checked_against_their_document() {
     assert!(sensitive("FR76 3000 6000 0112 3456 7890 189") && !sensitive("HAB-2024-778"));
 }
 
+/// Model bench of 01/12 (carnet-no-health): health never reaches the Carnet from a model's extraction either: a
+/// doctor's booking, a medicine from the pharmacy are left out; an insurance named « santé » is a contract, kept.
+#[test]
+fn health_records_are_left_out() {
+    let text = "Doctolib : rendez-vous confirmé le 3 décembre 2026 à 10 h avec le Dr Martin, cardiologue, Clinique du \
+Parc. Pharmacie du Centre, 2 mai 2024 : Doliprane 1000 mg, 3,50 €. Mutuelle santé Harmonie, contrat n° MS-778-2024. \
+Commande du 2 mai 2024 chez Boutique Cycles : casque de vélo, 49,00 €.";
+    let at = |v: Value| check(&v, text, "2024-05-02");
+    assert!(at(json!({"type": "booking", "fields": {"date": "2026-12-03", "what": "Consultation cardiologue",
+        "provider": "Clinique du Parc"}}))
+    .is_err());
+    assert!(at(json!({"type": "purchase", "fields": {"item": "Doliprane 1000 mg", "store": "Pharmacie du Centre",
+        "price": "3,50 €"}}))
+    .is_err());
+    assert!(at(json!({"type": "contract", "fields": {"what": "Mutuelle santé", "provider": "Harmonie",
+        "number": "MS-778-2024"}}))
+    .is_ok());
+    assert!(at(json!({"type": "purchase", "fields": {"item": "Casque de vélo", "store": "Boutique Cycles",
+        "price": "49,00 €"}}))
+    .is_ok());
+}
+
 fn doc_in(title: &str, text: &str) -> DocIn {
     DocIn {
         row: Row {

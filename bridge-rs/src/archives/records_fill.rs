@@ -11,8 +11,9 @@
 //! 2. **The model** reads up to four documents a call (each cut to `DOC_CHARS`) with a strict JSON answer: the five
 //!    types and their fields, nothing else. The bridge checks every record: a known type, only its fields (an invented
 //!    field rejects the record), readable dates, and the values that must come from the document (a booking reference,
-//!    a contract number, a price, a name) really in its text; never a card number or an IBAN. What passes is written
-//!    through records.rs (`upsert`: merged on the type's key, so the same order seen twice is one record), its
+//!    a contract number, a price, a name) really in its text; never a card number or an IBAN, never a health detail
+//!    (notebook::lexicon::extracted_health: a doctor's booking, a medicine, the record left out). What passes is
+//!    written through records.rs (`upsert`: merged on the type's key, so the same order seen twice is one record), its
 //!    `source` the document's reference (`archive:<agent>/<archive>/<16 hex>`, which the apps open). Bookings that
 //!    make time away start a trip page (notebook/trip_auto.rs: strict rules, human names, past ones archived); a
 //!    purchase's class (goods, service, ticket…) decides whether it has the legal warranty (records.rs). The mails themselves are never copied into the Carnet.
@@ -682,6 +683,11 @@ pub fn check(value: &Value, text: &str, doc_date: &str) -> Result<(&'static Kind
                 return Err(format!("{key} looks like a card number or an IBAN"));
             }
             continue;
+        }
+        // never a health detail, anyone's (a doctor's booking, a medicine): the whole record left out
+        // (carnet-no-health, model bench of 01/12)
+        if !records::is_date_field(key) && crate::notebook::lexicon::extracted_health(&value) {
+            return Err(format!("{key} tells health"));
         }
         if VERBATIM.contains(&key.as_str()) {
             let a = alnum(&value);
