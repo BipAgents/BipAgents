@@ -531,7 +531,7 @@ async fn run_inner(
     let kept: usize = gathered.iter().map(|g| g.kept.len()).sum();
     record.insert("turns_seen".into(), json!(seen));
     record.insert("turns_kept".into(), json!(kept));
-    let (_, inbox_lines) = super::inbox(config);
+    let inbox_lines = to_sort(super::inbox(config).1);
     record.insert("inbox".into(), json!(inbox_lines.len()));
     let save_cursors = |gathered: &[Gathered]| -> anyhow::Result<()> {
         let _guard = super::lock();
@@ -699,6 +699,16 @@ async fn run_inner(
     record.insert("reason".into(), json!("filed"));
     save_cursors(&gathered)?;
     Ok(())
+}
+
+/// The lines of « À ranger » the pass sends its model (and takes out once sorted): never a health fact parked there by
+/// an agent with no health agent to hold it (notebook::file_apart, Alex 01/12: never lost, never read by the pass's
+/// model), it stays where it is.
+pub fn to_sort(lines: Vec<String>) -> Vec<String> {
+    lines
+        .into_iter()
+        .filter(|line| !super::lexicon::extracted_health(&super::split_attribution(line.trim_start_matches("- ")).0))
+        .collect()
 }
 
 /// A turn's or a line's tag for the model: « agent kerfy · Pro » (its group, or work for the work Bip).
@@ -903,5 +913,17 @@ mod tests {
         }
         assert!(all.contains("aime le jardinage") && all.contains("reserver le restaurant le jardin"), "{written:?}");
         assert!(super::super::inbox(&config).1.is_empty());
+    }
+
+    /// Alex, 01/12 (carnet-no-health): a health fact parked in « À ranger » (no health agent to hold it) is never lost:
+    /// the pass neither sends it to its model nor takes it out; the other lines go on being sorted.
+    #[test]
+    fn health_parked_in_the_inbox_stays_there() {
+        let lines = vec![
+            "- Papa : Contrôle cardiaque le 3 décembre — *Quotidien, 2026-12-01*".to_string(),
+            "- Aime le jardinage — *Quotidien, 2026-12-01*".to_string(),
+            "- Rendez-vous médical de papa : Le 3 décembre à 10 h — *Quotidien, 2026-12-01*".to_string(),
+        ];
+        assert_eq!(to_sort(lines), ["- Aime le jardinage — *Quotidien, 2026-12-01*"]);
     }
 }

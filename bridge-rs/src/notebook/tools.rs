@@ -16,7 +16,8 @@
 //!
 //! No approval asked: filing is the point, and every change can be undone from the page's history. An agent the
 //! person gave their health to also reads and writes the private health part (`private: true`); no other agent sees
-//! it, and a health fact written by anyone never lands in the shared part (lexicon::is_health). The answers never ask
+//! it, and a health fact written by anyone never lands in the shared part (lexicon::extracted_health since 01/12:
+//! filed apart, notebook::file_apart, never lost). The answers never ask
 //! the agent to say what it filed: the line under its answer shows it (reads.rs `lines`).
 
 use serde_json::{json, Value};
@@ -1047,6 +1048,43 @@ mod tests {
         let body = text.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---")).map_or(text.as_str(), |(_, b)| b);
         assert!(body.len() < text.len(), "{text}");
         assert!(!body.contains("36") && !text.contains("Pointure") && body.contains("Aime le jazz"), "{text}");
+    }
+
+    /// Alex, 01/12 (carnet-no-health): a health fact an agent notes for the person, said without a word the strict
+    /// filing knew (« contrôle cardiaque », « rendez-vous médical », « prise de sang »), goes to their private part,
+    /// never to the shared one, and is not lost: « À ranger » without a health agent (with the page it was meant for),
+    /// the private health part with one. A page named for it is not made in the shared part.
+    #[test]
+    fn a_health_fact_the_agent_notes_goes_to_the_private_part() {
+        let (_dir, config) = setup();
+        let t = turn("run_health_apart");
+        let w = |args: Value| run(&config, "quotidien", WRITE, args, &t);
+        let (said, _) =
+            w(json!({"page": "Papa", "kind": "person", "facts": ["Contrôle cardiaque le 3 décembre", "Aime le jardinage"]}));
+        assert!(said.contains("apart"), "{said}");
+        let (said, _) = w(json!({"page": "Rendez-vous médical de papa", "kind": "subject", "facts": ["Le 3 décembre à 10 h"]}));
+        assert!(said.contains("apart"), "{said}");
+        let inbox_path = super::super::words("fr").inbox_path();
+        let shared: Vec<String> = super::super::all_pages(&config, Part::Main)
+            .into_iter()
+            .filter(|(p, _)| *p != inbox_path)
+            .map(|(_, page)| page.render())
+            .collect();
+        let folded = super::super::fold(&shared.join("\n"));
+        assert!(!folded.contains("cardiaque") && !folded.contains("medical"), "{shared:?}");
+        assert!(folded.contains("aime le jardinage"), "{shared:?}");
+        let (_, parked) = super::super::inbox(&config);
+        let parked = parked.join("\n");
+        assert!(parked.contains("Papa : Contrôle cardiaque le 3 décembre"), "{parked}");
+        assert!(parked.contains("Rendez-vous médical de papa : Le 3 décembre à 10 h"), "{parked}");
+        // with a health agent: its private part, on the page it was meant for
+        crate::health::set_enabled(&config, "sante", true).unwrap();
+        let (said, _) = w(json!({"page": "Papa", "kind": "person", "facts": ["Prise de sang lundi"]}));
+        assert!(said.contains("apart"), "{said}");
+        let private: Vec<String> =
+            super::super::all_pages(&config, Part::Health).into_iter().map(|(_, page)| page.render()).collect();
+        assert!(private.iter().any(|p| p.contains("# Papa") && p.contains("Prise de sang lundi")), "{private:?}");
+        assert!(!page_text(&config, "Personnes/Papa.md").contains("Prise de sang"));
     }
 
     #[test]

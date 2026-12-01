@@ -30,6 +30,11 @@
 //!
 //! `turn`: one of her queued messages started its turn, her bridge follows it (its approvals in her Boîte, pushed).
 //!
+//!     POST /family/fa/health {agent, title, facts}   → {ok, filed}
+//!
+//! Health her turn asked the family's agent to note, never in the family Carnet: filed in her own private Carnet
+//! (`health`; family_agent.rs `file_health`).
+//!
 //! No Python counterpart.
 
 use std::sync::{LazyLock, OnceLock};
@@ -671,9 +676,82 @@ async fn told(State(state): State<AppState>, headers: HeaderMap, body: Bytes) ->
     Ok(web::ok(json!({"ok": true, "pushed": true})))
 }
 
+// -- health for a member's own Carnet ---------------------------------------------------------------------------
+
+/// Health a member's turn asked the family's agent to note, never in the family Carnet (Alex, 01/12): filed in her own
+/// private Carnet by her bridge (`POST /family/fa/health`, the household key). Whether it was filed.
+pub async fn health_to_member(state: &AppState, household: &str, agent: &str, title: &str, lines: &[String]) -> bool {
+    let Some(entry) = state.households.get(household) else { return false };
+    let url = format!("{}/family/fa/health", crate::family_relay::reach_url(&entry));
+    let key = entry.get("key_out").map(py::py_str).unwrap_or_default();
+    let body = json!({"agent": agent, "title": title, "facts": lines});
+    let sent = crate::door_tls::household_client(&state.http, &entry)
+        .post(url)
+        .timeout(Duration::from_secs(15))
+        .bearer_auth(key)
+        .json(&body)
+        .send()
+        .await;
+    match sent {
+        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) => {
+            let status = resp.status();
+            tracing::info!(household = %household, status = %status, "family agent: health not filed by her bridge");
+            false
+        }
+        Err(err) => {
+            tracing::info!(household = %household, error = %err, "family agent: her bridge out of reach for health");
+            false
+        }
+    }
+}
+
+/// Facts one call files at most, and their length.
+const HEALTH_FACTS_MAX: usize = 20;
+const HEALTH_FACT_CHARS: usize = 300;
+
+/// `POST /family/fa/health` {agent, title, facts}: what the family's agent (held by the calling household) was asked to
+/// note in this person's turn and that tells health, filed in her own private Carnet (notebook::note_apart: her
+/// private health part, else « À ranger »). Only from the household holding a family agent she is in (404 otherwise),
+/// only health (anything else is not planted in her Carnet).
+async fn health(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> ApiResult<Response> {
+    let household = shares::household_of(&state, &headers)?;
+    let body: Dict = match serde_json::from_slice::<Value>(&body) {
+        Ok(Value::Object(map)) => map,
+        _ => return Err(HttpError::new(422, "a JSON object")),
+    };
+    let agent = tk::str_or_empty(body.get("agent"));
+    let id = format!("{agent}{SEPARATOR}{household}");
+    let config = state.config();
+    let Some(entry) = shares::shared_with_me(&config)
+        .into_iter()
+        .find(|a| !agent.is_empty() && str_of(a, "id") == id && a.get("family").is_some_and(py::truthy))
+    else {
+        return Err(HttpError::new(404, "no such family agent"));
+    };
+    let facts: Vec<String> = body
+        .get("facts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(HEALTH_FACTS_MAX)
+        .map(|f| tk::squeeze(tk::str_or_empty(Some(f)).trim()).chars().take(HEALTH_FACT_CHARS).collect::<String>())
+        .filter(|f| !f.is_empty() && crate::notebook::lexicon::extracted_health(f))
+        .collect();
+    let title: String = tk::squeeze(tk::str_or_empty(body.get("title")).trim()).chars().take(80).collect();
+    let shown = Some(str_of(&entry, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| agent.clone());
+    let who = crate::notebook::Who { by: id.clone(), name: shown, agent: None, phone: None };
+    let filed = tokio::task::spawn_blocking(move || crate::notebook::note_apart(&config, &title, &facts, &who))
+        .await
+        .map_err(|err| HttpError::new(500, err.to_string()))?
+        .map_err(|err| HttpError::new(500, format!("{err:#}")))?;
+    tracing::info!(agent = %id, filed = filed, "family agent: health filed in this person's own Carnet");
+    Ok(web::ok(json!({"ok": true, "filed": filed})))
+}
+
 /// What a linked household's bridge may call (its key). Mounted at the root.
 pub fn household_router() -> Router<AppState> {
-    Router::new().route("/family/fa/said", post(told))
+    Router::new().route("/family/fa/said", post(told)).route("/family/fa/health", post(health))
 }
 
 // -- the conversations of before (one per member) -------------------------------------------------------------------
