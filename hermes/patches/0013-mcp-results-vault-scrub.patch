@@ -7,17 +7,17 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0013-mcp-results-vault-scrub
 ---
- tests/tools/test_mcp_vault_scrub.py | 88 +++++++++++++++++++++++++++++
- tools/mcp_tool_handlers.py          | 52 ++++++++++++++++-
- 2 files changed, 139 insertions(+), 1 deletion(-)
+ tests/tools/test_mcp_vault_scrub.py | 92 +++++++++++++++++++++++++++++
+ tools/mcp_tool_handlers.py          | 52 +++++++++++++++-
+ 2 files changed, 143 insertions(+), 1 deletion(-)
  create mode 100644 tests/tools/test_mcp_vault_scrub.py
 
 diff --git a/tests/tools/test_mcp_vault_scrub.py b/tests/tools/test_mcp_vault_scrub.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..fcb5aa9e22ca86099c25b67e54d36e7cfe4ef5ea
+index 0000000000000000000000000000000000000000..a95f260d4db4b5b02e419cbd91aeb5ea9863a2fb
 --- /dev/null
 +++ b/tests/tools/test_mcp_vault_scrub.py
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,92 @@
 +"""An MCP tool's result never carries a vault password to the model (BipAgents patch 0013)."""
 +import json
 +from types import SimpleNamespace
@@ -25,6 +25,10 @@ index 0000000000000000000000000000000000000000..fcb5aa9e22ca86099c25b67e54d36e7c
 +import pytest
 +
 +from tools import mcp_tool_handlers as handlers
++# Imported before any test patches tools.mcp_tool_scope._resolve_server_key: these bind it at import time,
++# so a first import under the patch would keep it for every later test of the process.
++import tools.mcp_tool_discovery  # noqa: E402,F401
++import tools.mcp_tool_registration  # noqa: E402,F401
 +
 +
 +@pytest.fixture()
@@ -88,7 +92,7 @@ index 0000000000000000000000000000000000000000..fcb5aa9e22ca86099c25b67e54d36e7c
 +    monkeypatch.setattr(handlers, "_acquire_call_server", lambda *a: (server, None))
 +    monkeypatch.setattr(handlers, "_tool_is_read_only", lambda *a: True)
 +    # read-only as last listed (v0.23.5 checks the hint again inside the call, after admission)
-+    monkeypatch.setattr("tools.mcp_tool_scope._resolve_server_key", lambda name: name)
++    monkeypatch.setattr("tools.mcp_tool_scope._resolve_server_key", lambda name, *a, **k: name)
 +    monkeypatch.setitem(handlers._core._tool_read_only_hints, "stealth", {"execute_script": True})
 +    monkeypatch.setattr(handlers, "_call_tool_racing_stdio_death", call_tool)
 +    monkeypatch.setattr(handlers, "_dispatch", dispatch)

@@ -16,20 +16,20 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0029-mcp-call-context-per-session
 ---
- tests/tools/test_mcp_call_context_parallel.py | 208 ++++++++++++++++++
- tools/mcp_tool.py                             |  91 +++++++-
+ tests/tools/test_mcp_call_context_parallel.py | 212 ++++++++++++++++++
+ tools/mcp_tool.py                             |  96 +++++++-
  tools/mcp_tool_handlers.py                    |  18 +-
  tools/mcp_tool_sampling.py                    |  21 +-
  tools/mcp_tool_server_run.py                  |   3 +-
- 5 files changed, 333 insertions(+), 8 deletions(-)
+ 5 files changed, 342 insertions(+), 8 deletions(-)
  create mode 100644 tests/tools/test_mcp_call_context_parallel.py
 
 diff --git a/tests/tools/test_mcp_call_context_parallel.py b/tests/tools/test_mcp_call_context_parallel.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..c1f7f02026a1d47701fdaea81e5303a188fff350
+index 0000000000000000000000000000000000000000..f9d4b6bf80d1bb7e66dd3878ecf4059c018c8ef7
 --- /dev/null
 +++ b/tests/tools/test_mcp_call_context_parallel.py
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,212 @@
 +"""Calls to a server that asks for its calls' context (``call_context: true``) are serialised per Hermes session, not
 +per server: one session's call blocked for minutes (a card waiting for its person) never holds up another session's
 +calls to the same server. Any other server keeps one call at a time; the server's own RPCs (tools/list, keepalive)
@@ -45,6 +45,10 @@ index 0000000000000000000000000000000000000000..c1f7f02026a1d47701fdaea81e5303a1
 +
 +pytest.importorskip("mcp.client.auth.oauth2")
 +from tools import mcp_tool as core
++# Imported before any test patches tools.mcp_tool_scope._resolve_server_key: these bind it at import time,
++# so a first import under the patch would keep it for every later test of the process.
++import tools.mcp_tool_discovery  # noqa: E402,F401
++import tools.mcp_tool_registration  # noqa: E402,F401
 +from tools import mcp_tool_loop as loop
 +from tools.mcp_tool_handlers import _make_tool_handler
 +
@@ -98,7 +102,7 @@ index 0000000000000000000000000000000000000000..c1f7f02026a1d47701fdaea81e5303a1
 +@pytest.fixture()
 +def place(monkeypatch, tmp_path):
 +    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-+    monkeypatch.setattr("tools.mcp_tool_scope._resolve_server_key", lambda name: name)
++    monkeypatch.setattr("tools.mcp_tool_scope._resolve_server_key", lambda name, *a, **k: name)
 +    loop._ensure_mcp_loop()
 +    made = []
 +
@@ -239,7 +243,7 @@ index 0000000000000000000000000000000000000000..c1f7f02026a1d47701fdaea81e5303a1
 +        got = None
 +    assert got is not persons, "the task's approval routed to the person's other conversation"
 diff --git a/tools/mcp_tool.py b/tools/mcp_tool.py
-index 38c33f14a8771e67a2c919610eff3266c717a260..7ca03e9e9bcb5f9001fc0b9625189c07c65a4b7c 100644
+index 38c33f14a8771e67a2c919610eff3266c717a260..2b14d51b56539d8030b3e1195cbafbd0902ec440 100644
 --- a/tools/mcp_tool.py
 +++ b/tools/mcp_tool.py
 @@ -10,6 +10,7 @@ all shared state; the ``mcp_tool_*`` siblings read that state back through ``too
@@ -250,7 +254,7 @@ index 38c33f14a8771e67a2c919610eff3266c717a260..7ca03e9e9bcb5f9001fc0b9625189c07
  import contextvars
  import importlib
  import importlib.util
-@@ -394,6 +395,71 @@ async def _paginate_full_list(list_method, items_attr: str, server_name: str,
+@@ -394,6 +395,76 @@ async def _paginate_full_list(list_method, items_attr: str, server_name: str,
  
  # ---- Server task -- each MCP server lives in one long-lived asyncio Task ----
  
@@ -277,6 +281,11 @@ index 38c33f14a8771e67a2c919610eff3266c717a260..7ca03e9e9bcb5f9001fc0b9625189c07
 +
 +    def locked(self) -> bool:
 +        return self._lock.locked() or self._shared > 0
++
++    @property
++    def _waiters(self):
++        """The inner lock's waiters, as an ``asyncio.Lock`` has them (upstream's tests read them to see a call wait)."""
++        return self._lock._waiters
 +
 +    async def __aenter__(self):
 +        deadline = time.monotonic() + self.PATIENCE_SECONDS
@@ -322,7 +331,7 @@ index 38c33f14a8771e67a2c919610eff3266c717a260..7ca03e9e9bcb5f9001fc0b9625189c07
  class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthMixin):
      """One MCP server connection in one long-lived asyncio Task (the transport's anyio cancel
      scopes must enter/exit in the same Task). Run state machine, transport bring-up and
-@@ -475,7 +541,8 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
+@@ -475,7 +546,8 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
          self._refresh_lock = asyncio.Lock()
          # A stdio session is one JSON-RPC stream (a concurrent list_tools can wedge a tool
          # call): serialize client-initiated RPCs per server (HTTP too, for ordering).
@@ -332,7 +341,7 @@ index 38c33f14a8771e67a2c919610eff3266c717a260..7ca03e9e9bcb5f9001fc0b9625189c07
          self._pending_refresh_tasks: set[asyncio.Task] = set()
          # contextvars snapshot inside session.call_tool(): the SDK runs elicitation/create on a
          # task that does not inherit HERMES_SESSION_PLATFORM, so the callback replays this.
-@@ -483,6 +550,9 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
+@@ -483,6 +555,9 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
          # Same-call threading.local prompt callbacks (approval/sudo/vault) for the elicitation
          # consent hop — asyncio.to_thread carries neither contextvars nor thread locals.
          self._pending_call_callbacks: tuple = ()
@@ -342,7 +351,7 @@ index 38c33f14a8771e67a2c919610eff3266c717a260..7ca03e9e9bcb5f9001fc0b9625189c07
          self._lifecycle_started_at = self._last_tool_call_at = time.monotonic()
          self._idle_timeout_seconds = self._max_lifetime_seconds = self._recycled_reason = None
          # Handshake InitializeResult: the server's REAL advertised capabilities.
-@@ -496,6 +566,25 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
+@@ -496,6 +571,25 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
          # Latched when ``ping`` returns -32601; keepalives then use list_tools. Reset per connect.
          self._ping_unsupported: bool = False
  
