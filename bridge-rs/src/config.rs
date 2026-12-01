@@ -887,6 +887,12 @@ pub struct Config {
     /// Until the app claims that server (cloud_setup.py): the one-time pairing secret, and the installer's progress.
     pub setup_file: Option<String>,
     pub setup_progress: Option<String>,
+    /// The guichet's doorbell folder and public key (`seat_nudge.rs`). Defaults to `/var/lib/bipagents/nudge` and
+    /// `/etc/bipagents/guichet.pub`; overridable in `[setup]` for tests. Not in the serialized form (golden config).
+    #[serde(skip)]
+    pub nudge_dir: PathBuf,
+    #[serde(skip)]
+    pub guichet_pub: PathBuf,
     pub source_path: Option<String>,
 }
 
@@ -983,6 +989,8 @@ impl Config {
             place_home: None,
             setup_file: None,
             setup_progress: None,
+            nudge_dir: PathBuf::from(crate::seat_nudge::NUDGE_DIR),
+            guichet_pub: PathBuf::from(crate::seat_nudge::GUICHET_PUB),
             source_path: None,
         }
     }
@@ -2068,6 +2076,12 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         place_home: place_home(data, source_path, &data_dir),
         setup_file: opt_s(setup_t, "file").map(|p| expand(&p)),
         setup_progress: opt_s(setup_t, "progress").map(|p| expand(&p)),
+        nudge_dir: PathBuf::from(
+            opt_s(setup_t, "nudge_dir").map(|p| expand(&p)).unwrap_or_else(|| crate::seat_nudge::NUDGE_DIR.into()),
+        ),
+        guichet_pub: PathBuf::from(
+            opt_s(setup_t, "guichet_pub").map(|p| expand(&p)).unwrap_or_else(|| crate::seat_nudge::GUICHET_PUB.into()),
+        ),
         source_path: source_path.map(str::to_string),
     })
 }

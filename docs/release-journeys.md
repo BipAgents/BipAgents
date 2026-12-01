@@ -34,7 +34,7 @@ outils isolés dans le bac à sable, ses fichiers servis, sa porte HTTPS) et `bb
 photos y sont gardées comme Hermes v0.22.5 les garde (un fichier du profil nommé dans le message, par le chemin
 qu'Hermes voit dans son conteneur), pas comme le pont l'imagine. `serve_journeys.py` sert ce pont aux apps.
 
-Mots-clés que le faux modèle comprend : `#fichier`, `#page`, `#memoire` (une page qui se souvient), `#carte`, `#trajet` (la carte collée dans une page), `#outil`, `#question`, `#approbation`,
+Mots-clés que le faux modèle comprend : `#fichier`, `#page`, `#memoire` (une page qui se souvient), `#riche` (réponse riche V4), `#carte`, `#trajet` (la carte collée dans une page), `#outil`, `#question`, `#approbation`,
 `#secret`, `#coffre` (J64), `#connexion` (J65), `#sites`, `#connecteur`, `#lent`, `#jours` (au premier tour d'une conversation : un historique sur trois
 jours, réponses avec leur `reasoning`), `#reel` (le rythme de GLM par Hermes : 1,5 s d'attente puis 1 à 3 mots toutes
 les 60–200 ms) (voir `bbkit/model.py`) ; et pour J32 et après (`PeopleModel`) :
@@ -63,7 +63,7 @@ la bêta.
 | N° | Parcours | Ce que la personne doit voir | Automatisé |
 |---|---|---|---|
 | J07 | Une réponse avec un fichier | La ligne du fichier ; il s'ouvre | P, i, A |
-| J08 | Une réponse avec une page | La page dans la conversation (un aperçu compact depuis le 27/11), puis en plein écran au toucher, avec son contenu | P, i |
+| J08 | Une réponse avec une page | La page dans la conversation (un aperçu compact depuis le 27/11), puis en plein écran au toucher, avec son contenu | P, i, A |
 | J09 | Une réponse avec une carte | La carte, une seule fois (seule, ou dans la page du trajet qui la tient : jamais une deuxième fois à la fin, 7/11) | P, i, A |
 | J10 | Les étapes de l'agent (outils) | Ses étapes entre ses mots, dans l'ordre | P |
 
@@ -151,6 +151,7 @@ la bêta.
 | J70 | Les réponses dues | La boîte ajoutée : UNE carte d'accord « Je te dis quand un e-mail attend ta réponse… », « Oui » ; le soir (tout de suite ici), « Vie · 2 e-mails attendent ta réponse », une ligne par e-mail (expéditeur, objet, « depuis … »), ni la réponse déjà faite ni l'envoi en masse ; « Oui » : un tour qui ne lit que ces e-mails et écrit les brouillons, rien n'est envoyé ; depuis 1.2, plus d'interrupteur « Réponses dues » à l'écran (la page des boîtes de l'agent ne le montre pas) : la veille s'arrête par le pont | P, i, A |
 | J71 | Une offre de l'« Intelligente » | Vie toujours en « Intelligente » (1.2 : plus de réglage) ; une passe sur trois messages de la journée (`POST /v1/proactive/passes`, le petit modèle factice) pose UNE carte « Vie propose · Cadeau Léa », sa question, « Avec : une page » et la ligne ambre « Il te demandera ton accord avant de payer. » ; « Oui » : son travail démarre ; Vie avec « Santé » : aucune passe ne lit ses conversations (règle stricte, P) | P, i, A (le pont des parcours de l'app : celui des personnes a déjà les 2 cartes non demandées du jour de Vie, J70) |
 | J72 | « Garder ? » des réponses dues | La veille de la boîte allumée (sa fin par défaut à 2 jours sur le pont des parcours, 90 chez soi) : UNE carte « Le veilleur « Réponses dues · camille@proton.me » tourne depuis {durée}. Le garder ? Sans réponse, il continue. » (sa vraie durée depuis le « Oui » : « 3 mois », « 6 mois » après un « Garder »), « Garder » / « L'arrêter le {date} », jamais deux ; « Garder » : 90 jours de plus, la veille reste allumée, la ligne répondue « Garder · … » ; sans réponse à sa date : toujours allumée, la carte une fois de plus, poussée, sa date 14 jours plus tard ; encore sans réponse : « jusqu'à ce que tu l'arrêtes » ; « L'arrêter le {date} » (le « Non » d'une app 1.0) : arrêtée à sa date, une ligne dans la Boîte, jamais redemandée (P) | P, i, A |
+| J73 | Réponse riche V4 et « Modifier » une page | Contre le vrai pont, une réponse riche (`#riche`) : bulle d'intro (`reply.intro`), bande de chiffres clés et tableau 4 colonnes en cartes avec « Moins cher » (`reply.flush`, `reply.figures`, `reply.tableCards`, `reply.cheapest`), encadré de fin (`reply.closing`) ; puis une page (`#page`) dont l'aperçu compact (`page.preview`) s'ouvre en plein écran, et « Modifier » (`page.change`) : le plein écran se ferme, la demande est dans le fil sans la note `page-change`, le pont l'a, et l'agent a reçu la note (le faux modèle répond « Page <id> : je fais la modification demandée. ») | P, i, A |
 
 **Ce que les parcours J32 et après ont trouvé (6/11)**
 

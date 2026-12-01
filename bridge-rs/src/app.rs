@@ -105,6 +105,8 @@ pub struct Services {
     pub threads: OnceLock<Arc<crate::threads::Threads>>,
     /// Wrong keys counted by address (guard.py): Python's `app.state.guard`.
     pub guard: Guard,
+    /// The guichet's doorbell rate limiter (`seat_nudge.rs`), scoped per bridge instance.
+    pub bell: crate::seat_nudge::Bell,
     /// Every SOUL.md as it was before the start rewrote any (agents_admin::souls_now), taken by the first pass of
     /// dates::run_forever: what the start changed reaches the agents' ongoing conversations.
     pub start_souls: Mutex<Option<std::collections::BTreeMap<String, String>>>,
@@ -233,6 +235,7 @@ impl Services {
             queues: OnceLock::new(),
             threads: OnceLock::new(),
             guard: Guard::default(),
+            bell: crate::seat_nudge::Bell::default(),
             start_souls: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
         })

@@ -507,3 +507,29 @@ def test_j45_a_turn_in_a_conversation_of_several_days(journey):
     assert len(deltas) >= 15 and all(1 <= len(d.split()) <= 3 for d in deltas), deltas
     [reply] = [i for i in agent_items(journey.page()) if "Croix-Rousse" in (i.get("text") or "")]
     assert reply.get("reasoning") and 40 <= len(reply["text"].split()) <= 60, reply
+
+
+# -- 1.1 conversation pages (J73) ---------------------------------------------------------------
+
+def test_j73_rich_reply_v4_and_page_change(journey):
+    """J73: a V4 rich reply (key figures, 4-column table, callout) paired with a real page, followed by a « Modifier »
+    change ask carrying the hidden `<!--bip:page-change ...-->` note, all served by the real bridge and displayable."""
+    started(journey.send(cid(73), "Compare les box #riche #page"))
+    page = reply_done(journey, "Les 3 box internet")
+    displayable.check(journey.bridge, page, AGENT)
+    [reply] = [i for i in agent_items(page) if "Les 3 box internet" in (i.get("text") or "")]
+    assert "Je t’ai comparé les trois box." in reply["text"]
+    assert "| Freebox Pop | 29,99 € | 5 Gb/s | Aucun |" in reply["text"]
+    assert "> La Freebox Pop est la moins chère et sans engagement." in reply["text"]
+    pages = [a for a in reply["attachments"] if a["kind"] == "page"]
+    assert len(pages) == 1, reply
+    assert b"sum" in displayable._media(journey.bridge, pages[0]["path"], AGENT)[1]
+    # « Modifier » follow-up carrying the hidden note: the bridge accepts it and strips the hidden note for display
+    ask = "Sur la page « Résumé » : Ajoute le samedi\n<!--bip:page-change resume\nUpdate page \"resume\".\n-->"
+    started(journey.send(cid(731), ask))
+    # the hidden note reached the agent: the scripted model answers it by the page's id (bbkit/model.py)
+    after = reply_done(journey, "Page resume : je fais la modification demandée.")
+    displayable.check(journey.bridge, after, AGENT)
+    sent = [i for i in after["items"] if i.get("client_id") == cid(731)]
+    assert sent and "Ajoute le samedi" in sent[0].get("text", ""), sent
+    assert "page-change" not in sent[0].get("text", ""), sent

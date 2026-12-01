@@ -12,8 +12,10 @@ Installed as `FakeHermes.override`, it takes only the runs it starts (every othe
 | Marker | The turn |
 |---|---|
 | (none) | « Bien reçu » and what came: N photos, N documents |
+| `<!--bip:page-change <id>` | the hidden note of a page's « Modifier »: « Page <id> : je fais la modification demandée. » |
 | `#fichier` | writes a PDF in its files and names it (`MEDIA:` line) |
 | `#page` | makes a page with the bridge's `create_page` tool, names it |
+| `#riche` | answers with a V4 rich reply (intro, key figures, 4-column table, closing box) |
 | `#memoire` | makes a page that remembers (`Bip.store`: a field, « Ajouter », the list) with `create_page`, names it |
 | `#carte` | a map with the bridge's `map_image` tool (else a picture in the maps' folder), names it |
 | `#trajet` | a map with `map_image`, its card pasted into a `create_page` page, names the page only (as agents do) |
@@ -99,6 +101,22 @@ class Run:
         with self.cond:
             self.done = True
             self.cond.notify_all()
+
+
+# V4 rich reply (J73, conversation-pages-bips.md part A, same fixture as iOS FakeTimelineScenarios.richReplyText).
+RICH_REPLY = (
+    "Je t’ai comparé les trois box.\n\n"
+    "## Les 3 box internet\n\n"
+    "- **29,99 €** par mois\n"
+    "- **2 Gb/s** en fibre\n"
+    "- **0 €** de frais d’accès\n\n"
+    "| Box | Prix | Débit | Engagement |\n"
+    "|---|---:|---:|---|\n"
+    "| Freebox Pop | 29,99 € | 5 Gb/s | Aucun |\n"
+    "| Livebox | 34,99 € | 2 Gb/s | 12 mois |\n"
+    "| Bbox | 31,99 € | 2 Gb/s | 12 mois |\n\n"
+    "> La Freebox Pop est la moins chère et sans engagement."
+)
 
 
 class ScriptedModel:
@@ -391,8 +409,11 @@ class ScriptedModel:
                              lambda: self.calls["page"](run.id), calls, results) if "page" in self.calls else ""
             line = self.media_line(made)
             if line:
-                lines.append("J’ai préparé une page.")
+                if "#riche" not in words:
+                    lines.append("J’ai préparé une page.")
                 media.append(line)
+        if "#riche" in words:
+            lines.append(RICH_REPLY)
         if "#memoire" in words and "memory_page" in self.calls:
             made = self.tool(run, "mcp_bipagents_create_page", {"title": f"Courses {run.id}"},
                              lambda: self.calls["memory_page"](run.id), calls, results)
@@ -430,6 +451,10 @@ class ScriptedModel:
             opening += self.say(run, "Je prends le temps de bien tout vérifier, point par point. ", gap=0.25)
             self.tool(run, "web_search", {"query": "vérifier point par point"}, lambda: "Rien de neuf.", calls, results)
             lines.append(" ".join(["Je prends le temps de bien tout vérifier, point par point."] * 11))
+        change = re.search(r"<!--bip:page-change (\S+)", getattr(run, "raw", run.words))
+        if change:
+            # the hidden note of a page's « Modifier » reached the agent (J73): it says so, naming the page
+            lines.append(f"Page {change.group(1)} : je fais la modification demandée.")
         if not lines:
             what = []
             if run.photos:
@@ -438,7 +463,7 @@ class ScriptedModel:
                 what.append(f"{len(run.documents)} document{'s' if len(run.documents) > 1 else ''}")
             lines.append("Bien reçu" + (f" : {' et '.join(what)}." if what else ".")
                          + " Merci, c'est noté, et je reste là si tu as besoin d'autre chose.")
-        body = " ".join(lines)
+        body = ("\n\n" if "#riche" in words else " ").join(lines)
         said = self.say_real(run, body) if "#reel" in words else self.say(run, body, gap=0.25 if "#lent" in words else None)
         thought = {"reasoning": "Une réponse courte et utile."} if "#reel" in words or "#jours" in words else {}
         if run.stopped.is_set():
@@ -680,7 +705,7 @@ class PeopleModel(ScriptedModel):
                 made = self.tool(run, "mcp_bipagents_" + tool, arguments, act, calls, results)
                 self.step_results.append({"run": run.id, "tool": tool, "result": made})
             lines.append("C’est noté dans ton Carnet.")
-        body = " ".join(lines) or "Bien reçu."
+        body = ("\n\n" if "#riche" in words else " ").join(lines) or "Bien reçu."
         said = self.say(run, body)
         reply = said
         if calls:
