@@ -337,31 +337,36 @@ def _places(agent, monkeypatch, uids):
 
 def test_each_place_gets_a_soft_share_of_the_server_s_memory_and_cpu(tmp_path, monkeypatch):
     """Each running place's user slice: MemoryHigh = 80 % of the memory shared among the places (never under a
-    place's floor) or the guichet's share, a MemoryMax only well above it, CPUWeight equal, TasksMax generous; set
-    again only when one differs."""
+    place's floor) or the guichet's share, its hard part (MemoryMax, MemorySwapMax: test_place_hard_cap.py) above
+    it, CPUWeight equal, TasksMax generous; set again only when one differs."""
     agent = _seat_agent()
     _places(agent, monkeypatch, {"bip": 1000, "bip2": 1001, "bip3": 1002})
     root = tmp_path / "user.slice"
     (root / "user-1000.slice").mkdir(parents=True)
     (root / "user-1000.slice" / "memory.high").write_text("max\n")
     (root / "user-1001.slice").mkdir()
-    for name, value in (("memory.high", 2133 * 1024 * 1024), ("memory.max", 3199 * 1024 * 1024), ("cpu.weight", 100),
+    for name, value in (("memory.high", 2133 * 1024 * 1024), ("memory.max", 2261 * 1024 * 1024), ("cpu.weight", 100),
                         ("pids.max", 8192)):
         (root / "user-1001.slice" / name).write_text("%d\n" % value)
-    # bip3: no slice (its services not started): nothing set for it
+    # bip3: no slice (its services not started): nothing set for it. A server without swap here.
+    swaps = str(tmp_path / "no-swaps")
     calls = []
-    agent.ceiling(8000, {}, str(root), lambda *args: calls.append(args))
-    assert calls == [("systemctl", "set-property", "user-1000.slice", "MemoryHigh=2133M", "MemoryMax=3199M",
-                      "CPUWeight=100", "TasksMax=8192")]
+    agent.ceiling(8000, {}, str(root), lambda *args: calls.append(args), swaps=swaps)
+    assert calls == [("systemctl", "set-property", "user-1000.slice", "MemoryHigh=2133M", "MemoryMax=2261M",
+                      "MemorySwapMax=64M", "CPUWeight=100", "TasksMax=8192")]
     calls.clear()
-    agent.ceiling(8000, {"memory_high_share": 0.5}, str(root), lambda *args: calls.append(args))
-    assert [c[3] for c in calls] == ["MemoryHigh=4000M", "MemoryHigh=4000M"]
-    # the shares: two places on a 4 GB server, one alone, many on a small one (the floor, MemoryMax never above
-    # the memory less the system's part)
-    assert agent.limits(3900, 2, {}) == {"MemoryHigh": 1560, "MemoryMax": 2584, "CPUWeight": 100, "TasksMax": 8192}
-    assert agent.limits(3900, 1, {})["MemoryMax"] == 3900 - agent.SYSTEM_MB
-    assert agent.limits(3900, 8, {})["MemoryHigh"] == agent.PLACE_FLOOR_MB
-    assert agent.limits(3900, 0, {}) == agent.limits(3900, 1, {})
+    # the guichet's share, as far as the place's hard part
+    agent.ceiling(8000, {"memory_high_share": 0.5}, str(root), lambda *args: calls.append(args), swaps=swaps)
+    assert [c[3] for c in calls] == ["MemoryHigh=2325M", "MemoryHigh=2325M"]
+    assert agent.limits(8000, 1, {"memory_high_share": 0.5})["MemoryHigh"] == 4000
+    # the shares: two places on a 4 GB server (zram and the 2 GB swap file), one alone, many on a small one (the
+    # floor, MemoryMax never above the memory less the system's part)
+    swap = (1950, 2047)
+    assert agent.limits(3900, 2, {}, swap) == {"MemoryHigh": 1560, "MemoryMax": 1688, "MemorySwapMax": 1261,
+                                               "CPUWeight": 100, "TasksMax": 8192}
+    assert agent.limits(3900, 1, {}, swap)["MemoryMax"] <= 3900 - agent.SYSTEM_MB
+    assert agent.limits(3900, 8, {}, swap)["MemoryHigh"] == agent.PLACE_FLOOR_MB
+    assert agent.limits(3900, 0, {}, swap) == agent.limits(3900, 1, {}, swap)
     assert agent.ceiling_mb(8000, {"memory_high_share": 5}) == agent.ceiling_mb(8000, {"memory_high_share": True}) \
         == 6400
     # The guichet's answer: a known setting within reason is kept, anything else is not.

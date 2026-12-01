@@ -234,7 +234,13 @@ never as a refusal.
   reCAPTCHA box…: the phone's address doesn't help), the browser hands it to the person, phone exit or not
   (antibot-guard, 22/11, browser_mcp.rs `hand_over`): a Boîte line « Prends la main », the call waiting for their hand,
   the site not opened again in that turn.
-- `ask_phone_exit` (bridge MCP tool, owned agents only): `{"site", "reason"}` makes the card (or says it is waiting,
+- A page that **bans** the server's address, with nothing to pass (Cloudflare's block page 1005/1020 « Access denied |
+  … used Cloudflare to restrict access », Akamai's « Access Denied » with its « Reference # », Imperva's « Request
+  unsuccessful »), is never handed to the person: their hand drives the same browser from the same address (Alex,
+  01/12). Where the phone exit is offered, its card is asked at once; else the agent is told at once that the site
+  refuses servers. No Boîte line, no wait (browser_mcp.rs `Verdict::Banned`, phone_exit/agent.rs `ban_text`).
+- `ask_phone_exit` (bridge MCP tool, owned agents only, listed while the person's « Autoriser » is on, always in view
+  then: tool_diet.rs): `{"site", "reason"}` makes the card (or says it is waiting,
   already live, or why not); `{"site", "done": true}` ends the agent's session for that site (`task_done`).
 
 ## 8. Apps
