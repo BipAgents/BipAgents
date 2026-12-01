@@ -141,6 +141,48 @@ pub async fn notify(push: &crate::push::PushService, config: &Config, card: &Car
     push.notify_bridge_card(&card.agent, &line, "phone_exit_request", &format!("{RUN_PREFIX}{}", card.id)).await;
 }
 
+/// What the turn resumed after the person answered card `card` of `agent` reads (card_place.rs `resume`; None: not a
+/// phone exit card). Alex, 01/12 (Bip on Vinted): « Oui », and the agent waited until he wrote « vas-y ». « Oui »:
+/// their phone carries the site now, open it again (a stream waits a little for the phone to start relaying:
+/// `start_wait_seconds`); « Non »: say in one sentence it can't be done without their phone. The site: the session the
+/// « Oui » made, else the answer kept in the decisions (`answer`).
+pub fn resume_words(config: &Config, agent: &str, card: &str, allowed: bool) -> Option<String> {
+    card.strip_prefix(RUN_PREFIX)?;
+    let from_session = || {
+        store::load(config)
+            .sessions
+            .iter()
+            .find(|s| s.card.as_deref() == Some(card))
+            .and_then(|s| s.sites.first().cloned())
+    };
+    let from_decisions = || {
+        crate::approvals_log::list(config, agent, None).iter().rev().find_map(|e| {
+            (e.get("run_id").and_then(Value::as_str) == Some(card))
+                .then(|| e.get("command").and_then(Value::as_str).map(str::to_string))
+                .flatten()
+        })
+    };
+    let site = from_session().or_else(from_decisions).filter(|s| !s.is_empty()).unwrap_or_else(|| "the site".into());
+    Some(if allowed {
+        format!(
+            "« {site} through your person's phone » — they said yes, their phone carries {site} now: open {site} again \
+             now and go on with what you were doing (if it still blocks, tell them in one short sentence)"
+        )
+    } else {
+        format!(
+            "« {site} through your person's phone » — they said no: don't open {site} again; tell them in one short \
+             sentence that you can't do it without their phone"
+        )
+    })
+}
+
+/// The card whose « Oui » made the session that covers the site of `raw` for `agent` (None: no such session, or one the
+/// person started from the app).
+pub fn live_card(config: &Config, agent: &str, raw: &str) -> Option<String> {
+    let site = super::checks::site_of(raw).ok()?;
+    store::load(config).session_for(agent, &site)?.card.clone()
+}
+
 /// Offered to the person's own agents while the place has the feature.
 pub fn offered(config: &Config, agent: &str) -> bool {
     config.phone_exit.enabled && store::owned(config, agent)
@@ -369,6 +411,34 @@ pub fn challenge_kind(text: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 01/12 (Alex, Bip on Vinted): the turn resumed after the card is told the site and what to do now.
+    #[test]
+    fn the_resumed_turn_is_told_the_site_and_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        // « Oui »: the session it made names the site
+        let mut kept = store::Store::default();
+        kept.sessions.push(store::Session {
+            agent: "vie".into(),
+            sites: vec!["vinted.fr".into()],
+            state: "accepted".into(),
+            card: Some(format!("{RUN_PREFIX}c1")),
+            ..store::Session::default()
+        });
+        std::fs::write(store::store_path(&config), serde_json::to_vec(&kept).unwrap()).unwrap();
+        let yes = resume_words(&config, "vie", &format!("{RUN_PREFIX}c1"), true).unwrap();
+        assert!(yes.contains("open vinted.fr again now"), "{yes}");
+        // « Non »: no session, the decision kept names it
+        let refused =
+            json!({"run_id": format!("{RUN_PREFIX}c2"), "request_id": "c2", "command": "vinted.fr", "choice": "deny"});
+        crate::approvals_log::record(&config, "vie", refused.as_object().unwrap()).unwrap();
+        let no = resume_words(&config, "vie", &format!("{RUN_PREFIX}c2"), false).unwrap();
+        assert!(no.contains("don't open vinted.fr again") && no.contains("without their phone"), "{no}");
+        // another kind of card: not these words
+        assert_eq!(resume_words(&config, "vie", "bip-site-x", true), None);
+    }
 
     #[test]
     fn challenge_pages_not_ordinary_ones() {

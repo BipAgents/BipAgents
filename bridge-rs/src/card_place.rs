@@ -1057,6 +1057,7 @@ fn resume(state: &AppState, card: &str, place: &Place, decision: &Decision) {
         // « Je le taperai moi-même »: the person signed in themselves, the agent goes on (secrets.rs)
         let ok = allowed(&decision.choice) || decision.choice == crate::secrets::SELF;
         let words = crate::secrets::resume_words(card, &decision.choice, &place.summary)
+            .or_else(|| crate::phone_exit::agent::resume_words(&config, &place.agent, card, ok))
             .unwrap_or_else(|| told_words(&config, card, &place.summary, ok));
         list.push((card.to_string(), words, ok));
         list.len() == 1
