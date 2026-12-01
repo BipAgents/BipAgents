@@ -183,6 +183,9 @@ pub fn with_mail_direct(defer: &mut Vec<String>, bridge_tools: &[String]) {
 /// `notebook_search`, against 13/16 for the same agent on the daily regime.
 pub const GUIDE_DIRECT: [&str; 3] = ["propose_agent", "propose_team", "suggest_switch"];
 
+/// Hermes' switch for phone numbers in replies (`security.redact_phone_numbers`, 0.23.5; true by default: masked).
+pub const REDACT_PHONES: &str = "redact_phone_numbers";
+
 /// Hermes' iteration cap (`agent.max_turns`) written in a profile that has none: model calls in one turn.
 pub const MAX_TURNS: u32 = 150;
 
@@ -756,6 +759,13 @@ pub fn with_diet(data: &Yaml, diet: &Diet) -> Option<Yaml> {
         _ => agent.insert("disabled_toolsets", strings(&[CRON_TOOLSET.to_string()])),
     }
     with_clarify(&mut data);
+    // phone numbers shown in the agent's replies (« donne-moi le numéro du plombier »): Hermes 0.23.5 masks them unless
+    // the profile says `security.redact_phone_numbers: false` (agent/redact_phone_policy.py: only that pass of the
+    // reply's scrub, every other secret still masked; Alex, 01/12). A value of the profile's own is kept.
+    let security = data.section("security")?;
+    if security.get(REDACT_PHONES).is_none_or(|v| *v == Yaml::Null) {
+        security.insert(REDACT_PHONES, Yaml::Bool(false));
+    }
     if let Some(Yaml::Map(_)) = data.get("mcp_servers").and_then(|s| s.get(BROWSER_SERVER)) {
         let entry = data.get_mut("mcp_servers").and_then(|s| s.get_mut(BROWSER_SERVER))?;
         let filter = entry.section("tools")?;
@@ -1246,6 +1256,22 @@ mod tests {
         let kept = with_diet(&theirs, &d).expect("skills still written");
         let defer = kept.get("tools").and_then(|t| t.get("tool_search")).and_then(|t| t.get("defer")).unwrap();
         assert_eq!(defer, &Yaml::Seq(vec![Yaml::str("todo_list")]));
+    }
+
+    /// Alex, 01/12: the agents show phone numbers in their replies (Hermes 0.23.5 masks « +33 6… » unless the
+    /// profile turns `security.redact_phone_numbers` off; the other secrets stay masked). Written once; a value the
+    /// profile has is kept.
+    #[test]
+    fn phone_numbers_shown_unless_the_profile_says_otherwise() {
+        let d = diet("daily", &[], false, false, false);
+        let phones = |data: &Yaml| data.get("security").and_then(|s| s.get(REDACT_PHONES)).cloned();
+        let fresh = with_diet(&pyyaml::load("model:\n  default: x\n").unwrap(), &d).unwrap();
+        assert_eq!(phones(&fresh), Some(Yaml::Bool(false)));
+        assert!(with_diet(&fresh, &d).is_none(), "the same again changes nothing");
+        let theirs = pyyaml::load("security:\n  redact_phone_numbers: true\n  redact_secrets: true\n").unwrap();
+        let kept = with_diet(&theirs, &d).unwrap();
+        assert_eq!(phones(&kept), Some(Yaml::Bool(true)), "the profile's own choice");
+        assert_eq!(kept.get("security").and_then(|s| s.get("redact_secrets")), Some(&Yaml::Bool(true)));
     }
 
     fn api_list(data: &Yaml) -> Option<Vec<String>> {
