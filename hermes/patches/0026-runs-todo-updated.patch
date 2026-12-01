@@ -14,10 +14,10 @@ Bip-Patch: 0026-runs-todo-updated
  create mode 100644 tests/gateway/test_api_server_runs_todo.py
 
 diff --git a/gateway/platforms/api_server_runs.py b/gateway/platforms/api_server_runs.py
-index 9bba11bf43c7a8efc289575dba9d580cd9779b89..a36b51deb74f24fbdf248438f79dc4066df546e2 100644
+index 383a992cfd5a3d944198726623efa4cb41d4f9a8..9cb48d8df4800a42ffe487b9698876ecae7c264c 100644
 --- a/gateway/platforms/api_server_runs.py
 +++ b/gateway/platforms/api_server_runs.py
-@@ -157,6 +157,40 @@ def _tool_completed_preview(result: Any, redact_sensitive_text: Callable[..., st
+@@ -158,6 +158,40 @@ def _tool_completed_preview(result: Any, redact_sensitive_text: Callable[..., st
      return preview if len(preview) <= limit else preview[: limit - 3] + "..."
  
  
@@ -58,7 +58,7 @@ index 9bba11bf43c7a8efc289575dba9d580cd9779b89..a36b51deb74f24fbdf248438f79dc406
  _RUN_STREAM_SUBSCRIBER_OVERFLOW = object()
  _RUN_STREAM_WRITE_TIMEOUT = 5.0
  
-@@ -387,6 +421,11 @@ def _make_run_event_callback(self, run_id: str, loop: asyncio.AbstractEventLoop,
+@@ -388,6 +422,11 @@ def _make_run_event_callback(self, run_id: str, loop: asyncio.AbstractEventLoop,
                  event_fields["preview"] = _tool_completed_preview(
                      kwargs.get("result"), redact_sensitive_text)
              _push(_run_event(run_id, event_type, **event_fields))

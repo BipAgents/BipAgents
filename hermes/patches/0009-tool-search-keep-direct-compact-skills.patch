@@ -17,10 +17,10 @@ Bip-Patch: 0009-tool-search-keep-direct-compact-skills
  create mode 100644 tests/agent/test_tool_search_keep_direct_compact_skills.py
 
 diff --git a/agent/prompt_builder.py b/agent/prompt_builder.py
-index eb8de4439c20cd1a0016a3bc778bfdf096c0317b..e25b5281d4135534635835db48c02f8ca91c0ce1 100644
+index 8422fe70feb7c3bf488ffcedef037a1aa7cd75c8..f4873143fcf237b8eeba9536d328209583582798 100644
 --- a/agent/prompt_builder.py
 +++ b/agent/prompt_builder.py
-@@ -1364,10 +1364,24 @@ def _oneshot_prompt_variant() -> bool:
+@@ -1374,10 +1374,24 @@ def _oneshot_prompt_variant() -> bool:
      return is_single_query_session()
  
  
@@ -133,10 +133,10 @@ index ef679edbb38b644575dc1f310efb7f8c8556196c..b7c74552e36f9ddb7f5f4f2491acf3a8
          "- layoutpair_b: Second paired tool.",
      ]
 diff --git a/tools/tool_search.py b/tools/tool_search.py
-index 4657a8e44a9c3530597d3de803374fbde0163418..9ae8abf3d160a3540c7debcbe1f555c6bc61a70c 100644
+index ea4edbf0fca694cddf35c453befc8a557b88c5bc..5c1a2ad164503757046f991238c5a639b6e2162d 100644
 --- a/tools/tool_search.py
 +++ b/tools/tool_search.py
-@@ -150,9 +150,12 @@ _DEFAULT_DEFERRED_TOOLS = frozenset(DEFAULT_CONFIG["tools"]["tool_search"]["defe
+@@ -153,9 +153,12 @@ _DEFAULT_DEFERRED_TOOLS = frozenset(DEFAULT_CONFIG["tools"]["tool_search"]["defe
  def is_deferrable_tool_name(name: str, defer_tools: Optional[frozenset] = None) -> bool:
      """True if a tool is *eligible* for deferral: named in ``defer_tools`` (curated set or
      user override), OR an MCP tool, OR neither core nor a session-gated GUI surface (i.e. a
@@ -150,7 +150,7 @@ index 4657a8e44a9c3530597d3de803374fbde0163418..9ae8abf3d160a3540c7debcbe1f555c6
      if defer_tools is not None and name in defer_tools:
          return True
      if name in _core_tool_names():
-@@ -242,7 +245,9 @@ def _search_description(deferred_count: int, listing: Optional[str], listing_for
+@@ -245,7 +248,9 @@ def _search_description(deferred_count: int, listing: Optional[str], listing_for
      ``manage_connections``; without that tool in the session the sentence would name a tool
      the model cannot call."""
      desc = (

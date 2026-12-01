@@ -17,10 +17,10 @@ Bip-Patch: 0027-refused-api-turn-unlocks
  create mode 100644 tests/gateway/test_refused_api_turn_unlocks.py
 
 diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
-index d4b7c4a4aee79a13d39ca6bc59ed3478dc493e4c..4a8e0627dd806e7693886219b3efa6cf73c4794a 100644
+index 91f4d859c4c63de551a31c76a05c0725001d7aff..ffe8ed0d64520c4b367dd5ab6b2d3aa2784bc948 100644
 --- a/gateway/run_turn_runner.py
 +++ b/gateway/run_turn_runner.py
-@@ -1474,6 +1474,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+@@ -1562,6 +1562,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
              # The loop's proven current-turn row (``export_current_turn_boundary``) for the same `messages`: the
              # stored receipt cuts there instead of re-guessing from text (multimodal or rewritten input + a nudge).
              **({"current_turn_user_idx": result["current_turn_user_idx"]} if "current_turn_user_idx" in result else {}),

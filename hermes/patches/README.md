@@ -3,7 +3,7 @@
 Patches for [Hermes Agent](https://github.com/NousResearch/hermes-agent) that the BipAgents app relies on,
 until equivalent changes land upstream.
 
-- **Hermes base:** the stable release **v0.23.1** (`3b42157858`, 2026-11-10), in `BASE`; the installer pins it
+- **Hermes base:** the stable release **v0.23.5** (`a428f5344f`, 2026-11-27), in `BASE`; the installer pins it
   (`HERMES_COMMIT`, installer/bipinstall/hermes.py). Every patch applies cleanly there, in order.
 - **Apply** from the root of a Hermes checkout at that commit: `git apply hermes/patches/<patch>`, in order.
 - Until 2026-11-01 the base was `517b5e10f` (upstream `main` of 2026-10-08): that set, its `next/` variants and the
@@ -11,12 +11,14 @@ until equivalent changes land upstream.
 - From 2026-11-01 to the move to v0.23.1 the base was v0.22.5 (`bf0203a794`): that set (20 patches, 0006, 0019 and
   the routine parts of 0008 and 0015 included) is in git history (`git show a2a5659f1:hermes/patches/`). Retired on
   the move: see « Moving to v0.23.1 » below.
+- From 2026-11-10 to the move to v0.23.5 the base was v0.23.1 (`3b42157858`): that set (23 patches, 0030 included) is
+  in git history (`git show 4af6e1554:hermes/patches/`). See « Moving to v0.23.5 » below.
 
 **Upstream.** 0005 is proposed as NousResearch/hermes-agent#136660: since v0.23.1 the patch is that PR's head
 (`7d21b3b98a`) as is. The autumn clock change fix of the old 0008 is proposed as #146444 (open). Candidates for small
 upstream PRs: 0027, 0025, 0020, 0026, 0011, 0017, 0009's `!name`, 0013.
 
-| Patch | Files touched (v0.23.1) |
+| Patch | Files touched (v0.23.5) |
 |---|---|
 | 0005 vault fills after the browser restarted | `tools/browser_vault_tool.py` |
 | 0007 `browser.vault_only` | `model_tools.py` |
@@ -25,7 +27,7 @@ upstream PRs: 0027, 0025, 0020, 0026, 0011, 0017, 0009's `!name`, 0013.
 | 0010 empty replies: changed retries, tool calls written as text | `agent/leaked_tool_calls.py` (new), `agent/turn_*.py`, `agent/chat_completion_helpers.py` |
 | 0011 titles with GLM: thinking floored to low | `agent/auxiliary_reasoning_floor.py` |
 | 0013 MCP results: vault passwords scrubbed | `tools/mcp_tool_handlers.py` |
-| 0015 time anchor: the time with each message | `agent/prompt_builder.py`, `agent/system_prompt.py`, `hermes_state_common.py` |
+| 0015 time anchor: the time with each message | `agent/prompt_builder.py`, `agent/system_prompt.py`, `persistence/sqlite/conversation/_store/sql_common.py` |
 | 0016 one `message_agent`, the bridge's (0012 folded in) | `tools/bot_mode_dm.py`, `tools/mcp_tool_agent.py` |
 | 0017 address items with name, phone, e-mail | `agent/vault_store.py`, `agent/vault_login_classifier.py` |
 | 0018 guest turns: closed tools, no USER.md | `agent/guest_turn.py` (new), `agent/*`, `gateway/platforms/api_server*.py`, `gateway/session_api_turn.py`, `gateway/session_execution.py`, `gateway/run_turn_runner.py` |
@@ -39,8 +41,8 @@ upstream PRs: 0027, 0025, 0020, 0026, 0011, 0017, 0009's `!name`, 0013.
 | 0027 a safety-refused API turn no longer locks its conversation | `gateway/run_turn_runner.py` |
 | 0028 MCP calls carry their session to a server that asks (`call_context`) | `tools/mcp_tool.py`, `tools/mcp_tool_handlers.py`, `tools/mcp_tool_registration.py` |
 | 0029 calls to a `call_context` server go side by side per session | `tools/mcp_tool.py`, `tools/mcp_tool_handlers.py`, `tools/mcp_tool_sampling.py`, `tools/mcp_tool_server_run.py` |
-| 0030 Bot Desktop in the sandbox: its env file allowlisted, its values kept in the sandbox (security backport) | `tools/bot_desktop/sandbox_host.py`, `tools/bot_desktop/runtime.py`, `tools/computer_use/cua_backend.py`, `tools/environments/local.py` |
 | 0031 a program the sandbox's memory ceiling stopped says so | `tools/environments/docker.py`, `tools/code_kernel_remote.py` |
+| 0032 a conversation's approval request carries the gate's `pattern_key` | `gateway/session_pending_controls.py` |
 
 ## How the patches are kept
 
@@ -50,9 +52,9 @@ name>` trailer, which names the file (stable numbers: a dropped patch leaves a g
 NousResearch/hermes-agent (`git clone --filter=blob:none` is enough):
 
 ```sh
-scripts/hermes-patches.sh branch  ~/src/hermes hermes/patches                    # bip/patches-v0.23.1 from the files
+scripts/hermes-patches.sh branch  ~/src/hermes hermes/patches                    # bip/patches-v0.23.5 from the files
 # … fix, test, commit (git commit --fixup=<commit> + git rebase -i --autosquash for a change to one patch) …
-scripts/hermes-patches.sh export  ~/src/hermes bip/patches-v0.23.1 hermes/patches
+scripts/hermes-patches.sh export  ~/src/hermes bip/patches-v0.23.5 hermes/patches
 scripts/hermes-patches.sh check   ~/src/hermes hermes/patches                    # the installer's own apply, on BASE
 ```
 
@@ -208,10 +210,11 @@ comes back reasoning-only).
 - Every recovery call (post-tool nudge, thinking prefill, empty retry) goes out with thinking off: Hermes' one-shot
   reasoning-off override (`reasoning_effort: none` / `reasoning: {enabled: false}`), and for a custom server on a local
   address (or one already sent template kwargs) `chat_template_kwargs: {enable_thinking: false, thinking: false}`.
-- The empty retries never resend the same request (after the person's own message too: an assistant `(empty)` row
-  then the hint, never user → user): the first ends with « answer now in plain text, or call a listed tool
-  (others: tool_search, then tool_call) », the second (the last) asks for plain text and goes without tools; then no
-  more (the deterministic-empty guard no longer cuts them short, a reduced cost budget makes the one retry the last).
+- The empty retries never resend the same request: the first ends with « answer now in plain text, or call a listed
+  tool (others: tool_search, then tool_call) », the second (the last) asks for plain text and goes without tools; then
+  no more (the deterministic-empty guard no longer cuts them short, a reduced cost budget makes the one retry the last).
+  Since v0.23.5 that ending is upstream's request-only hint on the outgoing copy of the last user or tool row (as its
+  own nudge and thinking-only reminder): nothing synthetic is stored.
 - Logs, never content: the empty reply's shape (message and stream-delta field names with sizes, content vs visible
   length, the tag names in it, tokens, finish reason, stream, thinking, last roles, last tool names) and « Tokens
   generated but not surfaced »; « Tool call written as text turned into N real call(s) »; « Answered without thinking
@@ -546,6 +549,44 @@ v0.22.5 with this branch's bridge (`lab.py hermes` + `local --commit 6961a432 --
 `clarify.settled` → « Tu as choisi le train de 14 h. ») in that same main conversation (same id, from before the
 upgrade), in a new side conversation, in a second agent's main conversation, and in the main conversation of an agent
 made afterwards (a spare taken: `clarify` written when it got its tools).
+
+## Moving to v0.23.5 (2026-12-01)
+
+The series rebased from v0.23.1 (`3b42157858`) on v0.23.5 (`a428f5344f`, 2026-11-27), branch `bip/patches-v0.23.5`,
+the installer pins v0.23.5 (`HERMES_COMMIT`). Analysis and Alex's decisions (01/12: 1.2.1, servers only): BipAgents-reprise
+`passation-pro/briefs/hermes-mise-a-jour-impact.md`; the work and its measures: `passation-pro/briefs/hermes-0.23.5.md`.
+23 patches, every one applies with `git apply` on `a428f5344f`, in order (`scripts/hermes-patches.sh check`): 22
+rebased, 0030 retired, 0032 new. Each patch was cherry-picked from `v0.23.1..bip/patches-v0.23.1` onto v0.23.5:
+
+| Patch | On v0.23.5 |
+|---|---|
+| 0005, 0007, 0009, 0011, 0016, 0017, 0025, 0026, 0027, 0031 | apply as is |
+| 0008 time zone | trivial: `BaseEnvironment` is also a `LongLivedProcessMixin` |
+| 0010 empty replies | **redone in part**: upstream keeps empty-response recovery request-local (8edd3120da: the post-tool nudge and the thinking-only reminder are a hint on the outgoing copy of the last user or tool row, `_empty_response_retry_hint`; nothing synthetic stored). Kept: tool calls written as text (`leaked_tool_calls.py`), every recovery call without thinking, the non-streamed retry, the logs. The changed empty retries use upstream's hint too (« answer now… », the last one without tools): no `(empty)` assistant row nor user row stored any more; upstream dropped the success-time fallback notice there. Three tests of the new file follow (stored history unchanged, the hint on the outgoing copy) |
+| 0013 MCP results scrubbed | trivial, beside upstream's `_tool_call_scope` (`for_model=native_images` kept) |
+| 0015 time anchor | (d) moved: the preview SQL is in `persistence/sqlite/conversation/_store/sql_common.py` (`hermes_state_common.py` is a shell); its test imports from there |
+| 0018 guest turns | rebased on the persistence layer: a malformed mark refused with `AuthorityRefusal('invalid_params')` (`RuntimeStoreError` is gone); the guest agent released after upstream's `persist_turn_cwd`; tests: `_ensure_store` (was `_ensure_session_db`), the turn cwd hooks stubbed. Coverage read again on v0.23.5: every model request goes through `_build_api_kwargs_for_mode`, every dispatch through `_dispatch_authorized_once` or `invoke_tool` |
+| 0020 `model.usage` | rebased on the locked totals (`session_totals_lock` + `add_session_usage`); the call reported after the lock. A cache keep-alive (`prompt_cache_lifecycle/warmer.py`) adds its usage with `add_session_usage` alone: never a `model.usage` event |
+| 0021 API Bot Chat | **redone** on the persistence API: `api_bot_chat(authority, row)` reads `store.sessions` and `store.lineage.tip` (a `SessionRecord` or a row mapping); its tests on the storage fixtures; 5 of 6 fail on v0.23.5 without it |
+| 0022 tool order | trivial: the canonical order after upstream's `hosted_tool_refusal` filter |
+| 0023 prompt cache | applies; its module imports `flatten_message_text` from `session_rules.turns` (`agent.message_content` moved: « has moved » at every turn's start, found by the Hermes suites) |
+| 0024 closed tools | trivial after 0018; test: `_ensure_store` |
+| 0028 call context | the call's `_meta` passed inside upstream's `_tool_call_scope` |
+| 0029 calls side by side | **redone** on upstream's `_tool_call_scope`: a `call_context` server's call of a session takes `_RpcLock.for_session` there, its snapshot and prompt callbacks kept per session; upstream's elicitation flow (`_on_turn_thread`, the form asker, the consent) finds the call by the session the elicitation's `_meta` names (`call_for`), declined when it can't be told. Upstream's own parallel path (HTTP, no elicitation, `supports_parallel_tool_calls`) is unchanged; the pay server needs elicitation, so ours stays. Test fakes are trusted servers (v0.23.5's trust gate fails closed for a server no config names, 8faafbb18b) |
+| 0030 Bot Desktop | **retired**: upstream's, identical |
+| 0032 approval `pattern_key` | **new** (below) |
+
+**With it.** The bridge: `manage_connections` behind the search (`HERMES_DEFAULT_DEFERRED`, upstream's default since
+0.23.5; out of `COMMON_FIRST`); `security.redact_phone_numbers: false` in each profile (Alex 01/12: phone numbers shown
+in replies, every other secret still masked); the `shell_rc_write` gate of 0.23.5 (a write to `~/.bashrc`…) read as a
+file write; scripts/hermes-schema-check.py reads `persistence/sqlite/_schema_ddl.py` (golden: `sessions.prompt_cache_clock`
+added, no column the bridge reads gone); the texts golden read again (unchanged). The installer: v54's removal of the
+template's `prompt_caching.cache_ttl: "5m"` is a known rewrite of a move (`HERMES_REWRITTEN`); a wave going back to an
+older shared Hermes stamps the place's config.yaml files down to what that Hermes writes (`shared_hermes.fit_config_stamps`:
+v0.23.1 refuses every full save of a config stamped 54, `config_newer_stamp`).
+
+**Tests.** See `passation-pro/briefs/hermes-0.23.5.md` (BipAgents-reprise): each patch's tests, the touched suites
+with and without the series, the bridge and the installer.
 
 ## Moving to v0.23.1 (2026-11-10)
 
@@ -903,7 +944,11 @@ flight any more: declined), else the only call in flight; several calls and no s
 in the wrong conversation. Every other server:
 unchanged. Tests: `tests/tools/test_mcp_call_context_parallel.py`.
 
-## 0030 — Bot Desktop in the sandbox: its env file allowlisted, its values kept there (security backport)
+## 0030 — Bot Desktop in the sandbox: its env file allowlisted, its values kept there (retired on v0.23.5)
+
+Retired on the move to v0.23.5 (2026-12-01): upstream's fix (#154487) is in v0.23.2 and later, the same code (this
+patch's reverse applies on v0.23.5). A Hermes 0.23.1 patched with it moves on: its files are EARLIER_FIX_FILES
+(installer/bipinstall/to_bipagents.py), parked, never refused nor reversed. The text below is kept for the record.
 
 **Problem.** GHSA-p22p-9ph6-gmrh / CVE-2026-130164 (High), fixed upstream in v0.23.2 by #154487. With the terminal in a
 `docker` (podman included) or `ssh` backend, `bot_desktop.placement: auto` (the default) puts the agent's screen inside
@@ -966,3 +1011,20 @@ and `tests/tools/test_code_kernel_remote.py`.
 build server's environment). Measured on Debian 13 (01/12, rootless podman 5.4, kernel 6.12): a drawing script in
 a sandbox with a ceiling is stopped in 3 s, the container keeps running, `oom_kill` reads 1 from inside.
 
+## 0032 — a conversation's approval request carries the gate's `pattern_key`
+
+**Problem.** Under session authority a conversation's approvals reach its client through `PendingControls.register`
+(`gateway/session_pending_controls.py`), which keeps only the command, the description and the choices; the Runs API
+outside a conversation sends the gate's `pattern_key` too. The key is how the bridge tells Hermes' gates apart
+(bridge-rs/src/approval_level.rs: « mcp_elicitation » for the MCP trust gate, a dangerous pattern's name for a terminal
+command, « plugin_rule:… »), never by the words alone (security review 26/11, E8). Without it a write on a service of
+`trust: untrusted` (Notion…) read as a terminal command: asked each time, never grouped, no « Toujours » (cards
+inventory D1, 30/11). Still so in v0.23.5.
+
+**What the patch does.** `register` adds the gate's `pattern_key` (a non-empty string) to the prompt it publishes, as
+the Runs API sends it; nothing else changes, and a prompt without one sends none.
+
+**Files.** `gateway/session_pending_controls.py`; new `tests/gateway/test_approval_request_pattern_key.py` (3 tests, 2
+fail without it). The bridge's side: approval_level.rs
+`a_notion_write_in_a_conversation_is_told_by_the_key_hermes_patch_0032_sends` (fails when this patch is gone).
+Candidate for a small upstream PR.

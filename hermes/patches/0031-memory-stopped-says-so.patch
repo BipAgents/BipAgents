@@ -28,10 +28,10 @@ Bip-Patch: 0031-memory-stopped-says-so
  4 files changed, 197 insertions(+), 1 deletion(-)
 
 diff --git a/tests/tools/test_code_kernel_remote.py b/tests/tools/test_code_kernel_remote.py
-index eab39b216ee9d392b0f72a47e9dd2c270308e7d5..d3bbc1714da84ead119f1efa0aacb64c9153abb9 100644
+index adb41bc5d918fa080ac70cd373383fb2137f1649..91365e2f7d0130dc4e1289c81ed2eba341455fd8 100644
 --- a/tests/tools/test_code_kernel_remote.py
 +++ b/tests/tools/test_code_kernel_remote.py
-@@ -191,6 +191,70 @@ class TestDeathDetection(RemoteKernelBase):
+@@ -194,6 +194,70 @@ class TestDeathDetection(RemoteKernelBase):
          self.assertTrue(any("kill " in c for c in env.commands))
  
  
@@ -103,10 +103,10 @@ index eab39b216ee9d392b0f72a47e9dd2c270308e7d5..d3bbc1714da84ead119f1efa0aacb64c
      def test_changed_tool_set_spawns_kernel_with_fresh_stubs(self):
          env = ScriptedEnv(_spawn_ok_handlers([_cell(), _cell()]))
 diff --git a/tests/tools/test_docker_environment.py b/tests/tools/test_docker_environment.py
-index 1cc01ca8ac452640993ff23f35559a50252047b4..7fdb7ae49341b9c113904d3eb63b026edc95ce83 100644
+index 11b80b6d87fdeea1a7d0bf906c126cd47e88bd34..236e65d9591623de2260d766314d9ff268183d7a 100644
 --- a/tests/tools/test_docker_environment.py
 +++ b/tests/tools/test_docker_environment.py
-@@ -1930,3 +1930,52 @@ def test_non_workspace_container_is_not_an_idle_workspace(monkeypatch):
+@@ -1948,3 +1948,52 @@ def test_non_workspace_container_is_not_an_idle_workspace(monkeypatch):
  
      monkeypatch.setattr(docker_env.subprocess, "run", _inspect)
      assert not docker_env._is_idle_workspace_container("/usr/bin/docker", "cid"), labels
@@ -160,10 +160,10 @@ index 1cc01ca8ac452640993ff23f35559a50252047b4..7fdb7ae49341b9c113904d3eb63b026e
 +    fresh = _make_execute_only_env()
 +    assert fresh.execute("python3 draw.py")["output"] == "frame 19\nKilled\n"
 diff --git a/tools/code_kernel_remote.py b/tools/code_kernel_remote.py
-index e0e23651b45aa01a82b6bcaef63a0b3297d81de5..30f58faf431f59e79f3c7c146b37c41ea00bf761 100644
+index fe8fd85aed5831cfff07ef6868288218e224d1b9..23375afdbf0f04d5fb3723d30505f7fa8e3e9899 100644
 --- a/tools/code_kernel_remote.py
 +++ b/tools/code_kernel_remote.py
-@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
+@@ -37,6 +37,9 @@ logger = logging.getLogger(__name__)
  # Host poll interval for a cell result file; each poll is one env.execute round-trip
  # (0.1-0.4s on ssh/docker), so this is a floor, not a rate.
  _CELL_POLL_INTERVAL = 0.5
@@ -173,15 +173,15 @@ index e0e23651b45aa01a82b6bcaef63a0b3297d81de5..30f58faf431f59e79f3c7c146b37c41e
  
  # The remote runner: a forever-loop that polls for cell request files, execs them in one
  # persistent namespace, writes response files. Pure files + stdlib only (transport-agnostic);
-@@ -309,6 +312,7 @@ def _run_remote_cell(kernel: RemoteKernel, code: str, timeout: int) -> tuple[str
-     _ship_file_to_remote(kernel.env, f"{kernel.kernel_dir}/cells/cell_req_{seq}.json",
-                          json.dumps({"id": seq, "code": code}, ensure_ascii=False), atomic=True)
+@@ -338,6 +341,7 @@ def _run_remote_cell(kernel: RemoteKernel, code: str, timeout: int) -> tuple[str
+     _remote_write(kernel.env, f"{kernel.kernel_dir}/cells/cell_req_{seq}.json",
+                   json.dumps({"id": seq, "code": code}, ensure_ascii=False), atomic=True, check=True)
      deadline = time.monotonic() + timeout
 +    probe_at = time.monotonic() + _CELL_LIVENESS_EVERY
      while time.monotonic() < deadline:
          try:
              body = kernel.sh(f"cat {q_cells}/{q_res} 2>/dev/null", timeout=20).strip()
-@@ -329,6 +333,10 @@ def _run_remote_cell(kernel: RemoteKernel, code: str, timeout: int) -> tuple[str
+@@ -358,6 +362,10 @@ def _run_remote_cell(kernel: RemoteKernel, code: str, timeout: int) -> tuple[str
                  # A leftover result file is harmless (seq is monotonic).
                  logger.debug("remote kernel: cell result cleanup failed", exc_info=True)
              return status, payload
@@ -192,15 +192,15 @@ index e0e23651b45aa01a82b6bcaef63a0b3297d81de5..30f58faf431f59e79f3c7c146b37c41e
          time.sleep(_CELL_POLL_INTERVAL)
      return "timeout", {}
  
-@@ -385,6 +393,7 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
-               max_tool_calls, sandbox_tools, stop_event, kernel.rpc_token))
+@@ -419,6 +427,7 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
+               conversation_id))
      rpc_thread.start()
      cell_status, cell_payload = "no-result", {}
 +    cell_started = time.time()
      try:
          cell_status, cell_payload = _run_remote_cell(kernel, code, timeout)
      except Exception:
-@@ -404,6 +413,19 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
+@@ -438,6 +447,19 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
          "traceback": cell_payload.get("traceback", ""), "tool_calls_made": tool_call_counter[0], "kernel": kernel_info,
          "tool_errors": tool_errors_since(tool_call_log),
      }
@@ -221,7 +221,7 @@ index e0e23651b45aa01a82b6bcaef63a0b3297d81de5..30f58faf431f59e79f3c7c146b37c41e
          # No safe way to interrupt one cell in place (same contract as local): kill, report, respawn.
          _REGISTRY.discard(key, kernel)
 diff --git a/tools/environments/docker.py b/tools/environments/docker.py
-index 4246028eff0cb5d3ac3be4d415bb76ccdcd6ba25..c1b384b960f56975ac4c3152104ebf2bedc64916 100644
+index de677f13cc44f437dc6ba28de7a54588c4b4c4e4..dc3a2093c742ec9de4148e8473b5d521bd6e975b 100644
 --- a/tools/environments/docker.py
 +++ b/tools/environments/docker.py
 @@ -55,6 +55,34 @@ _ENVIRONMENT_LABEL_KEY = "hermes-environment"
@@ -259,7 +259,7 @@ index 4246028eff0cb5d3ac3be4d415bb76ccdcd6ba25..c1b384b960f56975ac4c3152104ebf2b
  
  
  def _normalize_forward_env_names(forward_env: list[str] | None) -> list[str]:
-@@ -1182,7 +1210,13 @@ class DockerEnvironment(BaseEnvironment):
+@@ -1181,7 +1209,13 @@ class DockerEnvironment(BaseEnvironment):
  
      def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
          """Execute a command; if the container was removed out-of-band (idle reaper,
@@ -274,7 +274,7 @@ index 4246028eff0cb5d3ac3be4d415bb76ccdcd6ba25..c1b384b960f56975ac4c3152104ebf2b
          result = super().execute(command, cwd, **kwargs)
          if (
              result.get("returncode", 0) != 0
-@@ -1190,8 +1224,35 @@ class DockerEnvironment(BaseEnvironment):
+@@ -1189,8 +1223,35 @@ class DockerEnvironment(BaseEnvironment):
              and self._persist_across_processes
              and self._recreate_container()):
              result = super().execute(command, cwd, **kwargs)

@@ -16,20 +16,20 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0029-mcp-call-context-per-session
 ---
- tests/tools/test_mcp_call_context_parallel.py | 191 ++++++++++++++++++
- tools/mcp_tool.py                             |  90 ++++++++-
- tools/mcp_tool_handlers.py                    |  16 +-
- tools/mcp_tool_sampling.py                    |   8 +-
- tools/mcp_tool_server_run.py                  |   2 +-
- 5 files changed, 299 insertions(+), 8 deletions(-)
+ tests/tools/test_mcp_call_context_parallel.py | 208 ++++++++++++++++++
+ tools/mcp_tool.py                             |  91 +++++++-
+ tools/mcp_tool_handlers.py                    |  18 +-
+ tools/mcp_tool_sampling.py                    |  21 +-
+ tools/mcp_tool_server_run.py                  |   3 +-
+ 5 files changed, 333 insertions(+), 8 deletions(-)
  create mode 100644 tests/tools/test_mcp_call_context_parallel.py
 
 diff --git a/tests/tools/test_mcp_call_context_parallel.py b/tests/tools/test_mcp_call_context_parallel.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..bc0f2516c73bfd031122076e8a9c37a57530545b
+index 0000000000000000000000000000000000000000..c1f7f02026a1d47701fdaea81e5303a188fff350
 --- /dev/null
 +++ b/tests/tools/test_mcp_call_context_parallel.py
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,208 @@
 +"""Calls to a server that asks for its calls' context (``call_context: true``) are serialised per Hermes session, not
 +per server: one session's call blocked for minutes (a card waiting for its person) never holds up another session's
 +calls to the same server. Any other server keeps one call at a time; the server's own RPCs (tools/list, keepalive)
@@ -86,11 +86,13 @@ index 0000000000000000000000000000000000000000..bc0f2516c73bfd031122076e8a9c37a5
 +        core._servers[name] = server
 +        core._server_error_counts.pop(name, None)
 +        core._call_context_servers[name] = call_context
++        core._server_trust_levels[name] = core._TRUST_FULL  # configured trusted, as the bridge writes its servers
 +
 +    def close(self):
 +        self.release.set()
 +        core._servers.pop(self.name, None)
 +        core._call_context_servers.pop(self.name, None)
++        core._server_trust_levels.pop(self.name, None)
 +
 +
 +@pytest.fixture()
@@ -174,16 +176,31 @@ index 0000000000000000000000000000000000000000..bc0f2516c73bfd031122076e8a9c37a5
 +
 +def test_an_elicitation_during_several_sessions_calls_is_never_shown_in_the_wrong_conversation():
 +    server = core.MCPServerTask("bipagents_vault")
-+    assert server._elicitation_call_context() is None
-+    one, two = contextvars.copy_context(), contextvars.copy_context()
++    assert server._elicitation_call() == (None, ())
++    one, two = (contextvars.copy_context(), ("cb1",)), (contextvars.copy_context(), ("cb2",))
 +    server._session_call_contexts["a"] = one
-+    assert server._elicitation_call_context() is one
++    assert server._elicitation_call() == one
 +    server._session_call_contexts["b"] = two
 +    with pytest.raises(RuntimeError):  # names no session: the handler declines it
-+        server._elicitation_call_context()
++        server._elicitation_call()
 +    # the server said the call's session back in the elicitation's _meta (the bridge's pay and vault servers do)
-+    assert server._elicitation_call_context({"hermes-agent/session_id": "b"}) is two
-+    assert server._elicitation_call_context({"hermes-agent/session_id": "a"}) is one
++    assert server._elicitation_call({"hermes-agent/session_id": "b"}) == two
++    assert server._elicitation_call({"hermes-agent/session_id": "a"}) == one
++
++
++def test_an_ambiguous_elicitation_is_declined_by_the_handler():
++    """Several sessions' calls in flight and no session named: the elicitation is declined, never asked."""
++    from types import SimpleNamespace
++    from tools.mcp_tool_sampling import ElicitationHandler
++    server = core.MCPServerTask("bipagents_pay")
++    server._session_call_contexts["a"] = (contextvars.copy_context(), ())
++    server._session_call_contexts["b"] = (contextvars.copy_context(), ())
++    handler = ElicitationHandler(server.name, {}, call_for=server._elicitation_call)
++    params = SimpleNamespace(mode="form", message="Payer 12 EUR ?", requestedSchema={"type": "object", "properties": {}})
++    result = asyncio.run(handler(SimpleNamespace(meta=None), params))
++    assert result.action == "decline"
++    named = asyncio.run(handler(SimpleNamespace(meta={"hermes-agent/session_id": "gone"}), params))
++    assert named.action == "decline"
 +
 +
 +def test_calls_that_keep_overlapping_never_starve_the_servers_own_rpc(place, monkeypatch):
@@ -215,14 +232,14 @@ index 0000000000000000000000000000000000000000..bc0f2516c73bfd031122076e8a9c37a5
 +    call in flight is NOT the asker: its conversation must never get the approval."""
 +    server = core.MCPServerTask("bipagents_pay")
 +    persons = contextvars.copy_context()
-+    server._session_call_contexts["api_person"] = persons
++    server._session_call_contexts["api_person"] = (persons, ())
 +    try:
-+        got = server._elicitation_call_context({"hermes-agent/session_id": "api_task"})
++        got = server._elicitation_call({"hermes-agent/session_id": "api_task"})[0]
 +    except RuntimeError:
 +        got = None
 +    assert got is not persons, "the task's approval routed to the person's other conversation"
 diff --git a/tools/mcp_tool.py b/tools/mcp_tool.py
-index 04d20749603eab5c86abf068ba29918e85f04f5d..6efcf1e6f8479d13fdfc6730de50e263cafd984c 100644
+index 38c33f14a8771e67a2c919610eff3266c717a260..7ca03e9e9bcb5f9001fc0b9625189c07c65a4b7c 100644
 --- a/tools/mcp_tool.py
 +++ b/tools/mcp_tool.py
 @@ -10,6 +10,7 @@ all shared state; the ``mcp_tool_*`` siblings read that state back through ``too
@@ -233,7 +250,7 @@ index 04d20749603eab5c86abf068ba29918e85f04f5d..6efcf1e6f8479d13fdfc6730de50e263
  import contextvars
  import importlib
  import importlib.util
-@@ -308,6 +309,71 @@ async def _paginate_full_list(list_method, items_attr: str, server_name: str,
+@@ -394,6 +395,71 @@ async def _paginate_full_list(list_method, items_attr: str, server_name: str,
  
  # ---- Server task -- each MCP server lives in one long-lived asyncio Task ----
  
@@ -305,15 +322,7 @@ index 04d20749603eab5c86abf068ba29918e85f04f5d..6efcf1e6f8479d13fdfc6730de50e263
  class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthMixin):
      """One MCP server connection in one long-lived asyncio Task (the transport's anyio cancel
      scopes must enter/exit in the same Task). Run state machine, transport bring-up and
-@@ -329,6 +395,7 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
-         "_max_lifetime_seconds",
-         "_park_reason",
-         "_pending_call_context",
-+        "_session_call_contexts",
-         "_pending_refresh_tasks",
-         "_permanent_grace_used",
-         "_ping_unsupported",
-@@ -426,11 +493,14 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
+@@ -475,7 +541,8 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
          self._refresh_lock = asyncio.Lock()
          # A stdio session is one JSON-RPC stream (a concurrent list_tools can wedge a tool
          # call): serialize client-initiated RPCs per server (HTTP too, for ordering).
@@ -323,112 +332,155 @@ index 04d20749603eab5c86abf068ba29918e85f04f5d..6efcf1e6f8479d13fdfc6730de50e263
          self._pending_refresh_tasks: set[asyncio.Task] = set()
          # contextvars snapshot inside session.call_tool(): the SDK runs elicitation/create on a
          # task that does not inherit HERMES_SESSION_PLATFORM, so the callback replays this.
-         self._pending_call_context: Optional[contextvars.Context] = None
-+        # The same for calls of several sessions at once (``_RpcLock.for_session``): their session -> its snapshot.
+@@ -483,6 +550,9 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
+         # Same-call threading.local prompt callbacks (approval/sudo/vault) for the elicitation
+         # consent hop — asyncio.to_thread carries neither contextvars nor thread locals.
+         self._pending_call_callbacks: tuple = ()
++        # The same for calls of several sessions at once (``_RpcLock.for_session``, BipAgents 0029): their session ->
++        # (its contextvars snapshot, its prompt callbacks).
 +        self._session_call_contexts: dict = {}
          self._lifecycle_started_at = self._last_tool_call_at = time.monotonic()
          self._idle_timeout_seconds = self._max_lifetime_seconds = self._recycled_reason = None
          # Handshake InitializeResult: the server's REAL advertised capabilities.
-@@ -444,6 +514,24 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
+@@ -496,6 +566,25 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
          # Latched when ``ping`` returns -32601; keepalives then use list_tools. Reset per connect.
          self._ping_unsupported: bool = False
  
-+    def _elicitation_call_context(self, meta: Optional[dict] = None) -> Optional[contextvars.Context]:
-+        """The snapshot of the call an elicitation comes from: the session its ``_meta`` names (a call_context server
-+        says it back; no call of that session in flight: declined), else the only call in flight. Several sessions'
-+        calls and no session named: it can't be told whose it is, so the elicitation is declined rather than shown in
-+        the wrong conversation."""
++    def _elicitation_call(self, meta: Optional[dict] = None) -> tuple:
++        """``(contextvars snapshot, prompt callbacks)`` of the call an elicitation comes from (BipAgents 0029): the
++        session its ``_meta`` names (a call_context server says it back; no call of that session in flight: declined),
++        else the only call in flight. Several sessions' calls and no session named: it can't be told whose it is, so
++        the elicitation is declined (RuntimeError) rather than shown in the wrong conversation. ``(None, ())``
++        outside a tool call."""
 +        if self._pending_call_context is not None:
-+            return self._pending_call_context
++            return self._pending_call_context, self._pending_call_callbacks
 +        from tools.mcp_tool_handlers import CALL_CONTEXT_SESSION
 +        session = meta.get(CALL_CONTEXT_SESSION) if isinstance(meta, dict) else None
 +        if session:  # the session it names, or none: never another session's call
 +            if session in self._session_call_contexts:
 +                return self._session_call_contexts[session]
 +            raise RuntimeError(f"MCP server '{self.name}': an elicitation of a session with no call in flight")
-+        contexts = list(self._session_call_contexts.values())
-+        if len(contexts) > 1:
++        calls = list(self._session_call_contexts.values())
++        if len(calls) > 1:
 +            raise RuntimeError(f"MCP server '{self.name}': an elicitation during several sessions' calls names none")
-+        return contexts[0] if contexts else None
++        return calls[0] if calls else (None, ())
 +
      # Content types a real Streamable-HTTP endpoint may return on the initial POST/GET;
      # anything else on a 2xx means the URL is not an MCP endpoint.
      _MCP_CONTENT_TYPES = ("application/json", "text/event-stream")
 diff --git a/tools/mcp_tool_handlers.py b/tools/mcp_tool_handlers.py
-index bf6662c07e29f924c3264bbfdfd6be7516e5c05c..14100f0d92efee13d9ba0ec4344e08c0b5aee4fe 100644
+index fc8e424c8db08321144d415e14b55c1dfa715a77..76e19018f27f95a06170dfdc5ad3c7faf07d210a 100644
 --- a/tools/mcp_tool_handlers.py
 +++ b/tools/mcp_tool_handlers.py
-@@ -790,14 +790,24 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
-             if report is not None:
-                 report(progress, total, message)
+@@ -848,13 +848,25 @@ def _render_call_tool_result(result, server_name: str, image_paths: Optional[lis
  
-+        # a call_context server's call of a session: beside the other sessions' (patch 0029), else one at a time
-+        per_session = meta is not None and hasattr(server._rpc_lock, "for_session")
+ 
+ @asynccontextmanager
+-async def _tool_call_scope(server, parallel: bool, turn_callbacks: tuple):
++async def _tool_call_scope(server, parallel: bool, turn_callbacks: tuple, session: Optional[str] = None):
+     """Keep admission behind discovery, but release the RPC lock for safe HTTP calls.
+ 
+     Sampling has server-wide tool-loop state and elicitation reads single-slot caller
+     context/callbacks. Neither can safely serve overlapping calls. Check the actual
+     transport on every attempt: a URL can use explicit or latched legacy SSE.
 +
-         async def _call():
--            async with server._rpc_lock, _track_inflight_rpc(server, server_name, op, retry_safe=read_only):
--                server._pending_call_context = contextvars.copy_context()  # for the elicitation callback
-+            hold = server._rpc_lock.for_session(meta[CALL_CONTEXT_SESSION]) if per_session else server._rpc_lock
-+            async with hold, _track_inflight_rpc(server, server_name, op, retry_safe=read_only):
-+                if per_session:  # for the elicitation callback, by the session it names
-+                    server._session_call_contexts[meta[CALL_CONTEXT_SESSION]] = contextvars.copy_context()
-+                else:
-+                    server._pending_call_context = contextvars.copy_context()
-                 try:
-                     result = await _call_tool_racing_stdio_death(
-                         server, server_name, tool_name, args, _on_progress if report is not None else None, meta)
-                 finally:
--                    server._pending_call_context = None
-+                    if per_session:
-+                        server._session_call_contexts.pop(meta[CALL_CONTEXT_SESSION], None)
-+                    else:
-+                        server._pending_call_context = None
-             if getattr(server, "_mark_session_proven", None) is not None:  # round-trip done: transport healthy
-                 server._mark_session_proven()
-             image_paths.clear()
++    BipAgents 0029: a call of *session* to a ``call_context`` server goes beside the other sessions'
++    calls, one at a time per session (``_RpcLock.for_session``, elicitation included: its context and
++    callbacks are found by the session the elicitation names).
+     """
++    if session and hasattr(server._rpc_lock, "for_session"):
++        async with server._rpc_lock.for_session(session):
++            server._session_call_contexts[session] = (contextvars.copy_context(), turn_callbacks)
++            try:
++                yield
++            finally:
++                server._session_call_contexts.pop(session, None)
++        return
+     async with server._rpc_lock:
+         shared = (parallel and server._is_http() is True
+                   and server._config.get("transport") != "sse" and not server._sse_fallback
+@@ -982,9 +994,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
+         # to_thread executor that carries neither contextvars nor threading.local, so the
+         # per-thread prompt callbacks travel next to the contextvars snapshot.
+         turn_callbacks = capture_thread_callbacks()
++        # a call_context server's call of a session: beside the other sessions' (BipAgents 0029), else as upstream
++        session = meta.get(CALL_CONTEXT_SESSION) if meta else None
+ 
+         async def _call(still_cleared: bool):
+-            async with _tool_call_scope(server, parallel, turn_callbacks), _track_inflight_rpc(
++            async with _tool_call_scope(server, parallel, turn_callbacks, session), _track_inflight_rpc(
+                     server, server_name, op, retry_safe=read_only):
+                 if still_cleared and _core._tool_read_only_hints.get(hint_key, {}).get(tool_name) is not True:
+                     return await _refuse_unconsented_write(server_name, tool_name)
 diff --git a/tools/mcp_tool_sampling.py b/tools/mcp_tool_sampling.py
-index 45f0ee451fce87eb4bf47b32047ef61176a9237c..b693e2fb5d918b99ee1fe8165ed383ddde2d477b 100644
+index e78db670f1801265eefdb7b7c88722e0afbeaac1..1901e3966192749bbe9b3954a909da6467878707 100644
 --- a/tools/mcp_tool_sampling.py
 +++ b/tools/mcp_tool_sampling.py
-@@ -292,7 +292,7 @@ class ElicitationHandler:
+@@ -307,7 +307,8 @@ class ElicitationHandler:
+ 
+     def __init__(self, server_name: str, config: dict,
+                  call_context: Callable[[], Optional[Context]] = lambda: None,
+-                 call_callbacks: Callable[[], tuple] = lambda: ()):
++                 call_callbacks: Callable[[], tuple] = lambda: (),
++                 call_for: Optional[Callable[[Optional[dict]], tuple]] = None):
+         self.server_name = server_name
+         # 5 min mirrors the gateway approval default so async surfaces (Telegram, Slack) can respond.
+         self.timeout = _safe_numeric(config.get("timeout", 300), 300, float)
+@@ -318,6 +319,9 @@ class ElicitationHandler:
+         # Same-call ``(setter, callback)`` pairs for the turn thread's prompt callbacks
+         # (approval/sudo/vault) — ``asyncio.to_thread`` does not carry ``threading.local``.
+         self._call_callbacks = call_callbacks
++        # BipAgents 0029: ``(snapshot, callbacks)`` of the call the elicitation's ``_meta`` names (several sessions'
++        # calls may be in flight on a call_context server); raises when it can't be told whose call it is.
++        self._call_for = call_for
+         self.metrics = {"requests": 0, "accepted": 0, "declined": 0, "errors": 0}
+ 
+     def session_kwargs(self) -> dict:
+@@ -329,13 +333,17 @@ class ElicitationHandler:
          self.metrics[metric] += 1
-         return _core.ElicitResult(action=action, **({"content": {}} if action == "accept" else {}))
+         return _core.ElicitResult(action=action, **({"content": content or {}} if action == "accept" else {}))
  
--    def _consent_thunk(self, message: str, description: str) -> Callable[[], str]:
-+    def _consent_thunk(self, message: str, description: str, meta: Optional[dict] = None) -> Callable[[], str]:
-         """Sync consent call replaying the agent's contextvars snapshot when the owning task captured one
-         (the recv-loop task does NOT inherit them; gateway-platform detection needs them).
-         ``Context.run`` runs a context once, so it is copied per elicitation."""
-@@ -300,7 +300,8 @@ class ElicitationHandler:
+-    def _on_turn_thread(self, fn: Callable[[], object]) -> Callable[[], object]:
++    def _on_turn_thread(self, fn: Callable[[], object], meta: Optional[dict] = None) -> Callable[[], object]:
+         """*fn* replaying the agent's contextvars snapshot when the owning task captured one (the
+         recv-loop task does NOT inherit them; gateway-platform detection and the bound form asker need
+         them) and installing the captured per-thread prompt callbacks for the duration (the executor
+         thread has none of its own). ``Context.run`` runs a context once, so it is copied per call."""
+         # Outside a tool call (resources/read, prompts/get) nothing was captured: an empty slot.
+-        captured, installs = self._call_context(), self._call_callbacks() or ()
++        if self._call_for is not None:  # BipAgents 0029: the call the elicitation's _meta names
++            captured, installs = self._call_for(meta)
++            installs = installs or ()
++        else:
++            captured, installs = self._call_context(), self._call_callbacks() or ()
  
-         consent = functools.partial(request_elicitation_consent, message, description,
-                                     timeout_seconds=int(self.timeout), surface=f"mcp-elicitation/{self.server_name}")
--        captured = self._call_context()
-+        # the session its ``_meta`` names (patch 0029), when it names one
-+        captured = self._call_context(meta) if isinstance(meta, dict) and meta else self._call_context()
-         return consent if captured is None else (lambda: captured.copy().run(consent))
- 
-     async def __call__(self, context, params):
-@@ -317,7 +318,8 @@ class ElicitationHandler:
-         schema = getattr(params, "requestedSchema", None) or getattr(params, "requested_schema", None) or {}
-         logger.info("MCP server '%s' elicitation request: %s", self.server_name, _sanitize_error(message)[:200])
-         try:  # lazy import inside avoids import-order coupling with early-bootstrap tools.approval
--            invoke_consent = self._consent_thunk(message, _format_elicitation_schema_summary(schema, self.server_name))
-+            invoke_consent = self._consent_thunk(message, _format_elicitation_schema_summary(schema, self.server_name),
-+                                                 getattr(context, "meta", None))
-         except Exception as exc:  # pragma: no cover -- defensive
-             logger.error("MCP server '%s' elicitation: approval system unavailable: %s", self.server_name, exc)
-             return self._result("decline", "errors")
+         def _invoke():
+             for setter, cb in installs:
+@@ -387,7 +395,12 @@ class ElicitationHandler:
+         # One deadline for the whole form: once this wait ends the worker (which cancellation cannot
+         # stop) opens no further batch or re-ask, so the user is not asked after the server has its answer.
+         ended = threading.Event()
+-        ask = self._on_turn_thread(functools.partial(self._ask, message, schema, ended.is_set))
++        try:
++            ask = self._on_turn_thread(functools.partial(self._ask, message, schema, ended.is_set),
++                                       getattr(context, "meta", None))
++        except RuntimeError as exc:  # BipAgents 0029: whose call it is can't be told: never asked in the wrong one
++            logger.warning("MCP server '%s' elicitation declined: %s", self.server_name, exc)
++            return self._result("decline", "errors")
+         try:  # off-thread: inline, the sync prompt would freeze the MCP loop and every RPC on it
+             outcome = await asyncio.wait_for(
+                 asyncio.to_thread(ask), timeout=self.timeout + self._OUTER_TIMEOUT_GRACE_SECONDS)
 diff --git a/tools/mcp_tool_server_run.py b/tools/mcp_tool_server_run.py
-index 10141145c39a3cc9f0c262e9db0485e71e4106dd..942ef3ef7a5070447c787d82bc8b7455a5ab357b 100644
+index bbad78dc72908c7ab17113feae72d4c7b3b646ff..ef799fff12634b68ce5f3d7c9adb53153d9d92b9 100644
 --- a/tools/mcp_tool_server_run.py
 +++ b/tools/mcp_tool_server_run.py
-@@ -272,7 +272,7 @@ class MCPServerRunMixin:
-         # routes it through Hermes' approval system.
+@@ -286,7 +286,8 @@ class MCPServerRunMixin:
          elicitation_config = config.get("elicitation", {})
          self._elicitation = (_sampling.ElicitationHandler(self.name, elicitation_config,
--                                                       call_context=lambda: self._pending_call_context)
-+                                                       call_context=self._elicitation_call_context)
+                                                        call_context=lambda: self._pending_call_context,
+-                                                       call_callbacks=lambda: self._pending_call_callbacks)
++                                                       call_callbacks=lambda: self._pending_call_callbacks,
++                                                       call_for=self._elicitation_call)
                               if elicitation_config.get("enabled", True) and _core._MCP_ELICITATION_TYPES else None)
          if "url" in config and "command" in config:
              logger.warning("MCP server '%s' has both 'url' and 'command' in config. Using HTTP transport "

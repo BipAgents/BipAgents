@@ -1,6 +1,6 @@
 {
   "doc": "Hermes' own words the bridge tells its questions by, read at `base` (hermes/patches/BASE) by scripts/hermes-texts-check.py; checked by approval_level.rs's unit test. Never edited by hand.",
-  "base": "3b421578588243f920886e6fe79a6faa87ea026e",
+  "base": "a428f5344f777ccafe389c79d5b09384abef1437",
   "texts": {
     "elicitation_no_fields": {
       "file": "tools/mcp_tool_sampling.py",

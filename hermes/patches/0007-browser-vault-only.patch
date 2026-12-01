@@ -13,7 +13,7 @@ Bip-Patch: 0007-browser-vault-only
  create mode 100644 tests/tools/test_browser_vault_only.py
 
 diff --git a/model_tools.py b/model_tools.py
-index 22b293f050b28323510fda3387177b533a76cc56..d45d4ea824d7da30cbd87736a069f0197851cd81 100644
+index c13b70fe4a5fddfbb6a39a3c9f9ed4906a1da4ae..6f4c875e803121c235c32b39efa3f23c7e54a821 100644
 --- a/model_tools.py
 +++ b/model_tools.py
 @@ -330,6 +330,19 @@ def _apply_toolset_selection(tools: set, names: list[str], quiet_mode: bool, *,

@@ -20,14 +20,14 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 Bip-Patch: 0021-api-bot-chat-stays-api
 ---
  gateway/platforms/api_server_bot_chat.py      |  6 +-
- gateway/session_bot.py                        | 16 ++++
- tests/gateway/test_api_bot_chat_stays_api.py  | 84 +++++++++++++++++++
+ gateway/session_bot.py                        | 22 +++++
+ tests/gateway/test_api_bot_chat_stays_api.py  | 89 +++++++++++++++++++
  .../gateway/test_peer_dm_bot_chat_headless.py | 10 ++-
- 4 files changed, 111 insertions(+), 5 deletions(-)
+ 4 files changed, 122 insertions(+), 5 deletions(-)
  create mode 100644 tests/gateway/test_api_bot_chat_stays_api.py
 
 diff --git a/gateway/platforms/api_server_bot_chat.py b/gateway/platforms/api_server_bot_chat.py
-index ce3765ec8101f4883e7bca156a5d2eb62ab25bc6..a38e5b19ff6e8c1b05f0ec6367d107cb121371ea 100644
+index b229fc149506765ff71f726941fe8e0aad237641..4c7f5a5e0501df49a7313197279a480b3bcae28f 100644
 --- a/gateway/platforms/api_server_bot_chat.py
 +++ b/gateway/platforms/api_server_bot_chat.py
 @@ -44,6 +44,8 @@ async def create_peer_bot_chat(adapter, body):
@@ -37,60 +37,65 @@ index ce3765ec8101f4883e7bca156a5d2eb62ab25bc6..a38e5b19ff6e8c1b05f0ec6367d107cb
 +    if str(body.get('source') or 'api_server').strip() == 'api_server':
 +        return None  # an API client's own Bot Chat, an ordinary API row (BipAgents patch 0021); a peer names its source
      from aiohttp import web
-     from gateway.platforms.api_server import _error_response
+     from gateway.platforms.api_server import _error_response, _session_row
      if unsupported := sorted(set(body) - _PEER_CREATE_FIELDS):
-@@ -136,8 +138,10 @@ async def admit_peer_turn(runner, session_id, message, author):
-     tip = bot_chat_tip(authority, session_id)
-     if tip is None:
+@@ -141,7 +143,9 @@ async def admit_peer_turn(runner, session_id, message, author):
          return None
-+    from gateway.session_bot import api_bot_chat, displaceable_bot_chat
-+    if api_bot_chat(authority.db, authority.db.get_session_by_title('Bot Chat') or tip):
-+        return None  # an API client's own Bot Chat: the turn runs as an API turn (BipAgents patch 0021)
-     home = Path(authority.db.db_path).parent.resolve()
+     store = authority_store(authority)
+     home = store.scope.profile_dir
 -    from gateway.session_bot import displaceable_bot_chat
-     if displaceable_bot_chat(authority, authority.db.get_session_by_title('Bot Chat') or tip) is not None:
++    from gateway.session_bot import api_bot_chat, displaceable_bot_chat
++    if api_bot_chat(authority, store.sessions.get_by_title('Bot Chat') or tip):
++        return None  # an API client's own Bot Chat: the turn runs as an API turn (BipAgents patch 0021)
+     if displaceable_bot_chat(authority, store.sessions.get_by_title('Bot Chat') or tip) is not None:
          # The title is held by an API conversation no FIFO can own (#140769, MSG-21): the owner
          # moves it aside and mints the local Bot Chat for the peer, as ``create_peer_bot_chat`` does.
 diff --git a/gateway/session_bot.py b/gateway/session_bot.py
-index 136e0eebac50fdc0c3eb902608525a33bde17ad9..61415b26dfe2e9f49a83835fb6304db90c8bc7c8 100644
+index eb4b90cdeb22c9881d6e731615e430f24b640bb8..a514df81ad76ec0dad5c9b11c2be61ea74da368b 100644
 --- a/gateway/session_bot.py
 +++ b/gateway/session_bot.py
-@@ -225,6 +225,8 @@ def displaceable_bot_chat(authority, row, subject=None):
+@@ -222,6 +222,8 @@ def displaceable_bot_chat(authority, row, subject=None):
+     row = _row_fields(row)
      if str(row.get('chat_id') or '').startswith('local-'):
          return None  # every delivery asks: a bound local chat answers from its own row, with no read
-     db = authority.db
-+    if api_bot_chat(db, row):
++    if api_bot_chat(authority, row):
 +        return None  # an API client's own Bot Chat stays where it is (BipAgents patch 0021)
-     tip = db.get_session(db.get_compression_tip(row['id']) or row['id'])
-     from gateway.session_route_recovery import handed_off_ref, superseded_hand_off
-     if tip is not None and (lane := handed_off_ref(authority, tip['id'])) is not None:
-@@ -273,6 +275,20 @@ def release_superseded_bot_chat_at_boot(db, store):
-         release_superseded_bot_chat(db, store, tip.get('session_key'), row['id'])
+     store = authority_persistence(authority)
+     tip = store.sessions.get(store.lineage.tip(row['id']))
+     tip = None if tip is None else _row_fields(tip)
+@@ -277,6 +279,26 @@ def release_superseded_bot_chat_at_boot(persistence, store):
+         release_superseded_bot_chat(persistence, store, tip.session_key, row.session_id)
  
  
-+def api_bot_chat(db, row):
++def api_bot_chat(authority, row):
 +    """Whether the Bot Chat *row* is an API client's own conversation (BipAgents patch 0021): made with
 +    a plain ``POST /api/sessions`` (``source`` ``api_server``) and run by that client through the Runs
 +    API, its history the client's. No local chat in its lineage. Such a Bot Chat is never moved aside
 +    and never handed to the FIFO: a turn into it (the client's own, or a peer's through the API doors)
-+    runs as an API turn, as it did before session authority, with its events streamed to the caller."""
-+    if row is None or str(row.get('chat_id') or '').startswith('local-'):
++    runs as an API turn, as it did before session authority, with its events streamed to the caller.
++    *row* is a ``SessionRecord`` or a ``sessions`` row mapping."""
++    if row is None:
 +        return False
-+    tip = db.get_session(db.get_compression_tip(row['id']) or row['id']) or row
++    row = _row_fields(row)
++    if str(row.get('chat_id') or '').startswith('local-'):
++        return False
++    store = authority_persistence(authority)
++    tip = store.sessions.get(store.lineage.tip(row['id']))
++    tip = row if tip is None else _row_fields(tip)
 +    if str(tip.get('chat_id') or '').startswith('local-'):
 +        return False
 +    return 'api_server' in (str(row.get('source') or ''), str(tip.get('source') or ''))
 +
 +
- def _kept_local_history(db, row, subject=None):
+ def _kept_local_history(own_profile, row, rule, subject=None):
      """Whether an unbound row is local history the Bot Chat door must leave in place: a CLI, TUI
      or Desktop row the delivering *subject* or the host owner adopts by the native open's own rule
 diff --git a/tests/gateway/test_api_bot_chat_stays_api.py b/tests/gateway/test_api_bot_chat_stays_api.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..7a25d4542d16c155616108ed23c848a015ec29f9
+index 0000000000000000000000000000000000000000..c98289ee06de1ac097eb7dc57a1869cd171394e6
 --- /dev/null
 +++ b/tests/gateway/test_api_bot_chat_stays_api.py
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,89 @@
 +"""BipAgents patch 0021: an API client's own "Bot Chat" stays an API conversation under session authority.
 +
 +BipAgents' bridge makes each agent's main conversation with ``POST /api/sessions {"title": "Bot Chat"}`` and
@@ -104,21 +109,26 @@ index 0000000000000000000000000000000000000000..7a25d4542d16c155616108ed23c848a0
 +"""
 +import pytest
 +
++from tests.fixtures.storage_holder import raw_holder
++from tests.fixtures.storage_read import session_row, transcript_rows
++from tests.fixtures.storage_seed import seed_messages
 +from tests.gateway.test_peer_dm_bot_chat_headless import AUTHOR, _api_admissions, _local_owner, _sessions, headless  # noqa: F401
++
++pytestmark = pytest.mark.usefixtures("authority_cwd_in_tmp")  # symbolic profile ids are relative homes
 +
 +
 +async def _client_bot_chat(headless, **extra):
 +    created = await headless.cli.post("/api/sessions", json={"title": "Bot Chat", **extra})
 +    assert created.status == 201, await created.text()
 +    session_id = (await created.json())["session"]["id"]
-+    row = headless.authority.db.get_session(session_id)
++    row = session_row(headless.authority.persistence, session_id)
 +    assert row['source'] == 'api_server' and not str(row.get('chat_id') or '').startswith('local-'), row
-+    headless.authority.db.append_message(session_id, 'user', 'old history')
++    seed_messages(headless.authority.persistence, session_id, {'role': 'user', 'content': 'old history'})
 +    return session_id
 +
 +
 +def _titles(db):
-+    return sorted(r[0] for r in db._read_all("SELECT title FROM sessions WHERE title LIKE 'Bot Chat%'"))
++    return sorted(r[0] for r in raw_holder(db)._read_all("SELECT title FROM sessions WHERE title LIKE 'Bot Chat%'"))
 +
 +
 +@pytest.mark.parametrize('extra', [{}, {'source': 'api_server'}])
@@ -130,24 +140,24 @@ index 0000000000000000000000000000000000000000..7a25d4542d16c155616108ed23c848a0
 +
 +@pytest.mark.asyncio
 +async def test_a_run_in_an_api_bot_chat_is_an_api_turn_and_nothing_moves(headless):
-+    db = headless.authority.db
++    db = headless.authority.persistence
 +    session_id = await _client_bot_chat(headless)
 +    resp = await headless.cli.post("/v1/runs", json={"input": "hello", "session_id": session_id})
 +    body = await resp.json()
 +    assert resp.status == 202, body
 +    assert _api_admissions(headless.authority), 'the turn was admitted as an API turn'
 +    assert headless.executed == [], 'nothing went to the FIFO'
-+    assert db.get_session_by_title('Bot Chat')['id'] == session_id and _titles(db) == ['Bot Chat']
-+    assert [m['content'] for m in db.get_messages(session_id)][:1] == ['old history']
++    assert db.sessions.get_by_title('Bot Chat').session_id == session_id and _titles(db) == ['Bot Chat']
++    assert [m['content'] for m in transcript_rows(db, session_id)][:1] == ['old history']
 +
 +
 +@pytest.mark.asyncio
 +async def test_a_peer_turn_into_an_api_bot_chat_is_left_to_the_api_doors(headless):
 +    from gateway.platforms.api_server_bot_chat import admit_peer_turn
-+    db = headless.authority.db
++    db = headless.authority.persistence
 +    session_id = await _client_bot_chat(headless)
 +    assert await admit_peer_turn(headless.authority.runner, session_id, 'ping', AUTHOR) is None
-+    assert db.get_session_by_title('Bot Chat')['id'] == session_id and len(_sessions(headless.authority)) == 1
++    assert db.sessions.get_by_title('Bot Chat').session_id == session_id and len(_sessions(headless.authority)) == 1
 +    # a peer's create-if-missing finds the title taken, as for any existing Bot Chat
 +    again = await headless.cli.post("/api/sessions", json={"title": "Bot Chat", "source": "bot_peer_dm"})
 +    assert again.status == 400 and (await again.json())['error']['code'] == 'invalid_title'
@@ -155,17 +165,17 @@ index 0000000000000000000000000000000000000000..7a25d4542d16c155616108ed23c848a0
 +
 +@pytest.mark.asyncio
 +async def test_a_local_delivery_never_moves_an_api_bot_chat_aside(headless):
-+    from pathlib import Path
 +    from gateway.session_authorities import served_profile_name
 +    from gateway.session_bot import deliver, displaceable_bot_chat
-+    from hermes_state_runtime import RuntimeStoreError
-+    db = headless.authority.db
++    from persistence.core.errors import AuthorityRefusal
++    db = headless.authority.persistence
 +    session_id = await _client_bot_chat(headless)
-+    assert displaceable_bot_chat(headless.authority, db.get_session(session_id)) is None
-+    profile = served_profile_name(Path(db.db_path).parent.resolve())
-+    with pytest.raises(RuntimeStoreError):
++    assert displaceable_bot_chat(headless.authority, db.sessions.get(session_id)) is None
++    assert displaceable_bot_chat(headless.authority, session_row(db, session_id)) is None
++    profile = served_profile_name(db.scope.profile_dir)
++    with pytest.raises(AuthorityRefusal):
 +        await deliver(_local_owner(headless.authority), dict(id='e' * 32, profile=profile, message='relayed', author=AUTHOR))
-+    assert db.get_session_by_title('Bot Chat')['id'] == session_id and _titles(db) == ['Bot Chat']
++    assert db.sessions.get_by_title('Bot Chat').session_id == session_id and _titles(db) == ['Bot Chat']
 +    assert headless.executed == []
 +
 +
@@ -173,14 +183,14 @@ index 0000000000000000000000000000000000000000..7a25d4542d16c155616108ed23c848a0
 +async def test_a_peers_own_create_still_mints_the_local_bot_chat(headless):
 +    created = await headless.cli.post("/api/sessions", json={"title": "Bot Chat", "source": "bot_peer_dm"})
 +    assert created.status == 201, await created.text()
-+    row = headless.authority.db.get_session_by_title('Bot Chat')
-+    assert str(row['chat_id']).startswith('local-'), row
++    row = headless.authority.persistence.sessions.get_by_title('Bot Chat')
++    assert str(row.chat_id).startswith('local-'), row
 diff --git a/tests/gateway/test_peer_dm_bot_chat_headless.py b/tests/gateway/test_peer_dm_bot_chat_headless.py
-index f5008d5107e563001bae85915fd740ef58dcbf4f..616ccbc862cb147cf7c7ff5fd9acd13a1be54c9f 100644
+index 518e032728854b85b6ee9461e5f338f691136c21..8f4ae49f37627fc698ea8492acf08c0cbf248999 100644
 --- a/tests/gateway/test_peer_dm_bot_chat_headless.py
 +++ b/tests/gateway/test_peer_dm_bot_chat_headless.py
-@@ -128,9 +128,11 @@ async def test_concurrent_peer_creates_mint_one_local_bot_chat(headless):
-     assert headless.authority.db.get_session_by_title('Bot Chat')['id'] == rows[0][0]
+@@ -133,9 +133,11 @@ async def test_concurrent_peer_creates_mint_one_local_bot_chat(headless):
+     assert headless.authority.persistence.sessions.get_by_title('Bot Chat').session_id == rows[0][0]
  
  
 -def _api_bot_chat(db, sid='api_1_stale', source='api_server', hidden=True):
@@ -191,11 +201,11 @@ index f5008d5107e563001bae85915fd740ef58dcbf4f..616ccbc862cb147cf7c7ff5fd9acd13a
 +    an ``api_`` row, no ``chat_id``, that no native client can ever adopt. (An ``api_server`` row, an
 +    API client's own Bot Chat, stays an API conversation: BipAgents patch 0021,
 +    test_api_bot_chat_stays_api.py.)"""
-     db.create_session(sid, source)
-     db.set_session_title(sid, 'Bot Chat')
-     db.append_message(sid, 'user', 'old history')
-@@ -148,7 +150,7 @@ def _assert_displaced(db, old, new):
-     assert [r[0] for r in titled] == [new] and str(db.get_session(new)['chat_id']).startswith('local-')
+     seed_session(db, sid, source)
+     db.sessions.set_title(sid, 'Bot Chat')
+     seed_messages(db, sid, {'role': 'user', 'content': 'old history'})
+@@ -153,7 +155,7 @@ def _assert_displaced(db, old, new):
+     assert [r[0] for r in titled] == [new] and str(session_row(db, new)['chat_id']).startswith('local-')
  
  
 -@pytest.mark.parametrize('source', ['api_server', 'bot_peer_dm'])

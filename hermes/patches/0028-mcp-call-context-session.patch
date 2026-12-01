@@ -76,10 +76,10 @@ index 0000000000000000000000000000000000000000..1ca04b125c84ce80e3b551fca25a73c0
 +    asyncio.run(handlers._call_tool_racing_stdio_death(server, "weather", "now", {}, None, None))
 +    assert "meta" not in sent
 diff --git a/tools/mcp_tool.py b/tools/mcp_tool.py
-index 8992500c5e783cfe04559299ceb9d6c29e198b12..04d20749603eab5c86abf068ba29918e85f04f5d 100644
+index e7e0634b633df1e7b9a0140e00676659dc893d4d..38c33f14a8771e67a2c919610eff3266c717a260 100644
 --- a/tools/mcp_tool.py
 +++ b/tools/mcp_tool.py
-@@ -524,6 +524,10 @@ _CIRCUIT_BREAKER_THRESHOLD, _CIRCUIT_BREAKER_COOLDOWN_SEC = 3, 60.0
+@@ -576,6 +576,10 @@ _CIRCUIT_BREAKER_THRESHOLD, _CIRCUIT_BREAKER_COOLDOWN_SEC = 3, 60.0
  # key (its policy for the name, even when it adopted another profile's connection);
  # ``_tool_read_only_hints`` by the connection key (the server's own tool annotations).
  _server_trust_levels: dict[Any, str] = {}
@@ -91,10 +91,10 @@ index 8992500c5e783cfe04559299ceb9d6c29e198b12..04d20749603eab5c86abf068ba29918e
  # Declared per-tool costs + per-chat spend limit (``tools.mcp_tool_costs.CostPolicy``), keyed like
  # ``_server_trust_levels``: the consuming profile's policy. Absent = no costs, behaviour unchanged.
 diff --git a/tools/mcp_tool_handlers.py b/tools/mcp_tool_handlers.py
-index 99243c23d1534807d77a66f8209ead2e6d340a1d..bf6662c07e29f924c3264bbfdfd6be7516e5c05c 100644
+index 87003db0f0e51a346d47c3d08a11c9239cca0a1e..fc8e424c8db08321144d415e14b55c1dfa715a77 100644
 --- a/tools/mcp_tool_handlers.py
 +++ b/tools/mcp_tool_handlers.py
-@@ -503,7 +503,22 @@ async def _track_inflight_rpc(server: Any, server_name: str, op: str, *, retry_s
+@@ -603,7 +603,22 @@ async def _track_inflight_rpc(server: Any, server_name: str, op: str, *, retry_s
              inflight.discard(task)
  
  
@@ -118,7 +118,7 @@ index 99243c23d1534807d77a66f8209ead2e6d340a1d..bf6662c07e29f924c3264bbfdfd6be75
      """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
      child must not hold the slot for the full timeout) and mid-call (race against
      ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
-@@ -520,6 +535,8 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
+@@ -620,6 +635,8 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
      # A progress callback makes the SDK send ``_meta.progressToken``, the spec's opt-in for
      # ``notifications/progress``; without one the server must stay silent.
      extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
@@ -127,7 +127,7 @@ index 99243c23d1534807d77a66f8209ead2e6d340a1d..bf6662c07e29f924c3264bbfdfd6be75
      _call_coro = server.session.call_tool(tool_name, arguments=args, **extra)
      _watch_children = getattr(server, "_watch_stdio_children", None)
      if not (inspect.iscoroutinefunction(_watch_children) and asyncio.iscoroutine(_call_coro)):
-@@ -767,6 +784,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
+@@ -955,6 +972,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
          # Read on the agent's thread: the coroutine below runs on the MCP loop, outside this context.
          from agent.tool_progress_relay import current_tool_progress
          report = current_tool_progress()
@@ -135,17 +135,17 @@ index 99243c23d1534807d77a66f8209ead2e6d340a1d..bf6662c07e29f924c3264bbfdfd6be75
  
          async def _on_progress(progress, total, message):
              if report is not None:
-@@ -777,7 +795,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
-                 server._pending_call_context = contextvars.copy_context()  # for the elicitation callback
-                 try:
-                     result = await _call_tool_racing_stdio_death(
--                        server, server_name, tool_name, args, _on_progress if report is not None else None)
-+                        server, server_name, tool_name, args, _on_progress if report is not None else None, meta)
-                 finally:
-                     server._pending_call_context = None
+@@ -971,7 +989,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
+                 if still_cleared and _core._tool_read_only_hints.get(hint_key, {}).get(tool_name) is not True:
+                     return await _refuse_unconsented_write(server_name, tool_name)
+                 result = await _call_tool_racing_stdio_death(
+-                    server, server_name, tool_name, args, _on_progress if report is not None else None)
++                    server, server_name, tool_name, args, _on_progress if report is not None else None, meta)
              if getattr(server, "_mark_session_proven", None) is not None:  # round-trip done: transport healthy
+                 server._mark_session_proven()
+             image_paths.clear()
 diff --git a/tools/mcp_tool_registration.py b/tools/mcp_tool_registration.py
-index 2e457bad99288934d5312757646ca5165253be8f..c7c83f79b0ca679531cc844ff4c898676381fc69 100644
+index c3bcb2060a8b2c6a014709ab25428b9c55fbef58..2e2514bb689ef87ff5ed51b27bf558debbda33e1 100644
 --- a/tools/mcp_tool_registration.py
 +++ b/tools/mcp_tool_registration.py
 @@ -82,6 +82,7 @@ def _record_tool_trust_metadata(server_name: str, config: dict, tools: list[Any]
@@ -154,5 +154,5 @@ index 2e457bad99288934d5312757646ca5165253be8f..c7c83f79b0ca679531cc844ff4c89867
          _core._server_trust_levels[key] = _normalize_server_trust((config or {}).get("trust"))
 +        _core._call_context_servers[key] = (config or {}).get("call_context") is True
          _record_cost_policy(server_name, config, key)
-         hints = _core._tool_read_only_hints.setdefault(key, {})
-         hints.update({t.name: _annotation_read_only_hint(t) for t in tools if getattr(t, "name", None)})
+         # Reconnects retain handlers even when a tool disappears from tools/list.
+         # Missing metadata must fail closed, not preserve a stale read-only hint.

@@ -91,10 +91,10 @@ index 0000000000000000000000000000000000000000..b48b52661d704935760409f64235b26a
 +    finally:
 +        hermes_time.reset_cache()
 diff --git a/tools/environments/base.py b/tools/environments/base.py
-index bcb2ba0ae8deb2ad3151ca3892015aacd807c828..cf242703017a594da1839d2f4d2ca51078b2fabf 100644
+index 784eecc4cc6544018ddef0d9399958ffb33bd96a..c450d3f0b342d1704a28733976d34ffad2188825 100644
 --- a/tools/environments/base.py
 +++ b/tools/environments/base.py
-@@ -260,6 +260,24 @@ def env_uses_host_filesystem(env: object) -> bool:
+@@ -272,6 +272,24 @@ def env_uses_host_filesystem(env: object) -> bool:
  # ---------------------------------------------------------------------------
  
  
@@ -116,12 +116,12 @@ index bcb2ba0ae8deb2ad3151ca3892015aacd807c828..cf242703017a594da1839d2f4d2ca510
 +    return f"export TZ={shlex.quote(name)}\n{command}"
 +
 +
- class BaseEnvironment(ABC):
+ class BaseEnvironment(LongLivedProcessMixin, ABC):
      """Common interface and unified execution flow for all Hermes backends. Subclasses
      implement ``_run_bash()`` and ``cleanup()``; the base provides ``execute()`` with
-@@ -473,7 +491,7 @@ class BaseEnvironment(ABC):
-     def _wrap_command(self, command: str, cwd: str) -> str:
-         """Full bash script: source snapshot, cd, run, re-dump env, emit CWD markers."""
+@@ -527,7 +545,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
+         own, *seed_paths = self._shell_state_paths()
+         seeds = [self._quote_shell_path(p) for p in seed_paths]
          return _wrap_command_script(
 -            command,
 +            _with_profile_tz(command),

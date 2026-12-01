@@ -25,10 +25,10 @@ Bip-Patch: 0023-prompt-cache-stable-across-conversations
  create mode 100644 tests/agent/test_prompt_cache_stable.py
 
 diff --git a/agent/agent_init.py b/agent/agent_init.py
-index 50cb0f1b3a49add4ab0df9a37508de335d7ae5cb..331128eba1c8e5ca9827d344fc68510095e3afb8 100644
+index 4da4cc1b6b2bcca1356337a325243eeddb955d1a..3ade8e9b5032b958a185ddcd701e8e1a47767938 100644
 --- a/agent/agent_init.py
 +++ b/agent/agent_init.py
-@@ -1198,6 +1198,8 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
+@@ -1181,6 +1181,8 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
                      user_char_limit=mem_config.get("user_char_limit", 1375),
                      memory_enabled=agent._memory_enabled,
                      user_profile_enabled=agent._user_profile_enabled,
@@ -39,7 +39,7 @@ index 50cb0f1b3a49add4ab0df9a37508de335d7ae5cb..331128eba1c8e5ca9827d344fc685100
  
 diff --git a/agent/prompt_cache_notes.py b/agent/prompt_cache_notes.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..403bdf0dc7ef391a6823643b043108bcabf3b172
+index 0000000000000000000000000000000000000000..f6a7d71e7a0fba62144c3601d7cc6d0b314c1ce7
 --- /dev/null
 +++ b/agent/prompt_cache_notes.py
 @@ -0,0 +1,196 @@
@@ -68,7 +68,7 @@ index 0000000000000000000000000000000000000000..403bdf0dc7ef391a6823643b043108bc
 +import logging
 +from typing import Any, Optional
 +
-+from agent.message_content import flatten_message_text
++from session_rules.turns import flatten_message_text
 +
 +logger = logging.getLogger("run_agent")
 +
@@ -240,10 +240,10 @@ index 0000000000000000000000000000000000000000..403bdf0dc7ef391a6823643b043108bc
 +    agent._instructions_note = ""
 +    return note if isinstance(note, str) else ""
 diff --git a/agent/system_prompt.py b/agent/system_prompt.py
-index 21c96673478dc6d160fa7b5ad0bf889854024d6c..b87526e2f468dd2da20fd122b22a981d77122947 100644
+index 23170ce8e239863361f6bbe6439305efe0335849..922e1f764fedfff962323e8a81cea3ec80b854ca 100644
 --- a/agent/system_prompt.py
 +++ b/agent/system_prompt.py
-@@ -721,7 +721,7 @@ def _coding_parts(agent: Any) -> tuple[list[str], list[str], list[str]]:
+@@ -740,7 +740,7 @@ def _coding_parts(agent: Any) -> tuple[list[str], list[str], list[str]]:
  def _post_workspace_parts(agent: Any) -> list[str]:
      """Blocks that follow the worktree-specific context: environment probe
      (config.yaml agent.environment_probe; one line, nothing when clean, skipped
@@ -252,7 +252,7 @@ index 21c96673478dc6d160fa7b5ad0bf889854024d6c..b87526e2f468dd2da20fd122b22a981d
      parts: list[str] = []
      if getattr(agent, "_environment_probe", True):
          try:
-@@ -729,8 +729,8 @@ def _post_workspace_parts(agent: Any) -> list[str]:
+@@ -748,8 +748,8 @@ def _post_workspace_parts(agent: Any) -> list[str]:
              parts.append(get_environment_probe_line())
          except Exception:
              pass  # Probe failure must never block prompt build.
@@ -263,7 +263,7 @@ index 21c96673478dc6d160fa7b5ad0bf889854024d6c..b87526e2f468dd2da20fd122b22a981d
      parts.append(platform_hint(agent))
      return parts
  
-@@ -812,6 +812,10 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None)
+@@ -831,6 +831,10 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None)
      # The profile line names this home's path, so it rides in the volatile tier: the stable
      # prefix then stays byte-identical across every profile (and home) on the host.
      volatile_parts.append(_active_profile_line(agent))
@@ -275,10 +275,10 @@ index 21c96673478dc6d160fa7b5ad0bf889854024d6c..b87526e2f468dd2da20fd122b22a981d
      # Keep the renderer-owned runtime anchor after all user/plugin prose so quoted
      # host examples cannot shadow it during persisted-prompt validation.
 diff --git a/agent/turn_context.py b/agent/turn_context.py
-index 0bc725e42017a7814a7f3d806833944b2f8aade2..dfb0fcb62ac4ee307704fdab09ae9a18e98925a3 100644
+index eac857ec4d0ccc0e995cf7dc42267bcea8fa6d82..79c07d903307b66def85acf33298452b54270960 100644
 --- a/agent/turn_context.py
 +++ b/agent/turn_context.py
-@@ -976,10 +976,11 @@ def _merge_gateway_notes(
+@@ -982,10 +982,11 @@ def _merge_gateway_notes(
      tool result carried, then the surface-switch correction. Multimodal (list) content can't take the
      string sidecar — append a durable text part instead."""
      forward_lsp_verdicts(agent)  # late LSP verdicts on last turn's edits ride the plugin-notice queue
@@ -293,7 +293,7 @@ index 0bc725e42017a7814a7f3d806833944b2f8aade2..dfb0fcb62ac4ee307704fdab09ae9a18
      )
      if not _turn_notes:
          return plugin_user_context
-@@ -1361,6 +1362,12 @@ def build_turn_context(
+@@ -1385,6 +1386,12 @@ def build_turn_context(
      # Every turn, not only on a prompt restore: a long-lived agent (CLI, TUI, Desktop) keeps its
      # prompt in memory for the whole conversation and would never re-check its skills index.
      stage_skills_index_note(agent, active_system_prompt, messages)
@@ -498,7 +498,7 @@ index 0000000000000000000000000000000000000000..97a05015ccfe355d1103660f83e876e4
 +    assert merged.index("[System: I]") < merged.index("[System: M]")
 +    assert agent._instructions_note == "" and agent._memory_note == ""
 diff --git a/tools/memory_tool_store.py b/tools/memory_tool_store.py
-index 03e84ff1b89489dcbb1d684b80924eaed00618e7..a21710b94898b9e8a973660231ef1bfa0b7de256 100644
+index fc0c193f107051d2dcf9c2dbb8c5288f7e804d3a..d67632a43078e71f3d3aa8ac8a604d15f3a3cf44 100644
 --- a/tools/memory_tool_store.py
 +++ b/tools/memory_tool_store.py
 @@ -186,12 +186,16 @@ class MemoryStore:
@@ -519,7 +519,7 @@ index 03e84ff1b89489dcbb1d684b80924eaed00618e7..a21710b94898b9e8a973660231ef1bfa
          self._consolidation_failures = 0  # per turn; reset by reset_consolidation_failures()
  
      # Per-turn counter of failed at-capacity consolidation attempts; reset at each turn boundary by
-@@ -237,13 +241,18 @@ class MemoryStore:
+@@ -240,13 +244,18 @@ class MemoryStore:
                      f"Removed from system prompt; use memory(action=remove, target='{_store_target(filename)}') "
                      f"to delete the original.]")
  
@@ -539,7 +539,7 @@ index 03e84ff1b89489dcbb1d684b80924eaed00618e7..a21710b94898b9e8a973660231ef1bfa
              self._set_entries(target, entries)
              # External writers (MCP bridges, hand edits) can exceed the cap; the limit only fires on
              # add/replace, so the oversized block would silently ride in the prompt while every later
-@@ -252,7 +261,28 @@ class MemoryStore:
+@@ -255,7 +264,28 @@ class MemoryStore:
                  logger.warning("%s exceeds its char limit on load: %d/%d chars. Entries stay loaded; "
                                 "further additions are blocked until it is back under the limit.",
                                 path.name, count, limit)

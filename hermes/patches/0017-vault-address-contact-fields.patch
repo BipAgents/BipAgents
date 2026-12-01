@@ -19,7 +19,7 @@ Bip-Patch: 0017-vault-address-contact-fields
  3 files changed, 60 insertions(+), 4 deletions(-)
 
 diff --git a/agent/vault_login_classifier.py b/agent/vault_login_classifier.py
-index 2bb17a2b7fdd3a181f73283c41bb96314f367998..d441155d608ea011b7b1730803b3208587ef2f89 100644
+index feec4f28b31b4b01a8eaf797c0932c6c9bb12fba..e1fe2862b8e987240b585408a10bcd82312d8e0e 100644
 --- a/agent/vault_login_classifier.py
 +++ b/agent/vault_login_classifier.py
 @@ -33,6 +33,8 @@ LOGIN_AUTOFILL_TOKENS = ("username", "email", "tel", "current-password")
@@ -44,7 +44,7 @@ index 2bb17a2b7fdd3a181f73283c41bb96314f367998..d441155d608ea011b7b1730803b32085
      (re.compile(r"\b(?:address\s*(?:line\s*)?2|apt|suite|unit)\b"), "address-line2"),
      (re.compile(r"\b(?:address(?:\s*line\s*1)?|street)\b"), "address-line1"),
      (re.compile(r"\b(?:city|town|locality)\b"), "address-level2"),
-@@ -180,17 +188,23 @@ def select_password_fill(
+@@ -188,17 +196,23 @@ def select_password_fill(
  
  def classify_checkout_control(control: LoginControl) -> Optional[ClassifiedLoginControl]:
      """Classify one control as a payment/address fill target (autocomplete token exact match 100,
@@ -99,10 +99,10 @@ index dc981d48a219ca9099d5106771e797ad5bef57f9..584c346f10744e90125f56aa7bbf32a6
                  norm_origin = normalize_origin(origin)
  
 diff --git a/tests/tools/test_browser_vault.py b/tests/tools/test_browser_vault.py
-index 514345d6704d3781e67795810187e53623c21630..049d6b6ef08282bda65898958124fe1df6bdd00e 100644
+index 5c39d07ce9d9d59c848842a815ceb40143058c5a..0afc3c9063c1428cad9eb0df14a1f27e749ff3e1 100644
 --- a/tests/tools/test_browser_vault.py
 +++ b/tests/tools/test_browser_vault.py
-@@ -30,10 +30,14 @@ from agent.vault_login_classifier import (
+@@ -31,10 +31,14 @@ from agent.vault_login_classifier import (
      ClassifiedLoginControl,
      LoginControl,
      build_fill_js,
@@ -117,7 +117,7 @@ index 514345d6704d3781e67795810187e53623c21630..049d6b6ef08282bda65898958124fe1d
      VaultError,
      VaultStore,
      normalize_origin,
-@@ -129,6 +133,16 @@ class TestVaultStore:
+@@ -135,6 +139,16 @@ class TestVaultStore:
          with pytest.raises(VaultError, match="cvc"):
              store.add_item(kind="payment", label="Card", secret={k: v for k, v in _CARD.items() if k != "cvc"})
  
@@ -134,7 +134,7 @@ index 514345d6704d3781e67795810187e53623c21630..049d6b6ef08282bda65898958124fe1d
      def test_unknown_kind_rejected(self, store):
          with pytest.raises(VaultError):
              store.add_item(kind="totp", label="x", secret={})
-@@ -200,6 +214,29 @@ class TestClassifier:
+@@ -217,6 +231,29 @@ class TestClassifier:
          res = classify_login_control(_ctrl(label="Username or account"))
          assert res.token == "username"
  

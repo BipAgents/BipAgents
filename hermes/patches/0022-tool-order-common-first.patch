@@ -8,37 +8,40 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0022-tool-order-common-first
 ---
- model_tools.py                                |  5 +-
+ model_tools.py                                |  7 ++-
  tests/tools/test_refresh_agent_mcp_tools.py   | 22 ++++----
  .../tools/test_tool_defs_memo_availability.py | 34 +++++++-----
  tests/tools/test_tool_order.py                | 44 ++++++++++++++++
  tools/mcp_tool_agent.py                       | 25 ++++++---
  tools/tool_order.py                           | 52 +++++++++++++++++++
- 6 files changed, 151 insertions(+), 31 deletions(-)
+ 6 files changed, 152 insertions(+), 32 deletions(-)
  create mode 100644 tests/tools/test_tool_order.py
  create mode 100644 tools/tool_order.py
 
 diff --git a/model_tools.py b/model_tools.py
-index d45d4ea824d7da30cbd87736a069f0197851cd81..43f09e42bb219f1f5d7ac0fb5d21d0f4e435cf78 100644
+index 6f4c875e803121c235c32b39efa3f23c7e54a821..b109f3ffc363e7351c517223c754bc58c0c16444 100644
 --- a/model_tools.py
 +++ b/model_tools.py
-@@ -575,7 +575,10 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
-     except Exception as e:  # pragma: no cover — never break tool loading
+@@ -588,9 +588,12 @@ def _compute_tool_definitions(enabled_toolsets: Optional[list[str]] = None, disa
          logger.warning("Tool search assembly skipped: %s", e)
  
--    return filtered_tools
-+    # One canonical order (``tools.order_first``, then by name), the tool search's own tools included: the list
-+    # heads every request, so two agents share the cache as far as their lists are the same (BipAgents 0022).
+     from tools.hosted_tool_policy import hosted_tool_refusal
 +    from tools.tool_order import ordered
-+    return ordered(filtered_tools)
+     # A hosted scope runs only its allowlist (the tool_search bridge included): advertising the
+-    # rest would only earn refusals.
+-    return [tool for tool in filtered_tools if hosted_tool_refusal(tool["function"]["name"]) is None]
++    # rest would only earn refusals. One canonical order (``tools.order_first``, then by name), the tool search's
++    # own tools included: the list heads every request, so two agents share the cache as far as their lists are
++    # the same (BipAgents 0022).
++    return ordered([tool for tool in filtered_tools if hosted_tool_refusal(tool["function"]["name"]) is None])
  
  
  def _active_model_config() -> tuple[str, dict[str, Any]]:
 diff --git a/tests/tools/test_refresh_agent_mcp_tools.py b/tests/tools/test_refresh_agent_mcp_tools.py
-index 1b586aed0f0abd4c20e3cace73031603400a0308..4a8e6bf50bd230db7a75a64e76af2277f4e4b722 100644
+index 9f78c554ba54aa53e1bbd6bf6a9ec65c58ca3859..2f5544044bc9d27b3e89ca87785d4eb6db47f7c5 100644
 --- a/tests/tools/test_refresh_agent_mcp_tools.py
 +++ b/tests/tools/test_refresh_agent_mcp_tools.py
-@@ -259,11 +259,13 @@ def test_preserve_prefix_carries_a_flapping_tool_forward(monkeypatch):
+@@ -260,11 +260,13 @@ def test_preserve_prefix_carries_a_flapping_tool_forward(monkeypatch):
      assert "browser_navigate" in agent.valid_tool_names
  
  
@@ -55,7 +58,7 @@ index 1b586aed0f0abd4c20e3cace73031603400a0308..4a8e6bf50bd230db7a75a64e76af2277
      """
      agent = _agent(["read_file", "terminal"])
  
-@@ -275,7 +277,7 @@ def test_preserve_prefix_appends_late_arrivals_at_the_tail(monkeypatch):
+@@ -276,7 +278,7 @@ def test_preserve_prefix_appends_late_arrivals_at_the_tail(monkeypatch):
  
      assert added == {"aaa_mcp_late"}
      assert [t["function"]["name"] for t in agent.tools] == [
@@ -64,7 +67,7 @@ index 1b586aed0f0abd4c20e3cace73031603400a0308..4a8e6bf50bd230db7a75a64e76af2277
      ]
  
  
-@@ -285,7 +287,8 @@ def test_preserve_prefix_keeps_sent_tool_schemas_byte_identical(monkeypatch):
+@@ -286,7 +288,8 @@ def test_preserve_prefix_keeps_sent_tool_schemas_byte_identical(monkeypatch):
      The chat template prints every tool schema before the conversation. A local
      server reuses the previous prompt only when the next one starts with those
      exact tokens, so a new description on a tool that was already sent makes the
@@ -74,7 +77,7 @@ index 1b586aed0f0abd4c20e3cace73031603400a0308..4a8e6bf50bd230db7a75a64e76af2277
      """
      agent = _agent(["read_file"])
      agent.tools[0]["function"]["description"] = "Read a file. schema v1"
-@@ -301,8 +304,8 @@ def test_preserve_prefix_keeps_sent_tool_schemas_byte_identical(monkeypatch):
+@@ -302,8 +305,8 @@ def test_preserve_prefix_keeps_sent_tool_schemas_byte_identical(monkeypatch):
  
      _mcp_agent.refresh_agent_mcp_tools(agent, preserve_prefix=True)
  
@@ -85,7 +88,7 @@ index 1b586aed0f0abd4c20e3cace73031603400a0308..4a8e6bf50bd230db7a75a64e76af2277
  
  
  def test_explicit_reload_replaces_a_same_name_schema(monkeypatch):
-@@ -350,8 +353,9 @@ def test_preserve_prefix_keeps_the_bridge_tools_byte_identical(monkeypatch):
+@@ -351,8 +354,9 @@ def test_preserve_prefix_keeps_the_bridge_tools_byte_identical(monkeypatch):
      added = _mcp_agent.refresh_agent_mcp_tools(agent, preserve_prefix=True)
  
      assert added == {"mcp_late_tool"}
@@ -98,7 +101,7 @@ index 1b586aed0f0abd4c20e3cace73031603400a0308..4a8e6bf50bd230db7a75a64e76af2277
  
  def test_preserve_prefix_keeps_a_deactivated_bridge_tool_in_place(monkeypatch):
 diff --git a/tests/tools/test_tool_defs_memo_availability.py b/tests/tools/test_tool_defs_memo_availability.py
-index 5a3adf11ff83ad9207b76883b468f822614a5be9..9609ac077d67c46468222d2487817ff646a3bcab 100644
+index e6478ba7ed00b2773c511d2f5f06d7dfc1b6ab8b..926b3a8f812703467875ed6e89eef2ae8b394779 100644
 --- a/tests/tools/test_tool_defs_memo_availability.py
 +++ b/tests/tools/test_tool_defs_memo_availability.py
 @@ -31,6 +31,14 @@ def _names(defs):
@@ -259,10 +262,10 @@ index 0000000000000000000000000000000000000000..e53b17eb696407fbfed251b655cd5fb5
 +    monkeypatch.setattr(tool_order, "configured_first", lambda: [])
 +    assert _names(ordered(_defs("b", "a", "c"))) == ["a", "b", "c"]
 diff --git a/tools/mcp_tool_agent.py b/tools/mcp_tool_agent.py
-index 16d95ff21d336282c5818b3a66874e1a4a44a24e..7c5ca86107d2423e060fe7c65cf02c47a2cacad6 100644
+index 3c599d99dd10edc0a40c515c8e9ddf40b2017f71..5d483d5b1f8513f1ce6cc41f84a1904117e7fa0a 100644
 --- a/tools/mcp_tool_agent.py
 +++ b/tools/mcp_tool_agent.py
-@@ -330,10 +330,10 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
+@@ -362,10 +362,10 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
      catalog, per-surface dynamic parameters, the ``-q`` footprint): tools[] heads every request.
      Pinned by other code (``hermes update``, a legacy name list) a tool's contract may have moved,
      so each takes its current definition. A pinned tool this process did not build is carried
@@ -277,7 +280,7 @@ index 16d95ff21d336282c5818b3a66874e1a4a44a24e..7c5ca86107d2423e060fe7c65cf02c47
      pinned, same_code, pinned_defs = _pinned_tool_defs(saved, {_def_name(t): t for t in _agent_tool_defs(agent)})
      if not pinned:
          return False
-@@ -349,7 +349,11 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
+@@ -381,7 +381,11 @@ def restore_agent_tool_prefix(agent, saved) -> bool:
          carried |= {_def_name(d) for d in pinned_defs if _def_name(d) in BRIDGE_TOOL_NAMES}
      merged = [d for d in pinned_defs if _def_name(d) in fresh or _def_name(d) in carried]
      pinned_names = {_def_name(d) for d in merged}
@@ -290,7 +293,7 @@ index 16d95ff21d336282c5818b3a66874e1a4a44a24e..7c5ca86107d2423e060fe7c65cf02c47
      merged = _drop_gated_carried_tools(merged, carried)
      merged_names = {_def_name(t) for t in merged}
      _reinject_authorized_dynamic_tools(agent, merged, merged_names)
-@@ -374,8 +378,9 @@ def _merge_preserving_prefix(current_defs: list, new_defs: list, registered_name
+@@ -407,8 +411,9 @@ def _merge_preserving_prefix(current_defs: list, new_defs: list, registered_name
      """Fold a fresh tool snapshot into a live one without moving existing bytes. Ordered by
      ``current_defs`` (the cached request prefix): a name already sent keeps its slot and the
      schema bytes already sent; a name only in the live list is kept if still registered
@@ -302,7 +305,7 @@ index 16d95ff21d336282c5818b3a66874e1a4a44a24e..7c5ca86107d2423e060fe7c65cf02c47
  
      A refreshed schema is not substituted in place. Tool JSON is rendered ahead of the
      conversation, so one changed description means the next prompt no longer starts with the
-@@ -397,7 +402,11 @@ def _merge_preserving_prefix(current_defs: list, new_defs: list, registered_name
+@@ -430,7 +435,11 @@ def _merge_preserving_prefix(current_defs: list, new_defs: list, registered_name
          replacement = fresh.pop(name, None)
          if replacement is not None or name in BRIDGE_TOOL_NAMES or (name and name in registered_names):
              merged.append(entry)
