@@ -208,6 +208,25 @@ def test_a_restore_keeps_the_sandbox_settings_as_hermes_writes_them(tmp_path):
     assert "TERMINAL_DOCKER_EXTRA_ARGS" not in (coach / ".env").read_text()
 
 
+def test_the_box_of_the_agents_commands_stays_in_a_place_s_profile(tmp_path):
+    """The bridge's `--memory`/`--memory-swap` (command_box.rs, 01/12: each sandbox under its place's ceiling) are its
+    own arguments: they only narrow the sandbox, so the guard keeps them, in .env and in config.yaml."""
+    hub = tmp_path / ".hermes"
+    coach = hub / "profiles" / "coach"
+    text = ("API_SERVER_KEY=k\nTERMINAL_ENV=docker\n"
+            'TERMINAL_DOCKER_EXTRA_ARGS="[\\"--network=bipagents-sandbox\\", \\"--dns=127.0.0.1\\", '
+            '\\"--memory=1008m\\", \\"--memory-swap=1628m\\"]"\n')
+    write(coach / ".env", text, 0o600)
+    yaml_text = ("terminal:\n  backend: docker\n  docker_extra_args:\n  - --network=bipagents-sandbox\n"
+                 "  - --memory=1008m\n  - --memory-swap=1628m\n")
+    write(coach / "config.yaml", yaml_text, 0o600)
+    assert profile_guard.own_code(hub) == {}
+    assert (coach / ".env").read_text() == text and (coach / "config.yaml").read_text() == yaml_text
+    # anything else about memory is not the bridge's
+    write(coach / ".env", text.replace("--memory-swap=1628m", "--memory-swappiness=0"), 0o600)
+    assert profile_guard.own_code(hub) == {str(coach): ["sandbox"]}
+
+
 def test_an_import_says_what_a_link_kept_out(tmp_path):
     """install.sh import and bipagents send: a member not put in because of a link is said (journal, left_out)."""
     import io

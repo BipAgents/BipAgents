@@ -40,6 +40,7 @@ upstream PRs: 0027, 0025, 0020, 0026, 0011, 0017, 0009's `!name`, 0013.
 | 0028 MCP calls carry their session to a server that asks (`call_context`) | `tools/mcp_tool.py`, `tools/mcp_tool_handlers.py`, `tools/mcp_tool_registration.py` |
 | 0029 calls to a `call_context` server go side by side per session | `tools/mcp_tool.py`, `tools/mcp_tool_handlers.py`, `tools/mcp_tool_sampling.py`, `tools/mcp_tool_server_run.py` |
 | 0030 Bot Desktop in the sandbox: its env file allowlisted, its values kept in the sandbox (security backport) | `tools/bot_desktop/sandbox_host.py`, `tools/bot_desktop/runtime.py`, `tools/computer_use/cua_backend.py`, `tools/environments/local.py` |
+| 0031 a program the sandbox's memory ceiling stopped says so | `tools/environments/docker.py`, `tools/code_kernel_remote.py` |
 
 ## How the patches are kept
 
@@ -936,4 +937,29 @@ controls). With `tests/tools/test_bot_desktop_*.py`, `test_browser_session*.py`,
 `test_browser_headed_mode.py`, `test_browser_env_loopback_no_proxy.py`, `test_computer_use*.py`, `test_local*.py`:
 673 passed, 29 skipped; the same 2 failures as without the patch (`test_local_persistent_shell.py`, the build server's
 shell). Dropped at the move to v0.23.2 or later (upstream has it).
+
+## 0031 — a program the sandbox's memory ceiling stopped says so
+
+**Problem.** On a shared server the bridge gives each agent's sandbox a memory ceiling below its place's
+(`--memory`/`--memory-swap`, bridge-rs/src/command_box.rs; Alex 01/12, after a drawing script filled a VPS-1's swap):
+a command that outgrows it has its biggest program killed by the kernel, in the sandbox only. The model then saw
+`Killed` and exit 137, nothing about memory, and tried again the same way; for `execute_code` in the remote session
+kernel (the program killed is the kernel itself) the cell's result never came and Hermes waited out the whole cell
+timeout before « Cell timed out ».
+
+**What the patch does.** `DockerEnvironment.execute`: a command ending in 137 (or -9) while the container's own
+`memory.events` counts one more `oom_kill` (read from inside: `cat /sys/fs/cgroup/memory.events`, only after such
+an exit) gets a note, in English for the model: stopped for memory, only it, tell the person plainly and offer a
+lighter way (smaller size or resolution, fewer items at once, in parts). The remote session kernel probes its
+runner's liveness every 5 s while a cell runs; a runner that died ends the cell at once with that note (or « the
+kernel stopped » when the ceiling didn't stop it) instead of a timeout minutes later. No new text in the apps.
+
+**Files.** `tools/environments/docker.py`, `tools/code_kernel_remote.py`; tests in `tests/tools/test_docker_environment.py`
+and `tests/tools/test_code_kernel_remote.py`.
+
+**Tests.** The 3 new tests fail without the patch and pass with it. With `test_docker_environment.py`,
+`test_code_kernel_remote.py`, `test_code_execution.py`, `test_terminal_environment_recreated_notice.py`,
+`test_base_environment.py`: 155 passed; the same 3 failures as without the patch (container reuse fingerprints, the
+build server's environment). Measured on Debian 13 (01/12, rootless podman 5.4, kernel 6.12): a drawing script in
+a sandbox with a ceiling is stopped in 3 s, the container keeps running, `oom_kill` reads 1 from inside.
 
