@@ -105,9 +105,9 @@ def locked_by_its_program(path):
 def test_a_database_its_program_keeps_locked_goes_as_it_is_without_waiting(tmp_path, monkeypatch):
     """01/12, place 6 of server 2: Python's backup() retries a locked database forever (never an sqlite3.Error), so
     a look copying a running Chrome's database held the server's backup lock for hours, and every other place of the
-    server backed up only once 2 hours late. Given up after a few seconds: the file goes as it is."""
+    server backed up only once 2 hours late. Given up once still busy after SQLITE_BUSY_WAIT: the file goes as it is."""
     from bipinstall import moving
-    monkeypatch.setattr(moving, "SQLITE_GIVE_UP", 0.5)
+    monkeypatch.setattr(moving, "SQLITE_BUSY_WAIT", 0.3)
     db = tmp_path / "browsers" / "vie" / "profile" / "Default" / "Cookies"
     holder = locked_by_its_program(db)
     stage, seen = tmp_path / "stage", {}
