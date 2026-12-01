@@ -143,7 +143,7 @@ def test_a_place_held_at_its_ceiling_with_its_swap_full_gets_its_biggest_program
     _places(agent, monkeypatch, {"bip": 1000, "bip2": 1001})
     root, proc = tmp_path / "user.slice", tmp_path / "proc"
     held = dict(memory_high=1568 * MB, memory_current=1640 * MB, memory_swap_max=1266 * MB,
-                memory_swap_current=1265 * MB)
+                memory_swap_current=1265 * MB, memory_stat="anon %d\nfile %d\n" % (1500 * MB, 100 * MB))
     one = _slice(root, 1000, memory_events="low 0\nhigh 900\nmax 0\noom 0\noom_kill 0\n", **held)
     # bip2: over its MemoryHigh too but with room in its swap: only slowed while it swaps, nothing stopped
     _slice(root, 1001, memory_events="high 50\n", **dict(held, memory_swap_current=300 * MB))
@@ -181,6 +181,21 @@ def test_a_place_held_at_its_ceiling_with_its_swap_full_gets_its_biggest_program
         (one / "memory.events").write_text("high %d\n" % count)
         look()
     assert killed == [(11, agent.signal.SIGKILL)]
+    # held there by files the kernel keeps in cache (a backup reading the place's files, its swap part already
+    # full of idle programs), or with no swap part at all: only slowed, nothing stopped
+    killed.clear()
+    (proc / "22" / "oom_score_adj").write_text("0\n")
+    (one / "memory.stat").write_text("anon %d\nfile %d\n" % (600 * MB, 1000 * MB))
+    for count in (1800, 1900, 2000):
+        (one / "memory.events").write_text("high %d\n" % count)
+        look()
+    (one / "memory.stat").write_text("anon %d\nfile %d\n" % (1500 * MB, 100 * MB))
+    (one / "memory.swap.max").write_text("0\n")
+    (one / "memory.swap.current").write_text("0\n")
+    for count in (2100, 2200, 2300):
+        (one / "memory.events").write_text("high %d\n" % count)
+        look()
+    assert killed == []
     # the sampler runs it every 15 s
     source = (ROOT / "installer" / "cloud" / "seat-agent.py").read_text(encoding="utf-8")
     assert "unstick()" in source[source.index("def sample("):source.index("def places_memory(")]

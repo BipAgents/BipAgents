@@ -1453,6 +1453,7 @@ SETTINGS = "/var/lib/bipagents/settings.json"   # what the guichet's beat answer
 SAMPLES = "/run/bipagents/memory.json"           # each place's highest memory since the last beat (--sample)
 STUCK = "/run/bipagents/stuck.json"              # each place held at its ceiling at the last sample (`unstick`)
 SWAP_FULL_MB = 32                                # a place's swap part this close to its MemorySwapMax: full
+HELD_ANON = 0.9                                  # ...and at least this share of its MemoryHigh programs' memory
 ZRAM_TRIED = "/var/lib/bipagents/zram-tried"
 MEMORY_FOR_PLACES = 0.8      # of the server's memory, shared among its places (MemoryHigh)
 MAX_ABOVE_HIGH_MB = 128      # a place's MemoryMax over its MemoryHigh (within its hard part)
@@ -1895,24 +1896,33 @@ def sample(root=CGROUP_USERS, path=SAMPLES):
     return 0
 
 
+def keyed(uid, name, key, root=CGROUP_USERS):
+    """A number of the place's slice in a "key value" file (memory.events, memory.stat), else None."""
+    try:
+        with open(os.path.join(root, "user-%d.slice" % uid, name)) as fh:
+            for line in fh:
+                found, _, value = line.partition(" ")
+                if found == key and value.strip().isdigit():
+                    return int(value)
+    except OSError:
+        pass
+    return None
+
+
 def held_full(uid, root=CGROUP_USERS):
-    """The `high` count of a place's slice held over its MemoryHigh with its swap part full (None: it is not)."""
+    """The `high` count of a place's slice held over its MemoryHigh with its swap part full and its memory mostly
+    programs' own (anon), not files the kernel keeps in cache (a backup reading files would look the same); None: it
+    is not, or it has no swap part (the kernel's own business then)."""
     numbers = [slice_file(uid, name, root) for name in ("memory.current", "memory.high", "memory.swap.current",
                                                          "memory.swap.max")]
     if None in numbers:
         return None
     current, high, swap, swap_max = numbers
-    if current < high or swap < swap_max - SWAP_FULL_MB * MB:
+    anon = keyed(uid, "memory.stat", "anon", root)
+    if not swap_max or current < high or swap < swap_max - SWAP_FULL_MB * MB or anon is None or \
+            anon < high * HELD_ANON:
         return None
-    try:
-        with open(os.path.join(root, "user-%d.slice" % uid, "memory.events")) as fh:
-            for line in fh:
-                key, _, value = line.partition(" ")
-                if key == "high" and value.strip().isdigit():
-                    return int(value)
-    except OSError:
-        pass
-    return None
+    return keyed(uid, "memory.events", "high", root)
 
 
 def biggest(folder, proc="/proc"):
