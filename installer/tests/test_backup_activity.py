@@ -447,6 +447,9 @@ def test_the_units_look_every_5_minutes_at_their_own_minute_and_the_button_still
                         made["bipagents-backup.timer"])
     for unit in (now, look):
         assert "Nice=19" in unit and "IOSchedulingClass=idle" in unit and "Type=oneshot" in unit
+        # a backup stuck anywhere never keeps the server's backup lock: systemd stops it (01/12; restic's own two
+        # steps take an hour each at most)
+        assert "TimeoutStartSec=3h\n" in unit
     assert "-m bipinstall backup --quiet\n" in now   # the bridge's POST /v1/backup/now starts this one
     assert "-m bipinstall.backup --quiet --if-needed\n" in look
     assert "OnCalendar=*:0/5\n" in timer and "RandomizedDelaySec=4min\n" in timer

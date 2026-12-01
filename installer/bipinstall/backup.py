@@ -23,9 +23,10 @@ back up at once. One backup at a time per server, all places together (`one_at_a
 
 Nothing is backed up before the app has claimed the place (nothing of anyone is here yet). SQLite databases are
 copied consistently first (a gateway may be writing), into the stage folder, and the copies go instead of the live
-files. Each day, the history is thinned: everything of the last two hours, then every hour for two days, every day for
-a month, every week for three months. A place moved after an outage gets the same repository and its phone gives it
-the key back (restore)."""
+files; one its program keeps locked (a running Chrome) goes as it is, after a few seconds (never waited for: the
+server's lock). Each day, the history is thinned: everything of the last two hours, then every hour for two days,
+every day for a month, every week for three months. A place moved after an outage gets the same repository and its
+phone gives it the key back (restore)."""
 from __future__ import annotations
 
 import contextlib
@@ -34,7 +35,6 @@ import hashlib
 import json
 import os
 import secrets
-import sqlite3
 import subprocess
 import sys
 import time
@@ -174,7 +174,9 @@ def _signature(path: Path) -> List[int]:
 
 def sqlite_copy(path: Path, stage: Path, seen: Dict[str, List[int]]) -> Optional[Path]:
     """A consistent copy of a database in the stage (SQLite's backup), made again only when it changed. None when it
-    can't be read (then the file goes as it is)."""
+    can't be read, or its program keeps it locked (a running Chrome: moving.sqlite_backup gives up within seconds,
+    never holding the server's backup lock): then the file goes as it is."""
+    from .moving import sqlite_backup
     target = stage / "sqlite" / str(path).lstrip("/")
     signature = _signature(path)
     if target.exists() and seen.get(str(path)) == signature:
@@ -182,14 +184,7 @@ def sqlite_copy(path: Path, stage: Path, seen: Dict[str, List[int]]) -> Optional
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(target.name + ".part")
     partial.unlink(missing_ok=True)
-    try:
-        source = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
-        copy = sqlite3.connect(partial)
-        with copy:
-            source.backup(copy)
-        source.close()
-        copy.close()
-    except sqlite3.Error:
+    if not sqlite_backup(path, partial):
         partial.unlink(missing_ok=True)
         return None
     os.replace(partial, target)
@@ -643,7 +638,7 @@ def units(repo: Path, python: Path) -> List[Tuple[str, str]]:
     timer's look (`check`, without the installer's command line: lighter every 5 minutes), and its timer, each place
     of a server at its own minute of the five (FixedRandomDelay: the same delay every time for this account)."""
     head = ("[Unit]\nDescription=BipAgents: {what}\nAfter=network-online.target\n\n"
-            "[Service]\nType=oneshot\nNice=19\nIOSchedulingClass=idle\n"
+            "[Service]\nType=oneshot\nNice=19\nIOSchedulingClass=idle\nTimeoutStartSec=3h\n"
             f"Environment=PYTHONPATH={repo / 'installer'}\nWorkingDirectory={repo}\n")
     service = head.format(what="this place's backup to the guichet, now") + \
         f"ExecStart={python} -m bipinstall backup --quiet\n"
