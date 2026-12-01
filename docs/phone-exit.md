@@ -256,10 +256,17 @@ never as a refusal.
 
 ```toml
 [phone_exit]
-enabled = true            # the feature on this place (off by default)
+enabled = true            # the feature on this place (unwritten: on for a pre-test place of the offer only)
 max_minutes = 120         # internal time limit per session (not a setting of the person)
 idle_minutes = 10
 connections_per_minute = 120
 # token_sha256 = "…"      # tests and debug builds only: SHA-256 of a debug token accepted instead of the bridge key
 # hub_resolve = true      # the hub also resolves and refuses names pointing to private addresses here
 ```
+
+`enabled` written always wins (a value that isn't a boolean counts as false). Unwritten, it is on for a **pre-test
+place** of the offer (Alex, 30/11: tried from the cloud, where sites refuse the datacenters' addresses) and off
+everywhere else (`bridge-rs/src/phone_exit/pretest.rs`): the place runs the commit root's pre-test checkout holds
+(`/usr/local/lib/bipagents/repo-pretest`, made by the seat agent for a `"pretest": true` update order) and not
+production's (`…/repo`); all three commits must be readable, else off. Decided each time the bridge reads its
+configuration, nothing kept: once the version is promoted it is off again (Alex then decides to turn it on for all).
