@@ -92,6 +92,15 @@ def test_an_interstitial_that_stays_is_handed_over(browser):
     assert STOP in said and "Cloudflare challenge" in said, said
 
 
+def test_the_access_denied_block_pages_are_handed_over(browser):
+    """01/12, vinted.fr from a place: « Access Denied », and nothing said to the agent. Cloudflare's own block page
+    (error 1005/1020) and Akamai's without its reference link, as a real Chromium shows them."""
+    for page, kind in (("block_cloudflare.html", "Cloudflare challenge"), ("block_akamai.html", "Akamai")):
+        b = browser()
+        said = b.tool("navigate", url=f"{b.base}/{page}")
+        assert STOP in said and kind in said, (page, said)
+
+
 def test_a_widget_alone_on_its_page_is_a_wall_its_closed_shadow_root_too(browser):
     for page in ("turnstile_wall.html", "turnstile_closed.html"):
         b = browser()

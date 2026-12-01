@@ -2426,6 +2426,36 @@ fn the_looks_verdict() {
     assert_eq!(probe_verdict(&widget_page("turnstile", 0, 300, false)), Some(Verdict::Blocking("Cloudflare Turnstile")));
     assert_eq!(probe_verdict(&widget_page("turnstile", 0, 5000, false)), Some(Verdict::Present("Cloudflare Turnstile")));
     assert_eq!(probe_verdict("<title>Just a moment...</title>"), None);
+    // 01/12, vinted.fr from a place: « Access Denied », no card. The block pages that say it, as the look sees them
+    // (the first 400 characters of a short page's text)
+    let look = |title: &str, text: &str| {
+        let body: String = text.chars().take(400).collect();
+        json!({"title": title, "marks": [], "widgets": [], "inputs": 0, "length": text.chars().count(), "body": body})
+            .to_string()
+    };
+    // Cloudflare's own (error 1005: the server's network banned; 1020: a firewall rule), by its title, else its words
+    let cloudflare =
+        "Error 1005\nRay ID: 8e6f0a1b2c3d4e5f •\n2026-12-01 08:40:12 UTC\nAccess denied\nWhat happened?\nThe \
+owner of this website (www.vinted.fr) has banned the autonomous system number (ASN) your IP address is in (16276) from \
+accessing this website.\nWas this page helpful? Yes No\nCloudflare Ray ID: 8e6f0a1b2c3d4e5f • Your IP: Click to reveal";
+    let title = "Access denied | www.vinted.fr used Cloudflare to restrict access";
+    assert_eq!(probe_verdict(&look(title, cloudflare)), Some(Verdict::Blocking("Cloudflare challenge")));
+    assert_eq!(probe_verdict(&look("", cloudflare)), Some(Verdict::Blocking("Cloudflare challenge")));
+    // Akamai's, its reference link past the first 400 characters (a long address) or missing (an older page)
+    let long = format!(
+        "Access Denied\nYou don't have permission to access \"https://www.vinted.fr/catalog?search_text={}\" on this \
+server.\nReference #18.6b2d1402.1796113600.3c1f9a2\nhttps://errors.edgesuite.net/18.6b2d1402.1796113600.3c1f9a2",
+        "veste%20jean%20".repeat(30)
+    );
+    assert_eq!(probe_verdict(&look("Access Denied", &long)), Some(Verdict::Blocking("Akamai « Access Denied »")));
+    let older = "Access Denied\nYou don't have permission to access \"http://www.vinted.fr/\" on this server.\n\
+Reference #18.6b2d1402.1796113600.3c1f9a2";
+    assert_eq!(probe_verdict(&look("Access Denied", older)), Some(Verdict::Blocking("Akamai « Access Denied »")));
+    // pages that only say it
+    let film = "Access Denied (2026) is a thriller about a hacker who loses access to everything.";
+    assert_eq!(probe_verdict(&look("Access Denied (film) - Wikipedia", film)), Some(Verdict::Clear));
+    let folder = "Access denied\nYou don't have the rights to open this folder. Ask its owner.";
+    assert_eq!(probe_verdict(&look("Access denied", folder)), Some(Verdict::Clear));
     let script = browser_mcp::check_probe_script(browser_mcp::Acted::Selector("form \"x\" button"));
     assert!(script.contains("bipagents-bot-check") && script.contains(r#"d.querySelector("form \"x\" button")"#));
     assert!(browser_mcp::check_probe_script(browser_mcp::Acted::Focused { enter: true }).contains("const submit = true ||"));

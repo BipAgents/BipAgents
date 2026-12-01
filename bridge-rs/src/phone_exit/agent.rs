@@ -307,6 +307,13 @@ fn recaptcha_box(text: &str) -> bool {
     })
 }
 
+/// Cloudflare's own block page (error 1005: the server's network banned by the site; 1020: one of its firewall rules),
+/// « Access denied | www.vinted.fr used Cloudflare to restrict access »: what vinted.fr shows a place (01/12).
+pub const CLOUDFLARE_BLOCK_TITLE: &str = "used Cloudflare to restrict access";
+/// Akamai's « Access Denied » page: « You don't have permission to access "…" on this server. Reference #18.… »,
+/// its link to errors.edgesuite.net missing on older pages.
+pub const AKAMAI_DENIED_WORDS: &str = "You don't have permission to access";
+
 /// A page that is a challenge or block page for servers: its kind (None: an ordinary page). Markers of the pages
 /// themselves, not of the scripts ordinary pages load (DataDome's tag is on leboncoin's every page). Since
 /// antibot-guard (22/11) the widgets a person must answer too, wherever the page is (Turnstile, hCaptcha, a reCAPTCHA
@@ -322,7 +329,7 @@ pub fn challenge_kind(text: &str) -> Option<&'static str> {
         "Vérification de sécurité", "Security verification", "Un instant…", "Un instant...",
         "Sicherheitsüberprüfung", "Verificación de seguridad", "Einen Moment…",
     ];
-    if CLOUDFLARE.iter().any(|m| has(m)) {
+    if CLOUDFLARE.iter().any(|m| has(m)) || has(CLOUDFLARE_BLOCK_TITLE) {
         return Some("Cloudflare challenge");
     }
     if has("captcha-delivery.com") {
@@ -331,7 +338,7 @@ pub fn challenge_kind(text: &str) -> Option<&'static str> {
     if has("px-captcha") || has("Pardon Our Interruption") {
         return Some("PerimeterX");
     }
-    if has("Access Denied") && has("errors.edgesuite.net") {
+    if has("Access Denied") && (has("errors.edgesuite.net") || (has(AKAMAI_DENIED_WORDS) && has("Reference"))) {
         return Some("Akamai « Access Denied »");
     }
     if has("_Incapsula_Resource") || (has("Request unsuccessful") && has("Incapsula")) {
@@ -371,6 +378,21 @@ mod tests {
         assert_eq!(challenge_kind("<iframe src=\"https://geo.captcha-delivery.com/captcha/?x\">"), Some("DataDome"));
         assert_eq!(challenge_kind("<div id=\"px-captcha\">"), Some("PerimeterX"));
         assert!(challenge_kind("Access Denied ... https://errors.edgesuite.net/18.x").is_some());
+        // 01/12, vinted.fr from a place: Cloudflare's own block page (error 1005, the server's network banned; 1020, a
+        // firewall rule), by its title
+        let cloudflare = "<title>Access denied | www.vinted.fr used Cloudflare to restrict access</title>";
+        assert_eq!(challenge_kind(cloudflare), Some("Cloudflare challenge"));
+        // Akamai's without its reference link (an older page), as HTML (its entities) and as a page's text
+        let akamai_html = "<HTML><HEAD>\n<TITLE>Access Denied</TITLE>\n</HEAD><BODY>\n<H1>Access Denied</H1>\n \nYou \
+don't have permission to access \"http&#58;&#47;&#47;www&#46;vinted&#46;fr&#47;\" on this server.<P>\n\
+Reference&#32;&#35;18&#46;6b2d1402&#46;1796113600&#46;3c1f9a2\n</BODY>\n</HTML>";
+        assert_eq!(challenge_kind(akamai_html), Some("Akamai « Access Denied »"));
+        let akamai_text = "Access Denied\nYou don't have permission to access \"http://www.vinted.fr/\" on this server.\n\
+Reference #18.6b2d1402.1796113600.3c1f9a2";
+        assert_eq!(challenge_kind(akamai_text), Some("Akamai « Access Denied »"));
+        // pages that only say it
+        assert_eq!(challenge_kind("<title>Access Denied (2026)</title> A thriller about a hacker"), None);
+        assert_eq!(challenge_kind("Access denied: your account has no right to this folder."), None);
         // an ordinary page loading DataDome's tag, or Cloudflare's analytics
         assert_eq!(challenge_kind("<script src=\"https://js.datadome.co/tags.js\"></script> Annonces"), None);
         assert_eq!(challenge_kind("static.cloudflareinsights.com/beacon.min.js"), None);

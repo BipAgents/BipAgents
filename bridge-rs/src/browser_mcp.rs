@@ -224,13 +224,26 @@ pub fn probe_verdict(text: &str) -> Option<Verdict> {
     if has("cf_chl_opt") || has("cf-chl-widget") || CLOUDFLARE_TITLES.iter().any(|t| title.contains(t)) {
         return Some(Verdict::Blocking("Cloudflare challenge"));
     }
+    // Cloudflare's own block page (vinted.fr from a place, 01/12): its title, else its first words (« Error 1005 ·
+    // Ray ID: … · Access denied »)
+    let cloudflare_block = title.contains(crate::phone_exit::agent::CLOUDFLARE_BLOCK_TITLE)
+        || (body.contains("Access denied") && body.contains("Ray ID:"));
+    if cloudflare_block {
+        return Some(Verdict::Blocking("Cloudflare challenge"));
+    }
     if has("captcha-delivery.com") {
         return Some(Verdict::Blocking("DataDome"));
     }
     if has("px-captcha") || body.contains("Pardon Our Interruption") {
         return Some(Verdict::Blocking("PerimeterX"));
     }
-    if body.contains("Access Denied") && body.contains("errors.edgesuite.net") {
+    // Akamai's: its link to errors.edgesuite.net, else its title or first words and its sentence (the link past the
+    // look's first 400 characters after a long address, or missing on an older page)
+    let akamai_titled = title.trim() == "Access Denied" || body.trim_start().starts_with("Access Denied");
+    if body.contains("Access Denied")
+        && (body.contains("errors.edgesuite.net")
+            || (akamai_titled && body.contains(crate::phone_exit::agent::AKAMAI_DENIED_WORDS)))
+    {
         return Some(Verdict::Blocking("Akamai « Access Denied »"));
     }
     if body.contains("Incapsula incident") || (body.contains("Request unsuccessful") && body.contains("Incapsula")) {
