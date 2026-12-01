@@ -341,6 +341,9 @@ pub struct SandboxConfig {
     pub connections_per_minute: Option<u64>,
     pub cpus: Option<f64>,
     pub blocklist: Option<bool>,
+    /// The box of the agents' commands (command_box.rs): MB of memory per sandbox, as much swap (None: under the
+    /// place's own ceiling on an offer place, none on a self-install; 0: none).
+    pub memory_mb: Option<u64>,
     /// Where the blocklist comes from (domains, one per line, `#` comments; fetched weekly).
     pub blocklist_urls: Vec<String>,
 }
@@ -364,6 +367,7 @@ impl Default for SandboxConfig {
             connections_per_minute: None,
             cpus: None,
             blocklist: None,
+            memory_mb: None,
             blocklist_urls: crate::send_guard::BLOCKLIST_URLS.iter().map(|s| s.to_string()).collect(),
         }
     }
@@ -1800,6 +1804,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
             None => None,
         },
         blocklist: get(sandbox_t, "blocklist").map(py::truthy),
+        memory_mb: opt_u(sandbox_t, "memory_mb")?,
         blocklist_urls: match get(sandbox_t, "blocklist_urls") {
             Some(Value::Array(items)) => items.iter().map(|u| py::py_str(u).trim().to_string()).collect(),
             _ => defaults.blocklist_urls,
