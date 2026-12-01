@@ -157,9 +157,9 @@ fn server_lines(text: &str, name: &str, entry: Option<&Yaml>) -> Option<String> 
         let one = Yaml::Map(vec![(Yaml::str(name), entry.cloned().unwrap_or(Yaml::Null))]);
         pyyaml::dump(&one).split_inclusive('\n').map(|l| format!("{}{l}", " ".repeat(spaces))).collect()
     };
-    let top = lines.iter().position(|l| {
-        bare(l).strip_prefix("mcp_servers").is_some_and(|rest| rest.trim_start().starts_with(':'))
-    });
+    let top = lines
+        .iter()
+        .position(|l| bare(l).strip_prefix("mcp_servers").is_some_and(|rest| rest.trim_start().starts_with(':')));
     let Some(top) = top else {
         if entry.is_none() {
             return Some(text.to_string());
@@ -186,24 +186,29 @@ fn server_lines(text: &str, name: &str, entry: Option<&Yaml>) -> Option<String> 
         return Some(lines.concat());
     }
     // the block: the lines after it up to the next one at the left edge, without the blank lines that end it
-    let mut end = lines[top + 1..].iter().position(|l| !blank(l) && indent(l) == 0).map_or(lines.len(), |i| top + 1 + i);
+    let mut end =
+        lines[top + 1..].iter().position(|l| !blank(l) && indent(l) == 0).map_or(lines.len(), |i| top + 1 + i);
     while end > top + 1 && blank(&lines[end - 1]) {
         end -= 1;
     }
     let spaces = lines[top + 1..end].iter().find(|l| !blank(l) && !comment(l)).map_or(2, |l| indent(l));
     let own = lines[top + 1..end].iter().position(|l| {
-        indent(l) == spaces && bare(l)[spaces..].strip_prefix(name).is_some_and(|rest| rest.trim_start().starts_with(':'))
+        indent(l) == spaces
+            && bare(l)[spaces..].strip_prefix(name).is_some_and(|rest| rest.trim_start().starts_with(':'))
     });
     match own.map(|i| top + 1 + i) {
         Some(start) => {
-            let mut stop =
-                lines[start + 1..end].iter().position(|l| !blank(l) && indent(l) <= spaces).map_or(end, |i| start + 1 + i);
+            let mut stop = lines[start + 1..end]
+                .iter()
+                .position(|l| !blank(l) && indent(l) <= spaces)
+                .map_or(end, |i| start + 1 + i);
             while stop > start + 1 && blank(&lines[stop - 1]) {
                 stop -= 1;
             }
             let new = if entry.is_some() { vec![block(spaces)] } else { Vec::new() };
             lines.splice(start..stop, new);
-            let left = lines[top + 1..].iter().take_while(|l| blank(l) || indent(l) > 0).any(|l| !blank(l) && !comment(l));
+            let left =
+                lines[top + 1..].iter().take_while(|l| blank(l) || indent(l) > 0).any(|l| !blank(l) && !comment(l));
             if entry.is_none() && !left {
                 lines[top] = "mcp_servers: {}\n".into(); // as the whole document writes an empty one
             }
@@ -717,7 +722,8 @@ mod tests {
         let profile = home.join("profiles").join("cuisine");
         std::fs::create_dir_all(&profile).unwrap();
         let config = profile.join("config.yaml");
-        let theirs = "# Hermes Agent configuration\nmodel:\n  default: glm-5.3-flash   # the model\n  provider: custom\n\n\
+        let theirs =
+            "# Hermes Agent configuration\nmodel:\n  default: glm-5.3-flash   # the model\n  provider: custom\n\n\
             # ── MCP servers ──\n# mcp_servers:\n#   time:\n#     command: uvx\n\nagent:\n  max_turns: 90\n\n\
             # the end\n";
         std::fs::write(&config, theirs).unwrap();
@@ -751,7 +757,9 @@ mod tests {
         assert!(edit(&config, |data| set_server(data, tools, Some(&url("http://x/t")))).unwrap());
         assert_eq!(
             std::fs::read_to_string(&config).unwrap(),
-            format!("mcp_servers:\n  {tools}:\n    url: http://x/t\n    timeout: 1800\nagent:\n  max_turns: 90 # mine\n")
+            format!(
+                "mcp_servers:\n  {tools}:\n    url: http://x/t\n    timeout: 1800\nagent:\n  max_turns: 90 # mine\n"
+            )
         );
         // a shape it doesn't edit line by line (a flow mapping): written whole, as before, never wrong
         std::fs::write(&config, "mcp_servers: {recettes: {command: python3}}\n").unwrap();
