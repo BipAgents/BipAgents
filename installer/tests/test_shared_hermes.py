@@ -131,6 +131,58 @@ def test_a_place_with_its_own_copy_keeps_it_until_it_runs_the_shared_one(tmp_pat
     assert (home / ".npm" / "_npx").is_dir() and not (home / ".npm" / "_cacache").exists()
 
 
+def _version_tree(base, name, stamp):
+    """A shared version's folder whose Hermes writes config stamp `stamp` (hermes_cli/config_defaults.py)."""
+    cli = base / name / "hermes-agent" / "hermes_cli"
+    cli.mkdir(parents=True)
+    (cli / "config_defaults.py").write_text(f'DEFAULT_CONFIG = {{\n    "_config_version": {stamp},  # bump it\n}}\n')
+    (base / name / shared_hermes.COMPLETE).write_text("{}")
+
+
+def test_a_wave_going_back_sets_the_settings_stamps_back_to_the_older_hermes(tmp_path, monkeypatch):
+    """Hermes 0.23.5 stamps every config.yaml `_config_version: 54`; 0.23.1 then refuses each full save of them
+    (`config_newer_stamp`: `hermes tools enable`, `hermes mcp remove`…). A wave going back moves the place's pointer
+    back (`follow`): its settings files are stamped down to what the older Hermes writes, nothing else in them
+    changes, a file reached through a link stays where it is, and a way forward leaves them to Hermes (01/12)."""
+    home, base = tmp_path / "home", tmp_path / "opt"
+    hermes_home = home / ".hermes"
+    _version_tree(base, "old", 53)
+    _version_tree(base, "new", 54)
+    open_space = tmp_path / "space-open"
+    (open_space / "profiles" / "vie").mkdir(parents=True)
+    hub_text = "_config_version: 54\nmodel:\n  default: glm\nprompt_caching: {}\n"
+    (open_space / "config.yaml").write_text(hub_text)
+    hermes_home.mkdir(parents=True)
+    (hermes_home / "config.yaml").symlink_to(open_space / "config.yaml")   # an encrypted place's open space
+    agent = hermes_home / "profiles" / "vie" / "config.yaml"
+    agent.parent.mkdir(parents=True)
+    agent.write_text("model:\n  default: glm\n_config_version: 54\n")
+    agent.chmod(0o600)
+    space = home / ".local" / "share" / "bipagents" / "spaces" / "budget"
+    space.mkdir(parents=True)
+    (space / "config.yaml").write_text("_config_version: 52\n")   # older than both: left to Hermes
+    setting = tmp_path / "setting.json"
+    setting.write_text(json.dumps({"root": str(base)}))
+    monkeypatch.setattr(shared_hermes, "SETTING", setting)
+    monkeypatch.setattr(shared_hermes, "gateway_again", lambda runner: None)
+    monkeypatch.setattr(hermes, "hermes_home", lambda: hermes_home)
+    monkeypatch.setattr("bipinstall.family.find_config", lambda _: (_ for _ in ()).throw(SystemExit(1)))
+    shared_hermes.point(hermes.Runner(), base, "new", home, hermes_home)
+    monkeypatch.setattr(shared_hermes, "version_id", lambda: "old")
+    said = shared_hermes.follow(hermes.Runner(), home)
+    assert shared_hermes.pointed(hermes_home) == "old"
+    assert (open_space / "config.yaml").read_text() == hub_text.replace("54", "53", 1)
+    assert (hermes_home / "config.yaml").is_symlink()
+    assert agent.read_text() == "model:\n  default: glm\n_config_version: 53\n"
+    assert oct(agent.stat().st_mode & 0o777) == "0o600"
+    assert (space / "config.yaml").read_text() == "_config_version: 52\n"
+    assert "2 settings file(s) set back" in said
+    assert not list(hermes_home.rglob(".*.bipagents-stamp"))
+    monkeypatch.setattr(shared_hermes, "version_id", lambda: "new")   # forward again: Hermes migrates them itself
+    shared_hermes.follow(hermes.Runner(), home)
+    assert agent.read_text().endswith("_config_version: 53\n")
+
+
 def test_the_bridge_finds_the_shared_python(tmp_path):
     config = tmp_path / "bridge.toml"
     config.write_text('port = 1\n\n[hermes]\nbin = "/h/.local/bin/hermes"\nhome = "/h/.hermes"\n\n[lan]\nenabled = false\n')
