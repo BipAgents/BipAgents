@@ -618,7 +618,8 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
     declined: List[str] = []
     if same_version(existing, hermes.HERMES_COMMIT):
         patch = yes(ask(f"Apply the BipAgents fixes to your Hermes ({FIXES})?\n"
-                           "  `hermes update` takes them off. (y/n)", "y"))
+                           "  To update Hermes afterwards: bipagents hermes-update, which takes them off first and puts "
+                           "them back.\n  (`hermes update` alone may stop half-way on them.) (y/n)", "y"))
         if not patch:   # refused: not offered again by updates (bipagents hermes-update --fixes-only still can)
             declined = [p.name for p in hermes.set_patches(REPO / "hermes" / "patches")]
     else:
@@ -675,6 +676,8 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
         if not runner.dry:
             ask("Press Enter when it's done")
     say(ui.done("Your Hermes is ready for the app."))
+    if patched:
+        say(ui.note("To update Hermes: bipagents hermes-update (it keeps the BipAgents fixes)."))
     return finish(inst, machine, runner, args, steps, total, sandbox, bot_chat=False)
 
 
@@ -959,9 +962,11 @@ def uninstall_main(argv: List[str]) -> int:
             say("Nothing was deleted.")
             return 1
     runner = hermes.Runner(dry=args.dry_run)
-    uninstall(runner, everything=args.all)
+    notes = uninstall(runner, everything=args.all)
     for line in runner.log:
-        say(f"  {'$ ' if not line.startswith('remove') else ''}{line}")
+        say(f"  {'$ ' if not line.startswith(('remove', 'put back')) else ''}{line}")
+    for note in notes:
+        say(ui.note(note))
     say("BipAgents is removed from this account."
         + ("" if args.all else " The agents' data is kept in ~/.hermes (`uninstall --all` to delete it too)."))
     return 0

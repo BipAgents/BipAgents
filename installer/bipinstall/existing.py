@@ -315,6 +315,165 @@ def clean_profiles(runner: Runner, home: Path, data: dict, snapshots: Optional[P
                 leftover.unlink(missing_ok=True)
 
 
+# BipAgents' fixes in the person's Hermes code. Taken back off only when that code is still exactly what they made of
+# it: `hermes update` takes them off by itself (and may stop half-way on them, leaving the files they added), and a
+# newer Hermes may have one of them in its own code (0030 in v0.23.5), whose reverse then « applies » and deletes
+# Hermes' own lines (test of 1/12, B1). Copies of the patches as they went on are kept beside the record (FIXES/), so
+# a later BipAgents changing a patch file doesn't change what comes off.
+FIXES = "existing-hermes-patches"
+
+
+def keep_fixes(record_dir: Path, patched: List[str], fresh: Optional[List[str]] = None) -> None:
+    """Copies of the patches on the person's Hermes (`patched`): the ones just put on (`fresh`, all by default) as
+    they are now, the others as they were copied when they went on; copies of patches no longer on removed."""
+    folder = record_dir / FIXES
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fresh_names = {Path(p).name for p in (patched if fresh is None else fresh)}
+    names = set()
+    for path in patched:
+        source, copy = Path(path), folder / Path(path).name
+        names.add(source.name)
+        if (source.name in fresh_names or not copy.is_file()) and source.is_file():
+            copy.write_bytes(source.read_bytes())
+            copy.chmod(0o600)
+    for stale in folder.glob("*.patch"):
+        if stale.name not in names:
+            stale.unlink()
+
+
+@dataclass
+class FixesState:
+    """Where BipAgents' fixes stand in Hermes' code, file by file (the files they touch)."""
+    checkout: Path
+    head: Dict[str, Optional[bytes]]     # Hermes' own version (HEAD), None: not in it
+    disk: Dict[str, Optional[bytes]]     # as it is now
+    intact: bool                         # exactly Hermes' version with every fix on, as they went on
+    leftovers: List[str]                 # files the fixes added, not Hermes', still as the fixes made them
+    differ: List[str]                    # Hermes' own files that aren't its version (fixes still on, or edits)
+    missing: List[str] = field(default_factory=list)   # recorded fixes with no file left to check them against
+
+
+def _git_bytes(checkout: Path, *args: str) -> Optional[bytes]:
+    found = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True)
+    return found.stdout if found.returncode == 0 else None
+
+
+def _touched(checkout: Path, patches: List[Path]) -> List[str]:
+    paths: List[str] = []
+    for patch in patches:
+        listed = subprocess.run(["git", "-C", str(checkout), "apply", "--numstat", str(patch)], capture_output=True,
+                                text=True).stdout
+        paths += [line.split("\t", 2)[2] for line in listed.splitlines() if line.count("\t") >= 2]
+    return list(dict.fromkeys(paths))
+
+
+def _with_fixes(start: Dict[str, Optional[bytes]], patches: List[Path],
+                only: Optional[List[str]] = None) -> Tuple[Dict[str, Optional[bytes]], bool]:
+    """The files `start` with the patches put on in order, in a folder of their own (nothing of Hermes' checkout is
+    touched); `only`: just those paths of each patch. Returns them, and whether every patch went on."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="bipagents-fixes-") as folder:
+        root = Path(folder)
+        subprocess.run(["git", "init", "-q", str(root)], capture_output=True)
+        for path, data in start.items():
+            if data is not None:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_bytes(data)
+        every = True
+        include = [f"--include={p}" for p in only] if only is not None else []
+        for patch in patches:
+            if subprocess.run(["git", "-C", str(root), "apply", *include, str(patch)], capture_output=True).returncode:
+                every = False
+        return {p: (root / p).read_bytes() if (root / p).is_file() else None for p in start}, every
+
+
+def fixes_state(data: dict, record_dir: Optional[Path]) -> Optional[FixesState]:
+    """BipAgents' fixes recorded as on this Hermes (`patched`, the copies kept beside the record when there are), and
+    where they stand now; None when none was put on."""
+    names = data.get("patched") or []
+    if not names:
+        return None
+    checkout = hermes_checkout()
+    copies = record_dir / FIXES if record_dir else None
+    patches = [copies / Path(n).name if copies and (copies / Path(n).name).is_file() else Path(n) for n in names]
+    missing = [Path(n).name for n, p in zip(names, patches) if not p.is_file()]
+    patches = [p for p in patches if p.is_file()]
+    paths = _touched(checkout, patches)
+    head = {p: _git_bytes(checkout, "cat-file", "blob", f"HEAD:{p}") for p in paths}
+    disk = {p: (checkout / p).read_bytes() if (checkout / p).is_file() else None for p in paths}
+    after, every = _with_fixes(head, patches)
+    intact = bool(paths) and every and not missing and all(disk[p] == after[p] for p in paths)
+    added = [p for p in paths if head[p] is None]
+    made, _ = _with_fixes({p: None for p in added}, patches, only=added) if added else ({}, True)
+    return FixesState(checkout=checkout, head=head, disk=disk, intact=intact,
+                      leftovers=[p for p in added if disk[p] is not None and disk[p] == made.get(p)],
+                      differ=[p for p in paths if head[p] is not None and disk[p] != head[p]], missing=missing)
+
+
+def _remove_added(runner: Runner, state: FixesState, paths: List[str]) -> None:
+    for rel in paths:
+        target = state.checkout / rel
+        runner.log.append(f"remove {target}")
+        if runner.dry:
+            continue
+        target.unlink(missing_ok=True)
+        parent = target.parent
+        while parent != state.checkout and parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()   # a folder only the fixes had made
+            parent = parent.parent
+
+
+def put_back_code(runner: Runner, data: dict, record_dir: Optional[Path]) -> Optional[str]:
+    """Hermes' code without BipAgents' fixes (uninstall): every file back to Hermes' own version when the code is
+    exactly what the fixes made of it. Otherwise nothing of Hermes' own files is touched, and what to tell the person
+    is returned: only the files the fixes added, still as they made them, are taken out, and only when no Hermes file
+    carries a fix any more (Hermes updated itself: they would be left over)."""
+    state = fixes_state(data, record_dir)
+    if state is None:
+        return None
+    if state.intact:
+        for rel in state.disk:
+            if state.head[rel] is None:
+                _remove_added(runner, state, [rel])
+            elif state.disk[rel] != state.head[rel]:
+                runner.log.append(f"put back {state.checkout / rel} (Hermes' own version)")
+                if not runner.dry:
+                    (state.checkout / rel).write_bytes(state.head[rel])
+        return None
+    if state.missing:
+        return (f"BipAgents' fixes {', '.join(m[:4] for m in state.missing)} can't be checked any more (their files "
+                f"are gone): I left Hermes' code as it is (git -C {state.checkout} status shows what differs).")
+    if state.differ:
+        shown = ", ".join(state.differ[:4]) + (f" and {len(state.differ) - 4} more" if len(state.differ) > 4 else "")
+        return (f"Hermes' code changed since BipAgents' fixes went on: I left it as it is (files not as Hermes has "
+                f"them: {shown}; git -C {state.checkout} status shows them).")
+    _remove_added(runner, state, state.leftovers)
+    return ("Hermes was updated since BipAgents' fixes went on, and they are no longer in its code: I left it as it is"
+            + (f", only taking out {len(state.leftovers)} file(s) they had added." if state.leftovers else "."))
+
+
+def settle_fixes(runner: Runner, record: Path) -> Optional[str]:
+    """After Hermes updated itself (`hermes update` takes BipAgents' fixes off, and stops on those that clash with its
+    new version, leaving the files they added): those files taken out, and the fixes no longer counted as on, so
+    `bipagents hermes-update --fixes-only` offers them again. What to tell the person, None when nothing changed."""
+    try:
+        data = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    state = fixes_state(data, record.parent)
+    if state is None or state.intact or state.differ or state.missing:
+        return None
+    _remove_added(runner, state, state.leftovers)
+    if not runner.dry:
+        data["patched"] = []
+        record.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        keep_fixes(record.parent, [])
+    return ("Hermes updated itself and took BipAgents' fixes off"
+            + (f" (the {len(state.leftovers)} file(s) they had added are taken out too)" if state.leftovers else "")
+            + ". bipagents hermes-update --fixes-only puts back those that fit; next time, bipagents hermes-update "
+              "updates Hermes and keeps them.")
+
+
 def apply_changes(runner: Runner, changes: List[Tuple[str, str, str, Optional[str]]], record: Path,
                   gateway: str, patched: Optional[List[str]] = None, declined: Optional[List[str]] = None,
                   profiles: Optional[List[str]] = None) -> None:
@@ -331,6 +490,7 @@ def apply_changes(runner: Runner, changes: List[Tuple[str, str, str, Optional[st
             {"profile": p, "key": k, "before": before} for p, k, _, before in changes]}, indent=2) + "\n",
                           encoding="utf-8")
         record.chmod(0o600)   # the values before may include a key
+        keep_fixes(record.parent, patched or [])
     for profile, key, value, _ in changes:
         if key == "API_SERVER_KEY":   # a key: in the profile's .env, never on a command line (audit 11/11, BV-6)
             write_env(runner, profile, key, value)
@@ -339,8 +499,9 @@ def apply_changes(runner: Runner, changes: List[Tuple[str, str, str, Optional[st
         runner.run(args)
 
 
-def restore(runner: Runner, record: Path) -> Optional[dict]:
-    """`bipinstall uninstall` on a Hermes that was there before: only our settings are undone. Returns what was
+def restore(runner: Runner, record: Path, notes: Optional[List[str]] = None) -> Optional[dict]:
+    """`bipinstall uninstall` on a Hermes that was there before: only our settings are undone, and our fixes taken
+    off its code when it is still what they made of it (put_back_code; else `notes` says why not). Returns what was
     recorded (None: Hermes came with BipAgents)."""
     try:
         data = json.loads(record.read_text(encoding="utf-8"))
@@ -354,8 +515,9 @@ def restore(runner: Runner, record: Path) -> Optional[dict]:
             write_env(runner, item["profile"], item["key"], item["before"])
         else:
             runner.run([hermes_bin()] + profile + ["config", "set", item["key"], item["before"]], check=False)
-    for patch in reversed(data.get("patched", [])):
-        runner.run(["git", "-C", str(hermes_checkout()), "apply", "--reverse", patch], check=False)
+    said = put_back_code(runner, data, record.parent)
+    if said and notes is not None:
+        notes.append(said)
     if data.get("preexisting"):
         clean_profiles(runner, hermes_home(), data, record.parent / SNAPSHOT)
     return data if data.get("preexisting") else None

@@ -33,7 +33,7 @@ from typing import Dict, List, Optional, Tuple
 import httpx
 
 from . import drain, hermes, ui
-from .existing import RECORD
+from .existing import RECORD, keep_fixes, settle_fixes
 from .family import confirm, find_config
 
 REPO = Path(__file__).resolve().parents[2]
@@ -59,11 +59,31 @@ def applied_now() -> List[Path]:
     longer reverse-applies alone (0018 under 0019 and 0024, measured on v0.22.5), yet it is there."""
     alone = [v for p in patches() for v in hermes.patch_variants(p)
              if git("apply", "--reverse", "--check", str(v)).returncode == 0]
+    own = hermes_own(alone)
+    alone = [v for v in alone if str(v) not in own]
     if len(alone) < len(patches()):
         whole = whole_set_on()
         if whole is not None:
             return whole
     return alone
+
+
+def hermes_own(variants: List[Path]) -> set:
+    """Those of the patches whose change Hermes' own code (HEAD) already has: a newer Hermes took it in as it was
+    (0030 in v0.23.5). Their reverse applies on the code too, yet taking it off would delete Hermes' own lines (test
+    of 1/12, B1): they are not ours to take off."""
+    if not variants:
+        return set()
+    folder = Path(tempfile.mkdtemp(prefix="bipagents-index-"))
+    env = {**os.environ, "GIT_INDEX_FILE": str(folder / "index")}
+    run = lambda *a: subprocess.run(["git", "-C", str(hermes.hermes_checkout()), *a], capture_output=True, text=True,
+                                    env=env)
+    try:
+        if run("read-tree", "HEAD").returncode != 0:
+            return set()
+        return {str(v) for v in variants if run("apply", "--cached", "--reverse", "--check", str(v)).returncode == 0}
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 def whole_set_on() -> Optional[List[Path]]:
@@ -241,7 +261,7 @@ def fixes_only(args, agents: List[Dict[str, str]], mine: List[Path], missing: Li
     runner = hermes.Runner()
     applied, skipped = put_on(runner, missing)
     if chosen is not None and applied:
-        remember_patches(list(chosen) + applied)
+        remember_patches(list(chosen) + applied, fresh=applied)
     if skipped:
         say(ui.note(f"Fixes that don't fit this Hermes: {', '.join(skipped)}."))
     if not applied:
@@ -258,7 +278,7 @@ def fixes_only(args, agents: List[Dict[str, str]], mine: List[Path], missing: Li
     for patch in reversed(applied):
         runner.run(["git", "-C", str(hermes.hermes_checkout()), "apply", "--reverse", patch], check=False)
     if chosen is not None:
-        remember_patches(list(chosen))
+        remember_patches(list(chosen), fresh=[])
     restart(runner)
     return 1
 
@@ -272,7 +292,9 @@ def recorded_patches() -> Optional[List[str]]:
         return None
 
 
-def remember_patches(paths: List[str]) -> None:
+def remember_patches(paths: List[str], fresh: Optional[List[str]] = None) -> None:
+    """The fixes on the person's Hermes now; copies of those just put on (`fresh`, all by default) kept beside the
+    record, so an uninstall takes off exactly what went on (existing.keep_fixes)."""
     record = Path.home() / ".config" / "bipagents" / RECORD
     try:
         data = json.loads(record.read_text(encoding="utf-8"))
@@ -280,6 +302,7 @@ def remember_patches(paths: List[str]) -> None:
         return
     data["patched"] = list(paths)   # the files applied, so an uninstall takes off exactly those
     record.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    keep_fixes(record.parent, list(paths), fresh)
 
 
 def recorded_declined() -> List[str]:
@@ -404,6 +427,10 @@ def main(argv: List[str]) -> int:
     config = find_config(args.config)
     agents = agents_of(config)
     say(ui.bip("busy", "Let's look at your Hermes version."))
+    if not args.check:   # Hermes updated itself since (`hermes update`): what our fixes left taken out first
+        settled = settle_fixes(hermes.Runner(), Path.home() / ".config" / "bipagents" / RECORD)
+        if settled:
+            say(ui.note(settled))
 
     before = git("rev-parse", "--short=9", "HEAD").stdout.strip()
     mine = applied_now()
@@ -519,6 +546,8 @@ def main(argv: List[str]) -> int:
     runner.run(["git", "-C", str(hermes.hermes_checkout()), "checkout", "--quiet", before])
     for patch in mine:
         runner.run(["git", "-C", str(hermes.hermes_checkout()), "apply", str(patch)], check=False)
+    if chosen is not None:   # the fixes of before, back on the version of before
+        remember_patches([str(p) for p in mine])
     restart(runner)
     back = report(agents, check_agents(agents, expect_clarify=any(p.name.startswith("0001") for p in mine)))
     say(ui.note(f"Back to {before}."

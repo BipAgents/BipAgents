@@ -514,7 +514,9 @@ def test_uninstall_puts_an_existing_hermes_back(tmp_path, monkeypatch):
     # the key of before comes back in its .env, never on a command line (audit 11/11, BV-6)
     assert "/profiles/cuisine/.env: API_SERVER_KEY" in log and "old-key" not in log and "new-key" not in log
     assert "gateway restart" in log and "gateway uninstall" not in log
-    assert "apply --reverse /repo/hermes/patches/0004.patch" in log   # our patches come back off its code
+    # our fixes come off its code only when it is still what they made of it (test_existing_hermes_fixes.py): never
+    # a blind reverse, which took v0.23.5's own lines out (test of 1/12, B1)
+    assert "apply --reverse" not in log
     assert f"keep {tmp_path}/.hermes" in log and f"remove {tmp_path}/.hermes\n" not in log + "\n"
 
 
