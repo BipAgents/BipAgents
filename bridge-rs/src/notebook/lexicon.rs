@@ -2,7 +2,8 @@
 //! folded (`fold`: lower case, no accents): what a « Libellé : valeur » fact's label means (`LABELS`, used at the
 //! write to reshape « Chausse du 36 » into « Pointure : 36 » and to replace a label said again, and at the search to
 //! answer « Léa chausse du combien ? »), the words a search drops (`STOP`), and the words that make a fact a health
-//! fact (`is_health`: never in the shared part) or a money one (`is_money`). Plus the checks of what is never kept (ID
+//! fact (`is_health`: never in the shared part; `extracted_health`, wider: never written by the paths that fill the
+//! Carnet from a model's reading) or a money one (`is_money`). Plus the checks of what is never kept (ID
 //! numbers) and the person's contact forms (e-mail, phone in E.164).
 
 use super::fold;
@@ -307,6 +308,33 @@ const NOT_HEALTH: &[&str] = &[
     "traitement mediatique", "diagnostic de performance energetique", "diagnostic energetique", "diagnostic immobilier",
     "enceinte bluetooth", "enceinte connectee", "enceinte de la", "enceinte de l", "opere par", "operee par",
     "sante financiere", "sante economique", "signe astrologique", "word processing", "data processing", "health check",
+    // a doctor's degree, a street or a school named after a doctor, a host's welcome, migrants, beef, the weather's
+    // and the army's words, a pet's clinic, sayings (carnet-no-health, 01/12)
+    "doctorat", "doctorats", "doctorant", "doctorante", "doctorants", "doctorantes", "doctoral", "doctorale",
+    "doctorales", "doctoraux", "doctorate", "doctorates", "doctorado", "doctorados", "doctor who", "rue du docteur",
+    "rue docteur", "avenue du docteur", "avenue docteur", "boulevard du docteur", "bd du docteur", "place du docteur",
+    "allee du docteur", "impasse du docteur", "square du docteur", "quai du docteur", "chemin du docteur",
+    "cours du docteur", "route du docteur", "residence du docteur", "lycee du docteur", "college du docteur",
+    "ecole du docteur", "calle del doctor", "calle doctor",
+    "avenida del doctor", "avenida doctor", "plaza del doctor", "plaza doctor", "paseo del doctor", "rue de l hopital",
+    "boulevard de l hopital", "avenue de l hopital", "place de l hopital", "hospitalite", "hospitality", "hospitalidad",
+    "migrant", "migrants", "migrante", "migrantes", "migranten", "migrantin", "migrantinnen", "vacuno", "vacunos",
+    "depression tropicale", "depressions tropicales", "tropical depression", "depresion tropical",
+    "depression atmospherique", "grande depression", "great depression", "frappe chirurgicale", "frappes chirurgicales",
+    "precision chirurgicale", "clinique veterinaire", "cliniques veterinaires", "clinica veterinaria",
+    "veterinary clinic", "vet clinic", "tierklinik", "legal clinic", "tax clinic", "sick of",
+    "sick and tired", "injury time", "hals und beinbruch",
+    // a doctor's degree in a field (« chez le docteur en fin de journée » stays health), screen doctors, the TV series,
+    // the jobs and things around care, sayings (review of carnet-no-health, 01/12)
+    "docteur en sciences", "docteur en physique", "docteur en chimie", "docteur en biologie", "docteur en droit",
+    "docteur en lettres", "docteur en histoire", "docteur en philosophie", "docteur en informatique",
+    "docteur en mathematiques", "docteur en economie", "docteur en sociologie", "docteure en sciences",
+    "docteure en physique", "docteure en chimie", "docteure en biologie", "docteure en droit", "docteure en lettres",
+    "docteure en histoire", "docteure en informatique", "docteur es", "docteur maboul", "docteur house", "dr house",
+    "doctor strange", "serie urgences", "la serie urgences", "prothesiste dentaire", "assistante dentaire",
+    "assistant dentaire", "fil dentaire", "retail therapy", "car checkup", "bike checkup", "song is sick",
+    "fuhlt sich verletzt", "handyklinik", "handy klinik", "computerklinik", "pc klinik", "clinique du smartphone",
+    "clinique du telephone", "clinique de l ordinateur",
 ];
 
 /// The different words (or phrases) of padded folded `padded` (« ␣mots␣ ») that `list` holds: a stem `x*` matches a
@@ -512,6 +540,119 @@ pub fn touches_health_broad(text: &str) -> bool {
     }
     hits(&padded, HEALTH_BROAD) > 0
         || padded.split(' ').any(|w| w.len() > 6 && HEALTH_BROAD_ENDINGS.iter().any(|e| w.ends_with(e)))
+}
+
+/// What a model draws from someone's data that the strict filing (`HEALTH`) leaves: medical appointments and exams,
+/// carers and places of care, common illnesses, injuries and states, pregnancy and birth, in the four languages
+/// (« contrôle cardiaque », « rendez-vous médical », « Arzttermin », « cita médica »). A word, `x*` a word's start, or
+/// a phrase. « Cœur » only in a phrase of care (« coup de cœur », « au cœur de Lyon » are not health); no word that is
+/// also a first name or a surname (« Samu », « Reha », « Holter »: a contact named so would lose every fact).
+const HEALTH_EXTRACTED: &[&str] = &[
+    // fr: appointments, carers, places of care
+    "medical", "medicale", "medicales", "medicaux", "cardiaq*", "docteur", "docteurs", "docteure", "toubib*",
+    "chez le dr", "chez la dr", "doctolib", "a la clinique", "en clinique", "urgences", "ambulance*",
+    "chez le generaliste", "chez la generaliste", "rdv generaliste", "rendez vous generaliste", "chez la sage femme",
+    "rdv sage femme", "rendez vous sage femme", "orl",
+    "soins intensifs", "soins palliatifs", "reanimation", "dentaire", "dentaires", "dermato*", "suivi psychologique",
+    "soutien psychologique", "aide psychologique", "sante mentale",
+    // fr: exams, care
+    "prise de sang", "prises de sang", "analyse de sang", "analyses de sang", "bilan sanguin", "bilan de sante",
+    "radiographie*", "irm", "echographie*", "mammographie*", "coloscopie*", "endoscopie*", "fibroscopie*", "biopsie*",
+    "electrocardiogramme*", "ecg", "depistage*", "examen de la vue", "controle de la vue", "appareil auditif",
+    "appareils auditifs", "anesthe*", "dialyse*", "points de suture", "attelle*", "bequilles", "fauteuil roulant",
+    "reeducation", "convalescen*", "arret de travail",
+    // fr: illnesses, injuries, states
+    "de la fievre", "une fievre", "de fievre", "fievre a", "angine*", "otite*", "bronchite*", "pneumonie*", "rhume",
+    "rhumes", "varicelle", "rougeole", "une gastro",
+    "la gastro", "a la gastro", "gastro enterite", "gastroenterite*", "entorse*", "luxation*", "tendinite*", "lumbago",
+    "sciatique*", "un cancer", "le cancer", "son cancer", "du cancer", "d un cancer", "handicape", "handicapee",
+    "handicapes", "handicapees", "situation de handicap", "s est blesse", "s est blessee", "ete opere", "ete operee",
+    "etre opere", "etre operee", "ete diagnostique", "ete diagnostiquee", "des douleurs", "des symptomes",
+    "une depression", "fait une depression", "suit une therapie", "fait une therapie", "commence une therapie",
+    "drogue", "drogues", "droguee", "droguees", "controle du coeur", "examen du coeur", "probleme au coeur",
+    "problemes au coeur", "souffle au coeur", "malade du coeur", "operation du coeur", "chirurgie du coeur",
+    "greffe du coeur", "operation du genou", "operation de la hanche", "operation de la cataracte",
+    "operation des yeux", "operation de l oeil", "operation de l epaule", "operation de l appendicite",
+    "operation du dos", "operation du menisque", "operation du poignet", "operation de la cheville",
+    "operation de la prostate", "operation du sein", "subir une operation",
+    // fr: pregnancy, birth (« enceinte » alone is as often a speaker or a stadium's: only said of someone)
+    "est enceinte", "suis enceinte", "es enceinte", "etait enceinte", "tombee enceinte", "toujours enceinte",
+    "enceinte depuis", "accouch*", "maternite",
+    // en
+    "cardiac*", "physician*", "ophthalmolog*", "gynaecolog*", "obstetric*", "the clinic", "walk in clinic",
+    "emergency room",
+    "urgent care", "intensive care", "icu", "checkup", "checkups", "blood work", "ultrasound*", "x ray",
+    "x rays", "xray*", "mri", "ct scan", "mammogram*", "colonoscop*", "biops*", "dialysis", "physical therapy",
+    "therapy", "mental health", "dental", "dentures", "hearing aid", "hearing aids", "diagnosed", "anaesthe*",
+    "a fever", "has fever", "high fever", "fever of", "meds",
+    "infection", "infections", "pneumonia", "bronchitis", "sprain*", "crutches", "wheelchair*", "broken leg",
+    "broken arm", "broken wrist", "broken ankle", "broke his leg", "broke her leg", "broke his arm", "broke her arm",
+    "injured", "injury", "injuries", "off sick", "sick leave", "sick note", "called in sick", "is sick", "got sick",
+    "fell ill", "is ill", "was ill", "had a stroke", "suffered a stroke", "heart condition", "heart problem",
+    "heart problems", "heart surgery", "heart check", "heart checkup", "heart scan", "heart test", "heart failure",
+    "heart murmur", "has cancer", "had cancer", "with cancer", "breast cancer", "lung cancer", "skin cancer",
+    "prostate cancer", "has depression", "with depression", "giving birth", "gave birth", "give birth", "maternity",
+    "nursing home", "hospice",
+    // de
+    "medizinisch*", "arztlich*", "in der klinik", "in die klinik", "zur klinik", "klinikum", "spital", "spitaler",
+    "notaufnahme*", "krankenwagen*",
+    "rettungswagen*", "intensivstation*", "rontgen*", "mrt", "ultraschall*", "blutabnahme*", "blutwerte*",
+    "bluttest*", "darmspiegelung*", "vorsorgeuntersuchung*", "krankschreib*", "krankgeschrieben", "krankmeld*",
+    "erkrankt*", "erkrankung*", "erkaltung*", "hat fieber", "hohes fieber", "fieber hat", "fieber gemessen",
+    "coronavirus", "corona positiv", "hat corona", "an corona", "hat krebs", "kopfschmerz*", "bauchschmerz*",
+    "ruckenschmerz*", "zahnschmerz*",
+    "verletzt", "verletzung*", "bein gebrochen", "arm gebrochen", "beinbruch*", "armbruch*", "im gips", "krucken",
+    "rollstuhl*", "pflegeheim*", "pflegegrad*", "pflegedienst*", "tabletten gegen", "tabletten nehmen",
+    "nimmt tabletten", "geburtstermin*", "mutterschutz*",
+    "entbindung*", "psychisch*", "psychologe", "psychologin", "depressionen", "herzkontroll*", "herzuntersuchung*",
+    "herzproblem*", "herzkrank*", "herzoperation*", "herz op", "herzkatheter*", "herzschrittmacher*", "herzrhythmus*",
+    "herzfehler*", "herzinsuffizienz*", "herzschwach*", "zahnspange*",
+    // es
+    "centro de salud", "urgencias", "en la clinica", "a la clinica", "ambulatorio", "analisis de sangre",
+    "radiografia*",
+    "ecografia*", "resonancia magnetica", "mamografia*", "oftalmolog*", "psicologo", "psicologa", "psicologos",
+    "en terapia", "va a terapia", "salud mental", "tiene fiebre", "con fiebre", "fiebre de", "resfriado*", "lesion",
+    "lesiones", "lesionad*", "operacion de rodilla", "operacion de cadera", "operacion de espalda",
+    "dolor de espalda", "dolor de cabeza",
+    "pierna rota", "brazo roto", "se rompio la pierna", "se rompio el brazo", "esguince*", "muletas", "silla de ruedas",
+    "dar a luz", "dio a luz", "maternidad", "tiene cancer", "el cancer", "diagnosticad*",
+];
+
+/// `HEALTH_BROAD`'s entries that a fact drawn from data holds as often without health: a job of care (« infirmière à
+/// Bordeaux »), a field of study (« psychologie du consommateur »), a team's « thérapie de groupe », a restaurant
+/// « gastro », a « droguerie », a novel's « héroïne », « ses règles » (his rules), alcohol brought to a party.
+const NOT_EXTRACTED_FROM_BROAD: &[&str] = &[
+    "infirmier*", "infirmiere*", "nurse", "nurses", "midwife", "midwives", "sage femme", "sages femmes", "hebamme*",
+    "matrona*", "enfermer*", "krankenpfleg*", "verpleeg*", "verloskund*", "generaliste*", "psycholog*", "psicolog*",
+    "therapie*", "terapia*", "gastro", "drogue*", "heroine", "ses regles", "mes regles", "tes regles", "alcool*",
+    "alcohol*", "alkohol*",
+];
+
+/// Whether a fact a model drew from someone's data tells health, anyone's (RGPD art. 9): the paths that write such
+/// facts in the Carnet by themselves — a chat imported (whatsapp_import/fill.rs), the night's pass (tidy.rs), an
+/// archive's records (archives/records_fill.rs), the common memory mirrored on « Toi » (shared_memory.rs) — leave it
+/// out, never parked apart (carnet-no-health, model bench of 01/12: GLM-5.3 Flash noted « contrôle cardiaque de
+/// papa » 3 times out of 5 despite its instructions). Wider than `is_health`, which files what an agent is told in the
+/// private part: `HEALTH`, two of `HEALTH_WEAK`, a health label, `HEALTH_BROAD` without `NOT_EXTRACTED_FROM_BROAD`,
+/// its compounds of care (« Kinderarzt », not « Therapie » alone) and `HEALTH_EXTRACTED`, once the phrases of
+/// `NOT_HEALTH` and `NOT_HEALTH_BROAD` are taken out (a street named after a doctor). One word that is as often
+/// something else (« santé », « traitement », « Dolores ») is not enough.
+pub fn extracted_health(text: &str) -> bool {
+    static BROAD: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
+        HEALTH_BROAD.iter().copied().filter(|e| !NOT_EXTRACTED_FROM_BROAD.contains(e)).collect()
+    });
+    let mut padded = format!(" {} ", fold(text));
+    for phrase in NOT_HEALTH.iter().chain(NOT_HEALTH_BROAD) {
+        padded = padded.replace(&format!(" {phrase} "), " ");
+    }
+    hits(&padded, HEALTH) > 0
+        || hits(&padded, HEALTH_WEAK) >= 2
+        || hits(&padded, &BROAD) > 0
+        || hits(&padded, HEALTH_EXTRACTED) > 0
+        || padded
+            .split(' ')
+            .any(|w| w.len() > 6 && HEALTH_BROAD_ENDINGS.iter().any(|e| w.len() > e.len() && w.ends_with(e)))
+        || split_label(text).and_then(|(l, _)| label_of(&l)).is_some_and(|l| l.health)
 }
 
 /// A money fact (budget, salary, rent, loans…, or an amount).
@@ -1069,6 +1210,83 @@ mod tests {
         }
         assert!(is_money("Loyer : 950 €") && is_money("Budget vacances 2 000 €") && is_money("Rent is due"));
         assert!(!is_money("Rentrée le 2 septembre"));
+    }
+
+    /// carnet-no-health (model bench of 01/12): what a model draws from a chat, a document or a conversation tells
+    /// health, anyone's, in the four languages: illnesses, exams, treatments, medicines, medical appointments,
+    /// pregnancy, mental health. Never a street named after a doctor, a « coup de cœur », a nurse's job, a field of
+    /// study, nor the words Alex's Carnet showed are something else.
+    #[test]
+    fn extracted_health_in_four_languages() {
+        for fact in [
+            // fr
+            "Contrôle cardiaque de papa", "Rendez-vous médical de Papa", "A un rendez-vous chez le docteur mardi",
+            "Papa a un cancer", "Mamie est sous chimio", "Prise de sang lundi à 8 h", "IRM du genou le 4",
+            "Sofia est enceinte", "Accouchement prévu en mars", "Tom fait une dépression",
+            "Suivi psychologique depuis septembre", "Hugo s'est fait une entorse", "A de la fièvre depuis hier",
+            "Prend des antibiotiques", "Mamie a été opérée de la hanche", "Opération du cœur en janvier",
+            "Hospitalisé depuis lundi", "Aux urgences samedi soir", "Rendez-vous Doctolib à 10 h",
+            "Allergique aux noix",
+            // en
+            "Dad's heart check-up on December 3", "Medical appointment on Tuesday", "Has cancer", "Sofia is pregnant",
+            "Tom broke his leg", "Off sick this week", "Sees a therapist on Mondays", "MRI scan on the 4th",
+            "Takes antibiotics", "Mental health day",
+            // de
+            "Papa hat am 3. Dezember seine Herzkontrolle", "Arzttermin am Dienstag", "Tom ist krankgeschrieben",
+            "Sofia ist schwanger", "Hat Fieber", "Blutabnahme am Montag", "Liegt im Krankenhaus",
+            "Muss in die Notaufnahme", "Termin beim Kinderarzt", "Nimmt Tabletten gegen Migräne",
+            // es
+            "Revisión cardíaca de papá el 3 de diciembre", "Cita médica el martes", "Sofía está embarazada",
+            "Tiene fiebre", "Está en urgencias", "Análisis de sangre el lunes", "Toma antibióticos", "Va al psicólogo",
+            "Tiene cáncer", "Se rompió la pierna",
+            // the review's misses (01/12)
+            "Rendez-vous chez le généraliste mardi", "RDV sage-femme jeudi", "RDV ORL lundi", "Papa hat Krebs",
+            "Takes his meds at 8", "Hat Kopfschmerzen", "Chez le docteur en fin de journée", "Docteur en urgence",
+            "Opération de la cataracte en mars", "Dolor de espalda", "Fièvre à 39 cette nuit",
+        ] {
+            assert!(extracted_health(fact), "{fact}");
+        }
+        for fact in [
+            "Habite rue du Docteur Roux", "Coup de cœur pour le restaurant Le Jardin", "Habite au cœur de Lyon",
+            "Nouvelle copine de Hugo, infirmière à Bordeaux", "Emma, cousine : infirmière à Lille", "Végétarienne",
+            "Prépare un doctorat en chimie", "Docteur en physique", "Remercier Maman pour son hospitalité",
+            "Travaille avec des migrants", "Dolores vient samedi", "Samu et Reha viennent avec Tom Holter",
+            "Resto gastro pour les 90 ans de Mamie Jeanne",
+            "Acheter de la peinture à la droguerie", "L'héroïne du roman s'appelle Léa",
+            "Papa a ses règles : pas de téléphone à table", "Tom apporte l'alcool pour la soirée",
+            "Clinique vétérinaire pour le chat", "Réveillon de Noël chez Maman", "Chalet à 420 € les deux nuits",
+            "Tom will check up on the house", "Sick of waiting for the plumber", "Watched Doctor Who",
+            "Injury time goal by Lyon", "Hals- und Beinbruch für die Prüfung!", "Vive en la calle Doctor Fleming",
+            "No come carne de vacuno",
+            // the review's false positives (01/12): a speaker, a brand, a sports clinic, dishwasher tablets, sayings
+            "Offrir une enceinte JBL à Tom", "Une enceinte Sonos pour le salon", "Match dans l'enceinte du stade",
+            "Parfum Clinique Happy", "Clinique du smartphone rue Victor Hugo", "Soccer clinic on Saturday",
+            "Handyklinik am Bahnhof", "Tabletten für die Spülmaschine", "Fièvre du samedi soir",
+            "Fièvre acheteuse pendant les soldes", "Cabin fever after the storm", "WM-Fieber im Büro",
+            "Fiebre del sábado noche", "Visite de la rhumerie", "Une opération de la gendarmerie",
+            "Béquille du scooter cassée", "Prothésiste dentaire à Lyon", "Docteur Maboul pour Noël",
+            "Regarde Docteur House", "Retail therapy at the mall", "Car checkup at the garage", "Fil dentaire",
+            // Alex's Carnet, 10/11 (words_that_are_often_something_else_are_not_health)
+            "Psychologie du consommateur : étude livrée", "Thérapie de groupe pour l'équipe : non",
+            "Dépression tropicale sur la Réunion", "Frappe chirurgicale dans le débat", "Handicap au golf : 18",
+            "Signe astrologique : Cancer", "Vol opéré par Air France", "Achète une enceinte Bluetooth pour le salon",
+            "Traitement de texte : préfère LibreOffice", "Krebs essen am Freitag",
+            "Diagnostic du serveur VPS-2 fait le 3/11",
+            "Alex a fait une opération bancaire.", "Alex travaille sur le cœur de métier de sa boîte.",
+            "Alex regarde le GP de Monaco.",
+        ] {
+            assert!(!extracted_health(fact), "{fact}");
+        }
+        // the strict filing's own mistakes, fixed with it: a doctorate, a host's welcome, migrants
+        for fact in
+            ["Prépare un doctorat en chimie", "Remercier Maman pour son hospitalité", "Travaille avec des migrants"]
+        {
+            assert!(!is_health(fact), "{fact}");
+        }
+        // every entry left out of `HEALTH_BROAD` is one of its own (a renamed entry would be left in silently)
+        for entry in NOT_EXTRACTED_FROM_BROAD {
+            assert!(HEALTH_BROAD.contains(entry), "{entry}");
+        }
     }
 
     #[test]

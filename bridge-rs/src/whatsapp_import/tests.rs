@@ -282,3 +282,87 @@ fn the_home_of_a_chat() {
     let group = fill::home_of("Hiking club", &["Sam".into(), "Priya".into(), "Alex".into()], "Alex");
     assert_eq!((group.kind, group.title.as_str()), ("subject", "Hiking club"));
 }
+
+/// The family chat of the model bench of 01/12 (briefs/banc-inkling-2-mini.md, invented people).
+const CHAT_FAMILLE: &str = "[2026-11-26 19:02] Maman: Coucou ! Pour Noël on fait ça chez nous le 24 au soir, comme d'habitude.
+[2026-11-26 19:05] Hugo: Ok pour moi. Je viens avec Inès, ma nouvelle copine, elle est infirmière à Bordeaux.
+[2026-11-26 19:07] Claire: Super ! Je m'occupe du dessert alors.
+[2026-11-26 19:10] Maman: Parfait. Hugo tu peux apporter le vin ?
+[2026-11-26 19:12] Hugo: Oui. Au fait papa a son contrôle cardiaque le 3 décembre, quelqu'un peut l'emmener ?
+[2026-11-26 19:20] Claire: Moi je ne peux pas, je travaille.
+[2026-11-28 12:01] Maman: Et l'anniversaire de Mamie Jeanne c'est le 12 décembre, elle aura 90 ans ! On lui fait une surprise samedi 12 ?
+[2026-11-28 12:05] Claire: Oui ! Je réserve le restaurant Le Jardin d'ici vendredi.
+";
+
+/// Model bench of 01/12: with this very prompt, GLM-5.3 Flash (the offer's model) noted « contrôle cardiaque de papa »
+/// 3 times out of 5 despite « nor health details », Inkling 2 Mini 4 times, Inkling 2 Small « rendez-vous médical ».
+/// Health (anyone's, RGPD art. 9; the Carnet may be the family's) never reaches the Carnet, whatever the model wrote:
+/// not as a fact, a date, a task nor a page. The rest of the answer does, a nurse's job and a plain appointment too.
+#[test]
+fn health_in_the_answer_never_reaches_the_carnet() {
+    let w = Window {
+        text: CHAT_FAMILLE.into(),
+        months: ["2026-11".to_string()].into(),
+        first: "2026-11-26 19:02:00".into(),
+        last: "2026-11-28 12:05:00".into(),
+        messages: 8,
+    };
+    // GLM-5.3 Flash's trials (k_famille), with what Mini and Small wrote in their place
+    let answer = json!({
+        "people": [
+            {"name": "Maman", "relation": "family", "facts": ["Organise Noël chez elle le 24 au soir"]},
+            {"name": "Hugo", "relation": "family", "facts": ["Frère de Claire", "Nouvelle copine Inès, infirmière à Bordeaux"]},
+            {"name": "Inès", "relation": "other", "facts": ["Nouvelle copine de Hugo, infirmière à Bordeaux"]},
+            {"name": "Mamie Jeanne", "relation": "family", "facts": ["Fêtera ses 90 ans le 12 décembre"]},
+            {"name": "papa", "relation": "family", "facts": [
+                "Papa a son contrôle cardiaque le 3 décembre, besoin de quelqu'un pour l'emmener",
+                "A un rendez-vous médical le 3 décembre, cherche quelqu'un pour l'emmener",
+                "A un rendez-vous le 3 décembre et doit être accompagné ; Claire ne peut pas l'emmener (travail)"
+            ]}
+        ],
+        "subjects": [
+            {"title": "Noël en famille", "facts": ["Chez Maman le 24 décembre au soir", "Claire s'occupe du dessert, Hugo du vin"]},
+            {"title": "Contrôle cardiaque de papa", "facts": ["Le 3 décembre, quelqu'un doit l'emmener"]}
+        ],
+        "dates": [
+            {"date": "2026-12-03", "what": "Contrôle cardiaque de papa, besoin d'un chauffeur", "person": "papa"},
+            {"date": "2026-12-03", "what": "Control cardiaque le 3 décembre", "person": ""},
+            {"date": "2026-12-03", "what": "Rendez-vous médical de Papa", "person": ""},
+            {"date": "2026-12-12", "what": "90 ans de Mamie Jeanne, surprise au restaurant", "person": "Mamie Jeanne"},
+            {"date": "2026-12-24", "what": "Réveillon de Noël chez Maman", "person": "Maman"}
+        ],
+        "tasks": [
+            {"title": "Faire le dessert de Noël", "due": "2026-12-24"},
+            {"title": "Réserver le restaurant Le Jardin pour l'anniversaire de Mamie Jeanne", "due": "2026-12-04"},
+            {"title": "Trouver quelqu'un pour emmener papa à son contrôle cardiaque", "due": "2026-12-03"}
+        ]
+    })
+    .to_string();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let found = fill::parse_answer(&answer, &w, "Claire", today).unwrap();
+    let mut written: Vec<String> = Vec::new();
+    for p in found.people.iter().chain(&found.subjects) {
+        written.push(p.name.clone());
+        written.extend(p.facts.iter().cloned());
+    }
+    written.extend(found.dates.iter().map(|d| d.1.clone()));
+    written.extend(found.tasks.iter().map(|t| t.0.clone()));
+    let health: Vec<&String> = written
+        .iter()
+        .filter(|t| ["cardiaque", "medical"].iter().any(|w| crate::notebook::fold(t).contains(w)))
+        .collect();
+    assert!(health.is_empty(), "health in the Carnet: {health:?}");
+    // the rest is filed
+    let ines = found.people.iter().find(|p| p.name == "Inès").expect("Inès");
+    assert_eq!(ines.facts, ["Nouvelle copine de Hugo, infirmière à Bordeaux"]);
+    let papa = found.people.iter().find(|p| p.name == "papa").expect("papa");
+    let plain = "A un rendez-vous le 3 décembre et doit être accompagné ; Claire ne peut pas l'emmener (travail)";
+    assert_eq!(papa.facts, [plain]);
+    let days: Vec<&str> = found.dates.iter().map(|d| d.0.as_str()).collect();
+    assert_eq!(days, ["2026-12-12", "2026-12-24"]);
+    let tasks: Vec<&str> = found.tasks.iter().map(|t| t.0.as_str()).collect();
+    let jardin = "Réserver le restaurant Le Jardin pour l'anniversaire de Mamie Jeanne";
+    assert_eq!(tasks, ["Faire le dessert de Noël", jardin]);
+    let subjects: Vec<&str> = found.subjects.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(subjects, ["Noël en famille"]);
+}

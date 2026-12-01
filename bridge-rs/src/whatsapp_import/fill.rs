@@ -1,7 +1,8 @@
 //! The Carnet filled from an imported chat: the agent's own model reads the chat a window at a time (no tools at all:
 //! a message trying to steer it can at worst skew a line) and answers in strict JSON — the people and what they talk
 //! about, the subjects, the dates coming up, the person's tasks. The bridge checks each item (a person's name must be
-//! in the window, no card or account number, dates readable and still ahead) and files it with the Carnet's own
+//! in the window, no card or account number, no health detail — anyone's, whatever the model wrote:
+//! notebook::lexicon::extracted_health —, dates readable and still ahead) and files it with the Carnet's own
 //! functions (notebook::note, notebook::add_task): the same page for the same person, facts not repeated, each fact
 //! pointing to its month of the chat in the Archives (`[[archive:<ref>|…]]`). The chat itself never goes into the
 //! Carnet.
@@ -256,7 +257,9 @@ fn s(v: Option<&Value>) -> String {
 fn clean_fact(text: &str) -> Option<String> {
     let t = tk::squeeze(text.replace(['\n', '\r'], " ").trim());
     let t = t.trim_start_matches(['-', '*', ' ']).trim().to_string();
-    if t.is_empty() || records_fill::sensitive(&t) || t.contains("[[") {
+    // never a health detail, anyone's, whatever the model wrote (model bench of 01/12: GLM-5.3 Flash noted « contrôle
+    // cardiaque de papa » 3 times out of 5 despite the instructions)
+    if t.is_empty() || records_fill::sensitive(&t) || t.contains("[[") || notebook::lexicon::extracted_health(&t) {
         return None;
     }
     Some(tk::head(&t, 200).to_string())
@@ -281,8 +284,12 @@ pub fn parse_answer(answer: &str, window: &Window, me: &str, today: NaiveDate) -
     let me_folded = notebook::fold(me);
     for item in list("people") {
         let name = tk::head(&s(item.get("name")), 60).to_string();
-        // a name the chat really holds (the model invents none), never the person themself
-        if name.is_empty() || !in_text(&name) || (!me_folded.is_empty() && notebook::fold(&name) == me_folded) {
+        // a name the chat really holds (the model invents none), never the person themself, never a carer's
+        if name.is_empty()
+            || !in_text(&name)
+            || (!me_folded.is_empty() && notebook::fold(&name) == me_folded)
+            || notebook::lexicon::extracted_health(&name)
+        {
             continue;
         }
         let mut facts: Vec<String> = item
@@ -301,7 +308,8 @@ pub fn parse_answer(answer: &str, window: &Window, me: &str, today: NaiveDate) -
     }
     for item in list("subjects") {
         let title = tk::head(&s(item.get("title")), 60).to_string();
-        if title.is_empty() || notebook::self_word(&title) {
+        // nor a page made for a health matter (« Contrôle cardiaque de papa »)
+        if title.is_empty() || notebook::self_word(&title) || notebook::lexicon::extracted_health(&title) {
             continue;
         }
         let mut facts: Vec<String> = item

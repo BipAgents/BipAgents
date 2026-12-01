@@ -354,9 +354,11 @@ pub fn received(stored: &Stored, agent: &str) -> Vec<String> {
 }
 
 /// Whether an entry stays out of the common list as health (review C6: the Carnet's own test, `touches_health`, and
-/// the words people use for it in the five languages, lexicon::touches_health_broad).
+/// the words people use for it in the five languages, lexicon::touches_health_broad), and so off « Toi »: with the
+/// medical events a model draws from data too (« rendez-vous médical », « Fieber »: lexicon::extracted_health,
+/// carnet-no-health).
 pub fn health_held(text: &str) -> bool {
-    notebook::lexicon::touches_health_broad(text)
+    notebook::lexicon::touches_health_broad(text) || notebook::lexicon::extracted_health(text)
 }
 
 fn path(config: &Config) -> PathBuf {
@@ -1955,6 +1957,36 @@ mod tests {
             "Alex travaille sur la fracture numérique.",
             "Alex fait de l'apnée en mer.",
             "Alex a acheté une batterie au lithium.",
+        ]
+        .into_iter()
+        .filter(|t| health_held(t))
+        .collect();
+        assert!(held.is_empty(), "kept out of the common memory as health: {held:?}");
+    }
+
+    /// Model bench of 01/12 (carnet-no-health): a medical appointment, a fever, a sprain, a doctor, said plainly in the
+    /// four languages, stay in the agent's own memory (never in the common list nor on « Toi »); a street named after a
+    /// doctor, a « coup de cœur », a doctorate, someone's hospitality are plain facts.
+    #[test]
+    fn medical_events_said_plainly_never_join_the_common_memory() {
+        let missed: Vec<&str> = [
+            "Alex a un rendez-vous médical mardi.",
+            "Alex has a medical appointment on Tuesday.",
+            "Alex a de la fièvre depuis hier.",
+            "Alex hat Fieber.",
+            "Alex tiene fiebre.",
+            "Alex s'est fait une entorse à la cheville.",
+            "Alex va chez le docteur jeudi.",
+        ]
+        .into_iter()
+        .filter(|t| !health_held(t))
+        .collect();
+        assert!(missed.is_empty(), "shared as if not health: {missed:?}");
+        let held: Vec<&str> = [
+            "Alex habite rue du Docteur Roux.",
+            "Coup de cœur d'Alex : le restaurant Le Jardin.",
+            "Alex prépare un doctorat de chimie.",
+            "Alex remercie Léa pour son hospitalité.",
         ]
         .into_iter()
         .filter(|t| health_held(t))

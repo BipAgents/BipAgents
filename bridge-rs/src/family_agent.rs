@@ -29,7 +29,9 @@
 //! **The family Carnet** (`<data>/family-notebook.json` on the creator's place): pages, lists (« Courses »), shared
 //! tasks and the family's dates (members add the ones they choose to share), readable and editable from every member's
 //! app (`/v1/family-agent/notebook`, relayed to the creator's place by the members' bridges) and by the agent
-//! (`family_notebook_read`, `family_notebook_write`). Health never goes there (the agent's rule, the app's footer).
+//! (`family_notebook_read`, `family_notebook_write`). Health never goes there (the agent's rule, the app's footer;
+//! since 01/12 the bridge too: what the agent writes that tells health is held, `health_out`, and filed in the asking
+//! member's own private Carnet, `file_health`: the creator's here, a member's by her bridge, `POST /family/fa/health`).
 //!
 //! **Its conversation and credit.** ONE conversation, common to its members (family_thread.rs): everyone reads and
 //! writes in it, its memory is common. The turns run on the creator's place, its model and key: with a Famille plan
@@ -734,15 +736,18 @@ pub fn change(config: &Config, body: &Dict, by: &str) -> anyhow::Result<Result<V
 /// `list_id`, `listId`, by `id` like the list ops do, with the read's words around the id; an item by `item_id`, or
 /// with the id of another list. Each lands where it was meant; what still names nothing answers with the lists' ids.
 /// The apps' own changes stay strict (`apply`: ids only).
-fn agent_apply(data: &mut Dict, arguments: &Dict, by: &str, at: f64) -> Result<(), String> {
+/// Health it was asked to note never goes in the family Carnet (`health_out`): it comes back to be filed in the asking
+/// member's own private Carnet (`file_health`).
+fn agent_apply(data: &mut Dict, arguments: &Dict, by: &str, at: f64) -> Result<HealthApart, String> {
     let lists = data.get("lists").and_then(Value::as_array).cloned().unwrap_or_default();
-    let body = agent_arguments(&lists, arguments);
+    let (body, apart) = health_out(data, &agent_arguments(&lists, arguments));
+    let Some(body) = body else { return Ok(apart) };
     // where a list's id goes: `id` for the list ops, `list` for the item ops
     let field = match tk::str_or_empty(arguments.get("op")).as_str() {
         "list_save" | "list_delete" => "id",
         _ => "list",
     };
-    apply(data, &body, by, at).map_err(|message| match message.as_str() {
+    apply(data, &body, by, at).map(|_| apart).map_err(|message| match message.as_str() {
         "no such list" => {
             let known: Vec<String> = lists
                 .iter()
@@ -758,6 +763,66 @@ fn agent_apply(data: &mut Dict, arguments: &Dict, by: &str, at: f64) -> Result<(
             .into(),
         _ => message,
     })
+}
+
+/// Health an agent's write held out of the family Carnet (Alex 01/12, carnet-no-health: every member reads it): the
+/// page or list it was meant for and its lines, for the asking member's own private Carnet.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HealthApart {
+    pub held: bool,
+    pub title: String,
+    pub lines: Vec<String>,
+}
+
+/// `body` (an agent's write, its lists and pages named by their ids: `agent_arguments`) without what tells health
+/// (notebook::lexicon::extracted_health), and that health. None: nothing left to write (an item, a page or a list
+/// named for health).
+fn health_out(data: &Dict, body: &Dict) -> (Option<Dict>, HealthApart) {
+    let health = crate::notebook::lexicon::extracted_health;
+    let titled = |key: &str, id: &str| -> String {
+        data.get(key)
+            .and_then(Value::as_array)
+            .and_then(|all| all.iter().find(|v| !id.is_empty() && str_of(v, "id") == id))
+            .map(|v| str_of(v, "title"))
+            .unwrap_or_default()
+    };
+    let text = |key: &str| tk::str_or_empty(body.get(key)).trim().to_string();
+    let mut body = body.clone();
+    let mut apart = HealthApart::default();
+    match text("op").as_str() {
+        op @ ("item_add" | "item_save") if health(&text("text")) => {
+            let due = text("due");
+            apart = HealthApart {
+                held: true,
+                title: titled("lists", &text("list")),
+                lines: vec![if due.is_empty() { text("text") } else { format!("{} : {due}", text("text")) }],
+            };
+            if op == "item_add" {
+                return (None, apart);
+            }
+            body.remove("text");
+        }
+        "list_save" if health(&text("title")) => {
+            return (None, HealthApart { held: true, title: text("title"), lines: Vec::new() });
+        }
+        "page_save" => {
+            let title = if text("title").is_empty() { titled("pages", &text("id")) } else { text("title") };
+            let whole = health(&title);
+            let page = text("text");
+            let (out, kept): (Vec<&str>, Vec<&str>) =
+                page.lines().map(str::trim).filter(|l| !l.is_empty()).partition(|l| whole || health(l));
+            if whole || !out.is_empty() {
+                apart = HealthApart { held: true, title, lines: out.iter().map(|l| l.to_string()).collect() };
+                // a page named for health is neither made nor renamed so; a new one left with nothing is not made
+                if whole || (kept.is_empty() && text("id").is_empty()) {
+                    return (None, apart);
+                }
+                body.insert("text".into(), json!(kept.join("\n")));
+            }
+        }
+        _ => {}
+    }
+    (Some(body), apart)
 }
 
 const LIST_NAMES: [&str; 5] = ["list", "list_id", "listId", "list_title", "list_name"];
@@ -910,7 +975,8 @@ fn write_tool() -> Value {
     json!({
         "name": NOTEBOOK_WRITE,
         "description": "Change the family Carnet (every member sees it at once in their app; never write health \
-    information there). op: item_add {list, text, due?} adds to a list (due YYYY-MM-DD for a task or a date); \
+    information there: the bridge keeps it in the asking member's own private Carnet). op: item_add {list, text, \
+    due?} adds to a list (due YYYY-MM-DD for a task or a date); \
     item_save {list, id, text?, done?, due?}; item_delete {list, id}; clear_done {list}; list_save {id?, title, kind?: \
     list|tasks|dates} creates (no id) or renames; list_delete {id}; page_save {id?, title, text} creates (no id) or \
     rewrites a page; page_delete {id}. Ids come from family_notebook_read.",
@@ -927,17 +993,76 @@ fn write_tool() -> Value {
     })
 }
 
-/// Its two Carnet tools.
-pub fn call_tool(config: &Config, agent: &AgentConfig, name: &str, arguments: &Dict) -> anyhow::Result<Dict> {
+/// Its two Carnet tools; with the health a write held out of the family Carnet, for `file_health`.
+pub fn call_tool(
+    config: &Config,
+    agent: &AgentConfig,
+    name: &str,
+    arguments: &Dict,
+) -> anyhow::Result<(Dict, HealthApart)> {
     if name == NOTEBOOK_READ {
-        return Ok(tk::tool_text(&as_text(&notebook_view(config)), false));
+        return Ok((tk::tool_text(&as_text(&notebook_view(config)), false), HealthApart::default()));
     }
     let by = if agent.display_name.is_empty() { agent.name.clone() } else { agent.display_name.clone() };
-    let changed = update(&notebook_path(config), |data| agent_apply(data, arguments, &by, now()).map(|_| view_of(data)))?;
+    let changed = update(&notebook_path(config), |data| {
+        agent_apply(data, arguments, &by, now()).map(|apart| (view_of(data), apart))
+    })?;
     Ok(match changed {
-        Ok(view) => tk::tool_text(&format!("Done. The Carnet now:\n{}", as_text(&view)), false),
-        Err(message) => tk::tool_text(&message, true),
+        Ok((view, apart)) => (tk::tool_text(&format!("Done. The Carnet now:\n{}", as_text(&view)), false), apart),
+        Err(message) => (tk::tool_text(&message, true), HealthApart::default()),
     })
+}
+
+/// Health the agent was asked to note (`HealthApart`) filed in the asking member's own private Carnet (Alex, 01/12):
+/// the creator's on this place (notebook::note_apart: the private health part, else « À ranger »), a member's by her
+/// own bridge (family_thread::health_to_member). Only for a turn whose writer is known for sure
+/// (family_thread::turn_author: never a routine, a rescue or a background turn put on the creator); else nothing is
+/// filed. The words for the agent (English: it tells the person where it went, or that nothing was saved).
+pub async fn file_health(state: &AppState, agent: &AgentConfig, apart: &HealthApart) -> String {
+    const NEVER: &str = "Health information is never written in the family Carnet (every member reads it)";
+    if apart.lines.is_empty() {
+        return format!("{NEVER}: nothing written there.");
+    }
+    let config = state.config();
+    let author = state.hub.turn_of(&agent.name, NOTEBOOK_WRITE).and_then(|turn| {
+        crate::family_thread::turn_author(&config, &agent.name, &turn.run_id, &state.households.name())
+    });
+    let Some(author) = author else {
+        return format!("{NEVER}, and whose turn this is is unknown: nothing saved. Ask the person to note it with \
+                        their own agent.");
+    };
+    let filed = if author.is_creator() {
+        let who = crate::notebook::Who::agent(&config, &agent.name);
+        let (c, title, lines) = (config.clone(), apart.title.clone(), apart.lines.clone());
+        let done = tokio::task::spawn_blocking(move || crate::notebook::note_apart(&c, &title, &lines, &who)).await;
+        match done {
+            Ok(Ok(filed)) => Some(crate::family_thread::Filed { filed, cut: 0 }),
+            Ok(Err(err)) => {
+                tracing::warn!(error = %format!("{err:#}"), "family agent: health not filed apart");
+                None
+            }
+            Err(_) => None,
+        }
+    } else {
+        crate::family_thread::health_to_member(state, &author.household, &agent.name, &apart.title, &apart.lines).await
+    };
+    let name = &author.name;
+    match filed {
+        Some(f) if f.filed > 0 && f.cut > 0 => format!(
+            "{NEVER}: saved in {name}'s own private Carnet instead, where only they see it — but {} line(s) were too \
+             long or too many and were cut: tell them to check it.",
+            f.cut
+        ),
+        Some(f) if f.filed > 0 => {
+            format!("{NEVER}: saved in {name}'s own private Carnet instead, where only they see it.")
+        }
+        Some(_) => format!("{NEVER}, and {name}'s own Carnet kept none of it: nothing saved. Ask them to note it with \
+                            their own agent."),
+        None => format!(
+            "{NEVER}, and {name}'s own Carnet could not be reached: nothing saved. Ask them to note it with their own \
+             agent."
+        ),
+    }
 }
 
 // -- a member's side: the family's agent of a linked household ---------------------------------------------------------
@@ -1716,6 +1841,44 @@ mod tests {
         assert!(text.contains("Pain 📅 2026-11-02") && text.contains("Bretagne, juillet"));
         apply(&mut data, &body(json!({"op": "page_delete", "id": page})), "Léa", 8.0).unwrap();
         assert!(apply(&mut data, &body(json!({"op": "nope"})), "A", 9.0).is_err());
+    }
+
+    /// Alex, 01/12 (carnet-no-health): health the family's agent is asked to note never goes in the family Carnet
+    /// (every member reads it, said in any of the four languages); the rest of the same write does. The asking
+    /// member's own private Carnet gets it instead (`agent_apply_kept`, agent_tools.rs, family_thread.rs).
+    #[test]
+    fn health_never_goes_in_the_family_carnet() {
+        let mut data = Dict::new();
+        seed_in(&mut data, "fr", "Alex", 1.0);
+        let write = |data: &mut Dict, args: Value| agent_apply(data, &body(args), "Family", 2.0);
+        let tasks = str_of(&data["lists"][1], "id");
+        for args in [
+            json!({"op": "item_add", "list": tasks, "text": "Emmener papa à son contrôle cardiaque", "due": "2026-12-03"}),
+            json!({"op": "item_add", "list": tasks, "text": "Acheter le pain"}),
+            json!({"op": "page_save", "title": "Papa", "text": "Aime le jardinage\nRendez-vous médical le 3 décembre"}),
+            json!({"op": "page_save", "title": "Rendez-vous médical de papa", "text": "Le 3 décembre à 10 h"}),
+            json!({"op": "item_add", "list": tasks, "text": "Dad's heart check-up"}),
+            json!({"op": "item_add", "list": tasks, "text": "Arzttermin für Papa"}),
+            json!({"op": "item_add", "list": tasks, "text": "Cita médica de papá"}),
+        ] {
+            write(&mut data, args.clone()).unwrap_or_else(|e| panic!("{args}: {e}"));
+        }
+        let all = crate::notebook::fold(&serde_json::to_string(&data).unwrap());
+        for word in ["cardiaque", "medical", "heart", "arzttermin", "cita medica"] {
+            assert!(!all.contains(word), "{word} in the family Carnet: {all}");
+        }
+        assert!(all.contains("acheter le pain") && all.contains("aime le jardinage"), "{all}");
+        // what was held comes back, with the list or page it was meant for, for the asker's own Carnet
+        let held = write(&mut data, json!({"op": "item_add", "list": "Tâches", "text": "Prise de sang", "due": "2026-12-07"}));
+        let want = HealthApart { held: true, title: "Tâches".into(), lines: vec!["Prise de sang : 2026-12-07".into()] };
+        assert_eq!(held, Ok(want));
+        let held = write(&mut data, json!({"op": "page_save", "title": "Mamie", "text": "Aime les roses\nSous chimio"}));
+        assert_eq!(held, Ok(HealthApart { held: true, title: "Mamie".into(), lines: vec!["Sous chimio".into()] }));
+        let held = write(&mut data, json!({"op": "list_save", "title": "Médicaments de papa"}));
+        assert_eq!(held.map(|h| (h.held, h.lines.len())), Ok((true, 0)));
+        assert_eq!(data["lists"].as_array().unwrap().len(), 3, "no list named for health");
+        let plain = write(&mut data, json!({"op": "item_add", "list": "Courses", "text": "Lait"}));
+        assert_eq!(plain, Ok(HealthApart::default()));
     }
 
     /// Filming 18/11: the agent's writes answered « no such list » again and again until Hermes' loop brake. A model
