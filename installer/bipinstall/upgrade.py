@@ -384,6 +384,13 @@ def main(argv: List[str]) -> int:
             "Update the other BipAgents installs of this machine too (your sudo password, asked once)?")):
         update_others(runner)
     from . import shared_hermes
+    lost = None
+    if config and not own_hermes() and Path(hermes.hermes_bin()).exists() and not runner.dry:
+        # The person's own Hermes updated itself (`hermes update`): our fixes are off, what they left taken out
+        from .existing import settle_fixes
+        lost = settle_fixes(runner, Path.home() / ".config" / "bipagents" / RECORD)
+        if lost:
+            say(ui.note(lost))
     shared = config and own_hermes() and shared_hermes.root() is not None
     if shared:
         # One Hermes for the server's places (shared_hermes.py): this place moves to the version its BipAgents pins
@@ -391,7 +398,7 @@ def main(argv: List[str]) -> int:
         moved = shared_hermes.follow(runner)
         if moved:
             say(ui.done(moved))
-    elif touched("hermes/patches/") and config:
+    elif (touched("hermes/patches/") or lost) and config:
         # New Hermes fixes: on a Hermes that came with BipAgents, put on now (Hermes itself isn't updated); on the
         # person's own Hermes, theirs to choose.
         if platform.system() == "Linux" and not runs_bipagents(os.environ.get("USER", "")):
@@ -405,7 +412,8 @@ def main(argv: List[str]) -> int:
             from . import update as hermes_update
             hermes_update.main(["--fixes-only", "--from-update", "--config", str(config)])
         else:
-            commands.append("bipagents hermes-update --fixes-only   # BipAgents' Hermes patches changed")
+            commands.append("bipagents hermes-update --fixes-only   # " + ("puts BipAgents' fixes back on your Hermes"
+                                                                       if lost else "BipAgents' Hermes patches changed"))
     if touched("App/", "Packages/", "Widgets/", "NotificationService/"):
         say(ui.note("The app changed too: its new version comes through TestFlight or the App Store."))
     if commands:

@@ -463,6 +463,29 @@ def test_an_existing_hermes_keeps_its_settings(monkeypatch, tmp_path, capsys):
     assert 'hermes_url = "http://127.0.0.1:8642/p/cuisine"' in out and "isolated = true" not in out
 
 
+def test_an_existing_hermes_gets_the_agents_questions_and_the_bipagents_command(monkeypatch, tmp_path, capsys):
+    """Test of 1/12: the installer says the agent's questions work (G1), and its end names `bipagents update`,
+    `uninstall`, `hermes-update` (G2): clarify in each shown profile's API tools, and the command in ~/.local/bin
+    (`write …/.local/bin/bipagents`)."""
+    from bipinstall import __main__ as cli
+    from bipinstall import existing
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    _existing_hermes(tmp_path)
+    monkeypatch.setattr(cli, "detect", lambda: mac(16))
+    monkeypatch.setattr(cli, "pick_block", lambda wanted=None: Ports(8640))
+    monkeypatch.setattr(existing, "_run", lambda args: "")
+    monkeypatch.setattr(cli, "pocket_running", lambda: True)
+    answers = iter(["", "", "", "y"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    assert cli.main(["--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "Hermes, Cuisine: can ask you questions in the app" in out
+    assert f"add clarify to the app's tools in {tmp_path}/.hermes/config.yaml" in out
+    assert f"add clarify to the app's tools in {tmp_path}/.hermes/profiles/cuisine/config.yaml" in out
+    assert f"write {tmp_path}/.local/bin/bipagents" in out
+
+
 def test_a_hermes_our_install_left_unfinished_is_taken_up_again(tmp_path, monkeypatch):
     from bipinstall import existing, hermes
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -514,7 +537,9 @@ def test_uninstall_puts_an_existing_hermes_back(tmp_path, monkeypatch):
     # the key of before comes back in its .env, never on a command line (audit 11/11, BV-6)
     assert "/profiles/cuisine/.env: API_SERVER_KEY" in log and "old-key" not in log and "new-key" not in log
     assert "gateway restart" in log and "gateway uninstall" not in log
-    assert "apply --reverse /repo/hermes/patches/0004.patch" in log   # our patches come back off its code
+    # our fixes come off its code only when it is still what they made of it (test_existing_hermes_fixes.py): never
+    # a blind reverse, which took v0.23.5's own lines out (test of 1/12, B1)
+    assert "apply --reverse" not in log
     assert f"keep {tmp_path}/.hermes" in log and f"remove {tmp_path}/.hermes\n" not in log + "\n"
 
 
