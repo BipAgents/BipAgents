@@ -20,7 +20,7 @@ Bip-Patch: 0016-message-agent-the-bridges-everywhere
 
 diff --git a/tests/tools/test_bot_mode_dm_one_message_agent.py b/tests/tools/test_bot_mode_dm_one_message_agent.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..92fae92bff66dd45b7e05b7461c8abd0135fe3d1
+index 0000000000000000000000000000000000000000..f366c2b835e3f21b01445ae3fc9a0dd9f2733077
 --- /dev/null
 +++ b/tests/tools/test_bot_mode_dm_one_message_agent.py
 @@ -0,0 +1,138 @@
@@ -31,6 +31,7 @@ index 0000000000000000000000000000000000000000..92fae92bff66dd45b7e05b7461c8abd0
 +
 +import textwrap
 +from pathlib import Path
++from types import SimpleNamespace
 +
 +import pytest
 +
@@ -66,18 +67,17 @@ index 0000000000000000000000000000000000000000..92fae92bff66dd45b7e05b7461c8abd0
 +    return home
 +
 +
-+class _FakeDB:
-+    def __init__(self, home: Path, title: str):
-+        self.db_path = str(home / "state.db")
-+        self._title = title
++class _FakePersistence:
++    """The agent's storage handle as Bot Mode reads it (v0.23.5): its profile's home, the session's title."""
 +
-+    def get_session_title(self, _sid):
-+        return self._title
++    def __init__(self, home: Path, title: str):
++        self.scope = SimpleNamespace(profile_dir=home)
++        self.sessions = SimpleNamespace(get_title=lambda _sid: title)
 +
 +
 +class _FakeAgent:
 +    def __init__(self, home: Path, title: str, names=(BRIDGE, "mcp__bipagents__health")):
-+        self._session_db = _FakeDB(home, title)
++        self.persistence = _FakePersistence(home, title)
 +        self.session_id = "sess-1"
 +        self._session_title_hint = None
 +        self._bot_mode_protocol = True

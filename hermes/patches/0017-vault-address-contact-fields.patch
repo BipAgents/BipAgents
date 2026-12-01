@@ -99,7 +99,7 @@ index dc981d48a219ca9099d5106771e797ad5bef57f9..584c346f10744e90125f56aa7bbf32a6
                  norm_origin = normalize_origin(origin)
  
 diff --git a/tests/tools/test_browser_vault.py b/tests/tools/test_browser_vault.py
-index 5c39d07ce9d9d59c848842a815ceb40143058c5a..0afc3c9063c1428cad9eb0df14a1f27e749ff3e1 100644
+index 1d78806c6346a67d4ec18a8f8eab44631d68b110..e71f9744a7cc0903263ebe29447cec75e092cd68 100644
 --- a/tests/tools/test_browser_vault.py
 +++ b/tests/tools/test_browser_vault.py
 @@ -31,10 +31,14 @@ from agent.vault_login_classifier import (

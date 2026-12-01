@@ -7,17 +7,17 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0013-mcp-results-vault-scrub
 ---
- tests/tools/test_mcp_vault_scrub.py | 85 +++++++++++++++++++++++++++++
- tools/mcp_tool_handlers.py          | 52 +++++++++++++++++-
- 2 files changed, 136 insertions(+), 1 deletion(-)
+ tests/tools/test_mcp_vault_scrub.py | 88 +++++++++++++++++++++++++++++
+ tools/mcp_tool_handlers.py          | 52 ++++++++++++++++-
+ 2 files changed, 139 insertions(+), 1 deletion(-)
  create mode 100644 tests/tools/test_mcp_vault_scrub.py
 
 diff --git a/tests/tools/test_mcp_vault_scrub.py b/tests/tools/test_mcp_vault_scrub.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..00c105ac239ac7c3619018bb0a0adc2bc60b6814
+index 0000000000000000000000000000000000000000..fcb5aa9e22ca86099c25b67e54d36e7cfe4ef5ea
 --- /dev/null
 +++ b/tests/tools/test_mcp_vault_scrub.py
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,88 @@
 +"""An MCP tool's result never carries a vault password to the model (BipAgents patch 0013)."""
 +import json
 +from types import SimpleNamespace
@@ -87,6 +87,9 @@ index 0000000000000000000000000000000000000000..00c105ac239ac7c3619018bb0a0adc2b
 +    monkeypatch.setattr(handlers, "_check_circuit_breaker", lambda *a: None)
 +    monkeypatch.setattr(handlers, "_acquire_call_server", lambda *a: (server, None))
 +    monkeypatch.setattr(handlers, "_tool_is_read_only", lambda *a: True)
++    # read-only as last listed (v0.23.5 checks the hint again inside the call, after admission)
++    monkeypatch.setattr("tools.mcp_tool_scope._resolve_server_key", lambda name: name)
++    monkeypatch.setitem(handlers._core._tool_read_only_hints, "stealth", {"execute_script": True})
 +    monkeypatch.setattr(handlers, "_call_tool_racing_stdio_death", call_tool)
 +    monkeypatch.setattr(handlers, "_dispatch", dispatch)
 +

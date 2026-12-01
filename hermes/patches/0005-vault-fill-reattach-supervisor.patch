@@ -7,15 +7,15 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0005-vault-fill-reattach-supervisor
 ---
- tests/tools/test_browser_vault.py | 51 +++++++++++++++++++++++++++++++
- tools/browser_vault_tool.py       | 19 +++++++-----
- 2 files changed, 63 insertions(+), 7 deletions(-)
+ tests/tools/test_browser_vault.py | 52 +++++++++++++++++++++++++++++++
+ tools/browser_vault_tool.py       | 19 ++++++-----
+ 2 files changed, 64 insertions(+), 7 deletions(-)
 
 diff --git a/tests/tools/test_browser_vault.py b/tests/tools/test_browser_vault.py
-index 6d77b783fe69555314cdc0af1a063011f5b66e45..5c39d07ce9d9d59c848842a815ceb40143058c5a 100644
+index 6d77b783fe69555314cdc0af1a063011f5b66e45..1d78806c6346a67d4ec18a8f8eab44631d68b110 100644
 --- a/tests/tools/test_browser_vault.py
 +++ b/tests/tools/test_browser_vault.py
-@@ -1475,6 +1475,57 @@ class TestBrowserVaultTools:
+@@ -1475,6 +1475,58 @@ class TestBrowserVaultTools:
          reg.get_or_start.assert_not_called()
          assert "s3cret-pw" not in json.dumps([str(c) for c in reg.mock_calls]) and "s3cret-pw" not in raw
  
@@ -26,7 +26,8 @@ index 6d77b783fe69555314cdc0af1a063011f5b66e45..5c39d07ce9d9d59c848842a815ceb401
 +        from tools import browser_vault_tool
 +
 +        class Supervisor:
-+            def evaluate_runtime(self, expression):
++            # v0.23.5 pins the page session it evaluates in (none here: the task never opened a page)
++            def evaluate_runtime(self, expression, session_id=None, await_promise=True):
 +                return {"ok": True, "result": "https://example.com/login"}
 +
 +        with patch("tools.browser_supervisor.SUPERVISOR_REGISTRY") as reg, \
