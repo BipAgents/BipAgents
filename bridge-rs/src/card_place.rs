@@ -902,7 +902,11 @@ fn telling_tools(card: &str) -> &'static [&'static str] {
     const SITES: [&str; 2] = [crate::sandbox_sites::REQUEST, crate::sandbox_sites::LIST];
     const SECRET: [&str; 1] = [crate::connectors::ASK_SECRET];
     const CONNECTOR: [&str; 1] = [crate::connectors::REGISTER];
-    const PHONE_EXIT: [&str; 1] = [crate::phone_exit::agent::TOOL_NAME];
+    // the phone exit's card: its tool asked again, or a page the browser loads after the answer (its waiting call said
+    // « reload the page and go on »: browser_mcp.rs `check_phone_text`). Not the hub's LIVE to that call: its answer
+    // may never reach the turn (ended, Hermes gave up on the call), and then the agent waited for the person's next
+    // words (Alex, 01/12 evening)
+    const PHONE_EXIT: [&str; 4] = [crate::phone_exit::agent::TOOL_NAME, "navigate", "reload_page", "new_tab"];
     if card.starts_with(crate::phone_exit::store::RUN_PREFIX) {
         return &PHONE_EXIT;
     }

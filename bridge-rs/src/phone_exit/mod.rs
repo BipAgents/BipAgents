@@ -1055,19 +1055,9 @@ async fn local_stream(state: AppState, conn: tokio::net::UnixStream) {
         // the browser tool, while it waits for the person: where the phone stands, never a card (antibot-guard review 2)
         ["STATE", agent, host] => {
             let (config, a, h) = (state.config(), agent.to_string(), host.to_string());
-            let answer = tokio::task::spawn_blocking(move || {
-                let now = agent::state(&config, &a, &h);
-                if now == "LIVE" {
-                    // the « Oui » reaches the turn through the browser's waiting call (« reload the page »): no other
-                    // turn resumed for it (card_place.rs `settle`)
-                    if let Some(card) = agent::live_card(&config, &a, &h) {
-                        crate::card_place::taken(&config, &card);
-                    }
-                }
-                now
-            })
-            .await
-            .unwrap_or("NONE");
+            // (whether the « Oui » reached the turn through the browser's waiting call is told by the turn's next page
+            // call, card_place.rs `telling_tools`: its answer may never reach the turn, Alex 01/12 evening)
+            let answer = tokio::task::spawn_blocking(move || agent::state(&config, &a, &h)).await.unwrap_or("NONE");
             let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
         }
         // the browser tool: the agent's page is a challenge for servers; its person asked (a card) if possible

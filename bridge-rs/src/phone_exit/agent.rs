@@ -176,13 +176,6 @@ pub fn resume_words(config: &Config, agent: &str, card: &str, allowed: bool) -> 
     })
 }
 
-/// The card whose « Oui » made the session that covers the site of `raw` for `agent` (None: no such session, or one the
-/// person started from the app).
-pub fn live_card(config: &Config, agent: &str, raw: &str) -> Option<String> {
-    let site = super::checks::site_of(raw).ok()?;
-    store::load(config).session_for(agent, &site)?.card.clone()
-}
-
 /// Offered to the person's own agents while the place has the feature.
 pub fn offered(config: &Config, agent: &str) -> bool {
     config.phone_exit.enabled && store::owned(config, agent)
