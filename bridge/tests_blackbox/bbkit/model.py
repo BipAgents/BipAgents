@@ -564,7 +564,7 @@ class PeopleModel(ScriptedModel):
 | `#routine` | creates a routine (`routine_schedule`), then says so: the routine's one question comes in this turn |
 | `#tache` | starts a background task (`start_task`, 1.2: the agent's own, nothing to approve, nothing shown) |
 | `#famille` | proposes to tell the family (`tell_family`): nothing leaves before the person's « Envoyer » |
-| `#etapes` | three useful steps (a web search, the weather, the agenda) and a calculation, then its own list (`todo_list` + `todo.updated`) |
+| `#etapes` | three useful steps (a web search, the weather, the agenda) and a calculation, then its own list (`todo_list` + `todo.updated`); with `#lent`, the list stays 6 s before the reply |
 | `#relais` | writes to another agent (`message_agent`) five times in one turn (the hop cap) |
 | `#carnet` | reads a page of the Carnet, files a fact, asks the question of the day (`notebook_read`, `notebook_write`) |
 | `#rangement` | files a fact on the Carnet's « Famille » page again (`notebook_write`): J52, after the person moved one like it |
@@ -652,7 +652,9 @@ class PeopleModel(ScriptedModel):
             self.tool(run, "todo_list", {"todos": todos},
                       lambda: json.dumps({"todos": todos, "revision": 1, "summary": summary}), calls, results)
             run.emit("todo.updated", todos=todos, revision=1, summary=summary)
-            time.sleep(1.0)
+            # `#lent` too (the iPhone's J42): its list stays a few seconds, as a real turn's would, so the steps folded
+            # under the working line can be unfolded and read while the agent works
+            time.sleep(6.0 if "#lent" in words else 1.0)
             lines.append("Samedi s’annonce beau : pique-nique au parc de la Tête d’Or.")
         if "#relais" in words and "relay" in self.calls:
             opening += self.say(run, "Je demande à Coach. ")
