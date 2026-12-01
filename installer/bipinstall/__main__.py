@@ -664,6 +664,8 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
             say(ui.note(f"Fixes not applied: {', '.join(skipped)} (the app works, without these features)."))
     apply_changes(runner, changes, inst.config_dir / RECORD, existing.gateway, patched, declined,
                   profiles=[p.name for p in shown])
+    from .upgrade import install_command
+    install_command(runner)   # `bipagents update`, `uninstall`, `hermes-update` (G2, test of 1/12)
     for profile in shown:
         inst.agents.append(AgentEntry(profile.name, names[profile.name], key_of(existing, changes, profile.name) or "",
                                       root=profile.name == hermes.HUB_PROFILE))

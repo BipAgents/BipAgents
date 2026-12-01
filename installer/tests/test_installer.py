@@ -463,6 +463,24 @@ def test_an_existing_hermes_keeps_its_settings(monkeypatch, tmp_path, capsys):
     assert 'hermes_url = "http://127.0.0.1:8642/p/cuisine"' in out and "isolated = true" not in out
 
 
+def test_an_existing_hermes_gets_the_bipagents_command(monkeypatch, tmp_path, capsys):
+    """Test of 1/12 (G2): the end of the install names `bipagents update`, `uninstall`, `hermes-update`: the command
+    in ~/.local/bin."""
+    from bipinstall import __main__ as cli
+    from bipinstall import existing
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
+    _existing_hermes(tmp_path)
+    monkeypatch.setattr(cli, "detect", lambda: mac(16))
+    monkeypatch.setattr(cli, "pick_block", lambda wanted=None: Ports(8640))
+    monkeypatch.setattr(existing, "_run", lambda args: "")
+    monkeypatch.setattr(cli, "pocket_running", lambda: True)
+    answers = iter(["", "", "", "y"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    assert cli.main(["--dry-run"]) == 0
+    assert f"write {tmp_path}/.local/bin/bipagents" in capsys.readouterr().out
+
+
 def test_a_hermes_our_install_left_unfinished_is_taken_up_again(tmp_path, monkeypatch):
     from bipinstall import existing, hermes
     monkeypatch.setenv("HOME", str(tmp_path))
