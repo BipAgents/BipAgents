@@ -303,7 +303,9 @@ def test_a_place_set_up_with_bot_mode_between_its_own_agents_loses_it_at_start(b
     hub = managed_install(bridge, fakes, agents=("budget", "maison"))
     for name in ("budget", "maison"):
         (profile(hub, name) / "profile.yaml").write_text("description: x\nui_meta:\n  hermes-bots: {}\n")
-    (hub / "config.yaml").write_text(yaml.safe_dump({"model": {"default": "glm"}, "bot_peers": {
+    # the install's model a local one (as bbkit sets the hub since fix-perso-isoler): a model the bridge cannot tell would
+    # isolate both agents, and an isolated agent has no contacts
+    (hub / "config.yaml").write_text(yaml.safe_dump({"model": {"provider": "lmstudio", "default": "glm"}, "bot_peers": {
         "bip": {"url": "http://127.0.0.1:1/peer", "note": "old"}, "other": {"url": "http://example.test"}}}))
     (hub / ".env").write_text("HERMES_PEER_BIP_KEY=old-token\nOTHER=1\n")
     bridge.state_dir.mkdir(parents=True, exist_ok=True)
