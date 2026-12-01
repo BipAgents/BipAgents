@@ -55,6 +55,7 @@ import json
 import os
 import shutil
 import platform
+import re
 import stat
 import subprocess
 import tempfile
@@ -510,6 +511,60 @@ def spaces_of(home: Path) -> List[Path]:
     return sorted(p for p in folder.glob("*") if p.is_dir()) if folder.is_dir() else []
 
 
+# Hermes' config schema version: config.yaml's `_config_version` stamp, and the one a version writes
+# (hermes_cli/config_defaults.py). Hermes migrates a config forward by itself; it does not take one back, and an older
+# Hermes refuses every full save of a config stamped newer than it writes (v0.23.1's `config_newer_stamp` once
+# v0.23.5 stamped 54: `hermes tools enable`, `hermes mcp remove`…).
+CONFIG_STAMP = re.compile(r"^_config_version:[ \t]*(\d+)[ \t]*$", re.M)
+WRITTEN_STAMP = re.compile(r"[\"']_config_version[\"']:\s*(\d+)")
+
+
+def written_stamp(tree: Path) -> Optional[int]:
+    """The config schema version the Hermes of a shared version's folder writes; None when it can't be read."""
+    try:
+        found = WRITTEN_STAMP.search((tree / "hermes-agent" / "hermes_cli" / "config_defaults.py").read_text())
+    except OSError:
+        return None
+    return int(found.group(1)) if found else None
+
+
+def config_files(home: Path, hermes_home: Path) -> List[Path]:
+    """Every config.yaml of this place's Hermes: the hub's and its profiles', its agents' own spaces' too."""
+    found: List[Path] = []
+    for folder in [hermes_home, *spaces_of(home)]:
+        found += [folder / "config.yaml", *sorted((folder / "profiles").glob("*/config.yaml"))]
+    return [path for path in found if path.is_file()]
+
+
+def fit_config_stamps(runner: hermes.Runner, tree: Path, home: Path, hermes_home: Path) -> List[Path]:
+    """The way back to an older Hermes (a wave going back): every config.yaml stamped newer than the Hermes in `tree`
+    writes is stamped down to it, the rest of the file as it is (the newer version's own migrations only drop or
+    rewrite settings; v54 of 0.23.5 drops a template's `prompt_caching.cache_ttl: "5m"`). Forward, nothing changes:
+    Hermes migrates itself. Returns the files changed."""
+    wanted = written_stamp(tree)
+    changed: List[Path] = []
+    if wanted is None:
+        return changed
+    for path in config_files(home, hermes_home):
+        target = path.resolve()   # a link into the place's open space: the file itself, never the link
+        try:
+            text = target.read_text()
+        except OSError:
+            continue
+        found = CONFIG_STAMP.search(text)
+        if not found or int(found.group(1)) <= wanted:
+            continue
+        runner.log.append(f"stamp {path} {found.group(1)} -> {wanted}")
+        changed.append(path)
+        if runner.dry:
+            continue
+        fresh = target.with_name(f".{target.name}.bipagents-stamp")
+        fresh.write_text(text[:found.start(1)] + str(wanted) + text[found.end(1):])
+        os.chmod(fresh, stat.S_IMODE(target.stat().st_mode))
+        os.replace(fresh, target)
+    return changed
+
+
 def follow(runner: hermes.Runner, home: Optional[Path] = None) -> Optional[str]:
     """At an update: this place moved to the version its BipAgents now pins, when the server has built it (the seat
     agent builds it before it updates the place). Its own copy goes once the shared one runs. None: nothing to do."""
@@ -526,6 +581,9 @@ def follow(runner: hermes.Runner, home: Optional[Path] = None) -> Optional[str]:
         return (f"Hermes {wanted} is not ready on this server yet: this place keeps "
                 f"{current or 'its own copy'} (the administrator builds it: bipagents shared-hermes build).")
     point(runner, base, wanted, home, hermes_home)
+    # a way back: config.yaml stamped by the newer Hermes, down to what this one writes (before and after the restart:
+    # a save of the gateway still running on the newer one in between stamps it again)
+    stamped = fit_config_stamps(runner, base / wanted, home, hermes_home)
     from .family import find_config
     try:
         config: Optional[Path] = find_config(None)
@@ -533,6 +591,7 @@ def follow(runner: hermes.Runner, home: Optional[Path] = None) -> Optional[str]:
         config = None
     changed = bool(config) and not runner.dry and bridge_config(config, hermes_home)
     gateway_again(runner)
+    stamped += [p for p in fit_config_stamps(runner, base / wanted, home, hermes_home) if p not in stamped]
     if changed:
         from .family import bridge_restart
         runner.run(bridge_restart(), check=False)
@@ -540,6 +599,7 @@ def follow(runner: hermes.Runner, home: Optional[Path] = None) -> Optional[str]:
     if not runner.dry and not (hermes_home / "hermes-agent").exists():
         _symlink(hermes_home / "hermes-agent", f"{POINTER}/hermes-agent")   # where its own copy was
     note = f", {freed / 1e9:.1f} GB of its own copy freed" if freed else ""
+    note += f", {len(stamped)} settings file(s) set back to its version" if stamped else ""
     return f"Hermes {wanted}, shared on this server{note}."
 
 
