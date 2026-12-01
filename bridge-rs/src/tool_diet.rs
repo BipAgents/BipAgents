@@ -519,6 +519,12 @@ pub fn diet(kind: &str, bridge_tools: &[String], browser: bool, holds_vault_item
         if bridge_tools.iter().any(|t| t == crate::maps::TOOL_NAME) {
             add(&format!("!{BRIDGE_PREFIX}{}", crate::maps::TOOL_NAME));
         }
+        // asking the person for their phone's connection when a site refuses servers (phone_exit/agent.rs), whatever
+        // the kind, wherever the place offers it: behind the search, Bip (Alex's place, 01/12) said before Vinted's
+        // « Access Denied » that it had no such tool. About 250 tokens, in the cache
+        if bridge_tools.iter().any(|t| t == crate::phone_exit::agent::TOOL_NAME) {
+            add(&format!("!{BRIDGE_PREFIX}{}", crate::phone_exit::agent::TOOL_NAME));
+        }
         if kind == "guide" {
             GUIDE_DIRECT
                 .iter()
@@ -559,7 +565,7 @@ pub fn fits(tool: &Value, arguments: &crate::Dict) -> bool {
 /// Tools that act or propose a card for the person: a call with another tool's arguments is never run as that other
 /// tool when either is one of these (2026-10-30 bench, DeepSeek: `propose_task` written with `propose_agent`'s
 /// arguments made an agent card). The call then fails on its own tool's arguments and the model calls the right one.
-pub const NEVER_REROUTED: [&str; 13] = [
+pub const NEVER_REROUTED: [&str; 14] = [
     "propose_agent",
     "propose_team",
     "propose_room",
@@ -576,6 +582,8 @@ pub const NEVER_REROUTED: [&str; 13] = [
     crate::plans::TOOL_NAME,
     // an offer's card (plans/offers.rs)
     crate::plans::offers::TOOL_NAME,
+    // the phone exit's card (phone_exit/agent.rs)
+    crate::phone_exit::agent::TOOL_NAME,
 ];
 
 /// The tool a call was meant for, among `tools`: `name` when its arguments fit it (or fit nothing better), else the
@@ -684,6 +692,12 @@ pub fn current(config: &Config, agent: &AgentConfig) -> Option<Diet> {
         if !out.defer.contains(&entry) {
             out.defer.push(entry);
         }
+    }
+    // the phone exit's tool wherever it is offered, its « Autoriser » off for now or not (phone_exit/agent.rs `listed`):
+    // in view again as soon as the person allows it, without waiting for the next registration
+    let phone_exit = format!("!{BRIDGE_PREFIX}{}", crate::phone_exit::agent::TOOL_NAME);
+    if crate::phone_exit::agent::offered(config, &agent.name) && !out.defer.contains(&phone_exit) {
+        out.defer.push(phone_exit);
     }
     // the connectors the person approved are called like any tool (connectors.rs)
     for entry in crate::connectors::direct_entries(config, agent) {
@@ -967,6 +981,24 @@ mod tests {
         for kind in ["daily", "guide", "home", "work", "learning", "creative", "tech", "custom"] {
             assert_eq!(in_view(kind), ["notebook_read", "notebook_search", "notebook_task", "notebook_write"], "{kind}");
         }
+    }
+
+    #[test]
+    fn the_phone_exit_tool_is_in_view_wherever_it_is_offered() {
+        // 01/12, Alex's place (pre-test): before Vinted's « Access Denied », Bip said it had no ask_phone_exit; offered,
+        // it sat behind Hermes' tool search
+        let tools = names(&["notebook_search", "create_page", crate::phone_exit::agent::TOOL_NAME]);
+        for kind in crate::souls::CATEGORIES.iter().chain(["guide", "custom"].iter()) {
+            for browser in [true, false] {
+                let d = diet(kind, &tools, browser, false, false);
+                assert!(d.defer.contains(&"!mcp__bipagents__ask_phone_exit".to_string()), "{kind}");
+            }
+        }
+        // not offered (the place doesn't have it, a shared or family agent): nothing about it
+        let without = diet("daily", &names(&["notebook_search", "create_page"]), true, false, false);
+        assert!(!without.defer.iter().any(|n| n.ends_with("ask_phone_exit")));
+        // it makes a card for the person: never run in place of another tool, nor another tool in its place
+        assert!(NEVER_REROUTED.contains(&crate::phone_exit::agent::TOOL_NAME));
     }
 
     #[test]

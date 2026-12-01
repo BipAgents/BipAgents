@@ -141,9 +141,57 @@ pub async fn notify(push: &crate::push::PushService, config: &Config, card: &Car
     push.notify_bridge_card(&card.agent, &line, "phone_exit_request", &format!("{RUN_PREFIX}{}", card.id)).await;
 }
 
+/// What the turn resumed after the person answered card `card` of `agent` reads (card_place.rs `resume`; None: not a
+/// phone exit card). Alex, 01/12 (Bip on Vinted): « Oui », and the agent waited until he wrote « vas-y ». « Oui »:
+/// their phone carries the site now, open it again (a stream waits a little for the phone to start relaying:
+/// `start_wait_seconds`); « Non »: say in one sentence it can't be done without their phone. The site: the session the
+/// « Oui » made, else the answer kept in the decisions (`answer`).
+pub fn resume_words(config: &Config, agent: &str, card: &str, allowed: bool) -> Option<String> {
+    card.strip_prefix(RUN_PREFIX)?;
+    let from_session = || {
+        store::load(config)
+            .sessions
+            .iter()
+            .find(|s| s.card.as_deref() == Some(card))
+            .and_then(|s| s.sites.first().cloned())
+    };
+    let from_decisions = || {
+        crate::approvals_log::list(config, agent, None).iter().rev().find_map(|e| {
+            (e.get("run_id").and_then(Value::as_str) == Some(card))
+                .then(|| e.get("command").and_then(Value::as_str).map(str::to_string))
+                .flatten()
+        })
+    };
+    let site = from_session().or_else(from_decisions).filter(|s| !s.is_empty()).unwrap_or_else(|| "the site".into());
+    Some(if allowed {
+        format!(
+            "« {site} through your person's phone » — they said yes, their phone carries {site} now: open {site} again \
+             now and go on with what you were doing (if it still blocks, tell them in one short sentence)"
+        )
+    } else {
+        format!(
+            "« {site} through your person's phone » — they said no: don't open {site} again; tell them in one short \
+             sentence that you can't do it without their phone"
+        )
+    })
+}
+
+/// The card whose « Oui » made the session that covers the site of `raw` for `agent` (None: no such session, or one the
+/// person started from the app).
+pub fn live_card(config: &Config, agent: &str, raw: &str) -> Option<String> {
+    let site = super::checks::site_of(raw).ok()?;
+    store::load(config).session_for(agent, &site)?.card.clone()
+}
+
 /// Offered to the person's own agents while the place has the feature.
 pub fn offered(config: &Config, agent: &str) -> bool {
     config.phone_exit.enabled && store::owned(config, agent)
+}
+
+/// In the agent's tool list: offered, and the person's « Autoriser » on (review 01/12, minor 3: about 300 tokens a call
+/// for a tool that only answers « switched off »). A call from a list taken before is still answered (`offered`).
+pub fn listed(config: &Config, agent: &str) -> bool {
+    offered(config, agent) && store::load(config).settings.allowed
 }
 
 pub fn tool() -> Value {
@@ -307,6 +355,53 @@ fn recaptcha_box(text: &str) -> bool {
     })
 }
 
+/// Cloudflare's own block page (error 1005: the server's network banned by the site; 1020: one of its firewall rules),
+/// « Access denied | www.vinted.fr used Cloudflare to restrict access »: what vinted.fr shows a place (01/12).
+pub const CLOUDFLARE_BLOCK_TITLE: &str = "used Cloudflare to restrict access";
+/// Akamai's « Access Denied » page: « You don't have permission to access "…" on this server. Reference #18.… »,
+/// its link to errors.edgesuite.net missing on older pages.
+pub const AKAMAI_DENIED_WORDS: &str = "You don't have permission to access";
+
+/// A page that bans the server's address, with nothing a person could pass (Cloudflare's block page 1005/1020,
+/// Akamai's « Access Denied », Imperva's « Request unsuccessful »): its kind, as `challenge_kind` names it (None: not
+/// one). Never handed to the person: their hand drives the agent's browser from the same address (Alex, 01/12).
+pub fn ban_kind(text: &str) -> Option<&'static str> {
+    let has = |s: &str| text.contains(s);
+    if has(CLOUDFLARE_BLOCK_TITLE) {
+        return Some("Cloudflare challenge");
+    }
+    if has("Access Denied") && (has("errors.edgesuite.net") || (has(AKAMAI_DENIED_WORDS) && has("Reference"))) {
+        return Some("Akamai « Access Denied »");
+    }
+    if has("Incapsula incident") || (has("Request unsuccessful") && has("Incapsula")) {
+        return Some("Imperva");
+    }
+    None
+}
+
+/// The line the agent reads when its page bans the server's address (`ban_kind`): the phone exit's `ASK` answer where
+/// it is offered (`answer`; None: not offered here), never « Prendre la main » nor a wait (Alex, 01/12).
+pub fn ban_text(site: &str, answer: Option<&str>) -> String {
+    let start = format!(
+        "{site} refuses servers: its « Access denied » page bans the address you browse from, and nobody can get past \
+         it from here (not even your person in your browser). Don't retry and don't go round it (no other browser, \
+         headless script, proxy or identity)."
+    );
+    let rest = match answer.and_then(|a| a.split_whitespace().next()) {
+        Some("CARD") => {
+            "Your person just got a card asking whether you may open this site through their phone. Tell them in \
+             one short sentence and wait for their answer."
+        }
+        Some("WAITING") => "Your person already has a card about it: wait for their answer.",
+        Some("LIVE") => {
+            "It already goes through your person's phone and still refuses: tell them in one short sentence and do \
+             without this site."
+        }
+        _ => "Tell your person in one short sentence that this site refuses servers, and do without it.",
+    };
+    format!("{start} {rest}")
+}
+
 /// A page that is a challenge or block page for servers: its kind (None: an ordinary page). Markers of the pages
 /// themselves, not of the scripts ordinary pages load (DataDome's tag is on leboncoin's every page). Since
 /// antibot-guard (22/11) the widgets a person must answer too, wherever the page is (Turnstile, hCaptcha, a reCAPTCHA
@@ -322,7 +417,7 @@ pub fn challenge_kind(text: &str) -> Option<&'static str> {
         "Vérification de sécurité", "Security verification", "Un instant…", "Un instant...",
         "Sicherheitsüberprüfung", "Verificación de seguridad", "Einen Moment…",
     ];
-    if CLOUDFLARE.iter().any(|m| has(m)) {
+    if CLOUDFLARE.iter().any(|m| has(m)) || has(CLOUDFLARE_BLOCK_TITLE) {
         return Some("Cloudflare challenge");
     }
     if has("captcha-delivery.com") {
@@ -331,7 +426,7 @@ pub fn challenge_kind(text: &str) -> Option<&'static str> {
     if has("px-captcha") || has("Pardon Our Interruption") {
         return Some("PerimeterX");
     }
-    if has("Access Denied") && has("errors.edgesuite.net") {
+    if has("Access Denied") && (has("errors.edgesuite.net") || (has(AKAMAI_DENIED_WORDS) && has("Reference"))) {
         return Some("Akamai « Access Denied »");
     }
     if has("_Incapsula_Resource") || (has("Request unsuccessful") && has("Incapsula")) {
@@ -363,6 +458,60 @@ pub fn challenge_kind(text: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    /// 01/12 (Alex, Bip on Vinted): the turn resumed after the card is told the site and what to do now.
+    #[test]
+    fn the_resumed_turn_is_told_the_site_and_what_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        // « Oui »: the session it made names the site
+        let mut kept = store::Store::default();
+        kept.sessions.push(store::Session {
+            agent: "vie".into(),
+            sites: vec!["vinted.fr".into()],
+            state: "accepted".into(),
+            card: Some(format!("{RUN_PREFIX}c1")),
+            ..store::Session::default()
+        });
+        std::fs::write(store::store_path(&config), serde_json::to_vec(&kept).unwrap()).unwrap();
+        let yes = resume_words(&config, "vie", &format!("{RUN_PREFIX}c1"), true).unwrap();
+        assert!(yes.contains("open vinted.fr again now"), "{yes}");
+        // « Non »: no session, the decision kept names it
+        let refused =
+            json!({"run_id": format!("{RUN_PREFIX}c2"), "request_id": "c2", "command": "vinted.fr", "choice": "deny"});
+        crate::approvals_log::record(&config, "vie", refused.as_object().unwrap()).unwrap();
+        let no = resume_words(&config, "vie", &format!("{RUN_PREFIX}c2"), false).unwrap();
+        assert!(no.contains("don't open vinted.fr again") && no.contains("without their phone"), "{no}");
+        // another kind of card: not these words
+        assert_eq!(resume_words(&config, "vie", "bip-site-x", true), None);
+    }
+
+    /// Alex, 01/12 (review point A): the bans of the server's address, never the checks a person can pass.
+    #[test]
+    fn bans_of_servers_not_checks_a_person_can_pass() {
+        let cloudflare = "<title>Access denied | www.vinted.fr used Cloudflare to restrict access</title>";
+        assert_eq!(ban_kind(cloudflare), Some("Cloudflare challenge"));
+        let akamai = "Access Denied\nYou don't have permission to access \"http://www.vinted.fr/\" on this server.\n\
+Reference #18.6b2d1402.1796113600.3c1f9a2";
+        assert_eq!(ban_kind(akamai), Some("Akamai « Access Denied »"));
+        assert_eq!(ban_kind("Request unsuccessful. Incapsula incident ID: 1234-5678"), Some("Imperva"));
+        let checks = [
+            "<title>Just a moment...</title>",
+            "<iframe src=\"https://geo.captcha-delivery.com/captcha/?x\">",
+            "<div id=\"px-captcha\">",
+            "<div class=\"cf-turnstile\" data-sitekey=\"0x4AAA\"></div>",
+        ];
+        for check in checks {
+            assert_eq!(ban_kind(check), None, "{check}");
+            assert!(challenge_kind(check).is_some(), "{check}");
+        }
+        // never « Prendre la main »; the phone's card when it was asked
+        let alone = ban_text("vinted.fr", None);
+        assert!(alone.contains("vinted.fr refuses servers") && !alone.contains("Prendre la main"), "{alone}");
+        assert!(ban_text("vinted.fr", Some("CARD")).contains("just got a card"));
+        assert!(ban_text("vinted.fr", Some("NO never")).contains("do without it"));
+    }
+
     #[test]
     fn challenge_pages_not_ordinary_ones() {
         assert_eq!(challenge_kind("<title>Just a moment...</title>"), Some("Cloudflare challenge"));
@@ -371,6 +520,21 @@ mod tests {
         assert_eq!(challenge_kind("<iframe src=\"https://geo.captcha-delivery.com/captcha/?x\">"), Some("DataDome"));
         assert_eq!(challenge_kind("<div id=\"px-captcha\">"), Some("PerimeterX"));
         assert!(challenge_kind("Access Denied ... https://errors.edgesuite.net/18.x").is_some());
+        // 01/12, vinted.fr from a place: Cloudflare's own block page (error 1005, the server's network banned; 1020, a
+        // firewall rule), by its title
+        let cloudflare = "<title>Access denied | www.vinted.fr used Cloudflare to restrict access</title>";
+        assert_eq!(challenge_kind(cloudflare), Some("Cloudflare challenge"));
+        // Akamai's without its reference link (an older page), as HTML (its entities) and as a page's text
+        let akamai_html = "<HTML><HEAD>\n<TITLE>Access Denied</TITLE>\n</HEAD><BODY>\n<H1>Access Denied</H1>\n \nYou \
+don't have permission to access \"http&#58;&#47;&#47;www&#46;vinted&#46;fr&#47;\" on this server.<P>\n\
+Reference&#32;&#35;18&#46;6b2d1402&#46;1796113600&#46;3c1f9a2\n</BODY>\n</HTML>";
+        assert_eq!(challenge_kind(akamai_html), Some("Akamai « Access Denied »"));
+        let akamai_text = "Access Denied\nYou don't have permission to access \"http://www.vinted.fr/\" on this server.\n\
+Reference #18.6b2d1402.1796113600.3c1f9a2";
+        assert_eq!(challenge_kind(akamai_text), Some("Akamai « Access Denied »"));
+        // pages that only say it
+        assert_eq!(challenge_kind("<title>Access Denied (2026)</title> A thriller about a hacker"), None);
+        assert_eq!(challenge_kind("Access denied: your account has no right to this folder."), None);
         // an ordinary page loading DataDome's tag, or Cloudflare's analytics
         assert_eq!(challenge_kind("<script src=\"https://js.datadome.co/tags.js\"></script> Annonces"), None);
         assert_eq!(challenge_kind("static.cloudflareinsights.com/beacon.min.js"), None);
