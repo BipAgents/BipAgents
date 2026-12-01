@@ -149,6 +149,7 @@ d.querySelectorAll('#captcha-container, awswaf-captcha').forEach((e) => add('aws
 const inputs = [...d.querySelectorAll('input, textarea, select')].filter((e) => shown(e) \
 && !/^(hidden|submit|button|image|reset|checkbox|radio)$/.test(e.type || '')).length; \
 const text = (d.body && d.body.innerText) || ''; \
+if (/Reference #\\d+\\.[0-9a-f]+/.test(text)) marks.push('akamai-reference'); \
 const acted = __ACTED__; \
 const submit = __ENTER__ || (!!acted && !!acted.matches \
 && acted.matches('button, input[type=submit], input[type=image], [type=submit], [role=button]')); \
@@ -195,6 +196,10 @@ pub enum Verdict {
     /// A check that blocks what the agent does: a whole page standing in for the site's, a widget alone on its page
     /// (a wall), or the widget of the form the agent sends.
     Blocking(&'static str),
+    /// A ban of the server's address (Cloudflare's block page 1005/1020, Akamai's « Access Denied », Imperva's): a
+    /// refusal with nothing to pass, which the person's hand in this same browser (same address) can't get past either
+    /// (Alex, 01/12). Never handed over: the phone exit's card where it is offered, else said at once.
+    Banned(&'static str),
 }
 
 /// A widget alone on a page with less text than this (and no field to type into) is a wall.
@@ -224,17 +229,32 @@ pub fn probe_verdict(text: &str) -> Option<Verdict> {
     if has("cf_chl_opt") || has("cf-chl-widget") || CLOUDFLARE_TITLES.iter().any(|t| title.contains(t)) {
         return Some(Verdict::Blocking("Cloudflare challenge"));
     }
+    // Cloudflare's own block page (vinted.fr from a place, 01/12): its title, else its first words (« Error 1005 ·
+    // Ray ID: … · Access denied »): a ban
+    let cloudflare_block = title.contains(crate::phone_exit::agent::CLOUDFLARE_BLOCK_TITLE)
+        || (body.contains("Access denied") && body.contains("Ray ID:"));
+    if cloudflare_block {
+        return Some(Verdict::Banned("Cloudflare challenge"));
+    }
     if has("captcha-delivery.com") {
         return Some(Verdict::Blocking("DataDome"));
     }
     if has("px-captcha") || body.contains("Pardon Our Interruption") {
         return Some(Verdict::Blocking("PerimeterX"));
     }
-    if body.contains("Access Denied") && body.contains("errors.edgesuite.net") {
-        return Some(Verdict::Blocking("Akamai « Access Denied »"));
+    // Akamai's, a ban: its link to errors.edgesuite.net, else its title or first words, its sentence and its « Reference
+    // #18.… » (looked for in all the page's text: past the first 400 characters after a long address); the link is
+    // missing on an older page. A site's own « Access Denied » page has no such reference (review 01/12, minor 1).
+    let akamai_titled = title.trim() == "Access Denied" || body.trim_start().starts_with("Access Denied");
+    let akamai_reference = has("akamai-reference") || body.contains("Reference #");
+    if body.contains("Access Denied")
+        && (body.contains("errors.edgesuite.net")
+            || (akamai_titled && akamai_reference && body.contains(crate::phone_exit::agent::AKAMAI_DENIED_WORDS)))
+    {
+        return Some(Verdict::Banned("Akamai « Access Denied »"));
     }
     if body.contains("Incapsula incident") || (body.contains("Request unsuccessful") && body.contains("Incapsula")) {
-        return Some(Verdict::Blocking("Imperva"));
+        return Some(Verdict::Banned("Imperva"));
     }
     let kind = match words("widgets").first().map(String::as_str) {
         Some("turnstile") => "Cloudflare Turnstile",
@@ -4155,9 +4175,15 @@ impl Proxy {
             Some(verdict) => verdict,
             // the page couldn't be asked: a whole page's block in the answer of a tool that loads one, nothing else
             None if loads_a_page(tool) || tool == "new_tab" => {
-                match crate::phone_exit::agent::challenge_kind(text).filter(|k| crate::phone_exit::agent::whole_page(k)) {
-                    Some(kind) => Verdict::Blocking(kind),
-                    None => Verdict::Clear,
+                if let Some(kind) = crate::phone_exit::agent::ban_kind(text) {
+                    Verdict::Banned(kind)
+                } else {
+                    match crate::phone_exit::agent::challenge_kind(text)
+                        .filter(|k| crate::phone_exit::agent::whole_page(k))
+                    {
+                        Some(kind) => Verdict::Blocking(kind),
+                        None => Verdict::Clear,
+                    }
                 }
             }
             None => Verdict::Clear,
@@ -4176,7 +4202,21 @@ impl Proxy {
                 }
                 self.blocked(instance, host, site, kind, exit, probing, Acted::Nothing).await.unwrap_or_default()
             }
+            Verdict::Banned(kind) => self.banned(host, site, kind, exit).await,
         }
+    }
+
+    /// A ban of the server's address (Alex, 01/12, review point A): never handed to the person (their hand drives this
+    /// same browser, from the same address), no Boîte line, no wait. Where the phone exit is offered, its card asked
+    /// (the person's « Oui » resumes the agent: card_place.rs); else the agent told at once that the site refuses
+    /// servers.
+    async fn banned(&self, host: &str, site: &str, kind: &'static str, exit: Option<&(String, String)>) -> Vec<String> {
+        let answer = match exit {
+            Some((sock, agent)) => ask_hub(sock, &format!("ASK {agent} {host} {kind}")).await,
+            None => None,
+        };
+        log(&format!("{site} bans servers ({kind}): said at once, phone exit {}", answer.as_deref().unwrap_or("off")));
+        vec![crate::phone_exit::agent::ban_text(site, answer.as_deref())]
     }
 
     /// Before a click or an Enter that would send a form whose captcha is not answered (review 1 B1: the check blocks
@@ -4234,7 +4274,10 @@ impl Proxy {
                 if self.in_flight_cancelled() {
                     return Some(Vec::new());
                 }
-                if !matches!(self.check_probe(instance, acted).await, Some(Verdict::Blocking(_)) | None) {
+                if !matches!(
+                    self.check_probe(instance, acted).await,
+                    Some(Verdict::Blocking(_) | Verdict::Banned(_)) | None
+                ) {
                     log(&format!("a bot check on {site} ({kind}) cleared by itself"));
                     return match acted {
                         Acted::Nothing => Some(vec![CHECK_CLEARED.to_string()]),

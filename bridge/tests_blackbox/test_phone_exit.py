@@ -712,3 +712,100 @@ def test_two_cards_of_one_turn_come_in_the_order_they_were_asked(bridges, fakes)
     assert [a["run_id"][:9] for a in both] == ["bip-exit-", "run_y"], [(a["run_id"], a.get("created_at")) for a in both]
     assert both[0]["after"] == both[1]["after"], both
     done.set()
+
+
+
+def phone_card_in_a_turn(bridges, fakes, session, run):
+    """Vie (a managed install: the bridge resumes agents there, card_place.rs `watch`) asks for the person's phone in
+    its turn `run` of `session` (ask_phone_exit), writes its sentence and its turn ends: the card waits, placed in that
+    conversation."""
+    from conftest import managed_install, profile, wait_registered
+    from test_cards_resume import follow
+    from test_sandbox import TOKENS, give_tokens
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    hub = managed_install(bridge, fakes, agents=("vie",))
+    (profile(hub, "vie") / "config.yaml").write_text("model:\n  provider: lmstudio\n")
+    bridge.config["phone_exit"] = {"enabled": True, "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest()}
+    bridge.start()
+    wait_registered(bridge, ["vie"])
+    give_tokens(bridge, ["vie"])
+    fakes.hermes.add_session(session, [{"role": "user", "content": f"Cherche-moi une veste sur {SITE}"}], title="Veste")
+    gate = threading.Event()
+    follow(bridge, fakes, run, session, "vie", [sse("tool.started", run_id=run, tool="mcp_bipagents_ask_phone_exit",
+                                                    preview="x"), gate, sse("run.completed", run_id=run, output=SENTENCE)])
+    asked = call(bridge, "ask_phone_exit", {"site": f"https://www.{SITE}/catalog", "reason": "Access denied"},
+                 token=TOKENS["vie"], session=session)
+    assert not asked.get("isError") and "got a card" in text_of(asked), asked
+    [card] = wait_for(lambda: cards(bridge))
+    gate.set()
+    time.sleep(2)   # its turn over
+    return bridge, card
+
+
+def approve(bridge, card, choice):
+    return bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": card["run_id"],
+                                                         "request_id": card["request_id"], "choice": choice})
+
+
+def test_yes_to_the_phone_card_resumes_the_agent_once_in_its_conversation(bridges, fakes):
+    """01/12 (Alex, Bip on Vinted, Android): « Oui » on the card, and Bip waited until Alex wrote « vas-y ». The answer
+    resumes the agent once, in the conversation that asked, told (model side) that their phone now carries the site."""
+    from test_cards_resume import once
+    bridge, card = phone_card_in_a_turn(bridges, fakes, "api_vinted", "run_vinted")
+    answered = approve(bridge, card, "once")
+    assert answered.status_code == 200 and answered.json()["exit"]["session"]["sites"] == [SITE], answered.text
+    told = once(fakes, "api_vinted")
+    assert "ALLOWED" in told and f"open {SITE} again now" in told, told
+
+
+def test_no_to_the_phone_card_resumes_the_agent_once_to_say_it_cannot(bridges, fakes):
+    from test_cards_resume import once
+    bridge, card = phone_card_in_a_turn(bridges, fakes, "api_vinted_no", "run_vinted_no")
+    answered = approve(bridge, card, "deny")
+    assert answered.status_code == 200 and answered.json()["choice"] == "deny", answered.text
+    told = once(fakes, "api_vinted_no")
+    assert "REFUSED" in told and SITE in told and "without their phone" in told, told
+
+
+def test_yes_seen_by_the_browser_waiting_on_the_block_page_starts_no_other_turn(bridges, fakes):
+    """The card the browser asked itself (a block page: `ASK`) while its call waits for the person: their « Oui »
+    reaches the turn through that call (`STATE` says LIVE: « reload the page and go on »), so no turn is resumed for it
+    after that turn ends."""
+    from conftest import managed_install, profile, wait_registered
+    from test_cards_resume import follow, none_for_a_while
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    hub = managed_install(bridge, fakes, agents=("vie",))
+    (profile(hub, "vie") / "config.yaml").write_text("model:\n  provider: lmstudio\n")
+    bridge.config["phone_exit"] = {"enabled": True, "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest()}
+    bridge.start()
+    wait_registered(bridge, ["vie"])
+    fakes.hermes.add_session("api_block", [{"role": "user", "content": f"Va sur {SITE}"}], title="Bloqué")
+    gate = threading.Event()
+    follow(bridge, fakes, "run_block", "api_block", "vie", [
+        sse("tool.started", run_id="run_block", tool="mcp_stealth_navigate", preview="x"), gate,
+        sse("tool.completed", run_id="run_block", tool="mcp_stealth_navigate"),
+        sse("run.completed", run_id="run_block", output="C'est bon, je reprends la recherche.")])
+    assert asyncio.run(hub_line(sock(bridge), f"ASK vie www.{SITE} Cloudflare challenge")) == "CARD"
+    [card] = wait_for(lambda: cards(bridge))
+    assert approve(bridge, card, "once").status_code == 200
+    assert asyncio.run(hub_line(sock(bridge), f"STATE vie www.{SITE}")) == "LIVE"
+    gate.set()
+    none_for_a_while(fakes, "api_block")
+
+
+def test_the_tool_is_listed_only_while_the_person_allows_it(bridges):
+    """The review's minor 3 (01/12): « Autoriser » off in the app, the agent isn't shown ask_phone_exit (≈ 300 tokens a
+    call for nothing); on again, it is. A call from a list taken before is told it is off."""
+    bridge = exit_bridge(bridges)
+
+    def listed():
+        return "ask_phone_exit" in [t["name"] for t in rpc(bridge, "tools/list").json()["result"]["tools"]]
+
+    assert listed()
+    assert bridge.put("/v1/exit/settings", headers=AUTH, json={"allowed": False}).status_code == 200
+    assert not listed()
+    assert "switched off" in text_of(call(bridge, "ask_phone_exit", {"site": SITE}))
+    assert bridge.put("/v1/exit/settings", headers=AUTH, json={"allowed": True}).status_code == 200
+    assert listed()

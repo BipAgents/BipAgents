@@ -393,6 +393,8 @@ impl AppState {
         });
         if config.hermes.enabled() {
             self.spawn(crate::sandbox::isolate_all(self.config.clone(), agents_admin::default_run()));
+            // the agents' commands boxed under the place's ceiling, the running containers too (command_box.rs)
+            self.spawn(crate::command_box::watch(self.config.clone(), agents_admin::default_run()));
             self.spawn(crate::sandbox_sites::watch(self.clone()));
             // a sandbox container started, died or removed: its address known to the proxy at once (review 1 R5)
             self.spawn(crate::sandbox_sites::follow_sandbox_events(self.clone()));

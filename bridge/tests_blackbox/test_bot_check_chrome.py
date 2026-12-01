@@ -92,6 +92,37 @@ def test_an_interstitial_that_stays_is_handed_over(browser):
     assert STOP in said and "Cloudflare challenge" in said, said
 
 
+def test_the_access_denied_bans_are_said_at_once_never_handed_over(browser):
+    """01/12, vinted.fr from a place: « Access Denied », and nothing said to the agent. Cloudflare's own block page
+    (error 1005/1020) and Akamai's without its reference link, as a real Chromium shows them, are bans of the server's
+    address (Alex, review point A): nothing a person can pass in this browser. Without the phone exit (these sessions
+    have none): told at once that the site refuses servers, never « Prendre la main », no Boîte line, no wait."""
+    for page in ("block_cloudflare.html", "block_akamai.html"):
+        b = browser(clear=5, wait=30)
+        started = time.time()
+        said = b.tool("navigate", url=f"{b.base}/{page}")
+        assert "refuses servers" in said and STOP not in said and "Prendre la main" not in said, (page, said)
+        assert time.time() - started < 5, (page, time.time() - started)
+        assert not (b.dir / "challenge.json").exists(), page
+
+
+def test_review_ban_without_phone_exit(browser):
+    """The review's red test (01/12): no exit_sock, a place where the phone exit is off."""
+    b = browser(wait=5)
+    said = b.tool("navigate", url=f"{b.base}/block_cloudflare.html")
+    assert "« Prendre la main »" not in said, "a ban no hand can pass: the person is told to take over"
+
+
+def test_a_sites_own_access_denied_page_is_neither_a_ban_nor_a_check(browser):
+    """The review's minor 1: the site's own « Access Denied » (an order of another account) has no Akamai reference."""
+    b = browser()
+    (b.dir / "site" / "own_denied.html").write_text(
+        "<!doctype html><title>Access Denied</title><h1>Access Denied</h1>\n<p>You don't have permission to access this "
+        "order. Sign in with the account that placed it.</p>")
+    said = b.tool("navigate", url=f"{b.base}/own_denied.html")
+    assert STOP not in said and "refuses servers" not in said, said
+
+
 def test_a_widget_alone_on_its_page_is_a_wall_its_closed_shadow_root_too(browser):
     for page in ("turnstile_wall.html", "turnstile_closed.html"):
         b = browser()

@@ -158,10 +158,12 @@ pub fn own_args(config: &Config) -> Vec<String> {
     out
 }
 
-/// One of the arguments the bridge owns (an earlier `--cpus` included, while the bridge sets one).
+/// One of the arguments the bridge owns (an earlier `--cpus` included, while the bridge sets one; the box of the
+/// agent's commands, command_box.rs).
 fn owned_arg(config: &Config, arg: &str) -> bool {
     own_args(config).iter().any(|a| a == arg)
         || (arg.starts_with("--cpus=") && crate::send_guard::cpus(config).is_some())
+        || crate::command_box::owned(config, arg)
 }
 
 /// The proxy variables the bridge owns (`terminal.docker_env`).
@@ -795,6 +797,8 @@ pub fn wanted_terminal(config: &Config, agent: &str, current: &Dict, net: Net, r
             env.insert(key.to_string(), json!(value));
         }
     }
+    // the box of its commands, under the place's ceiling, whatever its network (command_box.rs)
+    extra.extend(crate::command_box::args(config));
     let mut out = Dict::new();
     out.insert("docker_volumes".into(), json!(volumes));
     out.insert("docker_extra_args".into(), json!(extra));
@@ -2356,5 +2360,28 @@ mod tests {
         assert_eq!(closed["docker_extra_args"], json!(["--shm-size=2g"]));
         assert_eq!(closed["docker_env"], json!({"LANG": "fr_FR.UTF-8"}));
         assert_eq!(closed["docker_network"], json!(false));
+    }
+
+    #[test]
+    fn the_sandbox_gets_the_box_of_its_commands_whatever_its_network() {
+        // 01/12 (command_box.rs): `[sandbox] memory_mb` here; on the offer, from the place's own ceiling
+        let mut config = Config::with_key("k".repeat(32));
+        config.sandbox.memory_mb = Some(1008);
+        let current: Dict = serde_json::from_value(json!({
+            "docker_extra_args": ["--shm-size=2g", "--memory=900m", "--memory-swap=1300m"],
+        }))
+        .unwrap();
+        let open = wanted_terminal(&config, "vie", &current, Net::Registries("http://10.233.80.2:3128"), &[]);
+        assert_eq!(
+            open["docker_extra_args"],
+            json!(["--shm-size=2g", "--network=bipagents-sandbox", "--dns=127.0.0.1", "--memory=1008m",
+                   "--memory-swap=2016m"])
+        );
+        let closed = wanted_terminal(&config, "vie", &current, Net::Closed, &[]);
+        assert_eq!(closed["docker_extra_args"], json!(["--shm-size=2g", "--memory=1008m", "--memory-swap=2016m"]));
+        // no box: the person's own ceiling stays as they wrote it
+        config.sandbox.memory_mb = Some(0);
+        let own = wanted_terminal(&config, "vie", &current, Net::Closed, &[]);
+        assert_eq!(own["docker_extra_args"], json!(["--shm-size=2g", "--memory=900m", "--memory-swap=1300m"]));
     }
 }

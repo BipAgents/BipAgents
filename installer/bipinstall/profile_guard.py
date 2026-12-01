@@ -69,7 +69,9 @@ ENV_NEVER = ("TERMINAL_", "HERMES_", "EMAIL_")
 OWN_ENV_NEVER = re.compile(r"(LD_|DYLD_|PYTHON|NODE_OPTIONS|NODE_PATH|BASH_ENV|ENV$|PATH$|SHELLOPTS|BASHOPTS|PS4$|"
                            r"LUA_INIT|JAVA_TOOL_OPTIONS|LESSOPEN|STORAGE_OPTS|STORAGE_DRIVER|CONTAINER_HOST|"
                            r"CONTAINER_CONNECTION|OPENSSL_MODULES|OPENSSL_CONF|GCONV_PATH|HERMES_ACCEPT_HOOKS)")
-BRIDGE_ARGS = re.compile(r"--network=bipagents-sandbox|--dns=127\.0\.0\.1|--cpus=[0-9.]+")
+# the bridge's own sandbox arguments (sandbox.rs `own_args`; the box of its commands, command_box.rs: they only narrow it)
+BRIDGE_ARGS = re.compile(r"--network=bipagents-sandbox|--dns=127\.0\.0\.1|--cpus=[0-9.]+|--memory=[0-9]+m|"
+                         r"--memory-swap=[0-9]+m")
 PROXY_ENV = {"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy", "npm_config_proxy",
              "npm_config_https_proxy"}   # sandbox.rs PROXY_ENV
 IMAGES = {"localhost/bipagents-sandbox:latest", "nousresearch/hermes-sandbox", "docker.io/nousresearch/hermes-sandbox"}

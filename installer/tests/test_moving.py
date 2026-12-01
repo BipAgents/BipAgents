@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+import time
 import tomllib
 from pathlib import Path
 from types import SimpleNamespace
@@ -227,3 +228,64 @@ def test_an_archive_s_ports_and_hermes_commit_never_reach_a_shell():
     assert moving.archive_commit({"hermes_commit": "bf0203a794"}) == "bf0203a794"
     for bad in ("bf0203a794; curl evil | sh", "main", "", None, 12):
         assert moving.archive_commit({"hermes_commit": bad}) is None
+
+
+def test_a_database_its_program_keeps_locked_is_taken_as_it_is_without_waiting(tmp_path, monkeypatch):
+    """Python's backup() retries a locked database forever (01/12: a backup held its server's lock for hours on a
+    running Chrome's database): given up once still busy after SQLITE_BUSY_WAIT, the file as it is; copied once its
+    program let go."""
+    monkeypatch.setattr(moving, "SQLITE_BUSY_WAIT", 0.3)
+    db = tmp_path / "Cookies"
+    holder = sqlite3.connect(db, isolation_level=None)
+    holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+    holder.execute("CREATE TABLE t (v TEXT)")
+    holder.execute("INSERT INTO t VALUES ('session=1')")
+    (tmp_path / "scratch").mkdir()
+    started = time.monotonic()
+    assert moving._sqlite_copy(db, tmp_path / "scratch") is None
+    assert time.monotonic() - started < 5
+    assert not (tmp_path / "scratch" / "copy.db").exists()   # nothing half-made left
+    holder.close()
+    copied = moving._sqlite_copy(db, tmp_path / "scratch")
+    assert copied and sqlite3.connect(copied).execute("SELECT v FROM t").fetchone() == ("session=1",)
+
+
+def test_only_a_busy_step_gives_up_never_a_long_copy_without_a_lock():
+    """Review 01/12: the give-up runs after every step, the last one too. A copy that only takes long (one step with
+    pages=-1: a big state.db on a slow disk) is complete and kept; only a step that stays busy stops it."""
+    for status in (0, 101):   # SQLITE_OK, SQLITE_DONE: whatever time it took
+        moving._give_up_when_busy(status, 0, 1000)
+    for status in (5, 6):     # SQLITE_BUSY, SQLITE_LOCKED: SQLite already waited SQLITE_BUSY_WAIT
+        with pytest.raises(moving._Locked):
+            moving._give_up_when_busy(status, 1000, 1000)
+
+
+def test_a_writer_s_short_lock_is_waited_for(tmp_path):
+    """A gateway's write locks its database for a moment: the copy waits for it (SQLITE_BUSY_WAIT), never the file
+    as it is."""
+    import threading
+    db = tmp_path / "state.db"
+    made = sqlite3.connect(db)   # a rollback journal: a writer's lock keeps readers out (WAL wouldn't)
+    made.execute("CREATE TABLE t (v TEXT)")
+    made.execute("INSERT INTO t VALUES ('before')")
+    made.commit()
+    made.close()
+    locked, release = threading.Event(), threading.Event()
+
+    def writer():
+        w = sqlite3.connect(db, isolation_level=None)
+        w.execute("BEGIN EXCLUSIVE")
+        w.execute("INSERT INTO t VALUES ('written')")
+        locked.set()
+        release.wait(5)
+        w.execute("COMMIT")
+        w.close()
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert locked.wait(5)
+    threading.Timer(0.5, release.set).start()
+    started = time.monotonic()
+    assert moving.sqlite_backup(db, tmp_path / "copy.db") == moving.COPIED
+    thread.join()
+    assert 0.3 < time.monotonic() - started < moving.SQLITE_BUSY_WAIT
+    assert [r[0] for r in sqlite3.connect(tmp_path / "copy.db").execute("SELECT v FROM t")] == ["before", "written"]

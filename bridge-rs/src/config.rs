@@ -341,6 +341,9 @@ pub struct SandboxConfig {
     pub connections_per_minute: Option<u64>,
     pub cpus: Option<f64>,
     pub blocklist: Option<bool>,
+    /// The box of the agents' commands (command_box.rs): MB of memory per sandbox, as much swap (None: under the
+    /// place's own ceiling on an offer place, none on a self-install; 0: none).
+    pub memory_mb: Option<u64>,
     /// Where the blocklist comes from (domains, one per line, `#` comments; fetched weekly).
     pub blocklist_urls: Vec<String>,
 }
@@ -364,6 +367,7 @@ impl Default for SandboxConfig {
             connections_per_minute: None,
             cpus: None,
             blocklist: None,
+            memory_mb: None,
             blocklist_urls: crate::send_guard::BLOCKLIST_URLS.iter().map(|s| s.to_string()).collect(),
         }
     }
@@ -816,7 +820,8 @@ pub struct Config {
     /// `[link]` (link_wallet.rs): Link Agent Wallet, off unless switched on and configured. Not serialized either.
     #[serde(skip)]
     pub link: crate::link_wallet::Settings,
-    /// `[phone_exit]` (phone_exit.rs): the prototype phone exit, off unless switched on. Not serialized either.
+    /// `[phone_exit]` (phone_exit.rs): the phone exit, on by default on the offer's places (by_default.rs). Not
+    /// serialized either.
     #[serde(skip)]
     pub phone_exit: crate::phone_exit::Settings,
     /// `[tools]` (tool_asks.rs): agents asking for a tool in the conversation, on by default. Not serialized either.
@@ -1799,6 +1804,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
             None => None,
         },
         blocklist: get(sandbox_t, "blocklist").map(py::truthy),
+        memory_mb: opt_u(sandbox_t, "memory_mb")?,
         blocklist_urls: match get(sandbox_t, "blocklist_urls") {
             Some(Value::Array(items)) => items.iter().map(|u| py::py_str(u).trim().to_string()).collect(),
             _ => defaults.blocklist_urls,
@@ -2084,10 +2090,10 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         ),
         source_path: source_path.map(str::to_string),
     };
-    // `[phone_exit] enabled` written wins; else on for a pre-test place of the offer only (phone_exit/pretest.rs)
+    // `[phone_exit] enabled` written wins; else on for every place of the offer (phone_exit/by_default.rs)
     // (a value written that isn't a boolean counts as false, as before)
     let written = table(data, "phone_exit").get("enabled").map(|v| v.as_bool().unwrap_or(false));
-    config.phone_exit.enabled = crate::phone_exit::pretest::enabled(written, config.place_home.as_deref());
+    config.phone_exit.enabled = crate::phone_exit::by_default::enabled(written, config.place_home.as_deref());
     Ok(config)
 }
 

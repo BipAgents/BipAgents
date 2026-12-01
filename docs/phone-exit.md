@@ -234,7 +234,13 @@ never as a refusal.
   reCAPTCHA box…: the phone's address doesn't help), the browser hands it to the person, phone exit or not
   (antibot-guard, 22/11, browser_mcp.rs `hand_over`): a Boîte line « Prends la main », the call waiting for their hand,
   the site not opened again in that turn.
-- `ask_phone_exit` (bridge MCP tool, owned agents only): `{"site", "reason"}` makes the card (or says it is waiting,
+- A page that **bans** the server's address, with nothing to pass (Cloudflare's block page 1005/1020 « Access denied |
+  … used Cloudflare to restrict access », Akamai's « Access Denied » with its « Reference # », Imperva's « Request
+  unsuccessful »), is never handed to the person: their hand drives the same browser from the same address (Alex,
+  01/12). Where the phone exit is offered, its card is asked at once; else the agent is told at once that the site
+  refuses servers. No Boîte line, no wait (browser_mcp.rs `Verdict::Banned`, phone_exit/agent.rs `ban_text`).
+- `ask_phone_exit` (bridge MCP tool, owned agents only, listed while the person's « Autoriser » is on, always in view
+  then: tool_diet.rs): `{"site", "reason"}` makes the card (or says it is waiting,
   already live, or why not); `{"site", "done": true}` ends the agent's session for that site (`task_done`).
 
 ## 8. Apps
@@ -257,7 +263,7 @@ never as a refusal.
 
 ```toml
 [phone_exit]
-enabled = true            # the feature on this place (unwritten: on for a pre-test place of the offer only)
+enabled = true            # the feature on this place (unwritten: on for every place of the offer, off elsewhere)
 max_minutes = 120         # internal time limit per session (not a setting of the person)
 idle_minutes = 10
 connections_per_minute = 120
@@ -265,9 +271,8 @@ connections_per_minute = 120
 # hub_resolve = true      # the hub also resolves and refuses names pointing to private addresses here
 ```
 
-`enabled` written always wins (a value that isn't a boolean counts as false). Unwritten, it is on for a **pre-test
-place** of the offer (Alex, 30/11: tried from the cloud, where sites refuse the datacenters' addresses) and off
-everywhere else (`bridge-rs/src/phone_exit/pretest.rs`): the place runs the commit root's pre-test checkout holds
-(`/usr/local/lib/bipagents/repo-pretest`, made by the seat agent for a `"pretest": true` update order) and not
-production's (`…/repo`); all three commits must be readable, else off. Decided each time the bridge reads its
-configuration, nothing kept: once the version is promoted it is off again (Alex then decides to turn it on for all).
+`enabled` written always wins (a value that isn't a boolean counts as false). Unwritten, it is on for **every place
+of the offer** (Alex, 01/12, 1.2: Bip always offers the person's phone before a site that bans the server; from
+30/11 on the pre-test places only) and off on a self-hosted install (`bridge-rs/src/phone_exit/by_default.rs`): a
+place of the offer has the guichet's address and its token in its backup settings (`agent_email.rs place_token`),
+read in the config's `place_home`.
