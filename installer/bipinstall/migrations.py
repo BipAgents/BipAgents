@@ -369,6 +369,34 @@ def offer_cards_on(runner: hermes.Runner, home: Path) -> str:
             "kept on their phone (bridge restarted)")
 
 
+PODMAN_UNITS = ("bipagents-bridge.service", "bipagents-hermes.service")
+
+
+def podman_units(runner: hermes.Runner, home: Path) -> str:
+    """The bridge's service (and our gateway's, when Hermes couldn't install its own) without NoNewPrivileges (test of
+    1/12, G7): rootless podman needs the setuid newuidmap to make its user namespace when it is the first podman since
+    the machine started, so after a restart the bridge couldn't start the sandboxes' proxy or the browsers until
+    something else had run podman. From the service's next start (the next restart of the bridge or of the machine)."""
+    units = home / ".config" / "systemd" / "user"
+    changed = 0
+    for name in PODMAN_UNITS:
+        path = units / name
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        kept = re.sub(r"^NoNewPrivileges=true\n", "", text, flags=re.M)
+        if kept != text:
+            runner.log.append(f"write {path}")
+            if not runner.dry:
+                path.write_text(kept, encoding="utf-8")
+            changed += 1
+    if changed:
+        runner.run(["systemctl", "--user", "daemon-reload"], check=False)
+    return (f"the bridge can start podman's sandboxes after a restart of the machine ({changed} service(s))" if changed
+            else "the bridge's service already lets podman start")
+
+
 OFFER_CARDS_ON = "2026-11-18-offer-cards-on"
 
 # In order; an id never changes once released. The ones from 2026-10-15 to 2026-11-02 left on 2026-11-04 (every
@@ -380,10 +408,12 @@ MIGRATIONS: List[Tuple[str, Callable[[hermes.Runner, Path], str]]] = [
     ("2026-11-13-hub-key", hub_key),
     (OFFER_CARDS_ON, offer_cards_on),
     ("2026-11-24-hub-runs-16", hub_runs),
+    ("2026-12-01-podman-units", podman_units),
 ]
 
 # BipAgents' own settings (bridge.toml), never the person's Hermes: applied on an install over their own Hermes too.
-BRIDGE_ONLY = {"2026-11-04-push-relay-service", "2026-11-12-push-service-everywhere", "2026-11-18-offer-cards-on"}
+BRIDGE_ONLY = {"2026-11-04-push-relay-service", "2026-11-12-push-service-everywhere", "2026-11-18-offer-cards-on",
+               "2026-12-01-podman-units"}
 
 
 def done() -> List[str]:
