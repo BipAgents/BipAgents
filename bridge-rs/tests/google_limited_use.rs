@@ -114,7 +114,13 @@ async fn an_agent_on_a_provider_that_may_train_never_gets_googles_tools() {
     let listed = bipbridge::drives::call(&config, &ds, "drive_folders", &serde_json::Map::new()).await;
     let text = serde_json::to_string(&listed).unwrap();
     assert!(!text.contains("gdocs") && !text.contains("Google Drive"), "a Google Drive folder for DeepSeek: {text}");
-    assert!(text.contains("dbox"), "its Dropbox folder stays: {text}");
+    // DeepSeek direct is always isolated (fix-perso-google-limited-use): since int-1.2's drives fix (offered() and call()
+    // read isolated_now), no drive tool at all for it, Dropbox included
+    assert_eq!(listed.get("isError").and_then(|v| v.as_bool()), Some(true), "{text}");
+    // an agent out of isolation on a provider that doesn't train keeps both
+    let gpt = config.agent(Some("gpt")).unwrap().clone();
+    let theirs = serde_json::to_string(&bipbridge::drives::call(&config, &gpt, "drive_folders", &serde_json::Map::new()).await).unwrap();
+    assert!(theirs.contains("dbox") && theirs.contains("gdocs"), "{theirs}");
     let read = bipbridge::drives::call(&config, &ds, "drive_read", &json!({"file": "google_drive:gdocs"}).as_object().unwrap().clone()).await;
     assert_eq!(read.get("isError").and_then(|v| v.as_bool()), Some(true), "{read:?}");
     // by SSH, without any window: OpenAI → DeepSeek, at once (before any look or sync)
