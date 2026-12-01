@@ -560,10 +560,11 @@ rebased, 0030 retired, 0032 new. Each patch was cherry-picked from `v0.23.1..bip
 
 | Patch | On v0.23.5 |
 |---|---|
-| 0005, 0007, 0009, 0011, 0016, 0017, 0025, 0026, 0027, 0031 | apply as is |
+| 0005, 0007, 0009, 0011, 0017, 0025, 0026, 0027, 0031 | apply as is; tests of 0005 (the page session v0.23.5 pins), 0027 (persistence's `retain_refused_turn_for_display`) follow |
+| 0016 one `message_agent` | applies; its fake agent gives Bot Mode a storage handle (title and home through persistence); and the bridge's `message_agent` is looked for only where the built-in would be offered or is there: its deferred-names lookup builds every tool's definition, which loaded the delegation plugins' code in a safe-mode worker (upstream's `test_safe_mode` failed) |
 | 0008 time zone | trivial: `BaseEnvironment` is also a `LongLivedProcessMixin` |
 | 0010 empty replies | **redone in part**: upstream keeps empty-response recovery request-local (8edd3120da: the post-tool nudge and the thinking-only reminder are a hint on the outgoing copy of the last user or tool row, `_empty_response_retry_hint`; nothing synthetic stored). Kept: tool calls written as text (`leaked_tool_calls.py`), every recovery call without thinking, the non-streamed retry, the logs. The changed empty retries use upstream's hint too (« answer now… », the last one without tools): no `(empty)` assistant row nor user row stored any more; upstream dropped the success-time fallback notice there. Three tests of the new file follow (stored history unchanged, the hint on the outgoing copy) |
-| 0013 MCP results scrubbed | trivial, beside upstream's `_tool_call_scope` (`for_model=native_images` kept) |
+| 0013 MCP results scrubbed | trivial, beside upstream's `_tool_call_scope` (`for_model=native_images` kept); its handler test marks the tool read-only where v0.23.5 checks it again inside the call |
 | 0015 time anchor | (d) moved: the preview SQL is in `persistence/sqlite/conversation/_store/sql_common.py` (`hermes_state_common.py` is a shell); its test imports from there |
 | 0018 guest turns | rebased on the persistence layer: a malformed mark refused with `AuthorityRefusal('invalid_params')` (`RuntimeStoreError` is gone); the guest agent released after upstream's `persist_turn_cwd`; tests: `_ensure_store` (was `_ensure_session_db`), the turn cwd hooks stubbed. Coverage read again on v0.23.5: every model request goes through `_build_api_kwargs_for_mode`, every dispatch through `_dispatch_authorized_once` or `invoke_tool` |
 | 0020 `model.usage` | rebased on the locked totals (`session_totals_lock` + `add_session_usage`); the call reported after the lock. A cache keep-alive (`prompt_cache_lifecycle/warmer.py`) adds its usage with `add_session_usage` alone: never a `model.usage` event |
@@ -572,7 +573,7 @@ rebased, 0030 retired, 0032 new. Each patch was cherry-picked from `v0.23.1..bip
 | 0023 prompt cache | applies; its module imports `flatten_message_text` from `session_rules.turns` (`agent.message_content` moved: « has moved » at every turn's start, found by the Hermes suites) |
 | 0024 closed tools | trivial after 0018; test: `_ensure_store` |
 | 0028 call context | the call's `_meta` passed inside upstream's `_tool_call_scope` |
-| 0029 calls side by side | **redone** on upstream's `_tool_call_scope`: a `call_context` server's call of a session takes `_RpcLock.for_session` there, its snapshot and prompt callbacks kept per session; upstream's elicitation flow (`_on_turn_thread`, the form asker, the consent) finds the call by the session the elicitation's `_meta` names (`call_for`), declined when it can't be told. Upstream's own parallel path (HTTP, no elicitation, `supports_parallel_tool_calls`) is unchanged; the pay server needs elicitation, so ours stays. Test fakes are trusted servers (v0.23.5's trust gate fails closed for a server no config names, 8faafbb18b) |
+| 0029 calls side by side | **redone** on upstream's `_tool_call_scope`: a `call_context` server's call of a session takes `_RpcLock.for_session` there, its snapshot and prompt callbacks kept per session; upstream's elicitation flow (`_on_turn_thread`, the form asker, the consent) finds the call by the session the elicitation's `_meta` names (`call_for`), declined when it can't be told. Upstream's own parallel path (HTTP, no elicitation, `supports_parallel_tool_calls`) is unchanged; the pay server needs elicitation, so ours stays. Test fakes are trusted servers (v0.23.5's trust gate fails closed for a server no config names, 8faafbb18b). `_RpcLock` gives its inner lock's `_waiters` (upstream's `test_mcp_http_parallel_recovery` reads them); the tests' stand-in for `_resolve_server_key` takes any argument and the modules binding it are imported first (upstream's MCP tests run after them in one process) |
 | 0030 Bot Desktop | **retired**: upstream's, identical |
 | 0032 approval `pattern_key` | **new** (below) |
 
@@ -585,8 +586,13 @@ template's `prompt_caching.cache_ttl: "5m"` is a known rewrite of a move (`HERME
 older shared Hermes stamps the place's config.yaml files down to what that Hermes writes (`shared_hermes.fit_config_stamps`:
 v0.23.1 refuses every full save of a config stamped 54, `config_newer_stamp`).
 
-**Tests.** See `passation-pro/briefs/hermes-0.23.5.md` (BipAgents-reprise): each patch's tests, the touched suites
-with and without the series, the bridge and the installer.
+**Tests.** `tests/agent`, `tests/tools`, `tests/gateway`, `tests/persistence_sqlite`, `tests/contracts`,
+`tests/hermes_cli` with the series (Python 3.14.8, `run_tests_parallel.py`): 78 053 passed, 275 failed in 132 files;
+each of them run alone with and without the series: 129 the same without it (the machine: no `keyring`, other
+accounts' Hermes in /proc, install tests' git and npm, 300 s timeouts), 3 because of it: `test_safe_mode` (0016)
+and `test_mcp_http_parallel_recovery` (0029), fixed; `test_journey_compress_restart_fifo` (0015's constant
+`NOW_LINE_HINT` line, not its length), being looked at. The series' own test files: 777 passed. Details:
+`passation-pro/briefs/hermes-0.23.5.md` (BipAgents-reprise).
 
 ## Moving to v0.23.1 (2026-11-10)
 
