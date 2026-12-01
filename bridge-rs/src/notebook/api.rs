@@ -79,10 +79,9 @@
 //!     POST   /v1/notebook/check                {path, item, done}   a trip's thing to pack ticked (trip.rs)
 //!     GET    /v1/notebook/documents?private=   the files the agents made or received and their web pages, by agent,
 //!                                              with their subjects (the private part's pages only with private=1)
-//!     GET    /v1/notebook/settings             {mentions, nightly, language, cap, separate_spaces…}
+//!     GET    /v1/notebook/settings             {mentions, nightly, language, cap…}
 //!     PATCH  /v1/notebook/settings             {mentions?, nightly?, questions?, quiet? {from, to}, language? (a Carnet
-//!                                              with pages: its folders and pages moved to the new names, relanguage.rs),
-//!                                              separate_spaces? (« Séparer Perso, Pro et Famille », spaces.rs)}
+//!                                              with pages: its folders and pages moved to the new names, relanguage.rs)}
 //!     POST   /v1/notebook/tidy                 the nightly pass now; GET /v1/notebook/runs its runs and this month's cost
 //!     GET    /v1/notebook/fill                 « Remplir mon Carnet »: where it is; POST starts it {agents?}, DELETE stops
 //!                                              it (each agent's task in turn, fill.rs)
@@ -1427,7 +1426,7 @@ pub fn settings_view(config: &Config) -> Value {
            "questions": super::ask::questions_on(&state), "quiet": {"from": from, "to": to},
            "language": super::language(config),
            "monthly_cap": config.notebook.monthly_cap, "spent_this_month": spend.get("eur").cloned().unwrap_or(json!(0.0)),
-           "model": config.notebook.model, "separate_spaces": super::spaces::on_in(&state)})
+           "model": config.notebook.model})
 }
 
 async fn get_settings(State(state): State<AppState>) -> ApiResult<Response> {
@@ -1437,10 +1436,10 @@ async fn get_settings(State(state): State<AppState>) -> ApiResult<Response> {
 }
 
 /// What the apps still set (1.2, Alex 28/11: « les settings du carnet sont inutiles : on les vire, c'est comme ça par
-/// défaut »): the separation of Perso, Pro and Famille, from the switch by the Carnet's title, and the pages' language,
-/// which follows the app's. « Me dire quand c'est noté », the questions, the nightly pass (each night, within
-/// `[notebook] monthly_cap`, 0.10 € a month) are fixed at their defaults (`fixed_defaults`); the quiet hours too for
-/// the apps (22:00–08:00), still set by the release journeys, whose clock may be any hour.
+/// défaut »): the pages' language, which follows the app's. « Séparer Perso, Pro et Famille » is off for everyone
+/// (Alex 30/11: an older app's `separate_spaces` is ignored). « Me dire quand c'est noté », the questions, the nightly
+/// pass (each night, within `[notebook] monthly_cap`, 0.10 € a month) are fixed at their defaults (`fixed_defaults`);
+/// the quiet hours too for the apps (22:00–08:00), still set by the release journeys, whose clock may be any hour.
 #[derive(Debug, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -1448,9 +1447,6 @@ pub struct Settings {
     /// The place's quiet hours, « HH:MM » (the Carnet's cards, the review, the tips): the journeys' only.
     #[serde(default)]
     pub quiet: Option<Quiet>,
-    /// « Séparer Perso, Pro et Famille » (spaces.rs, S5; off at first).
-    #[serde(default, deserialize_with = "web::lax::opt_bool")]
-    pub separate_spaces: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1478,12 +1474,13 @@ impl Validate for Settings {
 }
 
 /// The Carnet's settings of 1.1 the apps no longer show, back at their defaults (once at start, tool_access.rs):
-/// mentions on, the questions on, the nightly pass each night (the quiet hours stay as they were). Whether any was set.
+/// mentions on, the questions on, the nightly pass each night, Perso, Pro and Famille together (Alex 30/11) (the quiet
+/// hours stay as they were). Whether any was set.
 pub fn fixed_defaults(config: &Config) -> std::io::Result<bool> {
     let _guard = super::lock();
     let mut had = false;
     super::update_state(config, |s| {
-        for key in ["mentions", "nightly", "questions"] {
+        for key in ["mentions", "nightly", "questions", "separate_spaces"] {
             had |= s.remove(key).is_some();
         }
     })?;
@@ -1501,9 +1498,6 @@ async fn set_settings(State(state): State<AppState>, Json(body): Json<Settings>)
         super::update_state(&config, |s| {
             if let Some(q) = &body.quiet {
                 s.insert("quiet".into(), json!({"from": q.from, "to": q.to}));
-            }
-            if let Some(on) = body.separate_spaces {
-                s.insert(super::spaces::SETTING.into(), json!(on));
             }
         })?;
         Ok(settings_view(&config))

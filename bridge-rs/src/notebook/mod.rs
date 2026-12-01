@@ -2097,8 +2097,6 @@ fn note_locked_with(
     page.body = body;
     // its categories, by its words, when it has none yet (categories.rs: no model, no token)
     categories::on_write(config, part, &path, &mut page, who, created);
-    // a page a Pro agent makes, « Séparer Perso, Pro et Famille » on: Pro (spaces.rs, S5)
-    spaces::on_write(config, part, &path, &mut page, who, created);
     page.touch();
     let text = page.render();
     let summary = if converted && added.is_empty() {

@@ -1,4 +1,4 @@
-//! Tests of spaces.rs (brick S5, « Perso / Pro »): the setting, a Pro agent's new pages, « Ranger dans… » and its
+//! Tests of spaces.rs (brick S5, « Perso / Pro »): no setting any more (1.2), « Ranger dans… » and its
 //! undo, what each space shows (sommaire, category, search, the phone's copy, kept searches and searches made), Santé
 //! in none of them.
 
@@ -65,10 +65,6 @@ fn space_of_item(config: &Config, id: &str) -> String {
     f.items.iter().find(|e| e.id == id).unwrap_or_else(|| panic!("no {id}")).space().to_string()
 }
 
-fn total(config: &Config, space: &str) -> u64 {
-    sm::summary_at(config, space, &fr(), today(), now())["total"]["count"].as_u64().unwrap()
-}
-
 fn santé(config: &Config) {
     let private = nb::part_root(config, Part::Health).join("Domaines");
     std::fs::create_dir_all(&private).unwrap();
@@ -76,104 +72,48 @@ fn santé(config: &Config) {
     std::fs::write(private.join("Santé.md"), "---\ntype: area\nspace: pro\n---\n# Santé\n\n## Ce qui compte\n- Prednisolone le matin — *Wellness, 2026-11-01*\n").unwrap();
 }
 
+/// 1.2 (Alex 30/11, « Questions Carnet ouvertes par Google » 1): « Séparer Perso, Pro et Famille » is off for everyone
+/// (the category « Travail » is enough; the family's Carnet stays apart). A setting turned on before is dropped at
+/// start; nothing lists it, no selector Perso · Pro, a Pro agent's new page is like any other. A note the person filed
+/// in Pro keeps its space (`?space=` still reads it).
 #[test]
-fn the_setting_is_off_at_first_and_kept() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = nb::tests_config(dir.path());
-    assert!(!spaces::on(&config));
-    assert_eq!(nb::api::settings_view(&config)["separate_spaces"], json!(false));
-    spaces::set_on(&config, true).unwrap();
-    assert!(spaces::on(&config));
-    assert_eq!(nb::api::settings_view(&config)["separate_spaces"], json!(true));
-    assert_eq!(nb::read_state(&config)["separate_spaces"], json!(true));
-    spaces::set_on(&config, false).unwrap();
-    assert!(!spaces::on(&config));
-    // the home's capabilities: `spaces` (the app shows the setting)
+fn the_separation_is_off_for_everyone() {
+    let (_dir, config) = demo();
+    pro_agent(&config);
+    // turned on with 1.1
+    nb::update_state(&config, |s| {
+        s.insert("separate_spaces".into(), json!(true));
+    })
+    .unwrap();
+    assert!(nb::api::settings_view(&config).get("separate_spaces").is_none(), "the setting still listed");
+    write(&config, "studio", json!({"page": "Client Martin", "kind": "subject", "section": "status", "facts": ["Contrat signé"]}));
+    assert!(!text(&config, "Sujets/Client Martin.md").contains("space:"), "a Pro agent's new page made Pro");
+    let path = "Sujets/Rénovation cuisine.md";
+    spaces::categorize(&config, &Target::Page { path: path.into() }, &[], Some("pro"), "fr", &Who::you(&config)).unwrap().unwrap();
+    for space in ["all", "perso", "pro"] {
+        assert_eq!(sm::summary_at(&config, space, &fr(), today(), now())["spaces"], json!([]), "{space}: a selector Perso · Pro");
+    }
+    assert_eq!(space_of_page(&config, path), "pro");
+    // dropped once at start, with the other settings the apps no longer show
+    assert!(nb::api::fixed_defaults(&config).unwrap());
+    assert!(nb::read_state(&config).get("separate_spaces").is_none());
+    // the home's capabilities: `spaces` (« Ranger ailleurs » in Pro, `?space=`)
     assert!(nb::categories::CAPABILITIES.contains(&"spaces"));
 }
 
 #[test]
-fn a_pro_agents_new_page_goes_to_pro_only_when_on() {
+fn a_pro_agents_new_page_is_like_any_other_and_the_person_files_hers_in_pro() {
     let (_dir, config) = demo();
     pro_agent(&config);
-    // off: nothing changes, a Pro agent's new page is like any other
+    // a Pro agent's new page is like any other (1.2: no « Séparer Perso, Pro et Famille » any more)
     write(&config, "studio", json!({"page": "Client Dupont", "kind": "subject", "section": "status", "facts": ["Devis envoyé"]}));
-    let off = text(&config, "Sujets/Client Dupont.md");
-    assert!(!off.contains("space:"), "{off}");
-    assert_eq!(space_of_page(&config, "Sujets/Client Dupont.md"), "perso");
-    // on: its new pages are Pro (`space: pro` in the header, readable in Obsidian, after its categories)
-    spaces::set_on(&config, true).unwrap();
-    write(&config, "studio", json!({"page": "Client Martin", "kind": "subject", "section": "status", "facts": ["Contrat signé"]}));
-    let pro = text(&config, "Sujets/Client Martin.md");
-    assert!(pro.contains("categories_by: auto\nspace: pro\nupdated: "), "{pro}");
-    assert_eq!(nb::Page::parse(&pro, "").front["space"], json!("pro"));
-    assert_eq!(space_of_page(&config, "Sujets/Client Martin.md"), "pro");
-    // its lines follow their page
-    let f = nb::index::finder(&config, &fr());
-    let line = f.items.iter().find(|e| e.kind == "line" && e.line == "Contrat signé").unwrap();
-    assert_eq!(line.space(), "pro");
-    // a person it makes, too
-    write(&config, "studio", json!({"page": "Sophie Leroy", "kind": "person", "section": "work", "facts": ["Acheteuse chez Dupont"]}));
-    assert_eq!(space_of_page(&config, "Personnes/Sophie Leroy.md"), "pro");
-    // a page that exists keeps its space: nothing moves by itself (8 B)
-    write(&config, "studio", json!({"page": "Client Dupont", "section": "status", "facts": ["Relance faite"]}));
     assert!(!text(&config, "Sujets/Client Dupont.md").contains("space:"));
-    // an agent of no group, or of « Perso »: Perso
-    crate::agent_groups::set_group(&config, "maison", "Perso").unwrap();
-    write(&config, "daily", json!({"page": "Potager", "kind": "subject", "section": "status", "facts": ["Tomates plantées"]}));
-    write(&config, "maison", json!({"page": "Chaudière", "kind": "subject", "section": "status", "facts": ["Entretien fait"]}));
-    assert!(!text(&config, "Sujets/Potager.md").contains("space:"));
-    assert!(!text(&config, "Sujets/Chaudière.md").contains("space:"));
-    // « Toi » stays in Perso, whoever makes it
-    std::fs::remove_file(nb::part_root(&config, Part::Main).join("Toi.md")).ok();
-    write(&config, "studio", json!({"page": "Toi", "kind": "self", "section": "work", "facts": ["Fondateur de Kerfy"]}));
-    assert!(!text(&config, "Toi.md").contains("space:"), "{}", text(&config, "Toi.md"));
-    // the person's new page in the app's open tab (« Écrire une page » in Pro)
+    assert_eq!(space_of_page(&config, "Sujets/Client Dupont.md"), "perso");
+    // the person's new page asked in Pro (an older app's « Écrire une page » in Pro): Pro, its lines with it
     let made = nb::new_page_in(&config, Part::Main, "subject", "Salon pro", Some("pro"), &Who::you(&config)).unwrap().unwrap();
     assert_eq!(space_of_page(&config, &made), "pro");
     let made = nb::new_page_in(&config, Part::Main, "subject", "Salon perso", Some("perso"), &Who::you(&config)).unwrap().unwrap();
     assert!(!text(&config, &made).contains("space:"));
-    // switched off again: the next new page of a Pro agent is Perso, the Pro ones stay Pro
-    spaces::set_on(&config, false).unwrap();
-    write(&config, "studio", json!({"page": "Client Bernard", "kind": "subject", "section": "status", "facts": ["Premier appel"]}));
-    assert!(!text(&config, "Sujets/Client Bernard.md").contains("space:"));
-    assert_eq!(space_of_page(&config, "Sujets/Client Martin.md"), "pro");
-}
-
-#[test]
-fn switching_off_loses_nothing_and_shows_everything_together() {
-    let (_dir, config) = demo();
-    pro_agent(&config);
-    let all_before = total(&config, "all");
-    spaces::set_on(&config, true).unwrap();
-    write(&config, "studio", json!({"page": "Client Martin", "kind": "subject", "section": "status", "facts": ["Contrat signé", "Facture envoyée"]}));
-    let page = text(&config, "Sujets/Client Martin.md");
-    // on: Perso and Pro share the Carnet between them, each note in one
-    let (all, perso, pro) = (total(&config, "all"), total(&config, "perso"), total(&config, "pro"));
-    assert_eq!(all, all_before + 3);
-    assert_eq!((pro, perso + pro), (3, all));
-    let s = sm::summary_at(&config, "perso", &fr(), today(), now());
-    assert_eq!(s["spaces"], json!([{"id": "perso", "title": "Perso", "selected": true}, {"id": "pro", "title": "Pro", "selected": false}]));
-    // the kept searches of before (`all`) are in Perso, the Pro ones apart
-    sm::keep(&config, "anniversaire", None, "all", None).unwrap();
-    sm::keep(&config, "facture", None, "pro", None).unwrap();
-    sm::keep(&config, "voyage", None, "perso", None).unwrap();
-    let kept = |space: &str| -> Vec<String> {
-        sm::kept_at(&config, space, &fr(), today())["kept"].as_array().unwrap().iter().map(|k| k["q"].as_str().unwrap().to_string()).collect()
-    };
-    assert_eq!(kept("perso"), ["anniversaire", "voyage"]);
-    assert_eq!(kept("pro"), ["facture"]);
-    // off again: nothing lost, everything together; the Pro page keeps its header (on again, it is Pro again)
-    spaces::set_on(&config, false).unwrap();
-    assert_eq!(text(&config, "Sujets/Client Martin.md"), page);
-    assert_eq!(total(&config, "all"), all);
-    let s = sm::summary_at(&config, "all", &fr(), today(), now());
-    assert_eq!(s["spaces"], json!([]));
-    assert_eq!(kept("all"), ["anniversaire", "facture", "voyage"]);
-    let counts: Vec<u64> = s["kept"].as_array().unwrap().iter().map(|k| k["count"].as_u64().unwrap()).collect();
-    assert!(counts[1] >= 1, "{}", s["kept"]);
-    spaces::set_on(&config, true).unwrap();
-    assert_eq!(total(&config, "pro"), 3);
 }
 
 #[test]
@@ -252,8 +192,7 @@ fn ranger_dans_pro_and_undo() {
 fn a_pro_agent_reads_everything() {
     let (_dir, config) = demo();
     pro_agent(&config);
-    spaces::set_on(&config, true).unwrap();
-    write(&config, "studio", json!({"page": "Client Martin", "kind": "subject", "section": "status", "facts": ["Contrat signé"]}));
+    page_in(&config, "Client Martin", Some("pro"), "Contrat signé");
     // Perso's pages as before (7 B: the separation files, it hides nothing from the person's agents)
     let found = tool(&config, "studio", nb::tools::SEARCH, json!({"words": "Marc"}));
     assert!(found.contains("Marc Durand"), "{found}");
@@ -267,9 +206,7 @@ fn a_pro_agent_reads_everything() {
 #[test]
 fn kept_searches_and_searches_made_by_space() {
     let (_dir, config) = demo();
-    pro_agent(&config);
-    spaces::set_on(&config, true).unwrap();
-    write(&config, "studio", json!({"page": "Client Martin", "kind": "subject", "section": "status", "facts": ["Facture envoyée le 3 novembre"]}));
+    page_in(&config, "Client Martin", Some("pro"), "Facture envoyée le 3 novembre");
     // a kept search counts in its space
     sm::keep(&config, "facture", None, "pro", None).unwrap();
     sm::keep(&config, "facture", None, "perso", None).unwrap();
@@ -302,10 +239,10 @@ fn kept_searches_and_searches_made_by_space() {
 #[test]
 fn the_sommaire_a_category_the_search_and_the_copy_by_space() {
     let (_dir, config) = demo();
-    pro_agent(&config);
-    spaces::set_on(&config, true).unwrap();
-    write(&config, "studio", json!({"page": "Client Martin", "kind": "subject", "section": "status", "facts": ["Contrat signé"]}));
-    write(&config, "studio", json!({"page": "Sophie Leroy", "kind": "person", "section": "work", "facts": ["Acheteuse chez Martin"]}));
+    let you = Who::you(&config);
+    page_in(&config, "Client Martin", Some("pro"), "Contrat signé");
+    nb::new_page_in(&config, Part::Main, "person", "Sophie Leroy", Some("pro"), &you).unwrap().unwrap();
+    nb::note(&config, Part::Main, "person", "Sophie Leroy", "work", &["Acheteuse chez Martin".to_string()], &[], "", "", &you).unwrap();
     let f = nb::index::finder(&config, &fr());
     let pro_ids: Vec<String> = f.items.iter().filter(|e| e.space() == "pro").map(|e| e.id.clone()).collect();
     assert!(pro_ids.len() >= 4, "{pro_ids:?}");
@@ -314,15 +251,10 @@ fn the_sommaire_a_category_the_search_and_the_copy_by_space() {
     assert_eq!(pro["total"]["count"], json!(pro_ids.len()));
     assert!(pro["categories"].as_array().unwrap().iter().all(|l| l["id"] != "health"));
     assert_eq!(pro["card"], Value::Null);
-    assert_eq!(pro["spaces"], json!([{"id": "perso", "title": "Perso", "selected": false}, {"id": "pro", "title": "Pro", "selected": true}]));
+    // no selector Perso · Pro (1.2): the view asked still counts its own notes
+    assert_eq!(pro["spaces"], json!([]));
     let people = pro["categories"].as_array().unwrap().iter().find(|l| l["id"] == "people").unwrap();
     assert_eq!(people["first"]["space"], json!("pro"));
-    // in the app's language
-    let en = sm::summary_at(&config, "pro", &["fr".to_string(), "en".to_string()], today(), now());
-    assert_eq!(en["spaces"][1]["title"], json!("Work"));
-    // asked `all` while on: none selected
-    let all = sm::summary_at(&config, "all", &fr(), today(), now());
-    assert!(all["spaces"].as_array().unwrap().iter().all(|s| s["selected"] == json!(false)), "{}", all["spaces"]);
     // a category's page
     let work = sm::category_at(&config, "work", "pro", None, &fr(), false, today()).unwrap();
     assert!(work["recent"].as_array().unwrap().iter().all(|i| i["space"] == "pro"));
@@ -350,22 +282,6 @@ fn the_sommaire_a_category_the_search_and_the_copy_by_space() {
     let removed: Vec<&str> = diff["removed"].as_array().unwrap().iter().map(|r| r.as_str().unwrap()).collect();
     assert!(removed.iter().any(|r| r.starts_with("page:")), "{removed:?}");
     assert!(diff["items"].as_array().unwrap().iter().all(|i| i["space"] == "pro"));
-    // the setting off: no selector (the app keeps its « Moi | Famille »)
-    spaces::set_on(&config, false).unwrap();
-    assert_eq!(sm::summary_at(&config, "pro", &fr(), today(), now())["spaces"], json!([]));
-}
-
-#[test]
-fn pro_shows_in_the_selector_only_with_a_pro_agent_or_a_pro_note() {
-    let (_dir, config) = demo();
-    spaces::set_on(&config, true).unwrap();
-    // on, no Pro agent, no Pro note: Perso alone (the app adds its Famille)
-    assert_eq!(sm::summary_at(&config, "perso", &fr(), today(), now())["spaces"], json!([{"id": "perso", "title": "Perso", "selected": true}]));
-    pro_agent(&config);
-    assert_eq!(sm::summary_at(&config, "perso", &fr(), today(), now())["spaces"].as_array().unwrap().len(), 2);
-    crate::agent_groups::set_group(&config, "studio", "").unwrap();
-    spaces::categorize(&config, &Target::Page { path: "Sujets/Rénovation cuisine.md".into() }, &[], Some("pro"), "fr", &Who::you(&config)).unwrap().unwrap();
-    assert_eq!(sm::summary_at(&config, "perso", &fr(), today(), now())["spaces"].as_array().unwrap().len(), 2);
 }
 
 #[test]
@@ -373,7 +289,6 @@ fn sante_is_in_no_space() {
     let (_dir, config) = demo();
     santé(&config);
     pro_agent(&config);
-    spaces::set_on(&config, true).unwrap();
     // never in the copy, whatever its header says; never counted in Perso or Pro
     let (copy, _) = nb::index::answer(&config, &fr(), None, None, "");
     assert!(!copy.to_string().contains("Prednisolone"));
@@ -395,11 +310,7 @@ fn sante_is_in_no_space() {
     // Santé's search too
     let h = nb::index::health_finder(&config, &fr());
     assert!(h.items.iter().all(|e| e.space() == "perso"));
-    // a Pro agent never gives `space` to a page of the private part (the health agent's write there: none)
     std::fs::write(nb::part_root(&config, Part::Health).join("Domaines/Santé.md"), "---\ntype: area\n---\n# Santé\n").unwrap();
-    let mut page = nb::Page::new("subject", "Kiné");
-    assert!(!spaces::on_write(&config, Part::Health, "Sujets/Kiné.md", &mut page, &Who::agent(&config, "studio"), true));
-    assert!(!page.front.contains_key("space"));
     // « Ranger dans… » never reaches it (its pages are not in the shared part)
     let r = spaces::categorize(&config, &Target::Page { path: "Domaines/Santé.md".into() }, &[], Some("pro"), "fr", &Who::you(&config)).unwrap();
     assert_eq!(r.unwrap_err().code(), "not_found");
@@ -509,10 +420,10 @@ fn a_spaces_copy_has_its_own_epoch() {
 }
 
 #[test]
-fn six_kept_searches_a_view_even_after_the_setting_changed() {
-    // R2: on, six in Perso and six in Pro; off again, the sommaire's top shows six (the newest), none dropped
+fn six_kept_searches_a_view() {
+    // R2: six kept in Perso and six in Pro (with 1.1's setting on); the sommaire's top (everything together) shows six
+    // (the newest), none dropped
     let (_dir, config) = demo();
-    spaces::set_on(&config, true).unwrap();
     for n in 1..=6 {
         sm::keep(&config, &format!("perso {n}"), None, "perso", None).unwrap();
     }
@@ -523,7 +434,6 @@ fn six_kept_searches_a_view_even_after_the_setting_changed() {
         sm::kept_at(&config, space, &fr(), today())["kept"].as_array().unwrap().iter().map(|k| k["q"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(words("perso").len(), 6);
-    spaces::set_on(&config, false).unwrap();
     let newest: Vec<String> = (1..=6).map(|n| format!("pro {n}")).collect();
     assert_eq!(words("all"), newest);
     let s = sm::summary_at(&config, "all", &fr(), today(), now());
@@ -533,7 +443,6 @@ fn six_kept_searches_a_view_even_after_the_setting_changed() {
     // the phone's copy of a view: the same six
     let (copy, _) = nb::index::answer_in(&config, &fr(), None, None, "", "pro");
     assert_eq!(copy["kept"].as_array().unwrap().len(), 6);
-    spaces::set_on(&config, true).unwrap();
     assert_eq!((words("perso").len(), words("pro").len()), (6, 6));
 }
 

@@ -133,11 +133,17 @@ pub const GUEST_TURN_WIRING: (&str, &str) = ("gateway/platforms/api_server_runs.
 /// patch's file and its wiring in the run API: a person who declined the fixes, runs another Hermes version, or ran
 /// a plain `hermes update` has not. A Hermes whose code folder the bridge cannot find (in a container, set up by
 /// hand) counts as open: a relative getting the owner's tools is worse than a share refused (owner's decision 11/11).
+/// An agent set up by hand (`host_home`) runs its administrator's gateway, another Hermes than the hub's or the
+/// offer's build: only its own `hermes_root` says, as offers.rs `closes_tools` (relecture perso 30/11).
 pub fn guest_turns_closed(config: &Config, agent: Option<&AgentConfig>) -> bool {
+    let own = agent.and_then(|a| a.hermes_root.clone()).filter(|r| !r.is_empty());
+    if agent.is_some_and(|a| a.host_home.as_deref().is_some_and(|h| !h.is_empty())) && own.is_none() {
+        tracing::warn!("shared agent: set up by hand, its own Hermes' code folder unknown: relatives' turns refused");
+        return false;
+    }
     if config.cloud {
         return true;
     }
-    let own = agent.and_then(|a| a.hermes_root.clone()).filter(|r| !r.is_empty());
     let root = own
         .or_else(|| Some(config.hermes.root.clone()).filter(|r| !r.is_empty()))
         .or_else(|| Some(config.hermes.home.clone()).filter(|h| !h.is_empty()).map(|h| py::join(&h, "hermes-agent")));

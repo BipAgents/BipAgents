@@ -1460,11 +1460,9 @@ async fn bridge_card(
         .await
         .map_err(anyhow::Error::from)??;
         return Ok(Some(match answered {
-            Some(Some(session)) => {
-                let choice = if body.choice.trim().eq_ignore_ascii_case("always") { "always" } else { "once" };
-                Ok(web::ok(json!({"ok": true, "choice": choice,
-                    "exit": {"session": session.json(), "tunnel": "/v1/exit/tunnel"}})))
-            }
+            // (1.2: an older app's « Toujours » is a plain « Oui », phone_exit/agent.rs `answer`)
+            Some(Some(session)) => Ok(web::ok(json!({"ok": true, "choice": "once",
+                "exit": {"session": session.json(), "tunnel": "/v1/exit/tunnel"}}))),
             Some(None) => Ok(web::ok(json!({"ok": true, "choice": "deny"}))),
             None => Err(HttpError::new(404, "no such request (answered already?)")),
         }?));
