@@ -344,6 +344,9 @@ pub struct SandboxConfig {
     /// The box of the agents' commands (command_box.rs): MB of memory per sandbox, as much swap (None: under the
     /// place's own ceiling on an offer place, none on a self-install; 0: none).
     pub memory_mb: Option<u64>,
+    /// The slice whose `memory.high` sizes that box (None: this account's, systemd's user-<uid>.slice). For tests
+    /// only: a bridge run by a test is never a place, whatever the slice of the account running it.
+    pub slice_dir: Option<String>,
     /// Where the blocklist comes from (domains, one per line, `#` comments; fetched weekly).
     pub blocklist_urls: Vec<String>,
 }
@@ -368,6 +371,7 @@ impl Default for SandboxConfig {
             cpus: None,
             blocklist: None,
             memory_mb: None,
+            slice_dir: None,
             blocklist_urls: crate::send_guard::BLOCKLIST_URLS.iter().map(|s| s.to_string()).collect(),
         }
     }
@@ -1805,6 +1809,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         },
         blocklist: get(sandbox_t, "blocklist").map(py::truthy),
         memory_mb: opt_u(sandbox_t, "memory_mb")?,
+        slice_dir: get(sandbox_t, "slice_dir").map(|v| py::py_str(v).trim().to_string()).filter(|s| !s.is_empty()),
         blocklist_urls: match get(sandbox_t, "blocklist_urls") {
             Some(Value::Array(items)) => items.iter().map(|u| py::py_str(u).trim().to_string()).collect(),
             _ => defaults.blocklist_urls,

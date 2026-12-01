@@ -23,7 +23,7 @@ def setup(bridges, fakes, agent="wellness"):
     """A sandboxed agent (`[sandbox] isolate = "on"`) with the hand-made mounts the owner's agents have on aibox."""
     bridge = bridges.new()
     bridge.config["agents"].pop("Wellness", None)
-    bridge.config["sandbox"] = {"isolate": "on"}
+    bridge.config["sandbox"]["isolate"] = "on"
     hub = managed_install(bridge, fakes, agents=(agent,), isolated=True)
     folder = profile(hub, agent)
     (folder / "uploads").mkdir()
@@ -185,7 +185,7 @@ def test_an_agent_in_its_space_keeps_its_folder_of_notes_in_a_volume(bridges, fa
     a working folder, moved into a volume at the same path; the host folder stays as a backup."""
     bridge = bridges.new()
     bridge.config["agents"].pop("Wellness", None)
-    bridge.config["sandbox"] = {"isolate": "on"}
+    bridge.config["sandbox"]["isolate"] = "on"
     managed_install(bridge, fakes, agents=("vie",), isolated=True)
     space = bridge.root / "spaces" / "vie"
     bridge.config["agents"]["vie"]["space"] = str(space)

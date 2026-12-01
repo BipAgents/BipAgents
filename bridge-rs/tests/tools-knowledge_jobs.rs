@@ -816,7 +816,10 @@ async fn short_of_memory_a_browsing_task_shares_its_agents_browser_and_waits_onl
     assert_eq!((third["memory_free_mb"].as_u64(), third["memory_floor_mb"].as_u64()), (Some(300), Some(512)));
     assert_eq!(board.resume_after_memory().await, 0, "still under the floor: it keeps waiting");
     assert!(!own(&id));
+    // stopped before they are forgotten: a run still going (its rounds, slower on a loaded server) saved its task back
+    // after its file was removed, so the agent's browser read as taken below (red once under load, 1/12)
     for job in [&first, &second, &third] {
+        let _ = board.pause_for_move(&id_of(job)).await;
         forget(&config, &agent, &id_of(job)).await;
     }
     // over the floor, the bridge's own minute starts a waiting one; with room, a browser of its own as before
@@ -825,6 +828,7 @@ async fn short_of_memory_a_browsing_task_shares_its_agents_browser_and_waits_onl
     *free.lock().unwrap() = Some(600);
     assert_eq!(board.resume_after_memory().await, 1);
     assert_eq!(jobs::load(&config, &waiting).unwrap()["browser"], "agent");
+    let _ = board.pause_for_move(&waiting).await;
     forget(&config, &agent, &waiting).await;
     *free.lock().unwrap() = Some(4096);
     let roomy = create(&board, &agent, "Comparer", "Compare trois offres.").await.unwrap();

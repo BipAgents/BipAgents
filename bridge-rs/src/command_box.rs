@@ -80,7 +80,12 @@ fn number(path: &Path) -> Option<u64> {
 
 /// The box this install gives its agents' commands now, if any.
 pub fn wanted(config: &Config) -> Option<CommandBox> {
-    wanted_in(config, &crate::heavy_work::slice_dir())
+    match &config.sandbox.slice_dir {
+        // a test's bridge: its own slice, never the slice of the account that runs the tests (review 1/12: the build
+        // server's limit gave `--memory=50718m` to a test place)
+        Some(dir) => wanted_in(config, Path::new(dir)),
+        None => wanted_in(config, &crate::heavy_work::slice_dir()),
+    }
 }
 
 pub fn wanted_in(config: &Config, slice: &Path) -> Option<CommandBox> {

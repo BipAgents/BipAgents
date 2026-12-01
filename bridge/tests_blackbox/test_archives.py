@@ -293,7 +293,7 @@ def test_a_mailbox_is_indexed_read_only_and_incrementally(bridges, fakes):
 def test_adopt_drops_a_mount_an_archive_reads_and_hints_for_big_ones(bridges, fakes):
     bridge = bridges.new()
     bridge.config["agents"].pop("Wellness", None)
-    bridge.config["sandbox"] = {"isolate": "on"}
+    bridge.config["sandbox"]["isolate"] = "on"
     hub = managed_install(bridge, fakes, agents=("vie",), isolated=True)
     folder = profile(hub, "vie")
     public = bridge.home / "Public"
