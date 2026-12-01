@@ -66,7 +66,7 @@ ufw allow "$port/tcp" >/dev/null
 # Its services run when nobody is logged in.
 loginctl enable-linger "$user"
 systemctl start "user@$(id -u "$user").service"
-# Its share of the server (its slice: MemoryHigh, a last-resort MemoryMax, CPUWeight, TasksMax) before its heavy steps;
+# Its share of the server (its slice: MemoryHigh, its hard MemoryMax and MemorySwapMax, CPUWeight, TasksMax) first;
 # the seat agent keeps it set every two minutes after.
 [ -f "$here/seat-agent.py" ] && python3 "$here/seat-agent.py" --ceiling >/dev/null 2>&1
 # Hermes and the agents' images of the version it installs, ready-made and shared by the server's places (usually

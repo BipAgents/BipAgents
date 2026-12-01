@@ -321,9 +321,11 @@ les autres (`installer/cloud/seat-agent.py`, 2026-10-30) :
   guichet prévient Kerfy une fois ; une place pas encore sur son propre disque est mesurée avec `du` contre les mêmes
   5 Go et, au-delà de 95 %, son pont met en pause l'espace de travail de ses agents (rien n'est effacé) jusqu'à
   repasser sous 90 %.
-- **Mémoire et processeur : des parts souples.** Le `user-<uid>.slice` de chaque place : `MemoryHigh` = 80 % de la
-  mémoire ÷ les places (au moins 768 Mo ; au-delà la place ralentit, rien n'est tué), `MemoryMax` seulement en
-  sécurité à 1,5 × cela, `CPUWeight` égal, `TasksMax` 8192.
+- **Mémoire et processeur : une part souple, un plafond dur.** Le `user-<uid>.slice` de chaque place : `MemoryHigh`
+  = 80 % de la mémoire ÷ les places (au moins 768 Mo ; au-delà la place ralentit), `MemoryMax` 128 Mo plus haut et
+  `MemorySwapMax` le reste de sa part : ensemble, les places ne dépassent jamais mémoire + échange − 1 Go (le zram
+  compté pour moitié) ; au-delà, seul le plus gros programme de la place est arrêté (01/12 : une place avait rempli
+  tout l'échange d'un VPS-1). `CPUWeight` égal, `TasksMax` 8192.
 - **Les agents le savent** (places de l'offre seulement) : leur espace est petit, les gros outils n'y rentrent pas,
   proposer GitHub Actions ou un service en ligne ; jamais de chiffres.
 

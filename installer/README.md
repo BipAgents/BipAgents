@@ -302,9 +302,11 @@ Several people share one server; one place filling its disk or its memory must n
   (clean up, or room can be asked for); 95 % → the guichet alerts Kerfy once; a place not yet on its own disk is
   measured with `du` against the same 5 GB and, past 95 %, its agents' workspaces are paused by its bridge (nothing
   deleted) until it is back under 90 %.
-- **Memory and CPU: soft shares.** Each place's `user-<uid>.slice` (its bridge, Hermes, containers, terminals):
-  `MemoryHigh` = 80 % of the memory ÷ the places (at least 768 MB; above it the place slows down, nothing is killed),
-  `MemoryMax` only as a safety at 1.5× that, `CPUWeight` equal, `TasksMax` 8192.
+- **Memory and CPU: a soft share, a hard ceiling.** Each place's `user-<uid>.slice` (its bridge, Hermes, containers,
+  terminals): `MemoryHigh` = 80 % of the memory ÷ the places (at least 768 MB; above it the place slows down),
+  `MemoryMax` 128 MB higher and `MemorySwapMax` the rest of its part: together the places never pass memory + swap
+  − 1 GB (zram counted for half); past it only the place's biggest program is stopped (01/12: one place had filled
+  a VPS-1's whole swap). `CPUWeight` equal, `TasksMax` 8192.
 - **The agents know** (offer places only): « Your space is small: large toolchains don't fit here », with GitHub
   Actions or an online service suggested instead; never figures.
 

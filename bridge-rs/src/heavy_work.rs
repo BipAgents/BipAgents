@@ -489,7 +489,7 @@ fn gate(config: &Config, agent: &str, room: &Room, now: f64) -> Option<&'static 
 /// MemAvailable, twice `browser_free_mb` for a place's first: finitions 1.1). That check is made by each place for
 /// itself: two places starting their first browser in the same minute fit, more at once may push the server into its
 /// zram, then its swap (review subtasks-five A1). In the place, at worst its own slice slows itself above its
-/// MemoryHigh (its MemoryMax is 1 GB higher), its neighbours untouched.
+/// MemoryHigh (then its own hard part of memory and swap: seat-agent.py `limits`), its neighbours untouched.
 fn browser_fits(config: &Config, agent: &str, memory: &Memory) -> bool {
     let need = config.jobs.browser_free_mb * 1024 * 1024;
     if need == 0 || !crate::browsers::gives_task_browsers(config, agent) {
