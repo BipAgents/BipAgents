@@ -93,13 +93,13 @@ pub fn state(config: &Config, agent: &str, raw: &str) -> &'static str {
     "NONE"
 }
 
-/// The person answered card `id`: `once`, `always` (the site set to « Toujours ») or `deny`. Some(Some(session)):
-/// the session the phone now carries (a live one covering the site is reused); Some(None): refused; None: no such
-/// card (answered already, or gone).
+/// The person answered card `id`: `once` or `deny` (1.2, Alex 30/11: no « Toujours » on the card any more; an older
+/// app's `always` is a plain « Oui », no site kept for good; a site set to « Toujours » in Réglages, or before, stays).
+/// Some(Some(session)): the session the phone now carries (a live one covering the site is reused); Some(None):
+/// refused; None: no such card (answered already, or gone).
 pub fn answer(config: &Config, agent: &str, id: &str, choice: &str, via: &str) -> anyhow::Result<Option<Option<Session>>> {
     let choice = match choice.trim().to_lowercase().as_str() {
-        "always" => "always",
-        "once" | "session" => "once",
+        "once" | "session" | "always" => "once",
         _ => "deny", // `deny`, or a word this card does not offer: refused (11/11 review B-1)
     };
     let answered = store::change(config, |s| {
@@ -107,12 +107,6 @@ pub fn answer(config: &Config, agent: &str, id: &str, choice: &str, via: &str) -
         let card = s.cards.remove(i);
         if choice == "deny" {
             return Some((card, None));
-        }
-        if choice == "always" {
-            s.sites.insert(
-                card.site.clone(),
-                store::Site { mode: "always".into(), minimal: s.sites.get(&card.site).and_then(|x| x.minimal), at: py::time_time() },
-            );
         }
         if let Some(live) = s.session_for(agent, &card.site) {
             return Some((card, Some(live.clone())));
@@ -430,5 +424,34 @@ mod tests {
         assert!(challenge_text("DataDome", "leboncoin.fr", "CARD").contains("just got a card"));
         assert!(challenge_text("DataDome", "leboncoin.fr", "NO never").contains("never to use their phone"));
         assert!(challenge_text("DataDome", "leboncoin.fr", "LIVE").contains("Prendre la main"));
+    }
+
+    /// 1.2 (Alex 30/11, « Questions Carnet ouvertes par Google » 2): the card « Passer par mon téléphone » offers « Oui »
+    /// and « Non » only, as every card; an older app's « Toujours » is a plain « Oui », no site kept for good. A site set
+    /// to « Toujours » before (or in Réglages) still restarts without a question.
+    #[test]
+    fn the_card_offers_oui_and_non_only_and_an_older_always_keeps_no_site() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.phone_exit.enabled = true;
+        let card = |id: &str, site: &str| store::Card {
+            id: id.into(),
+            agent: "vie".into(),
+            site: site.into(),
+            host: site.into(),
+            reason: String::new(),
+            kind: "ask".into(),
+            at: py::time_time(),
+        };
+        store::change(&config, |s| s.cards.extend([card("c1", "ameli.fr"), card("c2", "doctolib.fr")])).unwrap();
+        let pending = store::pending_items(&config, None);
+        assert_eq!(pending.len(), 2);
+        for item in &pending {
+            assert_eq!(item["choices"], serde_json::json!(["once", "deny"]), "« Toujours autoriser » offered: {item:?}");
+        }
+        let answered = answer(&config, "vie", "c1", "always", "notification").unwrap();
+        assert!(matches!(answered, Some(Some(_))), "an older app's « Toujours »: a plain « Oui »");
+        assert!(store::load(&config).sites.is_empty(), "a site kept for good: {:?}", store::load(&config).sites);
     }
 }

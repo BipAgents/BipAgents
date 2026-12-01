@@ -19,7 +19,8 @@ agent's Chrome ─CONNECT─▶ bipagents-egress ─(unix socket « EXIT host 44
 
 1. **Direct by default.** A site goes through the phone only after a refusal: the agent's browser lands on a
    challenge/403/block page (the bridge detects it and asks), or the agent calls `ask_phone_exit`. The person then
-   gets a card « Passer par mon téléphone pour <site> ? » with **once** / **always for this site** / **no**.
+   gets a card « Passer par mon téléphone pour <site> ? » with **once** / **no** (1.2, Alex 30/11: no « Toujours »
+   on the card, as every card; « Toujours » for a site is set in Settings).
 2. **Per site, in Settings.** A site the person set to « Toujours » goes through the phone whenever an agent of theirs
    opens it; « Jamais » never asks again. Anything else asks (a card) after a refusal.
 3. **Never a silent fallback.** A site routed to the phone never leaves from the datacenter instead. No phone: the
@@ -98,7 +99,7 @@ All JSON. `site` values are registrable domains; the bridge normalizes what it i
 | `DELETE /v1/exit/session` | — | `{"stopped": bool}`: the kill switch, every session ends `user_stop` and the tunnel gets `BYE` |
 | `GET /v1/exit/session` | — | the tunnel's state (phase 0 shape, plus `sessions`) |
 | `GET /v1/exit/journal?limit=50` | — | `{"sessions": [Session]}`: ended ones, newest first (at most 200 kept) |
-| `POST /v1/approve` | `{"agent", "run_id": "bip-exit-<id>", "choice": "once"\|"always"\|"deny", "request_id": "<id>"}` | `{"ok": true, "choice", "exit": {"session": Session, "tunnel": "/v1/exit/tunnel"}}`; `exit` absent on `deny` |
+| `POST /v1/approve` | `{"agent", "run_id": "bip-exit-<id>", "choice": "once"\|"deny", "request_id": "<id>"}` (an older app's `always`: a plain `once`, no site kept) | `{"ok": true, "choice", "exit": {"session": Session, "tunnel": "/v1/exit/tunnel"}}`; `exit` absent on `deny` |
 | `GET /v1/exit/tunnel` | WebSocket (§5) | — |
 
 `Overview`:
@@ -129,14 +130,14 @@ All JSON. `site` values are registrable domains; the bridge normalizes what it i
 
 ```json
 {"run_id": "bip-exit-<id>", "request_id": "<id>", "agent": "vie",
- "choices": ["once", "always", "deny"],          // ["once", "deny"] when the site is already « Toujours »
+ "choices": ["once", "deny"],
  "description": "Ameli refuse les serveurs. Vie peut passer par ta connexion pour ameli.fr.",
  "bip_exit": {"site": "ameli.fr", "host": "www.ameli.fr", "reason": "Cloudflare challenge",
               "kind": "ask",                       // "ask": after a refusal; "restart": a « Toujours » site, no phone
               "wifi_only": false}}
 ```
 
-Buttons: `once` « Passer par mon téléphone », `always` « Toujours pour ce site », `deny` « Non ». On `once`/`always`
+Buttons: `once` « Passer par mon téléphone », `deny` « Non ». On `once`
 the app that answered becomes the exit: it shows the consent sheet the first time (§8), then starts its relay with
 the session it got back. An app that cannot relay answers anyway; the session waits `accepted` (streams `paused`)
 until a phone carries it or `idle` ends it.

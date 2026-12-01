@@ -459,14 +459,14 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<crate::Dict> {
         .filter(|c| agent.is_none_or(|a| a == c.agent) && now - c.at < CARD_TTL)
         .filter_map(|c| {
             let lang = lang_of(config, &c.agent);
-            let choices = if store.mode(&c.site) == "always" { json!(["once", "deny"]) } else { json!(["once", "always", "deny"]) };
             json!({
                 "agent": c.agent,
                 "run_id": format!("{RUN_PREFIX}{}", c.id),
                 "request_id": c.id,
                 "command": c.site,
                 "description": card_sentence(lang, &shown_name(config, &c.agent), c),
-                "choices": choices,
+                // « Oui » / « Non » only, as every card (1.2, Alex 30/11)
+                "choices": ["once", "deny"],
                 "created_at": c.at,
                 "session_id": null,
                 "bip_exit": {"site": c.site, "host": c.host, "reason": c.reason, "kind": c.kind,

@@ -1,6 +1,6 @@
 """The phone exit (bridge-rs/src/phone_exit/, docs/phone-exit.md protocol v1, behind `[phone_exit] enabled`): the card
 « Passer par mon téléphone pour <site> ? » (the agent's `ask_phone_exit`, or the browser tool's `ASK` on a challenge
-page), its answers (once, always, no), the session the phone then carries (HELLO / WELCOME), streams carried byte for
+page), its answers (once, no; 1.2: an older app's « always » is a plain once), the session the phone then carries (HELLO / WELCOME), streams carried byte for
 byte within their windows, every refusal before the phone is asked (no session, an address, a local name, another
 port, no phone: never the datacenter instead), the refusal's reason kept for the browser tool (`WHY`), the phone's own
 refusal and pause (Wi-Fi only), the ClientHello's server name, Chrome's preconnects, the limits per session across
@@ -121,8 +121,9 @@ def test_the_tunnel_needs_its_key_and_a_session(bridges):
 
 
 def test_the_card_flow(bridges):
-    """The agent asks; the card; « once » makes the session the phone carries; « always » sets the site; « Non »
-    makes nothing; the tool says what happened and never lets the agent retry blindly."""
+    """The agent asks; the card (« Oui » / « Non » only, 1.2); « once » makes the session the phone carries; an older
+    app's « always » is a plain « Oui », no site kept for good; « Non » makes nothing; the tool says what happened and
+    never lets the agent retry blindly."""
     bridge = exit_bridge(bridges)
     names = [t["name"] for t in rpc(bridge, "tools/list").json()["result"]["tools"]]
     assert "ask_phone_exit" in names
@@ -131,7 +132,7 @@ def test_the_card_flow(bridges):
     again = call(bridge, "ask_phone_exit", {"site": f"www.{SITE}"})
     assert "already has a card" in text_of(again)
     [card] = cards(bridge)
-    assert card["agent"] == "wellness" and card["choices"] == ["once", "always", "deny"]
+    assert card["agent"] == "wellness" and card["choices"] == ["once", "deny"]
     assert card["bip_exit"] == {"site": SITE, "host": f"www.{SITE}", "reason": "Cloudflare", "kind": "ask",
                                 "wifi_only": False}
     assert SITE in card["description"]
@@ -159,19 +160,18 @@ def test_the_card_flow(bridges):
         return await carry(bridge, 200_000)
 
     assert asyncio.run(with_phone(bridge, steps, [session["id"]]))
-    # « Toujours pour ce site » on another card; « Non » on a third
+    # an older app's « Toujours » on another card (1.2, Alex 30/11: a plain « Oui »); « Non » on a third
     call(bridge, "ask_phone_exit", {"site": "other.example"})
     call(bridge, "ask_phone_exit", {"site": "third.example"})
     other, third = sorted(cards(bridge), key=lambda c: c["command"])
     ok = bridge.post("/v1/approve", headers=AUTH, json={"agent": "wellness", "run_id": other["run_id"],
                                                          "choice": "always"}).json()
-    assert ok["choice"] == "always" and ok["exit"]["session"]["sites"] == ["other.example"]
+    assert ok["choice"] == "once" and ok["exit"]["session"]["sites"] == ["other.example"]
     no = bridge.post("/v1/approve", headers=AUTH, json={"agent": "wellness", "run_id": third["run_id"],
                                                          "choice": "deny"}).json()
     assert no == {"ok": True, "choice": "deny"}
     overview = bridge.get("/v1/exit", headers=AUTH).json()
-    assert overview["sites"] == [{"site": "other.example", "mode": "always", "minimal": True,
-                                  "at": overview["sites"][0]["at"]}]
+    assert overview["sites"] == [], "a site kept for good from a card"
     assert {s["sites"][0] for s in overview["sessions"]} == {SITE, "other.example"}
     # « Jamais »: no card, the agent told to hand over
     bridge.put("/v1/exit/sites/never.example", headers=AUTH, json={"mode": "never"})
