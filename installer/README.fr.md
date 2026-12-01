@@ -323,8 +323,10 @@ les autres (`installer/cloud/seat-agent.py`, 2026-10-30) :
   repasser sous 90 %.
 - **Mémoire et processeur : une part souple, un plafond dur.** Le `user-<uid>.slice` de chaque place : `MemoryHigh`
   = 80 % de la mémoire ÷ les places (au moins 768 Mo ; au-delà la place ralentit), `MemoryMax` 128 Mo plus haut et
-  `MemorySwapMax` le reste de sa part : ensemble, les places ne dépassent jamais mémoire + échange − 1 Go (le zram
-  compté pour moitié) ; au-delà, seul le plus gros programme de la place est arrêté (01/12 : une place avait rempli
+  `MemorySwapMax` le reste de sa part. La part : (mémoire + échange − 1 Go, le zram compté pour moitié) ÷ les places,
+  jamais moins de 2 Go (l'usage normal d'une personne : à 6-7 places sur 8 Go, les parts dépassent alors le serveur)
+  ni plus de la moitié du serveur. Une place bloquée à son plafond (échange plein, programmes en attente de mémoire)
+  perd le programme qui tient le plus de mémoire, jamais le pont, Hermes ni Pocket (01/12 : une place avait rempli
   tout l'échange d'un VPS-1). `CPUWeight` égal, `TasksMax` 8192.
 - **Les agents le savent** (places de l'offre seulement) : leur espace est petit, les gros outils n'y rentrent pas,
   proposer GitHub Actions ou un service en ligne ; jamais de chiffres.
