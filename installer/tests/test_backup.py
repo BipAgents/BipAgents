@@ -3,6 +3,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import time
 
 import pytest
 
@@ -89,6 +90,34 @@ def test_the_guichet_s_address_carries_the_token_and_the_units_run_at_low_priori
     for made in (unit, look, text):
         assert "pw" not in made and "tok" not in made                                 # no secret in the units
     assert "OnCalendar=*:0/5" in text and "FixedRandomDelay=true" in text   # test_backup_activity.py: the rest
+
+
+def locked_by_its_program(path):
+    """A database its program keeps locked, as a running Chrome keeps its profile's (exclusive locking mode)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+    holder.execute("CREATE TABLE t (v TEXT)")
+    holder.execute("INSERT INTO t VALUES ('session=1')")   # its first write takes the lock until it closes
+    return holder
+
+
+def test_a_database_its_program_keeps_locked_goes_as_it_is_without_waiting(tmp_path, monkeypatch):
+    """01/12, place 6 of server 2: Python's backup() retries a locked database forever (never an sqlite3.Error), so
+    a look copying a running Chrome's database held the server's backup lock for hours, and every other place of the
+    server backed up only once 2 hours late. Given up once still busy after SQLITE_BUSY_WAIT: the file goes as it is."""
+    from bipinstall import moving
+    monkeypatch.setattr(moving, "SQLITE_BUSY_WAIT", 0.3)
+    db = tmp_path / "browsers" / "vie" / "profile" / "Default" / "Cookies"
+    holder = locked_by_its_program(db)
+    stage, seen = tmp_path / "stage", {}
+    started = time.monotonic()
+    assert backup.sqlite_copy(db, stage, seen) is None
+    assert time.monotonic() - started < 5
+    assert seen == {} and not list(stage.rglob("*.part"))
+    holder.close()   # the browser closed: its database is copied
+    copied = backup.sqlite_copy(db, stage, seen)
+    assert copied and sqlite3.connect(copied).execute("SELECT v FROM t").fetchone() == ("session=1",)
 
 
 def test_the_setup_s_backup_must_be_https_with_a_token(tmp_path):

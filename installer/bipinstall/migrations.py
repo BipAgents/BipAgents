@@ -369,7 +369,20 @@ def offer_cards_on(runner: hermes.Runner, home: Path) -> str:
             "kept on their phone (bridge restarted)")
 
 
+def backup_start_timeout(runner: hermes.Runner, home: Path) -> str:
+    """The backup units get TimeoutStartSec=3h (2026-12-01, backup.py `units`): a backup stuck anywhere never keeps
+    the server's backup lock. Written again with the daemon reloaded, which also stops a look already stuck for longer
+    than that (place 6 of server 2, since 30/11 22:27: checked with systemd 257). A place without backups: nothing."""
+    if not (home / ".config" / "systemd" / "user" / "bipagents-backup.service").is_file():
+        return "no backups here"
+    from . import backup
+    from .__main__ import INSTALLER_PYTHON
+    backup.install_timer(runner, REPO, INSTALLER_PYTHON, home)
+    return "backups: stopped after 3 hours if anything ever holds them up"
+
+
 OFFER_CARDS_ON = "2026-11-18-offer-cards-on"
+BACKUP_START_TIMEOUT = "2026-12-01-backup-start-timeout"
 
 # In order; an id never changes once released. The ones from 2026-10-15 to 2026-11-02 left on 2026-11-04 (every
 # install had them from that day's release): their code is in git history.
@@ -380,10 +393,13 @@ MIGRATIONS: List[Tuple[str, Callable[[hermes.Runner, Path], str]]] = [
     ("2026-11-13-hub-key", hub_key),
     (OFFER_CARDS_ON, offer_cards_on),
     ("2026-11-24-hub-runs-16", hub_runs),
+    (BACKUP_START_TIMEOUT, backup_start_timeout),
 ]
 
-# BipAgents' own settings (bridge.toml), never the person's Hermes: applied on an install over their own Hermes too.
-BRIDGE_ONLY = {"2026-11-04-push-relay-service", "2026-11-12-push-service-everywhere", "2026-11-18-offer-cards-on"}
+# BipAgents' own settings (bridge.toml, its backup units), never the person's Hermes: applied on an install over their
+# own Hermes too.
+BRIDGE_ONLY = {"2026-11-04-push-relay-service", "2026-11-12-push-service-everywhere", "2026-11-18-offer-cards-on",
+               BACKUP_START_TIMEOUT}
 
 
 def done() -> List[str]:

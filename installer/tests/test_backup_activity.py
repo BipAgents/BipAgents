@@ -447,6 +447,9 @@ def test_the_units_look_every_5_minutes_at_their_own_minute_and_the_button_still
                         made["bipagents-backup.timer"])
     for unit in (now, look):
         assert "Nice=19" in unit and "IOSchedulingClass=idle" in unit and "Type=oneshot" in unit
+        # a backup stuck anywhere never keeps the server's backup lock: systemd stops it (01/12; restic's own two
+        # steps take an hour each at most)
+        assert "TimeoutStartSec=3h\n" in unit
     assert "-m bipinstall backup --quiet\n" in now   # the bridge's POST /v1/backup/now starts this one
     assert "-m bipinstall.backup --quiet --if-needed\n" in look
     assert "OnCalendar=*:0/5\n" in timer and "RandomizedDelaySec=4min\n" in timer
@@ -454,6 +457,127 @@ def test_the_units_look_every_5_minutes_at_their_own_minute_and_the_button_still
     assert "hourly" not in timer and "Persistent" not in timer
     assert "--keep-within" in backup.KEEP and backup.KEEP[backup.KEEP.index("--keep-within") + 1] == "2h"
     assert backup.KEEP[2:] == ["--keep-within-hourly", "48h", "--keep-within-daily", "21d"]
+
+
+def test_a_running_browser_s_databases_are_tried_once_then_go_as_they_are(tmp_path, monkeypatch):
+    """Review 01/12: a running Chromium keeps 18 of its 21 profile databases locked; at 2 s each the server's backup
+    lock would be held over half a minute at every backup. Once one is found locked its browser's others aren't tried
+    (their copies of before still go when unchanged); another agent's browser and the rest are copied as usual."""
+    from bipinstall import moving
+    monkeypatch.setattr(moving, "SQLITE_BUSY_WAIT", 0.5)
+    home, _ = a_place(tmp_path)
+    vie = home / "data" / "browsers" / "vie" / "profile"
+    holders = []
+    for name in ("Default/Cookies", "Default/History", "Default/Web Data"):
+        path = vie / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        holder = sqlite3.connect(path, isolation_level=None)
+        holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+        holder.execute("CREATE TABLE t (v TEXT)")
+        holder.execute("INSERT INTO t VALUES ('x')")
+        holders.append(holder)
+    closed = home / "data" / "browsers" / "coach" / "profile" / "Default" / "Cookies"   # a browser not running
+    closed.parent.mkdir(parents=True)
+    with sqlite3.connect(closed) as db:
+        db.execute("CREATE TABLE t (v TEXT)")
+    inv = moving.read_inventory(home / ".config" / "bipagents" / "bridge.toml", home)
+    stage = home / backup.STAGE
+    tried = []
+    real = moving.sqlite_backup
+    monkeypatch.setattr(moving, "sqlite_backup", lambda path, target: tried.append(path) or real(path, target))
+    started = time.monotonic()
+    listed = [str(p) for p in backup.files(inv, stage, {})]
+    took = time.monotonic() - started
+    try:
+        assert sum(1 for p in tried if vie in p.parents) == 1, tried   # one tried, the browser's others not
+        assert took < 2, took
+        for name in ("Default/Cookies", "Default/History", "Default/Web Data"):
+            assert str(vie / name) in listed                                # the live files, as they are
+        copies = stage / "sqlite"
+        assert str(copies / str(closed).lstrip("/")) in listed              # the closed browser's: its copy
+        assert str(copies / str(home / ".hermes" / "state.db").lstrip("/")) in listed
+        assert not list(stage.rglob("*.part"))
+    finally:
+        for holder in holders:
+            holder.close()
+
+
+DONE_BEFORE_THE_TIMEOUT = ["2026-11-04-push-relay-service", "2026-11-10-clarify-hour",
+                           "2026-11-12-push-service-everywhere", "2026-11-13-hub-key", "2026-11-18-offer-cards-on",
+                           "2026-11-24-hub-runs-16"]
+
+
+def test_the_wave_s_update_gives_a_place_s_backup_units_the_start_timeout(tmp_path, monkeypatch):
+    """Review 01/12 (blocking): only the install wrote the backup units, `bipagents update` (what the guichet's wave
+    runs as each place's account) never did, so no place of today would get TimeoutStartSec, and the look stuck since
+    30/11 22:27 on place 6 of server 2 would not be stopped. The migration writes them again and reloads the daemon
+    (systemd 257 then stops at once a look started longer ago than the timeout, checked by the review)."""
+    from bipinstall import hermes, migrations, rustbridge, shared_hermes, upgrade
+    home = tmp_path / "bip"
+    units = home / ".config" / "systemd" / "user"
+    units.mkdir(parents=True)
+    for name, text in backup.units(upgrade.REPO, Path("/x/python")):
+        (units / name).write_text(text.replace("TimeoutStartSec=3h\n", ""))   # as the install wrote them before
+    config = home / ".config" / "bipagents" / "bridge.toml"
+    config.parent.mkdir(parents=True)
+    config.write_text('bridge_key = "k"\nport = 8643\n')
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "run"))
+    monkeypatch.setenv("BRIDGE_CONFIG", str(config))
+    monkeypatch.setenv("BIPAGENTS_BEFORE", "c547077a7" + "0" * 31)
+    monkeypatch.delenv("BIPAGENTS_PULL_FAILED", raising=False)
+
+    def git(*args):
+        out = "installer/bipinstall/backup.py\n" if args[0] == "diff" else ("abc Backups\n" if args[0] == "log" else "")
+        return subprocess.CompletedProcess(args, 0, out, "")
+    ran = []
+
+    class Recording:
+        def __init__(self, dry=False, **kw):
+            self.dry, self.env, self.log = dry, {}, []
+
+        def run(self, args, **kw):
+            ran.append(args if isinstance(args, str) else " ".join(str(a) for a in args))
+            return ""
+    monkeypatch.setattr(upgrade, "git", git)
+    monkeypatch.setattr(upgrade, "head", lambda: "d" * 40)
+    monkeypatch.setattr(upgrade, "pocket_restart", lambda: None)
+    monkeypatch.setattr(upgrade, "own_hermes", lambda: True)
+    monkeypatch.setattr(shared_hermes, "root", lambda: None)
+    monkeypatch.setattr(upgrade, "install_command", lambda runner, home=None: None)
+    monkeypatch.setattr(rustbridge, "missed", lambda *a, **k: False)
+    monkeypatch.setattr(hermes, "Runner", Recording)
+    monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
+    (tmp_path / "migrations.json").write_text(json.dumps({"done": DONE_BEFORE_THE_TIMEOUT}))
+    assert upgrade.main(["--auto"]) == 0
+    for name in (f"{backup.UNIT}.service", f"{backup.CHECK_UNIT}.service"):
+        assert "TimeoutStartSec=3h\n" in (units / name).read_text(), f"{name} not written again by the update"
+    assert "systemctl --user daemon-reload" in ran
+    assert migrations.BACKUP_START_TIMEOUT in json.loads((tmp_path / "migrations.json").read_text())["done"]
+
+
+def test_the_start_timeout_migration_keeps_an_encrypted_space_s_gate_and_skips_a_place_without_backups(tmp_path,
+                                                                                                        monkeypatch):
+    from bipinstall import hermes, migrations, space
+    units = tmp_path / ".config" / "systemd" / "user"
+    units.mkdir(parents=True)
+    (units / "bipagents-backup.service").write_text("[Service]\nType=oneshot\n")
+    (units / "bipagents-backup.service.d").mkdir()
+    (units / "bipagents-backup.service.d" / space.DROP_IN).write_text(space.drop_in(tmp_path / "space"))
+    ran = []
+    runner = hermes.Runner()
+    monkeypatch.setattr(runner, "run", lambda args, **kw: ran.append(list(args)))
+    assert "3 hours" in migrations.backup_start_timeout(runner, tmp_path)
+    for name in ("bipagents-backup.service", "bipagents-backup-check.service"):
+        assert "TimeoutStartSec=3h\n" in (units / name).read_text()
+    assert (units / "bipagents-backup-check.service.d" / space.DROP_IN).read_text() == \
+        space.drop_in(tmp_path / "space")
+    assert ran == [["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "bipagents-backup.timer"],
+                   ["systemctl", "--user", "restart", "bipagents-backup.timer"]]
+    assert migrations.BACKUP_START_TIMEOUT in migrations.BRIDGE_ONLY   # BipAgents' own units
+    other = tmp_path / "other"
+    other.mkdir()
+    assert migrations.backup_start_timeout(runner, other) == "no backups here"
 
 
 def test_the_history_is_thinned_once_a_day_and_at_once_under_a_new_rule():

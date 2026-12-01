@@ -342,20 +342,57 @@ def _info(tar: tarfile.TarFile, path: Path, arcname: str) -> tarfile.TarInfo:
     return info
 
 
-def _sqlite_copy(path: Path, folder: Path) -> Optional[Path]:
-    """A consistent copy of a SQLite database, even while a gateway writes to it (SQLite's backup)."""
-    target = folder / "copy.db"
-    target.unlink(missing_ok=True)
+# A database its program keeps locked (a running Chrome keeps its profile's in exclusive mode) is never waited for:
+# Python's `Connection.backup` retries a busy database forever (CPython loops on SQLITE_BUSY and SQLITE_LOCKED, never
+# an sqlite3.Error), so on 01/12 a place's backup copying a running Chrome's database held its server's backup lock
+# for hours. A writer's short lock is waited for (SQLite waits SQLITE_BUSY_WAIT before the first step says busy);
+# still busy after that, the copy is given up: the caller takes the file as it is. A copy that only takes long, with
+# no lock in its way, is never given up.
+SQLITE_BUSY_WAIT = 2.0
+COPIED, LOCKED, UNREADABLE = "copied", "locked", "unreadable"
+_BUSY = (5, 6)   # SQLITE_BUSY, SQLITE_LOCKED (sqlite3's own names only from Python 3.11; a Mac's is 3.9)
+
+
+class _Locked(Exception):
+    pass
+
+
+def _give_up_when_busy(status: int, remaining: int, total: int) -> None:
+    """Connection.backup's progress, called after each step: a busy one (SQLite already waited SQLITE_BUSY_WAIT)
+    stops the copy."""
+    if status in _BUSY:
+        raise _Locked()
+
+
+def sqlite_backup(path: Path, target: Path) -> str:
+    """A consistent copy of a SQLite database into `target` (SQLite's backup), even while a gateway writes to it:
+    COPIED; LOCKED when its program keeps it locked (SQLITE_BUSY_WAIT waited); UNREADABLE when it can't be read."""
+    source = copy = None
     try:
-        source = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        source = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=SQLITE_BUSY_WAIT)
         copy = sqlite3.connect(target)
         with copy:
-            source.backup(copy)
-        source.close()
-        copy.close()
-        return target
+            source.backup(copy, progress=_give_up_when_busy)
+        return COPIED
+    except _Locked:
+        return LOCKED
     except sqlite3.Error:
-        return None   # locked by its program (a running Chrome): the file as it is
+        return UNREADABLE
+    finally:
+        for db in (source, copy):
+            if db is not None:
+                db.close()
+
+
+def _sqlite_copy(path: Path, folder: Path) -> Optional[Path]:
+    """A consistent copy of a SQLite database, even while a gateway writes to it (`sqlite_backup`); None when it
+    can't be read or stays locked by its program (a running Chrome): the file as it is."""
+    target = folder / "copy.db"
+    target.unlink(missing_ok=True)
+    if sqlite_backup(path, target) == COPIED:
+        return target
+    target.unlink(missing_ok=True)
+    return None
 
 
 def _is_sqlite(path: Path) -> bool:
