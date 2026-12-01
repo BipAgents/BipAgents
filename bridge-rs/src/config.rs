@@ -341,8 +341,8 @@ pub struct SandboxConfig {
     pub connections_per_minute: Option<u64>,
     pub cpus: Option<f64>,
     pub blocklist: Option<bool>,
-    /// The box of the agents' commands (command_box.rs): MB of memory per sandbox and visible browser, as much swap
-    /// (None: under the place's own ceiling on an offer place, none on a self-install; 0: none).
+    /// The box of the agents' commands (command_box.rs): MB of memory per sandbox, as much swap (None: under the
+    /// place's own ceiling on an offer place, none on a self-install; 0: none).
     pub memory_mb: Option<u64>,
     /// Where the blocklist comes from (domains, one per line, `#` comments; fetched weekly).
     pub blocklist_urls: Vec<String>,

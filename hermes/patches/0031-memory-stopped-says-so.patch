@@ -12,23 +12,26 @@ answers 137 and the model only saw « Killed », or, for execute_code in the rem
 waited out the whole cell timeout (the kernel itself was the program killed).
 
 - DockerEnvironment.execute: a command ending in 137 while the container's memory.events
-  `oom_kill` grew gets MEMORY_STOPPED_NOTE (stopped for memory, only it, offer a lighter way).
+  `oom_kill` grew since this environment's first command (its count read then, so a stop from an
+  earlier environment on the same container is never put on a later 137), or after the place's own
+  ceiling stopped a program (BipAgents' seat agent writes when, /run/bipagents/stopped/<uid>.json),
+  gets MEMORY_STOPPED_NOTE (stopped for memory, only it, offer a lighter way).
 - Remote session kernel: liveness probed every 5 s while a cell runs; a runner that died says so
-  at once (the memory note when the ceiling stopped it) instead of a timeout minutes later.
+  at once (the memory note when a ceiling stopped it) instead of a timeout minutes later.
 
 Bip-Patch: 0031-memory-stopped-says-so
 ---
- tests/tools/test_code_kernel_remote.py | 40 ++++++++++++++++++++++++++
- tests/tools/test_docker_environment.py | 32 +++++++++++++++++++++
- tools/code_kernel_remote.py            | 22 ++++++++++++++
- tools/environments/docker.py           | 37 +++++++++++++++++++++++-
- 4 files changed, 130 insertions(+), 1 deletion(-)
+ tests/tools/test_code_kernel_remote.py | 64 ++++++++++++++++++++++++++
+ tests/tools/test_docker_environment.py | 49 ++++++++++++++++++++
+ tools/code_kernel_remote.py            | 22 +++++++++
+ tools/environments/docker.py           | 63 ++++++++++++++++++++++++-
+ 4 files changed, 197 insertions(+), 1 deletion(-)
 
 diff --git a/tests/tools/test_code_kernel_remote.py b/tests/tools/test_code_kernel_remote.py
-index eab39b216ee9d392b0f72a47e9dd2c270308e7d5..0a4eb1917f7d3b9aebdff5b2a805b73e467d9311 100644
+index eab39b216ee9d392b0f72a47e9dd2c270308e7d5..d3bbc1714da84ead119f1efa0aacb64c9153abb9 100644
 --- a/tests/tools/test_code_kernel_remote.py
 +++ b/tests/tools/test_code_kernel_remote.py
-@@ -191,6 +191,46 @@ class TestDeathDetection(RemoteKernelBase):
+@@ -191,6 +191,70 @@ class TestDeathDetection(RemoteKernelBase):
          self.assertTrue(any("kill " in c for c in env.commands))
  
  
@@ -66,32 +69,58 @@ index eab39b216ee9d392b0f72a47e9dd2c270308e7d5..0a4eb1917f7d3b9aebdff5b2a805b73e
 +        self.assertEqual(len(_REMOTE_KERNELS), 0)
 +
 +    def test_a_kernel_dead_for_another_reason_is_said_plainly(self):
-+        with patch("tools.code_kernel_remote._CELL_LIVENESS_EVERY", 0.2):
++        with patch("tools.code_kernel_remote._CELL_LIVENESS_EVERY", 0.2), \
++                patch("tools.environments.docker.SEAT_STOPPED", "/nonexistent/%d.json"):
 +            result = _run(self._env(stopped=False), timeout=60)
 +        self.assertEqual(result["status"], "error")
 +        self.assertIn("kernel stopped while running this cell", result["error"])
++
++    def test_a_kernel_the_place_s_ceiling_stopped_is_said_too(self):
++        import tempfile
++        from tools.environments.docker import MEMORY_STOPPED_NOTE
++        with tempfile.TemporaryDirectory() as folder:
++            word = os.path.join(folder, "%d.json" % os.getuid())
++
++            def liveness_then_word(env):
++                original = env.handlers[1][1]
++
++                def probe(command):
++                    answer = original(command)
++                    if answer["returncode"]:   # the seat agent stopped it: its word is written
++                        with open(word, "w") as fh:
++                            json.dump({"at": time.time(), "name": "python3"}, fh)
++                    return answer
++                env.handlers[1] = ("kill -0", probe)
++                return env
++
++            with patch("tools.code_kernel_remote._CELL_LIVENESS_EVERY", 0.2), \
++                    patch("tools.environments.docker.SEAT_STOPPED", os.path.join(folder, "%d.json")):
++                result = _run(liveness_then_word(self._env(stopped=False)), timeout=60)
++        self.assertEqual(result["error"], MEMORY_STOPPED_NOTE)
 +
 +
  class TestOwnershipIsolation(RemoteKernelBase):
      def test_changed_tool_set_spawns_kernel_with_fresh_stubs(self):
          env = ScriptedEnv(_spawn_ok_handlers([_cell(), _cell()]))
 diff --git a/tests/tools/test_docker_environment.py b/tests/tools/test_docker_environment.py
-index 1cc01ca8ac452640993ff23f35559a50252047b4..3034a638040340a4efcaa9ad81de68907f12fb71 100644
+index 1cc01ca8ac452640993ff23f35559a50252047b4..7fdb7ae49341b9c113904d3eb63b026edc95ce83 100644
 --- a/tests/tools/test_docker_environment.py
 +++ b/tests/tools/test_docker_environment.py
-@@ -1930,3 +1930,35 @@ def test_non_workspace_container_is_not_an_idle_workspace(monkeypatch):
+@@ -1930,3 +1930,52 @@ def test_non_workspace_container_is_not_an_idle_workspace(monkeypatch):
  
      monkeypatch.setattr(docker_env.subprocess, "run", _inspect)
      assert not docker_env._is_idle_workspace_container("/usr/bin/docker", "cid"), labels
 +
 +
-+def test_a_command_the_memory_ceiling_stopped_says_so(monkeypatch):
++def test_a_command_the_memory_ceiling_stopped_says_so(monkeypatch, tmp_path):
 +    """BipAgents: a program the container's memory ceiling (--memory/--memory-swap) stopped answers 137; the result
-+    then says why, once per stop counted in the container's memory.events (oom_kill)."""
++    then says why, once per stop counted in the container's memory.events (oom_kill) since this environment's first
++    command, or when the place's own ceiling stopped it (the seat agent's word)."""
 +    env = _make_execute_only_env()
-+    answers = {"rc": 137, "kills": 1}
++    answers = {"rc": 0, "kills": 1}
 +    monkeypatch.setattr(docker_env.BaseEnvironment, "execute",
 +                        lambda self, command, cwd="", **kw: {"output": "frame 19\nKilled\n", "returncode": answers["rc"]})
++    monkeypatch.setattr(docker_env, "SEAT_STOPPED", str(tmp_path / "%d.json"))
 +    reads = []
 +
 +    def fake_run_capture(cmd, **kwargs):
@@ -101,22 +130,37 @@ index 1cc01ca8ac452640993ff23f35559a50252047b4..3034a638040340a4efcaa9ad81de6890
 +                                           stderr="")
 +
 +    monkeypatch.setattr(docker_env, "run_capture", fake_run_capture)
++    # the count before this environment's first command (a stop from an earlier environment on this container)
++    env.execute("true")
++    assert len(reads) == 1
++    # killed, but not for memory (the count did not grow: an agent's kill -9): nothing added
++    answers["rc"] = 137
++    assert docker_env.MEMORY_STOPPED_NOTE not in env.execute("sleep 100")["output"]
++    answers["kills"] = 2
 +    result = env.execute("python3 draw.py")
 +    assert result["returncode"] == 137
 +    assert result["output"] == "frame 19\nKilled\n\n" + docker_env.MEMORY_STOPPED_NOTE
-+    # killed again, but not by the ceiling this time (its count did not grow): nothing added
 +    assert docker_env.MEMORY_STOPPED_NOTE not in env.execute("sleep 100")["output"]
++    # the place's ceiling stopped it (the seat agent wrote when): said too; an older word is not
++    import json as _json, os as _os, time as _time
++    (tmp_path / ("%d.json" % _os.getuid())).write_text(_json.dumps({"at": _time.time() - 600, "name": "perl"}))
++    assert docker_env.MEMORY_STOPPED_NOTE not in env.execute("perl grow.pl")["output"]
++    (tmp_path / ("%d.json" % _os.getuid())).write_text(_json.dumps({"at": _time.time() + 1, "name": "perl"}))
++    assert env.execute("perl grow.pl")["output"].endswith(docker_env.MEMORY_STOPPED_NOTE)
++    (tmp_path / ("%d.json" % _os.getuid())).unlink()
 +    # a command that ended by itself never costs a look
 +    answers["rc"], looks = 1, len(reads)
 +    env.execute("false")
 +    assert len(reads) == looks
-+    # no cgroup to read (cgroup v1, no container): plain result
++    # no cgroup to read (cgroup v1, no container): plain result, and a fresh environment never guesses
 +    answers["rc"] = 137
 +    monkeypatch.setattr(docker_env, "run_capture",
 +                        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no such file"))
 +    assert env.execute("python3 draw.py")["output"] == "frame 19\nKilled\n"
++    fresh = _make_execute_only_env()
++    assert fresh.execute("python3 draw.py")["output"] == "frame 19\nKilled\n"
 diff --git a/tools/code_kernel_remote.py b/tools/code_kernel_remote.py
-index e0e23651b45aa01a82b6bcaef63a0b3297d81de5..e2443c3fc6c9649c6c64814cc96bf32b76baf54a 100644
+index e0e23651b45aa01a82b6bcaef63a0b3297d81de5..30f58faf431f59e79f3c7c146b37c41ea00bf761 100644
 --- a/tools/code_kernel_remote.py
 +++ b/tools/code_kernel_remote.py
 @@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
@@ -148,16 +192,23 @@ index e0e23651b45aa01a82b6bcaef63a0b3297d81de5..e2443c3fc6c9649c6c64814cc96bf32b
          time.sleep(_CELL_POLL_INTERVAL)
      return "timeout", {}
  
-@@ -404,6 +412,20 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
+@@ -385,6 +393,7 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
+               max_tool_calls, sandbox_tools, stop_event, kernel.rpc_token))
+     rpc_thread.start()
+     cell_status, cell_payload = "no-result", {}
++    cell_started = time.time()
+     try:
+         cell_status, cell_payload = _run_remote_cell(kernel, code, timeout)
+     except Exception:
+@@ -404,6 +413,19 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
          "traceback": cell_payload.get("traceback", ""), "tool_calls_made": tool_call_counter[0], "kernel": kernel_info,
          "tool_errors": tool_errors_since(tool_call_log),
      }
 +    if cell_status == "died":
 +        # The runner died mid-cell: the container's memory ceiling, most often (it is the cell's biggest program).
 +        _REGISTRY.discard(key, kernel)
-+        memory = getattr(env, "memory_stopped", None)
-+        if callable(memory) and memory():
-+            from tools.environments.docker import MEMORY_STOPPED_NOTE
++        from tools.environments.docker import MEMORY_STOPPED_NOTE, stopped_for_memory
++        if stopped_for_memory(env, cell_started):
 +            note = MEMORY_STOPPED_NOTE
 +        else:
 +            note = "The remote session kernel stopped while running this cell; its state was lost."
@@ -170,10 +221,10 @@ index e0e23651b45aa01a82b6bcaef63a0b3297d81de5..e2443c3fc6c9649c6c64814cc96bf32b
          # No safe way to interrupt one cell in place (same contract as local): kill, report, respawn.
          _REGISTRY.discard(key, kernel)
 diff --git a/tools/environments/docker.py b/tools/environments/docker.py
-index 4246028eff0cb5d3ac3be4d415bb76ccdcd6ba25..1e075744390e122f2b52ee705272104cc59f1946 100644
+index 4246028eff0cb5d3ac3be4d415bb76ccdcd6ba25..c1b384b960f56975ac4c3152104ebf2bedc64916 100644
 --- a/tools/environments/docker.py
 +++ b/tools/environments/docker.py
-@@ -55,6 +55,14 @@ _ENVIRONMENT_LABEL_KEY = "hermes-environment"
+@@ -55,6 +55,34 @@ _ENVIRONMENT_LABEL_KEY = "hermes-environment"
  # stopped on purpose; ``hermes-task-id`` cannot serve, it is truncated to 63 chars.
  _WORKSPACE_LABEL_KEY = "hermes-workspace"
  _WORKSPACE_TASK_RE = re.compile(r":ws:([0-9a-f]{16})$")
@@ -185,24 +236,49 @@ index 4246028eff0cb5d3ac3be4d415bb76ccdcd6ba25..1e075744390e122f2b52ee705272104c
 +    "keeps running. Tell the person in plain words, then offer a lighter way: a smaller size or resolution, fewer "
 +    "items at once, or the work done in parts.]")
 +_KILLED_EXIT_CODES = (137, -9)
++# On a shared server the place's own ceiling may stop a program too (BipAgents' seat agent, `unstick`): it writes
++# when, here, for this account (root's folder of the moment, readable by the place only).
++SEAT_STOPPED = "/run/bipagents/stopped/%d.json"
++
++
++def seat_stopped_since(since: float, path: Optional[str] = None) -> bool:
++    """Whether the server's seat agent stopped a program of this account since ``since`` (epoch seconds)."""
++    try:
++        with open(path or SEAT_STOPPED % os.getuid(), encoding="utf-8") as fh:
++            at = json.load(fh).get("at")
++    except (OSError, ValueError, AttributeError):
++        return False
++    return isinstance(at, (int, float)) and at >= since - 1
++
++
++def stopped_for_memory(env, since: float) -> bool:
++    """A program of ``env`` stopped for memory since ``since``: by its container's ceiling (its own count, when the
++    environment keeps one) or by the place's (the seat agent's word)."""
++    memory = getattr(env, "memory_stopped", None)
++    return bool(callable(memory) and memory()) or seat_stopped_since(since)
  
  
  def _normalize_forward_env_names(forward_env: list[str] | None) -> list[str]:
-@@ -1182,7 +1190,8 @@ class DockerEnvironment(BaseEnvironment):
+@@ -1182,7 +1210,13 @@ class DockerEnvironment(BaseEnvironment):
  
      def execute(self, command: str, cwd: str = "", **kwargs) -> dict:
          """Execute a command; if the container was removed out-of-band (idle reaper,
 -        docker prune, OOM, daemon restart) recreate it and retry once."""
 +        docker prune, OOM, daemon restart) recreate it and retry once. A command whose
 +        program the container's memory ceiling stopped says so (``MEMORY_STOPPED_NOTE``)."""
++        if not hasattr(self, "_memory_stops_seen"):
++            # the container's count before this environment's first command: a stop from before (another
++            # environment on the same container, Hermes restarted) is never put on a later 137
++            self._memory_stops_seen = self.memory_stops()
++        started = time.time()
          result = super().execute(command, cwd, **kwargs)
          if (
              result.get("returncode", 0) != 0
-@@ -1190,8 +1199,34 @@ class DockerEnvironment(BaseEnvironment):
+@@ -1190,8 +1224,35 @@ class DockerEnvironment(BaseEnvironment):
              and self._persist_across_processes
              and self._recreate_container()):
              result = super().execute(command, cwd, **kwargs)
-+        if result.get("returncode") in _KILLED_EXIT_CODES and self.memory_stopped():
++        if result.get("returncode") in _KILLED_EXIT_CODES and stopped_for_memory(self, started):
 +            result["output"] = (result.get("output") or "").rstrip("\n") + "\n\n" + MEMORY_STOPPED_NOTE
          return result
  
@@ -223,12 +299,13 @@ index 4246028eff0cb5d3ac3be4d415bb76ccdcd6ba25..1e075744390e122f2b52ee705272104c
 +        return None
 +
 +    def memory_stopped(self) -> bool:
-+        """Whether the memory ceiling stopped a program since the last look."""
++        """Whether the memory ceiling stopped a program since the last look (never when the count before is
++        unknown)."""
 +        count = self.memory_stops()
-+        if count is None:
-+            return False
-+        seen, self._memory_stops_seen = getattr(self, "_memory_stops_seen", 0), count
-+        return count > seen
++        seen = getattr(self, "_memory_stops_seen", None)
++        if count is not None:
++            self._memory_stops_seen = count
++        return count is not None and seen is not None and count > seen
 +
      @staticmethod
      def _storage_opt_supported() -> bool:

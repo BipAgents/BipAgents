@@ -948,18 +948,21 @@ kernel (the program killed is the kernel itself) the cell's result never came an
 timeout before « Cell timed out ».
 
 **What the patch does.** `DockerEnvironment.execute`: a command ending in 137 (or -9) while the container's own
-`memory.events` counts one more `oom_kill` (read from inside: `cat /sys/fs/cgroup/memory.events`, only after such
-an exit) gets a note, in English for the model: stopped for memory, only it, tell the person plainly and offer a
-lighter way (smaller size or resolution, fewer items at once, in parts). The remote session kernel probes its
-runner's liveness every 5 s while a cell runs; a runner that died ends the cell at once with that note (or « the
-kernel stopped » when the ceiling didn't stop it) instead of a timeout minutes later. No new text in the apps.
+`memory.events` counts one more `oom_kill` than before this environment's first command (read from inside: `cat
+/sys/fs/cgroup/memory.events`, once at the first command, then only after such an exit: a stop from an earlier
+environment on the same container is never put on a later `kill -9`), or after the place's own ceiling stopped a
+program (the seat agent's `unstick` writes when in `/run/bipagents/stopped/<uid>.json`, root's folder, readable
+by the place only), gets a note, in English for the model: stopped for memory, only it, tell the person plainly and
+offer a lighter way (smaller size or resolution, fewer items at once, in parts). The remote session kernel probes
+its runner's liveness every 5 s while a cell runs; a runner that died ends the cell at once with that note (or
+« the kernel stopped » when no ceiling stopped it) instead of a timeout minutes later. No new text in the apps.
 
 **Files.** `tools/environments/docker.py`, `tools/code_kernel_remote.py`; tests in `tests/tools/test_docker_environment.py`
 and `tests/tools/test_code_kernel_remote.py`.
 
-**Tests.** The 3 new tests fail without the patch and pass with it. With `test_docker_environment.py`,
+**Tests.** The 4 new tests fail without the patch and pass with it. With `test_docker_environment.py`,
 `test_code_kernel_remote.py`, `test_code_execution.py`, `test_terminal_environment_recreated_notice.py`,
-`test_base_environment.py`: 155 passed; the same 3 failures as without the patch (container reuse fingerprints, the
+`test_base_environment.py`: 156 passed; the same 3 failures as without the patch (container reuse fingerprints, the
 build server's environment). Measured on Debian 13 (01/12, rootless podman 5.4, kernel 6.12): a drawing script in
 a sandbox with a ceiling is stopped in 3 s, the container keeps running, `oom_kill` reads 1 from inside.
 

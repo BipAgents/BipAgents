@@ -14,11 +14,13 @@
 //!   so nothing else in it is slowed (measured on Debian 13 on 01/12: a drawing script stopped in 3 s, the container
 //!   still running, the place's bridge answering in 1 ms throughout). Hermes' patch 0031 tells the model why
 //!   (hermes/patches/README.md), in English; nothing new in the apps.
-//! - **The agents' visible browsers** (browsers.rs `run_args`): the same box, at most their 3 GB of before: a page
-//!   drawing without end loses its tab, not the place.
-//! - **Running containers**: Hermes keeps a sandbox across its restarts whatever its arguments, so the containers
-//!   already running get the box with `podman update` at start, and again when it changes (the seat agent changes a
-//!   place's ceiling when places come or go: `watch`, every 5 minutes, then the profiles' arguments too).
+//! - **Not the visible browsers**: measured at 6-7 places on 8 GB (01/12 review, the real bipagents-browser image),
+//!   a box from this formula (367-514 MB) stopped tabs from the 3rd or 4th ordinary page. They keep their 3 GB; the
+//!   place's own hard ceiling (seat-agent.py `limits`, `unstick`) is their bound.
+//! - **Containers already made**: Hermes keeps a sandbox across its restarts and starts a stopped one again with the
+//!   settings it was made with (`docker start`), so every sandbox of the place, running or stopped, gets the box with
+//!   `podman update` (it holds across stops), at start and every 5 minutes for those that differ; when the box
+//!   changes (the seat agent changes a place's ceiling when places come or go) the profiles' arguments too.
 //!
 //! No `--oom-score-adj`: podman gives it to the container's init and `sleep` only, never to what `podman exec`
 //! starts, so the kernel took those first and the whole sandbox stopped with the command (measured 01/12).
@@ -38,8 +40,6 @@ use crate::config::{Config, SharedConfig};
 pub const KEEP_MB: u64 = 512;
 /// Never a smaller box: a `pip install` or a small script.
 pub const FLOOR_MB: u64 = 256;
-/// The visible browser's ceiling where there is no box (and its most inside one).
-pub const BROWSER_MB: u64 = 3072;
 /// How often the box is read again.
 const EVERY: Duration = Duration::from_secs(300);
 const MB: u64 = 1024 * 1024;
@@ -57,9 +57,9 @@ impl CommandBox {
         vec![format!("--memory={}m", self.memory_mb), format!("--memory-swap={}m", self.memory_mb + self.swap_mb)]
     }
 
-    /// The box of a visible browser: at most its 3 GB of before.
-    pub fn browser(&self) -> CommandBox {
-        CommandBox { memory_mb: self.memory_mb.min(BROWSER_MB), swap_mb: self.swap_mb }
+    /// Whether a container's limits (podman inspect: `HostConfig.Memory` and `.MemorySwap`, in bytes) are this box.
+    pub fn is_on(&self, memory: u64, memory_swap: u64) -> bool {
+        memory == self.memory_mb * MB && memory_swap == (self.memory_mb + self.swap_mb) * MB
     }
 }
 
@@ -102,63 +102,84 @@ pub fn owned(config: &Config, arg: &str) -> bool {
     (arg.starts_with("--memory=") || arg.starts_with("--memory-swap=")) && wanted(config).is_some()
 }
 
-/// The visible browser's `--memory` and `--memory-swap` values (podman's units).
-pub fn browser_memory(config: &Config) -> (String, Option<String>) {
-    match wanted(config) {
-        Some(b) => {
-            let b = b.browser();
-            (format!("{}m", b.memory_mb), Some(format!("{}m", b.memory_mb + b.swap_mb)))
-        }
-        None => (format!("{}m", BROWSER_MB), None),
-    }
-}
-
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-/// The running sandboxes (Hermes' label) and visible browsers get the box (`podman update`, nothing restarted).
-pub async fn update_running(run: &Run, cbox: CommandBox) {
-    let Some(podman) = crate::browsers::pyx::which("podman") else { return };
-    for (filter, b) in [("label=hermes-agent=1", cbox), ("name=bipagents-browser-", cbox.browser())] {
-        let listed = match run(strings(&[&podman, "ps", "-q", "--filter", filter]), BTreeMap::new()).await {
-            Ok(out) => out,
-            Err(exc) => {
-                tracing::warn!(target: "bipbridge::command_box", error = %crate::agents_admin::tail(&exc.to_string(), 200), "containers not listed");
-                continue;
-            }
-        };
-        for id in listed.split_whitespace() {
-            let mut command = strings(&[&podman, "update"]);
-            command.extend(b.args());
-            command.push(id.to_string());
-            match run(command, BTreeMap::new()).await {
-                Ok(_) => tracing::info!(target: "bipbridge::command_box", container = id, memory_mb = b.memory_mb, swap_mb = b.swap_mb, "box set on a running container"),
-                Err(exc) => tracing::warn!(target: "bipbridge::command_box", container = id, error = %crate::agents_admin::tail(&exc.to_string(), 200), "box not set on a running container"),
-            }
-        }
-    }
+/// The sandboxes (Hermes' label) whose limits aren't the box, from `podman inspect`'s lines « id memory swap ».
+pub fn differing(inspected: &str, cbox: CommandBox) -> Vec<String> {
+    inspected
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (id, memory, swap) = (fields.next()?, fields.next()?, fields.next()?);
+            let (memory, swap) = (memory.parse::<u64>().ok()?, swap.parse::<u64>().ok()?);
+            (!cbox.is_on(memory, swap)).then(|| id.to_string())
+        })
+        .collect()
 }
 
-/// At start (once the sandboxes' settings are written, `sandbox::isolate_all`) and every 5 minutes: when the box
-/// changed, the isolated agents' profiles get its new arguments and the running containers the new box.
+/// Every sandbox of the place, running or stopped (Hermes starts a stopped one again with its own settings), gets the
+/// box where its limits differ (`podman update`, nothing restarted; it holds across stops). Returns how many.
+pub async fn update_sandboxes(run: &Run, cbox: CommandBox) -> usize {
+    let Some(podman) = crate::browsers::pyx::which("podman") else { return 0 };
+    let listed = match run(strings(&[&podman, "ps", "-a", "-q", "--filter", "label=hermes-agent=1"]), BTreeMap::new()).await {
+        Ok(out) => out,
+        Err(exc) => {
+            tracing::warn!(target: "bipbridge::command_box", error = %crate::agents_admin::tail(&exc.to_string(), 200), "sandboxes not listed");
+            return 0;
+        }
+    };
+    let ids: Vec<&str> = listed.split_whitespace().collect();
+    if ids.is_empty() {
+        return 0;
+    }
+    let mut inspect = strings(&[&podman, "inspect", "--format", "{{.Id}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}"]);
+    inspect.extend(ids.iter().map(|id| id.to_string()));
+    let inspected = match run(inspect, BTreeMap::new()).await {
+        Ok(out) => out,
+        Err(exc) => {
+            tracing::warn!(target: "bipbridge::command_box", error = %crate::agents_admin::tail(&exc.to_string(), 200), "sandboxes not inspected");
+            return 0;
+        }
+    };
+    let mut done = 0;
+    for id in differing(&inspected, cbox) {
+        let mut command = strings(&[&podman, "update"]);
+        command.extend(cbox.args());
+        command.push(id.clone());
+        match run(command, BTreeMap::new()).await {
+            Ok(_) => {
+                done += 1;
+                tracing::info!(target: "bipbridge::command_box", container = %id, memory_mb = cbox.memory_mb, swap_mb = cbox.swap_mb, "box set on a sandbox")
+            }
+            Err(exc) => tracing::warn!(target: "bipbridge::command_box", container = %id, error = %crate::agents_admin::tail(&exc.to_string(), 200), "box not set on a sandbox"),
+        }
+    }
+    done
+}
+
+/// At start (once the sandboxes' settings are written, `sandbox::isolate_all`) and every 5 minutes: every sandbox of
+/// the place gets the box where it differs (made before, stopped, made by a Hermes that read older settings); when the
+/// box itself changed, the isolated agents' profiles get its new arguments first.
 pub async fn watch(config: SharedConfig, run: Run) {
     tokio::time::sleep(Duration::from_secs(90)).await;
     let mut applied: Option<CommandBox> = None;
     loop {
         let current = config.get();
-        let cbox = wanted(&current);
-        if let Some(b) = cbox.filter(|b| Some(*b) != applied) {
-            if applied.is_some() {
+        if let Some(b) = wanted(&current) {
+            if applied.is_some_and(|a| a != b) {
                 for agent in current.agents.values().filter(|a| crate::sandbox::isolates(&current, a)) {
                     if let Err(exc) = crate::sandbox::isolate(&config, agent, &run, false).await {
                         tracing::warn!(target: "bipbridge::command_box", agent = %agent.name, error = %format!("{exc:#}"), "sandbox box not changed in its settings");
                     }
                 }
             }
-            tracing::info!(target: "bipbridge::command_box", memory_mb = b.memory_mb, swap_mb = b.swap_mb, "the agents' commands boxed under the place's ceiling");
-            update_running(&run, b).await;
-            applied = cbox;
+            if applied != Some(b) {
+                tracing::info!(target: "bipbridge::command_box", memory_mb = b.memory_mb, swap_mb = b.swap_mb, "the agents' commands boxed under the place's ceiling");
+                applied = Some(b);
+            }
+            update_sandboxes(&run, b).await;
         }
         tokio::time::sleep(EVERY).await;
     }
@@ -195,8 +216,6 @@ mod tests {
         assert_eq!(sized(Some(2048 * MB), None).unwrap(), CommandBox { memory_mb: 1536, swap_mb: 1536 });
         // no soft share at all (« max »): no box
         assert_eq!(sized(None, Some(MB)), None);
-        // a visible browser: the same box, at most its 3 GB of before
-        assert_eq!(sized(Some(8192 * MB), None).unwrap().browser().memory_mb, BROWSER_MB);
     }
 
     #[test]
@@ -218,19 +237,30 @@ mod tests {
     }
 
     #[test]
-    fn the_visible_browser_gets_the_box_too() {
+    fn every_sandbox_not_on_the_box_is_found_running_or_stopped() {
+        // 01/12 review (B2): a sandbox stopped while the bridge passed was started again by Hermes with 5 120 MB
+        let b = CommandBox { memory_mb: 1008, swap_mb: 620 };
+        let inspected = format!(
+            "aaa {} {}\nbbb {} {}\nccc 0 0\nddd {} {}\n\nbad line\n",
+            1008 * MB,
+            1628 * MB,
+            5120 * MB,
+            10240 * MB,
+            1008 * MB,
+            2016 * MB
+        );
+        assert_eq!(differing(&inspected, b), vec!["bbb".to_string(), "ccc".to_string(), "ddd".to_string()]);
+        assert!(b.is_on(1008 * MB, 1628 * MB));
+    }
+
+    #[test]
+    fn the_visible_browser_keeps_its_3_gb() {
+        // 01/12 review (B1): a box from the sandbox's formula stopped tabs from the 3rd page at 7 places
         let asked = config(false, serde_json::json!({"memory_mb": 1024}));
-        assert_eq!(browser_memory(&asked), ("1024m".to_string(), Some("2048m".to_string())));
         let ports = [("cdp".to_string(), 1), ("vnc".to_string(), 2)].into_iter().collect();
         let args = crate::browsers::run_args(&asked, "budget", &ports, "/usr/bin/podman", false, None);
         let at = args.iter().position(|a| a == "--memory").unwrap();
-        assert_eq!(args[at + 1], "1024m");
-        let at = args.iter().position(|a| a == "--memory-swap").unwrap();
-        assert_eq!(args[at + 1], "2048m");
-        // no box: its 3 GB of before, podman's own swap
-        let home = config(false, serde_json::json!({}));
-        assert_eq!(browser_memory(&home), ("3072m".to_string(), None));
-        let args = crate::browsers::run_args(&home, "budget", &ports, "/usr/bin/podman", false, None);
-        assert!(args.contains(&"3072m".to_string()) && !args.contains(&"--memory-swap".to_string()));
+        assert_eq!(args[at + 1], "3g");
+        assert!(!args.iter().any(|a| a.starts_with("--memory-swap")));
     }
 }

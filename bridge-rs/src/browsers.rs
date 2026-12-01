@@ -1398,8 +1398,6 @@ pub fn run_args(
     let browser_args: Vec<String> = base.iter().map(|s| s.to_string()).chain(flags).collect();
     let tz = timezone(config);
     let port = |name: &str| ports.get(name).copied().unwrap_or(0);
-    // under the place's ceiling on the offer (command_box.rs): a page drawing without end loses its tab, not the place
-    let (memory, memory_swap) = crate::command_box::browser_memory(config);
     let mut args: Vec<String> = vec![
         engine.into(),
         "run".into(),
@@ -1415,7 +1413,7 @@ pub fn run_args(
         "--security-opt".into(),
         "no-new-privileges".into(),
         "--memory".into(),
-        memory,
+        "3g".into(),
         "--shm-size".into(),
         "1g".into(),
         "-v".into(),
@@ -1459,9 +1457,6 @@ pub fn run_args(
     }
     if let Some((network, _)) = egress {
         args.extend(["--network".to_string(), network.clone()]);
-    }
-    if let Some(total) = memory_swap {
-        args.extend(["--memory-swap".to_string(), total]);
     }
     args.push(config.browser.image.clone());
     args
