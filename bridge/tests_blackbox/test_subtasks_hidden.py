@@ -129,7 +129,9 @@ def test_nothing_of_the_tasks_is_shown(bridges, fakes):
     fakes.hermes.rounds = 1000
     gate, task = start_from(bridge, fakes, thread, "r1")
     gate.set()
-    for gone in (("GET", "/v1/jobs"), ("POST", "/v1/agents/wellness/jobs"), ("POST", f"/v1/jobs/{task['id']}/pause"),
+    # an app before 1.2 reads `GET /v1/jobs`: nothing listed, the task running all the same
+    assert bridge.get("/v1/jobs", headers=AUTH).json() == {"jobs": []}
+    for gone in (("POST", "/v1/agents/wellness/jobs"), ("POST", f"/v1/jobs/{task['id']}/pause"),
                  ("POST", f"/v1/jobs/{task['id']}/resume"), ("POST", f"/v1/jobs/{task['id']}/start"),
                  ("POST", f"/v1/jobs/{task['id']}/seen"), ("DELETE", f"/v1/jobs/{task['id']}")):
         answer = bridge.request(gone[0], gone[1], headers=AUTH, json={} if gone[0] == "POST" else None)

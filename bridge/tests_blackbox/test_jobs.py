@@ -163,7 +163,8 @@ def test_after_a_restart_a_finished_run_is_read_from_its_conversation(bridges, f
 
 
 def test_the_tasks_routes_are_gone(bridge, fakes):
-    for method, path in (("GET", "/v1/jobs"), ("POST", "/v1/agents/wellness/jobs"),
+    # `GET /v1/jobs` stays for the apps before 1.2, an empty list (test_the_old_apps_list_of_tasks_is_empty)
+    for method, path in (("POST", "/v1/agents/wellness/jobs"),
                          ("POST", "/v1/jobs/t000000000000/pause"), ("POST", "/v1/jobs/nonsense/resume"),
                          ("DELETE", "/v1/jobs/t000000000000"), ("POST", "/v1/jobs/mail-scan:wellness/pause")):
         answer = bridge.request(method, path, headers=AUTH, json={} if method == "POST" else None)
@@ -227,3 +228,10 @@ def test_a_home_task_counts_its_cache_reads_lightly(bridges, fakes):
     assert over["reason"] == "limit" and fakes.hermes.seen("/v1/runs/r1/stop", "POST")
     assert over["tokens"]["cached"] == 380_000
     assert over["eur"] >= (20_000 * 0.50 + 380_000 * 0.05 + 3_000 * 1.50) / 1e6 - 1e-6
+
+
+def test_the_old_apps_list_of_tasks_is_empty(bridge, fakes):
+    """An app before 1.2 still reads `GET /v1/jobs` (its Boîte's tasks): an empty list, the tasks being invisible
+    since 1.2, never a 404 it takes for an error (compat of the 1.1 apps, release battery 1/12)."""
+    got = bridge.get("/v1/jobs", headers=AUTH)
+    assert got.status_code == 200 and got.json() == {"jobs": []}, got.text
