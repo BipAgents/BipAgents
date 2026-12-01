@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BipAgents <noreply@bipagents.com>
+Date: Tue, 1 Dec 2026 20:13:05 +0100
+Subject: An explicit reload-plugins wakes the profile's parked MCP servers
+
+A profile just made (a new agent, a spare given to the person) connects its MCP servers before its client knows its
+key: refused three times, parked. v0.23.1 woke a parked server on every discovery, so the client's reload-plugins
+brought the profile's tools at once. v0.23.5 wakes one once per park streak (official-plugins#401): after one failed
+revival it stays parked under its backoff, and the client (BipAgents' bridge) never saw the new agent list its
+tools and restarted the whole gateway, 21-23 s per agent. reload-plugins now also wakes the profile's parked
+servers whatever their streak (wake_parked_servers); an OAuth park still waits for a re-authorization, other
+profiles' servers are left alone, and the rebuilt transport reads its entry from config.yaml again.
+
+BipAgents patch, documented in hermes/patches/README.md of the BipAgents repository.
+
+Bip-Patch: 0033-reload-plugins-wakes-parked-servers
+---
+ gateway/run_plugin_rewire.py                | 13 +++--
+ tests/tools/test_mcp_reload_wakes_parked.py | 62 +++++++++++++++++++++
+ tools/mcp_tool_discovery.py                 | 22 ++++++++
+ 3 files changed, 92 insertions(+), 5 deletions(-)
+ create mode 100644 tests/tools/test_mcp_reload_wakes_parked.py
+
+diff --git a/gateway/run_plugin_rewire.py b/gateway/run_plugin_rewire.py
+index f24544f9e190e8bc9d765228bce91aabceaef520..7b552364d0d7721845db81d2d3c1200383215673 100644
+--- a/gateway/run_plugin_rewire.py
++++ b/gateway/run_plugin_rewire.py
+@@ -144,17 +144,20 @@ def _reconcile_plugin_mcp_servers(runner: Any, home: Path) -> None:
+ 
+     def _reconcile() -> None:
+         from tools.mcp_oauth import suppress_interactive_oauth
+-        from tools.mcp_tool_discovery import reconcile_mcp_servers_with_config
++        from tools import mcp_tool_discovery as discovery
+         scope = _profile_runtime_scope(home) if multiplex else GatewayTurnMixin._standalone_launch_scope()
+         try:
+             with scope, suppress_interactive_oauth():
+-                result = reconcile_mcp_servers_with_config()
++                result = discovery.reconcile_mcp_servers_with_config()
++                # BipAgents 0033: an explicit reload wakes the profile's parked servers too (a new agent's first
++                # connects refused before its key was known), whatever their park streak
++                woken = discovery.wake_parked_servers()
+         except Exception:
+             logger.warning("MCP reconcile after reload-plugins failed for %s", home, exc_info=True)
+             return
+-        if result["removed"] or result["added"]:
+-            logger.info("MCP servers reconciled after reload-plugins (%s): removed=%s added=%s",
+-                        home, result["removed"], result["added"])
++        if result["removed"] or result["added"] or woken:
++            logger.info("MCP servers reconciled after reload-plugins (%s): removed=%s added=%s woken=%s",
++                        home, result["removed"], result["added"], woken)
+ 
+     thread = threading.Thread(target=_reconcile, name="reload-plugins-mcp", daemon=True)
+     thread.start()
+diff --git a/tests/tools/test_mcp_reload_wakes_parked.py b/tests/tools/test_mcp_reload_wakes_parked.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5fbf2c3bf37deadfc461c51bc4f39335fc2048fe
+--- /dev/null
++++ b/tests/tools/test_mcp_reload_wakes_parked.py
+@@ -0,0 +1,62 @@
++"""BipAgents patch 0033: an explicit ``reload-plugins`` wakes the profile's parked MCP servers.
++
++A profile the bridge just made (or a spare it just gave to the person) connects its MCP servers before the bridge
++knows its key: three refusals, parked. Its ``reload-plugins`` (the caller rewrote the entries and wants them now)
++woke them in v0.23.1, as every discovery did. v0.23.5 wakes a parked server once per park streak only
++(official-plugins#401: no respawn loop on every cron tick): after one failed revival it stayed parked under its
++backoff, the bridge never saw the new agent list its tools and restarted the whole gateway (21-23 s per agent).
++An explicit reload wakes them again; an OAuth park still waits for a re-authorization; another profile's servers
++are left alone.
++"""
++import asyncio
++import threading
++from types import SimpleNamespace
++
++from tools import mcp_tool as core
++from tools import mcp_tool_discovery as discovery
++
++
++def _parked(name, scope, **extra):
++    server = SimpleNamespace(name=name, session=None, _reconnect_event=threading.Event(),
++                             _parked_probe_failures=2, _park_quiet=True, _auth_park=None, **extra)
++    key = name if scope is None else (scope, name)
++    core._servers[key] = server
++    core._server_scope_keys[key] = scope
++    return key, server
++
++
++def test_an_explicit_reload_wakes_this_profiles_parked_servers(monkeypatch):
++    monkeypatch.setattr(core, "_mcp_registry_scope", lambda: "/h/profiles/vie")
++    monkeypatch.setattr(core, "_mcp_loop", None)
++    keys = []
++    try:
++        k1, mine = _parked("bipagents", "/h/profiles/vie")
++        k2, oauth = _parked("notion", "/h/profiles/vie")
++        oauth._auth_park = (SimpleNamespace(credential_stamp=lambda: 1), 1)
++        k3, other = _parked("bipagents", "/h/profiles/budget")
++        k4, live = _parked("bipagents_files", "/h/profiles/vie")
++        live.session = object()
++        keys = [k1, k2, k3, k4]
++        assert discovery.wake_parked_servers() == ["bipagents"]
++        assert mine._reconnect_event.is_set() and mine._parked_probe_failures == 0 and mine._park_quiet is False
++        assert not oauth._reconnect_event.is_set(), "an OAuth park waits for a re-authorization"
++        assert not other._reconnect_event.is_set() and other._parked_probe_failures == 2, "another profile's"
++        assert not live._reconnect_event.is_set(), "a connected server is left as it is"
++    finally:
++        for key in keys:
++            core._servers.pop(key, None)
++            core._server_scope_keys.pop(key, None)
++
++
++def test_the_reload_verb_wakes_them_after_its_reconcile(monkeypatch):
++    from gateway import run_plugin_rewire
++    import tools.mcp_tool_discovery as d
++    calls = []
++    monkeypatch.setattr(d, "reconcile_mcp_servers_with_config", lambda: calls.append("reconcile") or
++                        {"removed": [], "added": [], "pending": []})
++    monkeypatch.setattr(d, "wake_parked_servers", lambda: calls.append("wake") or ["bipagents"])
++    runner = SimpleNamespace(config=SimpleNamespace(multiplex_profiles=False))
++    monkeypatch.setattr("gateway.run_turn.GatewayTurnMixin._standalone_launch_scope",
++                        staticmethod(lambda: __import__("contextlib").nullcontext()))
++    run_plugin_rewire._reconcile_plugin_mcp_servers(runner, __import__("pathlib").Path("/h"))
++    assert calls == ["reconcile", "wake"]
+diff --git a/tools/mcp_tool_discovery.py b/tools/mcp_tool_discovery.py
+index 8329e3dcd7eab131bc0d62d2e3d695a3bf96df21..d53397265f482784439a01c6544e3a76639d6294 100644
+--- a/tools/mcp_tool_discovery.py
++++ b/tools/mcp_tool_discovery.py
+@@ -702,6 +702,28 @@ def reconcile_mcp_servers_with_config() -> dict[str, list[str]]:
+             "pending": sorted(connecting - wanted)}
+ 
+ 
++def wake_parked_servers() -> list[str]:
++    """BipAgents 0033: this profile's parked MCP servers woken now, whatever their park streak, for an explicit
++    ``reload-plugins`` (its caller just rewrote the profile's MCP entries and wants them connected now). Discovery
++    wakes a parked server once per park streak (official-plugins#401), so a profile whose first connects were refused
++    (a new agent's, before its key was known) stayed parked under its backoff. An OAuth park still waits for a
++    re-authorization. The rebuilt transport reads its entry from config.yaml again (``_refresh_remote_config``).
++    Returns the names woken."""
++    scope = _core._mcp_registry_scope()
++    with _core._lock:
++        parked = [(key, srv) for key, srv in _core._servers.items()
++                  if _core._server_scope_keys.get(key) == scope and getattr(srv, "session", None) is None]
++    woken = []
++    for key, srv in sorted(parked, key=lambda item: str(item[0])):
++        if getattr(srv, "_auth_park", None) is not None:
++            continue
++        srv._parked_probe_failures = 0
++        srv._park_quiet = False
++        if _loop._signal_reconnect(srv):
++            woken.append(_key_name(key))
++    return woken
++
++
+ def _unregistered(wanted: set[str], scope) -> set[str]:
+     with _core._lock:
+         # Same resolution ``_select_new_servers`` applies: this scope's own connection OR a shared

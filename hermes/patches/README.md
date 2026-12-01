@@ -43,6 +43,7 @@ upstream PRs: 0027, 0025, 0020, 0026, 0011, 0017, 0009's `!name`, 0013.
 | 0029 calls to a `call_context` server go side by side per session | `tools/mcp_tool.py`, `tools/mcp_tool_handlers.py`, `tools/mcp_tool_sampling.py`, `tools/mcp_tool_server_run.py` |
 | 0031 a program the sandbox's memory ceiling stopped says so | `tools/environments/docker.py`, `tools/code_kernel_remote.py` |
 | 0032 a conversation's approval request carries the gate's `pattern_key` | `gateway/session_pending_controls.py` |
+| 0033 an explicit `reload-plugins` wakes the profile's parked MCP servers | `tools/mcp_tool_discovery.py`, `gateway/run_plugin_rewire.py` |
 
 ## How the patches are kept
 
@@ -576,6 +577,7 @@ rebased, 0030 retired, 0032 new. Each patch was cherry-picked from `v0.23.1..bip
 | 0029 calls side by side | **redone** on upstream's `_tool_call_scope`: a `call_context` server's call of a session takes `_RpcLock.for_session` there, its snapshot and prompt callbacks kept per session; upstream's elicitation flow (`_on_turn_thread`, the form asker, the consent) finds the call by the session the elicitation's `_meta` names (`call_for`), declined when it can't be told. Upstream's own parallel path (HTTP, no elicitation, `supports_parallel_tool_calls`) is unchanged; the pay server needs elicitation, so ours stays. Test fakes are trusted servers (v0.23.5's trust gate fails closed for a server no config names, 8faafbb18b). `_RpcLock` gives its inner lock's `_waiters` (upstream's `test_mcp_http_parallel_recovery` reads them); the tests' stand-in for `_resolve_server_key` takes any argument and the modules binding it are imported first (upstream's MCP tests run after them in one process) |
 | 0030 Bot Desktop | **retired**: upstream's, identical |
 | 0032 approval `pattern_key` | **new** (below) |
+| 0033 reload wakes parked servers | **new** (below): the new agents' creation time on v0.23.5 |
 
 **With it.** The bridge: `manage_connections` behind the search (`HERMES_DEFAULT_DEFERRED`, upstream's default since
 0.23.5; out of `COMMON_FIRST`); `security.redact_phone_numbers: false` in each profile (Alex 01/12: phone numbers shown
@@ -1034,3 +1036,22 @@ the Runs API sends it; nothing else changes, and a prompt without one sends none
 fail without it). The bridge's side: approval_level.rs
 `a_notion_write_in_a_conversation_is_told_by_the_key_hermes_patch_0032_sends` (fails when this patch is gone).
 Candidate for a small upstream PR.
+
+## 0033 — an explicit `reload-plugins` wakes the profile's parked MCP servers
+
+**Problem.** A profile just made (a new agent, or a spare the bridge gives to the person: agents_admin.rs) connects
+its MCP servers before the bridge knows its key: refused three times (401 « unknown agent »), parked. v0.23.1 woke a
+parked server on every discovery, so the bridge's `reload-plugins` brought the new agent's tools at once (a spare
+taken in 0.4 s on a lab place, 01/12). v0.23.5 wakes one once per park streak (`_select_new_servers`,
+official-plugins#401: no respawn loop of a broken child on every cron tick): after one failed revival it stays parked
+under its backoff, so the bridge never saw the new agent list its tools within its 20 s, restarted the hub's whole
+gateway, and an agent's creation took 21-23 s.
+
+**What the patch does.** `reload-plugins` (gateway/run_plugin_rewire.py `_reconcile_plugin_mcp_servers`), after its
+reconcile, wakes the profile's parked servers whatever their streak (`tools/mcp_tool_discovery.py
+wake_parked_servers`: streak counters reset, reconnect signalled; the rebuilt transport reads its entry from
+config.yaml again). An OAuth park still waits for a re-authorization; other profiles' servers and connected ones are
+left alone. Only on that explicit verb: discovery's own ticks keep upstream's rule.
+
+**Files.** `tools/mcp_tool_discovery.py`, `gateway/run_plugin_rewire.py`; new
+`tests/tools/test_mcp_reload_wakes_parked.py` (2 tests, both fail without it).
