@@ -30,7 +30,7 @@
 //!
 //! `turn`: one of her queued messages started its turn, her bridge follows it (its approvals in her Boîte, pushed).
 //!
-//!     POST /family/fa/health {agent, title, facts}   → {ok, filed}
+//!     POST /family/fa/health {agent, title, facts}   → {ok, filed, cut}
 //!
 //! Health her turn asked the family's agent to note, never in the family Carnet: filed in her own private Carnet
 //! (`health`; family_agent.rs `file_health`).
@@ -200,6 +200,32 @@ pub fn author_of(config: &Config, agent: &str, run_id: &str, creator: &str) -> A
             Author { household, name }
         })
         .unwrap_or_else(|| Author::creator(creator))
+}
+
+/// The creator's own turns of the family conversation this run of the bridge started (`started`, from his message:
+/// threads/send.rs, msg_queue.rs): (agent, run id), the latest `CREATOR_TURNS_KEPT`.
+static CREATOR_TURNS: LazyLock<std::sync::Mutex<std::collections::VecDeque<(String, String)>>> =
+    LazyLock::new(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+const CREATOR_TURNS_KEPT: usize = 200;
+
+fn note_creator_turn(agent: &str, run_id: &str) {
+    let mut turns = CREATOR_TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    turns.push_back((agent.to_string(), run_id.to_string()));
+    while turns.len() > CREATOR_TURNS_KEPT {
+        turns.pop_front();
+    }
+}
+
+/// The writer of `run_id` only when it is known for sure (review of carnet-no-health, 01/12): a member whose entry
+/// holds it, or the creator for a turn his own message started (`started`). None for any other run — a routine a
+/// member asked for, the brake's rescue turn, a background task — where `author_of` would say « the creator ».
+pub fn turn_author(config: &Config, agent: &str, run_id: &str, creator: &str) -> Option<Author> {
+    let author = author_of(config, agent, run_id, creator);
+    if !author.is_creator() {
+        return Some(author);
+    }
+    let turns = CREATOR_TURNS.lock().unwrap_or_else(|e| e.into_inner());
+    turns.iter().any(|(a, r)| a == agent && r == run_id).then_some(author)
 }
 
 /// The run instructions of a turn in the family conversation (a member's; none for the creator's).
@@ -470,6 +496,9 @@ pub fn said(state: &AppState, agent: &AgentConfig, author: &Author, words: &str,
 /// is noted in her entry (who writes, her tokens), and its end tells everyone its reply.
 pub fn started(state: &AppState, agent: &AgentConfig, run_id: &str, author: &Author, tip: &str, queued: bool) {
     let config = state.config();
+    if author.is_creator() {
+        note_creator_turn(&agent.name, run_id);
+    }
     let key = (!author.is_creator()).then(|| {
         let key = entry(&config, &agent.name, &author.household, Some(&author.name)).unwrap_or_else(|_| key_of(&agent.name, &author.household));
         let _ = shares::update(&shares::owner_path(&config), |data| {
@@ -678,10 +707,24 @@ async fn told(State(state): State<AppState>, headers: HeaderMap, body: Bytes) ->
 
 // -- health for a member's own Carnet ---------------------------------------------------------------------------
 
+/// What a member's bridge filed of the health sent to it (`health`): lines filed, lines cut to fit.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Filed {
+    pub filed: usize,
+    pub cut: usize,
+}
+
 /// Health a member's turn asked the family's agent to note, never in the family Carnet (Alex, 01/12): filed in her own
-/// private Carnet by her bridge (`POST /family/fa/health`, the household key). Whether it was filed.
-pub async fn health_to_member(state: &AppState, household: &str, agent: &str, title: &str, lines: &[String]) -> bool {
-    let Some(entry) = state.households.get(household) else { return false };
+/// private Carnet by her bridge (`POST /family/fa/health`, the household key). None: her bridge out of reach or
+/// refusing.
+pub async fn health_to_member(
+    state: &AppState,
+    household: &str,
+    agent: &str,
+    title: &str,
+    lines: &[String],
+) -> Option<Filed> {
+    let entry = state.households.get(household)?;
     let url = format!("{}/family/fa/health", crate::family_relay::reach_url(&entry));
     let key = entry.get("key_out").map(py::py_str).unwrap_or_default();
     let body = json!({"agent": agent, "title": title, "facts": lines});
@@ -693,15 +736,19 @@ pub async fn health_to_member(state: &AppState, household: &str, agent: &str, ti
         .send()
         .await;
     match sent {
-        Ok(resp) if resp.status().is_success() => true,
+        Ok(resp) if resp.status().is_success() => {
+            let answer: Value = resp.json().await.unwrap_or(Value::Null);
+            let count = |k: &str| answer.get(k).and_then(Value::as_u64).unwrap_or(0) as usize;
+            Some(Filed { filed: count("filed"), cut: count("cut") })
+        }
         Ok(resp) => {
             let status = resp.status();
             tracing::info!(household = %household, status = %status, "family agent: health not filed by her bridge");
-            false
+            None
         }
         Err(err) => {
             tracing::info!(household = %household, error = %err, "family agent: her bridge out of reach for health");
-            false
+            None
         }
     }
 }
@@ -709,6 +756,7 @@ pub async fn health_to_member(state: &AppState, household: &str, agent: &str, ti
 /// Facts one call files at most, and their length.
 const HEALTH_FACTS_MAX: usize = 20;
 const HEALTH_FACT_CHARS: usize = 300;
+const HEALTH_TITLE_CHARS: usize = 80;
 
 /// `POST /family/fa/health` {agent, title, facts}: what the family's agent (held by the calling household) was asked to
 /// note in this person's turn and that tells health, filed in her own private Carnet (notebook::note_apart: her
@@ -729,25 +777,50 @@ async fn health(State(state): State<AppState>, headers: HeaderMap, body: Bytes) 
     else {
         return Err(HttpError::new(404, "no such family agent"));
     };
-    let facts: Vec<String> = body
+    let title: String =
+        crate::notebook::plain_name(&tk::str_or_empty(body.get("title"))).chars().take(HEALTH_TITLE_CHARS).collect();
+    // health only: a line that tells it, or any line of a page named for it (« Rendez-vous médical de papa » ›
+    // « Le 3 décembre à 10 h »: review of carnet-no-health, B1)
+    let health = crate::notebook::lexicon::extracted_health;
+    let named_for_it = health(&title);
+    let given: Vec<String> = body
         .get("facts")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .take(HEALTH_FACTS_MAX)
-        .map(|f| tk::squeeze(tk::str_or_empty(Some(f)).trim()).chars().take(HEALTH_FACT_CHARS).collect::<String>())
-        .filter(|f| !f.is_empty() && crate::notebook::lexicon::extracted_health(f))
+        .map(|f| tk::squeeze(tk::str_or_empty(Some(f)).trim()))
+        .filter(|f| !f.is_empty())
         .collect();
-    let title: String = tk::squeeze(tk::str_or_empty(body.get("title")).trim()).chars().take(80).collect();
-    let shown = Some(str_of(&entry, "name")).filter(|n| !n.is_empty()).unwrap_or_else(|| agent.clone());
+    let mut cut = given.len().saturating_sub(HEALTH_FACTS_MAX);
+    let mut facts: Vec<String> = Vec::new();
+    for fact in given.into_iter().take(HEALTH_FACTS_MAX) {
+        if fact.chars().count() > HEALTH_FACT_CHARS {
+            cut += 1;
+        }
+        let fact: String = fact.chars().take(HEALTH_FACT_CHARS).collect();
+        if named_for_it || health(&fact) {
+            facts.push(fact);
+        }
+    }
+    // the agent's name is the calling household's: on one line (review of carnet-no-health, B2)
+    let shown = Some(crate::notebook::plain_name(&str_of(&entry, "name")))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| crate::notebook::plain_name(&agent));
     let who = crate::notebook::Who { by: id.clone(), name: shown, agent: None, phone: None };
-    let filed = tokio::task::spawn_blocking(move || crate::notebook::note_apart(&config, &title, &facts, &who))
-        .await
-        .map_err(|err| HttpError::new(500, err.to_string()))?
-        .map_err(|err| HttpError::new(500, format!("{err:#}")))?;
-    tracing::info!(agent = %id, filed = filed, "family agent: health filed in this person's own Carnet");
-    Ok(web::ok(json!({"ok": true, "filed": filed})))
+    let done = tokio::task::spawn_blocking(move || crate::notebook::note_apart(&config, &title, &facts, &who)).await;
+    // a failure stays in this bridge's log: the calling household hears « not filed », never why
+    let why = match done {
+        Ok(Ok(filed)) => {
+            tracing::info!(agent = %id, filed = filed, cut = cut, "family agent: health filed in her own Carnet");
+            return Ok(web::ok(json!({"ok": true, "filed": filed, "cut": cut})));
+        }
+        Ok(Err(err)) => format!("{err:#}"),
+        Err(err) => err.to_string(),
+    };
+    tracing::warn!(agent = %id, error = %why, "family agent: health not filed in this person's own Carnet");
+    Err(HttpError::new(500, "not filed"))
 }
+
 
 /// What a linked household's bridge may call (its key). Mounted at the root.
 pub fn household_router() -> Router<AppState> {
@@ -814,6 +887,20 @@ async fn go_away(state: &AppState, agent: &AgentConfig) -> anyhow::Result<usize>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of carnet-no-health (a): whose turn a run is, for the health the family's agent files, only when known
+    /// for sure. A run no member's entry holds is the creator's only when his own message started it; any other (a
+    /// routine a member asked for, the brake's rescue, a background task) is nobody's: nothing is filed for it.
+    #[test]
+    fn a_runs_writer_is_known_only_for_a_turn_a_message_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::notebook::tests_config(dir.path());
+        assert_eq!(author_of(&config, "cuisine", "run-routine", "Alex"), Author::creator("Alex"), "as before");
+        assert_eq!(turn_author(&config, "cuisine", "run-routine", "Alex"), None);
+        note_creator_turn("cuisine", "run-his-message");
+        assert_eq!(turn_author(&config, "cuisine", "run-his-message", "Alex"), Some(Author::creator("Alex")));
+        assert_eq!(turn_author(&config, "potager", "run-his-message", "Alex"), None, "another agent's run");
+    }
 
     #[test]
     fn a_message_carries_its_writer_and_the_timeline_takes_it_off() {

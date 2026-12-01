@@ -1015,39 +1015,53 @@ pub fn call_tool(
 
 /// Health the agent was asked to note (`HealthApart`) filed in the asking member's own private Carnet (Alex, 01/12):
 /// the creator's on this place (notebook::note_apart: the private health part, else « À ranger »), a member's by her
-/// own bridge (family_thread::health_to_member). Its turn's writer says whose it is; unknown, nothing is filed. The
-/// words for the agent (English: it tells the person where it went).
+/// own bridge (family_thread::health_to_member). Only for a turn whose writer is known for sure
+/// (family_thread::turn_author: never a routine, a rescue or a background turn put on the creator); else nothing is
+/// filed. The words for the agent (English: it tells the person where it went, or that nothing was saved).
 pub async fn file_health(state: &AppState, agent: &AgentConfig, apart: &HealthApart) -> String {
     const NEVER: &str = "Health information is never written in the family Carnet (every member reads it)";
     if apart.lines.is_empty() {
         return format!("{NEVER}: nothing written there.");
     }
     let config = state.config();
-    let Some(turn) = state.hub.turn_of(&agent.name, NOTEBOOK_WRITE) else {
+    let author = state.hub.turn_of(&agent.name, NOTEBOOK_WRITE).and_then(|turn| {
+        crate::family_thread::turn_author(&config, &agent.name, &turn.run_id, &state.households.name())
+    });
+    let Some(author) = author else {
         return format!("{NEVER}, and whose turn this is is unknown: nothing saved. Ask the person to note it with \
                         their own agent.");
     };
-    let author = crate::family_thread::author_of(&config, &agent.name, &turn.run_id, &state.households.name());
     let filed = if author.is_creator() {
         let who = crate::notebook::Who::agent(&config, &agent.name);
         let (c, title, lines) = (config.clone(), apart.title.clone(), apart.lines.clone());
         let done = tokio::task::spawn_blocking(move || crate::notebook::note_apart(&c, &title, &lines, &who)).await;
         match done {
-            Ok(Ok(_)) => true,
+            Ok(Ok(filed)) => Some(crate::family_thread::Filed { filed, cut: 0 }),
             Ok(Err(err)) => {
                 tracing::warn!(error = %format!("{err:#}"), "family agent: health not filed apart");
-                false
+                None
             }
-            Err(_) => false,
+            Err(_) => None,
         }
     } else {
         crate::family_thread::health_to_member(state, &author.household, &agent.name, &apart.title, &apart.lines).await
     };
-    if filed {
-        format!("{NEVER}: saved in {}'s own private Carnet instead, where only they see it.", author.name)
-    } else {
-        format!("{NEVER}, and {}'s own Carnet could not be reached: nothing saved. Ask them to note it with their own \
-                 agent.", author.name)
+    let name = &author.name;
+    match filed {
+        Some(f) if f.filed > 0 && f.cut > 0 => format!(
+            "{NEVER}: saved in {name}'s own private Carnet instead, where only they see it — but {} line(s) were too \
+             long or too many and were cut: tell them to check it.",
+            f.cut
+        ),
+        Some(f) if f.filed > 0 => {
+            format!("{NEVER}: saved in {name}'s own private Carnet instead, where only they see it.")
+        }
+        Some(_) => format!("{NEVER}, and {name}'s own Carnet kept none of it: nothing saved. Ask them to note it with \
+                            their own agent."),
+        None => format!(
+            "{NEVER}, and {name}'s own Carnet could not be reached: nothing saved. Ask them to note it with their own \
+             agent."
+        ),
     }
 }
 

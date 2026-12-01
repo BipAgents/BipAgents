@@ -88,7 +88,8 @@ fn records_are_checked_against_their_document() {
 }
 
 /// Model bench of 01/12 (carnet-no-health): health never reaches the Carnet from a model's extraction either: a
-/// doctor's booking, a medicine from the pharmacy are left out; an insurance named « santé » is a contract, kept.
+/// doctor's booking, a medicine from the pharmacy are left out; an insurance named « santé » is a contract, kept; a
+/// purchase whose shop tells health keeps its item, without the shop (review: never a whole record for one word).
 #[test]
 fn health_records_are_left_out() {
     let text = "Doctolib : rendez-vous confirmé le 3 décembre 2026 à 10 h avec le Dr Martin, cardiologue, Clinique du \
@@ -107,6 +108,13 @@ Commande du 2 mai 2024 chez Boutique Cycles : casque de vélo, 49,00 €.";
     assert!(at(json!({"type": "purchase", "fields": {"item": "Casque de vélo", "store": "Boutique Cycles",
         "price": "49,00 €"}}))
     .is_ok());
+    let text = "Centre dentaire du Parc, 2 mai 2024 : brosse à dents électrique, 59,00 €. Enceinte JBL, 89,00 €.";
+    let (_, kept) = check(&json!({"type": "purchase", "fields": {"item": "Brosse à dents électrique",
+        "store": "Centre dentaire du Parc", "price": "59,00 €"}}), text, "2024-05-02")
+    .unwrap();
+    assert!(kept.contains_key("item") && !kept.contains_key("store"), "{kept:?}");
+    let speaker = json!({"type": "purchase", "fields": {"item": "Enceinte JBL", "price": "89,00 €"}});
+    assert!(check(&speaker, text, "2024-05-02").is_ok());
 }
 
 fn doc_in(title: &str, text: &str) -> DocIn {

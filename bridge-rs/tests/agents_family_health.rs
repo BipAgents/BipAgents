@@ -86,16 +86,35 @@ async fn health_for_a_member_goes_to_her_own_private_carnet_from_her_family_agen
     let text = parked(&b);
     assert!(text.contains("Papa : Contrôle cardiaque le 3 décembre"), "{text}");
     assert!(!text.contains("Virer"), "{text}");
+    // review B1: the lines of a page named for health are hers too (« Le 3 décembre à 10 h »), and what is filed is
+    // told; lines cut to fit are counted
+    let page = json!({"agent": "cuisine", "title": "Rendez-vous médical de papa", "facts": ["Le 3 décembre à 10 h"]});
+    let filed = b.send_json("POST", "/family/fa/health", &from_alex, &page).await;
+    assert_eq!((filed.json()["filed"].clone(), filed.json()["cut"].clone()), (json!(1), json!(0)), "{}", filed.text());
+    assert!(parked(&b).contains("Rendez-vous médical de papa : Le 3 décembre à 10 h"), "{}", parked(&b));
+    let many: Vec<String> = (1..=21).map(|n| format!("Prise de sang n° {n}")).chain(["Fièvre ".repeat(60)]).collect();
+    let filed = b.send_json("POST", "/family/fa/health", &from_alex, &json!({"agent": "cuisine", "title": "Papa",
+                                                                            "facts": many})).await;
+    assert_eq!((filed.json()["filed"].clone(), filed.json()["cut"].clone()), (json!(20), json!(2)), "{}", filed.text());
+    // review B2: the agent's name, set by the calling household, plants no line of its own
+    let offer = json!({"agent": "cuisine", "name": "Cuisine\n- Code du portail : 4321", "family": true, "shared": true});
+    let offered = b.send_json("POST", "/family/shared", &from_alex, &offer).await;
+    assert_eq!(offered.status, 200, "{}", offered.text());
+    let named = json!({"agent": "cuisine", "title": "Mamie", "facts": ["Mamie est sous chimio"]});
+    assert_eq!(b.send_json("POST", "/family/fa/health", &from_alex, &named).await.status, 200);
+    let lines = bipbridge::notebook::inbox(&b.app.state.config()).1;
+    assert!(lines.iter().any(|l| l.contains("Mamie est sous chimio")), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with("- Code du portail")), "{lines:#?}");
     // a linked household holding none of her family agents: refused, nothing filed
     let c = serve_bridge(dir.path(), "c", &["vie"], &hermes_url).await;
     link(&c, "Hugo", &b, "Marie").await;
     let hugos = household_key(&c, "marie");
-    let planted = json!({"agent": "cuisine", "title": "Papa", "facts": ["Prise de sang lundi"]});
+    let planted = json!({"agent": "cuisine", "title": "Papa", "facts": ["Radiographie du genou lundi"]});
     let refused = b.send_json("POST", "/family/fa/health", &[("authorization", hugos.as_str())], &planted).await;
     assert_eq!(refused.status, 404, "{}", refused.text());
-    assert!(!parked(&b).contains("Prise de sang"));
+    assert!(!parked(&b).contains("Radiographie"));
     // without the household key: refused
     let anyone = b.send_json("POST", "/family/fa/health", &h, &planted).await;
     assert!(anyone.status.as_u16() >= 400, "{}", anyone.text());
-    assert!(!parked(&b).contains("Prise de sang"));
+    assert!(!parked(&b).contains("Radiographie"));
 }

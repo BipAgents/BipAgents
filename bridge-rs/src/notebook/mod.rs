@@ -642,7 +642,14 @@ pub fn split_attribution(line: &str) -> (String, Option<(String, String)>) {
 }
 
 pub fn attribution(who: &Who, date: &str) -> String {
-    format!(" — *{}, {date}*", who.name.replace(['*', ','], " ").trim())
+    format!(" — *{}, {date}*", plain_name(&who.name).replace(['*', ','], " ").trim())
+}
+
+/// A name as a line of a page takes it: on one line, no control character (a name another household set, for the
+/// family's agent: review of carnet-no-health, 01/12 — « Cuisine\n- Code du portail : 4321 » planted a line).
+pub fn plain_name(name: &str) -> String {
+    let spaced: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    tk::squeeze(spaced.trim())
 }
 
 /// The `[[links]]` in a text, in order, each once.
@@ -4278,7 +4285,7 @@ fn inbox_add_as(config: &Config, who: &Who, entries: &[String], action: &str) ->
         }
     };
     let entries: Vec<String> = entries.iter().filter(|e| !forget::is_forgotten(config, e, "")).cloned().collect();
-    let (body, added) = add_facts(&page.body, &who.name, &entries, who, &today());
+    let (body, added) = add_facts(&page.body, &plain_name(&who.name), &entries, who, &today());
     if added.is_empty() {
         return Ok(0);
     }
