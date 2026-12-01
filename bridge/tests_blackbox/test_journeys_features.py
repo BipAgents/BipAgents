@@ -81,7 +81,7 @@ def test_j39_the_agent_starts_its_task_itself_and_nothing_of_it_is_shown(journey
     assert not [r for r in rows if "Dossier location" in str(r)], rows   # no notification for it
     [task] = [j for j in tasks(journey.bridge) if j["title"].endswith("Dossier location")]
     assert task["state"] == "running", task
-    assert journey.bridge.get("/v1/jobs", headers=AUTH).status_code == 404
+    assert journey.bridge.get("/v1/jobs", headers=AUTH).json() == {"jobs": []}   # an app before 1.2: nothing listed
 
 
 def test_j46_a_running_task_stops_with_its_conversations_stop(journey):
