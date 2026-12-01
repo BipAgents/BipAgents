@@ -246,6 +246,7 @@ def test_a_place_only_full_is_left_alone(tmp_path, monkeypatch):
     assert killed == []
 
 
+@pytest.mark.linux   # os.pidfd_open is Linux's (the Mac lane failed it, 1/12)
 def test_a_program_is_stopped_through_a_pidfd_only_while_still_in_its_place(tmp_path):
     """No PID reused between the look and the kill: the pidfd is taken first, then the program is seen in the
     place's slice."""
