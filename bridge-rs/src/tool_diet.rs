@@ -37,15 +37,18 @@ use serde_json::Value;
 use crate::agents_admin::pyyaml::Yaml;
 use crate::config::{AgentConfig, Config};
 
-/// Hermes 0.22.5's `tools.tool_search.defer` default (hermes_cli/config_defaults.py): kept, since an explicit list
-/// replaces it wholesale. Its `browser_vault` is a `VAULT_TOOLS` entry here.
-pub const HERMES_DEFAULT_DEFERRED: [&str; 18] = [
+/// Hermes 0.23.5's `tools.tool_search.defer` default (hermes_cli/config_defaults.py): kept, since an explicit list
+/// replaces it wholesale. Its `browser_vault` is a `VAULT_TOOLS` entry here, its `text_to_speech` an
+/// `ALWAYS_DEFERRED` one.
+pub const HERMES_DEFAULT_DEFERRED: [&str; 19] = [
     "computer_use",
     "session_search",
     "image_generate",
     "todo_list",
     "process_manage",
     "cronjob_manage",
+    // behind the search by default since Hermes 0.23.5 (was in view, second of `COMMON_FIRST`)
+    "manage_connections",
     "drive_preview",
     "gui_tour",
     "desktop_preview",
@@ -187,9 +190,8 @@ pub const MAX_TURNS: u32 = 150;
 /// first in each agent's tool list in this order (Hermes' sorted order of their names), so that any agent's first call
 /// reads them from the cache another agent left (`tools.order_first`, Hermes patch 0022). Those of the bridge are in
 /// view for every kind ([`diet`]); a tool an agent lacks is skipped (the prefix stops being common there).
-pub const COMMON_FIRST: [&str; 27] = [
+pub const COMMON_FIRST: [&str; 26] = [
     "clarify",
-    "manage_connections",
     // in view for a voice call's turns, where what it notes can't be made (live_calls.rs, 4/11)
     "mcp__bipagents__after_call",
     "mcp__bipagents__create_page",
