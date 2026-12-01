@@ -1604,7 +1604,7 @@ async fn isoler_toggle_and_migration() {
     let gpt_s = app.get("/v1/agents/gpt/settings", &h).await.json();
     assert_eq!(gpt_s["isolation"]["on"], json!(true), "partially open agent must migrate isolated (fail-closed): {gpt_s}");
     let own_s = app.get("/v1/agents/wellness/settings", &h).await.json();
-    assert_eq!(own_s["isolation"], json!({"on": false, "outside": null}), "local-model agent not isolated: {own_s}");
+    assert_eq!(own_s["isolation"], json!({"on": false, "outside": null, "locked": false}), "local-model agent not isolated: {own_s}");
 
     // 2. tool_access: "full" takes for_all tools, "gpt" does NOT
     let access = app.get("/v1/tools/access", &h).await.json();

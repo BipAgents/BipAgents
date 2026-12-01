@@ -386,3 +386,16 @@ def test_review3_fix_a_call_s_turns_close_session_search_for_a_protected_agent(b
                                                             "text": "Et maintenant ?"})
     assert sent.status_code == 200, sent.text
     assert "session_search" not in fakes.hermes.streams[-1]["model_options"]["closed_tools"]
+
+
+def test_a_model_that_may_train_never_leaves_isolation(bridges, fakes):
+    """Alex 30/11 (Google's « Limited Use »): an agent on DeepSeek's own API stays isolated: the route refuses
+    (409 may_train), its settings say `locked`, a restart keeps it so."""
+    bridge, home = place(bridges, fakes, hub_model="model:\n  provider: deepseek\n  default: deepseek-chat\n",
+                         agents=("Coach",))
+    shown = settings(bridge, "coach")
+    assert shown["isolation"]["on"] is True and shown["isolation"]["locked"] is True, shown["isolation"]
+    refused = bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "coach", "on": False})
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "may_train", refused.text
+    bridge.restart(write=False)
+    assert settings(bridge, "coach")["isolation"]["on"] is True

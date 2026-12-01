@@ -1,5 +1,5 @@
 //! Google's « Limited Use » (OAuth verification refused 30/11, Alex: option 2): an agent whose model may train on what
-//! it receives (DeepSeek direct, OpenRouter, a model the bridge cannot tell…) never gets Google's data, by any door,
+//! it receives (DeepSeek direct, OpenRouter: Alex 30/11) never gets Google's data, by any door,
 //! even taken out of « Isoler » (limited_use.rs). Black box: the bridge's own functions and its routes.
 
 mod common;
@@ -106,9 +106,8 @@ async fn an_agent_on_a_provider_that_may_train_never_gets_googles_tools() {
     let dir = tempfile::tempdir().unwrap();
     let config = place(dir.path());
     connect(&config, &["vie", "gpt", "ds"], &["vie", "gpt", "ds"]);
-    out_of_isolation(&config, "ds");
     out_of_isolation(&config, "gpt");
-    assert!(!bipbridge::google_calendar::offered(&config, "ds"), "DeepSeek direct, out of isolation, has Google Calendar");
+    assert!(!bipbridge::google_calendar::offered(&config, "ds"), "DeepSeek direct has Google Calendar");
     assert!(bipbridge::google_calendar::offered(&config, "gpt") && bipbridge::google_calendar::offered(&config, "vie"));
     // Drive: Google's folder never, Dropbox's still
     let ds = config.agent(Some("ds")).unwrap().clone();
@@ -129,14 +128,24 @@ async fn an_agent_on_a_provider_that_may_train_never_gets_googles_tools() {
     )
     .unwrap();
     assert!(!bipbridge::google_calendar::offered(&config, "gpt"), "a DeepSeek fallback keeps Google Calendar");
-    // OpenRouter, a server nobody knows, an unreadable model: kept from it too
+    // OpenRouter, by name or by address: kept from it too
     for yaml in [
         "model:\n  provider: openrouter\n  default: x\n",
-        "model:\n  provider: custom\n  base_url: https://llm.example.org/v1\n  default: x\n",
-        "model:\n  provider: mistral\n  default: mistral-large\n",
+        "model:\n  provider: custom\n  base_url: https://openrouter.ai/api/v1\n  default: x\n",
+        "model:\n  provider: custom\n  base_url: https://api.deepseek.com/v1\n  default: x\n",
     ] {
         std::fs::write(folder.join("config.yaml"), yaml).unwrap();
         assert!(!bipbridge::google_calendar::offered(&config, "gpt"), "{yaml}");
+    }
+    // everything else as before (Alex 30/11: « le problème est DeepSeek »)
+    for yaml in [
+        "model:\n  provider: gemini\n  default: gemini-3\n",
+        "model:\n  provider: mistral\n  default: mistral-large\n",
+        "model:\n  provider: openai-codex\n  default: gpt-6.1\n",
+        "model:\n  provider: custom\n  base_url: https://llm.example.org/v1\n  default: x\n",
+    ] {
+        std::fs::write(folder.join("config.yaml"), yaml).unwrap();
+        assert!(!bipbridge::limited_use::kept(&config, "gpt"), "{yaml}");
     }
     // EUrouter (no training, no retention asked on every call): kept
     std::fs::write(folder.join("config.yaml"), "model:\n  provider: custom\n  base_url: https://api.eurouter.ai/api/v1\n  default: glm\n").unwrap();
@@ -153,10 +162,7 @@ async fn the_routes_refuse_an_agent_on_a_provider_that_may_train() {
     let app = TestApp::new(config.clone());
     let (k, v) = auth();
     let h = [(k, v.as_str())];
-    for ds_isolated in [true, false] {
-        if !ds_isolated {
-            out_of_isolation(&config, "ds");
-        }
+    {
         let r = app.send_json("PUT", "/v1/google-calendar/agents", &h, &json!({"agents": ["vie", "ds"]})).await;
         assert_eq!((r.status.as_u16(), r.json()["detail"]["code"].as_str()), (409, Some("google_limited_use")), "{}", r.text());
         let r = app.send_json("POST", "/v1/google-calendar/start", &h, &json!({"agents": ["ds"], "client": "ios"})).await;
@@ -183,17 +189,17 @@ async fn the_routes_refuse_an_agent_on_a_provider_that_may_train() {
 async fn an_agent_already_in_that_case_is_cut_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let config = place(dir.path());
-    connect(&config, &["vie", "ds"], &["vie", "ds"]);
-    out_of_isolation(&config, "ds");
+    connect(&config, &["vie", "gpt"], &["vie", "gpt"]);
+    out_of_isolation(&config, "gpt");
+    set_model(&config, "gpt", "deepseek", "deepseek-chat");
     assert!(bipbridge::limited_use::needs_cut(&config));
     let run = quiet_run();
     bipbridge::tool_access::sync(&config, &run).await;
-    assert!(!calendar_agents(&config).contains(&"ds".to_string()), "{:?}", calendar_agents(&config));
+    assert!(!calendar_agents(&config).contains(&"gpt".to_string()), "{:?}", calendar_agents(&config));
     assert!(calendar_agents(&config).contains(&"vie".to_string()));
-    assert!(!folder_agents(&config, "google_drive").contains(&"ds".to_string()), "{:?}", folder_agents(&config, "google_drive"));
-    assert!(folder_agents(&config, "dropbox").contains(&"ds".to_string()), "its Dropbox folder stays");
+    assert!(!folder_agents(&config, "google_drive").contains(&"gpt".to_string()), "{:?}", folder_agents(&config, "google_drive"));
     assert!(!bipbridge::limited_use::needs_cut(&config));
-    assert!(bipbridge::agent_shared_memory::read(&config).fresh.contains_key("ds"), "its conversations keep their history");
+    assert!(bipbridge::agent_shared_memory::read(&config).fresh.contains_key("gpt"), "its conversations keep their history");
     // « pour tous » again: still never it
     let app = TestApp::new(config.clone());
     let (k, v) = auth();
@@ -201,8 +207,7 @@ async fn an_agent_already_in_that_case_is_cut_cleanly() {
     let r = app.send_json("PUT", "/v1/tools/google_calendar/access", &h, &json!({"for": "all"})).await;
     assert_eq!(r.status, 200, "{}", r.text());
     bipbridge::tool_access::sync(&config, &run).await;
-    assert!(!calendar_agents(&config).contains(&"ds".to_string()), "« pour tous » gave DeepSeek Google Calendar");
-    assert!(calendar_agents(&config).contains(&"gpt".to_string()) || bipbridge::agent_shared_memory::isolated_now(&config, config.agent(Some("gpt")).unwrap()));
+    assert!(!calendar_agents(&config).contains(&"gpt".to_string()), "« pour tous » gave DeepSeek Google Calendar");
 }
 
 /// No in-conversation ask grants a Google tool (tool_asks.rs: the person gives them on their screen only, with the
@@ -211,5 +216,54 @@ async fn an_agent_already_in_that_case_is_cut_cleanly() {
 fn no_ask_in_a_conversation_grants_a_google_tool() {
     for entry in bipbridge::tool_asks::REGISTRY {
         assert!(!bipbridge::limited_use::is_google_key(entry.id) && !entry.id.starts_with("drive"), "{}", entry.id);
+    }
+}
+
+/// Alex 30/11: an agent with a model at a provider that may train never leaves isolation. The route refuses
+/// (409 `may_train`), the settings say `locked` (the apps show « Isoler » on and greyed), and one taken out before
+/// (on OpenAI, then switched to DeepSeek by SSH, no window) is isolated at once and again for good by the guard.
+#[tokio::test]
+async fn an_agent_on_a_provider_that_may_train_never_leaves_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = place(dir.path());
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    let ds = config.agent(Some("ds")).unwrap().clone();
+    let shown = bipbridge::agent_shared_memory::view(&config, &ds).unwrap();
+    assert_eq!((shown["on"].as_bool(), shown["locked"].as_bool()), (Some(true), Some(true)), "{shown}");
+    let r = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "ds", "on": false})).await;
+    assert_eq!((r.status.as_u16(), r.json()["detail"]["code"].as_str()), (409, Some("may_train")), "{}", r.text());
+    assert!(bipbridge::agent_shared_memory::isolated_now(&config, &ds));
+    assert!(bipbridge::agent_shared_memory::apply_isolation(&config, &ds, false, 3.0).is_err());
+    assert!(bipbridge::agent_shared_memory::isolated_now(&config, &ds), "taken out of isolation another way");
+    // OpenAI's API: the person's yes still works
+    let r = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let gpt = config.agent(Some("gpt")).unwrap().clone();
+    assert!(!bipbridge::agent_shared_memory::isolated_now(&config, &gpt));
+    assert_eq!(bipbridge::agent_shared_memory::view(&config, &gpt).unwrap()["locked"].as_bool(), Some(false));
+    // switched to DeepSeek by SSH: isolated at once (every gate), then for good by the guard (start, 15 s, model change)
+    set_model(&config, "gpt", "deepseek", "deepseek-chat");
+    assert!(bipbridge::agent_shared_memory::isolated_now(&config, &gpt), "a model changed by SSH left it out of isolation");
+    bipbridge::agent_shared_memory::guard_full_at(&config, &gpt, 4.0);
+    assert!(!bipbridge::agent_shared_memory::read(&config).private_tools.contains_key("gpt"), "the old yes kept");
+    // OpenRouter: locked too
+    set_model(&config, "vie", "openrouter", "deepseek/deepseek-chat");
+    let vie = config.agent(Some("vie")).unwrap().clone();
+    assert_eq!(bipbridge::agent_shared_memory::view(&config, &vie).unwrap()["locked"].as_bool(), Some(true));
+    assert!(bipbridge::agent_shared_memory::isolated_now(&config, &vie), "OpenRouter out of isolation");
+    let r = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "vie", "on": false})).await;
+    assert_eq!(r.status.as_u16(), 409, "{}", r.text());
+    // ChatGPT's sign-in, Gemini, Mistral: never locked (Alex 30/11), the person's yes works
+    for (agent, provider) in [("budget", "openai-codex"), ("coach", "gemini"), ("mistral", "mistral")] {
+        let mut c = config.clone();
+        c.agents.insert(agent.into(), AgentConfig { name: agent.into(), hermes_url: format!("http://127.0.0.1:9/p/{agent}"), ..Default::default() });
+        set_model(&c, agent, provider, "m");
+        let found = c.agent(Some(agent)).unwrap().clone();
+        assert_eq!(bipbridge::agent_shared_memory::view(&c, &found).unwrap()["locked"].as_bool(), Some(false), "{provider}");
+        bipbridge::agent_shared_memory::guard_full_at(&c, &found, 6.0);
+        bipbridge::agent_shared_memory::apply_isolation(&c, &found, false, 7.0).unwrap();
+        assert!(!bipbridge::agent_shared_memory::isolated_now(&c, &found), "{provider} kept isolated");
     }
 }

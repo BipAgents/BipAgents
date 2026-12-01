@@ -613,7 +613,8 @@ async fn changed(
 /// apps ask Oui / Non first), kept for that provider. Then what follows: the households told (their `all` leaves it
 /// out), the contacts, the tools, the mounts, the shared memory's circle and its conversations' prompts. Errors: 400
 /// unknown agent, 409 `others_facing` an agent other people talk to (it is apart already), 409 `outside_model` an
-/// outside model on the offer (it stays isolated).
+/// outside model on the offer (it stays isolated), 409 `may_train` a model that may train on what it receives (it
+/// never leaves isolation: agent_shared_memory::locked).
 pub async fn isolate(state: &AppState, agent: &str, on: bool) -> ApiResult<()> {
     let config = state.config();
     let world = World::of(&config, false);
@@ -625,6 +626,15 @@ pub async fn isolate(state: &AppState, agent: &str, on: bool) -> ApiResult<()> {
         return Err(HttpError::json(409, json!({"code": crate::agent_shared_memory::OTHERS_FACING})));
     }
     let found = config.agent(Some(agent)).cloned().ok_or_else(|| HttpError::new(400, format!("unknown agent {agent}")))?;
+    // a model that may train on what it receives never leaves isolation (Alex 30/11, Google's « Limited Use »)
+    if !on && crate::agent_shared_memory::locked(&config, &found) {
+        let label = crate::outside_model::trainer(&config, &found).map(|t| t.1).unwrap_or_default();
+        return Err(HttpError::json(
+            409,
+            json!({"code": crate::agent_shared_memory::MAY_TRAIN,
+                   "detail": format!("{agent} uses {label}, which may train on what it receives: it stays isolated")}),
+        ));
+    }
     // the outside model's defaults first: a model changed a moment ago never makes the person's choice undone later
     crate::agent_shared_memory::guard_and_follow(config.clone(), &found).await;
     if !on && config.cloud && crate::agent_shared_memory::outside_now(&config, &found).is_some() {
