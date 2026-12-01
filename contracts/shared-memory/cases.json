@@ -8,7 +8,7 @@
   "isolated": "Isolated: none of the person's private tools (mails, the phone's and Google's calendars, contacts, reminders, Drive, Notion, Finary, Link, Outlook, Obsidian, Health: every gate refuses 409 {\"code\": \"isolated\"}, the tools' lists leave it out, `GET /v1/tools/access` says `never: {id, why: \"isolated\"}`), out of the shared memory, its Carnet and Health off, no exchange with the other agents either way (rules.rs `isolated`), and its conversations go on in new sessions. A mail routine of an isolated agent gets no more mail (triggers_mail.rs `offer`, triggers.rs `fire`). Taken out of isolation, what isolation turned off comes back.",
   "outside": "« Modèle extérieur »: one of the models of its profile's config.yaml (else the hub's) — `model`, `fallback_model`, `fallback_providers`, `auxiliary.*`, `delegation`, `smart_model_routing` — is neither the person's own (an address of this machine, the local network, their Tailscale network; Ollama, LM Studio, llama.cpp, vLLM named without an address, but never an Ollama `…:cloud` model) nor one of our European providers (exactly eurouter.ai or mistral.ai); a provider Hermes knows by name (OpenAI, Anthropic…) counts whatever address is beside it; `custom` without its address follows the profile's CUSTOM_BASE_URL / OPENROUTER_BASE_URL, else OpenRouter. A model the bridge cannot tell is protected as outside when nothing is noted yet. Then, once per provider: isolated by default (see `isolated`), an agent set up by hand, unmanaged or from the person's own Hermes included; at its creation (a model of the catalogue too), before a model route writes an outside model, at the bridge's start and every 15 s; a model changed by SSH counts at once (every gate reads where its model runs). Its in-conversation asks for the Carnet and Health are not offered, nor « Aussi pour… » for it, nor an older card's « Oui ». The person may take it out of isolation, knowingly (the apps ask Oui / Non), for that provider only; another outside provider isolates it again. Back on a model that is not outside, what the bridge had turned off and the person never touched comes back on. On the offer, an outside model never leaves isolation.",
   "outlook": "GET /v1/outlook: `agents` lists only those that use it now; an isolated agent stays chosen, left out of `agents`, and gets it back once taken out of isolation. No `outside` listing any more (no « Rallumer Outlook ? »). PUT /v1/outlook/agents and the sign-in refuse an isolated agent (409 {\"code\": \"isolated\"}).",
-  "locked": "`locked` (Alex 30/11, Google's « Limited Use »): one of the agent's models is at a provider that may train on what it receives named (DeepSeek's own API, OpenRouter, Gemini, Mistral's own API, ChatGPT's sign-in, `custom` without its address…; not EUrouter, the person's own machine, nor the OpenAI, Anthropic and xAI APIs; a model the bridge cannot tell and a server of the person's on the Internet still leave isolation on the person's yes, though Google's data never goes to them). Such an agent never leaves isolation: `on` is true, `PUT … {on: false}` answers 409 {\"code\": \"may_train\"}, the apps show « Isoler » on and greyed with no question and no line; taken out before, the bridge isolates it again at its start, every 15 s and at each model change, without a window."
+  "locked": "`locked` (Alex 30/11, Google's « Limited Use »; reduced the same evening: « le problème est DeepSeek »): one of the agent's models goes to DeepSeek's own API (`provider: deepseek` or an address at api.deepseek.com) or to OpenRouter (`provider: openrouter`, an address at openrouter.ai, or `custom` without an address, which Hermes sends to OpenRouter). Such an agent never leaves isolation: `on` is true, `PUT … {on: false}` answers 409 {\"code\": \"may_train\"}, the apps show « Isoler » on and greyed with no question and no line; taken out before, the bridge isolates it again at its start, every 15 s and at each model change, without a window. Every other model (Gemini, Mistral, ChatGPT's sign-in, a custom server, a model the bridge cannot tell, the person's own, EUrouter, OpenAI, Anthropic, xAI) is not locked."
  },
  "settings": [
   {
@@ -41,14 +41,14 @@
   },
   {
    "name": "outside_default",
-   "about": "Created on an outside model (a hub on OpenAI's API), self-hosted: isolated by default.",
+   "about": "Created on an outside model (a hub on ChatGPT through Codex), self-hosted: isolated by default.",
    "agent": "outside",
-   "model": "openai",
+   "model": "openai-codex",
    "isolated_by_person": null,
    "isolation": {
     "on": true,
     "outside": {
-     "provider": "openai",
+     "provider": "openai-codex",
      "label": "OpenAI"
     }
    },
@@ -60,12 +60,12 @@
    "name": "outside_taken_out",
    "about": "Taken out of isolation by the person, knowingly (Oui), for OpenAI: treated like the others.",
    "agent": "outside",
-   "model": "openai",
+   "model": "openai-codex",
    "isolated_by_person": false,
    "isolation": {
     "on": false,
     "outside": {
-     "provider": "openai",
+     "provider": "openai-codex",
      "label": "OpenAI"
     }
    },
@@ -77,12 +77,12 @@
    "name": "by_hand_outside",
    "about": "Set up by hand (its own Hermes) on OpenAI: isolated by default too (no more R0 exception).",
    "agent": "by_hand",
-   "model": "openai",
+   "model": "openai-codex",
    "isolated_by_person": null,
    "isolation": {
     "on": true,
     "outside": {
-     "provider": "openai",
+     "provider": "openai-codex",
      "label": "OpenAI"
     }
    },
@@ -257,7 +257,7 @@
      "on": false,
      "circle": false,
      "outside": {
-      "provider": "openai",
+      "provider": "openai-codex",
       "label": "OpenAI",
       "since": 1763900000.0
      }
@@ -293,7 +293,7 @@
      "on": true,
      "circle": true,
      "outside": {
-      "provider": "openai",
+      "provider": "openai-codex",
       "label": "OpenAI",
       "since": 1763900000.0
      }
@@ -311,7 +311,7 @@
      "on": true,
      "circle": false,
      "outside": {
-      "provider": "openai",
+      "provider": "openai-codex",
       "label": "OpenAI",
       "since": 1763900000.0
      }

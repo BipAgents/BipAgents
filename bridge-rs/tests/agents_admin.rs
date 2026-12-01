@@ -1561,7 +1561,7 @@ async fn isoler_toggle_and_migration() {
         let model = if name == "wellness" {
             "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"
         } else {
-            "model:\n  provider: openai\n  default: gpt-6.1\n"
+            "model:\n  provider: openai-codex\n  default: gpt-6.1\n"
         };
         std::fs::write(folder.join("config.yaml"), model).unwrap();
     }
@@ -1575,10 +1575,10 @@ async fn isoler_toggle_and_migration() {
         json!({
             "off": [],
             "outside": {
-                "full": {"provider": "openai", "label": "OpenAI", "at": 1.0, "off": []},
-                "gpt": {"provider": "openai", "label": "OpenAI", "at": 1.0, "off": ["links"]}
+                "full": {"provider": "openai-codex", "label": "OpenAI", "at": 1.0, "off": []},
+                "gpt": {"provider": "openai-codex", "label": "OpenAI", "at": 1.0, "off": ["links"]}
             },
-            "outlook_ok": {"full": "openai"}
+            "outlook_ok": {"full": "openai-codex"}
         })
         .to_string(),
     )
@@ -1665,7 +1665,7 @@ async fn red_confirm_p5_cloud_and_off_private_tools_not_bypassed_by_outlook_ok_o
     let folder = profiles(dir.path()).join("gpt");
     std::fs::create_dir_all(folder.join("memories")).unwrap();
     hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
-    std::fs::write(folder.join("config.yaml"), "model:\n  provider: openai\n  default: gpt-6.1\n").unwrap();
+    std::fs::write(folder.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
     bipbridge::agent_shared_memory::guard_full_at(&config, &agent, 1.0);
     let link = bipbridge::drives::Link {
         state: "connected".into(),
@@ -1707,7 +1707,7 @@ async fn p5_cloud_and_self_hosted_off_refuse_all_legacy_reopen_routes() {
     config.outlook = bipbridge::outlook::Settings { enabled: true };
     for (name, model) in [
         ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
-        ("gpt", "model:\n  provider: openai\n  default: gpt-6.1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
     ] {
         let mut a = config.agents["wellness"].clone();
         a.name = name.into();
@@ -1810,7 +1810,7 @@ async fn red_review2_r0_by_hand_self_hosted_not_trapped_in_outside_model_dead_en
     let hand_home = dir.path().join("hand-hermes");
     let hand_profile = hand_home.join("profiles/byhand");
     std::fs::create_dir_all(&hand_profile).unwrap();
-    std::fs::write(hand_profile.join("config.yaml"), "model:\n  provider: openai\n  default: gpt-6.1\n").unwrap();
+    std::fs::write(hand_profile.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
     byhand.host_home = Some(hand_home.to_string_lossy().into_owned());
     config.agents.insert("byhand".into(), byhand);
 
@@ -1881,7 +1881,7 @@ async fn red_review2_r1_unlinking_household_must_reisolate_outside_receiver() {
     config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
     for (name, model) in [
         ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
-        ("gpt", "model:\n  provider: openai\n  default: gpt-6.1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
     ] {
         let mut a = config.agents["wellness"].clone();
         a.name = name.into();
@@ -1947,7 +1947,7 @@ async fn red_review2_r2_limited_tools_must_strip_agent_when_private_tools_off() 
     config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
     for (name, model) in [
         ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
-        ("gpt", "model:\n  provider: openai\n  default: gpt-6.1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
     ] {
         let mut a = config.agents["wellness"].clone();
         a.name = name.into();
@@ -1999,7 +1999,7 @@ async fn red_review2_r3_legacy_phone_agents_routes_bypass_outside_restricted_on_
     let folder = profiles(dir.path()).join("gpt");
     std::fs::create_dir_all(folder.join("memories")).unwrap();
     hand_soul(&folder, souls::with_language("Tu es un agent.\n", Some("fr")));
-    std::fs::write(folder.join("config.yaml"), "model:\n  provider: openai\n  default: gpt-6.1\n").unwrap();
+    std::fs::write(folder.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
     bipbridge::agent_shared_memory::guard_full_at(&config, &agent, 1.0);
 
     let cloud_app = TestApp::new(config.clone());
@@ -2053,7 +2053,7 @@ async fn red_review2_r3_other_legacy_connector_routes_and_tool_asks_reject_outsi
     );
     for (name, model) in [
         ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
-        ("gpt", "model:\n  provider: openai\n  default: gpt-6.1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
     ] {
         let mut a = config.agents["wellness"].clone();
         a.name = name.into();
@@ -2149,7 +2149,7 @@ async fn r1_shared_plus_receiver_then_unlink_and_unshare_reisolates() {
     config.hermes.home = dir.path().join(".hermes").to_string_lossy().into_owned();
     for (name, model) in [
         ("wellness", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
-        ("gpt", "model:\n  provider: openai\n  default: gpt-6.1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
     ] {
         let mut a = config.agents["wellness"].clone();
         a.name = name.into();
@@ -2468,7 +2468,7 @@ async fn red_review3_f2_connections_and_link_wallet_block_faces_others_and_revok
         ("projet", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
         ("cuisine", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
         ("recv", "model:\n  provider: custom\n  default: qwen\n  base_url: http://gpu/v1\n"),
-        ("gpt", "model:\n  provider: openai\n  default: gpt-6.1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
     ] {
         let folder = profiles(dir.path()).join(name);
         std::fs::create_dir_all(folder.join("memories")).unwrap();
@@ -2689,7 +2689,7 @@ async fn red_review3_f3_tool_asks_and_phone_allow_block_faces_others_private_too
         ("recv", "model:\n  provider: lmstudio\n"),
         ("famille", "model:\n  provider: lmstudio\n"),
         ("projet", "model:\n  provider: lmstudio\n"),
-        ("gpt", "model:\n  provider: openai\n  default: gpt-6.1\n"),
+        ("gpt", "model:\n  provider: openai-codex\n  default: gpt-6.1\n"),
     ] {
         let mut a = config.agents["wellness"].clone();
         a.name = name.into();

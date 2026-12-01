@@ -18,8 +18,7 @@ from test_agents_admin import hermes_args, managed
 CASES = json.loads((Path(__file__).resolve().parents[2] / "contracts" / "shared-memory" / "cases.json").read_text())
 EUROUTER = ("model:\n  provider: custom\n  default: glm-5.3-flash\n  base_url: https://api.eurouter.ai/api/v1\n"
             "  key_env: CUSTOM_MODEL_API_KEY\n")
-# OpenAI's API (not ChatGPT's sign-in: that one may train, so it never leaves isolation)
-CODEX = "model:\n  provider: openai\n  default: gpt-6.1\n"
+CODEX = "model:\n  provider: openai-codex\n  default: gpt-6.1\n"
 DAY_COPY = ".prompt-day.json"
 
 
@@ -154,7 +153,7 @@ def test_health_never_joins_the_common_memory(bridges, fakes):
 def test_an_agent_created_on_an_outside_model_starts_with_both_off(bridges, fakes):
     bridge, home = place(bridges, fakes, hub_model=CODEX, agents=("Coach",))
     shown = settings(bridge, "coach")
-    assert shared(shown) == {"on": False, "outside": {"provider": "openai", "label": "OpenAI"}}
+    assert shared(shown) == {"on": False, "outside": {"provider": "openai-codex", "label": "OpenAI"}}
     assert shown["notebook"] == {"on": False} and shown["health"]["on"] is False
     assert user_profile(home, "coach") is False
     rules = bridge.get("/v1/agent-rules", headers=AUTH).json()

@@ -68,7 +68,7 @@ fn perso_d2_by_hand_agent_on_outside_model_gets_outlook_with_no_question() {
     config.hermes.home = dir.path().join("hub").to_string_lossy().into_owned();
     let home = dir.path().join("own-hermes");
     std::fs::create_dir_all(home.join("profiles/perso")).unwrap();
-    std::fs::write(home.join("profiles/perso/config.yaml"), "model:\n  provider: openai\n  default: gpt-6.1\n").unwrap();
+    std::fs::write(home.join("profiles/perso/config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
     config.agents.insert(
         "perso".into(),
         AgentConfig { name: "perso".into(), host_home: Some(home.to_string_lossy().into_owned()), ..Default::default() },

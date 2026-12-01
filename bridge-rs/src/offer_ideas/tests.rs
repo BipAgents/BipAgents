@@ -528,8 +528,8 @@ fn an_agent_on_an_outside_model_makes_no_pass() {
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("config.yaml"), "model:\n  provider: openai\n  default: gpt-6.1\n").unwrap();
     assert!(outside_model(&config, &coach) && !outside_model(&config, &vie), "Coach on OpenAI: no pass; Vie's go on");
-    // back on a European model: its passes again, at once (EUrouter: Mistral's own API may train, so it stays isolated)
-    std::fs::write(folder.join("config.yaml"), "model:\n  provider: custom\n  base_url: https://api.eurouter.ai/api/v1\n  default: m\n")
+    // back on a European model: its passes again, at once
+    std::fs::write(folder.join("config.yaml"), "model:\n  provider: custom\n  base_url: https://api.mistral.ai/v1\n  default: m\n")
         .unwrap();
     assert!(!outside_model(&config, &coach));
 }

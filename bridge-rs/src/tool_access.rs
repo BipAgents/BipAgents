@@ -847,7 +847,7 @@ mod tests {
         data(&config, "agent-shares.json", r#"{"shared": {"cuisine": ["lea"]}}"#);
         let gpt = PathBuf::from(&config.hermes.home).join("profiles/gpt");
         std::fs::create_dir_all(&gpt).unwrap();
-        std::fs::write(gpt.join("config.yaml"), "model:\n  provider: openai\n  default: gpt-6.1\n").unwrap();
+        std::fs::write(gpt.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
         // the person's agents only (the others have their reason)
         assert_eq!(for_all(&config), ["budget", "vie"]);
         let never: Vec<(String, String)> = listing(&config)["never"]
@@ -938,7 +938,7 @@ mod tests {
         // it back (« Oui »)
         let profile = PathBuf::from(&config.hermes.home).join("profiles/vie");
         std::fs::create_dir_all(&profile).unwrap();
-        std::fs::write(profile.join("config.yaml"), "model:\n  provider: openai\n  default: gpt-6.1\n").unwrap();
+        std::fs::write(profile.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
         sync(&config, &run).await;
         assert_eq!(agents_of(&config, "reminders"), ["budget"]);
         crate::agent_shared_memory::guard_full_at(&config, &vie, 3.0);
@@ -960,7 +960,7 @@ mod tests {
         agent(&mut config, "gpt");
         let gpt_profile = PathBuf::from(&config.hermes.home).join("profiles/gpt");
         std::fs::create_dir_all(&gpt_profile).unwrap();
-        std::fs::write(gpt_profile.join("config.yaml"), "model:\n  provider: openai\n  default: gpt-6.1\n").unwrap();
+        std::fs::write(gpt_profile.join("config.yaml"), "model:\n  provider: openai-codex\n  default: gpt-6.1\n").unwrap();
         let (run, _) = recorder();
         change(&config, |s| {
             s.limited.insert("reminders".into());

@@ -1,5 +1,5 @@
 //! Google's « Limited Use » (OAuth verification refused 30/11, Alex: option 2): an agent whose model may train on what
-//! it receives (DeepSeek direct, OpenRouter, a model the bridge cannot tell…) never gets Google's data, by any door,
+//! it receives (DeepSeek direct, OpenRouter: Alex 30/11) never gets Google's data, by any door,
 //! even taken out of « Isoler » (limited_use.rs). Black box: the bridge's own functions and its routes.
 
 mod common;
@@ -128,14 +128,24 @@ async fn an_agent_on_a_provider_that_may_train_never_gets_googles_tools() {
     )
     .unwrap();
     assert!(!bipbridge::google_calendar::offered(&config, "gpt"), "a DeepSeek fallback keeps Google Calendar");
-    // OpenRouter, a server nobody knows, an unreadable model: kept from it too
+    // OpenRouter, by name or by address: kept from it too
     for yaml in [
         "model:\n  provider: openrouter\n  default: x\n",
-        "model:\n  provider: custom\n  base_url: https://llm.example.org/v1\n  default: x\n",
-        "model:\n  provider: mistral\n  default: mistral-large\n",
+        "model:\n  provider: custom\n  base_url: https://openrouter.ai/api/v1\n  default: x\n",
+        "model:\n  provider: custom\n  base_url: https://api.deepseek.com/v1\n  default: x\n",
     ] {
         std::fs::write(folder.join("config.yaml"), yaml).unwrap();
         assert!(!bipbridge::google_calendar::offered(&config, "gpt"), "{yaml}");
+    }
+    // everything else as before (Alex 30/11: « le problème est DeepSeek »)
+    for yaml in [
+        "model:\n  provider: gemini\n  default: gemini-3\n",
+        "model:\n  provider: mistral\n  default: mistral-large\n",
+        "model:\n  provider: openai-codex\n  default: gpt-6.1\n",
+        "model:\n  provider: custom\n  base_url: https://llm.example.org/v1\n  default: x\n",
+    ] {
+        std::fs::write(folder.join("config.yaml"), yaml).unwrap();
+        assert!(!bipbridge::limited_use::kept(&config, "gpt"), "{yaml}");
     }
     // EUrouter (no training, no retention asked on every call): kept
     std::fs::write(folder.join("config.yaml"), "model:\n  provider: custom\n  base_url: https://api.eurouter.ai/api/v1\n  default: glm\n").unwrap();
@@ -238,11 +248,22 @@ async fn an_agent_on_a_provider_that_may_train_never_leaves_isolation() {
     assert!(bipbridge::agent_shared_memory::isolated_now(&config, &gpt), "a model changed by SSH left it out of isolation");
     bipbridge::agent_shared_memory::guard_full_at(&config, &gpt, 4.0);
     assert!(!bipbridge::agent_shared_memory::read(&config).private_tools.contains_key("gpt"), "the old yes kept");
-    // Mistral's own API (not « outside », but its free plan trains): locked too
-    set_model(&config, "vie", "mistral", "mistral-large");
+    // OpenRouter: locked too
+    set_model(&config, "vie", "openrouter", "deepseek/deepseek-chat");
     let vie = config.agent(Some("vie")).unwrap().clone();
     assert_eq!(bipbridge::agent_shared_memory::view(&config, &vie).unwrap()["locked"].as_bool(), Some(true));
-    assert!(bipbridge::agent_shared_memory::isolated_now(&config, &vie), "Mistral direct out of isolation");
-    bipbridge::agent_shared_memory::guard_full_at(&config, &vie, 5.0);
-    assert!(bipbridge::rules::isolated(&config, "vie"), "the guard isolates it for good");
+    assert!(bipbridge::agent_shared_memory::isolated_now(&config, &vie), "OpenRouter out of isolation");
+    let r = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "vie", "on": false})).await;
+    assert_eq!(r.status.as_u16(), 409, "{}", r.text());
+    // ChatGPT's sign-in, Gemini, Mistral: never locked (Alex 30/11), the person's yes works
+    for (agent, provider) in [("budget", "openai-codex"), ("coach", "gemini"), ("mistral", "mistral")] {
+        let mut c = config.clone();
+        c.agents.insert(agent.into(), AgentConfig { name: agent.into(), hermes_url: format!("http://127.0.0.1:9/p/{agent}"), ..Default::default() });
+        set_model(&c, agent, provider, "m");
+        let found = c.agent(Some(agent)).unwrap().clone();
+        assert_eq!(bipbridge::agent_shared_memory::view(&c, &found).unwrap()["locked"].as_bool(), Some(false), "{provider}");
+        bipbridge::agent_shared_memory::guard_full_at(&c, &found, 6.0);
+        bipbridge::agent_shared_memory::apply_isolation(&c, &found, false, 7.0).unwrap();
+        assert!(!bipbridge::agent_shared_memory::isolated_now(&c, &found), "{provider} kept isolated");
+    }
 }

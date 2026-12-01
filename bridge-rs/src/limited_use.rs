@@ -5,12 +5,14 @@
 //! - **Google's data**: Google Calendar (google_calendar.rs) and Google Drive (drives.rs, `Provider::Google`), the only
 //!   services signed in with our Google OAuth client. The phone's calendar and contacts (the OS's copy) and Health
 //!   Connect are not read through Google's APIs.
-//! - **A provider that may train** (outside_model::endpoint_trainer, every model of the profile, one is enough): DeepSeek
-//!   direct, OpenRouter (it routes to providers that train unless the account says no), Google Gemini's API (its free
-//!   tier trains), Mistral's own API (its free plan trains), ChatGPT's sign-in (`openai-codex`), a `custom` server, any
-//!   other provider and a model the bridge cannot tell. Not: the person's own machine, EUrouter (every call says
-//!   `data_collection: deny`, `max_retention_days: 0`: model_route::privacy), OpenAI's, Anthropic's and xAI's APIs (their
-//!   terms: no training on API data unless the account opts in).
+//! - **The providers it never goes to** (outside_model::TRAINERS, every model of the profile, one is enough; Alex
+//!   30/11, « le problème est DeepSeek »): DeepSeek's own API (`provider: deepseek` or an address at api.deepseek.com:
+//!   its policy lists training among the uses of prompts) and OpenRouter (`provider: openrouter`, openrouter.ai, or
+//!   `custom` without an address, which Hermes sends there: it routes to providers that train unless the account
+//!   says no). Every other model receives it as before: the person's own machine, EUrouter (every call says
+//!   `data_collection: deny`, `max_retention_days: 0`: model_route::privacy), OpenAI, Anthropic, xAI, Gemini,
+//!   Mistral, ChatGPT's sign-in, a custom server, a model the bridge cannot tell. Such an agent also never leaves
+//!   « Isoler » (agent_shared_memory::locked).
 //! - **Every door asks [`kept`]**, read from the profile at each call (a model changed by SSH counts at once):
 //!   `google_calendar::offered` (the tools' list, `calendar_list`, its writes, plans' and offers' sources, routines),
 //!   `drives::folders_for` (the drive tools), the routes choosing agents (409 [`CODE`]), tool_access.rs (« pour tous »,
