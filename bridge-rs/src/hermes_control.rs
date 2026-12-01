@@ -8,7 +8,9 @@
 //! first one per profile skipped): 60 to 120 s. The bridge waited 20 s for the new agent's tools, then restarted the
 //! hub's whole gateway (agents_admin.rs `tools_loaded`), a creation took 30 to 140 s, and several cards in a row went
 //! past the apps' waits. The `reload-plugins` verb reconciles one served profile's MCP servers now (its tools listed
-//! in ~0.13 s), with no cut for its sessions nor anything for the other profiles.
+//! in ~0.13 s), with no cut for its sessions nor anything for the other profiles. Hermes 0.23.5 (lab of 01/12): a
+//! gateway busy or just restarted serves a new profile only at its next rescan, so a refusal « not served » is followed
+//! by `rescan-profiles` and the reload asked again for a moment (`reload_profile`), before the restart.
 //!
 //! No Python counterpart.
 
@@ -65,6 +67,10 @@ fn gateway_home(config: &Config, agent: &AgentConfig) -> PathBuf {
     }
 }
 
+/// How long a profile `profile create` just made may take to be served by its gateway (Hermes 0.23.5, lab of 01/12:
+/// a gateway busy or just restarted serves it at its next rescan, up to 30 s later): rescanned, then asked again.
+pub const SERVED_WAIT: Duration = Duration::from_secs(15);
+
 /// A served profile's MCP servers brought in line with its config.yaml now (Hermes' `reload-plugins` verb): the
 /// bridge's tools listed by a new agent's Hermes in a moment, not at the gateway's next tick. Whether it was done (an
 /// older Hermes, or none listening: the bridge's own wait and restart follow, as before).
@@ -74,15 +80,37 @@ pub async fn reload_mcp(config: &Config, agent: &AgentConfig) -> bool {
     }
     let home = gateway_home(config, agent);
     let profile = home.join("profiles").join(&agent.name);
-    let started = std::time::Instant::now();
-    match call(&home, "reload-plugins", json!({"home": profile.to_string_lossy()}), ANSWER_WAIT).await {
-        Ok(_) => {
-            tracing::info!(target: "bipbridge::agents", agent = %agent.name, ms = started.elapsed().as_millis() as u64, "agent's tools reloaded by its gateway");
+    match reload_profile(&home, &profile).await {
+        Ok(ms) => {
+            tracing::info!(target: "bipbridge::agents", agent = %agent.name, ms, "agent's tools reloaded by its gateway");
             true
         }
         Err(exc) => {
             tracing::info!(target: "bipbridge::agents", agent = %agent.name, error = %crate::agents_admin::tail(&format!("{exc:#}"), 200), "agent's tools not reloaded by its gateway");
             false
+        }
+    }
+}
+
+/// `reload-plugins` of `profile` on the gateway of `home`; refused as « not served » (a profile just made, the
+/// gateway busy or just restarted), the gateway is asked to rescan its profiles (`rescan-profiles`) and the reload
+/// asked again, for `SERVED_WAIT` at most. The milliseconds it took.
+pub async fn reload_profile(home: &Path, profile: &Path) -> anyhow::Result<u64> {
+    let started = std::time::Instant::now();
+    let mut rescanned = false;
+    loop {
+        match call(home, "reload-plugins", json!({"home": profile.to_string_lossy()}), ANSWER_WAIT).await {
+            Ok(_) => return Ok(started.elapsed().as_millis() as u64),
+            Err(exc) if format!("{exc:#}").contains("not served by this gateway") && started.elapsed() < SERVED_WAIT => {
+                if !rescanned {
+                    rescanned = true;
+                    if let Err(exc) = call(home, "rescan-profiles", json!({}), ANSWER_WAIT).await {
+                        tracing::debug!(target: "bipbridge::agents", error = %format!("{exc:#}"), "rescan-profiles refused");
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(exc) => return Err(exc),
         }
     }
 }
@@ -122,6 +150,52 @@ mod tests {
         let _asked = gateway(dir.path(), "{\"ok\": true, \"result\": {\"error\": \"home is not served by this gateway\"}}\n").await;
         let refused = call(dir.path(), "reload-plugins", json!({}), ANSWER_WAIT).await.unwrap_err();
         assert!(refused.to_string().contains("not served"), "{refused}");
+    }
+
+    /// A gateway answering one line per connection, in order; the verbs it was asked come back.
+    async fn gateway_answers(home: &Path, answers: Vec<&'static str>) -> tokio::task::JoinHandle<Vec<String>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::UnixListener::bind(home.join("gateway.sock")).unwrap();
+        tokio::spawn(async move {
+            let mut verbs = Vec::new();
+            for answer in answers {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut asked = String::new();
+                tokio::io::BufReader::new(read).read_line(&mut asked).await.unwrap();
+                let asked: Value = serde_json::from_str(asked.trim()).unwrap();
+                verbs.push(asked["verb"].as_str().unwrap_or_default().to_string());
+                write.write_all(answer.as_bytes()).await.unwrap();
+            }
+            verbs
+        })
+    }
+
+    /// Hermes 0.23.5 (lab of 01/12): a gateway busy or just restarted serves a new profile at its next rescan, so a
+    /// `reload-plugins` right after `profile create` was refused (« home is not served by this gateway ») and the
+    /// bridge restarted the hub's whole gateway for the new agent's tools. Now: the gateway is asked to rescan its
+    /// profiles, then the reload is asked again, for a moment; only then the restart, as before.
+    #[tokio::test]
+    async fn a_profile_not_served_yet_is_rescanned_and_reloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = "{\"ok\": true, \"result\": {\"reloaded\": false, \"error\": \"home is not served by this gateway\"}}\n";
+        let verbs = gateway_answers(
+            dir.path(),
+            vec![
+                refused,
+                "{\"ok\": true, \"result\": {\"multiplex\": true, \"pending\": true}}\n",
+                refused,
+                "{\"ok\": true, \"result\": {\"reloaded\": true}}\n",
+            ],
+        )
+        .await;
+        let profile = dir.path().join("profiles").join("cuisine");
+        assert!(reload_profile(dir.path(), &profile).await.is_ok());
+        assert_eq!(verbs.await.unwrap(), ["reload-plugins", "rescan-profiles", "reload-plugins", "reload-plugins"]);
+        // any other refusal: no wait, the caller's own fallback
+        let other = tempfile::tempdir().unwrap();
+        let _verbs = gateway_answers(other.path(), vec!["{\"ok\": false, \"error\": \"unknown verb\"}\n"]).await;
+        assert!(reload_profile(other.path(), &other.path().join("profiles").join("x")).await.is_err());
     }
 
     #[test]
