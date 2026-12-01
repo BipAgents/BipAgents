@@ -369,32 +369,38 @@ def offer_cards_on(runner: hermes.Runner, home: Path) -> str:
             "kept on their phone (bridge restarted)")
 
 
-PODMAN_UNITS = ("bipagents-bridge.service", "bipagents-hermes.service")
-
-
 def podman_units(runner: hermes.Runner, home: Path) -> str:
-    """The bridge's service (and our gateway's, when Hermes couldn't install its own) without NoNewPrivileges (test of
-    1/12, G7): rootless podman needs the setuid newuidmap to make its user namespace when it is the first podman since
-    the machine started, so after a restart the bridge couldn't start the sandboxes' proxy or the browsers until
-    something else had run podman. From the service's next start (the next restart of the bridge or of the machine)."""
+    """The bridge's service makes podman's user namespace before it starts (stack.PODMAN_NAMESPACE, test and review of
+    1/12, G7): with NoNewPrivileges its podman couldn't make it, so whenever podman's pause process wasn't there (a
+    person's own Hermes after a reboot, our gateway's pre-start losing the race, the pause process gone) the bridge
+    couldn't start the sandboxes' proxy or the browsers. NoNewPrivileges stays (put back where a first version of this
+    change took it out). Our own gateway's service, when Hermes couldn't install its own, goes without it, as Hermes'
+    own. From the service's next start (the next restart of the bridge or of the machine)."""
+    from .stack import PODMAN_NAMESPACE
     units = home / ".config" / "systemd" / "user"
     changed = 0
-    for name in PODMAN_UNITS:
+    for name, wanted in (("bipagents-bridge.service", True), ("bipagents-hermes.service", False)):
         path = units / name
         try:
             text = path.read_text(encoding="utf-8")
         except OSError:
             continue
-        kept = re.sub(r"^NoNewPrivileges=true\n", "", text, flags=re.M)
-        if kept != text:
+        new = text
+        if wanted:
+            if PODMAN_NAMESPACE not in new:
+                new = re.sub(r"^(?=ExecStart=)", lambda _: PODMAN_NAMESPACE + "\n", new, count=1, flags=re.M)
+            if not re.search(r"^NoNewPrivileges=true$", new, flags=re.M):
+                new = re.sub(r"^(UMask=.*)$", r"\1\nNoNewPrivileges=true", new, count=1, flags=re.M)
+        else:
+            new = re.sub(r"^NoNewPrivileges=true\n", "", new, flags=re.M)
+        if new != text:
             runner.log.append(f"write {path}")
             if not runner.dry:
-                path.write_text(kept, encoding="utf-8")
+                path.write_text(new, encoding="utf-8")
             changed += 1
     if changed:
         runner.run(["systemctl", "--user", "daemon-reload"], check=False)
-    return (f"the bridge can start podman's sandboxes after a restart of the machine ({changed} service(s))" if changed
-            else "the bridge's service already lets podman start")
+    return f"sandboxes start after a reboot ({changed} service(s))" if changed else "sandboxes already start after a reboot"
 
 
 def backup_start_timeout(runner: hermes.Runner, home: Path) -> str:

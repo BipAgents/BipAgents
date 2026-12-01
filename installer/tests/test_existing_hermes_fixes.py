@@ -227,33 +227,46 @@ def test_a_config_changed_since_keeps_its_comments(profiles, monkeypatch):
     assert cuisine.read_text() == HERMES_CONFIG.replace("max_turns: 90", "max_turns: 60")
 
 
-def test_the_bridge_service_lets_rootless_podman_make_its_namespace(tmp_path):
-    """G7 (test of 1/12): with NoNewPrivileges the setuid newuidmap can't map podman's ids, so after a restart of the
-    machine the bridge's podman failed (« newuidmap: write to uid_map failed ») until another podman had run."""
+def test_the_bridge_service_keeps_no_new_privileges_and_makes_podman_s_namespace_first(tmp_path):
+    """G7 (test and review of 1/12): with NoNewPrivileges the setuid newuidmap can't map podman's ids, so whenever
+    podman's pause process wasn't there the bridge's podman failed (« newuidmap: write to uid_map failed »). The
+    service keeps NoNewPrivileges and makes the namespace before it starts, with one line of full privileges."""
     from bipinstall.ports import Ports
-    from bipinstall.stack import Install, bridge_service, hermes_service, pocket_service
+    from bipinstall.stack import PODMAN_NAMESPACE, Install, bridge_service, hermes_service, pocket_service
     inst = Install(repo=Path(__file__).resolve().parents[2], home=tmp_path, ports=Ports(9200), tailnet_name=None,
                    lan_address=None)
-    assert "NoNewPrivileges" not in bridge_service(inst, "linux")[2]
-    assert "NoNewPrivileges" not in hermes_service(inst, "linux", "/h/hermes", tmp_path / ".hermes")[2]
-    assert "NoNewPrivileges=true" in pocket_service(inst, "linux", "fr")[2]   # no podman there: kept
+    bridge = bridge_service(inst, "linux")[2]
+    assert "NoNewPrivileges=true" in bridge
+    assert f"{PODMAN_NAMESPACE}\nExecStart=" in bridge
+    assert PODMAN_NAMESPACE.startswith("ExecStartPre=+/bin/sh -c ") and "podman unshare true; exit 0'" in PODMAN_NAMESPACE
+    gateway = hermes_service(inst, "linux", "/h/hermes", tmp_path / ".hermes")[2]
+    assert "NoNewPrivileges" not in gateway   # its sandboxes are podman's, as with Hermes' own service
+    assert "NoNewPrivileges=true" in pocket_service(inst, "linux", "fr")[2] and "ExecStartPre" not in pocket_service(
+        inst, "linux", "fr")[2]
 
 
-def test_an_older_bridge_service_loses_no_new_privileges_once(tmp_path):
+def test_installed_services_get_the_namespace_line_once(tmp_path):
     from bipinstall import migrations
+    from bipinstall.stack import PODMAN_NAMESPACE
     units = tmp_path / ".config" / "systemd" / "user"
     units.mkdir(parents=True)
     old = "[Service]\nExecStart=/x/bipbridge serve\nUMask=0027\nNoNewPrivileges=true\n\n[Install]\n"
     (units / "bipagents-bridge.service").write_text(old)
+    (units / "bipagents-hermes.service").write_text(old.replace("/x/bipbridge serve", "/h/hermes gateway run"))
     (units / "bipagents-pocket.service").write_text(old)
     runner = hermes.Runner()
     ran: list = []
     runner.run = lambda args, **kw: ran.append(args) or ""
     said = migrations.podman_units(runner, tmp_path)
-    assert (units / "bipagents-bridge.service").read_text() == old.replace("NoNewPrivileges=true\n", "")
+    assert (units / "bipagents-bridge.service").read_text() == old.replace("ExecStart=", PODMAN_NAMESPACE + "\nExecStart=")
+    assert "NoNewPrivileges" not in (units / "bipagents-hermes.service").read_text()
     assert (units / "bipagents-pocket.service").read_text() == old
-    assert "1 service(s)" in said and ["systemctl", "--user", "daemon-reload"] in ran
+    assert "2 service(s)" in said and ["systemctl", "--user", "daemon-reload"] in ran
     assert "already" in migrations.podman_units(runner, tmp_path)
+    # a unit a first version of this change left without NoNewPrivileges gets it back
+    (units / "bipagents-bridge.service").write_text(old.replace("NoNewPrivileges=true\n", ""))
+    migrations.podman_units(runner, tmp_path)
+    assert (units / "bipagents-bridge.service").read_text() == old.replace("ExecStart=", PODMAN_NAMESPACE + "\nExecStart=")
     assert "2026-12-01-podman-units" in migrations.BRIDGE_ONLY   # BipAgents' own service: on an existing Hermes too
 
 

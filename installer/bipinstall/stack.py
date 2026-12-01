@@ -174,15 +174,22 @@ def launchd_plist(label: str, program: List[str], workdir: Path, env: Dict[str, 
 """
 
 
+# Rootless podman makes its user namespace with the setuid newuidmap, which NoNewPrivileges makes useless (« newuidmap:
+# write to uid_map failed: Operation not permitted », test of 1/12, G7). The bridge's service keeps NoNewPrivileges and
+# makes that namespace before it starts, with this one line run with full privileges (« + », systemd ≥ 231): its
+# podman then joins it (review of 1/12, measured on Debian 13 over 4 reboots). Gone since, the bridge makes it again
+# the same way (sandbox_sites.rs `namespace_again`).
+PODMAN_NAMESPACE = "ExecStartPre=+/bin/sh -c 'command -v podman >/dev/null && podman unshare true; exit 0'"
+
+
 def systemd_unit(description: str, program: List[str], workdir: Path, env: Dict[str, str],
-                 stop_seconds: Optional[int] = None, podman: bool = False) -> str:
-    """A user unit. `podman`: the program runs rootless podman (the bridge: the sandboxes' proxy, the browsers, the
-    volumes; our gateway's service: the agents' sandboxes), which needs the setuid newuidmap/newgidmap to make its user
-    namespace when it is the first podman since the machine started: NoNewPrivileges would forbid it (« newuidmap:
-    write to uid_map failed: Operation not permitted », test of 1/12, G7)."""
+                 stop_seconds: Optional[int] = None, pre: Optional[str] = None, privileges: bool = True) -> str:
+    """A user unit; `pre`: a line before ExecStart (PODMAN_NAMESPACE); `privileges` False: without NoNewPrivileges
+    (our own service of Hermes' gateway, whose sandboxes are podman's, as Hermes' own service)."""
     environment = "".join(f"Environment={k}={v}\n" for k, v in env.items())
     stop = f"TimeoutStopSec={stop_seconds}\n" if stop_seconds else ""
-    privileges = "" if podman else "NoNewPrivileges=true\n"
+    before = f"{pre}\n" if pre else ""
+    no_new = "NoNewPrivileges=true\n" if privileges else ""
     return f"""[Unit]
 Description={description}
 After=network-online.target
@@ -191,11 +198,11 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory={workdir}
-{environment}ExecStart={" ".join(program)}
+{environment}{before}ExecStart={" ".join(program)}
 Restart=on-failure
 RestartSec=5
 {stop}UMask=0027
-{privileges}
+{no_new}
 [Install]
 WantedBy=default.target
 """
@@ -227,7 +234,7 @@ def bridge_service(inst: Install, system: str) -> tuple[str, Path, str]:
     # browsers and of `place import`/restores run from this checkout) and this checkout itself. The share and volume
     # file work is done through folder descriptors instead (bridge-rs/src/beneath.rs).
     return "bipagents-bridge", path, systemd_unit("BipAgents bridge", program, inst.repo / "bridge", env,
-                                                  stop_seconds=BRIDGE_STOP_SECONDS, podman=True)
+                                                  stop_seconds=BRIDGE_STOP_SECONDS, pre=PODMAN_NAMESPACE)
 
 
 def zram_commands(package_manager: str) -> List[str]:
@@ -285,7 +292,7 @@ def hermes_service(inst: Install, system: str, hermes: str, hermes_home: Path) -
         return "io.github.bipagents.hermes", path, launchd_plist(
             "io.github.bipagents.hermes", program, inst.home, env, inst.home / "Library" / "Logs" / "bipagents-hermes.log")
     path = inst.home / ".config" / "systemd" / "user" / "bipagents-hermes.service"
-    return "bipagents-hermes", path, systemd_unit("Hermes gateway (BipAgents)", program, inst.home, env, podman=True)
+    return "bipagents-hermes", path, systemd_unit("Hermes gateway (BipAgents)", program, inst.home, env, privileges=False)
 
 
 def tailscale_commands(cli: str, ports: Ports, desk: bool = False, hermes_port: Optional[int] = None) -> List[str]:
