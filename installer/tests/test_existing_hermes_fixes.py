@@ -141,3 +141,87 @@ def test_after_hermes_updated_itself_the_leftovers_go_and_the_fixes_are_offered_
     assert [p.name for p in update.new_fixes(update.recorded_patches(), [], [], include_declined=False)] == \
         ["0001-closed-tools.patch", "0030-sandbox-env.patch"]
     assert existing.settle_fixes(hermes.Runner(), record) is None
+
+
+# Hermes' config.yaml of a profile as `hermes profile create --clone` leaves it: its comments (2,144 lines on 1/12),
+# a `platform_toolsets` block of flow lists closed by a comment, MCP servers only in comments.
+HERMES_CONFIG = """# Hermes Agent configuration
+model:
+  default: glm-5.3-flash   # the model
+  provider: custom
+agent:
+  max_turns: 90
+# If not set, defaults are:
+#   cli:           hermes-cli
+platform_toolsets:
+  cli: [hermes-cli]
+  telegram: [hermes-telegram]
+  # Plugin platforms (teams, google_chat, ...) need no row: they default to hermes-<platform> once loaded.
+
+# =============================================================================
+# MCP (Model Context Protocol) Servers
+# =============================================================================
+# mcp_servers:
+#   time:
+#     command: uvx
+timezone: Europe/Paris
+"""
+BRIDGE_ENTRY = "mcp_servers:\n  bipagents:\n    url: http://127.0.0.1:9203/v1/agent-tools/mcp\n    timeout: 1800\n"
+
+
+@pytest.fixture
+def profiles(tmp_path, monkeypatch):
+    """A person's Hermes with a second profile, both with Hermes' own config, BipAgents installed on it."""
+    home = tmp_path / "account"
+    hermes_home = home / ".hermes"
+    (hermes_home / "profiles" / "cuisine").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    for folder in (hermes_home, hermes_home / "profiles" / "cuisine"):
+        (folder / "config.yaml").write_text(HERMES_CONFIG)
+        (folder / "config.yaml").chmod(0o664)
+    record = home / ".config" / "bipagents" / existing.RECORD
+    return hermes_home, record
+
+
+def install(record: Path, monkeypatch) -> hermes.Runner:
+    runner = hermes.Runner()
+    monkeypatch.setattr(runner, "run", lambda args, **kw: runner.log.append(" ".join(args)) or "")
+    shown = ["default", "cuisine"]
+    existing.apply_changes(runner, [], record, "service", [], profiles=shown, clarify=existing.clarify_plan(shown))
+    return runner
+
+
+def test_the_agents_questions_are_one_line_of_each_shown_profile(profiles, monkeypatch):
+    """G1: Hermes' API toolset leaves `clarify` out, so the app never showed the agent's questions; one line added
+    to the profile's toolsets, the rest of its file as it was (not Hermes' `tools enable`, which writes a quarter of
+    its defaults in)."""
+    hermes_home, record = profiles
+    runner = install(record, monkeypatch)
+    added = HERMES_CONFIG.replace("once loaded.\n", "once loaded.\n  api_server: [hermes-api-server, clarify]\n")
+    for folder in (hermes_home, hermes_home / "profiles" / "cuisine"):
+        assert (folder / "config.yaml").read_text() == added
+        assert (folder / "config.yaml").stat().st_mode & 0o777 == 0o664
+    assert not [line for line in runner.log if "tools enable" in line]
+    assert existing.clarify_plan(["default", "cuisine"]) == {}   # once
+
+
+def test_uninstall_gives_the_config_back_byte_for_byte(profiles, monkeypatch):
+    hermes_home, record = profiles
+    install(record, monkeypatch)
+    cuisine = hermes_home / "profiles" / "cuisine" / "config.yaml"
+    cuisine.write_text(cuisine.read_text() + BRIDGE_ENTRY)   # what the bridge then writes (profile_files.rs)
+    uninstall(record, monkeypatch)
+    for folder in (hermes_home, hermes_home / "profiles" / "cuisine"):
+        assert (folder / "config.yaml").read_text() == HERMES_CONFIG
+
+
+def test_a_config_changed_since_keeps_its_comments(profiles, monkeypatch):
+    """G8: changed since (Hermes' update migrated it, the person changed a setting), only what BipAgents added comes
+    out, line by line: the uninstall of 1/12 wrote it whole, without a comment."""
+    hermes_home, record = profiles
+    install(record, monkeypatch)
+    cuisine = hermes_home / "profiles" / "cuisine" / "config.yaml"
+    cuisine.write_text(cuisine.read_text().replace("max_turns: 90", "max_turns: 60") + BRIDGE_ENTRY)
+    uninstall(record, monkeypatch)
+    assert cuisine.read_text() == HERMES_CONFIG.replace("max_turns: 90", "max_turns: 60")

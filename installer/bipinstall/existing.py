@@ -7,7 +7,9 @@ sandbox or this machine), the model (shown only), how the gateway runs. What is 
 
 - the local API of the gateway, when it is off: on, on 127.0.0.1, on this install's port, with a new key;
 - each profile shown in the app gets its own key when it has none (the multiplex gateway serves it at /p/<profile>/);
-- nothing else: no model, terminal, tools or personality is touched. The bridge, once running, adds only its tools'
+- each shown profile's tools for the app (its API toolset, `platform_toolsets.api_server`) get `clarify`, the
+  agent's questions, one line of its config.yaml (test of 1/12, G1);
+- nothing else: no model, terminal, other tools or personality is touched. The bridge, once running, adds only its tools'
   entry (`mcp_servers.bipagents`) to the shown profiles but the main one (profile_files.rs hands_off), and
   `bipinstall uninstall` puts each file back byte for byte from the copies taken here (clean_profiles).
 """
@@ -194,7 +196,117 @@ def snapshot(home: Path, profiles: List[str], into: Path) -> dict:
     return kept
 
 
-def _without_ours(data) -> dict:
+# The app's question card: Hermes' `clarify` tool, which its API toolset leaves out. Added to each shown profile's API
+# toolset as one line (hermes.py CLARIFY_ON on a fresh install; test of 1/12, G1): Hermes' own `tools enable` writes
+# every toolset and a quarter of its defaults into the file, and its `tools disable` drops comments on the way back.
+API_TOOLSET = "api_server"
+API_DEFAULT = "hermes-api-server"
+CLARIFY = "clarify"
+NOT_OURS = object()   # a profile whose API toolset BipAgents didn't touch
+
+
+def _child_lines(text: str, top: str, child: str, value: Optional[str], drop_empty: bool = False) -> Optional[str]:
+    """`text` with `top.child` set to the one-line YAML `value` (None: its lines taken out, and `top` itself when
+    `drop_empty` and nothing is left under it), every other line as it is, comments included. None when `top` is
+    written in a way this doesn't edit line by line (a flow mapping): the caller then writes the document whole."""
+    lines = text.splitlines(keepends=True)
+    indent = lambda line: len(line) - len(line.lstrip(" "))
+    blank = lambda line: not line.strip()
+    comment = lambda line: line.lstrip().startswith("#")
+    key = re.compile(rf"^{re.escape(top)}\s*:(.*)$")
+    at = next((i for i, line in enumerate(lines) if key.match(line.rstrip("\r\n"))), None)
+    if at is None:
+        if value is None:
+            return text
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        return "".join(lines) + f"{top}:\n  {child}: {value}\n"
+    rest = key.match(lines[at].rstrip("\r\n")).group(1).split(" #")[0].strip()
+    if rest:
+        if rest not in ("{}", "null", "~"):
+            return None
+        if value is None:
+            return text
+        lines[at] = f"{top}:\n  {child}: {value}\n"
+        return "".join(lines)
+
+    def block_end() -> int:
+        end = next((i for i in range(at + 1, len(lines)) if not blank(lines[i]) and indent(lines[i]) == 0), len(lines))
+        while end > at + 1 and blank(lines[end - 1]):
+            end -= 1
+        return end
+    end = block_end()
+    spaces = next((indent(line) for line in lines[at + 1:end] if not blank(line) and not comment(line)), 2)
+    own = re.compile(rf"^ {{{spaces}}}{re.escape(child)}\s*:")
+    start = next((i for i in range(at + 1, end) if own.match(lines[i])), None)
+    if start is None:
+        if value is None:
+            return text
+        if not lines[end - 1].endswith("\n"):
+            lines[end - 1] += "\n"
+        lines.insert(end, f"{' ' * spaces}{child}: {value}\n")
+        return "".join(lines)
+    stop = next((i for i in range(start + 1, end) if not blank(lines[i]) and (
+        indent(lines[i]) < spaces or (indent(lines[i]) == spaces and not lines[i].lstrip().startswith("- ")))), end)
+    while stop > start + 1 and blank(lines[stop - 1]):
+        stop -= 1
+    lines[start:stop] = [] if value is None else [f"{' ' * spaces}{child}: {value}\n"]
+    if value is None and drop_empty and not any(not blank(line) and not comment(line)
+                                                for line in lines[at + 1:block_end()]):
+        del lines[at]   # its comments stay, as comments
+    return "".join(lines)
+
+
+def _same(a, b) -> bool:
+    return (a or {}) == (b or {})
+
+
+def clarify_plan(profiles: List[str]) -> Dict[str, dict]:
+    """The shown profiles whose API toolset lacks `clarify`, with what it was (to put back when uninstalled)."""
+    plan: Dict[str, dict] = {}
+    for profile in profiles:
+        data = read_yaml(profile_folder(hermes_home(), profile) / "config.yaml")
+        toolsets = data.get("platform_toolsets")
+        api = toolsets.get(API_TOOLSET) if isinstance(toolsets, dict) else None
+        if isinstance(api, list) and CLARIFY in api:
+            continue
+        if api is not None and not isinstance(api, list):
+            continue   # a shape of their own: left as it is
+        plan[profile] = {"had": isinstance(toolsets, dict), API_TOOLSET: api}
+    return plan
+
+
+def add_clarify(runner: Runner, profile: str, was: dict) -> None:
+    """`clarify` in the profile's API toolset, one line of its config.yaml; Hermes' own command when the file is
+    written in a way this doesn't edit line by line."""
+    path = profile_folder(hermes_home(), profile) / "config.yaml"
+    runner.log.append(f"add {CLARIFY} to the app's tools in {path}")
+    if runner.dry:
+        return
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    items = list(was[API_TOOLSET] or [API_DEFAULT]) + [CLARIFY]
+    data = yaml.safe_load(text) if text else {}
+    expected = dict(data or {})
+    expected["platform_toolsets"] = {**(expected.get("platform_toolsets") or {}), API_TOOLSET: items}
+    new = _child_lines(text, "platform_toolsets", API_TOOLSET, "[" + ", ".join(items) + "]")
+    try:
+        fits = new is not None and _same(yaml.safe_load(new), expected)
+    except yaml.YAMLError:
+        fits = False
+    if not fits:
+        runner.run([hermes_bin()] + ([] if profile == HUB_PROFILE else ["-p", profile])
+                   + ["tools", "enable", CLARIFY, "--platform", API_TOOLSET])
+        return
+    import os
+    tmp = path.with_name(f".{path.name}.bipagents-tmp")
+    tmp.write_text(new, encoding="utf-8")
+    os.chmod(tmp, path.stat().st_mode & 0o7777)
+    os.replace(tmp, path)
+
+
+def _without_ours(data, clarify=NOT_OURS) -> dict:
+    """A profile's config without what BipAgents added: its tools' entries, and `clarify` in the API toolset when it
+    added it (`clarify`: what that toolset was, clarify_plan)."""
     data = dict(data) if isinstance(data, dict) else {}
     servers = data.get("mcp_servers")
     if isinstance(servers, dict):
@@ -203,14 +315,47 @@ def _without_ours(data) -> dict:
             data["mcp_servers"] = servers
         else:
             data.pop("mcp_servers")
+    toolsets = data.get("platform_toolsets")
+    if clarify is not NOT_OURS and isinstance(toolsets, dict) and CLARIFY in (toolsets.get(API_TOOLSET) or []):
+        toolsets = dict(toolsets)
+        if clarify.get(API_TOOLSET) is None:
+            toolsets.pop(API_TOOLSET)
+        else:
+            toolsets[API_TOOLSET] = list(clarify[API_TOOLSET])
+        if toolsets or clarify.get("had"):
+            data["platform_toolsets"] = toolsets
+        else:
+            data.pop("platform_toolsets")
     return data
+
+
+def _ours_out_of_text(text: str, now: dict, clarify) -> Optional[str]:
+    """The text of a config changed since with only what BipAgents added taken out, every other line as it is
+    (G8: written whole, the person's comments went); None when it can't be done line by line."""
+    for name in OUR_SERVERS:
+        if isinstance(now.get("mcp_servers"), dict) and name in now["mcp_servers"]:
+            text = _child_lines(text, "mcp_servers", name, None, drop_empty=True)
+            if text is None:
+                return None
+    theirs = _without_ours(now, clarify)
+    if clarify is not NOT_OURS and theirs.get("platform_toolsets") != now.get("platform_toolsets"):
+        before = clarify.get(API_TOOLSET)
+        text = _child_lines(text, "platform_toolsets", API_TOOLSET,
+                            None if before is None else "[" + ", ".join(before) + "]",
+                            drop_empty=not clarify.get("had"))
+        if text is None:
+            return None
+    try:
+        return text if _same(yaml.safe_load(text), theirs) else None
+    except yaml.YAMLError:
+        return None
 
 
 def _strip_blocks(text: str) -> str:
     return BLOCK.sub("\n", text)
 
 
-def _put_back_config(path: Path, before: Optional[bytes], runner: Runner) -> None:
+def _put_back_config(path: Path, before: Optional[bytes], runner: Runner, clarify=NOT_OURS) -> None:
     if not path.is_file():
         return
     now = read_yaml(path)
@@ -219,17 +364,19 @@ def _put_back_config(path: Path, before: Optional[bytes], runner: Runner) -> Non
             was = yaml.safe_load(before.decode("utf-8")) or {}
         except (UnicodeDecodeError, yaml.YAMLError):
             was = None
-        if was is not None and _without_ours(now) == _without_ours(was):
+        if was is not None and _without_ours(now, clarify) == _without_ours(was):
             if path.read_bytes() != before:
                 runner.log.append(f"put back {path} as it was")
                 if not runner.dry:
                     path.write_bytes(before)
             return
-    servers = now.get("mcp_servers")
-    if isinstance(servers, dict) and any(k in servers for k in OUR_SERVERS):   # changed since: only ours taken out
-        runner.log.append(f"take the bridge's tools out of {path}")
+    theirs = _without_ours(now, clarify)
+    if theirs != now:   # changed since: only ours taken out, the rest of the file as it is
+        runner.log.append(f"take what BipAgents added out of {path}")
         if not runner.dry:
-            path.write_text(yaml.safe_dump(_without_ours(now), allow_unicode=True, sort_keys=False), encoding="utf-8")
+            text = _ours_out_of_text(path.read_text(encoding="utf-8"), now, clarify)
+            path.write_text(text if text is not None else yaml.safe_dump(theirs, allow_unicode=True, sort_keys=False),
+                            encoding="utf-8")
 
 
 def _put_back_soul(path: Path, before: Optional[bytes], runner: Runner) -> None:
@@ -291,7 +438,8 @@ def clean_profiles(runner: Runner, home: Path, data: dict, snapshots: Optional[P
         def before(name: str) -> Optional[bytes]:
             path = (snapshots / profile / name) if snapshots else None
             return path.read_bytes() if path is not None and name in info.get("files", []) and path.is_file() else None
-        _put_back_config(folder / "config.yaml", before("config.yaml"), runner)
+        _put_back_config(folder / "config.yaml", before("config.yaml"), runner,
+                         (data.get("clarify") or {}).get(profile, NOT_OURS))
         _put_back_soul(folder / "SOUL.md", before("SOUL.md"), runner)
         _put_back_env(folder / ".env", before(".env"), runner)
         for rel in OUR_FILES:
@@ -476,21 +624,25 @@ def settle_fixes(runner: Runner, record: Path) -> Optional[str]:
 
 def apply_changes(runner: Runner, changes: List[Tuple[str, str, str, Optional[str]]], record: Path,
                   gateway: str, patched: Optional[List[str]] = None, declined: Optional[List[str]] = None,
-                  profiles: Optional[List[str]] = None) -> None:
+                  profiles: Optional[List[str]] = None, clarify: Optional[Dict[str, dict]] = None) -> None:
     """Writes them through Hermes' own `config set`, after noting what to put back: the settings, the patches
-    applied to its code, how the gateway ran, the fixes the person refused (not offered again by updates), and each
-    shown profile's files as they were (`profiles`, with the main one: snapshot)."""
+    applied to its code, how the gateway ran, the fixes the person refused (not offered again by updates), each
+    shown profile's files as they were (`profiles`, with the main one: snapshot), and the API toolsets given
+    `clarify` (clarify_plan: what they were)."""
     runner.log.append(f"write {record}")
     if not runner.dry:
         record.parent.mkdir(parents=True, exist_ok=True)
         shown = list(dict.fromkeys([HUB_PROFILE] + list(profiles or [])))
         kept = snapshot(hermes_home(), shown, record.parent / SNAPSHOT)
         record.write_text(json.dumps({"preexisting": True, "gateway": gateway, "patched": patched or [],
-                                      "declined": sorted(declined or []), "snapshot": kept, "restore": [
+                                      "declined": sorted(declined or []), "snapshot": kept,
+                                      "clarify": clarify or {}, "restore": [
             {"profile": p, "key": k, "before": before} for p, k, _, before in changes]}, indent=2) + "\n",
                           encoding="utf-8")
         record.chmod(0o600)   # the values before may include a key
         keep_fixes(record.parent, patched or [])
+    for profile, was in (clarify or {}).items():
+        add_clarify(runner, profile, was)
     for profile, key, value, _ in changes:
         if key == "API_SERVER_KEY":   # a key: in the profile's .env, never on a command line (audit 11/11, BV-6)
             write_env(runner, profile, key, value)

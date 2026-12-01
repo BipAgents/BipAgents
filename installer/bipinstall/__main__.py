@@ -574,7 +574,8 @@ FIXES = ("the time with each message, the cost of each message, cheaper repeated
 def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing) -> int:
     """BipAgents on the person's own Hermes: their model, tools, platforms, agents and conversations stay as they are.
     Only the local API and each shown agent's key are added (existing.py), and written down for `uninstall`."""
-    from .existing import RECORD, apply_changes, bridge_writes, key_of, plan_changes, profile_label, same_version
+    from .existing import (RECORD, apply_changes, bridge_writes, clarify_plan, key_of, plan_changes, profile_label,
+                           same_version)
 
     say(f"\nYou already have Hermes ({existing.version}): I'll plug into it without touching your settings, your model "
            f"({existing.model or 'not set'}), your tools or your agents.")
@@ -630,18 +631,22 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
                     "bipagents hermes-update --to-bipagents moves it to the tested version with all of them."))
 
     changes = plan_changes(existing, [p.name for p in shown], hub_port)
+    clarify = clarify_plan([p.name for p in shown])   # the agent's questions in the app (G1, test of 1/12)
     say("\nWhat I change in your Hermes:")
     for profile, key, value, _ in changes:
         new_key = "<new key>"
         say(ui.note(f"{profile_label(profile)}{': '}{key} = {new_key if key.endswith('KEY') else value}"))
-    if not changes:
+    if clarify:
+        say(ui.note(f"{', '.join(profile_label(p) for p in clarify)}: the agent's questions in the app (clarify, "
+                    "in the app's tools only)"))
+    if not changes and not clarify:
         say(ui.note("nothing (your local API and your agents' keys are already there)"))
     if patch:
         say(ui.note("the BipAgents fixes, in Hermes' code"))
     later = bridge_writes([p.name for p in shown])
     if later:
         say(ui.note(later))
-    restart = bool(changes or patch)
+    restart = bool(changes or patch or clarify)
     if restart:
         say(ui.note({"service": "your gateway will be restarted once",
                      "manual": "your gateway runs by hand: you'll restart it at the end",
@@ -663,7 +668,7 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
         if skipped:
             say(ui.note(f"Fixes not applied: {', '.join(skipped)} (the app works, without these features)."))
     apply_changes(runner, changes, inst.config_dir / RECORD, existing.gateway, patched, declined,
-                  profiles=[p.name for p in shown])
+                  profiles=[p.name for p in shown], clarify=clarify)
     from .upgrade import install_command
     install_command(runner)   # `bipagents update`, `uninstall`, `hermes-update` (G2, test of 1/12)
     for profile in shown:
