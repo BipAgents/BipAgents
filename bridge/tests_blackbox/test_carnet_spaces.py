@@ -1,15 +1,15 @@
-"""Carnet « Le sommaire », brick S5 « Perso / Pro » (plan piste 9 §2.3; the choices of 17/11: the setting « Séparer
-Perso, Pro et Famille » in Réglages › Carnet, off at first; contracts/carnet/sommaire.md §3c, changes 41–):
+"""Carnet « Le sommaire », brick S5 « Perso / Pro » (plan piste 9 §2.3; contracts/carnet/sommaire.md §3c, changes 41–;
+1.2, Alex 30/11: no setting « Séparer Perso, Pro et Famille » any more, off for everyone):
 
-- the setting (`separate_spaces`, `GET/PATCH /v1/notebook/settings`), the capability `spaces`;
-- on, a page a Pro agent makes is Pro (`space: pro` in its header); off, nothing changes; a page that exists keeps its
-  space; the agents of Pro read everything (7 B); switching off again loses nothing and shows everything together;
+- no `separate_spaces` in `GET/PATCH /v1/notebook/settings` (an older app's is ignored), the capability `spaces`;
+- a page a Pro agent makes is like any other; the person's own page asked in Pro is Pro; the agents of Pro read
+  everything (7 B);
 - « Ranger dans… Perso / Pro » (`POST /v1/notebook/categorize` with `space`, alone or with `categories`) and its
   undo (`/categorize/undo`), today's re-filings;
 - each space answers for itself: the sommaire (`spaces`, the selector), a category's page, the search, the phone's
   copy (`?space=`), the kept searches (`all` shows every space's, `perso` also those kept before the setting) and the
   searches made (each space its own);
-- Santé is in no space; the 1.0 apps see the same answers, the setting on and a Pro agent writing.
+- Santé is in no space; the 1.0 apps see the same answers, a Pro agent writing.
 Every answer: `Cache-Control: no-store`."""
 import json
 from pathlib import Path
@@ -39,10 +39,11 @@ def studio_bridge(bridges):
     return bridge
 
 
-def setting(bridge, on):
+def older_app_sets(bridge, on):
+    """An older app's « Séparer Perso, Pro et Famille » (1.1): ignored, never listed."""
     got = bridge.patch("/v1/notebook/settings", json={"separate_spaces": on}, headers=AUTH)
     assert got.status_code == 200, got.text
-    assert got.json()["separate_spaces"] is on
+    assert "separate_spaces" not in got.json(), got.json()
     return got.json()
 
 
@@ -73,70 +74,27 @@ def item_of(bridge, path, kind="page", space=None):
     return next((i for i in items if i["kind"] == kind and i.get("path") == path), None)
 
 
-def test_s5_the_setting_off_at_first_then_a_pro_agent_writes_in_pro(bridges):
+def test_s5_no_setting_a_pro_agent_s_new_page_is_like_any_other(bridges):
     bridge = studio_bridge(bridges)
-    # the capability, the setting off at first (in the settings and in the home's)
-    # (S6's `family` after it: contracts/carnet/sommaire.json `Capability`)
+    # the capability (S6's `family` after it: contracts/carnet/sommaire.json `Capability`); no setting listed
     assert bridge.get("/v1/notebook", headers=AUTH).json()["sommaire"][-2:] == ["spaces", "family"]
-    assert get(bridge, "/v1/notebook/settings")["separate_spaces"] is False
-    assert bridge.get("/v1/notebook", headers=AUTH).json()["settings"]["separate_spaces"] is False
-    bad = bridge.patch("/v1/notebook/settings", json={"separate_spaces": "maybe"}, headers=AUTH)
-    assert bad.status_code == 422, bad.text
-    # off: a Pro agent's new page is like any other
-    studio_writes(bridge, {"page": "Client Dupont", "kind": "subject", "section": "status", "facts": ["Devis envoyé"]})
-    assert "space:" not in page_text(bridge, "Sujets/Client Dupont.md")
-    assert page_of(bridge, "Sujets/Client Dupont.md")["space"] == "perso"
-    # on: Pro, in its header (Obsidian), on its page and in the lists
-    setting(bridge, True)
-    assert bridge.get("/v1/notebook", headers=AUTH).json()["settings"]["separate_spaces"] is True
+    assert "separate_spaces" not in get(bridge, "/v1/notebook/settings")
+    assert "separate_spaces" not in bridge.get("/v1/notebook", headers=AUTH).json()["settings"]
+    # an older app turns it on: nothing changes, a Pro agent's new page is like any other, no selector
+    older_app_sets(bridge, True)
     studio_writes(bridge, {"page": "Client Martin", "kind": "subject", "section": "status", "facts": ["Contrat signé"]})
-    text = page_text(bridge, "Sujets/Client Martin.md")
-    assert "\nspace: pro\n" in text, text
-    page = page_of(bridge, "Sujets/Client Martin.md")
-    assert (page["space"], page["frontmatter"]["space"]) == ("pro", "pro")
-    listed = {p["title"]: p for p in bridge.get("/v1/notebook/pages?kind=subject", headers=AUTH).json()["pages"]}
-    assert (listed["Client Martin"]["space"], listed["Client Dupont"]["space"]) == ("pro", "perso")
-    assert item_of(bridge, "Sujets/Client Martin.md")["space"] == "pro"
-    # a page that exists keeps its space (nothing moves by itself); a Perso agent's new page is Perso
-    studio_writes(bridge, {"page": "Client Dupont", "section": "status", "facts": ["Relance faite"]})
-    assert "space:" not in page_text(bridge, "Sujets/Client Dupont.md")
-    wrote(call(bridge, "notebook_write", {"page": "Potager", "kind": "subject", "section": "status", "facts": ["Tomates"]}))
-    assert "space:" not in page_text(bridge, "Sujets/Potager.md")
-    # the person's new page in the open tab
+    assert "space:" not in page_text(bridge, "Sujets/Client Martin.md")
+    assert page_of(bridge, "Sujets/Client Martin.md")["space"] == "perso"
+    assert item_of(bridge, "Sujets/Client Martin.md").get("space", "perso") == "perso"
+    for space in ("all", "perso", "pro"):
+        assert summary(bridge, space=space)["spaces"] == [], space
+    # the person's new page asked in Pro: Pro, in its header (Obsidian), on its page and in the lists
     made = bridge.post("/v1/notebook/page", json={"kind": "subject", "title": "Salon pro", "space": "pro"}, headers=AUTH)
     assert made.status_code == 201, made.text
     assert page_of(bridge, made.json()["path"])["space"] == "pro"
+    assert "\nspace: pro\n" in page_text(bridge, made.json()["path"])
     wrong = bridge.post("/v1/notebook/page", json={"kind": "subject", "title": "Salon", "space": "family"}, headers=AUTH)
     assert wrong.status_code == 400 and wrong.json()["detail"]["code"] == "space_unknown", wrong.text
-
-
-def test_s5_switching_off_loses_nothing_and_shows_everything_together(bridges):
-    bridge = studio_bridge(bridges)
-    everything = summary(bridge)["total"]["count"]
-    setting(bridge, True)
-    studio_writes(bridge, {"page": "Client Martin", "kind": "subject", "section": "status",
-                           "facts": ["Contrat signé", "Facture envoyée"]})
-    before = page_text(bridge, "Sujets/Client Martin.md")
-    perso, pro, all_ = summary(bridge, space="perso"), summary(bridge, space="pro"), summary(bridge)
-    assert all_["total"]["count"] == everything + 3
-    assert (pro["total"]["count"], perso["total"]["count"] + pro["total"]["count"]) == (3, all_["total"]["count"])
-    assert perso["spaces"] == [{"id": "perso", "title": "Perso", "selected": True},
-                               {"id": "pro", "title": "Pro", "selected": False}], perso["spaces"]
-    # kept searches: those of before the setting in Perso, Pro's apart
-    keep(bridge, q="anniversaire")
-    keep(bridge, q="facture", space="pro")
-    keep(bridge, q="voyage", space="perso")
-    assert [k["q"] for k in get(bridge, "/v1/notebook/kept", space="perso")["kept"]] == ["anniversaire", "voyage"]
-    assert [k["q"] for k in get(bridge, "/v1/notebook/kept", space="pro")["kept"]] == ["facture"]
-    # off again: nothing lost, everything together
-    setting(bridge, False)
-    assert page_text(bridge, "Sujets/Client Martin.md") == before
-    again = summary(bridge)
-    assert (again["total"]["count"], again["spaces"]) == (all_["total"]["count"], [])
-    assert [k["q"] for k in again["kept"]] == ["anniversaire", "facture", "voyage"]
-    # on again: Pro as it was
-    setting(bridge, True)
-    assert summary(bridge, space="pro")["total"]["count"] == 3
 
 
 def test_s5_ranger_dans_perso_ou_pro_and_undo(bridges):
@@ -192,8 +150,8 @@ def test_s5_ranger_dans_perso_ou_pro_and_undo(bridges):
 
 def test_s5_a_pro_agent_reads_everything(bridges):
     bridge = studio_bridge(bridges)
-    setting(bridge, True)
     studio_writes(bridge, {"page": "Client Martin", "kind": "subject", "section": "status", "facts": ["Contrat signé"]})
+    categorize(bridge, path="Sujets/Client Martin.md", space="pro")
     found = text_of(call(bridge, "notebook_search", {"words": "Marc"}, token=STUDIO))
     assert "Marc Durand" in found, found
     read = text_of(call(bridge, "notebook_read", {"page": "Marc Durand"}, token=STUDIO))
@@ -203,10 +161,12 @@ def test_s5_a_pro_agent_reads_everything(bridges):
 
 def test_s5_each_space_answers_for_itself(bridges):
     bridge = studio_bridge(bridges)
-    setting(bridge, True)
     studio_writes(bridge, {"page": "Client Martin", "kind": "subject", "section": "status",
                            "facts": ["Facture envoyée le 3 novembre"]})
     studio_writes(bridge, {"page": "Sophie Leroy", "kind": "person", "section": "work", "facts": ["Acheteuse chez Martin"]})
+    # (filed in Pro by the person: a Pro agent's pages are like any other's, 1.2)
+    for path in ("Sujets/Client Martin.md", "Personnes/Sophie Leroy.md"):
+        categorize(bridge, path=path, space="pro")
     whole = index_of(bridge, lang="fr")
     pro_ids = {i["id"] for i in whole.json()["items"] if i.get("space") == "pro"}
     assert len(pro_ids) >= 4
@@ -214,7 +174,7 @@ def test_s5_each_space_answers_for_itself(bridges):
     pro = summary(bridge, space="pro")
     assert pro["total"]["count"] == len(pro_ids) and pro["card"] is None and line(pro, "health") is None
     assert line(pro, "people")["first"]["space"] == "pro"
-    assert summary(bridge, space="perso", lang="en")["spaces"][1]["title"] == "Work"
+    assert summary(bridge, space="perso", lang="en")["spaces"] == []
     # a category's page
     work = category(bridge, "work", space="pro")
     assert work["count"] >= 1 and all(i["space"] == "pro" for i in work["recent"])
@@ -244,7 +204,6 @@ def test_s5_sante_is_in_no_space(bridges):
     write_by_hand(bridge)
     private = bridge.state_dir / "notebook" / "private" / "Domaines" / "Santé.md"
     private.write_text(private.read_text().replace("type: area\n", "type: area\nspace: pro\n"))
-    setting(bridge, True)
     for space in ("perso", "pro"):
         assert "Prednisolone" not in json.dumps(summary(bridge, space=space), ensure_ascii=False)
         assert "Prednisolone" not in index_of(bridge, lang="fr", space=space).text
@@ -256,15 +215,15 @@ def test_s5_sante_is_in_no_space(bridges):
     assert categorize(bridge, 404, path="Domaines/Santé.md", space="pro")["detail"]["code"] == "not_found"
 
 
-def test_s5_the_1_0_apps_see_the_same_with_the_setting_on_and_a_pro_agent(bridges):
-    """The setting on and the agent that writes the Carnet in « Pro » (its pages Pro): a 1.0 app reads every route as
-    before, the contract's added keys aside (a 1.0 app ignores them; nothing is hidden from it)."""
+def test_s5_the_1_0_apps_see_the_same_with_a_pro_agent(bridges):
+    """The agent that writes the Carnet in « Pro » (an older app's setting on, ignored: its pages like any other): a
+    1.0 app reads every route as before, the contract's added keys aside (a 1.0 app ignores them)."""
     bridge = bridges.new().start()
     give_token(bridge)
-    assert bridge.patch("/v1/notebook/settings", json={"separate_spaces": True}, headers=AUTH).status_code == 200
+    older_app_sets(bridge, True)
     assert bridge.put("/v1/agents/wellness/group", headers=AUTH, json={"group": "Pro"}).status_code == 200
     write_carnet(bridge)
-    assert "\nspace: pro\n" in page_text(bridge, "Personnes/Marc Durand.md")
+    assert "space:" not in page_text(bridge, "Personnes/Marc Durand.md")
     differ = []
     for name, path in READS:
         got = bridge.get(path, headers=AUTH)
@@ -282,16 +241,14 @@ def test_s5_renaming_or_deleting_a_kept_search_answers_the_view_on_screen(bridge
     app shows; without it, `all` (the view of the S4 apps)."""
     bridge = studio_bridge(bridges)
     keep(bridge, q="anniversaire")
-    setting(bridge, True)
     keep(bridge, q="facture", space="pro")
     before = get(bridge, "/v1/notebook/kept", space="perso")["kept"][0]
     assert before["q"] == "anniversaire"
-    # on, the Perso tab: one kept before the setting renamed → Perso's list (never Pro's), counted in Perso
+    # the Perso tab (1.1's setting on): one kept before the setting renamed → Perso's list (never Pro's), counted in Perso
     renamed = keep(bridge, id=before["id"], title="Les anniversaires", space="perso")["kept"]
     assert [(k["q"], k["title"]) for k in renamed] == [("anniversaire", "Les anniversaires")]
     assert renamed[0]["count"] == get(bridge, "/v1/notebook/kept", space="perso")["kept"][0]["count"]
-    # off: the view `all` (no space sent): renaming or deleting Pro's answers everything
-    setting(bridge, False)
+    # the view `all` (no space sent, 1.2's apps): renaming or deleting Pro's answers everything
     pro_id = get(bridge, "/v1/notebook/kept", space="pro")["kept"][0]["id"]
     assert [k["q"] for k in keep(bridge, id=pro_id, title="Factures")["kept"]] == ["anniversaire", "facture"]
     left = bridge.delete("/v1/notebook/kept", params={"id": pro_id}, headers=AUTH)

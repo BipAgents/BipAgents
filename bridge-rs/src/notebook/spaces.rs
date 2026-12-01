@@ -1,17 +1,14 @@
 //! Perso and Pro (plan « Le sommaire » §2.3, brick S5; the choices of 17/11; contracts/carnet/sommaire.md §3c).
 //!
-//! - **The setting** « Séparer Perso, Pro et Famille » (Réglages › Carnet): `state.json` `separate_spaces`, off at
-//!   first. Off, everything is together, as before. It decides two things only: where an agent of the person's Pro
-//!   group makes its new pages, and the sommaire's selector (`spaces`). Switched off again, nothing is lost: the
-//!   pages keep their space, everything shows together.
+//! - **No setting any more** (1.2, Alex 30/11: « Séparer Perso, Pro et Famille » off for everyone, the category
+//!   « Travail » is enough; the family's Carnet stays apart): everything shows together, no selector Perso · Pro, a
+//!   Pro agent's new page is like any other. A `separate_spaces` turned on before is dropped at start
+//!   (api.rs `fixed_defaults`); the pages filed in Pro keep their space (`?space=` still reads it).
 //! - **A page's space**: `space: pro` in its frontmatter (readable in Obsidian), nothing for Perso. Its lines, its
 //!   tasks (their first `[[link]]`, as their categories) and the documents linked to it or named on it follow it. A
 //!   record, a task, a document or a single line the person files in another space keeps a mark in `state.json`
 //!   `space_marks` (keys only, never a text, a path or a file's name: « Oublie ça »).
-//! - **A Pro agent** (assign.rs `is_work_agent`: its group says Pro, or it is the work Bip), the setting on: a page
-//!   it **makes** (a person, a subject, an area, a trip) is Pro; never « Toi », the pages that are not notes (tasks,
-//!   « À ranger », records, documents) nor the private part. A page that exists keeps its space: nothing moves by
-//!   itself (8 B). It reads everything (7 B): no new rule of reading.
+//! - **A Pro agent** reads everything (7 B): no rule of reading by space.
 //! - **« Ranger dans… Perso / Pro »**: `POST /v1/notebook/categorize` with `space`, alone (from the page) or with
 //!   `categories` (« Ranger ailleurs »): one gesture, one undo (`/categorize/undo`), one line of today's re-filings.
 //! - **Santé** is in no space: its pages never get one (one written by hand is not read), it is never in Pro, its
@@ -22,7 +19,6 @@
 use serde_json::{json, Value};
 
 use super::categories::{self as c, Target};
-use super::finder::Finder;
 use super::{records, Page, Part, Task, Who};
 use crate::config::Config;
 use crate::tools_knowledge as tk;
@@ -30,8 +26,6 @@ use crate::Dict;
 
 /// The spaces a note may be in (Perso: nothing written).
 pub const SPACES: [&str; 2] = ["perso", "pro"];
-/// The setting's key in `state.json` (and in `GET/PATCH /v1/notebook/settings`).
-pub const SETTING: &str = "separate_spaces";
 const MARKS: &str = "space_marks";
 const UNDO: &str = "space_undo";
 /// The person's marks of records, tasks, documents and lines kept.
@@ -63,26 +57,6 @@ impl Refused {
             _ => 400,
         }
     }
-}
-
-// -- the setting ------------------------------------------------------------------------------------------------------
-
-/// « Séparer Perso, Pro et Famille » (off at first).
-pub fn on(config: &Config) -> bool {
-    on_in(&super::read_state(config))
-}
-
-pub fn on_in(state: &Dict) -> bool {
-    state.get(SETTING).and_then(Value::as_bool).unwrap_or(false)
-}
-
-/// The setting changed (under the Carnet's lock; `PATCH /v1/notebook/settings` writes it in its own change).
-pub fn set_on(config: &Config, on: bool) -> std::io::Result<()> {
-    let _guard = super::lock();
-    super::update_state(config, |s| {
-        s.insert(SETTING.into(), json!(on));
-    })
-    .map(|_| ())
 }
 
 /// A space's name in `lang` (the words of the home's groups of agents: « Perso », « Pro »; Dutch proposed).
@@ -228,27 +202,6 @@ pub fn with_header(text: &str, space: &str) -> Option<String> {
     };
     let same = without(&old) == without(&new) && old.title == new.title && old.body == new.body;
     (same && of_page(Part::Main, &new) == space).then_some(out)
-}
-
-/// At a write of a page: a page a Pro agent **makes** (`created`), the setting on, is Pro (a person, a subject, an
-/// area, a trip; never « Toi », a page that is not a note, the private part). Whether it changed.
-pub fn on_write(config: &Config, part: Part, path: &str, page: &mut Page, who: &Who, created: bool) -> bool {
-    if !created || part != Part::Main || page.front.contains_key("space") {
-        return false;
-    }
-    let Some(agent) = who.agent.as_deref() else { return false };
-    if !["person", "subject", "area", "trip"].contains(&page.kind().as_str()) {
-        return false;
-    }
-    let w = super::words(&super::language(config));
-    if path == w.inbox_path() || path == w.tasks_path() || path == w.self_path() {
-        return false;
-    }
-    if !super::assign::is_work_agent(config, agent) || !on(config) {
-        return false;
-    }
-    set_front(page, "pro");
-    true
 }
 
 // -- records, tasks, documents, lines ---------------------------------------------------------------------------------
@@ -728,22 +681,6 @@ pub fn today(config: &Config, lang: &str) -> Value {
 }
 
 // -- what the sommaire shows ------------------------------------------------------------------------------------------
-
-/// S5's part of the selector (`Summary.spaces`): the setting off, none; on, Perso, then Pro when the person has a Pro
-/// agent or a Pro note, `asked` selected (`all`: none). summary.rs `selector` adds S6's « Famille » (family_carnet.rs).
-pub fn choices(config: &Config, f: &Finder, asked: &str, lang: &str) -> Value {
-    if !on(config) {
-        return json!([]);
-    }
-    let mut agents: Vec<String> = config.agents.values().map(|a| a.name.clone()).collect();
-    agents.extend(crate::agent_groups::all(config).keys().cloned());
-    let pro = agents.iter().any(|a| super::assign::is_work_agent(config, a)) || f.items.iter().any(|e| e.space() == "pro");
-    let mut out = vec![json!({"id": "perso", "title": title(lang, "perso"), "selected": asked == "perso"})];
-    if pro {
-        out.push(json!({"id": "pro", "title": title(lang, "pro"), "selected": asked == "pro"}));
-    }
-    json!(out)
-}
 
 /// Whether a kept search of `kept` (its space: `all` when kept with the setting off) shows in the view of `view`:
 /// `all` every space's (everything together: switching off loses nothing), `perso` Perso's and those kept before

@@ -196,10 +196,10 @@ def test_s6_the_family_carnet_has_its_sommaire_relayed(bridges, fakes):
         assert [(s["id"], s["title"], s["selected"]) for s in spaces] == [("all", "Moi", True), ("family", "Famille", False)]
 
 
-def test_s5_s6_the_selector_with_the_setting_on_is_perso_pro_then_famille(bridges, fakes):
-    """S5 and S6 together (int-1.1d): the setting « Séparer Perso, Pro et Famille » on, the person's own selector is
-    Perso, Pro when there is a Pro note, then Famille for a member of a family (never out of one); off again,
-    « Moi · Famille » (contracts/carnet/sommaire.md §3c)."""
+def test_s5_s6_the_selector_is_moi_famille_whatever_an_older_app_set(bridges, fakes):
+    """S5 and S6 together (1.2, Alex 30/11: « Séparer Perso, Pro et Famille » off for everyone, the family's Carnet
+    apart): the person's own selector is « Moi · Famille » for a member of a family, none out of one, an older app's
+    setting on and a Pro note changing nothing (contracts/carnet/sommaire.md §3c)."""
     a, b, _ = two(bridges, fakes)
     alone = household(bridges, fakes, "zoe", ["vie"])
 
@@ -208,27 +208,17 @@ def test_s5_s6_the_selector_with_the_setting_on_is_perso_pro_then_famille(bridge
         assert got.status_code == 200, got.text
         return [(s["id"], s["title"], s["selected"]) for s in got.json()["spaces"]]
 
-    def setting(x, on):
-        got = x.patch("/v1/notebook/settings", json={"separate_spaces": on}, headers=AUTH)
-        assert got.status_code == 200 and got.json()["separate_spaces"] is on, got.text
-
-    assert selector(alone, "all") == []
     for x in (a, b, alone):
-        setting(x, True)
-    for x in (a, b):
-        assert selector(x, "perso") == [("perso", "Perso", True), ("family", "Famille", False)]
-    assert selector(alone, "perso") == [("perso", "Perso", True)]
-    # a Pro note: Pro, then Famille
+        got = x.patch("/v1/notebook/settings", json={"separate_spaces": True}, headers=AUTH)
+        assert got.status_code == 200 and "separate_spaces" not in got.json(), got.text
     made = b.post("/v1/notebook/page", json={"kind": "subject", "title": "Salon du meuble", "space": "pro"}, headers=AUTH)
     assert made.status_code == 201, made.text
-    assert selector(b, "pro") == [("perso", "Perso", False), ("pro", "Pro", True), ("family", "Famille", False)]
-    assert selector(b, "all") == [("perso", "Perso", False), ("pro", "Pro", False), ("family", "Famille", False)]
-    en = b.get("/v1/notebook/summary", params={"lang": "en", "space": "perso"}, headers=AUTH).json()["spaces"]
-    assert [s["title"] for s in en] == ["Personal", "Work", "Family"]
-    # off again: « Moi · Famille » (the Pro note changes nothing), none out of a family
-    for x in (b, alone):
-        setting(x, False)
-    assert selector(b, "all") == [("all", "Moi", True), ("family", "Famille", False)]
+    for x in (a, b):
+        for space in ("all", "perso"):
+            assert selector(x, space) == [("all", "Moi", True), ("family", "Famille", False)], space
+    assert selector(b, "pro") == [("all", "Moi", False), ("family", "Famille", False)]
+    en = b.get("/v1/notebook/summary", params={"lang": "en", "space": "all"}, headers=AUTH).json()["spaces"]
+    assert [s["title"] for s in en] == ["Me", "Family"]
     assert selector(alone, "all") == []
 
 
