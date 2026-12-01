@@ -257,7 +257,7 @@ never as a refusal.
 
 ```toml
 [phone_exit]
-enabled = true            # the feature on this place (unwritten: on for a pre-test place of the offer only)
+enabled = true            # the feature on this place (unwritten: on for every place of the offer, off elsewhere)
 max_minutes = 120         # internal time limit per session (not a setting of the person)
 idle_minutes = 10
 connections_per_minute = 120
@@ -265,9 +265,8 @@ connections_per_minute = 120
 # hub_resolve = true      # the hub also resolves and refuses names pointing to private addresses here
 ```
 
-`enabled` written always wins (a value that isn't a boolean counts as false). Unwritten, it is on for a **pre-test
-place** of the offer (Alex, 30/11: tried from the cloud, where sites refuse the datacenters' addresses) and off
-everywhere else (`bridge-rs/src/phone_exit/pretest.rs`): the place runs the commit root's pre-test checkout holds
-(`/usr/local/lib/bipagents/repo-pretest`, made by the seat agent for a `"pretest": true` update order) and not
-production's (`…/repo`); all three commits must be readable, else off. Decided each time the bridge reads its
-configuration, nothing kept: once the version is promoted it is off again (Alex then decides to turn it on for all).
+`enabled` written always wins (a value that isn't a boolean counts as false). Unwritten, it is on for **every place
+of the offer** (Alex, 01/12, 1.2: Bip always offers the person's phone before a site that bans the server; from
+30/11 on the pre-test places only) and off on a self-hosted install (`bridge-rs/src/phone_exit/by_default.rs`): a
+place of the offer has the guichet's address and its token in its backup settings (`agent_email.rs place_token`),
+read in the config's `place_home`.

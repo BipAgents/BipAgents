@@ -1,5 +1,5 @@
-//! The phone exit (docs/phone-exit.md, protocol v1; behind `[phone_exit] enabled`, off by default but on a pre-test
-//! place: pretest.rs): an agent's HTTPS
+//! The phone exit (docs/phone-exit.md, protocol v1; behind `[phone_exit] enabled`, on by default on the offer's
+//! places only: by_default.rs): an agent's HTTPS
 //! connections to a few sites leave through its person's phone instead of this server's datacenter address, after a
 //! refusal and a card the person accepted. No Tailscale, no VPN: the phone opens ONE outbound WebSocket to this bridge
 //! (`GET /v1/exit/tunnel`), and the TCP streams are multiplexed over it.
@@ -23,7 +23,7 @@
 
 pub mod agent;
 pub mod checks;
-pub mod pretest;
+pub mod by_default;
 pub mod store;
 
 use std::collections::HashMap;

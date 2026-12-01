@@ -816,7 +816,8 @@ pub struct Config {
     /// `[link]` (link_wallet.rs): Link Agent Wallet, off unless switched on and configured. Not serialized either.
     #[serde(skip)]
     pub link: crate::link_wallet::Settings,
-    /// `[phone_exit]` (phone_exit.rs): the prototype phone exit, off unless switched on. Not serialized either.
+    /// `[phone_exit]` (phone_exit.rs): the phone exit, on by default on the offer's places (by_default.rs). Not
+    /// serialized either.
     #[serde(skip)]
     pub phone_exit: crate::phone_exit::Settings,
     /// `[tools]` (tool_asks.rs): agents asking for a tool in the conversation, on by default. Not serialized either.
@@ -2084,10 +2085,10 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         ),
         source_path: source_path.map(str::to_string),
     };
-    // `[phone_exit] enabled` written wins; else on for a pre-test place of the offer only (phone_exit/pretest.rs)
+    // `[phone_exit] enabled` written wins; else on for every place of the offer (phone_exit/by_default.rs)
     // (a value written that isn't a boolean counts as false, as before)
     let written = table(data, "phone_exit").get("enabled").map(|v| v.as_bool().unwrap_or(false));
-    config.phone_exit.enabled = crate::phone_exit::pretest::enabled(written, config.place_home.as_deref());
+    config.phone_exit.enabled = crate::phone_exit::by_default::enabled(written, config.place_home.as_deref());
     Ok(config)
 }
 

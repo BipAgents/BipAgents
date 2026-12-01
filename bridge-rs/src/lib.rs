@@ -226,7 +226,8 @@ pub mod pages;
 /// Pages that remember: each agent page's own store, its one door, the agent's reading (15/11).
 pub mod page_store;
 pub mod phone_asks;
-/// The phone exit, phase 0 (prototype, off by default): sites listed in `[phone_exit]` leave through the person's phone.
+/// The phone exit (docs/phone-exit.md): a site that refuses servers, through the person's phone after a card; on by default
+/// on the offer's places (phone_exit/by_default.rs).
 pub mod phone_exit;
 pub mod phone_rights;
 pub mod reminders;
