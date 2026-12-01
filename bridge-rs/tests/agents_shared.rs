@@ -173,6 +173,30 @@ fn the_offer_s_places_always_close_a_relative_s_turn() {
     assert!(!bipbridge::agent_shares::guest_turns_closed(&config, Some(&agent)));
 }
 
+/// An agent set up by hand (`host_home`) runs its administrator's gateway, another Hermes than the hub's: only its own
+/// `hermes_root` says whether that one has patch 0018, never the hub's code nor the offer's build (as offers.rs
+/// `closes_tools`, relecture perso 30/11 D1). Red: the hub's patched folder, or `cloud`, opened a relative's turn on it.
+#[test]
+fn review_perso_a_by_hand_agent_s_own_hermes_is_never_taken_for_the_hub_s_for_a_relative_s_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = config_dict(dir.path(), &Urls::default());
+    let hub = dir.path().join("hub");
+    d["hermes"] = json!({"root": common::patched_hermes(&hub), "home": s(&dir.path().join("hub-home"))});
+    let config = parse_config(&d, None).unwrap();
+    let mut agent = config.agent(Some("wellness")).unwrap().clone();
+    assert!(bipbridge::agent_shares::guest_turns_closed(&config, Some(&agent)), "the hub's own agent: its patched Hermes");
+    agent.host_home = Some(s(&dir.path().join("admin-home")));
+    assert!(!bipbridge::agent_shares::guest_turns_closed(&config, Some(&agent)), "a by-hand agent's Hermes taken for the hub's");
+    d["cloud"] = json!(true);
+    assert!(
+        !bipbridge::agent_shares::guest_turns_closed(&parse_config(&d, None).unwrap(), Some(&agent)),
+        "a by-hand agent's Hermes taken for the offer's build"
+    );
+    // its own Hermes code known and patched: closed
+    agent.hermes_root = Some(common::patched_hermes(&dir.path().join("admin-code")));
+    assert!(bipbridge::agent_shares::guest_turns_closed(&config, Some(&agent)));
+}
+
 #[test]
 fn a_hermes_whose_code_folder_is_unknown_counts_as_open() {
     // Owner's decision (11/11): when the bridge cannot tell, relatives' turns are refused, not run open.
