@@ -1443,6 +1443,51 @@ mod tests {
         assert_eq!(crate::card_pay::payment_of(&asked("Card payment pay_1c3d482f3fc: 45.00 EUR on 127.0.0.1", HERMES)), None);
     }
 
+    /// A Notion write in a conversation (cards inventory D1, 30/11): Hermes' MCP gate for a service of `trust:
+    /// untrusted`, its event as the session authority publishes it. Without its `pattern_key` (Hermes 0.23.1 and 0.23.5
+    /// as published: `register` kept only the command, the description and the choices) the gate is not told, the
+    /// write reads as a terminal command: asked each time, no « Toujours », never answered by the level. Hermes patch
+    /// 0032 (hermes-0.23.5, 01/12) sends the key: a write in the person's own service, which a « Toujours » for that
+    /// service or « Seulement le critique » answers at once.
+    #[test]
+    fn a_notion_write_in_a_conversation_is_told_by_the_key_hermes_patch_0032_sends() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let patch = std::fs::read_to_string(root.join("../hermes/patches/0032-approval-request-pattern-key.patch"))
+            .unwrap_or_default();
+        assert!(
+            patch.contains("+++ b/gateway/session_pending_controls.py")
+                && patch.contains("+                prompt['pattern_key'] = data['pattern_key']"),
+            "Hermes patch 0032 (a conversation's approval.request with its pattern_key) is gone from hermes/patches"
+        );
+        // as the session authority publishes it (gateway/session_pending_controls.py `register`), then named
+        let gate = hermes_gate("API-patch-page", "notion");
+        let published = |key: bool| {
+            let mut event = json!({"kind": "approval", "prompt_id": "a1", "execution_generation": 3,
+                                   "command": gate["command"], "description": gate["description"],
+                                   "choices": ["once", "deny", "session", "always"]});
+            if key {
+                event["pattern_key"] = json!("mcp_elicitation");
+            }
+            let raw = event.to_string();
+            crate::hermes_prompts::named(crate::hermes::SSEEvent::new("approval.request", data(event), raw)).data
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_in(&dir);
+        config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), display_name: "Vie".into(), ..Default::default() });
+        // before 0032: a command, asked each time
+        let unkeyed = published(false);
+        assert_eq!(classify_hermes(&unkeyed), "command");
+        assert_eq!(hermes_always_key(&unkeyed), None);
+        // with it: a write in the person's Notion, « Toujours » per service, then answered at once
+        let keyed = published(true);
+        assert_eq!(classify_hermes(&keyed), "service_write");
+        assert_eq!(hermes_always_key(&keyed).as_deref(), Some("service_write:notion"));
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &keyed), None, "asked until the person says « Toujours »");
+        grant_always(&config, "vie", "service_write:notion").unwrap();
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &keyed), Some(("service_write", true)));
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &unkeyed), None);
+    }
+
     /// Review of fix-card-pay-elicitation (28/11, M2): the card payment's question is told by Hermes' own words, word
     /// for word (`asked_by_server`). Those words as the pinned Hermes writes them: tests/golden/hermes_texts.json, read
     /// at hermes/patches/BASE by scripts/hermes-texts-check.py. A move of BASE fails here until they are read again
