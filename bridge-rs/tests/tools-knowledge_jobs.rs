@@ -309,7 +309,11 @@ async fn the_tasks_routes_are_gone() {
     let dir = tempfile::tempdir().unwrap();
     let app = common::TestApp::new(common::config(dir.path(), &Urls::default()));
     let (k, v) = common::auth();
-    for (method, path) in [("GET", "/v1/jobs"), ("POST", "/v1/agents/wellness/jobs"), ("POST", "/v1/jobs/t000000000000/pause"),
+    // the 1.1 apps still read the list: an empty one, never a 404 (Alex's decision A, 1/12: Android 1.1 broke on it)
+    let list = app.request("GET", "/v1/jobs", &[(k, &v)], None).await;
+    assert_eq!(list.status.as_u16(), 200);
+    assert_eq!(list.json(), serde_json::json!({"jobs": []}));
+    for (method, path) in [("POST", "/v1/agents/wellness/jobs"), ("POST", "/v1/jobs/t000000000000/pause"),
                            ("POST", "/v1/jobs/t000000000000/resume"), ("POST", "/v1/jobs/t000000000000/start"),
                            ("POST", "/v1/jobs/t000000000000/seen"), ("DELETE", "/v1/jobs/t000000000000")] {
         let answer = app.request(method, path, &[(k, &v)], None).await;
