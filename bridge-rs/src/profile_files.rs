@@ -132,6 +132,95 @@ pub fn hands_off_change(before: &Yaml, after: &Yaml) -> Yaml {
     kept
 }
 
+/// The text of a hands-off config file with only the bridge's tools' entry changed to what `data` has (test of 1/12,
+/// G8: written whole, a profile's config.yaml went from 131 kB with Hermes' 2,144 comment lines to 3 kB). Every other
+/// line stays as it is, comments included: the entry's lines under `mcp_servers:` are replaced, added at the end of
+/// that block, or with the block at the end of the file. None when the file's shape is not one this edits line by
+/// line, or when the result wouldn't read back as `data`: the caller then writes the document whole, as before.
+pub fn hands_off_text(text: &str, data: &Yaml) -> Option<String> {
+    let mut text = text.to_string();
+    for name in HANDS_OFF_SERVERS {
+        let entry = data.get("mcp_servers").and_then(|s| s.get(name));
+        text = server_lines(&text, name, entry)?;
+    }
+    (pyyaml::load(&text).ok()? == *data).then_some(text)
+}
+
+/// `text` with the lines of `mcp_servers.<name>` set to `entry` (None: taken out).
+fn server_lines(text: &str, name: &str, entry: Option<&Yaml>) -> Option<String> {
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
+    let bare = |line: &str| line.trim_end_matches(['\n', '\r']).to_string();
+    let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let blank = |line: &str| line.trim().is_empty();
+    let comment = |line: &str| line.trim_start().starts_with('#');
+    let block = |spaces: usize| -> String {
+        let one = Yaml::Map(vec![(Yaml::str(name), entry.cloned().unwrap_or(Yaml::Null))]);
+        pyyaml::dump(&one).split_inclusive('\n').map(|l| format!("{}{l}", " ".repeat(spaces))).collect()
+    };
+    let top = lines.iter().position(|l| {
+        bare(l).strip_prefix("mcp_servers").is_some_and(|rest| rest.trim_start().starts_with(':'))
+    });
+    let Some(top) = top else {
+        if entry.is_none() {
+            return Some(text.to_string());
+        }
+        if let Some(last) = lines.last_mut().filter(|l| !l.ends_with('\n')) {
+            last.push('\n');
+        }
+        lines.push("mcp_servers:\n".into());
+        lines.push(block(2));
+        return Some(lines.concat());
+    };
+    let after_colon = bare(&lines[top]).split_once(':').map(|(_, rest)| rest.to_string()).unwrap_or_default();
+    let value = after_colon.split(" #").next().unwrap_or_default().trim().to_string();
+    if !value.is_empty() {
+        // `mcp_servers: {}` (or null) becomes a block with the entry; any other inline value is left to a whole write
+        if !matches!(value.as_str(), "{}" | "null" | "~") {
+            return None;
+        }
+        if entry.is_none() {
+            return Some(text.to_string());
+        }
+        lines[top] = "mcp_servers:\n".into();
+        lines.insert(top + 1, block(2));
+        return Some(lines.concat());
+    }
+    // the block: the lines after it up to the next one at the left edge, without the blank lines that end it
+    let mut end = lines[top + 1..].iter().position(|l| !blank(l) && indent(l) == 0).map_or(lines.len(), |i| top + 1 + i);
+    while end > top + 1 && blank(&lines[end - 1]) {
+        end -= 1;
+    }
+    let spaces = lines[top + 1..end].iter().find(|l| !blank(l) && !comment(l)).map_or(2, |l| indent(l));
+    let own = lines[top + 1..end].iter().position(|l| {
+        indent(l) == spaces && bare(l)[spaces..].strip_prefix(name).is_some_and(|rest| rest.trim_start().starts_with(':'))
+    });
+    match own.map(|i| top + 1 + i) {
+        Some(start) => {
+            let mut stop =
+                lines[start + 1..end].iter().position(|l| !blank(l) && indent(l) <= spaces).map_or(end, |i| start + 1 + i);
+            while stop > start + 1 && blank(&lines[stop - 1]) {
+                stop -= 1;
+            }
+            let new = if entry.is_some() { vec![block(spaces)] } else { Vec::new() };
+            lines.splice(start..stop, new);
+            let left = lines[top + 1..].iter().take_while(|l| blank(l) || indent(l) > 0).any(|l| !blank(l) && !comment(l));
+            if entry.is_none() && !left {
+                lines[top] = "mcp_servers: {}\n".into(); // as the whole document writes an empty one
+            }
+        }
+        None => {
+            if entry.is_none() {
+                return Some(text.to_string());
+            }
+            if !lines[end - 1].ends_with('\n') {
+                lines[end - 1].push('\n');
+            }
+            lines.insert(end, block(spaces));
+        }
+    }
+    Some(lines.concat())
+}
+
 fn folder_of(path: &Path) -> PathBuf {
     path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
 }
@@ -242,7 +331,10 @@ pub fn try_edit(path: &Path, change: impl FnOnce(&mut Yaml) -> anyhow::Result<()
     if data == before {
         return Ok(false);
     }
-    write_atomic(path, pyyaml::dump(&data).as_bytes())?;
+    // the person's own file as it is but for that entry (G8, test of 1/12); anything else written whole
+    let theirs = hands_off(path).then(|| std::fs::read_to_string(path).ok()).flatten();
+    let text = theirs.and_then(|theirs| hands_off_text(&theirs, &data)).unwrap_or_else(|| pyyaml::dump(&data));
+    write_atomic(path, text.as_bytes())?;
     Ok(true)
 }
 
@@ -615,6 +707,58 @@ mod tests {
         assert_eq!(std::fs::read_to_string(profile.join("SOUL.md")).unwrap(), "Tu es Persil.\n");
         assert!(!update_settings(&profile, |s| s.thinking = Some("low".into())).unwrap());
         assert!(!profile.join(SETTINGS_FILE).exists());
+    }
+
+    #[test]
+    fn a_hands_off_config_keeps_every_line_but_the_entry() {
+        // test of 1/12, G8: Hermes' config.yaml of a cloned profile (131 kB, 2,144 comment lines) came out of the
+        // bridge as 3 kB without a comment; only the entry's lines may change
+        let home = folder();
+        let profile = home.join("profiles").join("cuisine");
+        std::fs::create_dir_all(&profile).unwrap();
+        let config = profile.join("config.yaml");
+        let theirs = "# Hermes Agent configuration\nmodel:\n  default: glm-5.3-flash   # the model\n  provider: custom\n\n\
+            # ── MCP servers ──\n# mcp_servers:\n#   time:\n#     command: uvx\n\nagent:\n  max_turns: 90\n\n\
+            # the end\n";
+        std::fs::write(&config, theirs).unwrap();
+        set_hands_off(Some(home.clone()));
+        let url = |u: &str| [("url", Yaml::str(u)), ("timeout", Yaml::Int(1800))];
+        let tools = crate::agent_tools::SERVER_NAME;
+        assert!(edit(&config, |data| set_server(data, tools, Some(&url("http://127.0.0.1:9203/v1/t")))).unwrap());
+        let added = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(
+            added,
+            format!("{theirs}mcp_servers:\n  {tools}:\n    url: http://127.0.0.1:9203/v1/t\n    timeout: 1800\n")
+        );
+        // changed: those lines only
+        assert!(edit(&config, |data| set_server(data, tools, Some(&url("http://127.0.0.1:9303/v1/t")))).unwrap());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), added.replace(":9203/", ":9303/"));
+        // a block of their own servers: the entry goes at its end, theirs and the comments around stay
+        let own = "mcp_servers:\n    # my servers\n    recettes:\n        command: python3\n        args: [\"-m\", \"r\"]\n\n\
+            # after\nagent:\n  max_turns: 90\n";
+        std::fs::write(&config, own).unwrap();
+        assert!(edit(&config, |data| set_server(data, tools, Some(&url("http://x/t")))).unwrap());
+        let with = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(
+            with,
+            own.replace("\"r\"]\n", &format!("\"r\"]\n    {tools}:\n      url: http://x/t\n      timeout: 1800\n"))
+        );
+        // taken out again: their file as it was
+        assert!(edit(&config, |data| set_server(data, tools, None)).unwrap());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), own);
+        // `mcp_servers: {}` of their own: a block with the entry, the rest as it was
+        std::fs::write(&config, "mcp_servers: {}\nagent:\n  max_turns: 90 # mine\n").unwrap();
+        assert!(edit(&config, |data| set_server(data, tools, Some(&url("http://x/t")))).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            format!("mcp_servers:\n  {tools}:\n    url: http://x/t\n    timeout: 1800\nagent:\n  max_turns: 90 # mine\n")
+        );
+        // a shape it doesn't edit line by line (a flow mapping): written whole, as before, never wrong
+        std::fs::write(&config, "mcp_servers: {recettes: {command: python3}}\n").unwrap();
+        assert!(edit(&config, |data| set_server(data, tools, Some(&url("http://x/t")))).unwrap());
+        let whole = load(&config).unwrap();
+        assert!(whole.get("mcp_servers").and_then(|s| s.get("recettes")).is_some());
+        assert!(whole.get("mcp_servers").and_then(|s| s.get(tools)).is_some());
     }
 
     #[tokio::test]
