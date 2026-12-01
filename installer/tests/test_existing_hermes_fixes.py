@@ -98,7 +98,7 @@ def test_after_hermes_updated_itself_uninstall_deletes_none_of_its_code(account,
     assert changed_code(checkout) == ""   # nothing of Hermes' code changed, our leftover gone
     assert "DISPLAY" in (checkout / "tools" / "local.py").read_text()
     assert not (checkout / "agent").exists()
-    assert len(notes) == 1 and "Hermes was updated" in notes[0] and "1 file(s) they had added" in notes[0]
+    assert len(notes) == 1 and "Hermes was updated without" in notes[0] and "1 leftover file(s)" in notes[0]
 
 
 def test_code_changed_since_is_left_as_it_is_and_said(account, monkeypatch):
@@ -110,7 +110,7 @@ def test_code_changed_since_is_left_as_it_is_and_said(account, monkeypatch):
     before = {p: (checkout / p).read_bytes() for p in ("run.py", "tools/local.py", "agent/closed_tools.py")}
     notes = uninstall(record, monkeypatch)
     assert {p: (checkout / p).read_bytes() for p in before} == before
-    assert len(notes) == 1 and "left it as it is" in notes[0] and "tools/local.py" in notes[0]
+    assert len(notes) == 1 and "fixes stay in Hermes' code" in notes[0] and "tools/local.py" in notes[0]
 
 
 def test_a_patch_file_changed_by_a_later_bipagents_still_comes_off(account, monkeypatch):
@@ -271,3 +271,64 @@ def test_uninstall_takes_the_bipagents_command_out(account, monkeypatch):
     (record.parent).mkdir(parents=True, exist_ok=True)
     uninstall(record, monkeypatch)
     assert command.read_text() == "#!/bin/sh\necho mine\n"
+
+
+# -- review of 1/12: a fix `bipagents hermes-update` put back with the 3-way merge of apply_fitting
+
+def commit(checkout: Path, message: str) -> None:
+    git(checkout, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", message)
+
+
+def through_bipagents_hermes_update(checkout: Path, new_version) -> None:
+    """What `bipagents hermes-update` does (update.main): ours taken off (applied_now), Hermes updated (`new_version`
+    commits it), the fixes put back as apply_fitting puts them (plain, else 3-way), recorded."""
+    for patch in reversed(update.applied_now()):
+        git(checkout, "apply", "--reverse", str(patch))
+    assert changed_code(checkout) == ""
+    new_version()
+    applied = [hermes.apply_fitting(hermes.Runner(), checkout, hermes.patch_variants(p)) for p in update.patches()]
+    update.remember_patches([a for a in applied if a])
+
+
+def test_a_fix_put_back_by_a_3way_merge_still_comes_off(account, monkeypatch):
+    """A newer Hermes changed a line in the context of 0001: `bipagents hermes-update` puts it back by a 3-way merge;
+    the uninstall replayed the fixes with a plain `git apply` only, didn't recognise them and left them all."""
+    checkout, patches, record = account
+
+    def v2():
+        run = checkout / "run.py"
+        run.write_text(run.read_text().replace("line 3\n", "line three\n", 1))
+        commit(checkout, "v2")
+    through_bipagents_hermes_update(checkout, v2)
+    assert "M run.py" in changed_code(checkout)
+    assert uninstall(record, monkeypatch) == []
+    assert changed_code(checkout) == ""
+
+
+def test_a_fix_partly_taken_in_by_hermes_still_comes_off(account, monkeypatch):
+    """0040 changes run.py and tools/other.py; the newer Hermes took in its other.py half: put back by a 3-way merge
+    (only run.py changes), then the uninstall."""
+    checkout, patches, record = account
+    for name in ("0030-sandbox-env.patch", "0001-closed-tools.patch"):
+        git(checkout, "apply", "--reverse", str(patches / name))
+    other = checkout / "tools" / "other.py"
+    other.write_text("".join(f"other {i}\n" for i in range(1, 12)))
+    git(checkout, "add", "tools/other.py")
+    commit(checkout, "v0.23.1 (with other.py)")
+    run = checkout / "run.py"
+    run.write_text(run.read_text().replace("line 20\n", "line 20 (0040)\n"))
+    other.write_text(other.read_text().replace("other 5\n", "other 5 (0040)\n"))
+    (patches / "0040-two-files.patch").write_text(git(checkout, "diff"))
+    git(checkout, "checkout", "--", ".")
+    applied: list = []
+    assert hermes.apply_patches(hermes.Runner(), patches, applied=applied) == []
+    update.remember_patches(applied)
+
+    def v0235():
+        git(checkout, "apply", str(patches / "0030-sandbox-env.patch"))
+        other.write_text(other.read_text().replace("other 5\n", "other 5 (0040)\n"))
+        commit(checkout, "v0.23.5")
+    through_bipagents_hermes_update(checkout, v0235)
+    assert "M run.py" in changed_code(checkout)
+    assert uninstall(record, monkeypatch) == []
+    assert changed_code(checkout) == ""

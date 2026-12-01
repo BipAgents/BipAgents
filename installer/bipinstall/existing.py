@@ -372,7 +372,7 @@ def _put_back_config(path: Path, before: Optional[bytes], runner: Runner, clarif
             return
     theirs = _without_ours(now, clarify)
     if theirs != now:   # changed since: only ours taken out, the rest of the file as it is
-        runner.log.append(f"take what BipAgents added out of {path}")
+        runner.log.append(f"remove BipAgents' lines from {path}")
         if not runner.dry:
             text = _ours_out_of_text(path.read_text(encoding="utf-8"), now, clarify)
             path.write_text(text if text is not None else yaml.safe_dump(theirs, allow_unicode=True, sort_keys=False),
@@ -535,6 +535,29 @@ def _with_fixes(start: Dict[str, Optional[bytes]], patches: List[Path],
         return {p: (root / p).read_bytes() if (root / p).is_file() else None for p in start}, every
 
 
+def _as_put_on(checkout: Path, patches: List[Path], paths: List[str]) -> Optional[Dict[str, Optional[bytes]]]:
+    """The files `paths` of HEAD with the patches put on as the installer and `hermes-update` put them
+    (hermes.apply_fitting: as is, else merged from the blobs of the person's checkout, 3-way), in a temporary worktree
+    of it, removed after (as update.fitting). None when one doesn't go on (review of 1/12: a fix put back by a 3-way
+    merge wasn't recognised, and the uninstall left them all)."""
+    import shutil
+    import tempfile
+    from .hermes import apply_fitting
+    folder = Path(tempfile.mkdtemp(prefix="bipagents-fixes-"))
+    copy = folder / "copy"
+    git = lambda *a: subprocess.run(["git", "-C", str(checkout), *a], capture_output=True)
+    try:
+        if git("worktree", "add", "--detach", "--force", str(copy), "HEAD").returncode != 0:
+            return None
+        runner = Runner()
+        if any(apply_fitting(runner, copy, [patch]) is None for patch in patches):
+            return None
+        return {p: (copy / p).read_bytes() if (copy / p).is_file() else None for p in paths}
+    finally:
+        git("worktree", "remove", "--force", str(copy))
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def fixes_state(data: dict, record_dir: Optional[Path]) -> Optional[FixesState]:
     """BipAgents' fixes recorded as on this Hermes (`patched`, the copies kept beside the record when there are), and
     where they stand now; None when none was put on."""
@@ -551,11 +574,15 @@ def fixes_state(data: dict, record_dir: Optional[Path]) -> Optional[FixesState]:
     disk = {p: (checkout / p).read_bytes() if (checkout / p).is_file() else None for p in paths}
     after, every = _with_fixes(head, patches)
     intact = bool(paths) and every and not missing and all(disk[p] == after[p] for p in paths)
+    differ = [p for p in paths if head[p] is not None and disk[p] != head[p]]
+    if paths and differ and not missing and not intact:   # put back by a 3-way merge (`hermes-update` past the pin)
+        replayed = _as_put_on(checkout, patches, paths)
+        intact = replayed is not None and all(disk[p] == replayed[p] for p in paths)
     added = [p for p in paths if head[p] is None]
     made, _ = _with_fixes({p: None for p in added}, patches, only=added) if added else ({}, True)
     return FixesState(checkout=checkout, head=head, disk=disk, intact=intact,
                       leftovers=[p for p in added if disk[p] is not None and disk[p] == made.get(p)],
-                      differ=[p for p in paths if head[p] is not None and disk[p] != head[p]], missing=missing)
+                      differ=differ, missing=missing)
 
 
 def _remove_added(runner: Runner, state: FixesState, paths: List[str]) -> None:
@@ -589,15 +616,14 @@ def put_back_code(runner: Runner, data: dict, record_dir: Optional[Path]) -> Opt
                     (state.checkout / rel).write_bytes(state.head[rel])
         return None
     if state.missing:
-        return (f"BipAgents' fixes {', '.join(m[:4] for m in state.missing)} can't be checked any more (their files "
-                f"are gone): I left Hermes' code as it is (git -C {state.checkout} status shows what differs).")
+        return (f"Fixes {', '.join(m[:4] for m in state.missing)} can't be checked (files gone): Hermes' code left as "
+                f"is (git -C {state.checkout} status).")
     if state.differ:
         shown = ", ".join(state.differ[:4]) + (f" and {len(state.differ) - 4} more" if len(state.differ) > 4 else "")
-        return (f"Hermes' code changed since BipAgents' fixes went on: I left it as it is (files not as Hermes has "
-                f"them: {shown}; git -C {state.checkout} status shows them).")
+        return f"BipAgents' fixes stay in Hermes' code (it changed since): {shown} (git -C {state.checkout} diff)."
     _remove_added(runner, state, state.leftovers)
-    return ("Hermes was updated since BipAgents' fixes went on, and they are no longer in its code: I left it as it is"
-            + (f", only taking out {len(state.leftovers)} file(s) they had added." if state.leftovers else "."))
+    return ("Hermes was updated without BipAgents' fixes: code left as is"
+            + (f" ({len(state.leftovers)} leftover file(s) removed)." if state.leftovers else "."))
 
 
 def settle_fixes(runner: Runner, record: Path) -> Optional[str]:
@@ -616,10 +642,9 @@ def settle_fixes(runner: Runner, record: Path) -> Optional[str]:
         data["patched"] = []
         record.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         keep_fixes(record.parent, [])
-    return ("Hermes updated itself and took BipAgents' fixes off"
-            + (f" (the {len(state.leftovers)} file(s) they had added are taken out too)" if state.leftovers else "")
-            + ". bipagents hermes-update --fixes-only puts back those that fit; next time, bipagents hermes-update "
-              "updates Hermes and keeps them.")
+    return ("Hermes was updated without BipAgents' fixes"
+            + (f" ({len(state.leftovers)} leftover file(s) removed)" if state.leftovers else "")
+            + ". Put them back: bipagents hermes-update --fixes-only")
 
 
 def apply_changes(runner: Runner, changes: List[Tuple[str, str, str, Optional[str]]], record: Path,

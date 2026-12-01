@@ -619,8 +619,7 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
     declined: List[str] = []
     if same_version(existing, hermes.HERMES_COMMIT):
         patch = yes(ask(f"Apply the BipAgents fixes to your Hermes ({FIXES})?\n"
-                           "  To update Hermes afterwards: bipagents hermes-update, which takes them off first and puts "
-                           "them back.\n  (`hermes update` alone may stop half-way on them.) (y/n)", "y"))
+                           "  Then update Hermes with `bipagents hermes-update`, not `hermes update`. (y/n)", "y"))
         if not patch:   # refused: not offered again by updates (bipagents hermes-update --fixes-only still can)
             declined = [p.name for p in hermes.set_patches(REPO / "hermes" / "patches")]
     else:
@@ -637,8 +636,7 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
         new_key = "<new key>"
         say(ui.note(f"{profile_label(profile)}{': '}{key} = {new_key if key.endswith('KEY') else value}"))
     if clarify:
-        say(ui.note(f"{', '.join(profile_label(p) for p in clarify)}: the agent's questions in the app (clarify, "
-                    "in the app's tools only)"))
+        say(ui.note(f"{', '.join(profile_label(p) for p in clarify)}: can ask you questions in the app"))
     if not changes and not clarify:
         say(ui.note("nothing (your local API and your agents' keys are already there)"))
     if patch:
@@ -683,8 +681,6 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
         if not runner.dry:
             ask("Press Enter when it's done")
     say(ui.done("Your Hermes is ready for the app."))
-    if patched:
-        say(ui.note("To update Hermes: bipagents hermes-update (it keeps the BipAgents fixes)."))
     return finish(inst, machine, runner, args, steps, total, sandbox, bot_chat=False)
 
 

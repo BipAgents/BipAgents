@@ -480,7 +480,7 @@ def test_an_existing_hermes_gets_the_agents_questions_and_the_bipagents_command(
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
     assert cli.main(["--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "Hermes, Cuisine: the agent's questions in the app" in out
+    assert "Hermes, Cuisine: can ask you questions in the app" in out
     assert f"add clarify to the app's tools in {tmp_path}/.hermes/config.yaml" in out
     assert f"add clarify to the app's tools in {tmp_path}/.hermes/profiles/cuisine/config.yaml" in out
     assert f"write {tmp_path}/.local/bin/bipagents" in out
