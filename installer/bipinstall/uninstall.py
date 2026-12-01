@@ -129,9 +129,16 @@ def uninstall(runner: Runner, *, everything: bool, home: Optional[Path] = None, 
         if not runner.dry:
             wait_until_stopped()
 
-    # 4. The bridge's config, keys, certificate and outbox.
+    # 4. The bridge's config, keys, certificate and outbox; the `bipagents` command (upgrade.install_command).
     remove(home / ".config" / "bipagents", runner)
     remove(home / ".local" / "share" / "bipagents", runner)
+    command = home / ".local" / "bin" / "bipagents"
+    try:
+        ours = "# BipAgents' commands" in command.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        ours = False
+    if ours:
+        remove(command, runner)
 
     # 5. Hermes itself and the agents' data, only when asked, and never a Hermes that was there before BipAgents.
     if everything and preexisting:

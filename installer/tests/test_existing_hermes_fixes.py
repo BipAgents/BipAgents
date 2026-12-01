@@ -225,3 +225,19 @@ def test_a_config_changed_since_keeps_its_comments(profiles, monkeypatch):
     cuisine.write_text(cuisine.read_text().replace("max_turns: 90", "max_turns: 60") + BRIDGE_ENTRY)
     uninstall(record, monkeypatch)
     assert cuisine.read_text() == HERMES_CONFIG.replace("max_turns: 90", "max_turns: 60")
+
+
+def test_uninstall_takes_the_bipagents_command_out(account, monkeypatch):
+    """G2's command goes with the rest (« Uninstalling BipAgents undoes all of this »); a `bipagents` of someone
+    else's stays."""
+    from bipinstall.upgrade import install_command
+    _, _, record = account
+    runner = hermes.Runner()
+    command = install_command(runner)
+    assert command.is_file()
+    uninstall(record, monkeypatch)
+    assert not command.exists()
+    command.write_text("#!/bin/sh\necho mine\n")
+    (record.parent).mkdir(parents=True, exist_ok=True)
+    uninstall(record, monkeypatch)
+    assert command.read_text() == "#!/bin/sh\necho mine\n"
