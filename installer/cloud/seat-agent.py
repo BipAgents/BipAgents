@@ -32,10 +32,11 @@ update, user-data.yaml), it only tells the guichet the server is rebooting when 
 then waits a quarter of an hour before taking its silence, or its places not answering yet, for an outage. The beat
 says how long the server has been up for the same reason.
 
-It also keeps each place's memory and CPU soft-capped (its user slice's MemoryHigh and CPUWeight, a MemoryMax only as a
-last-resort safety: below), gives each place a disk of its own of 5 GB and watches it (below), samples each place's
-memory every 15 s between beats (--sample, bipagents-memory.timer, which it sets up), sets up zram on a server
-that has none, and keeps the server's SSH refusing every place's account (deny_places_ssh).
+It also keeps each place's memory and CPU shared (its user slice's MemoryHigh and CPUWeight, and a hard ceiling of
+memory and swap, MemoryMax and MemorySwapMax, that the places together can never pass: below), gives each place a
+disk of its own of 5 GB and watches it (below), samples each place's memory every 15 s between beats (--sample,
+bipagents-memory.timer, which it sets up), sets up zram on a server that has none, and keeps the server's SSH
+refusing every place's account (deny_places_ssh).
 
 ASCII only, like user-data.yaml and add-seat.sh (installer/tests/test_cloud_init.py checks it).
 """
@@ -45,6 +46,7 @@ import json
 import os
 import pwd
 import shutil
+import signal
 import socket
 import stat as stat_mod
 import subprocess
@@ -1428,8 +1430,20 @@ def vault_failed(home):
 #   (`memory_high_share` in the beat's answer). Above it the kernel reclaims that place's own memory first (into zram)
 #   and slows its allocations, so a place opening four or five browsers at once slows itself, not its neighbours.
 #   Nothing is killed or refused there (Alex, 2026-10-21: no limits that block people).
-# - MemoryMax: only a last-resort safety well above it (1.5x, at least 1 GB more, never above the memory less the
-#   system's part), so that one place can't run the whole server out of memory; swap still comes first.
+# - MemoryMax and MemorySwapMax: its hard ceiling (Alex, 01/12: one place drawing an image with a script filled the
+#   whole swap of a VPS-1, 3960/3960 MB, load 16, and its own bridge stopped answering: there was no swap ceiling).
+#   Each place gets an equal part of the server's memory and swap less MEMORY_RESERVE_MB (the system, this agent and
+#   its checks), the zram counted for half (what it holds takes memory too: 2:1 for zstd on what places usually
+#   hold, 1:1 for data that doesn't compress), but never less than PART_FLOOR_MB, what one person's normal use needs
+#   (a browser with 7 pages, Hermes, the bridge: 01/12 review), nor more than half the server with neighbours. Up to
+#   4-5 places on 8 GB the parts together stay under the server; with more, the floor overcommits it (7 places on
+#   8 GB: 7 x 2 GB for 10.4 GB) on the bet that they are not all full at once, the kernel's own OOM killer the last
+#   resort (measured clean on 01/12). One place can never take the whole server any more. Its memory goes up to
+#   MAX_ABOVE_HIGH_MB over its MemoryHigh (it lives under its MemoryHigh, swapping its own memory out, and only
+#   bursts above it), the rest of its part is swap. Past it, once its swap is full, the kernel holds the place just
+#   over its MemoryHigh, everything in it slowed, while its memory crawls up to MemoryMax (about 1.5 MB/s, measured
+#   on Debian 13 on 01/12): hence the small step, and the sampler (every 15 s) stopping the program holding the most
+#   memory of a place really stuck so at two looks in a row (`unstick`: its programs waiting on memory, PSI).
 # - CPUWeight 100, the same for every place (an equal share when the processors are busy, all of them when not), and
 #   TasksMax 8192 (a runaway fork stays in its place; a browser or Node takes a few hundred threads).
 # The agents are never told numbers (Alex, 2026-10-30): their souls only say that big toolchains don't fit
@@ -1439,11 +1453,24 @@ def vault_failed(home):
 CGROUP_USERS = "/sys/fs/cgroup/user.slice"
 SETTINGS = "/var/lib/bipagents/settings.json"   # what the guichet's beat answer set (`settings`)
 SAMPLES = "/run/bipagents/memory.json"           # each place's highest memory since the last beat (--sample)
+STUCK = "/run/bipagents/stuck.json"              # each place held at its ceiling at the last sample (`unstick`)
+STOPPED = "/run/bipagents/stopped"               # <uid>.json: what `unstick` stopped, for the place's Hermes (0031)
+SWAP_FULL_MB = 32                                # a place's swap part this close to its MemorySwapMax: full
+HELD_ANON = 0.9                                  # ...and at least this share of its MemoryHigh programs' memory
+PSI_STUCK = 40.0                                 # ...and its programs all waiting on memory this much (% of 10 s;
+                                                 # measured 01/12: 49-89 stuck, 3.6 at most full but answering)
+# never stopped by `unstick`: the place's bridge, its Hermes (the hub's gateway, its spaces'), the shared Pocket
+# voice server (place 1 serves every place's) and the place's own systemd
+PROTECTED_UNITS = ("bipagents-bridge.service", "bipagents-hermes.service", "bipagents-pocket.service", "init.scope")
+PROTECTED_PREFIXES = ("hermes-gateway", "bipagents-space-")
 ZRAM_TRIED = "/var/lib/bipagents/zram-tried"
 MEMORY_FOR_PLACES = 0.8      # of the server's memory, shared among its places (MemoryHigh)
+MAX_ABOVE_HIGH_MB = 128      # a place's MemoryMax over its MemoryHigh (within its hard part)
 PLACE_FLOOR_MB = 768         # never less a place: ~320 MB a person (measured 2026-10-19) and an agent's browser
 SYSTEM_MB = 384              # the system's own part (sshd, journald, this agent): never in a place's MemoryMax
-MEMORY_MAX_FACTOR = 1.5
+MEMORY_RESERVE_MB = 1024     # never held by the places together: the system, this agent and its checks (512 MB)
+PART_FLOOR_MB = 2048         # a place's whole part never less: a person's bridge, Hermes and a browser with 7 pages
+SWAPS = "/proc/swaps"
 CPU_WEIGHT = 100
 TASKS_MAX = 8192
 MB = 1024 * 1024
@@ -1782,17 +1809,46 @@ def slice_file(uid, name, root=CGROUP_USERS):
         return None
 
 
-def limits(memory_mb, count, settings):
-    """A place's slice settings on a server with `memory_mb` of memory and `count` places: MemoryHigh and MemoryMax in
-    MB, CPUWeight, TasksMax."""
+def swap_sizes(swaps=SWAPS):
+    """The server's swap in MB: the zram's (in memory) and the rest (the swap file, or its encrypted device)."""
+    zram_mb = disk_mb = 0
+    try:
+        with open(swaps) as fh:
+            for line in fh.readlines()[1:]:
+                fields = line.split()
+                if len(fields) < 3 or not fields[2].isdigit():
+                    continue
+                if fields[0].startswith("/dev/zram"):
+                    zram_mb += int(fields[2]) // 1024
+                else:
+                    disk_mb += int(fields[2]) // 1024
+    except OSError:
+        pass
+    return zram_mb, disk_mb
+
+
+def limits(memory_mb, count, settings, swap=(0, 0)):
+    """A place's slice settings on a server with `memory_mb` of memory, `swap` (zram MB, other swap MB) and `count`
+    places: MemoryHigh, MemoryMax and MemorySwapMax in MB, CPUWeight, TasksMax. Each place's whole part is an equal
+    share of the memory and swap less MEMORY_RESERVE_MB (the zram counted for half), at least PART_FLOOR_MB (then the
+    parts together may pass the server: see above), at most half of it with neighbours."""
+    count = max(1, count)
+    zram_mb, disk_mb = swap
     share = settings.get("memory_high_share")
     if good_share(share):
         high = int(memory_mb * share)
     else:
-        high = max(PLACE_FLOOR_MB, int(memory_mb * MEMORY_FOR_PLACES / max(1, count)))
-    top = max(high, memory_mb - SYSTEM_MB)
-    return {"MemoryHigh": high, "MemoryMax": min(max(int(high * MEMORY_MAX_FACTOR), high + 1024), top),
-            "CPUWeight": CPU_WEIGHT, "TasksMax": TASKS_MAX}
+        high = max(PLACE_FLOOR_MB, int(memory_mb * MEMORY_FOR_PLACES / count))
+    room = memory_mb + disk_mb + zram_mb // 2 - MEMORY_RESERVE_MB
+    part = max(room // count, PART_FLOOR_MB)
+    if count > 1:
+        part = min(part, room // 2)   # with neighbours, never more than half the server
+    part = max(part, PLACE_FLOOR_MB)
+    top = min(part, memory_mb - SYSTEM_MB)
+    high = min(high, top)
+    most = min(high + MAX_ABOVE_HIGH_MB, top)
+    return {"MemoryHigh": high, "MemoryMax": most, "MemorySwapMax": part - most, "CPUWeight": CPU_WEIGHT,
+            "TasksMax": TASKS_MAX}
 
 
 def ceiling_mb(memory_mb, settings, count=1):
@@ -1800,30 +1856,36 @@ def ceiling_mb(memory_mb, settings, count=1):
 
 
 def slice_now(uid, root=CGROUP_USERS):
-    """The slice's settings as the kernel has them, in the units of `limits` (None: not set, "max")."""
+    """The slice's settings as the kernel has them, in the units of `limits` (None: not set, "max"). No
+    MemorySwapMax when the kernel keeps no swap account (no memory.swap.max): nothing to compare there."""
     def mb(value):
         return None if value is None else value // MB
-    return {"MemoryHigh": mb(slice_file(uid, "memory.high", root)), "MemoryMax": mb(slice_file(uid, "memory.max", root)),
-            "CPUWeight": slice_file(uid, "cpu.weight", root), "TasksMax": slice_file(uid, "pids.max", root)}
+    now = {"MemoryHigh": mb(slice_file(uid, "memory.high", root)), "MemoryMax": mb(slice_file(uid, "memory.max", root)),
+           "CPUWeight": slice_file(uid, "cpu.weight", root), "TasksMax": slice_file(uid, "pids.max", root)}
+    if os.path.exists(os.path.join(root, "user-%d.slice" % uid, "memory.swap.max")):
+        now["MemorySwapMax"] = mb(slice_file(uid, "memory.swap.max", root))
+    return now
 
 
-def ceiling(memory_mb, settings, root=CGROUP_USERS, setter=None):
+def ceiling(memory_mb, settings, root=CGROUP_USERS, setter=None, swaps=SWAPS):
     """Each running place's slice gets its limits when one of them differs (a place started or left, the share
-    changed)."""
+    changed, a swap device came). systemctl set-property sets them at once on the running slice, nothing restarted,
+    and keeps them for the next boots (a drop-in in /etc/systemd/system.control)."""
     if not memory_mb:
         return
     found = places()
-    wanted = limits(memory_mb, len(found), settings)
+    wanted = limits(memory_mb, len(found), settings, swap_sizes(swaps))
     for number, uid in found.items():
         if not os.path.isdir(os.path.join(root, "user-%d.slice" % uid)):
             continue
-        if slice_now(uid, root) == wanted:
+        now = slice_now(uid, root)
+        if now == {key: wanted[key] for key in now}:
             continue
-        log("place %s: memory %d MB (at most %d MB), CPU weight %d" % (number, wanted["MemoryHigh"],
-                                                                        wanted["MemoryMax"], wanted["CPUWeight"]))
+        log("place %s: memory %d MB (at most %d MB and %d MB of swap), CPU weight %d"
+            % (number, wanted["MemoryHigh"], wanted["MemoryMax"], wanted["MemorySwapMax"], wanted["CPUWeight"]))
         (setter or run)("systemctl", "set-property", "user-%d.slice" % uid, "MemoryHigh=%dM" % wanted["MemoryHigh"],
-                        "MemoryMax=%dM" % wanted["MemoryMax"], "CPUWeight=%d" % wanted["CPUWeight"],
-                        "TasksMax=%d" % wanted["TasksMax"])
+                        "MemoryMax=%dM" % wanted["MemoryMax"], "MemorySwapMax=%dM" % wanted["MemorySwapMax"],
+                        "CPUWeight=%d" % wanted["CPUWeight"], "TasksMax=%d" % wanted["TasksMax"])
 
 
 def sample(root=CGROUP_USERS, path=SAMPLES):
@@ -1838,10 +1900,158 @@ def sample(root=CGROUP_USERS, path=SAMPLES):
         samples[number] = entry
     write_json(path, samples)
     try:
+        unstick()
+    except OSError as exc:
+        log("places held at their ceiling not checked: %s" % exc)
+    try:
         disk_quick()   # the own disks too: a reserve given back and a new level told within 15 s
     except OSError as exc:
         log("disks not checked: %s" % exc)
     return 0
+
+
+def keyed(uid, name, key, root=CGROUP_USERS):
+    """A number of the place's slice in a "key value" file (memory.events, memory.stat), else None."""
+    try:
+        with open(os.path.join(root, "user-%d.slice" % uid, name)) as fh:
+            for line in fh:
+                found, _, value = line.partition(" ")
+                if found == key and value.strip().isdigit():
+                    return int(value)
+    except OSError:
+        pass
+    return None
+
+
+def pressure(uid, root=CGROUP_USERS):
+    """The place's memory.pressure "full avg10": the share of the last 10 s all its programs waited on memory."""
+    try:
+        with open(os.path.join(root, "user-%d.slice" % uid, "memory.pressure")) as fh:
+            for line in fh:
+                if line.startswith("full "):
+                    for field in line.split():
+                        if field.startswith("avg10="):
+                            return float(field[6:])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def held_full(uid, root=CGROUP_USERS):
+    """The `high` count of a place really stuck: over its MemoryHigh, its swap part full, its memory mostly programs'
+    own (anon; files the kernel keeps in cache look the same otherwise, a backup reading files) and its programs
+    waiting on memory (PSI): a place only full but still answering is left alone (01/12 review: a browser with 7
+    pages filled a place at 7 places on 8 GB, its bridge answering in 2 ms, PSI full 0.02). None: it is not, or it
+    has no swap part (the kernel's own business then)."""
+    numbers = [slice_file(uid, name, root) for name in ("memory.current", "memory.high", "memory.swap.current",
+                                                         "memory.swap.max")]
+    if None in numbers:
+        return None
+    current, high, swap, swap_max = numbers
+    anon, stall = keyed(uid, "memory.stat", "anon", root), pressure(uid, root)
+    if not swap_max or current < high or swap < swap_max - SWAP_FULL_MB * MB or anon is None or \
+            anon < high * HELD_ANON or stall is None or stall < PSI_STUCK:
+        return None
+    return keyed(uid, "memory.events", "high", root)
+
+
+def protected(folder, here):
+    """A cgroup of the place's bridge, Hermes, the shared Pocket or its systemd (PROTECTED_UNITS)."""
+    parts = os.path.relpath(here, folder).split(os.sep)
+    return any(part in PROTECTED_UNITS or part.startswith(PROTECTED_PREFIXES) for part in parts)
+
+
+def status_kb(text, key):
+    for line in text.splitlines():
+        if line.startswith(key + ":"):
+            fields = line.split()
+            return int(fields[1]) if len(fields) > 1 and fields[1].isdigit() else 0
+    return 0
+
+
+def victim(folder, proc="/proc"):
+    """The program of a slice to stop: the one holding the most memory of its own (RssAnon + VmSwap: what a drawing
+    script that grows holds), never the bridge, Hermes, Pocket (`protected`) nor one the kernel spares (oom_score_adj
+    -1000). Not the kernel's oom_score: Chrome gives its renderers 300 to the place's 200, which outweighs a whole
+    place's part on 8 GB (01/12 review: nine tabs stopped before the script). (pid, name, MB) or None."""
+    found = None
+    for here, _, files in os.walk(folder):
+        if "cgroup.procs" not in files or protected(folder, here):
+            continue
+        try:
+            with open(os.path.join(here, "cgroup.procs")) as fh:
+                pids = [int(word) for word in fh.read().split()]
+        except (OSError, ValueError):
+            continue
+        for pid in pids:
+            try:
+                with open(os.path.join(proc, str(pid), "oom_score_adj")) as fh:
+                    if int(fh.read().strip() or 0) <= -1000:
+                        continue
+                with open(os.path.join(proc, str(pid), "status")) as fh:
+                    text = fh.read()
+            except (OSError, ValueError):
+                continue
+            held = status_kb(text, "RssAnon") + status_kb(text, "VmSwap")
+            name = next((line.split(None, 1)[1].strip() for line in text.splitlines()
+                         if line.startswith("Name:") and len(line.split(None, 1)) > 1), "?")
+            if held > 0 and (found is None or held > found[0]):
+                found = (held, pid, name)
+    return found and (found[1], found[2], found[0] // 1024)
+
+
+def stop(pid, uid, proc="/proc"):
+    """SIGKILL through a pidfd, once the program is seen still in the place's slice: never a PID reused since."""
+    fd = os.pidfd_open(pid)
+    try:
+        with open(os.path.join(proc, str(pid), "cgroup")) as fh:
+            where = fh.read()
+        if "/user-%d.slice/" % uid not in where:
+            raise OSError("no longer in the place")
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+    finally:
+        os.close(fd)
+
+
+def tell_stopped(uid, name, folder=STOPPED, now=None):
+    """What `unstick` stopped, for the place's Hermes (patch 0031: the model is told it was memory): in memory,
+    root's folder, readable by the place's group only."""
+    try:
+        gid = pwd.getpwuid(uid).pw_gid
+        os.makedirs(folder, mode=0o755, exist_ok=True)
+        path = os.path.join(folder, "%d.json" % uid)
+        fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o640)
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"at": time.time() if now is None else now, "name": name}, fh)
+            os.fchown(fh.fileno(), -1, gid)
+            os.fchmod(fh.fileno(), 0o640)
+        os.replace(path + ".tmp", path)
+    except (OSError, KeyError) as exc:
+        log("what was stopped not told to place uid %d: %s" % (uid, exc))
+
+
+def unstick(root=CGROUP_USERS, path=STUCK, proc="/proc", stopper=stop, folder=STOPPED):
+    """--sample: a place really stuck (`held_full`) at two looks in a row, the kernel holding it back in between (its
+    `high` count grew), gets the program holding the most memory stopped (`victim`), as the kernel does at its
+    MemoryMax, only sooner (it crawls there for minutes, everything in the place slowed: measured 01/12)."""
+    before, now = read_json(path), {}
+    for number, uid in places().items():
+        count = held_full(uid, root)
+        if count is None:
+            continue
+        last = before.get(number)
+        found = isinstance(last, int) and count > last and victim(os.path.join(root, "user-%d.slice" % uid), proc)
+        if not found:
+            now[number] = count
+            continue
+        try:
+            stopper(found[0], uid)
+            tell_stopped(uid, found[1], folder)
+            log("place %s: stuck at its memory and swap ceiling, the program holding the most (%s, %d MB) stopped"
+                % (number, found[1], found[2]))
+        except OSError as exc:
+            log("place %s: stuck at its memory and swap ceiling, %s not stopped: %s" % (number, found[1], exc))
+    write_json(path, now)
 
 
 def places_memory(root=CGROUP_USERS, path=SAMPLES):
