@@ -1559,12 +1559,16 @@ async fn agent_card(
         tone: Some(tone).filter(|t| !t.is_empty()),
         ..Default::default()
     };
+    let started = std::time::Instant::now();
+    let locked;
     let agent = {
         let _guard = crate::agents_admin::LOCK.lock().await;
+        locked = started.elapsed();
         crate::agents_admin::create_agent(&state.config, &request, &state.http, &crate::agents_admin::default_run())
             .await
             .map_err(creation_failed)?
     };
+    let created = started.elapsed();
     // « requested » at once, as the family's agent above: listed from here on (`GET /v1/agents`), a phone reading the
     // list during its look and tools (a `hermes` command, slow on a busy machine) saw it without the mark and did not
     // put it on its home by itself (28/11). Its look or tools failing never removes it (look_and_tools notes it only).
@@ -1584,6 +1588,7 @@ async fn agent_card(
         lang: lang.to_string(),
     };
     crate::agent_prepare::then_kept(state, &agent.name, card_after).await;
+    let hooked = started.elapsed();
     let mut suggested: Vec<String> =
         tools.into_iter().filter(|t| !crate::guide_team::ON_AT_CREATION.contains(&t.as_str())).collect();
     suggested.extend(strings(proposal, "services"));
@@ -1606,10 +1611,15 @@ async fn agent_card(
         // its first words say what she asked for, not its kind's generic line (bug 15/11)
         crate::welcome::wait_for_role(&config, &agent, &kind, lang, Some(&role));
     }
+    let launching = started.elapsed();
     let answer = json!({"type": "agent", "kind": kind, "agent": created_json(&config, &agent), "family": false,
                         "suggested": suggested, "launched": launched});
     keep_answer(&config, id, &answer)?;
     refresh(&config);
+    let ms = |d: std::time::Duration| d.as_millis() as u64;
+    tracing::info!(target: "bipbridge::guide", agent = %agent.name, ms = ms(started.elapsed()), lock_ms = ms(locked),
+                   create_ms = ms(created - locked), card_ms = ms(hooked - created), launch_ms = ms(launching - hooked),
+                   answer_ms = ms(started.elapsed() - launching), "card accepted");
     Ok((201, answer))
 }
 
