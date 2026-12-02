@@ -538,6 +538,10 @@ async fn ready(agent: &AgentConfig) {
 /// Before a turn: a new agent's first one waits for its tools (agents_admin.rs `tools_loaded`).
 async fn turn_ready(agent: &AgentConfig) {
     crate::mcp_sessions::SESSIONS.first_turn(&agent.name, crate::mcp_sessions::FIRST_TURN_WAIT).await;
+    // what it reads: its holder there (made again if gone, shares.rs), never a sandbox that can't start
+    if let Some(config) = crate::agent_restart::current_config() {
+        crate::shares::holder_ready(&config, agent).await;
+    }
 }
 
 pub fn head(text: &str, n: usize) -> String {

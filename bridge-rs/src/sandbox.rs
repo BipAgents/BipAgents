@@ -161,7 +161,8 @@ pub fn own_args(config: &Config) -> Vec<String> {
 /// One of the arguments the bridge owns (an earlier `--cpus` included, while the bridge sets one; the box of the
 /// agent's commands, command_box.rs).
 fn owned_arg(config: &Config, arg: &str) -> bool {
-    own_args(config).iter().any(|a| a == arg)
+    shares::is_holder_arg(arg)
+        || own_args(config).iter().any(|a| a == arg)
         || (arg.starts_with("--cpus=") && crate::send_guard::cpus(config).is_some())
         || crate::command_box::owned(config, arg)
 }
@@ -709,11 +710,12 @@ pub fn desktop_in_sandbox(config: &Config, folder: &Path) -> bool {
 }
 
 /// The volumes an isolated sandbox mounts: the person's own entries, its files, its outbox, its shared folders.
-pub fn wanted_volumes(config: &Config, agent: &str, current: &[String], reads: &[(String, String)]) -> Vec<String> {
+pub fn wanted_volumes(config: &Config, agent: &str, current: &[String], _reads: &[(String, String)]) -> Vec<String> {
     let mut volumes: Vec<String> = current.iter().filter(|v| !owned_volume(config, v)).cloned().collect();
     volumes.push(format!("{}:{RECEIVED}:ro", files_volume(agent)));
     volumes.push(format!("{}:{OUTBOX}", outbox_volume(agent)));
-    volumes.extend(shares::share_mounts(config, agent, reads, true));
+    // its own shared folder always; what it reads is in its holder (shares.rs `hold`), never in its profile
+    volumes.push(shares::own_share(agent));
     volumes
 }
 
@@ -769,7 +771,14 @@ pub fn identity_unsafe(args: &mut Vec<String>) -> Vec<String> {
 }
 
 /// The terminal settings an isolated sandbox gets, from the profile's current ones: the person's own entries kept.
-pub fn wanted_terminal(config: &Config, agent: &str, current: &Dict, net: Net, reads: &[(String, String)]) -> Dict {
+pub fn wanted_terminal(
+    config: &Config,
+    agent: &str,
+    current: &Dict,
+    net: Net,
+    reads: &[(String, String)],
+    holder: Option<&str>,
+) -> Dict {
     let list = |key: &str| -> Vec<String> {
         match current.get(key) {
             Some(Value::Array(items)) => items.iter().map(py::py_str).collect(),
@@ -799,6 +808,8 @@ pub fn wanted_terminal(config: &Config, agent: &str, current: &Dict, net: Net, r
     }
     // the box of its commands, under the place's ceiling, whatever its network (command_box.rs)
     extra.extend(crate::command_box::args(config));
+    // what it reads, from its holder once made (shares.rs `hold`)
+    extra.extend(holder.map(str::to_string));
     let mut out = Dict::new();
     out.insert("docker_volumes".into(), json!(volumes));
     out.insert("docker_extra_args".into(), json!(extra));
@@ -940,7 +951,21 @@ pub async fn isolate(shared: &SharedConfig, agent: &AgentConfig, run: &Run, save
         _ => Dict::new(),
     };
     let reads = shares::load(&config);
-    let wanted = wanted_terminal(&config, &agent.name, &current, net, &reads);
+    // what it reads: its holder made before its profile names it (one that can't be: its own /partage only, logged)
+    let holder = match shares::set_holder(&config, &agent.name, &reads, run).await {
+        Ok(changed) => {
+            if changed {
+                shares::refresh_soon(&config, &agent.name);
+            }
+            Some(shares::holder_arg(&config, &agent.name))
+        }
+        Err(exc) => {
+            tracing::warn!(target: "bipbridge::sandbox", agent = %agent.name, error = %crate::agents_admin::tail(&format!("{exc:#}"), 200),
+                "holder not made: the agent reads no other agent's folder for now, its own /partage only");
+            None
+        }
+    };
+    let wanted = wanted_terminal(&config, &agent.name, &current, net, &reads, holder.as_deref());
     let mut changed: Vec<String> = Vec::new();
     for (key, value) in &wanted {
         let now = current.get(key).cloned().unwrap_or(Value::Null);
@@ -2289,27 +2314,30 @@ mod tests {
         let current: Dict = serde_json::from_value(json!({
             "docker_volumes": ["/home/x/photos:/photos:ro", "/up/vie/uploads:/fichiers:ro,z",
                                "/data/shares/vie:/partage:z", "/data/shares/w:/lecture/w:ro,z"],
-            "docker_extra_args": ["--shm-size=2g", "--network=bipagents-sandbox"],
+            "docker_extra_args": ["--shm-size=2g", "--network=bipagents-sandbox", "--volumes-from=bipagents-lecture-old-vie"],
             "docker_env": {"LANG": "fr_FR.UTF-8", "HTTPS_PROXY": "http://old"},
         }))
         .unwrap();
         let reads = vec![("vie".to_string(), "w".to_string()), ("budget".to_string(), "vie".to_string())];
-        let wanted = wanted_terminal(&config, "vie", &current, Net::Registries("http://10.233.80.2:3128"), &reads);
+        let holder = shares::holder_arg(&config, "vie");
+        let wanted =
+            wanted_terminal(&config, "vie", &current, Net::Registries("http://10.233.80.2:3128"), &reads, Some(&holder));
+        // what it reads is in its holder (shares.rs `hold`), never in its profile: a new agent changes no profile
         assert_eq!(
             wanted["docker_volumes"],
             json!([
                 "/home/x/photos:/photos:ro",
                 "bipagents-files-vie:/fichiers:ro",
                 "bipagents-envoi-vie:/envoi",
-                "bipagents-share-vie:/partage",
-                "bipagents-share-w:/lecture/w:ro"
+                "bipagents-share-vie:/partage"
             ])
         );
         assert!(host_mounts(&wanted_volumes(&config, "vie", &[], &reads)).is_empty());
         assert_eq!(
             wanted["docker_extra_args"],
-            json!(["--shm-size=2g", "--network=bipagents-sandbox", "--dns=127.0.0.1"])
+            json!(["--shm-size=2g", "--network=bipagents-sandbox", "--dns=127.0.0.1", holder])
         );
+        assert_eq!(shares::holder_mounts("vie", &reads), vec!["bipagents-share-w:/lecture/w:ro".to_string()]);
         assert_eq!(wanted["docker_env"]["LANG"], json!("fr_FR.UTF-8"));
         assert_eq!(wanted["docker_env"]["HTTPS_PROXY"], json!("http://10.233.80.2:3128"));
         assert_eq!(wanted["docker_env"]["no_proxy"], json!("localhost,127.0.0.1"));
@@ -2327,14 +2355,14 @@ mod tests {
                    "--privileged=false", "--label", "hermes-profile=budget", "-l", "hermes-agent=1",
                    "--label=hermes-profile=x", "--label-file=/tmp/l", "-lhermes-profile=y", "-l=hermes-agent=1"]),
         );
-        let wanted = wanted_terminal(&config, "vie", &risky, Net::Registries("http://10.233.80.2:3128"), &reads);
+        let wanted = wanted_terminal(&config, "vie", &risky, Net::Registries("http://10.233.80.2:3128"), &reads, None);
         assert_eq!(
             wanted["docker_extra_args"],
             json!(["--shm-size=2g", "--cap-add", "CHOWN", "--privileged=false", "--network=bipagents-sandbox",
                    "--dns=127.0.0.1"])
         );
         // No proxy: no network at all, never the open internet.
-        let closed = wanted_terminal(&config, "vie", &current, Net::Closed, &[]);
+        let closed = wanted_terminal(&config, "vie", &current, Net::Closed, &[], None);
         assert_eq!(closed["docker_extra_args"], json!(["--shm-size=2g"]));
         assert_eq!(closed["docker_env"], json!({"LANG": "fr_FR.UTF-8"}));
         assert_eq!(closed["docker_network"], json!(false));
@@ -2349,17 +2377,17 @@ mod tests {
             "docker_extra_args": ["--shm-size=2g", "--memory=900m", "--memory-swap=1300m"],
         }))
         .unwrap();
-        let open = wanted_terminal(&config, "vie", &current, Net::Registries("http://10.233.80.2:3128"), &[]);
+        let open = wanted_terminal(&config, "vie", &current, Net::Registries("http://10.233.80.2:3128"), &[], None);
         assert_eq!(
             open["docker_extra_args"],
             json!(["--shm-size=2g", "--network=bipagents-sandbox", "--dns=127.0.0.1", "--memory=1008m",
                    "--memory-swap=2016m"])
         );
-        let closed = wanted_terminal(&config, "vie", &current, Net::Closed, &[]);
+        let closed = wanted_terminal(&config, "vie", &current, Net::Closed, &[], None);
         assert_eq!(closed["docker_extra_args"], json!(["--shm-size=2g", "--memory=1008m", "--memory-swap=2016m"]));
         // no box: the person's own ceiling stays as they wrote it
         config.sandbox.memory_mb = Some(0);
-        let own = wanted_terminal(&config, "vie", &current, Net::Closed, &[]);
+        let own = wanted_terminal(&config, "vie", &current, Net::Closed, &[], None);
         assert_eq!(own["docker_extra_args"], json!(["--shm-size=2g", "--memory=900m", "--memory-swap=1300m"]));
     }
 }
