@@ -187,6 +187,21 @@ def test_the_agent_creates_the_account_in_the_watchers_conversation(bridges, fak
     assert len(purchase_turns(fakes)) == 1
 
 
+def test_the_account_turn_waits_for_a_gateway_still_starting(bridges, fakes):
+    """2/12 cards lab: « create the account » tapped 20 s after the place restarted found its gateway not answering
+    yet; the turn was dropped without a word and the person waited for nothing. Its conversation is asked again until
+    the gateway answers, then the turn runs as usual."""
+    bridge, conn, _ = setup(bridges, fakes)
+    fakes.hermes.run_output = "Ton compte sur shop.example est prêt."
+    fakes.hermes.create_failures = 2
+    started = bridge.post(f"/v1/agents/vie/connectors/{conn['id']}/purchase/account", headers=AUTH, json={"way": "create"})
+    assert started.status_code == 202, started.text
+    assert wait_until(lambda: purchase_turns(fakes), timeout=30), "the account turn never ran"
+    assert fakes.hermes.create_failures == 0
+    assert wait_until(lambda: said(bridge), timeout=30)
+    assert said(bridge) == ["Ton compte sur shop.example est prêt."]
+
+
 def test_a_rehearsal_never_pays_and_its_verdict_is_kept(bridges, fakes):
     bridge, conn, _ = setup(bridges, fakes)
     assert bridge.post("/v1/vault/payments", headers=AUTH, json={"enabled": True}).status_code == 200
