@@ -485,9 +485,36 @@ pub(crate) fn terminal_variable_value(value: &Value) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+/// Hermes' own lock of a `.env` (hermes_cli/config.py `_env_write_lock`: `flock` on `<.env>.lock`), held while this
+/// bridge rewrites it, as Hermes holds it for its own read-modify-write: a gateway writing the same file meanwhile
+/// never loses a line.
+fn env_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let file = options.open(path.with_file_name(name))?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{}: kept locked", path.display())));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
 /// `KEY=value` in the `.env` at `path`, as Hermes' `save_env_value` writes it: the line that sets the key replaced
-/// where it is (`export KEY=` and `KEY = ` too), else added at the end; the other lines kept. Whether it changed.
+/// where it is (`export KEY=` and `KEY = ` too), else added at the end; the other lines kept; Hermes' lock of the
+/// file held. Whether it changed.
 fn set_env_held(path: &Path, key: &str, value: &str) -> std::io::Result<bool> {
+    let _hermes = env_lock(path)?;
     let before = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -527,6 +554,10 @@ pub fn set_terminal(folder: &Path, key: &str, value: &Value) -> anyhow::Result<b
     if hands_off(folder) {
         tracing::info!(target: "bipbridge::agents", folder = %folder.display(), key, "left as it is: the person's own Hermes");
         return Ok(false);
+    }
+    if !folder.is_dir() {
+        // a profile removed meanwhile (its agent deleted): never made again here (Hermes refused: « does not exist »)
+        anyhow::bail!("{}: no such profile", folder.display());
     }
     let _lock = lock(folder)?;
     let written = edit_held(&folder.join("config.yaml"), |data| {
@@ -732,9 +763,9 @@ pub fn reconcile_all(config: &Config) {
 mod tests {
     use super::*;
 
-    /// The terminal settings written here as Hermes 0.23.5's `hermes -p vie config set terminal.<key> <value>` writes
-    /// them (the `.env` below is what it wrote on 2/12, byte for byte, from the same file and the same five commands
-    /// as the bridge sends them); no `hermes` command, 1,6 to 2,2 s each.
+    /// The terminal settings written here as Hermes' `hermes -p vie config set terminal.<key> <value>` writes them
+    /// (the `.env` below is what 0.23.5 and 0.23.1 wrote on 2/12, byte for byte, from the same file and the same five
+    /// commands as the bridge sends them; config.yaml the same document, PyYAML's layout); no `hermes` command.
     #[test]
     fn terminal_settings_are_written_as_hermes_config_set_writes_them() {
         use std::os::unix::fs::PermissionsExt;
@@ -788,6 +819,10 @@ mod tests {
         assert!(!set_terminal(&folder, "docker_volumes", &serde_json::json!([])).unwrap());
         assert_eq!(std::fs::read(folder.join("config.yaml")).unwrap(), yaml);
         assert_eq!(std::fs::read(folder.join(".env")).unwrap(), dotenv);
+        // a profile removed meanwhile is never made again
+        let gone = dir.path().join("elsewhere/profiles/gone");
+        assert!(set_terminal(&gone, "docker_volumes", &serde_json::json!([])).is_err());
+        assert!(!gone.exists());
     }
 
     /// A gateway's `.env` rewritten (peers.rs `drop_env_line`) keeps its owner and group as well as its mode; when the

@@ -459,8 +459,10 @@ def test_rewriting_an_agents_section_keeps_what_the_bridge_does_not_set(bridges,
                                       "upload_dir_host": str(uploads), "upload_dir_container": str(uploads)}
     bridge.start()
     assert wait_until(lambda: "/fichiers" in bridge.toml_text())     # done in the background at start
-    volumes = next(c for c in hermes_args(bridge) if c[:5] == ["-p", "vie", "config", "set", "terminal.docker_volumes"])
-    assert json.loads(volumes[5]) == ["/home/x/photos:/photos:ro", f"{uploads}:/fichiers:ro,z"]
+    # written by the bridge itself, as Hermes' `config set` writes it (no `hermes` command: 2.2 s each in 0.23.5)
+    terminal = yaml.safe_load((folder / "config.yaml").read_text())["terminal"]
+    assert terminal["docker_volumes"] == ["/home/x/photos:/photos:ro", f"{uploads}:/fichiers:ro,z"]
+    assert not any(c[:5] == ["-p", "vie", "config", "set", "terminal.docker_volumes"] for c in hermes_args(bridge))
     vie = tomllib.loads(bridge.toml_text())["agents"]["vie"]
     assert vie["upload_dir_container"] == "/fichiers" and vie["voice"] == "pocket:colibri" and vie["ntfy_topic"] == "vie-out"
     assert vie["hermes_key_file"] == str(key_file) and "hermes_key" not in vie
