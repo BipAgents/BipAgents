@@ -26,7 +26,7 @@ ASK = {"name": "garmin", "site": "connect.garmin.example", "kind": "password",
 def hub_place(bridges, fakes, agents=("coach",), start=None, protected=True, project=None, hub_python=None,
               tidy_after=None):
     bridge = bridges.new()
-    bridge.config["sandbox"] = {"isolate": "on"}   # its tools in a container (the default on Linux)
+    bridge.config["sandbox"]["isolate"] = "on"   # its tools in a container (the default on Linux)
     agents = tuple(agents) + ((project,) if project else ())
     hub = managed_install(bridge, fakes, agents=agents, isolated=protected,
                           python=hub_python(bridge) if hub_python else ["/usr/bin/false"])

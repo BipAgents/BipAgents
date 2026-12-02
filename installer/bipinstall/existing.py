@@ -7,7 +7,9 @@ sandbox or this machine), the model (shown only), how the gateway runs. What is 
 
 - the local API of the gateway, when it is off: on, on 127.0.0.1, on this install's port, with a new key;
 - each profile shown in the app gets its own key when it has none (the multiplex gateway serves it at /p/<profile>/);
-- nothing else: no model, terminal, tools or personality is touched. The bridge, once running, adds only its tools'
+- each shown profile's tools for the app (its API toolset, `platform_toolsets.api_server`) get `clarify`, the
+  agent's questions, one line of its config.yaml (test of 1/12, G1);
+- nothing else: no model, terminal, other tools or personality is touched. The bridge, once running, adds only its tools'
   entry (`mcp_servers.bipagents`) to the shown profiles but the main one (profile_files.rs hands_off), and
   `bipinstall uninstall` puts each file back byte for byte from the copies taken here (clean_profiles).
 """
@@ -194,7 +196,117 @@ def snapshot(home: Path, profiles: List[str], into: Path) -> dict:
     return kept
 
 
-def _without_ours(data) -> dict:
+# The app's question card: Hermes' `clarify` tool, which its API toolset leaves out. Added to each shown profile's API
+# toolset as one line (hermes.py CLARIFY_ON on a fresh install; test of 1/12, G1): Hermes' own `tools enable` writes
+# every toolset and a quarter of its defaults into the file, and its `tools disable` drops comments on the way back.
+API_TOOLSET = "api_server"
+API_DEFAULT = "hermes-api-server"
+CLARIFY = "clarify"
+NOT_OURS = object()   # a profile whose API toolset BipAgents didn't touch
+
+
+def _child_lines(text: str, top: str, child: str, value: Optional[str], drop_empty: bool = False) -> Optional[str]:
+    """`text` with `top.child` set to the one-line YAML `value` (None: its lines taken out, and `top` itself when
+    `drop_empty` and nothing is left under it), every other line as it is, comments included. None when `top` is
+    written in a way this doesn't edit line by line (a flow mapping): the caller then writes the document whole."""
+    lines = text.splitlines(keepends=True)
+    indent = lambda line: len(line) - len(line.lstrip(" "))
+    blank = lambda line: not line.strip()
+    comment = lambda line: line.lstrip().startswith("#")
+    key = re.compile(rf"^{re.escape(top)}\s*:(.*)$")
+    at = next((i for i, line in enumerate(lines) if key.match(line.rstrip("\r\n"))), None)
+    if at is None:
+        if value is None:
+            return text
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        return "".join(lines) + f"{top}:\n  {child}: {value}\n"
+    rest = key.match(lines[at].rstrip("\r\n")).group(1).split(" #")[0].strip()
+    if rest:
+        if rest not in ("{}", "null", "~"):
+            return None
+        if value is None:
+            return text
+        lines[at] = f"{top}:\n  {child}: {value}\n"
+        return "".join(lines)
+
+    def block_end() -> int:
+        end = next((i for i in range(at + 1, len(lines)) if not blank(lines[i]) and indent(lines[i]) == 0), len(lines))
+        while end > at + 1 and blank(lines[end - 1]):
+            end -= 1
+        return end
+    end = block_end()
+    spaces = next((indent(line) for line in lines[at + 1:end] if not blank(line) and not comment(line)), 2)
+    own = re.compile(rf"^ {{{spaces}}}{re.escape(child)}\s*:")
+    start = next((i for i in range(at + 1, end) if own.match(lines[i])), None)
+    if start is None:
+        if value is None:
+            return text
+        if not lines[end - 1].endswith("\n"):
+            lines[end - 1] += "\n"
+        lines.insert(end, f"{' ' * spaces}{child}: {value}\n")
+        return "".join(lines)
+    stop = next((i for i in range(start + 1, end) if not blank(lines[i]) and (
+        indent(lines[i]) < spaces or (indent(lines[i]) == spaces and not lines[i].lstrip().startswith("- ")))), end)
+    while stop > start + 1 and blank(lines[stop - 1]):
+        stop -= 1
+    lines[start:stop] = [] if value is None else [f"{' ' * spaces}{child}: {value}\n"]
+    if value is None and drop_empty and not any(not blank(line) and not comment(line)
+                                                for line in lines[at + 1:block_end()]):
+        del lines[at]   # its comments stay, as comments
+    return "".join(lines)
+
+
+def _same(a, b) -> bool:
+    return (a or {}) == (b or {})
+
+
+def clarify_plan(profiles: List[str]) -> Dict[str, dict]:
+    """The shown profiles whose API toolset lacks `clarify`, with what it was (to put back when uninstalled)."""
+    plan: Dict[str, dict] = {}
+    for profile in profiles:
+        data = read_yaml(profile_folder(hermes_home(), profile) / "config.yaml")
+        toolsets = data.get("platform_toolsets")
+        api = toolsets.get(API_TOOLSET) if isinstance(toolsets, dict) else None
+        if isinstance(api, list) and CLARIFY in api:
+            continue
+        if api is not None and not isinstance(api, list):
+            continue   # a shape of their own: left as it is
+        plan[profile] = {"had": isinstance(toolsets, dict), API_TOOLSET: api}
+    return plan
+
+
+def add_clarify(runner: Runner, profile: str, was: dict) -> None:
+    """`clarify` in the profile's API toolset, one line of its config.yaml; Hermes' own command when the file is
+    written in a way this doesn't edit line by line."""
+    path = profile_folder(hermes_home(), profile) / "config.yaml"
+    runner.log.append(f"add {CLARIFY} to the app's tools in {path}")
+    if runner.dry:
+        return
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    items = list(was[API_TOOLSET] or [API_DEFAULT]) + [CLARIFY]
+    data = yaml.safe_load(text) if text else {}
+    expected = dict(data or {})
+    expected["platform_toolsets"] = {**(expected.get("platform_toolsets") or {}), API_TOOLSET: items}
+    new = _child_lines(text, "platform_toolsets", API_TOOLSET, "[" + ", ".join(items) + "]")
+    try:
+        fits = new is not None and _same(yaml.safe_load(new), expected)
+    except yaml.YAMLError:
+        fits = False
+    if not fits:
+        runner.run([hermes_bin()] + ([] if profile == HUB_PROFILE else ["-p", profile])
+                   + ["tools", "enable", CLARIFY, "--platform", API_TOOLSET])
+        return
+    import os
+    tmp = path.with_name(f".{path.name}.bipagents-tmp")
+    tmp.write_text(new, encoding="utf-8")
+    os.chmod(tmp, path.stat().st_mode & 0o7777)
+    os.replace(tmp, path)
+
+
+def _without_ours(data, clarify=NOT_OURS) -> dict:
+    """A profile's config without what BipAgents added: its tools' entries, and `clarify` in the API toolset when it
+    added it (`clarify`: what that toolset was, clarify_plan)."""
     data = dict(data) if isinstance(data, dict) else {}
     servers = data.get("mcp_servers")
     if isinstance(servers, dict):
@@ -203,14 +315,47 @@ def _without_ours(data) -> dict:
             data["mcp_servers"] = servers
         else:
             data.pop("mcp_servers")
+    toolsets = data.get("platform_toolsets")
+    if clarify is not NOT_OURS and isinstance(toolsets, dict) and CLARIFY in (toolsets.get(API_TOOLSET) or []):
+        toolsets = dict(toolsets)
+        if clarify.get(API_TOOLSET) is None:
+            toolsets.pop(API_TOOLSET)
+        else:
+            toolsets[API_TOOLSET] = list(clarify[API_TOOLSET])
+        if toolsets or clarify.get("had"):
+            data["platform_toolsets"] = toolsets
+        else:
+            data.pop("platform_toolsets")
     return data
+
+
+def _ours_out_of_text(text: str, now: dict, clarify) -> Optional[str]:
+    """The text of a config changed since with only what BipAgents added taken out, every other line as it is
+    (G8: written whole, the person's comments went); None when it can't be done line by line."""
+    for name in OUR_SERVERS:
+        if isinstance(now.get("mcp_servers"), dict) and name in now["mcp_servers"]:
+            text = _child_lines(text, "mcp_servers", name, None, drop_empty=True)
+            if text is None:
+                return None
+    theirs = _without_ours(now, clarify)
+    if clarify is not NOT_OURS and theirs.get("platform_toolsets") != now.get("platform_toolsets"):
+        before = clarify.get(API_TOOLSET)
+        text = _child_lines(text, "platform_toolsets", API_TOOLSET,
+                            None if before is None else "[" + ", ".join(before) + "]",
+                            drop_empty=not clarify.get("had"))
+        if text is None:
+            return None
+    try:
+        return text if _same(yaml.safe_load(text), theirs) else None
+    except yaml.YAMLError:
+        return None
 
 
 def _strip_blocks(text: str) -> str:
     return BLOCK.sub("\n", text)
 
 
-def _put_back_config(path: Path, before: Optional[bytes], runner: Runner) -> None:
+def _put_back_config(path: Path, before: Optional[bytes], runner: Runner, clarify=NOT_OURS) -> None:
     if not path.is_file():
         return
     now = read_yaml(path)
@@ -219,17 +364,19 @@ def _put_back_config(path: Path, before: Optional[bytes], runner: Runner) -> Non
             was = yaml.safe_load(before.decode("utf-8")) or {}
         except (UnicodeDecodeError, yaml.YAMLError):
             was = None
-        if was is not None and _without_ours(now) == _without_ours(was):
+        if was is not None and _without_ours(now, clarify) == _without_ours(was):
             if path.read_bytes() != before:
                 runner.log.append(f"put back {path} as it was")
                 if not runner.dry:
                     path.write_bytes(before)
             return
-    servers = now.get("mcp_servers")
-    if isinstance(servers, dict) and any(k in servers for k in OUR_SERVERS):   # changed since: only ours taken out
-        runner.log.append(f"take the bridge's tools out of {path}")
+    theirs = _without_ours(now, clarify)
+    if theirs != now:   # changed since: only ours taken out, the rest of the file as it is
+        runner.log.append(f"remove BipAgents' lines from {path}")
         if not runner.dry:
-            path.write_text(yaml.safe_dump(_without_ours(now), allow_unicode=True, sort_keys=False), encoding="utf-8")
+            text = _ours_out_of_text(path.read_text(encoding="utf-8"), now, clarify)
+            path.write_text(text if text is not None else yaml.safe_dump(theirs, allow_unicode=True, sort_keys=False),
+                            encoding="utf-8")
 
 
 def _put_back_soul(path: Path, before: Optional[bytes], runner: Runner) -> None:
@@ -291,7 +438,8 @@ def clean_profiles(runner: Runner, home: Path, data: dict, snapshots: Optional[P
         def before(name: str) -> Optional[bytes]:
             path = (snapshots / profile / name) if snapshots else None
             return path.read_bytes() if path is not None and name in info.get("files", []) and path.is_file() else None
-        _put_back_config(folder / "config.yaml", before("config.yaml"), runner)
+        _put_back_config(folder / "config.yaml", before("config.yaml"), runner,
+                         (data.get("clarify") or {}).get(profile, NOT_OURS))
         _put_back_soul(folder / "SOUL.md", before("SOUL.md"), runner)
         _put_back_env(folder / ".env", before(".env"), runner)
         for rel in OUR_FILES:
@@ -315,22 +463,211 @@ def clean_profiles(runner: Runner, home: Path, data: dict, snapshots: Optional[P
                 leftover.unlink(missing_ok=True)
 
 
+# BipAgents' fixes in the person's Hermes code. Taken back off only when that code is still exactly what they made of
+# it: `hermes update` takes them off by itself (and may stop half-way on them, leaving the files they added), and a
+# newer Hermes may have one of them in its own code (0030 in v0.23.5), whose reverse then « applies » and deletes
+# Hermes' own lines (test of 1/12, B1). Copies of the patches as they went on are kept beside the record (FIXES/), so
+# a later BipAgents changing a patch file doesn't change what comes off.
+FIXES = "existing-hermes-patches"
+
+
+def keep_fixes(record_dir: Path, patched: List[str], fresh: Optional[List[str]] = None) -> None:
+    """Copies of the patches on the person's Hermes (`patched`): the ones just put on (`fresh`, all by default) as
+    they are now, the others as they were copied when they went on; copies of patches no longer on removed."""
+    folder = record_dir / FIXES
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fresh_names = {Path(p).name for p in (patched if fresh is None else fresh)}
+    names = set()
+    for path in patched:
+        source, copy = Path(path), folder / Path(path).name
+        names.add(source.name)
+        if (source.name in fresh_names or not copy.is_file()) and source.is_file():
+            copy.write_bytes(source.read_bytes())
+            copy.chmod(0o600)
+    for stale in folder.glob("*.patch"):
+        if stale.name not in names:
+            stale.unlink()
+
+
+@dataclass
+class FixesState:
+    """Where BipAgents' fixes stand in Hermes' code, file by file (the files they touch)."""
+    checkout: Path
+    head: Dict[str, Optional[bytes]]     # Hermes' own version (HEAD), None: not in it
+    disk: Dict[str, Optional[bytes]]     # as it is now
+    intact: bool                         # exactly Hermes' version with every fix on, as they went on
+    leftovers: List[str]                 # files the fixes added, not Hermes', still as the fixes made them
+    differ: List[str]                    # Hermes' own files that aren't its version (fixes still on, or edits)
+    missing: List[str] = field(default_factory=list)   # recorded fixes with no file left to check them against
+
+
+def _git_bytes(checkout: Path, *args: str) -> Optional[bytes]:
+    found = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True)
+    return found.stdout if found.returncode == 0 else None
+
+
+def _touched(checkout: Path, patches: List[Path]) -> List[str]:
+    paths: List[str] = []
+    for patch in patches:
+        listed = subprocess.run(["git", "-C", str(checkout), "apply", "--numstat", str(patch)], capture_output=True,
+                                text=True).stdout
+        paths += [line.split("\t", 2)[2] for line in listed.splitlines() if line.count("\t") >= 2]
+    return list(dict.fromkeys(paths))
+
+
+def _with_fixes(start: Dict[str, Optional[bytes]], patches: List[Path],
+                only: Optional[List[str]] = None) -> Tuple[Dict[str, Optional[bytes]], bool]:
+    """The files `start` with the patches put on in order, in a folder of their own (nothing of Hermes' checkout is
+    touched); `only`: just those paths of each patch. Returns them, and whether every patch went on."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="bipagents-fixes-") as folder:
+        root = Path(folder)
+        subprocess.run(["git", "init", "-q", str(root)], capture_output=True)
+        for path, data in start.items():
+            if data is not None:
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_bytes(data)
+        every = True
+        include = [f"--include={p}" for p in only] if only is not None else []
+        for patch in patches:
+            if subprocess.run(["git", "-C", str(root), "apply", *include, str(patch)], capture_output=True).returncode:
+                every = False
+        return {p: (root / p).read_bytes() if (root / p).is_file() else None for p in start}, every
+
+
+def _as_put_on(checkout: Path, patches: List[Path], paths: List[str]) -> Optional[Dict[str, Optional[bytes]]]:
+    """The files `paths` of HEAD with the patches put on as the installer and `hermes-update` put them
+    (hermes.apply_fitting: as is, else merged from the blobs of the person's checkout, 3-way), in a temporary worktree
+    of it, removed after (as update.fitting). None when one doesn't go on (review of 1/12: a fix put back by a 3-way
+    merge wasn't recognised, and the uninstall left them all)."""
+    import shutil
+    import tempfile
+    from .hermes import apply_fitting
+    folder = Path(tempfile.mkdtemp(prefix="bipagents-fixes-"))
+    copy = folder / "copy"
+    git = lambda *a: subprocess.run(["git", "-C", str(checkout), *a], capture_output=True)
+    try:
+        if git("worktree", "add", "--detach", "--force", str(copy), "HEAD").returncode != 0:
+            return None
+        runner = Runner()
+        if any(apply_fitting(runner, copy, [patch]) is None for patch in patches):
+            return None
+        return {p: (copy / p).read_bytes() if (copy / p).is_file() else None for p in paths}
+    finally:
+        git("worktree", "remove", "--force", str(copy))
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def fixes_state(data: dict, record_dir: Optional[Path]) -> Optional[FixesState]:
+    """BipAgents' fixes recorded as on this Hermes (`patched`, the copies kept beside the record when there are), and
+    where they stand now; None when none was put on."""
+    names = data.get("patched") or []
+    if not names:
+        return None
+    checkout = hermes_checkout()
+    copies = record_dir / FIXES if record_dir else None
+    patches = [copies / Path(n).name if copies and (copies / Path(n).name).is_file() else Path(n) for n in names]
+    missing = [Path(n).name for n, p in zip(names, patches) if not p.is_file()]
+    patches = [p for p in patches if p.is_file()]
+    paths = _touched(checkout, patches)
+    head = {p: _git_bytes(checkout, "cat-file", "blob", f"HEAD:{p}") for p in paths}
+    disk = {p: (checkout / p).read_bytes() if (checkout / p).is_file() else None for p in paths}
+    after, every = _with_fixes(head, patches)
+    intact = bool(paths) and every and not missing and all(disk[p] == after[p] for p in paths)
+    differ = [p for p in paths if head[p] is not None and disk[p] != head[p]]
+    if paths and differ and not missing and not intact:   # put back by a 3-way merge (`hermes-update` past the pin)
+        replayed = _as_put_on(checkout, patches, paths)
+        intact = replayed is not None and all(disk[p] == replayed[p] for p in paths)
+    added = [p for p in paths if head[p] is None]
+    made, _ = _with_fixes({p: None for p in added}, patches, only=added) if added else ({}, True)
+    return FixesState(checkout=checkout, head=head, disk=disk, intact=intact,
+                      leftovers=[p for p in added if disk[p] is not None and disk[p] == made.get(p)],
+                      differ=differ, missing=missing)
+
+
+def _remove_added(runner: Runner, state: FixesState, paths: List[str]) -> None:
+    for rel in paths:
+        target = state.checkout / rel
+        runner.log.append(f"remove {target}")
+        if runner.dry:
+            continue
+        target.unlink(missing_ok=True)
+        parent = target.parent
+        while parent != state.checkout and parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()   # a folder only the fixes had made
+            parent = parent.parent
+
+
+def put_back_code(runner: Runner, data: dict, record_dir: Optional[Path]) -> Optional[str]:
+    """Hermes' code without BipAgents' fixes (uninstall): every file back to Hermes' own version when the code is
+    exactly what the fixes made of it. Otherwise nothing of Hermes' own files is touched, and what to tell the person
+    is returned: only the files the fixes added, still as they made them, are taken out, and only when no Hermes file
+    carries a fix any more (Hermes updated itself: they would be left over)."""
+    state = fixes_state(data, record_dir)
+    if state is None:
+        return None
+    if state.intact:
+        for rel in state.disk:
+            if state.head[rel] is None:
+                _remove_added(runner, state, [rel])
+            elif state.disk[rel] != state.head[rel]:
+                runner.log.append(f"put back {state.checkout / rel} (Hermes' own version)")
+                if not runner.dry:
+                    (state.checkout / rel).write_bytes(state.head[rel])
+        return None
+    if state.missing:
+        return (f"Fixes {', '.join(m[:4] for m in state.missing)} can't be checked (files gone): Hermes' code left as "
+                f"is (git -C {state.checkout} status).")
+    if state.differ:
+        shown = ", ".join(state.differ[:4]) + (f" and {len(state.differ) - 4} more" if len(state.differ) > 4 else "")
+        return f"BipAgents' fixes stay in Hermes' code (it changed since): {shown} (git -C {state.checkout} diff)."
+    _remove_added(runner, state, state.leftovers)
+    return ("Hermes was updated without BipAgents' fixes: code left as is"
+            + (f" ({len(state.leftovers)} leftover file(s) removed)." if state.leftovers else "."))
+
+
+def settle_fixes(runner: Runner, record: Path) -> Optional[str]:
+    """After Hermes updated itself (`hermes update` takes BipAgents' fixes off, and stops on those that clash with its
+    new version, leaving the files they added): those files taken out, and the fixes no longer counted as on, so
+    `bipagents hermes-update --fixes-only` offers them again. What to tell the person, None when nothing changed."""
+    try:
+        data = json.loads(record.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    state = fixes_state(data, record.parent)
+    if state is None or state.intact or state.differ or state.missing:
+        return None
+    _remove_added(runner, state, state.leftovers)
+    if not runner.dry:
+        data["patched"] = []
+        record.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        keep_fixes(record.parent, [])
+    return ("Hermes was updated without BipAgents' fixes"
+            + (f" ({len(state.leftovers)} leftover file(s) removed)" if state.leftovers else "")
+            + ". Put them back: bipagents hermes-update --fixes-only")
+
+
 def apply_changes(runner: Runner, changes: List[Tuple[str, str, str, Optional[str]]], record: Path,
                   gateway: str, patched: Optional[List[str]] = None, declined: Optional[List[str]] = None,
-                  profiles: Optional[List[str]] = None) -> None:
+                  profiles: Optional[List[str]] = None, clarify: Optional[Dict[str, dict]] = None) -> None:
     """Writes them through Hermes' own `config set`, after noting what to put back: the settings, the patches
-    applied to its code, how the gateway ran, the fixes the person refused (not offered again by updates), and each
-    shown profile's files as they were (`profiles`, with the main one: snapshot)."""
+    applied to its code, how the gateway ran, the fixes the person refused (not offered again by updates), each
+    shown profile's files as they were (`profiles`, with the main one: snapshot), and the API toolsets given
+    `clarify` (clarify_plan: what they were)."""
     runner.log.append(f"write {record}")
     if not runner.dry:
         record.parent.mkdir(parents=True, exist_ok=True)
         shown = list(dict.fromkeys([HUB_PROFILE] + list(profiles or [])))
         kept = snapshot(hermes_home(), shown, record.parent / SNAPSHOT)
         record.write_text(json.dumps({"preexisting": True, "gateway": gateway, "patched": patched or [],
-                                      "declined": sorted(declined or []), "snapshot": kept, "restore": [
+                                      "declined": sorted(declined or []), "snapshot": kept,
+                                      "clarify": clarify or {}, "restore": [
             {"profile": p, "key": k, "before": before} for p, k, _, before in changes]}, indent=2) + "\n",
                           encoding="utf-8")
         record.chmod(0o600)   # the values before may include a key
+        keep_fixes(record.parent, patched or [])
+    for profile, was in (clarify or {}).items():
+        add_clarify(runner, profile, was)
     for profile, key, value, _ in changes:
         if key == "API_SERVER_KEY":   # a key: in the profile's .env, never on a command line (audit 11/11, BV-6)
             write_env(runner, profile, key, value)
@@ -339,8 +676,9 @@ def apply_changes(runner: Runner, changes: List[Tuple[str, str, str, Optional[st
         runner.run(args)
 
 
-def restore(runner: Runner, record: Path) -> Optional[dict]:
-    """`bipinstall uninstall` on a Hermes that was there before: only our settings are undone. Returns what was
+def restore(runner: Runner, record: Path, notes: Optional[List[str]] = None) -> Optional[dict]:
+    """`bipinstall uninstall` on a Hermes that was there before: only our settings are undone, and our fixes taken
+    off its code when it is still what they made of it (put_back_code; else `notes` says why not). Returns what was
     recorded (None: Hermes came with BipAgents)."""
     try:
         data = json.loads(record.read_text(encoding="utf-8"))
@@ -354,8 +692,9 @@ def restore(runner: Runner, record: Path) -> Optional[dict]:
             write_env(runner, item["profile"], item["key"], item["before"])
         else:
             runner.run([hermes_bin()] + profile + ["config", "set", item["key"], item["before"]], check=False)
-    for patch in reversed(data.get("patched", [])):
-        runner.run(["git", "-C", str(hermes_checkout()), "apply", "--reverse", patch], check=False)
+    said = put_back_code(runner, data, record.parent)
+    if said and notes is not None:
+        notes.append(said)
     if data.get("preexisting"):
         clean_profiles(runner, hermes_home(), data, record.parent / SNAPSHOT)
     return data if data.get("preexisting") else None

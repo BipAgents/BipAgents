@@ -18,7 +18,7 @@ from conftest import managed_install, marked, profile, wait_registered
 def with_spaces(bridges, fakes):
     """`coach` a project agent (other people talk to it) in a protected hub: it moves out at start."""
     bridge = bridges.new()
-    bridge.config["sandbox"] = {"isolate": "on"}
+    bridge.config["sandbox"]["isolate"] = "on"
     hub = managed_install(bridge, fakes, agents=("coach",), isolated=True, python=["/usr/bin/false"])
     bridge.state_dir.mkdir(parents=True, exist_ok=True)
     (bridge.state_dir / "project-agents.json").write_text(json.dumps({"projects": {"coach": {

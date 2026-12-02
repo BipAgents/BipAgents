@@ -69,7 +69,9 @@ def remove(path: Path, runner: Runner) -> None:
 
 
 def uninstall(runner: Runner, *, everything: bool, home: Optional[Path] = None, system: Optional[str] = None,
-              tailscale: Optional[str] = None) -> None:
+              tailscale: Optional[str] = None) -> List[str]:
+    """What to tell the person beyond the steps (a Hermes whose code was left as it is, and why)."""
+    notes: List[str] = []
     home = home or Path.home()
     machine = None if system else detect()
     system = system or machine.system
@@ -113,7 +115,7 @@ def uninstall(runner: Runner, *, everything: bool, home: Optional[Path] = None, 
 
     # 3. A Hermes that was there before BipAgents: only our settings are undone, its gateway keeps running.
     from .existing import RECORD, restore
-    preexisting = restore(runner, config.parent / RECORD)
+    preexisting = restore(runner, config.parent / RECORD, notes)
     if preexisting and preexisting.get("gateway") == "service" and Path(hermes_bin()).exists():
         runner.run([hermes_bin(), "gateway", "restart"], check=False)   # its own service, without our settings
     elif preexisting and preexisting.get("gateway") == "stopped" and Path(hermes_bin()).exists():
@@ -127,9 +129,16 @@ def uninstall(runner: Runner, *, everything: bool, home: Optional[Path] = None, 
         if not runner.dry:
             wait_until_stopped()
 
-    # 4. The bridge's config, keys, certificate and outbox.
+    # 4. The bridge's config, keys, certificate and outbox; the `bipagents` command (upgrade.install_command).
     remove(home / ".config" / "bipagents", runner)
     remove(home / ".local" / "share" / "bipagents", runner)
+    command = home / ".local" / "bin" / "bipagents"
+    try:
+        ours = "# BipAgents' commands" in command.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        ours = False
+    if ours:
+        remove(command, runner)
 
     # 5. Hermes itself and the agents' data, only when asked, and never a Hermes that was there before BipAgents.
     if everything and preexisting:
@@ -139,3 +148,4 @@ def uninstall(runner: Runner, *, everything: bool, home: Optional[Path] = None, 
         for wrapper in ("hermes", "hermes-acp", "hermes-agent"):
             remove(home / ".local" / "bin" / wrapper, runner)
         remove(home / ".cache" / "huggingface" / "hub" / "models--kyutai--pocket-tts-without-voice-cloning", runner)
+    return notes

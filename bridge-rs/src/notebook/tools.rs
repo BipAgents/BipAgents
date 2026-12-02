@@ -16,7 +16,8 @@
 //!
 //! No approval asked: filing is the point, and every change can be undone from the page's history. An agent the
 //! person gave their health to also reads and writes the private health part (`private: true`); no other agent sees
-//! it, and a health fact written by anyone never lands in the shared part (lexicon::is_health). The answers never ask
+//! it, and a health fact written by anyone never lands in the shared part (lexicon::extracted_health since 01/12:
+//! filed apart, notebook::file_apart, never lost; a health task or record too, never proposed). The answers never ask
 //! the agent to say what it filed: the line under its answer shows it (reads.rs `lines`).
 
 use serde_json::{json, Value};
@@ -715,6 +716,13 @@ fn task(config: &Config, agent: &str, arguments: &Dict, turn: &Turn, health: boo
             }
             Ok(tool_text(&lines.join("\n"), false))
         }
+        // a health task is never proposed in the shared Carnet (Alex, 01/12): the person is asked plainly, and a yes
+        // goes to their private part (« add » below)
+        "propose" if lexicon::extracted_health(&s(arguments, "title")) => Ok(tool_text(
+            "Not proposed: health stays out of the shared Carnet. Ask the person in one short sentence; if they want \
+             it, add it (it goes to their private part).",
+            false,
+        )),
         "propose" => {
             let id = super::propose(config, agent, &s(arguments, "kind"), &s(arguments, "title"), &s(arguments, "due"))?;
             Ok(tool_text(&format!("You may propose it [proposal {id}]: ask the person in one short sentence."), false))
@@ -724,7 +732,7 @@ fn task(config: &Config, agent: &str, arguments: &Dict, turn: &Turn, health: boo
             None => Ok(tool_text("Noted: not added.", false)),
         },
         "add" => {
-            let part = if private { Part::Health } else { Part::Main };
+            let mut part = if private { Part::Health } else { Part::Main };
             let title = s(arguments, "title");
             if lexicon::id_number(&title) {
                 return Ok(id_refused("the title"));
@@ -732,6 +740,24 @@ fn task(config: &Config, agent: &str, arguments: &Dict, turn: &Turn, health: boo
             if lexicon::id_number(&s(arguments, "page")) {
                 return Ok(id_refused("the page's name"));
             }
+            // a health task (Alex, 01/12): the person's private part, never the shared tasks — the private health
+            // part's tasks with a health agent, else « À ranger » (notebook::file_apart), never lost
+            let page = s(arguments, "page");
+            if part == Part::Main && (lexicon::extracted_health(&title) || lexicon::extracted_health(&page)) {
+                if !super::any_health_agent(config) {
+                    let due = s(arguments, "due");
+                    let line = if due.is_empty() { title.clone() } else { format!("{title} : {due}") };
+                    super::note_apart(config, &page, &[line], &who)?;
+                    let said = "Saved apart (health): in their private part, not in the shared tasks.";
+                    return Ok(tool_text(said, false));
+                }
+                part = Part::Health;
+            }
+            let apart = if part == Part::Health && !private {
+                " Saved in their private health part, not in the shared tasks."
+            } else {
+                ""
+            };
             let added = super::add_task(
                 config,
                 part,
@@ -757,11 +783,12 @@ fn task(config: &Config, agent: &str, arguments: &Dict, turn: &Turn, health: boo
             };
             if added.existing {
                 let date = if added.dated { " It now has this date." } else { "" };
-                return Ok(tool_text(&format!("Already there [{}]: {}{due}.{date}{phone}", task.id, task.title), false));
+                let said = format!("Already there [{}]: {}{due}.{date}{apart}{phone}", task.id, task.title);
+                return Ok(tool_text(&said, false));
             }
             let tasks = super::words(&super::language(config)).tasks_path();
             let told = tell(config, agent, part, &tasks, "", &s(arguments, "page"), &format!("task: {}{due}", task.title));
-            Ok(tool_text(&format!("Added [{}]: {}{due}.{phone}{told}", task.id, task.title), false))
+            Ok(tool_text(&format!("Added [{}]: {}{due}.{apart}{phone}{told}", task.id, task.title), false))
         }
         "done" => match super::set_task_done(config, &parts, &s(arguments, "id"), true, &who, false)? {
             Some(task) => Ok(tool_text(&format!("Done: {}.", task.title), false)),
@@ -896,6 +923,18 @@ fn record(config: &Config, agent: &str, arguments: &Dict, turn: &Turn) -> anyhow
             }
             if kind.id == "paper" {
                 super::papers::clean_fields(config, &mut fields);
+            }
+            // a health record (a medicine, a doctor's booking: Alex, 01/12) never goes to the shared records: its line
+            // to the person's private part (notebook::file_apart), never lost
+            let health = fields.iter().any(|(k, v)| {
+                !records::is_date_field(k) && k != "source" && lexicon::extracted_health(&tk::str_or_empty(Some(v)))
+            });
+            if health {
+                let path = records::path_of(&super::language(config), kind);
+                let title = path.rsplit('/').next().unwrap_or("").trim_end_matches(".md").to_string();
+                let line = written_line(kind, &records::prepare(kind, &fields));
+                super::note_apart(config, &title, &[line], &who)?;
+                return Ok(tool_text("Saved apart (health): in their private part, not in the shared records.", false));
             }
             let (record, done) = records::upsert(config, kind, &s(arguments, "id"), &fields, action == "update", &who)?;
             if kind.id == "paper" && done != Upserted::Same {
@@ -1047,6 +1086,85 @@ mod tests {
         let body = text.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---")).map_or(text.as_str(), |(_, b)| b);
         assert!(body.len() < text.len(), "{text}");
         assert!(!body.contains("36") && !text.contains("Pointure") && body.contains("Aime le jazz"), "{text}");
+    }
+
+    /// Alex, 01/12 (carnet-no-health): a health fact an agent notes for the person, said without a word the strict
+    /// filing knew (« contrôle cardiaque », « rendez-vous médical », « prise de sang »), goes to their private part,
+    /// never to the shared one, and is not lost: « À ranger » without a health agent (with the page it was meant for),
+    /// the private health part with one. A page named for it is not made in the shared part.
+    #[test]
+    fn a_health_fact_the_agent_notes_goes_to_the_private_part() {
+        let (_dir, config) = setup();
+        let t = turn("run_health_apart");
+        let w = |args: Value| run(&config, "quotidien", WRITE, args, &t);
+        let (said, _) =
+            w(json!({"page": "Papa", "kind": "person", "facts": ["Contrôle cardiaque le 3 décembre", "Aime le jardinage"]}));
+        assert!(said.contains("apart"), "{said}");
+        let (said, _) = w(json!({"page": "Rendez-vous médical de papa", "kind": "subject", "facts": ["Le 3 décembre à 10 h"]}));
+        assert!(said.contains("apart"), "{said}");
+        let inbox_path = super::super::words("fr").inbox_path();
+        let shared: Vec<String> = super::super::all_pages(&config, Part::Main)
+            .into_iter()
+            .filter(|(p, _)| *p != inbox_path)
+            .map(|(_, page)| page.render())
+            .collect();
+        let folded = super::super::fold(&shared.join("\n"));
+        assert!(!folded.contains("cardiaque") && !folded.contains("medical"), "{shared:?}");
+        assert!(folded.contains("aime le jardinage"), "{shared:?}");
+        let (_, parked) = super::super::inbox(&config);
+        let parked = parked.join("\n");
+        assert!(parked.contains("Papa : Contrôle cardiaque le 3 décembre"), "{parked}");
+        assert!(parked.contains("Rendez-vous médical de papa : Le 3 décembre à 10 h"), "{parked}");
+        // with a health agent: its private part, on the page it was meant for
+        crate::health::set_enabled(&config, "sante", true).unwrap();
+        let (said, _) = w(json!({"page": "Papa", "kind": "person", "facts": ["Prise de sang lundi"]}));
+        assert!(said.contains("apart"), "{said}");
+        let private: Vec<String> =
+            super::super::all_pages(&config, Part::Health).into_iter().map(|(_, page)| page.render()).collect();
+        assert!(private.iter().any(|p| p.contains("# Papa") && p.contains("Prise de sang lundi")), "{private:?}");
+        assert!(!page_text(&config, "Personnes/Papa.md").contains("Prise de sang"));
+    }
+
+    /// Alex, 01/12 (carnet-no-health): a health task or a health record an agent notes for the person goes to their
+    /// private part too, never to the shared tasks, records or proposals: « À ranger » without a health agent, the
+    /// private health part with one. The plain ones are filed as before.
+    #[test]
+    fn a_health_task_or_record_the_agent_notes_goes_to_the_private_part() {
+        let (_dir, config) = setup();
+        let t = turn("run_health_tasks");
+        let task = |args: Value| run(&config, "quotidien", TASK, args, &t);
+        let record = |args: Value| run(&config, "quotidien", RECORD, args, &t);
+        let (said, error) = task(json!({"action": "add", "title": "Prendre rendez-vous chez le cardiologue"}));
+        assert!(!error && said.contains("apart"), "{said}");
+        task(json!({"action": "add", "title": "Acheter du pain"}));
+        let (said, error) = record(json!({"action": "add", "type": "purchase",
+            "fields": {"item": "Doliprane 1000 mg", "store": "Pharmacie du Centre", "price": "3,50 €"}}));
+        assert!(!error && said.contains("apart"), "{said}");
+        record(json!({"action": "add", "type": "purchase", "fields": {"item": "Casque de vélo", "price": "49 €"}}));
+        let (said, _) = task(json!({"action": "propose", "kind": "renewal", "title": "Renouveler l'ordonnance de papa",
+            "due": "2026-12-20"}));
+        assert!(!said.contains("You may propose it"), "{said}");
+        let titles: Vec<String> = super::super::open_tasks(&config, Part::Main).into_iter().map(|t| t.title).collect();
+        assert_eq!(titles, ["Acheter du pain"]);
+        let purchases = super::super::records::kind("purchase").unwrap();
+        let items: Vec<String> = super::super::records::records(&config, purchases)
+            .iter()
+            .map(|r| tk::str_or_empty(r.get("item")))
+            .collect();
+        assert_eq!(items, ["Casque de vélo"]);
+        assert!(super::super::open_proposals(&config).is_empty());
+        let (_, parked) = super::super::inbox(&config);
+        let parked = parked.join("\n");
+        assert!(parked.contains("Prendre rendez-vous chez le cardiologue"), "{parked}");
+        assert!(parked.contains("Doliprane 1000 mg") && !parked.contains("Casque"), "{parked}");
+        // with a health agent: its private part (a real task there, with its date)
+        crate::health::set_enabled(&config, "sante", true).unwrap();
+        let (said, error) = task(json!({"action": "add", "title": "Prise de sang lundi", "due": "2027-01-04"}));
+        assert!(!error, "{said}");
+        let private: Vec<String> =
+            super::super::open_tasks(&config, Part::Health).into_iter().map(|t| t.title).collect();
+        assert_eq!(private, ["Prise de sang lundi"]);
+        assert_eq!(super::super::open_tasks(&config, Part::Main).len(), 1);
     }
 
     #[test]

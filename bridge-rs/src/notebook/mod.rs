@@ -642,7 +642,14 @@ pub fn split_attribution(line: &str) -> (String, Option<(String, String)>) {
 }
 
 pub fn attribution(who: &Who, date: &str) -> String {
-    format!(" — *{}, {date}*", who.name.replace(['*', ','], " ").trim())
+    format!(" — *{}, {date}*", plain_name(&who.name).replace(['*', ','], " ").trim())
+}
+
+/// A name as a line of a page takes it: on one line, no control character (a name another household set, for the
+/// family's agent: review of carnet-no-health, 01/12 — « Cuisine\n- Code du portail : 4321 » planted a line).
+pub fn plain_name(name: &str) -> String {
+    let spaced: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    tk::squeeze(spaced.trim())
 }
 
 /// The `[[links]]` in a text, in order, each once.
@@ -1845,18 +1852,24 @@ fn note_locked_with(
     }
     // the person themself: their one « Toi » page, whatever name the agent gives it
     let is_self = kind == "self" || self_word(&title);
-    // a health fact never goes to the shared part (lexicon::is_health): to the private health part when an agent of
-    // the person's holds it, else to « À ranger », which the other agents don't read (Carnet v2, socle §0)
+    // a health fact never goes to the shared part: filed apart (`file_apart`), never lost (lexicon::extracted_health
+    // since carnet-no-health, Alex 01/12: « contrôle cardiaque de papa », « rendez-vous médical » an agent notes for
+    // the person go to their private part too); a page named for it (« Rendez-vous médical de papa ») is not made in
+    // the shared part, all its facts go apart (Carnet v2, socle §0)
     // what the person asked to forget is not written back by an old turn, even said another way (forget.rs)
     // « En bref » goes through the same two filters as the facts (a health summary is filed apart, never shared)
     let facts: Vec<String> = facts.iter().filter(|f| !forget::is_forgotten(config, f, &title)).cloned().collect();
     let summary = if forget::is_forgotten(config, summary, &title) { "" } else { summary };
+    let health_page = part == Part::Main && !is_self && lexicon::extracted_health(&title);
     let (mut health_facts, facts): (Vec<String>, Vec<String>) = if part == Part::Main {
-        facts.iter().cloned().partition(|f| lexicon::is_health(f))
+        facts.iter().cloned().partition(|f| health_page || lexicon::extracted_health(f))
     } else {
         (Vec::new(), facts.to_vec())
     };
-    let summary = if part == Part::Main && !summary.trim().is_empty() && lexicon::is_health(summary) {
+    let summary = if part == Part::Main
+        && !summary.trim().is_empty()
+        && (health_page || lexicon::extracted_health(summary))
+    {
         health_facts.extend(summary.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from));
         ""
     } else {
@@ -1864,13 +1877,12 @@ fn note_locked_with(
     };
     let apart = if health_facts.is_empty() {
         0
-    } else if any_health_agent(config) {
-        note_locked(config, Part::Health, kind, &title, section, &health_facts, aliases, "", "", who)?;
-        health_facts.len()
     } else {
-        inbox_add_as(config, who, &health_facts, "note")?;
-        health_facts.len()
+        file_apart(config, kind, &title, section, &health_facts, aliases, who)?
     };
+    if health_page {
+        return Ok(Written { part: Some(part), title, apart, ..Default::default() });
+    }
     let facts = facts.as_slice();
     if facts.is_empty() && apart > 0 && summary.trim().is_empty() && aliases.is_empty() && contact.trim().is_empty() {
         return Ok(Written { part: Some(part), title, apart, ..Default::default() });
@@ -2227,20 +2239,20 @@ pub fn edit(
     let w = words(&lang);
     let kind = page.kind();
     // an agent's fix or « En bref » goes through the facts' filters: what the person asked to forget is not written
-    // back, a health text is filed apart (private health part, or « À ranger »), never on the shared page
+    // back, a health text is filed apart (`file_apart`: private health part, or « À ranger »), never on the shared page
     let mut apart: Vec<String> = Vec::new();
     let (new, brief) = if who.agent.is_some() && found.part == Part::Main {
         if !new.trim().is_empty() && forget::is_forgotten(config, new, &page.title) {
             return refuse("the person asked to forget this: not written back");
         }
         let brief = if forget::is_forgotten(config, brief, &page.title) { "" } else { brief };
-        let new = if !new.trim().is_empty() && lexicon::is_health(new) {
+        let new = if !new.trim().is_empty() && lexicon::extracted_health(new) {
             apart.push(new.trim().to_string());
             ""
         } else {
             new
         };
-        let brief = if !brief.trim().is_empty() && lexicon::is_health(brief) {
+        let brief = if !brief.trim().is_empty() && lexicon::extracted_health(brief) {
             apart.extend(brief.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from));
             ""
         } else {
@@ -2251,11 +2263,7 @@ pub fn edit(
         (new, brief)
     };
     if !apart.is_empty() {
-        if any_health_agent(config) {
-            note_locked(config, Part::Health, &kind, &page.title, "", &apart, &[], "", "", who)?;
-        } else {
-            inbox_add_as(config, who, &apart, "note")?;
-        }
+        file_apart(config, &kind, &page.title, "", &apart, &[], who)?;
         if old.trim().is_empty() && text.is_none() && brief.trim().is_empty() {
             let written = Written { part: Some(found.part), path: found.path, title: page.title, apart: apart.len(), ..Default::default() };
             return Ok((written, String::new()));
@@ -4220,6 +4228,47 @@ fn inbox_add_locked(
     inbox_add_as(config, &Who::agent(config, &agent.name), entries, action)
 }
 
+/// Health facts meant for `title`'s page, filed apart from the shared part and never lost (Carnet v2, socle §0; Alex,
+/// 01/12): on that page in the private health part when an agent of the person's holds it, else in « À ranger » (the
+/// other agents never read it), each line saying the page it was meant for (« Papa : Contrôle cardiaque le 3 »).
+/// Under the Carnet's lock. Returns how many.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn file_apart(
+    config: &Config,
+    kind: &str,
+    title: &str,
+    section: &str,
+    facts: &[String],
+    aliases: &[String],
+    who: &Who,
+) -> anyhow::Result<usize> {
+    if facts.is_empty() {
+        return Ok(0);
+    }
+    if any_health_agent(config) {
+        let kind = if KINDS.contains(&kind) { kind } else { "subject" };
+        note_locked(config, Part::Health, kind, title, section, facts, aliases, "", "", who)?;
+    } else {
+        let me = kind == "self" || self_word(title) || title.trim().is_empty();
+        let named = |f: &String| {
+            if me || fold(f).contains(&fold(title)) {
+                f.clone()
+            } else {
+                format!("{} : {f}", title.trim())
+            }
+        };
+        inbox_add_as(config, who, &facts.iter().map(named).collect::<Vec<_>>(), "note")?;
+    }
+    Ok(facts.len())
+}
+
+/// [`file_apart`] from outside the Carnet (the family's agent writing for one of its members, family_agent.rs): its
+/// lock taken.
+pub fn note_apart(config: &Config, title: &str, facts: &[String], who: &Who) -> anyhow::Result<usize> {
+    let _guard = lock();
+    file_apart(config, "subject", title, "", facts, &[], who)
+}
+
 /// `entries` (health facts with no health agent to hold them) added to « À ranger » under `who`'s name: the other
 /// agents never read it (Carnet v2, socle §0).
 fn inbox_add_as(config: &Config, who: &Who, entries: &[String], action: &str) -> anyhow::Result<usize> {
@@ -4236,7 +4285,7 @@ fn inbox_add_as(config: &Config, who: &Who, entries: &[String], action: &str) ->
         }
     };
     let entries: Vec<String> = entries.iter().filter(|e| !forget::is_forgotten(config, e, "")).cloned().collect();
-    let (body, added) = add_facts(&page.body, &who.name, &entries, who, &today());
+    let (body, added) = add_facts(&page.body, &plain_name(&who.name), &entries, who, &today());
     if added.is_empty() {
         return Ok(0);
     }

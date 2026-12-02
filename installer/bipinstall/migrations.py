@@ -369,6 +369,40 @@ def offer_cards_on(runner: hermes.Runner, home: Path) -> str:
             "kept on their phone (bridge restarted)")
 
 
+def podman_units(runner: hermes.Runner, home: Path) -> str:
+    """The bridge's service makes podman's user namespace before it starts (stack.PODMAN_NAMESPACE, test and review of
+    1/12, G7): with NoNewPrivileges its podman couldn't make it, so whenever podman's pause process wasn't there (a
+    person's own Hermes after a reboot, our gateway's pre-start losing the race, the pause process gone) the bridge
+    couldn't start the sandboxes' proxy or the browsers. NoNewPrivileges stays (put back where a first version of this
+    change took it out). Our own gateway's service, when Hermes couldn't install its own, goes without it, as Hermes'
+    own. From the service's next start (the next restart of the bridge or of the machine)."""
+    from .stack import PODMAN_NAMESPACE
+    units = home / ".config" / "systemd" / "user"
+    changed = 0
+    for name, wanted in (("bipagents-bridge.service", True), ("bipagents-hermes.service", False)):
+        path = units / name
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        new = text
+        if wanted:
+            if PODMAN_NAMESPACE not in new:
+                new = re.sub(r"^(?=ExecStart=)", lambda _: PODMAN_NAMESPACE + "\n", new, count=1, flags=re.M)
+            if not re.search(r"^NoNewPrivileges=true$", new, flags=re.M):
+                new = re.sub(r"^(UMask=.*)$", r"\1\nNoNewPrivileges=true", new, count=1, flags=re.M)
+        else:
+            new = re.sub(r"^NoNewPrivileges=true\n", "", new, flags=re.M)
+        if new != text:
+            runner.log.append(f"write {path}")
+            if not runner.dry:
+                path.write_text(new, encoding="utf-8")
+            changed += 1
+    if changed:
+        runner.run(["systemctl", "--user", "daemon-reload"], check=False)
+    return f"sandboxes start after a reboot ({changed} service(s))" if changed else "sandboxes already start after a reboot"
+
+
 def backup_start_timeout(runner: hermes.Runner, home: Path) -> str:
     """The backup units get TimeoutStartSec=3h (2026-12-01, backup.py `units`): a backup stuck anywhere never keeps
     the server's backup lock. Written again with the daemon reloaded, which also stops a look already stuck for longer
@@ -394,12 +428,13 @@ MIGRATIONS: List[Tuple[str, Callable[[hermes.Runner, Path], str]]] = [
     (OFFER_CARDS_ON, offer_cards_on),
     ("2026-11-24-hub-runs-16", hub_runs),
     (BACKUP_START_TIMEOUT, backup_start_timeout),
+    ("2026-12-01-podman-units", podman_units),
 ]
 
-# BipAgents' own settings (bridge.toml, its backup units), never the person's Hermes: applied on an install over their
-# own Hermes too.
+# BipAgents' own settings (bridge.toml, its backup units, its service), never the person's Hermes: applied on an
+# install over their own Hermes too.
 BRIDGE_ONLY = {"2026-11-04-push-relay-service", "2026-11-12-push-service-everywhere", "2026-11-18-offer-cards-on",
-               BACKUP_START_TIMEOUT}
+               BACKUP_START_TIMEOUT, "2026-12-01-podman-units"}
 
 
 def done() -> List[str]:

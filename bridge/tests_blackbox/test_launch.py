@@ -93,7 +93,7 @@ def test_a_bip_with_a_watcher_sets_up_its_own_watcher_once_launched(bridges, fak
     from conftest import managed_install, profile, wait_registered
     bridge = bridges.new()
     bridge.config["agents"].pop("Wellness", None)
-    bridge.config["sandbox"] = {"isolate": "on"}
+    bridge.config["sandbox"]["isolate"] = "on"
     hub = managed_install(bridge, fakes, agents=("coach",), isolated=True)
     bridge.config["hermes"]["python"] = ["/usr/bin/false"]   # the hub's Python keeps its agents' vaults
     # what every agent is cloned from: its tools in Hermes' docker sandbox (the watchers offered, connectors.rs)

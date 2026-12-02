@@ -2059,6 +2059,9 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::message_search::router())
         .merge(crate::connections::router())
         .merge(crate::drives::router()) // « Documents en ligne », 404 while `[drives]` is off
+        // `GET /v1/jobs` for the apps before 1.2 (Boîte's tasks, « Validé pour toi »): the tasks are invisible since 1.2, so an
+        // empty list, never a 404 an old app reads as an error (compat of the 1.1 apps, release battery 1/12)
+        .route("/jobs", axum::routing::get(|| async { axum::Json(serde_json::json!({"jobs": []})) }))
         .merge(crate::obsidian::router()) // Obsidian, 404 while `[obsidian]` is off
         .merge(crate::google_calendar::router()) // « Google Calendar », 404 while `[google_calendar]` is off
         .merge(crate::outlook::router()) // « Outlook », 404 while `[outlook]` is off

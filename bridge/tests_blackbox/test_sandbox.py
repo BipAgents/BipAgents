@@ -33,7 +33,7 @@ def isolated(bridges, fakes, agents=("vie", "wellness"), proxy_ok=True):
     still has the mounts an earlier bridge set."""
     bridge = bridges.new()
     bridge.config["agents"].pop("Wellness", None)
-    bridge.config["sandbox"] = {"isolate": "on"}
+    bridge.config["sandbox"]["isolate"] = "on"
     hub = managed_install(bridge, fakes, agents=agents, isolated=True)
     root = bridge.state_dir / "shares"
     volumes = {}
@@ -449,7 +449,7 @@ def test_turning_isolation_off_gives_the_sandboxes_their_folders_back(bridges, f
     (volumes[("share", "wellness")] / "semaine.md").write_text("written while isolated")
     bridge.stop()
     bridge.commands.clear()
-    bridge.config["sandbox"] = {"isolate": "off"}
+    bridge.config["sandbox"]["isolate"] = "off"
     bridge.start()
     root = bridge.state_dir / "shares"
     uploads = profile(hub, "vie") / "uploads"

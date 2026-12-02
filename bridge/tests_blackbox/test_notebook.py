@@ -288,28 +288,29 @@ def test_a_task_is_added_once_and_takes_its_reminder_when_it_leaves(bridge):
     assert bridge.put("/v1/reminders/agents", json={"agents": ["Wellness"]}, headers=AUTH).status_code == 200
     assert bridge.put("/v1/reminders", json={"lists": [], "items": []}, headers=AUTH).status_code == 200   # an iPhone
     queue = lambda: bridge.get("/v1/reminders/queue", headers=AUTH).json()["queue"]
-    first = text_of(call(bridge, "notebook_task", {"action": "add", "title": "Appeler le dentiste", "due": "2026-11-03"}))
+    # (a plumber, not the dentist: a health task the agent notes goes to the person's private part since 1/12, carnet-no-health)
+    first = text_of(call(bridge, "notebook_task", {"action": "add", "title": "Appeler le plombier", "due": "2026-11-03"}))
     task_id = re.search(r"\[(t[0-9a-f]+)\]", first).group(1)
     # Asked again while filling the Carnet from memory: the same task, said so, no second reminder.
-    again = call(bridge, "notebook_task", {"action": "add", "title": "appeler le Dentiste.", "due": "2026-11-03"})
+    again = call(bridge, "notebook_task", {"action": "add", "title": "appeler le Plombier.", "due": "2026-11-03"})
     assert again["isError"] is False
-    assert text_of(again).startswith(f"Already there [{task_id}]: Appeler le dentiste, due 2026-11-03.")
-    same = bridge.post("/v1/notebook/tasks", json={"title": "Appeler le dentiste"}, headers=AUTH).json()
+    assert text_of(again).startswith(f"Already there [{task_id}]: Appeler le plombier, due 2026-11-03.")
+    same = bridge.post("/v1/notebook/tasks", json={"title": "Appeler le plombier"}, headers=AUTH).json()
     assert same["existing"] is True and same["task"]["id"] == task_id
     assert len(queue()) == 1
     # Removed while its add still waits: cancelled.
     call(bridge, "notebook_task", {"action": "add", "title": "Appeler le garage", "due": "2026-11-04"})
     assert len(queue()) == 2
     call(bridge, "notebook_write", {"page": "Tâches", "fix": [{"old": "Appeler le garage", "new": ""}]})
-    assert [op["args"]["title"] for op in queue()] == ["Appeler le dentiste"]
+    assert [op["args"]["title"] for op in queue()] == ["Appeler le plombier"]
     # On the phone: removed by its id and mark (the agent's edit, or the person's in the app).
     op = queue()[0]
     bridge.post(f"/v1/reminders/queue/{op['id']}", json={"done": True}, headers=AUTH)
     mark = f"BipAgents · Carnet ^{task_id}"
     assert op["args"]["notes"] == mark
-    bridge.put("/v1/reminders", json={"lists": [], "items": [{"id": "r1", "title": "Appeler le dentiste", "notes": mark}]},
+    bridge.put("/v1/reminders", json={"lists": [], "items": [{"id": "r1", "title": "Appeler le plombier", "notes": mark}]},
                headers=AUTH)
-    fixed = call(bridge, "notebook_write", {"page": "Tâches", "fix": [{"old": "Appeler le dentiste", "new": ""}]})
+    fixed = call(bridge, "notebook_write", {"page": "Tâches", "fix": [{"old": "Appeler le plombier", "new": ""}]})
     assert text_of(fixed) == "Fixed: Tâches (1).", text_of(fixed)
     asked = queue()
     assert [(o["op"], o["args"]) for o in asked] == [("remove", {"id": "r1", "mark": mark})]

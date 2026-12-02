@@ -545,6 +545,27 @@ pub fn parse_sandboxes(out: &str, known: impl Fn(&str) -> bool) -> BTreeMap<Stri
     found
 }
 
+/// The command that makes podman's user namespace again when `error` says the bridge can't (test of 1/12, G7): its
+/// service keeps NoNewPrivileges, so its rootless podman can't run the setuid newuidmap; the service's pre-start
+/// (`ExecStartPre=+…`, installer/bipinstall/stack.py) makes the namespace before it starts. Gone since (`podman system
+/// migrate`, an OOM), it is made again the same way: a transient service of the person's systemd, outside the
+/// bridge's (`systemd-run --user`, no scope), running only `podman unshare true`. None when the error is another one,
+/// or the bridge isn't a service (`under_service`: run by hand, its podman needs no help).
+pub fn namespace_again(
+    podman: &str,
+    error: &str,
+    under_service: bool,
+    systemd_run: Option<String>,
+) -> Option<Vec<String>> {
+    let refused = error.contains("newuidmap") || error.contains("resetting the pause process");
+    let systemd_run = systemd_run.filter(|_| refused && under_service)?;
+    Some(
+        [systemd_run.as_str(), "--user", "--quiet", "--collect", "--wait", podman, "unshare", "true"]
+            .map(String::from)
+            .into(),
+    )
+}
+
 /// The sandboxes' addresses asked of podman (Hermes' running containers on the sandboxes' network) and the proxy's
 /// file written when they changed. A podman that fails keeps the last ones. Returns whether they changed.
 pub async fn refresh_sandboxes(config: &Config, run: &crate::agents_admin::Run) -> bool {
@@ -558,6 +579,16 @@ pub async fn refresh_sandboxes(config: &Config, run: &crate::agents_admin::Run) 
         Ok(out) => out.split_whitespace().map(str::to_string).collect(),
         Err(exc) => {
             tracing::warn!(target: "bipbridge::sandbox", error = %crate::agents_admin::tail(&exc.to_string(), 200), "sandboxes' addresses not read (the last ones kept)");
+            let again = namespace_again(
+                &podman,
+                &exc.to_string(),
+                std::env::var_os("INVOCATION_ID").is_some(),
+                crate::browsers::pyx::which("systemd-run"),
+            );
+            if let Some(command) = again {
+                let made = run(command, none).await;
+                tracing::info!(target: "bipbridge::sandbox", ok = made.is_ok(), "podman's user namespace made again outside the bridge's service");
+            }
             return false;
         }
     };
@@ -1550,6 +1581,25 @@ pub fn call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn podman_s_namespace_is_made_again_outside_the_bridge_s_service_only_when_refused() {
+        // what the VM of 1/12 showed once podman's pause process was gone, the bridge's service with NoNewPrivileges
+        let refused = concat!(
+            "level=error msg=\"running `/usr/bin/newuidmap 1154 0 1001 1 1 165536 65536`: ",
+            "newuidmap: write to uid_map failed: Operation not permitted\""
+        );
+        let run = Some("/usr/bin/systemd-run".to_string());
+        assert_eq!(
+            namespace_again("/usr/bin/podman", refused, true, run.clone()).unwrap(),
+            ["/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--wait", "/usr/bin/podman", "unshare", "true"]
+        );
+        let reset = "invalid internal status, try resetting the pause process with \"podman system migrate\"";
+        assert!(namespace_again("podman", reset, true, run.clone()).is_some());
+        assert!(namespace_again("podman", "Error: no such network", true, run.clone()).is_none()); // another error
+        assert!(namespace_again("podman", refused, false, run).is_none()); // run by hand: no NoNewPrivileges
+        assert!(namespace_again("podman", refused, true, None).is_none()); // no systemd
+    }
 
     /// `ask` with no turn followed (the tests below that care about turns call `super::ask`).
     fn ask(config: &Config, agent: &str, raw: &str, reason: &str, via: &str, bytes: u64) -> Asked {

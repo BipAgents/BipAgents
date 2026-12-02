@@ -2258,7 +2258,19 @@ async fn mcp_call(
             return Ok(answer(closed));
         }
         if crate::family_agent::TOOL_NAMES.contains(&name.as_str()) {
-            let result = or_failure(&name, crate::family_agent::call_tool(&state.config(), &agent, &name, &arguments));
+            let (mut result, apart) = match crate::family_agent::call_tool(&state.config(), &agent, &name, &arguments) {
+                Ok(done) => done,
+                Err(err) => (or_failure(&name, Err(err)), crate::family_agent::HealthApart::default()),
+            };
+            // health it was asked to note: never in the family Carnet, in the asking member's own private Carnet
+            // (Alex, 01/12); the agent is told where it went
+            if apart.held {
+                let said = crate::family_agent::file_health(&state, &agent, &apart).await;
+                if let Some(first) = result.get_mut("content").and_then(|c| c.get_mut(0)) {
+                    let text = tk::str_or_empty(first.get("text"));
+                    first["text"] = json!(format!("{said}\n{text}"));
+                }
+            }
             return Ok(answer(result));
         }
     }
