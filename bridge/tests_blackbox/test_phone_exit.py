@@ -885,3 +885,36 @@ def test_yes_a_minute_after_the_browsers_card_on_a_ban_resumes_the_agent_once(br
     told = once(fakes, "api_ban")
     assert "ALLOWED" in told and f"open {SITE} again now" in told, told
     other.set()
+
+
+def test_yes_while_the_ban_turn_browses_elsewhere_still_resumes_once(bridges, fakes):
+    """The review of 6e86d5aed (02/12, test_review_yes_while_the_ban_turn_browses_elsewhere_still_resumes_once): the
+    ban's card (no wait), the turn goes on and opens another page (another shop) after the person's « Oui », which it
+    never learnt: one resumed turn still expected. A page counts as told only after the hub said LIVE to a browser call
+    waiting for that card."""
+    from conftest import managed_install, profile, wait_registered
+    from test_cards_resume import follow, once
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    hub = managed_install(bridge, fakes, agents=("vie",))
+    (profile(hub, "vie") / "config.yaml").write_text("model:\n  provider: lmstudio\n")
+    bridge.config["phone_exit"] = {"enabled": True, "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest()}
+    bridge.start()
+    wait_registered(bridge, ["vie"])
+    fakes.hermes.add_session("api_else", [{"role": "user", "content": "Trouve-moi une veste"}], title="Veste")
+    first, second = threading.Event(), threading.Event()
+    follow(bridge, fakes, "run_else", "api_else", "vie", [
+        sse("tool.started", run_id="run_else", tool="mcp_stealth_navigate", preview="x"), first,
+        sse("tool.completed", run_id="run_else", tool="mcp_stealth_navigate"), second,
+        sse("tool.started", run_id="run_else", tool="mcp_stealth_navigate", preview="leboncoin"),
+        sse("tool.completed", run_id="run_else", tool="mcp_stealth_navigate"),
+        sse("run.completed", run_id="run_else", output="Vinted refuse les serveurs ; voici sur leboncoin.")])
+    assert asyncio.run(hub_line(sock(bridge), f"ASK vie www.{SITE} Cloudflare challenge")) == "CARD"
+    [card] = wait_for(lambda: cards(bridge))
+    first.set()
+    time.sleep(1)
+    assert approve(bridge, card, "once").status_code == 200
+    time.sleep(1)
+    second.set()
+    told = once(fakes, "api_else")
+    assert "ALLOWED" in told and f"open {SITE} again now" in told, told
