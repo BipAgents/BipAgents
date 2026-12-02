@@ -265,7 +265,7 @@ def test_a_backup_that_worked_is_recorded_before_the_thinning_and_a_killed_thinn
     recorded (backup_at frozen at the guichet, last_ok old), so every look backed up again, and thinned again. Now
     the backup is recorded at once; a thinning stopped mid-way counts as failed (THIN_RETRY), said."""
     import signal
-    home, _ = a_place(tmp_path)
+    home, db = a_place(tmp_path)   # db kept open to the end: `_` is reused below, and closing it rewrites state.db
     monkeypatch.setenv("HOME", str(home))
     backup.configure(str(tmp_path / "repo"), "token-of-this-place")
     (home / ".config" / "bipagents" / "setup.json").unlink()
