@@ -623,6 +623,9 @@ for line in sys.stdin:
         elif name == "execute_script" and "JSON.stringify" in args["script"]:
             answer = {"success": True, "result": json.dumps(page), "error": None}
             r = {"content": [{"type": "text", "text": json.dumps(answer)}], "structuredContent": answer}
+        elif name == "spawn_browser":
+            answer = {"instance_id": "319ceedb", "state": "ready"}
+            r = {"content": [{"type": "text", "text": json.dumps(answer)}], "structuredContent": answer}
         elif name == "take_screenshot" and args.get("full_page"):
             saved = {"file_path": "/opt/stealth/stealth-browser-mcp/element_clones/screenshot_1.jpeg",
                      "filename": "screenshot_1.jpeg", "file_size_kb": 180.2,
@@ -708,11 +711,20 @@ characters of this page. To read on, run execute_script with: "
     proxy
         .handle(tool(3, "navigate", json!({"instance_id": "319ceedb", "url": url, "wait_until": "networkidle"})))
         .await;
-    assert_eq!(out.messages().last().unwrap()["result"]["content"][0]["text"], "did navigate");
+    let answer = out.messages().last().unwrap().clone();
+    assert_eq!(answer["result"]["content"][0]["text"], "did navigate");
+    // nav-speed (2/12): the loaded page's readable text in the same answer, no get_page_content after it
+    let page = answer["result"]["content"][1]["text"].as_str().unwrap();
+    assert!(page.starts_with(browser_mcp::PAGE_TEXT_HEAD), "{page}");
+    assert!(page.contains("https://mail.example.test/inbox\n\nFacture d'octobre — Portail Exemple"), "{page}");
     let seen = calls(tmp);
     assert_eq!(seen[0]["arguments"]["wait_until"], json!("domcontentloaded"));
-    let states: Vec<_> = seen[1..seen.len() - 1].iter().map(|c| c["arguments"]["script"].as_str().unwrap()).collect();
-    assert_eq!(states, ["document.readyState"; 3], "loading, interactive, complete");
+    let scripts: Vec<_> = seen[1..].iter().map(|c| c["arguments"]["script"].as_str().unwrap()).collect();
+    assert_eq!(scripts[..3], ["document.readyState"; 3], "loading, interactive, complete");
+    // the readable text, then the check that it holds no password, as get_page_content
+    assert_eq!(scripts[3], browser_mcp::readable_script(0, browser_mcp::READABLE_CHARS));
+    assert!(scripts[4].starts_with("/* bipagents guard: shown */"));
+    assert_eq!(scripts.len(), 6);
     // then one look at the loaded page for a bot check that still blocks (antibot-guard): none here
     assert!(seen.last().unwrap()["arguments"]["script"].as_str().unwrap().contains("bipagents-bot-check"));
     // a click too; a call without an instance waits for nothing
@@ -757,6 +769,35 @@ characters of this page. To read on, run execute_script with: "
     proxy.handle(tool(9, "take_screenshot", json!({"instance_id": "319ceedb", "full_page": true}))).await;
     let answer = out.messages().last().unwrap().clone();
     assert!(answer["result"]["content"][0]["text"].as_str().unwrap().contains("too large"));
+    proxy.stop_child().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn navigate_without_an_instance_opens_the_browser_first() {
+    // nav-speed (2/12): one model call less per task, the agent's first call can be navigate
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let mut config = config(tmp);
+    std::fs::write(tmp.join("server.py"), SPEED_SERVER).unwrap();
+    config.shift_remove("cdp_port");
+    let out = Out::default();
+    let proxy = Proxy::new(config, Box::new(out.clone()));
+    proxy.handle(init()).await;
+    proxy.handle(tool(1, "navigate", json!({"url": "https://mail.example.test/"}))).await;
+    let answer = out.messages().last().unwrap().clone();
+    let content = answer["result"]["content"].as_array().unwrap();
+    assert_eq!(content[0]["text"], format!("{}319ceedb", browser_mcp::OPENED_FOR_NAVIGATE));
+    assert_eq!(content[1]["text"], "did navigate");
+    assert!(content[2]["text"].as_str().unwrap().starts_with(browser_mcp::PAGE_TEXT_HEAD));
+    let seen = calls(tmp);
+    assert_eq!(seen[0], json!({"name": "spawn_browser", "arguments": {}}));
+    assert_eq!(seen[1]["name"], "navigate");
+    assert_eq!(seen[1]["arguments"]["instance_id"], "319ceedb");
+    // given an id: as before, no spawn
+    std::fs::remove_file(tmp.join("calls.jsonl")).unwrap();
+    proxy.handle(tool(2, "navigate", json!({"instance_id": "319ceedb", "url": "https://mail.example.test/"}))).await;
+    assert_eq!(calls(tmp)[0]["name"], "navigate");
+    assert_eq!(out.messages().last().unwrap()["result"]["content"][0]["text"], "did navigate");
     proxy.stop_child().await;
 }
 
@@ -1679,7 +1720,7 @@ async fn the_agents_browser_takes_its_calls_one_at_a_time_the_tasks_browsers_sid
     let sessions = json!({"api_t1": t1.join("mcp.json").to_string_lossy(), "api_t2": t2.join("mcp.json").to_string_lossy()});
     std::fs::write(agent.join(bipbridge::browsers::SESSIONS_FILE), sessions.to_string()).unwrap();
     let call = |id: i64, session: &str| {
-        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "navigate", "arguments": {},
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "list_tabs", "arguments": {},
                "_meta": {bipbridge::agent_tools::CALL_SESSION_META: session}}})
     };
     let lines: String = [init(), call(1, "api_a"), call(2, "api_b"), call(3, "api_c"), call(4, "api_t1"), call(5, "api_t2")]

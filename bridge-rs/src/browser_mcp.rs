@@ -2147,6 +2147,50 @@ pub const READABLE_CHARS: usize = 15_000;
 /// Links and buttons listed after a page's text, at most.
 pub const READABLE_LINKS: usize = 25;
 
+/// Added to `navigate`'s description (nav-speed, 2/12): its answer carries the page's text.
+pub const NAVIGATE_GIVES_TEXT: &str = "Its answer ends with the loaded page's readable text (title, address, main \
+content, then its links and buttons), as get_page_content gives it: read the page there, no get_page_content right \
+after a navigate.";
+/// Added to `get_page_content`'s description (nav-speed, 2/12).
+pub const READ_AFTER_NAVIGATE: &str = "After navigate you already have the page's text in its answer: call this \
+after a click, typed text or a wait, or to read the page again.";
+/// Added to `navigate`'s description, its `instance_id` no longer required (nav-speed, 2/12).
+pub const NAVIGATE_OPENS: &str = "Without instance_id, your one browser is opened first if need be (no spawn_browser \
+needed before it) and its instance_id comes back in the answer: keep it for the next calls.";
+/// Before the id in `navigate`'s answer when it opened the browser itself.
+pub const OPENED_FOR_NAVIGATE: &str = "Your browser was opened for this; its instance_id (keep it for the next calls): ";
+
+/// The `instance_id` in a `spawn_browser` answer (its structured copy, or the JSON of its text).
+pub fn instance_in(response: &Dict) -> Option<String> {
+    let result = response.get("result")?;
+    let found = |v: &Value| -> Option<String> {
+        let v = v.get("result").filter(|r| r.is_object()).unwrap_or(v);
+        v.get("instance_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    if let Some(id) = result.get("structuredContent").and_then(found) {
+        return Some(id);
+    }
+    result.get("content")?.as_array()?.iter().find_map(|c| {
+        let text = c.get("text").and_then(Value::as_str)?;
+        found(&serde_json::from_str::<Value>(text).ok()?)
+    })
+}
+
+/// What comes before the page's text in `navigate`'s answer.
+pub const PAGE_TEXT_HEAD: &str = "The page is loaded. Its readable text:";
+
+/// `navigate`'s answer with the page's readable text after what the real server said (`PAGE_TEXT_HEAD`).
+pub fn with_page_text(response: &mut Dict, text: &str) {
+    let block = json!({"type": "text", "text": format!("{PAGE_TEXT_HEAD}\n{text}")});
+    let Some(result) = response.get_mut("result").and_then(Value::as_object_mut) else { return };
+    match result.get_mut("content") {
+        Some(Value::Array(content)) => content.push(block),
+        _ => {
+            result.insert("content".into(), json!([block]));
+        }
+    }
+}
+
 /// The script that reads a page as text (`get_page_content`, browser-speed 2026-11-09): its main content (`main`,
 /// `[role=main]` or `article` when it holds at least 30 % of the page's text), else the whole body, spaces folded,
 /// from `start` for `limit` characters; on the first slice, the visible links and buttons too. It only reads.
@@ -2379,6 +2423,31 @@ pub fn tame_tool_list(result: &mut Value) {
                 if !text.contains(NOT_WAYS) {
                     text.push_str("\n\n");
                     text.push_str(NOT_WAYS);
+                }
+            }
+            continue;
+        }
+        // navigate answers with the page's text (nav-speed, 2/12): said in both tools, so no read follows a navigate
+        let said = match name.as_str() {
+            "navigate" => Some(NAVIGATE_GIVES_TEXT),
+            "get_page_content" => Some(READ_AFTER_NAVIGATE),
+            _ => None,
+        };
+        if let Some(said) = said {
+            let opens = (name == "navigate").then_some(NAVIGATE_OPENS);
+            if let Some(Value::String(text)) = tool.get_mut("description") {
+                for said in [Some(said), opens].into_iter().flatten() {
+                    if !text.contains(said) {
+                        text.push_str("\n\n");
+                        text.push_str(said);
+                    }
+                }
+            }
+            if opens.is_some() {
+                if let Some(required) =
+                    tool.get_mut("inputSchema").and_then(|s| s.get_mut("required")).and_then(Value::as_array_mut)
+                {
+                    required.retain(|r| r.as_str() != Some("instance_id"));
                 }
             }
             continue;
@@ -3530,7 +3599,32 @@ impl Proxy {
     /// - `navigate` and the other tools of `loads_a_page`: answered once the page is loaded (`settle`), so the agent
     ///   reads it at once instead of pausing; `networkidle` (the real server's blind 2 s) waits for that too;
     ///   `click_element` looks for its element 3 s, not 10, unless the agent gives a time (`CLICK_TIMEOUT_MS`).
+    /// - `navigate` without an `instance_id` (nav-speed, 2/12): the agent's one browser opened first (the real
+    ///   `spawn_browser`, no arguments: the same id every time), its id said after the answer, so a task needs no
+    ///   model call for `spawn_browser` alone.
     async fn call_tool(&self, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
+        let given = params.and_then(|p| p.get("arguments")).and_then(|a| a.get("instance_id")).and_then(Value::as_str);
+        if tool != "navigate" || given.is_some_and(|id| !id.trim().is_empty()) {
+            return self.call_tool_on(tool, params).await;
+        }
+        let spawn = json!({"name": "spawn_browser", "arguments": {}});
+        let Some(id) = self.request("tools/call", Some(&spawn)).await.ok().as_ref().and_then(instance_in) else {
+            return self.call_tool_on(tool, params).await; // the real server's own answer about the missing id
+        };
+        log(&format!("navigate: no instance_id, the browser {id} opened first"));
+        let mut params = params.cloned().unwrap_or_else(|| json!({"name": tool}));
+        if !params.get("arguments").is_some_and(Value::is_object) {
+            params["arguments"] = json!({});
+        }
+        params["arguments"]["instance_id"] = json!(id);
+        let mut response = self.call_tool_on(tool, Some(&params)).await?;
+        if let Some(Value::Array(content)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
+            content.insert(0, json!({"type": "text", "text": format!("{OPENED_FOR_NAVIGATE}{id}")}));
+        }
+        Ok(response)
+    }
+
+    async fn call_tool_on(&self, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
         // never the agent's launch flags, proxy or profile (`tame_call`)
         let mut tamed = params.cloned();
         let gone = tamed.as_mut().map(|p| tame_call(tool, p)).unwrap_or_default();
@@ -3690,6 +3784,7 @@ impl Proxy {
         if tool == "execute_script" {
             self.note_script(before.as_ref(), document.as_deref());
         }
+        let mut loaded = false;
         if loads_a_page(tool) && !instance.is_empty() {
             let failed = response.contains_key("error")
                 || response.get("result").and_then(|r| r.get("isError")).and_then(Value::as_bool) == Some(true);
@@ -3698,11 +3793,23 @@ impl Proxy {
                 // the page loaded, its frames too: their password fields seen (and remembered) while they still are
                 // ones, before the person may type and click an eye (V7)
                 self.conceal_frames(&instance).await;
+                loaded = true;
             }
         }
         if let Some(before) = &before {
             if let Some(text) = self.undone(&instance, before).await {
                 return Ok(refused(text));
+            }
+        }
+        if tool == "navigate" && loaded {
+            // nav-speed (2/12): the page's readable text comes with the answer, as get_page_content gives it, so the
+            // agent reads it without one more model call; checked for a password shown like any page read
+            if let Some(answer) = self.script(&instance, &readable_script(0, READABLE_CHARS)).await {
+                if let Some(text) = readable_text(&answer, 0, READABLE_CHARS) {
+                    let mut response = response;
+                    with_page_text(&mut response, &text);
+                    return Ok(self.unless_shown(&instance, response).await);
+                }
             }
         }
         if tool == "execute_script" && !instance.is_empty() && script_result(&response).is_some() {
@@ -5426,7 +5533,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
     #[test]
     fn typing_tools_say_they_never_take_a_password() {
         let mut list = json!({"tools": [{"name": "type_text", "description": "Type text into an input field."},
-                                        {"name": "paste_text"}, {"name": "navigate", "description": "Go."}]});
+                                        {"name": "paste_text"}, {"name": "go_back", "description": "Go."}]});
         tame_tool_list(&mut list);
         let first = list["tools"][0]["description"].as_str().unwrap().to_string();
         assert!(first.contains(NOT_PASSWORDS) && first.starts_with("Type text into an input field."));
@@ -5442,6 +5549,33 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         tame_tool_list(&mut script);
         tame_tool_list(&mut script);
         assert_eq!(script["tools"][0]["description"], format!("Execute JavaScript.\n\n{NOT_WAYS}"));
+    }
+
+    #[test]
+    fn navigate_says_it_gives_the_page_text_once() {
+        // nav-speed (2/12): navigate's answer carries the page's text, so get_page_content is for later reads
+        let mut list = json!({"tools": [{"name": "navigate", "description": "Go.",
+                                         "inputSchema": {"type": "object", "required": ["instance_id", "url"]}},
+                                        {"name": "get_page_content", "description": "Read."}]});
+        tame_tool_list(&mut list);
+        tame_tool_list(&mut list);
+        assert_eq!(list["tools"][0]["description"], format!("Go.\n\n{NAVIGATE_GIVES_TEXT}\n\n{NAVIGATE_OPENS}"));
+        assert_eq!(list["tools"][0]["inputSchema"]["required"], json!(["url"]), "the browser opened when it is missing");
+        // a spawn_browser answer's id, structured or as text
+        let spawned = json!({"result": {"structuredContent": {"instance_id": "319ceedb", "state": "ready"}}});
+        assert_eq!(instance_in(spawned.as_object().unwrap()).as_deref(), Some("319ceedb"));
+        let as_text = json!({"result": {"content": [{"type": "text", "text": "{\"instance_id\": \"ab12\"}"}]}});
+        assert_eq!(instance_in(as_text.as_object().unwrap()).as_deref(), Some("ab12"));
+        assert_eq!(instance_in(json!({"result": {"content": [{"type": "text", "text": "did spawn_browser"}]}})
+                       .as_object().unwrap()), None);
+        assert_eq!(list["tools"][1]["description"], format!("Read.\n\n{READ_AFTER_NAVIGATE}"));
+        let mut answer = json!({"result": {"content": [{"type": "text", "text": "ok"}]}}).as_object().unwrap().clone();
+        with_page_text(&mut answer, "Titre\nhttps://a.test/\n\nTexte");
+        assert_eq!(answer["result"]["content"][0]["text"], "ok");
+        assert_eq!(answer["result"]["content"][1]["text"], format!("{PAGE_TEXT_HEAD}\nTitre\nhttps://a.test/\n\nTexte"));
+        let mut bare = json!({"result": {}}).as_object().unwrap().clone();
+        with_page_text(&mut bare, "T");
+        assert_eq!(bare["result"]["content"][0]["text"], format!("{PAGE_TEXT_HEAD}\nT"));
     }
 
     #[test]
