@@ -1,7 +1,7 @@
 ---
 name: visible-browser
-description: "Browse the web with your own visible browser: a real Chrome on your desktop, which the person can watch and take over from the BipAgents app. Use its `stealth` tools for every website, including sites that block automated browsers."
-version: 1.15.0
+description: "Your visible browser's rules (its `stealth` tools, for every website): logins with the vault, sign-ups, payments, downloads, captchas, sites that refuse you. Just to open, read or capture pages you need not load it: `navigate` opens your browser and answers with the page's text, `take_screenshot` shows it."
+version: 1.16.0
 author: BipAgents
 license: MIT
 metadata:
@@ -17,7 +17,8 @@ take_screenshot, list_tabs, execute_script, close_instance…). The person can w
 over the mouse and keyboard.
 
 ## 1. One browser, always the same
-Call `spawn_browser` with no arguments, never `headless`: the profile (cookies and logins kept between tasks), the
+Your first call can simply be `navigate` with the address and no `instance_id`: it opens your browser (or finds it
+open) and its answer gives the `instance_id`. Or call `spawn_browser` with no arguments, never `headless`: the profile (cookies and logins kept between tasks), the
 window, the language and the time zone are already set, and the browser always shows on your desktop. It returns the
 `instance_id` of your one browser: the same id every time, the browser already open if it is (on the page you left).
 Keep that id and use it for every later call, in this task and the next ones; you never need a second browser.
@@ -31,7 +32,8 @@ only comes back when the person writes again, so for them the work just stops. W
 many pages), start a background task (`start_task`) that browses instead, and tell the person in one sentence.
 
 ## 2. Browse
-- `navigate` and `click_element` answer once the page has loaded: read it right away, without a pause of your own.
+- `navigate` answers once the page has loaded, with the page's readable text: read it there, without a pause of your
+  own and without `get_page_content`. `click_element` answers once loaded too: then read with `get_page_content`.
   Only on a site that checks for robots, wait 5 to 10 seconds before reading it. To follow a link whose address the
   page's text gives you, `navigate` to that address: it is surer than a click.
 - Read pages as text (`get_page_content`) rather than with screenshots when you can. It gives the page's readable

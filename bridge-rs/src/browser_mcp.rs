@@ -2353,6 +2353,10 @@ pub fn script_result(response: &Dict) -> Option<Value> {
     (answer.get("success").and_then(Value::as_bool) == Some(true)).then(|| answer.get("result").cloned()).flatten()
 }
 
+/// The real server's tools that never change its active tab: its id asked for a call stays known after them
+/// (`tab_seen`).
+pub const TAB_KEEPING: [&str; 2] = ["execute_script", "get_active_tab"];
+
 /// Tools after which the page may be loading: the proxy waits for it before answering (`settle`).
 pub fn loads_a_page(tool: &str) -> bool {
     matches!(tool, "navigate" | "click_element" | "go_back" | "go_forward" | "reload_page")
@@ -2778,6 +2782,11 @@ pub struct Proxy {
     /// call's page), and Hermes patch 0029 sends several sessions' calls side by side. Each task's own browser has its
     /// own proxy, so the tasks still browse side by side.
     one_call: tokio::sync::Mutex<()>,
+    /// The real server's active tab, asked once per call of the agent (nav-speed, 2/12: each guard look asked
+    /// `get_active_tab`, whose `update_targets` takes the real server ~0.5 s, up to 4 times per call). Forgotten when a
+    /// call starts and whenever the real server is sent a tool other than a script or that question (`request`), so a
+    /// look never goes to a tab a navigate, a click or a new tab may have changed.
+    tab_seen: Mutex<Option<(String, String)>>,
     /// Calls Hermes cancelled (`notifications/cancelled`: the person sent a new message, its tool timeout) while they
     /// waited their turn here: never started (Hermes' JSON-RPC id, as text). Only ids of `waiting`, each removed when
     /// its call takes its turn.
@@ -2857,6 +2866,7 @@ impl Proxy {
             send_sites_path,
             sent_once: Mutex::new(std::collections::HashSet::new()),
             one_call: tokio::sync::Mutex::new(()),
+            tab_seen: Mutex::new(None),
             cancelled: Mutex::new(Default::default()),
             waiting: Mutex::new(Default::default()),
             in_flight: Mutex::new(None),
@@ -3029,6 +3039,10 @@ impl Proxy {
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(number, tx);
         if method == "tools/call" {
+            let tool = params.and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("");
+            if !TAB_KEEPING.contains(&tool) {
+                *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             // the call in flight's own requests (`in_flight`): what a cancellation of it reaches; cancelled, none goes
             let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(current) = flight.as_mut() {
@@ -3267,6 +3281,7 @@ impl Proxy {
         if calling {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.touch();
+            *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None; // asked afresh for each call
         }
         if calling && matches!(tool.as_str(), "click_element" | "press_key") {
             // a form whose captcha is not answered: never sent by the agent, the person asked (review 1 B1)
@@ -4047,6 +4062,16 @@ impl Proxy {
 
     /// The target id of the tab the real server drives for `instance` (its `get_active_tab`), None when it can't say.
     async fn active_tab(&self, instance: &str) -> Option<String> {
+        let seen = self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((_, tab)) = seen.filter(|(of, _)| of == instance) {
+            return Some(tab);
+        }
+        let tab = self.ask_active_tab(instance).await?;
+        *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((instance.to_string(), tab.clone()));
+        Some(tab)
+    }
+
+    async fn ask_active_tab(&self, instance: &str) -> Option<String> {
         let params = json!({"name": "get_active_tab", "arguments": {"instance_id": instance}});
         let response = self.request("tools/call", Some(&params)).await.ok()?;
         let result = response.get("result")?;
@@ -5266,7 +5291,7 @@ out of your reach";
     fn the_skill_gives_the_same_script() {
         let skill = crate::browsers::skill();
         assert!(skill.contains(&format!("`{AROUND_A_WORD}`")), "visible-browser/SKILL.md § 2 and AROUND_A_WORD");
-        assert!(skill.contains("version: 1.15.0"));
+        assert!(skill.contains("version: 1.16.0"));
         // le coffre rassure (17/11): asked from the login page itself, where the person may sign in themselves
         assert!(skill.contains("from the site's login page itself") && skill.contains("sign in themselves"));
         // R1 (Alex, 16/11): another host of the site, nothing typed; the person saves the page or logs in
@@ -5549,6 +5574,18 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         tame_tool_list(&mut script);
         tame_tool_list(&mut script);
         assert_eq!(script["tools"][0]["description"], format!("Execute JavaScript.\n\n{NOT_WAYS}"));
+    }
+
+    #[test]
+    fn only_scripts_and_the_tab_question_keep_the_active_tab_known() {
+        // nav-speed (2/12): a guard look reuses the tab asked in the same call, unless the real server did anything
+        // that may change it in between
+        for tool in ["execute_script", "get_active_tab"] {
+            assert!(TAB_KEEPING.contains(&tool));
+        }
+        for tool in ["navigate", "click_element", "new_tab", "switch_tab", "close_tab", "spawn_browser", "go_back"] {
+            assert!(!TAB_KEEPING.contains(&tool), "{tool}");
+        }
     }
 
     #[test]
