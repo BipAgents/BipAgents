@@ -397,6 +397,9 @@ pub fn refill_soon(shared: &SharedConfig, http: &reqwest::Client, run: &Run) {
         REFILLING.store(false, Ordering::SeqCst);
         if !made.is_empty() {
             tracing::info!(spares = %made.join(","), "spare agents ready");
+            // spares taken while it ran found it running (2/12 lab: three creations in 25 s, one spare left): the
+            // next batch now, when some are still missing (none when this one made nothing: no loop on a failure)
+            refill_soon(&shared, &http, &run);
         }
     });
 }
