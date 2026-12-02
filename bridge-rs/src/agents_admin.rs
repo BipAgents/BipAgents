@@ -787,7 +787,8 @@ pub async fn create_agent(
         None if crate::agent_pool::wanted(&config) > 0 => reserve_now(shared, &planned, http, run),
         None => make_now(shared, &planned, http, run).await,
     };
-    if took {
+    if took || crate::agent_pool::wanted(&config) > 0 {
+        // a spare taken, or none left to take (2/12 lab: a pool emptied otherwise stayed empty)
         crate::agent_pool::refill_soon(shared, http, run);
     }
     let agent = match made {
@@ -929,7 +930,7 @@ pub async fn create_agents(
             results.push((i, planned, roleless, made));
         }
     }
-    if took {
+    if took || crate::agent_pool::wanted(&shared.get()) > 0 {
         crate::agent_pool::refill_soon(shared, http, run);
     }
     for (i, planned, roleless, result) in results {
