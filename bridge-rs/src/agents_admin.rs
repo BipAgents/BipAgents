@@ -1087,7 +1087,9 @@ pub async fn from_spare(
     crate::agent_prepare::hold(&config, &entry);
     reserve_agent(shared, &agent)?;
     let listed = started.elapsed();
-    crate::guide::refresh(&shared.get()); // its blocks, and the guide's list of agents
+    // its own blocks now (its first turn reads them); the others' list of agents right after (guide.rs `refresh_soon`)
+    crate::guide::sync_soul(&shared.get(), &agent);
+    crate::guide::refresh_soon(shared);
     let refreshed = started.elapsed();
     crate::agent_prepare::queue(shared, http, run, entry);
     tracing::info!(target: "bipbridge::agents", agent = %agent.name, ms = started.elapsed().as_millis() as u64,
