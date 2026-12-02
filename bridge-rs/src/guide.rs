@@ -597,6 +597,44 @@ pub fn refresh(config: &Config) {
     }
 }
 
+/// [`refresh`] in the background, a moment later: every agent's blocks follow the new list of agents soon after a card
+/// is answered or a spare taken, never in its answer. Hermes reads a SOUL.md at the agent's next turn anyway
+/// (agents_admin.rs `refresh_prompts`), so nothing waited for it. Calls meanwhile make one pass, with the configuration
+/// as it is when it runs (2/12 lab: two whole passes in each card a spare took, ~15 ms per agent each: 1.2 s of the
+/// card's 3.5 s with 40 agents).
+pub fn refresh_soon(shared: &SharedConfig) {
+    let key = shared.key();
+    {
+        let mut soon = SOON.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(again) = soon.get_mut(&key) {
+            *again = true; // the pass to come, or the one running then another
+            return;
+        }
+        soon.insert(key, false);
+    }
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(REFRESH_SOON).await;
+            if let Some(again) = SOON.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+                *again = false;
+            }
+            let config = shared.get();
+            let _ = tokio::task::spawn_blocking(move || refresh(&config)).await;
+            let mut soon = SOON.lock().unwrap_or_else(|e| e.into_inner());
+            if soon.get(&key) != Some(&true) {
+                soon.remove(&key);
+                return;
+            }
+        }
+    });
+}
+
+/// [`refresh_soon`]'s passes to come, by place: whether another call came since the pass began.
+static SOON: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, bool>>> =
+    std::sync::LazyLock::new(Default::default);
+const REFRESH_SOON: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// The state changed for `agent`: its personality and its tools' entry follow (a changed list makes Hermes fetch it).
 pub async fn apply(config: &Config, agent: &AgentConfig) {
     refresh(config);
@@ -1615,7 +1653,7 @@ async fn agent_card(
     let answer = json!({"type": "agent", "kind": kind, "agent": created_json(&config, &agent), "family": false,
                         "suggested": suggested, "launched": launched});
     keep_answer(&config, id, &answer)?;
-    refresh(&config);
+    refresh_soon(&state.config); // the guide's list of agents, after the answer
     let ms = |d: std::time::Duration| d.as_millis() as u64;
     tracing::info!(target: "bipbridge::guide", agent = %agent.name, ms = ms(started.elapsed()), lock_ms = ms(locked),
                    create_ms = ms(created - locked), card_ms = ms(hooked - created), launch_ms = ms(launching - hooked),
@@ -1628,6 +1666,7 @@ async fn accept(
     UrlPath(id): UrlPath<String>,
     OptionalJson(body): OptionalJson<Accept>,
 ) -> ApiResult<Response> {
+    let asked = std::time::Instant::now();
     let body = body.unwrap_or_default();
     let config = state.config();
     if let Some(answer) = load(&config).team_answers.get(&id) {
@@ -1668,6 +1707,7 @@ async fn accept(
                 async move { agent_card(&state, &card, &proposal, &body, &from, &lang).await }
             })
             .await;
+            tracing::info!(target: "bipbridge::guide", card = %id, ms = asked.elapsed().as_millis() as u64, "card answered");
             match made {
                 Some(Ok((status, answer))) => Ok(web::json_response(status, &answer)),
                 Some(Err(err)) => Err(err),
