@@ -409,6 +409,10 @@ def test_a_message_to_an_agent_still_made_is_answered_at_once_and_sent_once(brid
     took = time.monotonic() - t0
     assert sent.status_code == 200, sent.text
     assert sent.json()["state"] == "queued" and sent.json()["preparing"] is True and took < 5, (took, sent.json())
+    # in the agent's queue, where the apps look after `queued` (« En attente »), under the session they take as its
+    # conversation's (`tip`): review of creation-n4-n5 B1
+    items = bridge.get(f"/v1/agents/{agent}/queue", headers=AUTH).json()["items"]
+    assert [(i["client_id"], i["session_id"]) for i in items] == [(client_id, sent.json()["tip"])], items
     again = httpx.post(f"{bridge.url}/v1/threads/main/messages", headers=AUTH, timeout=10, json=body)
     assert again.status_code == 200 and again.json()["state"] == "known", again.text
     assert not runs_of(fakes, agent, "Message pendant la fabrication")

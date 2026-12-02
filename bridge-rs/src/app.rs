@@ -414,6 +414,8 @@ impl AppState {
             // what their creator left to do once made (a card's look and handover, a team's missions, launches)
             crate::agent_prepare::resume_afters(self);
             crate::agent_prepare::resume(&self.config, &self.http, &agents_admin::default_run());
+            // messages that waited for an agent made before a stop, their conversation not reached then
+            crate::threads::send::start_made_left(self);
             // an agent's thread that an unpatched Hermes v0.22.5 moved aside, put back (welcome.rs)
             self.spawn(crate::welcome::restore_moved_aside_all(self.clone()));
             let shared = self.config.clone();

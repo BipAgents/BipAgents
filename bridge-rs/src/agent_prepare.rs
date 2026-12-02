@@ -61,6 +61,8 @@ pub enum After {
     Launch { from: String, brief: crate::launch::Brief, lang: String },
     /// Settings an app changed while it was made (its recommended tools: agents_admin.rs `patch_settings`, review n4).
     Settings { settings: crate::agents_admin::AgentSettings },
+    /// Messages sent while it was made, waiting in its queue (threads/send.rs `queue_while_made`, review n5).
+    Queued,
 }
 
 /// What `after` does, for the agent `id` (a task that reads the configuration when it runs).
@@ -84,12 +86,22 @@ fn run_after(state: crate::app::AppState, id: String, after: After) -> Hook {
                 Some(from) => crate::launch::spawn(&state, &from, vec![(agent, brief)], &lang),
                 None => tracing::info!(target: "bipbridge::guide", agent = %id, "launch skipped: its creator is gone"),
             },
+            // in a task of its own: its conversation is asked of Hermes, which answers once the agent is released,
+            // after these hooks
+            After::Queued => {
+                tokio::spawn(async move { crate::threads::send::start_made(&state, &agent).await });
+            }
+            // under the settings' lock as any change (review g2), in a task of its own: a caller holding that lock
+            // while it waits for this agent never holds its release back
             After::Settings { settings } => {
-                let run = crate::agents_admin::default_run();
-                match crate::agents_admin::write_settings(&state.config, &agent, &settings, &run).await {
-                    Ok(()) => tracing::info!(target: "bipbridge::agents", agent = %id, "settings asked while it was made: set"),
-                    Err(exc) => tracing::warn!(target: "bipbridge::agents", agent = %id, error = %crate::agents_admin::tail(&format!("{exc:#}"), 200), "settings asked while it was made: not set"),
-                }
+                tokio::spawn(async move {
+                    let _guard = crate::agents_admin::LOCK.lock().await;
+                    let run = crate::agents_admin::default_run();
+                    match crate::agents_admin::write_settings(&state.config, &agent, &settings, &run).await {
+                        Ok(()) => tracing::info!(target: "bipbridge::agents", agent = %id, "settings asked while it was made: set"),
+                        Err(exc) => tracing::warn!(target: "bipbridge::agents", agent = %id, error = %crate::agents_admin::tail(&format!("{exc:#}"), 200), "settings asked while it was made: not set"),
+                    }
+                });
             }
         }
     })

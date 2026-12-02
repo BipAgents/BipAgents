@@ -1999,13 +1999,8 @@ async fn send_route(
         return relayed;
     }
     let agent = crate::app::agent_or_404(&state.config(), body.agent.as_deref())?;
-    // an agent still being made: answered at once, sent once it is ready (review n5)
-    if let Some((answer, kept)) = send::deferred(&agent, &id, &body.client_id) {
-        if kept {
-            tokio::spawn(send::send_later(state.clone(), agent.clone(), body, move |state, agent| async move {
-                send_thread(&state, &agent, &id).await
-            }));
-        }
+    // an agent still being made: into its queue, answered at once, started once it is made (review n5)
+    if let Some(answer) = send::queue_while_made(&state, &agent, &id, &body).await? {
         return Ok(web::ok(answer));
     }
     let thread = send_thread(&state, &agent, &id).await?;

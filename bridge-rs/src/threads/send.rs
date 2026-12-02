@@ -38,61 +38,107 @@ use crate::msg_queue::{queues_of, Sent};
 use crate::store::{iso, utcnow};
 use crate::web::{check_max_len, ApiResult, FieldError, HttpError, Validate};
 
-/// Messages sent to an agent still being made (agent_prepare.rs), by agent and `client_id`, until they are sent
-/// (`deferred`).
-static DEFERRED: LazyLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> = LazyLock::new(Default::default);
+/// The session the first messages to an agent still being made wait under in its queue (« En attente ») until its main
+/// conversation exists (review of creation-n4-n5, B1 B2): the apps take it as the conversation's session (the answer's
+/// `tip`) and show what waits under it; agent_prepare.rs `After::Queued` puts the real one in its place once the agent
+/// is made (`start_made`), and the queue goes on.
+pub const MADE_SESSION: &str = "made-main";
 
-/// A message to an agent still being made (agent_prepare.rs `hold`): answered `queued` at once (the app shows it waiting,
-/// « En attente »), sent as usual once the agent is ready (`send_later`: one turn). The same `client_id` meanwhile:
-/// `known`. Review n5: the send waited up to 240 s for the profile, the app gives up at 60 s and showed an error, though
-/// the message went later. None: the agent is ready, the message goes as usual.
-pub fn deferred(agent: &AgentConfig, thread: &str, client_id: &str) -> Option<(Value, bool)> {
-    let key = (agent.name.clone(), client_id.to_string());
-    let answer = |state: &str| {
-        json!({"client_id": client_id, "thread": thread, "state": state, "run_id": null, "queued": true, "preparing": true})
+/// A message to an agent still being made (agent_prepare.rs `hold`): into its queue under [`MADE_SESSION`] (on disk,
+/// shown waiting by the apps, which take `queued` as « in the queue »), answered at once, started once the agent is
+/// made, one turn. The same `client_id` again: `known`. Words to its main conversation only: a message with files or
+/// instructions, to another conversation, or to the family's agent waits for the agent in the request as before.
+/// Review n5: the send waited up to 240 s for the profile, past the app's 60 s, and the app showed an error. None:
+/// sent as usual.
+pub async fn queue_while_made(state: &AppState, agent: &AgentConfig, thread: &str, body: &NewMessage) -> ApiResult<Option<Value>> {
+    let queues = queues_of(state);
+    let answer = |s: &str| {
+        json!({"client_id": body.client_id, "thread": thread, "state": s, "run_id": null, "tip": MADE_SESSION,
+               "queued": true, "preparing": true})
     };
-    let mut deferred = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
-    if deferred.contains(&key) {
-        return Some((answer("known"), false));
+    let waiting = queues
+        .get(&agent.name)
+        .items
+        .iter()
+        .any(|i| i.session_id == MADE_SESSION && i.client_id.as_deref() == Some(body.client_id.as_str()));
+    if waiting {
+        return Ok(Some(answer("known")));
     }
-    if !crate::mcp_sessions::SESSIONS.preparing(&agent.name) {
-        return None;
+    let words = body.text.trim().to_string();
+    let plain = thread == "main"
+        && body.attachments.is_empty()
+        && body.instructions.as_deref().is_none_or(|i| i.trim().is_empty())
+        && !words.is_empty()
+        && words.chars().count() <= crate::msg_queue::TEXT_MAX;
+    if !plain
+        || !crate::mcp_sessions::SESSIONS.preparing(&agent.name)
+        || crate::family_thread::is_common(&state.config(), &agent.name)
+    {
+        return Ok(None);
     }
-    deferred.insert(key);
-    Some((answer("queued"), true))
+    let sent = Sent {
+        client_id: Some(body.client_id.clone()),
+        input: Some(input_of(body.notes.as_deref(), &words, &[])),
+        attachments: Vec::new(),
+        voice: body.kinds.iter().any(|k| k == "voice"),
+        phone: body.phone.as_deref().and_then(crate::reminders::phone_named).map(str::to_string),
+        thinking: body.thinking,
+        by: None,
+    };
+    queues
+        .add(agent, MADE_SESSION, &words, None, false, sent)
+        .map_err(|_| HttpError::new(409, "too many messages waiting"))?;
+    // once made (a bridge stopped meanwhile does it at its next start: kept with its entry)
+    crate::agent_prepare::then_kept(state, &agent.name, crate::agent_prepare::After::Queued).await;
+    tracing::info!(agent = %agent.name, "a message to an agent still being made: waits in its queue");
+    Ok(Some(answer("queued")))
 }
 
-/// The message `deferred` kept, sent once its agent is ready (`send`, given its conversation by `resolve`); a profile
-/// that could not be made: logged, the app's bubble stays unsent (its « Réessayer »).
-pub async fn send_later<F, Fut>(state: AppState, agent: AgentConfig, body: NewMessage, resolve: F)
-where
-    F: FnOnce(AppState, AgentConfig) -> Fut,
-    Fut: std::future::Future<Output = ApiResult<Option<Thread>>>,
-{
-    let key = (agent.name.clone(), body.client_id.clone());
-    let mut made = Ok(());
-    // a burst's profiles can take longer than one wait (`PREPARE_WAIT`)
-    for _ in 0..4 {
-        made = crate::agent_prepare::ready(&agent.name).await;
-        if made.is_err() || !crate::mcp_sessions::SESSIONS.preparing(&agent.name) {
-            break;
+/// At start: an agent made already whose queue still holds messages under [`MADE_SESSION`] (a stop between its
+/// release and `start_made`): they go to its conversation now. One still being made has its hook (`After::Queued`).
+pub fn start_made_left(state: &AppState) {
+    let queues = queues_of(state);
+    for agent in state.config().agents.values() {
+        if crate::mcp_sessions::SESSIONS.preparing(&agent.name)
+            || !queues.get(&agent.name).items.iter().any(|i| i.session_id == MADE_SESSION)
+        {
+            continue;
         }
+        let (state, agent) = (state.clone(), agent.clone());
+        tokio::spawn(async move { start_made(&state, &agent).await });
     }
-    let sent = match made {
-        Ok(()) => {
-            let agent = state.config().agent(Some(&agent.name)).cloned().unwrap_or_else(|| agent.clone());
-            match resolve(state.clone(), agent.clone()).await {
-                Ok(thread) => send(&state, &agent, thread, body).await.map(|_| ()).map_err(|e| format!("{e:?}")),
-                Err(e) => Err(format!("{e:?}")),
+}
+
+/// Once `agent` is made: what waited for it under [`MADE_SESSION`] goes to its main conversation (its session made if
+/// need be, each message kept for its timeline as a send is), and its queue goes on.
+pub async fn start_made(state: &AppState, agent: &AgentConfig) {
+    let queues = queues_of(state);
+    let waiting: Vec<crate::msg_queue::Item> =
+        queues.get(&agent.name).items.into_iter().filter(|i| i.session_id == MADE_SESSION).collect();
+    let Some(first) = waiting.first() else { return };
+    let threads = threads_of(state);
+    let tip = match threads.main(agent).await.map_err(|e| format!("{e:#}")) {
+        Ok(thread) => match tip_of(state, &threads, agent, &thread, &first.text).await {
+            Ok(tip) => {
+                for item in &waiting {
+                    if let Some(client_id) = item.client_id.as_deref() {
+                        let _ = keep(&threads, &agent.name, &thread.id, client_id, &item.text, &[]).await;
+                    }
+                }
+                Ok(tip)
             }
-        }
-        Err(exc) => Err(format!("{exc:#}")),
+            Err(e) => Err(format!("{e:?}")),
+        },
+        Err(e) => Err(e),
     };
-    match sent {
-        Ok(()) => tracing::info!(agent = %agent.name, "a message kept while its agent was made: sent"),
-        Err(why) => tracing::warn!(agent = %agent.name, error = %crate::agents_admin::tail(&why, 200), "a message kept while its agent was made: not sent"),
+    match tip {
+        Ok(tip) => {
+            queues.move_session(&agent.name, MADE_SESSION, &tip);
+            tracing::info!(agent = %agent.name, messages = waiting.len(), "what waited while it was made: to its conversation");
+        }
+        Err(why) => tracing::warn!(agent = %agent.name, error = %crate::agents_admin::tail(&why, 200),
+            "what waited while it was made: its conversation not reached (tried again at the next start)"),
     }
-    DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
 }
 
 /// An app's id for a message (a UUID).
@@ -131,7 +177,7 @@ pub struct Attachment {
     pub text: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Deserialize)]
 pub struct NewMessage {
     #[serde(default)]
     pub agent: Option<String>,
