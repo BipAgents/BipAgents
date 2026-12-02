@@ -201,12 +201,10 @@ pub fn tool() -> Value {
 or « Attention required » page, DataDome, « Access denied », a 403 page for bots), ask your person whether you may \
 open THAT site through their own phone's internet connection: they get a card. Never solve a CAPTCHA or a challenge \
 yourself, never retry in a loop. Give the site (its name or URL) and in a few plain words why. Then tell your person \
-in one sentence and wait for their answer. When you are done with the site, call it again with `done: true`. If the \
-browser says « Phone exit: … », follow what it says.",
+in one sentence and wait for their answer. If the browser says « Phone exit: … », follow what it says.",
         "inputSchema": {"type": "object", "properties": {
             "site": {"type": "string", "description": "the site's name or the page's URL, e.g. ameli.fr"},
-            "reason": {"type": "string", "description": "why, in a few plain words in your person's language"},
-            "done": {"type": "boolean", "description": "true: you no longer need their phone for this site"}},
+            "reason": {"type": "string", "description": "why, in a few plain words in your person's language"}},
             "required": ["site"]},
         "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
     })
@@ -235,14 +233,15 @@ pub fn call(config: &Config, agent: &AgentConfig, arguments: &Dict) -> (String, 
     if site.is_empty() {
         return ("Give the site, e.g. ameli.fr.".into(), true, None);
     }
+    // `done` (a tool list taken before 02/12): never the end of a session the person accepted. Alex's iPhone, 02/12:
+    // GLM-5.3 Flash said it right after the first page of the resumed turn, the session ended « task_done », the relay
+    // screen showed « Bip a fini » and the next page failed. It ends on its limits (idle, time), « Arrêter » or a refusal
     if arguments.get("done").is_some_and(py::truthy) {
         let Ok(site) = super::checks::site_of(&site) else { return (why_text("bad").to_string(), true, None) };
-        let ended = super::end_sessions_of(config, &agent.name, &site, "task_done");
-        let text = if ended > 0 {
-            format!("Done: {site} no longer goes through your person's phone (unless they set it to « Toujours »).")
-        } else {
-            format!("No session through your person's phone was open for {site}.")
-        };
+        let text = format!(
+            "Noted. {site} goes on through your person's phone while you need it: it stops by itself after a while \
+             without use, or when they stop it. Nothing else to do."
+        );
         return (text, false, None);
     }
     match ask(config, &agent.name, &site, &text("reason")) {

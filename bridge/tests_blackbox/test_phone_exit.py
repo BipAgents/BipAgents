@@ -176,10 +176,13 @@ def test_the_card_flow(bridges):
     # « Jamais »: no card, the agent told to hand over
     bridge.put("/v1/exit/sites/never.example", headers=AUTH, json={"mode": "never"})
     assert "never to use their phone" in text_of(call(bridge, "ask_phone_exit", {"site": "never.example"}))
-    # done with a site: its session ends
-    assert "no longer goes through" in text_of(call(bridge, "ask_phone_exit", {"site": SITE, "done": True}))
+    # « done » from the agent (an older tool list) never ends it (02/12: GLM said so after the first page, the iPhone
+    # showed « Bip a fini » and the next page failed); « Arrêter » does
+    assert "stops by itself" in text_of(call(bridge, "ask_phone_exit", {"site": SITE, "done": True}))
+    assert session["id"] in [s["id"] for s in bridge.get("/v1/exit", headers=AUTH).json()["sessions"]]
+    assert bridge.delete(f"/v1/exit/sessions/{session['id']}", headers=AUTH).json() == {"stopped": True}
     journal = bridge.get("/v1/exit/journal", headers=AUTH).json()["sessions"]
-    assert journal[0]["id"] == session["id"] and journal[0]["ended"] == "task_done"
+    assert journal[0]["id"] == session["id"] and journal[0]["ended"] == "user_stop"
     assert journal[0]["used_bytes"] >= 400_000 and journal[0]["hosts"][HOST] >= 400_000
     # never an address or a local name
     assert "not a site name" in text_of(call(bridge, "ask_phone_exit", {"site": "192.168.1.1"}))
@@ -918,3 +921,27 @@ def test_yes_while_the_ban_turn_browses_elsewhere_still_resumes_once(bridges, fa
     second.set()
     told = once(fakes, "api_else")
     assert "ALLOWED" in told and f"open {SITE} again now" in told, told
+
+
+
+def test_the_session_a_yes_made_lives_on_whatever_the_agent_says(bridges):
+    """02/12 (Alex, iPhone, Vinted): the ban's card (no wait), « Oui »; in the resumed turn the agent opened the first
+    page and said `done: true` at once (GLM-5.3 Flash does), the session ended « task_done », the iPhone showed « Bip a
+    fini » on its relay screen and the next page failed (ERR_TUNNEL_CONNECTION_FAILED). An accepted session ends only on
+    its limits (idle, time), « Arrêter » or a refusal: the phone still carries the site after the agent's « done »."""
+    bridge = exit_bridge(bridges)
+    assert asyncio.run(hub_line(sock(bridge), f"ASK wellness www.{SITE} Cloudflare challenge")) == "CARD"
+    [card] = cards(bridge)
+    yes = bridge.post("/v1/approve", headers=AUTH, json={"agent": "wellness", "run_id": card["run_id"],
+                                                          "request_id": card["request_id"], "choice": "once"})
+    assert yes.status_code == 200, yes.text
+    session = yes.json()["exit"]["session"]
+    said = text_of(call(bridge, "ask_phone_exit", {"site": SITE, "done": True}))
+    assert "stops by itself" in said, said
+
+    async def steps(phone, got):
+        return await carry(bridge, 2000), await carry(bridge, 2000)
+
+    assert asyncio.run(with_phone(bridge, steps, [session["id"]])) == (True, True)
+    live = [s for s in bridge.get("/v1/exit", headers=AUTH).json()["sessions"] if s["id"] == session["id"]]
+    assert live and live[0]["state"] in ("active", "paused", "accepted"), live

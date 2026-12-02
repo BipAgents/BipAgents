@@ -490,11 +490,6 @@ fn end_sessions_where(config: &Config, why: &str, f: impl Fn(&Session) -> bool) 
     ids.iter().filter(|id| end_session(config, id, why).is_some()).count()
 }
 
-/// The agent's sessions for this site ended (`ask_phone_exit` with `done`).
-pub fn end_sessions_of(config: &Config, agent: &str, site: &str, why: &str) -> usize {
-    end_sessions_where(config, why, |s| s.agent == agent && s.sites.iter().any(|x| x == site))
-}
-
 fn refused_line(host: &str, agent: &str, reason: &str) {
     tracing::info!(target: "bipbridge::phone_exit", host = %host, agent = %agent, reason = %reason, "phone exit refused");
 }
