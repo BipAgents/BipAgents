@@ -623,6 +623,9 @@ class FakeModel(Fake):
         # a smart agent's pass of the day (offer_ideas.rs: its instructions start « You look back over »): the candidates
         # it answers, one JSON object a line (none: the most common answer); its usage counts what it was sent
         self.idea_lines: List[Dict[str, Any]] = []
+        #: Words a pass must read for the idea to come (None: any pass): a real model's idea comes from the day's talk,
+        #: never from another journey's (J71 on the apps' journeys bridge, 2/12: a first pass over J01-J66 placed it)
+        self.idea_when: Optional[str] = None
         self.idea_delay = 0.0   # how long a pass's answer takes (review-smart-offers: two looks at once)
 
     def records_answer(self, user: str) -> str:
@@ -682,7 +685,9 @@ class FakeModel(Fake):
             if body["messages"][0]["content"].startswith("You look back over"):
                 if self.idea_delay:
                     await asyncio.sleep(self.idea_delay)
-                content = "\n".join(json.dumps(line, ensure_ascii=False) for line in self.idea_lines)
+                read = json.dumps(body["messages"], ensure_ascii=False)
+                ideas = self.idea_lines if self.idea_when is None or self.idea_when in read else []
+                content = "\n".join(json.dumps(line, ensure_ascii=False) for line in ideas)
                 sent = sum(len(m["content"]) for m in body["messages"])
                 return JSONResponse({"choices": [{"message": {"content": content}}],
                                      "usage": {"prompt_tokens": -(-sent * 2 // 7), "completion_tokens": max(1, -(-len(content) * 2 // 7))}},

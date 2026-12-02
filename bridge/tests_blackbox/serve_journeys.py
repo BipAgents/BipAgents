@@ -30,6 +30,7 @@ def test_serve(bridges, fakes):
                              proactive="passes")
     from bbkit import proactive_journeys
     fakes.model.idea_lines = [proactive_journeys.IDEA]
+    fakes.model.idea_when = proactive_journeys.DAY[0]   # the idea from J71's own day, never the earlier journeys' talk
     pairing = journey.pairing()
     out = {"url": journey.bridge.url, "door": journey.bridge.config["public_url"], "key": BRIDGE_KEY, "agent": AGENT,
            "thread": journey.thread, "pairing": pairing, "log": str(journey.bridge.log_path),
