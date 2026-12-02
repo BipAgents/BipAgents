@@ -961,7 +961,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         }
         return Ok(answer("queued", None));
     }
-    crate::cloud_setup::READINESS.wait(&agent.name, crate::cloud_setup::READY_WAIT).await;
+    crate::cloud_setup::wait_ready(&agent.name).await;
     crate::mcp_sessions::SESSIONS.first_turn(&agent.name, crate::mcp_sessions::FIRST_TURN_WAIT).await;
     let instructions = body.instructions.as_deref().filter(|i| !i.trim().is_empty());
     let options = crate::turn_thinking::turn_options(&state.config(), agent, &words, body.thinking);
