@@ -164,6 +164,15 @@ fn owned_arg(config: &Config, arg: &str) -> bool {
     own_args(config).iter().any(|a| a == arg)
         || (arg.starts_with("--cpus=") && crate::send_guard::cpus(config).is_some())
         || crate::command_box::owned(config, arg)
+        || holder_arg(arg)
+}
+
+/// The argument a later bridge (1.2.1, shares.rs « holder ») mounts what an agent reads with, in any form
+/// (`--volumes-from=bipagents-lecture-<place>-<agent>`, a `:ro` or `:rw` after it): the bridge's own, taken out here
+/// where what it reads is listed in its profile (a return from 1.2.1: kept, it would go on mounting reads revoked
+/// since, and every new sandbox would fail once the holder is gone; review of shares-holder R2, 2/12).
+fn holder_arg(arg: &str) -> bool {
+    arg.starts_with("--volumes-from=bipagents-lecture-")
 }
 
 /// The proxy variables the bridge owns (`terminal.docker_env`).
@@ -2280,6 +2289,27 @@ mod tests {
         assert!(!volume.join("2026-10/notes.txt").exists() && !volume.join("2026-09").exists());
         assert!(volume.join("partages/vie/x.md").exists());
         assert_eq!(sync_uploads(&uploads, &volume).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn a_holder_argument_of_a_later_bridge_is_taken_out() {
+        let mut config = Config::with_key("k".repeat(32));
+        config.outbox.db_path = "/data/bridge.db".into();
+        let current: Dict = serde_json::from_value(json!({
+            "docker_volumes": ["bipagents-files-vie:/fichiers:ro", "bipagents-share-vie:/partage"],
+            "docker_extra_args": ["--shm-size=2g", "--volumes-from=bipagents-lecture-3aa2850d-vie",
+                                  "--volumes-from=bipagents-lecture-3aa2850d-vie:ro"],
+        }))
+        .unwrap();
+        let reads = vec![("vie".to_string(), "w".to_string())];
+        let wanted = wanted_terminal(&config, "vie", &current, Net::Closed, &reads);
+        let extra: Vec<String> = serde_json::from_value(wanted["docker_extra_args"].clone()).unwrap();
+        assert!(extra.iter().all(|a| !a.starts_with("--volumes-from")), "{extra:?}");
+        assert!(extra.contains(&"--shm-size=2g".to_string()), "the person's own kept: {extra:?}");
+        let volumes: Vec<String> = serde_json::from_value(wanted["docker_volumes"].clone()).unwrap();
+        assert!(volumes.contains(&"bipagents-share-w:/lecture/w:ro".to_string()), "{volumes:?}");
+        // a person's own --volumes-from stays theirs
+        assert!(!owned_arg(&config, "--volumes-from=my-own-container"));
     }
 
     #[test]

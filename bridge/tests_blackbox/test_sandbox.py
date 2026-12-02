@@ -1009,3 +1009,22 @@ def test_a_sandbox_container_started_is_known_at_once_from_podmans_events(bridge
     go.write_text("")
     assert wait_until(lambda: json.loads(policy_file.read_text()).get("sandboxes") == {"10.233.80.7": "vie"},
                       timeout=4), policy_file.read_text()
+
+
+def test_a_holder_argument_left_by_a_later_bridge_is_taken_out(bridges, fakes):
+    """A return from 1.2.1 (review of shares-holder R2, 2/12): 1.2.1 mounts what an agent reads from a holder
+    container (`--volumes-from=bipagents-lecture-…`). This bridge lists what it reads in its profile again and takes
+    that argument out: kept, the agent would go on reading what was revoked since, and every new sandbox would fail
+    once the holder is gone."""
+    bridge, hub, _ = isolated(bridges, fakes)
+    config = hub / "profiles" / "vie" / "config.yaml"
+    data = yaml.safe_load(config.read_text())
+    data["terminal"]["docker_extra_args"] = ["--shm-size=2g", "--volumes-from=bipagents-lecture-3aa2850d-vie",
+                                             "--volumes-from=bipagents-lecture-3aa2850d-vie:ro"]
+    config.write_text(yaml.safe_dump(data))
+    started(bridge, hub, ["vie", "wellness"])
+    assert wait_until(lambda: "bipagents-share-wellness:/lecture/wellness:ro" in terminal(hub, "vie")["docker_volumes"],
+                      timeout=15), terminal(hub, "vie")
+    extra = terminal(hub, "vie")["docker_extra_args"]
+    assert not any(a.startswith("--volumes-from") for a in extra), extra
+    assert "--shm-size=2g" in extra
