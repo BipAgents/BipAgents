@@ -286,6 +286,17 @@ static SYNC: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::
 /// they were last mounted for (rules.rs `applied_reads`). Returns the reads.
 pub async fn sync(config: &Config, run: &Run) -> anyhow::Result<Vec<(String, String)>> {
     let _one = SYNC.lock().await;
+    sync_held(config, run).await
+}
+
+/// [`sync`] with the configuration as it is once the lock is taken (agent_prepare.rs, after a burst of creations): a
+/// sync begun earlier from an older snapshot never runs after it and drops the newest agents' mounts.
+pub async fn sync_shared(shared: &SharedConfig, run: &Run) -> anyhow::Result<Vec<(String, String)>> {
+    let _one = SYNC.lock().await;
+    sync_held(&shared.get(), run).await
+}
+
+async fn sync_held(config: &Config, run: &Run) -> anyhow::Result<Vec<(String, String)>> {
     let wanted = load(config);
     let before = crate::rules::load(config).applied_reads.unwrap_or_else(|| wanted.clone());
     if before != wanted {

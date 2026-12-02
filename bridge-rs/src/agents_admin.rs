@@ -641,7 +641,7 @@ fn with_agent(before: &str, agent: &AgentConfig, kept: &[String]) -> String {
 
 /// What a new agent will be (nothing written yet): its profile id, the name the person gave, its personality and its
 /// profile's description.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlannedAgent {
     pub profile: String,
     pub name: String,
@@ -780,23 +780,12 @@ pub async fn create_agent(
     // no Carnet news before its first turn: what was learnt before reaches it through the common memory
     crate::notebook::news::start(&config, &planned.profile, crate::py::time_time());
     let took = spare.is_some();
+    // at once (Alex 2/12): a spare, or on a place that keeps spares (the offer) its profile made right after in the
+    // background (agent_prepare.rs); a place without spares makes it now, as before
     let made = match spare {
         Some(spare) => from_spare(shared, &planned, spare, http, run).await,
-        None => {
-            let agent = hub_agent(&config, &planned.profile, &planned.name, &crate::py::token_urlsafe(32));
-            let _making = Making::hold(std::slice::from_ref(&planned.profile));
-            let mut made = make_profile(shared, &planned, agent.clone(), http, run, false).await;
-            if made.as_ref().is_err_and(retryable) {
-                // once more, the profile kept: a command or the gateway's pick-up that failed once (a busy machine)
-                tracing::warn!(target: "bipbridge::agents", agent = %planned.profile, error = %made.as_ref().err().map(|e| tail(&format!("{e:#}"), 200)).unwrap_or_default(), "agent creation failed once: tried again");
-                made = make_profile(shared, &planned, agent, http, run, true).await;
-            }
-            if made.is_err() {
-                // never left half made: no profile to « link » on the home afterwards
-                discard_unfinished(&shared.get(), &planned.profile, run).await;
-            }
-            made
-        }
+        None if crate::agent_pool::wanted(&config) > 0 => reserve_now(shared, &planned, http, run),
+        None => make_now(shared, &planned, http, run).await,
     };
     if took {
         crate::agent_pool::refill_soon(shared, http, run);
@@ -818,9 +807,56 @@ pub async fn create_agent(
     Ok(agent)
 }
 
-/// Several new agents at once (a team card, guide_team.rs): planned one after the other (distinct profiles), made as
-/// one batch (`make_profiles`: the gateways' waits side by side, one restart at most for their tools). One result per
-/// body, in order: a failed agent never undoes the others.
+/// A profile made now (a place without spares): the answer waits for it, and a failure leaves nothing.
+async fn make_now(
+    shared: &SharedConfig,
+    planned: &PlannedAgent,
+    http: &reqwest::Client,
+    run: &Run,
+) -> anyhow::Result<AgentConfig> {
+    let config = shared.get();
+    let agent = hub_agent(&config, &planned.profile, &planned.name, &crate::py::token_urlsafe(32));
+    let _making = Making::hold(std::slice::from_ref(&planned.profile));
+    let mut made = make_profile(shared, planned, agent.clone(), http, run, false).await;
+    if made.as_ref().is_err_and(retryable) {
+        // once more, the profile kept: a command or the gateway's pick-up that failed once (a busy machine)
+        tracing::warn!(target: "bipbridge::agents", agent = %planned.profile, error = %made.as_ref().err().map(|e| tail(&format!("{e:#}"), 200)).unwrap_or_default(), "agent creation failed once: tried again");
+        made = make_profile(shared, planned, agent, http, run, true).await;
+    }
+    if made.is_err() {
+        // never left half made: no profile to « link » on the home afterwards
+        discard_unfinished(&shared.get(), &planned.profile, run).await;
+    }
+    made
+}
+
+/// [`create_agent`], answered once the agent is ready (agent_prepare.rs): for a caller that writes in its profile at
+/// once (a model's settings, the family's agent's personality, the guide's blocks, an import's plan).
+pub async fn create_agent_ready(
+    shared: &SharedConfig,
+    body: &NewAgent,
+    http: &reqwest::Client,
+    run: &Run,
+) -> anyhow::Result<AgentConfig> {
+    let agent = create_agent(shared, body, http, run).await?;
+    if let Err(exc) = crate::agent_prepare::ready(&agent.name).await {
+        // never left half made, as before: out of the bridge's config, its profile removed, not tried again
+        if let Some(path) = shared.get().source_path.as_deref() {
+            remove_agent_section(path, &agent.name)?;
+        }
+        shared.remove_agent(&agent.name);
+        crate::agent_prepare::forget(&shared.get(), &agent.name);
+        discard_unfinished(&shared.get(), &agent.name, run).await;
+        crate::guide::forget(&shared.get(), &agent.name);
+        crate::notebook::news::forget(&shared.get(), &agent.name);
+        return Err(exc);
+    }
+    Ok(shared.get().agents.get(&agent.name).cloned().unwrap_or(agent))
+}
+
+/// Several new agents at once (a team card, guide_team.rs): planned one after the other (distinct profiles), each
+/// listed at once (a spare, else its profile made right after with the others no spare was left for: agent_prepare.rs,
+/// `make_profiles`). One result per body, in order: a failed agent never undoes the others.
 pub async fn create_agents(
     shared: &SharedConfig,
     bodies: &[NewAgent],
@@ -869,19 +905,29 @@ pub async fn create_agents(
         let made = from_spare(shared, &planned, spare, http, run).await;
         results.push((i, planned, roleless, made));
     }
-    let items: Vec<(PlannedAgent, AgentConfig)> = batch.iter().map(|(_, p, a, _)| (p.clone(), a.clone())).collect();
-    let ids: Vec<String> = items.iter().map(|(p, _)| p.profile.clone()).collect();
-    let _making = Making::hold(&ids);
-    let made = make_profiles(shared, items, http, run).await;
-    for ((i, planned, agent, roleless), mut made) in batch.into_iter().zip(made) {
-        if made.as_ref().is_err_and(retryable) {
-            tracing::warn!(target: "bipbridge::agents", agent = %planned.profile, error = %made.as_ref().err().map(|e| tail(&format!("{e:#}"), 200)).unwrap_or_default(), "agent creation failed once: tried again");
-            made = make_profile(shared, &planned, agent, http, run, true).await;
+    if crate::agent_pool::wanted(&shared.get()) > 0 {
+        // a place that keeps spares (the offer): the members no spare was left for are listed at once too, their
+        // profiles made right after, side by side (agent_prepare.rs `make_profiles`)
+        for (i, planned, _agent, roleless) in batch {
+            let made = reserve_now(shared, &planned, http, run);
+            results.push((i, planned, roleless, made));
         }
-        if made.is_err() {
-            discard_unfinished(&shared.get(), &planned.profile, run).await;
+    } else {
+        // a place without spares: made now as one batch, as before
+        let items: Vec<(PlannedAgent, AgentConfig)> = batch.iter().map(|(_, p, a, _)| (p.clone(), a.clone())).collect();
+        let ids: Vec<String> = items.iter().map(|(p, _)| p.profile.clone()).collect();
+        let _making = Making::hold(&ids);
+        let made = make_profiles(shared, items, http, run).await;
+        for ((i, planned, agent, roleless), mut made) in batch.into_iter().zip(made) {
+            if made.as_ref().is_err_and(retryable) {
+                tracing::warn!(target: "bipbridge::agents", agent = %planned.profile, error = %made.as_ref().err().map(|e| tail(&format!("{e:#}"), 200)).unwrap_or_default(), "agent creation failed once: tried again");
+                made = make_profile(shared, &planned, agent, http, run, true).await;
+            }
+            if made.is_err() {
+                discard_unfinished(&shared.get(), &planned.profile, run).await;
+            }
+            results.push((i, planned, roleless, made));
         }
-        results.push((i, planned, roleless, made));
     }
     if took {
         crate::agent_pool::refill_soon(shared, http, run);
@@ -919,10 +965,10 @@ static MAKING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = L
 pub const MAKING_MARK: &str = ".bipagents-making";
 
 /// Profiles being made, for as long as this lives.
-struct Making(Vec<String>);
+pub(crate) struct Making(Vec<String>);
 
 impl Making {
-    fn hold(ids: &[String]) -> Self {
+    pub(crate) fn hold(ids: &[String]) -> Self {
         let mut making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
         making.extend(ids.iter().cloned());
         Making(ids.to_vec())
@@ -997,10 +1043,11 @@ fn spare_for(config: &Config, planned_profile: &str) -> Option<crate::agent_pool
     crate::agent_pool::take(config)
 }
 
-/// A spare becomes the planned agent, with file writes only: its model as the hub's, its personality and
-/// description, Bot Mode and its « Bot Chat » (one request to its gateway, which serves it already), its section in
-/// the bridge's config, the guide's blocks, its tools' entry (written into its config.yaml, no `hermes` command).
-/// Its Hermes listed the bridge's tools when it was made: a change of them reaches it by `tools/list_changed`.
+/// A spare becomes the planned agent, at once (Alex 2/12: « créer l'agent instantanément »): its model as the hub's,
+/// its personality and description (files), its gateway serving it already (waited for: a few milliseconds), its
+/// section in the bridge's config and the guide's blocks. Its turns are held from now on and everything else is done
+/// right after, in the background (agent_prepare.rs: the links between agents first, then its tools listed by its
+/// Hermes; every agent's shared folders at the end of a burst).
 pub async fn from_spare(
     shared: &SharedConfig,
     planned: &PlannedAgent,
@@ -1010,7 +1057,6 @@ pub async fn from_spare(
 ) -> anyhow::Result<AgentConfig> {
     let started = std::time::Instant::now();
     let _taking = crate::agent_pool::Taking::start(); // a refill running waits (agent_pool::yield_to_takes)
-    let since = |at: std::time::Instant| at.elapsed().as_millis() as u64;
     let config = shared.get();
     let folder = PathBuf::from(install_home(&config)).join("profiles").join(&spare.id);
     crate::agent_pool::follow_hub_model(&config, &folder)?;
@@ -1020,25 +1066,40 @@ pub async fn from_spare(
         data.insert("description", Yaml::str(&planned.description))
     })?;
     let agent = spare.agent(&config, &planned.name);
-    let step = std::time::Instant::now();
     wait_served(http, &agent, true).await?;
-    let served_ms = since(step);
-    let before = crate::rules_live::offered_now(&config);
+    let entry = crate::agent_prepare::Entry {
+        id: agent.name.clone(),
+        make: None,
+        before: crate::rules_live::offered_now(&config),
+    };
+    // held before it is listed: no turn slips in before its preparation
+    crate::agent_prepare::hold(&config, &entry);
     reserve_agent(shared, &agent)?;
     crate::guide::refresh(&shared.get()); // its blocks, and the guide's list of agents
-    let step = std::time::Instant::now();
-    give_tools(&shared.get(), &agent, run).await?;
-    let tools_ms = since(step);
-    // its Hermes connected to the tools it has now, not the spare's of before until the gateway's next tick (26/11,
-    // Alex: a new agent found its watchers' tool only after he insisted; hermes_control.rs)
-    let step = std::time::Instant::now();
-    crate::hermes_control::reload_mcp(&shared.get(), &agent).await;
-    tools_loaded(shared, std::slice::from_ref(&agent), http, run).await;
-    let listed_ms = since(step);
-    let step = std::time::Instant::now();
-    crate::rules_live::agents_changed(&shared.get(), run, &before).await; // the rules cover it at once
-    tracing::info!(target: "bipbridge::agents", agent = %agent.name, ms = since(started), served_ms, tools_ms, listed_ms,
-        rules_ms = since(step), "spare agent taken");
+    crate::agent_prepare::queue(shared, http, run, entry);
+    tracing::info!(target: "bipbridge::agents", agent = %agent.name, ms = started.elapsed().as_millis() as u64, "spare agent taken");
+    Ok(agent)
+}
+
+/// An agent no spare was left for, at once: listed now (its section in the bridge's config), its profile made right
+/// after in the background (agent_prepare.rs); meanwhile its turns and the requests to it wait, as after a claim.
+pub fn reserve_now(
+    shared: &SharedConfig,
+    planned: &PlannedAgent,
+    http: &reqwest::Client,
+    run: &Run,
+) -> anyhow::Result<AgentConfig> {
+    let config = shared.get();
+    let agent = hub_agent(&config, &planned.profile, &planned.name, &crate::py::token_urlsafe(32));
+    let entry = crate::agent_prepare::Entry {
+        id: agent.name.clone(),
+        make: Some(planned.clone()),
+        before: crate::rules_live::offered_now(&config),
+    };
+    crate::agent_prepare::hold(&config, &entry);
+    reserve_agent(shared, &agent)?;
+    crate::agent_prepare::queue(shared, http, run, entry);
+    tracing::info!(target: "bipbridge::agents", agent = %agent.name, "agent listed, made right after");
     Ok(agent)
 }
 
@@ -1112,6 +1173,10 @@ pub async fn make_spares(
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let missing: Vec<AgentConfig> = made.iter().filter(|a| !sessions.has_listed(&a.name)).cloned().collect();
+        // never the hub restarted under a creation or a new agent's preparation (review m7)
+        if !missing.is_empty() {
+            crate::agent_pool::yield_to_takes().await;
+        }
         if !missing.is_empty() && !restart_hub_when_calm(shared, &missing, http, run).await {
             // one taken before a restart: its first turn waits for its tools (`tools_loaded`)
             tracing::info!(target: "bipbridge::agents", spares = missing.len(), "spare agents without their tools yet");
@@ -1315,7 +1380,7 @@ pub const TOOLS_LISTED_SECONDS: f64 = 20.0;
 ///
 /// Only where other agents have listed them already: proof this bridge's Hermes connect at once (a Hermes that
 /// lists lazily, or the first agent of an install, is never waited for).
-async fn tools_loaded(shared: &SharedConfig, agents: &[AgentConfig], http: &reqwest::Client, run: &Run) {
+pub(crate) async fn tools_loaded(shared: &SharedConfig, agents: &[AgentConfig], http: &reqwest::Client, run: &Run) {
     let sessions = &crate::mcp_sessions::SESSIONS;
     let Some(first) = agents.first() else { return };
     if !sessions.others_listed(&first.name) {
