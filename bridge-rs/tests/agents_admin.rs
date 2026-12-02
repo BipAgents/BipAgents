@@ -12,7 +12,7 @@ use axum::routing::any;
 use axum::Router;
 use bipbridge::agents_admin::pyyaml;
 use bipbridge::agents_admin::{
-    self, claim_profile, create_agent, delete_agent, editable, render_souls, managed, read_model,
+    self, claim_profile, create_agent_ready as create_agent, delete_agent, editable, render_souls, managed, read_model,
     read_settings, read_soul, read_thinking, save_agent, set_language, set_model, set_thinking, unclaimed_profiles,
     write_settings, AgentSettings, NewAgent, Run,
 };
@@ -1386,6 +1386,13 @@ fn slow_run(command: std::time::Duration) -> Run {
     })
 }
 
+/// Each made agent's preparation over (agent_prepare.rs; on a place without spares, as here, there is none left).
+async fn ready_all(made: &[anyhow::Result<bipbridge::config::AgentConfig>]) {
+    for agent in made.iter().flatten() {
+        bipbridge::agent_prepare::ready(&agent.name).await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_team_is_made_as_one_batch() {
     // 2026-10-30: a 6-agent team made one agent after the other took minutes, past the app's wait. Scaled down: the
@@ -1414,14 +1421,17 @@ async fn a_team_is_made_as_one_batch() {
     let (config, path) = managed_config(dir.path(), &slow_gateway(pickup).await);
     let started = Instant::now();
     let made = agents_admin::create_agents(&config, &team[..3], &http, &slow_run(command)).await;
+    ready_all(&made).await;
     let three_batch = started.elapsed();
     assert!(made.iter().all(Result::is_ok));
     let made = agents_admin::create_agents(&config, &team[3..], &http, &slow_run(command)).await;
+    ready_all(&made).await;
     assert!(made.iter().all(Result::is_ok));
     let dir6 = tempfile::tempdir().unwrap();
     let (config6, path6) = managed_config(dir6.path(), &slow_gateway(pickup).await);
     let started6 = Instant::now();
     let made6 = agents_admin::create_agents(&config6, &team, &http, &slow_run(command)).await;
+    ready_all(&made6).await;
     let batch = started6.elapsed();
     eprintln!(
         "team timing: 3 agents one by one {three_one_by_one:?}, as one batch {three_batch:?}; \

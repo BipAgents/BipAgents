@@ -149,6 +149,7 @@ impl Drop for Taking {
 /// Whether a refill should wait at `now`: a take running, or one ended less than [`AFTER_TAKE`] ago.
 pub fn takes_busy(now: Instant) -> bool {
     TAKING.load(Ordering::SeqCst) > 0
+        || crate::agent_prepare::busy()
         || LAST_TAKE
             .lock()
             .unwrap_or_else(|e| e.into_inner())

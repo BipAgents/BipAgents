@@ -1034,6 +1034,11 @@ impl SharedConfig {
         SharedConfig { current: Arc::new(ArcSwap::from_pointee(config)), writer: Arc::new(Mutex::new(())) }
     }
 
+    /// What tells this shared configuration from another one in the same process (tests run several bridges).
+    pub fn key(&self) -> usize {
+        Arc::as_ptr(&self.current) as *const () as usize
+    }
+
     /// The configuration as it is now.
     pub fn get(&self) -> Arc<Config> {
         self.current.load_full()

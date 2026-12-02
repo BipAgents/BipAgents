@@ -469,7 +469,15 @@ pub async fn accept(
                         p.insert("done".into(), Value::Object(kept));
                     }
                 })?;
-                finish(state, &agent, &member, &from.display_name, lang).await;
+                // its look, first tiles and mission: once it is made, before it is ready (agent_prepare.rs `then`)
+                {
+                    let (state, agent, member) = (state.clone(), agent.clone(), member.clone());
+                    let (by, lang) = (from.display_name.clone(), lang.to_string());
+                    crate::agent_prepare::then(&agent.name.clone(), async move {
+                        finish(&state, &agent, &member, &by, &lang).await;
+                    })
+                    .await;
+                }
                 // with its look now: the person's apps add it to their home by themselves, in the card's order
                 crate::guide::note_requested(&state.config(), &agent.name);
             }

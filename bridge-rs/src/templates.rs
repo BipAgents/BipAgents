@@ -852,7 +852,7 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
     let run = agents_admin::default_run();
     let agent = {
         let _guard = agents_admin::LOCK.lock().await;
-        let agent = match agents_admin::create_agent(&state.config, &new, &state.http, &run).await {
+        let agent = match agents_admin::create_agent_ready(&state.config, &new, &state.http, &run).await {
             Ok(agent) => agent,
             Err(exc) => {
                 if let Some(e) = exc.downcast_ref::<agents_admin::AgentError>() {

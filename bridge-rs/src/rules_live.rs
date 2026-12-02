@@ -105,6 +105,11 @@ pub async fn agents_changed(config: &Config, run: &Run, before: &[(String, bool)
             let _ = crate::agents_admin::give_tools(config, agent, run).await;
         }
     }
+    if crate::agent_prepare::deferring() {
+        // new agents being prepared (agent_prepare.rs): the « pour tous » tools before each is ready, every agent's
+        // shared folders once at the end of the queue
+        return;
+    }
     if let Err(exc) = crate::shares::sync(config, run).await {
         tracing::warn!(error = %crate::agents_admin::tail(&exc.to_string(), 200), "agent rules: shared folders not mounted");
     }

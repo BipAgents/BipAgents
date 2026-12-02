@@ -1051,7 +1051,7 @@ async fn create(state: &AppState, body: &Apply, source: &str) -> ApiResult<Agent
         ..Default::default()
     };
     let _guard = crate::agents_admin::LOCK.lock().await;
-    match crate::agents_admin::create_agent(&state.config, &request, &state.http, &crate::agents_admin::default_run())
+    match crate::agents_admin::create_agent_ready(&state.config, &request, &state.http, &crate::agents_admin::default_run())
         .await
     {
         Ok(agent) => Ok(agent),

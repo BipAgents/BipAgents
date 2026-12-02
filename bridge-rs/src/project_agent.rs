@@ -359,7 +359,7 @@ pub async fn create(state: &AppState, new: NewProject) -> ApiResult<(AgentConfig
     let planned = crate::agents_admin::plan_agent(&config, &request).map_err(|e| HttpError::new(400, e.to_string()))?;
     mark(&config, &planned.profile, new.ends, &new.lang, from.as_deref())?;
     let made =
-        crate::agents_admin::create_agent(&state.config, &request, &state.http, &crate::agents_admin::default_run())
+        crate::agents_admin::create_agent_ready(&state.config, &request, &state.http, &crate::agents_admin::default_run())
             .await;
     let agent = match made {
         Ok(agent) => {
