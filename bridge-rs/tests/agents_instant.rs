@@ -183,7 +183,7 @@ async fn a_preparation_cut_by_a_stop_is_finished_at_the_next_start() {
     let lea = agents_admin::create_agent(&p.shared, &new("Léa"), &http, &p.run).await.unwrap();
     until("first preparation over", Duration::from_secs(10), || !SESSIONS.preparing(&lea.name)).await;
     // as a stop would leave it: still noted, nothing held in this new process
-    let entry = agent_prepare::Entry { id: lea.name.clone(), make: None, before: vec![] };
+    let entry = agent_prepare::Entry { id: lea.name.clone(), make: None, before: vec![], after: vec![] };
     std::fs::write(p.root.join(agent_prepare::FILE), serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
     p.reloads.lock().unwrap().clear();
     agent_prepare::resume(&p.shared, &http, &p.run);
@@ -195,7 +195,7 @@ async fn a_preparation_cut_by_a_stop_is_finished_at_the_next_start() {
     assert!(p.chats.lock().unwrap().iter().any(|(w, at)| w == &lea.name && *at >= reloaded));
     until("prepared again", Duration::from_secs(10), || agent_prepare::read(&p.shared.get()).is_empty()).await;
     // an entry whose agent is gone is dropped
-    let gone = agent_prepare::Entry { id: "agent_deadbeef".into(), make: None, before: vec![] };
+    let gone = agent_prepare::Entry { id: "agent_deadbeef".into(), make: None, before: vec![], after: vec![] };
     std::fs::write(p.root.join(agent_prepare::FILE), serde_json::to_vec(&vec![gone]).unwrap()).unwrap();
     agent_prepare::resume(&p.shared, &http, &p.run);
     assert!(!SESSIONS.preparing("agent_deadbeef") && agent_prepare::read(&p.shared.get()).is_empty());
@@ -258,4 +258,109 @@ async fn a_start_of_the_bridge_keeps_the_spares_of_the_pool() {
     assert!(!deleted, "the spare's profile deleted: {:?}", p.commands.lock().unwrap());
     assert!(profiles.join("agent_4e5f6071/config.yaml").is_file(), "the spare is kept");
     assert_eq!(bipbridge::agent_pool::spares(&p.shared.get()).len(), 1);
+}
+
+// From the review of e708c9cf3 (2/12, briefs/review-creation-agent-1-2.md): the start's clean-up and the pool.
+
+fn marked(p: &Place, id: &str) -> bool {
+    p.root.join(".hermes/profiles").join(id).join(agents_admin::MAKING_MARK).exists()
+}
+
+fn deleted(p: &Place, id: &str) -> bool {
+    p.commands.lock().unwrap().iter().any(|c| c.iter().any(|a| a == "delete") && c.iter().any(|a| a == id))
+}
+
+/// R1. A spare whose batch was cut (mark, half a profile, not in the pool) is still removed at start; the pooled
+/// spare with the old (1.1) mark is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_spare_is_removed_at_start_the_pooled_one_kept() {
+    let p = place(&["agent_aa000001"], Duration::from_millis(10), Duration::ZERO).await;
+    let profiles = p.root.join(".hermes/profiles");
+    std::fs::write(profiles.join("agent_aa000001").join(agents_admin::MAKING_MARK), b"").unwrap();
+    std::fs::create_dir_all(profiles.join("agent_bb000002")).unwrap();
+    std::fs::write(profiles.join("agent_bb000002").join(agents_admin::MAKING_MARK), b"").unwrap();
+    agents_admin::discard_all_unfinished(p.shared.clone(), p.run.clone()).await;
+    assert!(deleted(&p, "agent_bb000002"), "the cut spare removed: {:?}", p.commands.lock().unwrap());
+    // (the fake `hermes profile delete` removes nothing: the command run is what counts)
+    assert!(!deleted(&p, "agent_aa000001"));
+    assert_eq!(bipbridge::agent_pool::spares(&p.shared.get()).len(), 1);
+}
+
+/// R2. A spare listed in the pool but broken (no config.yaml) is never handed out, and is removed by the refill's
+/// clean-up once the pool file was rewritten without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_broken_listed_spare_is_never_taken_and_goes_later() {
+    let p = place(&["agent_cc000003", "agent_dd000004"], Duration::from_millis(10), Duration::ZERO).await;
+    let profiles = p.root.join(".hermes/profiles");
+    std::fs::remove_file(profiles.join("agent_cc000003/config.yaml")).unwrap();
+    std::fs::write(profiles.join("agent_cc000003").join(agents_admin::MAKING_MARK), b"").unwrap();
+    agents_admin::discard_all_unfinished(p.shared.clone(), p.run.clone()).await;
+    let config = p.shared.get();
+    assert!(bipbridge::agent_pool::pooled(&config).contains("agent_cc000003"), "still listed, kept at start");
+    let taken = bipbridge::agent_pool::take(&config).expect("one usable");
+    assert_eq!(taken.id, "agent_dd000004", "never the broken one");
+    assert!(!bipbridge::agent_pool::pooled(&config).contains("agent_cc000003"), "dropped from the file");
+    assert_eq!(bipbridge::agent_pool::abandoned(&config), vec!["agent_cc000003".to_string()]);
+    bipbridge::agent_pool::discard_abandoned(&config, &p.run).await;
+    assert!(deleted(&p, "agent_cc000003"));
+    bipbridge::agent_pool::release(&[taken.id]);
+}
+
+/// R4. Upgrade 1.1 -> 1.2: a spare made by 1.1 (pooled, mark still there) survives the start and is usable: taken,
+/// its mark off, listed; a new start then keeps the agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spare_made_by_1_1_is_kept_and_usable() {
+    let p = place(&["agent_ee000005"], Duration::from_millis(10), Duration::ZERO).await;
+    let profiles = p.root.join(".hermes/profiles");
+    std::fs::write(profiles.join("agent_ee000005").join(agents_admin::MAKING_MARK), b"").unwrap();
+    agents_admin::discard_all_unfinished(p.shared.clone(), p.run.clone()).await;
+    assert!(!deleted(&p, "agent_ee000005"));
+    let http = reqwest::Client::new();
+    let lea = agents_admin::create_agent(&p.shared, &new("Léa"), &http, &p.run).await.unwrap();
+    assert_eq!(lea.name, "agent_ee000005");
+    assert!(!marked(&p, "agent_ee000005"), "mark taken off when taken");
+    until("prepared", Duration::from_secs(10), || !SESSIONS.preparing(&lea.name)).await;
+    agents_admin::discard_all_unfinished(p.shared.clone(), p.run.clone()).await;
+    assert!(!deleted(&p, "agent_ee000005"));
+    assert!(p.shared.get().agents.contains_key("agent_ee000005"));
+}
+
+/// R5. Spares made by a refill enter the pool without the mark, and a start then keeps them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn refilled_spares_lose_the_mark_and_survive_a_start() {
+    let p = place(&["agent_ff000006"], Duration::from_millis(10), Duration::ZERO).await;
+    p.shared.update(|c| c.place_spare_agents = Some(3));
+    let http = reqwest::Client::new();
+    let made = bipbridge::agent_pool::refill(&p.shared, &http, &p.run).await;
+    assert_eq!(made.len(), 2, "two made");
+    let pooled = bipbridge::agent_pool::pooled(&p.shared.get());
+    for id in &made {
+        assert!(pooled.contains(id));
+        assert!(!marked(&p, id), "{id} still marked in the pool");
+    }
+    agents_admin::discard_all_unfinished(p.shared.clone(), p.run.clone()).await;
+    assert!(made.iter().all(|id| !deleted(&p, id)));
+    assert_eq!(bipbridge::agent_pool::spares(&p.shared.get()).len(), 3);
+}
+
+/// The start: the clean-up first, then the refill (agent_pool.rs `clean_then_refill`): a spare cut short goes, the
+/// pooled one stays, and the pool is made up again; and a spare held by this bridge (being made, or taken) is never
+/// removed by the clean-up (review m1).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_cleans_up_then_makes_the_pool_up() {
+    let p = place(&["agent_a1000007"], Duration::from_millis(10), Duration::ZERO).await;
+    p.shared.update(|c| c.place_spare_agents = Some(2));
+    let profiles = p.root.join(".hermes/profiles");
+    std::fs::write(profiles.join("agent_a1000007").join(agents_admin::MAKING_MARK), b"").unwrap();
+    std::fs::create_dir_all(profiles.join("agent_b2000008")).unwrap();
+    std::fs::write(profiles.join("agent_b2000008").join(agents_admin::MAKING_MARK), b"").unwrap();
+    std::fs::create_dir_all(profiles.join("agent_c3000009")).unwrap();
+    std::fs::write(profiles.join("agent_c3000009").join(agents_admin::MAKING_MARK), b"").unwrap();
+    bipbridge::agent_pool::hold("agent_c3000009");
+    bipbridge::agent_pool::clean_then_refill(p.shared.clone(), reqwest::Client::new(), p.run.clone()).await;
+    assert!(deleted(&p, "agent_b2000008"), "the spare cut short removed");
+    assert!(!deleted(&p, "agent_a1000007"), "the pooled spare kept");
+    assert!(!deleted(&p, "agent_c3000009"), "the spare held by this bridge kept");
+    until("pool made up", Duration::from_secs(20), || bipbridge::agent_pool::spares(&p.shared.get()).len() == 2).await;
+    bipbridge::agent_pool::release(&["agent_c3000009".to_string()]);
 }

@@ -808,6 +808,13 @@ impl Readiness {
     }
 }
 
+/// [`READINESS`]'s wait for `agent`, as long as its turns wait when its profile is made after its creation answered
+/// (agent_prepare.rs, a burst past the spares: up to `mcp_sessions::PREPARE_WAIT`), else `READY_WAIT`.
+pub async fn wait_ready(agent: &str) {
+    let limit = if crate::mcp_sessions::SESSIONS.preparing(agent) { crate::mcp_sessions::PREPARE_WAIT } else { READY_WAIT };
+    READINESS.wait(agent, limit).await;
+}
+
 /// The agent made before the claim, when there is one.
 pub fn prepared_of(config: &Config) -> Option<String> {
     let id = read_json(config.setup_file.as_deref()).get("prepared")?.as_str()?.to_string();

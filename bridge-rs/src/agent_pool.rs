@@ -168,6 +168,11 @@ pub async fn yield_to_takes() {
     }
 }
 
+/// Whether this bridge is making or taking the spare `id` now ([`hold`]).
+pub fn is_held(id: &str) -> bool {
+    held().contains(id)
+}
+
 /// A spare being made (agents_admin.rs `make_spares`): not [`abandoned`] until [`release`]d.
 pub fn hold(id: &str) {
     held().insert(id.to_string());
@@ -397,6 +402,16 @@ static REFILLING: AtomicBool = AtomicBool::new(false);
 /// still waits for calm).
 const CALM_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 const CALM_CHECK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// At start: the profiles a stop left half made removed (agents_admin.rs `discard_all_unfinished`), THEN the spares
+/// missing made again: the other way round, the refill saw a pool the clean-up then emptied (2/12 lab).
+pub async fn clean_then_refill(shared: SharedConfig, http: reqwest::Client, run: Run) {
+    crate::agents_admin::discard_all_unfinished(shared.clone(), run.clone()).await;
+    let config = shared.get();
+    if wanted(&config) > 0 && !config.agents.is_empty() {
+        refill_soon(&shared, &http, &run);
+    }
+}
 
 /// The pool refilled in the background when spares are missing, once the hub's agents are all idle.
 pub fn refill_soon(shared: &SharedConfig, http: &reqwest::Client, run: &Run) {

@@ -28,7 +28,7 @@ use crate::config::AgentConfig;
 use crate::tools_knowledge as tk;
 
 /// What the creator hands the new agent (all optional but its role).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Brief {
     pub role: String,
     pub tone: String,

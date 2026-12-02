@@ -311,7 +311,7 @@ fn members(proposal: &Dict) -> Vec<Value> {
 }
 
 /// Its look, its tools that need nothing, its mission. Failures here leave a note, never the agent undone.
-async fn finish(state: &AppState, agent: &AgentConfig, member: &Value, from: &str, lang: &str) -> Vec<String> {
+pub(crate) async fn finish(state: &AppState, agent: &AgentConfig, member: &Value, from: &str, lang: &str) -> Vec<String> {
     let kind = tk::str_or_empty(member.get("kind"));
     let color = member.get("color").and_then(Value::as_str).map(str::to_string);
     let tools: Vec<String> = member
@@ -469,15 +469,14 @@ pub async fn accept(
                         p.insert("done".into(), Value::Object(kept));
                     }
                 })?;
-                // its look, first tiles and mission: once it is made, before it is ready (agent_prepare.rs `then`)
-                {
-                    let (state, agent, member) = (state.clone(), agent.clone(), member.clone());
-                    let (by, lang) = (from.display_name.clone(), lang.to_string());
-                    crate::agent_prepare::then(&agent.name.clone(), async move {
-                        finish(&state, &agent, &member, &by, &lang).await;
-                    })
-                    .await;
-                }
+                // its look, first tiles and mission: once it is made, before it is ready, kept for a stop
+                // (agent_prepare.rs `then_kept`)
+                let member_after = crate::agent_prepare::After::Member {
+                    member: member.clone(),
+                    by: from.display_name.clone(),
+                    lang: lang.to_string(),
+                };
+                crate::agent_prepare::then_kept(state, &agent.name, member_after).await;
                 // with its look now: the person's apps add it to their home by themselves, in the card's order
                 crate::guide::note_requested(&state.config(), &agent.name);
             }
@@ -555,9 +554,14 @@ pub async fn accept(
 /// The first turns (launch.rs): each new agent gets Bip's brief (its role, its mission, its first actions, the rule) in
 /// its own conversation and starts on it, one at a time on the whole place.
 pub fn spawn_first_turns(state: AppState, _card: String, agents: Vec<(AgentConfig, Value)>, from: AgentConfig, lang: String) {
-    let launches: Vec<(AgentConfig, crate::launch::Brief)> =
-        agents.into_iter().map(|(agent, member)| (agent, brief_of(&member))).collect();
-    crate::launch::spawn(&state, &from, launches, &lang);
+    // each once it is ready (made, its mission kept), kept for a stop (agent_prepare.rs `then_kept`); launch.rs runs
+    // them one at a time on the whole place
+    tokio::spawn(async move {
+        for (agent, member) in agents {
+            let launch = crate::agent_prepare::After::Launch { from: from.name.clone(), brief: brief_of(&member), lang: lang.clone() };
+            crate::agent_prepare::then_kept(&state, &agent.name, launch).await;
+        }
+    });
 }
 
 /// A member's brief for its launch: its role, its mission, its first actions.

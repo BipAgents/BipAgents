@@ -1574,19 +1574,14 @@ async fn agent_card(
     // other tiles wait for the person (`suggested`)
     let tools = strings(proposal, "tools");
     let handover = str_of(proposal, "handover");
-    {
-        let (state, agent, kind, tools) = (state.clone(), agent.clone(), kind.clone(), tools.clone());
-        let (by, handover, lang) = (from.display_name.clone(), handover.clone(), lang.to_string());
-        crate::agent_prepare::then(&agent.name.clone(), async move {
-            crate::guide_team::look_and_tools(&state, &agent, &kind, None, &tools).await;
-            let config = state.config();
-            let agent = config.agents.get(&agent.name).cloned().unwrap_or(agent);
-            if let Err(exc) = hand_over(&config, &agent, &by, &handover, &lang) {
-                tracing::warn!(target: "bipbridge::guide", agent = %agent.name, error = %exc, "new agent's handover not kept");
-            }
-        })
-        .await;
-    }
+    let card_after = crate::agent_prepare::After::Card {
+        kind: kind.clone(),
+        tools: tools.clone(),
+        handover: handover.clone(),
+        by: from.display_name.clone(),
+        lang: lang.to_string(),
+    };
+    crate::agent_prepare::then_kept(state, &agent.name, card_after).await;
     let mut suggested: Vec<String> =
         tools.into_iter().filter(|t| !crate::guide_team::ON_AT_CREATION.contains(&t.as_str())).collect();
     suggested.extend(strings(proposal, "services"));
@@ -1602,7 +1597,9 @@ async fn agent_card(
             known: handover,
             first: Some(str_of(proposal, "first")).filter(|f| !f.trim().is_empty()).into_iter().collect(),
         };
-        crate::launch::spawn(state, from, vec![(agent.clone(), brief)], lang);
+        // once it is ready (its look and handover done), kept for a stop (agent_prepare.rs `then_kept`)
+        let launch_after = crate::agent_prepare::After::Launch { from: from.name.clone(), brief, lang: lang.to_string() };
+        crate::agent_prepare::then_kept(state, &agent.name, launch_after).await;
     } else {
         // its first words say what she asked for, not its kind's generic line (bug 15/11)
         crate::welcome::wait_for_role(&config, &agent, &kind, lang, Some(&role));

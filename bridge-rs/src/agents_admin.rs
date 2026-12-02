@@ -1028,6 +1028,8 @@ pub async fn discard_all_unfinished(config: SharedConfig, run: Run) {
         .filter(|e| e.path().join(MAKING_MARK).exists())
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|id| PROFILE_ID.is_match(id) && !config.agents.contains_key(id) && !pooled.contains(id))
+        // nor one being made or taken right now (a refill under way, a take at the very start)
+        .filter(|id| !crate::agent_pool::is_held(id))
         .filter(|id| !MAKING.lock().unwrap_or_else(|e| e.into_inner()).contains(id))
         .collect();
     for id in left {
@@ -1076,6 +1078,7 @@ pub async fn from_spare(
         id: agent.name.clone(),
         make: None,
         before: crate::rules_live::offered_now(&config),
+        after: Vec::new(),
     };
     // held before it is listed: no turn slips in before its preparation
     crate::agent_prepare::hold(&config, &entry);
@@ -1100,6 +1103,7 @@ pub fn reserve_now(
         id: agent.name.clone(),
         make: Some(planned.clone()),
         before: crate::rules_live::offered_now(&config),
+        after: Vec::new(),
     };
     crate::agent_prepare::hold(&config, &entry);
     reserve_agent(shared, &agent)?;
@@ -2969,6 +2973,7 @@ async fn claim(State(state): State<AppState>, Json(body): Json<Claim>) -> ApiRes
 async fn get_settings(State(state): State<AppState>, UrlPath(agent_id): UrlPath<String>) -> ApiResult<Response> {
     let config = state.config();
     let agent = editable(&config, &agent_id).map_err(|_| not_managed())?;
+    crate::cloud_setup::wait_ready(&agent.name).await; // its profile made first (review n4)
     match read_settings(&config, &agent, &state.http).await {
         Ok(settings) => Ok(web::ok(settings)),
         Err(exc) if exc.downcast_ref::<GatewayError>().is_some() => Err(HttpError::new(502, "your agent isn't answering right now: try again in a moment")),
@@ -2984,6 +2989,8 @@ async fn put_language(
 ) -> ApiResult<Response> {
     let config = state.config();
     let agent = editable(&config, &agent_id).map_err(|_| not_managed())?;
+    // an agent whose profile is still being made: never its folder made here first (review n3)
+    crate::cloud_setup::wait_ready(&agent.name).await;
     let _guard = LOCK.lock().await;
     let soul_before = read_soul(&config, &agent).unwrap_or_default();
     let previous = crate::souls::split_language(&soul_before).1;
@@ -3013,7 +3020,7 @@ async fn put_thinking(
     let config = state.config();
     let agent = editable(&config, &agent_id).map_err(|_| not_managed())?;
     // an agent a claim is still making: its profile first (its config is written meanwhile)
-    crate::cloud_setup::READINESS.wait(&agent.name, crate::cloud_setup::READY_WAIT).await;
+    crate::cloud_setup::wait_ready(&agent.name).await;
     let _guard = LOCK.lock().await;
     match choose_thinking(&config, &agent, &body.level) {
         Ok(level) => Ok(web::ok(json!({"id": agent.name, "thinking": level}))),
@@ -3032,6 +3039,7 @@ async fn put_model(
 ) -> ApiResult<Response> {
     let config = state.config();
     let agent = editable(&config, &agent_id).map_err(|_| not_managed())?;
+    crate::cloud_setup::wait_ready(&agent.name).await; // its profile made first (review n3)
     // a model that runs outside (an Ollama cloud model on the person's Ollama: review R3): the protection before the
     // model is written (review R2, F1)
     let mut pending = None;
@@ -3071,6 +3079,7 @@ async fn patch_settings(
     Json(body): Json<AgentSettings>,
 ) -> ApiResult<Response> {
     let agent = editable(&state.config(), &agent_id).map_err(|_| not_managed())?;
+    crate::cloud_setup::wait_ready(&agent.name).await; // its profile made first (review n3)
     {
         let _guard = LOCK.lock().await;
         if let Err(exc) = write_settings(&state.config, &agent, &body, &default_run()).await {
