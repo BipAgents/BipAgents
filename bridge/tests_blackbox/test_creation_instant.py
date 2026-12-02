@@ -353,3 +353,32 @@ def test_a_team_made_past_the_pool_without_a_stop(bridges, fakes):
     note("control team (no stop): mission kept", missions, "launched", sorted(launched()))
     assert all(missions.values()) and launched() == set(ids)
 
+
+def test_bip_instructs_the_ten_agents_it_just_made(bridges, fakes):
+    """Alex 2/12: Bip makes ten agents (its cards, three spares) and gives each its instructions: its first message to
+    each is not counted between agents (agent_hops.rs `take_first`), so all ten go past the cap of 4."""
+    bridge, bip = offer(bridges, fakes, 3, guide_max=30)
+    bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": bip, "on": False})
+    give_token(bridge, bip, GUIDE_TOKEN)
+    names = [f"Equipier {i}" for i in range(10)]
+    answers(fakes, 60, "Compris.")
+    ids = []
+    for name in names:   # one card of Bip's at a time: proposed, then made
+        made = call(bridge, "propose_agent", {"kind": "daily", "name": name, "for": "me", "role": f"S'occupe de {name}"},
+                    token=GUIDE_TOKEN)
+        assert not made["isError"], text_of(made)
+        card = next(c for c in bridge.get("/v1/guide", headers=AUTH).json()["proposals"] if c.get("name") == name)
+        accepted = bridge.post(f"/v1/guide/proposals/{card['id']}/accept", headers=AUTH, json={"lang": "fr"})
+        assert accepted.status_code == 201, accepted.text
+        ids.append(accepted.json()["agent"]["id"])
+        give_token(bridge, bip, GUIDE_TOKEN)   # registered again (its tools changed with the new agent)
+    for agent in ids:
+        bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": agent, "on": False})
+    give_token(bridge, bip, GUIDE_TOKEN)
+    said = [text_of(call(bridge, "message_agent", {"target": name, "message": "Ta mission : la liste des courses."},
+                         token=GUIDE_TOKEN)) for name in names]
+    # the ten first instructions all delivered (the cap is 4), none of them counted
+    assert all("answered" in s for s in said), said
+    assert bridge.log_tail(400000).count("its creator's first, not counted") == 10
+    # (the later messages, counted up to the cap, are agent_hops.rs' unit test: here an 11th call in the same turn
+    # meets the per-turn limit of 10 calls of one tool first)
