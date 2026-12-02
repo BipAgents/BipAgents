@@ -53,8 +53,9 @@ A card refused (« Non ») makes no session.
 
 **End reasons** (`ended`, also `BYE`/`END` payloads): `user_stop` (Arrêter on the phone, Settings, or the bridge's
 kill switch), `expired` (the internal time limit), `idle` (no stream for `idle_minutes`), `off` (the person
-switched « Autoriser » off, or the place switched the feature off), `task_done` (the agent said it is done:
-`ask_phone_exit` with `done`), `replaced` (a newer session for the same agent and sites).
+switched « Autoriser » off, or the place switched the feature off), `replaced` (a newer session for the same agent and
+sites); `task_done` is no longer used: since 02/12 the agent never ends a session (Alex's iPhone: `done` said right
+after the first page ended it, « Bip a fini » on the relay screen, the next page refused).
 
 **Limits, per session** (none is a setting of the person; counted by the bridge across reconnects):
 
@@ -241,7 +242,7 @@ never as a refusal.
   refuses servers. No Boîte line, no wait (browser_mcp.rs `Verdict::Banned`, phone_exit/agent.rs `ban_text`).
 - `ask_phone_exit` (bridge MCP tool, owned agents only, listed while the person's « Autoriser » is on, always in view
   then: tool_diet.rs): `{"site", "reason"}` makes the card (or says it is waiting,
-  already live, or why not); `{"site", "done": true}` ends the agent's session for that site (`task_done`).
+  already live, or why not); `done` (an older tool list) is answered and ends nothing.
 
 ## 8. Apps
 
