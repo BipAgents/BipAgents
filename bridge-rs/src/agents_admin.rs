@@ -1018,13 +1018,16 @@ pub async fn discard_all_unfinished(config: SharedConfig, run: Run) {
         return;
     }
     let root = PathBuf::from(install_home(&config)).join("profiles");
+    // never a spare of the pool (2/12 lab: a spare kept its mark, and every start of the bridge — each update wave —
+    // removed the whole pool, never made again)
+    let pooled = crate::agent_pool::pooled(&config);
     let left: Vec<String> = std::fs::read_dir(&root)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.path().join(MAKING_MARK).exists())
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|id| PROFILE_ID.is_match(id) && !config.agents.contains_key(id))
+        .filter(|id| PROFILE_ID.is_match(id) && !config.agents.contains_key(id) && !pooled.contains(id))
         .filter(|id| !MAKING.lock().unwrap_or_else(|e| e.into_inner()).contains(id))
         .collect();
     for id in left {
@@ -1066,6 +1069,7 @@ pub async fn from_spare(
     crate::profile_files::edit(&folder.join("profile.yaml"), |data| {
         data.insert("description", Yaml::str(&planned.description))
     })?;
+    let _ = std::fs::remove_file(folder.join(MAKING_MARK)); // a spare made before its mark was taken off at the pool
     let agent = spare.agent(&config, &planned.name);
     wait_served(http, &agent, true).await?;
     let entry = crate::agent_prepare::Entry {

@@ -329,11 +329,19 @@ pub fn add(config: &Config, made: &[Spare]) -> anyhow::Result<()> {
     let _lock = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut kept: Vec<Spare> = read_raw(config).into_iter().filter(|s| usable(config, s)).collect();
     for spare in made {
+        // made: no longer « a creation cut short » (agents_admin.rs MAKING_MARK, removed at the next start)
+        let _ = std::fs::remove_file(profile_folder(config, &spare.id).join(crate::agents_admin::MAKING_MARK));
         if !kept.iter().any(|s| s.id == spare.id) {
             kept.push(spare.clone());
         }
     }
     write_raw(config, &kept)
+}
+
+/// Every id the pool file lists (usable or not).
+pub fn pooled(config: &Config) -> HashSet<String> {
+    let _lock = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    read_raw(config).into_iter().map(|s| s.id).collect()
 }
 
 /// The variables a model's key may be kept in (cloud_setup.rs `MODEL_KEYS`, and Hermes' other providers).
