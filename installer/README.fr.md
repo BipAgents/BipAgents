@@ -322,12 +322,15 @@ les autres (`installer/cloud/seat-agent.py`, 2026-10-30) :
   5 Go et, au-delà de 95 %, son pont met en pause l'espace de travail de ses agents (rien n'est effacé) jusqu'à
   repasser sous 90 %.
 - **Mémoire et processeur : une part souple, un plafond dur.** Le `user-<uid>.slice` de chaque place : `MemoryHigh`
-  = 80 % de la mémoire ÷ les places (au moins 768 Mo ; au-delà la place ralentit), `MemoryMax` 128 Mo plus haut et
+  = 80 % de la mémoire ÷ les places, comptées au plus jusqu'au `max_places` du serveur (au moins 768 Mo ; au-delà
+  la place ralentit ; une place de réserve vide n'a que 384 Mo et 1 Go d'échange, 02/12), `MemoryMax` 128 Mo plus
+  haut et
   `MemorySwapMax` le reste de sa part. La part : (mémoire + échange − 1 Go, le zram compté pour moitié) ÷ les places,
   jamais moins de 2 Go (l'usage normal d'une personne : à 6-7 places sur 8 Go, les parts dépassent alors le serveur)
   ni plus de la moitié du serveur. Une place bloquée à son plafond (échange plein, programmes en attente de mémoire)
-  perd le programme qui tient le plus de mémoire, jamais le pont, Hermes ni Pocket (01/12 : une place avait rempli
-  tout l'échange d'un VPS-1). `CPUWeight` égal, `TasksMax` 8192.
+  perd le programme qui tient le plus de mémoire, jamais le pont, Hermes, Pocket ni la sauvegarde (01/12 : une place
+  avait rempli tout l'échange d'un VPS-1 ; 02/12 : restic arrêté en route bloquait les sauvegardes
+  d'une place). `CPUWeight` égal, `TasksMax` 8192.
 - **Les agents le savent** (places de l'offre seulement) : leur espace est petit, les gros outils n'y rentrent pas,
   proposer GitHub Actions ou un service en ligne ; jamais de chiffres.
 

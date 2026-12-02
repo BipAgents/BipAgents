@@ -587,6 +587,10 @@ def test_the_history_is_thinned_once_a_day_and_at_once_under_a_new_rule():
     assert backup.thin_due({"pruned": now - backup.PRUNE_EVERY, "retention": backup.RETENTION}, now)
     # thinned yesterday under the old rule (12 weekly snapshots): thinned now, not in 23 hours
     assert backup.thin_due({"pruned": now - 3600}, now)
+    # a thinning that failed: tried again THIN_RETRY later, not at every backup
+    failed = {"pruned": now - 2 * backup.PRUNE_EVERY, "retention": backup.RETENTION, "thin_failed_at": now - 3600}
+    assert not backup.thin_due(failed, now)
+    assert backup.thin_due(dict(failed, thin_failed_at=now - backup.THIN_RETRY), now)
 
 
 def test_no_backup_rule_keeps_anything_past_30_days():
