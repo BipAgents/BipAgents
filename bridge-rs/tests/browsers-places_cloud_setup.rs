@@ -774,7 +774,8 @@ async fn spare_agents_make_new_agents_files_only() {
     let names: Vec<String> = results.iter().map(|r| r.as_ref().unwrap().name.clone()).collect();
     assert_eq!(names.iter().filter(|n| agent_pool::is_spare_id(n)).count(), 2, "{names:?}");
     assert_eq!(names[2], "jardin");
-    assert!(commands.lock().unwrap().iter().any(|c| is_create(c, "jardin")));
+    // listed at once, made right after (agent_prepare.rs, Alex 2/12)
+    until("jardin made right after", || commands.lock().unwrap().iter().any(|c| is_create(c, "jardin"))).await;
 
     // Without spares (as before): the batch path for one agent, to compare.
     let snapshot = shared.get();
@@ -783,7 +784,7 @@ async fn spare_agents_make_new_agents_files_only() {
     let plain = bipbridge::config::SharedConfig::new(none); // the pool off: spares never taken
     let body = NewAgent { name: "Zoé".into(), kind: Some("daily".into()), lang: Some("fr".into()), ..Default::default() };
     let started = std::time::Instant::now();
-    let zoe = agents_admin::create_agent(&plain, &body, &http, &run).await.unwrap();
+    let zoe = agents_admin::create_agent_ready(&plain, &body, &http, &run).await.unwrap();
     let plain_time = started.elapsed();
     assert_eq!(zoe.name, "zoe");
     eprintln!(

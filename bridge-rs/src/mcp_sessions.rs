@@ -65,6 +65,8 @@ pub struct Sessions {
     changed: Notify,
     /// New agents whose first turn waits for their tools (agents_admin.rs `tools_loaded`).
     first_turns: Mutex<std::collections::HashSet<String>>,
+    /// New agents still being prepared after their creation answered (agent_prepare.rs): their turns wait.
+    preparing: Mutex<std::collections::HashSet<String>>,
     /// A session listed its tools.
     listing: Notify,
 }
@@ -72,6 +74,10 @@ pub struct Sessions {
 /// How long a new agent's first turn waits for its Hermes to list the bridge's tools (its gateway restarting once the
 /// hub is calm); then it goes on without them.
 pub const FIRST_TURN_WAIT: Duration = Duration::from_secs(20);
+
+/// How long a turn of a new agent waits for its preparation (agent_prepare.rs: a spare's takes about 2 s, a profile
+/// made when no spare was left 10 to 60 s, longer at the end of a burst); then it goes, and fails as it would.
+pub const PREPARE_WAIT: Duration = Duration::from_secs(240);
 
 pub static SESSIONS: LazyLock<Sessions> = LazyLock::new(Sessions::default);
 
@@ -172,11 +178,51 @@ impl Sessions {
         self.listing.notify_waiters();
     }
 
-    /// Before a turn of `agent` starts: a new agent held by `hold_first_turn` waits until its Hermes has listed the
-    /// bridge's tools, at most `limit`, once (the turns after it never wait). Whether it waited.
-    pub async fn first_turn(&self, agent: &str, limit: Duration) -> bool {
-        if !lock(&self.first_turns).contains(agent) {
+    /// `agent` was just created and is being prepared (agent_prepare.rs): its turns wait ([`Self::prepared`]).
+    pub fn hold_preparing(&self, agent: &str) {
+        lock(&self.preparing).insert(agent.to_string());
+    }
+
+    /// `agent`'s preparation is over: the turns it held go.
+    pub fn release_preparing(&self, agent: &str) {
+        lock(&self.preparing).remove(agent);
+        self.listing.notify_waiters();
+    }
+
+    /// Whether `agent` is still being prepared.
+    pub fn preparing(&self, agent: &str) -> bool {
+        lock(&self.preparing).contains(agent)
+    }
+
+    /// Before a turn of `agent` starts: a new agent still being prepared waits for the end of it, at most `limit`
+    /// (its person's message, another agent's, a routine's: kept, then passed on, never refused). Whether it waited.
+    pub async fn prepared(&self, agent: &str, limit: Duration) -> bool {
+        if !self.preparing(agent) {
             return false;
+        }
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let released = self.listing.notified();
+            tokio::pin!(released);
+            released.as_mut().enable();
+            if !self.preparing(agent) {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, released).await.is_err() {
+                tracing::warn!(target: "bipbridge::agents", agent, "turn of a new agent: its preparation took too long, it goes");
+                break;
+            }
+        }
+        true
+    }
+
+    /// Before a turn of `agent` starts: a new agent still being prepared waits for it ([`Self::prepared`]); one held
+    /// by `hold_first_turn` waits until its Hermes has listed the bridge's tools, at most `limit`, once (the turns
+    /// after it never wait). Whether it waited.
+    pub async fn first_turn(&self, agent: &str, limit: Duration) -> bool {
+        let prepared = self.prepared(agent, PREPARE_WAIT).await;
+        if !lock(&self.first_turns).contains(agent) {
+            return prepared;
         }
         let deadline = tokio::time::Instant::now() + limit;
         loop {
@@ -317,6 +363,29 @@ mod tests {
         assert!(!s.has_listed("lea"));
         s.listed(&lea, "aaa");
         assert!(s.has_listed("lea"));
+    }
+
+    /// Alex 2/12: an agent is created at once, prepared after; a turn meanwhile (its person's, another agent's) is
+    /// kept and goes when the preparation ends, never refused.
+    #[tokio::test]
+    async fn a_turn_waits_for_the_new_agents_preparation() {
+        let s = std::sync::Arc::new(Sessions::default());
+        assert!(!s.first_turn("lea", Duration::from_secs(5)).await, "not being prepared: never waits");
+        s.hold_preparing("lea");
+        assert!(s.preparing("lea"));
+        let (waiter, started) = (s.clone(), Instant::now());
+        let turn = tokio::spawn(async move { waiter.first_turn("lea", Duration::from_secs(10)).await });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!turn.is_finished(), "kept while it is prepared");
+        s.release_preparing("lea");
+        assert!(turn.await.unwrap());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(!s.preparing("lea") && !s.first_turn("lea", Duration::from_secs(5)).await);
+        // past its limit it goes anyway
+        s.hold_preparing("max");
+        let started = Instant::now();
+        assert!(s.prepared("max", Duration::from_millis(200)).await);
+        assert!(started.elapsed() >= Duration::from_millis(200));
     }
 
     #[tokio::test]

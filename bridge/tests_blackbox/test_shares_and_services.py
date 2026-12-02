@@ -3,6 +3,8 @@ connected to an agent from the app's catalog (`/v1/tool-catalog`, `/v1/agents/{i
 and test_services.py, over HTTP; the profiles' changes go through the fake `hermes`."""
 import json
 
+import yaml
+
 from bbkit.common import AUTH
 from bbkit.servers import wait_until
 from conftest import managed_install, profile, servers, wait_registered
@@ -19,17 +21,25 @@ def sandboxed(bridges, fakes):
     return bridge, hub
 
 
-def volumes_set(bridge, agent):
-    return next(json.loads(args[5]) for args in reversed(bridge.commands.of("hermes"))
-                if args[:5] == ["-p", agent, "config", "set", "terminal.docker_volumes"])
+def volumes_now(hub, agent):
+    """The docker volumes `agent`'s profile has now, None when none was set yet. The bridge writes them itself, as
+    Hermes' `config set` does (config.yaml, and the `.env` variable Hermes mirrors them in), never through a `hermes`
+    command: 2.2 s each in Hermes 0.23.5, one per agent whose mounts change at each creation (2/12)."""
+    data = yaml.safe_load((profile(hub, agent) / "config.yaml").read_text()) or {}
+    return (data.get("terminal") or {}).get("docker_volumes")
 
 
-def volumes_now(bridge, agent):
-    """The docker volumes last set for `agent`, None when none was set yet."""
-    try:
-        return volumes_set(bridge, agent)
-    except StopIteration:
-        return None
+def mirrored(hub, agent):
+    """The volumes in the profile's `.env` (`TERMINAL_DOCKER_VOLUMES`, JSON in double quotes as Hermes writes it)."""
+    for line in (profile(hub, agent) / ".env").read_text().splitlines():
+        if line.startswith("TERMINAL_DOCKER_VOLUMES="):
+            return json.loads(json.loads(line.split("=", 1)[1]))
+    return None
+
+
+def no_volumes_command(bridge):
+    return not any(args[3:5] == ["config", "set"] and args[5:6] == ["terminal.docker_volumes"]
+                   for args in bridge.commands.of("hermes"))
 
 
 def test_the_agents_in_a_sandbox_read_each_others_shares_until_one_is_isolated(bridges, fakes):
@@ -42,9 +52,10 @@ def test_the_agents_in_a_sandbox_read_each_others_shares_until_one_is_isolated(b
     root = bridge.state_dir / "shares"
     # Wellness writes in /partage, Vie reads it read-only, and the other way round; the person's own mount is kept.
     vie = ["/home/x/photos:/photos:ro", f"{root}/vie:/partage:z", f"{root}/wellness:/lecture/wellness:ro,z"]
-    assert wait_until(lambda: volumes_now(bridge, "vie") == vie, timeout=20), (volumes_now(bridge, "vie"),
+    assert wait_until(lambda: volumes_now(hub, "vie") == vie, timeout=20), (volumes_now(hub, "vie"),
                                                                                bridge.log_tail(4000))
-    assert volumes_now(bridge, "wellness") == [f"{root}/wellness:/partage:z", f"{root}/vie:/lecture/vie:ro,z"]
+    assert volumes_now(hub, "wellness") == [f"{root}/wellness:/partage:z", f"{root}/vie:/lecture/vie:ro,z"]
+    assert mirrored(hub, "vie") == vie and no_volumes_command(bridge)
     assert (root / "wellness").is_dir() and oct((root / "wellness").stat().st_mode & 0o777) == "0o777", (
         sorted(p.name for p in root.iterdir()) if root.exists() else None, bridge.log_tail(6000))
     assert (hub / "profiles" / "vie" / "skills" / "shared-data" / "SKILL.md").exists()
@@ -52,20 +63,20 @@ def test_the_agents_in_a_sandbox_read_each_others_shares_until_one_is_isolated(b
     bridge.commands.clear()
     isolate = bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "wellness", "on": True})
     assert isolate.status_code == 200, isolate.text
-    assert wait_until(lambda: volumes_now(bridge, "vie") == ["/home/x/photos:/photos:ro"], timeout=20), \
-        volumes_now(bridge, "vie")
-    assert volumes_now(bridge, "wellness") == []
+    assert wait_until(lambda: volumes_now(hub, "vie") == ["/home/x/photos:/photos:ro"], timeout=20), \
+        volumes_now(hub, "vie")
+    assert volumes_now(hub, "wellness") == []
     assert not (hub / "profiles" / "vie" / "skills" / "shared-data").exists()
 
 
 def test_only_agents_in_a_sandbox_take_part(bridges, fakes):
-    bridge, _ = sandboxed(bridges, fakes)
+    bridge, hub = sandboxed(bridges, fakes)
     bridge.start()
     wait_registered(bridge, ["vie", "wellness", "budget"])
-    assert wait_until(lambda: volumes_now(bridge, "wellness") is not None, timeout=20)
+    assert wait_until(lambda: volumes_now(hub, "wellness") is not None, timeout=20)
     # Budget runs its tools on this machine: no shared folder of its own, nothing it reads, nothing read of it
-    assert volumes_now(bridge, "budget") is None
-    assert not any("budget" in v for v in volumes_now(bridge, "vie") + volumes_now(bridge, "wellness"))
+    assert volumes_now(hub, "budget") is None
+    assert not any("budget" in v for v in volumes_now(hub, "vie") + volumes_now(hub, "wellness"))
     assert not (bridge.state_dir / "shares" / "budget").exists()
 
 
@@ -81,12 +92,12 @@ def test_deleting_an_agent_stops_the_others_reading_it(bridges, fakes):
     bridge.start()
     wait_registered(bridge, ["vie", "wellness", "budget"])
     root = bridge.state_dir / "shares"
-    assert wait_until(lambda: f"{root}/wellness:/lecture/wellness:ro,z" in (volumes_now(bridge, "vie") or []), timeout=20), (
-        volumes_now(bridge, "vie"), (bridge.state_dir / "agent-rules.json").read_text(), bridge.log_tail(6000))
+    assert wait_until(lambda: f"{root}/wellness:/lecture/wellness:ro,z" in (volumes_now(hub, "vie") or []), timeout=20), (
+        volumes_now(hub, "vie"), (bridge.state_dir / "agent-rules.json").read_text(), bridge.log_tail(6000))
     bridge.commands.clear()
     assert bridge.delete("/v1/agents/wellness", headers=AUTH).status_code == 204
-    assert wait_until(lambda: volumes_now(bridge, "vie") == ["/home/x/photos:/photos:ro"], timeout=20), \
-        volumes_now(bridge, "vie")
+    assert wait_until(lambda: volumes_now(hub, "vie") == ["/home/x/photos:/photos:ro"], timeout=20), \
+        volumes_now(hub, "vie")
     assert not (root / "wellness").exists()
 
 

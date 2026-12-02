@@ -39,7 +39,7 @@
 //! back, with the volume's latest content. Backups and exports take a linked volume like a working one
 //! (installer/bipinstall/volumes.py), and the link as a link.
 //!
-//! The new `docker_volumes` are set as sandbox.rs sets them (`hermes config set`), each change logged under
+//! The new `docker_volumes` are set by Hermes' own `config set`, each change logged under
 //! `bipbridge::sandbox`, the gateway restarted and the agent's old sandbox containers removed (they still mount the
 //! folders). `<data>/sandbox.json` (`adopted`) keeps the mounts as they were before, for `--undo`, and the volumes to
 //! refresh. Nothing here reads a file's content but to look for a folder's name in the agent's own files, and nothing
@@ -828,7 +828,8 @@ fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-/// The new mounts set (as sandbox.rs sets them), the gateway restarted, the old sandbox containers removed.
+/// The new mounts set (Hermes' own `config set`: an administrator's command, not on a creation's path), the gateway
+/// restarted, the old sandbox containers removed.
 async fn set_volumes(
     config: &Config,
     agent: &AgentConfig,

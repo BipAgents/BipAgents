@@ -204,7 +204,7 @@ async fn ensure_guide(state: &AppState, lang: &str) -> ApiResult<(AgentConfig, b
             // in a task of its own: an app that gives up waiting never leaves it half made (agent_making.rs)
             let (shared, http) = (state.config.clone(), state.http.clone());
             crate::agent_making::detached(async move {
-                crate::agents_admin::create_agent(&shared, &request, &http, &crate::agents_admin::default_run()).await
+                crate::agents_admin::create_agent_ready(&shared, &request, &http, &crate::agents_admin::default_run()).await
             })
             .await
             .and_then(|made| made)

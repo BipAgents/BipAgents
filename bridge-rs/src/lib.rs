@@ -109,6 +109,7 @@ pub mod agents_admin;
 /// Spare agents made ahead, so a new agent is files only (no Python counterpart).
 pub mod agent_making;
 pub mod agent_pool;
+pub mod agent_prepare;
 /// How each agent answers: short, balanced, detailed or the person's own style (no Python counterpart).
 pub mod answer_style;
 /// The person's time zone and standard dates (no Python counterpart).

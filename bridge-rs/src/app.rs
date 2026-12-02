@@ -409,6 +409,12 @@ impl AppState {
             self.spawn(crate::agent_tools::register_all(self.config.clone(), agents_admin::default_run()));
             // a creation cut short by the bridge's stop: its half-made profile removed, never offered to link
             self.spawn(agents_admin::discard_all_unfinished(self.config.clone(), agents_admin::default_run()));
+            // agents created that a stop left half prepared (agent_prepare.rs): their turns held, prepared again
+            crate::agent_prepare::resume(&self.config, &self.http, &agents_admin::default_run());
+            // the spares missing (taken before a stop, or their profiles gone: a restore), made once the hub is calm
+            if crate::agent_pool::wanted(&config) > 0 && !config.agents.is_empty() {
+                crate::agent_pool::refill_soon(&self.config, &self.http, &agents_admin::default_run());
+            }
             // an agent's thread that an unpatched Hermes v0.22.5 moved aside, put back (welcome.rs)
             self.spawn(crate::welcome::restore_moved_aside_all(self.clone()));
             let shared = self.config.clone();

@@ -327,6 +327,11 @@ pub fn edit(path: &Path, change: impl FnOnce(&mut Yaml)) -> anyhow::Result<bool>
 /// [`edit`] whose change may refuse (nothing written then).
 pub fn try_edit(path: &Path, change: impl FnOnce(&mut Yaml) -> anyhow::Result<()>) -> anyhow::Result<bool> {
     let _lock = lock(&folder_of(path))?;
+    edit_held(path, change)
+}
+
+/// [`try_edit`], the profile's lock already held by the caller.
+fn edit_held(path: &Path, change: impl FnOnce(&mut Yaml) -> anyhow::Result<()>) -> anyhow::Result<bool> {
     let before = load(path)?;
     let mut data = if before.is_map() { before.clone() } else { Yaml::map() };
     change(&mut data)?;
@@ -442,6 +447,134 @@ pub fn set_key(data: &mut Yaml, key: &str, value: Yaml) {
         }
     }
     node.insert(last, value);
+}
+
+// -- Hermes' terminal settings, written here ------------------------------------------------------------------------
+
+/// The `terminal.*` keys Hermes mirrors in the profile's `.env` as `TERMINAL_<KEY>` (hermes_cli/config.py
+/// `TERMINAL_CONFIG_ENV_MAP`, 0.23.5; `backend` is `TERMINAL_ENV`): terminal_tool reads the variables.
+const TERMINAL_MIRRORED: &[&str] = &[
+    "modal_mode", "degraded_mode", "temp_dir", "timeout", "lifetime_seconds", "docker_image", "docker_forward_env",
+    "modal_image", "daytona_image", "vercel_runtime", "vercel_image", "ssh_host", "ssh_user", "ssh_port", "ssh_key",
+    "container_cpu", "container_memory", "container_disk", "container_persistent", "docker_volumes", "docker_env",
+    "docker_mount_cwd_to_workspace", "docker_network", "docker_extra_args", "docker_shm_size", "docker_run_as_host_user",
+    "docker_snap_compat", "docker_persist_across_processes", "docker_shared_container_key", "docker_orphan_reaper",
+    "sandbox_dir", "persistent_shell", "home_mode",
+];
+
+/// The `.env` variable of `terminal.<key>` (None: Hermes writes none; `cwd` never gets one from `config set`).
+fn terminal_variable(key: &str) -> Option<String> {
+    match key {
+        "backend" => Some("TERMINAL_ENV".into()),
+        k if TERMINAL_MIRRORED.contains(&k) => Some(format!("TERMINAL_{}", k.to_uppercase())),
+        _ => None,
+    }
+}
+
+/// The variable's value as Hermes writes it (`_terminal_env_value`, then `_quote_env_value`): JSON for a list or a
+/// mapping, Python's `str` otherwise, in double quotes when it holds a space, `#` or a quote.
+pub(crate) fn terminal_variable_value(value: &Value) -> String {
+    let text = match value {
+        Value::Array(_) | Value::Object(_) => crate::py::dumps(value),
+        other => crate::py::py_str(other),
+    }
+    .replace(['\n', '\r'], "");
+    if !text.chars().any(|c| c == '#' || c == '"' || c == '\'' || c.is_whitespace()) {
+        return text;
+    }
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Hermes' own lock of a `.env` (hermes_cli/config.py `_env_write_lock`: `flock` on `<.env>.lock`), held while this
+/// bridge rewrites it, as Hermes holds it for its own read-modify-write: a gateway writing the same file meanwhile
+/// never loses a line.
+fn env_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let file = options.open(path.with_file_name(name))?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{}: kept locked", path.display())));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+/// `KEY=value` in the `.env` at `path`, as Hermes' `save_env_value` writes it: the line that sets the key replaced
+/// where it is (`export KEY=` and `KEY = ` too), else added at the end; the other lines kept; Hermes' lock of the
+/// file held. Whether it changed.
+fn set_env_held(path: &Path, key: &str, value: &str) -> std::io::Result<bool> {
+    let _hermes = env_lock(path)?;
+    let before = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let sets = |line: &str| {
+        let line = line.trim();
+        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        line.split_once('=').is_some_and(|(name, _)| name.trim() == key)
+    };
+    let mut lines: Vec<String> = before.split_inclusive('\n').map(str::to_string).collect();
+    let wanted = format!("{key}={value}\n");
+    match lines.iter().position(|line| sets(line)) {
+        Some(i) => lines[i] = wanted,
+        None => {
+            if lines.last().is_some_and(|l| !l.ends_with('\n')) {
+                lines.last_mut().unwrap().push('\n');
+            }
+            lines.push(wanted);
+        }
+    }
+    let after = lines.concat();
+    if after == before {
+        return Ok(false);
+    }
+    write_atomic(path, after.as_bytes())?;
+    Ok(true)
+}
+
+/// Hermes' `config set terminal.<key> <value>` done here (hermes_cli/config.py `set_config_value`): `terminal.<key>`
+/// in the profile's config.yaml and the `.env` variable Hermes mirrors it in, under the profile's lock, each written
+/// only when it changes. No `hermes` command: one takes 2,2 s in Hermes 0.23.5 (0,19 s for `--version`), and a new
+/// agent cost one per agent whose mounts changed (shares.rs: 7,6 s of a creation on the 1/12 lab) and four per
+/// sandbox set up (sandbox.rs). The person's own Hermes is left as it is, as [`hermes`] leaves it. Whether a file
+/// changed.
+pub fn set_terminal(folder: &Path, key: &str, value: &Value) -> anyhow::Result<bool> {
+    if hands_off(folder) {
+        tracing::info!(target: "bipbridge::agents", folder = %folder.display(), key, "left as it is: the person's own Hermes");
+        return Ok(false);
+    }
+    if !folder.is_dir() {
+        // a profile removed meanwhile (its agent deleted): never made again here (Hermes refused: « does not exist »)
+        anyhow::bail!("{}: no such profile", folder.display());
+    }
+    let _lock = lock(folder)?;
+    let written = edit_held(&folder.join("config.yaml"), |data| {
+        set_key(data, &format!("terminal.{key}"), pyyaml::from_json(value));
+        Ok(())
+    })?;
+    let mirrored = match terminal_variable(key) {
+        Some(variable) => set_env_held(&folder.join(".env"), &variable, &terminal_variable_value(value))?,
+        None => false,
+    };
+    Ok(written || mirrored)
+}
+
+/// [`set_terminal`] from async code: on a blocking thread, where the profile's lock may be waited for.
+pub async fn set_terminal_soon(folder: &Path, key: &str, value: Value) -> anyhow::Result<bool> {
+    let (folder, key) = (folder.to_path_buf(), key.to_string());
+    tokio::task::spawn_blocking(move || set_terminal(&folder, &key, &value)).await?
 }
 
 /// [`set_key`] for each of `keys` in the config file at `path`, in one locked [`edit`]; whether it was written.
@@ -629,6 +762,68 @@ pub fn reconcile_all(config: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The terminal settings written here as Hermes' `hermes -p vie config set terminal.<key> <value>` writes them
+    /// (the `.env` below is what 0.23.5 and 0.23.1 wrote on 2/12, byte for byte, from the same file and the same five
+    /// commands as the bridge sends them; config.yaml the same document, PyYAML's layout); no `hermes` command.
+    #[test]
+    fn terminal_settings_are_written_as_hermes_config_set_writes_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("profiles/vie");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("config.yaml"), "model:\n  provider: custom\nterminal:\n  backend: docker\n").unwrap();
+        std::fs::write(folder.join(".env"), "API_SERVER_KEY=abc\nexport TERMINAL_DOCKER_IMAGE=old\n").unwrap();
+        std::fs::set_permissions(folder.join(".env"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let volumes = serde_json::json!(["bipagents-files-vie:/fichiers:ro", "bipagents-share-wellness:/lecture/wellness:ro"]);
+        let env = serde_json::json!({"HTTPS_PROXY": "http://10.233.80.2:3128", "LANG": "fr_FR.UTF-8", "no_proxy": "localhost,127.0.0.1"});
+        let args = serde_json::json!(["--network=bipagents-sandbox", "--dns=127.0.0.1", "--cpus=1.5"]);
+        for (key, value) in [
+            ("docker_volumes", volumes.clone()),
+            ("docker_env", env.clone()),
+            ("docker_network", Value::Bool(false)),
+            ("docker_image", serde_json::json!("localhost/bipagents-sandbox:latest")),
+            ("docker_extra_args", args.clone()),
+        ] {
+            assert!(set_terminal(&folder, key, &value).unwrap(), "{key}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(folder.join(".env")).unwrap(),
+            concat!(
+                "API_SERVER_KEY=abc\n",
+                "TERMINAL_DOCKER_IMAGE=localhost/bipagents-sandbox:latest\n",
+                "TERMINAL_DOCKER_VOLUMES=\"[\\\"bipagents-files-vie:/fichiers:ro\\\", \\\"bipagents-share-wellness:/lecture/wellness:ro\\\"]\"\n",
+                "TERMINAL_DOCKER_ENV=\"{\\\"HTTPS_PROXY\\\": \\\"http://10.233.80.2:3128\\\", \\\"LANG\\\": \\\"fr_FR.UTF-8\\\", \\\"no_proxy\\\": \\\"localhost,127.0.0.1\\\"}\"\n",
+                "TERMINAL_DOCKER_NETWORK=False\n",
+                "TERMINAL_DOCKER_EXTRA_ARGS=\"[\\\"--network=bipagents-sandbox\\\", \\\"--dns=127.0.0.1\\\", \\\"--cpus=1.5\\\"]\"\n",
+            )
+        );
+        assert_eq!(std::fs::metadata(folder.join(".env")).unwrap().permissions().mode() & 0o777, 0o644);
+        let terminal = pyyaml::to_json(load(&folder.join("config.yaml")).unwrap().get("terminal").unwrap());
+        assert_eq!(
+            terminal,
+            serde_json::json!({"backend": "docker", "docker_volumes": volumes, "docker_env": env, "docker_network": false,
+                               "docker_image": "localhost/bipagents-sandbox:latest", "docker_extra_args": args})
+        );
+        assert_eq!(load(&folder.join("config.yaml")).unwrap().get("model").and_then(|m| m.get("provider")).and_then(Yaml::as_str), Some("custom"));
+        // the same again: nothing written (the bytes on disk stay as they are)
+        let before = std::fs::read(folder.join("config.yaml")).unwrap();
+        assert!(!set_terminal(&folder, "docker_volumes", &volumes).unwrap());
+        assert_eq!(std::fs::read(folder.join("config.yaml")).unwrap(), before);
+        // a key Hermes mirrors in no variable (`cwd`): config.yaml only
+        assert!(set_terminal(&folder, "cwd", &serde_json::json!("/workspace")).unwrap());
+        assert!(!std::fs::read_to_string(folder.join(".env")).unwrap().contains("TERMINAL_CWD"));
+        // the person's own Hermes: left as it is
+        let (yaml, dotenv) = (std::fs::read(folder.join("config.yaml")).unwrap(), std::fs::read(folder.join(".env")).unwrap());
+        set_hands_off(Some(dir.path().join("profiles")));
+        assert!(!set_terminal(&folder, "docker_volumes", &serde_json::json!([])).unwrap());
+        assert_eq!(std::fs::read(folder.join("config.yaml")).unwrap(), yaml);
+        assert_eq!(std::fs::read(folder.join(".env")).unwrap(), dotenv);
+        // a profile removed meanwhile is never made again
+        let gone = dir.path().join("elsewhere/profiles/gone");
+        assert!(set_terminal(&gone, "docker_volumes", &serde_json::json!([])).is_err());
+        assert!(!gone.exists());
+    }
 
     /// A gateway's `.env` rewritten (peers.rs `drop_env_line`) keeps its owner and group as well as its mode; when the
     /// bridge may not give them to the new file, the old one stays as it was (coordinator 21/11).

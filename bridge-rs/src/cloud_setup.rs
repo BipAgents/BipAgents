@@ -662,7 +662,7 @@ pub async fn claim_server(
     http: &reqwest::Client,
     run: Option<Run>,
 ) -> anyhow::Result<Vec<Value>> {
-    use crate::agents_admin::{create_agent, default_run, NewAgent};
+    use crate::agents_admin::{create_agent_ready, default_run, NewAgent};
     let run = run.unwrap_or_else(default_run);
     let _preparing = PREPARING.lock().await; // a first agent being prepared is waited for
     if let Err(exc) = apply_locale(&config.get(), request) {
@@ -710,7 +710,7 @@ pub async fn claim_server(
             group: None,
             ..Default::default()
         };
-        let agent = create_agent(config, &body, http, &run).await?;
+        let agent = create_agent_ready(config, &body, http, &run).await?;
         let lang = request.language.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| crate::notebook::place_language(&config.get()).unwrap_or_default());
         if index == 0 {
             become_guide(config, &agent.name, &lang)?;

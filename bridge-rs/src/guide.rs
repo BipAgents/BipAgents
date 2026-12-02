@@ -1431,7 +1431,7 @@ async fn first_run_route(State(state): State<AppState>, Json(body): Json<FirstRu
             // in a task of its own: an app that gives up waiting never leaves it half made (agent_making.rs)
             let (shared, http) = (state.config.clone(), state.http.clone());
             let agent = crate::agent_making::detached(async move {
-                crate::agents_admin::create_agent(&shared, &request, &http, &crate::agents_admin::default_run()).await
+                crate::agents_admin::create_agent_ready(&shared, &request, &http, &crate::agents_admin::default_run()).await
             })
             .await
             .and_then(|made| made)
@@ -1569,17 +1569,30 @@ async fn agent_card(
     // list during its look and tools (a `hermes` command, slow on a busy machine) saw it without the mark and did not
     // put it on its home by itself (28/11). Its look or tools failing never removes it (look_and_tools notes it only).
     note_requested(&state.config(), &agent.name);
-    // its look and the tiles that need nothing, as the form does; the others wait for the person (`suggested`)
+    // its look, the tiles that need nothing (as the form does) and what Bip hands over: files of its profile, done
+    // once it is made and before it is ready (agent_prepare.rs `then`: the card's answer never waits for them); the
+    // other tiles wait for the person (`suggested`)
     let tools = strings(proposal, "tools");
-    crate::guide_team::look_and_tools(state, &agent, &kind, None, &tools).await;
+    let handover = str_of(proposal, "handover");
+    {
+        let (state, agent, kind, tools) = (state.clone(), agent.clone(), kind.clone(), tools.clone());
+        let (by, handover, lang) = (from.display_name.clone(), handover.clone(), lang.to_string());
+        crate::agent_prepare::then(&agent.name.clone(), async move {
+            crate::guide_team::look_and_tools(&state, &agent, &kind, None, &tools).await;
+            let config = state.config();
+            let agent = config.agents.get(&agent.name).cloned().unwrap_or(agent);
+            if let Err(exc) = hand_over(&config, &agent, &by, &handover, &lang) {
+                tracing::warn!(target: "bipbridge::guide", agent = %agent.name, error = %exc, "new agent's handover not kept");
+            }
+        })
+        .await;
+    }
     let mut suggested: Vec<String> =
         tools.into_iter().filter(|t| !crate::guide_team::ON_AT_CREATION.contains(&t.as_str())).collect();
     suggested.extend(strings(proposal, "services"));
     let config = state.config();
     let agent = config.agents.get(&agent.name).cloned().unwrap_or(agent);
     crate::beta_measures::card_accepted(&config, None, now());
-    let handover = str_of(proposal, "handover");
-    hand_over(&config, &agent, &from.display_name, &handover, lang)?;
     let launched = config.guide.first_turns;
     if launched {
         // launched (launch.rs): its creator's brief in its conversation, and it starts on its first step at once

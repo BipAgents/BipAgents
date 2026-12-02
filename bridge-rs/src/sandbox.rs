@@ -900,8 +900,8 @@ pub(crate) async fn mountpoint(run: &Run, podman: &str, volume: &str) -> anyhow:
 }
 
 /// The agent's sandbox isolated: its volumes, its uploads copied in, its terminal settings, the file tools' skill when
-/// it shares or reads. Returns the agent as the bridge now serves it (uploads seen at /fichiers). Err: a podman or
-/// `hermes config set` that failed (the agent then keeps what it had).
+/// it shares or reads. Returns the agent as the bridge now serves it (uploads seen at /fichiers). Err: a podman command
+/// or a write of its settings that failed (the agent then keeps what it had).
 pub async fn isolate(shared: &SharedConfig, agent: &AgentConfig, run: &Run, save: bool) -> anyhow::Result<AgentConfig> {
     let config = shared.get();
     let Some(podman) = engine(&config) else { return Ok(agent.clone()) };
@@ -941,8 +941,6 @@ pub async fn isolate(shared: &SharedConfig, agent: &AgentConfig, run: &Run, save
     };
     let reads = shares::load(&config);
     let wanted = wanted_terminal(&config, &agent.name, &current, net, &reads);
-    let home = folder.parent().and_then(Path::parent).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let env = BTreeMap::from([("HERMES_HOME".to_string(), home)]);
     let mut changed: Vec<String> = Vec::new();
     for (key, value) in &wanted {
         let now = current.get(key).cloned().unwrap_or(Value::Null);
@@ -953,15 +951,8 @@ pub async fn isolate(shared: &SharedConfig, agent: &AgentConfig, run: &Run, save
         if same {
             continue;
         }
-        let shown = match value {
-            Value::Bool(b) => b.to_string(),
-            other => py::dumps(other),
-        };
-        run(
-            args(&[&config.hermes.bin, "-p", &agent.name, "config", "set", &format!("terminal.{key}"), &shown]),
-            env.clone(),
-        )
-        .await?;
+        // as Hermes' `config set` writes it, without running Hermes (profile_files::set_terminal)
+        crate::profile_files::set_terminal_soon(&folder, key, value.clone()).await?;
         changed.push(key.clone());
     }
     if !changed.is_empty() {
@@ -992,11 +983,7 @@ pub async fn isolate(shared: &SharedConfig, agent: &AgentConfig, run: &Run, save
     let ours_present = run(args(&[&podman, "image", "exists", AGENT_IMAGE]), BTreeMap::new()).await.is_ok();
     let now = current.get("docker_image").and_then(Value::as_str);
     if let Some(image) = wanted_image(now, ours_present) {
-        run(
-            args(&[&config.hermes.bin, "-p", &agent.name, "config", "set", "terminal.docker_image", image]),
-            env.clone(),
-        )
-        .await?;
+        crate::profile_files::set_terminal_soon(&folder, "docker_image", json!(image)).await?;
         tracing::info!(target: "bipbridge::sandbox", agent = %agent.name, image, "sandbox image set");
     }
     // its own code runs without asking: the network is the bridge's (CODE_KEYS says why it stays safe)
@@ -1084,7 +1071,7 @@ async fn stop_proxy(run: &Run) {
 /// its desktop now in its sandbox): what isolation set taken out of its terminal settings (its volumes, the
 /// sandboxes' network and DNS, the proxy variables, `docker_network: false`), the person's own entries kept. Its
 /// uploads and shared folders are then mounted as before (`agents_admin::mount_uploads`, `shares::heal_mounts`).
-pub async fn revert(config: &Config, agent: &AgentConfig, folder: &Path, run: &Run) -> anyhow::Result<()> {
+pub async fn revert(config: &Config, agent: &AgentConfig, folder: &Path) -> anyhow::Result<()> {
     if load_state(config).get("agents").and_then(|a| a.get(&agent.name)).is_none() {
         return Ok(());
     }
@@ -1122,8 +1109,6 @@ pub async fn revert(config: &Config, agent: &AgentConfig, folder: &Path, run: &R
     if current.get("docker_network") == Some(&json!(false)) {
         wanted.insert("docker_network".into(), json!(true));
     }
-    let home = folder.parent().and_then(Path::parent).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let env = BTreeMap::from([("HERMES_HOME".to_string(), home)]);
     let mut changed: Vec<String> = Vec::new();
     for (key, value) in &wanted {
         let now = current.get(key).cloned().unwrap_or(Value::Null);
@@ -1132,15 +1117,8 @@ pub async fn revert(config: &Config, agent: &AgentConfig, folder: &Path, run: &R
         if &now == value || (now.is_null() && empty) {
             continue;
         }
-        let shown = match value {
-            Value::Bool(b) => b.to_string(),
-            other => py::dumps(other),
-        };
-        run(
-            args(&[&config.hermes.bin, "-p", &agent.name, "config", "set", &format!("terminal.{key}"), &shown]),
-            env.clone(),
-        )
-        .await?;
+        // as Hermes' `config set` writes it, without running Hermes (profile_files::set_terminal)
+        crate::profile_files::set_terminal_soon(folder, key, value.clone()).await?;
         changed.push(key.clone());
     }
     if set_allowlist(agent, folder, false)? {
