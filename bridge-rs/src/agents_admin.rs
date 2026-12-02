@@ -764,6 +764,7 @@ pub async fn create_agent(
     http: &reqwest::Client,
     run: &Run,
 ) -> anyhow::Result<AgentConfig> {
+    let started = std::time::Instant::now();
     let config = shared.get();
     check_room(&config)?;
     let mut planned = plan_agent(&config, body)?;
@@ -804,7 +805,7 @@ pub async fn create_agent(
     if let Some(group) = body.group.as_deref().filter(|g| !g.trim().is_empty()) {
         crate::agent_groups::set_group(&config, &agent.name, group)?;
     }
-    tracing::info!(target: "bipbridge::agents", agent = %agent.name, kind = %body.kind.as_deref().filter(|k| !k.is_empty()).unwrap_or("custom"), "agent created");
+    tracing::info!(target: "bipbridge::agents", agent = %agent.name, kind = %body.kind.as_deref().filter(|k| !k.is_empty()).unwrap_or("custom"), ms = started.elapsed().as_millis() as u64, "agent created");
     Ok(agent)
 }
 
@@ -1073,7 +1074,9 @@ pub async fn from_spare(
     })?;
     let _ = std::fs::remove_file(folder.join(MAKING_MARK)); // a spare made before its mark was taken off at the pool
     let agent = spare.agent(&config, &planned.name);
+    let files = started.elapsed();
     wait_served(http, &agent, true).await?;
+    let served = started.elapsed();
     let entry = crate::agent_prepare::Entry {
         id: agent.name.clone(),
         make: None,
@@ -1083,9 +1086,14 @@ pub async fn from_spare(
     // held before it is listed: no turn slips in before its preparation
     crate::agent_prepare::hold(&config, &entry);
     reserve_agent(shared, &agent)?;
+    let listed = started.elapsed();
     crate::guide::refresh(&shared.get()); // its blocks, and the guide's list of agents
+    let refreshed = started.elapsed();
     crate::agent_prepare::queue(shared, http, run, entry);
-    tracing::info!(target: "bipbridge::agents", agent = %agent.name, ms = started.elapsed().as_millis() as u64, "spare agent taken");
+    tracing::info!(target: "bipbridge::agents", agent = %agent.name, ms = started.elapsed().as_millis() as u64,
+                   files_ms = files.as_millis() as u64, served_ms = (served - files).as_millis() as u64,
+                   listed_ms = (listed - served).as_millis() as u64, refresh_ms = (refreshed - listed).as_millis() as u64,
+                   "spare agent taken");
     Ok(agent)
 }
 
