@@ -2,7 +2,7 @@ English · [Français](beta.fr.md) · [Deutsch](beta.de.md) · [Español](beta.e
 
 # Beta terms
 
-> Last updated: 24 November 2026.
+> Last updated: 2 December 2026.
 
 The BipAgents public beta lets you try the app and the all-included offer before subscriptions open. It is provided by
 Kerfy Studio, the publisher of BipAgents.
@@ -11,7 +11,7 @@ Kerfy Studio, the publisher of BipAgents.
 - **Free.** The beta costs nothing: no payment method is asked for and no purchase is possible in the app during the
   beta. (If you turn on payments by your agents, those are your own purchases, paid with your card: see the [privacy
   policy](privacy.en.md), section 5.10.)
-- **The AI credit offered.** 2 € of model use per person and per month, with a strict cap. Once this credit is used,
+- **The AI credit offered.** 5 € of model use per person and per month, with a strict cap. Once this credit is used,
   your agents no longer call the model until the next month: nothing is charged to you. It cannot be sold or refunded.
 - **Unused server.** Beta spots are limited. If nobody writes to your agents for 7 days, your server is freed for
   someone else. Writing to your agents means sending a message, a voice note, a photo or a file to an agent, making a
