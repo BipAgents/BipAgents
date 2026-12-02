@@ -786,13 +786,44 @@ def test_yes_seen_by_the_browser_waiting_on_the_block_page_starts_no_other_turn(
     follow(bridge, fakes, "run_block", "api_block", "vie", [
         sse("tool.started", run_id="run_block", tool="mcp_stealth_navigate", preview="x"), gate,
         sse("tool.completed", run_id="run_block", tool="mcp_stealth_navigate"),
+        sse("tool.started", run_id="run_block", tool="mcp_stealth_reload_page", preview="x"),
+        sse("tool.completed", run_id="run_block", tool="mcp_stealth_reload_page"),
         sse("run.completed", run_id="run_block", output="C'est bon, je reprends la recherche.")])
     assert asyncio.run(hub_line(sock(bridge), f"ASK vie www.{SITE} Cloudflare challenge")) == "CARD"
     [card] = wait_for(lambda: cards(bridge))
     assert approve(bridge, card, "once").status_code == 200
     assert asyncio.run(hub_line(sock(bridge), f"STATE vie www.{SITE}")) == "LIVE"
-    gate.set()
+    gate.set()   # the call returns « reload the page and go on », and the turn does (reload_page)
     none_for_a_while(fakes, "api_block")
+
+
+def test_yes_seen_by_the_waiting_browser_whose_answer_never_reached_the_turn_still_resumes_it(bridges, fakes):
+    """01/12 evening (Alex, pretest 4089a69): the browser's call waited on the page, « Oui » about a minute later, the
+    hub said LIVE to it, but its answer never reached the turn (it ended meanwhile: Hermes gave up on the call), and the
+    card counted as told: Bip waited until « alors ? ». Told only by a call of the turn after the answer."""
+    from conftest import managed_install, profile, wait_registered
+    from test_cards_resume import follow, once
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    hub = managed_install(bridge, fakes, agents=("vie",))
+    (profile(hub, "vie") / "config.yaml").write_text("model:\n  provider: lmstudio\n")
+    bridge.config["phone_exit"] = {"enabled": True, "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest()}
+    bridge.start()
+    wait_registered(bridge, ["vie"])
+    fakes.hermes.add_session("api_lost", [{"role": "user", "content": "Tu peux me chercher ça sur Vinted ?"}],
+                             title="Vinted")
+    gate = threading.Event()
+    follow(bridge, fakes, "run_lost", "api_lost", "vie", [
+        sse("tool.started", run_id="run_lost", tool="mcp_stealth_navigate", preview="x"), gate,
+        sse("run.failed", run_id="run_lost", error="tool call timed out")])
+    assert asyncio.run(hub_line(sock(bridge), f"ASK vie www.{SITE} Cloudflare challenge")) == "CARD"
+    [card] = wait_for(lambda: cards(bridge))
+    time.sleep(5)
+    assert approve(bridge, card, "once").status_code == 200
+    assert asyncio.run(hub_line(sock(bridge), f"STATE vie www.{SITE}")) == "LIVE"
+    gate.set()
+    told = once(fakes, "api_lost")
+    assert "ALLOWED" in told and f"open {SITE} again now" in told, told
 
 
 def test_the_tool_is_listed_only_while_the_person_allows_it(bridges):
@@ -809,3 +840,81 @@ def test_the_tool_is_listed_only_while_the_person_allows_it(bridges):
     assert "switched off" in text_of(call(bridge, "ask_phone_exit", {"site": SITE}))
     assert bridge.put("/v1/exit/settings", headers=AUTH, json={"allowed": True}).status_code == 200
     assert listed()
+
+
+def ban_card_in_a_turn(bridges, fakes, session, run, other_turn=False):
+    """Alex's real test (01/12 evening, pretest 4089a69, Android): « Tu peux me chercher ça sur Vinted ? », Vinted's
+    1005 page, the card asked by the browser itself (a ban: no wait, 0fa40d91c), its call returned and the turn ended.
+    `other_turn`: another turn of the same agent goes on meanwhile (a routine, a task, another conversation)."""
+    from conftest import managed_install, profile, wait_registered
+    from test_cards_resume import follow
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    hub = managed_install(bridge, fakes, agents=("vie",))
+    (profile(hub, "vie") / "config.yaml").write_text("model:\n  provider: lmstudio\n")
+    bridge.config["phone_exit"] = {"enabled": True, "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest()}
+    bridge.start()
+    wait_registered(bridge, ["vie"])
+    other = threading.Event()
+    if other_turn:
+        fakes.hermes.add_session("api_other", [{"role": "user", "content": "Range mes mails"}], title="Mails")
+        follow(bridge, fakes, "run_other", "api_other", "vie", [
+            sse("tool.started", run_id="run_other", tool="mcp_bipagents_mail_search", preview="x"), other,
+            sse("run.completed", run_id="run_other", output="Rangé.")])
+    fakes.hermes.add_session(session, [{"role": "user", "content": "Tu peux me chercher ça sur Vinted ?"}], title="Vinted")
+    gate = threading.Event()
+    follow(bridge, fakes, run, session, "vie", [
+        sse("tool.started", run_id=run, tool="mcp_stealth_navigate", preview="x"), gate,
+        sse("tool.completed", run_id=run, tool="mcp_stealth_navigate"),
+        sse("run.completed", run_id=run, output="Vinted refuse les serveurs : je t'ai envoyé une carte pour passer par "
+                                                "ton téléphone.")])
+    assert asyncio.run(hub_line(sock(bridge), f"ASK vie www.{SITE} Cloudflare challenge")) == "CARD"
+    [card] = wait_for(lambda: cards(bridge))
+    gate.set()
+    return bridge, card, other
+
+
+@pytest.mark.parametrize("other_turn", [False, True])
+def test_yes_a_minute_after_the_browsers_card_on_a_ban_resumes_the_agent_once(bridges, fakes, other_turn):
+    """« Oui » about a minute after the card (Alex, 01/12 evening: Bip waited until « alors ? » four minutes later): the
+    answer resumes the agent once, in the conversation that met the ban, told to open the site again."""
+    from test_cards_resume import once
+    bridge, card, other = ban_card_in_a_turn(bridges, fakes, "api_ban", "run_ban", other_turn)
+    time.sleep(15)   # the turn long over when the person answers
+    assert approve(bridge, card, "once").status_code == 200
+    told = once(fakes, "api_ban")
+    assert "ALLOWED" in told and f"open {SITE} again now" in told, told
+    other.set()
+
+
+def test_yes_while_the_ban_turn_browses_elsewhere_still_resumes_once(bridges, fakes):
+    """The review of 6e86d5aed (02/12, test_review_yes_while_the_ban_turn_browses_elsewhere_still_resumes_once): the
+    ban's card (no wait), the turn goes on and opens another page (another shop) after the person's « Oui », which it
+    never learnt: one resumed turn still expected. A page counts as told only after the hub said LIVE to a browser call
+    waiting for that card."""
+    from conftest import managed_install, profile, wait_registered
+    from test_cards_resume import follow, once
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    hub = managed_install(bridge, fakes, agents=("vie",))
+    (profile(hub, "vie") / "config.yaml").write_text("model:\n  provider: lmstudio\n")
+    bridge.config["phone_exit"] = {"enabled": True, "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest()}
+    bridge.start()
+    wait_registered(bridge, ["vie"])
+    fakes.hermes.add_session("api_else", [{"role": "user", "content": "Trouve-moi une veste"}], title="Veste")
+    first, second = threading.Event(), threading.Event()
+    follow(bridge, fakes, "run_else", "api_else", "vie", [
+        sse("tool.started", run_id="run_else", tool="mcp_stealth_navigate", preview="x"), first,
+        sse("tool.completed", run_id="run_else", tool="mcp_stealth_navigate"), second,
+        sse("tool.started", run_id="run_else", tool="mcp_stealth_navigate", preview="leboncoin"),
+        sse("tool.completed", run_id="run_else", tool="mcp_stealth_navigate"),
+        sse("run.completed", run_id="run_else", output="Vinted refuse les serveurs ; voici sur leboncoin.")])
+    assert asyncio.run(hub_line(sock(bridge), f"ASK vie www.{SITE} Cloudflare challenge")) == "CARD"
+    [card] = wait_for(lambda: cards(bridge))
+    first.set()
+    time.sleep(1)
+    assert approve(bridge, card, "once").status_code == 200
+    time.sleep(1)
+    second.set()
+    told = once(fakes, "api_else")
+    assert "ALLOWED" in told and f"open {SITE} again now" in told, told

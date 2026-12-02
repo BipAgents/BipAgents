@@ -1058,10 +1058,11 @@ async fn local_stream(state: AppState, conn: tokio::net::UnixStream) {
             let answer = tokio::task::spawn_blocking(move || {
                 let now = agent::state(&config, &a, &h);
                 if now == "LIVE" {
-                    // the « Oui » reaches the turn through the browser's waiting call (« reload the page »): no other
-                    // turn resumed for it (card_place.rs `settle`)
+                    // the waiting call now says « reload the page and go on »: a page the turn loads after the answer
+                    // tells it the « Oui » (card_place.rs `telling_tools`); this alone never does: the call's answer
+                    // may never reach the turn (Alex, 01/12 evening)
                     if let Some(card) = agent::live_card(&config, &a, &h) {
-                        crate::card_place::taken(&config, &card);
+                        crate::card_place::phone_live(&config, &card);
                     }
                 }
                 now

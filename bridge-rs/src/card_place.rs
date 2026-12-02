@@ -86,6 +86,10 @@ pub struct Place {
     /// The tool call that waited for it (`ask_secret`, `connector_register`) returned the answer to its turn.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub taken: bool,
+    /// A phone exit's card: the hub said LIVE to a browser call waiting for it (« reload the page and go on »), so a
+    /// page the turn loads after the answer means it learnt it (`telling_tools`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub live: bool,
 }
 
 /// An answer the agent was not told yet.
@@ -806,6 +810,11 @@ static RESUMES: Mutex<BTreeMap<(String, String), Decisions>> = Mutex::new(BTreeM
 /// When Hermes was last asked about a turn (`turn_now`).
 static ASKED: Mutex<BTreeMap<String, f64>> = Mutex::new(BTreeMap::new());
 
+/// The hub said LIVE to a browser call waiting for phone exit card `run_id` (phone_exit/mod.rs `STATE`).
+pub fn phone_live(config: &Config, run_id: &str) {
+    update(config, run_id, |p| p.live = true);
+}
+
 /// A tool call waiting for card `run_id` returned its answer to the turn: the agent knows it.
 /// A waiting card whose content changed (a site joined a sites card already on screen): the conversations showing it
 /// read it again (`thread` hint), so a phone answers the card as it is (5/11, « cartes à revalider »). Never placed:
@@ -955,14 +964,21 @@ fn told_words(config: &Config, card: &str, summary: &str, ok: bool) -> String {
     }
 }
 
-/// The card's own tools whose result tells its answer (the site asked again: « You may send to it already »).
-fn telling_tools(card: &str) -> &'static [&'static str] {
+/// The card's own tools whose result tells its answer (the site asked again: « You may send to it already »). `live`:
+/// the hub said LIVE to a browser call waiting for this card (`Place::live`).
+fn telling_tools(card: &str, live: bool) -> &'static [&'static str] {
     const SITES: [&str; 2] = [crate::sandbox_sites::REQUEST, crate::sandbox_sites::LIST];
     const SECRET: [&str; 1] = [crate::connectors::ASK_SECRET];
     const CONNECTOR: [&str; 1] = [crate::connectors::REGISTER];
+    // the phone exit's card: its tool asked again; and once the hub said LIVE to a browser call waiting for it (« reload
+    // the page and go on »: browser_mcp.rs `check_phone_text`), a page the browser loads after the answer. Never that
+    // LIVE alone: the call's answer may never reach the turn (it ended, Hermes gave up on the call: Alex, 01/12
+    // evening); never a page alone: a turn that goes on elsewhere after a ban's card never learnt the « Oui » (review
+    // of 6e86d5aed, 02/12)
     const PHONE_EXIT: [&str; 1] = [crate::phone_exit::agent::TOOL_NAME];
+    const PHONE_EXIT_LIVE: [&str; 4] = [crate::phone_exit::agent::TOOL_NAME, "navigate", "reload_page", "new_tab"];
     if card.starts_with(crate::phone_exit::store::RUN_PREFIX) {
-        return &PHONE_EXIT;
+        return if live { &PHONE_EXIT_LIVE } else { &PHONE_EXIT };
     }
     if card.starts_with(crate::sandbox_sites::RUN_PREFIX) {
         &SITES
@@ -977,9 +993,16 @@ fn telling_tools(card: &str) -> &'static [&'static str] {
 
 /// The turn learnt card `card`'s answer by itself: it called the card's own tool after the answer. `recent`, `calls`
 /// and `followed_since`: the turn's last tool names, its count of calls and since when the hub follows it (another
-/// following, after a restart, counts again from its start: not comparable, so not learnt).
-fn told_by(card: &str, recent: &VecDeque<String>, calls: u32, followed_since: f64, decision: &Decision) -> bool {
-    let tools = telling_tools(card);
+/// following, after a restart, counts again from its start: not comparable, so not learnt). `live`: `Place::live`.
+fn told_by(
+    card: &str,
+    live: bool,
+    recent: &VecDeque<String>,
+    calls: u32,
+    followed_since: f64,
+    decision: &Decision,
+) -> bool {
+    let tools = telling_tools(card, live);
     if tools.is_empty() || (followed_since - decision.followed_since).abs() > 1e-3 || calls < decision.calls {
         return false;
     }
@@ -1005,7 +1028,7 @@ async fn turn_now(state: &AppState, card: &str, place: &Place, decision: &Decisi
     let followed = state.hub.subscription(&place.agent, run).and_then(|sub| {
         let st = sub.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.terminal.is_some() {
-            let told = told_by(card, &st.recent_tools, st.tool_calls, st.followed_since, decision);
+            let told = told_by(card, place.live, &st.recent_tools, st.tool_calls, st.followed_since, decision);
             Some(if told { TurnNow::Told } else { TurnNow::Over })
         } else if !st.finished {
             Some(TurnNow::Going)
@@ -1297,6 +1320,10 @@ mod tests {
         Decision { choice: "once".into(), at: 10.0, followed_since, calls, resuming: None, held: false }
     }
 
+    fn told_by_now(card: &str, recent: &VecDeque<String>, calls: u32, followed_since: f64, d: &Decision) -> bool {
+        told_by(card, false, recent, calls, followed_since, d)
+    }
+
     #[test]
     fn an_answer_is_kept_until_told_once_whatever_the_order() {
         let dir = tempfile::tempdir().unwrap();
@@ -1349,21 +1376,29 @@ mod tests {
         let recent = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<VecDeque<String>>();
         let tools = recent(&["mcp_bipagents_files_sandbox_sites_request", "terminal", "mcp_bipagents_files_sandbox_sites"]);
         // two calls since the answer (terminal, the sites' list): learnt
-        assert!(told_by("bip-site-x", &tools, 3, 5.0, &decision(5.0, 1)));
+        assert!(told_by_now("bip-site-x", &tools, 3, 5.0, &decision(5.0, 1)));
         // only the call that asked was before the answer: not learnt
         let asked = recent(&["mcp_bipagents_files_sandbox_sites_request", "terminal"]);
-        assert!(!told_by("bip-site-x", &asked, 2, 5.0, &decision(5.0, 1)));
-        assert!(!told_by("bip-site-x", &tools, 1, 5.0, &decision(5.0, 1)));
+        assert!(!told_by_now("bip-site-x", &asked, 2, 5.0, &decision(5.0, 1)));
+        assert!(!told_by_now("bip-site-x", &tools, 1, 5.0, &decision(5.0, 1)));
         // the hub follows it again after a restart (its count from the start): not comparable
-        assert!(!told_by("bip-site-x", &tools, 3, 99.0, &decision(5.0, 1)));
-        assert!(!told_by("bip-site-x", &tools, 0, 5.0, &decision(5.0, 1)));
+        assert!(!told_by_now("bip-site-x", &tools, 3, 99.0, &decision(5.0, 1)));
+        assert!(!told_by_now("bip-site-x", &tools, 0, 5.0, &decision(5.0, 1)));
         // a secret asked again; a mail card has no such tool (always told by a resume)
         let secret = recent(&["mcp_bipagents_connectors_ask_secret"]);
-        assert!(told_by("bip-secret-x", &secret, 2, 5.0, &decision(5.0, 1)));
-        assert!(!told_by("bip-conn-x", &secret, 2, 5.0, &decision(5.0, 1)));
-        assert!(!told_by("bip-mail-x", &tools, 3, 5.0, &decision(5.0, 0)));
+        assert!(told_by_now("bip-secret-x", &secret, 2, 5.0, &decision(5.0, 1)));
+        assert!(!told_by_now("bip-conn-x", &secret, 2, 5.0, &decision(5.0, 1)));
+        assert!(!told_by_now("bip-mail-x", &tools, 3, 5.0, &decision(5.0, 0)));
         // a tool whose name only ends the same way is another tool
         let other = recent(&["mcp_bipagents_files_notsandbox_sites"]);
-        assert!(!told_by("bip-site-x", &other, 2, 5.0, &decision(5.0, 1)));
+        assert!(!told_by_now("bip-site-x", &other, 2, 5.0, &decision(5.0, 1)));
+        // the phone exit's card: a page loaded after the answer tells it only once the hub said LIVE to a browser call
+        // waiting for it (review of 6e86d5aed, 02/12: a ban's turn that goes on elsewhere never learnt the « Oui »)
+        let page = recent(&["mcp_stealth_navigate", "mcp_stealth_reload_page"]);
+        assert!(!told_by("bip-exit-x", false, &page, 2, 5.0, &decision(5.0, 1)));
+        assert!(told_by("bip-exit-x", true, &page, 2, 5.0, &decision(5.0, 1)));
+        assert!(!told_by("bip-exit-x", true, &page, 1, 5.0, &decision(5.0, 1)), "no call since the answer");
+        let asked_again = recent(&["mcp_stealth_navigate", "mcp_bipagents_ask_phone_exit"]);
+        assert!(told_by("bip-exit-x", false, &asked_again, 2, 5.0, &decision(5.0, 1)));
     }
 }
