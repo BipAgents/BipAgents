@@ -120,6 +120,68 @@ def test_a_database_its_program_keeps_locked_goes_as_it_is_without_waiting(tmp_p
     assert copied and sqlite3.connect(copied).execute("SELECT v FROM t").fetchone() == ("session=1",)
 
 
+class LockedRepository:
+    """restic as a repository answers once a killed `forget --prune` left its exclusive lock in it (02/12, server 1's
+    places 1 and 2: the daily thinning stopped right after taking its lock, never refreshed nor removed): every command
+    needing a lock is refused, `unlock` removes it (the process holding it is gone: stale, as restic sees it)."""
+    REFUSED = ("unable to create lock in backend: repository is already locked exclusively by PID 4242 on server by "
+               "bip2 (UID 1002)\nlock was created at 2026-12-02 06:36:12 (3h4m ago)\nstorage ID 7f1e0521\nthe `unlock` "
+               "command can be used to remove stale locks")
+
+    def __init__(self):
+        self.locked, self.calls = True, []
+
+    def __call__(self, args, env, timeout=3600):
+        self.calls.append(args[0])
+        if args[0] == "unlock":
+            self.locked = False
+            return subprocess.CompletedProcess(args, 0, "successfully removed 1 locks\n", "")
+        if self.locked:
+            return subprocess.CompletedProcess(args, 11, "", self.REFUSED)
+        if args[0] == "backup":
+            out = json.dumps({"message_type": "summary", "snapshot_id": "s2", "total_files_processed": 3,
+                              "total_bytes_processed": 10, "data_added": 1})
+            return subprocess.CompletedProcess(args, 0, out, "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+
+def test_a_lock_left_by_a_killed_restic_never_stops_the_place_s_backups(tmp_path, monkeypatch):
+    """02/12: a `forget --prune` killed mid-way left its exclusive lock, and every backup of the place after it was
+    refused (« repository is already locked exclusively »), for good: nothing ever removed it. Each run starts with
+    `restic unlock`, which removes stale locks only (their process gone, or not refreshed for 30 minutes)."""
+    home, _ = a_place(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    backup.configure(str(tmp_path / "repo"), "token-of-this-place")
+    (home / ".config" / "bipagents" / "setup.json").unlink()     # paired
+    restic = LockedRepository()
+    monkeypatch.setattr(backup, "restic", restic)
+    done = backup.run(home, now=T)
+    assert done["last_ok"] == T and done["snapshot"] == "s2" and "last_error" not in done
+    assert restic.calls[0] == "unlock" and restic.calls.count("unlock") == 1
+
+
+def test_a_thinning_that_fails_says_why(tmp_path, monkeypatch):
+    """The daily `forget --prune` failing was silent: its reason kept beside the backup (the backup itself worked)."""
+    home, _ = a_place(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    backup.configure(str(tmp_path / "repo"), "token-of-this-place")
+    (home / ".config" / "bipagents" / "setup.json").unlink()
+    restic = LockedRepository()
+    restic.locked = False
+
+    def forget_killed(args, env, timeout=3600):
+        if args[0] == "forget":
+            return subprocess.CompletedProcess(args, -9, "", "")
+        return restic(args, env, timeout)
+    monkeypatch.setattr(backup, "restic", forget_killed)
+    done = backup.run(home, now=T)
+    assert done["last_ok"] == T and "pruned" not in done and "-9" in done["thin_error"]
+    restic.locked = False
+    monkeypatch.setattr(backup, "restic", restic)
+    again = backup.run(home, now=T + 3600)
+    assert again["pruned"] == T + 3600 and "thin_error" not in again
+
+
 def test_the_setup_s_backup_must_be_https_with_a_token(tmp_path):
     path = tmp_path / "cloud.json"
     base = {"v": 1, "pair": "p" * 43, "language": "fr", "profile": "solo"}

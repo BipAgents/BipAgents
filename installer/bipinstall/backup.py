@@ -565,7 +565,7 @@ def _initialized(env: Dict[str, str]) -> bool:
         return True
     if found.returncode == 10 or "does not exist" in found.stderr or "Is there a repository" in found.stderr:
         return False
-    raise BackupError("the guichet doesn't answer: " + _short(found.stderr))
+    raise BackupError("the repository couldn't be opened: " + _short(found.stderr))
 
 
 def _short(text: str) -> str:
@@ -588,6 +588,11 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
     now = time.time() if now is None else now
     env = environment(data, base)
     try:
+        # A restic killed mid-way (the place's memory ceiling, a reboot) leaves its lock in the repository, and an
+        # exclusive one (the daily thinning's) refuses every later backup for good: 02/12, places 1 and 2 of server 1.
+        # `restic unlock` removes stale locks only (their process gone from this server, or not refreshed for 30
+        # minutes); this place's other backup is held off meanwhile (one_at_a_time), and the repository is its own.
+        restic(["unlock"], env, timeout=120)
         if not _initialized(env):
             made = restic(["init"], env, timeout=300)
             if made.returncode != 0:
@@ -633,6 +638,9 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
             if thinned.returncode == 0:
                 state["pruned"] = now
                 state["retention"] = RETENTION
+                state.pop("thin_error", None)
+            else:   # tried again at the next backup; why, kept (it was silent)
+                state["thin_error"] = f"exit {thinned.returncode}: " + _short(thinned.stderr)
     except BackupError as exc:
         state["last_error"] = str(exc)
         state["failed_at"] = now
