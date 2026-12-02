@@ -135,6 +135,74 @@ def test_each_running_place_gets_its_hard_ceiling_live(tmp_path, monkeypatch):
     assert calls == []
 
 
+def test_the_server_s_share_counts_its_max_places_and_only_its_occupied_places_get_a_real_part(tmp_path,
+                                                                                                    monkeypatch):
+    """Alex 02/12: server 1 (a VPS-1 of the offer, max_places 3) carries 4 accounts (a reserve place from before),
+    and each place got 768 / 896 MB: too little for a person and their backup (restic's prune 175-280 MB). The share
+    is cut for at most the server's max_places (the guichet's beat answer), and only the places that are someone's
+    (`occupied` in that answer; without it, the ones their app paired) get it: an empty reserve place keeps a small
+    part (RESERVE_HIGH_MB: ~290 MB measured at rest). Server 1's two people: about 1 GB each."""
+    agent = _seat_agent()
+    uids = {"bip": 1000, "bip2": 1001, "bip3": 1002, "bip4": 1003}
+    homes = {name: tmp_path / name for name in uids}
+    for home in homes.values():
+        (home / ".config" / "bipagents").mkdir(parents=True)
+
+    def getpwnam(name):
+        if name not in uids:
+            raise KeyError(name)
+        return pwd.struct_passwd((name, "x", uids[name], uids[name], "", str(homes[name]), "/bin/bash"))
+    monkeypatch.setattr(agent.pwd, "getpwnam", getpwnam)
+    swaps = tmp_path / "swaps"
+    swaps.write_text(VPS1_SWAPS)
+    root = tmp_path / "user.slice"
+    for uid in uids.values():
+        (root / ("user-%d.slice" % uid)).mkdir(parents=True)
+    assert agent.place_count(4, {"max_places": 3}) == 3 and agent.place_count(4, {}) == 4
+    assert agent.place_count(2, {"max_places": 3}) == 2
+    calls = []
+
+    def set_by_uid():
+        calls.clear()
+        agent.ceiling(3826, settings, str(root), lambda *args: calls.append(args), swaps=str(swaps))
+        return {int(call[2][5:-6]): call[3:6] for call in calls}
+
+    settings = {"max_places": 3, "occupied": [1, 2]}
+    got = set_by_uid()
+    person = ("MemoryHigh=1020M", "MemoryMax=1148M", "MemorySwapMax=900M")
+    reserve = ("MemoryHigh=%dM" % agent.RESERVE_HIGH_MB,
+               "MemoryMax=%dM" % (agent.RESERVE_HIGH_MB + agent.MAX_ABOVE_HIGH_MB),
+               "MemorySwapMax=%dM" % agent.RESERVE_SWAP_MB)
+    assert got == {1000: person, 1001: person, 1002: reserve, 1003: reserve}
+    assert agent.limits(3826, 4, {}, (1909, 2047))["MemoryHigh"] == 768   # what each got before
+    # what the parts hold together stays under the server: the people's at the max places, the reserve's small
+    assert 2 * (1148 + 900) + 2 * (agent.RESERVE_HIGH_MB + agent.MAX_ABOVE_HIGH_MB + agent.RESERVE_SWAP_MB) <= \
+        3826 + 2047 + 1909
+    # an older guichet (no `occupied`): the places their app paired (no pairing secret left) are the people's
+    for name in ("bip3", "bip4"):
+        (homes[name] / ".config" / "bipagents" / "setup.json").write_text('{"pair": "x"}')
+    settings = {"max_places": 3}
+    assert set_by_uid() == {1000: person, 1001: person, 1002: reserve, 1003: reserve}
+    # nor a max_places (a server of one's own): its accounts, as before
+    settings = {}
+    got = set_by_uid()
+    assert got[1000] == ("MemoryHigh=768M", "MemoryMax=896M", "MemorySwapMax=1152M") and got[1002] == reserve
+    # a reserve place given to someone: its real part at the next beat
+    settings = {"max_places": 3, "occupied": [1, 2, 3]}
+    assert set_by_uid()[1002] == person
+
+
+def test_the_guichet_s_max_places_and_occupied_places_are_kept_within_reason(tmp_path):
+    agent = _seat_agent()
+    path = tmp_path / "settings.json"
+    agent.keep_settings({"settings": {"max_places": 3, "occupied": [1, 2]}}, str(path))
+    assert json.loads(path.read_text()) == {"max_places": 3, "occupied": [1, 2]}
+    agent.keep_settings({"settings": {"max_places": True, "occupied": [1, "x", 0, 99]}}, str(path))
+    assert json.loads(path.read_text()) == {"max_places": 3, "occupied": [1, 2]}   # nothing taken from that
+    agent.keep_settings({"settings": {"max_places": 7, "occupied": []}}, str(path))
+    assert json.loads(path.read_text()) == {"max_places": 7, "occupied": []}
+
+
 def test_the_readmes_say_it():
     for name in ("README.md", "README.fr.md"):
         text = (ROOT / "installer" / name).read_text(encoding="utf-8")

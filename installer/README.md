@@ -303,7 +303,8 @@ Several people share one server; one place filling its disk or its memory must n
   measured with `du` against the same 5 GB and, past 95 %, its agents' workspaces are paused by its bridge (nothing
   deleted) until it is back under 90 %.
 - **Memory and CPU: a soft share, a hard ceiling.** Each place's `user-<uid>.slice` (its bridge, Hermes, containers,
-  terminals): `MemoryHigh` = 80 % of the memory ÷ the places (at least 768 MB; above it the place slows down),
+  terminals): `MemoryHigh` = 80 % of the memory ÷ the places, counted up to the server's `max_places` (at least
+  768 MB; above it the place slows down; an empty reserve place gets only 384 MB and 1 GB of swap, 02/12),
   `MemoryMax` 128 MB higher and `MemorySwapMax` the rest of its part. The part: (memory + swap − 1 GB, zram counted
   for half) ÷ the places, never under 2 GB (one person's normal use: at 6-7 places on 8 GB the parts then pass the
   server) nor over half the server. A place stuck at its ceiling (swap full, programs waiting on memory) loses the
