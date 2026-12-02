@@ -768,8 +768,10 @@ async fn refresh_one(config: &Config, agent: &AgentConfig, run: &Run) -> bool {
             args(&[&podman, "ps", "-a", "-q", "--filter", "label=hermes-agent=1", "--filter", &format!("label=hermes-profile={name}")]),
             BTreeMap::new(),
         )
-        .await
-        .unwrap_or_default();
+        .await;
+        // podman not answering (a stale lock): never read as « no container », the mark stays for the next try
+        // (review of shares-holder R4)
+        let Ok(listed) = listed else { return false };
         let ids: Vec<&str> = listed.split_whitespace().collect();
         if !ids.is_empty() {
             let mut command = args(&[&podman, "rm", "-f"]);
