@@ -1333,6 +1333,16 @@ impl RunHub {
         })
     }
 
+    /// A run of the agent that called its browser's tools goes on now: its browser restarted meanwhile is said to it
+    /// (browser_watchdog.rs).
+    pub fn browser_run(&self, agent: &str) -> bool {
+        let inner = lock(&self.inner);
+        inner.subs.values().any(|sub| {
+            let st = lock(&sub.state);
+            sub.agent.name == agent && st.used_browser && !st.finished && st.terminal.is_none()
+        })
+    }
+
     /// The agent's runs going on at this Hermes address (its turns still in the shared hub while it moves,
     /// own_space.rs).
     pub fn agent_runs_at(&self, agent: &str, hermes_url: &str) -> usize {

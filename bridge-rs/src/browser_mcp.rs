@@ -81,6 +81,31 @@ pub const TCP_TABLES: [&str; 2] = ["/proc/net/tcp", "/proc/net/tcp6"];
 /// (a cold start costs the start itself, and the agent's steps to open that page again).
 pub const AFTER_RUN_SECONDS: u64 = 480;
 
+/// Beside `busy`: touched at each tool call's start and end, and every `ACTED_EVERY` while it runs (`Acting`), by
+/// every proxy of the browser; by the bridge too when it acts in it (browsers.rs `busy`). Unlike `busy`, never by a
+/// DevTools connection merely held nor by the person watching: the bridge's watchdog (browser_watchdog.rs) reads it
+/// to never restart a browser while the agent uses it.
+pub const ACTED_FILE: &str = "acted";
+pub const ACTED_EVERY: Duration = Duration::from_secs(15);
+/// Beside `busy`: the bridge's watchdog restarted this browser while the agent was working with it
+/// (`{"at": <unix seconds>, "reason": "silent" | "cpu"}`); the next answer of a call tells the agent (`restart_note`),
+/// once.
+pub const RESTARTED_FILE: &str = "restarted";
+/// A restart older than this is not said any more: the work it cut has long moved on.
+pub const RESTART_NOTE_SECONDS: f64 = 3600.0;
+
+/// The sentence the agent gets with its next browser answer after the watchdog restarted its browser (`reason`: why).
+pub fn restart_note_text(reason: &str) -> String {
+    let why = match reason {
+        "cpu" => "kept using the processor while nothing was asked of it",
+        _ => "had stopped responding",
+    };
+    format!(
+        "Note: your browser {why}, so it was restarted automatically. Its open pages were closed (your logins are \
+         kept): call spawn_browser again, then open the page you need before going on."
+    )
+}
+
 /// stealth-browser-mcp's answer when a result is too big for its client: the result saved to a file inside the
 /// browser's container, its path in the answer.
 pub const SAVED_TO_FILE: &str = "Response too large, automatically saved to file";
@@ -1276,6 +1301,13 @@ fn refused(text: &str) -> Dict {
         .as_object()
         .cloned()
         .unwrap_or_default()
+}
+
+/// One more text block at the end of a tool call's answer (an answer with no content list is left as it is).
+pub fn add_line(response: &mut Dict, line: &str) {
+    if let Some(Value::Array(content)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
+        content.push(json!({"type": "text", "text": line}));
+    }
 }
 
 static PASSWORD_TARGET: LazyLock<Regex> = LazyLock::new(|| {
@@ -2641,6 +2673,50 @@ pub fn devtools_connected(port: Option<&Value>, tables: &[String]) -> bool {
     false
 }
 
+/// `Path.touch()`, its folder made when missing.
+fn touch_file(path: &Path) {
+    let touch = |p: &Path| -> std::io::Result<()> {
+        let file = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
+        file.set_modified(std::time::SystemTime::now())
+    };
+    if let Err(e) = touch(path) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = touch(path);
+        }
+    }
+}
+
+/// While a tool call runs (`ACTED_FILE`): touched at its start, every `ACTED_EVERY` and at its end, whatever path the
+/// call ends by.
+struct Acting {
+    path: PathBuf,
+    ticker: tokio::task::JoinHandle<()>,
+}
+
+impl Acting {
+    fn start(path: PathBuf) -> Acting {
+        touch_file(&path);
+        let beat = path.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(ACTED_EVERY).await;
+                touch_file(&beat);
+            }
+        });
+        Acting { path, ticker }
+    }
+}
+
+impl Drop for Acting {
+    fn drop(&mut self) {
+        self.ticker.abort();
+        touch_file(&self.path);
+    }
+}
+
 /// The real server while it runs.
 struct Server {
     pid: Option<u32>,
@@ -2677,6 +2753,9 @@ pub struct Proxy {
     /// The brake's rescue turn: its deadline (unix seconds) while it goes on (the `rescue` file, beside `busy` unless
     /// set; browsers.rs `rescue_started`).
     pub rescue_path: PathBuf,
+    /// Beside `busy`: the agent's calls (`ACTED_FILE`) and the watchdog's restart said once (`RESTARTED_FILE`).
+    pub acted_path: PathBuf,
+    pub restarted_path: PathBuf,
     pub cache_path: PathBuf,
     pub cache: Mutex<Dict>,
     /// Hermes' stdout, shared with the tasks' own browsers' proxies (`task_proxy`).
@@ -2750,6 +2829,8 @@ impl Proxy {
             Some(path) => PathBuf::from(path),
             None => busy.parent().map(|p| p.join("rescue")).unwrap_or_else(|| PathBuf::from("rescue")),
         };
+        let beside = |name: &str| busy.parent().map(|p| p.join(name)).unwrap_or_else(|| PathBuf::from(name));
+        let (acted_path, restarted_path) = (beside(ACTED_FILE), beside(RESTARTED_FILE));
         // a task's own browser reads its agent's (browsers.rs `setup_task`): the person's « Oui » is written there
         let send_sites_path = match config.get("send_sites").map(crate::py::py_str).filter(|p| !p.is_empty()) {
             Some(path) => PathBuf::from(path),
@@ -2770,6 +2851,8 @@ impl Proxy {
             after_run,
             ended_path,
             rescue_path,
+            acted_path,
+            restarted_path,
             cache_path,
             cache: Mutex::new(cache),
             output,
@@ -3195,6 +3278,8 @@ impl Proxy {
             self.to_client(&Value::Object(answer));
             return;
         }
+        // the call under way for the bridge's watchdog, until this function returns (browser_watchdog.rs)
+        let _acting = calling.then(|| Acting::start(self.acted_path.clone()));
         if calling {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.touch();
@@ -3263,11 +3348,16 @@ impl Proxy {
             if calling && tool != "take_screenshot" && hide_cards(&mut response) {
                 log(&format!("{tool}: a card's number in the answer, hidden"));
             }
+            // the watchdog's restart of this browser while the agent worked with it, said once (`RESTARTED_FILE`)
+            let note = calling.then(|| self.restart_note()).flatten();
             if calling {
                 if rewrite_too_large(&tool, &mut response) {
                     log(&format!("{tool}: a result too large, plain guidance instead of its file"));
                 }
                 self.page_lines(&tool, params.as_ref(), &mut response).await;
+                if let Some(note) = &note {
+                    add_line(&mut response, note);
+                }
                 if self.answered_call(&named, named != tool, &mut response) {
                     let instance = params
                         .as_ref()
@@ -3282,6 +3372,9 @@ impl Proxy {
             if calling && self.in_flight_cancelled() {
                 return Err(CANCELLED.to_string()); // Hermes cancelled it: no answer
             }
+            if note.is_some() {
+                self.restart_said();
+            }
             self.to_client(&Value::Object(response));
             Ok(())
         }
@@ -3292,6 +3385,10 @@ impl Proxy {
             } else if calling && !ident.is_null() {
                 // never a JSON-RPC error for a tool call: Hermes counts one against the whole server (review 13/11)
                 let mut answer = refused(&could_not_start(exc));
+                if let Some(note) = self.restart_note() {
+                    add_line(&mut answer, &note);
+                    self.restart_said();
+                }
                 if self.answered_call(&named, named != tool, &mut answer) {
                     self.add_hint("", &mut answer).await;
                 }
@@ -4473,6 +4570,29 @@ impl Proxy {
             .is_some_and(|deadline| deadline > crate::py::time_time())
     }
 
+    /// The bridge's watchdog restarted this browser while the agent was working with it, not said yet: the sentence
+    /// for the agent (`RESTARTED_FILE`). One older than `RESTART_NOTE_SECONDS`, or unreadable, is dropped unsaid.
+    pub fn restart_note(&self) -> Option<String> {
+        let text = std::fs::read_to_string(&self.restarted_path).ok()?;
+        let mark = serde_json::from_str::<Value>(&text).ok();
+        let at = mark.as_ref().and_then(|m| m.get("at")).and_then(Value::as_f64);
+        match at {
+            Some(at) if crate::py::time_time() - at < RESTART_NOTE_SECONDS => {
+                let reason = mark.as_ref().and_then(|m| m.get("reason")).and_then(Value::as_str).unwrap_or("");
+                Some(restart_note_text(reason))
+            }
+            _ => {
+                self.restart_said();
+                None
+            }
+        }
+    }
+
+    /// The restart said to the agent: not again.
+    pub fn restart_said(&self) {
+        let _ = std::fs::remove_file(&self.restarted_path);
+    }
+
     /// The plan's AI credit used: the config's `credit` file (tests), else the place's own (credit.rs).
     fn credit_used(&self) -> bool {
         let file = self.config.get("credit").and_then(Value::as_str).filter(|p| !p.is_empty()).map(PathBuf::from);
@@ -4639,20 +4759,7 @@ impl Proxy {
     }
 
     pub fn touch(&self) {
-        let busy = PathBuf::from(self.config.get("busy").map(crate::py::py_str).unwrap_or_default());
-        let touch = |p: &Path| -> std::io::Result<()> {
-            let file = std::fs::OpenOptions::new().create(true).append(true).open(p)?;
-            file.set_modified(std::time::SystemTime::now())
-        };
-        match touch(&busy) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(parent) = busy.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = touch(&busy);
-            }
-            _ => {}
-        }
+        touch_file(Path::new(&self.config.get("busy").map(crate::py::py_str).unwrap_or_default()));
     }
 
     pub fn unused_for(&self) -> f64 {
