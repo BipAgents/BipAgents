@@ -218,6 +218,30 @@ def test_a_stuck_place_loses_its_runaway_script_not_chrome_s_tabs_nor_its_bridge
     assert "unstick()" in source[source.index("def sample("):source.index("def places_memory(")]
 
 
+def test_a_stuck_place_never_loses_its_backup(tmp_path, monkeypatch):
+    """02/12 (server 1, places 1 and 2): restic's daily thinning died at the place's ceiling and its lock refused every
+    backup after it. The backup (restic under bipagents-backup.service, the app's button, or
+    bipagents-backup-check.service, the timer's look) is spared like the bridge, Hermes and Pocket, even the biggest:
+    its memory is bounded (backup.py `memory_env`)."""
+    agent, root, proc, one = _stuck_place(tmp_path, monkeypatch)
+    for unit, programs in {"app.slice/bipagents-backup-check.service": [(31, "python3", 200, 40000, 0),
+                                                                         (32, "restic", 200, 900000, 0)],
+                           "app.slice/bipagents-backup.service": [(33, "restic", 200, 800000, 0)]}.items():
+        (one / "user@1000.service" / unit).mkdir(parents=True)
+        (one / "user@1000.service" / unit / "cgroup.procs").write_text("".join("%d\n" % p[0] for p in programs))
+        for pid, name, adj, rss, swap in programs:
+            _program(proc, pid, name, adj, rss, swap, unit)
+    killed, stuck = [], tmp_path / "stuck.json"
+    monkeypatch.setattr(agent.pwd, "getpwuid", lambda uid: pwd.struct_passwd(("bip", "x", uid, os.getgid(), "", "/h",
+                                                                              "/bin/sh")))
+    for count in (1400, 1500):
+        (one / "memory.events").write_text("high %d\n" % count)
+        agent.unstick(str(root), str(stuck), str(proc), lambda pid, uid: killed.append(pid), str(tmp_path / "s"))
+    assert killed == [5895]   # the runaway script, never restic (900 MB, the biggest)
+    (proc / "5895" / "oom_score_adj").write_text("-1000\n")   # the script gone: Chrome's own process, still not restic
+    assert agent.victim(str(one), str(proc))[:2] == (1469, "chrome")
+
+
 def test_a_place_only_full_is_left_alone(tmp_path, monkeypatch):
     """Review 01/12 (A2): a browser with 7 ordinary pages and Hermes filled a place (swap part full, at its
     MemoryHigh, anon over 90 %) while its bridge answered in 2 ms (PSI full avg10 0.02): a tab was stopped where

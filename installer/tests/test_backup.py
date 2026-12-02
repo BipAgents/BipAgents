@@ -155,31 +155,105 @@ def test_a_lock_left_by_a_killed_restic_never_stops_the_place_s_backups(tmp_path
     (home / ".config" / "bipagents" / "setup.json").unlink()     # paired
     restic = LockedRepository()
     monkeypatch.setattr(backup, "restic", restic)
+    monkeypatch.setattr(backup, "room_mb", lambda: None)
     done = backup.run(home, now=T)
     assert done["last_ok"] == T and done["snapshot"] == "s2" and "last_error" not in done
     assert restic.calls[0] == "unlock" and restic.calls.count("unlock") == 1
 
 
-def test_a_thinning_that_fails_says_why(tmp_path, monkeypatch):
-    """The daily `forget --prune` failing was silent: its reason kept beside the backup (the backup itself worked)."""
+def test_a_thinning_that_fails_never_stops_the_backups_says_why_and_comes_back(tmp_path, monkeypatch):
+    """02/12: the daily `forget --prune` killed at the place's memory ceiling had silently stopped every backup after
+    it. Now two steps (forget, light; prune, heavy): a prune that dies is said (`thin_error`, `thin_failing_since`),
+    the next backups go on (its lock lifted by `restic unlock`) without trying it again at each of them, and it is
+    tried again THIN_RETRY later; once it works, the snapshots and the repository are thinned and the error goes."""
+    home, _ = a_place(tmp_path)
+    monkeypatch.setenv("HOME", str(home))
+    backup.configure(str(tmp_path / "repo"), "token-of-this-place")
+    (home / ".config" / "bipagents" / "setup.json").unlink()
+    restic = LockedRepository()
+    restic.locked, calls = False, []
+    monkeypatch.setattr(backup, "room_mb", lambda: None)
+
+    def prune_killed(args, env, timeout=3600):
+        calls.append(args[0])
+        if args[0] == "prune":   # killed after taking its exclusive lock: the lock stays
+            restic.locked = True
+            return subprocess.CompletedProcess(args, -9, "", "")
+        return restic(args, env, timeout)
+    monkeypatch.setattr(backup, "restic", prune_killed)
+    done = backup.run(home, now=T)
+    assert done["last_ok"] == T and "pruned" not in done
+    assert done["thin_error"].startswith("prune: exit -9") and done["thin_failing_since"] == T
+    assert calls[-2:] == ["forget", "prune"]   # the snapshots out of the rules forgotten first, apart
+    calls.clear()
+    later = backup.run(home, now=T + 3600)   # the lock lifted, the backup goes on, the prune not tried again yet
+    assert later["last_ok"] == T + 3600 and "last_error" not in later
+    assert calls[0] == "unlock" and "prune" not in calls and later["thin_failing_since"] == T
+    monkeypatch.setattr(backup, "restic", restic)
+    again = backup.run(home, now=T + backup.THIN_RETRY)
+    assert again["pruned"] == T + backup.THIN_RETRY
+    assert not {"thin_error", "thin_failed_at", "thin_failing_since"} & set(again)
+
+
+def test_the_prune_waits_for_room_in_a_place_nearly_full(tmp_path, monkeypatch):
+    """Measured 02/12 (Debian 13, restic 0.18.0, a place of a VPS-1 at 4 places with its memory and swap nearly
+    full): the prune held the place at its MemoryHigh for minutes, its programs waiting on memory (PSI full ~50 %),
+    the state `unstick` stops a program in. The snapshots are forgotten all the same; the prune waits, said."""
     home, _ = a_place(tmp_path)
     monkeypatch.setenv("HOME", str(home))
     backup.configure(str(tmp_path / "repo"), "token-of-this-place")
     (home / ".config" / "bipagents" / "setup.json").unlink()
     restic = LockedRepository()
     restic.locked = False
-
-    def forget_killed(args, env, timeout=3600):
-        if args[0] == "forget":
-            return subprocess.CompletedProcess(args, -9, "", "")
-        return restic(args, env, timeout)
-    monkeypatch.setattr(backup, "restic", forget_killed)
-    done = backup.run(home, now=T)
-    assert done["last_ok"] == T and "pruned" not in done and "-9" in done["thin_error"]
-    restic.locked = False
     monkeypatch.setattr(backup, "restic", restic)
-    again = backup.run(home, now=T + 3600)
-    assert again["pruned"] == T + 3600 and "thin_error" not in again
+    monkeypatch.setattr(backup, "room_mb", lambda: 93)
+    done = backup.run(home, now=T)
+    assert done["last_ok"] == T and "pruned" not in done and "prune" not in restic.calls
+    assert "forget" in restic.calls and done["thin_error"].startswith("prune: exit 1: postponed: the place has 93 MB")
+    monkeypatch.setattr(backup, "room_mb", lambda: 600)
+    again = backup.run(home, now=T + backup.THIN_RETRY)
+    assert again["pruned"] == T + backup.THIN_RETRY and "prune" in restic.calls and "thin_error" not in again
+
+
+def test_restic_s_memory_stays_inside_the_room_the_place_has_over_its_soft_share(tmp_path, monkeypatch):
+    """02/12: the daily prune went over a VPS-1 place's MemoryMax (768 / 896 MB at 4 places) and was killed. restic
+    gets a low GOGC, and a GOMEMLIMIT inside the room between the slice's MemoryHigh and MemoryMax."""
+    cgroup = tmp_path / "cgroup"
+    root = tmp_path / "fs"
+    place = root / "user.slice" / "user-1002.slice"
+    place.mkdir(parents=True)
+    cgroup.write_text("0::/user.slice/user-1002.slice/user@1002.service/app.slice/bipagents-backup-check.service\n")
+    (place / "memory.high").write_text("%d\n" % (768 * backup.MIB))
+    (place / "memory.max").write_text("%d\n" % (896 * backup.MIB))
+    env = backup.memory_env(cgroup, root)
+    assert env == {"GOGC": backup.RESTIC_GOGC, "GOMEMLIMIT": "%dMiB" % int(128 * backup.GO_LIMIT_SHARE)}
+    # the room left: memory up to MemoryHigh and swap up to MemorySwapMax (the lab's place held stuck: over its
+    # MemoryHigh, 1 MB of swap left, 92 MB to its MemoryMax that it couldn't use)
+    (place / "memory.current").write_text("%d\n" % (804 * backup.MIB))
+    (place / "memory.swap.max").write_text("%d\n" % (1152 * backup.MIB))
+    (place / "memory.swap.current").write_text("%d\n" % (1151 * backup.MIB))
+    assert backup.room_mb(cgroup, root) == 1
+    (place / "memory.current").write_text("%d\n" % (700 * backup.MIB))
+    (place / "memory.swap.current").write_text("%d\n" % (400 * backup.MIB))
+    assert backup.room_mb(cgroup, root) == 68 + 752
+    assert int(env["GOMEMLIMIT"][:-3]) < 128   # never the whole room: the place's own programs move in it too
+    # a bigger server's place: more room, more for restic (within GO_LIMIT_MAX_MB)
+    (place / "memory.high").write_text("%d\n" % (1520 * backup.MIB))
+    (place / "memory.max").write_text("%d\n" % (3000 * backup.MIB))
+    assert backup.memory_env(cgroup, root)["GOMEMLIMIT"] == "%dMiB" % backup.GO_LIMIT_MAX_MB
+    # no ceiling (an install of one's own, a slice without MemoryMax): only GOGC
+    (place / "memory.max").write_text("max\n")
+    (place / "memory.high").write_text("max\n")
+    assert backup.memory_env(cgroup, root) == {"GOGC": backup.RESTIC_GOGC} and backup.room_mb(cgroup, root) is None
+    cgroup.write_text("0::/system.slice/cron.service\n")
+    assert backup.memory_env(cgroup, root) == {"GOGC": backup.RESTIC_GOGC}
+    # restic gets them, unless its environment already says otherwise
+    monkeypatch.setattr(backup, "memory_env", lambda: {"GOGC": "25", "GOMEMLIMIT": "96MiB"})
+    data = {"url": "https://guichet.test/v1/backup/", "token": "tok", "password": "pw"}
+    monkeypatch.delenv("GOGC", raising=False)
+    monkeypatch.setenv("GOMEMLIMIT", "300MiB")
+    env = backup.environment(data, tmp_path)
+    assert env["GOGC"] == "25" and env["GOMEMLIMIT"] == "300MiB"
 
 
 def test_the_setup_s_backup_must_be_https_with_a_token(tmp_path):

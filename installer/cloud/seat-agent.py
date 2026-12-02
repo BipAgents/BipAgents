@@ -1460,9 +1460,11 @@ HELD_ANON = 0.9                                  # ...and at least this share of
 PSI_STUCK = 40.0                                 # ...and its programs all waiting on memory this much (% of 10 s;
                                                  # measured 01/12: 49-89 stuck, 3.6 at most full but answering)
 # never stopped by `unstick`: the place's bridge, its Hermes (the hub's gateway, its spaces'), the shared Pocket
-# voice server (place 1 serves every place's) and the place's own systemd
+# voice server (place 1 serves every place's), its backup (bipagents-backup.service, the app's button, and
+# bipagents-backup-check.service, the timer's look: restic stopped mid-way left a lock that refused every backup
+# after it, 02/12; its memory is bounded instead, backup.py `memory_env`) and the place's own systemd
 PROTECTED_UNITS = ("bipagents-bridge.service", "bipagents-hermes.service", "bipagents-pocket.service", "init.scope")
-PROTECTED_PREFIXES = ("hermes-gateway", "bipagents-space-")
+PROTECTED_PREFIXES = ("hermes-gateway", "bipagents-space-", "bipagents-backup")
 ZRAM_TRIED = "/var/lib/bipagents/zram-tried"
 MEMORY_FOR_PLACES = 0.8      # of the server's memory, shared among its places (MemoryHigh)
 MAX_ABOVE_HIGH_MB = 128      # a place's MemoryMax over its MemoryHigh (within its hard part)
@@ -1956,7 +1958,8 @@ def held_full(uid, root=CGROUP_USERS):
 
 
 def protected(folder, here):
-    """A cgroup of the place's bridge, Hermes, the shared Pocket or its systemd (PROTECTED_UNITS)."""
+    """A cgroup of the place's bridge, Hermes, the shared Pocket, its backup or its systemd (PROTECTED_UNITS,
+    PROTECTED_PREFIXES)."""
     parts = os.path.relpath(here, folder).split(os.sep)
     return any(part in PROTECTED_UNITS or part.startswith(PROTECTED_PREFIXES) for part in parts)
 
@@ -1971,9 +1974,10 @@ def status_kb(text, key):
 
 def victim(folder, proc="/proc"):
     """The program of a slice to stop: the one holding the most memory of its own (RssAnon + VmSwap: what a drawing
-    script that grows holds), never the bridge, Hermes, Pocket (`protected`) nor one the kernel spares (oom_score_adj
-    -1000). Not the kernel's oom_score: Chrome gives its renderers 300 to the place's 200, which outweighs a whole
-    place's part on 8 GB (01/12 review: nine tabs stopped before the script). (pid, name, MB) or None."""
+    script that grows holds), never the bridge, Hermes, Pocket, the backup (`protected`) nor one the kernel spares
+    (oom_score_adj -1000). Not the kernel's oom_score: Chrome gives its renderers 300 to the place's 200, which
+    outweighs a whole place's part on 8 GB (01/12 review: nine tabs stopped before the script). (pid, name, MB) or
+    None."""
     found = None
     for here, _, files in os.walk(folder):
         if "cgroup.procs" not in files or protected(folder, here):

@@ -307,8 +307,8 @@ Several people share one server; one place filling its disk or its memory must n
   `MemoryMax` 128 MB higher and `MemorySwapMax` the rest of its part. The part: (memory + swap − 1 GB, zram counted
   for half) ÷ the places, never under 2 GB (one person's normal use: at 6-7 places on 8 GB the parts then pass the
   server) nor over half the server. A place stuck at its ceiling (swap full, programs waiting on memory) loses the
-  program holding the most memory, never the bridge, Hermes or Pocket (01/12: one place had filled a VPS-1's whole
-  swap). `CPUWeight` equal, `TasksMax` 8192.
+  program holding the most memory, never the bridge, Hermes, Pocket or the backup (01/12: one place had filled a
+  VPS-1's whole swap; 02/12: restic stopped mid-way blocked a place's backups). `CPUWeight` equal, `TasksMax` 8192.
 - **The agents know** (offer places only): « Your space is small: large toolchains don't fit here », with GitHub
   Actions or an online service suggested instead; never figures.
 
