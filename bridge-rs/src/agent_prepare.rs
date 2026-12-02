@@ -168,6 +168,30 @@ static FAILED: std::sync::LazyLock<Mutex<std::collections::HashMap<String, anyho
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 /// While the queue is worked through, the shared folders' mounts wait for its end (rules_live.rs `agents_changed`).
 static DEFERRING: AtomicUsize = AtomicUsize::new(0);
+/// The queues of each place being worked through: the last one to end mounts the shared folders, once for all of
+/// them (2/12 lab: the spares' queue ended first and wrote every agent's config while the burst's profiles were still
+/// made; each config written makes Hermes rebuild that profile, ~2 s each, one at a time, and the new profiles were
+/// served only after all of them: 61 s with 40 agents).
+static ACTIVE: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One more queue of place `place` worked through ([`ACTIVE`]).
+fn enter(place: usize) {
+    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).entry(place).or_default() += 1;
+}
+
+/// A queue of place `place` worked through: whether it was the last one ([`ACTIVE`]).
+fn leave(place: usize) -> bool {
+    let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let left = active.get_mut(&place).map(|n| {
+        *n = n.saturating_sub(1);
+        *n
+    });
+    if left == Some(0) {
+        active.remove(&place);
+    }
+    left.unwrap_or(0) == 0
+}
 
 fn path(config: &Config) -> Option<PathBuf> {
     let source = config.source_path.as_deref().filter(|p| !p.is_empty())?;
@@ -310,8 +334,9 @@ async fn work(key: (usize, Lane), shared: SharedConfig, http: reqwest::Client, r
     loop {
         let started = std::time::Instant::now();
         let mut prepared = 0;
-        {
+        let last = {
             DEFERRING.fetch_add(1, Ordering::SeqCst);
+            enter(key.0);
             // a refill of the spares waits meanwhile (agent_pool.rs `yield_to_takes`)
             let _taking = crate::agent_pool::Taking::start();
             loop {
@@ -330,11 +355,14 @@ async fn work(key: (usize, Lane), shared: SharedConfig, http: reqwest::Client, r
                 }
             }
             DEFERRING.fetch_sub(1, Ordering::SeqCst);
-        }
+            leave(key.0)
+        };
         // every agent's mounts at once (the new ones read and share like the others), from the configuration as it is
-        // once the lock is taken
-        if let Err(exc) = crate::shares::sync_shared(&shared, &run).await {
-            tracing::warn!(target: "bipbridge::agents", error = %crate::agents_admin::tail(&exc.to_string(), 200), "new agents: shared folders not mounted");
+        // once the lock is taken; by the last queue of the place to end (the other one still at work does it)
+        if last {
+            if let Err(exc) = crate::shares::sync_shared(&shared, &run).await {
+                tracing::warn!(target: "bipbridge::agents", error = %crate::agents_admin::tail(&exc.to_string(), 200), "new agents: shared folders not mounted");
+            }
         }
         tracing::info!(target: "bipbridge::agents", agents = prepared, ms = started.elapsed().as_millis() as u64, "new agents prepared");
         // stopped unless more came meanwhile (they found it running and started none)
