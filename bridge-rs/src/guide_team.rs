@@ -471,6 +471,8 @@ pub async fn accept(
                 })?;
                 // its look, first tiles and mission: once it is made, before it is ready, kept for a stop
                 // (agent_prepare.rs `then_kept`)
+                // Bip's first message to it is not counted between agents (agent_hops.rs, Alex 2/12)
+                crate::agent_hops::grant_first(&state.config(), &agent.name, &from.name);
                 let member_after = crate::agent_prepare::After::Member {
                     member: member.clone(),
                     by: from.display_name.clone(),

@@ -240,7 +240,17 @@ approvals; what you find goes to your person in your conversation with them.{goe
     if let Some(under_way) = crate::jobs::same_task(&config, &target.name, tk_head(&prompt)) {
         return tool_text(&format!("{shown} is already on it: « {under_way} ». Don't start it again."), false);
     }
-    match crate::agent_hops::step(&agent.name, run.as_deref(), &target.name, crate::py::time_time()) {
+    let first = crate::agent_hops::take_first(&config, &agent.name, &target.name);
+    let counted = if first {
+        // its creator's first message (Alex 2/12): not counted, never refused
+        crate::agent_hops::Step::Go {
+            chain: crate::agent_hops::step_first(&agent.name, run.as_deref(), &target.name, crate::py::time_time()),
+            hop: 0,
+        }
+    } else {
+        crate::agent_hops::step(&agent.name, run.as_deref(), &target.name, crate::py::time_time())
+    };
+    match counted {
         crate::agent_hops::Step::Go { .. } => {}
         crate::agent_hops::Step::Capped(chain) => {
             *card = crate::agent_hops::card_for(&config, &chain).map(|run_id| CapCard {
@@ -444,7 +454,18 @@ with {} first (it tells you the path {shown} reads it at), then write again with
     }
     // the hop cap (agent_hops.rs): this turn's chain of messages between agents, since the person last spoke
     let run = crate::jobs::chain_run_for(hub.as_ref(), config, &agent.name, TOOL_NAME);
-    let chain = match crate::agent_hops::step(&agent.name, run.as_deref(), &target.name, crate::py::time_time()) {
+    let first = crate::agent_hops::take_first(config, &agent.name, &target.name);
+    let counted = if first {
+        // its creator's first message (Alex 2/12): not counted, never refused
+        tracing::info!(agent = %agent.name, target = %target.name, "message to an agent: its creator's first, not counted");
+        crate::agent_hops::Step::Go {
+            chain: crate::agent_hops::step_first(&agent.name, run.as_deref(), &target.name, crate::py::time_time()),
+            hop: 0,
+        }
+    } else {
+        crate::agent_hops::step(&agent.name, run.as_deref(), &target.name, crate::py::time_time())
+    };
+    let chain = match counted {
         crate::agent_hops::Step::Go { chain, hop } => {
             tracing::info!(agent = %agent.name, target = %target.name, hop, "message to an agent");
             chain

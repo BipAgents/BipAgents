@@ -1572,6 +1572,8 @@ async fn agent_card(
     // its look, the tiles that need nothing (as the form does) and what Bip hands over: files of its profile, done
     // once it is made and before it is ready (agent_prepare.rs `then`: the card's answer never waits for them); the
     // other tiles wait for the person (`suggested`)
+    // its creator's first message to it is not counted between agents (agent_hops.rs, Alex 2/12)
+    crate::agent_hops::grant_first(&state.config(), &agent.name, &from.name);
     let tools = strings(proposal, "tools");
     let handover = str_of(proposal, "handover");
     let card_after = crate::agent_prepare::After::Card {
