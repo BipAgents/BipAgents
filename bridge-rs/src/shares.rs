@@ -258,15 +258,10 @@ fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-/// `terminal.docker_volumes` of the profile set to `volumes`.
-async fn set_volumes(config: &Config, name: &str, folder: &Path, volumes: &[String], run: &Run) -> anyhow::Result<()> {
-    let home = folder.parent().and_then(Path::parent).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let listed = crate::py::dumps(&json!(volumes));
-    run(
-        args(&[&config.hermes.bin, "-p", name, "config", "set", "terminal.docker_volumes", &listed]),
-        BTreeMap::from([("HERMES_HOME".to_string(), home)]),
-    )
-    .await?;
+/// `terminal.docker_volumes` of the profile set to `volumes`, written as Hermes' `config set` writes it, without
+/// running Hermes (profile_files::set_terminal: a new agent changes every reader's mounts, one command each before).
+async fn set_volumes(folder: &Path, volumes: &[String]) -> anyhow::Result<()> {
+    crate::profile_files::set_terminal_soon(folder, "docker_volumes", json!(volumes)).await?;
     Ok(())
 }
 
@@ -339,7 +334,7 @@ async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, 
             let current = docker_volumes(&folder);
             let volumes = crate::sandbox::wanted_volumes(config, name, &current, wanted);
             if volumes != current {
-                set_volumes(config, name, &folder, &volumes, run).await?;
+                set_volumes(&folder, &volumes).await?;
             }
             write_skill(&folder, linked, crate::sandbox::skill())?;
             crate::sandbox::drop_stale_copies(config, name, wanted);
@@ -349,7 +344,7 @@ async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, 
         let volumes = volumes_for(config, name, wanted, &current);
         let paired = before.iter().chain(wanted.iter()).any(|(a, b)| a == name || b == name);
         if paired || volumes != current {
-            set_volumes(config, name, &folder, &volumes, run).await?;
+            set_volumes(&folder, &volumes).await?;
         }
         write_skill(&folder, linked, skill())?;
     }
@@ -402,7 +397,7 @@ pub async fn heal_mounts_with(config: &Config, run: &Run, isolated_ok: bool) {
         let current = docker_volumes(&folder);
         let volumes = volumes_for(config, name, &reads, &current);
         if volumes != current {
-            match set_volumes(config, name, &folder, &volumes, run).await {
+            match set_volumes(&folder, &volumes).await {
                 Ok(()) => {
                     tracing::info!(target: "bipbridge::sandbox", agent = %name, mounts = %volumes.join(" "), "shared folders mounted again")
                 }
@@ -1032,14 +1027,16 @@ mod tests {
         heal_mounts(&config, &run).await;
         sync(&config, &run).await.unwrap();
         let cmds = seen.lock().unwrap().clone();
-        let budget_updated = cmds.iter().any(|c| {
-            c.windows(2).any(|w| w == ["-p", "budget"]) && c.iter().any(|a| a == "terminal.docker_volumes")
-        });
+        // written into its config.yaml and .env as Hermes' `config set` writes them, no `hermes` command
+        let budget = docker_volumes(&budget_dir);
         assert!(
-            budget_updated,
-            "isolated agent 'budget' kept stale /lecture/vie mount and applied_reads was overwritten to {:?}; cmds={cmds:?}",
+            !budget.iter().any(|v| v.contains("/lecture/vie")),
+            "isolated agent 'budget' kept stale /lecture/vie mount and applied_reads was overwritten to {:?}; volumes={budget:?}",
             crate::rules::load(&config).applied_reads
         );
+        let env = std::fs::read_to_string(budget_dir.join(".env")).unwrap();
+        assert_eq!(env, format!("TERMINAL_DOCKER_VOLUMES={}\n", crate::profile_files::terminal_variable_value(&json!(budget))));
+        assert!(!cmds.iter().any(|c| c.iter().any(|a| a == "config")), "{cmds:?}");
         // When isolated sandboxes failed (`isolated_ok = false`), `applied_reads` must NOT be overwritten
         std::fs::write(
             data.join("agent-rules.json"),

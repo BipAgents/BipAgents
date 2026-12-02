@@ -734,14 +734,12 @@ fn shares_setup(tmp: &Path) -> (SharedConfig, PathBuf) {
     (SharedConfig::new(parse_config(&d, None).unwrap()), hub)
 }
 
-fn volumes_set(commands: &Commands, agent: &str) -> Value {
-    let ran = args(commands);
-    let found = ran
-        .iter()
-        .rev()
-        .find(|a| a.len() > 6 && a[1..6] == strs(&["-p", agent, "config", "set", "terminal.docker_volumes"]))
-        .unwrap();
-    serde_json::from_str(&found[6]).unwrap()
+/// The volumes `agent`'s profile has now (`terminal.docker_volumes`), written by the bridge itself: no `hermes config
+/// set` (2/12: 2,2 s a command in Hermes 0.23.5, one per agent whose mounts change at each creation).
+fn volumes_set(hub: &Path, commands: &Commands, agent: &str) -> Value {
+    let sets: Vec<Vec<String>> = args(commands).into_iter().filter(|a| a.iter().any(|x| x == "config")).collect();
+    assert!(sets.is_empty(), "{sets:?}");
+    json!(shares::docker_volumes(&hub.join("profiles").join(agent)))
 }
 
 fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -769,17 +767,17 @@ async fn your_agents_read_what_the_others_share_and_nothing_once_isolated() {
     // 1.2: the person's agents read each other's shared folders by default (Budget has no sandbox: out)
     assert_eq!(isolate_then_sync(&c, &[], &run).await, pairs(&[("vie", "wellness"), ("wellness", "vie")]));
     // each writes in /partage, reads the other's read-only; the person's own mount is kept
-    let vie = volumes_set(&commands, "vie");
+    let vie = volumes_set(&hub, &commands, "vie");
     assert!(has(&vie, "/home/x/photos:/photos:ro") && has(&vie, &format!("{}/wellness:/lecture/wellness:ro,z", s(&root))), "{vie}");
-    let wellness = volumes_set(&commands, "wellness");
+    let wellness = volumes_set(&hub, &commands, "wellness");
     assert!(has(&wellness, &format!("{}/wellness:/partage:z", s(&root))) && has(&wellness, &format!("{}/vie:/lecture/vie:ro,z", s(&root))), "{wellness}");
     assert!(root.join("wellness").is_dir() && mode(&root.join("wellness")) == 0o777);
     assert!(hub.join("profiles/vie/skills/shared-data/SKILL.md").exists());
     // Wellness isolated: the mounts go, the person's stays
     commands.lock().unwrap().clear();
     assert!(isolate_then_sync(&c, &["wellness"], &run).await.is_empty());
-    assert_eq!(volumes_set(&commands, "vie"), json!(["/home/x/photos:/photos:ro"]));
-    assert_eq!(volumes_set(&commands, "wellness"), json!([]));
+    assert_eq!(volumes_set(&hub, &commands, "vie"), json!(["/home/x/photos:/photos:ro"]));
+    assert_eq!(volumes_set(&hub, &commands, "wellness"), json!([]));
     assert!(!hub.join("profiles/vie/skills/shared-data").exists());
 }
 
@@ -795,13 +793,13 @@ async fn only_agents_in_a_sandbox_take_part() {
 #[tokio::test]
 async fn deleting_an_agent_stops_the_others_reading_it() {
     let dir = tempfile::tempdir().unwrap();
-    let (config, _) = shares_setup(dir.path());
+    let (config, hub) = shares_setup(dir.path());
     let (run, commands) = recorder();
     isolate_then_sync(&config.get(), &[], &run).await;
     config.remove_agent("wellness");
     commands.lock().unwrap().clear();
     shares::forget(&config.get(), "wellness", &run).await.unwrap();
-    assert_eq!(volumes_set(&commands, "vie"), json!(["/home/x/photos:/photos:ro"]));
+    assert_eq!(volumes_set(&hub, &commands, "vie"), json!(["/home/x/photos:/photos:ro"]));
     assert!(shares::load(&config.get()).is_empty() && !dir.path().join("data/shares/wellness").exists());
 }
 
@@ -875,7 +873,7 @@ async fn a_sandboxed_agent_opens_the_files_it_is_sent() {
     agents_admin::mount_all_uploads(config.clone(), run.clone()).await;
     // Its sandbox sees nothing of this machine but its mounts: the uploads join the person's own, read-only.
     assert_eq!(
-        volumes_set(&commands, "vie"),
+        volumes_set(&hub, &commands, "vie"),
         json!(["/home/x/photos:/photos:ro", format!("{}:/fichiers:ro,z", s(&uploads))])
     );
     assert_eq!(config.get().agent(Some("vie")).unwrap().upload_dir_container.as_deref(), Some("/fichiers"));
@@ -886,23 +884,14 @@ async fn a_sandboxed_agent_opens_the_files_it_is_sent() {
         config.get().agent(Some("budget")).unwrap().upload_dir_container.as_deref(),
         Some(&*s(&hub.join("profiles/budget/uploads")))
     );
-    // Hermes' `config set` commands only: where SELinux enforces (the build server) the sandbox's own folders are
-    // labelled too (`stat`, `chcon`: sandbox::label_hermes_folders), a host step of its own
-    let hermes = |commands: &Commands| -> Vec<Vec<String>> {
-        args(commands).into_iter().filter(|a| a.len() > 6 && a[1] == "-p" && a[3..5] == strs(&["config", "set"])).collect()
-    };
-    assert!(!hermes(&commands).iter().any(|a| a[2] == "budget"));
-    // Again (each start), once Hermes holds them: nothing changes.
-    for a in hermes(&commands) {
-        std::fs::write(
-            hub.join("profiles").join(&a[2]).join("config.yaml"),
-            format!("terminal:\n  backend: docker\n  docker_volumes: {}\n", a[6]),
-        )
-        .unwrap();
-    }
+    // Budget's settings untouched (its tools run here)
+    assert_eq!(std::fs::read_to_string(hub.join("profiles/budget/config.yaml")).unwrap(), "terminal:\n  backend: local\n");
+    // Again (each start): nothing changes, nothing written.
+    let written = std::fs::read(hub.join("profiles/vie/config.yaml")).unwrap();
     commands.lock().unwrap().clear();
     agents_admin::mount_all_uploads(config.clone(), run.clone()).await;
-    assert!(hermes(&commands).is_empty());
+    assert_eq!(std::fs::read(hub.join("profiles/vie/config.yaml")).unwrap(), written);
+    assert!(!args(&commands).iter().any(|a| a.iter().any(|x| x == "config")));
     // A file sent now: named as the sandbox sees it, readable by the sandbox's user.
     let source = dir.path().join("spooled");
     std::fs::write(&source, b"%PDF-1.7").unwrap();

@@ -5,7 +5,9 @@
 //! creation (the `hermes` commands, the gateway's pick-up, a restart for the tools) is done ahead, while nobody waits.
 //! Creating an agent (the app, a guide card, a team, a project agent) then takes one and writes files only: its
 //! personality, its description, Bot Mode, its section in bridge.toml, its tools' entry (agents_admin.rs
-//! `from_spare`). The pool is refilled in the background once the hub is calm (one batch, one restart at most).
+//! `from_spare`). The pool is refilled in the background once the hub is calm (one batch, one restart at most), each
+//! step of it after the takes running and a few seconds more ([`yield_to_takes`]): a creation never waits for the
+//! next spare.
 //!
 //! Spares live in `spare-agents.json` next to bridge.toml, never in `[agents]`: they are not in the apps' list, the
 //! place's agents at most, the shared memory's circle, the Carnet's news, nor the backups (installer moving.py)
@@ -18,8 +20,9 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -111,6 +114,57 @@ static HELD: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Default::default);
 
 fn held() -> std::sync::MutexGuard<'static, HashSet<String>> {
     HELD.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// -- a refill yields to the takes ----------------------------------------------------------------------------------
+
+/// Spares being taken now (agents_admin.rs `from_spare`).
+static TAKING: AtomicUsize = AtomicUsize::new(0);
+/// When the last take ended.
+static LAST_TAKE: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long after a take a refill waits before its next step: another creation often follows (a team, the guide's
+/// cards, the app's « + »). 1/12 lab (Hermes 0.23.5): the 2nd creation took 19 s, its commands sharing the machine
+/// with the next spare being made.
+pub const AFTER_TAKE: Duration = Duration::from_secs(10);
+/// A refill waits at most this long at each step, so it always ends.
+const YIELD_AT_MOST: Duration = Duration::from_secs(120);
+
+/// A take running, for as long as this lives.
+pub struct Taking(());
+
+impl Taking {
+    pub fn start() -> Self {
+        TAKING.fetch_add(1, Ordering::SeqCst);
+        Taking(())
+    }
+}
+
+impl Drop for Taking {
+    fn drop(&mut self) {
+        *LAST_TAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        TAKING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether a refill should wait at `now`: a take running, or one ended less than [`AFTER_TAKE`] ago.
+pub fn takes_busy(now: Instant) -> bool {
+    TAKING.load(Ordering::SeqCst) > 0
+        || LAST_TAKE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|last| now.saturating_duration_since(last) < AFTER_TAKE)
+}
+
+/// Before each step of a refill (agents_admin.rs `make_spares`): waits while [`takes_busy`], at most
+/// [`YIELD_AT_MOST`]. Not when the restart loop isn't running (tests, a bridge starting), as [`calm`].
+pub async fn yield_to_takes() {
+    if !crate::agent_restart::loop_running() {
+        return;
+    }
+    let started = Instant::now();
+    while takes_busy(Instant::now()) && started.elapsed() < YIELD_AT_MOST {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 /// A spare being made (agents_admin.rs `make_spares`): not [`abandoned`] until [`release`]d.
@@ -379,6 +433,21 @@ pub async fn refill(shared: &SharedConfig, http: &reqwest::Client, run: &Run) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refill waits while a spare is being taken and a few seconds after (2nd creation of the 1/12 lab: 19 s, the
+    /// next spare being made beside it).
+    #[test]
+    fn a_refill_waits_for_the_takes() {
+        let taking = Taking::start();
+        assert!(takes_busy(Instant::now()));
+        drop(taking);
+        assert!(takes_busy(Instant::now()), "just after a take");
+        assert!(!takes_busy(Instant::now() + AFTER_TAKE + Duration::from_secs(1)));
+        let (one, two) = (Taking::start(), Taking::start());
+        drop(one);
+        assert!(takes_busy(Instant::now() + AFTER_TAKE * 2), "another take still running");
+        drop(two);
+    }
 
     #[test]
     fn spare_ids_never_clash_with_named_agents() {

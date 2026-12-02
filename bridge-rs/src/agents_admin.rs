@@ -1009,6 +1009,8 @@ pub async fn from_spare(
     run: &Run,
 ) -> anyhow::Result<AgentConfig> {
     let started = std::time::Instant::now();
+    let _taking = crate::agent_pool::Taking::start(); // a refill running waits (agent_pool::yield_to_takes)
+    let since = |at: std::time::Instant| at.elapsed().as_millis() as u64;
     let config = shared.get();
     let folder = PathBuf::from(install_home(&config)).join("profiles").join(&spare.id);
     crate::agent_pool::follow_hub_model(&config, &folder)?;
@@ -1018,17 +1020,25 @@ pub async fn from_spare(
         data.insert("description", Yaml::str(&planned.description))
     })?;
     let agent = spare.agent(&config, &planned.name);
+    let step = std::time::Instant::now();
     wait_served(http, &agent, true).await?;
+    let served_ms = since(step);
     let before = crate::rules_live::offered_now(&config);
     reserve_agent(shared, &agent)?;
     crate::guide::refresh(&shared.get()); // its blocks, and the guide's list of agents
+    let step = std::time::Instant::now();
     give_tools(&shared.get(), &agent, run).await?;
+    let tools_ms = since(step);
     // its Hermes connected to the tools it has now, not the spare's of before until the gateway's next tick (26/11,
     // Alex: a new agent found its watchers' tool only after he insisted; hermes_control.rs)
+    let step = std::time::Instant::now();
     crate::hermes_control::reload_mcp(&shared.get(), &agent).await;
     tools_loaded(shared, std::slice::from_ref(&agent), http, run).await;
+    let listed_ms = since(step);
+    let step = std::time::Instant::now();
     crate::rules_live::agents_changed(&shared.get(), run, &before).await; // the rules cover it at once
-    tracing::info!(target: "bipbridge::agents", agent = %agent.name, ms = started.elapsed().as_millis() as u64, "spare agent taken");
+    tracing::info!(target: "bipbridge::agents", agent = %agent.name, ms = since(started), served_ms, tools_ms, listed_ms,
+        rules_ms = since(step), "spare agent taken");
     Ok(agent)
 }
 
@@ -1059,7 +1069,11 @@ pub async fn make_spares(
     let tried: Vec<String> = items.iter().map(|(p, _)| p.profile.clone()).collect();
     let mut preparing: Vec<BoxFuture<'_, anyhow::Result<()>>> = Vec::new();
     for (planned, agent) in &items {
-        preparing.push(Box::pin(prepare_profile(shared, planned, agent, run, false)));
+        // each step after the takes running (a creation never waits for the next spare: agent_pool::yield_to_takes)
+        preparing.push(Box::pin(async move {
+            crate::agent_pool::yield_to_takes().await;
+            prepare_profile(shared, planned, agent, run, false).await
+        }));
     }
     let prepared: Vec<anyhow::Result<()>> =
         futures::stream::iter(preparing).buffered(PREPARED_TOGETHER).collect().await;
@@ -1072,10 +1086,12 @@ pub async fn make_spares(
     for ((_, agent), served) in items.into_iter().zip(served) {
         let result: anyhow::Result<AgentConfig> = async {
             served?;
+            crate::agent_pool::yield_to_takes().await;
             let agent = with_browser(&config, agent, run).await;
             let agent = mount_uploads(shared, &agent, run, false).await?;
             give_tools(&config, &agent, run).await?;
             // its tools listed now, not at the gateway's next tick (hermes_control.rs): no restart for them
+            crate::agent_pool::yield_to_takes().await;
             crate::hermes_control::reload_mcp(&config, &agent).await;
             Ok(agent)
         }
@@ -1731,7 +1747,7 @@ pub async fn mount_uploads(
         return Ok(agent.clone());
     }
     // Isolated before (an install stepping back): what isolation set taken out first.
-    crate::sandbox::revert(&config, agent, &folder, run).await?;
+    crate::sandbox::revert(&config, agent, &folder).await?;
     let root = host.clone();
     tokio::task::spawn_blocking(move || open_to_sandbox(&root)).await??;
     let terminal = crate::shares::profile_config(&folder).get("terminal").cloned().unwrap_or(Value::Null);
@@ -1749,13 +1765,8 @@ pub async fn mount_uploads(
         wanted = current.clone();
     }
     if wanted != current {
-        let home = folder.parent().and_then(Path::parent).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-        let value = crate::py::dumps(&json!(wanted));
-        run(
-            strings(&[&config.hermes.bin, "-p", &agent.name, "config", "set", "terminal.docker_volumes", &value]),
-            env_of(&[("HERMES_HOME", &home)]),
-        )
-        .await?;
+        // as Hermes' `config set` writes it, without running Hermes (profile_files::set_terminal)
+        crate::profile_files::set_terminal_soon(&folder, "docker_volumes", json!(wanted)).await?;
         tracing::info!(target: "bipbridge::agents", agent = %agent.name, "uploads mounted in the sandbox");
     }
     let mut agent = agent.clone();
