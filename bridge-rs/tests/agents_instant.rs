@@ -33,6 +33,8 @@ struct Place {
     chats: Seen,
     /// `profile create` done, by profile.
     created: Seen,
+    /// Every `hermes` command run.
+    commands: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 fn seen(list: &Seen, who: &str) -> Option<Instant> {
@@ -64,9 +66,10 @@ fn control_socket(home: &Path, delay: Duration, reloads: Seen) {
 }
 
 /// A fake `hermes`: `profile create` clones the hub's folder (noted with its time), each command taking `delay`.
-fn fake_hermes(home: PathBuf, created: Seen, delay: Duration) -> Run {
+fn fake_hermes(home: PathBuf, created: Seen, commands: Arc<Mutex<Vec<Vec<String>>>>, delay: Duration) -> Run {
     Arc::new(move |args: Vec<String>, _env| {
         let (home, created) = (home.clone(), created.clone());
+        commands.lock().unwrap().push(args.clone());
         Box::pin(async move {
             tokio::time::sleep(delay).await;
             if args.get(1..3) == Some(&["profile".to_string(), "create".to_string()][..]) {
@@ -129,8 +132,9 @@ async fn place(spares: &[&str], reload: Duration, command: Duration) -> Place {
     let reloads: Seen = Arc::default();
     control_socket(&home, reload, reloads.clone());
     let created: Seen = Arc::default();
-    let run = fake_hermes(home.clone(), created.clone(), command);
-    Place { _dir: dir, root, shared: SharedConfig::new(config), run, reloads, chats, created }
+    let commands: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let run = fake_hermes(home.clone(), created.clone(), commands.clone(), command);
+    Place { _dir: dir, root, shared: SharedConfig::new(config), run, reloads, chats, created, commands }
 }
 
 async fn until(what: &str, limit: Duration, check: impl Fn() -> bool) {
@@ -239,4 +243,19 @@ async fn a_burst_of_agents_answers_at_once_and_every_first_message_is_delivered(
     }
     until("all prepared", Duration::from_secs(30), || ids.iter().all(|id| !SESSIONS.preparing(id))).await;
     until("none noted", Duration::from_secs(10), || agent_prepare::read(&p.shared.get()).is_empty()).await;
+}
+
+/// 2/12 lab: a spare kept the mark of a creation under way, and each start of the bridge (every update wave) removed
+/// the whole pool as « unfinished ». A spare of the pool is never removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_of_the_bridge_keeps_the_spares_of_the_pool() {
+    let p = place(&["agent_4e5f6071"], Duration::from_millis(10), Duration::ZERO).await;
+    let config = p.shared.get();
+    let profiles = std::path::PathBuf::from(agents_admin::install_home(&config)).join("profiles");
+    std::fs::write(profiles.join("agent_4e5f6071").join(agents_admin::MAKING_MARK), b"").unwrap();
+    agents_admin::discard_all_unfinished(p.shared.clone(), p.run.clone()).await;
+    let deleted = p.commands.lock().unwrap().iter().any(|c| c.iter().any(|a| a == "delete") && c.iter().any(|a| a == "agent_4e5f6071"));
+    assert!(!deleted, "the spare's profile deleted: {:?}", p.commands.lock().unwrap());
+    assert!(profiles.join("agent_4e5f6071/config.yaml").is_file(), "the spare is kept");
+    assert_eq!(bipbridge::agent_pool::spares(&p.shared.get()).len(), 1);
 }
