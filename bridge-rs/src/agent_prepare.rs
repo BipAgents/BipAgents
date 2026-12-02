@@ -59,6 +59,8 @@ pub enum After {
     Member { member: serde_json::Value, by: String, lang: String },
     /// Its launch: its creator's brief in its conversation, its first turn (launch.rs).
     Launch { from: String, brief: crate::launch::Brief, lang: String },
+    /// Settings an app changed while it was made (its recommended tools: agents_admin.rs `patch_settings`, review n4).
+    Settings { settings: crate::agents_admin::AgentSettings },
 }
 
 /// What `after` does, for the agent `id` (a task that reads the configuration when it runs).
@@ -82,6 +84,13 @@ fn run_after(state: crate::app::AppState, id: String, after: After) -> Hook {
                 Some(from) => crate::launch::spawn(&state, &from, vec![(agent, brief)], &lang),
                 None => tracing::info!(target: "bipbridge::guide", agent = %id, "launch skipped: its creator is gone"),
             },
+            After::Settings { settings } => {
+                let run = crate::agents_admin::default_run();
+                match crate::agents_admin::write_settings(&state.config, &agent, &settings, &run).await {
+                    Ok(()) => tracing::info!(target: "bipbridge::agents", agent = %id, "settings asked while it was made: set"),
+                    Err(exc) => tracing::warn!(target: "bipbridge::agents", agent = %id, error = %crate::agents_admin::tail(&format!("{exc:#}"), 200), "settings asked while it was made: not set"),
+                }
+            }
         }
     })
 }

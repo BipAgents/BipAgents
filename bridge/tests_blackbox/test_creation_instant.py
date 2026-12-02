@@ -382,3 +382,65 @@ def test_bip_instructs_the_ten_agents_it_just_made(bridges, fakes):
     assert bridge.log_tail(400000).count("its creator's first, not counted") == 10
     # (the later messages, counted up to the cap, are agent_hops.rs' unit test: here an 11th call in the same turn
     # meets the per-turn limit of 10 calls of one tool first)
+
+
+def made_after(bridges, fakes):
+    """A place whose pool is used up: its next agent is listed at once and made after (its profile held here until the
+    test writes the returned file). The agent's id and the file."""
+    bridge, _ = offer(bridges, fakes, 1)
+    answers(fakes, 20)
+    assert bridge.post("/v1/agents", headers=AUTH, json={"name": "Premier", "kind": "daily", "lang": "fr"}).status_code == 201
+    hold = bridge.root / "release-make"
+    bridge.commands.rule("hermes", ["profile", "create"], hold=str(hold), times=1)
+    made = bridge.post("/v1/agents", headers=AUTH, json={"name": "Second", "kind": "daily", "lang": "fr"})
+    assert made.status_code == 201, made.text
+    return bridge, made.json()["id"], hold
+
+
+def test_a_message_to_an_agent_still_made_is_answered_at_once_and_sent_once(bridges, fakes):
+    """Review n5: the person's first message to an agent made after its creation answered waited up to 240 s in the
+    request, past the app's 60 s: it showed an error though the message went later. Answered at once (`queued`, the app
+    shows it waiting), sent once the agent is ready, once only; the same client_id meanwhile and after: `known`."""
+    bridge, agent, hold = made_after(bridges, fakes)
+    client_id = uuid.uuid4().hex
+    body = {"agent": agent, "client_id": client_id, "text": "Message pendant la fabrication"}
+    t0 = time.monotonic()
+    sent = httpx.post(f"{bridge.url}/v1/threads/main/messages", headers=AUTH, timeout=10, json=body)
+    took = time.monotonic() - t0
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["state"] == "queued" and sent.json()["preparing"] is True and took < 5, (took, sent.json())
+    again = httpx.post(f"{bridge.url}/v1/threads/main/messages", headers=AUTH, timeout=10, json=body)
+    assert again.status_code == 200 and again.json()["state"] == "known", again.text
+    assert not runs_of(fakes, agent, "Message pendant la fabrication")
+    hold.write_text("go")
+    bridge.commands.clear_rules()
+    assert wait_until(lambda: runs_of(fakes, agent, "Message pendant la fabrication"), timeout=90), bridge.log_tail(3000)
+    time.sleep(2)
+    after = bridge.post("/v1/threads/main/messages", headers=AUTH, timeout=60, json=body)
+    assert after.status_code == 200 and after.json()["state"] == "known", after.text
+    time.sleep(2)
+    assert len(runs_of(fakes, agent, "Message pendant la fabrication")) == 1
+
+
+def test_the_settings_of_an_agent_still_made_answer_at_once_and_its_tools_are_set_once_made(bridges, fakes):
+    """Review n4: the app reads a new agent's settings and switches on the tools it recommends, 8 s each at most; for
+    an agent made after its creation answered, the read waited for its profile and the app gave up: no tool switched
+    on. Both answer at once (the settings it will have), and what is asked is done once it is made."""
+    bridge, agent, hold = made_after(bridges, fakes)
+    t0 = time.monotonic()
+    read = httpx.get(f"{bridge.url}/v1/agents/{agent}/settings", headers=AUTH, timeout=15)
+    took = time.monotonic() - t0
+    assert read.status_code == 200 and took < 8, (took, read.text)
+    settings = read.json()
+    assert settings["preparing"] is True and settings["id"] == agent and isinstance(settings["soul"], str)
+    assert any(t["name"] == "web" and t["enabled"] is False for t in settings["toolsets"]), settings["toolsets"]
+    t0 = time.monotonic()
+    changed = httpx.patch(f"{bridge.url}/v1/agents/{agent}/settings", headers=AUTH, timeout=15, json={"toolsets": {"web": True}})
+    took = time.monotonic() - t0
+    assert changed.status_code == 200 and took < 8, (took, changed.text)
+    assert any(t["name"] == "web" and t["enabled"] is True for t in changed.json()["toolsets"])
+    enabled = lambda: any(c[:5] == ["-p", agent, "tools", "enable", "web"] for c in bridge.commands.of("hermes"))   # noqa: E731
+    assert not enabled()
+    hold.write_text("go")
+    bridge.commands.clear_rules()
+    assert wait_until(enabled, timeout=90), (bridge.commands.of("hermes")[-10:], bridge.log_tail(3000))

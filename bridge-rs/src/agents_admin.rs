@@ -24,7 +24,7 @@ use futures::future::BoxFuture;
 use futures::StreamExt;
 use indexmap::IndexMap;
 use regex::Regex;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 
 use crate::app::AppState;
@@ -204,6 +204,12 @@ fn title(text: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LaxBool(pub bool);
 
+impl Serialize for LaxBool {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bool(self.0)
+    }
+}
+
 impl<'de> Deserialize<'de> for LaxBool {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         web::lax::bool(d).map(LaxBool)
@@ -371,7 +377,7 @@ impl Validate for Claim {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct AgentSettings {
     /// Its name, renamed in an app (guide::rename: its section and its personality); the apps keep no copy of it.
     #[serde(default)]
@@ -2984,12 +2990,57 @@ async fn claim(State(state): State<AppState>, Json(body): Json<Claim>) -> ApiRes
 async fn get_settings(State(state): State<AppState>, UrlPath(agent_id): UrlPath<String>) -> ApiResult<Response> {
     let config = state.config();
     let agent = editable(&config, &agent_id).map_err(|_| not_managed())?;
+    if still_made(&agent.name).await {
+        return Ok(web::ok(preparing_settings(&state, &agent).await));
+    }
     crate::cloud_setup::wait_ready(&agent.name).await; // its profile made first (review n4)
     match read_settings(&config, &agent, &state.http).await {
         Ok(settings) => Ok(web::ok(settings)),
         Err(exc) if exc.downcast_ref::<GatewayError>().is_some() => Err(HttpError::new(502, "your agent isn't answering right now: try again in a moment")),
         Err(exc) => Err(exc.into()),
     }
+}
+
+/// Whether `agent` is still being made after a few seconds (a spare taken is ready in one or two; a profile made after
+/// its creation answered takes longer: agent_prepare.rs).
+async fn still_made(agent: &str) -> bool {
+    let sessions = &crate::mcp_sessions::SESSIONS;
+    sessions.preparing(agent) && {
+        sessions.prepared(agent, Duration::from_secs(5)).await;
+        sessions.preparing(agent)
+    }
+}
+
+/// The settings an agent still being made will have, at once (review n4: the app gives up on them after 8 s, and the
+/// tools it recommends were never switched on): its planned personality, and the tools a served agent of this place
+/// lists (a spare first, the same clone of the hub's profile), each shown off so that the app asks for the ones it
+/// recommends; what it asks is kept for the end of the preparation (`patch_settings`). `preparing: true`.
+async fn preparing_settings(state: &AppState, agent: &AgentConfig) -> Value {
+    let config = state.config();
+    let planned = crate::agent_prepare::read(&config).into_iter().find(|e| e.id == agent.name).and_then(|e| e.make);
+    let soul = soul_record(&config, agent)
+        .ok()
+        .and_then(|r| r.personality)
+        .or_else(|| planned.map(|p| personality_of(&p.soul).0))
+        .unwrap_or_default();
+    let sessions = &crate::mcp_sessions::SESSIONS;
+    let pooled = crate::agent_pool::pooled(&config);
+    let template = pooled
+        .iter()
+        .filter_map(|id| crate::agent_pool::agent(&config, id))
+        .chain(config.agents.values().filter(|a| a.name != agent.name && !sessions.preparing(&a.name)).cloned())
+        .next();
+    let mut toolsets = Vec::new();
+    if let Some(template) = template {
+        if let Ok(read) = read_settings(&config, &template, &state.http).await {
+            toolsets = read.get("toolsets").and_then(Value::as_array).cloned().unwrap_or_default();
+            for toolset in toolsets.iter_mut() {
+                toolset["enabled"] = json!(false);
+            }
+        }
+    }
+    json!({"id": agent.name, "name": agent.display_name, "soul": soul.trim(), "toolsets": toolsets, "services": [],
+           "weather": false, "protected": true, "preparing": true})
 }
 
 /// The agent's language, set in the app: it writes first in it (and answers in whatever it is written to).
@@ -3090,6 +3141,19 @@ async fn patch_settings(
     Json(body): Json<AgentSettings>,
 ) -> ApiResult<Response> {
     let agent = editable(&state.config(), &agent_id).map_err(|_| not_managed())?;
+    if still_made(&agent.name).await {
+        // kept for the end of its preparation, answered at once (review n4: the app's recommended tools, 8 s)
+        let mut shown = preparing_settings(&state, &agent).await;
+        if let (Some(asked), Some(Value::Array(listed))) = (body.toolsets.as_ref(), shown.get_mut("toolsets")) {
+            for toolset in listed.iter_mut() {
+                if let Some(on) = toolset.get("name").and_then(Value::as_str).and_then(|n| asked.get(n)) {
+                    toolset["enabled"] = json!(on.0);
+                }
+            }
+        }
+        crate::agent_prepare::then_kept(&state, &agent.name, crate::agent_prepare::After::Settings { settings: body }).await;
+        return Ok(web::ok(shown));
+    }
     crate::cloud_setup::wait_ready(&agent.name).await; // its profile made first (review n3)
     {
         let _guard = LOCK.lock().await;
