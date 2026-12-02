@@ -364,3 +364,36 @@ async fn a_start_cleans_up_then_makes_the_pool_up() {
     until("pool made up", Duration::from_secs(20), || bipbridge::agent_pool::spares(&p.shared.get()).len() == 2).await;
     bipbridge::agent_pool::release(&["agent_c3000009".to_string()]);
 }
+
+/// 2/12 lab (Bip's burst of 10, 40 agents): the spares' queue ended first and mounted every agent's shared folders
+/// while the profiles of the burst were still being made; each agent's config written made its Hermes rebuild it
+/// (~2 s each, one at a time), and the new profiles were served only after all of them (61 s). The shared folders are
+/// mounted once, by the last queue of the place to end.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shared_folders_are_mounted_once_both_queues_of_a_burst_are_done() {
+    let p = place(&["agent_5f607182"], Duration::from_millis(100), Duration::from_millis(700)).await;
+    // agents with a sandbox share their folders (shares.rs `why_not`): the hub's setting, cloned into each profile
+    let home = p.root.join(".hermes");
+    for config in [home.join("config.yaml"), home.join("profiles/agent_5f607182/config.yaml")] {
+        let text = std::fs::read_to_string(&config).unwrap();
+        std::fs::write(&config, format!("{text}terminal:\n  backend: docker\n")).unwrap();
+    }
+    // a place whose reads were mounted before (none then): the first pass ever only notes them (shares.rs `sync_held`)
+    bipbridge::rules::change(&p.shared.get(), |r| r.applied_reads = Some(Vec::new())).unwrap();
+    let http = reqwest::Client::new();
+    let made = agents_admin::create_agents(&p.shared, &[new("Cuisine"), new("Jardin")], &http, &p.run).await;
+    let ids: Vec<String> = made.into_iter().map(|m| m.unwrap().name).collect();
+    let (spare, other) = (ids[0].clone(), ids[1].clone());
+    assert_eq!(spare, "agent_5f607182");
+    let env = p.root.join(".hermes/profiles").join(&spare).join(".env");
+    let mounted = || std::fs::read_to_string(&env).unwrap_or_default().contains("TERMINAL_DOCKER_VOLUMES");
+    until("the spare prepared", Duration::from_secs(10), || !SESSIONS.preparing(&spare)).await;
+    // the other one still being made (its `hermes` commands take 0.7 s each)
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(SESSIONS.preparing(&other), "{other} made already: the test proves nothing");
+    assert!(!mounted(), "the spare's shared folders mounted while {other} was still made");
+    until("all prepared", Duration::from_secs(30), || !SESSIONS.preparing(&other)).await;
+    until("mounted once both are done", Duration::from_secs(10), mounted).await;
+    let text = std::fs::read_to_string(&env).unwrap();
+    assert!(text.contains(&format!("/lecture/{other}:ro")), "{other}'s folder not read by the spare: {text}");
+}
