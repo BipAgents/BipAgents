@@ -1683,11 +1683,17 @@ def keep_settings(answer, path=None):
         changed["place_disk_gib"] = settings["place_disk_gib"]
     if isinstance(settings.get("clean_imports"), bool):   # an import's leftovers taken out (clean_imports_start)
         changed["clean_imports"] = settings["clean_imports"]
-    if good_count(settings.get("max_places")):   # the most places the server holds (`place_count`)
+    # the most places the server holds (`place_count`) and those that are someone's (`occupied`): each answer's own,
+    # dropped when it doesn't carry them (a guichet gone back: never a list of before, frozen; review 02/12)
+    if good_count(settings.get("max_places")):
         changed["max_places"] = settings["max_places"]
-    occupied = settings.get("occupied")   # the places that are someone's (`occupied`)
+    else:
+        changed.pop("max_places", None)
+    occupied = settings.get("occupied")
     if isinstance(occupied, list) and all(good_count(n) for n in occupied):
         changed["occupied"] = sorted(set(occupied))
+    else:
+        changed.pop("occupied", None)
     if changed != kept:
         write_json(path, changed)
 
@@ -1867,11 +1873,20 @@ def limits(memory_mb, count, settings, swap=(0, 0)):
             "TasksMax": TASKS_MAX}
 
 
-def place_count(accounts, settings):
+def place_count(accounts, settings, held=0):
     """The places the server's share is cut for: its places' accounts, never more than its max_places (the guichet's
-    beat answer: server 1, a VPS-1 of 3 places, carried 4 accounts on 02/12)."""
+    beat answer: server 1, a VPS-1 of 3 places, carried 4 accounts on 02/12), but never fewer than the `held` ones
+    that are someone's (more people than max_places: each the share of all of them, never more than the server;
+    review 02/12)."""
     most = settings.get("max_places")
-    return min(accounts, most) if good_count(most) else accounts
+    return max(min(accounts, most), held) if good_count(most) else accounts
+
+
+def runs_pocket(uid, root=CGROUP_USERS):
+    """The place's slice holds the server's shared Pocket voice server (the first place installed runs it for every
+    place: PROTECTED_UNITS): it keeps a person's part, empty or not (review 02/12)."""
+    service = os.path.join(root, "user-%d.slice" % uid, "user@%d.service" % uid)
+    return any(os.path.isdir(os.path.join(service, where, "bipagents-pocket.service")) for where in ("app.slice", ""))
 
 
 def occupied(number, settings):
@@ -1916,19 +1931,21 @@ def slice_now(uid, root=CGROUP_USERS):
 
 def ceiling(memory_mb, settings, root=CGROUP_USERS, setter=None, swaps=SWAPS):
     """Each running place's slice gets its limits when one of them differs (a place started or left, the share
-    changed, a swap device came, a place became someone's): a person's place its share of the server cut for at most
-    its max_places (`place_count`, `limits`), an empty reserve place a small part (`reserve_limits`). systemctl
+    changed, a swap device came, a place became someone's): a person's place (or the one running the shared Pocket)
+    its share of the server cut for at most its max_places, at least its people (`place_count`, `limits`), an empty
+    reserve place a small part (`reserve_limits`). systemctl
     set-property sets them at once on the running slice, nothing restarted, and keeps them for the next boots (a
     drop-in in /etc/systemd/system.control)."""
     if not memory_mb:
         return
     found = places()
-    count, swap = place_count(len(found), settings), swap_sizes(swaps)
+    people = {number for number, uid in found.items() if occupied(number, settings) or runs_pocket(uid, root)}
+    count, swap = place_count(len(found), settings, len(people)), swap_sizes(swaps)
     person, reserve = limits(memory_mb, count, settings, swap), reserve_limits(memory_mb, count, settings, swap)
     for number, uid in found.items():
         if not os.path.isdir(os.path.join(root, "user-%d.slice" % uid)):
             continue
-        wanted = person if occupied(number, settings) else reserve
+        wanted = person if number in people else reserve
         now = slice_now(uid, root)
         if now == {key: wanted[key] for key in now}:
             continue
@@ -3482,9 +3499,9 @@ BEAT_EVERY = 120.0
 
 
 class Beating(object):
-    """While the orders run: the beat again every `every` seconds, its answer left (the run's orders, settings and
-    credit are its first beat's). Without the moves: their cleanup and states belong to the run's own thread, and
-    the next run reports them."""
+    """While the orders run: the beat again every `every` seconds, its answer left but for the card payments' switch
+    and the memory settings (the run's orders and credit are its first beat's). Without the moves: their cleanup and
+    states belong to the run's own thread, and the next run reports them."""
 
     def __init__(self, conf, disk, every=None, send=None):
         self.conf, self.disk = conf, disk
@@ -3494,8 +3511,16 @@ class Beating(object):
         self.thread = threading.Thread(target=self._loop, name="beat", daemon=True)
 
     def _beat(self):
-        answer = call(self.conf, "POST", "/v1/server/beat", beat_of(vitals(), self.disk, moves=False))
+        server = vitals()
+        answer = call(self.conf, "POST", "/v1/server/beat", beat_of(server, self.disk, moves=False))
         keep_offer_cards(answer)   # Kerfy Studio's cut of card payments, even while a long order runs
+        # a person's real memory share as soon as the guichet says the place is theirs, not after a wave's orders
+        # (tens of minutes at a reserve part: review 02/12)
+        try:
+            keep_settings(answer)
+            ceiling(server.get("memory_mb"), read_json(SETTINGS))
+        except OSError as exc:
+            log("settings between orders not applied: %s" % exc)
 
     def _loop(self):
         while not self.stop.wait(self.every):

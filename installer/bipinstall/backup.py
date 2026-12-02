@@ -667,8 +667,12 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
         # A restic killed mid-way (the place's memory ceiling, a reboot) leaves its lock in the repository, and an
         # exclusive one (the daily thinning's) refuses every later backup for good: 02/12, places 1 and 2 of server 1.
         # `restic unlock` removes stale locks only (their process gone from this server, or not refreshed for 30
-        # minutes); this place's other backup is held off meanwhile (one_at_a_time), and the repository is its own.
-        restic(["unlock"], env, timeout=120)
+        # minutes): a live restic of this account keeps its lock (the button's backup, which goes on after waiting
+        # for the timer's look; review 02/12), and the repository is this place's own.
+        try:
+            restic(["unlock"], env, timeout=120)
+        except subprocess.TimeoutExpired:
+            pass   # the next command says what is wrong
         if not _initialized(env):
             made = restic(["init"], env, timeout=300)
             if made.returncode != 0:
@@ -736,7 +740,12 @@ def thin(state: Dict, env: Dict[str, str], now: float) -> None:
     A step that fails never stops the backups: why is kept (`thin_error`, `thin_failing_since`), it is tried again
     THIN_RETRY later, and a lock it left is lifted by the next backup's `restic unlock` (02/12: a prune killed at the
     place's memory ceiling had silently stopped them)."""
-    forgot = restic(["forget", "--host", HOST, *KEEP], env)
+    def step(args: List[str]) -> subprocess.CompletedProcess:
+        try:
+            return restic(args, env)
+        except subprocess.TimeoutExpired as exc:   # never the backup's loss: said, tried again THIN_RETRY later
+            return subprocess.CompletedProcess(args, 124, "", f"timed out after {int(exc.timeout or 0)} s")
+    forgot = step(["forget", "--host", HOST, *KEEP])
     room = room_mb() if forgot.returncode == 0 else None
     if room is not None and room < THIN_ROOM_MB:
         # its memory and swap nearly full: the prune would hold it stuck at its MemoryHigh, its programs waiting (the
@@ -744,7 +753,7 @@ def thin(state: Dict, env: Dict[str, str], now: float) -> None:
         done = subprocess.CompletedProcess(["prune"], 1, "", f"postponed: the place has {room} MB of room left, the "
                                                              f"prune needs {THIN_ROOM_MB}")
     else:
-        done = restic(["prune", *PRUNE], env) if forgot.returncode == 0 else forgot
+        done = step(["prune", *PRUNE]) if forgot.returncode == 0 else forgot
     if done.returncode == 0:
         state.update(pruned=now, retention=RETENTION)
         for key in ("thin_error", "thin_failed_at", "thin_failing_since"):

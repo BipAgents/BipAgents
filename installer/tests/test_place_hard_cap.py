@@ -197,10 +197,15 @@ def test_the_guichet_s_max_places_and_occupied_places_are_kept_within_reason(tmp
     path = tmp_path / "settings.json"
     agent.keep_settings({"settings": {"max_places": 3, "occupied": [1, 2]}}, str(path))
     assert json.loads(path.read_text()) == {"max_places": 3, "occupied": [1, 2]}
-    agent.keep_settings({"settings": {"max_places": True, "occupied": [1, "x", 0, 99]}}, str(path))
-    assert json.loads(path.read_text()) == {"max_places": 3, "occupied": [1, 2]}   # nothing taken from that
     agent.keep_settings({"settings": {"max_places": 7, "occupied": []}}, str(path))
     assert json.loads(path.read_text()) == {"max_places": 7, "occupied": []}
+    # nonsense, or an answer without them (a guichet gone back): dropped, never a list of before kept (review 02/12,
+    # B1): the places their app paired count again
+    agent.keep_settings({"settings": {"max_places": True, "occupied": [1, "x", 0, 99]}}, str(path))
+    assert json.loads(path.read_text()) == {}
+    agent.keep_settings({"settings": {"max_places": 3, "occupied": [1, 2]}}, str(path))
+    agent.keep_settings({"settings": {"clean_imports": False}}, str(path))
+    assert json.loads(path.read_text()) == {"clean_imports": False}
 
 
 def test_the_readmes_say_it():
