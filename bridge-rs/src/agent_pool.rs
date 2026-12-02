@@ -228,6 +228,15 @@ pub fn agent(config: &Config, id: &str) -> Option<AgentConfig> {
     spare(config, id).map(|s| s.agent(config, ""))
 }
 
+/// A spare this bridge is making (held, in no list yet), as its Hermes is served meanwhile: the bridge's MCP endpoint
+/// knows it (agent_tools.rs `agent_for`), so it lists the tools while it is made. 2/12 lab: refused as an « unknown
+/// agent » until it reached the pool, its Hermes parked the bridge's servers; every batch then restarted the whole
+/// gateway, and a spare taken on Hermes 0.23.1 waited 20 s more for another restart.
+pub fn being_made(config: &Config, id: &str) -> Option<AgentConfig> {
+    (is_spare_id(id) && !config.agents.contains_key(id) && held().contains(id))
+        .then(|| crate::agents_admin::hub_agent(config, id, "", ""))
+}
+
 /// The first spare, out of the pool (None: none left). The file is rewritten without it (and without those that
 /// can't be used any more).
 pub fn take(config: &Config) -> Option<Spare> {
@@ -437,6 +446,18 @@ pub async fn refill(shared: &SharedConfig, http: &reqwest::Client, run: &Run) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spare_being_made_is_known_while_it_is_made() {
+        let config = Config::with_key("k".repeat(32));
+        let id = new_id();
+        assert!(being_made(&config, &id).is_none());
+        hold(&id);
+        assert_eq!(being_made(&config, &id).map(|a| a.name), Some(id.clone()));
+        assert!(being_made(&config, "lea").is_none(), "never an agent named by the person");
+        release(std::slice::from_ref(&id));
+        assert!(being_made(&config, &id).is_none());
+    }
 
     /// A refill waits while a spare is being taken and a few seconds after (2nd creation of the 1/12 lab: 19 s, the
     /// next spare being made beside it).

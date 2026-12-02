@@ -603,8 +603,12 @@ pub fn agent_for(config: &Config, token: &str) -> Option<AgentConfig> {
     let wanted = digest(token);
     for (name, known) in load_tokens(config) {
         if crate::auth::constant_time_eq(known.as_bytes(), wanted.as_bytes()) {
-            // a spare (agent_pool.rs) lists its tools before it is taken
-            return config.agent(Some(&name)).cloned().or_else(|| crate::agent_pool::agent(config, &name));
+            // a spare (agent_pool.rs) lists its tools before it is taken, from its making on
+            return config
+                .agent(Some(&name))
+                .cloned()
+                .or_else(|| crate::agent_pool::agent(config, &name))
+                .or_else(|| crate::agent_pool::being_made(config, &name));
         }
     }
     None
@@ -2893,6 +2897,22 @@ mod tests {
     /// English, German or Spanish reads — its personality's blocks, its tools' descriptions, their answers, a
     /// background task's instructions — names the app's parts in its language (names.rs); a French agent's are as
     /// they were.
+    /// 2/12 lab: a spare's Hermes connects to the bridge's tools while the spare is made, before it reaches the
+    /// pool; refused then (« unknown agent »), it parked them and the gateway was restarted for nothing.
+    #[test]
+    fn a_spare_being_made_reaches_its_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(40));
+        config.outbox.db_path = dir.path().join("data/outbox.db").to_string_lossy().into_owned();
+        let id = crate::agent_pool::new_id();
+        let token = "spare-token-0123456789abcdefghijkl";
+        keep_token(&config, &id, Some(digest(token))).unwrap();
+        crate::agent_pool::hold(&id);
+        assert_eq!(agent_for(&config, token).map(|a| a.name), Some(id.clone()), "known while it is made");
+        crate::agent_pool::release(std::slice::from_ref(&id));
+        assert!(agent_for(&config, token).is_none(), "neither made nor in the pool: unknown");
+    }
+
     #[test]
     fn an_agent_in_another_language_reads_no_french_product_name() {
         let dir = tempfile::tempdir().unwrap();
