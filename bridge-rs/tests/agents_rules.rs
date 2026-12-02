@@ -302,12 +302,15 @@ async fn the_shared_folders_are_mounted_again_once_per_change() {
     assert!(config_sets(&commands).is_empty(), "{:?}", config_sets(&commands));
     let env = std::fs::read_to_string(hub.join("profiles/vie/.env")).unwrap();
     assert!(env.starts_with("TERMINAL_DOCKER_VOLUMES=\"[") && env.contains("/lecture/wellness:ro,z"), "{env}");
-    // nothing changed (another tap, « Parle à tes agents »): nothing mounted again
+    // nothing changed (another tap, « Parle à tes agents »): nothing mounted again, not a byte written (review m8)
     commands.lock().unwrap().clear();
+    let written = |name: &str| std::fs::read(hub.join("profiles").join(name).join("config.yaml")).unwrap();
+    let (vie_before, wellness_before) = (written("vie"), written("wellness"));
     shares::sync(&c, &run).await.unwrap();
     rules::change(&c, |r| r.family_talks = true).unwrap();
     shares::sync(&c, &run).await.unwrap();
     assert!(commands.lock().unwrap().is_empty(), "{:?}", commands.lock().unwrap());
+    assert_eq!((written("vie"), written("wellness")), (vie_before, wellness_before));
     // Wellness isolated: out of the mounts
     rules::change(&c, |r| r.isolated = vec!["wellness".into()]).unwrap();
     assert!(shares::sync(&c, &run).await.unwrap().is_empty());

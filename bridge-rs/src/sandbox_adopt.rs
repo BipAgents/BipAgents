@@ -828,7 +828,8 @@ fn args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| s.to_string()).collect()
 }
 
-/// The new mounts set (as sandbox.rs sets them), the gateway restarted, the old sandbox containers removed.
+/// The new mounts set (Hermes' own `config set`: an administrator's command, not on a creation's path), the gateway
+/// restarted, the old sandbox containers removed.
 async fn set_volumes(
     config: &Config,
     agent: &AgentConfig,
