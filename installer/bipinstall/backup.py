@@ -68,6 +68,8 @@ KEEP_DAYS = 21
 PRUNE = ["--max-unused", "0"]
 RETENTION = 4
 PRUNE_EVERY = 23 * 3600            # once a day: a quiet place's daily backup comes a minute early, never a day late
+THIN_RETRY = 6 * 3600              # a thinning that failed: tried again this much later, not at every backup
+THIN_ROOM_MB = 192                 # the prune only when the place has this much room left (`room_mb`): see memory_env
 SQLITE = b"SQLite format 3\x00"
 UNIT = "bipagents-backup"          # .service: a backup now (the app's button, `bipagents backup`)
 CHECK_UNIT = "bipagents-backup-check"   # .service: the timer's look, a backup only when one is due
@@ -140,9 +142,83 @@ def repository(data: Dict) -> str:
     return f"rest:{scheme}://place:{data['token']}@{rest}"
 
 
+# restic is a Go program: by default its heap grows to twice what it holds (GOGC=100), and the prune holds the
+# repository's whole index. A place of the offer lives near its MemoryHigh, with only MAX_ABOVE_HIGH_MB (128 MB) of
+# hard room over it up to its MemoryMax (seat-agent.py `limits`, place-hard-cap): on 02/12 the prunes of server 1's
+# places 1 and 2 (a VPS-1 with 4 places: 768 / 896 MB) went over and were killed. RESTIC_GOGC keeps restic's heap
+# close to what it holds; GOMEMLIMIT (a soft target: never a failure, the collector only works harder near it) keeps
+# it inside GO_LIMIT_SHARE of that room as far as it can. Measured 02/12 on Debian 13 (restic 0.18.0, go1.24.4), a
+# repository of 4 GB, 77 456 blobs and 320 snapshots over 30 days (a place's 4.2 GB of files): the prune's peak 267 MB
+# by default, 225 MB with GOGC=25, 174 MB with a GOMEMLIMIT of 96 or 128 MiB (its floor: what it holds; 14 s -> 55 s),
+# a backup 210 / 175 / 145 MB (5 s -> 10 s). So restic never fits in the 128 MB alone: the place's own memory goes to
+# its swap meanwhile, which needs room there. Under the ceiling of a VPS-1 place (768 / 896 MB, 1152 MB of swap),
+# filled to leave 411, 257, then about 120-160 MB of room (`room_mb`): never an OOM, but at ~120 MB the default prune
+# and backup stayed held at MemoryHigh, the place's programs waiting on memory (4 minutes, stopped), where bounded
+# ones passed (87 s, 25 s); hence THIN_ROOM_MB before a prune.
+RESTIC_GOGC = "25"
+GO_LIMIT_SHARE = 0.75
+GO_LIMIT_MIN_MB, GO_LIMIT_MAX_MB = 64, 512
+MIB = 1024 * 1024
+
+
+def _place_slice(cgroup_file: Path, root: Path) -> Optional[Path]:
+    """The cgroup folder of this account's `user-<uid>.slice` (where the place's ceilings are), from the process's
+    own cgroup line; None elsewhere (an install of one's own run another way)."""
+    try:
+        line = cgroup_file.read_text(encoding="utf-8").strip().splitlines()[-1]
+    except (OSError, IndexError):
+        return None
+    parts = line.split("::", 1)[-1].strip("/").split("/")
+    for at, part in enumerate(parts):
+        if part.startswith("user-") and part.endswith(".slice") and part[5:-6].isdigit():
+            return root.joinpath(*parts[:at + 1])
+    return None
+
+
+def _limit_bytes(path: Path) -> Optional[int]:
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(text) if text.isdigit() else None   # "max": none
+
+
+def room_mb(cgroup_file: Path = Path("/proc/self/cgroup"), root: Path = Path("/sys/fs/cgroup")) -> Optional[int]:
+    """What the place's slice can still take without being held back, in MB: memory up to its MemoryHigh (over it the
+    kernel throttles the place while it can't push memory out: measured 02/12, a prune held for minutes over 768 MB
+    with the swap full and 92 MB left to MemoryMax) and swap up to its MemorySwapMax. None without these ceilings (an
+    install of one's own)."""
+    folder = _place_slice(cgroup_file, root)
+    if folder is None:
+        return None
+    numbers = [_limit_bytes(folder / name) for name in ("memory.high", "memory.current", "memory.swap.max",
+                                                        "memory.swap.current")]
+    if None in numbers:
+        return None
+    high, current, swap_max, swap = numbers
+    return (max(0, high - current) + max(0, swap_max - swap)) // MIB
+
+
+def memory_env(cgroup_file: Path = Path("/proc/self/cgroup"), root: Path = Path("/sys/fs/cgroup")) -> Dict[str, str]:
+    """restic's Go memory settings: RESTIC_GOGC always, and GOMEMLIMIT from the room the place's slice leaves between
+    its MemoryHigh and its MemoryMax (GO_LIMIT_SHARE of it, within GO_LIMIT_MIN_MB and GO_LIMIT_MAX_MB) when both
+    are set."""
+    env = {"GOGC": RESTIC_GOGC}
+    folder = _place_slice(cgroup_file, root)
+    if folder is not None:
+        high, most = _limit_bytes(folder / "memory.high"), _limit_bytes(folder / "memory.max")
+        if high and most and most > high:
+            room = int((most - high) / MIB * GO_LIMIT_SHARE)
+            env["GOMEMLIMIT"] = "%dMiB" % max(GO_LIMIT_MIN_MB, min(GO_LIMIT_MAX_MB, room))
+    return env
+
+
 def environment(data: Dict, base: Path) -> Dict[str, str]:
-    """Secrets go to restic through its environment (only this account and root can read it), never its arguments."""
+    """Secrets go to restic through its environment (only this account and root can read it), never its arguments;
+    its memory bounded (`memory_env`) unless this environment already says otherwise."""
     env = dict(os.environ)
+    for key, value in memory_env().items():
+        env.setdefault(key, value)
     env.update({"RESTIC_REPOSITORY": repository(data), "RESTIC_PASSWORD": str(data["password"]),
                 "RESTIC_CACHE_DIR": str(base / ".cache" / "restic"), "RESTIC_PROGRESS_FPS": "0.016"})
     return env
@@ -565,7 +641,7 @@ def _initialized(env: Dict[str, str]) -> bool:
         return True
     if found.returncode == 10 or "does not exist" in found.stderr or "Is there a repository" in found.stderr:
         return False
-    raise BackupError("the guichet doesn't answer: " + _short(found.stderr))
+    raise BackupError("the repository couldn't be opened: " + _short(found.stderr))
 
 
 def _short(text: str) -> str:
@@ -588,6 +664,15 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
     now = time.time() if now is None else now
     env = environment(data, base)
     try:
+        # A restic killed mid-way (the place's memory ceiling, a reboot) leaves its lock in the repository, and an
+        # exclusive one (the daily thinning's) refuses every later backup for good: 02/12, places 1 and 2 of server 1.
+        # `restic unlock` removes stale locks only (their process gone from this server, or not refreshed for 30
+        # minutes): a live restic of this account keeps its lock (the button's backup, which goes on after waiting
+        # for the timer's look; review 02/12), and the repository is this place's own.
+        try:
+            restic(["unlock"], env, timeout=120)
+        except subprocess.TimeoutExpired:
+            pass   # the next command says what is wrong
         if not _initialized(env):
             made = restic(["init"], env, timeout=300)
             if made.returncode != 0:
@@ -629,10 +714,7 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
         looked["backed"] = {"sum": found["sum"], "areas": found["areas"], "at": now}
         write_private(base / CHECK, looked)
         if thin_due(state, now):
-            thinned = restic(["forget", "--host", HOST, "--prune", *PRUNE, *KEEP], env)
-            if thinned.returncode == 0:
-                state["pruned"] = now
-                state["retention"] = RETENTION
+            thin(state, env, now)
     except BackupError as exc:
         state["last_error"] = str(exc)
         state["failed_at"] = now
@@ -643,8 +725,44 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
 
 
 def thin_due(state: Dict, now: float) -> bool:
-    """Whether this backup thins the history too: once a day, or at once under a new rule (`RETENTION`)."""
+    """Whether this backup thins the history too: once a day, or at once under a new rule (`RETENTION`); THIN_RETRY
+    after a thinning that failed."""
+    failed = state.get("thin_failed_at")
+    if isinstance(failed, (int, float)) and now - failed < THIN_RETRY:
+        return False
     return now - float(state.get("pruned") or 0) >= PRUNE_EVERY or state.get("retention") != RETENTION
+
+
+def thin(state: Dict, env: Dict[str, str], now: float) -> None:
+    """The history thinned, in two steps: the snapshots out of the rules forgotten (light: the snapshots' list only),
+    then what no snapshot needs any more pruned (heavy: the repository's index in memory, bounded by `memory_env`;
+    only when the place has THIN_ROOM_MB of room left).
+    A step that fails never stops the backups: why is kept (`thin_error`, `thin_failing_since`), it is tried again
+    THIN_RETRY later, and a lock it left is lifted by the next backup's `restic unlock` (02/12: a prune killed at the
+    place's memory ceiling had silently stopped them)."""
+    def step(args: List[str]) -> subprocess.CompletedProcess:
+        try:
+            return restic(args, env)
+        except subprocess.TimeoutExpired as exc:   # never the backup's loss: said, tried again THIN_RETRY later
+            return subprocess.CompletedProcess(args, 124, "", f"timed out after {int(exc.timeout or 0)} s")
+    forgot = step(["forget", "--host", HOST, *KEEP])
+    room = room_mb() if forgot.returncode == 0 else None
+    if room is not None and room < THIN_ROOM_MB:
+        # its memory and swap nearly full: the prune would hold it stuck at its MemoryHigh, its programs waiting (the
+        # state `unstick` stops a program in); the snapshots are forgotten already, the prune waits
+        done = subprocess.CompletedProcess(["prune"], 1, "", f"postponed: the place has {room} MB of room left, the "
+                                                             f"prune needs {THIN_ROOM_MB}")
+    else:
+        done = step(["prune", *PRUNE]) if forgot.returncode == 0 else forgot
+    if done.returncode == 0:
+        state.update(pruned=now, retention=RETENTION)
+        for key in ("thin_error", "thin_failed_at", "thin_failing_since"):
+            state.pop(key, None)
+        return
+    step = "prune" if forgot.returncode == 0 else "forget"
+    state["thin_error"] = f"{step}: exit {done.returncode}: " + _short(done.stderr)
+    state["thin_failed_at"] = now
+    state.setdefault("thin_failing_since", now)
 
 
 def _summary(output: str) -> Dict:

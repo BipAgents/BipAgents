@@ -1460,9 +1460,11 @@ HELD_ANON = 0.9                                  # ...and at least this share of
 PSI_STUCK = 40.0                                 # ...and its programs all waiting on memory this much (% of 10 s;
                                                  # measured 01/12: 49-89 stuck, 3.6 at most full but answering)
 # never stopped by `unstick`: the place's bridge, its Hermes (the hub's gateway, its spaces'), the shared Pocket
-# voice server (place 1 serves every place's) and the place's own systemd
+# voice server (place 1 serves every place's), its backup (bipagents-backup.service, the app's button, and
+# bipagents-backup-check.service, the timer's look: restic stopped mid-way left a lock that refused every backup
+# after it, 02/12; its memory is bounded instead, backup.py `memory_env`) and the place's own systemd
 PROTECTED_UNITS = ("bipagents-bridge.service", "bipagents-hermes.service", "bipagents-pocket.service", "init.scope")
-PROTECTED_PREFIXES = ("hermes-gateway", "bipagents-space-")
+PROTECTED_PREFIXES = ("hermes-gateway", "bipagents-space-", "bipagents-backup")
 ZRAM_TRIED = "/var/lib/bipagents/zram-tried"
 MEMORY_FOR_PLACES = 0.8      # of the server's memory, shared among its places (MemoryHigh)
 MAX_ABOVE_HIGH_MB = 128      # a place's MemoryMax over its MemoryHigh (within its hard part)
@@ -1470,6 +1472,11 @@ PLACE_FLOOR_MB = 768         # never less a place: ~320 MB a person (measured 20
 SYSTEM_MB = 384              # the system's own part (sshd, journald, this agent): never in a place's MemoryMax
 MEMORY_RESERVE_MB = 1024     # never held by the places together: the system, this agent and its checks (512 MB)
 PART_FLOOR_MB = 2048         # a place's whole part never less: a person's bridge, Hermes and a browser with 7 pages
+# An empty reserve place (ready, nobody's: Alex 02/12) gets a small part, its share left to the people's: ~290 MB at
+# rest (measured 02/12: the 7 ready places of a VPS-2 hold 3.1 GB with the system and the shared voices), room over
+# it for its install and updates, the rest of its part swap.
+RESERVE_HIGH_MB = 384
+RESERVE_SWAP_MB = 1024
 SWAPS = "/proc/swaps"
 CPU_WEIGHT = 100
 TASKS_MAX = 8192
@@ -1658,6 +1665,10 @@ def good_share(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and 0.1 <= value <= 1.0
 
 
+def good_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= MAX_SEATS
+
+
 def keep_settings(answer, path=None):
     """The settings in the guichet's answer, kept when they are ones this agent knows and within reason."""
     settings = answer.get("settings") if isinstance(answer, dict) else None
@@ -1672,6 +1683,17 @@ def keep_settings(answer, path=None):
         changed["place_disk_gib"] = settings["place_disk_gib"]
     if isinstance(settings.get("clean_imports"), bool):   # an import's leftovers taken out (clean_imports_start)
         changed["clean_imports"] = settings["clean_imports"]
+    # the most places the server holds (`place_count`) and those that are someone's (`occupied`): each answer's own,
+    # dropped when it doesn't carry them (a guichet gone back: never a list of before, frozen; review 02/12)
+    if good_count(settings.get("max_places")):
+        changed["max_places"] = settings["max_places"]
+    else:
+        changed.pop("max_places", None)
+    occupied = settings.get("occupied")
+    if isinstance(occupied, list) and all(good_count(n) for n in occupied):
+        changed["occupied"] = sorted(set(occupied))
+    else:
+        changed.pop("occupied", None)
     if changed != kept:
         write_json(path, changed)
 
@@ -1851,6 +1873,46 @@ def limits(memory_mb, count, settings, swap=(0, 0)):
             "TasksMax": TASKS_MAX}
 
 
+def place_count(accounts, settings, held=0):
+    """The places the server's share is cut for: its places' accounts, never more than its max_places (the guichet's
+    beat answer: server 1, a VPS-1 of 3 places, carried 4 accounts on 02/12), but never fewer than the `held` ones
+    that are someone's (more people than max_places: each the share of all of them, never more than the server;
+    review 02/12)."""
+    most = settings.get("max_places")
+    return max(min(accounts, most), held) if good_count(most) else accounts
+
+
+def runs_pocket(uid, root=CGROUP_USERS):
+    """The place's slice holds the server's shared Pocket voice server (the first place installed runs it for every
+    place: PROTECTED_UNITS): it keeps a person's part, empty or not (review 02/12)."""
+    service = os.path.join(root, "user-%d.slice" % uid, "user@%d.service" % uid)
+    return any(os.path.isdir(os.path.join(service, where, "bipagents-pocket.service")) for where in ("app.slice", ""))
+
+
+def occupied(number, settings):
+    """Whether place `number` is someone's: in the guichet's list (`occupied` in its beat answer: assigned, a person
+    arriving), else, from an older guichet, once its app paired it (its pairing secret gone)."""
+    listed = settings.get("occupied")
+    if isinstance(listed, list):
+        return int(number) in listed
+    try:
+        home = pwd.getpwnam(account(int(number))).pw_dir
+    except KeyError:
+        return False
+    return home_stat(home, SETUP) is None
+
+
+def reserve_limits(memory_mb, count, settings, swap=(0, 0)):
+    """An empty reserve place's slice settings: a small part (RESERVE_HIGH_MB, MAX_ABOVE_HIGH_MB over it, then
+    RESERVE_SWAP_MB of swap on a server with swap), never more than a person's whole part (`limits`)."""
+    person = limits(memory_mb, count, settings, swap)
+    high = min(RESERVE_HIGH_MB, person["MemoryHigh"])
+    most = min(high + MAX_ABOVE_HIGH_MB, person["MemoryMax"])
+    whole = person["MemoryMax"] + person["MemorySwapMax"]
+    swap_part = min(RESERVE_SWAP_MB, whole - most) if swap != (0, 0) else 0
+    return dict(person, MemoryHigh=high, MemoryMax=most, MemorySwapMax=max(0, swap_part))
+
+
 def ceiling_mb(memory_mb, settings, count=1):
     return limits(memory_mb, count, settings)["MemoryHigh"]
 
@@ -1869,15 +1931,21 @@ def slice_now(uid, root=CGROUP_USERS):
 
 def ceiling(memory_mb, settings, root=CGROUP_USERS, setter=None, swaps=SWAPS):
     """Each running place's slice gets its limits when one of them differs (a place started or left, the share
-    changed, a swap device came). systemctl set-property sets them at once on the running slice, nothing restarted,
-    and keeps them for the next boots (a drop-in in /etc/systemd/system.control)."""
+    changed, a swap device came, a place became someone's): a person's place (or the one running the shared Pocket)
+    its share of the server cut for at most its max_places, at least its people (`place_count`, `limits`), an empty
+    reserve place a small part (`reserve_limits`). systemctl
+    set-property sets them at once on the running slice, nothing restarted, and keeps them for the next boots (a
+    drop-in in /etc/systemd/system.control)."""
     if not memory_mb:
         return
     found = places()
-    wanted = limits(memory_mb, len(found), settings, swap_sizes(swaps))
+    people = {number for number, uid in found.items() if occupied(number, settings) or runs_pocket(uid, root)}
+    count, swap = place_count(len(found), settings, len(people)), swap_sizes(swaps)
+    person, reserve = limits(memory_mb, count, settings, swap), reserve_limits(memory_mb, count, settings, swap)
     for number, uid in found.items():
         if not os.path.isdir(os.path.join(root, "user-%d.slice" % uid)):
             continue
+        wanted = person if number in people else reserve
         now = slice_now(uid, root)
         if now == {key: wanted[key] for key in now}:
             continue
@@ -1956,7 +2024,8 @@ def held_full(uid, root=CGROUP_USERS):
 
 
 def protected(folder, here):
-    """A cgroup of the place's bridge, Hermes, the shared Pocket or its systemd (PROTECTED_UNITS)."""
+    """A cgroup of the place's bridge, Hermes, the shared Pocket, its backup or its systemd (PROTECTED_UNITS,
+    PROTECTED_PREFIXES)."""
     parts = os.path.relpath(here, folder).split(os.sep)
     return any(part in PROTECTED_UNITS or part.startswith(PROTECTED_PREFIXES) for part in parts)
 
@@ -1971,9 +2040,10 @@ def status_kb(text, key):
 
 def victim(folder, proc="/proc"):
     """The program of a slice to stop: the one holding the most memory of its own (RssAnon + VmSwap: what a drawing
-    script that grows holds), never the bridge, Hermes, Pocket (`protected`) nor one the kernel spares (oom_score_adj
-    -1000). Not the kernel's oom_score: Chrome gives its renderers 300 to the place's 200, which outweighs a whole
-    place's part on 8 GB (01/12 review: nine tabs stopped before the script). (pid, name, MB) or None."""
+    script that grows holds), never the bridge, Hermes, Pocket, the backup (`protected`) nor one the kernel spares
+    (oom_score_adj -1000). Not the kernel's oom_score: Chrome gives its renderers 300 to the place's 200, which
+    outweighs a whole place's part on 8 GB (01/12 review: nine tabs stopped before the script). (pid, name, MB) or
+    None."""
     found = None
     for here, _, files in os.walk(folder):
         if "cgroup.procs" not in files or protected(folder, here):
@@ -2793,11 +2863,12 @@ def marked_removed(body):
 
 
 def remove_valid(body):
-    """`remove`: the place left behind by a move, named by that move's id, or marked removed by the guichet."""
+    """`remove`: the place left behind by a move, named by that move's id, or marked removed by the guichet (and
+    maybe `unclaimed`: an extra reserve place, see `remove`)."""
     move = body.get("move")
     if isinstance(move, dict):
         return move_valid({"action": "move_cancel", "move": move})
-    return marked_removed(body)
+    return marked_removed(body) and body.get("unclaimed") in (None, True)
 
 
 def moved_out(number, move_id, moves=MOVES):
@@ -2883,6 +2954,16 @@ def remove(number, body, moves=MOVES, wipe_account=None, run=subprocess.run):
             return False
     elif not marked_removed(body):
         return False
+    elif body.get("unclaimed") is True:
+        # an extra reserve place past the server's max_places (the guichet's pool::trim): only while it still waits
+        # for an app, its pairing secret there; never a place someone paired
+        try:
+            home = pwd.getpwnam(user).pw_dir
+        except KeyError:
+            home = None   # the account is already gone
+        if home is not None and home_stat(home, SETUP) is None:
+            log("place %d: remove refused, someone paired it" % number)
+            return False
     log("place %d (%s): removed" % (number, user))
     (wipe_account or wipe)(user)
     run(["ufw", "delete", "allow", "%d/tcp" % (442 + number)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -3418,9 +3499,9 @@ BEAT_EVERY = 120.0
 
 
 class Beating(object):
-    """While the orders run: the beat again every `every` seconds, its answer left (the run's orders, settings and
-    credit are its first beat's). Without the moves: their cleanup and states belong to the run's own thread, and
-    the next run reports them."""
+    """While the orders run: the beat again every `every` seconds, its answer left but for the card payments' switch
+    and the memory settings (the run's orders and credit are its first beat's). Without the moves: their cleanup and
+    states belong to the run's own thread, and the next run reports them."""
 
     def __init__(self, conf, disk, every=None, send=None):
         self.conf, self.disk = conf, disk
@@ -3430,8 +3511,16 @@ class Beating(object):
         self.thread = threading.Thread(target=self._loop, name="beat", daemon=True)
 
     def _beat(self):
-        answer = call(self.conf, "POST", "/v1/server/beat", beat_of(vitals(), self.disk, moves=False))
+        server = vitals()
+        answer = call(self.conf, "POST", "/v1/server/beat", beat_of(server, self.disk, moves=False))
         keep_offer_cards(answer)   # Kerfy Studio's cut of card payments, even while a long order runs
+        # a person's real memory share as soon as the guichet says the place is theirs, not after a wave's orders
+        # (tens of minutes at a reserve part: review 02/12)
+        try:
+            keep_settings(answer)
+            ceiling(server.get("memory_mb"), read_json(SETTINGS))
+        except OSError as exc:
+            log("settings between orders not applied: %s" % exc)
 
     def _loop(self):
         while not self.stop.wait(self.every):

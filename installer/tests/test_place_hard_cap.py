@@ -135,6 +135,79 @@ def test_each_running_place_gets_its_hard_ceiling_live(tmp_path, monkeypatch):
     assert calls == []
 
 
+def test_the_server_s_share_counts_its_max_places_and_only_its_occupied_places_get_a_real_part(tmp_path,
+                                                                                                    monkeypatch):
+    """Alex 02/12: server 1 (a VPS-1 of the offer, max_places 3) carries 4 accounts (a reserve place from before),
+    and each place got 768 / 896 MB: too little for a person and their backup (restic's prune 175-280 MB). The share
+    is cut for at most the server's max_places (the guichet's beat answer), and only the places that are someone's
+    (`occupied` in that answer; without it, the ones their app paired) get it: an empty reserve place keeps a small
+    part (RESERVE_HIGH_MB: ~290 MB measured at rest). Server 1's two people: about 1 GB each."""
+    agent = _seat_agent()
+    uids = {"bip": 1000, "bip2": 1001, "bip3": 1002, "bip4": 1003}
+    homes = {name: tmp_path / name for name in uids}
+    for home in homes.values():
+        (home / ".config" / "bipagents").mkdir(parents=True)
+
+    def getpwnam(name):
+        if name not in uids:
+            raise KeyError(name)
+        return pwd.struct_passwd((name, "x", uids[name], uids[name], "", str(homes[name]), "/bin/bash"))
+    monkeypatch.setattr(agent.pwd, "getpwnam", getpwnam)
+    swaps = tmp_path / "swaps"
+    swaps.write_text(VPS1_SWAPS)
+    root = tmp_path / "user.slice"
+    for uid in uids.values():
+        (root / ("user-%d.slice" % uid)).mkdir(parents=True)
+    assert agent.place_count(4, {"max_places": 3}) == 3 and agent.place_count(4, {}) == 4
+    assert agent.place_count(2, {"max_places": 3}) == 2
+    calls = []
+
+    def set_by_uid():
+        calls.clear()
+        agent.ceiling(3826, settings, str(root), lambda *args: calls.append(args), swaps=str(swaps))
+        return {int(call[2][5:-6]): call[3:6] for call in calls}
+
+    settings = {"max_places": 3, "occupied": [1, 2]}
+    got = set_by_uid()
+    person = ("MemoryHigh=1020M", "MemoryMax=1148M", "MemorySwapMax=900M")
+    reserve = ("MemoryHigh=%dM" % agent.RESERVE_HIGH_MB,
+               "MemoryMax=%dM" % (agent.RESERVE_HIGH_MB + agent.MAX_ABOVE_HIGH_MB),
+               "MemorySwapMax=%dM" % agent.RESERVE_SWAP_MB)
+    assert got == {1000: person, 1001: person, 1002: reserve, 1003: reserve}
+    assert agent.limits(3826, 4, {}, (1909, 2047))["MemoryHigh"] == 768   # what each got before
+    # what the parts hold together stays under the server: the people's at the max places, the reserve's small
+    assert 2 * (1148 + 900) + 2 * (agent.RESERVE_HIGH_MB + agent.MAX_ABOVE_HIGH_MB + agent.RESERVE_SWAP_MB) <= \
+        3826 + 2047 + 1909
+    # an older guichet (no `occupied`): the places their app paired (no pairing secret left) are the people's
+    for name in ("bip3", "bip4"):
+        (homes[name] / ".config" / "bipagents" / "setup.json").write_text('{"pair": "x"}')
+    settings = {"max_places": 3}
+    assert set_by_uid() == {1000: person, 1001: person, 1002: reserve, 1003: reserve}
+    # nor a max_places (a server of one's own): its accounts, as before
+    settings = {}
+    got = set_by_uid()
+    assert got[1000] == ("MemoryHigh=768M", "MemoryMax=896M", "MemorySwapMax=1152M") and got[1002] == reserve
+    # a reserve place given to someone: its real part at the next beat
+    settings = {"max_places": 3, "occupied": [1, 2, 3]}
+    assert set_by_uid()[1002] == person
+
+
+def test_the_guichet_s_max_places_and_occupied_places_are_kept_within_reason(tmp_path):
+    agent = _seat_agent()
+    path = tmp_path / "settings.json"
+    agent.keep_settings({"settings": {"max_places": 3, "occupied": [1, 2]}}, str(path))
+    assert json.loads(path.read_text()) == {"max_places": 3, "occupied": [1, 2]}
+    agent.keep_settings({"settings": {"max_places": 7, "occupied": []}}, str(path))
+    assert json.loads(path.read_text()) == {"max_places": 7, "occupied": []}
+    # nonsense, or an answer without them (a guichet gone back): dropped, never a list of before kept (review 02/12,
+    # B1): the places their app paired count again
+    agent.keep_settings({"settings": {"max_places": True, "occupied": [1, "x", 0, 99]}}, str(path))
+    assert json.loads(path.read_text()) == {}
+    agent.keep_settings({"settings": {"max_places": 3, "occupied": [1, 2]}}, str(path))
+    agent.keep_settings({"settings": {"clean_imports": False}}, str(path))
+    assert json.loads(path.read_text()) == {"clean_imports": False}
+
+
 def test_the_readmes_say_it():
     for name in ("README.md", "README.fr.md"):
         text = (ROOT / "installer" / name).read_text(encoding="utf-8")
@@ -216,6 +289,30 @@ def test_a_stuck_place_loses_its_runaway_script_not_chrome_s_tabs_nor_its_bridge
     # the sampler runs it every 15 s
     source = (ROOT / "installer" / "cloud" / "seat-agent.py").read_text(encoding="utf-8")
     assert "unstick()" in source[source.index("def sample("):source.index("def places_memory(")]
+
+
+def test_a_stuck_place_never_loses_its_backup(tmp_path, monkeypatch):
+    """02/12 (server 1, places 1 and 2): restic's daily thinning died at the place's ceiling and its lock refused every
+    backup after it. The backup (restic under bipagents-backup.service, the app's button, or
+    bipagents-backup-check.service, the timer's look) is spared like the bridge, Hermes and Pocket, even the biggest:
+    its memory is bounded (backup.py `memory_env`)."""
+    agent, root, proc, one = _stuck_place(tmp_path, monkeypatch)
+    for unit, programs in {"app.slice/bipagents-backup-check.service": [(31, "python3", 200, 40000, 0),
+                                                                         (32, "restic", 200, 900000, 0)],
+                           "app.slice/bipagents-backup.service": [(33, "restic", 200, 800000, 0)]}.items():
+        (one / "user@1000.service" / unit).mkdir(parents=True)
+        (one / "user@1000.service" / unit / "cgroup.procs").write_text("".join("%d\n" % p[0] for p in programs))
+        for pid, name, adj, rss, swap in programs:
+            _program(proc, pid, name, adj, rss, swap, unit)
+    killed, stuck = [], tmp_path / "stuck.json"
+    monkeypatch.setattr(agent.pwd, "getpwuid", lambda uid: pwd.struct_passwd(("bip", "x", uid, os.getgid(), "", "/h",
+                                                                              "/bin/sh")))
+    for count in (1400, 1500):
+        (one / "memory.events").write_text("high %d\n" % count)
+        agent.unstick(str(root), str(stuck), str(proc), lambda pid, uid: killed.append(pid), str(tmp_path / "s"))
+    assert killed == [5895]   # the runaway script, never restic (900 MB, the biggest)
+    (proc / "5895" / "oom_score_adj").write_text("-1000\n")   # the script gone: Chrome's own process, still not restic
+    assert agent.victim(str(one), str(proc))[:2] == (1469, "chrome")
 
 
 def test_a_place_only_full_is_left_alone(tmp_path, monkeypatch):

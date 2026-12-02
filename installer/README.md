@@ -303,12 +303,13 @@ Several people share one server; one place filling its disk or its memory must n
   measured with `du` against the same 5 GB and, past 95 %, its agents' workspaces are paused by its bridge (nothing
   deleted) until it is back under 90 %.
 - **Memory and CPU: a soft share, a hard ceiling.** Each place's `user-<uid>.slice` (its bridge, Hermes, containers,
-  terminals): `MemoryHigh` = 80 % of the memory ÷ the places (at least 768 MB; above it the place slows down),
+  terminals): `MemoryHigh` = 80 % of the memory ÷ the places, counted up to the server's `max_places` (at least
+  768 MB; above it the place slows down; an empty reserve place gets only 384 MB and 1 GB of swap, 02/12),
   `MemoryMax` 128 MB higher and `MemorySwapMax` the rest of its part. The part: (memory + swap − 1 GB, zram counted
   for half) ÷ the places, never under 2 GB (one person's normal use: at 6-7 places on 8 GB the parts then pass the
   server) nor over half the server. A place stuck at its ceiling (swap full, programs waiting on memory) loses the
-  program holding the most memory, never the bridge, Hermes or Pocket (01/12: one place had filled a VPS-1's whole
-  swap). `CPUWeight` equal, `TasksMax` 8192.
+  program holding the most memory, never the bridge, Hermes, Pocket or the backup (01/12: one place had filled a
+  VPS-1's whole swap; 02/12: restic stopped mid-way blocked a place's backups). `CPUWeight` equal, `TasksMax` 8192.
 - **The agents know** (offer places only): « Your space is small: large toolchains don't fit here », with GitHub
   Actions or an online service suggested instead; never figures.
 

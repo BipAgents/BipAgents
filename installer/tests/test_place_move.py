@@ -346,6 +346,26 @@ def test_remove_clears_only_the_place_a_completed_move_left(tmp_path, monkeypatc
     assert not agent.remove(3, {"removed": "yes"}, str(moves), wiped.append, run)
 
 
+def test_an_extra_reserve_place_goes_only_while_nobody_paired_it(tmp_path, monkeypatch):
+    """Alex 02/12: the guichet takes off a server an empty reserve place past its max_places (`"unclaimed": true`
+    beside `"removed": true`); the seat agent wipes it only while it still waits for an app (its pairing secret
+    there), never a place someone paired."""
+    agent = _load("seat_agent_extra", "seat-agent.py")
+    body = {"order": 6, "server": "vps-1", "seat": 4, "action": "remove", "expires": 9_999_999_999,
+            "removed": True, "unclaimed": True}
+    assert agent.accepted({"id": 6, "body": json.dumps(body)}, "vps-1", set(), 1000) == body
+    home = tmp_path / "bip4"
+    (home / ".config" / "bipagents").mkdir(parents=True)
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda user: type("E", (), {"pw_dir": str(home)}))
+    wiped, calls = [], []
+    run = lambda args, **kw: calls.append(args)   # noqa: E731
+    assert not agent.remove(4, body, str(tmp_path / "moves"), wiped.append, run)   # paired: never
+    assert wiped == [] and calls == []
+    (home / ".config" / "bipagents" / "setup.json").write_text('{"pair": "secret"}')
+    assert agent.remove(4, body, str(tmp_path / "moves"), wiped.append, run)
+    assert wiped == ["bip4"] and ["ufw", "delete", "allow", "446/tcp"] in calls
+
+
 def test_each_server_keeps_its_own_bridge_binaries(tmp_path):
     """A place of the offer keeps its data in ~/.local/share/bipagents, beside this server's bridge binaries."""
     home = tmp_path / "bip"
