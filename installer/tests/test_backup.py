@@ -256,6 +256,67 @@ def test_restic_s_memory_stays_inside_the_room_the_place_has_over_its_soft_share
     assert env["GOGC"] == "25" and env["GOMEMLIMIT"] == "300MiB"
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="a process killed mid-way")
+def test_a_backup_that_worked_is_recorded_before_the_thinning_and_a_killed_thinning_never_brings_it_back(
+        tmp_path, monkeypatch):
+    """02/12 from 15:27, server 1's pre-test places: each look backed up (the snapshot written at the guichet), then
+    the thinning's forget took its lock, listed the snapshots, and its process was gone with the look's (the next
+    look's unlock found its lock stale). The state was written only at the end: the backup that worked was never
+    recorded (backup_at frozen at the guichet, last_ok old), so every look backed up again, and thinned again. Now
+    the backup is recorded at once; a thinning stopped mid-way counts as failed (THIN_RETRY), said."""
+    import signal
+    home, db = a_place(tmp_path)   # db kept open to the end: `_` is reused below, and closing it rewrites state.db
+    monkeypatch.setenv("HOME", str(home))
+    backup.configure(str(tmp_path / "repo"), "token-of-this-place")
+    (home / ".config" / "bipagents" / "setup.json").unlink()
+    monkeypatch.setattr(backup, "room_mb", lambda: None)
+    calls = []
+
+    def restic(args, env, timeout=3600):
+        calls.append(args[0])
+        if args[0] == "forget" and os.environ.get("KILL_THE_THINNING") == "1":
+            os.kill(os.getpid(), signal.SIGKILL)   # the look's process gone, as with the unit stopped
+        if args[0] == "backup":
+            out = json.dumps({"message_type": "summary", "snapshot_id": "s%d" % len(calls),
+                              "total_files_processed": 3, "total_bytes_processed": 10, "data_added": 1})
+            return subprocess.CompletedProcess(args, 0, out, "")
+        return subprocess.CompletedProcess(args, 0, "", "")
+    monkeypatch.setattr(backup, "restic", restic)
+    child = os.fork()
+    if child == 0:   # the look, killed during its thinning
+        os.environ["KILL_THE_THINNING"] = "1"
+        try:
+            backup.run(home, now=T)
+        finally:
+            os._exit(0)
+    _, status = os.waitpid(child, 0)
+    assert os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGKILL
+    state = backup.read_json(home / backup.STATE)
+    assert state.get("last_ok") == T and state.get("snapshot"), state   # recorded before the thinning
+    # what the seat agent tells the guichet (backup_at): that backup
+    import importlib.util
+    import pwd
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location(
+        "seat_agent_record", Path(__file__).resolve().parents[1] / "cloud" / "seat-agent.py")
+    agent = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(agent)
+    monkeypatch.setattr(agent.pwd, "getpwnam", lambda name: pwd.struct_passwd(
+        (name, "x", 1000, 1000, "", str(home), "/bin/bash")))
+    assert agent.last_backup("bip") == T
+    # the next look: nothing changed since that backup, nothing done (not « first backup » again)
+    lock = tmp_path / "server.lock"
+    lock.write_text("")
+    assert backup.check(home, now=T + 300, server=lock) == {"backup": False,
+                                                            "why": "nothing changed since the last backup"}
+    # a backup now (the app's button): recorded, the thinning not tried again before THIN_RETRY, and why it is said
+    later = backup.run(home, now=T + 600)
+    assert later["last_ok"] == T + 600 and "forget" not in calls
+    assert later["thin_error"].startswith("interrupted") and later["thin_failing_since"] == T
+    again = backup.run(home, now=T + backup.THIN_RETRY)
+    assert "forget" in calls and again["pruned"] == T + backup.THIN_RETRY and "thin_error" not in again
+
+
 def test_the_setup_s_backup_must_be_https_with_a_token(tmp_path):
     path = tmp_path / "cloud.json"
     base = {"v": 1, "pair": "p" * 43, "language": "fr", "profile": "solo"}

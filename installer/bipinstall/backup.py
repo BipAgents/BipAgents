@@ -713,8 +713,16 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
         looked = read_json(base / CHECK)
         looked["backed"] = {"sum": found["sum"], "areas": found["areas"], "at": now}
         write_private(base / CHECK, looked)
+        # Recorded at once, before the thinning: on 02/12 a thinning whose process was stopped with the look's lost
+        # the backup that had worked (the state was written at the end), so the guichet's backup_at stayed old and
+        # every look backed up again.
+        interrupted(state)
+        write_private(state_path, state)
         if thin_due(state, now):
+            state["thin_started_at"] = now   # still there at the next run: this thinning was stopped mid-way
+            write_private(state_path, state)
             thin(state, env, now)
+            state.pop("thin_started_at", None)
     except BackupError as exc:
         state["last_error"] = str(exc)
         state["failed_at"] = now
@@ -722,6 +730,16 @@ def run(base: Optional[Path] = None, config: Optional[Path] = None, now: Optiona
         raise
     write_private(state_path, state)
     return state
+
+
+def interrupted(state: Dict) -> None:
+    """A thinning whose process was stopped mid-way (the look's unit stopped, killed with it: 02/12) counts as one
+    that failed: said, tried again THIN_RETRY after it started."""
+    started = state.pop("thin_started_at", None)
+    if isinstance(started, (int, float)) and not isinstance(started, bool):
+        state["thin_error"] = "interrupted: its process was stopped before it ended"
+        state["thin_failed_at"] = started
+        state.setdefault("thin_failing_since", started)
 
 
 def thin_due(state: Dict, now: float) -> bool:
