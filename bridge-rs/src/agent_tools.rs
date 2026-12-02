@@ -722,6 +722,13 @@ pub async fn register_at(config: &Config, agent: &AgentConfig, _run: &Run, url: 
     }
     let token = if known { current } else { py::token_urlsafe(32) };
     let bearer = Yaml::str(format!("Bearer {token}"));
+    if !same {
+        // known here before Hermes can read it (2/12 lab): its gateway re-reads a profile's config.yaml as soon as it
+        // changes and connects; refused (an unknown token) three times, it parks the server, and a new agent had no
+        // tools until a restart of the whole gateway (Hermes 0.23.1 and 0.23.5: 29.5 s for a creation right after a
+        // restart of this bridge)
+        keep_token(config, &agent.name, Some(digest(&token)))?;
+    }
     // written straight into its config.yaml (profile_files.rs), as `hermes config set mcp_servers.<…>` would
     crate::profile_files::edit(&folder.join("config.yaml"), |data| {
         if files {
@@ -745,7 +752,6 @@ pub async fn register_at(config: &Config, agent: &AgentConfig, _run: &Run, url: 
     if same {
         return Ok(true);
     }
-    keep_token(config, &agent.name, Some(digest(&token)))?;
     tracing::info!(agent = %agent.name, "agent tools registered");
     Ok(true)
 }
