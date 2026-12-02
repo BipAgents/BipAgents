@@ -38,6 +38,63 @@ use crate::msg_queue::{queues_of, Sent};
 use crate::store::{iso, utcnow};
 use crate::web::{check_max_len, ApiResult, FieldError, HttpError, Validate};
 
+/// Messages sent to an agent still being made (agent_prepare.rs), by agent and `client_id`, until they are sent
+/// (`deferred`).
+static DEFERRED: LazyLock<std::sync::Mutex<std::collections::HashSet<(String, String)>>> = LazyLock::new(Default::default);
+
+/// A message to an agent still being made (agent_prepare.rs `hold`): answered `queued` at once (the app shows it waiting,
+/// « En attente »), sent as usual once the agent is ready (`send_later`: one turn). The same `client_id` meanwhile:
+/// `known`. Review n5: the send waited up to 240 s for the profile, the app gives up at 60 s and showed an error, though
+/// the message went later. None: the agent is ready, the message goes as usual.
+pub fn deferred(agent: &AgentConfig, thread: &str, client_id: &str) -> Option<(Value, bool)> {
+    let key = (agent.name.clone(), client_id.to_string());
+    let answer = |state: &str| {
+        json!({"client_id": client_id, "thread": thread, "state": state, "run_id": null, "queued": true, "preparing": true})
+    };
+    let mut deferred = DEFERRED.lock().unwrap_or_else(|e| e.into_inner());
+    if deferred.contains(&key) {
+        return Some((answer("known"), false));
+    }
+    if !crate::mcp_sessions::SESSIONS.preparing(&agent.name) {
+        return None;
+    }
+    deferred.insert(key);
+    Some((answer("queued"), true))
+}
+
+/// The message `deferred` kept, sent once its agent is ready (`send`, given its conversation by `resolve`); a profile
+/// that could not be made: logged, the app's bubble stays unsent (its « Réessayer »).
+pub async fn send_later<F, Fut>(state: AppState, agent: AgentConfig, body: NewMessage, resolve: F)
+where
+    F: FnOnce(AppState, AgentConfig) -> Fut,
+    Fut: std::future::Future<Output = ApiResult<Option<Thread>>>,
+{
+    let key = (agent.name.clone(), body.client_id.clone());
+    let mut made = Ok(());
+    // a burst's profiles can take longer than one wait (`PREPARE_WAIT`)
+    for _ in 0..4 {
+        made = crate::agent_prepare::ready(&agent.name).await;
+        if made.is_err() || !crate::mcp_sessions::SESSIONS.preparing(&agent.name) {
+            break;
+        }
+    }
+    let sent = match made {
+        Ok(()) => {
+            let agent = state.config().agent(Some(&agent.name)).cloned().unwrap_or_else(|| agent.clone());
+            match resolve(state.clone(), agent.clone()).await {
+                Ok(thread) => send(&state, &agent, thread, body).await.map(|_| ()).map_err(|e| format!("{e:?}")),
+                Err(e) => Err(format!("{e:?}")),
+            }
+        }
+        Err(exc) => Err(format!("{exc:#}")),
+    };
+    match sent {
+        Ok(()) => tracing::info!(agent = %agent.name, "a message kept while its agent was made: sent"),
+        Err(why) => tracing::warn!(agent = %agent.name, error = %crate::agents_admin::tail(&why, 200), "a message kept while its agent was made: not sent"),
+    }
+    DEFERRED.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+}
+
 /// An app's id for a message (a UUID).
 pub static CLIENT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{8,64}\z").expect("valid regex"));
 /// Files one message carries at most.
@@ -74,7 +131,7 @@ pub struct Attachment {
     pub text: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct NewMessage {
     #[serde(default)]
     pub agent: Option<String>,
