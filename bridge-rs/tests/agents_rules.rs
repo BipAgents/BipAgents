@@ -254,15 +254,17 @@ fn recorder() -> (Run, Commands) {
     (run, commands)
 }
 
-/// The volumes set for `agent` by the last commands, if any.
-fn volumes(commands: &Commands, agent: &str) -> Option<Value> {
-    commands
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|a| a.len() > 6 && a[1] == "-p" && a[2] == agent && a[5] == "terminal.docker_volumes")
-        .map(|a| serde_json::from_str(&a[6]).unwrap())
+/// The volumes `agent`'s profile has (`terminal.docker_volumes`), if any.
+fn volumes(hub: &Path, agent: &str) -> Option<Value> {
+    let folder = hub.join("profiles").join(agent);
+    std::fs::read_to_string(folder.join("config.yaml")).unwrap().contains("docker_volumes")
+        .then(|| json!(shares::docker_volumes(&folder)))
+}
+
+/// Hermes' `config set` commands run (none since 2/12: the bridge writes the settings itself, 2,2 s a command in
+/// Hermes 0.23.5, one per agent whose mounts change at each creation).
+fn config_sets(commands: &Commands) -> Vec<Vec<String>> {
+    commands.lock().unwrap().iter().filter(|a| a.iter().any(|x| x == "config")).cloned().collect()
 }
 
 #[tokio::test]
@@ -293,10 +295,13 @@ async fn the_shared_folders_are_mounted_again_once_per_change() {
     rules::at_start(&c).unwrap();
     assert_eq!(shares::sync(&c, &run).await.unwrap(), pairs(&[("vie", "wellness"), ("wellness", "vie")]));
     assert_eq!(
-        volumes(&commands, "vie"),
+        volumes(&hub, "vie"),
         Some(json!([format!("{}/vie:/partage:z", s(&root)), format!("{}/wellness:/lecture/wellness:ro,z", s(&root))]))
     );
-    assert!(volumes(&commands, "wellness").is_some());
+    assert!(volumes(&hub, "wellness").is_some());
+    assert!(config_sets(&commands).is_empty(), "{:?}", config_sets(&commands));
+    let env = std::fs::read_to_string(hub.join("profiles/vie/.env")).unwrap();
+    assert!(env.starts_with("TERMINAL_DOCKER_VOLUMES=\"[") && env.contains("/lecture/wellness:ro,z"), "{env}");
     // nothing changed (another tap, « Parle à tes agents »): nothing mounted again
     commands.lock().unwrap().clear();
     shares::sync(&c, &run).await.unwrap();
@@ -306,7 +311,8 @@ async fn the_shared_folders_are_mounted_again_once_per_change() {
     // Wellness isolated: out of the mounts
     rules::change(&c, |r| r.isolated = vec!["wellness".into()]).unwrap();
     assert!(shares::sync(&c, &run).await.unwrap().is_empty());
-    assert_eq!(volumes(&commands, "vie"), Some(json!([])));
+    assert_eq!(volumes(&hub, "vie"), Some(json!([])));
+    assert!(config_sets(&commands).is_empty(), "{:?}", config_sets(&commands));
 }
 
 #[tokio::test]
