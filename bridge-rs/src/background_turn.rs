@@ -422,7 +422,7 @@ impl Ran {
 /// Why a turn did not run.
 #[derive(Debug)]
 pub enum NotRun {
-    /// The month's AI credit is used up.
+    /// The AI credit is used up (until it comes back, each Monday since 02/12).
     Credit,
     /// The conversation (or the agent) stayed busy.
     Busy,
@@ -434,7 +434,7 @@ pub enum NotRun {
 impl std::fmt::Display for NotRun {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NotRun::Credit => write!(f, "the month's AI credit is used up"),
+            NotRun::Credit => write!(f, "the AI credit is used up"),
             NotRun::Busy => write!(f, "the conversation stayed busy"),
             NotRun::Gone => write!(f, "the conversation is gone"),
             NotRun::Refused(why) => write!(f, "the agent refused ({why})"),
