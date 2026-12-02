@@ -660,8 +660,14 @@ pub async fn set_holder(config: &Config, agent: &str, reads: &[(String, String)]
     if made.as_ref() == Some(&wanted) && present(config, agent, run).await {
         return Ok(false);
     }
+    let changed = made.as_ref().is_some_and(|m| *m != wanted);
+    if changed {
+        // its old sandbox marked to go first: a holder that can't be made, or a stop before it is, never leaves it
+        // reading what was revoked (Hermes takes the same container again: review of shares-holder R1)
+        refresh_soon(config, agent);
+    }
     make_holder(config, agent, &wanted, run).await?;
-    Ok(made.is_some_and(|m| m != wanted))
+    Ok(changed)
 }
 
 /// `agent`'s profile with its holder's argument (`on`) or without it, the person's own arguments kept. Whether it was
@@ -696,31 +702,34 @@ pub async fn hold(config: &Config, agent: &str, folder: &Path, reads: &[(String,
             tracing::warn!(target: "bipbridge::sandbox", agent, error = %crate::agents_admin::tail(&format!("{exc:#}"), 200),
                 "holder not made: the agent reads no other agent's folder for now, its own /partage only");
             let _ = set_holder_arg(config, agent, folder, false);
+            // its sandbox may still mount the old holder's reads: it goes once the agent does nothing (review R1);
+            // the minute's round makes the holder again (`heal_holders`)
+            refresh_soon(config, agent);
             false
         }
     }
 }
 
-/// Before a turn of `agent`: its holder there when its profile names it (made again from what was kept: a podman
-/// reset, a move). Never fails the turn: one that can't be made leaves the profile without it, logged.
+/// Before a turn of `agent`: its holder there when its profile names it (made again as the rules want it now, never
+/// from what was kept: a podman reset, a move), and its old sandbox gone when a change of what it reads waits for a
+/// calm moment (review R1: a revoked read never stays until the minute's round). Never fails the turn: a holder that
+/// can't be made leaves the profile without it, logged.
 pub async fn holder_ready(config: &Config, agent: &AgentConfig) {
     if !holders(config) || agent.shares == "external" {
         return;
     }
-    let Some(folder) = profile_dir(config, agent).filter(|f| f.is_dir()) else { return };
-    let named = match profile_config(&folder).get("terminal").and_then(|t| t.get("docker_extra_args")) {
-        Some(Value::Array(items)) => items.iter().any(|a| a.as_str().is_some_and(is_holder_arg)),
-        _ => false,
-    };
     let run = crate::agents_admin::default_run();
-    if !named || present(config, &agent.name, &run).await {
-        return;
+    if let Some(folder) = profile_dir(config, agent).filter(|f| f.is_dir()) {
+        let named = match profile_config(&folder).get("terminal").and_then(|t| t.get("docker_extra_args")) {
+            Some(Value::Array(items)) => items.iter().any(|a| a.as_str().is_some_and(is_holder_arg)),
+            _ => false,
+        };
+        if named && !present(config, &agent.name, &run).await {
+            hold(config, &agent.name, &folder, &load(config), &run).await;
+        }
     }
-    let mounts = holders_made(config).remove(&agent.name).unwrap_or_default();
-    if let Err(exc) = make_holder(config, &agent.name, &mounts, &run).await {
-        tracing::warn!(target: "bipbridge::sandbox", agent = %agent.name, error = %crate::agents_admin::tail(&format!("{exc:#}"), 200),
-            "holder missing and not made again: the agent reads no other agent's folder for now");
-        let _ = set_holder_arg(config, &agent.name, &folder, false);
+    if STALE.lock().unwrap_or_else(|e| e.into_inner()).contains(&agent.name) {
+        refresh_one(config, agent, &run).await;
     }
 }
 
@@ -734,14 +743,26 @@ pub fn refresh_soon(config: &Config, agent: &str) {
 /// agent_restart.rs `agent_calm`); the others stay for the next round. Hermes starts a new one at the next command.
 async fn refresh_calm(config: &Config, run: &Run) {
     let waiting: Vec<String> = STALE.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
-    let Some(podman) = crate::sandbox::engine(config) else { return };
     for name in waiting {
-        let Some(agent) = config.agent(Some(&name)).cloned() else {
-            STALE.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
-            continue;
-        };
-        if crate::agent_restart::agent_calm(config, &agent).await != Some(true) {
-            continue;
+        match config.agent(Some(&name)).cloned() {
+            Some(agent) => {
+                refresh_one(config, &agent, run).await;
+            }
+            None => {
+                STALE.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+                keep_stale(config);
+            }
+        }
+    }
+}
+
+/// `agent`'s sandbox containers removed if it does nothing now (never during a turn); whether they went.
+async fn refresh_one(config: &Config, agent: &AgentConfig, run: &Run) -> bool {
+    let Some(podman) = crate::sandbox::engine(config) else { return false };
+    let name = agent.name.clone();
+    {
+        if crate::agent_restart::agent_calm(config, agent).await != Some(true) {
+            return false;
         }
         let listed = run(
             args(&[&podman, "ps", "-a", "-q", "--filter", "label=hermes-agent=1", "--filter", &format!("label=hermes-profile={name}")]),
@@ -755,13 +776,14 @@ async fn refresh_calm(config: &Config, run: &Run) {
             command.extend(ids.iter().map(|s| s.to_string()));
             if let Err(exc) = run(command, BTreeMap::new()).await {
                 tracing::warn!(target: "bipbridge::sandbox", agent = %name, error = %crate::agents_admin::tail(&exc.to_string(), 200), "sandbox not made again for its new reads");
-                continue;
+                return false;
             }
             tracing::info!(target: "bipbridge::sandbox", agent = %name, containers = ids.len(), "sandbox made again at its next command: what it reads changed");
         }
         STALE.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
         keep_stale(config);
     }
+    true
 }
 
 /// Every minute: the holders this place's profiles name made again when missing (a podman reset), and the sandboxes
@@ -782,7 +804,9 @@ pub async fn holders_forever(shared: SharedConfig, run: Run) {
     }
 }
 
-/// The holders kept in the state but not there any more, made again (one `podman ps` for all).
+/// Each isolated sandbox's holder as the rules want it (one `podman ps` for all): made again when missing (a podman
+/// reset) or different, and named again in a profile a failure had left without it (review R1: compared with the
+/// rules, never with what was kept); the holders of agents gone removed.
 pub async fn heal_holders(config: &Config, run: &Run) {
     let Some(podman) = crate::sandbox::engine(config) else { return };
     let label = format!("label=bipagents.place={}", place_tag(config));
@@ -800,16 +824,17 @@ pub async fn heal_holders(config: &Config, run: &Run) {
             forget_holder(config, agent, run).await;
         }
     }
-    for (agent, mounts) in holders_made(config) {
-        if config.agent(Some(&agent)).is_none() {
-            continue;
+    for name in &there {
+        seen_now(name);
+    }
+    let reads = load(config);
+    for agent in config.agents.values().filter(|a| a.shares != "external" && crate::sandbox::isolates(config, a)) {
+        let Some(folder) = profile_dir(config, agent).filter(|f| f.is_dir()) else { continue };
+        if !there.contains(holder_name(config, &agent.name).as_str()) {
+            // gone: never taken as there from an earlier look
+            SEEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&holder_name(config, &agent.name));
         }
-        let name = holder_name(config, &agent);
-        if there.contains(name.as_str()) {
-            seen_now(&name);
-        } else if let Err(exc) = make_holder(config, &agent, &mounts, run).await {
-            tracing::warn!(target: "bipbridge::sandbox", agent, error = %crate::agents_admin::tail(&format!("{exc:#}"), 200), "missing holder not made again");
-        }
+        hold(config, &agent.name, &folder, &reads, run).await;
     }
 }
 

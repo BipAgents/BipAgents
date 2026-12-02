@@ -962,6 +962,8 @@ pub async fn isolate(shared: &SharedConfig, agent: &AgentConfig, run: &Run, save
         Err(exc) => {
             tracing::warn!(target: "bipbridge::sandbox", agent = %agent.name, error = %crate::agents_admin::tail(&format!("{exc:#}"), 200),
                 "holder not made: the agent reads no other agent's folder for now, its own /partage only");
+            // its sandbox may still mount an older holder's reads: it goes once the agent does nothing (review R1)
+            shares::refresh_soon(&config, &agent.name);
             None
         }
     };
