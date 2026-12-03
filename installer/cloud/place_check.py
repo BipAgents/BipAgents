@@ -8,8 +8,11 @@ Run as root by the seat agent (seat-agent.py `place_check`: `--json`, numbers pe
 its beat), and by scripts/places-check-persistence.sh for the lab and the tests (a line per place, names escaped).
 Shows names, counts and fingerprints only, never what a file holds. Changes nothing, starts nothing as a place, follows
 no link a place made (each file opened under its home without following links, never a FIFO, at most 1 MiB read, at
-most MAX_ENTRIES names of a folder). Its look at the processes is a heuristic: a real system binary run with LD_PRELOAD
-or under ptrace reads as itself, so « rien » there proves nothing against someone who has read this (public) script.
+most MAX_ENTRIES names of a folder). Its look at the processes is a heuristic: it reads each process's cgroup, binary
+(the inode it runs, not only its name), command line, a system binary's environment and executable mappings
+(LD_PRELOAD, a library of the home) and each container's conmon (its name), all of which a process of the place can
+shape (its own cgroup.procs, a conmon of its own, code copied into memory, ptrace): « rien » there proves nothing
+against someone who has read this (public) script.
 
 What a place holds that is BipAgents' own was taken from real places (lab of 30/11: Debian 13, systemd 257, podman 5.4,
 places ready, used and updated; scripts/test_places_check_lab_places.py): its first look on a real server counted
@@ -613,9 +616,88 @@ def system_exe(exe, real=None):
     return path if roots else exe
 
 
+MASKED = " (masqué)"
+# What the dynamic loader of a system binary would take from the place (its environment, read as root: never shown).
+PRELOAD_ENV = (b"LD_PRELOAD=", b"LD_AUDIT=")
+# Where a system binary's code may come from (an executable mapping of /proc/<pid>/maps).
+SYSTEM_LIBS = ("/usr/", "/lib/", "/lib64/", "/lib32/", "/bin/", "/sbin/")
+CONTAINER = re.compile(r"/libpod-([0-9a-f]+)\.scope(/|$)")
+
+
+def masked(base, exe, named=None):
+    """The binary /proc names is not the one the process runs: in a mount namespace of its own a place can bind its
+    copy over a system binary (`unshare -Urm`, `mount --bind ~/x /usr/bin/true`, then exec /usr/bin/true): /proc then
+    says « /usr/bin/true » (relecture of 30/11). The inode the process runs (/proc/<pid>/exe's own, whatever its
+    namespace) must be the file at that name, not a link, as root sees it. Unknown (the process gone, a FUSE folder
+    root may not read) is not masked."""
+    if not exe or exe.endswith(DELETED):
+        return False
+    try:
+        real = os.stat(f"{base}/exe")
+    except OSError:
+        return False
+    try:
+        named = os.lstat(named or p(exe))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return (real.st_dev, real.st_ino) != (named.st_dev, named.st_ino)
+
+
+def foreign_code(base, exe):
+    """What a system binary runs that is not the system's, though its binary, name and command line are: LD_PRELOAD
+    or LD_AUDIT in its environment, or an executable mapping of a file outside the system's folders, a deleted one that
+    was not root's, or one whose inode is not the file at its name (a library bound over a system one). Only for the
+    system's own programs (a Python or the bridge load the place's code by design). "" or what was seen (never a path
+    nor a value)."""
+    if not exe.startswith(SYSTEM_BIN) or re.fullmatch(r"python3?(\.\d+)?", os.path.basename(exe)):
+        return ""
+    try:
+        with open(f"{base}/environ", "rb") as fh:
+            environ = fh.read(MAX).split(b"\0")
+    except OSError:
+        environ = []
+    if any(v.startswith(PRELOAD_ENV) and v.split(b"=", 1)[1].strip() for v in environ):
+        return "LD_PRELOAD"
+    try:
+        with open(f"{base}/maps", encoding="utf-8", errors="replace") as fh:
+            lines = fh.read(4 * MAX).splitlines()
+    except OSError:
+        return ""
+    root = None
+    for line in lines:
+        fields = line.split(None, 5)
+        if len(fields) < 6 or "x" not in fields[1] or not fields[5].startswith("/"):
+            continue
+        path = fields[5]
+        if not path.startswith(SYSTEM_LIBS):
+            return "bibliothèque hors système"
+        if path.endswith(DELETED):
+            try:
+                st = os.stat(f"{base}/map_files/{fields[0]}")
+            except OSError:
+                continue
+            root = root_uid() if root is None else root
+            if st.st_uid != root or st.st_mode & 0o022:
+                return "bibliothèque hors système"
+            continue
+        try:
+            named = os.lstat(p(path))
+        except FileNotFoundError:
+            return "bibliothèque masquée"
+        except OSError:
+            continue
+        if not fields[4].isdigit() or int(fields[4]) != named.st_ino:
+            return "bibliothèque masquée"
+    return ""
+
+
 def _proc_look():
-    """{pid: (uid, start, comm, unit, exe, cmdline)} of every process outside a container. `cmdline` None when /proc
-    has none (the tests' fakes); its arguments are only matched here, never shown."""
+    """{pid: (uid, start, comm, unit, exe, cmdline, cgroup, ppid, container, foreign)} of every process. `cmdline`
+    None when /proc has none (the tests' fakes); its arguments are only matched here, never shown. `container`: the
+    id of the libpod-<id>.scope it runs in (a container's; its binary and code are the container's own), else "";
+    `foreign`: foreign_code's."""
     seen = {}
     proc = p("/proc")
     for pid in os.listdir(proc) if os.path.isdir(proc) else []:
@@ -628,8 +710,8 @@ def _proc_look():
             cgroup = open(f"{base}/cgroup", encoding="utf-8", errors="replace").read().strip().splitlines()[-1]
         except (OSError, IndexError):
             continue
-        if "/libpod-" in cgroup and "libpod-conmon-" not in cgroup:
-            continue   # in one of its containers (the sandbox, a browser, a connector)
+        box = CONTAINER.search(cgroup)
+        container = box.group(1) if box else ""
         try:
             fields = open(f"{base}/stat", encoding="utf-8", errors="replace").read().rsplit(")", 1)[1].split()
             start, ppid = fields[19], fields[1]
@@ -639,6 +721,7 @@ def _proc_look():
             exe = os.readlink(f"{base}/exe")
         except OSError:
             exe = ""
+        named = exe   # the file at that name, as root sees it (in its tests: under PLACES_ROOT, or the host's)
         if ROOT and exe.startswith(ROOT + "/"):
             exe = exe[len(ROOT):]   # a /proc of PLACES_ROOT (its tests) names its binaries under it
         if exe.endswith(DELETED):
@@ -647,6 +730,8 @@ def _proc_look():
             except OSError:
                 real = None
             exe = system_exe(exe, real)
+        elif not container and masked(base, exe, named):
+            exe += MASKED
         try:
             with open(f"{base}/cmdline", "rb") as fh:
                 cmdline = fh.read(65536).decode("utf-8", "replace").split("\0")
@@ -655,7 +740,8 @@ def _proc_look():
         except OSError:
             cmdline = []
         path = cgroup.split("::", 1)[-1] if "::" in cgroup else cgroup.split(":", 2)[-1]
-        seen[pid] = (uid, start, comm, cgroup.rsplit("/", 1)[-1], exe, cmdline, path, ppid)
+        foreign = "" if container or uid == 0 else foreign_code(base, exe)
+        seen[pid] = (uid, start, comm, cgroup.rsplit("/", 1)[-1], exe, cmdline, path, ppid, container, foreign)
     return seen
 
 
@@ -681,7 +767,7 @@ def lasting():
 
 def program_is(comm, exe):
     """The process's binary is what its name says (a name is the process's to choose: prctl), a system one."""
-    if not exe.startswith(SYSTEM_BIN) or exe.endswith(" (deleted)"):
+    if not exe.startswith(SYSTEM_BIN) or exe.endswith((DELETED, MASKED)):
         return False
     base = os.path.basename(exe)
     if comm.startswith("python"):
@@ -766,13 +852,24 @@ def scope_of_ours(unit, uid):
                for cmd in commands if cmd for arg in cmd)
 
 
+def container_scope(unit, uid):
+    """libpod-<id>.scope: a container's scope when podman runs that container (its conmon, containers()), or one where
+    nothing of the place lasts (a container starting or stopping); whether the container is ours is told by its
+    processes (processes)."""
+    m = re.fullmatch(r"libpod-([0-9a-f]+)\.scope", unit)
+    if m is None:
+        return False
+    return m.group(1) in containers(uid) or not any(
+        i[8] == m.group(1) and (i[0] == uid or in_place(uid, i[6])) for i in lasting().values())
+
+
 def unit_of_ours(unit, uid, own_units):
     """A unit of the place's manager BipAgents or Hermes made: a file of ours in ~/.config/systemd/user (checked
     above), the user manager's own, one of TRANSIENT_OURS by its exact name, or a scope of podman's by what it holds
-    (scope_of_ours, netns_of_ours)."""
+    (scope_of_ours, netns_of_ours, container_scope)."""
     return unit in own_units or unit in OWN_SYSTEM_UNITS or unit in SYSTEMD_OWN or transient_programs(unit) is not None \
         or (RUN_SCOPE.fullmatch(unit) is not None and scope_of_ours(unit, uid)) \
-        or (NETNS_SCOPE.fullmatch(unit) is not None and netns_of_ours(unit, uid))
+        or (NETNS_SCOPE.fullmatch(unit) is not None and netns_of_ours(unit, uid)) or container_scope(unit, uid)
 
 
 # Root's units that run work as a place (seat-agent.py: its round, the check, the clean-up, the planned moves), by
@@ -820,34 +917,107 @@ def hermes_supervisor(comm, exe, cmdline, unit, own_units, home):
         (script.startswith(home.rstrip("/") + "/.hermes/") or script.startswith("/opt/bipagents/hermes/"))
 
 
+# The containers BipAgents and Hermes start on a place, by the name podman gives them (`--name`, which their conmon
+# carries as `-n`): Hermes' sandboxes (hermes-<id>), the bridge's visible browsers (browsers.rs container), its
+# registries' proxy (sandbox.rs PROXY), its connectors (connectors_run.rs), Obsidian's (obsidian_ob.rs) and a page's
+# check (page_check.rs).
+OUR_CONTAINERS = re.compile(r"hermes-[A-Za-z0-9_.-]+|bipagents-browser-[a-z0-9][a-z0-9_-]*|bipagents-egress"
+                            r"|bipconn-[A-Za-z0-9_-]+|bip-obsidian|bip-page-check-[0-9]+-[0-9a-f]+")
+
+
+def conmon_arg(cmdline, flag):
+    args = [a for a in cmdline or [] if a != ""]
+    return args[args.index(flag) + 1] if flag in args[:-1] else None
+
+
+def containers(uid):
+    """{container id: its name} of the place's running containers, from their conmon (podman's monitor of each one,
+    lasting, the system's binary running nothing foreign): `-c <id> ... -n <name>`. A libpod-<id>.scope without one
+    is no container of podman's (a place can make a scope of that name: `systemd-run --user --scope
+    --unit=libpod-<hex>.scope`; relecture of 30/11)."""
+    found = {}
+    for info in lasting().values():
+        if info[0] == uid and info[2] == "conmon" and program_is("conmon", info[4]) and not info[9] \
+                and not info[8]:
+            cid, name = conmon_arg(info[5], "-c"), conmon_arg(info[5], "-n")
+            if cid and re.fullmatch(r"[0-9a-f]{12,64}", cid):
+                found[cid] = name or ""
+    return found
+
+
+def container_of_ours(cid, uid):
+    return OUR_CONTAINERS.fullmatch(containers(uid).get(cid) or "") is not None
+
+
+def container_finding(cid, uid):
+    """A container that is not ours: by the name its conmon gives (a place's to choose, shown escaped) or « ? »."""
+    name = containers(uid).get(cid)
+    return f"conteneur {name[:64] if name else '?'} [libpod-{cid[:12]}]"
+
+
+# The Pythons a unit of ours that names its programs (TRANSIENT_OURS) may run: the system's, root's shared Hermes'
+# (shared_hermes.py: /opt/bipagents/hermes/<version>/tools/python-*), the place's own Hermes' or uv's (a place without
+# the shared Hermes; its installer's venv). Never a python3 of anywhere else in the home (relecture of 30/11).
+def our_python(comm, exe, home):
+    if program_is(comm, exe):
+        return True
+    if not re.fullmatch(r"python3?(\.\d+)?", comm) or exe.endswith((DELETED, MASKED)):
+        return False
+    home = re.escape(home.rstrip("/")) if home else "/nowhere"
+    return re.fullmatch(r"(/opt/bipagents/hermes/[A-Za-z0-9._+-]+/tools/python-[A-Za-z0-9._+-]+"
+                        r"|%s/\.hermes/(shared/)?tools/python-[A-Za-z0-9._+-]+"
+                        r"|%s/\.local/share/uv/python/cpython-[A-Za-z0-9._+-]+)/bin/python3(\.\d+)?" % (home, home),
+                        exe) is not None
+
+
+def in_place(uid, path):
+    """A process in the place's own cgroups (its manager's tree, its sessions), whatever its uid: a container's
+    processes run as the place's sub-ids (`--user`)."""
+    return path.startswith(f"/user.slice/user-{uid}.slice/")
+
+
 def processes(uid, own_units=frozenset(), home=""):
-    """The account's processes outside its containers that are not expected: in a unit not ours, a program not ours,
-    a binary that is not what its name says or not from the system or the place's Hermes. A process seen once only is
-    left out only in a unit of ours (a helper of its ExecStartPre); anywhere else a passing one counts."""
+    """The account's processes that are not expected: in a unit not ours, a program not ours, a binary that is not what
+    its name says or not from the system or the place's Hermes, one masked or running code that is not the system's
+    (masked, foreign_code), a container that is not ours (containers). A process seen once only is left out only in a
+    unit of ours (a helper of its ExecStartPre) or a container; anywhere else a passing one counts."""
     first, second, last = looks()
     odd = []
     everything = {**first, **second}
-    for pid, (uid_, start, comm, unit, exe, cmdline, path, ppid) in everything.items():
-        if uid_ != uid:
+    for pid, (uid_, start, comm, unit, exe, cmdline, path, ppid, box, foreign) in everything.items():
+        if uid_ != uid and not in_place(uid, path):
             continue
         if run_by_root(path, ppid, uid, everything):
             continue   # the seat agent's work as the place (an update by sudo -iu), not the place's
-        if hermes_supervisor(comm, exe, cmdline, unit, own_units, home):
+        if box:
+            if pid in last and not container_of_ours(box, uid):
+                odd.append(container_finding(box, uid))
+            continue
+        if comm == "conmon" and pid in last and program_is(comm, exe):
+            cid = conmon_arg(cmdline, "-c")
+            if cid and cid in containers(uid) and not container_of_ours(cid, uid):
+                odd.append(container_finding(cid, uid))   # its processes may all run as sub-ids
+        if hermes_supervisor(comm, exe, cmdline, unit, own_units, home) and not foreign:
             continue
         ours = unit_of_ours(unit, uid, own_units)
         if pid not in last and ours:
             continue
-        exe_dir = os.path.dirname(exe.replace(" (deleted)", ""))
-        bad_dir = exe.endswith(" (deleted)") or re.match(r"/(tmp|var/tmp|dev/shm|run/user)/", exe or "")
+        gone = exe.endswith((DELETED, MASKED))
+        exe_dir = os.path.dirname(exe[:-len(DELETED)] if exe.endswith(DELETED) else
+                                  exe[:-len(MASKED)] if exe.endswith(MASKED) else exe)
+        bad_dir = gone or foreign or re.match(r"/(tmp|var/tmp|dev/shm|run/user)/", exe or "")
         programs = transient_programs(unit) or (NETNS_PROGRAMS if NETNS_SCOPE.fullmatch(unit) else None)
         expected = (programs is not None and comm in programs) or \
             (programs is None and (comm in PROC_OK or rootlessport_child(comm, exe, cmdline)))
         if PODMAN_SCOPES.fullmatch(unit) or NETNS_SCOPE.fullmatch(unit):
             expected = expected and program_is(comm, exe)
+        elif programs is not None:   # a unit of ours named by its programs: each one the binary its name says
+            expected = expected and our_python(comm, exe, home)
         if RUN_SCOPE.fullmatch(unit):
             expected = ours
         if not ours or not expected or bad_dir:
-            odd.append(f"{comm} [{unit}] {exe_dir or '?'}{' (supprimé)' if exe.endswith(' (deleted)') else ''}")
+            said = " (supprimé)" if exe.endswith(DELETED) else MASKED if exe.endswith(MASKED) else ""
+            odd.append(f"{comm} [{unit}] {exe_dir or '?'}{said}{f' ({foreign})' if foreign else ''}")
     return sorted(set(odd))
 
 
@@ -1054,17 +1224,17 @@ def place(user, uid, home, skel_prints, prints_seen):
         out.extend(owned_code(home_fd, home))
         # running units and scopes of its manager (cgroupfs, read as root)
         slice_ = p(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service")
-        for group in ("app.slice", ""):
+        for group in ("app.slice", "user.slice", ""):
             folder = os.path.join(slice_, group) if group else slice_
             for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
-                if re.search(r"\.(service|scope)$", name) and not re.fullmatch(r"libpod-[0-9a-f]+\.scope", name) \
-                        and not unit_of_ours(name, uid, own_units):
+                if re.search(r"\.(service|scope)$", name) and not unit_of_ours(name, uid, own_units):
                     out.append(f"unité en marche {name}")
-        # transient units and timers its manager keeps until the server reboots (systemd-run): ours by their name
+        # transient units and timers its manager keeps until the server reboots (systemd-run): ours by their name, a
+        # container's scope when podman runs that container
         for name in transient_units(uid):
             if re.search(r"\.(timer|path|socket)$", name) or not (transient_programs(name) is not None
                                                                    or RUN_SCOPE.fullmatch(name)
-                                                                   or re.fullmatch(r"libpod-[0-9a-f]+\.scope", name)
+                                                                   or container_scope(name, uid)
                                                                    or (NETNS_SCOPE.fullmatch(name)
                                                                        and netns_of_ours(name, uid))):
                 out.append(f"systemd transitoire {name}")

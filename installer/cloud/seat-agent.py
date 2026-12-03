@@ -2905,10 +2905,18 @@ def moving(number, moves=MOVES, now=None):
     return None
 
 
-def update_order(number, commit, moves=MOVES, home=None, updater=None, repo=None, pretest=False):
+def update_order(number, commit, moves=MOVES, home=None, updater=None, repo=None, pretest=False, first_check=None):
     """An update order while place n moves: held (False: not done, the guichet serves it again at the next beat, and
     it applies if the move fails or is called off); for the stopped copy a completed move left, dropped (True: an
-    update would start it again beside the place that moved). Else done. True when the order is done with."""
+    update would start it again beside the place that moved). Held too while the server's first place check runs
+    (first_check_runs). Else done. True when the order is done with."""
+    try:
+        first = (first_check or first_check_runs)()
+    except Exception:   # never an update's loss
+        first = False
+    if first:
+        log("update of place %d held: the server's first place check is under way" % number)
+        return False
     under_way = moving(number, moves)
     if under_way:
         log("update of place %d held: its move %s is under way" % (number, under_way))
@@ -3346,13 +3354,23 @@ def place_check_due(state, version, now):
     return now - tried >= PLACE_CHECK_EVERY
 
 
+def _quiet_run(command):
+    return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                          timeout=60).returncode
+
+
+def unit_runs(unit, run=None):
+    """Whether the transient unit runs (the user manager when not root: the tests)."""
+    user = [] if os.geteuid() == 0 else ["--user"]
+    return (run or _quiet_run)(["systemctl"] + user + ["is-active", "--quiet", unit + ".service"]) == 0
+
+
 def in_own_unit(unit, args, run=None, seconds=PLACE_CHECK_SECONDS):
     """`args` in a transient unit of its own (out of the round's), bounded by systemd; False when that unit runs
     already (or can't be made). The user manager when not root (the tests)."""
-    run = run or (lambda command: subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                                 stderr=subprocess.DEVNULL, timeout=60).returncode)
+    run = run or _quiet_run
     user = [] if os.geteuid() == 0 else ["--user"]
-    if run(["systemctl"] + user + ["is-active", "--quiet", unit + ".service"]) == 0:
+    if unit_runs(unit, run):
         return False
     return run(["systemd-run"] + user + ["--quiet", "--collect", "--unit=" + unit,
                                          "-p", "MemoryMax=" + PLACE_CHECK_MEMORY, "-p", "RuntimeMaxSec=%d" % seconds,
@@ -3373,6 +3391,15 @@ def place_check_start(now=None, state_path=PLACE_CHECK_STATE, check=PLACE_CHECK,
     state.update(tried=now, tried_version=version)
     write_json(state_path, state)
     return True
+
+
+def first_check_runs(state_path=PLACE_CHECK_STATE, run=None):
+    """The server's first look at its places is under way (none finished yet, its unit runs): an update waits for it
+    (update_order), so a new server's places are looked at as they were installed, before a wave changes them. Bounded
+    by the check's own RuntimeMaxSec; one that died or never could start holds nothing."""
+    if "at" in read_json(state_path):
+        return False
+    return unit_runs(PLACE_CHECK_UNIT, run)
 
 
 def place_check_run(state_path=PLACE_CHECK_STATE, check=PLACE_CHECK, now=None):
@@ -3618,6 +3645,10 @@ def main(argv=()):
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         log("doors on 443 not set: %s" % exc)
     memory_settled(server)
+    try:
+        place_check_start()   # before the orders too: a new server's first look comes before its first wave
+    except Exception as exc:   # never the round's loss
+        log("place check not started: %s" % exc)
     done = read_done()
     with Beating(conf, disk):   # a long order (an update waiting for its turns...): the server still beats
         for order in orders:

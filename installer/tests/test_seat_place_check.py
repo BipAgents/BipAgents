@@ -229,3 +229,52 @@ def test_the_check_counts_a_gateway_still_to_restart(server):
     spec.loader.exec_module(check)
     _, rows, _, _ = check.collect([])
     assert check.counts(rows)["bip"]["hermes_import"] == 1
+
+
+# -- a new server looks at its places before its first wave (place-check-holes, liste-1-2 of 30/11) ----------------------
+
+def test_a_new_server_s_first_boot_puts_the_check_beside_the_agent(tmp_path):
+    """bootstrap.rs fetches seat-agent.py and add-seat.sh only; the first boot's `shared_images pull` (root's checkout)
+    refreshes root's tools: place_check.py must come with them, not only with a wave's update (refresh_tools)."""
+    import subprocess
+    import sys
+    sys.path.insert(0, str(ROOT / "installer"))
+    from bipinstall import server_tools
+    repo, lib = tmp_path / "repo", tmp_path / "lib"
+    cloud = repo / "installer" / "cloud"
+    cloud.mkdir(parents=True)
+    for name in server_tools.FILES:
+        (cloud / name).write_text("v1 %s\n" % name)
+    git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], check=True, capture_output=True)  # noqa: E731
+    git("init", "-q")
+    git("-c", "user.email=t@t", "-c", "user.name=t", "add", "-A")
+    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "v1")
+    assert "place_check.py" in server_tools.refresh(repo, lib, root_only=False)
+    assert (lib / "place_check.py").read_text() == "v1 place_check.py\n"
+
+
+def test_an_update_waits_while_the_server_s_first_check_runs(tmp_path):
+    agent = seat_agent()
+    state = tmp_path / "place-check.json"
+    updated = []
+    updater = lambda number, commit, *a, **k: updated.append(number)   # noqa: E731
+    commit = "a" * 40
+    held = agent.update_order(2, commit, moves=str(tmp_path / "moves"), home=str(tmp_path), updater=updater,
+                              first_check=lambda: True)
+    assert held is False and updated == []                                   # served again at the next beat
+    assert agent.update_order(2, commit, moves=str(tmp_path / "moves"), home=str(tmp_path), updater=updater,
+                              first_check=lambda: False) and updated == [2]
+    running = lambda command: 0 if command[0] == "systemctl" else 1   # noqa: E731
+    assert agent.first_check_runs(state_path=str(state), run=running)            # none finished, its unit runs
+    assert not agent.first_check_runs(state_path=str(state), run=lambda c: 3)     # none runs (died, or no check here)
+    state.write_text(json.dumps({"at": 100.0, "places": {}}))
+    assert not agent.first_check_runs(state_path=str(state), run=running)         # a later one never holds a wave
+
+
+def test_a_round_starts_the_check_before_its_orders():
+    """The first round after the first boot may carry the first wave: the check is started before the orders are
+    done (and still after them, for the place_check.py a wave brings)."""
+    text = (ROOT / "installer" / "cloud" / "seat-agent.py").read_text(encoding="utf-8")
+    body = text[text.index("\ndef main(argv=()):"):]
+    assert body.index("place_check_start()") < body.index("for order in orders:")
+    assert body.count("place_check_start()") == 2
