@@ -100,3 +100,44 @@ def test_adopt_serves_what_an_export_brought(bridges, fakes):
     assert set(tokens) == {"coach", "jardin"}
     bridge.start(write=False)
     assert {a["id"] for a in bridge.get("/v1/agents", headers=AUTH).json()["agents"]} == {"wellness", "coach", "jardin"}
+
+
+def own_routes(root):
+    """The routes of the space's gateway that name its listener's agent (spaces.rs `route_own_profile`)."""
+    data = yaml.safe_load((root / "config.yaml").read_text()) or {}
+    return [r for r in data.get("profile_routes") or [] if r.get("name") == "bip-own-space"]
+
+
+def test_a_space_s_listener_is_its_agent_s_so_background_results_come_back(bridges, fakes):
+    """Alex 03/12 (« Pour les queens », a project agent shown to one friend): the sub-agent it sent off in the background
+    finished, its report never reached the conversation, and the agent said « son résultat ne m'est pas encore
+    parvenu ». Hermes held it for good: in a space, a conversation's receiving bot is the space's primary listener,
+    which it trusts for the agent only through a route (token lab of 03/12: delivered at once with the route, held
+    without it, restart or not). Moved into its space, the agent's listener is routed to it; a space made before gets
+    the route at the bridge's next start, and its gateway a restart once idle. Red before: no route at all."""
+    bridge, hub, marker = with_spaces(bridges, fakes)
+    root = bridge.root / "spaces" / "coach"
+    assert wait_until(lambda: tomllib.loads(bridge.toml_text())["agents"]["coach"].get("space") == str(root),
+                      timeout=120), bridge.log_tail(4000)
+    assert own_routes(root) == [{"name": "bip-own-space", "platform": "api_server", "profile": "coach"}]
+    assert (root / "config.yaml").read_text().startswith("model:"), "the hub's settings kept"
+    assert "profile_routes" not in (yaml.safe_load((hub / "config.yaml").read_text()) or {}), "never in the hub"
+    # a space made before 03/12: its route written at the next start, its gateway restarted once idle
+    bridge.stop()
+    data = yaml.safe_load((root / "config.yaml").read_text())
+    data["profile_routes"] = [{"name": "theirs", "platform": "telegram", "profile": "coach", "chat_id": "42"}]
+    (root / "config.yaml").write_text(yaml.safe_dump(data))
+    bridge.start(write=False)
+    assert wait_until(lambda: own_routes(root), timeout=30), bridge.log_tail(4000)
+    routes = yaml.safe_load((root / "config.yaml").read_text())["profile_routes"]
+    assert [r["name"] for r in routes] == ["bip-own-space", "theirs"], "the person's own route kept"
+    assert wait_until(lambda: [e for e in bridge.logged("restart requested")
+                               if e.get("agent") == "coach" and e.get("reason") == "space route"], timeout=30)
+    # once written, a later start changes nothing and asks no restart
+    bridge.stop()
+    before = (root / "config.yaml").read_text()
+    bridge.start(write=False)
+    wait_registered(bridge, ["coach"])
+    time.sleep(2)
+    assert (root / "config.yaml").read_text() == before
+    assert not [e for e in bridge.logged("restart requested") if e.get("reason") == "space route"]
