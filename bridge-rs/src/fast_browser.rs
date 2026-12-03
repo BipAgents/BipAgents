@@ -15,6 +15,9 @@
 //! - `browser.vault_only: true` in their `browser:` section (hermes/patches 0007): Hermes' own browser tools but the
 //!   vault's out of the agent's way, as on the offer (lab of 3/12: with both, the agent kept browsing with Hermes');
 //!   not when they set it themselves, nor without a `browser:` section;
+//! - `tools.tool_search.defer` with `!mcp__stealth__<tool>` for the browser's main tools (hermes/patches 0009), as
+//!   the offer's tool diet keeps them in view (lab of 3/12: 4 `tool_search` and a `tool_describe` before the first
+//!   page): only in a `tools:` section of theirs with no `tool_search` (a list of theirs is left as it is, noted);
 //! - its skill `skills/visible-browser/SKILL.md` (how to browse fast: navigate opens and reads);
 //! - its « Bureau » (the bridge's own config: `desktop_vnc`), when it had none.
 //!
@@ -54,6 +57,18 @@ pub const RECORD: &str = "fast-browser.json";
 /// The skill's folder in a profile's `skills/`.
 pub const SKILL: &str = "visible-browser";
 
+/// The key the setting writes for the browser's tools in view (only it, never a reconcile).
+const TOOL_SEARCH: &str = "tools.tool_search";
+
+/// `tools.tool_search` as the setting writes it: the browser's main tools kept direct (tool_diet.rs `BROWSER_DIRECT`).
+fn tool_search_entry() -> Yaml {
+    let names: Vec<Value> = crate::tool_diet::BROWSER_DIRECT
+        .iter()
+        .map(|t| json!(format!("!mcp__{}__{t}", crate::tool_diet::BROWSER_SERVER)))
+        .collect();
+    pyyaml::from_json(&json!({"defer": names}))
+}
+
 /// One change at a time (the app's switch, the start's follow-up).
 static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -77,6 +92,13 @@ pub struct Added {
     /// The bridge's browser entry the agent had before (its exact lines), taken over and put back when turned off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_before: Option<String>,
+    /// It wrote `tools.tool_search` (the browser's main tools kept in view, `!mcp__stealth__<tool>` in its `defer`, as
+    /// the offer's tool diet has them; hermes/patches 0009). Only where they had no `tool_search` of their own.
+    #[serde(default)]
+    pub tool_search: bool,
+    /// They had a `tools.tool_search` of their own: left as it is, nothing added to their list (to decide later).
+    #[serde(default)]
+    pub tool_search_theirs: bool,
     /// It wrote `browser.vault_only: true` (Hermes' own browser tools but the vault's off, as on the offer).
     #[serde(default)]
     pub vault_only: bool,
@@ -178,7 +200,18 @@ pub fn add(folder: &Path, entry: &Yaml, skill: &str, before: Option<&Added>) -> 
     }
     crate::profile_files::own_browser(folder, true);
     let mut vault_only = added.vault_only;
-    let written = crate::profile_files::edit_in_place(&path, |data| {
+    let (mut tool_search, mut tool_search_theirs) = (added.tool_search, false);
+    let written = crate::profile_files::edit_in_place_with(&path, &[TOOL_SEARCH], |data| {
+        // the browser's tools in view, not behind Hermes' tool search (lab of 3/12: 4 `tool_search` and a
+        // `tool_describe` before its first page): only in a `tools:` section of theirs without a `tool_search`
+        if let Some(tools) = data.get_mut("tools").filter(|t| t.is_map()) {
+            if tools.get("tool_search").is_none() || tool_search {
+                tools.insert("tool_search", tool_search_entry());
+                tool_search = true;
+            } else {
+                tool_search_theirs = true;
+            }
+        }
         crate::profile_files::set_key(data, &format!("mcp_servers.{}", crate::tool_diet::BROWSER_SERVER), entry.clone());
         // Hermes' own browser tools out of the agent's way (hermes/patches 0007), as on the offer: without it the
         // agent kept browsing with them (lab of 3/12); only in a `browser:` section of theirs, never one they set
@@ -198,6 +231,8 @@ pub fn add(folder: &Path, entry: &Yaml, skill: &str, before: Option<&Added>) -> 
     }
     added.entry = true;
     added.vault_only = vault_only;
+    added.tool_search = tool_search;
+    added.tool_search_theirs = tool_search_theirs;
     add_skill(folder, skill, &mut added)?;
     Ok(added)
 }
@@ -263,10 +298,13 @@ pub fn remove(added: &Added) -> anyhow::Result<()> {
                     })?;
                 }
             }
-            if added.vault_only {
-                crate::profile_files::edit_in_place(&path, |data| {
-                    if let Some(browser) = data.get_mut("browser").filter(|b| b.is_map()) {
+            if added.vault_only || added.tool_search {
+                crate::profile_files::edit_in_place_with(&path, &[TOOL_SEARCH], |data| {
+                    if let Some(browser) = data.get_mut("browser").filter(|b| b.is_map() && added.vault_only) {
                         browser.remove("vault_only");
+                    }
+                    if let Some(tools) = data.get_mut("tools").filter(|t| t.is_map() && added.tool_search) {
+                        tools.remove("tool_search");
                     }
                     Ok(())
                 })?;
@@ -461,7 +499,7 @@ pub fn router() -> Router<AppState> {
 mod tests {
     use super::*;
 
-    const THEIRS: &str = "# Hermes Agent configuration\nbrowser:\n  inactivity_timeout: 120  # mine\nmodel:\n  default: glm  # mine\n  provider: custom\n\n# MCP servers\nmcp_servers:\n  bipagents:\n    url: http://127.0.0.1:8650/mcp\n  # my own\n  notion:\n    command: npx\n    args:\n    - notion-mcp\n\n# Skills\nskills:\n  disabled: []\n";
+    const THEIRS: &str = "# Hermes Agent configuration\nbrowser:\n  inactivity_timeout: 120  # mine\nmodel:\n  default: glm  # mine\n  provider: custom\n\n# MCP servers\nmcp_servers:\n  bipagents:\n    url: http://127.0.0.1:8650/mcp\n  # my own\n  notion:\n    command: npx\n    args:\n    - notion-mcp\n\n# Skills\nskills:\n  disabled: []\ntools:\n  order_first: []  # mine\n";
 
     fn entry() -> Yaml {
         pyyaml::from_json(&json!({"command": "/opt/bip/bip-browser-mcp", "args": ["/data/browsers/vie/mcp.json"],
@@ -487,7 +525,8 @@ mod tests {
         // their comments and order kept, the entry's lines at the end of their mcp_servers block
         assert!(text.starts_with("# Hermes Agent configuration\nbrowser:\n  inactivity_timeout: 120  # mine\n  vault_only: true\nmodel:\n  default: glm  # mine\n"), "{text}");
         assert!(added.vault_only);
-        assert!(text.contains("  # my own\n  notion:\n") && text.ends_with("\n# Skills\nskills:\n  disabled: []\n"), "{text}");
+        assert!(text.contains("  # my own\n  notion:\n") && text.contains("\n# Skills\nskills:\n  disabled: []\ntools:\n  order_first: []  # mine\n  tool_search:\n    defer:\n    - '!mcp__stealth__spawn_browser'\n"), "{text}");
+        assert!(added.tool_search && !added.tool_search_theirs);
         let data = pyyaml::load(&text).unwrap();
         assert_eq!(browser_entry(&data), Some(&entry()));
         assert_eq!(std::fs::read_to_string(skill_path(&folder)).unwrap(), "skill v1\n");
@@ -543,6 +582,18 @@ mod tests {
         remove(&added).unwrap();
         assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), text);
         assert!(!crate::profile_files::owns_browser(&folder));
+    }
+
+    #[test]
+    fn a_tool_search_of_theirs_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = THEIRS.replace("  order_first: []  # mine\n", "  tool_search:\n    defer: [web_search]\n");
+        let folder = profile(dir.path(), &text);
+        let added = add(&folder, &entry(), "s\n", None).unwrap();
+        assert!(!added.tool_search && added.tool_search_theirs);
+        assert!(std::fs::read_to_string(folder.join("config.yaml")).unwrap().contains("  tool_search:\n    defer: [web_search]\n"));
+        remove(&added).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), text);
     }
 
     #[test]

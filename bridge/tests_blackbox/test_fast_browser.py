@@ -13,7 +13,7 @@ from conftest import managed_install, profile, wait_registered
 
 VIE = ("# Hermes Agent configuration (mine)\nmodel:\n  default: glm-5.3  # the one I like\n  provider: lmstudio\n\n"
        "# my servers\nmcp_servers:\n  # notes\n  notion:\n    command: npx\n    args:\n    - notion-mcp\n\n"
-       "agent:\n  max_turns: 60\n")
+       "tools:\n  # mine\n  order_first: []\n\nagent:\n  max_turns: 60\n")
 CUISINE = ("model:\n  provider: lmstudio\nmcp_servers:\n  stealth:\n    command: podman\n"
            "    args: [exec, -i, bipagents-browser-cuisine, /opt/stealth/mcp.sh]\n")
 
@@ -63,7 +63,11 @@ def test_on_gives_their_agents_the_browser_and_off_puts_their_hermes_back(bridge
     stealth = yaml.safe_load(text)["mcp_servers"]["stealth"]
     assert stealth["command"].endswith("bip-browser-mcp") and stealth["args"] == [str(bridge.data / "browsers" / "vie" / "mcp.json")]
     assert stealth["call_context"] is True and stealth["tools"]["exclude"] == ["get_instance_state"]
-    assert "browser" not in yaml.safe_load(text)    # Hermes' own browser settings left alone
+    assert "browser" not in yaml.safe_load(text)    # no browser section of theirs: no vault_only added
+    # the browser's main tools in view, not behind Hermes' tool search (only: their tools section had none)
+    defer = yaml.safe_load(text)["tools"]["tool_search"]["defer"]
+    assert "!mcp__stealth__navigate" in defer and len(defer) == 7
+    assert "tools:\n  # mine\n  order_first: []\n  tool_search:\n" in text, text
     assert "visible-browser" in (vie / "skills" / "visible-browser" / "SKILL.md").read_text()
     # the bridge's browser it had (its container): taken over, the offer's entry in its place
     assert cuisine_registered.startswith(CUISINE)

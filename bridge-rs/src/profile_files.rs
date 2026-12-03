@@ -454,12 +454,23 @@ fn browser_entry(data: &Yaml) -> Option<&Yaml> {
 /// the entries the bridge may write there ([`hands_off_servers`]): Err, and nothing written, when it can't (never their
 /// file written flat). Whether it was written. fast_browser.rs, under the profile's lock.
 pub fn edit_in_place(path: &Path, change: impl FnOnce(&mut Yaml) -> anyhow::Result<()>) -> anyhow::Result<bool> {
+    edit_in_place_with(path, &[], change)
+}
+
+/// [`edit_in_place`] that may also write the keys of `extra` (`<section>.<name>`): keys only the caller writes, never
+/// a reconcile (fast_browser.rs: `tools.tool_search`, which the offer's tool diet would otherwise fill whole).
+pub fn edit_in_place_with(
+    path: &Path,
+    extra: &[&str],
+    change: impl FnOnce(&mut Yaml) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
     let _lock = lock(&folder_of(path))?;
     let text = std::fs::read_to_string(path)?;
     let before = load(path)?;
     let mut data = if before.is_map() { before.clone() } else { Yaml::map() };
     change(&mut data)?;
-    let servers = hands_off_servers(path);
+    let mut servers = hands_off_servers(path);
+    servers.extend(extra.iter().map(|k| k.to_string()));
     let data = hands_off_change(&before, &data, &servers);
     if data == before {
         return Ok(false);
