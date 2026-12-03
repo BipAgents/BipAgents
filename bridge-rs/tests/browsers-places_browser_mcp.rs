@@ -801,6 +801,37 @@ async fn navigate_without_an_instance_opens_the_browser_first() {
     proxy.stop_child().await;
 }
 
+/// nav-speed (3/12): the bridge's preheat (`preheated` « starting » beside `busy`) starts the browser's server and
+/// connects it to a Chrome, as the first call would; ready, the file says when.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preheat_asked_by_the_bridge_starts_the_server_and_its_browser_before_the_first_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let mut config = config(tmp);
+    std::fs::write(tmp.join("server.py"), SPEED_SERVER).unwrap();
+    config.shift_remove("cdp_port");
+    let out = Out::default();
+    let proxy = Proxy::new(config, Box::new(out.clone()));
+    let watch = tokio::spawn(proxy.clone().watch_preheat());
+    tokio::time::sleep(Duration::from_millis(200)).await; // watching (a file there before it started is not a new ask)
+    let marker = tmp.join(browser_mcp::PREHEAT_FILE);
+    std::fs::write(&marker, browser_mcp::PREHEAT_STARTING).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(&marker).unwrap_or_default() == browser_mcp::PREHEAT_STARTING
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let ready = std::fs::read_to_string(&marker).unwrap_or_default();
+    assert!(ready.trim().parse::<f64>().is_ok(), "ready, the file says when: {ready:?}");
+    assert!(proxy.running(), "its server runs");
+    assert_eq!(calls(tmp)[0], json!({"name": "spawn_browser", "arguments": {}}));
+    assert!(out.messages().is_empty(), "nothing said to Hermes");
+    assert_eq!(ran(tmp), vec!["start"]);
+    watch.abort();
+    proxy.stop_child().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_screenshot_waits_for_devtools_when_they_are_out_of_reach() {
     // Audit 17/11, 1.7 follow-up: the frames of other sites (a payment provider's, a login's) are masked through

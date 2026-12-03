@@ -1122,10 +1122,9 @@ pub async fn open_browser(config: &Config, agent: &str) -> bool {
 /// browser/open_browser.sh in the container.
 pub const OPEN_BROWSER: &str = "/opt/stealth/open_browser.sh";
 
-/// Beside `busy`: the agent's browser was preheated for a message (`preheat`), not used yet. « starting » while the
-/// preheat runs, then its time.
-pub const PREHEATED_FILE: &str = "preheated";
-const PREHEAT_STARTING: &str = "starting";
+/// Beside `busy`: the agent's browser preheated for a message (`preheat`), not used yet: « starting » while
+/// bip-browser-mcp warms it, then the time it was ready (browser_mcp.rs `watch_preheat`).
+pub use crate::browser_mcp::{PREHEAT_FILE as PREHEATED_FILE, PREHEAT_STARTING};
 
 /// Words that say a page of the web is wanted (`preheat`): an address or a domain name, or the browser or a site
 /// named. Not « page » or « web » alone (the Carnet's pages, the agent's own pages; a web search needs no browser).
@@ -1141,11 +1140,12 @@ pub fn wants_browser(words: &str) -> bool {
     WANTS_BROWSER.is_match(words)
 }
 
-/// nav-speed (3/12): a message that likely needs the agent's browser (`wants_browser`) wakes it while the model reads
-/// it: its container and Chrome (`open_browser`) take ~5 s from cold, the model's first call ~2-3 s, so its first
-/// browser call finds them up (the real server connects to that Chrome). Only for a browser that starts on demand,
-/// set up and stopped now (one already up is left alone). In the background: the message is never held. Not used by
-/// the turn, it is stopped as the turn ends (`preheat_over`): a wrong guess costs a Chrome for the turn's length.
+/// nav-speed (3/12): a message that likely needs the agent's browser (`wants_browser`) warms it while the model reads
+/// it: from cold, its container, its server and Chrome take ~5 s, the model's first call ~2-3 s. Asked here, done by
+/// the agent's bip-browser-mcp (`watch_preheat`: its server started and connected to a Chrome, as its first call
+/// would), so the first browser call finds it ready. Only for a browser that starts on demand, set up and stopped now
+/// (one already up is left alone). Never holds the message. Not used by the turn, it is stopped as the turn ends
+/// (`preheat_over`): a wrong guess costs a Chrome for the turn's length.
 pub fn preheat(config: &Config, agent: &str, words: &str) {
     let place = folder(config, agent);
     if !on_demand(config) || !place.is_dir() || !has_ports(config, agent) || !wants_browser(words) {
@@ -1158,31 +1158,16 @@ pub fn preheat(config: &Config, agent: &str, words: &str) {
         if (host.exec)(active).await == 0 {
             return; // up already (its own work, the person's « Bureau »): nothing to warm
         }
-        let marker = place.join(PREHEATED_FILE);
-        if std::fs::write(&marker, PREHEAT_STARTING).is_err() {
-            return;
+        if std::fs::write(place.join(PREHEATED_FILE), PREHEAT_STARTING).is_ok() {
+            tracing::info!(agent = %agent, "browser preheat asked");
         }
-        let started = crate::py::monotonic();
-        let opened = open_browser(&config, &agent).await;
-        if std::fs::read_to_string(&marker).ok().as_deref() != Some(PREHEAT_STARTING) {
-            // the turn ended meanwhile without the browser (`preheat_over` took the marker): stopped now
-            tracing::info!(agent = %agent, "browser preheated for a turn already over: stopped");
-            stop_unit(&host, &agent).await;
-            return;
-        }
-        if !opened {
-            let _ = std::fs::remove_file(&marker);
-            return;
-        }
-        let _ = std::fs::write(&marker, format!("{:.0}", crate::py::time_time()));
-        tracing::info!(agent = %agent, seconds = crate::py::monotonic() - started, "browser preheated");
     });
 }
 
 /// The turn a preheat was for ended (`used`: it called the browser), and no other turn of the agent uses it: the
 /// marker taken; unused, the browser stopped unless anything else used it since it was up (a call of the agent's or
-/// the bridge's in it: `ACTED_FILE` newer; the person watching its desktop; a hold). A preheat still starting stops
-/// it itself (`preheat`).
+/// the bridge's in it: `ACTED_FILE` newer; the person watching its desktop; a hold). A preheat still starting is
+/// stopped by bip-browser-mcp once ready, its marker gone (`watch_preheat`).
 pub fn preheat_over(config: &Config, agent: &str, used: bool) {
     if !preheat_unused(config, agent, used) {
         return;
@@ -1200,7 +1185,7 @@ pub fn preheat_unused(config: &Config, agent: &str, used: bool) -> bool {
     let marker = place.join(PREHEATED_FILE);
     let Ok(mark) = std::fs::read_to_string(&marker) else { return false };
     let _ = std::fs::remove_file(&marker);
-    let Ok(up_at) = mark.trim().parse::<f64>() else { return false }; // still starting: `preheat` decides
+    let Ok(up_at) = mark.trim().parse::<f64>() else { return false }; // still starting: `watch_preheat` decides
     if used || watched_within(agent, crate::browser_watchdog::WATCHED_SECONDS) || hold_token(config, agent).is_some() {
         return false;
     }

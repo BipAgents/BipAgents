@@ -1277,6 +1277,13 @@ pub fn script_answer(answer: Value) -> Dict {
 /// had `call_limit`. The `own_request_seconds` setting (tests) replaces it.
 pub const OWN_REQUEST_SECONDS: f64 = 20.0;
 
+/// Beside `busy`: the bridge asks for the browser to be warmed for a message (browsers.rs `preheat`): « starting »;
+/// once its server runs and is connected to a Chrome (`watch_preheat`), the time it was ready.
+pub const PREHEAT_FILE: &str = "preheated";
+pub const PREHEAT_STARTING: &str = "starting";
+/// How often `watch_preheat` looks at that file: a file's time read, nothing more.
+pub const PREHEAT_LOOK: Duration = Duration::from_millis(400);
+
 /// A call running this long (or `own_limit` when shorter) starts asking whether its Chrome still answers, then every
 /// `SILENT_EVERY` (`Proxy::bounded`). A page load or a click answers well within it (lab of 2/12: 1.6-3.1 s).
 pub const SILENT_AFTER: Duration = Duration::from_secs(10);
@@ -5094,8 +5101,58 @@ impl Proxy {
         }
     }
 
+    /// The bridge's preheat (`PREHEAT_FILE` « starting », browsers.rs `preheat`): this browser's server started and
+    /// connected to a Chrome (spawn_browser, no arguments: the container's own) as the agent's first call would, under
+    /// the one-call turn (a call arriving meanwhile waits for it, then finds it ready). Ready, the file says when; its
+    /// turn over meanwhile (the file gone: browsers.rs `preheat_over`), the browser stopped again. Nothing while it
+    /// runs already or a call holds it.
+    pub async fn watch_preheat(self: Arc<Self>) {
+        let Some(marker) = self.config.get("busy").and_then(Value::as_str).filter(|b| !b.is_empty())
+            .map(|b| Path::new(b).with_file_name(PREHEAT_FILE))
+        else {
+            return;
+        };
+        let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let mut seen = stamp(&marker);
+        loop {
+            tokio::time::sleep(PREHEAT_LOOK).await;
+            let now = stamp(&marker);
+            if now.is_none() || now == seen {
+                seen = now;
+                continue;
+            }
+            seen = now;
+            if std::fs::read_to_string(&marker).ok().as_deref() != Some(PREHEAT_STARTING) || self.running() {
+                continue;
+            }
+            let Ok(turn) = self.one_call.try_lock() else { continue };
+            let started = crate::py::monotonic();
+            let spawn = json!({"name": "spawn_browser", "arguments": {}});
+            let ready = match self.ensure_server().await {
+                Ok(()) => matches!(
+                    tokio::time::timeout(self.call_limit(), self.request("tools/call", Some(&spawn))).await,
+                    Ok(Ok(answer)) if instance_in(&answer).is_some()
+                ),
+                Err(_) => false,
+            };
+            drop(turn);
+            if std::fs::read_to_string(&marker).ok().as_deref() != Some(PREHEAT_STARTING) {
+                log("preheated for a turn already over without it: stopped");
+                self.stop().await;
+            } else if ready {
+                let _ = std::fs::write(&marker, format!("{:.0}", crate::py::time_time()));
+                log(&format!("preheated in {:.1} s", crate::py::monotonic() - started));
+            } else {
+                let _ = std::fs::remove_file(&marker);
+                log("not preheated (its server or Chrome did not start)");
+            }
+            seen = stamp(&marker);
+        }
+    }
+
     pub async fn serve<R: AsyncRead + Unpin>(self: &Arc<Self>, reader: R) {
         let idle = (self.idle > 0.0).then(|| tokio::spawn(self.clone().watch_idle(15.0)));
+        let preheat = (self.idle > 0.0).then(|| tokio::spawn(self.clone().watch_preheat()));
         let mut reader = tokio::io::BufReader::new(reader);
         let mut tasks = Vec::new();
         let mut buf = Vec::new();
@@ -5120,6 +5177,9 @@ impl Proxy {
         }
         if let Some(idle) = idle {
             idle.abort();
+        }
+        if let Some(preheat) = preheat {
+            preheat.abort();
         }
         // Hermes gone: its server too. The browser stays for whoever else uses it, until it is unused.
         self.stop_child().await;
