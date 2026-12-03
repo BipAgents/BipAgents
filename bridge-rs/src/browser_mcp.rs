@@ -1277,7 +1277,9 @@ pub fn script_answer(answer: Value) -> Dict {
 /// had `call_limit`. The `own_request_seconds` setting (tests) replaces it.
 pub const OWN_REQUEST_SECONDS: f64 = 20.0;
 
-/// How often a call that runs past `own_limit` asks whether its Chrome still answers (`Proxy::bounded`).
+/// A call running this long (or `own_limit` when shorter) starts asking whether its Chrome still answers, then every
+/// `SILENT_EVERY` (`Proxy::bounded`). A page load or a click answers well within it (lab of 2/12: 1.6-3.1 s).
+pub const SILENT_AFTER: Duration = Duration::from_secs(10);
 pub const SILENT_EVERY: Duration = Duration::from_secs(5);
 
 /// How a call's own work ended (`Proxy::bounded`).
@@ -3211,14 +3213,16 @@ impl Proxy {
     async fn server_stuck(&self, why: &str) {
         self.stuck.store(true, Ordering::SeqCst);
         log(&format!("WARNING: the browser's server stopped answering ({why}): started again"));
-        self.end_stuck().await;
+        self.end_stuck(false).await;
     }
 
     /// `server_stuck`'s ending, also after the call's own request ran over `call_limit`.
-    async fn end_stuck(&self) {
-        self.stop_child().await;
+    /// `silent`: Chrome was just found silent with nothing holding the browser (`Bounded::Silent`), not asked again.
+    async fn end_stuck(&self, silent: bool) {
+        // the server ended in its container first: `podman exec` then ends at once (`stop_child` waits 5 s for it)
         self.end_stuck_server().await;
-        if self.devtools_port().is_some() && !self.chrome_answers().await && !self.held().await {
+        self.stop_child().await;
+        if silent || (self.devtools_port().is_some() && !self.chrome_answers().await && !self.held().await) {
             log("its Chrome does not answer either: the browser stopped, the next call starts it afresh");
             self.stop().await;
         }
@@ -3342,7 +3346,7 @@ impl Proxy {
         }
     }
 
-    /// `work` (a call's own work) within `call_limit`; past `own_limit` of it, Chrome's DevTools asked every
+    /// `work` (a call's own work) within `call_limit`; past `SILENT_AFTER` of it, Chrome's DevTools asked every
     /// `SILENT_EVERY` whether they still answer: twice in a row not (nodriver then waits on them for ever), and nothing
     /// holds the browser, the call ends now (`Silent`) rather than at `call_limit`.
     async fn bounded<T>(&self, work: impl std::future::Future<Output = T>) -> Bounded<T> {
@@ -3351,7 +3355,7 @@ impl Proxy {
         let mut work = Box::pin(work);
         let started = tokio::time::Instant::now();
         let deadline = started + self.call_limit();
-        let mut look = started + self.own_limit();
+        let mut look = started + self.own_limit().min(SILENT_AFTER);
         let mut misses = 0;
         loop {
             tokio::select! {
@@ -3543,12 +3547,12 @@ impl Proxy {
                     Bounded::Silent => {
                         self.stuck.store(true, Ordering::SeqCst);
                         log(&format!("WARNING: {tool}: its Chrome stopped answering, the browser's server started again"));
-                        self.end_stuck().await;
+                        self.end_stuck(true).await;
                         refused(STUCK)
                     }
                     Bounded::Over => {
                         log(&format!("{tool}: no answer in {:.0} s, the browser's server started again", self.call_limit().as_secs_f64()));
-                        self.end_stuck().await;
+                        self.end_stuck(false).await;
                         refused(&format!(
                             "Not done in time: this browser action took longer than {:.0} s and was stopped (your \
                              browser's tools started again; the pages stay open). Look at the page before doing it again.",
