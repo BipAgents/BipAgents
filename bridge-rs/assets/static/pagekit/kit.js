@@ -328,8 +328,8 @@
     doc.readyState === "loading" ? doc.addEventListener("DOMContentLoaded", run) : run();
   }
 
-  // Bip.set(el, value): text, or simple markup drawn safely (03/12: a Tricount's « <b>Solde</b><div class="row
-  // between">… » showed as raw tags; a page that remembers may not use innerHTML, so models pass their HTML here). The
+  // Bip.set(el, value): text, or simple markup drawn safely (03/12: a Tricount's balances, built as a string of b, div
+  // and span tags, showed as raw tags; a page that remembers may not use innerHTML, so models pass their HTML here). The
   // string is parsed in an inert document (DOMParser: no script runs, nothing loads there) and only plain elements are
   // rebuilt, with their class only: no link, image, form field, style or handler, whoever typed the text. A string
   // without a whole tag (« 3 < 5 », « x<y ») stays text as it is.
@@ -337,7 +337,7 @@
   var DROP = /^(?:script|style|template|noscript|iframe|frame|frameset|object|embed|applet|svg|math|title|head|meta|link|base|textarea|select|option|optgroup|input|button|form|img|picture|video|audio|source|track|canvas|map|area|portal|dialog|slot)$/;
   var TAG = /<\/?[a-z][a-z0-9]*(?:\s[^<>]*)?\/?>/i;
   function markup(into, html) {
-    var parsed = new DOMParser().parseFromString("<!doctype html><body>" + html, "text/html"), budget = 3000;
+    var parsed = new DOMParser().parseFromString(html, "text/html"), budget = 3000;
     (function copy(from, to, depth) {
       for (var n = from.firstChild; n && budget > 0; n = n.nextSibling) {
         budget--;
