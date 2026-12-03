@@ -1269,6 +1269,32 @@ pub fn script_answer(answer: Value) -> Dict {
         .unwrap_or_default()
 }
 
+/// How long the real server may take over one of this proxy's own requests (the guard's looks, the active tab, the
+/// page's readiness and readable text): a script in a loaded page answers in well under a second (lab of 2/12: 0.01-0.6
+/// s). None in this time: the real server is stuck (`server_stuck`). Lab of 2/12: once in five cold starts its
+/// execute_script never answered after the guard found DevTools out of reach, and a `navigate` hung until Hermes' 720 s
+/// (`PROXIED_TIMEOUT`, the person's hand) because these requests had no limit of their own: only the call's own request
+/// had `call_limit`. The `own_request_seconds` setting (tests) replaces it.
+pub const OWN_REQUEST_SECONDS: f64 = 20.0;
+
+/// How often a call that runs past `own_limit` asks whether its Chrome still answers (`Proxy::bounded`).
+pub const SILENT_EVERY: Duration = Duration::from_secs(5);
+
+/// How a call's own work ended (`Proxy::bounded`).
+enum Bounded<T> {
+    Done(T),
+    /// past `call_limit`
+    Over,
+    /// its Chrome's DevTools stopped answering meanwhile
+    Silent,
+}
+
+/// The answer to a call during which the real server stopped answering (`server_stuck`): what was done is not known
+/// for sure, so nothing of its answer is given (no page text the guard could not finish checking).
+pub const STUCK: &str = "Your browser stopped responding during this action, so its tools were restarted (the pages \
+stay open, your logins are kept). Whether the action was done is not known: look at the page (get_page_content) before \
+doing it again.";
+
 /// A browser call's longest time here: just under Hermes' own tool timeout for this server (120 s, browsers.rs
 /// `mcp_server`), so the proxy answers first and nothing runs after Hermes gave up.
 pub const CALL_SECONDS: f64 = 115.0;
@@ -2850,6 +2876,8 @@ pub struct Proxy {
     pub failures: AtomicU32,
     /// Whether the guard's look had to run in the page's own world (`look`): said once in the log while it lasts.
     blind: AtomicBool,
+    /// The real server stopped answering during the call under way (`server_stuck`): its answer is `STUCK`.
+    stuck: AtomicBool,
     /// What the guard saw of the pages' password fields (vault-no-readback, 16/11).
     secrets: Mutex<Secrets>,
     /// Where the bridge says which sites this browser may send forms to (`SEND_SITES_FILE`, beside `busy`).
@@ -2945,6 +2973,7 @@ impl Proxy {
             last_url: Mutex::new(String::new()),
             failures: AtomicU32::new(0),
             blind: AtomicBool::new(false),
+            stuck: AtomicBool::new(false),
             secrets: Mutex::new(Secrets::default()),
             send_sites_path,
             sent_once: Mutex::new(std::collections::HashSet::new()),
@@ -3116,8 +3145,26 @@ impl Proxy {
         pipe.flush().await.map_err(|e| e.to_string())
     }
 
-    /// A request to the real server; its whole response (`result` or `error`).
+    /// A request to the real server; its whole response (`result` or `error`). Unbounded here: the call's own request
+    /// is bounded by `call_limit` (`handle_call`), the server's start by `ready_seconds`.
     async fn request(&self, method: &str, params: Option<&Value>) -> Result<Dict, String> {
+        self.request_within(method, params, None).await
+    }
+
+    /// One of this proxy's own requests to the real server (`own_limit`): no answer in time, the real server is stuck
+    /// and started again (`server_stuck`), and every later request of the call fails at once (no server).
+    async fn own_request(&self, method: &str, params: Option<&Value>) -> Result<Dict, String> {
+        self.request_within(method, params, Some(self.own_limit())).await
+    }
+
+    /// How long one of this proxy's own requests may take (`own_request_seconds`, default `OWN_REQUEST_SECONDS`).
+    fn own_limit(&self) -> Duration {
+        let seconds =
+            self.config.get("own_request_seconds").and_then(|v| crate::py::py_float(v).ok()).unwrap_or(OWN_REQUEST_SECONDS);
+        Duration::from_secs_f64(seconds.max(0.1))
+    }
+
+    async fn request_within(&self, method: &str, params: Option<&Value>, limit: Option<Duration>) -> Result<Dict, String> {
         let number = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(number, tx);
@@ -3141,7 +3188,63 @@ impl Proxy {
             message["params"] = params.clone();
         }
         self.to_server(&message).await?;
-        rx.await.unwrap_or_else(|_| Err("its server stopped".into()))
+        let Some(limit) = limit else { return rx.await.unwrap_or_else(|_| Err("its server stopped".into())) };
+        match tokio::time::timeout(limit, rx).await {
+            Ok(answer) => answer.unwrap_or_else(|_| Err("its server stopped".into())),
+            Err(_) => {
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&number);
+                let tool = params.and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or(method);
+                self.server_stuck(&format!("{tool} unanswered in {:.0} s", limit.as_secs_f64())).await;
+                Err("its server stopped answering".into())
+            }
+        }
+    }
+
+    /// The real server stopped answering (`why`, for the log): ended at once, its door in the container too
+    /// (`end_stuck_server`), so the call under way ends now rather than at Hermes' timeout, and answers `STUCK`. Its
+    /// next call starts it again (`ensure_server`), on the same Chrome and instance (stealth.patch: Chrome outlives
+    /// it). When Chrome's DevTools don't answer either (nodriver waits on them with no limit: the cause of the stuck
+    /// server), the whole browser is stopped now, its profile kept, so the next call starts a fresh one in a few
+    /// seconds: a server started again on a silent Chrome would only hang or fail anew, and the bridge's watchdog
+    /// (browser_watchdog.rs) never restarts a browser while calls keep coming. Never while something holds it (the
+    /// person, a payment: `held`).
+    async fn server_stuck(&self, why: &str) {
+        self.stuck.store(true, Ordering::SeqCst);
+        log(&format!("WARNING: the browser's server stopped answering ({why}): started again"));
+        self.end_stuck().await;
+    }
+
+    /// `server_stuck`'s ending, also after the call's own request ran over `call_limit`.
+    async fn end_stuck(&self) {
+        self.stop_child().await;
+        self.end_stuck_server().await;
+        if self.devtools_port().is_some() && !self.chrome_answers().await && !self.held().await {
+            log("its Chrome does not answer either: the browser stopped, the next call starts it afresh");
+            self.stop().await;
+        }
+    }
+
+    /// Chrome's DevTools answer through the container's relay (`/json/version` then its WebSocket), within 5 s.
+    async fn chrome_answers(&self) -> bool {
+        let Some(port) = self.devtools_port() else { return false };
+        let secret = self
+            .config
+            .get("cdp_secret_file")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let connecting = crate::card_fill::Cdp::connect_with(port as u16, secret, None);
+        matches!(tokio::time::timeout(Duration::from_secs(5), connecting).await, Ok(Ok(_)))
+    }
+
+    /// The person or a payment holds the browser (hold_gate.py's flag in its container); not known: held.
+    async fn held(&self) -> bool {
+        let Some(mut command) = self.container_prefix().filter(|p| !p.is_empty()) else { return true };
+        command.extend(["test".to_string(), "-e".to_string(), crate::browsers::HOLD_FLAG.to_string()]);
+        // 0: the flag is there; 1: it is not; anything else (no container, no answer in 10 s): not known
+        !matches!(tokio::time::timeout(Duration::from_secs(10), run(&command, false)).await, Ok(Ok(1)))
     }
 
     // -- Hermes' messages ----------------------------------------------------------------------------------------
@@ -3235,6 +3338,38 @@ impl Proxy {
                     params["reason"] = reason;
                 }
                 let _ = self.to_server(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params})).await;
+            }
+        }
+    }
+
+    /// `work` (a call's own work) within `call_limit`; past `own_limit` of it, Chrome's DevTools asked every
+    /// `SILENT_EVERY` whether they still answer: twice in a row not (nodriver then waits on them for ever), and nothing
+    /// holds the browser, the call ends now (`Silent`) rather than at `call_limit`.
+    async fn bounded<T>(&self, work: impl std::future::Future<Output = T>) -> Bounded<T> {
+        // on the heap: a call's work is a large future, and this one sits inside `handle_call`'s (a test's 2 MB
+        // thread stack overflowed in a debug build)
+        let mut work = Box::pin(work);
+        let started = tokio::time::Instant::now();
+        let deadline = started + self.call_limit();
+        let mut look = started + self.own_limit();
+        let mut misses = 0;
+        loop {
+            tokio::select! {
+                answer = &mut work => return Bounded::Done(answer),
+                _ = tokio::time::sleep_until(look.min(deadline)) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Bounded::Over;
+                    }
+                    if self.devtools_port().is_none() {
+                        look = deadline;
+                        continue;
+                    }
+                    misses = if self.chrome_answers().await { 0 } else { misses + 1 };
+                    if misses >= 2 && !self.held().await {
+                        return Bounded::Silent;
+                    }
+                    look = tokio::time::Instant::now() + SILENT_EVERY;
+                }
             }
         }
     }
@@ -3367,6 +3502,7 @@ impl Proxy {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.touch();
             *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None; // asked afresh for each call
+            self.stuck.store(false, Ordering::SeqCst);
         }
         if calling && matches!(tool.as_str(), "click_element" | "press_key") {
             // a form whose captcha is not answered: never sent by the agent, the person asked (review 1 B1)
@@ -3402,12 +3538,17 @@ impl Proxy {
             let mut response = if calling {
                 // bounded: a call the server never answers (a page's alert(), a promise that never settles, a frozen
                 // DevTools link) never holds this browser for the other conversations (review 5)
-                match tokio::time::timeout(self.call_limit(), self.call_tool(&tool, params.as_ref())).await {
-                    Ok(answer) => answer?,
-                    Err(_) => {
+                match self.bounded(self.call_tool(&tool, params.as_ref())).await {
+                    Bounded::Done(answer) => answer?,
+                    Bounded::Silent => {
+                        self.stuck.store(true, Ordering::SeqCst);
+                        log(&format!("WARNING: {tool}: its Chrome stopped answering, the browser's server started again"));
+                        self.end_stuck().await;
+                        refused(STUCK)
+                    }
+                    Bounded::Over => {
                         log(&format!("{tool}: no answer in {:.0} s, the browser's server started again", self.call_limit().as_secs_f64()));
-                        self.stop_child().await;
-                        self.end_stuck_server().await;
+                        self.end_stuck().await;
                         refused(&format!(
                             "Not done in time: this browser action took longer than {:.0} s and was stopped (your \
                              browser's tools started again; the pages stay open). Look at the page before doing it again.",
@@ -3428,6 +3569,9 @@ impl Proxy {
                     self.remember(&method, result);
                 }
             }
+            if calling && self.stuck.load(Ordering::SeqCst) {
+                response = refused(STUCK); // the real server stopped answering a look of the guard's: nothing of it
+            }
             response.insert("id".into(), ident.clone());
             if calling && tool != "take_screenshot" && hide_cards(&mut response) {
                 log(&format!("{tool}: a card's number in the answer, hidden"));
@@ -3438,7 +3582,14 @@ impl Proxy {
                 if rewrite_too_large(&tool, &mut response) {
                     log(&format!("{tool}: a result too large, plain guidance instead of its file"));
                 }
-                self.page_lines(&tool, params.as_ref(), &mut response).await;
+                if !self.stuck.load(Ordering::SeqCst) {
+                    self.page_lines(&tool, params.as_ref(), &mut response).await;
+                }
+                if self.stuck.load(Ordering::SeqCst) && !own_refusal(&response) {
+                    // stopped answering in the bot check's look, after the answer was made: said with it
+                    response = refused(STUCK);
+                    response.insert("id".into(), ident.clone());
+                }
                 if let Some(note) = &note {
                     add_line(&mut response, note);
                 }
@@ -4170,7 +4321,7 @@ impl Proxy {
 
     async fn ask_active_tab(&self, instance: &str) -> Option<String> {
         let params = json!({"name": "get_active_tab", "arguments": {"instance_id": instance}});
-        let response = self.request("tools/call", Some(&params)).await.ok()?;
+        let response = self.own_request("tools/call", Some(&params)).await.ok()?;
         let result = response.get("result")?;
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
             return None;
@@ -4232,7 +4383,7 @@ impl Proxy {
     /// A script run in the page through the real server's `execute_script`: its result, None when it failed.
     async fn script(&self, instance: &str, script: &str) -> Option<Value> {
         let params = json!({"name": "execute_script", "arguments": {"instance_id": instance, "script": script}});
-        let response = self.request("tools/call", Some(&params)).await.ok()?;
+        let response = self.own_request("tools/call", Some(&params)).await.ok()?;
         script_result(&response)
     }
 

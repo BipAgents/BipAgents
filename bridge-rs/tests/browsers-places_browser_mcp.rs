@@ -1869,6 +1869,84 @@ async fn after_an_overrun_the_stuck_door_is_ended_in_the_container_and_a_cancell
     assert!(asked.contains("[h]old_gate.py") && asked.contains("/tmp/bipagents-calls/"), "the stuck door left in the container: {asked:?}");
 }
 
+/// A stealth server whose page loads (navigate answers at once) but whose scripts never come back: nodriver's
+/// evaluate on a Chrome that stopped answering (lab of 2/12: once in five cold starts, right after the guard found
+/// DevTools out of reach).
+const SCRIPTS_HANG_SERVER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    if m["method"] == "initialize":
+        r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}},
+             "serverInfo": {"name": "stealth", "version": "1"}}
+    elif m["method"] == "tools/list":
+        r = {"tools": [{"name": "navigate", "inputSchema": {"type": "object"}}]}
+    elif m["method"] == "tools/call" and m["params"]["name"] == "execute_script":
+        continue
+    else:
+        r = {"content": [{"type": "text", "text": "did " + m["params"]["name"]}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+
+/// nav-speed (3/12), « never hung 12 min »: on the lab a `navigate` stayed 720 s without an answer (Hermes' limit,
+/// set for the person's hand) when the real server stopped answering the guard's own scripts after the page loaded:
+/// only the call's own request was bounded (`call_limit`). Expected: each of the proxy's own requests is bounded
+/// (`own_request_seconds`, 1 s here): the call answers `STUCK` within seconds (no page text the guard could not check),
+/// the stuck server is ended in its container, its silent Chrome's browser stopped (nothing holds it), and the next
+/// call is served by a browser started afresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guard_look_the_server_never_answers_ends_the_call_in_seconds_and_the_next_one_is_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let mut settings = config(tmp);
+    std::fs::write(tmp.join("hang.py"), SCRIPTS_HANG_SERVER).unwrap();
+    settings.insert("server".into(), json!([python(), tmp.join("hang.py").to_string_lossy()]));
+    settings.insert("call_seconds".into(), json!(60));
+    settings.insert("own_request_seconds".into(), json!(1));
+    // the container's command prefix: what it is asked to run written down; no hold flag in it (`test -e`: 1)
+    let in_container = tmp.join("in-container.txt");
+    let record = format!(
+        "import sys\nopen({:?}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nsys.exit(1 if sys.argv[1] == 'test' else 0)\n",
+        in_container.to_string_lossy()
+    );
+    std::fs::write(tmp.join("record.py"), record).unwrap();
+    settings.insert("exec".into(), json!([python(), tmp.join("record.py").to_string_lossy()]));
+    let out = Out::default();
+    let proxy = Proxy::new(settings, Box::new(out.clone()));
+    proxy.handle(init()).await;
+    let call = |id: i64, name: &str, arguments: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+    };
+    let started = std::time::Instant::now();
+    let navigate = call(1, "navigate", json!({"instance_id": "i1", "url": "https://fr.wikipedia.org/wiki/Tour_Eiffel"}));
+    tokio::time::timeout(Duration::from_secs(20), proxy.handle(navigate)).await.expect("the call hung");
+    let took = started.elapsed();
+    tokio::time::timeout(Duration::from_secs(20), proxy.handle(call(2, "list_tabs", json!({"instance_id": "i1"}))))
+        .await
+        .expect("the next call hung");
+    let messages = out.messages();
+    proxy.stop_child().await;
+    let first = messages.iter().find(|m| m["id"] == json!(1)).expect("the call answered");
+    let text = first["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.starts_with("Your browser stopped responding"), "{first}");
+    assert!(!first.to_string().contains("did navigate"), "nothing of the call's answer given: {first}");
+    assert!(took < Duration::from_secs(10), "ended in seconds, not at Hermes' limit: {took:?}");
+    let asked = std::fs::read_to_string(&in_container).unwrap_or_default();
+    assert!(asked.contains("[s]erver.py"), "the stuck server ended in its container: {asked:?}");
+    // its Chrome's DevTools don't answer either (nothing on `cdp_port`) and nothing holds it: the browser stopped, the
+    // next call started it afresh
+    assert!(asked.contains("test -e /tmp/bipagents-hold"), "the hold looked for first: {asked:?}");
+    let steps = ran(tmp);
+    let stopped = steps.iter().position(|s| s == "stop").expect("the browser stopped");
+    assert!(steps[stopped..].iter().any(|s| s == "start"), "started afresh by the next call: {steps:?}");
+    assert!(
+        messages.iter().any(|m| m["id"] == json!(2) && m["result"]["content"][0]["text"] == json!("did list_tabs")),
+        "the next call served by a server started again: {messages:?}"
+    );
+}
+
 /// A stealth server that writes down (`seen.log`) every `notifications/cancelled` it gets, with the ids of the calls
 /// it is running at that moment; each call takes 1.5 s.
 const CANCEL_LOG_SERVER: &str = r#"
