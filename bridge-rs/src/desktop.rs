@@ -798,7 +798,7 @@ async fn session(
                         .open(folder.join("activity"))
                         .and_then(|f| f.set_modified(std::time::SystemTime::now()));
                 } else if own_browser {
-                    crate::browsers::busy(&config, &agent.name);
+                    crate::browsers::watched(&config, &agent.name);
                 }
             }
         }

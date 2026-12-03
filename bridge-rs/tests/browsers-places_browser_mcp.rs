@@ -2679,3 +2679,91 @@ async fn a_tasks_own_browser_stops_at_once_nobody_to_hand_it_to() {
     assert!(said(&out)[0].starts_with(browser_mcp::CHECK_REFUSED_START));
     proxy.stop_child().await;
 }
+
+// -- the bridge's watchdog (browser_watchdog.rs, Alex 2/12) -----------------------------------------------------------
+
+/// FAKE_SERVER, its tool calls answered after `seconds`.
+fn slow_server(seconds: f64) -> String {
+    FAKE_SERVER.replace("    elif m[\"method\"] == \"tools/call\":\n",
+                        &format!("    elif m[\"method\"] == \"tools/call\":\n        import time; time.sleep({seconds})\n"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_is_an_action_for_the_watchdog_from_its_start_to_its_end_a_refused_one_is_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let mut settings = config(tmp);
+    std::fs::write(tmp.join("slow.py"), slow_server(1.5)).unwrap();
+    settings.insert("server".into(), json!([python(), tmp.join("slow.py").to_string_lossy()]));
+    let acted = tmp.join("acted"); // browser_mcp::ACTED_FILE
+    let out = Out::default();
+    let proxy = Proxy::new(settings, Box::new(out.clone()));
+    proxy.handle(init()).await;
+    assert!(!acted.exists());
+    let call = {
+        let proxy = proxy.clone();
+        tokio::spawn(async move {
+            proxy.handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "navigate"}})).await
+        })
+    };
+    // marked at its start, while it runs
+    let started = std::time::Instant::now();
+    while !acted.exists() && started.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(acted.exists() && !call.is_finished(), "marked while the call runs");
+    set_mtime(&acted, 600);
+    call.await.unwrap();
+    assert_eq!(out.messages().last().unwrap()["result"]["content"][0]["text"], "did navigate");
+    // and at its end
+    let age = SystemTime::now().duration_since(std::fs::metadata(&acted).unwrap().modified().unwrap()).unwrap();
+    assert!(age < Duration::from_secs(5), "{age:?}");
+    // a call refused before it reaches the browser (the month's credit used) is no action
+    set_mtime(&acted, 600);
+    let credit = tmp.join("credit.json");
+    std::fs::write(&credit, json!({"state": "stopped"}).to_string()).unwrap();
+    let mut paused = config(tmp);
+    paused.insert("credit".into(), json!(credit.to_string_lossy()));
+    let refusing = Proxy::new(paused, Box::new(Out::default()));
+    refusing.handle(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "navigate"}})).await;
+    let age = SystemTime::now().duration_since(std::fs::metadata(&acted).unwrap().modified().unwrap()).unwrap();
+    assert!(age > Duration::from_secs(500), "{age:?}");
+    proxy.stop_child().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_watchdogs_restart_is_said_once_with_the_next_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let restarted = tmp.join("restarted"); // browser_mcp::RESTARTED_FILE
+    let out = Out::default();
+    let proxy = Proxy::new(config(tmp), Box::new(out.clone()));
+    proxy.handle(init()).await;
+    std::fs::write(&restarted, json!({"at": now(), "reason": "cpu"}).to_string()).unwrap();
+    proxy.handle(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "navigate"}})).await;
+    let answer = out.messages().last().unwrap().clone();
+    assert_eq!(answer["result"]["content"][0]["text"], "did navigate");
+    let text = text_of(&answer);
+    assert!(text.starts_with("did navigate\nNote: your browser kept using the processor"), "{text}");
+    assert!(text.contains("restarted automatically") && text.contains("spawn_browser"), "{text}");
+    assert!(!restarted.exists());
+    // said once
+    proxy.handle(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "navigate"}})).await;
+    assert_eq!(text_of(&out.messages().last().unwrap().clone()), "did navigate");
+    // a restart over an hour ago is not said any more (and is dropped)
+    std::fs::write(&restarted, json!({"at": now() - 4000.0, "reason": "silent"}).to_string()).unwrap();
+    proxy.handle(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "navigate"}})).await;
+    assert_eq!(text_of(&out.messages().last().unwrap().clone()), "did navigate");
+    assert!(!restarted.exists());
+    // a browser that can't start again is said with it too
+    std::fs::write(&restarted, json!({"at": now(), "reason": "silent"}).to_string()).unwrap();
+    proxy.stop_child().await;
+    let mut broken = config(tmp);
+    broken.insert("start".into(), json!(["false"]));
+    let out = Out::default();
+    let failing = Proxy::new(broken, Box::new(out.clone()));
+    failing.handle(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "navigate"}})).await;
+    let text = text_of(&out.messages().last().unwrap().clone());
+    assert!(text.contains("had stopped responding") && text.contains("restarted automatically"), "{text}");
+    assert!(!restarted.exists());
+}
