@@ -111,8 +111,8 @@ async fn on_gives_their_agents_the_browser_and_off_puts_every_file_back() {
     assert_eq!(view["on"], true);
     let mut agents = view["agents"].as_array().unwrap().clone();
     agents.sort_by_key(|a| a["id"].as_str().unwrap().to_string());
-    // Cuisine keeps the visible browser it had (the same browser: no second one), Vie gets ours
-    assert_eq!(agents, vec![json!({"id": "cuisine", "state": "kept"}), json!({"id": "vie", "state": "on"})]);
+    // Cuisine had the bridge's browser (the same browser, never a second one): taken over; Vie gets it
+    assert_eq!(agents, vec![json!({"id": "cuisine", "state": "adopted"}), json!({"id": "vie", "state": "on"})]);
 
     let vie = s.home.join("profiles/vie");
     let text = read(&vie.join("config.yaml"));
@@ -128,13 +128,12 @@ async fn on_gives_their_agents_the_browser_and_off_puts_every_file_back() {
     assert!(data.get("browser").is_none());
     assert!(!s.commands.lock().unwrap().iter().any(|c| c.first().is_some_and(|b| b.ends_with("hermes"))));
     assert_eq!(read(&s.home.join("config.yaml")), MAIN);
-    assert_eq!(read(&s.home.join("profiles/cuisine/config.yaml")), CUISINE);
-    assert!(!s.home.join("profiles/cuisine/skills/visible-browser").exists());
+    let cuisine = read(&s.home.join("profiles/cuisine/config.yaml"));
+    assert!(cuisine.contains("bip-browser-mcp") && cuisine.starts_with("model:\n  default: glm-5.3\nmcp_servers:\n  bipagents:\n"), "{cuisine}");
     assert_eq!(read(&vie.join("skills/visible-browser/SKILL.md")), bipbridge::browsers::skill());
     // its browser in the bridge's folders, started on its first use (bip-browser-mcp's settings with their bounds)
     let settings: serde_json::Value = serde_json::from_str(&read(&s.tmp.join("browsers/vie/mcp.json"))).unwrap();
     assert!(settings["ready_seconds"].as_f64().is_some() && settings["idle"].as_u64() == Some(600));
-    assert!(!s.tmp.join("browsers/cuisine").exists());
     // its Bureau
     let vie_agent = config.agent(Some("vie")).unwrap();
     assert!(vie_agent.desktop_vnc.as_deref().is_some_and(|v| v.starts_with("tcp://127.0.0.1:")));
@@ -163,6 +162,19 @@ async fn on_gives_their_agents_the_browser_and_off_puts_every_file_back() {
     // off again: nothing to do
     fast_browser::set(&s.shared, false, &s.run, &s.host).await.unwrap();
     assert_eq!(tree(&s.home), before);
+}
+
+#[tokio::test]
+async fn a_server_of_theirs_named_stealth_is_kept_as_it_is() {
+    let s = setup(true);
+    let theirs = "model:\n  default: glm-5.3\nmcp_servers:\n  bipagents:\n    url: http://127.0.0.1:8650/mcp\n  stealth:\n    url: https://my.own/mcp\n";
+    std::fs::write(s.home.join("profiles/cuisine/config.yaml"), theirs).unwrap();
+    fast_browser::set(&s.shared, true, &s.run, &s.host).await.unwrap();
+    let view = fast_browser::view(&s.shared.get(), &[]);
+    assert!(view["agents"].as_array().unwrap().contains(&json!({"id": "cuisine", "state": "kept"})), "{view}");
+    assert_eq!(read(&s.home.join("profiles/cuisine/config.yaml")), theirs);
+    fast_browser::set(&s.shared, false, &s.run, &s.host).await.unwrap();
+    assert_eq!(read(&s.home.join("profiles/cuisine/config.yaml")), theirs);
 }
 
 #[tokio::test]

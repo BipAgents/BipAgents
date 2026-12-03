@@ -1,7 +1,7 @@
 """« Navigateur rapide » (bridge-rs/src/fast_browser.rs, Alex 3/12): on a Hermes the person brought (« J'ai déjà
 Hermes »), `PUT /v1/fast-browser {on}` gives each of their agents the offer's browser entry and skill, their files
 otherwise as they were, comments and order kept; off puts every file of their Hermes back byte for byte. An agent that
-already has its own visible browser keeps it. Not shown on an install whose Hermes is BipAgents' own."""
+already has the bridge's browser has it taken over and put back. Not shown on an install whose Hermes is BipAgents' own."""
 import json
 import re
 import time
@@ -54,7 +54,7 @@ def test_on_gives_their_agents_the_browser_and_off_puts_their_hermes_back(bridge
     on = bridge.put("/v1/fast-browser", headers=AUTH, json={"on": True}, timeout=60)
     assert on.status_code == 200, on.text
     assert on.json()["on"] is True
-    assert sorted(on.json()["agents"], key=lambda a: a["id"]) == [{"id": "cuisine", "state": "kept"},
+    assert sorted(on.json()["agents"], key=lambda a: a["id"]) == [{"id": "cuisine", "state": "adopted"},
                                                                     {"id": "vie", "state": "on"}]
     text = (vie / "config.yaml").read_text()
     # their lines as they were, comments and order kept; only the browser's entry added in their mcp_servers block
@@ -65,8 +65,9 @@ def test_on_gives_their_agents_the_browser_and_off_puts_their_hermes_back(bridge
     assert stealth["call_context"] is True and stealth["tools"]["exclude"] == ["get_instance_state"]
     assert "browser" not in yaml.safe_load(text)    # Hermes' own browser settings left alone
     assert "visible-browser" in (vie / "skills" / "visible-browser" / "SKILL.md").read_text()
-    assert (cuisine / "config.yaml").read_text() == cuisine_registered   # its own visible browser kept
+    # the bridge's browser it had (its container): taken over, the offer's entry in its place
     assert cuisine_registered.startswith(CUISINE)
+    assert yaml.safe_load((cuisine / "config.yaml").read_text())["mcp_servers"]["stealth"]["command"].endswith("bip-browser-mcp")
     assert not any("tools" in a and "browser" in a for a in bridge.commands.of("hermes"))
     assert json.loads((bridge.data / "browsers" / "vie" / "mcp.json").read_text())["idle"] == 600
     assert bridge.get("/v1/fast-browser", headers=AUTH).json()["on"] is True

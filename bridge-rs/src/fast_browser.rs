@@ -20,10 +20,13 @@
 //! was (or none), the Bureau; its browser is stopped, its folder (logins) kept for a next time. Not written: Hermes' own
 //! browser settings (`browser.cdp_url`, `vault_only`, `tools enable browser`): their own browser tool stays as it is.
 //!
-//! An agent that already has a `stealth` entry the bridge didn't add this way (a visible browser set up before the
-//! hands-off rule, Vie's on Alex's aibox) keeps it as it is: it is the same browser (its container, its Bureau), so
-//! there is never a second one; that agent is shown « kept ». While on, the bridge may write the entry it added
-//! (its program after an update, on/off from Bureau: profile_files.rs `own_browser`), nothing else of theirs.
+//! An agent that already has a `stealth` entry: when it is the bridge's own browser (its bip-browser-mcp, or its
+//! container `bipagents-browser-<agent>`: one an earlier bridge wrote, Vie's on Alex's aibox, or the installer's
+//! `browser add --all`), it is the same browser (its container, its Bureau), never a second one: the setting takes it
+//! over, writes the offer's entry in its place and keeps the old one written down, put back as it was when turned off
+//! (« adopted »). Any other `stealth` entry (the person's own server of that name) is kept as it is, « kept ». While
+//! on, the bridge may write the entry it added (its program after an update, on/off from Bureau: profile_files.rs
+//! `own_browser`), nothing else of theirs.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -68,6 +71,9 @@ pub struct Added {
     /// The browser's entry is the setting's (it added it); false: the agent had one, kept as it is.
     #[serde(default)]
     pub entry: bool,
+    /// The bridge's browser entry the agent had before (its exact lines), taken over and put back when turned off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_before: Option<String>,
     /// The skill it wrote (None: the skill left as it was).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<String>,
@@ -135,17 +141,34 @@ fn browser_entry(data: &Yaml) -> Option<&Yaml> {
     data.get("mcp_servers").and_then(|s| s.get(crate::tool_diet::BROWSER_SERVER))
 }
 
+/// Whether a `stealth` entry is the bridge's own browser for `agent`: its bip-browser-mcp, or its container.
+pub fn bridges_entry(entry: &Yaml, agent: &str) -> bool {
+    let command = entry.get("command").and_then(Yaml::as_str).unwrap_or_default();
+    let args = pyyaml::to_json(entry.get("args").unwrap_or(&Yaml::Null));
+    command.ends_with(browsers::PROXY_BINARY)
+        || args.as_array().is_some_and(|a| a.iter().any(|x| x.as_str() == Some(browsers::container(agent).as_str())))
+}
+
 /// The browser's `entry` and `skill` added to the profile in `folder` (`before`: what an earlier pass added, kept on
-/// top). An entry already there that isn't the setting's is kept as it is, and its skill too (`entry` false). Again
-/// with the same: nothing written.
+/// top). An entry already there: the bridge's own taken over (`entry_before`), any other kept as it is, and its skill
+/// too (`entry` false). Again with the same: nothing written.
 pub fn add(folder: &Path, entry: &Yaml, skill: &str, before: Option<&Added>) -> anyhow::Result<Added> {
     let mut added = before.cloned().unwrap_or_default();
     added.profile = folder.to_path_buf();
     let path = folder.join("config.yaml");
-    let theirs = browser_entry(&crate::profile_files::load(&path)?).is_some() && !added.entry;
-    if theirs {
-        added.entry = false;
-        return Ok(added);
+    let agent = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if !added.entry {
+        if let Some(had) = browser_entry(&crate::profile_files::load(&path)?) {
+            if !bridges_entry(had, &agent) {
+                added.entry = false;
+                return Ok(added);
+            }
+            let text = std::fs::read_to_string(&path)?;
+            let Some(lines) = crate::profile_files::server_text(&text, crate::tool_diet::BROWSER_SERVER) else {
+                anyhow::bail!("{}: its browser entry is not a shape taken over line by line, left as it is", path.display());
+            };
+            added.entry_before = Some(lines);
+        }
     }
     crate::profile_files::own_browser(folder, true);
     let written = crate::profile_files::edit_in_place(&path, |data| {
@@ -155,6 +178,7 @@ pub fn add(folder: &Path, entry: &Yaml, skill: &str, before: Option<&Added>) -> 
     if let Err(exc) = written {
         if !added.entry {
             crate::profile_files::own_browser(folder, false);
+            added.entry_before = None;
         }
         return Err(exc);
     }
@@ -202,10 +226,28 @@ pub fn remove(added: &Added) -> anyhow::Result<()> {
         crate::profile_files::own_browser(folder, true); // its lines may go
         let path = folder.join("config.yaml");
         if path.is_file() {
-            crate::profile_files::edit_in_place(&path, |data| {
-                crate::profile_files::set_server(data, crate::tool_diet::BROWSER_SERVER, None);
-                Ok(())
-            })?;
+            match &added.entry_before {
+                // the bridge's entry it had, its very lines, under the profile's lock
+                Some(lines) => {
+                    let _lock = crate::profile_files::lock(folder)?;
+                    let text = std::fs::read_to_string(&path)?;
+                    if let Some(back) = crate::profile_files::with_server_text(&text, crate::tool_diet::BROWSER_SERVER, lines) {
+                        let reads = pyyaml::load(&back).is_ok_and(|d| browser_entry(&d).is_some());
+                        if !reads {
+                            anyhow::bail!("{}: its earlier browser entry doesn't read back, left as it is", path.display());
+                        }
+                        if back != text {
+                            crate::profile_files::write_atomic(&path, back.as_bytes())?;
+                        }
+                    }
+                }
+                None => {
+                    crate::profile_files::edit_in_place(&path, |data| {
+                        crate::profile_files::set_server(data, crate::tool_diet::BROWSER_SERVER, None);
+                        Ok(())
+                    })?;
+                }
+            }
         }
         crate::profile_files::own_browser(folder, false);
     }
@@ -228,7 +270,7 @@ pub fn remove(added: &Added) -> anyhow::Result<()> {
 // -- the install ----------------------------------------------------------------------------------------------------
 
 /// The setting as the app reads it: shown or not, on or not, and each agent's state (`on`, `kept`: its own visible
-/// browser kept, `failed`: not given this time).
+/// browser kept, `failed`: not given this time; `adopted`: the bridge's browser it had, taken over).
 pub fn view(config: &Config, failed: &[String]) -> Value {
     let record = record(config);
     let agents: Vec<Value> = if record.on {
@@ -237,6 +279,7 @@ pub fn view(config: &Config, failed: &[String]) -> Value {
             .map(|(agent, _)| {
                 let state = match record.agents.get(&agent.name) {
                     _ if failed.contains(&agent.name) => "failed",
+                    Some(added) if added.entry && added.entry_before.is_some() => "adopted",
                     Some(added) if added.entry => "on",
                     Some(_) => "kept",
                     None => "failed",
@@ -302,8 +345,9 @@ async fn give(
 ) -> anyhow::Result<Added> {
     let config = shared.get();
     let data = crate::profile_files::load(&folder.join("config.yaml"))?;
-    if browser_entry(&data).is_some() && !before.is_some_and(|b| b.entry) {
-        return Ok(Added { profile: folder.to_path_buf(), ..Added::default() }); // its own visible browser, kept
+    let theirs = browser_entry(&data).is_some_and(|had| !bridges_entry(had, &agent.name));
+    if theirs && !before.is_some_and(|b| b.entry) {
+        return Ok(Added { profile: folder.to_path_buf(), ..Added::default() }); // a server of theirs by that name, kept
     }
     let prepared = browsers::prepare_with(host, &config, agent, run).await?;
     let mut server = browsers::mcp_server(&prepared.engine, &agent.name, prepared.proxy.as_deref());
@@ -451,6 +495,30 @@ mod tests {
         remove(&added).unwrap();
         assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), text);
         assert_eq!(std::fs::read_to_string(skill_path(&folder)).unwrap(), "their skill\n");
+    }
+
+    #[test]
+    fn the_bridges_own_entry_is_taken_over_and_put_back_line_for_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = THEIRS.replace(
+            "  # my own\n",
+            "  stealth:\n    command: podman\n    args: [exec, -i, bipagents-browser-vie, /opt/stealth/mcp.sh]\n  # my own\n",
+        );
+        let folder = profile(dir.path(), &text);
+        let added = add(&folder, &entry(), "skill v1\n", None).unwrap();
+        assert!(added.entry);
+        assert_eq!(
+            added.entry_before.as_deref(),
+            Some("  stealth:\n    command: podman\n    args: [exec, -i, bipagents-browser-vie, /opt/stealth/mcp.sh]\n")
+        );
+        let on = std::fs::read_to_string(folder.join("config.yaml")).unwrap();
+        assert_eq!(browser_entry(&pyyaml::load(&on).unwrap()), Some(&entry()));
+        assert!(on.contains("  # my own\n  notion:\n") && on.starts_with("# Hermes Agent configuration\n"), "{on}");
+        // again: nothing changes, the old entry still the one written down
+        assert_eq!(add(&folder, &entry(), "skill v1\n", Some(&added)).unwrap(), added);
+        remove(&added).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), text);
+        assert!(!crate::profile_files::owns_browser(&folder));
     }
 
     #[test]

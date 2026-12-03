@@ -255,6 +255,44 @@ fn server_lines(text: &str, name: &str, entry: Option<&Yaml>) -> Option<String> 
     Some(lines.concat())
 }
 
+/// The exact text of the lines of `mcp_servers.<name>` in `text` (its `name:` line to the last line of its value), None
+/// when the file has no such block entry (fast_browser.rs: an entry taken over is put back as these very lines).
+pub fn server_text(text: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let (start, stop) = server_span(&lines, name)?;
+    Some(lines[start..stop].concat())
+}
+
+/// `text` with the lines of `mcp_servers.<name>` replaced by `entry_text` (exact lines, as [`server_text`] gave them).
+pub fn with_server_text(text: &str, name: &str, entry_text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let (start, stop) = server_span(&lines, name)?;
+    Some(format!("{}{}{}", lines[..start].concat(), entry_text, lines[stop..].concat()))
+}
+
+/// The lines (start, end) of `mcp_servers.<name>` in a block `mcp_servers:`, trailing blank lines left out.
+fn server_span(lines: &[&str], name: &str) -> Option<(usize, usize)> {
+    let bare = |line: &str| line.trim_end_matches(['\n', '\r']).to_string();
+    let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let blank = |line: &str| line.trim().is_empty();
+    let comment = |line: &str| line.trim_start().starts_with('#');
+    let top = lines.iter().position(|l| bare(l) == "mcp_servers:" || bare(l).starts_with("mcp_servers: #"))?;
+    let end = lines[top + 1..].iter().position(|l| !blank(l) && indent(l) == 0).map_or(lines.len(), |i| top + 1 + i);
+    let spaces = lines[top + 1..end].iter().find(|l| !blank(l) && !comment(l)).map(|l| indent(l))?;
+    let start = top
+        + 1
+        + lines[top + 1..end].iter().position(|l| {
+            indent(l) == spaces
+                && bare(l)[spaces..].strip_prefix(name).is_some_and(|rest| rest.trim_start().starts_with(':'))
+        })?;
+    let mut stop =
+        lines[start + 1..end].iter().position(|l| !blank(l) && indent(l) <= spaces).map_or(end, |i| start + 1 + i);
+    while stop > start + 1 && blank(lines[stop - 1]) {
+        stop -= 1;
+    }
+    Some((start, stop))
+}
+
 fn folder_of(path: &Path) -> PathBuf {
     path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."))
 }
