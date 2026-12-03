@@ -1832,10 +1832,13 @@ pub async fn setup_with(
     set_vault_only(home, name)?;
     let skill_path =
         Path::new(home).join("profiles").join(name).join("skills").join("visible-browser").join("SKILL.md");
-    if let Some(parent) = skill_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    // the person's own Hermes: its skill comes with « Navigateur rapide » (fast_browser.rs), as its entries do
+    if !crate::profile_files::hands_off(&skill_path) {
+        if let Some(parent) = skill_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&skill_path, skill())?;
     }
-    std::fs::write(&skill_path, skill())?;
 
     let mut agent = agent.clone();
     agent.desktop_vnc = Some(format!("tcp://127.0.0.1:{vnc}"));
@@ -2034,7 +2037,9 @@ pub async fn vault_only_all(config: &Config) {
         // Its skill as this bridge has it (it tells the agent which tools to browse with).
         let skill_path =
             Path::new(&home).join("profiles").join(&agent.name).join("skills").join("visible-browser").join("SKILL.md");
-        if skill_path.exists() && std::fs::read_to_string(&skill_path).map(|t| t != skill()).unwrap_or(true) {
+        let theirs = crate::profile_files::hands_off(&skill_path)
+            && !crate::profile_files::owns_browser(&Path::new(&home).join("profiles").join(&agent.name));
+        if !theirs && skill_path.exists() && std::fs::read_to_string(&skill_path).map(|t| t != skill()).unwrap_or(true) {
             if let Err(exc) = std::fs::write(&skill_path, skill()) {
                 tracing::warn!(agent = %agent.name, error = %exc, "browser skill not updated");
             }

@@ -100,3 +100,19 @@ def test_not_offered_on_an_install_of_its_own_hermes(bridges, fakes):
     refused = bridge.put("/v1/fast-browser", headers=AUTH, json={"on": True})
     assert refused.status_code == 409
     assert bridge.put("/v1/fast-browser", headers=AUTH, json={"on": "yes"}).status_code == 422
+
+
+def test_the_installers_browser_add_writes_nothing_in_their_hermes(bridges, fakes):
+    """`bipagents browser add --all` (the installer's last step, installer/bipinstall/__main__.py) on a Hermes the
+    person brought: the bridge's side of each browser made ready, nothing written in their profiles (3/12: it wrote
+    the browser's entry, `browser.cdp_url`, `vault_only`, the skill and ran `tools enable browser` there). The
+    switch above writes those when they turn it on."""
+    bridge, hub = start(bridges, fakes)
+    bridge.stop()
+    theirs = files(hub)
+    bridge.commands.clear()
+    out = bridge.cli("browser", "add", "--all")
+    assert out.returncode == 0, out.stderr
+    assert files(hub) == theirs
+    assert not any(a[-4:] == ["enable", "browser", "--platform", "api_server"] for a in bridge.commands.of("hermes"))
+    assert (bridge.data / "browsers" / "vie" / "mcp.json").exists()   # its browser made ready on the bridge's side

@@ -305,6 +305,10 @@ pub fn main(argv: Vec<String>) -> i32 {
         }
     };
     setup_logging(&config.log_level);
+    // An existing Hermes the person brought: hands off its profiles in every command too, not only `serve` (3/12: the
+    // installer's `browser add --all` wrote the browser's entry, `browser.cdp_url`, `vault_only` and `tools enable
+    // browser` into their config). « Navigateur rapide » writes the browser's entries when they turn it on.
+    crate::profile_files::set_hands_off(crate::profile_files::hands_off_home(&config));
     // One thread, like Python's asyncio loop: tasks start in the order they are created (the TTS queue's arrival
     // order depends on it), and a person's bridge needs no more (blocking work goes to spawn_blocking's pool).
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
