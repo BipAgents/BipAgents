@@ -1998,17 +1998,26 @@ async fn send_route(
     if let Some(relayed) = crate::agent_shares::relay_send(&state, body.agent.as_deref(), &id, &body).await {
         return relayed;
     }
-    let threads = threads_of(&state);
     let agent = crate::app::agent_or_404(&state.config(), body.agent.as_deref())?;
-    let thread = match id.as_str() {
+    // an agent still being made: into its queue, answered at once, started once it is made (review n5)
+    if let Some(answer) = send::queue_while_made(&state, &agent, &id, &body).await? {
+        return Ok(web::ok(answer));
+    }
+    let thread = send_thread(&state, &agent, &id).await?;
+    Ok(web::ok(send::send(&state, &agent, thread, body).await?))
+}
+
+/// The conversation a message goes to: `new` (none yet: send.rs makes it), else the one named.
+async fn send_thread(state: &AppState, agent: &AgentConfig, id: &str) -> ApiResult<Option<Thread>> {
+    let threads = threads_of(state);
+    Ok(match id {
         // a family agent has no other conversation than the family's (family_thread.rs)
         "new" if crate::family_thread::is_common(&state.config(), &agent.name) => {
-            Some(threads.main(&agent).await.map_err(unavailable)?)
+            Some(threads.main(agent).await.map_err(unavailable)?)
         }
         "new" => None,
-        _ => Some(threads.named(Some(&agent), &id).await?.1),
-    };
-    Ok(web::ok(send::send(&state, &agent, thread, body).await?))
+        _ => Some(threads.named(Some(agent), id).await?.1),
+    })
 }
 
 /// A person's message (`POST /v1/threads/{thread}/messages`) carried out whole even when its phone goes away meanwhile

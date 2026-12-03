@@ -171,6 +171,87 @@ pub fn step(agent: &str, run: Option<&str>, target: &str, now: f64) -> Step {
     Step::Go { chain: id, hop: chain.hops }
 }
 
+// -- the creator's first message (Alex 2/12) -------------------------------------------------------------------------
+//
+// An agent that makes others (Bip's cards and teams, guide.rs, guide_team.rs) gives each its instructions: its FIRST
+// message to an agent it has just made is not counted, once per new agent, only from that agent's creator, only to
+// it. Every later message counts, and so does any other agent's (« Bip peut en créer 5, 6 ou même 10 », 10 first
+// instructions went past the cap of 4 on the 2/12 lab). Kept in `<data>/agent-firsts.json` (0600): {new agent: its
+// creator}, until used or the new agent is deleted.
+
+const FIRSTS_FILE: &str = "agent-firsts.json";
+static FIRSTS: Mutex<()> = Mutex::new(());
+
+fn firsts_path(config: &Config) -> PathBuf {
+    PathBuf::from(config.data_dir()).join(FIRSTS_FILE)
+}
+
+fn firsts_change<R>(config: &Config, change: impl FnOnce(&mut std::collections::BTreeMap<String, String>) -> R) -> R {
+    let _one = FIRSTS.lock().unwrap_or_else(|e| e.into_inner());
+    let path = firsts_path(config);
+    let mut firsts: std::collections::BTreeMap<String, String> =
+        std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let before = firsts.clone();
+    let out = change(&mut firsts);
+    if firsts != before {
+        let written = match serde_json::to_vec(&firsts) {
+            Ok(bytes) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                crate::profile_files::write_atomic_with(&path, &bytes, 0o600).map_err(anyhow::Error::from)
+            }
+            Err(e) => Err(e.into()),
+        };
+        if let Err(exc) = written {
+            tracing::warn!(error = %exc, "agent-firsts.json not written");
+        }
+    }
+    out
+}
+
+/// `creator` just made `target`: its first message to it is not counted.
+pub fn grant_first(config: &Config, target: &str, creator: &str) {
+    firsts_change(config, |f| {
+        f.insert(target.to_string(), creator.to_string());
+    });
+}
+
+/// Whether `agent` writing to `target` is its creator's first message (taken: the next one counts).
+pub fn take_first(config: &Config, agent: &str, target: &str) -> bool {
+    firsts_change(config, |f| {
+        if f.get(target).is_some_and(|c| c == agent) {
+            f.remove(target);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+/// A deleted agent: no first message kept for it.
+pub fn forget_first(config: &Config, target: &str) {
+    firsts_change(config, |f| {
+        f.remove(target);
+    });
+}
+
+/// The chain of `agent`'s turn `run` for a message that is not counted (its creator's first): its agents noted, its
+/// hops as they were, never refused.
+pub fn step_first(agent: &str, run: Option<&str>, target: &str, now: f64) -> String {
+    let mut book = book();
+    prune(&mut book, now);
+    let id = key_of(&book, agent, run);
+    let chain = book.chains.entry(id.clone()).or_insert_with(|| new_chain(&id, agent, run, now));
+    chain.last = now;
+    for name in [agent, target] {
+        if !chain.agents.iter().any(|a| a == name) {
+            chain.agents.push(name.to_string());
+        }
+    }
+    id
+}
+
 /// Run `run_id` was started for chain `chain` (the target's answering turn, a task started in the chain).
 pub fn follow(run_id: &str, chain: &str) {
     let mut book = book();
@@ -478,9 +559,48 @@ pub fn answer(config: &Config, agent: &str, card_id: &str, allow: bool) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn fresh(tag: &str) -> (String, String) {
         (format!("a-{tag}-{}", py::uuid4_hex()), format!("b-{tag}-{}", py::uuid4_hex()))
+    }
+
+    /// Alex 2/12: Bip makes ten agents and gives each its instructions: its first message to each is not counted;
+    /// its next ones are, any other agent's are, and a second « first » is.
+    #[test]
+    fn the_creators_first_message_to_each_new_agent_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(32));
+        config.outbox.db_path = dir.path().join("data/outbox.db").to_string_lossy().into_owned();
+        let bip = format!("bip-{}", py::uuid4_hex());
+        let root = format!("run-{}", py::uuid4_hex());
+        let made: Vec<String> = (0..10).map(|i| format!("new{i}-{}", py::uuid4_hex())).collect();
+        for agent in &made {
+            grant_first(&config, agent, &bip);
+        }
+        // (a clock of its own, as the other tests here: a real one would prune their chains, BOOK is the process')
+        let now = 5.0;
+        // a non-creator writing to a new agent: counted, and Bip's first to it stays
+        let coach = format!("coach-{}", py::uuid4_hex());
+        assert!(!take_first(&config, &coach, &made[0]));
+        assert!(matches!(step(&coach, None, &made[0], now), Step::Go { hop: 1, .. }));
+        // the ten first instructions, in one of Bip's turns: none counted
+        for agent in &made {
+            assert!(take_first(&config, &bip, agent), "{agent}");
+            step_first(&bip, Some(&root), agent, now);
+        }
+        assert_eq!(chain(&root).map(|c| c.hops), Some(0));
+        // a second « first » to one of them, then more: counted, up to the cap
+        for hop in 1..=MAX_HOPS {
+            assert!(!take_first(&config, &bip, &made[1]));
+            assert!(matches!(step(&bip, Some(&root), &made[1], now), Step::Go { hop: h, .. } if h == hop));
+        }
+        assert!(matches!(step(&bip, Some(&root), &made[2], now), Step::Capped(_)), "past the cap");
+        // a deleted agent: nothing kept
+        grant_first(&config, "gone", &bip);
+        forget_first(&config, "gone");
+        assert!(!take_first(&config, &bip, "gone"));
+        assert_eq!(std::fs::metadata(firsts_path(&config)).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

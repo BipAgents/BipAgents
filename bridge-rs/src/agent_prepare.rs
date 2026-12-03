@@ -44,6 +44,98 @@ pub struct Entry {
     /// Whether each agent wrote to another one just before it came (rules_live.rs `offered_now`).
     #[serde(default)]
     pub before: Vec<(String, bool)>,
+    /// What its creator left to do once it is made (`then_kept`), done again at the next start after a stop.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub after: Vec<After>,
+}
+
+/// What a Bip card or a team leaves to do with a new agent once it is made (files of its profile, its first turn).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+pub enum After {
+    /// A « Créer X » card: its look, the tiles that need nothing, what Bip hands over (guide.rs).
+    Card { kind: String, tools: Vec<String>, handover: String, by: String, lang: String },
+    /// A team member: its look, first tiles and mission (guide_team.rs `finish`).
+    Member { member: serde_json::Value, by: String, lang: String },
+    /// Its launch: its creator's brief in its conversation, its first turn (launch.rs).
+    Launch { from: String, brief: crate::launch::Brief, lang: String },
+    /// Settings an app changed while it was made (its recommended tools: agents_admin.rs `patch_settings`, review n4).
+    Settings { settings: crate::agents_admin::AgentSettings },
+    /// Messages sent while it was made, waiting in its queue (threads/send.rs `queue_while_made`, review n5).
+    Queued,
+}
+
+/// What `after` does, for the agent `id` (a task that reads the configuration when it runs).
+fn run_after(state: crate::app::AppState, id: String, after: After) -> Hook {
+    Box::pin(async move {
+        let config = state.config();
+        let Some(agent) = config.agents.get(&id).cloned() else { return };
+        match after {
+            After::Card { kind, tools, handover, by, lang } => {
+                crate::guide_team::look_and_tools(&state, &agent, &kind, None, &tools).await;
+                let config = state.config();
+                let agent = config.agents.get(&id).cloned().unwrap_or(agent);
+                if let Err(exc) = crate::guide::hand_over(&config, &agent, &by, &handover, &lang) {
+                    tracing::warn!(target: "bipbridge::guide", agent = %agent.name, error = %exc, "new agent's handover not kept");
+                }
+            }
+            After::Member { member, by, lang } => {
+                crate::guide_team::finish(&state, &agent, &member, &by, &lang).await;
+            }
+            After::Launch { from, brief, lang } => match config.agents.get(&from).cloned() {
+                Some(from) => crate::launch::spawn(&state, &from, vec![(agent, brief)], &lang),
+                None => tracing::info!(target: "bipbridge::guide", agent = %id, "launch skipped: its creator is gone"),
+            },
+            // in a task of its own: its conversation is asked of Hermes, which answers once the agent is released,
+            // after these hooks
+            After::Queued => {
+                tokio::spawn(async move { crate::threads::send::start_made(&state, &agent).await });
+            }
+            // under the settings' lock as any change (review g2), in a task of its own: a caller holding that lock
+            // while it waits for this agent never holds its release back
+            After::Settings { settings } => {
+                tokio::spawn(async move {
+                    let _guard = crate::agents_admin::LOCK.lock().await;
+                    let run = crate::agents_admin::default_run();
+                    match crate::agents_admin::write_settings(&state.config, &agent, &settings, &run).await {
+                        Ok(()) => tracing::info!(target: "bipbridge::agents", agent = %id, "settings asked while it was made: set"),
+                        Err(exc) => tracing::warn!(target: "bipbridge::agents", agent = %id, error = %crate::agents_admin::tail(&format!("{exc:#}"), 200), "settings asked while it was made: not set"),
+                    }
+                });
+            }
+        }
+    })
+}
+
+/// [`then`] for what a card or a team leaves to do (`after`), kept in the agent's entry so that a bridge stopped
+/// before the agent is ready does it at its next start (review n1, 2/12: a team's missions and launches were lost).
+pub async fn then_kept(state: &crate::app::AppState, id: &str, after: After) {
+    let hook = run_after(state.clone(), id.to_string(), after.clone());
+    {
+        let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        if SESSIONS.preparing(id) {
+            hooks.entry(id.to_string()).or_default().push(hook);
+            drop(hooks);
+            change(&state.config(), |entries| {
+                if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+                    entry.after.push(after);
+                }
+            });
+            return;
+        }
+    }
+    hook.await;
+}
+
+/// At start, before [`resume`]: what the entries left to do once made, set again (their creator's card or team).
+pub fn resume_afters(state: &crate::app::AppState) {
+    let config = state.config();
+    let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in read(&config).into_iter().filter(|e| config.agents.contains_key(&e.id)) {
+        for after in entry.after {
+            hooks.entry(entry.id.clone()).or_default().push(run_after(state.clone(), entry.id.clone(), after));
+        }
+    }
 }
 
 /// The two queues of a place: spares taken (quick: a second or two each) and profiles still to make (tens of
@@ -66,6 +158,23 @@ static LANES: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize, Lane),
     std::sync::LazyLock::new(Default::default);
 /// Queues being worked through now.
 static WORKING: AtomicUsize = AtomicUsize::new(0);
+/// When the last agent was held (`hold`): the profiles to make wait for a burst to end (`quiet`).
+static LAST_HOLD: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// How long without a new creation before the profiles of a burst are made (2/12 lab: made while the creations still
+/// came, their `hermes` commands took the place's processors and each creation answered a second later than the last).
+const QUIET: std::time::Duration = std::time::Duration::from_millis(1500);
+/// A burst's profiles wait at most this long for it to end.
+const QUIET_AT_MOST: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Until no agent was held for [`QUIET`] (at most [`QUIET_AT_MOST`]).
+async fn quiet() {
+    let started = std::time::Instant::now();
+    while started.elapsed() < QUIET_AT_MOST
+        && LAST_HOLD.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < QUIET)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
 
 /// What a caller does with a new agent once it is made (its look, its first tools, what Bip handed over: guide.rs,
 /// guide_team.rs), run just before the agent is released (`then`).
@@ -80,6 +189,30 @@ static FAILED: std::sync::LazyLock<Mutex<std::collections::HashMap<String, anyho
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 /// While the queue is worked through, the shared folders' mounts wait for its end (rules_live.rs `agents_changed`).
 static DEFERRING: AtomicUsize = AtomicUsize::new(0);
+/// The queues of each place being worked through: the last one to end mounts the shared folders, once for all of
+/// them (2/12 lab: the spares' queue ended first and wrote every agent's config while the burst's profiles were still
+/// made; each config written makes Hermes rebuild that profile, ~2 s each, one at a time, and the new profiles were
+/// served only after all of them: 61 s with 40 agents).
+static ACTIVE: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// One more queue of place `place` worked through ([`ACTIVE`]).
+fn enter(place: usize) {
+    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).entry(place).or_default() += 1;
+}
+
+/// A queue of place `place` worked through: whether it was the last one ([`ACTIVE`]).
+fn leave(place: usize) -> bool {
+    let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let left = active.get_mut(&place).map(|n| {
+        *n = n.saturating_sub(1);
+        *n
+    });
+    if left == Some(0) {
+        active.remove(&place);
+    }
+    left.unwrap_or(0) == 0
+}
 
 fn path(config: &Config) -> Option<PathBuf> {
     let source = config.source_path.as_deref().filter(|p| !p.is_empty())?;
@@ -129,6 +262,7 @@ pub fn busy() -> bool {
 /// `entry`'s agent held: its turns wait for its preparation (and, its profile still to make, every request to it, as
 /// a claim's agents do), and it is noted for the next start. Before it is listed, so no message slips in first.
 pub fn hold(config: &Config, entry: &Entry) {
+    *LAST_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
     SESSIONS.hold_preparing(&entry.id);
     if entry.make.is_some() {
         crate::cloud_setup::READINESS.hold(&entry.id);
@@ -221,11 +355,16 @@ async fn work(key: (usize, Lane), shared: SharedConfig, http: reqwest::Client, r
     loop {
         let started = std::time::Instant::now();
         let mut prepared = 0;
-        {
+        let last = {
             DEFERRING.fetch_add(1, Ordering::SeqCst);
+            enter(key.0);
             // a refill of the spares waits meanwhile (agent_pool.rs `yield_to_takes`)
             let _taking = crate::agent_pool::Taking::start();
             loop {
+                if key.1 == Lane::Made {
+                    // the creations of a burst answered first, its profiles then made as one batch
+                    quiet().await;
+                }
                 let entries = drain(key);
                 if entries.is_empty() {
                     break;
@@ -237,11 +376,14 @@ async fn work(key: (usize, Lane), shared: SharedConfig, http: reqwest::Client, r
                 }
             }
             DEFERRING.fetch_sub(1, Ordering::SeqCst);
-        }
+            leave(key.0)
+        };
         // every agent's mounts at once (the new ones read and share like the others), from the configuration as it is
-        // once the lock is taken
-        if let Err(exc) = crate::shares::sync_shared(&shared, &run).await {
-            tracing::warn!(target: "bipbridge::agents", error = %crate::agents_admin::tail(&exc.to_string(), 200), "new agents: shared folders not mounted");
+        // once the lock is taken; by the last queue of the place to end (the other one still at work does it)
+        if last {
+            if let Err(exc) = crate::shares::sync_shared(&shared, &run).await {
+                tracing::warn!(target: "bipbridge::agents", error = %crate::agents_admin::tail(&exc.to_string(), 200), "new agents: shared folders not mounted");
+            }
         }
         tracing::info!(target: "bipbridge::agents", agents = prepared, ms = started.elapsed().as_millis() as u64, "new agents prepared");
         // stopped unless more came meanwhile (they found it running and started none)
@@ -264,7 +406,10 @@ async fn work(key: (usize, Lane), shared: SharedConfig, http: reqwest::Client, r
 /// its Hermes; each released once ready.
 async fn prepare_taken(shared: &SharedConfig, http: &reqwest::Client, run: &Run, entries: Vec<Entry>) {
     let config = shared.get();
-    let taken: Vec<Entry> = entries.into_iter().filter(|e| config.agents.contains_key(&e.id)).collect();
+    let (taken, gone): (Vec<Entry>, Vec<Entry>) = entries.into_iter().partition(|e| config.agents.contains_key(&e.id));
+    for entry in gone {
+        release(&config, &entry.id).await; // deleted meanwhile (review n6)
+    }
     let Some(first) = taken.first() else { return };
     let started = std::time::Instant::now();
     // 1. agents writing to each other first: the links as before the first of them came
@@ -382,7 +527,7 @@ mod tests {
         let mut config = Config::with_key("k".repeat(32));
         config.source_path = Some(dir.path().join("bridge.toml").to_string_lossy().into_owned());
         let planned = PlannedAgent { profile: "cuisine".into(), name: "Cuisine".into(), soul: "s".into(), description: "d".into() };
-        let entry = Entry { id: "cuisine".into(), make: Some(planned), before: vec![("bip".into(), true)] };
+        let entry = Entry { id: "cuisine".into(), make: Some(planned), before: vec![("bip".into(), true)], after: vec![] };
         hold(&config, &entry);
         assert!(SESSIONS.preparing("cuisine"));
         assert_eq!(read(&config), vec![entry.clone()]);

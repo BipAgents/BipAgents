@@ -409,16 +409,13 @@ impl AppState {
             self.spawn(crate::agent_tools::register_all(self.config.clone(), agents_admin::default_run()));
             // a creation cut short by the bridge's stop: its half-made profile removed, never offered to link; then
             // the spares missing (taken before a stop, or their profiles gone), made once the hub is calm
-            let (shared, http) = (self.config.clone(), self.http.clone());
-            self.spawn(async move {
-                agents_admin::discard_all_unfinished(shared.clone(), agents_admin::default_run()).await;
-                let config = shared.get();
-                if crate::agent_pool::wanted(&config) > 0 && !config.agents.is_empty() {
-                    crate::agent_pool::refill_soon(&shared, &http, &agents_admin::default_run());
-                }
-            });
-            // agents created that a stop left half prepared (agent_prepare.rs): their turns held, prepared again
+            self.spawn(crate::agent_pool::clean_then_refill(self.config.clone(), self.http.clone(), agents_admin::default_run()));
+            // agents created that a stop left half prepared (agent_prepare.rs): their turns held, prepared again, and
+            // what their creator left to do once made (a card's look and handover, a team's missions, launches)
+            crate::agent_prepare::resume_afters(self);
             crate::agent_prepare::resume(&self.config, &self.http, &agents_admin::default_run());
+            // messages that waited for an agent made before a stop, their conversation not reached then
+            crate::threads::send::start_made_left(self);
             // an agent's thread that an unpatched Hermes v0.22.5 moved aside, put back (welcome.rs)
             self.spawn(crate::welcome::restore_moved_aside_all(self.clone()));
             let shared = self.config.clone();

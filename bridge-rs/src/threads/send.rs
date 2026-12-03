@@ -38,6 +38,109 @@ use crate::msg_queue::{queues_of, Sent};
 use crate::store::{iso, utcnow};
 use crate::web::{check_max_len, ApiResult, FieldError, HttpError, Validate};
 
+/// The session the first messages to an agent still being made wait under in its queue (« En attente ») until its main
+/// conversation exists (review of creation-n4-n5, B1 B2): the apps take it as the conversation's session (the answer's
+/// `tip`) and show what waits under it; agent_prepare.rs `After::Queued` puts the real one in its place once the agent
+/// is made (`start_made`), and the queue goes on.
+pub const MADE_SESSION: &str = "made-main";
+
+/// A message to an agent still being made (agent_prepare.rs `hold`): into its queue under [`MADE_SESSION`] (on disk,
+/// shown waiting by the apps, which take `queued` as « in the queue »), answered at once, started once the agent is
+/// made, one turn. The same `client_id` again: `known`. Words to its main conversation only: a message with files or
+/// instructions, to another conversation, or to the family's agent waits for the agent in the request as before.
+/// Review n5: the send waited up to 240 s for the profile, past the app's 60 s, and the app showed an error. None:
+/// sent as usual.
+pub async fn queue_while_made(state: &AppState, agent: &AgentConfig, thread: &str, body: &NewMessage) -> ApiResult<Option<Value>> {
+    let queues = queues_of(state);
+    let answer = |s: &str| {
+        json!({"client_id": body.client_id, "thread": thread, "state": s, "run_id": null, "tip": MADE_SESSION,
+               "queued": true, "preparing": true})
+    };
+    let waiting = queues
+        .get(&agent.name)
+        .items
+        .iter()
+        .any(|i| i.session_id == MADE_SESSION && i.client_id.as_deref() == Some(body.client_id.as_str()));
+    if waiting {
+        return Ok(Some(answer("known")));
+    }
+    let words = body.text.trim().to_string();
+    let plain = thread == "main"
+        && body.attachments.is_empty()
+        && body.instructions.as_deref().is_none_or(|i| i.trim().is_empty())
+        && !words.is_empty()
+        && words.chars().count() <= crate::msg_queue::TEXT_MAX;
+    if !plain
+        || !crate::mcp_sessions::SESSIONS.preparing(&agent.name)
+        || crate::family_thread::is_common(&state.config(), &agent.name)
+    {
+        return Ok(None);
+    }
+    let sent = Sent {
+        client_id: Some(body.client_id.clone()),
+        input: Some(input_of(body.notes.as_deref(), &words, &[])),
+        attachments: Vec::new(),
+        voice: body.kinds.iter().any(|k| k == "voice"),
+        phone: body.phone.as_deref().and_then(crate::reminders::phone_named).map(str::to_string),
+        thinking: body.thinking,
+        by: None,
+    };
+    queues
+        .add(agent, MADE_SESSION, &words, None, false, sent)
+        .map_err(|_| HttpError::new(409, "too many messages waiting"))?;
+    // once made (a bridge stopped meanwhile does it at its next start: kept with its entry)
+    crate::agent_prepare::then_kept(state, &agent.name, crate::agent_prepare::After::Queued).await;
+    tracing::info!(agent = %agent.name, "a message to an agent still being made: waits in its queue");
+    Ok(Some(answer("queued")))
+}
+
+/// At start: an agent made already whose queue still holds messages under [`MADE_SESSION`] (a stop between its
+/// release and `start_made`): they go to its conversation now. One still being made has its hook (`After::Queued`).
+pub fn start_made_left(state: &AppState) {
+    let queues = queues_of(state);
+    for agent in state.config().agents.values() {
+        if crate::mcp_sessions::SESSIONS.preparing(&agent.name)
+            || !queues.get(&agent.name).items.iter().any(|i| i.session_id == MADE_SESSION)
+        {
+            continue;
+        }
+        let (state, agent) = (state.clone(), agent.clone());
+        tokio::spawn(async move { start_made(&state, &agent).await });
+    }
+}
+
+/// Once `agent` is made: what waited for it under [`MADE_SESSION`] goes to its main conversation (its session made if
+/// need be, each message kept for its timeline as a send is), and its queue goes on.
+pub async fn start_made(state: &AppState, agent: &AgentConfig) {
+    let queues = queues_of(state);
+    let waiting: Vec<crate::msg_queue::Item> =
+        queues.get(&agent.name).items.into_iter().filter(|i| i.session_id == MADE_SESSION).collect();
+    let Some(first) = waiting.first() else { return };
+    let threads = threads_of(state);
+    let tip = match threads.main(agent).await.map_err(|e| format!("{e:#}")) {
+        Ok(thread) => match tip_of(state, &threads, agent, &thread, &first.text).await {
+            Ok(tip) => {
+                for item in &waiting {
+                    if let Some(client_id) = item.client_id.as_deref() {
+                        let _ = keep(&threads, &agent.name, &thread.id, client_id, &item.text, &[]).await;
+                    }
+                }
+                Ok(tip)
+            }
+            Err(e) => Err(format!("{e:?}")),
+        },
+        Err(e) => Err(e),
+    };
+    match tip {
+        Ok(tip) => {
+            queues.move_session(&agent.name, MADE_SESSION, &tip);
+            tracing::info!(agent = %agent.name, messages = waiting.len(), "what waited while it was made: to its conversation");
+        }
+        Err(why) => tracing::warn!(agent = %agent.name, error = %crate::agents_admin::tail(&why, 200),
+            "what waited while it was made: its conversation not reached (tried again at the next start)"),
+    }
+}
+
 /// An app's id for a message (a UUID).
 pub static CLIENT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]{8,64}\z").expect("valid regex"));
 /// Files one message carries at most.
@@ -961,7 +1064,7 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
         }
         return Ok(answer("queued", None));
     }
-    crate::cloud_setup::READINESS.wait(&agent.name, crate::cloud_setup::READY_WAIT).await;
+    crate::cloud_setup::wait_ready(&agent.name).await;
     crate::mcp_sessions::SESSIONS.first_turn(&agent.name, crate::mcp_sessions::FIRST_TURN_WAIT).await;
     let instructions = body.instructions.as_deref().filter(|i| !i.trim().is_empty());
     let options = crate::turn_thinking::turn_options(&state.config(), agent, &words, body.thinking);

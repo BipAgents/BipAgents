@@ -528,9 +528,11 @@ impl HermesError {
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<SSEEvent, HermesError>> + Send>>;
 
 /// The first `n` characters (Python's `text[:n]`).
-/// Just claimed (cloud_setup.rs): the gateway restarting, or the agent still being made, is waited for.
+/// Just claimed (cloud_setup.rs): the gateway restarting, or the agent still being made, is waited for; an agent
+/// whose profile is made after its creation answered (agent_prepare.rs) as long as its turns wait (2/12 lab: a burst's
+/// agent made in 50 s, the conversation Bip's message opened was refused after 45 s, « 503 »).
 async fn ready(agent: &AgentConfig) {
-    crate::cloud_setup::READINESS.wait(&agent.name, crate::cloud_setup::READY_WAIT).await;
+    crate::cloud_setup::wait_ready(&agent.name).await;
 }
 
 /// Before a turn: a new agent's first one waits for its tools (agents_admin.rs `tools_loaded`).

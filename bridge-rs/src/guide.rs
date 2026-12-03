@@ -597,6 +597,44 @@ pub fn refresh(config: &Config) {
     }
 }
 
+/// [`refresh`] in the background, a moment later: every agent's blocks follow the new list of agents soon after a card
+/// is answered or a spare taken, never in its answer. Hermes reads a SOUL.md at the agent's next turn anyway
+/// (agents_admin.rs `refresh_prompts`), so nothing waited for it. Calls meanwhile make one pass, with the configuration
+/// as it is when it runs (2/12 lab: two whole passes in each card a spare took, ~15 ms per agent each: 1.2 s of the
+/// card's 3.5 s with 40 agents).
+pub fn refresh_soon(shared: &SharedConfig) {
+    let key = shared.key();
+    {
+        let mut soon = SOON.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(again) = soon.get_mut(&key) {
+            *again = true; // the pass to come, or the one running then another
+            return;
+        }
+        soon.insert(key, false);
+    }
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(REFRESH_SOON).await;
+            if let Some(again) = SOON.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&key) {
+                *again = false;
+            }
+            let config = shared.get();
+            let _ = tokio::task::spawn_blocking(move || refresh(&config)).await;
+            let mut soon = SOON.lock().unwrap_or_else(|e| e.into_inner());
+            if soon.get(&key) != Some(&true) {
+                soon.remove(&key);
+                return;
+            }
+        }
+    });
+}
+
+/// [`refresh_soon`]'s passes to come, by place: whether another call came since the pass began.
+static SOON: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, bool>>> =
+    std::sync::LazyLock::new(Default::default);
+const REFRESH_SOON: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// The state changed for `agent`: its personality and its tools' entry follow (a changed list makes Hermes fetch it).
 pub async fn apply(config: &Config, agent: &AgentConfig) {
     refresh(config);
@@ -1559,12 +1597,16 @@ async fn agent_card(
         tone: Some(tone).filter(|t| !t.is_empty()),
         ..Default::default()
     };
+    let started = std::time::Instant::now();
+    let locked;
     let agent = {
         let _guard = crate::agents_admin::LOCK.lock().await;
+        locked = started.elapsed();
         crate::agents_admin::create_agent(&state.config, &request, &state.http, &crate::agents_admin::default_run())
             .await
             .map_err(creation_failed)?
     };
+    let created = started.elapsed();
     // « requested » at once, as the family's agent above: listed from here on (`GET /v1/agents`), a phone reading the
     // list during its look and tools (a `hermes` command, slow on a busy machine) saw it without the mark and did not
     // put it on its home by itself (28/11). Its look or tools failing never removes it (look_and_tools notes it only).
@@ -1572,21 +1614,19 @@ async fn agent_card(
     // its look, the tiles that need nothing (as the form does) and what Bip hands over: files of its profile, done
     // once it is made and before it is ready (agent_prepare.rs `then`: the card's answer never waits for them); the
     // other tiles wait for the person (`suggested`)
+    // its creator's first message to it is not counted between agents (agent_hops.rs, Alex 2/12)
+    crate::agent_hops::grant_first(&state.config(), &agent.name, &from.name);
     let tools = strings(proposal, "tools");
     let handover = str_of(proposal, "handover");
-    {
-        let (state, agent, kind, tools) = (state.clone(), agent.clone(), kind.clone(), tools.clone());
-        let (by, handover, lang) = (from.display_name.clone(), handover.clone(), lang.to_string());
-        crate::agent_prepare::then(&agent.name.clone(), async move {
-            crate::guide_team::look_and_tools(&state, &agent, &kind, None, &tools).await;
-            let config = state.config();
-            let agent = config.agents.get(&agent.name).cloned().unwrap_or(agent);
-            if let Err(exc) = hand_over(&config, &agent, &by, &handover, &lang) {
-                tracing::warn!(target: "bipbridge::guide", agent = %agent.name, error = %exc, "new agent's handover not kept");
-            }
-        })
-        .await;
-    }
+    let card_after = crate::agent_prepare::After::Card {
+        kind: kind.clone(),
+        tools: tools.clone(),
+        handover: handover.clone(),
+        by: from.display_name.clone(),
+        lang: lang.to_string(),
+    };
+    crate::agent_prepare::then_kept(state, &agent.name, card_after).await;
+    let hooked = started.elapsed();
     let mut suggested: Vec<String> =
         tools.into_iter().filter(|t| !crate::guide_team::ON_AT_CREATION.contains(&t.as_str())).collect();
     suggested.extend(strings(proposal, "services"));
@@ -1602,15 +1642,22 @@ async fn agent_card(
             known: handover,
             first: Some(str_of(proposal, "first")).filter(|f| !f.trim().is_empty()).into_iter().collect(),
         };
-        crate::launch::spawn(state, from, vec![(agent.clone(), brief)], lang);
+        // once it is ready (its look and handover done), kept for a stop (agent_prepare.rs `then_kept`)
+        let launch_after = crate::agent_prepare::After::Launch { from: from.name.clone(), brief, lang: lang.to_string() };
+        crate::agent_prepare::then_kept(state, &agent.name, launch_after).await;
     } else {
         // its first words say what she asked for, not its kind's generic line (bug 15/11)
         crate::welcome::wait_for_role(&config, &agent, &kind, lang, Some(&role));
     }
+    let launching = started.elapsed();
     let answer = json!({"type": "agent", "kind": kind, "agent": created_json(&config, &agent), "family": false,
                         "suggested": suggested, "launched": launched});
     keep_answer(&config, id, &answer)?;
-    refresh(&config);
+    refresh_soon(&state.config); // the guide's list of agents, after the answer
+    let ms = |d: std::time::Duration| d.as_millis() as u64;
+    tracing::info!(target: "bipbridge::guide", agent = %agent.name, ms = ms(started.elapsed()), lock_ms = ms(locked),
+                   create_ms = ms(created - locked), card_ms = ms(hooked - created), launch_ms = ms(launching - hooked),
+                   answer_ms = ms(started.elapsed() - launching), "card accepted");
     Ok((201, answer))
 }
 
@@ -1619,6 +1666,7 @@ async fn accept(
     UrlPath(id): UrlPath<String>,
     OptionalJson(body): OptionalJson<Accept>,
 ) -> ApiResult<Response> {
+    let asked = std::time::Instant::now();
     let body = body.unwrap_or_default();
     let config = state.config();
     if let Some(answer) = load(&config).team_answers.get(&id) {
@@ -1659,6 +1707,7 @@ async fn accept(
                 async move { agent_card(&state, &card, &proposal, &body, &from, &lang).await }
             })
             .await;
+            tracing::info!(target: "bipbridge::guide", card = %id, ms = asked.elapsed().as_millis() as u64, "card answered");
             match made {
                 Some(Ok((status, answer))) => Ok(web::json_response(status, &answer)),
                 Some(Err(err)) => Err(err),

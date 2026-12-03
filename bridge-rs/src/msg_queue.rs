@@ -528,6 +528,26 @@ impl Queues {
         Ok(queue)
     }
 
+    /// The items waiting under session `from` moved to `to` (an agent made: threads/send.rs `start_made`), told, and
+    /// the queue looked at.
+    pub fn move_session(&self, agent: &str, from: &str, to: &str) {
+        let (queue, moved) = self.update(agent, |q| {
+            let mut moved = false;
+            for item in q.items.iter_mut().filter(|i| i.session_id == from) {
+                item.session_id = to.to_string();
+                moved = true;
+            }
+            if moved {
+                q.changed();
+            }
+            (moved, moved)
+        });
+        if moved {
+            self.tell(agent, "queue", queue.snapshot(agent));
+            self.kick(agent);
+        }
+    }
+
     /// Words a turn was stopped for that Hermes would not start again (runs.rs `restart`): first in line, pushed
     /// (the stopped turn's end pauses nothing, they start the moment it ends).
     pub fn add_first(&self, agent: &AgentConfig, session_id: &str, text: &str, sent: Sent) -> Result<AgentQueue, &'static str> {
@@ -742,6 +762,10 @@ impl Queues {
         let queue = self.get(&agent.name);
         // a pushed message goes even paused (the person asked for it now)
         let Some(head) = queue.items.first().cloned().filter(|h| !queue.paused || h.pushed) else { return };
+        if head.session_id == crate::threads::send::MADE_SESSION {
+            // its agent still being made: its conversation comes then (threads/send.rs `start_made`)
+            return;
+        }
         if self.busy(&agent, &head.session_id).await {
             return;
         }

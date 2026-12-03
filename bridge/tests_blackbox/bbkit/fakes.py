@@ -310,6 +310,7 @@ class FakeHermes(Fake):
                           "configured": True, "tools": ["web_search"]}]
         self.started: Dict[str, Dict[str, Any]] = {}    # runs made by POST /v1/runs
         self.start_failures = 0   # POST /v1/runs answered 502 this many times first (a gateway restarting)
+        self.create_failures = 0  # POST /api/sessions answered 502 this many times first (a gateway still starting)
         # POST /v1/runs answered 429 « Too many concurrent runs » with Retry-After: 1 this many times first (a hub at
         # its `gateway.api_server.max_concurrent_runs`); then as usual
         self.start_busy = 0
@@ -489,6 +490,10 @@ class FakeHermes(Fake):
                 listed = listed[offset:offset + min(int(seen.params.get("limit") or 50), self.page_max)]
             return JSONResponse({"sessions": listed})
         if len(parts) == 2 and method == "POST":
+            with self.lock:
+                failing, self.create_failures = self.create_failures > 0, max(0, self.create_failures - 1)
+            if failing:
+                return JSONResponse({"error": "gateway starting"}, status_code=502)
             body = seen.json() or {}
             if self.unique_titles and any(s.get("title") == body.get("title") for s in mine.values()):
                 return JSONResponse({"error": "title already in use"}, status_code=400)

@@ -46,6 +46,10 @@ const FILE: &str = "urgent-carts.json";
 pub const KEEP_SECONDS: f64 = 24.0 * 3600.0;
 /// How long the agent's turn of a rehearsal or an account set-up may take.
 const SETUP_MAX_SECONDS: f64 = 900.0;
+/// How long a set-up turn waits for its gateway to answer (one restarting, or still starting after the place's
+/// update), asked again every [`SESSION_RETRY`].
+const SESSION_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+const SESSION_RETRY: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// What the agent reads when the window is over.
 pub const TOO_LATE: &str = "The person did not answer within 10 minutes: nothing was paid or typed. A « Panier prêt » \
@@ -858,7 +862,14 @@ async fn setup_turn(
     let pipeline = Pipeline::of(state);
     let kept = crate::watchers::load(&config, &agent.name, &conn.id).session;
     let title = crate::watchers::session_title(&crate::handback::language_of(&config, agent), &conn.name);
-    let session = pipeline.work_session(agent, &title, &kept).await.ok()?;
+    let session = match work_session_once_up(&pipeline, agent, &title, &kept).await {
+        Ok(session) => session,
+        Err(why) => {
+            tracing::warn!(target: "bipbridge::urgent_pay", agent = %agent.name, watcher = %conn.id, error = %why,
+                "set-up turn not run: its conversation could not be opened");
+            return None;
+        }
+    };
     if session != kept {
         crate::watchers::change(&config, &agent.name, &conn.id, |rt| rt.session = session.clone());
     }
@@ -883,6 +894,29 @@ async fn setup_turn(
     tracing::info!(target: "bipbridge::urgent_pay", agent = %agent.name, watcher = %conn.id,
         stopped = matches!(came, SetUp::Stopped(_)), "set-up turn done");
     Some((session, came))
+}
+
+/// The watcher's conversation, its gateway waited for while it does not answer (2/12 cards lab: « create the account »
+/// tapped 20 s after the place restarted found the gateway still starting, and the turn was dropped without a word).
+async fn work_session_once_up(
+    pipeline: &Pipeline,
+    agent: &AgentConfig,
+    title: &str,
+    kept: &str,
+) -> Result<String, crate::hermes::HermesError> {
+    use crate::hermes::HermesError;
+    let deadline = tokio::time::Instant::now() + SESSION_WAIT;
+    loop {
+        match pipeline.work_session(agent, title, kept).await {
+            // not a 504: Hermes may have made the conversation before its answer timed out (review f6)
+            Err(HermesError::Transport(_) | HermesError::Http { status: 502..=503, .. })
+                if tokio::time::Instant::now() + SESSION_RETRY < deadline =>
+            {
+                tokio::time::sleep(SESSION_RETRY).await;
+            }
+            done => return done,
+        }
+    }
 }
 
 /// `text` for the person in the watcher's conversation `session` (a Boîte message, pushed when `notify`).
