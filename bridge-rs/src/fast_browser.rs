@@ -12,13 +12,16 @@
 //! - in their `config.yaml`, the browser's entry `mcp_servers.stealth` as the offer writes it (browsers.rs
 //!   `mcp_server`: bip-browser-mcp, its timeouts, `call_context`, no resources nor prompts), added as lines of their file under the profile's
 //!   lock (profile_files.rs `edit_in_place`, G8: never their file written flat, its comments and order kept);
+//! - `browser.vault_only: true` in their `browser:` section (hermes/patches 0007): Hermes' own browser tools but the
+//!   vault's out of the agent's way, as on the offer (lab of 3/12: with both, the agent kept browsing with Hermes');
+//!   not when they set it themselves, nor without a `browser:` section;
 //! - its skill `skills/visible-browser/SKILL.md` (how to browse fast: navigate opens and reads);
 //! - its « Bureau » (the bridge's own config: `desktop_vnc`), when it had none.
 //!
 //! What it added is written down (`fast-browser.json` in the bridge's data folder). Off takes away exactly that, and
 //! nothing else: the entry's lines (their file comes back byte for byte when they changed nothing else), the skill as it
-//! was (or none), the Bureau; its browser is stopped, its folder (logins) kept for a next time. Not written: Hermes' own
-//! browser settings (`browser.cdp_url`, `vault_only`, `tools enable browser`): their own browser tool stays as it is.
+//! was (or none), the Bureau; its browser is stopped, its folder (logins) kept for a next time. Not written: Hermes'
+//! `browser.cdp_url` and `tools enable browser` (their own browser tool's settings stay as they are).
 //!
 //! An agent that already has a `stealth` entry: when it is the bridge's own browser (its bip-browser-mcp, or its
 //! container `bipagents-browser-<agent>`: one an earlier bridge wrote, Vie's on Alex's aibox, or the installer's
@@ -74,6 +77,9 @@ pub struct Added {
     /// The bridge's browser entry the agent had before (its exact lines), taken over and put back when turned off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry_before: Option<String>,
+    /// It wrote `browser.vault_only: true` (Hermes' own browser tools but the vault's off, as on the offer).
+    #[serde(default)]
+    pub vault_only: bool,
     /// The skill it wrote (None: the skill left as it was).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill: Option<String>,
@@ -171,8 +177,16 @@ pub fn add(folder: &Path, entry: &Yaml, skill: &str, before: Option<&Added>) -> 
         }
     }
     crate::profile_files::own_browser(folder, true);
+    let mut vault_only = added.vault_only;
     let written = crate::profile_files::edit_in_place(&path, |data| {
         crate::profile_files::set_key(data, &format!("mcp_servers.{}", crate::tool_diet::BROWSER_SERVER), entry.clone());
+        // Hermes' own browser tools out of the agent's way (hermes/patches 0007), as on the offer: without it the
+        // agent kept browsing with them (lab of 3/12); only in a `browser:` section of theirs, never one they set
+        let browser = data.get_mut("browser").filter(|b| b.is_map());
+        if let Some(browser) = browser.filter(|b| b.get("vault_only").is_none() || vault_only) {
+            browser.insert("vault_only", Yaml::Bool(true));
+            vault_only = true;
+        }
         Ok(())
     });
     if let Err(exc) = written {
@@ -183,6 +197,7 @@ pub fn add(folder: &Path, entry: &Yaml, skill: &str, before: Option<&Added>) -> 
         return Err(exc);
     }
     added.entry = true;
+    added.vault_only = vault_only;
     add_skill(folder, skill, &mut added)?;
     Ok(added)
 }
@@ -247,6 +262,14 @@ pub fn remove(added: &Added) -> anyhow::Result<()> {
                         Ok(())
                     })?;
                 }
+            }
+            if added.vault_only {
+                crate::profile_files::edit_in_place(&path, |data| {
+                    if let Some(browser) = data.get_mut("browser").filter(|b| b.is_map()) {
+                        browser.remove("vault_only");
+                    }
+                    Ok(())
+                })?;
             }
         }
         crate::profile_files::own_browser(folder, false);
@@ -438,7 +461,7 @@ pub fn router() -> Router<AppState> {
 mod tests {
     use super::*;
 
-    const THEIRS: &str = "# Hermes Agent configuration\nmodel:\n  default: glm  # mine\n  provider: custom\n\n# MCP servers\nmcp_servers:\n  bipagents:\n    url: http://127.0.0.1:8650/mcp\n  # my own\n  notion:\n    command: npx\n    args:\n    - notion-mcp\n\n# Skills\nskills:\n  disabled: []\n";
+    const THEIRS: &str = "# Hermes Agent configuration\nbrowser:\n  inactivity_timeout: 120  # mine\nmodel:\n  default: glm  # mine\n  provider: custom\n\n# MCP servers\nmcp_servers:\n  bipagents:\n    url: http://127.0.0.1:8650/mcp\n  # my own\n  notion:\n    command: npx\n    args:\n    - notion-mcp\n\n# Skills\nskills:\n  disabled: []\n";
 
     fn entry() -> Yaml {
         pyyaml::from_json(&json!({"command": "/opt/bip/bip-browser-mcp", "args": ["/data/browsers/vie/mcp.json"],
@@ -462,7 +485,8 @@ mod tests {
         assert!(added.entry && added.skill.as_deref() == Some("skill v1\n") && added.skill_before.is_none());
         let text = std::fs::read_to_string(folder.join("config.yaml")).unwrap();
         // their comments and order kept, the entry's lines at the end of their mcp_servers block
-        assert!(text.starts_with("# Hermes Agent configuration\nmodel:\n  default: glm  # mine\n"), "{text}");
+        assert!(text.starts_with("# Hermes Agent configuration\nbrowser:\n  inactivity_timeout: 120  # mine\n  vault_only: true\nmodel:\n  default: glm  # mine\n"), "{text}");
+        assert!(added.vault_only);
         assert!(text.contains("  # my own\n  notion:\n") && text.ends_with("\n# Skills\nskills:\n  disabled: []\n"), "{text}");
         let data = pyyaml::load(&text).unwrap();
         assert_eq!(browser_entry(&data), Some(&entry()));
