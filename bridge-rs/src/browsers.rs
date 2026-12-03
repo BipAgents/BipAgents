@@ -1924,7 +1924,8 @@ pub fn vault_only(home: &str, agent: &str) -> bool {
 /// tools stay, so every page the agent opens is in its visible browser (the `stealth` tools), the one « Bureau »
 /// shows. Hermes reads it at its next request. A Hermes without the patch ignores it.
 pub fn set_vault_only(home: &str, agent: &str) -> anyhow::Result<()> {
-    if vault_only(home, agent) {
+    // the person's own Hermes: « Navigateur rapide » writes it there, and takes it back (fast_browser.rs)
+    if vault_only(home, agent) || crate::profile_files::hands_off(&profile_config(home, agent)) {
         return Ok(());
     }
     crate::profile_files::edit(&profile_config(home, agent), |data| {
