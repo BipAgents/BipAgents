@@ -91,11 +91,12 @@ pub enum After {
 /// What `after` does, for the agent `id` (a task that reads the configuration when it runs).
 fn run_after(state: crate::app::AppState, id: String, after: After) -> Hook {
     Box::pin(async move {
-        // out of its entry before it runs: a bridge stopped meanwhile never does it twice (review f1: a 2nd brief and
-        // first turn, a handover kept twice); the ones not begun yet are still done at the next start
-        started(&state.config(), &id, &after);
         let config = state.config();
         let Some(agent) = config.agents.get(&id).cloned() else { return };
+        // out of its entry once done: a bridge stopped while the hooks run does again only the one under way and those
+        // not begun (review f1: all of them again, a 2nd brief and first turn, a handover kept twice). Never before it
+        // runs: a team member's mission can take a while, and a stop then lost it (test_creation_instant, team stopped)
+        let (kept, shared, kept_id) = (after.clone(), state.config.clone(), id.clone());
         match after {
             After::Card { kind, tools, handover, by, lang } => {
                 crate::guide_team::look_and_tools(&state, &agent, &kind, None, &tools).await;
@@ -130,11 +131,12 @@ fn run_after(state: crate::app::AppState, id: String, after: After) -> Hook {
                 });
             }
         }
+        done(&shared.get(), &kept_id, &kept);
     })
 }
 
-/// `after` begun for `id`: out of its entry (the first one equal to it).
-fn started(config: &Config, id: &str, after: &After) {
+/// `after` done for `id`: out of its entry (the first one equal to it).
+fn done(config: &Config, id: &str, after: &After) {
     change(config, |entries| {
         if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
             if let Some(at) = entry.after.iter().position(|a| a == after) {
@@ -594,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn what_a_creator_left_leaves_the_entry_as_it_begins() {
+    fn what_a_creator_left_leaves_the_entry_once_done() {
         // review f1: a bridge stopped while the hooks ran did them all again at its next start
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::with_key("k".repeat(32));
@@ -602,10 +604,10 @@ mod tests {
         let card = After::Card { kind: "daily".into(), tools: vec![], handover: "h".into(), by: "bip".into(), lang: "fr".into() };
         let entry = Entry { id: "menu".into(), make: None, before: vec![], after: vec![card.clone(), After::Queued, card.clone()], failed: 0 };
         hold(&config, &entry);
-        started(&config, "menu", &card);
-        assert_eq!(read(&config)[0].after, vec![After::Queued, card.clone()], "only the one begun");
-        started(&config, "menu", &After::Queued);
-        started(&config, "other", &card); // no entry: nothing
+        done(&config, "menu", &card);
+        assert_eq!(read(&config)[0].after, vec![After::Queued, card.clone()], "only the one done");
+        done(&config, "menu", &After::Queued);
+        done(&config, "other", &card); // no entry: nothing
         assert_eq!(read(&config)[0].after, vec![card]);
         forget(&config, "menu");
         SESSIONS.release_preparing("menu");
