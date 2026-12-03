@@ -14,7 +14,8 @@
 //!   once with `<engine> inspect`).
 //!
 //! It is started again (`systemctl --user try-restart`, never one stopped meanwhile: Chrome and its pages go, its
-//! profile — logins and sessions — stays) when it missed `MISSES` checks in a row, or when it used more than `CPU_PERCENT` for `CPU_MINUTES` while nothing
+//! profile — logins and sessions — stays) when it missed `MISSES` checks in a row, or when it used more than
+//! `CPU_PERCENT` for `CPU_MINUTES` while nothing
 //! went on: no call of the agent's (`browser_mcp::ACTED_FILE`, touched by bip-browser-mcp at each call's start and end
 //! and every 15 s of a long one, and by the bridge when it acts in the browser), nobody holding it (« Prendre la
 //! main »: `hold.token`; a payment or a vault fill), nobody watching its desktop (the frames cost CPU too). Never while
