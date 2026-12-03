@@ -327,6 +327,13 @@ passes after 0001–0014, `patch --dry-run` on upstream `main` (`8acb7f6580`). A
 marker would be neutral (`bip:` is BipAgents' notes prefix) and the hint shown only when a client stamps its
 messages.
 
+On v0.23.5, upstream's `tests/gateway/test_journey_compress_restart_fifo.py` (both cases) fails with this patch, and
+**that is the test's fixture, not a defect** (03/12): the hint makes every system prompt ~60 tokens longer, so its
+loopback model's automatic compression (threshold 12,000 tokens) starts one turn earlier (`pressure-3` instead of
+`pressure-4`, printed from the test), and `PRESSURE_1`, which the test expects inside the summarized middle, is then in
+the kept tail. Without the hint line: compression at `pressure-4`, green. Compression, the FIFO and the restart behave
+the same; only where the boundary falls moves.
+
 ## 0016 — `message_agent`: the bridge's, even in the Bot Chat
 
 *0012 (« the Bot Chat shows one `message_agent` »: the MCP one dropped where the built-in is offered) is folded in
