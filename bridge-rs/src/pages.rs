@@ -518,6 +518,27 @@ pub fn kit_with(tint: Option<&str>, store: bool) -> String {
     )
 }
 
+/// The page as served: its kit (style, kit.js, store.js, guard.js) the bridge's current one, not the copy made when the
+/// page was (review 2 of fix-page-raw-html, 03/12: the page's safety is the kit's guard, a fix must reach every page).
+/// Its colours and whether it carries the store kept as they were. A page without our kit: as it is.
+pub fn refresh_kit(kept: &str) -> String {
+    let after_head = kept.find(HEAD.as_str()).map(|i| i + HEAD.len()).unwrap_or(0);
+    let Some(rel) = kept[after_head..].find("<style id=\"bip-kit\">") else { return kept.to_string() };
+    let start = after_head + rel;
+    let Some(script) = kept[start..].find("<script id=\"bip-kit-js\">").map(|i| start + i) else { return kept.to_string() };
+    let Some(end) = kept[script..].find("</script>").map(|i| script + i + "</script>".len()) else { return kept.to_string() };
+    let old = &kept[start..end];
+    let tint = KIT_TINT.captures(old).map(|c| c[1].to_string());
+    let fresh = kit_with(tint.as_deref(), old.contains("window.Bip.store = store"));
+    if fresh == old {
+        return kept.to_string();
+    }
+    format!("{}{fresh}{}", &kept[..start], &kept[end..])
+}
+
+static KIT_TINT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"var TINT = "([a-z]{1,20})";"#).expect("valid regex"));
+
 /// The id of the store's snapshot in a page (store.js reads it before the page's scripts run).
 pub const SEED_ID: &str = "bip-store-seed";
 /// Emitted in `<head>` before `store.js` when a page carries the store without any static free-text field:
@@ -529,6 +550,8 @@ pub const CONTROLS_META: &str = "<meta name=\"bip-fields\" content=\"controls\">
 /// JSON in a `<script type="application/json">` (never run), every `<`, `>` and `&` as `\u…`: what people typed can't
 /// close it. A page without the kit (made before it, or not one of ours) is served as it is.
 pub fn seeded(kept: &str, view: &Value) -> String {
+    let refreshed = refresh_kit(kept);
+    let kept = refreshed.as_str();
     let after_head = kept.find(HEAD.as_str()).map(|i| i + HEAD.len()).unwrap_or(0);
     let Some(rel) = kept[after_head..].find("<style id=\"bip-kit\">") else { return kept.to_string() };
     let at = after_head + rel;

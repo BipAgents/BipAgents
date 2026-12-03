@@ -318,3 +318,21 @@ fn any_page_that_may_keep_something_carries_the_store_and_its_snapshot_goes_firs
     assert_eq!(pages::seeded(&plain, &json!({"rev": 1, "keys": {}})), plain);
 }
 
+
+#[test]
+fn a_page_is_served_with_the_current_kit_not_the_copy_made_with_it() {
+    // review 2 of fix-page-raw-html (03/12): the page's safety is the kit's guard; a page keeps a copy of the kit made
+    // when it was, so the bridge puts its current kit in at display (colours and store as they were)
+    let (kept, _) = pages::lock_with("<input id=nom><script>localStorage.setItem('n', 1)</script>", "x", Some("wellness"));
+    let old = kept.replace("__bipGuard", "__oldGuard").replace("var TINT = \"wellness\";", "var TINT = \"wellness\"; /* 1.2 */");
+    assert_ne!(old, kept);
+    assert_eq!(pages::refresh_kit(&old), kept);
+    let served = pages::seeded(&old, &json!({"rev": 1, "keys": {}, "write": true}));
+    assert!(served.contains("__bipGuard") && !served.contains("__oldGuard") && served.contains("bip-store-seed"));
+    assert!(served.contains("var TINT = \"wellness\";") && served.contains("window.Bip.store = store"));
+    // without the store, without a tint, and a page not of ours: as they are
+    let (plain, _) = pages::lock_with("<p>x</p>", "x", None);
+    assert_eq!(pages::refresh_kit(&plain), plain);
+    assert!(!pages::refresh_kit(&plain.replace("__bipGuard", "__x")).contains("window.Bip.store = store"));
+    assert_eq!(pages::refresh_kit("<p>pas une page à nous</p>"), "<p>pas une page à nous</p>");
+}

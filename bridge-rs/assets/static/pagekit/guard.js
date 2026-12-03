@@ -47,6 +47,7 @@
     "maskcontentunits clippathunits clip-path mask marker-start marker-mid marker-end xmlns version role vector-effect " +
     "visibility display color pathlength paint-order shape-rendering text-rendering focusable href xlink:href " +
     "xmlns:xlink tabindex lang");
+  var BLOCKS = set("div p section article header footer aside nav main figure details blockquote pre dl h1 h2 h3 h4 h5 h6 svg fieldset table hgroup address menu");
   var KIT_PARTS = /^(?:map-.*|map|bip-.*|bip|live|tabs?|toggle|field|kpi|diagram|sort|js)$/i;
   var INPUT_TYPES = set("text number checkbox radio range date time datetime-local month week color email tel search url button");
   var SAFE_URL = /^(?:#[^\s]*|https?:\/\/[^\s]*|mailto:[^\s]*|tel:[+0-9 ().-]*)$/i;
@@ -60,7 +61,10 @@
   // execCommand("insertHTML"): no field at all (store.js doesn't see what it inserts, so it could keep it as the page's)
   var FIELDS = set("input textarea select option optgroup button"), noFields = false;
 
-  function handlerOk(win, value) {
+  // only what a person does fires them (never load, error, toggle, animation…, which go off by themselves: review 2)
+  var EVENTS = set("onclick ondblclick onchange oninput onkeydown onkeyup");
+  function handlerOk(win, value, name0) {
+    if (name0 && !EVENTS[String(name0).toLowerCase()]) return false;
     var m = HANDLER.exec(String(value));
     if (!m) return false;
     var name = m[1];
@@ -72,22 +76,36 @@
     return f === undefined;
   }
 
-  // Inline style: parsed by the browser (in the inert document), each longhand checked, written back plain.
-  function cleanStyle(scratch, value) {
+  // Inline style: parsed by the browser (in the inert document), each longhand kept only if it is in this list (colours,
+  // text, spacing, borders, sizes, flex and grid; review 2: no position, shadow, outline, filter, transform…), with no
+  // url(), no viewport-sized padding or border (they paint over what is around an inline box), no negative margin.
+  var STYLE = /^(?:color|background-color|background-image|background-size|background-repeat|background-position(?:-[xy])?|background-origin|background-clip|opacity|font|font-(?:family|size|weight|style|variant.*|stretch)|line-height|letter-spacing|word-spacing|white-space|word-break|overflow-wrap|hyphens|text-(?:align|align-last|decoration.*|transform|overflow|wrap.*|indent|underline-offset)|vertical-align|direction|unicode-bidi|padding(?:-(?:top|right|bottom|left|inline.*|block.*))?|border(?:-(?:top|right|bottom|left|inline.*|block.*))?(?:-(?:width|style|color))?|border-(?:top-left|top-right|bottom-left|bottom-right|start-start|start-end|end-start|end-end)-radius|border-radius|border-collapse|border-spacing|margin(?:-(?:top|right|bottom|left|inline.*|block.*))?|(?:min-|max-)?(?:width|height|inline-size|block-size)|box-sizing|aspect-ratio|display|flex(?:-.*)?|order|gap|row-gap|column-gap|grid-(?:template.*|auto.*|column.*|row.*|area)|align-(?:items|self|content)|justify-(?:items|self|content)|place-(?:items|self|content)|float|clear|overflow(?:-[xy])?|list-style(?:-type|-position)?|table-layout|caption-side|empty-cells|visibility|cursor|object-fit|object-position|tab-size|font-feature-settings|font-kerning|accent-color|caret-color|text-emphasis.*)$/;
+  function cleanStyle(scratch, value, svg) {
     scratch.removeAttribute("style");
     scratch.setAttribute("style", String(value));
     var st = scratch.style, out = [];
     for (var i = 0; i < st.length; i++) {
       var name = st[i], v = st.getPropertyValue(name), low = v.toLowerCase();
-      if (low === "initial" || low === "") continue;   // what is left of a shorthand once its url() went
-      if (/url\s*\(|image-set|expression|\\|javascript:|attr\s*\(/.test(low)) continue;
-      if (name === "position" && !/^(?:static|relative)$/.test(low.trim())) continue;
-      if (/^(?:top|left|right|bottom|inset|inset-.*|transform|transform-.*|translate|scale|rotate|offset.*|behavior|-moz-binding|anchor-name|position-anchor|position-area|position-try.*)$/.test(name)) continue;
-      if (name === "z-index") continue;
-      if (/^margin/.test(name) && /(^|\s)-/.test(low)) continue;
+      if (low === "initial" || low === "" || !STYLE.test(name)) continue;
+      if (/url\s*\(|image-set|expression|\\|javascript:|attr\s*\(|element\s*\(|paint\s*\(/.test(low)) continue;
+      if (/^(?:margin|text-indent)/.test(name) && /-|calc|min\(|max\(|clamp|var\(|env\(/.test(low)) continue;
+      if (/^(?:padding|border)/.test(name) && !/radius|style|color|collapse/.test(name) &&
+          (/v(?:w|h|min|max)|calc|min\(|max\(|clamp|var\(|env\(|%/.test(low) || tooBig(low))) continue;
+      if (name === "display" && /contents/.test(low)) continue;
+      if (svg && /^overflow/.test(name)) continue;   // an svg's shapes stay inside it
       out.push(name + ":" + v);
     }
     return out.join(";");
+  }
+  // a padding or border width past 3em / 48px (what is beyond paints over its neighbours on an inline box)
+  function tooBig(v) {
+    var m, re = /(-?[\d.]+)(px|em|rem|ch|ex|pt|pc|cm|mm|in|q|lh|rlh)?/g;
+    while ((m = re.exec(v))) {
+      var n = parseFloat(m[1]), u = m[2] || "px";
+      var px = u === "px" ? n : /^(?:em|rem|lh|rlh)$/.test(u) ? n * 16 : u === "ch" || u === "ex" ? n * 8 : u === "pt" ? n * 1.34 : n * 40;
+      if (px > 48) return true;
+    }
+    return false;
   }
 
   // In place: what may stay of a tree that came from HTML a script inserted (never the page's own markup).
@@ -113,7 +131,7 @@
       var attrs = [].slice.call(node.attributes);
       attrs.forEach(function (a) {
         var name = a.name.toLowerCase(), v = a.value, keep;
-        if (/^on/.test(name)) keep = !svg && handlerOk(win, v);
+        if (/^on/.test(name)) keep = !svg && handlerOk(win, v, name);
         else if (name === "id") keep = /^[\w.:-]{1,100}$/.test(v);
         else if (name === "class") {
           // the kit's parts that place or behave (a map's live layer is absolute over its card, tabs, toggles…):
@@ -123,16 +141,18 @@
           keep = !!cls;
         }
         else if (name === "style") {
-          var s = cleanStyle(scratch, v);
+          var s = cleanStyle(scratch, v, svg);
           if (s) { if (s !== v) node.setAttribute("style", s); keep = true; } else keep = false;
         } else if (/^(?:data|aria)-[\w.:-]+$/.test(name)) keep = true;
         else if (svg) {
           keep = !!SVG_ATTR[name] && !/javascript:|data:/i.test(v);
           if (keep && (name === "href" || name === "xlink:href")) keep = LOCAL_REF.test(v.trim());
           if (keep && /url\s*\(/i.test(v)) keep = URL_REF.test(v.trim());
+          // the outer <svg> follows its transform in the page (review 2: translate(0,-560) over the page)
+          if (keep && name === "transform" && tag === "svg") keep = false;
         } else {
           keep = !!GLOBAL[name] || !!(PER[tag] && PER[tag][name]);
-          if (keep && name === "href") keep = SAFE_URL.test(v.trim()) && !/^\s*javascript:/i.test(v);
+          if (keep && name === "href") keep = safeUrl(v);
           if (keep && name === "src") keep = DATA_IMAGE.test(v.trim());
           if (keep && name === "type" && tag === "input") keep = !!INPUT_TYPES[v.trim().toLowerCase()];
           if (keep && name === "type" && tag === "button") keep = /^button$/i.test(v.trim());
@@ -144,9 +164,14 @@
     });
   }
 
+  // what a browser makes of an address (it drops controls and spaces anywhere: « java⇥script: » is javascript:)
+  function safeUrl(v) { var u = String(v).replace(/[\u0000-\u0020\u007f]/g, ""); return SAFE_URL.test(u) && !/^javascript:/i.test(u); }
+  // an address a script sets (href, xlink:href): the same, or the kit's own map links (bipmaps:)
+  function linkOk(v) { return safeUrl(v) || /^bipmaps:/i.test(String(v).replace(/[\u0000-\u0020\u007f]/g, "")); }
+  function badScheme(v) { return /^(?:javascript|vbscript|data:(?!image\/))/i.test(String(v).replace(/[\u0000-\u0020\u007f]/g, "")); }
   function stripRun(node) {
     [].slice.call(node.attributes || []).forEach(function (a) {
-      if (/^on/i.test(a.name) || (/href$|^src$/i.test(a.name) && /^\s*(?:javascript|vbscript|data:text)/i.test(a.value))) node.removeAttribute(a.name);
+      if (/^on/i.test(a.name) || (/href$|^src$/i.test(a.name) && badScheme(a.value))) node.removeAttribute(a.name);
     });
   }
   // A whole document a page parsed (DOMParser, parseHTMLUnsafe): its nodes may be adopted into the page.
@@ -199,6 +224,9 @@
     function build(html, svgParent, doc) {
       var frag = (doc || win.document).importNode(cleaned(html, svgParent), true);
       [].forEach.call(frag.querySelectorAll("*"), function (el) { inserted.add(el); });
+      // each top-level element paints only inside its own box (shadows, overflow, absolute children: review 2)
+      // (block elements only: an inline box ignores it, and a list item's marker or a cell would be cut)
+      for (var n = frag.firstChild; n; n = n.nextSibling) if (n.nodeType === 1 && BLOCKS[n.localName]) n.style.setProperty("contain", "paint");
       return frag;
     }
     // as markup, for what only takes a string (document.write, srcdoc, execCommand, parseHTMLUnsafe)
@@ -210,18 +238,26 @@
       var list = root.localName === "iframe" ? [root] : [].slice.call(root.getElementsByTagName("iframe"));
       list.forEach(function (f) { try { install(frameWin.get.call(f)); } catch (e) {} });
     };
-    // Something inserted never lies over the page: fixed or sticky, or absolute against anything but another inserted
-    // element (a kit class like map-live, a class of the page's own CSS, whatever made it so), it is put back in the
-    // flow. Done when it is in the page (a mutation's microtask: before anything is drawn).
+    // Something inserted never lies over the page, whatever made it so (a kit class, the page's own CSS): fixed,
+    // sticky, absolute outside an inserted block that paints only in its box, relative with an offset, a transform,
+    // a negative margin past a nudge: put back in the flow. Done when it is in the page (a mutation's microtask:
+    // before anything is drawn).
+    var topOf = function (el) { var t = el; while (t.parentElement && inserted.has(t.parentElement)) t = t.parentElement; return t; };
     var confine = function (root) {
       if (!root || root.nodeType !== 1) return;
       var list = [root].concat([].slice.call(root.getElementsByTagName("*")));
       list.forEach(function (el) {
-        if (!inserted.has(el)) return;
-        var pos = win.getComputedStyle(el).position;
-        if (pos === "fixed" || pos === "sticky" || (pos === "absolute" && !inserted.has(el.offsetParent))) {
-          el.style.setProperty("position", "static", "important");
+        if (!inserted.has(el) || (el.namespaceURI === SVG_NS && el.localName !== "svg")) return;   // inside an svg: its own viewport
+        var cs = win.getComputedStyle(el), pos = cs.position, top = topOf(el);
+        var boxed = top !== el && !/^inline/.test(win.getComputedStyle(top).display) && /paint|strict|content/.test(win.getComputedStyle(top).contain);
+        var moved = pos === "relative" && ["top", "left", "right", "bottom"].some(function (k) { return !/^(?:auto|0px)$/.test(cs[k]); });
+        if (pos === "fixed" || pos === "sticky" || moved || (pos === "absolute" && !boxed)) el.style.setProperty("position", "static", "important");
+        if (cs.transform !== "none" || (cs.translate && cs.translate !== "none") || (cs.scale && cs.scale !== "none") || (cs.rotate && cs.rotate !== "none")) {
+          ["transform", "translate", "scale", "rotate"].forEach(function (k) { el.style.setProperty(k, "none", "important"); });
         }
+        ["margin-top", "margin-left", "margin-right", "margin-bottom"].forEach(function (k) {
+          if (parseFloat(cs.getPropertyValue(k)) < -16) el.style.setProperty(k, "0", "important");
+        });
       });
     };
     var lock = function (p, name, d) { try { def(p, name, Object.assign({ configurable: false, enumerable: true }, d)); } catch (e) {} };
@@ -286,11 +322,49 @@
     // attributes set one by one: a handler only as inline handlers above, srcdoc cleaned, links safe
     var attrOk = function (el, name, value) {
       var n = String(name).toLowerCase();
-      if (/^on/.test(n)) return handlerOk(win, value) ? value : null;
+      if (/^on/.test(n)) return handlerOk(win, value, n) ? value : null;
       if (n === "srcdoc") return markup(value);
-      if (/(?:^|:)href$|^(?:action|formaction|src)$/.test(n) && /^\s*(?:javascript|vbscript|data:text)/i.test(String(value))) return null;
+      if (/(?:^|:)href$/.test(n)) return linkOk(value) ? value : null;
+      if (/^(?:action|formaction|src|data)$/.test(n) && badScheme(value)) return null;
       return value;
     };
+    // the same check however the attribute is set: an Attr node (setAttributeNode, attr.value, nodeValue, textContent)
+    // or the link's own property (a.href = …, Object.assign(a, {href}))
+    var attrValue = gopd(win.Attr.prototype, "value"), nodeValue = gopd(N, "nodeValue"), textContent = gopd(N, "textContent");
+    var attrSafe = function (attr, v) { return attrOk(attr.ownerElement, attr.name, v); };
+    if (attrValue && attrValue.set) lock(win.Attr.prototype, "value", { get: attrValue.get, set: function (v) {
+      var ok = attrSafe(this, v);
+      if (ok !== null) attrValue.set.call(this, ok);
+    } });
+    [["nodeValue", nodeValue], ["textContent", textContent]].forEach(function (pair) {
+      var d = pair[1];
+      if (!d || !d.set) return;
+      lock(N, pair[0], { get: d.get, set: function (v) {
+        if (this.nodeType === 2) { var ok = attrSafe(this, v); if (ok === null) return; v = ok; }
+        d.set.call(this, v);
+      } });
+    });
+    ["setAttributeNode", "setAttributeNodeNS"].forEach(function (name) {
+      var orig = E[name];
+      if (typeof orig !== "function") return;
+      lock(E, name, { writable: false, value: function (attr) {
+        if (attr && attr.name && attrOk(this, attr.name, attr.value) === null) return null;
+        if (attr && /^srcdoc$/i.test(attr.name)) attrValue.set.call(attr, markup(attr.value));
+        return orig.apply(this, arguments);
+      } });
+    });
+    [win.HTMLAnchorElement, win.HTMLAreaElement].forEach(function (C) {
+      var d = C && gopd(C.prototype, "href");
+      if (d && d.set) lock(C.prototype, "href", { get: d.get, set: function (v) { if (linkOk(v)) d.set.call(this, v); } });
+    });
+    var svgHref = win.SVGAnimatedString && gopd(win.SVGAnimatedString.prototype, "baseVal");
+    if (svgHref && svgHref.set) lock(win.SVGAnimatedString.prototype, "baseVal", { get: svgHref.get, set: function (v) {
+      if (!badScheme(v)) svgHref.set.call(this, v);
+    } });
+    var iframeSrc = win.HTMLIFrameElement && gopd(win.HTMLIFrameElement.prototype, "src");
+    if (iframeSrc && iframeSrc.set) lock(win.HTMLIFrameElement.prototype, "src", { get: iframeSrc.get, set: function (v) {
+      if (!badScheme(v)) iframeSrc.set.call(this, v);
+    } });
     lock(E, "setAttribute", { writable: false, value: function (name, value) {
       var v = attrOk(this, name, value);
       if (v === null) return;
@@ -329,6 +403,17 @@
         return out;
       } });
     });
+    if (win.Range) ["insertNode", "surroundContents"].forEach(function (name) {
+      var orig = win.Range.prototype[name];
+      if (typeof orig !== "function") return;
+      lock(win.Range.prototype, name, { writable: false, value: function (node) {
+        var out = orig.apply(this, arguments);
+        guardFrames(node);
+        return out;
+      } });
+    });
+    // a frame that loads a new document (srcdoc after load: a new window in WebKit) is guarded again
+    try { win.document.addEventListener("load", function (e) { if (e.target && e.target.localName === "iframe") guardFrames(e.target); }, true); } catch (e) {}
     // a new window: none (the apps show no other window); a frame the page wrote in its own HTML, once it is there
     lock(win, "open", { writable: false, value: function () { return null; } });
     try { new win.MutationObserver(function (records) { records.forEach(function (r) {

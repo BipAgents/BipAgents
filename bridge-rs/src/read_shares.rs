@@ -331,7 +331,7 @@ fn media_item(config: &Config, agent: &str, path: &str, writable: bool) -> Optio
         if crate::pages::private(&meta) || crate::pages::link(&meta).is_some() {
             return None;
         }
-        let html = std::fs::read_to_string(folder.join(format!("{page}.html"))).ok()?;
+        let html = crate::pages::refresh_kit(&std::fs::read_to_string(folder.join(format!("{page}.html"))).ok()?);
         if html.len() > ITEM_MAX {
             return None;
         }

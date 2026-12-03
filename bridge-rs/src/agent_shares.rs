@@ -817,7 +817,7 @@ async fn served_page(
     // with its store as it stands, as the household sees it (page_store.rs `relative_view`): it reads at once
     let html = match crate::page_store::relative_view(&config, &agent.name, &page, &household) {
         Some(view) => crate::pages::seeded(&html, &view),
-        None => html,
+        None => crate::pages::refresh_kit(&html),
     };
     Ok(web::ok(json!({"page": page, "html": html})))
 }
