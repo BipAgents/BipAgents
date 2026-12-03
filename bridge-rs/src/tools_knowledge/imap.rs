@@ -152,7 +152,7 @@ const MAXLINE: usize = 1_000_000;
 const LOCAL_GREETING: Duration = Duration::from_secs(3);
 
 fn tls_config(verify: bool) -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls::provider();
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("protocol versions");
@@ -198,7 +198,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider().signature_verification_algorithms.supported_schemes()
+        crate::tls::provider().signature_verification_algorithms.supported_schemes()
     }
 }
 

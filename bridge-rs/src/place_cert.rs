@@ -196,7 +196,7 @@ fn certified(chain_pem: &[u8], key_pem: &[u8]) -> anyhow::Result<CertifiedKey> {
         .find(|p| p.tag() == "PRIVATE KEY")
         .ok_or_else(|| anyhow::anyhow!("no PKCS#8 private key"))?;
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.contents().to_vec()));
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::tls::provider();
     let signing = provider.key_provider.load_private_key(key)?;
     let certified = CertifiedKey::new(chain, signing);
     certified.keys_match().map_err(|e| anyhow::anyhow!("the key is not the certificate's: {e}"))?;

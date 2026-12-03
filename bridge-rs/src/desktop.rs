@@ -495,6 +495,8 @@ pub async fn open_vnc(agent: &AgentConfig) -> Result<Upstream, DesktopError> {
         None => None,
     };
     let mut up = if url.starts_with("ws://") || url.starts_with("wss://") {
+        // wss: tungstenite builds its rustls config from the process' default (aws-lc-rs, tls.rs)
+        crate::tls::install();
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = url.as_str().into_client_request().map_err(|e| DesktopError::Value(e.to_string()))?;
         request.headers_mut().insert("sec-websocket-protocol", HeaderValue::from_static("binary"));

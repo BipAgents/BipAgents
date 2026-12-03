@@ -33,6 +33,7 @@ pub mod guard;
 pub mod hermes;
 pub mod hermes_prompts;
 pub mod lan;
+pub mod tls;
 pub mod logs;
 pub mod loop_brake;
 pub mod go_on;

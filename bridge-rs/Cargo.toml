@@ -73,7 +73,9 @@ rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "stream", "multipart", "gzip", "brotli", "deflate", "zstd"] }
 rusqlite = { version = "0.41", features = ["bundled", "backup"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# TLS on aws-lc-rs with the hybrid post-quantum key exchange first (tls.rs); ring stays enabled because reqwest 0.12's
+# rustls-tls asks for it, unused for TLS once tls::install() ran
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "ring", "std", "tls12", "logging"] }
 serde = { version = "1", features = ["derive"] }
 # float_roundtrip: a float written then read back is the same float (the default parser can be one bit off, as
 # Python's json never is: a time saved in a file came back different from the one answered).
@@ -85,7 +87,7 @@ shlex = "1"
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["io", "rt"] }
 toml = { version = "0.8", features = ["preserve_order"] }
