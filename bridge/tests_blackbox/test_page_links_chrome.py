@@ -18,7 +18,12 @@ from bbkit.page_app import CHROME, ORIGIN, Chrome, Tab
 pytestmark = pytest.mark.skipif(CHROME is None, reason="no Chromium on this machine")
 
 ROOT = Path(__file__).resolve().parents[2]
-SWIFT = (ROOT / "Packages/HermesKit/Sources/HermesKit/Models/PageLinks.swift").read_text()
+SWIFT_SOURCE = ROOT / "Packages/HermesKit/Sources/HermesKit/Models/PageLinks.swift"
+# The public repository has no apps (its export keeps the server only), so no recorder to read: skipped there, as
+# test_cards_lab_shop_chrome.py is without its private shop (the public CI failed at collection on 3/12).
+if not SWIFT_SOURCE.is_file():
+    pytest.skip("no HermesKit sources (public export)", allow_module_level=True)
+SWIFT = SWIFT_SOURCE.read_text()
 RECORDER = re.search(r'clickRecorder = """\n(.*?)\n\s*"""', SWIFT, re.S).group(1)
 QUERY = json.loads(re.search(r'tappedQuery = ("[^\n]*")\n', SWIFT).group(1))
 POLICY = "".join(re.findall(r'"([^"]*)"', re.search(r"pub const POLICY: &str =(.*?);\n", (ROOT / "bridge-rs/src/pages.rs").read_text(), re.S)
