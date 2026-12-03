@@ -3,6 +3,7 @@ Hermes »), `PUT /v1/fast-browser {on}` gives each of their agents the offer's b
 otherwise as they were, comments and order kept; off puts every file of their Hermes back byte for byte. An agent that
 already has its own visible browser keeps it. Not shown on an install whose Hermes is BipAgents' own."""
 import json
+import re
 import time
 
 import yaml
@@ -18,8 +19,11 @@ CUISINE = ("model:\n  provider: lmstudio\nmcp_servers:\n  stealth:\n    command:
 
 
 def files(home):
-    """Every file of the person's Hermes home (the bridge's empty lock files aside), by path."""
-    return {str(p.relative_to(home)): (p.read_bytes() if p.is_file() else b"/")
+    """Every file of the person's Hermes home (the bridge's empty lock files aside), by path; the address of the
+    bridge's own tools' entry left out (another port and version stamp after a test bridge's restart)."""
+    def read(p):
+        return re.sub(rb"url: http://127\.0\.0\.1:\d+/v1/agent-tools/mcp\S*", b"url: BRIDGE", p.read_bytes())
+    return {str(p.relative_to(home)): (read(p) if p.is_file() else b"/")
             for p in sorted(home.rglob("*")) if not p.name.startswith(".bipagents-profile.lock")}
 
 
@@ -42,6 +46,7 @@ def test_on_gives_their_agents_the_browser_and_off_puts_their_hermes_back(bridge
     vie, cuisine = profile(hub, "vie"), profile(hub, "cuisine")
     theirs = files(hub)
     registered = (vie / "config.yaml").read_text()
+    cuisine_registered = (cuisine / "config.yaml").read_text()   # the bridge's tools' entry added at start
     assert "bipagents:" in registered and registered.startswith(VIE.split("\nmcp_servers:")[0])
     assert bridge.get("/v1/fast-browser").status_code == 401
     assert bridge.get("/v1/fast-browser", headers=AUTH).json() == {"shown": True, "on": False, "agents": []}
@@ -60,7 +65,8 @@ def test_on_gives_their_agents_the_browser_and_off_puts_their_hermes_back(bridge
     assert stealth["call_context"] is True and stealth["tools"]["exclude"] == ["get_instance_state"]
     assert "browser" not in yaml.safe_load(text)    # Hermes' own browser settings left alone
     assert "visible-browser" in (vie / "skills" / "visible-browser" / "SKILL.md").read_text()
-    assert (cuisine / "config.yaml").read_text() == CUISINE   # its own visible browser kept
+    assert (cuisine / "config.yaml").read_text() == cuisine_registered   # its own visible browser kept
+    assert cuisine_registered.startswith(CUISINE)
     assert not any("tools" in a and "browser" in a for a in bridge.commands.of("hermes"))
     assert json.loads((bridge.data / "browsers" / "vie" / "mcp.json").read_text())["idle"] == 600
     assert bridge.get("/v1/fast-browser", headers=AUTH).json()["on"] is True
@@ -73,7 +79,11 @@ def test_on_gives_their_agents_the_browser_and_off_puts_their_hermes_back(bridge
     bridge.stop()
     bridge.start()
     time.sleep(3)
-    assert files(hub) == with_it
+    import difflib
+    now = files(hub)
+    assert now == with_it, {k: "".join(difflib.unified_diff(with_it.get(k, b"").decode().splitlines(True),
+                                                            now.get(k, b"").decode().splitlines(True)))
+                            for k in set(now) | set(with_it) if now.get(k) != with_it.get(k)}
     assert bridge.get("/v1/fast-browser", headers=AUTH).json()["on"] is True
 
     bridge.commands.clear()
