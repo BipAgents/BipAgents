@@ -1698,13 +1698,22 @@ pub async fn setup(config: &Config, agent: &AgentConfig, run: &Run, home: &str) 
     setup_with(&Host::real(config), config, agent, run, home).await
 }
 
-pub async fn setup_with(
-    host: &Host,
-    config: &Config,
-    agent: &AgentConfig,
-    run: &Run,
-    home: &str,
-) -> anyhow::Result<AgentConfig> {
+/// What [`prepare_with`] made ready for an agent's browser, outside its Hermes profile.
+pub struct Prepared {
+    pub engine: String,
+    pub ports: IndexMap<String, u16>,
+    /// The DevTools relay's secret (Hermes' `browser.cdp_url`).
+    pub secret: String,
+    /// bip-browser-mcp's settings for it (`mcp.json`) when it starts on its first use, else None.
+    pub proxy: Option<PathBuf>,
+    /// Its desktop's VNC password file.
+    pub password: PathBuf,
+}
+
+/// The agent's browser made ready in this bridge's own folders and units, nothing written in its Hermes profile: its
+/// ports, unit, secrets and bip-browser-mcp settings, started (or left for its first use). [`setup_with`] then points
+/// the profile at it; « Navigateur rapide » (fast_browser.rs) writes its own entry in a Hermes the person brought.
+pub async fn prepare_with(host: &Host, config: &Config, agent: &AgentConfig, run: &Run) -> anyhow::Result<Prepared> {
     if host.system != "Linux" {
         return Err(BrowserError("the visible browser needs Linux".into()).into());
     }
@@ -1793,7 +1802,18 @@ pub async fn setup_with(
             run(args(&["systemctl", "--user", "restart", &stem]), no_env()).await?;
         }
     }
+    Ok(Prepared { engine, ports, secret, proxy, password })
+}
 
+pub async fn setup_with(
+    host: &Host,
+    config: &Config,
+    agent: &AgentConfig,
+    run: &Run,
+    home: &str,
+) -> anyhow::Result<AgentConfig> {
+    let Prepared { engine, ports, secret, proxy, password } = prepare_with(host, config, agent, run).await?;
+    let name = agent.name.as_str();
     let env = hermes_env(home);
     let hermes = config.hermes.bin.as_str();
     let cdp = ports.get("cdp").copied().unwrap_or(0);

@@ -1,0 +1,520 @@
+//! « Navigateur rapide » (Alex 3/12): on a Hermes the person brought (« J'ai déjà Hermes », installer/bipinstall/
+//! existing.py), the bridge writes nothing in their profiles but its own tools' entry (profile_files.rs `hands_off`).
+//! Their agents then browse without our browser and its speed: no `navigate` that answers with the page's text, no
+//! preheat, no bounded calls against the 12-minute hangs, no watch (passation note of 2/12, navigateur-lenteur.md).
+//! This setting, per install and off by default, gives each of their agents the browser the offer's places have.
+//!
+//! On, for each agent of theirs this bridge serves (its profile under their Hermes home, with the bridge's tools'
+//! entry `mcp_servers.bipagents`):
+//!
+//! - its browser made ready in the bridge's own folders (browsers.rs `prepare_with`: container unit, ports, secret,
+//!   bip-browser-mcp's settings with its bounds, preheat and watch: nothing of theirs);
+//! - in their `config.yaml`, the browser's entry `mcp_servers.stealth` as the offer writes it (browsers.rs
+//!   `mcp_server`: bip-browser-mcp, its timeouts, `call_context`, no resources nor prompts), added as lines of their file under the profile's
+//!   lock (profile_files.rs `edit_in_place`, G8: never their file written flat, its comments and order kept);
+//! - its skill `skills/visible-browser/SKILL.md` (how to browse fast: navigate opens and reads);
+//! - its « Bureau » (the bridge's own config: `desktop_vnc`), when it had none.
+//!
+//! What it added is written down (`fast-browser.json` in the bridge's data folder). Off takes away exactly that, and
+//! nothing else: the entry's lines (their file comes back byte for byte when they changed nothing else), the skill as it
+//! was (or none), the Bureau; its browser is stopped, its folder (logins) kept for a next time. Not written: Hermes' own
+//! browser settings (`browser.cdp_url`, `vault_only`, `tools enable browser`): their own browser tool stays as it is.
+//!
+//! An agent that already has a `stealth` entry the bridge didn't add this way (a visible browser set up before the
+//! hands-off rule, Vie's on Alex's aibox) keeps it as it is: it is the same browser (its container, its Bureau), so
+//! there is never a second one; that agent is shown « kept ». While on, the bridge may write the entry it added
+//! (its program after an update, on/off from Bureau: profile_files.rs `own_browser`), nothing else of theirs.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::agents_admin::pyyaml::{self, Yaml};
+use crate::agents_admin::Run;
+use crate::app::AppState;
+use crate::browsers::{self, Host};
+use crate::config::{AgentConfig, Config, SharedConfig};
+use crate::web::{self, ApiResult, HttpError};
+
+/// The record of what the setting added, in the bridge's data folder.
+pub const RECORD: &str = "fast-browser.json";
+/// The skill's folder in a profile's `skills/`.
+pub const SKILL: &str = "visible-browser";
+
+/// One change at a time (the app's switch, the start's follow-up).
+static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// What the setting holds: on or off, and what it added to each agent.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    #[serde(default)]
+    pub on: bool,
+    #[serde(default)]
+    pub agents: BTreeMap<String, Added>,
+}
+
+/// What the setting added to one agent's profile (and the bridge's config).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Added {
+    /// Its Hermes profile folder.
+    pub profile: PathBuf,
+    /// The browser's entry is the setting's (it added it); false: the agent had one, kept as it is.
+    #[serde(default)]
+    pub entry: bool,
+    /// The skill it wrote (None: the skill left as it was).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    /// The skill before it (None: no file), when it wrote one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_before: Option<String>,
+    /// The folders it made for the skill, the outer one first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub made: Vec<PathBuf>,
+    /// It gave the agent its Bureau in the bridge's config.
+    #[serde(default)]
+    pub desktop: bool,
+}
+
+fn record_path(config: &Config) -> PathBuf {
+    PathBuf::from(config.data_dir()).join(RECORD)
+}
+
+/// The record (empty when none).
+pub fn record(config: &Config) -> Record {
+    std::fs::read_to_string(record_path(config)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save(config: &Config, record: &Record) -> anyhow::Result<()> {
+    let mut text = serde_json::to_string_pretty(record)?;
+    text.push('\n');
+    crate::profile_files::write_atomic_with(&record_path(config), text.as_bytes(), 0o600)?;
+    Ok(())
+}
+
+/// Whether this install shows the setting: a Hermes the person brought, and a browser to give.
+pub fn shown(config: &Config) -> bool {
+    crate::agent_restart::existing_hermes(config) && browsers::available(config)
+}
+
+/// The agents it concerns, with their profile folder: those of the person's own Hermes (hands off) whose profile has
+/// the bridge's tools' entry (the shown ones; never the main profile, which has none).
+pub fn concerned(config: &Config) -> Vec<(AgentConfig, PathBuf)> {
+    config
+        .agents
+        .values()
+        .filter_map(|agent| {
+            let folder = crate::agents_admin::profile_folder(config, agent);
+            if !crate::profile_files::hands_off(&folder) {
+                return None;
+            }
+            let data = crate::profile_files::load(&folder.join("config.yaml")).ok()?;
+            data.get("mcp_servers")?.get(crate::agent_tools::SERVER_NAME)?;
+            Some((agent.clone(), folder))
+        })
+        .collect()
+}
+
+/// At the bridge's start, before anything reconciles the profiles: the entries the setting added are the bridge's to
+/// keep up to date (profile_files.rs `own_browser`).
+pub fn at_start(config: &Config) {
+    for added in record(config).agents.values().filter(|a| a.entry) {
+        crate::profile_files::own_browser(&added.profile, true);
+    }
+}
+
+// -- one profile ----------------------------------------------------------------------------------------------------
+
+fn browser_entry(data: &Yaml) -> Option<&Yaml> {
+    data.get("mcp_servers").and_then(|s| s.get(crate::tool_diet::BROWSER_SERVER))
+}
+
+/// The browser's `entry` and `skill` added to the profile in `folder` (`before`: what an earlier pass added, kept on
+/// top). An entry already there that isn't the setting's is kept as it is, and its skill too (`entry` false). Again
+/// with the same: nothing written.
+pub fn add(folder: &Path, entry: &Yaml, skill: &str, before: Option<&Added>) -> anyhow::Result<Added> {
+    let mut added = before.cloned().unwrap_or_default();
+    added.profile = folder.to_path_buf();
+    let path = folder.join("config.yaml");
+    let theirs = browser_entry(&crate::profile_files::load(&path)?).is_some() && !added.entry;
+    if theirs {
+        added.entry = false;
+        return Ok(added);
+    }
+    crate::profile_files::own_browser(folder, true);
+    let written = crate::profile_files::edit_in_place(&path, |data| {
+        crate::profile_files::set_key(data, &format!("mcp_servers.{}", crate::tool_diet::BROWSER_SERVER), entry.clone());
+        Ok(())
+    });
+    if let Err(exc) = written {
+        if !added.entry {
+            crate::profile_files::own_browser(folder, false);
+        }
+        return Err(exc);
+    }
+    added.entry = true;
+    add_skill(folder, skill, &mut added)?;
+    Ok(added)
+}
+
+fn skill_path(folder: &Path) -> PathBuf {
+    folder.join("skills").join(SKILL).join("SKILL.md")
+}
+
+fn add_skill(folder: &Path, skill: &str, added: &mut Added) -> anyhow::Result<()> {
+    let _lock = crate::profile_files::lock(folder)?;
+    let path = skill_path(folder);
+    let now = std::fs::read_to_string(&path).ok();
+    if now.as_deref() == Some(skill) {
+        return Ok(());
+    }
+    if added.skill.is_some() && now != added.skill {
+        // changed by the person since: theirs now
+        added.skill = None;
+        added.skill_before = None;
+        return Ok(());
+    }
+    if added.skill.is_none() {
+        added.skill_before = now;
+        for dir in [folder.join("skills"), folder.join("skills").join(SKILL)] {
+            if !dir.exists() {
+                std::fs::create_dir(&dir)?;
+                added.made.push(dir);
+            }
+        }
+    }
+    crate::profile_files::write_atomic(&path, skill.as_bytes())?;
+    added.skill = Some(skill.to_string());
+    Ok(())
+}
+
+/// What `added` added taken away from its profile, nothing else: the browser's entry (when the setting's), the skill
+/// put back as it was (when the person didn't change it since), the folders made for it (when empty).
+pub fn remove(added: &Added) -> anyhow::Result<()> {
+    let folder = &added.profile;
+    if added.entry {
+        crate::profile_files::own_browser(folder, true); // its lines may go
+        let path = folder.join("config.yaml");
+        if path.is_file() {
+            crate::profile_files::edit_in_place(&path, |data| {
+                crate::profile_files::set_server(data, crate::tool_diet::BROWSER_SERVER, None);
+                Ok(())
+            })?;
+        }
+        crate::profile_files::own_browser(folder, false);
+    }
+    if let Some(skill) = &added.skill {
+        let _lock = crate::profile_files::lock(folder)?;
+        let path = skill_path(folder);
+        if std::fs::read_to_string(&path).ok().as_deref() == Some(skill.as_str()) {
+            match &added.skill_before {
+                Some(before) => crate::profile_files::write_atomic(&path, before.as_bytes())?,
+                None => std::fs::remove_file(&path)?,
+            }
+        }
+        for dir in added.made.iter().rev() {
+            let _ = std::fs::remove_dir(dir); // only when empty
+        }
+    }
+    Ok(())
+}
+
+// -- the install ----------------------------------------------------------------------------------------------------
+
+/// The setting as the app reads it: shown or not, on or not, and each agent's state (`on`, `kept`: its own visible
+/// browser kept, `failed`: not given this time).
+pub fn view(config: &Config, failed: &[String]) -> Value {
+    let record = record(config);
+    let agents: Vec<Value> = if record.on {
+        concerned(config)
+            .iter()
+            .map(|(agent, _)| {
+                let state = match record.agents.get(&agent.name) {
+                    _ if failed.contains(&agent.name) => "failed",
+                    Some(added) if added.entry => "on",
+                    Some(_) => "kept",
+                    None => "failed",
+                };
+                json!({"id": agent.name, "state": state})
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    json!({"shown": shown(config), "on": record.on, "agents": agents})
+}
+
+/// The setting turned on or off for this install (`host`: this machine). On: the agents not given it yet get it (an
+/// agent that fails is left out, said in the answer, and tried again next time). Off: what it added taken away. The
+/// agents whose failure kept them out.
+pub async fn set(shared: &SharedConfig, on: bool, run: &Run, host: &Host) -> anyhow::Result<Vec<String>> {
+    let _one = ONE.lock().await;
+    let config = shared.get();
+    let mut record = record(&config);
+    let mut failed = Vec::new();
+    if on {
+        record.on = true;
+        save(&config, &record)?;
+        for (agent, folder) in concerned(&config) {
+            match give(shared, &agent, &folder, record.agents.get(&agent.name), run, host).await {
+                Ok(added) => {
+                    record.agents.insert(agent.name.clone(), added);
+                    save(&config, &record)?;
+                }
+                Err(exc) => {
+                    tracing::warn!(target: "bipbridge::agents", agent = %agent.name, error = %format!("{exc:#}"), "fast browser not given");
+                    failed.push(agent.name.clone());
+                }
+            }
+        }
+        tracing::info!(target: "bipbridge::agents", agents = record.agents.len(), "fast browser on");
+    } else {
+        for (name, added) in std::mem::take(&mut record.agents) {
+            if let Err(exc) = take_back(shared, &name, &added, run).await {
+                tracing::warn!(target: "bipbridge::agents", agent = %name, error = %format!("{exc:#}"), "fast browser not taken back");
+                failed.push(name.clone());
+                record.agents.insert(name, added); // tried again at the next « off »
+            }
+            save(&config, &record)?;
+        }
+        record.on = false;
+        save(&config, &record)?;
+        tracing::info!(target: "bipbridge::agents", "fast browser off");
+    }
+    Ok(failed)
+}
+
+/// One agent given the fast browser: its browser made ready (unless it keeps its own), the entry and skill added, its
+/// Bureau, its tools reloaded by its gateway.
+async fn give(
+    shared: &SharedConfig,
+    agent: &AgentConfig,
+    folder: &Path,
+    before: Option<&Added>,
+    run: &Run,
+    host: &Host,
+) -> anyhow::Result<Added> {
+    let config = shared.get();
+    let data = crate::profile_files::load(&folder.join("config.yaml"))?;
+    if browser_entry(&data).is_some() && !before.is_some_and(|b| b.entry) {
+        return Ok(Added { profile: folder.to_path_buf(), ..Added::default() }); // its own visible browser, kept
+    }
+    let prepared = browsers::prepare_with(host, &config, agent, run).await?;
+    let mut server = browsers::mcp_server(&prepared.engine, &agent.name, prepared.proxy.as_deref());
+    // as the offer's tool diet has it (tool_diet.rs `with_diet`): no resources nor prompts listed for the browser
+    server["tools"]["resources"] = json!(false);
+    server["tools"]["prompts"] = json!(false);
+    let entry = pyyaml::from_json(&server);
+    let (folder2, skill) = (folder.to_path_buf(), browsers::skill());
+    let before2 = before.cloned();
+    let mut added =
+        tokio::task::spawn_blocking(move || add(&folder2, &entry, skill, before2.as_ref())).await??;
+    if agent.desktop_vnc.as_deref().is_none_or(str::is_empty) && !added.desktop {
+        let mut with = agent.clone();
+        let vnc = prepared.ports.get("vnc").copied().unwrap_or(0);
+        with.desktop_vnc = Some(format!("tcp://127.0.0.1:{vnc}"));
+        with.desktop_vnc_password_file = Some(prepared.password.to_string_lossy().into_owned());
+        crate::agents_admin::save_agent(shared, &with)?;
+        added.desktop = true;
+    }
+    crate::hermes_control::reload_mcp(&config, agent).await;
+    Ok(added)
+}
+
+/// What [`give`] added to one agent taken back; its browser stopped (its folder kept).
+async fn take_back(shared: &SharedConfig, name: &str, added: &Added, run: &Run) -> anyhow::Result<()> {
+    let one = added.clone();
+    tokio::task::spawn_blocking(move || remove(&one)).await??;
+    let config = shared.get();
+    let agent = config.agent(Some(name)).cloned();
+    if let (true, Some(agent)) = (added.desktop, agent.as_ref()) {
+        let mut without = agent.clone();
+        without.desktop_vnc = None;
+        without.desktop_vnc_password_file = None;
+        crate::agents_admin::save_agent(shared, &without)?;
+    }
+    if added.entry {
+        let unit = browsers::container(name);
+        let _ = run(vec!["systemctl".into(), "--user".into(), "stop".into(), unit], BTreeMap::new()).await;
+        if let Some(agent) = agent.as_ref() {
+            crate::hermes_control::reload_mcp(&config, agent).await;
+        }
+    }
+    Ok(())
+}
+
+/// At start, once the bridge serves: with the setting on, an agent of theirs shown since gets it too.
+pub async fn follow(shared: SharedConfig) {
+    let config = shared.get();
+    let record = record(&config);
+    if !record.on || !shown(&config) {
+        return;
+    }
+    if concerned(&config).iter().all(|(agent, _)| record.agents.contains_key(&agent.name)) {
+        return;
+    }
+    let run = crate::agents_admin::default_run();
+    if let Err(exc) = set(&shared, true, &run, &Host::real(&config)).await {
+        tracing::warn!(target: "bipbridge::agents", error = %format!("{exc:#}"), "fast browser not given to new agents");
+    }
+}
+
+// -- the routes -----------------------------------------------------------------------------------------------------
+
+async fn get_view(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(web::ok(view(&state.config(), &[])))
+}
+
+async fn put_view(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
+    let body: Value = serde_json::from_slice(&body).map_err(|_| HttpError::new(422, "on: true or false"))?;
+    let on = body.get("on").and_then(Value::as_bool).ok_or_else(|| HttpError::new(422, "on: true or false"))?;
+    let config = state.config();
+    if on && !shown(&config) {
+        return Err(HttpError::new(409, "only for a Hermes of one's own, with a browser to give"));
+    }
+    let run = crate::agents_admin::default_run();
+    let failed = set(&state.config, on, &run, &Host::real(&config))
+        .await
+        .map_err(|e| HttpError::new(500, format!("{e:#}")))?;
+    Ok(web::ok(view(&state.config(), &failed)))
+}
+
+/// Mounted under /v1 with the bridge key.
+pub fn router() -> Router<AppState> {
+    Router::new().route("/fast-browser", get(get_view).put(put_view))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const THEIRS: &str = "# Hermes Agent configuration\nmodel:\n  default: glm  # mine\n  provider: custom\n\n# MCP servers\nmcp_servers:\n  bipagents:\n    url: http://127.0.0.1:8650/mcp\n  # my own\n  notion:\n    command: npx\n    args:\n    - notion-mcp\n\n# Skills\nskills:\n  disabled: []\n";
+
+    fn entry() -> Yaml {
+        pyyaml::from_json(&json!({"command": "/opt/bip/bip-browser-mcp", "args": ["/data/browsers/vie/mcp.json"],
+            "connect_timeout": 90, "timeout": 300, "tools": {"exclude": ["get_instance_state"]}, "call_context": true}))
+    }
+
+    fn profile(dir: &Path, text: &str) -> PathBuf {
+        let home = dir.join(".hermes");
+        let folder = home.join("profiles").join("vie");
+        std::fs::create_dir_all(folder.join("skills")).unwrap();
+        std::fs::write(folder.join("config.yaml"), text).unwrap();
+        crate::profile_files::set_hands_off(Some(home));
+        folder
+    }
+
+    #[test]
+    fn added_then_taken_away_their_file_comes_back_byte_for_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = profile(dir.path(), THEIRS);
+        let added = add(&folder, &entry(), "skill v1\n", None).unwrap();
+        assert!(added.entry && added.skill.as_deref() == Some("skill v1\n") && added.skill_before.is_none());
+        let text = std::fs::read_to_string(folder.join("config.yaml")).unwrap();
+        // their comments and order kept, the entry's lines at the end of their mcp_servers block
+        assert!(text.starts_with("# Hermes Agent configuration\nmodel:\n  default: glm  # mine\n"), "{text}");
+        assert!(text.contains("  # my own\n  notion:\n") && text.ends_with("\n# Skills\nskills:\n  disabled: []\n"), "{text}");
+        let data = pyyaml::load(&text).unwrap();
+        assert_eq!(browser_entry(&data), Some(&entry()));
+        assert_eq!(std::fs::read_to_string(skill_path(&folder)).unwrap(), "skill v1\n");
+        // again: nothing written
+        let modified = std::fs::metadata(folder.join("config.yaml")).unwrap().modified().unwrap();
+        let again = add(&folder, &entry(), "skill v1\n", Some(&added)).unwrap();
+        assert_eq!(again, added);
+        assert_eq!(std::fs::metadata(folder.join("config.yaml")).unwrap().modified().unwrap(), modified);
+        remove(&added).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), THEIRS);
+        assert!(!folder.join("skills").join(SKILL).exists() && folder.join("skills").is_dir());
+        assert!(!crate::profile_files::owns_browser(&folder));
+        // and again: nothing to take away
+        remove(&added).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), THEIRS);
+    }
+
+    #[test]
+    fn a_visible_browser_already_there_is_kept_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = THEIRS.replace("  # my own\n", "  stealth:\n    command: podman\n  # my own\n");
+        let folder = profile(dir.path(), &text);
+        std::fs::create_dir_all(folder.join("skills").join(SKILL)).unwrap();
+        std::fs::write(skill_path(&folder), "their skill\n").unwrap();
+        let added = add(&folder, &entry(), "skill v1\n", None).unwrap();
+        assert!(!added.entry && added.skill.is_none());
+        assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(skill_path(&folder)).unwrap(), "their skill\n");
+        remove(&added).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(skill_path(&folder)).unwrap(), "their skill\n");
+    }
+
+    #[test]
+    fn an_older_skill_is_put_back_and_one_the_person_changed_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = profile(dir.path(), THEIRS);
+        std::fs::create_dir_all(folder.join("skills").join(SKILL)).unwrap();
+        std::fs::write(skill_path(&folder), "skill v0\n").unwrap();
+        let added = add(&folder, &entry(), "skill v1\n", None).unwrap();
+        assert_eq!(added.skill_before.as_deref(), Some("skill v0\n"));
+        assert!(added.made.is_empty());
+        remove(&added).unwrap();
+        assert_eq!(std::fs::read_to_string(skill_path(&folder)).unwrap(), "skill v0\n");
+        let added = add(&folder, &entry(), "skill v1\n", None).unwrap();
+        std::fs::write(skill_path(&folder), "mine now\n").unwrap();
+        remove(&added).unwrap();
+        assert_eq!(std::fs::read_to_string(skill_path(&folder)).unwrap(), "mine now\n");
+        assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), THEIRS);
+    }
+
+    #[test]
+    fn while_it_is_theirs_only_the_entry_may_change_and_never_flat() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = profile(dir.path(), THEIRS);
+        let added = add(&folder, &entry(), "s\n", None).unwrap();
+        // a reconcile's change: the program after an update passes, anything else of theirs is dropped
+        crate::profile_files::edit(&folder.join("config.yaml"), |data| {
+            data.insert("agent", Yaml::str("x"));
+            let server = data.get_mut("mcp_servers").and_then(|s| s.get_mut("stealth")).unwrap();
+            server.insert("command", Yaml::str("/opt/bip-2/bip-browser-mcp"));
+        })
+        .unwrap();
+        let text = std::fs::read_to_string(folder.join("config.yaml")).unwrap();
+        assert!(text.contains("command: /opt/bip-2/bip-browser-mcp") && !text.contains("agent: x"), "{text}");
+        assert!(text.starts_with("# Hermes Agent configuration\n"));
+        remove(&added).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), THEIRS);
+        // not the setting's any more: the entry can't come back through a reconcile
+        crate::profile_files::edit(&folder.join("config.yaml"), |data| {
+            crate::profile_files::set_key(data, "mcp_servers.stealth", entry());
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), THEIRS);
+        // a shape not edited line by line (an inline mapping): refused, their file untouched
+        let inline = "mcp_servers: {bipagents: {url: x}}\n";
+        std::fs::write(folder.join("config.yaml"), inline).unwrap();
+        assert!(add(&folder, &entry(), "s\n", None).is_err());
+        assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), inline);
+        assert!(!crate::profile_files::owns_browser(&folder));
+    }
+
+    #[test]
+    fn the_writes_wait_for_the_profile_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = profile(dir.path(), THEIRS);
+        let held = crate::profile_files::lock(&folder).unwrap();
+        let other = folder.clone();
+        let started = std::time::Instant::now();
+        let writer = std::thread::spawn(move || add(&other, &entry(), "s\n", None).map(|_| std::time::Instant::now()));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), THEIRS, "written under another's lock");
+        drop(held);
+        let done = writer.join().unwrap().unwrap();
+        assert!(done.duration_since(started) >= std::time::Duration::from_millis(300));
+        assert!(std::fs::read_to_string(folder.join("config.yaml")).unwrap().contains("stealth:"));
+    }
+}

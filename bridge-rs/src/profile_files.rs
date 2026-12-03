@@ -75,6 +75,34 @@ static HANDS_OFF: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::
 /// The MCP servers the bridge may write in a hands-off profile: the one that gives it its tools.
 const HANDS_OFF_SERVERS: &[&str] = &[crate::agent_tools::SERVER_NAME];
 
+/// The profiles of a hands-off Hermes where « Navigateur rapide » is on and the browser's entry
+/// (`mcp_servers.stealth`) is the bridge's own (fast_browser.rs added it): there the bridge may write that entry too
+/// (its program after an update, `browsers::with_proxy`; on and off from Bureau, `browsers::mark`), nothing else.
+static OWN_BROWSER: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+/// The browser's entry in the hands-off profile `folder` is the bridge's own (`own`), or no more.
+pub fn own_browser(folder: &Path, own: bool) {
+    let mut folders = OWN_BROWSER.write().unwrap_or_else(|e| e.into_inner());
+    folders.retain(|f| f != folder);
+    if own {
+        folders.push(folder.to_path_buf());
+    }
+}
+
+/// Whether the browser's entry of the hands-off profile `folder` is the bridge's own.
+pub fn owns_browser(folder: &Path) -> bool {
+    OWN_BROWSER.read().unwrap_or_else(|e| e.into_inner()).iter().any(|f| f == folder)
+}
+
+/// The MCP servers the bridge may write in the hands-off config file at `path`.
+pub fn hands_off_servers(path: &Path) -> Vec<&'static str> {
+    let mut servers = HANDS_OFF_SERVERS.to_vec();
+    if owns_browser(&folder_of(path)) {
+        servers.push(crate::tool_diet::BROWSER_SERVER);
+    }
+    servers
+}
+
 /// Hands off the profiles under `home` (None: nothing to add). Never taken back while the bridge runs: the record
 /// that says so doesn't change then (and tests in one process each have a home of their own).
 pub fn set_hands_off(home: Option<PathBuf>) {
@@ -104,10 +132,11 @@ pub fn hands_off(path: &Path) -> bool {
     HANDS_OFF.read().unwrap_or_else(|e| e.into_inner()).iter().any(|home| path.starts_with(home))
 }
 
-/// What may change in a hands-off config file: `before`, with only the bridge's own tools' entry taken from `after`.
-pub fn hands_off_change(before: &Yaml, after: &Yaml) -> Yaml {
+/// What may change in a hands-off config file: `before`, with only the entries of `servers` (the bridge's own tools',
+/// [`hands_off_servers`]) taken from `after`.
+pub fn hands_off_change(before: &Yaml, after: &Yaml, servers: &[&str]) -> Yaml {
     let mut kept = if before.is_map() { before.clone() } else { Yaml::map() };
-    for name in HANDS_OFF_SERVERS {
+    for name in servers {
         let old = before.get("mcp_servers").and_then(|s| s.get(name)).cloned();
         let new = after.get("mcp_servers").and_then(|s| s.get(name)).cloned();
         if old == new {
@@ -137,9 +166,9 @@ pub fn hands_off_change(before: &Yaml, after: &Yaml) -> Yaml {
 /// line stays as it is, comments included: the entry's lines under `mcp_servers:` are replaced, added at the end of
 /// that block, or with the block at the end of the file. None when the file's shape is not one this edits line by
 /// line, or when the result wouldn't read back as `data`: the caller then writes the document whole, as before.
-pub fn hands_off_text(text: &str, data: &Yaml) -> Option<String> {
+pub fn hands_off_text(text: &str, data: &Yaml, servers: &[&str]) -> Option<String> {
     let mut text = text.to_string();
-    for name in HANDS_OFF_SERVERS {
+    for name in servers {
         let entry = data.get("mcp_servers").and_then(|s| s.get(name));
         text = server_lines(&text, name, entry)?;
     }
@@ -335,16 +364,55 @@ fn edit_held(path: &Path, change: impl FnOnce(&mut Yaml) -> anyhow::Result<()>) 
     let before = load(path)?;
     let mut data = if before.is_map() { before.clone() } else { Yaml::map() };
     change(&mut data)?;
-    if hands_off(path) {
-        data = hands_off_change(&before, &data);
+    let servers = hands_off(path).then(|| hands_off_servers(path));
+    if let Some(servers) = &servers {
+        data = hands_off_change(&before, &data, servers);
     }
     if data == before {
         return Ok(false);
     }
     // the person's own file as it is but for that entry (G8, test of 1/12); anything else written whole
-    let theirs = hands_off(path).then(|| std::fs::read_to_string(path).ok()).flatten();
-    let text = theirs.and_then(|theirs| hands_off_text(&theirs, &data)).unwrap_or_else(|| pyyaml::dump(&data));
+    let text = match &servers {
+        Some(servers) => {
+            let theirs = std::fs::read_to_string(path).ok();
+            match theirs.and_then(|theirs| hands_off_text(&theirs, &data, servers)) {
+                Some(text) => text,
+                // the browser's entry (« Navigateur rapide ») is never worth their file written flat
+                None if browser_entry(&before) != browser_entry(&data) => {
+                    anyhow::bail!("{}: not a shape edited line by line, left as it is", path.display())
+                }
+                None => pyyaml::dump(&data),
+            }
+        }
+        None => pyyaml::dump(&data),
+    };
     write_atomic(path, text.as_bytes())?;
+    Ok(true)
+}
+
+/// The browser's entry of a config document (`mcp_servers.stealth`), if any.
+fn browser_entry(data: &Yaml) -> Option<&Yaml> {
+    data.get("mcp_servers").and_then(|s| s.get(crate::tool_diet::BROWSER_SERVER))
+}
+
+/// [`try_edit`] of a hands-off config file whose result must keep the person's file as it is but for the lines of
+/// the entries the bridge may write there ([`hands_off_servers`]): Err, and nothing written, when it can't (never their
+/// file written flat). Whether it was written. fast_browser.rs, under the profile's lock.
+pub fn edit_in_place(path: &Path, change: impl FnOnce(&mut Yaml) -> anyhow::Result<()>) -> anyhow::Result<bool> {
+    let _lock = lock(&folder_of(path))?;
+    let text = std::fs::read_to_string(path)?;
+    let before = load(path)?;
+    let mut data = if before.is_map() { before.clone() } else { Yaml::map() };
+    change(&mut data)?;
+    let servers = hands_off_servers(path);
+    let data = hands_off_change(&before, &data, &servers);
+    if data == before {
+        return Ok(false);
+    }
+    let Some(after) = hands_off_text(&text, &data, &servers) else {
+        anyhow::bail!("{}: not a shape edited line by line, left as it is", path.display());
+    };
+    write_atomic(path, after.as_bytes())?;
     Ok(true)
 }
 

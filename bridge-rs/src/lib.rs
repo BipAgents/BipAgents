@@ -259,6 +259,7 @@ pub mod weather;
 // -- browsers-places -------------------------------------------------------------------------------
 pub mod browser_mcp;
 pub mod browser_watchdog; // the agents' browsers that stopped answering, or burn CPU for nothing, restarted
+pub mod fast_browser; // « Navigateur rapide »: our browser for the agents of a Hermes the person brought (opt-in)
 pub mod challenge_hand; // a bot check that still blocks the visible browser, told to the person
 pub mod browsers;
 pub mod caldav;
