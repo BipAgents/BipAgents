@@ -328,16 +328,8 @@
     doc.readyState === "loading" ? doc.addEventListener("DOMContentLoaded", run) : run();
   }
 
-  // Bip.set(el, value): text, or markup (03/12: a Tricount's balances built as a string of tags showed them as words):
-  // a string with a whole tag goes in as HTML, which guard.js cleans like any HTML a page inserts. A string without a
-  // whole tag (« 3 < 5 », « x<y ») and a number stay text as they are.
-  var TAG = /<\/?[a-z][a-z0-9-]*(?:\s[^<>]*)?\/?>/i;
-  function set(target, value) {
-    var el = $(target);
-    if (!el) return;
-    if (typeof value === "string" && TAG.test(value)) el.innerHTML = value;
-    else el.textContent = value == null ? "" : value;
-  }
+  // tags: HTML, cleaned by guard.js
+  function set(t, v) { var el = $(t); if (el) /<\/?[a-z][\w-]*(\s[^<>]*)?\/?>/i.test(v) ? el.innerHTML = v : el.textContent = v == null ? "" : v; }
 
   // a KPI value shrinks to its tile, never breaks in a number; again at each change of the page
   function fit() { doc.querySelectorAll(".kpi .v").forEach(function (v) { v.style.fontSize = ""; for (var s = 28; v.scrollWidth > v.clientWidth + 1 && s > 13; s -= 3) v.style.fontSize = s + "px"; }); }
