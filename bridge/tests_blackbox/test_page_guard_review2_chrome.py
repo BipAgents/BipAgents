@@ -9,9 +9,10 @@ from bbkit.common import AUTH
 from bbkit.mcp import call, give_token, media_of
 from bbkit.page_app import CHROME, Chrome, Door
 from page_guard_review2_cases import CASES
+from page_guard_review3_cases import CASES as CASES3
 
 pytestmark = pytest.mark.skipif(CHROME is None, reason="no Chromium on this machine")
-BY_NAME = {c["name"]: c for c in CASES}
+BY_NAME = {c["name"]: c for c in CASES + CASES3}
 
 
 @pytest.fixture(scope="module")
@@ -31,7 +32,8 @@ def observe(bridge, browser, name):
     return tab.eval(case["js"])
 
 
-@pytest.mark.parametrize("name", [n for n in BY_NAME if n.startswith("overlay_")])
+# review 3: a top-level inline tag made flex, grid or block with height 0 (its child over the page), a huge font
+@pytest.mark.parametrize("name", [n for n in BY_NAME if n.startswith(("overlay_", "r3_"))])
 def test_a_relatives_text_never_covers_the_page(bridge, browser, name):
     got = observe(bridge, browser, name)
     assert (got["add"], got["what"], got["b2"]) == ("self", "self", "self"), got

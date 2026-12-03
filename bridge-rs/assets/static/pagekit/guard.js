@@ -92,6 +92,9 @@
       if (/^(?:padding|border)/.test(name) && !/radius|style|color|collapse/.test(name) &&
           (/v(?:w|h|min|max)|calc|min\(|max\(|clamp|var\(|env\(|%/.test(low) || tooBig(low))) continue;
       if (name === "display" && /contents/.test(low)) continue;
+      // an inline box's background follows its font (review 3: font-size 1500px, line-height 0: the whole screen)
+      if (name === "font-size" && (/v(?:w|h|min|max)|calc|min\(|max\(|clamp|var\(|env\(|larger/.test(low) || tooBig(low) || (/%/.test(low) && parseFloat(low) > 300))) continue;
+      if (name === "line-height" && !(low === "normal" || (/^[\d.]+$/.test(low) && parseFloat(low) >= 1) || (/%$/.test(low) && parseFloat(low) >= 100))) continue;
       if (svg && /^overflow/.test(name)) continue;   // an svg's shapes stay inside it
       out.push(name + ":" + v);
     }
@@ -249,6 +252,12 @@
       list.forEach(function (el) {
         if (!inserted.has(el) || (el.namespaceURI === SVG_NS && el.localName !== "svg")) return;   // inside an svg: its own viewport
         var cs = win.getComputedStyle(el), pos = cs.position, top = topOf(el);
+        // every inserted box that is not inline paints only inside itself, whatever its tag (review 3: a <b> made
+        // flex with height 0 let its 700 px child over the page); a list item keeps its marker inside
+        if (!/^(?:inline|contents|none)$/.test(cs.display) && !/paint|strict|content/.test(cs.contain)) {
+          el.style.setProperty("contain", "paint");
+          if (cs.display === "list-item" && cs.listStylePosition === "outside") el.style.setProperty("list-style-position", "inside");
+        }
         var boxed = top !== el && !/^inline/.test(win.getComputedStyle(top).display) && /paint|strict|content/.test(win.getComputedStyle(top).contain);
         var moved = pos === "relative" && ["top", "left", "right", "bottom"].some(function (k) { return !/^(?:auto|0px)$/.test(cs[k]); });
         if (pos === "fixed" || pos === "sticky" || moved || (pos === "absolute" && !boxed)) el.style.setProperty("position", "static", "important");
