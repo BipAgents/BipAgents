@@ -22,6 +22,7 @@
 "test_boite_badge.py": 60.2,
 "test_bot_chat_v0225.py": 3.3,
 "test_browser_tabs_chrome.py": 0.0,
+"test_browser_watchdog_chrome.py": 0.0,
 "test_browsers.py": 1.9,
 "test_calendar.py": 4.1,
 "test_card_guard_bench_chrome.py": 32.8,

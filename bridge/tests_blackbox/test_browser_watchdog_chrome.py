@@ -1,7 +1,7 @@
 """2/12 (Alex's aibox, agent Vie): the agent's visible browser looked stuck. Its container ran, Chrome's GPU process at
 ~28 % CPU without end, nothing asked of it; only a call over 115 s ever ended anything, and only the MCP server. The
 bridge now watches each agent's browser (browser_watchdog.rs): does it answer, and what CPU it uses. It is restarted
-(`systemctl --user restart bipagents-browser-<agent>`: its profile kept) when it stopped answering, or burned CPU for
+(`systemctl --user try-restart bipagents-browser-<agent>`: its profile kept, never one stopped meanwhile) when it stopped answering, or burned CPU for
 ten minutes with nothing going on; never during an action or the person's hold, at most once per quarter of an hour,
 and never in a loop.
 
@@ -153,7 +153,7 @@ def watched_bridge(bridges, fakes, browser):
 
 
 def restarts(bridge, agent="vie"):
-    return [c for c in bridge.commands.of("systemctl") if c == ["--user", "restart", f"bipagents-browser-{agent}"]]
+    return [c for c in bridge.commands.of("systemctl") if c == ["--user", "try-restart", f"bipagents-browser-{agent}"]]
 
 
 def looks_inside(bridge, agent="vie"):

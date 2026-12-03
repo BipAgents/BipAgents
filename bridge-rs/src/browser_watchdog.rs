@@ -13,8 +13,8 @@
 //! - its container's CPU over the last minute, % of one core, from its cgroup's `cpu.stat` (its first process found
 //!   once with `<engine> inspect`).
 //!
-//! It is started again (`systemctl --user restart`: Chrome and its pages go, its profile — logins and sessions — stays)
-//! when it missed `MISSES` checks in a row, or when it used more than `CPU_PERCENT` for `CPU_MINUTES` while nothing
+//! It is started again (`systemctl --user try-restart`, never one stopped meanwhile: Chrome and its pages go, its
+//! profile — logins and sessions — stays) when it missed `MISSES` checks in a row, or when it used more than `CPU_PERCENT` for `CPU_MINUTES` while nothing
 //! went on: no call of the agent's (`browser_mcp::ACTED_FILE`, touched by bip-browser-mcp at each call's start and end
 //! and every 15 s of a long one, and by the bridge when it acts in the browser), nobody holding it (« Prendre la
 //! main »: `hold.token`; a payment or a vault fill), nobody watching its desktop (the frames cost CPU too). Never while
@@ -511,7 +511,7 @@ async fn look(config: &Config, hub: &RunHub, name: &str, port: u16, watch: &mut 
         return;
     }
     let systemctl = pyx::which("systemctl").unwrap_or_else(|| "systemctl".into());
-    let command = vec![systemctl, "--user".into(), "restart".into(), browsers::container(name)];
+    let command = vec![systemctl, "--user".into(), "try-restart".into(), browsers::container(name)];
     let ok = tokio::time::timeout(RESTART_WAIT, (browsers::default_exec())(command)).await.is_ok_and(|code| code == 0);
     tracing::warn!(agent = %agent, browser = %name, reason = %reason.text(), ok = ok, "browser watchdog: browser restarted");
     if ok && hub.browser_run(agent) {
