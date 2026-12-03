@@ -44,6 +44,7 @@ upstream PRs: 0027, 0025, 0020, 0026, 0011, 0017, 0009's `!name`, 0013.
 | 0031 a program the sandbox's memory ceiling stopped says so | `tools/environments/docker.py`, `tools/code_kernel_remote.py` |
 | 0032 a conversation's approval request carries the gate's `pattern_key` | `gateway/session_pending_controls.py` |
 | 0033 an explicit `reload-plugins` wakes the profile's parked MCP servers | `tools/mcp_tool_discovery.py`, `gateway/run_plugin_rewire.py` |
+| 0034 the in-tree plugin catalog parsed once per process | `hermes_cli/plugin_catalog.py` |
 
 ## How the patches are kept
 
@@ -556,8 +557,8 @@ made afterwards (a spare taken: `clarify` written when it got its tools).
 The series rebased from v0.23.1 (`3b42157858`) on v0.23.5 (`a428f5344f`, 2026-11-27), branch `bip/patches-v0.23.5`,
 the installer pins v0.23.5 (`HERMES_COMMIT`). Analysis and Alex's decisions (01/12: 1.2.1, servers only): BipAgents-reprise
 `passation-pro/briefs/hermes-mise-a-jour-impact.md`; the work and its measures: `passation-pro/briefs/hermes-0.23.5.md`.
-23 patches, every one applies with `git apply` on `a428f5344f`, in order (`scripts/hermes-patches.sh check`): 22
-rebased, 0030 retired, 0032 new. Each patch was cherry-picked from `v0.23.1..bip/patches-v0.23.1` onto v0.23.5:
+25 patches, every one applies with `git apply` on `a428f5344f`, in order (`scripts/hermes-patches.sh check`): 22
+rebased, 0030 retired, 0032, 0033 and 0034 new. Each patch was cherry-picked from `v0.23.1..bip/patches-v0.23.1` onto v0.23.5:
 
 | Patch | On v0.23.5 |
 |---|---|
@@ -578,6 +579,7 @@ rebased, 0030 retired, 0032 new. Each patch was cherry-picked from `v0.23.1..bip
 | 0030 Bot Desktop | **retired**: upstream's, identical |
 | 0032 approval `pattern_key` | **new** (below) |
 | 0033 reload wakes parked servers | **new** (below): the new agents' creation time on v0.23.5 |
+| 0034 catalog parsed once | **new** (below): a profile's rescan cost ~1.4 s on v0.23.5 (~25 ms on v0.23.1) |
 
 **With it.** The bridge: `manage_connections` behind the search (`HERMES_DEFAULT_DEFERRED`, upstream's default since
 0.23.5; out of `COMMON_FIRST`); `security.redact_phone_numbers: false` in each profile (Alex 01/12: phone numbers shown
@@ -1055,3 +1057,21 @@ left alone. Only on that explicit verb: discovery's own ticks keep upstream's ru
 
 **Files.** `tools/mcp_tool_discovery.py`, `gateway/run_plugin_rewire.py`; new
 `tests/tools/test_mcp_reload_wakes_parked.py` (2 tests, both fail without it).
+
+## 0034 — the in-tree plugin catalog parsed once per process
+
+**Problem.** v0.23.5's catalog-platform recovery (`hermes_cli/catalog_platforms.py`, new since v0.23.1) runs for a
+served profile at every gateway start and at every rescan after its `.env` or `config.yaml` changed (its settings
+fingerprint). Each run read the whole in-tree catalog (`plugin-catalog/`, ~2,700 YAML files) through the pure-Python
+parser. Measured on a lab place (03/12, a timing probe around each rescan step): a rescan took **1,450 ms**, of which
+`recover_left_core_in` 1,427 ms, all of it the catalog parse (cProfile); on v0.23.1 the whole rescan took ~25 ms. The
+rescans run one after another under the gateway's one reconcile lock: the bridge writing one setting into 40 profiles
+held it ~80 s (02/12), and each gateway start spent ~1.1-1.7 s per profile there.
+
+**What the patch does.** `load_catalog` keeps each file's parsed entry per process, keyed by its path, mtime and size
+(`_catalog_file_entry`): an edited, added or removed file is seen at the next call; an unreadable one is not kept
+(tried and warned again). Measured after: a rescan ~170 ms, a gateway start ~0.2-0.4 s per profile. What is left
+(~150 ms) is the profile's `config.yaml` read again ~24 times by the left-core and catalog checks.
+
+**Files.** `hermes_cli/plugin_catalog.py`; new `tests/hermes_cli/test_plugin_catalog_read_once.py` (3 tests; the
+« parsed once » one fails without it).
