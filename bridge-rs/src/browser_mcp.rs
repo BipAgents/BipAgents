@@ -4933,6 +4933,7 @@ async fn read_server(proxy: Arc<Proxy>, server: Arc<Server>, stdout: tokio::proc
 
 /// `bip-browser-mcp <config.json>` (Python: `python3 browser_mcp.py <config.json>`): the process exit code.
 pub fn main(args: Vec<String>) -> i32 {
+    crate::tls::install();
     let Some(path) = args.first() else {
         eprintln!("usage: bip-browser-mcp <config.json>");
         return 1;

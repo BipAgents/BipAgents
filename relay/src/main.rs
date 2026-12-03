@@ -23,6 +23,8 @@ async fn shutdown() {
 
 #[tokio::main]
 async fn main() {
+    // TLS to APNs and FCM on aws-lc-rs, X25519MLKEM768 first (reqwest takes the process' default)
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     if std::env::args().nth(1).as_deref() == Some("keygen") {
         println!("{}", Sealer::generate_key());
         return;

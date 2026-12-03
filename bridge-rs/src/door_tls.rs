@@ -124,7 +124,7 @@ impl ServerCertVerifier for Pinned {
 }
 
 fn pinned_client(fingerprint: &str) -> anyhow::Result<reqwest::Client> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls::provider();
     let pin = hex::decode(fingerprint)?;
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?

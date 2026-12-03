@@ -218,6 +218,7 @@ fn speech_text(lang: &str) -> i32 {
 
 /// The process's exit code.
 pub fn main(argv: Vec<String>) -> i32 {
+    crate::tls::install();
     // `bipbridge fs-as-root …`: file work as the sandboxes' « root », run by the bridge itself under `podman unshare`
     // (beneath.rs `as_root`); not for people.
     if argv.first().map(String::as_str) == Some(crate::beneath::CLI) {
@@ -989,7 +990,7 @@ pub fn tls_acceptor(cert: &str, key: &str) -> anyhow::Result<tokio_rustls::TlsAc
 
 /// The door's TLS over certificates that may change while it runs ([`crate::place_cert::DoorCerts::reload`]).
 pub fn door_acceptor(certs: Arc<crate::place_cert::DoorCerts>) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let mut config = rustls::ServerConfig::builder_with_provider(crate::tls::provider())
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_cert_resolver(certs);
