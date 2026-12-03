@@ -781,6 +781,8 @@ pub async fn send(state: &AppState, agent: &AgentConfig, thread: Option<Thread>,
     let phone = body.phone.as_deref().and_then(crate::reminders::phone_named);
     // a family agent's one conversation (family_thread.rs): each message framed with who writes, the creator's too
     let config = state.config();
+    // a message that likely needs the agent's browser wakes it while the model reads it (nav-speed, 3/12)
+    crate::browsers::preheat(&config, &agent.name, &words);
     let creator = state.households.name();
     let author = crate::family_thread::is_common(&config, &agent.name)
         .then(|| body.by.clone().unwrap_or_else(|| crate::family_thread::Author::creator(&creator)));

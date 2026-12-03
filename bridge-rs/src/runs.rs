@@ -2130,9 +2130,14 @@ impl RunHub {
             Self::forget_pending(&mut inner, &sub.agent.name, &sub.run_id, event.data.get("request_id"));
         } else if is_terminal(kind) {
             st.terminal = Some(kind.to_string());
-            if st.used_browser && !Self::browser_still_used(&inner, sub) {
+            if !Self::browser_still_used(&inner, sub) {
                 if let Some(shared) = self.config.as_ref() {
-                    crate::browsers::run_ended(&shared.get(), &sub.agent.name);
+                    let config = shared.get();
+                    if st.used_browser {
+                        crate::browsers::run_ended(&config, &sub.agent.name);
+                    }
+                    // a browser woken for this turn's message and not used by it: stopped (browsers.rs `preheat`)
+                    crate::browsers::preheat_over(&config, &sub.agent.name, st.used_browser);
                 }
             }
             let output = as_str(event.data.get("output"));

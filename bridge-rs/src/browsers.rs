@@ -1122,6 +1122,100 @@ pub async fn open_browser(config: &Config, agent: &str) -> bool {
 /// browser/open_browser.sh in the container.
 pub const OPEN_BROWSER: &str = "/opt/stealth/open_browser.sh";
 
+/// Beside `busy`: the agent's browser was preheated for a message (`preheat`), not used yet. « starting » while the
+/// preheat runs, then its time.
+pub const PREHEATED_FILE: &str = "preheated";
+const PREHEAT_STARTING: &str = "starting";
+
+/// Words that say a page of the web is wanted (`preheat`): an address or a domain name, or the browser or a site
+/// named. Not « page » or « web » alone (the Carnet's pages, the agent's own pages; a web search needs no browser).
+static WANTS_BROWSER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)(https?://|\bwww\.|\b[a-z0-9][a-z0-9-]*\.(com|fr|org|net|eu|io|be|ch|de|nl|uk|info|gouv|app|dev|shop|store)\b|\bnavigat(eur|or|ion)\b|\bbrowser\b|\bsites?\b|\bwebsites?\b|\bwebpagina\b)",
+    )
+    .expect("WANTS_BROWSER")
+});
+
+/// The person's message likely needs the agent's browser (`WANTS_BROWSER`).
+pub fn wants_browser(words: &str) -> bool {
+    WANTS_BROWSER.is_match(words)
+}
+
+/// nav-speed (3/12): a message that likely needs the agent's browser (`wants_browser`) wakes it while the model reads
+/// it: its container and Chrome (`open_browser`) take ~5 s from cold, the model's first call ~2-3 s, so its first
+/// browser call finds them up (the real server connects to that Chrome). Only for a browser that starts on demand,
+/// set up and stopped now (one already up is left alone). In the background: the message is never held. Not used by
+/// the turn, it is stopped as the turn ends (`preheat_over`): a wrong guess costs a Chrome for the turn's length.
+pub fn preheat(config: &Config, agent: &str, words: &str) {
+    let place = folder(config, agent);
+    if !on_demand(config) || !place.is_dir() || !has_ports(config, agent) || !wants_browser(words) {
+        return;
+    }
+    let (config, agent) = (config.clone(), agent.to_string());
+    tokio::spawn(async move {
+        let host = Host::real(&config);
+        let active = vec!["systemctl".into(), "--user".into(), "is-active".into(), "--quiet".into(), container(&agent)];
+        if (host.exec)(active).await == 0 {
+            return; // up already (its own work, the person's « Bureau »): nothing to warm
+        }
+        let marker = place.join(PREHEATED_FILE);
+        if std::fs::write(&marker, PREHEAT_STARTING).is_err() {
+            return;
+        }
+        let started = crate::py::monotonic();
+        let opened = open_browser(&config, &agent).await;
+        if std::fs::read_to_string(&marker).ok().as_deref() != Some(PREHEAT_STARTING) {
+            // the turn ended meanwhile without the browser (`preheat_over` took the marker): stopped now
+            tracing::info!(agent = %agent, "browser preheated for a turn already over: stopped");
+            stop_unit(&host, &agent).await;
+            return;
+        }
+        if !opened {
+            let _ = std::fs::remove_file(&marker);
+            return;
+        }
+        let _ = std::fs::write(&marker, format!("{:.0}", crate::py::time_time()));
+        tracing::info!(agent = %agent, seconds = crate::py::monotonic() - started, "browser preheated");
+    });
+}
+
+/// The turn a preheat was for ended (`used`: it called the browser), and no other turn of the agent uses it: the
+/// marker taken; unused, the browser stopped unless anything else used it since it was up (a call of the agent's or
+/// the bridge's in it: `ACTED_FILE` newer; the person watching its desktop; a hold). A preheat still starting stops
+/// it itself (`preheat`).
+pub fn preheat_over(config: &Config, agent: &str, used: bool) {
+    if !preheat_unused(config, agent, used) {
+        return;
+    }
+    let (config, agent) = (config.clone(), agent.to_string());
+    tokio::spawn(async move {
+        tracing::info!(agent = %agent, "browser preheated, not used by the turn: stopped");
+        stop_unit(&Host::real(&config), &agent).await;
+    });
+}
+
+/// `preheat_over`'s marker taken, and whether the browser it was up for is to be stopped now.
+pub fn preheat_unused(config: &Config, agent: &str, used: bool) -> bool {
+    let place = folder(config, agent);
+    let marker = place.join(PREHEATED_FILE);
+    let Ok(mark) = std::fs::read_to_string(&marker) else { return false };
+    let _ = std::fs::remove_file(&marker);
+    let Ok(up_at) = mark.trim().parse::<f64>() else { return false }; // still starting: `preheat` decides
+    if used || watched_within(agent, crate::browser_watchdog::WATCHED_SECONDS) || hold_token(config, agent).is_some() {
+        return false;
+    }
+    let acted = std::fs::metadata(place.join(crate::browser_mcp::ACTED_FILE))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs_f64());
+    !acted.is_some_and(|t| t > up_at + 1.0)
+}
+
+async fn stop_unit(host: &Host, agent: &str) {
+    (host.exec)(vec!["systemctl".into(), "--user".into(), "stop".into(), container(agent)]).await;
+}
+
 /// A card payment holds the agent's browser (card_pay.rs): its MCP tools and its DevTools wait as for the person's
 /// hold, except the bridge's own DevTools connections, which show `token` (`X-Bip-Card`, browser/devtools_relay.py).
 /// Taken, unless anything holds it already (false). Given back by `lift_payment_hold` with the same token.
@@ -2035,6 +2129,58 @@ pub async fn remove_with(host: &Host, config: &Config, agent: &str, run: &Run) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// nav-speed (3/12): what wakes the browser before the model's first call (`preheat`), and what never does.
+    #[test]
+    fn a_message_about_a_site_wakes_the_browser_and_others_do_not() {
+        for words in [
+            "Va sur https://fr.wikipedia.org/wiki/Tour_Eiffel",
+            "Regarde le prix sur amazon.fr",
+            "Ouvre www.sncf-connect.com",
+            "Dans ton navigateur, trouve les horaires de la BnF",
+            "Sur le site de la mairie, quels sont les horaires ?",
+            "Open the browser and check bol.com",
+            "Zoek op de website van de gemeente",
+        ] {
+            assert!(wants_browser(words), "{words}");
+        }
+        for words in [
+            "Bonjour !",
+            "Quelle heure est-il à Paris ?",
+            "Ajoute une page au carnet sur les vacances",
+            "Cherche sur le web une recette de crêpes",
+            "Résume le fichier budget.xlsx",
+            "Rappelle-moi d'appeler Léa demain",
+        ] {
+            assert!(!wants_browser(words), "{words}");
+        }
+    }
+
+    /// The turn a preheat was for ended: unused and nothing else since, stopped; used, acted in since it was up, or
+    /// still starting, kept. The marker is taken each time.
+    #[test]
+    fn a_preheated_browser_the_turn_did_not_use_is_stopped_and_only_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.browser.root = dir.path().to_string_lossy().into_owned();
+        // an agent of its own: `WATCHED` is shared with the other tests
+        let place = folder(&config, "preheat-test");
+        std::fs::create_dir_all(&place).unwrap();
+        let marker = place.join(PREHEATED_FILE);
+        assert!(!preheat_unused(&config, "preheat-test", false), "no marker: not preheated");
+        let up = crate::py::time_time();
+        std::fs::write(&marker, format!("{up:.0}")).unwrap();
+        assert!(preheat_unused(&config, "preheat-test", false));
+        assert!(!marker.exists());
+        std::fs::write(&marker, format!("{up:.0}")).unwrap();
+        assert!(!preheat_unused(&config, "preheat-test", true), "used by the turn");
+        std::fs::write(&marker, PREHEAT_STARTING).unwrap();
+        assert!(!preheat_unused(&config, "preheat-test", false), "still starting: the preheat stops it itself");
+        assert!(!marker.exists());
+        std::fs::write(&marker, format!("{:.0}", up - 30.0)).unwrap();
+        touch(&place.join(crate::browser_mcp::ACTED_FILE)).unwrap();
+        assert!(!preheat_unused(&config, "preheat-test", false), "a call in it since it was up");
+    }
 
     /// Review 19/11: every take-over cleared the workers and caches of every site in the whole record (~200 lines,
     /// any age), a PWA the person uses on a site the agent once scripted with them. Only the recent sites now.
