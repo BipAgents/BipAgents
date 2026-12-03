@@ -7,10 +7,11 @@
 //!   entry reads it with `vault_contact_details` (a letter, an e-mail, a form in a message). Passwords and cards stay
 //!   unreadable by the model.
 //! - **Browser**: written into the agent's own Hermes vault as an `address` item (`hermes_secret`) while its browser
-//!   is on, and only then (vault.rs `follow_browser`: an item there shows Hermes' five vault tools on every call), so
-//!   `browser_vault` (`fill`) fills a form's name, address, phone and e-mail (Hermes patch 0017 maps the name, phone and
-//!   e-mail fields; an unpatched Hermes fills the address only, and one that refuses an incomplete address leaves the
-//!   entry to the bridge's own read: handle `bridge`).
+//!   is on, and only then (vault.rs `follow_browser`: an item there shows Hermes' five vault tools on every call).
+//!   Hermes 0.23.1 fills an item only on the site it was saved for (`browser_vault_tool.py _bound_page_origin`,
+//!   `no_origin`), and « Coordonnées » have no site: the agent types them into a form from `vault_contact_details`
+//!   (the tools' texts say so, bench inquiry 03/12 point 3); `browser_vault` stays for logins bound to a site
+//!   (cards stay in the bridge: card_pay.rs).
 //! - **Others-facing agents** (vault.rs `others_facing`: the family's, project, shared agents, agents linked to another
 //!   household) read an entry only when the person gave it to that very agent after the app's « … parle aussi avec …
 //!   Continuer ? » (`confirmed_others`, kept as `confirmed_for` on the item). An agent that became others-facing after
@@ -372,8 +373,8 @@ pub fn tools() -> Vec<Value> {
             "name": READ,
             "description": "The person's contact details (coordonnées) kept in their vault for you: name, birth \
         date, postal address, phones, e-mails, each entry with its label and when to use it. Use them for a letter, \
-        an e-mail, a message or a form (a sign-up, a delivery): in your browser the vault's fill (browser_vault) can \
-        fill a form's name, address, phone and e-mail; type the rest as the entry has them. Never make a detail up, \
+        an e-mail, a message or a form (a sign-up, a delivery): in a web form, type each field yourself as the entry has \
+        it (browser_vault is only for logins saved for a site, never for these). Never make a detail up, \
         not even a placeholder: one a form requires and the entry lacks, ask the person for that one only, then \
         offer to keep it (vault_save_contact_details). When the person names an entry (« mon adresse pro »), call \
         with its label. Personal data: use it only for what the person asked.",
@@ -547,9 +548,8 @@ pub async fn call(state: &crate::app::AppState, agent: &AgentConfig, name: &str,
                 tracing::info!(agent = %agent.name, item = %item.id, "contact details saved by the agent");
                 tool_text(
                     &format!(
-                        "Saved as « {} » in the person's vault (« Coordonnées »); you can use it now (in your browser, \
-                         if you have it on, the vault's fill (browser_vault) fills it). Tell the person in a few \
-                         words.\n{}",
+                        "Saved as « {} » in the person's vault (« Coordonnées »); you can use it now (in a web form, \
+                         type its fields yourself). Tell the person in a few words.\n{}",
                         item.label,
                         chip_line(&mark)
                     ),
