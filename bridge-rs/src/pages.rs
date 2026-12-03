@@ -499,8 +499,9 @@ page's HTML itself (<a href=\"https://…\">); then call create_page again.";
 
 pub const TYPED_AS_HTML: &str = "No page: it keeps what people type (localStorage, Bip.store) and builds HTML from strings (innerHTML, \
 outerHTML, insertAdjacentHTML, document.write…): what a friend types would run as a script in everyone's page. Draw \
-what was typed as TEXT: Bip.rows(el, items, r => [cells…]) for lines, Bip.set(el, text) or el.textContent = text for one \
-value, document.createElement for the structure; then call create_page again.";
+it with the kit instead: Bip.set(el, html) in place of el.innerHTML = html (it keeps simple markup, b, i, span, div, p, \
+br, lists, table rows with their class, and drops anything that could run), Bip.rows(el, items, r => [cells…]) for \
+lines; never el.textContent = html (the tags would show as words); then call create_page again.";
 
 /// Why a page that remembers is refused for building HTML, or a link, from strings (None: it may be kept).
 pub fn draws_typed_html(source: &str) -> Option<&'static str> {

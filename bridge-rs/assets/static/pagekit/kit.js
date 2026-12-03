@@ -328,7 +328,38 @@
     doc.readyState === "loading" ? doc.addEventListener("DOMContentLoaded", run) : run();
   }
 
-  function set(target, text) { var el = $(target); if (el) el.textContent = text; }
+  // Bip.set(el, value): text, or simple markup drawn safely (03/12: a Tricount's « <b>Solde</b><div class="row
+  // between">… » showed as raw tags; a page that remembers may not use innerHTML, so models pass their HTML here). The
+  // string is parsed in an inert document (DOMParser: no script runs, nothing loads there) and only plain elements are
+  // rebuilt, with their class only: no link, image, form field, style or handler, whoever typed the text. A string
+  // without a whole tag (« 3 < 5 », « x<y ») stays text as it is.
+  var KEEP = /^(?:b|strong|i|em|u|s|small|mark|sub|sup|span|div|p|br|hr|ul|ol|li|h[1-6]|table|thead|tbody|tfoot|tr|td|th|caption|section|article|header|footer|blockquote|code|pre|dl|dt|dd|abbr|time|figure|figcaption)$/;
+  var DROP = /^(?:script|style|template|noscript|iframe|frame|frameset|object|embed|applet|svg|math|title|head|meta|link|base|textarea|select|option|optgroup|input|button|form|img|picture|video|audio|source|track|canvas|map|area|portal|dialog|slot)$/;
+  var TAG = /<\/?[a-z][a-z0-9]*(?:\s[^<>]*)?\/?>/i;
+  function markup(into, html) {
+    var parsed = new DOMParser().parseFromString("<!doctype html><body>" + html, "text/html"), budget = 3000;
+    (function copy(from, to, depth) {
+      for (var n = from.firstChild; n && budget > 0; n = n.nextSibling) {
+        budget--;
+        if (n.nodeType === 3) { to.appendChild(doc.createTextNode(n.nodeValue)); continue; }
+        if (n.nodeType !== 1) continue;
+        var tag = n.localName;
+        if (DROP.test(tag) || depth > 40) continue;
+        if (!KEEP.test(tag)) { copy(n, to, depth + 1); continue; }   // a link, a font…: its words only
+        var el = to.appendChild(doc.createElement(tag)), cls = n.getAttribute("class");
+        if (cls && /^[\w -]{1,120}$/.test(cls)) el.className = cls;
+        copy(n, el, depth + 1);
+      }
+    })(parsed.body, into, 0);
+  }
+  function set(target, value) {
+    var el = $(target);
+    if (!el) return;
+    if (typeof value === "string" && TAG.test(value) && typeof DOMParser === "function") {
+      while (el.firstChild) el.removeChild(el.firstChild);
+      markup(el, value);
+    } else el.textContent = value == null ? "" : value;
+  }
   // a KPI value shrinks to its tile, never breaks in a number; again at each change of the page
   function fit() { doc.querySelectorAll(".kpi .v").forEach(function (v) { v.style.fontSize = ""; for (var s = 28; v.scrollWidth > v.clientWidth + 1 && s > 13; s -= 3) v.style.fontSize = s + "px"; }); }
   // a table of 4 columns or more is one card per row on a phone (kit.css), its header's words labelling each cell

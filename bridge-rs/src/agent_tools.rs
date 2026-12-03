@@ -163,7 +163,7 @@ B -> C: label</pre> (boxes and arrows, steps one under the other when too wide),
 - maps: never draw one yourself (no coordinates, no SVG map, no map library): call map_image with the places' names or addresses (and area: the town), then paste the short <figure class="map-card"> it gives as it is; the bridge fills in the places (a live map in the app, « Open in Maps » on each place, its picture elsewhere)
 - Bip.fmt(n, digits, unit) formats in the person's language. Chart.js 4 too if you need more: <script src="chart.js"></script> (already in the app's colours).
 - PAGES YOU KEEP UP TO DATE (a dashboard, prices, scores): their data in localStorage keys (JSON); any later turn, a routine or a task writes it with page_data {page, ops:[{op:"set", key, value}]}, never by making the page again.
-- PAGES THAT REMEMBER: what the page keeps (localStorage, its fields) is saved and shared by itself, everyone who sees the page sees it (addEventListener("storage", draw) shows the others' changes live). What people typed is TEXT: draw it with textContent, Bip.rows or Bip.set (text only: HTML given to it shows as raw tags), never in innerHTML. Never passwords or card numbers in a page.
+- PAGES THAT REMEMBER: what the page keeps (localStorage, its fields) is saved and shared by itself, everyone who sees the page sees it (addEventListener("storage", draw) shows the others' changes live). Never innerHTML there (the page is refused): draw lines with Bip.rows(el, items, r => [cells…]), and any other block with Bip.set(el, html): text or simple markup (b, i, span, div, p, br, lists, table rows, class="…" only: links, images, styles, fields and handlers are dropped), what people typed included; el.textContent shows tags as raw text. Never passwords or card numbers in a page.
 EXAMPLES (the kit's API, not a layout to copy):
 1 comparison: <h1>Mutuelles</h1><p class="sub">Devis du 12/10</p><div class="table-wrap"><table class="sort"><thead><tr><th>Offre</th><th class="n">€/mois</th><th class="n">Optique</th></tr></thead><tbody><tr class="best"><td>Alan</td><td class="n">42</td><td class="n">200 €</td></tr><tr><td>MGEN</td><td class="n">48</td><td class="n">150 €</td></tr></tbody></table></div><p class="note">Alan : le moins cher et le mieux remboursé.</p>
 2 remembers: <h1>🧾 Dépenses du week-end</h1><p class="sub">Tapez une dépense, tout le monde la voit</p><div class="card"><input id="w" placeholder="Quoi"> <input id="e" inputmode="decimal" placeholder="€"> <button id="go">Ajouter</button></div><div class="table-wrap"><table id="t"></table></div><p class="big" id="sum"></p><script>var START=[{value:{what:"Gîte",cents:48000},by:"Sam"}];function draw(){var rows=START.concat(Bip.store.items("depenses"));Bip.rows("#t",rows,function(r){return [r.value.what,Bip.fmt(r.value.cents/100,2,"€"),r.by]});Bip.set("#sum",Bip.fmt(rows.reduce(function(s,r){return s+(r.value.cents|0)},0)/100,2,"€"))}Bip.store.onChange(draw);go.onclick=function(){var c=Bip.cents(e.value);if(w.value&&c>0){Bip.store.add("depenses",{what:w.value,cents:c});w.value=e.value=""}}</script>
@@ -2881,9 +2881,9 @@ mod tests {
         // review 20/11: a layout example is copied as the template: the examples teach the kit's API only
         assert!(!d.contains("<style>.day{") && d.contains("not from a template") && d.contains("in one go"));
         // second bench 20/11: totals typed by hand were wrong, the store's lines read without .value, HTML given to
-        // Bip.set shown as tags
+        // Bip.set shown as tags; 03/12: Bip.set draws simple markup, so a remembering page's HTML goes there
         assert!(d.contains("never typed by you") && d.contains("in a JS constant") && d.contains("r.value.cents"));
-        assert!(d.contains("HTML given to it shows as raw tags") && d.contains("no <head>"));
+        assert!(d.contains("Bip.set(el, html)") && d.contains("el.textContent shows tags as raw text") && d.contains("no <head>"));
         for robust in ["Bip.bars(", "map_image", "Bip.store.add(", "textContent", "page_data", "--accent: the agent's colour"] {
             assert!(d.contains(robust), "{robust}");
         }
