@@ -257,3 +257,12 @@ def test_a_server_of_the_offer_waits_for_its_bridge_before_moving_back(tmp_path,
     said = rustbridge.pick_released(repo, only_v1, wait=35, sleep=sleep, clock=lambda: now[0])
     assert "installing the one before" in said and git("rev-parse", "HEAD").strip() == v1
     assert now[0] == 35 * 60
+
+
+def test_a_machine_without_our_builds_is_told_how_to_build_with_little_memory():
+    """3/12: the release build peaks near 10 GB in one rustc (-j 1 doesn't lower it, LTO off does): the advice a person
+    building it on an 8 GB server gets."""
+    said = rustbridge.unsupported("Linux", "riscv64")
+    assert "Linux riscv64" in said and "cargo build --release" in said
+    assert "CARGO_PROFILE_RELEASE_LTO=false" in said and "swap" in said
+    assert "`-j 1` does not lower it" in said
