@@ -6,6 +6,7 @@ HTML through Bip.set (text). Pages are free (« THE LOOK IS YOURS »): innerHTML
 a page inserts while it runs is cleaned by the kit instead. Here: the Tricount drawn with innerHTML shows elements; what
 one person types, inserted by any sink in another person's page, runs nothing, loads nothing, can't overlay; the page's
 own markup is untouched; the page can't take the guard off, nor reach the browser's own setters through a frame."""
+import re
 import time
 
 import pytest
@@ -130,7 +131,7 @@ def test_what_one_person_types_runs_nothing_and_cant_overlay_in_another_persons_
                    fixed: all.filter(e => ['fixed', 'absolute', 'sticky'].includes(getComputedStyle(e).position)).length,
                    html: l.innerHTML}}; }})()""")
         assert got["bad"] == 0, got
-        assert got["fixed"] == 0 and not any("url(" in s or "position:" in s.replace(" ", "") or "z-index" in s or "initial" in s for s in got["styles"]), got
+        assert got["fixed"] == 0 and not any("url(" in s or re.search(r"(^|;)\s*position\s*:", s) or "z-index" in s or "initial" in s for s in got["styles"]), got
         # only the page's own delete button keeps a handler
         assert got["handlers"] == ["onclick=del(0)"], got
         assert "Resto" in got["text"] and "lien" in got["text"] and "voile" in got["text"], got
