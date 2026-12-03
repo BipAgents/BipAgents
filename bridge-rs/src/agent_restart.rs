@@ -732,6 +732,23 @@ pub async fn group_calm(config: &Config, agent: &AgentConfig) -> Option<Vec<Stri
     Some(agents.iter().map(|a| a.name.clone()).collect())
 }
 
+/// The configuration as it is now, once the loop runs (None in tests).
+pub fn current_config() -> Option<std::sync::Arc<Config>> {
+    APP.get().map(|state| state.config())
+}
+
+/// Whether `agent` does nothing now (`activity`, and no turn its run hub follows): Some(true) or Some(false). None when
+/// the loop isn't running (tests) or the place sleeps: nothing is done to it then (shares.rs removes its sandbox
+/// container only when it is calm, never during a turn).
+pub async fn agent_calm(config: &Config, agent: &AgentConfig) -> Option<bool> {
+    let state = APP.get()?;
+    if state.sleep.enabled() && state.sleep.asleep() {
+        return None;
+    }
+    let busy = activity(state, config, agent, py::time_time()).await.busy().is_some();
+    Some(!busy && !state.hub.agent_running(&agent.name))
+}
+
 /// The loop (app.rs): every `tick_seconds`, each gateway looked at.
 pub async fn run_forever(state: AppState) {
     let _ = APP.set(state.clone());

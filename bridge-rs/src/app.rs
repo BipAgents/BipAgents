@@ -406,6 +406,7 @@ impl AppState {
             // « what my agents know about me » common to the person's own agents (shared_memory.rs)
             self.spawn(crate::shared_memory::run_forever(self.clone()));
             self.spawn(crate::shares::mirror_forever(self.config.clone()));
+            self.spawn(crate::shares::holders_forever(self.config.clone(), crate::agents_admin::default_run()));
             self.spawn(crate::agent_tools::register_all(self.config.clone(), agents_admin::default_run()));
             // a creation cut short by the bridge's stop: its half-made profile removed, never offered to link; then
             // the spares missing (taken before a stop, or their profiles gone), made once the hub is calm

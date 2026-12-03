@@ -5,7 +5,9 @@
 //! in the reader's sandbox, read-only, as `/lecture/<source>`. Nothing else of either agent is visible to the other:
 //! not its memory, conversations, keys or other files.
 //!
-//! The mounts are Hermes' own `terminal.docker_volumes` of each profile: entries the person added by hand are kept.
+//! The mounts are Hermes' own `terminal.docker_volumes` of each profile (entries the person added by hand are kept);
+//! on an install that keeps the folders in volumes, what an agent reads is mounted from its holder container instead
+//! (`--volumes-from`, below: a new agent changes no other agent's profile).
 //! Who reads whom is the rules' (rules.rs: « lisent les dossiers partagés » none | some | all, « à l'écart »; `load`
 //! is what they allow); `<data>/shares.json`, the links of before them, is never read again. A change of the rules
 //! mounts again once (`sync`), for the agents concerned only: the sandboxes pick the new mounts up when they start
@@ -207,6 +209,12 @@ pub fn share_entry(config: &Config, entry: &str) -> bool {
         || target.starts_with("/lecture/")
 }
 
+/// An isolated sandbox's own shared folder, always mounted (a reader coming or going never changes its profile); what
+/// it reads is in its holder (`hold`).
+pub fn own_share(agent: &str) -> String {
+    format!("{}:/partage", volume_name(agent))
+}
+
 /// The shared folders' mounts of `agent`: its own at /partage when another agent reads it, and what it may read at
 /// /lecture/<source>, read-only. `named`: the podman volumes, else the folders of this machine.
 pub fn share_mounts(config: &Config, agent: &str, reads: &[(String, String)], named: bool) -> Vec<String> {
@@ -339,6 +347,11 @@ async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, 
         let Some(agent) = agent else { continue };
         let Some(folder) = profile_dir(config, agent).filter(|f| f.is_dir()) else { continue };
         let linked = wanted.iter().any(|(a, b)| a == name || b == name);
+        // holders for the isolated sandboxes; a sandbox the bridge doesn't isolate (its desktop inside) as before
+        let held = holders(config) && crate::sandbox::isolates(config, agent);
+        if held && hold(config, name, &folder, wanted, run).await {
+            refresh_soon(config, name);
+        }
         if crate::sandbox::isolates(config, agent) {
             // Its volumes, beside the ones of its isolated sandbox; the file tools' skill. What it may no longer read
             // goes from the copies the tools made.
@@ -354,7 +367,7 @@ async fn mount(config: &Config, before: &[(String, String)], wanted: &[(String, 
         let current = docker_volumes(&folder);
         let volumes = volumes_for(config, name, wanted, &current);
         let paired = before.iter().chain(wanted.iter()).any(|(a, b)| a == name || b == name);
-        if paired || volumes != current {
+        if (paired && !held) || volumes != current {
             set_volumes(&folder, &volumes).await?;
         }
         write_skill(&folder, linked, skill())?;
@@ -405,6 +418,9 @@ pub async fn heal_mounts_with(config: &Config, run: &Run, isolated_ok: bool) {
             continue;
         }
         let linked = reads.iter().any(|(a, b)| a == name || b == name);
+        // a sandbox the bridge doesn't isolate (isolation off, its desktop inside): what it reads is listed in its
+        // profile, never a holder
+        let _ = set_holder_arg(config, name, &folder, false);
         let current = docker_volumes(&folder);
         let volumes = volumes_for(config, name, &reads, &current);
         if volumes != current {
@@ -486,6 +502,7 @@ pub async fn forget(config: &Config, agent: &str, run: &Run) -> anyhow::Result<(
     // out of the rules' lists, and the others' mounts without it
     crate::rules::change(config, |rules| rules.forget_agent(agent))?;
     sync(config, run).await?;
+    forget_holder(config, agent, run).await;
     if volume_folders(config).contains_key(agent) {
         if let Some(podman) = crate::sandbox::engine(config) {
             if let Err(exc) = run(args(&[&podman, "volume", "rm", "-f", &volume_name(agent)]), BTreeMap::new()).await {
@@ -505,6 +522,338 @@ pub async fn forget(config: &Config, agent: &str, run: &Run) -> anyhow::Result<(
         }
     }
     Ok(())
+}
+
+// --- what an agent reads: its holder ------------------------------------------------------------------------------
+//
+// On an install that keeps the shared folders in volumes (podman), what an agent reads is not listed in its profile:
+// a container per agent, never started, holds those volumes read-only (`bipagents-lecture-<place>-<agent>`), and the
+// agent's sandbox mounts them with `--volumes-from` (a fixed argument of its profile, beside its own `/partage`). A
+// new agent or a changed rule makes holders again (`podman create --replace`, ~0.1 s each), never another agent's
+// profile (2/12 lab: every agent read every other through its own `docker_volumes`, so each creation rewrote every
+// profile's config.yaml and .env, and Hermes rebuilt each of them, ~2 s each, one at a time: the new agents were
+// served only after all of them). Who reads whom stays the rules' (`load`): a Health agent's folder is never in any
+// holder. Hermes keeps one running container per profile and takes it again while its mounts don't change, so a
+// holder made again also has its agent's sandbox container removed once the agent does nothing (`refresh_soon`):
+// its next command starts a new one with the new mounts. A holder that can't be made never stops its agent: its
+// profile goes without the argument (its own `/partage` only), said in the log, until it can be made.
+
+/// The label of every holder of this place, and of the holders of one agent.
+const HOLDER_ROLE: &str = "bipagents.role=lecture";
+/// How long a holder seen there is taken as there (`holder_ready`, before each turn).
+const HOLDER_FRESH: Duration = Duration::from_secs(30);
+/// How often the holders are looked at (made again when missing, sandboxes waiting for a calm agent).
+const HOLDERS_EVERY: Duration = Duration::from_secs(60);
+
+/// This place's mark in its holders' names: two places of one account never share a holder.
+fn place_tag(config: &Config) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(config.data_dir().as_bytes()))[..8].to_string()
+}
+
+/// The holder of what `agent` reads.
+pub fn holder_name(config: &Config, agent: &str) -> String {
+    format!("bipagents-lecture-{}-{agent}", place_tag(config))
+}
+
+/// The argument of `agent`'s sandbox that mounts its holder.
+pub fn holder_arg(config: &Config, agent: &str) -> String {
+    format!("--volumes-from={}", holder_name(config, agent))
+}
+
+/// A holder's argument, as this bridge writes them (any place's: an agent moved from another keeps none of its own).
+pub fn is_holder_arg(arg: &str) -> bool {
+    arg.starts_with("--volumes-from=bipagents-lecture-")
+}
+
+/// Whether this install mounts what its agents read from holders (it keeps the shared folders in podman volumes).
+pub fn holders(config: &Config) -> bool {
+    in_volumes(config)
+}
+
+/// What `agent` reads, as its holder mounts it (read-only), for the reads `reads`.
+pub fn holder_mounts(agent: &str, reads: &[(String, String)]) -> Vec<String> {
+    let sources: BTreeSet<&String> = reads.iter().filter(|(r, s)| r == agent && s != agent).map(|(_, s)| s).collect();
+    sources.into_iter().map(|s| format!("{}:/lecture/{s}:ro", volume_name(s))).collect()
+}
+
+/// The mounts each holder was last made with (`<data>/sandbox.json`, `holders`).
+pub fn holders_made(config: &Config) -> BTreeMap<String, Vec<String>> {
+    let state = crate::sandbox::load_state(config);
+    let Some(Value::Object(made)) = state.get("holders") else { return BTreeMap::new() };
+    made.iter()
+        .map(|(agent, mounts)| {
+            let mounts = mounts.as_array().map(|m| m.iter().map(crate::py::py_str).collect()).unwrap_or_default();
+            (agent.clone(), mounts)
+        })
+        .collect()
+}
+
+/// Holders seen there lately, with when.
+static SEEN: std::sync::LazyLock<Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+    std::sync::LazyLock::new(Default::default);
+/// Agents whose holder was made again, their sandbox container still to remove once they do nothing (kept in
+/// `<data>/sandbox.json`, `holders_stale`, for a stop meanwhile).
+static STALE: std::sync::LazyLock<Mutex<BTreeSet<String>>> = std::sync::LazyLock::new(Default::default);
+
+fn keep_stale(config: &Config) {
+    let stale: Vec<String> = STALE.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+    let _ = crate::sandbox::save_state(config, |state| {
+        state.insert("holders_stale".into(), json!(stale));
+    });
+}
+
+fn seen_now(name: &str) {
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), std::time::Instant::now());
+}
+
+/// `agent`'s holder made with `mounts` (made again when it was there: `--replace`), and kept in the state.
+async fn make_holder(config: &Config, agent: &str, mounts: &[String], run: &Run) -> anyhow::Result<()> {
+    let podman = crate::sandbox::engine(config).ok_or_else(|| anyhow::anyhow!("no podman here"))?;
+    let name = holder_name(config, agent);
+    let mut command = vec![podman, "create".into(), "--replace".into(), "--name".into(), name.clone()];
+    for label in [HOLDER_ROLE.to_string(), format!("bipagents.place={}", place_tag(config)), format!("bipagents.agent={agent}")] {
+        command.extend(["--label".to_string(), label]);
+    }
+    for mount in mounts {
+        command.extend(["-v".to_string(), mount.clone()]);
+    }
+    // no image (one may not be there yet, a pull may be refused): an empty folder of the bridge's as its root, never
+    // started
+    let root = PathBuf::from(config.data_dir()).join("holder-root");
+    std::fs::create_dir_all(&root)?;
+    command.extend(["--rootfs".to_string(), root.to_string_lossy().into_owned(), "true".to_string()]);
+    run(command, BTreeMap::new()).await?;
+    seen_now(&name);
+    let kept = json!(mounts);
+    crate::sandbox::save_state(config, |state| {
+        let made = state.entry("holders").or_insert_with(|| json!({}));
+        if !made.is_object() {
+            *made = json!({});
+        }
+        made[agent] = kept;
+    })?;
+    tracing::info!(target: "bipbridge::sandbox", agent, holder = %name, reads = mounts.len(), "what the agent reads: its holder made");
+    Ok(())
+}
+
+/// Whether `agent`'s holder is there (seen within `HOLDER_FRESH`, else asked).
+async fn present(config: &Config, agent: &str, run: &Run) -> bool {
+    let name = holder_name(config, agent);
+    let fresh = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get(&name).is_some_and(|at| at.elapsed() < HOLDER_FRESH);
+    if fresh {
+        return true;
+    }
+    let Some(podman) = crate::sandbox::engine(config) else { return false };
+    let there = run(args(&[&podman, "container", "exists", &name]), BTreeMap::new()).await.is_ok();
+    if there {
+        seen_now(&name);
+    }
+    there
+}
+
+/// `agent`'s holder as `reads` want it: made when missing or when its mounts differ. Whether what it holds changed
+/// (its sandbox container then goes once the agent does nothing: `refresh_soon`).
+pub async fn set_holder(config: &Config, agent: &str, reads: &[(String, String)], run: &Run) -> anyhow::Result<bool> {
+    let wanted = holder_mounts(agent, reads);
+    let made = holders_made(config).remove(agent);
+    if made.as_ref() == Some(&wanted) && present(config, agent, run).await {
+        return Ok(false);
+    }
+    let changed = made.as_ref().is_some_and(|m| *m != wanted);
+    if changed {
+        // its old sandbox marked to go first: a holder that can't be made, or a stop before it is, never leaves it
+        // reading what was revoked (Hermes takes the same container again: review of shares-holder R1)
+        refresh_soon(config, agent);
+    }
+    make_holder(config, agent, &wanted, run).await?;
+    Ok(changed)
+}
+
+/// `agent`'s profile with its holder's argument (`on`) or without it, the person's own arguments kept. Whether it was
+/// written.
+pub fn set_holder_arg(config: &Config, agent: &str, folder: &Path, on: bool) -> anyhow::Result<bool> {
+    let data = profile_config(folder);
+    let current: Vec<String> = match data.get("terminal").and_then(|t| t.get("docker_extra_args")) {
+        Some(Value::Array(items)) => items.iter().map(crate::py::py_str).collect(),
+        _ => Vec::new(),
+    };
+    let mut wanted: Vec<String> = current.iter().filter(|a| !is_holder_arg(a)).cloned().collect();
+    if on {
+        wanted.push(holder_arg(config, agent));
+    }
+    if wanted == current {
+        return Ok(false);
+    }
+    crate::profile_files::set_terminal(folder, "docker_extra_args", &json!(wanted))
+}
+
+/// `agent`'s holder made, then named in its profile; one that can't be made leaves the profile without it (its own
+/// `/partage` only, never a sandbox that can't start). Whether what it reads changed.
+pub async fn hold(config: &Config, agent: &str, folder: &Path, reads: &[(String, String)], run: &Run) -> bool {
+    match set_holder(config, agent, reads, run).await {
+        Ok(changed) => {
+            if let Err(exc) = set_holder_arg(config, agent, folder, true) {
+                tracing::warn!(target: "bipbridge::sandbox", agent, error = %exc, "holder not named in the profile");
+            }
+            changed
+        }
+        Err(exc) => {
+            tracing::warn!(target: "bipbridge::sandbox", agent, error = %crate::agents_admin::tail(&format!("{exc:#}"), 200),
+                "holder not made: the agent reads no other agent's folder for now, its own /partage only");
+            let _ = set_holder_arg(config, agent, folder, false);
+            // its sandbox may still mount the old holder's reads: it goes once the agent does nothing (review R1);
+            // the minute's round makes the holder again (`heal_holders`)
+            refresh_soon(config, agent);
+            false
+        }
+    }
+}
+
+/// Before a turn of `agent`: its holder there when its profile names it (made again as the rules want it now, never
+/// from what was kept: a podman reset, a move), and its old sandbox gone when a change of what it reads waits for a
+/// calm moment (review R1: a revoked read never stays until the minute's round). Never fails the turn: a holder that
+/// can't be made leaves the profile without it, logged.
+pub async fn holder_ready(config: &Config, agent: &AgentConfig) {
+    if !holders(config) || agent.shares == "external" {
+        return;
+    }
+    let run = crate::agents_admin::default_run();
+    if let Some(folder) = profile_dir(config, agent).filter(|f| f.is_dir()) {
+        let named = match profile_config(&folder).get("terminal").and_then(|t| t.get("docker_extra_args")) {
+            Some(Value::Array(items)) => items.iter().any(|a| a.as_str().is_some_and(is_holder_arg)),
+            _ => false,
+        };
+        if named && !present(config, &agent.name, &run).await {
+            hold(config, &agent.name, &folder, &load(config), &run).await;
+        }
+    }
+    if STALE.lock().unwrap_or_else(|e| e.into_inner()).contains(&agent.name) {
+        refresh_one(config, agent, &run).await;
+    }
+}
+
+/// `agent`'s sandbox container to remove once it does nothing (its holder was made again).
+pub fn refresh_soon(config: &Config, agent: &str) {
+    STALE.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.to_string());
+    keep_stale(config);
+}
+
+/// The sandbox containers of the agents whose holder changed, removed when each does nothing (never during a turn:
+/// agent_restart.rs `agent_calm`); the others stay for the next round. Hermes starts a new one at the next command.
+async fn refresh_calm(config: &Config, run: &Run) {
+    let waiting: Vec<String> = STALE.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+    for name in waiting {
+        match config.agent(Some(&name)).cloned() {
+            Some(agent) => {
+                refresh_one(config, &agent, run).await;
+            }
+            None => {
+                STALE.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+                keep_stale(config);
+            }
+        }
+    }
+}
+
+/// `agent`'s sandbox containers removed if it does nothing now (never during a turn); whether they went.
+async fn refresh_one(config: &Config, agent: &AgentConfig, run: &Run) -> bool {
+    let Some(podman) = crate::sandbox::engine(config) else { return false };
+    let name = agent.name.clone();
+    {
+        if crate::agent_restart::agent_calm(config, agent).await != Some(true) {
+            return false;
+        }
+        let listed = run(
+            args(&[&podman, "ps", "-a", "-q", "--filter", "label=hermes-agent=1", "--filter", &format!("label=hermes-profile={name}")]),
+            BTreeMap::new(),
+        )
+        .await;
+        // podman not answering (a stale lock): never read as « no container », the mark stays for the next try
+        // (review of shares-holder R4)
+        let Ok(listed) = listed else { return false };
+        let ids: Vec<&str> = listed.split_whitespace().collect();
+        if !ids.is_empty() {
+            let mut command = args(&[&podman, "rm", "-f"]);
+            command.extend(ids.iter().map(|s| s.to_string()));
+            if let Err(exc) = run(command, BTreeMap::new()).await {
+                tracing::warn!(target: "bipbridge::sandbox", agent = %name, error = %crate::agents_admin::tail(&exc.to_string(), 200), "sandbox not made again for its new reads");
+                return false;
+            }
+            tracing::info!(target: "bipbridge::sandbox", agent = %name, containers = ids.len(), "sandbox made again at its next command: what it reads changed");
+        }
+        STALE.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+        keep_stale(config);
+    }
+    true
+}
+
+/// Every minute: the holders this place's profiles name made again when missing (a podman reset), and the sandboxes
+/// waiting for a calm agent (`refresh_calm`).
+pub async fn holders_forever(shared: SharedConfig, run: Run) {
+    // the sandboxes still waiting when the bridge stopped
+    if let Some(Value::Array(kept)) = crate::sandbox::load_state(&shared.get()).get("holders_stale") {
+        STALE.lock().unwrap_or_else(|e| e.into_inner()).extend(kept.iter().filter_map(Value::as_str).map(str::to_string));
+    }
+    loop {
+        tokio::time::sleep(HOLDERS_EVERY).await;
+        let config = shared.get();
+        if !holders(&config) {
+            continue;
+        }
+        heal_holders(&config, &run).await;
+        refresh_calm(&config, &run).await;
+    }
+}
+
+/// Each isolated sandbox's holder as the rules want it (one `podman ps` for all): made again when missing (a podman
+/// reset) or different, and named again in a profile a failure had left without it (review R1: compared with the
+/// rules, never with what was kept); the holders of agents gone removed.
+pub async fn heal_holders(config: &Config, run: &Run) {
+    let Some(podman) = crate::sandbox::engine(config) else { return };
+    let label = format!("label=bipagents.place={}", place_tag(config));
+    let Ok(listed) = run(args(&[&podman, "ps", "-a", "--filter", &label, "--format", "{{.Names}}"]), BTreeMap::new()).await
+    else {
+        return;
+    };
+    let there: BTreeSet<&str> = listed.split_whitespace().collect();
+    // the holders of agents gone (a spare thrown away, an agent deleted while podman was away), removed
+    let prefix = holder_name(config, "");
+    let pooled = crate::agent_pool::pooled(config);
+    for name in &there {
+        let Some(agent) = name.strip_prefix(prefix.as_str()) else { continue };
+        if !config.agents.contains_key(agent) && !pooled.contains(agent) && !crate::agent_pool::is_held(agent) {
+            forget_holder(config, agent, run).await;
+        }
+    }
+    for name in &there {
+        seen_now(name);
+    }
+    let reads = load(config);
+    for agent in config.agents.values().filter(|a| a.shares != "external" && crate::sandbox::isolates(config, a)) {
+        let Some(folder) = profile_dir(config, agent).filter(|f| f.is_dir()) else { continue };
+        if !there.contains(holder_name(config, &agent.name).as_str()) {
+            // gone: never taken as there from an earlier look
+            SEEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&holder_name(config, &agent.name));
+        }
+        hold(config, &agent.name, &folder, &reads, run).await;
+    }
+}
+
+/// A deleted agent's holder removed, and its record.
+pub async fn forget_holder(config: &Config, agent: &str, run: &Run) {
+    if let Some(podman) = crate::sandbox::engine(config) {
+        let name = holder_name(config, agent);
+        let _ = run(args(&[&podman, "rm", "-f", &name]), BTreeMap::new()).await;
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+    }
+    STALE.lock().unwrap_or_else(|e| e.into_inner()).remove(agent);
+    keep_stale(config);
+    let _ = crate::sandbox::save_state(config, |state| {
+        if let Some(Value::Object(made)) = state.get_mut("holders") {
+            made.remove(agent);
+        }
+    });
 }
 
 // --- the volumes ---------------------------------------------------------------------------------------------------
@@ -945,6 +1294,10 @@ mod tests {
         let reads = vec![("vie".to_string(), "wellness".to_string())];
         assert_eq!(share_mounts(&config, "wellness", &reads, true), ["bipagents-share-wellness:/partage"]);
         assert_eq!(share_mounts(&config, "vie", &reads, true), ["bipagents-share-wellness:/lecture/wellness:ro"]);
+        // an isolated sandbox: its own folder always, what it reads in its holder (never in its profile: 2/12)
+        assert_eq!(own_share("vie"), "bipagents-share-vie:/partage");
+        assert_eq!(holder_mounts("vie", &reads), ["bipagents-share-wellness:/lecture/wellness:ro"]);
+        assert!(holder_mounts("wellness", &reads).is_empty());
         let root = shares_root(&config).to_string_lossy().into_owned();
         assert_eq!(share_mounts(&config, "vie", &reads, false), [format!("{root}/wellness:/lecture/wellness:ro,z")]);
         assert!(share_entry(&config, "bipagents-share-wellness:/lecture/wellness:ro"));
