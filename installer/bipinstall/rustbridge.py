@@ -255,9 +255,15 @@ def local_build(home: Path, release: str, folder: Path) -> Path:
 def unsupported(system: Optional[str] = None, machine: Optional[str] = None) -> str:
     """What a machine with no build of ours is told."""
     system, machine = system or platform.system(), machine or platform.machine()
+    # Memory, measured on aibox 3/12 (peak of the one rustc compiling the bridge, from scratch): 9.9 GB as it is (LTO,
+    # one codegen unit), 13.7 GB with -j 1 (-j only limits how many crates build at once, not that one), 8.6 GB with
+    # LTO off and 16 codegen units. Hence: swap below 12 GB, and LTO off (the release battery's lab does the same on 8 GB).
     return (f"BipAgents' bridge has ready-made builds for Linux (x86_64, ARM64), Windows through WSL2 and macOS, "
             f"not for this machine ({system} {machine}). It can be built on it (Rust: `cargo build --release` in "
-            f"{REPO / 'bridge-rs'}), then this run again with {BUILD}={REPO / 'bridge-rs' / 'target' / 'release'}.")
+            f"{REPO / 'bridge-rs'}), then this run again with {BUILD}={REPO / 'bridge-rs' / 'target' / 'release'}. "
+            f"That build needs about 10 GB of memory, `-j 1` does not lower it: with less than 12 GB, add swap "
+            f"(8 GB) and build with `CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 "
+            f"cargo build --release` (about 9 GB, a slightly slower bridge).")
 
 
 def ensure(home: Path, repo: Path = REPO, runner=None) -> Path:
