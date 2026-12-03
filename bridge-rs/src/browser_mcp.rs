@@ -3542,6 +3542,20 @@ impl Proxy {
                 self.touch();
                 return;
             }
+            if self.stuck.load(Ordering::SeqCst) {
+                // the captcha check went unanswered (`server_stuck`): no answer is no « no captcha ». Never sent to
+                // the server `ensure_server` would start again (review of nav-speed 3/12, B1)
+                log(&format!("{tool} not done: the browser stopped answering the captcha check"));
+                let mut answer = refused(STUCK);
+                self.answered_call(&named, named != tool, &mut answer);
+                answer.insert("id".into(), ident);
+                if !self.in_flight_cancelled() {
+                    self.to_client(&Value::Object(answer));
+                }
+                self.calls.fetch_sub(1, Ordering::SeqCst);
+                self.touch();
+                return;
+            }
         }
         let started = crate::py::monotonic();
         let result: Result<(), String> = async {

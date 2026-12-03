@@ -1978,6 +1978,64 @@ async fn a_guard_look_the_server_never_answers_ends_the_call_in_seconds_and_the_
     );
 }
 
+/// A stealth server that writes down each tool it is called with (`called.log`), never answers the first
+/// execute_script (whatever its restarts) and answers `null` to the later ones.
+const FIRST_SCRIPT_HANGS_SERVER: &str = r#"
+import json, sys
+log = sys.argv[1]
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    if m["method"] == "initialize":
+        r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}},
+             "serverInfo": {"name": "stealth", "version": "1"}}
+    elif m["method"] == "tools/list":
+        r = {"tools": [{"name": "click_element", "inputSchema": {"type": "object"}}]}
+    elif m["method"] == "tools/call":
+        name = m["params"]["name"]
+        open(log, "a").write(name + "\n")
+        if name == "execute_script":
+            # counted across the server's restarts
+            if open(log).read().count("execute_script") == 1:
+                continue
+            r = {"content": [{"type": "text", "text": "null"}], "structuredContent": {"result": None}}
+        else:
+            r = {"content": [{"type": "text", "text": "did " + name}]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+
+/// Review of nav-speed (3/12), B1: the captcha check before a click (`check_before`) went unanswered, the real server
+/// was ended (`server_stuck`), and no answer read as « no captcha »: the click went to the server started again,
+/// unchecked. Expected: the click is never sent, the answer is `STUCK`.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_a_stuck_captcha_check_never_lets_the_click_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let mut settings = config(tmp);
+    let called = tmp.join("called.log");
+    std::fs::write(tmp.join("hang.py"), FIRST_SCRIPT_HANGS_SERVER).unwrap();
+    settings.insert("server".into(), json!([python(), tmp.join("hang.py").to_string_lossy(), called.to_string_lossy()]));
+    settings.shift_remove("cdp_port");
+    settings.insert("own_request_seconds".into(), json!(1));
+    let out = Out::default();
+    let proxy = Proxy::new(settings, Box::new(out.clone()));
+    proxy.handle(init()).await;
+    // the server running, as after the agent's first call (`check_before` looks only then)
+    proxy.ensure_server().await.unwrap();
+    let click = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "click_element",
+                       "arguments": {"instance_id": "i1", "selector": "#send"}}});
+    tokio::time::timeout(Duration::from_secs(30), proxy.handle(click)).await.expect("the click hung");
+    let messages = out.messages();
+    proxy.stop_child().await;
+    let sent = std::fs::read_to_string(&called).unwrap_or_default();
+    assert!(!sent.lines().any(|l| l == "click_element"), "the click went out unchecked: {sent:?}");
+    let answer = messages.iter().find(|m| m["id"] == json!(1)).expect("answered");
+    assert_eq!(answer["result"]["content"][0]["text"], json!(browser_mcp::STUCK), "{answer}");
+}
+
 /// A stealth server that writes down (`seen.log`) every `notifications/cancelled` it gets, with the ids of the calls
 /// it is running at that moment; each call takes 1.5 s.
 const CANCEL_LOG_SERVER: &str = r#"
