@@ -18,6 +18,9 @@
 //! use (bip-browser-mcp's first start, or the person's « Bureau »): an agent that never browses costs nothing, and
 //! creating one is a few file writes.
 //!
+//! While it runs, the bridge watches it (browser_watchdog.rs): one that stopped answering, or burns CPU with nothing
+//! going on, is restarted, its profile kept.
+//!
 //! Linux only: the screen is an X server in the container.
 
 use std::collections::{BTreeMap, HashSet};
@@ -677,9 +680,30 @@ pub fn tidy_vault_typed(config: &Config) -> usize {
         .count()
 }
 
-/// Someone uses the agent's browser (the person watching its desktop): not stopped for `idle_minutes` from now.
+/// The bridge acts in the agent's browser (a payment's page, a vault fill, a terms box): not stopped for
+/// `idle_minutes` from now, and an action for the watchdog (`browser_mcp::ACTED_FILE`, browser_watchdog.rs).
 pub fn busy(config: &Config, agent: &str) {
+    let place = folder(config, agent);
+    let _ = touch(&place.join("busy"));
+    let _ = touch(&place.join(crate::browser_mcp::ACTED_FILE));
+}
+
+/// When the person last watched each agent's browser (a frame of its page or of its desktop sent to the app), by its
+/// name: monotonic seconds.
+static WATCHED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, f64>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The person watches the agent's desktop (« Bureau »): not stopped for `idle_minutes` from now, and the watchdog
+/// leaves its CPU alone meanwhile (the frames sent cost some: browser_watchdog.rs). Not an action: a browser that
+/// stopped answering is restarted even while watched.
+pub fn watched(config: &Config, agent: &str) {
     let _ = touch(&folder(config, agent).join("busy"));
+    WATCHED.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.to_string(), crate::py::monotonic());
+}
+
+/// The person watched the agent's browser within the last `seconds`.
+pub fn watched_within(agent: &str, seconds: f64) -> bool {
+    WATCHED.lock().unwrap_or_else(|e| e.into_inner()).get(agent).is_some_and(|t| crate::py::monotonic() - t < seconds)
 }
 
 /// A run that used the agent's browser ended (completed or failed) and no other run of the agent still uses it: its

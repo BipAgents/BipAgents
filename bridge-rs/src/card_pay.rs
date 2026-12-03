@@ -120,7 +120,7 @@ const RELOAD_WAIT: Duration = Duration::from_secs(20);
 const FORM_WAIT: Duration = Duration::from_secs(8);
 /// Where the browser's MCP gates count the tool calls they let through that are still running (browser/hold_gate.py:
 /// one file per gate, named by its process id, holding the count).
-const CALLS_DIR: &str = "/tmp/bipagents-calls";
+pub(crate) const CALLS_DIR: &str = "/tmp/bipagents-calls";
 
 /// The one way to pay with a card (card-guards, 14/11), in pay_with_card's description and the refusals.
 pub const CARD_RULE: &str = "This is the only way to pay with a card: never type a card's number, expiry, holder or \

@@ -860,7 +860,7 @@ async fn session(state: AppState, agent: String, phone: Phone, socket: WebSocket
                     next_ack = Instant::now() + interval;
                     if touched.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                         touched = Some(Instant::now());
-                        crate::browsers::busy(&state.config(), &agent); // watched: not stopped as unused
+                        crate::browsers::watched(&state.config(), &agent); // watched: not stopped as unused
                     }
                 }
                 _ = tokio::time::sleep_until(first_by.unwrap_or_else(Instant::now)), if first_by.is_some() => {

@@ -385,6 +385,8 @@ impl AppState {
         });
         // the rows of cards gone that nothing read: read, the badges count what the Boîte shows (card_place.rs)
         self.spawn(crate::card_place::sweep(self.clone()));
+        // the agents' browsers that stopped answering, or burn CPU with nothing going on, restarted
+        self.spawn(crate::browser_watchdog::watch_forever(self.config.clone(), self.hub.clone()));
         let jobs = jobs_of(self);
         self.spawn(async move {
             jobs.clone().resume_following().await;
