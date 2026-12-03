@@ -917,12 +917,16 @@ def hermes_supervisor(comm, exe, cmdline, unit, own_units, home):
         (script.startswith(home.rstrip("/") + "/.hermes/") or script.startswith("/opt/bipagents/hermes/"))
 
 
-# The containers BipAgents and Hermes start on a place, by the name podman gives them (`--name`, which their conmon
-# carries as `-n`): Hermes' sandboxes (hermes-<id>), the bridge's visible browsers (browsers.rs container), its
-# registries' proxy (sandbox.rs PROXY), its connectors (connectors_run.rs), Obsidian's (obsidian_ob.rs) and a page's
-# check (page_check.rs).
-OUR_CONTAINERS = re.compile(r"hermes-[A-Za-z0-9_.-]+|bipagents-browser-[a-z0-9][a-z0-9_-]*|bipagents-egress"
-                            r"|bipconn-[A-Za-z0-9_-]+|bip-obsidian|bip-page-check-[0-9]+-[0-9a-f]+")
+# The containers BipAgents and Hermes start on a place, by the exact name podman gives them (`--name`, which their
+# conmon carries as `-n`): Hermes' sandboxes (v0.23.1 tools/environments/docker.py: hermes-<8 hex>) and its hand-back
+# copies (docker_ownership.py: hermes-handback-<12 hex>-<8 hex>), the bridge's visible browsers (browsers.rs container:
+# bipagents-browser-<agent id>, Hermes' ids), its registries' proxy (sandbox.rs PROXY), its connectors
+# (connectors_run.rs: bipconn-<the connector's 12 hex>-<8 hex>), Obsidian's `ob` (obsidian_ob.rs container_name:
+# bip-obsidian-<12 hex>; argv's bip-obsidian) and a page's check (page_check.rs: bip-page-check-<pid>-<32 hex>).
+OUR_CONTAINERS = re.compile(r"hermes-[0-9a-f]{8}|hermes-handback-[0-9a-f]{12}-[0-9a-f]{8}"
+                            r"|bipagents-browser-[a-z0-9][a-z0-9_-]{0,63}|bipagents-egress"
+                            r"|bipconn-[0-9a-f]{12}-[0-9a-f]{8}|bip-obsidian(-[0-9a-f]{12})?"
+                            r"|bip-page-check-[0-9]+-[0-9a-f]{32}")
 
 
 def conmon_arg(cmdline, flag):
