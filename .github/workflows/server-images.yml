@@ -52,7 +52,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
       - id: key
         run: echo "key=$(printf '%s' "$(git rev-parse HEAD:browser)" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      - run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Log in to ghcr.io (5 tries, waits growing; GitHub's ARM runners sometimes get EOF from ghcr.io/token)
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          for try in 1 2 3 4 5; do
+            printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin && exit 0
+            [ "$try" = 5 ] || { echo "login failed (try $try), next in $((try * 10)) s"; sleep $((try * 10)); }
+          done
+          exit 1
       - id: decide
         env:
           FORCE: ${{ github.event.inputs.force }}
@@ -86,7 +95,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
-      - run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Log in to ghcr.io (5 tries, waits growing; GitHub's ARM runners sometimes get EOF from ghcr.io/token)
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          for try in 1 2 3 4 5; do
+            printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin && exit 0
+            [ "$try" = 5 ] || { echo "login failed (try $try), next in $((try * 10)) s"; sleep $((try * 10)); }
+          done
+          exit 1
       - name: Build (today's Chrome and packages, never a cached layer)
         run: |
           docker build --pull --build-arg "BROWSER_REFRESH=$(date -u +%Y%m%d%H%M)" \
@@ -102,7 +120,16 @@ jobs:
     needs: [key, browser]
     runs-on: ubuntu-latest
     steps:
-      - run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Log in to ghcr.io (5 tries, waits growing; GitHub's ARM runners sometimes get EOF from ghcr.io/token)
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          for try in 1 2 3 4 5; do
+            printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin && exit 0
+            [ "$try" = 5 ] || { echo "login failed (try $try), next in $((try * 10)) s"; sleep $((try * 10)); }
+          done
+          exit 1
       - name: One name for both processors
         run: |
           key="${{ needs.key.outputs.key }}"
@@ -163,7 +190,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7
-      - run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Log in to ghcr.io (5 tries, waits growing; GitHub's ARM runners sometimes get EOF from ghcr.io/token)
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          for try in 1 2 3 4 5; do
+            printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin && exit 0
+            [ "$try" = 5 ] || { echo "login failed (try $try), next in $((try * 10)) s"; sleep $((try * 10)); }
+          done
+          exit 1
       - name: Build (Hermes' sandbox at the digest checked, plus the pinned libraries)
         run: |
           tag="$AGENT_SANDBOX:${{ needs.agent-sandbox-key.outputs.key }}-${{ matrix.arch }}"
@@ -177,7 +213,16 @@ jobs:
     needs: [agent-sandbox-key, agent-sandbox]
     runs-on: ubuntu-latest
     steps:
-      - run: echo "${{ github.token }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Log in to ghcr.io (5 tries, waits growing; GitHub's ARM runners sometimes get EOF from ghcr.io/token)
+        env:
+          TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          for try in 1 2 3 4 5; do
+            printf '%s' "$TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin && exit 0
+            [ "$try" = 5 ] || { echo "login failed (try $try), next in $((try * 10)) s"; sleep $((try * 10)); }
+          done
+          exit 1
       - name: One name for both processors
         run: |
           key="${{ needs.agent-sandbox-key.outputs.key }}"
