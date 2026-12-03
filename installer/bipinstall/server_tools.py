@@ -18,7 +18,10 @@ from typing import List, Optional
 
 LIB = Path("/usr/local/lib/bipagents")
 # Fetched by every first boot (bootstrap.rs) and replaced whatever: the others only where a server already has them.
-ALWAYS = ("seat-agent.py", "add-seat.sh")
+# place_check.py too: bootstrap.rs does not fetch it, and the seat agent's own refresh_tools brings it only with a
+# wave's update; here the first boot's `shared_images pull` puts it beside the agent, whose first rounds then look at
+# the places before any wave (seat-agent.py first_check_runs).
+ALWAYS = ("seat-agent.py", "add-seat.sh", "place_check.py")
 FILES = ALWAYS + ("place-move.py", "nightly-reboot.sh", "space-hardening.sh")
 MARK = "tools-commit"
 

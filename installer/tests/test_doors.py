@@ -206,8 +206,8 @@ def test_root_tools_follow_the_checkout_forward_never_back(tmp_path):
     git("add", "-A")
     git("commit", "-qm", "v1")
     first = server_tools.refresh(repo, lib, root_only=False)
-    # seat-agent.py and add-seat.sh always; the others only where the server had them
-    assert sorted(first) == ["add-seat.sh", "place-move.py", "seat-agent.py"]
+    # seat-agent.py, add-seat.sh and place_check.py always; the others only where the server had them
+    assert sorted(first) == ["add-seat.sh", "place-move.py", "place_check.py", "seat-agent.py"]
     assert not (lib / "nightly-reboot.sh").exists()
     v1 = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     assert (lib / "tools-commit").read_text().strip() == v1
