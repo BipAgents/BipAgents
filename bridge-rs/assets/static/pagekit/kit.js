@@ -336,7 +336,7 @@
   // a table of 4 columns or more is one card per row on a phone (kit.css), its header's words labelling each cell
   function wide() { doc.querySelectorAll("table").forEach(function (t) { var h = t.rows[0] && t.rows[0].cells; if (!h || h.length < 4) return; t.classList.add("bip-cards"); [].forEach.call(t.rows, function (r) { [].forEach.call(r.cells, function (c, i) { if (h[i] && c !== h[i]) c.dataset.l = h[i].textContent; }); }); }); }
 
-  // What people typed, drawn as TEXT only (never a script in everyone's page): rows(target, list, cells), cells(item,
+  // Lines (markup in a cell as Bip.set: cleaned by guard.js): rows(target, list, cells), cells(item,
   // i) its cells; a <table>/<tbody> gets one <tr> per item (numbers right-aligned), else one <li> or <div>.
   function rows(target, list, cells) {
     var host = $(target);
@@ -353,13 +353,13 @@
         parts.forEach(function (p) {
           var td = doc.createElement("td");
           if (typeof p === "number") td.className = "n";
-          td.textContent = text(p);
+          set(td, text(p));
           tr.appendChild(td);
         });
         into.appendChild(tr);
       } else {
         var row = doc.createElement(tag === "ul" || tag === "ol" ? "li" : "div");
-        row.textContent = parts.map(text).join(" · ");
+        set(row, parts.map(text).join(" · "));
         into.appendChild(row);
       }
     });

@@ -179,6 +179,8 @@ def test_every_sink_cleans_and_the_pages_own_markup_is_untouched(bridge, chrome)
       const a = document.createElement('a'); a.setAttribute('href', 'javascript:window.__pwned=4'); out.href = a.getAttribute('href');
       document.getElementById('rows').innerHTML = '<tr><td>a</td><td class="n">1</td></tr><tr><td>b</td><td>2</td></tr>';
       out.cells = document.querySelectorAll('#rows td').length;
+      Bip.rows('#rows', [1], () => ['<span class="pill">Moi</span>', '<img src=x onerror="window.__pwned=6">3 €']);
+      out.rowCells = [...document.querySelectorAll('#rows td')].map(td => td.innerHTML);
       document.getElementById('chart').innerHTML = '<rect x="0" y="0" width="10" height="20" fill="var(--c1)"/><text x="2" y="9">A</text><script>window.__pwned=5</script>';
       out.svg = [...document.getElementById('chart').children].map(e => e.namespaceURI.endsWith('svg') && e.localName);
       Bip.bars('#c', {{labels: ['L', 'M'], values: [5, 8]}}); out.bars = document.querySelectorAll('#c rect').length;
@@ -190,6 +192,7 @@ def test_every_sink_cleans_and_the_pages_own_markup_is_untouched(bridge, chrome)
     assert "onerror" not in got["exec"] and "<script" not in got["exec"] and "sneaky" not in got["exec"], got["exec"]
     assert "<script" not in (got["srcdoc"] or ""), got
     assert got["attr"] is None and got["attrOwn"] == "mine(4)" and got["href"] is None, got
+    assert got["rowCells"] == ['<span class="pill">Moi</span>', '<img>3 €'], got
     assert got["cells"] == 4 and got["svg"] == ["rect", "text"] and got["bars"] >= 2, got
 
 
