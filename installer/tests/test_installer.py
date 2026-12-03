@@ -41,6 +41,9 @@ def this_version_s_bridge_is_here(monkeypatch):
     """The updates' migrations find this checkout's bridge binary fetched (a test says otherwise when it means to)."""
     from bipinstall import rustbridge
     monkeypatch.setattr(rustbridge, "missed", lambda home, repo=None: False)
+    # The flows don't depend on how the repository was copied: a copy without .git (the build server's synced
+    # copies) has no release key, and the dry runs then stopped at the bridge (9 failures taken for Python 3.14's).
+    monkeypatch.setattr(rustbridge, "key", lambda repo=None: "0123456789ab")
 
 
 def mac(memory, gpu="apple"):
