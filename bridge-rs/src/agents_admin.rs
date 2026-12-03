@@ -848,18 +848,25 @@ pub async fn create_agent_ready(
 ) -> anyhow::Result<AgentConfig> {
     let agent = create_agent(shared, body, http, run).await?;
     if let Err(exc) = crate::agent_prepare::ready(&agent.name).await {
-        // never left half made, as before: out of the bridge's config, its profile removed, not tried again
-        if let Some(path) = shared.get().source_path.as_deref() {
-            remove_agent_section(path, &agent.name)?;
-        }
-        shared.remove_agent(&agent.name);
-        crate::agent_prepare::forget(&shared.get(), &agent.name);
-        discard_unfinished(&shared.get(), &agent.name, run).await;
-        crate::guide::forget(&shared.get(), &agent.name);
-        crate::notebook::news::forget(&shared.get(), &agent.name);
+        undo_creation(shared, &agent.name, run).await?;
         return Err(exc);
     }
     Ok(shared.get().agents.get(&agent.name).cloned().unwrap_or(agent))
+}
+
+/// A new agent whose profile could not be made, never left half made, as before the instant creation: out of the
+/// bridge's config, its profile removed, not tried again.
+pub async fn undo_creation(shared: &SharedConfig, name: &str, run: &Run) -> anyhow::Result<()> {
+    if let Some(path) = shared.get().source_path.as_deref() {
+        remove_agent_section(path, name)?;
+    }
+    shared.remove_agent(name);
+    crate::agent_prepare::forget(&shared.get(), name);
+    discard_unfinished(&shared.get(), name, run).await;
+    crate::guide::forget(&shared.get(), name);
+    crate::notebook::news::forget(&shared.get(), name);
+    crate::agent_hops::forget_first(&shared.get(), name);
+    Ok(())
 }
 
 /// Several new agents at once (a team card, guide_team.rs): planned one after the other (distinct profiles), each
@@ -1088,6 +1095,7 @@ pub async fn from_spare(
         make: None,
         before: crate::rules_live::offered_now(&config),
         after: Vec::new(),
+        failed: 0,
     };
     // held before it is listed: no turn slips in before its preparation
     crate::agent_prepare::hold(&config, &entry);
@@ -1120,6 +1128,7 @@ pub fn reserve_now(
         make: Some(planned.clone()),
         before: crate::rules_live::offered_now(&config),
         after: Vec::new(),
+        failed: 0,
     };
     crate::agent_prepare::hold(&config, &entry);
     reserve_agent(shared, &agent)?;
@@ -2860,6 +2869,11 @@ pub async fn delete_agent(shared: &SharedConfig, agent: &AgentConfig, run: &Run)
     let config = shared.get();
     crate::shares::forget(&config, &agent.name, run).await?; // out of the rules too (rules.rs `forget_agent`)
     crate::rules_live::agents_changed(&config, run, &before).await;
+    if crate::agent_prepare::deferring() {
+        // new agents being prepared: `agents_changed` left the tools to their queue, which may have given them
+        // already; the « pour tous » lists without this agent now (review n7)
+        crate::tool_access::sync(&config, run).await;
+    }
     crate::sandbox::forget(&config, &agent.name, run).await;
     crate::sent_files::forget(&config, &agent.name);
     crate::agent_tools::forget(&config, &agent.name);

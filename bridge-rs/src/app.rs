@@ -413,6 +413,7 @@ impl AppState {
             // agents created that a stop left half prepared (agent_prepare.rs): their turns held, prepared again, and
             // what their creator left to do once made (a card's look and handover, a team's missions, launches)
             crate::agent_prepare::resume_afters(self);
+            crate::agent_hops::prune_firsts(&self.config.get());
             crate::agent_prepare::resume(&self.config, &self.http, &agents_admin::default_run());
             // messages that waited for an agent made before a stop, their conversation not reached then
             crate::threads::send::start_made_left(self);
