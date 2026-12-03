@@ -5126,6 +5126,10 @@ impl Proxy {
                 continue;
             }
             let Ok(turn) = self.one_call.try_lock() else { continue };
+            // a call for `watch_idle` while it warms: never stopped as unused meanwhile (lab 3/12: an idle stop
+            // landed during a preheat's start, its Chrome never came)
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.touch();
             let started = crate::py::monotonic();
             let spawn = json!({"name": "spawn_browser", "arguments": {}});
             let ready = match self.ensure_server().await {
@@ -5135,6 +5139,8 @@ impl Proxy {
                 ),
                 Err(_) => false,
             };
+            self.calls.fetch_sub(1, Ordering::SeqCst);
+            self.touch();
             drop(turn);
             if std::fs::read_to_string(&marker).ok().as_deref() != Some(PREHEAT_STARTING) {
                 log("preheated for a turn already over without it: stopped");
