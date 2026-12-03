@@ -265,7 +265,9 @@ def test_an_update_waits_while_the_server_s_first_check_runs(tmp_path):
     assert agent.update_order(2, commit, moves=str(tmp_path / "moves"), home=str(tmp_path), updater=updater,
                               first_check=lambda: False) and updated == [2]
     running = lambda command: 0 if command[0] == "systemctl" else 1   # noqa: E731
-    assert agent.first_check_runs(state_path=str(state), run=running)            # none finished, its unit runs
+    assert not agent.first_check_runs(state_path=str(state), run=running)        # none started by this agent
+    state.write_text(json.dumps({"tried": 100.0, "tried_version": "v"}))
+    assert agent.first_check_runs(state_path=str(state), run=running)            # started, none finished, it runs
     assert not agent.first_check_runs(state_path=str(state), run=lambda c: 3)     # none runs (died, or no check here)
     state.write_text(json.dumps({"at": 100.0, "places": {}}))
     assert not agent.first_check_runs(state_path=str(state), run=running)         # a later one never holds a wave

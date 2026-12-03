@@ -3397,7 +3397,8 @@ def first_check_runs(state_path=PLACE_CHECK_STATE, run=None):
     """The server's first look at its places is under way (none finished yet, its unit runs): an update waits for it
     (update_order), so a new server's places are looked at as they were installed, before a wave changes them. Bounded
     by the check's own RuntimeMaxSec; one that died or never could start holds nothing."""
-    if "at" in read_json(state_path):
+    state = read_json(state_path)
+    if "at" in state or "tried" not in state:   # one finished, or none ever started by this agent
         return False
     return unit_runs(PLACE_CHECK_UNIT, run)
 
