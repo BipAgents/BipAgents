@@ -437,7 +437,8 @@ fn the_tools_version_is_the_pythons() {
     // propose_task gone and start_task with no budget under a hidden limit (1.2, sub-tasks hidden, 2026-11-29),
     // create_page's `keep` and list_pages saying when a page goes (1.2: 7 days without a signet), and create_page /
     // page_data saying pages keep their localStorage and fields by default (1.2, bridge-pages, 2026-11-30), then create_page's
-    // three broad rules and its check in dark mode (fix-perso-pages-design, 2026-11-30).
+    // three broad rules and its check in dark mode (fix-perso-pages-design, 2026-11-30), then innerHTML fine on pages
+    // that remember, cleaned by the kit's guard (fix-page-raw-html, 2026-12-03).
     let expected = include_str!("golden/agent_tools_version.txt").trim();
     assert_eq!(agent_tools::tools_version(), expected);
 }

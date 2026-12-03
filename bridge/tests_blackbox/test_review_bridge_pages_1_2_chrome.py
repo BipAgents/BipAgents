@@ -69,15 +69,13 @@ def test_d5b_user_activation_override_cannot_fake_user_gesture(bridge, chrome):
     assert writes == [], f"userActivation override bypassed gesture gate! writes={writes}"
 
 
-def test_d8_fields_only_page_stored_xss_is_refused(bridge, chrome):
+# 03/12 (Alex: pages are free): these pages were refused by create_page until then; now they are made, and what one
+# person typed, put in with innerHTML in another person's page, runs nothing (the kit's guard.js)
+def test_d8_fields_only_page_stored_xss_never_runs(bridge, chrome):
     html = """<html lang="fr"><input id="note" placeholder="Note"><div id="out"></div>
     <script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>"""
-    give_token(bridge)
-    result = call(bridge, "create_page", {"html": html, "title": "FieldsXSS"})
-    text = result["content"][0]["text"]
-    assert not_done(result) and "No page:" in text and "MEDIA:" not in text, (
-        f"fields-only innerHTML page was accepted by create_page: {result}"
-    )
+    status, _, keys, xss = _run_d8b2_xss_check(bridge, chrome, html, "FieldsXSS")
+    assert status == "accepted" and "onerror" in str(keys) and xss is None, (status, keys, xss)
 
 
 def test_d6_input_switched_to_password_or_sensitive_is_not_kept(bridge, chrome):
@@ -261,38 +259,32 @@ def two_parts(tab, first: str, rest: str):
         server.server_close()
 
 
-def test_d8a_whitespace_padded_input_type_is_refused(bridge, chrome):
+def test_d8a_whitespace_padded_input_type_stored_xss_never_runs(bridge, chrome):
     html = """<html lang="fr"><input type=" range " id="note"><div id="out"></div>
     <script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>"""
-    give_token(bridge)
-    result = call(bridge, "create_page", {"html": html, "title": "D8A"})
-    text = result["content"][0]["text"]
-    assert not_done(result) and "No page:" in text and "MEDIA:" not in text, (
-        f"D8-A whitespace-padded input type bypassed draws_typed_html: {result}"
-    )
+    status, _, keys, xss = _run_d8b2_xss_check(bridge, chrome, html, "D8A")
+    assert status == "accepted" and xss is None, (status, keys, xss)
 
 
 def test_d8b_html_comment_quoted_attr_cannot_hide_text_input(bridge, chrome):
     html = """<html lang="fr"><!-- <input type="range" a=" --><input id="note"><div id="out"></div><!-- "> -->
     <script>document.getElementById("out").innerHTML = document.getElementById("note").value;</script>"""
-    give_token(bridge)
-    result = call(bridge, "create_page", {"html": html, "title": "D8B"})
-    text = result["content"][0]["text"]
-    assert not_done(result) and "No page:" in text and "MEDIA:" not in text, (
-        f"D8-B HTML comment bypassed draws_typed_html: {result}"
-    )
+    status, _, keys, xss = _run_d8b2_xss_check(bridge, chrome, html, "D8B")
+    assert status == "accepted" and xss is None, (status, keys, xss)
 
 
 def test_d8c_range_switched_to_text_and_document_write_are_blocked(bridge, chrome):
-    # 1. document.write on a range-only page (which receives store.js) must be refused
+    # 1. document.write on a range-only page (which receives store.js): made since 03/12, the field it writes is the
+    # script's (store.js marks it, through the guard), never kept as the page's
     docwrite_html = """<html lang="fr"><input type="range" id="r" min="0" max="10">
     <script>document.write('<in' + 'put id="note">');</script>"""
-    give_token(bridge)
-    res = call(bridge, "create_page", {"html": docwrite_html, "title": "D8CWrite"})
-    text = res["content"][0]["text"]
-    assert not_done(res) and "No page:" in text and "MEDIA:" not in text, (
-        f"D8-C document.write on range page bypassed draws_typed_html: {res}"
-    )
+    wpath = made(bridge, docwrite_html, "D8CWrite")
+    wtab = chrome.tab(Door(bridge.url, AUTH, wpath))
+    wtab.open()
+    wtab.tap("#note")
+    wtab.type("ecrit-par-write")
+    time.sleep(1.2)
+    assert "ecrit-par-write" not in str(kept(bridge, wpath)), kept(bridge, wpath)
 
     # 2. Range input mutated to text (both id'd and anonymous) must NEVER persist free text,
     # while a genuine range input keeps numeric values and ignores poisoned non-numeric values.
@@ -429,10 +421,10 @@ def _run_d8b2_xss_check(bridge, chrome, html, title):
         '<div title="-->">',
     ),
 ])
-def test_d8b2_foreign_content_desync_stored_xss_is_refused(bridge, chrome, label, html):
+def test_d8b2_foreign_content_desync_stored_xss_never_runs(bridge, chrome, label, html):
     status, input_type, keys, xss = _run_d8b2_xss_check(bridge, chrome, html, f"D8B2_{label}")
-    assert status == "refused", (
-        f"D8-B2 ({label}) bypassed create_page! input_type={input_type!r} xss={xss!r} keys={keys}"
+    assert status == "accepted" and xss is None, (
+        f"D8-B2 ({label}): {status} input_type={input_type!r} xss={xss!r} keys={keys}"
     )
 
 

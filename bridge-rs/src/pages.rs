@@ -93,6 +93,12 @@ pub fn kit_js() -> &'static str {
     crate::assets::text(&crate::assets::STATIC, "pagekit/kit.js").unwrap_or("")
 }
 
+/// What makes the HTML a page inserts while it runs safe (innerHTML, insertAdjacentHTML, document.write…: Alex 03/12,
+/// pages are free and innerHTML is allowed): pagekit/guard.js, last in the kit's script.
+pub fn guard_js() -> &'static str {
+    crate::assets::text(&crate::assets::STATIC, "pagekit/guard.js").unwrap_or("")
+}
+
 /// The kit's store (`Bip.store`, window.localStorage, the fields kept by themselves: page_store.rs), put inline after
 /// the kit in a page that may keep something, as Chart.js: without its comment lines and indentation (a third of it).
 pub fn store_js() -> &'static str {
@@ -468,22 +474,6 @@ fn remembers_fields(source: &str) -> bool {
     }
     false
 }
-/// An element emptied (`list.innerHTML = '';`, the usual first line of a model's drawing with createElement): no
-/// HTML from anything, not a sink. Only a whole statement with nothing after the empty string.
-static EMPTIED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\.\s*innerHTML\s*=\s*(?:""|''|``)\s*(?:;|\}|\))"#).expect("valid regex")
-});
-static HTML_SINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:inner|outer)HTML\b|\binsertAdjacentHTML\b|(?:\.\s*|\[\s*['\x22`])write(?:ln)?\b|\{[^}]*\bwrite(?:ln)?\b[^}]*\}\s*=|\bcreateContextualFragment\b|\bsrcdoc\b|\bDOMParser\b|\bsetHTMLUnsafe\b|\bparseHTMLUnsafe\b|\binsertHTML\b")
-        .expect("valid regex")
-});
-/// HTML-insertion APIs that write directly into the parser stream or bypass store.js's DOM hooks: refused on any page
-/// that receives store.js (even a range/checkbox/radio-only page) so scripts cannot inject an unmarked text field.
-static UNHOOKED_HTML_SINK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:\.\s*|\[\s*['\x22`])write(?:ln)?\b|\{[^}]*\bwrite(?:ln)?\b[^}]*\}\s*=|\bparseHTMLUnsafe\b|\binsertHTML\b")
-        .expect("valid regex")
-});
-
 /// A page that remembers making a link, or a place to go, from a string (re-check of 15/11, R3-2): a friend's
 /// « javascript:… » typed in it would run when someone taps it (the policy allows inline scripts; Android's web view
 /// never asks the app about a javascript: link). The `document.write` above is any object's (`var doc = document`).
@@ -494,31 +484,17 @@ static LINK_SINK: LazyLock<Regex> = LazyLock::new(|| {
 
 pub const TYPED_AS_LINK: &str = "No page: it keeps what people type (localStorage, Bip.store) and makes links or goes to addresses \
 from strings (a.href =, setAttribute('href', …), location =…): a friend's « javascript:… » would run when someone taps \
-it. Show an address that was typed as TEXT (el.textContent = text, Bip.rows); write a link only with its address in the \
-page's HTML itself (<a href=\"https://…\">); then call create_page again.";
+it. Put such a link in with innerHTML instead (el.innerHTML = '<a href=\"' + url + '\">…</a>': the page's guard keeps \
+https:, mailto:, tel: and # links and drops the others), or show the address as text; then call create_page again.";
 
-pub const TYPED_AS_HTML: &str = "No page: it keeps what people type (localStorage, Bip.store) and builds HTML from strings (innerHTML, \
-outerHTML, insertAdjacentHTML, document.write…): what a friend types would run as a script in everyone's page. Draw \
-it with the kit instead: Bip.set(el, html) in place of el.innerHTML = html (it keeps simple markup, b, i, span, div, p, \
-br, lists, table rows with their class, and drops anything that could run), Bip.rows(el, items, r => [cells…]) for \
-lines; never el.textContent = html (the tags would show as words); then call create_page again.";
-
-/// Why a page that remembers is refused for building HTML, or a link, from strings (None: it may be kept).
-pub fn draws_typed_html(source: &str) -> Option<&'static str> {
-    if !USES_STORE.is_match(source) {
+/// Why a page that remembers is refused for making a link, or a place to go, from strings (None: it may be kept).
+/// HTML built from strings is no reason any more (Alex 03/12: pages are free): the kit's guard.js cleans every piece
+/// of HTML a page inserts while it runs; a link set as a property (`a.href = …`, `location = …`) is out of its reach.
+pub fn draws_typed_link(source: &str) -> Option<&'static str> {
+    if !USES_STORE.is_match(source) || !(REMEMBERS.is_match(source) || remembers_fields(source)) {
         return None;
     }
-    if UNHOOKED_HTML_SINK.is_match(source) {
-        return Some(TYPED_AS_HTML);
-    }
-    if !(REMEMBERS.is_match(source) || remembers_fields(source)) {
-        return None;
-    }
-    if HTML_SINK.is_match(&EMPTIED.replace_all(source, ";")) {
-        Some(TYPED_AS_HTML)
-    } else {
-        LINK_SINK.is_match(source).then_some(TYPED_AS_LINK)
-    }
+    LINK_SINK.is_match(source).then_some(TYPED_AS_LINK)
 }
 
 /// The kit as it goes in a page's head, in the colours of the agent's kind (`daily`, `wellness`…; else the app's).
@@ -529,7 +505,12 @@ pub fn kit(tint: Option<&str>) -> String {
 /// [`kit`], with its store when `store` (a page that uses `Bip.store`).
 pub fn kit_with(tint: Option<&str>, store: bool) -> String {
     let tint = tint.filter(|t| crate::souls::CATEGORIES.contains(t)).unwrap_or("");
-    let script = if store { format!("{}\n{}", kit_js(), store_js()) } else { kit_js().to_string() };
+    // the guard last: it wraps what store.js wraps (its fields' marks still made), then nothing can unwrap it
+    let script = if store {
+        format!("{}\n{}\n{}", kit_js(), store_js(), guard_js())
+    } else {
+        format!("{}\n{}", kit_js(), guard_js())
+    };
     format!(
         "<style id=\"bip-kit\">{}</style><script id=\"bip-kit-js\">{}</script>",
         kit_css().replace("</style", "<\\/style"),
@@ -803,7 +784,7 @@ pub fn save_marked(
     if html.is_empty() {
         return Err(ValueError("the page is empty: give its whole HTML".into()).into());
     }
-    if let Some(refused) = draws_typed_html(html) {
+    if let Some(refused) = draws_typed_link(html) {
         return Err(ValueError(refused.into()).into());
     }
     let size = html.len();
