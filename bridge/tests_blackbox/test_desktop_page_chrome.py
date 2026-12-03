@@ -76,22 +76,28 @@ def test_a_real_chromium_watched_then_taken_over_as_a_phone(bridges, fakes, chro
         assert width > 1000 and "Android" not in agent and touch is False   # as the agent left it
 
 
-def frame_of(ws, wide, what, limit=400):
-    """The next frame whose width `wide(w)` holds, its JPEG right after (10 s at most between two messages); else what
-    came meanwhile (its JSON messages, the JPEGs counted) in the failure."""
+def frame_of(ws, wide, what, limit=400, deadline=40.0):
+    """The next frame whose width `wide(w)` holds, its JPEG right after, within `deadline` seconds in all; else what
+    came meanwhile (its JSON messages, the JPEGs counted) in the failure. A deadline, not a fixed gap between two
+    messages (3/12: on a loaded build server the browser was still « stopped » 10 s after the page view opened, and the
+    test failed before its first frame). A hand-back that never sends its frame (15/11) still fails: no frame by then."""
     seen = []
+    end = time.monotonic() + deadline
     try:
         for _ in range(limit):
-            message = ws.recv(timeout=10)
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            message = ws.recv(timeout=left)
             item = message if isinstance(message, bytes) else json.loads(message)
             seen.append(item)
             if isinstance(item, dict) and item.get("type") == "frame" and wide(item["w"]):
-                assert isinstance(ws.recv(timeout=10), bytes), what
+                assert isinstance(ws.recv(timeout=max(1.0, end - time.monotonic())), bytes), what
                 return seen
     except TimeoutError:
         pass
     shown = [m if isinstance(m, dict) else f"<jpeg {len(m)} B>" for m in seen]
-    raise AssertionError(f"{what}: nothing for 10 s after {shown[-12:]!r}")
+    raise AssertionError(f"{what}: no such frame within {deadline:.0f} s, after {shown[-12:]!r}")
 
 
 def test_review_each_take_over_and_hand_back_of_a_still_page_sends_its_frame(bridges, fakes, chromium):

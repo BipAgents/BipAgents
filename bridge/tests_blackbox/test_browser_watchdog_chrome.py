@@ -136,8 +136,11 @@ def chromium(site):
         browser.close()
 
 
-def watched_bridge(bridges, fakes, browser):
-    """A bridge whose agent Vie has `browser` as its visible browser, watched every second."""
+def watched_bridge(bridges, fakes, browser, cpu=True):
+    """A bridge whose agent Vie has `browser` as its visible browser, watched every second. cpu=False: its container
+    is never found (`podman inspect` fails), so no CPU is measured and only the answers count: the test Chromium's
+    cgroup is the whole test session's (other workers' Chromes, the bridges), busy on a loaded build server, and a
+    restart for CPU must not stand in for the one a test waits for (3/12: red once, in a parallel run under load)."""
     bridge = bridges.new()
     bridge.config["agents"]["Vie"] = {"hermes_url": fakes.down.url, "hermes_key": "v" * 32,
                                       "desktop_vnc": f"tcp://127.0.0.1:{free_port()}"}
@@ -145,8 +148,12 @@ def watched_bridge(bridges, fakes, browser):
     folder.mkdir(parents=True)
     (folder / "ports.json").write_text(json.dumps({"cdp": browser.port, "vnc": free_port()}))
     # its container's first process, whose cgroup holds the browser's CPU
-    bridge.commands.rule("podman", ["inspect", "--format", "{{.State.Pid}}", "bipagents-browser-vie"],
-                         stdout=f"{browser.pid}\n")
+    if cpu:
+        bridge.commands.rule("podman", ["inspect", "--format", "{{.State.Pid}}", "bipagents-browser-vie"],
+                             stdout=f"{browser.pid}\n")
+    else:
+        bridge.commands.rule("podman", ["inspect", "--format", "{{.State.Pid}}", "bipagents-browser-vie"], exit=125,
+                             stderr="Error: no such container")
     bridge.env_extra["BIP_TEST_BROWSER_WATCH_SECONDS"] = "1"
     bridge.start()
     return bridge, folder
@@ -180,12 +187,13 @@ def keep_touching(path, stop):
 
 def test_a_frozen_browser_is_restarted_once_and_said_in_one_line(bridges, fakes, chromium):
     browser = chromium()
-    bridge, folder = watched_bridge(bridges, fakes, browser)
+    bridge, folder = watched_bridge(bridges, fakes, browser, cpu=False)
     time.sleep(4)
     assert restarts(bridge) == []                     # it answers: left alone
     browser.freeze()
     frozen = time.monotonic()
-    assert wait_until(lambda: restarts(bridge), timeout=40), bridge.log_tail()
+    # three missed looks (a second each here, each probe 2 s at most): a deadline, not the time it takes on a calm server
+    assert wait_until(lambda: restarts(bridge), timeout=90), bridge.log_tail()
     # after three looks with no answer, not before
     assert time.monotonic() - frozen > 3
     said = lines(bridge, RESTARTED)
