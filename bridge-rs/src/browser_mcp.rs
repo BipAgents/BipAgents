@@ -1269,6 +1269,41 @@ pub fn script_answer(answer: Value) -> Dict {
         .unwrap_or_default()
 }
 
+/// How long the real server may take over one of this proxy's own requests (the guard's looks, the active tab, the
+/// page's readiness and readable text): a script in a loaded page answers in well under a second (lab of 2/12: 0.01-0.6
+/// s). None in this time: the real server is stuck (`server_stuck`). Lab of 2/12: once in five cold starts its
+/// execute_script never answered after the guard found DevTools out of reach, and a `navigate` hung until Hermes' 720 s
+/// (`PROXIED_TIMEOUT`, the person's hand) because these requests had no limit of their own: only the call's own request
+/// had `call_limit`. The `own_request_seconds` setting (tests) replaces it.
+pub const OWN_REQUEST_SECONDS: f64 = 20.0;
+
+/// Beside `busy`: the bridge asks for the browser to be warmed for a message (browsers.rs `preheat`): « starting »;
+/// once its server runs and is connected to a Chrome (`watch_preheat`), the time it was ready.
+pub const PREHEAT_FILE: &str = "preheated";
+pub const PREHEAT_STARTING: &str = "starting";
+/// How often `watch_preheat` looks at that file: a file's time read, nothing more.
+pub const PREHEAT_LOOK: Duration = Duration::from_millis(400);
+
+/// A call running this long (or `own_limit` when shorter) starts asking whether its Chrome still answers, then every
+/// `SILENT_EVERY` (`Proxy::bounded`). A page load or a click answers well within it (lab of 2/12: 1.6-3.1 s).
+pub const SILENT_AFTER: Duration = Duration::from_secs(10);
+pub const SILENT_EVERY: Duration = Duration::from_secs(5);
+
+/// How a call's own work ended (`Proxy::bounded`).
+enum Bounded<T> {
+    Done(T),
+    /// past `call_limit`
+    Over,
+    /// its Chrome's DevTools stopped answering meanwhile
+    Silent,
+}
+
+/// The answer to a call during which the real server stopped answering (`server_stuck`): what was done is not known
+/// for sure, so nothing of its answer is given (no page text the guard could not finish checking).
+pub const STUCK: &str = "Your browser stopped responding during this action, so its tools were restarted (the pages \
+stay open, your logins are kept). Whether the action was done is not known: look at the page (get_page_content) before \
+doing it again.";
+
 /// A browser call's longest time here: just under Hermes' own tool timeout for this server (120 s, browsers.rs
 /// `mcp_server`), so the proxy answers first and nothing runs after Hermes gave up.
 pub const CALL_SECONDS: f64 = 115.0;
@@ -2179,6 +2214,50 @@ pub const READABLE_CHARS: usize = 15_000;
 /// Links and buttons listed after a page's text, at most.
 pub const READABLE_LINKS: usize = 25;
 
+/// Added to `navigate`'s description (nav-speed, 2/12): its answer carries the page's text.
+pub const NAVIGATE_GIVES_TEXT: &str = "Its answer ends with the loaded page's readable text (title, address, main \
+content, then its links and buttons), as get_page_content gives it: read the page there, no get_page_content right \
+after a navigate.";
+/// Added to `get_page_content`'s description (nav-speed, 2/12).
+pub const READ_AFTER_NAVIGATE: &str = "After navigate you already have the page's text in its answer: call this \
+after a click, typed text or a wait, or to read the page again.";
+/// Added to `navigate`'s description, its `instance_id` no longer required (nav-speed, 2/12).
+pub const NAVIGATE_OPENS: &str = "Without instance_id, your one browser is opened first if need be (no spawn_browser \
+needed before it) and its instance_id comes back in the answer: keep it for the next calls.";
+/// Before the id in `navigate`'s answer when it opened the browser itself.
+pub const OPENED_FOR_NAVIGATE: &str = "Your browser was opened for this; its instance_id (keep it for the next calls): ";
+
+/// The `instance_id` in a `spawn_browser` answer (its structured copy, or the JSON of its text).
+pub fn instance_in(response: &Dict) -> Option<String> {
+    let result = response.get("result")?;
+    let found = |v: &Value| -> Option<String> {
+        let v = v.get("result").filter(|r| r.is_object()).unwrap_or(v);
+        v.get("instance_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    if let Some(id) = result.get("structuredContent").and_then(found) {
+        return Some(id);
+    }
+    result.get("content")?.as_array()?.iter().find_map(|c| {
+        let text = c.get("text").and_then(Value::as_str)?;
+        found(&serde_json::from_str::<Value>(text).ok()?)
+    })
+}
+
+/// What comes before the page's text in `navigate`'s answer.
+pub const PAGE_TEXT_HEAD: &str = "The page is loaded. Its readable text:";
+
+/// `navigate`'s answer with the page's readable text after what the real server said (`PAGE_TEXT_HEAD`).
+pub fn with_page_text(response: &mut Dict, text: &str) {
+    let block = json!({"type": "text", "text": format!("{PAGE_TEXT_HEAD}\n{text}")});
+    let Some(result) = response.get_mut("result").and_then(Value::as_object_mut) else { return };
+    match result.get_mut("content") {
+        Some(Value::Array(content)) => content.push(block),
+        _ => {
+            result.insert("content".into(), json!([block]));
+        }
+    }
+}
+
 /// The script that reads a page as text (`get_page_content`, browser-speed 2026-11-09): its main content (`main`,
 /// `[role=main]` or `article` when it holds at least 30 % of the page's text), else the whole body, spaces folded,
 /// from `start` for `limit` characters; on the first slice, the visible links and buttons too. It only reads.
@@ -2341,6 +2420,10 @@ pub fn script_result(response: &Dict) -> Option<Value> {
     (answer.get("success").and_then(Value::as_bool) == Some(true)).then(|| answer.get("result").cloned()).flatten()
 }
 
+/// The real server's tools that never change its active tab: its id asked for a call stays known after them
+/// (`tab_seen`).
+pub const TAB_KEEPING: [&str; 2] = ["execute_script", "get_active_tab"];
+
 /// Tools after which the page may be loading: the proxy waits for it before answering (`settle`).
 pub fn loads_a_page(tool: &str) -> bool {
     matches!(tool, "navigate" | "click_element" | "go_back" | "go_forward" | "reload_page")
@@ -2411,6 +2494,31 @@ pub fn tame_tool_list(result: &mut Value) {
                 if !text.contains(NOT_WAYS) {
                     text.push_str("\n\n");
                     text.push_str(NOT_WAYS);
+                }
+            }
+            continue;
+        }
+        // navigate answers with the page's text (nav-speed, 2/12): said in both tools, so no read follows a navigate
+        let said = match name.as_str() {
+            "navigate" => Some(NAVIGATE_GIVES_TEXT),
+            "get_page_content" => Some(READ_AFTER_NAVIGATE),
+            _ => None,
+        };
+        if let Some(said) = said {
+            let opens = (name == "navigate").then_some(NAVIGATE_OPENS);
+            if let Some(Value::String(text)) = tool.get_mut("description") {
+                for said in [Some(said), opens].into_iter().flatten() {
+                    if !text.contains(said) {
+                        text.push_str("\n\n");
+                        text.push_str(said);
+                    }
+                }
+            }
+            if opens.is_some() {
+                if let Some(required) =
+                    tool.get_mut("inputSchema").and_then(|s| s.get_mut("required")).and_then(Value::as_array_mut)
+                {
+                    required.retain(|r| r.as_str() != Some("instance_id"));
                 }
             }
             continue;
@@ -2777,6 +2885,8 @@ pub struct Proxy {
     pub failures: AtomicU32,
     /// Whether the guard's look had to run in the page's own world (`look`): said once in the log while it lasts.
     blind: AtomicBool,
+    /// The real server stopped answering during the call under way (`server_stuck`): its answer is `STUCK`.
+    stuck: AtomicBool,
     /// What the guard saw of the pages' password fields (vault-no-readback, 16/11).
     secrets: Mutex<Secrets>,
     /// Where the bridge says which sites this browser may send forms to (`SEND_SITES_FILE`, beside `busy`).
@@ -2788,6 +2898,11 @@ pub struct Proxy {
     /// call's page), and Hermes patch 0029 sends several sessions' calls side by side. Each task's own browser has its
     /// own proxy, so the tasks still browse side by side.
     one_call: tokio::sync::Mutex<()>,
+    /// The real server's active tab, asked once per call of the agent (nav-speed, 2/12: each guard look asked
+    /// `get_active_tab`, whose `update_targets` takes the real server ~0.5 s, up to 4 times per call). Forgotten when a
+    /// call starts and whenever the real server is sent a tool other than a script or that question (`request`), so a
+    /// look never goes to a tab a navigate, a click or a new tab may have changed.
+    tab_seen: Mutex<Option<(String, String)>>,
     /// Calls Hermes cancelled (`notifications/cancelled`: the person sent a new message, its tool timeout) while they
     /// waited their turn here: never started (Hermes' JSON-RPC id, as text). Only ids of `waiting`, each removed when
     /// its call takes its turn.
@@ -2867,10 +2982,12 @@ impl Proxy {
             last_url: Mutex::new(String::new()),
             failures: AtomicU32::new(0),
             blind: AtomicBool::new(false),
+            stuck: AtomicBool::new(false),
             secrets: Mutex::new(Secrets::default()),
             send_sites_path,
             sent_once: Mutex::new(std::collections::HashSet::new()),
             one_call: tokio::sync::Mutex::new(()),
+            tab_seen: Mutex::new(None),
             cancelled: Mutex::new(Default::default()),
             waiting: Mutex::new(Default::default()),
             in_flight: Mutex::new(None),
@@ -3037,12 +3154,34 @@ impl Proxy {
         pipe.flush().await.map_err(|e| e.to_string())
     }
 
-    /// A request to the real server; its whole response (`result` or `error`).
+    /// A request to the real server; its whole response (`result` or `error`). Unbounded here: the call's own request
+    /// is bounded by `call_limit` (`handle_call`), the server's start by `ready_seconds`.
     async fn request(&self, method: &str, params: Option<&Value>) -> Result<Dict, String> {
+        self.request_within(method, params, None).await
+    }
+
+    /// One of this proxy's own requests to the real server (`own_limit`): no answer in time, the real server is stuck
+    /// and started again (`server_stuck`), and every later request of the call fails at once (no server).
+    async fn own_request(&self, method: &str, params: Option<&Value>) -> Result<Dict, String> {
+        self.request_within(method, params, Some(self.own_limit())).await
+    }
+
+    /// How long one of this proxy's own requests may take (`own_request_seconds`, default `OWN_REQUEST_SECONDS`).
+    fn own_limit(&self) -> Duration {
+        let seconds =
+            self.config.get("own_request_seconds").and_then(|v| crate::py::py_float(v).ok()).unwrap_or(OWN_REQUEST_SECONDS);
+        Duration::from_secs_f64(seconds.max(0.1))
+    }
+
+    async fn request_within(&self, method: &str, params: Option<&Value>, limit: Option<Duration>) -> Result<Dict, String> {
         let number = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(number, tx);
         if method == "tools/call" {
+            let tool = params.and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("");
+            if !TAB_KEEPING.contains(&tool) {
+                *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             // the call in flight's own requests (`in_flight`): what a cancellation of it reaches; cancelled, none goes
             let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(current) = flight.as_mut() {
@@ -3058,7 +3197,65 @@ impl Proxy {
             message["params"] = params.clone();
         }
         self.to_server(&message).await?;
-        rx.await.unwrap_or_else(|_| Err("its server stopped".into()))
+        let Some(limit) = limit else { return rx.await.unwrap_or_else(|_| Err("its server stopped".into())) };
+        match tokio::time::timeout(limit, rx).await {
+            Ok(answer) => answer.unwrap_or_else(|_| Err("its server stopped".into())),
+            Err(_) => {
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&number);
+                let tool = params.and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or(method);
+                self.server_stuck(&format!("{tool} unanswered in {:.0} s", limit.as_secs_f64())).await;
+                Err("its server stopped answering".into())
+            }
+        }
+    }
+
+    /// The real server stopped answering (`why`, for the log): ended at once, its door in the container too
+    /// (`end_stuck_server`), so the call under way ends now rather than at Hermes' timeout, and answers `STUCK`. Its
+    /// next call starts it again (`ensure_server`), on the same Chrome and instance (stealth.patch: Chrome outlives
+    /// it). When Chrome's DevTools don't answer either (nodriver waits on them with no limit: the cause of the stuck
+    /// server), the whole browser is stopped now, its profile kept, so the next call starts a fresh one in a few
+    /// seconds: a server started again on a silent Chrome would only hang or fail anew, and the bridge's watchdog
+    /// (browser_watchdog.rs) never restarts a browser while calls keep coming. Never while something holds it (the
+    /// person, a payment: `held`).
+    async fn server_stuck(&self, why: &str) {
+        self.stuck.store(true, Ordering::SeqCst);
+        log(&format!("WARNING: the browser's server stopped answering ({why}): started again"));
+        self.end_stuck(false).await;
+    }
+
+    /// `server_stuck`'s ending, also after the call's own request ran over `call_limit`.
+    /// `silent`: Chrome was just found silent with nothing holding the browser (`Bounded::Silent`), not asked again.
+    async fn end_stuck(&self, silent: bool) {
+        // the server ended in its container first: `podman exec` then ends at once (`stop_child` waits 5 s for it)
+        self.end_stuck_server().await;
+        self.stop_child().await;
+        if silent || (self.devtools_port().is_some() && !self.chrome_answers().await && !self.held().await) {
+            log("its Chrome does not answer either: the browser stopped, the next call starts it afresh");
+            self.stop().await;
+        }
+    }
+
+    /// Chrome's DevTools answer through the container's relay (`/json/version` then its WebSocket), within 5 s.
+    async fn chrome_answers(&self) -> bool {
+        let Some(port) = self.devtools_port() else { return false };
+        let secret = self
+            .config
+            .get("cdp_secret_file")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let connecting = crate::card_fill::Cdp::connect_with(port as u16, secret, None);
+        matches!(tokio::time::timeout(Duration::from_secs(5), connecting).await, Ok(Ok(_)))
+    }
+
+    /// The person or a payment holds the browser (hold_gate.py's flag in its container); not known: held.
+    async fn held(&self) -> bool {
+        let Some(mut command) = self.container_prefix().filter(|p| !p.is_empty()) else { return true };
+        command.extend(["test".to_string(), "-e".to_string(), crate::browsers::HOLD_FLAG.to_string()]);
+        // 0: the flag is there; 1: it is not; anything else (no container, no answer in 10 s): not known
+        !matches!(tokio::time::timeout(Duration::from_secs(10), run(&command, false)).await, Ok(Ok(1)))
     }
 
     // -- Hermes' messages ----------------------------------------------------------------------------------------
@@ -3152,6 +3349,38 @@ impl Proxy {
                     params["reason"] = reason;
                 }
                 let _ = self.to_server(&json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": params})).await;
+            }
+        }
+    }
+
+    /// `work` (a call's own work) within `call_limit`; past `SILENT_AFTER` of it, Chrome's DevTools asked every
+    /// `SILENT_EVERY` whether they still answer: twice in a row not (nodriver then waits on them for ever), and nothing
+    /// holds the browser, the call ends now (`Silent`) rather than at `call_limit`.
+    async fn bounded<T>(&self, work: impl std::future::Future<Output = T>) -> Bounded<T> {
+        // on the heap: a call's work is a large future, and this one sits inside `handle_call`'s (a test's 2 MB
+        // thread stack overflowed in a debug build)
+        let mut work = Box::pin(work);
+        let started = tokio::time::Instant::now();
+        let deadline = started + self.call_limit();
+        let mut look = started + self.own_limit().min(SILENT_AFTER);
+        let mut misses = 0;
+        loop {
+            tokio::select! {
+                answer = &mut work => return Bounded::Done(answer),
+                _ = tokio::time::sleep_until(look.min(deadline)) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Bounded::Over;
+                    }
+                    if self.devtools_port().is_none() {
+                        look = deadline;
+                        continue;
+                    }
+                    misses = if self.chrome_answers().await { 0 } else { misses + 1 };
+                    if misses >= 2 && !self.held().await {
+                        return Bounded::Silent;
+                    }
+                    look = tokio::time::Instant::now() + SILENT_EVERY;
+                }
             }
         }
     }
@@ -3283,6 +3512,8 @@ impl Proxy {
         if calling {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.touch();
+            *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = None; // asked afresh for each call
+            self.stuck.store(false, Ordering::SeqCst);
         }
         if calling && matches!(tool.as_str(), "click_element" | "press_key") {
             // a form whose captcha is not answered: never sent by the agent, the person asked (review 1 B1)
@@ -3311,6 +3542,20 @@ impl Proxy {
                 self.touch();
                 return;
             }
+            if self.stuck.load(Ordering::SeqCst) {
+                // the captcha check went unanswered (`server_stuck`): no answer is no « no captcha ». Never sent to
+                // the server `ensure_server` would start again (review of nav-speed 3/12, B1)
+                log(&format!("{tool} not done: the browser stopped answering the captcha check"));
+                let mut answer = refused(STUCK);
+                self.answered_call(&named, named != tool, &mut answer);
+                answer.insert("id".into(), ident);
+                if !self.in_flight_cancelled() {
+                    self.to_client(&Value::Object(answer));
+                }
+                self.calls.fetch_sub(1, Ordering::SeqCst);
+                self.touch();
+                return;
+            }
         }
         let started = crate::py::monotonic();
         let result: Result<(), String> = async {
@@ -3318,12 +3563,17 @@ impl Proxy {
             let mut response = if calling {
                 // bounded: a call the server never answers (a page's alert(), a promise that never settles, a frozen
                 // DevTools link) never holds this browser for the other conversations (review 5)
-                match tokio::time::timeout(self.call_limit(), self.call_tool(&tool, params.as_ref())).await {
-                    Ok(answer) => answer?,
-                    Err(_) => {
+                match self.bounded(self.call_tool(&tool, params.as_ref())).await {
+                    Bounded::Done(answer) => answer?,
+                    Bounded::Silent => {
+                        self.stuck.store(true, Ordering::SeqCst);
+                        log(&format!("WARNING: {tool}: its Chrome stopped answering, the browser's server started again"));
+                        self.end_stuck(true).await;
+                        refused(STUCK)
+                    }
+                    Bounded::Over => {
                         log(&format!("{tool}: no answer in {:.0} s, the browser's server started again", self.call_limit().as_secs_f64()));
-                        self.stop_child().await;
-                        self.end_stuck_server().await;
+                        self.end_stuck(false).await;
                         refused(&format!(
                             "Not done in time: this browser action took longer than {:.0} s and was stopped (your \
                              browser's tools started again; the pages stay open). Look at the page before doing it again.",
@@ -3344,6 +3594,9 @@ impl Proxy {
                     self.remember(&method, result);
                 }
             }
+            if calling && self.stuck.load(Ordering::SeqCst) {
+                response = refused(STUCK); // the real server stopped answering a look of the guard's: nothing of it
+            }
             response.insert("id".into(), ident.clone());
             if calling && tool != "take_screenshot" && hide_cards(&mut response) {
                 log(&format!("{tool}: a card's number in the answer, hidden"));
@@ -3354,7 +3607,14 @@ impl Proxy {
                 if rewrite_too_large(&tool, &mut response) {
                     log(&format!("{tool}: a result too large, plain guidance instead of its file"));
                 }
-                self.page_lines(&tool, params.as_ref(), &mut response).await;
+                if !self.stuck.load(Ordering::SeqCst) {
+                    self.page_lines(&tool, params.as_ref(), &mut response).await;
+                }
+                if self.stuck.load(Ordering::SeqCst) && !own_refusal(&response) {
+                    // stopped answering in the bot check's look, after the answer was made: said with it
+                    response = refused(STUCK);
+                    response.insert("id".into(), ident.clone());
+                }
                 if let Some(note) = &note {
                     add_line(&mut response, note);
                 }
@@ -3627,7 +3887,32 @@ impl Proxy {
     /// - `navigate` and the other tools of `loads_a_page`: answered once the page is loaded (`settle`), so the agent
     ///   reads it at once instead of pausing; `networkidle` (the real server's blind 2 s) waits for that too;
     ///   `click_element` looks for its element 3 s, not 10, unless the agent gives a time (`CLICK_TIMEOUT_MS`).
+    /// - `navigate` without an `instance_id` (nav-speed, 2/12): the agent's one browser opened first (the real
+    ///   `spawn_browser`, no arguments: the same id every time), its id said after the answer, so a task needs no
+    ///   model call for `spawn_browser` alone.
     async fn call_tool(&self, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
+        let given = params.and_then(|p| p.get("arguments")).and_then(|a| a.get("instance_id")).and_then(Value::as_str);
+        if tool != "navigate" || given.is_some_and(|id| !id.trim().is_empty()) {
+            return self.call_tool_on(tool, params).await;
+        }
+        let spawn = json!({"name": "spawn_browser", "arguments": {}});
+        let Some(id) = self.request("tools/call", Some(&spawn)).await.ok().as_ref().and_then(instance_in) else {
+            return self.call_tool_on(tool, params).await; // the real server's own answer about the missing id
+        };
+        log(&format!("navigate: no instance_id, the browser {id} opened first"));
+        let mut params = params.cloned().unwrap_or_else(|| json!({"name": tool}));
+        if !params.get("arguments").is_some_and(Value::is_object) {
+            params["arguments"] = json!({});
+        }
+        params["arguments"]["instance_id"] = json!(id);
+        let mut response = self.call_tool_on(tool, Some(&params)).await?;
+        if let Some(Value::Array(content)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
+            content.insert(0, json!({"type": "text", "text": format!("{OPENED_FOR_NAVIGATE}{id}")}));
+        }
+        Ok(response)
+    }
+
+    async fn call_tool_on(&self, tool: &str, params: Option<&Value>) -> Result<Dict, String> {
         // never the agent's launch flags, proxy or profile (`tame_call`)
         let mut tamed = params.cloned();
         let gone = tamed.as_mut().map(|p| tame_call(tool, p)).unwrap_or_default();
@@ -3787,6 +4072,7 @@ impl Proxy {
         if tool == "execute_script" {
             self.note_script(before.as_ref(), document.as_deref());
         }
+        let mut loaded = false;
         if loads_a_page(tool) && !instance.is_empty() {
             let failed = response.contains_key("error")
                 || response.get("result").and_then(|r| r.get("isError")).and_then(Value::as_bool) == Some(true);
@@ -3795,11 +4081,23 @@ impl Proxy {
                 // the page loaded, its frames too: their password fields seen (and remembered) while they still are
                 // ones, before the person may type and click an eye (V7)
                 self.conceal_frames(&instance).await;
+                loaded = true;
             }
         }
         if let Some(before) = &before {
             if let Some(text) = self.undone(&instance, before).await {
                 return Ok(refused(text));
+            }
+        }
+        if tool == "navigate" && loaded {
+            // nav-speed (2/12): the page's readable text comes with the answer, as get_page_content gives it, so the
+            // agent reads it without one more model call; checked for a password shown like any page read
+            if let Some(answer) = self.script(&instance, &readable_script(0, READABLE_CHARS)).await {
+                if let Some(text) = readable_text(&answer, 0, READABLE_CHARS) {
+                    let mut response = response;
+                    with_page_text(&mut response, &text);
+                    return Ok(self.unless_shown(&instance, response).await);
+                }
             }
         }
         if tool == "execute_script" && !instance.is_empty() && script_result(&response).is_some() {
@@ -4037,8 +4335,18 @@ impl Proxy {
 
     /// The target id of the tab the real server drives for `instance` (its `get_active_tab`), None when it can't say.
     async fn active_tab(&self, instance: &str) -> Option<String> {
+        let seen = self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((_, tab)) = seen.filter(|(of, _)| of == instance) {
+            return Some(tab);
+        }
+        let tab = self.ask_active_tab(instance).await?;
+        *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some((instance.to_string(), tab.clone()));
+        Some(tab)
+    }
+
+    async fn ask_active_tab(&self, instance: &str) -> Option<String> {
         let params = json!({"name": "get_active_tab", "arguments": {"instance_id": instance}});
-        let response = self.request("tools/call", Some(&params)).await.ok()?;
+        let response = self.own_request("tools/call", Some(&params)).await.ok()?;
         let result = response.get("result")?;
         if result.get("isError").and_then(Value::as_bool) == Some(true) {
             return None;
@@ -4100,7 +4408,7 @@ impl Proxy {
     /// A script run in the page through the real server's `execute_script`: its result, None when it failed.
     async fn script(&self, instance: &str, script: &str) -> Option<Value> {
         let params = json!({"name": "execute_script", "arguments": {"instance_id": instance, "script": script}});
-        let response = self.request("tools/call", Some(&params)).await.ok()?;
+        let response = self.own_request("tools/call", Some(&params)).await.ok()?;
         script_result(&response)
     }
 
@@ -4807,8 +5115,64 @@ impl Proxy {
         }
     }
 
+    /// The bridge's preheat (`PREHEAT_FILE` « starting », browsers.rs `preheat`): this browser's server started and
+    /// connected to a Chrome (spawn_browser, no arguments: the container's own) as the agent's first call would, under
+    /// the one-call turn (a call arriving meanwhile waits for it, then finds it ready). Ready, the file says when; its
+    /// turn over meanwhile (the file gone: browsers.rs `preheat_over`), the browser stopped again. Nothing while it
+    /// runs already or a call holds it.
+    pub async fn watch_preheat(self: Arc<Self>) {
+        let Some(marker) = self.config.get("busy").and_then(Value::as_str).filter(|b| !b.is_empty())
+            .map(|b| Path::new(b).with_file_name(PREHEAT_FILE))
+        else {
+            return;
+        };
+        let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let mut seen = stamp(&marker);
+        loop {
+            tokio::time::sleep(PREHEAT_LOOK).await;
+            let now = stamp(&marker);
+            if now.is_none() || now == seen {
+                seen = now;
+                continue;
+            }
+            seen = now;
+            if std::fs::read_to_string(&marker).ok().as_deref() != Some(PREHEAT_STARTING) || self.running() {
+                continue;
+            }
+            let Ok(turn) = self.one_call.try_lock() else { continue };
+            // a call for `watch_idle` while it warms: never stopped as unused meanwhile (lab 3/12: an idle stop
+            // landed during a preheat's start, its Chrome never came)
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.touch();
+            let started = crate::py::monotonic();
+            let spawn = json!({"name": "spawn_browser", "arguments": {}});
+            let ready = match self.ensure_server().await {
+                Ok(()) => matches!(
+                    tokio::time::timeout(self.call_limit(), self.request("tools/call", Some(&spawn))).await,
+                    Ok(Ok(answer)) if instance_in(&answer).is_some()
+                ),
+                Err(_) => false,
+            };
+            self.calls.fetch_sub(1, Ordering::SeqCst);
+            self.touch();
+            drop(turn);
+            if std::fs::read_to_string(&marker).ok().as_deref() != Some(PREHEAT_STARTING) {
+                log("preheated for a turn already over without it: stopped");
+                self.stop().await;
+            } else if ready {
+                let _ = std::fs::write(&marker, format!("{:.0}", crate::py::time_time()));
+                log(&format!("preheated in {:.1} s", crate::py::monotonic() - started));
+            } else {
+                let _ = std::fs::remove_file(&marker);
+                log("not preheated (its server or Chrome did not start)");
+            }
+            seen = stamp(&marker);
+        }
+    }
+
     pub async fn serve<R: AsyncRead + Unpin>(self: &Arc<Self>, reader: R) {
         let idle = (self.idle > 0.0).then(|| tokio::spawn(self.clone().watch_idle(15.0)));
+        let preheat = (self.idle > 0.0).then(|| tokio::spawn(self.clone().watch_preheat()));
         let mut reader = tokio::io::BufReader::new(reader);
         let mut tasks = Vec::new();
         let mut buf = Vec::new();
@@ -4833,6 +5197,9 @@ impl Proxy {
         }
         if let Some(idle) = idle {
             idle.abort();
+        }
+        if let Some(preheat) = preheat {
+            preheat.abort();
         }
         // Hermes gone: its server too. The browser stays for whoever else uses it, until it is unused.
         self.stop_child().await;
@@ -5267,7 +5634,7 @@ out of your reach";
     fn the_skill_gives_the_same_script() {
         let skill = crate::browsers::skill();
         assert!(skill.contains(&format!("`{AROUND_A_WORD}`")), "visible-browser/SKILL.md § 2 and AROUND_A_WORD");
-        assert!(skill.contains("version: 1.15.0"));
+        assert!(skill.contains("version: 1.16.0"));
         // le coffre rassure (17/11): asked from the login page itself, where the person may sign in themselves
         assert!(skill.contains("from the site's login page itself") && skill.contains("sign in themselves"));
         // R1 (Alex, 16/11): another host of the site, nothing typed; the person saves the page or logs in
@@ -5534,7 +5901,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
     #[test]
     fn typing_tools_say_they_never_take_a_password() {
         let mut list = json!({"tools": [{"name": "type_text", "description": "Type text into an input field."},
-                                        {"name": "paste_text"}, {"name": "navigate", "description": "Go."}]});
+                                        {"name": "paste_text"}, {"name": "go_back", "description": "Go."}]});
         tame_tool_list(&mut list);
         let first = list["tools"][0]["description"].as_str().unwrap().to_string();
         assert!(first.contains(NOT_PASSWORDS) && first.starts_with("Type text into an input field."));
@@ -5550,6 +5917,45 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         tame_tool_list(&mut script);
         tame_tool_list(&mut script);
         assert_eq!(script["tools"][0]["description"], format!("Execute JavaScript.\n\n{NOT_WAYS}"));
+    }
+
+    #[test]
+    fn only_scripts_and_the_tab_question_keep_the_active_tab_known() {
+        // nav-speed (2/12): a guard look reuses the tab asked in the same call, unless the real server did anything
+        // that may change it in between
+        for tool in ["execute_script", "get_active_tab"] {
+            assert!(TAB_KEEPING.contains(&tool));
+        }
+        for tool in ["navigate", "click_element", "new_tab", "switch_tab", "close_tab", "spawn_browser", "go_back"] {
+            assert!(!TAB_KEEPING.contains(&tool), "{tool}");
+        }
+    }
+
+    #[test]
+    fn navigate_says_it_gives_the_page_text_once() {
+        // nav-speed (2/12): navigate's answer carries the page's text, so get_page_content is for later reads
+        let mut list = json!({"tools": [{"name": "navigate", "description": "Go.",
+                                         "inputSchema": {"type": "object", "required": ["instance_id", "url"]}},
+                                        {"name": "get_page_content", "description": "Read."}]});
+        tame_tool_list(&mut list);
+        tame_tool_list(&mut list);
+        assert_eq!(list["tools"][0]["description"], format!("Go.\n\n{NAVIGATE_GIVES_TEXT}\n\n{NAVIGATE_OPENS}"));
+        assert_eq!(list["tools"][0]["inputSchema"]["required"], json!(["url"]), "the browser opened when it is missing");
+        // a spawn_browser answer's id, structured or as text
+        let spawned = json!({"result": {"structuredContent": {"instance_id": "319ceedb", "state": "ready"}}});
+        assert_eq!(instance_in(spawned.as_object().unwrap()).as_deref(), Some("319ceedb"));
+        let as_text = json!({"result": {"content": [{"type": "text", "text": "{\"instance_id\": \"ab12\"}"}]}});
+        assert_eq!(instance_in(as_text.as_object().unwrap()).as_deref(), Some("ab12"));
+        assert_eq!(instance_in(json!({"result": {"content": [{"type": "text", "text": "did spawn_browser"}]}})
+                       .as_object().unwrap()), None);
+        assert_eq!(list["tools"][1]["description"], format!("Read.\n\n{READ_AFTER_NAVIGATE}"));
+        let mut answer = json!({"result": {"content": [{"type": "text", "text": "ok"}]}}).as_object().unwrap().clone();
+        with_page_text(&mut answer, "Titre\nhttps://a.test/\n\nTexte");
+        assert_eq!(answer["result"]["content"][0]["text"], "ok");
+        assert_eq!(answer["result"]["content"][1]["text"], format!("{PAGE_TEXT_HEAD}\nTitre\nhttps://a.test/\n\nTexte"));
+        let mut bare = json!({"result": {}}).as_object().unwrap().clone();
+        with_page_text(&mut bare, "T");
+        assert_eq!(bare["result"]["content"][0]["text"], format!("{PAGE_TEXT_HEAD}\nT"));
     }
 
     #[test]

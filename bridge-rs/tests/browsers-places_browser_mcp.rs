@@ -623,6 +623,9 @@ for line in sys.stdin:
         elif name == "execute_script" and "JSON.stringify" in args["script"]:
             answer = {"success": True, "result": json.dumps(page), "error": None}
             r = {"content": [{"type": "text", "text": json.dumps(answer)}], "structuredContent": answer}
+        elif name == "spawn_browser":
+            answer = {"instance_id": "319ceedb", "state": "ready"}
+            r = {"content": [{"type": "text", "text": json.dumps(answer)}], "structuredContent": answer}
         elif name == "take_screenshot" and args.get("full_page"):
             saved = {"file_path": "/opt/stealth/stealth-browser-mcp/element_clones/screenshot_1.jpeg",
                      "filename": "screenshot_1.jpeg", "file_size_kb": 180.2,
@@ -708,11 +711,20 @@ characters of this page. To read on, run execute_script with: "
     proxy
         .handle(tool(3, "navigate", json!({"instance_id": "319ceedb", "url": url, "wait_until": "networkidle"})))
         .await;
-    assert_eq!(out.messages().last().unwrap()["result"]["content"][0]["text"], "did navigate");
+    let answer = out.messages().last().unwrap().clone();
+    assert_eq!(answer["result"]["content"][0]["text"], "did navigate");
+    // nav-speed (2/12): the loaded page's readable text in the same answer, no get_page_content after it
+    let page = answer["result"]["content"][1]["text"].as_str().unwrap();
+    assert!(page.starts_with(browser_mcp::PAGE_TEXT_HEAD), "{page}");
+    assert!(page.contains("https://mail.example.test/inbox\n\nFacture d'octobre — Portail Exemple"), "{page}");
     let seen = calls(tmp);
     assert_eq!(seen[0]["arguments"]["wait_until"], json!("domcontentloaded"));
-    let states: Vec<_> = seen[1..seen.len() - 1].iter().map(|c| c["arguments"]["script"].as_str().unwrap()).collect();
-    assert_eq!(states, ["document.readyState"; 3], "loading, interactive, complete");
+    let scripts: Vec<_> = seen[1..].iter().map(|c| c["arguments"]["script"].as_str().unwrap()).collect();
+    assert_eq!(scripts[..3], ["document.readyState"; 3], "loading, interactive, complete");
+    // the readable text, then the check that it holds no password, as get_page_content
+    assert_eq!(scripts[3], browser_mcp::readable_script(0, browser_mcp::READABLE_CHARS));
+    assert!(scripts[4].starts_with("/* bipagents guard: shown */"));
+    assert_eq!(scripts.len(), 6);
     // then one look at the loaded page for a bot check that still blocks (antibot-guard): none here
     assert!(seen.last().unwrap()["arguments"]["script"].as_str().unwrap().contains("bipagents-bot-check"));
     // a click too; a call without an instance waits for nothing
@@ -757,6 +769,66 @@ characters of this page. To read on, run execute_script with: "
     proxy.handle(tool(9, "take_screenshot", json!({"instance_id": "319ceedb", "full_page": true}))).await;
     let answer = out.messages().last().unwrap().clone();
     assert!(answer["result"]["content"][0]["text"].as_str().unwrap().contains("too large"));
+    proxy.stop_child().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn navigate_without_an_instance_opens_the_browser_first() {
+    // nav-speed (2/12): one model call less per task, the agent's first call can be navigate
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let mut config = config(tmp);
+    std::fs::write(tmp.join("server.py"), SPEED_SERVER).unwrap();
+    config.shift_remove("cdp_port");
+    let out = Out::default();
+    let proxy = Proxy::new(config, Box::new(out.clone()));
+    proxy.handle(init()).await;
+    proxy.handle(tool(1, "navigate", json!({"url": "https://mail.example.test/"}))).await;
+    let answer = out.messages().last().unwrap().clone();
+    let content = answer["result"]["content"].as_array().unwrap();
+    assert_eq!(content[0]["text"], format!("{}319ceedb", browser_mcp::OPENED_FOR_NAVIGATE));
+    assert_eq!(content[1]["text"], "did navigate");
+    assert!(content[2]["text"].as_str().unwrap().starts_with(browser_mcp::PAGE_TEXT_HEAD));
+    let seen = calls(tmp);
+    assert_eq!(seen[0], json!({"name": "spawn_browser", "arguments": {}}));
+    assert_eq!(seen[1]["name"], "navigate");
+    assert_eq!(seen[1]["arguments"]["instance_id"], "319ceedb");
+    // given an id: as before, no spawn
+    std::fs::remove_file(tmp.join("calls.jsonl")).unwrap();
+    proxy.handle(tool(2, "navigate", json!({"instance_id": "319ceedb", "url": "https://mail.example.test/"}))).await;
+    assert_eq!(calls(tmp)[0]["name"], "navigate");
+    assert_eq!(out.messages().last().unwrap()["result"]["content"][0]["text"], "did navigate");
+    proxy.stop_child().await;
+}
+
+/// nav-speed (3/12): the bridge's preheat (`preheated` « starting » beside `busy`) starts the browser's server and
+/// connects it to a Chrome, as the first call would; ready, the file says when.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_preheat_asked_by_the_bridge_starts_the_server_and_its_browser_before_the_first_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let mut config = config(tmp);
+    std::fs::write(tmp.join("server.py"), SPEED_SERVER).unwrap();
+    config.shift_remove("cdp_port");
+    let out = Out::default();
+    let proxy = Proxy::new(config, Box::new(out.clone()));
+    let watch = tokio::spawn(proxy.clone().watch_preheat());
+    tokio::time::sleep(Duration::from_millis(200)).await; // watching (a file there before it started is not a new ask)
+    let marker = tmp.join(browser_mcp::PREHEAT_FILE);
+    std::fs::write(&marker, browser_mcp::PREHEAT_STARTING).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::fs::read_to_string(&marker).unwrap_or_default() == browser_mcp::PREHEAT_STARTING
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let ready = std::fs::read_to_string(&marker).unwrap_or_default();
+    assert!(ready.trim().parse::<f64>().is_ok(), "ready, the file says when: {ready:?}");
+    assert!(proxy.running(), "its server runs");
+    assert_eq!(calls(tmp)[0], json!({"name": "spawn_browser", "arguments": {}}));
+    assert!(out.messages().is_empty(), "nothing said to Hermes");
+    assert_eq!(ran(tmp), vec!["start"]);
+    watch.abort();
     proxy.stop_child().await;
 }
 
@@ -1679,7 +1751,7 @@ async fn the_agents_browser_takes_its_calls_one_at_a_time_the_tasks_browsers_sid
     let sessions = json!({"api_t1": t1.join("mcp.json").to_string_lossy(), "api_t2": t2.join("mcp.json").to_string_lossy()});
     std::fs::write(agent.join(bipbridge::browsers::SESSIONS_FILE), sessions.to_string()).unwrap();
     let call = |id: i64, session: &str| {
-        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "navigate", "arguments": {},
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "list_tabs", "arguments": {},
                "_meta": {bipbridge::agent_tools::CALL_SESSION_META: session}}})
     };
     let lines: String = [init(), call(1, "api_a"), call(2, "api_b"), call(3, "api_c"), call(4, "api_t1"), call(5, "api_t2")]
@@ -1826,6 +1898,142 @@ async fn after_an_overrun_the_stuck_door_is_ended_in_the_container_and_a_cancell
     assert!(!messages.iter().any(|m| m["id"] == json!(2)), "a cancelled call ran after the stuck one: {messages:?}");
     let asked = std::fs::read_to_string(&ran).unwrap_or_default();
     assert!(asked.contains("[h]old_gate.py") && asked.contains("/tmp/bipagents-calls/"), "the stuck door left in the container: {asked:?}");
+}
+
+/// A stealth server whose page loads (navigate answers at once) but whose scripts never come back: nodriver's
+/// evaluate on a Chrome that stopped answering (lab of 2/12: once in five cold starts, right after the guard found
+/// DevTools out of reach).
+const SCRIPTS_HANG_SERVER: &str = r#"
+import json, sys
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    if m["method"] == "initialize":
+        r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}},
+             "serverInfo": {"name": "stealth", "version": "1"}}
+    elif m["method"] == "tools/list":
+        r = {"tools": [{"name": "navigate", "inputSchema": {"type": "object"}}]}
+    elif m["method"] == "tools/call" and m["params"]["name"] == "execute_script":
+        continue
+    else:
+        r = {"content": [{"type": "text", "text": "did " + m["params"]["name"]}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+
+/// nav-speed (3/12), « never hung 12 min »: on the lab a `navigate` stayed 720 s without an answer (Hermes' limit,
+/// set for the person's hand) when the real server stopped answering the guard's own scripts after the page loaded:
+/// only the call's own request was bounded (`call_limit`). Expected: each of the proxy's own requests is bounded
+/// (`own_request_seconds`, 1 s here): the call answers `STUCK` within seconds (no page text the guard could not check),
+/// the stuck server is ended in its container, its silent Chrome's browser stopped (nothing holds it), and the next
+/// call is served by a browser started afresh.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guard_look_the_server_never_answers_ends_the_call_in_seconds_and_the_next_one_is_served() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let mut settings = config(tmp);
+    std::fs::write(tmp.join("hang.py"), SCRIPTS_HANG_SERVER).unwrap();
+    settings.insert("server".into(), json!([python(), tmp.join("hang.py").to_string_lossy()]));
+    settings.insert("call_seconds".into(), json!(60));
+    settings.insert("own_request_seconds".into(), json!(1));
+    // the container's command prefix: what it is asked to run written down; no hold flag in it (`test -e`: 1)
+    let in_container = tmp.join("in-container.txt");
+    let record = format!(
+        "import sys\nopen({:?}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\nsys.exit(1 if sys.argv[1] == 'test' else 0)\n",
+        in_container.to_string_lossy()
+    );
+    std::fs::write(tmp.join("record.py"), record).unwrap();
+    settings.insert("exec".into(), json!([python(), tmp.join("record.py").to_string_lossy()]));
+    let out = Out::default();
+    let proxy = Proxy::new(settings, Box::new(out.clone()));
+    proxy.handle(init()).await;
+    let call = |id: i64, name: &str, arguments: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+    };
+    let started = std::time::Instant::now();
+    let navigate = call(1, "navigate", json!({"instance_id": "i1", "url": "https://fr.wikipedia.org/wiki/Tour_Eiffel"}));
+    tokio::time::timeout(Duration::from_secs(20), proxy.handle(navigate)).await.expect("the call hung");
+    let took = started.elapsed();
+    tokio::time::timeout(Duration::from_secs(20), proxy.handle(call(2, "list_tabs", json!({"instance_id": "i1"}))))
+        .await
+        .expect("the next call hung");
+    let messages = out.messages();
+    proxy.stop_child().await;
+    let first = messages.iter().find(|m| m["id"] == json!(1)).expect("the call answered");
+    let text = first["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.starts_with("Your browser stopped responding"), "{first}");
+    assert!(!first.to_string().contains("did navigate"), "nothing of the call's answer given: {first}");
+    assert!(took < Duration::from_secs(10), "ended in seconds, not at Hermes' limit: {took:?}");
+    let asked = std::fs::read_to_string(&in_container).unwrap_or_default();
+    assert!(asked.contains("[s]erver.py"), "the stuck server ended in its container: {asked:?}");
+    // its Chrome's DevTools don't answer either (nothing on `cdp_port`) and nothing holds it: the browser stopped, the
+    // next call started it afresh
+    assert!(asked.contains("test -e /tmp/bipagents-hold"), "the hold looked for first: {asked:?}");
+    let steps = ran(tmp);
+    let stopped = steps.iter().position(|s| s == "stop").expect("the browser stopped");
+    assert!(steps[stopped..].iter().any(|s| s == "start"), "started afresh by the next call: {steps:?}");
+    assert!(
+        messages.iter().any(|m| m["id"] == json!(2) && m["result"]["content"][0]["text"] == json!("did list_tabs")),
+        "the next call served by a server started again: {messages:?}"
+    );
+}
+
+/// A stealth server that writes down each tool it is called with (`called.log`), never answers the first
+/// execute_script (whatever its restarts) and answers `null` to the later ones.
+const FIRST_SCRIPT_HANGS_SERVER: &str = r#"
+import json, sys
+log = sys.argv[1]
+for line in sys.stdin:
+    m = json.loads(line)
+    if "id" not in m:
+        continue
+    if m["method"] == "initialize":
+        r = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}},
+             "serverInfo": {"name": "stealth", "version": "1"}}
+    elif m["method"] == "tools/list":
+        r = {"tools": [{"name": "click_element", "inputSchema": {"type": "object"}}]}
+    elif m["method"] == "tools/call":
+        name = m["params"]["name"]
+        open(log, "a").write(name + "\n")
+        if name == "execute_script":
+            # counted across the server's restarts
+            if open(log).read().count("execute_script") == 1:
+                continue
+            r = {"content": [{"type": "text", "text": "null"}], "structuredContent": {"result": None}}
+        else:
+            r = {"content": [{"type": "text", "text": "did " + name}]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": r}), flush=True)
+"#;
+
+/// Review of nav-speed (3/12), B1: the captcha check before a click (`check_before`) went unanswered, the real server
+/// was ended (`server_stuck`), and no answer read as « no captcha »: the click went to the server started again,
+/// unchecked. Expected: the click is never sent, the answer is `STUCK`.
+#[tokio::test(flavor = "multi_thread")]
+async fn review_a_stuck_captcha_check_never_lets_the_click_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let mut settings = config(tmp);
+    let called = tmp.join("called.log");
+    std::fs::write(tmp.join("hang.py"), FIRST_SCRIPT_HANGS_SERVER).unwrap();
+    settings.insert("server".into(), json!([python(), tmp.join("hang.py").to_string_lossy(), called.to_string_lossy()]));
+    settings.shift_remove("cdp_port");
+    settings.insert("own_request_seconds".into(), json!(1));
+    let out = Out::default();
+    let proxy = Proxy::new(settings, Box::new(out.clone()));
+    proxy.handle(init()).await;
+    // the server running, as after the agent's first call (`check_before` looks only then)
+    proxy.ensure_server().await.unwrap();
+    let click = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "click_element",
+                       "arguments": {"instance_id": "i1", "selector": "#send"}}});
+    tokio::time::timeout(Duration::from_secs(30), proxy.handle(click)).await.expect("the click hung");
+    let messages = out.messages();
+    proxy.stop_child().await;
+    let sent = std::fs::read_to_string(&called).unwrap_or_default();
+    assert!(!sent.lines().any(|l| l == "click_element"), "the click went out unchecked: {sent:?}");
+    let answer = messages.iter().find(|m| m["id"] == json!(1)).expect("answered");
+    assert_eq!(answer["result"]["content"][0]["text"], json!(browser_mcp::STUCK), "{answer}");
 }
 
 /// A stealth server that writes down (`seen.log`) every `notifications/cancelled` it gets, with the ids of the calls
