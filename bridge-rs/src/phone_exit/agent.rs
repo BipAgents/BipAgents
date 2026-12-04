@@ -275,6 +275,26 @@ could not open the site and that they can try again (not that the site blocks yo
     }
 }
 
+/// What a background task's `ask_phone_exit` says once it waited for its person's card (mod.rs `wait_in_task`).
+pub fn waited_text(waited: super::Waited, raw: &str) -> String {
+    let site = super::checks::site_of(raw).unwrap_or_else(|_| raw.trim().to_string());
+    match waited {
+        super::Waited::Yes => format!(
+            "Your person said yes: {site} goes through their phone now. Open {site} again now and go on with your task."
+        ),
+        super::Waited::No => format!(
+            "Your person didn't let {site} go through their phone (they said no, or the card is gone): don't open \
+             {site} again; go on without it and say so in your report."
+        ),
+        super::Waited::NotYet => format!(
+            "Your person hasn't answered the card about {site} yet (it stays, with its notification). If your task has \
+             other things to do, do them, then call ask_phone_exit for {site} again: it waits for their answer. If \
+             nothing else can be done without {site}, end your task saying it goes on once they say yes: their answer \
+             brings you back."
+        ),
+    }
+}
+
 /// The line the agent reads when the phone exit refused a stream to this site (the browser tool adds it).
 pub fn refusal_text(code: &str, site: &str) -> String {
     let what = match code {

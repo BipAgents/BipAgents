@@ -252,6 +252,15 @@ never as a refusal.
 - `ask_phone_exit` (bridge MCP tool, owned agents only, listed while the person's « Autoriser » is on, always in view
   then: tool_diet.rs): `{"site", "reason"}` makes the card (or says it is waiting,
   already live, or why not); `done` (an older tool list) is answered and ends nothing.
+- **Where the card goes** (04/12): in the conversation whose turn asked (card_place.rs), with its push. The browser's
+  `ASK` says its call's Hermes session (`ASK <agent> <host> @<session> <kind>`); a sub-agent (`delegate_task`: a session
+  of its own) asks for the turn it was delegated from (its parent in Hermes' store); a background task's card shows
+  where the task was asked too (`report_of`). A task's own browser asks as its agent (it asked as `<agent>--<job>`).
+- **A background task waits** for the person's answer (04/12, Alex's Vinted job gave up « carte pas validée à temps »):
+  its browser's call, after a block or ban page or a refusal while a card waits, asks where the phone stands (`STATE`)
+  for what is left of Hermes' time (≤ 10 min): « Oui »: reload and go on; no answer yet: ask again with
+  `ask_phone_exit`, which waits too (`task_wait_seconds`). A « Oui » given after the task ended brings the agent back in
+  the conversation the task was asked from (never the task's own, hidden one), to start it again.
 
 ## 8. Apps
 
@@ -277,6 +286,7 @@ enabled = true            # the feature on this place (unwritten: on for every p
 max_minutes = 120         # internal time limit per session (not a setting of the person)
 idle_minutes = 10
 connections_per_minute = 120
+# task_wait_seconds = 600 # a background task's ask_phone_exit waits this long for the person's answer (max 1500)
 # token_sha256 = "…"      # tests and debug builds only: SHA-256 of a debug token accepted instead of the bridge key
 # hub_resolve = true      # the hub also resolves and refuses names pointing to private addresses here
 ```

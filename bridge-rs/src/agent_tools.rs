@@ -2365,6 +2365,8 @@ async fn mcp_call(
     let turn = state.hub.turn_of(&agent.name, &name);
     // the files made in this turn (audio, pages, maps), for the reply that ends it (made_files.rs)
     let turn_run = turn.as_ref().map(|t| t.run_id.clone());
+    // and whether it is a background task's (a phone exit's card waits there: below)
+    let turn_background = turn.as_ref().is_some_and(|t| t.background);
     // a plan's e-mail watch reads the headers it was given, never the e-mail (triggers.rs `headers_only`; review 2 of
     // plans, R10): the mailbox's tools are closed in its turn
     if name.starts_with("mail_") {
@@ -2466,7 +2468,12 @@ async fn mcp_call(
         return Ok(answer(result));
     }
     if name == crate::phone_exit::agent::TOOL_NAME && crate::phone_exit::agent::offered(&state.config(), &agent.name) {
-        // « Passer par mon téléphone pour <site> ? »: its card in this turn's conversation, then pushed (card_place.rs)
+        // « Passer par mon téléphone pour <site> ? »: its card in this turn's conversation, then pushed (card_place.rs);
+        // a sub-agent's call (`delegate_task`), in the conversation of the turn it works for (04/12)
+        let asking = match &turn_run {
+            Some(run) => Some((run.clone(), turn_background)),
+            None => crate::card_place::asking_turn(&state, &agent, &name).await,
+        };
         let cards_before = crate::card_place::waiting(&state, &agent.name);
         let (c, a, args) = (state.config(), agent.clone(), arguments.clone());
         let (text, is_error, card) = match tokio::task::spawn_blocking(move || crate::phone_exit::agent::call(&c, &a, &args)).await {
@@ -2474,8 +2481,17 @@ async fn mcp_call(
             Err(err) => return Ok(answer(or_failure(&name, Err(err.into())))),
         };
         if let Some(card) = &card {
-            crate::card_place::place_new(&state, &agent, &cards_before, turn_run.as_deref()).await;
+            crate::card_place::place_new(&state, &agent, &cards_before, asking.as_ref().map(|(run, _)| run.as_str())).await;
             crate::phone_exit::agent::notify(&state.push, &state.config(), card).await;
+        }
+        // a background task (or a sub-agent of one): nobody in its conversation answers and sees it go on, so the call
+        // waits for the person's answer to the card (04/12, Alex's Vinted job gave up « pas validée à temps »)
+        let site = arguments.get("site").map(py::py_str).unwrap_or_default().trim().to_string();
+        let waiting = || crate::phone_exit::agent::state(&state.config(), &agent.name, &site) == "WAITING";
+        if !is_error && asking.as_ref().is_some_and(|(_, background)| *background) && waiting() {
+            let waited = crate::phone_exit::wait_in_task(&state, &agent.name, &site).await;
+            let text = crate::phone_exit::agent::waited_text(waited, &site);
+            return Ok(answer(tool_text(&text, false)));
         }
         return Ok(answer(tool_text(&text, is_error)));
     }

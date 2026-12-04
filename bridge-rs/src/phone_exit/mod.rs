@@ -91,6 +91,9 @@ pub struct Settings {
     /// A stream for a session the phone is about to carry (just accepted, or reconnecting after a network change)
     /// waits this long for it instead of being refused at once (seconds).
     pub start_wait_seconds: f64,
+    /// A background task's `ask_phone_exit` waits this long for its person's answer to the card (seconds; under the
+    /// agent tools' timeout in Hermes, agent_tools.rs `TOOL_TIMEOUT`).
+    pub task_wait_seconds: f64,
 }
 
 impl Default for Settings {
@@ -103,6 +106,7 @@ impl Default for Settings {
             connections_per_minute: 120,
             hub_resolve: true,
             start_wait_seconds: 15.0,
+            task_wait_seconds: 600.0,
         }
     }
 }
@@ -122,6 +126,7 @@ impl Settings {
             table.get("connections_per_minute").and_then(Value::as_u64).unwrap_or(out.connections_per_minute);
         out.hub_resolve = table.get("hub_resolve").and_then(Value::as_bool).unwrap_or(true);
         out.start_wait_seconds = real("start_wait_seconds", out.start_wait_seconds);
+        out.task_wait_seconds = real("task_wait_seconds", out.task_wait_seconds).min(1500.0);
         out
     }
 }
@@ -1003,14 +1008,63 @@ async fn tell_boite(state: &AppState) {
 const BROWSER_TOOL: &str = "mcp__stealth__navigate";
 
 /// A card the hub made (a challenge page, a « Toujours » site with no phone): placed in the turn browsing, after its
-/// item, like the other bridge cards (card_place.rs `place_made`), then pushed.
-async fn place_and_notify(state: &AppState, card: &store::Card) {
+/// item, like the other bridge cards (card_place.rs `place_made`), then pushed. `session`: the browser's call said
+/// its Hermes session (`ASK … @<session>`): that conversation's turn — a background task's (then shown where it was
+/// asked from too), a sub-agent's parent's —, never a guess between the agent's runs (04/12).
+async fn place_and_notify(state: &AppState, card: &store::Card, session: Option<String>) {
     let config = state.config();
-    if let Some(agent) = config.agent(Some(&card.agent)) {
+    if let Some(agent) = config.agent(Some(&card.agent)).cloned() {
         let run = format!("{}{}", store::RUN_PREFIX, card.id);
-        crate::card_place::place_made(state, agent, &run, BROWSER_TOOL).await;
+        let turn =
+            crate::runs::CALL_SESSION.scope(session, crate::card_place::asking_turn(state, &agent, BROWSER_TOOL)).await;
+        crate::card_place::place_for(state, &agent, &run, turn.map(|(run, _)| run).as_deref()).await;
     }
     agent::notify(&state.push, &config, card).await;
+}
+
+/// What a background task's `ask_phone_exit` got while it waited for its person's card about a site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waited {
+    /// « Oui »: the phone carries the site.
+    Yes,
+    /// « Non », or the card gone (expired).
+    No,
+    /// No answer within `task_wait_seconds` (the card stays).
+    NotYet,
+}
+
+/// A background task's call waits for its person's answer to the card about the site of `raw` (04/12, Alex's Vinted
+/// job: nobody in the task's conversation to answer and see it go on; it gave up « pas validée à temps »). Asked where
+/// the phone stands every second (`agent::state`, never a new card), at most `task_wait_seconds`. An answer the call
+/// returns is the turn's: never told again by a resumed turn (card_place.rs `taken`).
+pub async fn wait_in_task(state: &AppState, agent: &str, raw: &str) -> Waited {
+    let card = {
+        let (config, a, r) = (state.config(), agent.to_string(), raw.to_string());
+        tokio::task::spawn_blocking(move || {
+            let site = checks::site_of(&r).ok()?;
+            store::load(&config).cards.iter().find(|c| c.agent == a && c.site == site).map(|c| c.id.clone())
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let Some(card) = card else { return Waited::NotYet };
+    let run_id = format!("{}{card}", store::RUN_PREFIX);
+    let deadline = Instant::now() + Duration::from_secs_f64(state.config().phone_exit.task_wait_seconds);
+    let waited = loop {
+        let (config, a, r) = (state.config(), agent.to_string(), raw.to_string());
+        let now = tokio::task::spawn_blocking(move || agent::state(&config, &a, &r)).await.unwrap_or("WAITING");
+        match now {
+            "LIVE" => break Waited::Yes,
+            "NONE" => break Waited::No,
+            _ if Instant::now() >= deadline => return Waited::NotYet,
+            _ => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    };
+    crate::card_place::taken(&state.config(), &run_id);
+    tracing::info!(target: "bipbridge::phone_exit", agent, card = %card, answer = ?waited,
+        "phone exit: a task's call had its person's answer");
+    waited
 }
 
 /// The refusal before the phone is asked for a name and port (None: go on to the sessions).
@@ -1083,7 +1137,7 @@ async fn decide(state: &AppState, host: &str, agent: &str) -> Result<(String, Ar
             let (c, a, h) = (config.clone(), agent.to_string(), host.to_string());
             let asked = tokio::task::spawn_blocking(move || agent::ask(&c, &a, &h, "relay stopped")).await;
             if let Ok(Ok(agent::Asked::Card(card, true))) = asked {
-                place_and_notify(state, &card).await;
+                place_and_notify(state, &card, None).await;
             }
             return Err("paused".into());
         }
@@ -1133,14 +1187,19 @@ async fn local_stream(state: AppState, conn: tokio::net::UnixStream) {
             .unwrap_or("NONE");
             let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
         }
-        // the browser tool: the agent's page is a challenge for servers; its person asked (a card) if possible
+        // the browser tool: the agent's page is a challenge for servers; its person asked (a card) if possible. After
+        // the host, `@<session>`: the call's Hermes session (browser_mcp.rs `ask_line`), where the card goes
         ["ASK", agent, host, reason @ ..] => {
+            let (session, reason) = match reason.split_first() {
+                Some((first, rest)) if first.starts_with('@') => (Some(first[1..].to_string()).filter(|s| !s.is_empty()), rest),
+                _ => (None, reason),
+            };
             let (config, a, h, r) = (state.config(), agent.to_string(), host.to_string(), reason.join(" "));
             let asked = tokio::task::spawn_blocking(move || agent::ask(&config, &a, &h, &r)).await;
             let answer = match asked {
                 Ok(Ok(agent::Asked::Card(card, made))) => {
                     if made {
-                        place_and_notify(&state, &card).await;
+                        place_and_notify(&state, &card, session).await;
                         tracing::info!(target: "bipbridge::phone_exit", agent = %card.agent, site = %card.site,
                             reason = %card.reason, "phone exit card made (a challenge page)");
                         "CARD\n".to_string()

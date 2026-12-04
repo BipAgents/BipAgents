@@ -362,6 +362,34 @@ pub async fn place_made(state: &AppState, agent: &AgentConfig, run_id: &str, too
     place(state, agent, &[run_id.to_string()], turn.as_deref()).await;
 }
 
+/// The turn a call of `agent`'s tool `tool` asks from, to place its card, and whether it is a background task's: the
+/// hub's (`turn_of`: the call's session's run, runs.rs); a sub-agent's call (Hermes' `delegate_task`: a session of its
+/// own, patch 0028, with no run the hub follows) the run of the session it was delegated from, up Hermes' store (its
+/// `parent_session_id`, a few levels) — never a guess: before 04/12 its card fell into the agent's main conversation.
+/// None: no turn known.
+pub async fn asking_turn(state: &AppState, agent: &AgentConfig, tool: &str) -> Option<(String, bool)> {
+    if let Some(turn) = state.hub.turn_of(&agent.name, tool) {
+        return Some((turn.run_id, turn.background));
+    }
+    let mut session = crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten().filter(|s| !s.is_empty())?;
+    let source = crate::threads::threads_of(state).source(agent);
+    for _ in 0..4 {
+        let row = source.session(&session).await.ok().flatten()?;
+        // a branch or a reset is a conversation of its own, never a sub-agent of the one it came from
+        let config = row.model_config.as_deref().unwrap_or("");
+        if ["_branched_from", "_reset_from"].iter().any(|k| config.contains(&format!("\"{k}\""))) {
+            return None;
+        }
+        let parent = row.parent.filter(|p| !p.is_empty())?;
+        let runs = state.hub.live_runs(&agent.name);
+        if let Some(run) = runs.into_iter().find(|r| r.session_id.as_deref() == Some(parent.as_str())) {
+            return Some((run.run_id, run.background));
+        }
+        session = parent;
+    }
+    None
+}
+
 /// A card made for another conversation than the calling turn's (agent_hops.rs: the one a chain of messages between
 /// agents started from, while another agent's turn hit the cap): placed in the turn `run_id` of `agent` (None: its
 /// main conversation).
