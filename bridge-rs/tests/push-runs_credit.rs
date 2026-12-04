@@ -21,7 +21,7 @@ async fn one_note_while_the_credit_is_used_for_an_agent_with_routines() {
         tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
         boite_items(&app).await
     };
-    let full = Credit { state: State::Full, resumes: Some(4.0e9) };
+    let full = Credit { state: State::Full, resumes: Some(4.0e9), weekly: false };
     // no routine: nothing to say
     credit::check(&state, full, Some(false)).await;
     assert!(outbox().await.is_empty());
@@ -35,7 +35,7 @@ async fn one_note_while_the_credit_is_used_for_an_agent_with_routines() {
     assert_eq!(items.len(), 1, "{items:?}");
     assert!(items[0]["text"].as_str().unwrap_or_default().contains("your routines are paused"), "{items:?}");
     credit::check(&state, full, Some(true)).await;
-    credit::check(&state, Credit { state: State::Stopped, resumes: Some(4.0e9) }, Some(true)).await;
+    credit::check(&state, Credit { state: State::Stopped, resumes: Some(4.0e9), weekly: false }, Some(true)).await;
     assert_eq!(outbox().await.len(), 1);
     assert!(json!(bipbridge::routines::list(&config, None)[0].enabled) == json!(true)); // never paused: skipped
 }
