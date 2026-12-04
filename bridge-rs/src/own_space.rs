@@ -228,6 +228,9 @@ async fn leave_when_idle(state: &AppState, name: &str) -> Leave {
     leave_now(state, name).await
 }
 
+/// The restart asked at start for a space whose route was just written (agent_restart.rs records it by this name).
+pub const ROUTE_REASON: &str = "space route";
+
 /// Between two rounds of the tidy while an agent is busy.
 const TIDY_BUSY_AGAIN: Duration = Duration::from_secs(30);
 /// After a failed move, the tidy tries that agent again so much later.
@@ -244,8 +247,15 @@ pub fn to_tidy(config: &Config) -> Vec<String> {
 
 /// At start (app.rs, so at each update): the project agents that still live in the shared hub of a protected install
 /// (made before 24/11) leave it, by themselves, one at a time, each once it does nothing (`tidy`). Done when the hub
-/// hosts none: the person's agents then keep their credentials right there (vault.rs `holds_in_hub`).
+/// hosts none: the person's agents then keep their credentials right there (vault.rs `holds_in_hub`). First, the
+/// spaces made before 03/12 get their listener routed to their agent (spaces.rs `route_own_profile`), which their
+/// gateway reads at its next start: asked for once it is idle (agent_restart.rs), a background result it held comes
+/// then.
 pub async fn tidy_at_start(state: AppState) {
+    for agent in crate::spaces::route_all(&state.config()) {
+        tracing::info!(target: "bipbridge::own_space", agent = %agent, "its space's listener routed to it: restarted once idle");
+        crate::agent_restart::request_restart(&agent, ROUTE_REASON);
+    }
     let after = Duration::from_secs_f64(state.config().spaces.tidy_after);
     tidy_soon(state, after);
 }
