@@ -364,6 +364,7 @@ pub async fn finish(config: &Config, query: HashMap<String, String>) -> ApiResul
         folders: Vec::new(),
         agents,
         carnet: false,
+        app_declined: false,
     };
     stored.google_calendar = Some(link.clone());
     store.write(&stored)?;

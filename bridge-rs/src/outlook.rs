@@ -785,6 +785,7 @@ pub async fn finish(config: &Config, query: HashMap<String, String>) -> ApiResul
             folders: Vec::new(),
             agents,
             carnet: false,
+            app_declined: false,
         };
         // what was asked is what they use (the app sends what the person switched on)
         let account = Account { link, parts: asked, id };
