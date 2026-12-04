@@ -4084,7 +4084,11 @@ impl Proxy {
     fn exit_keys(&self) -> (String, String) {
         let pick = |c: &Dict| {
             let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-            (text("exit_sock"), text("agent"))
+            // a task's own browser asks as its agent (browsers.rs `setup_task`): its settings written before 04/12 name
+            // the task's browser (`<agent>--<job>`), which the hub knows nothing of (Alex's Vinted job: no reason
+            // said, no card, the « Oui » never seen)
+            let task = c.get("task").and_then(|t| t.get("agent")).and_then(Value::as_str).filter(|a| !a.is_empty());
+            (text("exit_sock"), task.map(str::to_string).unwrap_or_else(|| text("agent")))
         };
         let (sock, agent) = pick(&self.config);
         if !sock.is_empty() {
