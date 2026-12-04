@@ -84,6 +84,31 @@ def test_a_subtask_report_left_without_a_reply_is_pushed_once(bridges, fakes):
 
 
 @pytest.mark.slow
+def test_a_report_already_there_at_first_sight_of_a_fresh_conversation_is_told(bridges, fakes):
+    """04/12 (lab): a conversation made a moment ago whose sub-agent finished before the watcher first saw it (the
+    report in 11 s, a poll every 30 s): its report was taken for old, never told. A conversation active within the last
+    minutes has a report it ends on told once; an old one (and one the agent already answered) stays as it is."""
+    bridge = bridges.new(change=lambda c: c.update(cron={"watch": True, "interval_seconds": 0.3, "window_hours": 12}))
+    hermes = fakes.hermes
+    hermes.rounds = 1
+    hermes.run_output = "Voici trois prénoms : Rouky, Caramel, Paprika."
+    report = {"role": "user", "content": "[ASYNC DELEGATION BATCH COMPLETE — deleg_1] Rouky, Caramel, Paprika."}
+    asked = [{"role": "user", "content": "Lance un sous-agent"}, {"role": "assistant", "content": "C'est lancé."}]
+    hermes.add_session("api_new", [*asked, report], title="Chat", last_active=time.time() - 20)
+    hermes.add_session("api_old", [*asked, report], title="Old", last_active=time.time() - 3600)
+    hermes.add_session("api_done", [*asked, report, {"role": "assistant", "content": "Voilà."}], title="Done",
+                       last_active=time.time() - 20)
+    bridge.start()
+    assert wait_until(lambda: "r1" in hermes.started, timeout=20)
+    turn = hermes.started["r1"]
+    assert turn["session_id"] == "api_new" and turn["input"].startswith("<!--bip:subtask\n")
+    hermes.messages[("", "api_new")].append({"role": "assistant", "content": hermes.run_output})
+    hermes.sessions[""]["api_new"]["message_count"] = 4
+    time.sleep(2.0)
+    assert [t["session_id"] for t in hermes.started.values()] == ["api_new"]   # once, and only the fresh one
+
+
+@pytest.mark.slow
 def test_a_subtask_report_left_without_a_reply_is_told_by_the_agent(bridges, fakes):
     """2026-10-25: the same report (still last a poll later, nobody woke the agent): the agent takes one short turn in
     that conversation, the note hidden from the person, and writes the message itself (the file the sub-agent made

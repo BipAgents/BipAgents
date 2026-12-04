@@ -2768,6 +2768,53 @@ mod tests {
         assert!(crate::own_space::to_tidy(&moved).is_empty());
     }
 
+    /// 04/12 (lab ct-2 03/12 16:43): a project agent that sent a sub-agent off in its first seconds, still in the hub
+    /// while its move ran, lost the result (the hub forgot it, « targets permanently-gone session »). While it is on its
+    /// way out, its turns have `delegate_task` closed, with words saying why (Hermes patch 0024 `closed_tools_notes`),
+    /// whatever else the turn closes; the person's other agents and the agent once moved are untouched.
+    #[test]
+    fn a_project_agent_on_its_way_out_sends_no_sub_agent_off_from_the_hub() {
+        use crate::hermes::with_closed_delegation;
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        let config = place(dir.path(), &["coach", "fete"]);
+        let projects = r#"{"projects": {"fete": {"created": 1.0, "ends": 9999999999.0, "archived": null}}}"#;
+        std::fs::write(dir.path().join("project-agents.json"), projects).unwrap();
+        let note = crate::own_space::DELEGATE_LATER;
+        assert_eq!(
+            with_closed_delegation(&config, &config.agents["fete"], Some(json!({"reasoning": {"effort": "low"}}))),
+            Some(json!({"reasoning": {"effort": "low"}, "closed_tools": ["delegate_task"],
+                        "closed_tools_notes": {"delegate_task": note}}))
+        );
+        assert_eq!(
+            with_closed_delegation(&config, &config.agents["fete"], None),
+            Some(json!({"closed_tools": ["delegate_task"], "closed_tools_notes": {"delegate_task": note}}))
+        );
+        // a Live call's turn: delegate_task joins its list, the call's tools keep their own refusal
+        assert_eq!(
+            with_closed_delegation(&config, &config.agents["fete"], Some(json!({"closed_tools": ["mcp__stealth__*"]}))),
+            Some(json!({"closed_tools": ["mcp__stealth__*", "delegate_task"], "closed_tools_notes": {"delegate_task": note}}))
+        );
+        assert_eq!(with_closed_delegation(&config, &config.agents["coach"], None), None, "the person's own agent");
+        let mut open = config.clone();
+        open.hermes.isolated = false;
+        assert_eq!(with_closed_delegation(&open, &open.agents["fete"], None), None, "an unprotected install: never moves");
+        let mut moved = config.clone();
+        let fete = moved.agents.get_mut("fete").unwrap();
+        fete.isolated = true;
+        fete.space = Some("/srv/spaces/fete".into());
+        fete.hermes_url = "http://127.0.0.1:8700/p/fete".into();
+        assert_eq!(with_closed_delegation(&moved, &moved.agents["fete"], None), None, "in its own space: open");
+        // the bridge's own client puts it on every turn it starts
+        let client = crate::hermes::HermesClient::of_place(reqwest::Client::new(), crate::config::SharedConfig::new(config.clone()));
+        let options = client.turn_options(&config.agents["fete"], None).expect("options");
+        assert!(options["closed_tools"].as_array().unwrap().contains(&json!("delegate_task")), "{options}");
+        assert_eq!(options["closed_tools_notes"], json!({"delegate_task": note}));
+        for word in ["space", "hub", "Hermes", "container", "server"] {
+            assert!(!note.contains(word), "{word}");
+        }
+    }
+
     /// Alex 21/11: what comes from someone else runs as a guest turn, and no agent leaves the hub because others talk
     /// to it: the family's agent, an agent shared with a relative, one another household's agents write to (or that
     /// writes to theirs) stay in the hub, and the person's other agents keep their credentials there. Who may use

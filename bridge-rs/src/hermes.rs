@@ -593,6 +593,33 @@ pub fn with_closed_search(config: &crate::config::Config, agent: &AgentConfig, o
     Some(Value::Object(options))
 }
 
+/// A turn's `model_options` with `delegate_task` closed while the agent is a project agent still in the shared hub
+/// (own_space.rs `should_leave_hub`: made a few seconds ago, its move into its own space under way). What it sent off
+/// there would finish in the hub after the hub forgot it (« targets permanently-gone session », lab ct-2 03/12): the
+/// result lost. Its refusal says why (Hermes patch 0024 `closed_tools_notes`), the other tools a turn closes keep
+/// their own words. The others' options as they are.
+pub fn with_closed_delegation(config: &crate::config::Config, agent: &AgentConfig, options: Option<Value>) -> Option<Value> {
+    if !crate::own_space::should_leave_hub(config, agent) {
+        return options;
+    }
+    let mut options = match options {
+        Some(Value::Object(map)) => map,
+        _ => Map::new(),
+    };
+    let closed = options.entry("closed_tools").or_insert_with(|| Value::Array(Vec::new()));
+    if let Value::Array(list) = closed {
+        let delegate = Value::String(crate::runs::DELEGATE_TOOL.into());
+        if !list.contains(&delegate) {
+            list.push(delegate);
+        }
+    }
+    let notes = options.entry("closed_tools_notes").or_insert_with(|| Value::Object(Map::new()));
+    if let Value::Object(notes) = notes {
+        notes.insert(crate::runs::DELEGATE_TOOL.into(), Value::String(crate::own_space::DELEGATE_LATER.into()));
+    }
+    Some(Value::Object(options))
+}
+
 #[derive(Clone)]
 pub struct HermesClient {
     pub client: reqwest::Client,
@@ -610,10 +637,13 @@ impl HermesClient {
         HermesClient { client, config: Some(config) }
     }
 
-    /// A turn's `model_options` as Hermes gets them ([`with_closed_search`]).
+    /// A turn's `model_options` as Hermes gets them ([`with_closed_search`], [`with_closed_delegation`]).
     pub(crate) fn turn_options(&self, agent: &AgentConfig, options: Option<Value>) -> Option<Value> {
         match &self.config {
-            Some(config) => with_closed_search(&config.get(), agent, options),
+            Some(config) => {
+                let config = config.get();
+                with_closed_delegation(&config, agent, with_closed_search(&config, agent, options))
+            }
             None => options,
         }
     }

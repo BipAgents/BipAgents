@@ -62,7 +62,8 @@ pub const OWN_ROUTE: &str = "bip-own-space";
 /// background result was held « until it reconnects » (gateway/run_notifications.py `_completion_delivery_ready`),
 /// i.e. forever: the sub-agent finished, its report never reached the conversation, cronwatch.rs had nothing to hand
 /// back, and the agent told its person « son résultat ne m'est pas encore parvenu ». The hub serves several agents
-/// on one listener, so no such route there; a space serves one. A route the person wrote is kept; ours, for another
+/// on one listener, so no such route there (Hermes patch 0032 trusts the shared listener there instead, for a session
+/// in the delegating agent's own store); a space serves one. A route the person wrote is kept; ours, for another
 /// agent (a copied hub config, a renamed agent), replaced. Whether the file changed.
 pub fn route_own_profile(root: &Path, agent: &str) -> anyhow::Result<bool> {
     let ours = Yaml::Map(vec![

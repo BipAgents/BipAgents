@@ -1,0 +1,198 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BipAgents <noreply@bipagents.com>
+Date: Fri, 4 Dec 2026 07:19:47 +0100
+Subject: A served profile's async delegation comes back through the shared
+ api_server listener
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Under gateway.multiplex_profiles several agents (served profiles) answer on the default profile's
+one api_server listener (/p/<profile>/), so their conversations are saved as received by the
+default bot (transport_profile: default). That restored transport is trusted for another runtime
+only through a profile_routes entry, and an api_server route is platform-wide: a listener shared by
+several profiles cannot have one. A delegate_task sent off in the background by such an agent was
+held for ever (« Async completion held: the api_server bot of profile 'default' that received this
+chat (runtime profile '<agent>') is not connected »), though the listener was up.
+
+- _completion_delivery_ready: with no adapter for an api_server source, the shared listener
+  (_served_api_server_listener) carries the completion when the session it names is in the
+  delegating profile's OWN store (session_owned_by_profile, the Kanban / process-wake proof).
+  Another profile's session, a missing row, the primary profile, a standalone gateway: still held.
+- The delivery row is written in that profile's scope (_completion_event_scope), so in its store
+  only; the inject path's existing api_server fallback is unchanged.
+
+Bip-Patch: 0032-served-delegation-comes-back
+---
+ gateway/run_notifications.py                  |  25 ++++
+ .../test_async_delegation_served_apiserver.py | 118 ++++++++++++++++++
+ 2 files changed, 143 insertions(+)
+ create mode 100644 tests/gateway/test_async_delegation_served_apiserver.py
+
+diff --git a/gateway/run_notifications.py b/gateway/run_notifications.py
+index 4cbd26022dbf69b186aed3641e38eaf658c9d89f..29a787c3bafe880340a119ad141df60f42d6809d 100644
+--- a/gateway/run_notifications.py
++++ b/gateway/run_notifications.py
+@@ -846,6 +846,29 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+             logger.warning(fail, raw_sid, e)
+             return False
+ 
++    def _served_api_server_listener(self, evt: dict, source):
++        """The shared ``api_server`` listener for a served profile's own session, else ``None``.
++        Blocking: reads the profile's ``state.db``.
++
++        Served profiles answer on the default profile's one listener (``/p/<profile>/``), so their
++        conversations are saved as received by the default bot. That restored transport is trusted for
++        another runtime only through a ``profile_routes`` entry, which a listener shared by several
++        profiles cannot have (an ``api_server`` route is platform-wide), and an async delegation was
++        held for ever. The ownership proof is instead the profile's own store, as for the Kanban and
++        process wakes (``session_owned_by_profile``): the completion goes through the shared listener
++        only when the session it names is that profile's; anything else stays held (fail closed).
++        """
++        if not getattr(self.config, "multiplex_profiles", False):
++            return None
++        profile = str(getattr(source, "profile", None) or "").strip()
++        primary = getattr(self, "_primary_profile_name", None) or "default"
++        adapter = self.adapters.get(Platform.API_SERVER)
++        raw_sid = str(evt.get("origin_session_id") or "").strip() or str(getattr(source, "chat_id", "") or "")
++        if adapter is None or not profile or profile == primary or not raw_sid:
++            return None
++        from gateway.wake import session_owned_by_profile
++        return adapter if session_owned_by_profile(self.config, profile, raw_sid) else None
++
+     def _served_api_server_wake_profile(self, evt: dict, raw_sid: str) -> Optional[str]:
+         """The served (non-primary) profile whose own session store holds *raw_sid*, else ``None``
+         (the default profile's HTTP self-post). Blocking: reads served ``state.db`` files.
+@@ -1158,6 +1181,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+         if source is not None:
+             platform = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
+             adapter = self._resolve_injection_adapter(platform, source)
++            if adapter is None and platform == Platform.API_SERVER.value:
++                adapter = await asyncio.to_thread(self._served_api_server_listener, evt, source)
+         else:
+             raw_sid = _raw_process_event_session_id(evt)
+             adapter = self.adapters.get(Platform.API_SERVER) if raw_sid else None
+diff --git a/tests/gateway/test_async_delegation_served_apiserver.py b/tests/gateway/test_async_delegation_served_apiserver.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9459087598964ba36e0c4c5f6c2b5e10cf845038
+--- /dev/null
++++ b/tests/gateway/test_async_delegation_served_apiserver.py
+@@ -0,0 +1,118 @@
++"""BipAgents: a served profile's async delegation comes back to its own ``api_server`` session.
++
++Under ``gateway.multiplex_profiles`` several agents (served profiles) share the default profile's one
++``api_server`` listener (``/p/<profile>/``). Their conversations are saved as received by the
++default profile's bot (``transport_profile: default``) with the agent as runtime profile. A restored
++primary transport is trusted for another runtime only where a ``profile_routes`` entry sends the chat
++there (``_restored_transport_trusted``), and a platform-wide ``api_server`` route cannot exist for
++several agents at once. So an ``async_delegation`` completion (``delegate_task`` in the background)
++was held for ever: « Async completion held: the api_server bot of profile 'default' that received
++this chat (runtime profile '<agent>') is not connected », though the listener is up.
++
++Invariant: the shared listener carries the completion exactly when the session it names is in the
++delegating profile's OWN store (``session_owned_by_profile``, the Kanban / process-wake proof); the
++delivery row lands in that store only. Another agent's session, an unserved profile, a missing row:
++still held (fail closed), nothing written anywhere.
++"""
++
++import asyncio
++import logging
++from types import SimpleNamespace
++
++from gateway.config import Platform
++from gateway.run import GatewayRunner
++from gateway.session import SessionSource
++from gateway.session_identity import restore_identity
++from hermes_constants import get_hermes_home
++from hermes_state import SessionDB
++from tests.gateway.test_kanban_notifier_served_apiserver_wake import (
++    RecordingApiServerAdapter, _own_session, served,  # noqa: F401  (pytest fixture)
++)
++
++
++class _ApiServer(RecordingApiServerAdapter):
++    """The shared listener: its session DB is the one of the profile scope it runs in, as the real one."""
++
++    def _ensure_session_db(self):
++        return SessionDB(get_hermes_home() / "state.db")
++
++
++def _runner(adapter):
++    runner = GatewayRunner.__new__(GatewayRunner)
++    runner.adapters = {Platform.API_SERVER: adapter}
++    runner._profile_adapters = {"builder": {}, "atlas": {}}
++    runner._profile_failed_platforms = {}
++    runner._primary_profile_name = "default"
++    runner.config = SimpleNamespace(multiplex_profiles=True, profile_routes=())
++    # The source a restored delegating conversation rebuilds to: received by the default bot, run by
++    # the agent (what the lab's held line names).
++    def _source(evt):
++        profile, sid = evt["session_key"].split(":")[1], evt["origin_session_id"]
++        source = SessionSource(platform=Platform.API_SERVER, chat_id=sid, chat_type="dm", user_id="app",
++                               profile=profile)
++        restore_identity(source, runner=runner, transport_profile="default")
++        return source
++    runner._build_process_event_source = _source
++    return runner
++
++
++def _evt(profile, sid, delegation_id):
++    return {"type": "async_delegation", "delegation_id": delegation_id, "platform": "api_server",
++            "session_key": f"agent:{profile}:api_server:dm:{sid}", "origin_session_id": sid,
++            "chat_id": sid, "results": [{"task_index": 0, "status": "completed", "summary": f"done {profile}"}]}
++
++
++def _delivered(home, sid):
++    db = SessionDB(home / "state.db")
++    try:
++        return [m["content"] for m in db.get_messages(sid) if "result of" in str(m.get("content"))]
++    finally:
++        db.close()
++
++
++async def _deliver(runner, evt, text):
++    async with runner._completion_event_scope(evt):
++        assert await runner._completion_delivery_ready(evt) is True
++        assert await runner._inject_watch_notification(text, evt) is True
++
++
++def test_each_agent_s_delegation_result_comes_back_only_to_its_own_session(served):
++    _own_session(served.builder, "b-sess", "builder")
++    _own_session(served.atlas, "a-sess", "atlas")
++    runner = _runner(_ApiServer())
++
++    async def both():   # two agents of the same listener, their results due at once
++        await asyncio.gather(_deliver(runner, _evt("builder", "b-sess", "d-b"), "the result of builder's task"),
++                             _deliver(runner, _evt("atlas", "a-sess", "d-a"), "the result of atlas's task"))
++    asyncio.run(both())
++
++    assert [c for c in _delivered(served.builder, "b-sess")] == ["the result of builder's task"]
++    assert [c for c in _delivered(served.atlas, "a-sess")] == ["the result of atlas's task"]
++    # Nothing in the other agent's store, nothing in the default profile's.
++    assert _delivered(served.atlas, "b-sess") == [] and _delivered(served.builder, "a-sess") == []
++    assert not (served.root / "state.db").exists() or _delivered(served.root, "b-sess") == []
++
++
++def test_a_session_the_delegating_profile_does_not_own_stays_held(served, caplog):
++    _own_session(served.atlas, "a-sess", "atlas")
++    runner = _runner(_ApiServer())
++    # An event naming builder for atlas's session (or for no session at all): never delivered.
++    for evt in (_evt("builder", "a-sess", "d-x"), _evt("builder", "nowhere", "d-y")):
++        async def ready(evt=evt):
++            async with runner._completion_event_scope(evt):
++                return await runner._completion_delivery_ready(evt)
++        with caplog.at_level(logging.WARNING):
++            assert asyncio.run(ready()) is False
++    assert _delivered(served.atlas, "a-sess") == []
++    assert any("Async completion held" in r.getMessage() for r in caplog.records)
++
++
++def test_an_unserved_profile_or_a_standalone_gateway_gets_no_shared_listener(served):
++    _own_session(served.builder, "b-sess", "builder")
++    runner = _runner(_ApiServer())
++    runner.config = SimpleNamespace(multiplex_profiles=False, profile_routes=())
++    evt = _evt("builder", "b-sess", "d-z")
++    assert runner._served_api_server_listener(evt, runner._build_process_event_source(evt)) is None
++    runner.config = SimpleNamespace(multiplex_profiles=True, profile_routes=())
++    del runner.adapters[Platform.API_SERVER]
++    assert runner._served_api_server_listener(evt, runner._build_process_event_source(evt)) is None
