@@ -2101,7 +2101,7 @@ pub async fn call(config: &Config, agent: &AgentConfig, name: &str, arguments: &
     if !offered(config, &agent.name) {
         return tool_failure(
             "Your person shared no folder of their online documents with you.",
-            "Tu ne m'as donné accès à aucun dossier de tes documents en ligne : tu peux le faire dans l'app, « Documents en ligne ».",
+            "Tu ne m'as donné accès à aucun de tes documents en ligne : tu peux le faire dans l'app, « Documents en ligne ».",
         );
     }
     let stored = match read_stored(config) {
@@ -2829,7 +2829,7 @@ pub async fn browse(config: &Config, id: &str, folder: Option<&str>) -> ApiResul
         return Err(coded(
             422,
             "not_folder",
-            "Google Drive has no folders to browse here: files are picked in Google's own window",
+            "Google Drive has nothing to browse here: files are picked in Google's own window",
         ));
     }
     connected_link(config, provider)?;

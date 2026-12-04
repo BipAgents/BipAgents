@@ -1247,7 +1247,7 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
     if !drives::offered(&config, &agent.name) {
         return tool_failure(
             "Your person shared no folder of their online documents with you.",
-            "Tu ne m'as donné accès à aucun dossier de tes documents en ligne : tu peux le faire dans l'app, « Documents en ligne ».",
+            "Tu ne m'as donné accès à aucun de tes documents en ligne : tu peux le faire dans l'app, « Documents en ligne ».",
         );
     }
     let (folder, replace) = (arg(arguments, "folder"), arg(arguments, "replace"));
