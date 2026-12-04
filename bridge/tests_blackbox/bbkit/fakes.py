@@ -321,6 +321,7 @@ class FakeHermes(Fake):
         self.forget_runs = False
         self.default_session = {"title": "Bot Chat", "message_count": 7}
         self.unique_titles = False   # as Hermes: a title another conversation holds is refused (400)
+        self.refuse_new_sessions = False   # every new session refused (400, not a title in use)
         # Hermes v0.22.5 as the threads see it (test_threads.py): a session continued after a compression (one with a
         # `parent_session_id`) is listed only with `include_children=1`; every row has a stable `message_uid`.
         self.v0225 = False
@@ -496,7 +497,11 @@ class FakeHermes(Fake):
                 return JSONResponse({"error": "gateway starting"}, status_code=502)
             body = seen.json() or {}
             if self.unique_titles and any(s.get("title") == body.get("title") for s in mine.values()):
-                return JSONResponse({"error": "title already in use"}, status_code=400)
+                return JSONResponse({"error": {"message": f"Title '{body.get('title')}' is already in use by session x",
+                                               "code": "invalid_title"}}, status_code=400)
+            if self.refuse_new_sessions:
+                return JSONResponse({"error": {"message": "refused", "code": "unsupported_session_field"}},
+                                    status_code=400)
             peer_bot_chat = body.get("title") == "Bot Chat" and (body.get("source") or "api_server") != "api_server"
             with self.lock:
                 self.created.append((agent, body))

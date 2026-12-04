@@ -48,6 +48,63 @@ pub fn unit_name(agent: &str) -> String {
     format!("bipagents-space-{agent}")
 }
 
+/// The name of the route [`route_own_profile`] writes in a space's `config.yaml`.
+pub const OWN_ROUTE: &str = "bip-own-space";
+
+/// A space's gateway told that its API listener is its one agent's (`profile_routes`, Hermes v0.23.1
+/// gateway/profile_routing.py: `{name, platform: api_server, profile: <agent>}`), so what Hermes delivers between two
+/// turns reaches that agent's conversation: the report of a sub-agent it sent off in the background (`delegate_task`).
+///
+/// Lab of 03/12 (Alex's « Pour les queens », a project agent: the only agents in a space of their own): Hermes keeps a
+/// conversation's receiving bot as the space's primary profile (`transport_profile: default`, the listener the app's
+/// calls come in by, `/p/<agent>/`), and for an agent other than the primary it trusts that record only when a
+/// default-bot route sends the chat to it (gateway/authz_mixin.py `_restored_transport_trusted`). With none, every
+/// background result was held « until it reconnects » (gateway/run_notifications.py `_completion_delivery_ready`),
+/// i.e. forever: the sub-agent finished, its report never reached the conversation, cronwatch.rs had nothing to hand
+/// back, and the agent told its person « son résultat ne m'est pas encore parvenu ». The hub serves several agents
+/// on one listener, so no such route there; a space serves one. A route the person wrote is kept; ours, for another
+/// agent (a copied hub config, a renamed agent), replaced. Whether the file changed.
+pub fn route_own_profile(root: &Path, agent: &str) -> anyhow::Result<bool> {
+    let ours = Yaml::Map(vec![
+        (Yaml::str("name"), Yaml::str(OWN_ROUTE)),
+        (Yaml::str("platform"), Yaml::str("api_server")),
+        (Yaml::str("profile"), Yaml::str(agent)),
+    ]);
+    crate::profile_files::edit(&root.join("config.yaml"), |data| {
+        let kept: Vec<Yaml> = match data.get("profile_routes") {
+            Some(Yaml::Seq(routes)) => routes
+                .iter()
+                .filter(|r| r.get("name").and_then(Yaml::as_str) != Some(OWN_ROUTE))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        let routes: Vec<Yaml> = std::iter::once(ours).chain(kept).collect();
+        data.insert("profile_routes", Yaml::Seq(routes));
+    })
+}
+
+/// [`route_own_profile`] for every agent in a space of its own (at the bridge's start: the spaces made before
+/// 03/12): the agents whose space's `config.yaml` changed, whose gateway reads it again only once restarted.
+pub fn route_all(config: &Config) -> Vec<String> {
+    let mut changed = Vec::new();
+    for agent in config.agents.values() {
+        let Some(space) = agent.space.as_deref().filter(|s| !s.is_empty()) else { continue };
+        let root = Path::new(space);
+        if !root.join("config.yaml").is_file() {
+            continue;
+        }
+        match route_own_profile(root, &agent.name) {
+            Ok(true) => changed.push(agent.name.clone()),
+            Ok(false) => {}
+            Err(exc) => tracing::warn!(agent = %agent.name, error = %format!("{exc:#}"),
+                "its space's route not written: what it sends off in the background may not come back"),
+        }
+    }
+    changed.sort();
+    changed
+}
+
 fn home_dir() -> String {
     crate::py::expanduser("~")
 }
@@ -667,6 +724,8 @@ impl Spaces {
                     ("API_SERVER_KEY", space_key.clone()),
                 ],
             )?;
+            // its listener its own (what a sub-agent sent off in the background reports comes back: route_own_profile)
+            route_own_profile(&root, &agent.name)?;
             let profile = root.join("profiles").join(&agent.name);
             // its Hermes vault in memory (a place enrolled for sealed keys): never copied, rebuilt for its space; what a
             // cut-off swap set aside, never on any place
@@ -860,6 +919,31 @@ impl Spaces {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lab of 03/12: a space's background results were held for good without a route of its listener to its agent.
+    /// Written once, the person's own routes kept, ours for another agent replaced, nothing rewritten the second time.
+    #[test]
+    fn a_space_s_listener_is_routed_to_its_one_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.yaml");
+        std::fs::write(&file, "model:\n  default: glm\nprofile_routes:\n- name: bip-own-space\n  platform: api_server\n  profile: old\n- name: theirs\n  platform: telegram\n  profile: x\n  chat_id: '42'\n").unwrap();
+        assert!(route_own_profile(dir.path(), "pour-les-queens").unwrap());
+        let data = crate::profile_files::load(&file).unwrap();
+        let Some(Yaml::Seq(routes)) = data.get("profile_routes") else { panic!("no routes: {data:?}") };
+        let named = |n: &str| routes.iter().filter(|r| r.get("name").and_then(Yaml::as_str) == Some(n)).collect::<Vec<_>>();
+        let [ours] = named(OWN_ROUTE)[..] else { panic!("one route of ours: {routes:?}") };
+        assert_eq!(ours.get("platform").and_then(Yaml::as_str), Some("api_server"));
+        assert_eq!(ours.get("profile").and_then(Yaml::as_str), Some("pour-les-queens"));
+        assert_eq!(named("theirs").len(), 1, "the person's route kept");
+        assert_eq!(data.get("model").and_then(|m| m.get("default")).and_then(Yaml::as_str), Some("glm"));
+        assert!(!route_own_profile(dir.path(), "pour-les-queens").unwrap(), "nothing to write the second time");
+        // a config without routes gets ours alone; an agent of the hub (no space) is never touched by route_all
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("config.yaml"), "gateway:\n  multiplex_profiles: true\n").unwrap();
+        assert!(route_own_profile(other.path(), "vie").unwrap());
+        let data = crate::profile_files::load(&other.path().join("config.yaml")).unwrap();
+        assert!(matches!(data.get("profile_routes"), Some(Yaml::Seq(r)) if r.len() == 1));
+    }
 
     /// Coordinator 21/11: an agent back in the hub has the hub's settings of an agent that never left, not its space's
     /// (`browser.backend: off` would cost Vie its browser where the hub's agents have Hermes' default).

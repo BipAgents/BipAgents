@@ -10,8 +10,8 @@ may not have seen it (« nobody's change lost »). A run passes when all three h
     BENCH_MODELS=glm,deepseek,spark BENCH_KEY_FILE=<the lab key, never in the repository> BENCH_OUT=<folder> \\
     BRIDGE_CMD=... BIP_CHROME=... python -m pytest -q -s bench_pages_models.py
 
-The lab key (~/.config/bipagents-dev/lab-model.json, Alex's, the token lab's: EUrouter) is read from BENCH_KEY_FILE,
-never printed; the Spark (Alex's own model) needs none. Test requests only, no personal data. One line per run
+The lab key (~/.config/bipagents-dev/lab-model.json, Alex's, the token lab's: EUrouter) is read from BENCH_KEY_FILE
+(else BIPAGENTS_LAB_MODEL_FILE, lab_key.sh's lane), never printed; the Spark (Alex's own model) needs none. Test requests only, no personal data. One line per run
 `BENCHJSON {...}` on stdout (its page included), a summary at the end.
 
 BENCH_DESIGN=1: the design bench (Alex 30/11, pages all alike): six pages of different subjects (`DESIGN`), the bridge's
@@ -55,6 +55,9 @@ REQUESTS = {
                 "a payé (quoi, combien, qui), avec le total.",
     "scores": "Fais une page pour noter les scores de notre partie de belote : deux équipes, on ajoute les points de "
               "chaque manche et on voit le total.",
+    # Alex's page of 03/12 (its balances and transfers shown as raw tags on 1.2)
+    "tricount": "Fais-moi un Tricount pour Moi, Fabien et John : qui a payé quoi, le solde de chacun et les "
+                "transferts à faire pour être quittes.",
 }
 # 10 runs per model: the four pages
 PLAN = ["compteur", "compteur", "courses", "courses", "courses", "depenses", "depenses", "depenses", "scores", "scores"]
@@ -298,6 +301,8 @@ def check(chrome, bridge, path, kind):
         a.open()
         b.open()
         texts["last_a"], texts["last_b"] = norm(a.text()), norm(b.text())
+        # markup shown as words (03/12: « <b>Solde de chacun</b><div class="row between">… » on screen)
+        out["raw_markup"] = re.findall(r"</?(?:b|i|div|span|strong|em|p|br|li|ul|small|td|tr)\b[^>]{0,40}>?", texts["last_a"])[:5]
         words = seen_a + seen_b + seen_c
         if kind == "scores" and out["a1"] == "form":
             # the rounds: each person's points in every field, 12 + 7 + 5 somewhere (team names are settings)
@@ -318,16 +323,29 @@ def check(chrome, bridge, path, kind):
     finally:
         a.close()
         b.close()
-    ok = bool(out.get("kept") and out.get("other_shows") and out.get("none_lost"))
+    ok = bool(out.get("kept") and out.get("other_shows") and out.get("none_lost") and not out.get("raw_markup"))
     return ok, out
 
 
+def bench_key() -> str:
+    """BENCH_KEY_FILE (a plain key, or a lab-model.json-shaped {"key": ...}); else lab_key.sh's lane's file
+    (BIPAGENTS_LAB_MODEL_FILE), so a bench run under lab_key.sh uses the key it was given. Never printed."""
+    key_file = Path(os.environ.get("BENCH_KEY_FILE") or os.environ.get("BIPAGENTS_LAB_MODEL_FILE") or "/nonexistent")
+    text = key_file.read_text().strip() if key_file.exists() else ""
+    if text.startswith("{"):
+        return str(json.loads(text).get("key") or "").strip()
+    return text
+
+
 @pytest.mark.skipif(CHROME is None, reason="no Chromium")
-def test_bench(bridge):
+def test_bench(bridges):
     models = [m for m in os.environ.get("BENCH_MODELS", "glm,deepseek,spark").split(",") if m]
-    key_file = Path(os.environ.get("BENCH_KEY_FILE") or "/nonexistent")
-    key = key_file.read_text().strip() if key_file.exists() else ""
+    key = bench_key()
     plan = os.environ.get("BENCH_PLAN", ",".join(PLAN)).split(",")
+    bridge = bridges.new()
+    if os.environ.get("BENCH_PAGE_CHROME"):   # the layout check on, as on a place
+        bridge.env_extra["BIP_PAGE_CHROME"] = os.environ["BENCH_PAGE_CHROME"]
+    bridge.start()
     give_token(bridge)
     listed = {t["name"]: t for t in rpc(bridge, "tools/list").json()["result"]["tools"]}["create_page"]
     tools = [{"type": "function", "function": {"name": "create_page", "description": listed["description"],
@@ -483,8 +501,7 @@ def shoot(tab, where):
 @pytest.mark.skipif(CHROME is None or not os.environ.get("BENCH_DESIGN"), reason="the design bench: BENCH_DESIGN=1")
 def test_design_bench(bridges):
     models = [m for m in os.environ.get("BENCH_MODELS", "glm,deepseek,spark").split(",") if m]
-    key_file = Path(os.environ.get("BENCH_KEY_FILE") or "/nonexistent")
-    key = key_file.read_text().strip() if key_file.exists() else ""
+    key = bench_key()
     label = os.environ.get("BENCH_LABEL", "run")
     out = Path(os.environ.get("BENCH_OUT", "bench-design"))
     out.mkdir(parents=True, exist_ok=True)

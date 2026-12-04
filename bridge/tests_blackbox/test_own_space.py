@@ -343,3 +343,30 @@ def test_an_agent_shared_with_a_relative_gets_a_secret_only_once_confirmed(bridg
         assert sent.status_code == 200, sent.text
         result = call.result(timeout=60)
     assert not result["isError"] and "Saved as « garmin »" in text(result), text(result)
+
+
+def test_a_shared_project_agent_s_space_routes_its_listener_to_it(bridges, fakes):
+    """The case of Alex's 03/12 (a project agent whose thread is shown read-only to a friend, « Visible par 1
+    personne »): made and shared, it moves into its space with its listener routed to it, so what its sub-agents
+    finish in the background comes back into that shared conversation (spaces.rs `route_own_profile`). Red before."""
+    from test_project_agents import share_body
+    from test_read_shares import FakeGuichet
+
+    bridge, hub = hub_place(bridges, fakes, agents=("coach",), hub_python=hub_podman)
+    bridge.start()
+    wait_registered(bridge, ["coach"])
+    made = bridge.post("/v1/project-agents", headers=AUTH, json={"name": "Pour les queens", "ends": time.time() + 86400})
+    assert made.status_code == 201, made.text
+    agent = made.json()["agent"]
+    guichet = FakeGuichet().start()
+    try:
+        shared = bridge.post("/v1/read-shares", headers=AUTH, json=share_body(guichet, agent), timeout=60)
+        assert shared.status_code == 200, shared.text
+    finally:
+        guichet.stop()
+    root = bridge.root / "spaces" / agent
+    assert tomllib.loads(bridge.toml_text())["agents"][agent].get("space") == str(root), bridge.log_tail(4000)
+    routes = (yaml.safe_load((root / "config.yaml").read_text()) or {}).get("profile_routes")
+    assert routes == [{"name": "bip-own-space", "platform": "api_server", "profile": agent}], routes
+    # the hub, which serves the person's own agents on one listener, gets none
+    assert "profile_routes" not in (yaml.safe_load((hub / "config.yaml").read_text()) or {})

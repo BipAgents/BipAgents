@@ -55,6 +55,7 @@ def test_review3_the_page_guard_sees_document_write_through_an_alias_and_a_typed
     still run a friend's text: a link whose `href` is what was typed (`javascript:…` runs in the page when Alex taps
     it, the policy's 'unsafe-inline' allows it; Android's web view never asks the app about a javascript: link)."""
     give_token(bridge)
-    for source in (ALIASED_WRITE, TYPED_LINK):
-        made = call(bridge, "create_page", {"html": source, "title": "Notes"})
-        assert not_done(made), f"kept: {source[:60]}…"
+    # 03/12: document.write is cleaned by the kit's guard.js (no refusal any more); a link set as a property still is
+    assert not not_done(call(bridge, "create_page", {"html": ALIASED_WRITE, "title": "Notes"}))
+    made = call(bridge, "create_page", {"html": TYPED_LINK, "title": "Notes"})
+    assert not_done(made), f"kept: {TYPED_LINK[:60]}…"

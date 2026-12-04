@@ -591,15 +591,8 @@ impl Pipeline {
         if !kept.is_empty() && self.hermes.session(agent, kept).await.is_ok() {
             return Ok(kept.to_string());
         }
-        let mut attempt = 1;
-        loop {
-            let named = if attempt == 1 { title.to_string() } else { format!("{title} ({attempt})") };
-            match self.hermes.create_session(agent, &named).await {
-                Ok(session) => return Ok(session),
-                Err(HermesError::Http { status: 400 | 409, .. }) if attempt < 9 => attempt += 1,
-                Err(err) => return Err(err),
-            }
-        }
+        let named = |n: u32| if n == 1 { title.to_string() } else { format!("{title} ({n})") };
+        self.hermes.create_numbered_session(agent, title, named).await
     }
 
     /// The turn started: its run id and session. The hub follows it from here (its end is not pushed: `deliver`).

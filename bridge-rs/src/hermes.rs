@@ -514,6 +514,18 @@ impl HermesError {
         matches!(self, HermesError::Transport(_) | HermesError::ReadTimeout)
     }
 
+    /// Hermes refusing a session's title because another session holds it (400 `invalid_title`, « Title '…' is
+    /// already in use by session … »): Hermes keeps titles unique.
+    pub fn title_taken(&self) -> bool {
+        match self {
+            HermesError::Http { status: 400, body } => {
+                let body = body.to_lowercase();
+                body.contains("invalid_title") || body.contains("already in use")
+            }
+            _ => false,
+        }
+    }
+
     /// `type(exc).__name__` in Python.
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -523,6 +535,16 @@ impl HermesError {
             HermesError::Decode(_) => "JSONDecodeError",
         }
     }
+}
+
+/// Numbers tried past the last one known (`create_numbered_session`) before a random mark is used instead.
+const NUMBERED_TRIES: u32 = 64;
+
+/// (agent, first title) → the last number Hermes took for it (`create_numbered_session`).
+fn numbered() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), u32>> {
+    static NUMBERED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(String, String), u32>>> =
+        std::sync::OnceLock::new();
+    NUMBERED.get_or_init(Default::default)
 }
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<SSEEvent, HermesError>> + Send>>;
@@ -879,6 +901,43 @@ impl HermesClient {
             Some(Value::String(id)) => Ok(id.clone()),
             _ => Err(HermesError::http(502, "no session id")),
         }
+    }
+
+    /// A new session titled `named(1)`, or `named(2)`, `named(3)`… while another session holds the title (Hermes keeps
+    /// titles unique), with no cap: real people open many conversations with the same words (« Bonjour »), and until
+    /// 4/12 the 9th such one failed with « your agent isn't answering ». `key` (the words) and the agent remember the
+    /// last number Hermes took, so the next one starts there rather than trying every number again (in memory: after a
+    /// restart the count is found again once). Should Hermes still refuse every title tried, a short random mark makes
+    /// one no session holds (« Bonjour · 3fa2c1 »). Any other refusal is returned as it is.
+    pub async fn create_numbered_session(
+        &self,
+        agent: &AgentConfig,
+        key: &str,
+        named: impl Fn(u32) -> String,
+    ) -> Result<String, HermesError> {
+        let slot = (agent.name.clone(), key.to_string());
+        let from = numbered().lock().unwrap_or_else(|e| e.into_inner()).get(&slot).map_or(1, |n| n + 1);
+        let mut refused = None;
+        for n in (1..2).chain(from.max(2)..from.max(2) + NUMBERED_TRIES) {
+            match self.create_session(agent, &named(n)).await {
+                Ok(session) => {
+                    if n > 1 {
+                        numbered().lock().unwrap_or_else(|e| e.into_inner()).insert(slot, n);
+                    }
+                    return Ok(session);
+                }
+                Err(exc) if exc.title_taken() => refused = Some(exc),
+                Err(exc) => return Err(exc),
+            }
+        }
+        for _ in 0..3 {
+            let mark = uuid::Uuid::new_v4().simple().to_string();
+            match self.create_session(agent, &format!("{} · {}", named(1), &mark[..6])).await {
+                Err(exc) if exc.title_taken() => refused = Some(exc),
+                made => return made,
+            }
+        }
+        Err(refused.unwrap_or_else(|| HermesError::http(400, "invalid_title")))
     }
 
     /// `PATCH /api/sessions/{id}` (title, hidden, archived…).
@@ -1272,6 +1331,17 @@ mod tests {
         let mut out: Vec<SSEEvent> = splitlines(text).iter().filter_map(|l| p.feed_line(l)).collect();
         out.extend(p.finish());
         out
+    }
+
+    /// 4/12: only Hermes' « title in use » refusal is numbered again; its other refusals are what they are.
+    #[test]
+    fn a_title_taken_is_told_from_other_refusals() {
+        let taken = r#"{"error": {"message": "Title 'Bonjour' is already in use by session s1", "code": "invalid_title"}}"#;
+        assert!(HermesError::http(400, taken).title_taken());
+        assert!(HermesError::http(400, "title already in use").title_taken());
+        assert!(!HermesError::http(400, r#"{"error": {"code": "unsupported_session_field"}}"#).title_taken());
+        assert!(!HermesError::http(409, taken).title_taken());
+        assert!(!HermesError::http(502, "bad gateway").title_taken());
     }
 
     #[test]
