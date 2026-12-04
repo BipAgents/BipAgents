@@ -728,7 +728,7 @@ pub fn check(have: &Have, spec: &Value, lang: &str, zone: Tz, now: f64) -> Resul
 a skill, a mailbox, a calendar, your browser, a routine, a watcher or a task)"))),
     };
     if !have.credit {
-        return Err(not_done("this month's AI credit is used up: offer nothing that needs you to work until it is back"));
+        return Err(not_done("the AI credit is used up: offer nothing that needs you to work until it is back"));
     }
     let mut pieces: Vec<String> = Vec::new();
     let mut add = |piece: String| {
