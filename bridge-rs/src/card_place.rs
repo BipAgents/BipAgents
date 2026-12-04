@@ -362,6 +362,34 @@ pub async fn place_made(state: &AppState, agent: &AgentConfig, run_id: &str, too
     place(state, agent, &[run_id.to_string()], turn.as_deref()).await;
 }
 
+/// The turn a call of `agent`'s tool `tool` asks from, to place its card, and whether it is a background task's: the
+/// hub's (`turn_of`: the call's session's run, runs.rs); a sub-agent's call (Hermes' `delegate_task`: a session of its
+/// own, patch 0028, with no run the hub follows) the run of the session it was delegated from, up Hermes' store (its
+/// `parent_session_id`, a few levels) — never a guess: before 04/12 its card fell into the agent's main conversation.
+/// None: no turn known.
+pub async fn asking_turn(state: &AppState, agent: &AgentConfig, tool: &str) -> Option<(String, bool)> {
+    if let Some(turn) = state.hub.turn_of(&agent.name, tool) {
+        return Some((turn.run_id, turn.background));
+    }
+    let mut session = crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten().filter(|s| !s.is_empty())?;
+    let source = crate::threads::threads_of(state).source(agent);
+    for _ in 0..4 {
+        let row = source.session(&session).await.ok().flatten()?;
+        // a branch or a reset is a conversation of its own, never a sub-agent of the one it came from
+        let config = row.model_config.as_deref().unwrap_or("");
+        if ["_branched_from", "_reset_from"].iter().any(|k| config.contains(&format!("\"{k}\""))) {
+            return None;
+        }
+        let parent = row.parent.filter(|p| !p.is_empty())?;
+        let runs = state.hub.live_runs(&agent.name);
+        if let Some(run) = runs.into_iter().find(|r| r.session_id.as_deref() == Some(parent.as_str())) {
+            return Some((run.run_id, run.background));
+        }
+        session = parent;
+    }
+    None
+}
+
 /// A card made for another conversation than the calling turn's (agent_hops.rs: the one a chain of messages between
 /// agents started from, while another agent's turn hit the cap): placed in the turn `run_id` of `agent` (None: its
 /// main conversation).
@@ -883,6 +911,36 @@ fn forget(config: &Config, run_id: &str) {
     update(config, run_id, |p| p.decided = None);
 }
 
+/// The background task whose own conversation asked phone exit card `card` (None: any other card, or a card asked in
+/// another conversation).
+fn phone_task(config: &Config, card: &str, place: &Place) -> Option<Dict> {
+    if !card.starts_with(crate::phone_exit::store::RUN_PREFIX) {
+        return None;
+    }
+    let session = place.session.as_deref()?;
+    crate::jobs::tasks(config).into_iter().find(|j| {
+        j.get("agent").and_then(Value::as_str) == Some(place.agent.as_str())
+            && j.get("session_id").and_then(Value::as_str) == Some(session)
+    })
+}
+
+/// A phone exit's card asked in a background task that is over now (done, failed): the conversation that task was
+/// asked from, and its title. Its answer goes on there, where the person is, never in the task's own conversation
+/// nobody sees (1.2): Alex's Vinted job, 04/12 (« Réponds Oui à la carte et je relance le tour complet »). None: any
+/// other card, or a task still under way (its own turn learns the answer, or resumes there). A task the person stopped
+/// never gets here (`resume`: nothing goes on behind their stop).
+fn task_over(config: &Config, card: &str, place: &Place) -> Option<(String, String)> {
+    let task = phone_task(config, card, place)?;
+    let session = place.session.as_deref()?;
+    let asked_from = place.report.as_deref().filter(|r| *r != session)?;
+    let state = task.get("state").and_then(Value::as_str).unwrap_or("");
+    if !["done", "failed"].contains(&state) {
+        return None;
+    }
+    let title = task.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+    Some((asked_from.to_string(), title))
+}
+
 /// Where the agent goes on: the conversation whose turn asked (a task's own), else the one it showed in, else main.
 pub fn resume_in(place: &Place) -> String {
     place.session.clone().or_else(|| place.report.clone()).unwrap_or_else(|| "main".to_string())
@@ -1128,18 +1186,37 @@ fn resume(state: &AppState, card: &str, place: &Place, decision: &Decision) {
         forget(&config, card);
         return;
     };
+    // a phone card of a background task the person stopped (their conversation's stop stops what it launched): their
+    // later « Oui » resumes nothing — never « start it again » behind their stop (review of 476126456; as tool_asks.rs
+    // `hold_back`, jobs.rs « nothing goes on behind the person's stop »). The session it made stays, unused.
+    if phone_task(&config, card, place).is_some_and(|task| crate::jobs::task_stopped(Some(&state.hub), &config, &task)) {
+        tracing::info!(agent = %agent.name, card, "a phone card of a task the person stopped: answered, nothing resumes");
+        forget(&config, card);
+        return;
+    }
     if !claim(&config, card) {
         return;
     }
-    let key = (agent.name.clone(), resume_in(place));
+    let over = task_over(&config, card, place);
+    let conversation = match &over {
+        Some((asked_from, _)) => asked_from.clone(),
+        None => resume_in(place),
+    };
+    let key = (agent.name.clone(), conversation);
     let first = {
         let mut waiting = RESUMES.lock().unwrap_or_else(|e| e.into_inner());
         let list = waiting.entry(key.clone()).or_default();
         // « Je le taperai moi-même »: the person signed in themselves, the agent goes on (secrets.rs)
         let ok = allowed(&decision.choice) || decision.choice == crate::secrets::SELF;
-        let words = crate::secrets::resume_words(card, &decision.choice, &place.summary)
+        let mut words = crate::secrets::resume_words(card, &decision.choice, &place.summary)
             .or_else(|| crate::phone_exit::agent::resume_words(&config, &place.agent, card, ok))
             .unwrap_or_else(|| told_words(&config, card, &place.summary, ok));
+        if let (Some((_, title)), true) = (&over, ok) {
+            words.push_str(&format!(
+                " (your background task « {title} » that needed it is over: start it again with start_task to finish \
+                 it, now that it can)"
+            ));
+        }
         list.push((card.to_string(), words, ok));
         list.len() == 1
     };

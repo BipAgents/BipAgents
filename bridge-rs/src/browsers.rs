@@ -319,6 +319,10 @@ pub fn setup_task(config: &Config, agent: &str, job: &str, session: &str) -> any
     settings["profile"] = json!(place.join("profile").to_string_lossy());
     settings["reload"] = json!([systemctl, "--user", "daemon-reload"]);
     settings["task"] = json!({"agent": agent, "job": job});
+    // the phone exit's hub knows the agent, never its task's browser: `proxy_config` named it `<agent>--<job>`, so in
+    // a background task WHY found no reason, ASK made no card (« not the person's own ») and STATE never saw the
+    // « Oui » (Alex's Vinted job, 04/12)
+    settings["agent"] = json!(agent);
     // what it may send forms to: the agent's own file, read live (the person's « Oui » to the task lands there)
     settings["send_sites"] = json!(parent.join(crate::browser_mcp::SEND_SITES_FILE).to_string_lossy());
     let path = place.join("mcp.json");

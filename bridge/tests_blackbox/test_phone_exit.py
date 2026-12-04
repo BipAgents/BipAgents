@@ -15,7 +15,7 @@ import time
 import httpx
 import pytest
 
-from bbkit.common import AUTH, BRIDGE_KEY, boite_items, sse
+from bbkit.common import AUTH, BRIDGE_KEY, app_turn, boite_items, sse, tasks
 from bbkit.mcp import call, give_token, rpc, text_of
 from bbkit.phone_exit import END, PAUSE, RESUME, SESSIONS, FakePhone, client_hello, echo_server, exit_stream, hub_line
 from bbkit.servers import wait_until
@@ -458,6 +458,33 @@ def test_limits_follow_the_session_across_reconnections(bridges):
     # the phone gone: its sessions wait for it, not ended
     assert wait_for(lambda: {s["state"] for s in bridge.get("/v1/exit/sessions", headers=AUTH).json()["sessions"]}
                     == {"paused"})
+
+
+def test_a_session_outlives_idleness_while_its_agent_works(bridges, fakes):
+    """04/12 (Alex's Vinted job, background work): its browser restarted mid-job, nothing open through the phone for a
+    while, the idle limit ended the session the person had said « Oui » to, and a new card was asked in the middle of
+    the job. While the agent works (a turn the hub follows), idleness never ends it: the next page goes through the
+    phone with no new card; the work over, the idle limit counts again."""
+    bridge = exit_bridge(bridges, idle_minutes=0.05)   # 3 s
+    fakes.hermes.rounds = 1000
+    gate = threading.Event()
+    fakes.hermes.runs["r1"] = [sse("run.started", run_id="r1"), gate, sse("run.completed", run_id="r1", output="Fait.")]
+    assert app_turn(bridge, fakes, "Fais le tour des poussettes sur le site", "api_pe") == "r1"
+    session = start_session(bridge)
+
+    async def steps(phone, got):
+        assert await carry(bridge, 1000)
+        await asyncio.sleep(7)   # more than twice the idle limit, nothing open (its browser restarting)
+        alive = not phone.closed.is_set() and phone.ends == []
+        again = await carry(bridge, 1000)
+        gate.set()   # the work ends: the idle limit counts from there
+        await asyncio.wait_for(phone.closed.wait(), 30)
+        return alive, again, phone.ends
+
+    alive, again, ends = asyncio.run(with_phone(bridge, steps, [session["id"]]))
+    assert alive, "the session ended while its agent was still at work"
+    assert again and cards(bridge) == [], "a new card mid-job"
+    assert ends == [{"id": session["id"], "why": "idle"}]
 
 
 def test_idle_and_time_end_the_session(bridges):
@@ -983,3 +1010,270 @@ def test_the_session_a_yes_made_lives_on_whatever_the_agent_says(bridges):
     assert asyncio.run(with_phone(bridge, steps, [session["id"]])) == (True, True)
     live = [s for s in bridge.get("/v1/exit", headers=AUTH).json()["sessions"] if s["id"] == session["id"]]
     assert live and live[0]["state"] in ("active", "paused", "accepted"), live
+
+
+# --- 04/12 (Alex's Vinted job, background work; the review of c6dd00d31) ------------------------------------------------
+
+def test_a_removed_devices_tunnel_is_closed_at_once(bridges):
+    """Review of c6dd00d31: a tunnel opened with a device's own key stayed open after that device was removed, until it
+    dropped by itself. Closed at once (`unauthorized`: « Ton téléphone n'a pas été accepté » on the iPhone), its session
+    waiting `paused` for a phone with a valid key; another device removed leaves it alone."""
+    bridge = exit_bridge(bridges)
+    mine = bridge.post("/v1/device-keys", headers=AUTH, json={"name": "Pixel"}).json()
+    other = bridge.post("/v1/device-keys", headers=AUTH, json={"name": "iPad"}).json()
+    session = start_session(bridge)
+
+    async def steps(phone, got):
+        assert await carry(bridge, 1000)
+        assert bridge.delete(f"/v1/device-keys/{other['id']}", headers=AUTH).status_code == 200
+        await asyncio.sleep(1)
+        alive = not phone.closed.is_set()
+        assert bridge.delete(f"/v1/device-keys/{mine['id']}", headers=AUTH).status_code == 200
+        await asyncio.wait_for(phone.closed.wait(), 10)
+        return alive, phone.bye
+
+    alive, bye = asyncio.run(with_phone(bridge, steps, [session["id"]], token=mine["key"]))
+    assert alive, "another device's removal closed this phone's tunnel"
+    assert bye == "unauthorized"
+    assert wait_for(lambda: [s["state"] for s in bridge.get("/v1/exit/sessions", headers=AUTH).json()["sessions"]]
+                    == ["paused"])
+    assert bridge.logged("phone exit: tunnel closed (its key is gone)")
+
+
+def test_a_reopen_closes_every_phones_tunnel(bridges, fakes):
+    """A device removed from the account, or an account recovered (the guichet's order, cloud_setup.rs `reopen`): every
+    key changes, so every phone's open tunnel goes too (the bridge key's included); each comes back with its new key."""
+    from test_cloud_setup import CLAIM_CONTEXT, b64, claim_body, cloud_bridge
+    bridge, cloud = cloud_bridge(bridges, fakes, start=False)
+    bridge.config["phone_exit"] = {"enabled": True, "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest(),
+                                   "start_wait_seconds": 0.5}
+    bridge.start()
+    session = start_session(bridge)
+    assert CLAIM_CONTEXT
+
+    async def steps(phone, got):
+        assert await carry(bridge, 1000)
+        secret = bytes(range(32, 64))
+        cloud.setup_file.write_text(json.dumps({"pair": b64(secret), "reopen": True}))
+        cloud.done()
+        request = json.dumps({"reopen": {"name": "Nouvel iPhone"}})
+        again = bridge.post("/v1/setup/claim", json=claim_body(cloud.challenge(), request, secret=secret))
+        assert again.status_code == 200 and again.json()["reopened"], again.text
+        await asyncio.wait_for(phone.closed.wait(), 10)
+        return phone.bye
+
+    assert asyncio.run(with_phone(bridge, steps, [session["id"]], token=BRIDGE_KEY)) == "unauthorized"
+
+
+def test_a_tunnel_probed_without_a_key_never_says_the_phone_was_refused(bridges):
+    """Review of c6dd00d31: a request with no key at all (a robot knocking on /v1/exit/tunnel) made the agent say « your
+    phone was not accepted ». Only a key that was presented and refused does; with none, no phone came: `not_started`."""
+    bridge = exit_bridge(bridges)
+    start_session(bridge)
+    with pytest.raises(InvalidStatus) as refused:
+        open_ws(bridge.ws_url("/v1/exit/tunnel"), {})
+    assert refused.value.response.status_code == 401
+
+    async def stream():
+        line, _, writer = await exit_stream(sock(bridge), HOST)
+        writer.close()
+        return line
+
+    assert asyncio.run(stream()) == "ERR not_started"
+    with pytest.raises(InvalidStatus):
+        open_ws(bridge.ws_url("/v1/exit/tunnel"), {"Authorization": "Bearer nope"})
+    assert asyncio.run(stream()) == "ERR phone_refused"
+
+
+def test_a_sub_agents_card_goes_to_the_conversation_it_works_for(bridges, fakes):
+    """Hermes' sub-agent (`delegate_task`) calls with a session of its own (patch 0028), which no run the hub follows
+    has: its card fell into the agent's main conversation. Now in the conversation of the turn it was delegated from
+    (its parent in Hermes' store), the tool's card and the browser's (`ASK … @<session>`) alike."""
+    bridge = exit_bridge(bridges)
+    hermes = fakes.hermes
+    hermes.add_session("api_parent", [{"role": "user", "content": "Cherche une poussette sur Vinted"}], title="Poussette")
+    hermes.add_session("api_child", [], title="sub", parent_session_id="api_parent",
+                       model_config=json.dumps({"_delegate_from": "api_parent"}))
+    gate = threading.Event()
+    hermes.runs["run_p"] = [sse("tool.started", run_id="run_p", tool="delegate_task", preview="x"), gate,
+                            sse("run.completed", run_id="run_p", output="Fait.")]
+    assert bridge.post("/v1/watch", headers=AUTH,
+                       json={"agent": "wellness", "run_id": "run_p", "session_id": "api_parent"}).status_code == 200
+    assert wait_until(lambda: hermes.seen("/v1/runs/run_p/events"))
+    time.sleep(0.3)
+    asked = call(bridge, "ask_phone_exit", {"site": SITE, "reason": "Access denied"}, session="api_child")
+    assert "got a card" in text_of(asked), asked
+    assert asyncio.run(hub_line(sock(bridge), "ASK wellness www.other.example @api_child DataDome")) == "CARD"
+    parent = bridge.get("/v1/threads/resolve", headers=AUTH, params={"agent": "wellness", "session_id": "api_parent"})
+    thread = parent.json()["thread"]["id"]
+
+    def waiting():
+        page = bridge.get(f"/v1/threads/{thread}/timeline", headers=AUTH, params={"agent": "wellness"}).json()
+        return sorted(a["command"] for a in page["pending"]["approvals"] or [] if a["run_id"].startswith("bip-exit-"))
+
+    assert wait_until(lambda: waiting() == ["other.example", SITE], timeout=10), waiting()
+    places = json.loads((bridge.state_dir / "card-places.json").read_text())
+    exits = {k: v for k, v in places.items() if k.startswith("bip-exit-")}
+    assert len(exits) == 2 and all(p["session"] == "api_parent" and p["run"] == "run_p" for p in exits.values()), exits
+    gate.set()
+
+
+def vie_install(bridges, fakes, **exit_settings):
+    """Vie on a managed install (the bridge resumes agents there: card_place.rs `watch`), its phone exit on."""
+    from conftest import managed_install, profile, wait_registered
+    from test_sandbox import give_tokens
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    hub = managed_install(bridge, fakes, agents=("vie",))
+    (profile(hub, "vie") / "config.yaml").write_text("model:\n  provider: lmstudio\n")
+    bridge.config["phone_exit"] = {"enabled": True, "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest(),
+                                   **exit_settings}
+    bridge.start()
+    wait_registered(bridge, ["vie"])
+    give_tokens(bridge, ["vie"])
+    return bridge
+
+
+def task_from(bridge, fakes, asked_in):
+    """Vie's turn in `asked_in` starts a background task (start_task); the task's run goes on until its gate. Returns
+    (the task, its gate)."""
+    from test_cards_resume import follow
+    from test_sandbox import TOKENS
+    fakes.hermes.rounds = 1000   # the task's run ends with its events, not with Hermes' status
+    fakes.hermes.add_session(asked_in, [{"role": "user", "content": f"Fais le tour des poussettes sur {SITE}"}],
+                             title="Poussettes")
+    asking = threading.Event()
+    follow(bridge, fakes, "run_ask", asked_in, "vie", [
+        sse("tool.started", run_id="run_ask", tool="mcp_bipagents_start_task", preview="x"), asking,
+        sse("run.completed", run_id="run_ask", output="Je lance le tour en arrière-plan.")])
+    gate = threading.Event()
+    fakes.hermes.runs["r1"] = [sse("tool.started", run_id="r1", tool="mcp_bipagents_ask_phone_exit", preview="x"),
+                               gate, sse("run.completed", run_id="r1", output="Tour des poussettes : 12 annonces.")]
+    started = call(bridge, "start_task", {"title": "Tour des poussettes", "instructions": f"Fais le tour sur {SITE}."},
+                   token=TOKENS["vie"], session=asked_in)
+    assert not started["isError"], text_of(started)
+    asking.set()
+    [job] = tasks(bridge)
+    assert job["from_session"] == asked_in, job
+    assert wait_until(lambda: fakes.hermes.seen("/p/vie/v1/runs/r1/events"), timeout=20)
+    time.sleep(0.5)
+    return job, gate
+
+
+@pytest.mark.slow
+def test_a_tasks_card_shows_where_it_was_asked_and_its_call_waits_for_the_yes(bridges, fakes):
+    """04/12 (Alex's Vinted job, background work): the card about the phone a task asked was answered too late — the
+    task's call never waited, and nobody is in the task's conversation —, so the task gave up « carte pas validée à
+    temps ». Its card shows where the task was asked (with its push), and the call waits for the person's answer: their
+    « Oui » goes straight on in the task, with no other turn after it."""
+    from test_cards_resume import none_for_a_while
+    from test_sandbox import TOKENS
+    bridge = vie_install(bridges, fakes)
+    job, gate = task_from(bridge, fakes, "api_ask")
+    thread = bridge.get("/v1/threads/resolve", headers=AUTH, params={"agent": "vie", "session_id": "api_ask"})
+    thread = thread.json()["thread"]["id"]
+    answered = {}
+
+    def person():
+        def shown():
+            page = bridge.get(f"/v1/threads/{thread}/timeline", headers=AUTH, params={"agent": "vie"}).json()
+            return [a for a in page["pending"]["approvals"] or [] if a["run_id"].startswith("bip-exit-")]
+        found = wait_until(shown, timeout=15)
+        answered["shown"] = bool(found)
+        time.sleep(2)
+        card = cards(bridge)[0]
+        answered["yes"] = bridge.post("/v1/approve", headers=AUTH, json={
+            "agent": "vie", "run_id": card["run_id"], "request_id": card["request_id"], "choice": "once"}).status_code
+
+    helper = threading.Thread(target=person)
+    helper.start()
+    started = time.time()
+    said = call(bridge, "ask_phone_exit", {"site": f"https://www.{SITE}/catalog", "reason": "Access denied"},
+                token=TOKENS["vie"], session=job["session_id"])
+    helper.join(20)
+    assert answered == {"shown": True, "yes": 200}, answered
+    assert time.time() - started >= 2, "the call did not wait for the answer"
+    assert "said yes" in text_of(said) and f"Open {SITE} again now" in text_of(said), said
+    gate.set()
+    fakes.hermes.rounds = 3   # the task's run, and the turn telling its end, over as Hermes says
+    none_for_a_while(fakes, job["session_id"])
+    none_for_a_while(fakes, "api_ask")
+
+
+@pytest.mark.slow
+def test_a_late_yes_to_a_tasks_card_goes_on_where_the_task_was_asked(bridges, fakes):
+    """The same card unanswered within the call's wait: the task is told it stays (never « give up »); its run then
+    ends. The person's « Oui » later brings the agent back where the task was asked — where they are —, never in the
+    task's own conversation nobody sees: « start it again »."""
+    from test_cards_resume import once
+    from test_sandbox import TOKENS
+    bridge = vie_install(bridges, fakes, task_wait_seconds=1)
+    job, gate = task_from(bridge, fakes, "api_ask2")
+    said = text_of(call(bridge, "ask_phone_exit", {"site": SITE, "reason": "Access denied"},
+                        token=TOKENS["vie"], session=job["session_id"]))
+    assert "hasn't answered" in said and "brings you back" in said, said
+    gate.set()
+    fakes.hermes.rounds = 3   # the task's run, and the turn telling its end, over as Hermes says
+    assert wait_until(lambda: tasks(bridge)[0]["state"] == "done", timeout=30), tasks(bridge)
+    [card] = cards(bridge)
+    assert bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": card["run_id"],
+                                                          "request_id": card["request_id"], "choice": "once"}).status_code == 200
+    told = once(fakes, "api_ask2")
+    assert "ALLOWED" in told and f"open {SITE} again now" in told and "start_task" in told, told
+
+
+def test_after_an_idle_end_the_site_is_asked_again_never_paused_with_no_card(bridges):
+    """The lab of 04/12 (Alex's « carte de réactivation pas validée à temps »): a session over `idle` answered its sites
+    `paused` for ten minutes — « their phone stopped opening it… restart it from the card or the notification » — with
+    no card anywhere, and a « Toujours » site got its restart card only after those ten minutes. Now at once: a
+    « Toujours » site asks its restart card, any other is asked again (`not_allowed`: ask_phone_exit). A session the
+    person stopped still answers `paused` (no new card behind their « Arrêter »)."""
+    bridge = exit_bridge(bridges, idle_minutes=0.05)
+    bridge.put("/v1/exit/sites/always.example", headers=AUTH, json={"mode": "always"})
+    idle = start_session(bridge, ["always.example", SITE])
+    stopped = start_session(bridge, ["stopped.example"])
+    assert bridge.delete(f"/v1/exit/sessions/{stopped['id']}", headers=AUTH).status_code == 200
+    assert wait_for(lambda: idle["id"] in [j["id"] for j in bridge.get("/v1/exit/journal", headers=AUTH).json()["sessions"]
+                                           if j["ended"] == "idle"], timeout=15)
+
+    async def streams():
+        lines = []
+        for host in ("www.always.example", HOST, "www.stopped.example"):
+            line, _, writer = await exit_stream(sock(bridge), host)
+            writer.close()
+            lines.append(line)
+        return lines
+
+    assert asyncio.run(streams()) == ["ERR paused", "ERR not_allowed", "ERR paused"]
+    [card] = cards(bridge)
+    assert card["bip_exit"]["site"] == "always.example" and card["bip_exit"]["kind"] == "restart", card
+
+
+@pytest.mark.slow
+def test_a_yes_after_the_person_stopped_the_task_never_starts_it_again(bridges, fakes):
+    """Review of 476126456 (B1): the person stops the conversation (« le stop arrête l'agent et tout ce qu'il a lancé »,
+    jobs.rs `stop_launched`) while the task's phone card still waits (2 h). Their later « Oui » to that card brings
+    nothing back — no turn telling the agent to start that task again, neither where it was asked nor in the task's
+    own conversation (card_place.rs `resume`, as tool_asks.rs `hold_back`)."""
+    from test_cards_resume import QUIET, resumed
+    from test_sandbox import TOKENS
+    bridge = vie_install(bridges, fakes, task_wait_seconds=1)
+    job, gate = task_from(bridge, fakes, "api_stop")
+    said = text_of(call(bridge, "ask_phone_exit", {"site": SITE, "reason": "Access denied"},
+                        token=TOKENS["vie"], session=job["session_id"]))
+    assert "hasn't answered" in said, said
+    thread = bridge.get("/v1/threads/resolve", headers=AUTH, params={"agent": "vie", "session_id": "api_stop"})
+    thread = thread.json()["thread"]["id"]
+    stopped = bridge.post(f"/v1/threads/{thread}/stop", headers=AUTH, json={"agent": "vie"})
+    assert stopped.status_code == 200, stopped.text
+    gate.set()
+    fakes.hermes.rounds = 3
+    assert wait_until(lambda: tasks(bridge)[0]["state"] == "done", timeout=30), tasks(bridge)
+    assert tasks(bridge)[0].get("reason") == "stopped", tasks(bridge)
+    [card] = cards(bridge)
+    assert bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": card["run_id"],
+                                                          "request_id": card["request_id"], "choice": "once"}).status_code == 200
+    time.sleep(QUIET + 5)
+    turns = [(s, str(t.get("input"))) for s in ("api_stop", job["session_id"]) for t in resumed(fakes, s)]
+    assert turns == [], [(s, t[t.find("<!--bip:card"):][:200]) for s, t in turns]
+    assert bridge.logged("a phone card of a task the person stopped: answered, nothing resumes")

@@ -938,6 +938,22 @@ fn two_tasks_set_up_at_once_get_ports_of_their_own() {
     assert!(a["cdp"] != b["cdp"] && a["vnc"] != b["vnc"], "the same ports for two tasks' browsers: {a:?} {b:?}");
 }
 
+/// 04/12 (Alex's Vinted job, background work): a task's own browser asked the phone exit's hub as `<agent>--<job>`
+/// (`proxy_config` takes the browser's id): WHY found no reason, ASK no card (« not the person's own »), STATE never
+/// the « Oui ». Its settings name the agent itself, with the hub's socket, as the agent's own browser does.
+#[test]
+fn a_tasks_browser_asks_the_phone_exit_as_its_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, _agent) = setup(dir.path(), "http://127.0.0.1:9");
+    agent_browser(&mut config, dir.path(), 64 * 1024 * 1024);
+    config.phone_exit.enabled = true;
+    let path = bipbridge::browsers::setup_task(&config, "coach", "t9", "s_t9").unwrap().expect("a task browser");
+    let settings: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(settings["agent"], json!("coach"), "{settings}");
+    assert!(settings["exit_sock"].as_str().is_some_and(|s| s.ends_with("hub.sock")), "{settings}");
+    assert_eq!(settings["task"]["agent"], json!("coach"));
+}
+
 /// Review 2: an agent deleted while its task runs: the task fails (« this agent isn't on this install any more »,
 /// `watch`) but its own browser (a copy of the agent's logins, its unit) is never removed — neither there nor by
 /// `delete_agent` (browsers.rs `remove` takes the agent's folder only).
