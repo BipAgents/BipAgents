@@ -63,7 +63,7 @@ Using BipAgents with your own computer or your own server stays free and is not 
 **The yearly subscription** costs at most 10 months for 12 and is paid at once, in advance, for the 12 months. It
 renews every year at the same price, unless a price change is announced in advance (section 5), until you cancel it;
 before each renewal, Kerfy Studio reminds you of it (section 5: always for the website, in the app if we know your
-email address). Its AI credit is given week by week, as with the monthly subscription (section 6). The website's
+email address). Its AI credit is given month by month, as with the monthly subscription (section 6). The website's
 prices are lower than the stores'.
 
 **The website's prices in each currency.** On the website, each currency has its own prices, set by Kerfy Studio (they
@@ -87,9 +87,9 @@ For each person in the plan:
 - **The Bips' voices**, on their phone when it can, otherwise from their server.
 - **An encrypted backup a few minutes after each activity, and at least once a day** (section 9).
 
-**The plan's AI credit**: €1.20 of AI model use per person and per week, so €1.20 (Solo), €2.40 (Duo) or €7.20
-(Family), shared by everyone in the plan. It comes back every Monday. The app shows it as an estimated number of
-messages: about 1,800, 3,600 or 10,800 messages a week with the offer's model (section 6).
+**The plan's AI credit**: €5.00 (Solo), €9.00 (Duo) or €16.00 (Family) of AI model use each month, shared by everyone
+in the plan, shown in the app as an estimated number of messages: about 7,000, 13,000 or 24,000 messages a month with
+the offer's model (section 6).
 
 **Where.** The machines are rented from OVHcloud first (data centres in the European Union), then from Hetzner (Germany
 or Finland), then from OVHcloud for smaller machines, depending on what is available. They are all in the European
@@ -124,8 +124,7 @@ policy](privacy.en.md), section 5.10).
 - The free week applies **on the website** too, with the same rule (one per person): the order page tells you
   whether it applies, when it ends and the price that follows it. Your card is asked at payment, but nothing is charged
   before the end of the week; the confirmation email gives you its end date and that price again.
-- During the free week, everything works as in the plan, except the AI credit: each person has a separate credit for
-  the whole free week, given once; it is not refilled on Monday.
+- During the free week, everything works as in the plan; the plan's AI credit (section 6) is for the whole week.
 - **At the end of the week, the paid subscription starts on its own**, unless you cancelled it before the end: in the
   store (on the App Store, at least 24 hours before the end, under Apple's terms) or, on the website, on Stripe's
   customer page (section 11). Nothing is charged if you stop before.
@@ -165,35 +164,34 @@ policy](privacy.en.md), section 5.10).
 
 ## 6. The AI credit and the model
 
-- Each plan has an **AI credit per week: €1.20 per person in the plan, so €1.20 for Solo, €2.40 for Duo, €7.20 for
-  Family**: AI model use counted at the price the provider charges Kerfy Studio. On a Duo or a Family plan, this
-  credit **belongs to everyone in the plan**: their agents use it together, with no fixed share for each person.
-- **As messages**: the app shows the credit as an **estimated number of messages** with the offer's model. As a guide,
-  with the current model, €1.20 makes about 1,850 messages, rounded down here to 1,800 per person: **about 1,800
-  messages a week for Solo, 3,600 for Duo and 10,800 for the whole family**. It is an estimate, not a promise: the cost
-  of a message depends on its length, on the attached files and on the model. A message, here, is a simple exchange: a
-  **task in the browser** or a **background task** chains many calls to the model and counts for much more, often as
-  much as several dozen messages; the app shows what is left as you go.
-- **Every Monday**: the credit is refilled at 4 a.m. (your server's time). The week's credit you did not use does not
-  carry over to the next week.
-- **Yearly subscription**: its AI credit is the monthly subscription's, given each week (not the whole year at once),
-  with no carry-over either.
-- **Extra credit**: you can buy some in the app (Settings › All-included plan › Add AI credit), in two packs: **€2 VAT
-  included for €1.40 of credit** and **€5 VAT included for €3.50 of credit** (VAT and the app store's commission take
-  about 30 %); the app shows for each the estimated number of messages with the offer's model (the same estimate as
-  above), and the store its price. It is added to the plan's credit, for everyone in it. It is used once the week's
-  credit is used and stays from one week to the next. **It never expires**: if some is left when the subscription ends,
-  it is kept on your account and comes back with your next subscription. It is only lost if you delete your account.
-- **Week's credit used**: conversations go on, on a margin of 20 % of the plan's weekly credit, shared like the
-  credit; routines, the agents' browser and background tasks pause. They resume by themselves the next Monday at
-  4 a.m. or as soon as the person who pays adds credit. What is used on the margin counts like the rest of the credit
-  (it is taken from credit added); it is not taken from the next week's credit.
-- **Margin used too**: the agents of everyone in the plan no longer call the AI model until the next Monday or until
+- Each plan has an **AI credit per month: €5.00 for Solo, €9.00 for Duo, €16.00 for Family**: AI model use counted at
+  the price the provider charges Kerfy Studio. On a Duo or a Family plan, this credit **belongs to everyone in the
+  plan**: their agents use it together, with no fixed share for each person.
+- **As messages**: the app shows the credit as an **estimated number of messages** with the offer's model. As a guide, with the
+  current model and rounded down: **about 7,000 messages a month for Solo, 13,000 for Duo and 24,000 for
+  the whole family**. It is an estimate, not a promise: the cost of a message depends on its length, on the attached
+  files and on the model. A message, here, is a simple exchange: a **task in the browser** or a
+  **background task** chains many calls to the model and counts for much more, often as much as several dozen
+  messages; the app shows what is left as you go.
+- **Carry-over**: the plan's credit you did not use carries over to the next month, for one more month at most.
+- **Yearly subscription**: its AI credit is the monthly subscription's, given each month (not the 12 months at once),
+  with the same carry-over.
+- **Extra credit**: you can buy some in the app (Settings › All-included plan › Add AI credit), in two packs:
+  **€2 VAT included for €1.40 of credit** and **€5 VAT included for €3.50 of credit** (VAT and the app store's
+  commission take about 30 %); the app shows for each the estimated number of messages with the offer's model (the same
+  estimate as above), and the store its price. It is added to the plan's credit, for everyone in it. **It never expires**: if some is
+  left when the subscription ends, it is kept on your account and comes back with your next subscription. It is only
+  lost if you delete your account.
+- **Month's credit used**: conversations go on, on a margin of 20 % of the plan's monthly credit, shared like the
+  credit; routines, the agents' browser and background tasks pause. They resume by themselves on the 1st of the next
+  month or as soon as the person who pays adds credit. What is used on the margin counts like the rest of the credit
+  (it is taken from credit added); it is not carried over to the next month.
+- **Margin used too**: the agents of everyone in the plan no longer call the AI model until the next month or until
   the person who pays adds credit. The servers, the files and the backups go on; the app tells each person and offers
   the packs.
-- **Limit per person** (Duo and Family): the person who pays can give each person a weekly limit (Settings ›
+- **Limit per person** (Duo and Family): the person who pays can give each person a monthly limit (Settings ›
   All-included plan). Once their limit is reached, that person's agents no longer call the AI model until the next
-  Monday; the rest of the credit stays for the others. The person sees their limit in their app.
+  month; the rest of the credit stays for the others. The person sees their limit in their app.
 - The credit is not money: it can only be used for AI model use within the offer, cannot be transferred and is not
   refunded, subject to the rights the law gives you (sections 12 and 13).
 - **The model**: Kerfy Studio picks it, the same for everyone in the offer (today GLM-5.3 Flash); you cannot pick
@@ -245,7 +243,7 @@ policy](privacy.en.md), section 5.10).
   **Neither the person who pays nor Kerfy Studio reads their agents or their conversations**, except what they choose
   to share: an agent they share read-only, what they write in a family agent (read by its members) and their calendar
   if they open it to a family agent.
-- **What the person who pays sees**: how much of the AI credit each person used this week (an amount in euros, and
+- **What the person who pays sees**: how much of the AI credit each person used in the month (an amount in euros, and
   its estimate in messages), to follow the family's credit and set limits. **Never what anyone writes or what their
   agents do.** Each invited person sees what is left of the credit for everyone, what they used and their limit if
   there is one, never what the others used.

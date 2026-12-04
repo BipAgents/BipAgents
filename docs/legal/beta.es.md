@@ -12,10 +12,9 @@ La ofrece Kerfy Studio, el editor de BipAgents.
 - **Gratuita.** La beta no cuesta nada: no se pide ningún medio de pago y no se puede comprar nada en la app durante la
   beta. (Si activas los pagos de tus agentes, son tus propias compras, pagadas con tu tarjeta: ver la [política de
   privacidad](privacy.es.md), sección 5.10.)
-- **El crédito de IA de regalo.** 1,20 € de uso del modelo por persona y por semana. Vuelve cada lunes a las 4:00,
-  hora de tu servidor; lo que sobra no pasa a la semana siguiente. Cuando lo hayas gastado, tus conversaciones siguen
-  con un pequeño margen; las rutinas, el navegador y las tareas en segundo plano esperan al lunes. No se te cobra
-  nada. No se vende ni se reembolsa.
+- **El crédito de IA de regalo.** 5 € de uso del modelo por persona y por mes, con un tope estricto. Cuando lo hayas
+  gastado, tus agentes dejan de llamar al modelo hasta el mes siguiente: no se te cobra nada. No se vende ni se
+  reembolsa.
 - **Servidor sin usar.** Las plazas de la beta son limitadas. Si nadie escribe a tus agentes durante 7 días, tu servidor se
   libera para otra persona. Escribir a tus agentes es enviar un mensaje, una nota de voz, una foto o un archivo a un
   agente, hacer una llamada Live o responder a una tarjeta; las rutinas que funcionan solas no cuentan. Lo que escriben

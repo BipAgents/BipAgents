@@ -12,10 +12,9 @@ starten. Sie wird von Kerfy Studio angeboten, dem Herausgeber von BipAgents.
 - **Kostenlos.** Die Beta kostet nichts: Es wird kein Zahlungsmittel verlangt, und während der Beta ist in der App kein
   Kauf möglich. (Wenn du Zahlungen durch deine Agenten einschaltest, sind das deine eigenen Einkäufe, mit deiner Karte
   bezahlt: siehe [Datenschutzerklärung](privacy.de.md), Abschnitt 5.10.)
-- **Das geschenkte KI-Guthaben.** 1,20 € Nutzung des Modells pro Person und pro Woche. Es kommt jeden Montag um
-  4 Uhr neu, Uhrzeit deines Servers; was übrig ist, geht nicht in die nächste Woche über. Ist dieses Guthaben
-  verbraucht, gehen deine Gespräche auf einem kleinen Spielraum weiter; Routinen, der Browser und Hintergrundaufgaben
-  warten bis Montag. Dir wird nichts berechnet. Es kann weder verkauft noch erstattet werden.
+- **Das geschenkte KI-Guthaben.** 5 € Nutzung des Modells pro Person und pro Monat, mit einer festen Obergrenze. Ist
+  dieses Guthaben verbraucht, rufen deine Agenten das Modell bis zum nächsten Monat nicht mehr auf: Dir wird nichts
+  berechnet. Es kann weder verkauft noch erstattet werden.
 - **Ungenutzter Server.** Die Plätze der Beta sind begrenzt. Wenn 7 Tage lang niemand deinen Agenten schreibt, wird
   dein Server für jemand anderen freigegeben. Deinen Agenten schreiben heißt: einem Agenten eine Nachricht, eine
   Sprachnachricht, ein Foto oder eine Datei schicken, einen Live-Anruf führen oder auf eine Karte antworten; Routinen,
