@@ -61,7 +61,7 @@ after the first page ended it, « Bip a fini » on the relay screen, the next pa
 
 | Limit | Value | Where |
 |---|---|---|
-| Idle | 10 min without any stream open → `idle` | bridge.toml `idle_minutes` |
+| Idle | 10 min without any stream open → `idle`, never while its agent works (a turn, a background task the run hub follows: its browser restarting mid-task is no idleness, 04/12); counted from that work's end | bridge.toml `idle_minutes` |
 | Time | 2 h from acceptance → `expired` (generous, a brake for a forgotten session) | bridge.toml `max_minutes` |
 | New streams | 120 per minute per tunnel (refused `rate` beyond) | bridge.toml `connections_per_minute` |
 

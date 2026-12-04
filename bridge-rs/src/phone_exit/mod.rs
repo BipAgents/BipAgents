@@ -950,7 +950,14 @@ async fn watch(state: AppState) {
                     && live.open.load(Ordering::Relaxed) == 0
                     && idle.as_secs_f64() >= s.idle_minutes * 60.0
                 {
-                    end_session(&config, &session.id, "idle");
+                    // never while its agent still works (a turn, a background task): its browser restarting, the model
+                    // thinking or writing between two pages is no idleness, and a new « Oui » for it was asked in the
+                    // middle of Alex's Vinted job (04/12). The idle time counts from that work's end.
+                    if state.hub.live_runs(&session.agent).is_empty() {
+                        end_session(&config, &session.id, "idle");
+                    } else {
+                        live.touch();
+                    }
                 }
             }
         }

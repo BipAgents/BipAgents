@@ -15,7 +15,7 @@ import time
 import httpx
 import pytest
 
-from bbkit.common import AUTH, BRIDGE_KEY, boite_items, sse
+from bbkit.common import AUTH, BRIDGE_KEY, app_turn, boite_items, sse
 from bbkit.mcp import call, give_token, rpc, text_of
 from bbkit.phone_exit import END, PAUSE, RESUME, SESSIONS, FakePhone, client_hello, echo_server, exit_stream, hub_line
 from bbkit.servers import wait_until
@@ -458,6 +458,33 @@ def test_limits_follow_the_session_across_reconnections(bridges):
     # the phone gone: its sessions wait for it, not ended
     assert wait_for(lambda: {s["state"] for s in bridge.get("/v1/exit/sessions", headers=AUTH).json()["sessions"]}
                     == {"paused"})
+
+
+def test_a_session_outlives_idleness_while_its_agent_works(bridges, fakes):
+    """04/12 (Alex's Vinted job, background work): its browser restarted mid-job, nothing open through the phone for a
+    while, the idle limit ended the session the person had said « Oui » to, and a new card was asked in the middle of
+    the job. While the agent works (a turn the hub follows), idleness never ends it: the next page goes through the
+    phone with no new card; the work over, the idle limit counts again."""
+    bridge = exit_bridge(bridges, idle_minutes=0.05)   # 3 s
+    fakes.hermes.rounds = 1000
+    gate = threading.Event()
+    fakes.hermes.runs["r1"] = [sse("run.started", run_id="r1"), gate, sse("run.completed", run_id="r1", output="Fait.")]
+    assert app_turn(bridge, fakes, "Fais le tour des poussettes sur le site", "api_pe") == "r1"
+    session = start_session(bridge)
+
+    async def steps(phone, got):
+        assert await carry(bridge, 1000)
+        await asyncio.sleep(7)   # more than twice the idle limit, nothing open (its browser restarting)
+        alive = not phone.closed.is_set() and phone.ends == []
+        again = await carry(bridge, 1000)
+        gate.set()   # the work ends: the idle limit counts from there
+        await asyncio.wait_for(phone.closed.wait(), 30)
+        return alive, again, phone.ends
+
+    alive, again, ends = asyncio.run(with_phone(bridge, steps, [session["id"]]))
+    assert alive, "the session ended while its agent was still at work"
+    assert again and cards(bridge) == [], "a new card mid-job"
+    assert ends == [{"id": session["id"], "why": "idle"}]
 
 
 def test_idle_and_time_end_the_session(bridges):
