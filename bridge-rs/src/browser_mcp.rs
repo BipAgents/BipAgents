@@ -1174,12 +1174,14 @@ pub fn own_refusal(response: &Dict) -> bool {
         .and_then(Value::as_str)
         .unwrap_or("");
     [PASSWORD_REFUSED, SCRIPT_PASSWORD_REFUSED, SCRIPT_SENDS_REFUSED, PASSWORD_SHOWN, TERMS_REFUSED, RESCUE_REFUSED,
-     crate::credit::BROWSER_REFUSED, CARD_REFUSED, SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
+     CARD_REFUSED, SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
      // the hotfix's (15/11): what a script may do, said to the agent, not a step the page failed
      SCRIPT_CHANGES_PAGE_REFUSED, SCRIPT_UNCHECKED_REFUSED, SCRIPT_STORAGE_REFUSED, SCRIPT_ON_CARDS_REFUSED,
      // vault-no-readback (16/11)
      SELECTOR_VALUE_REFUSED, TEXT_MATCH_REFUSED, SHOT_UNMASKED_REFUSED]
         .contains(&text)
+        // the credit used (the month's, or the week's with its day back)
+        || crate::credit::is_browser_refused(text)
         // the first form to a site (audit 1.2): the person's OK to ask, no failure of the page
         || text.starts_with(SEND_ASK_START)
         // a site whose bot check was handed over (antibot-guard), a form whose captcha is the person's
@@ -3475,9 +3477,11 @@ impl Proxy {
             log(&format!("{named}: called with a script, run as execute_script"));
         }
         let tool = params.as_ref().and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
-        if calling && self.credit_used() {
-            // The month's AI credit used (credit.rs): the browser isn't started, the agent told plainly (chat goes on).
-            let mut answer = refused(crate::credit::BROWSER_REFUSED);
+        if let Some(credit) = calling.then(|| self.credit_used()).flatten() {
+            // The AI credit used (credit.rs): the browser isn't started, the agent told plainly when it comes back
+            // (chat goes on).
+            let text = crate::credit::browser_refused(&credit, crate::py::time_time(), crate::credit::home_zone());
+            let mut answer = refused(&text);
             if self.answered_call(&named, named != tool, &mut answer) {
                 self.add_hint("", &mut answer).await;
             }
@@ -4901,10 +4905,10 @@ impl Proxy {
         let _ = std::fs::remove_file(&self.restarted_path);
     }
 
-    /// The plan's AI credit used: the config's `credit` file (tests), else the place's own (credit.rs).
-    fn credit_used(&self) -> bool {
+    /// The plan's AI credit when it is used: the config's `credit` file (tests), else the place's own (credit.rs).
+    fn credit_used(&self) -> Option<crate::credit::Credit> {
         let file = self.config.get("credit").and_then(Value::as_str).filter(|p| !p.is_empty()).map(PathBuf::from);
-        crate::credit::now_at(file.as_deref()).paused()
+        Some(crate::credit::now_at(file.as_deref())).filter(crate::credit::Credit::paused)
     }
 
     fn cache_has(&self, key: &str) -> bool {
