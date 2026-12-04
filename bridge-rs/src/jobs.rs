@@ -1804,21 +1804,25 @@ tell them in one plain sentence that {} finished it and has its result for them;
         links.dedup();
         links.truncate(hb::LINKS_MAX - 1);
         // a task that made its own page delivers it: no « Rapport — » page beside it saying the same (2026-10-31, the
-        // Pyla's starred tables shown three times in one message)
+        // Pyla's starred tables shown three times in one message). Since 04/12 the report is the message itself
+        // (handback.rs `INSTRUCTIONS`): its page is still kept among the agent's pages, never attached to the message
+        // (Alex: « que ça ne se mette pas dans un truc à ouvrir »).
+        let mut report_page = None;
         if why.is_none() && !tk::strip(report).is_empty() && !links.iter().any(|l| hb::is_page(l)) {
             let page_title = hb::report_title(&lang, &title);
             let html = hb::report_html(&page_title, report);
             match crate::pages::save(&config, &agent.name, &html, &page_title, Some(&format!("rapport-{id}"))) {
-                Ok(page) => links.push(tk::str_or_empty(page.get("path"))),
+                Ok(page) => report_page = Some(tk::str_or_empty(page.get("path"))),
                 Err(err) => tracing::warn!(agent = %agent.name, job = %id, error = %format!("{err:#}"),
                     "handback: the report page could not be kept"),
             }
         }
-        let points = hb::key_points(report, hb::POINTS_MAX, &lang, hb::today(&config));
+        let today = hb::today(&config);
+        let points = hb::key_points(report, hb::POINTS_MAX, &lang, today);
         let mut request = match why {
             None => {
                 let mut request = hb::Request::new(agent, from, id.clone(), &title, hb::note("task", &title, report, &links));
-                request.fallback = hb::template(&lang, &title, &points, &links);
+                request.fallback = hb::template(&lang, &title, &hb::report_body(report, &title, &lang, today), &links);
                 request.recap = Some(hb::recap(&title, report));
                 request
             }
@@ -1847,7 +1851,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         latest.insert(
             "handed_back".into(),
             json!({"session": from, "by_agent": outcome.by_agent, "why": outcome.why, "superseded": outcome.superseded, "at": py::time_time(),
-                "links": links}),
+                "links": links, "report_page": report_page}),
         );
         let _ = save(&config, &latest);
         *job = latest;

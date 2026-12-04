@@ -434,13 +434,15 @@ def test_a_finished_task_is_handed_back_to_the_conversation_that_asked(bridges, 
     turn = hermes.started["r2"]
     page = f"/bipagents/pages/wellness/rapport-{job['id']}.html"
     # its rules in the note: the system prompt, and the conversation's prompt cache, untouched
-    assert turn["session_id"] == "api_c" and not turn.get("instructions") and "Write ONE short message" in turn["input"]
+    assert turn["session_id"] == "api_c" and not turn.get("instructions") and "Write ONE message" in turn["input"]
     assert turn["input"].startswith("<!--bip:task\nYour background work « Veste en laine » is finished.")
     assert "bip:newer" not in turn["input"], "nothing came since it started: the note as always"
-    assert "- Arket : 129 €" in turn["input"] and turn["input"].endswith(f"MEDIA:{page}\n-->")
+    # the message is the result itself (04/12, Alex: « que ça ne se mette pas dans un truc à ouvrir »): no page in it
+    assert "This message is the result" in turn["input"] and "MEDIA:" not in turn["input"]
+    assert "- Arket : 129 €" in turn["input"] and turn["input"].endswith("in this conversation.\n-->")
 
     # the agent's message is the conversation's own item (background_turn.rs: no Boîte copy of it), its journal row
-    # points at it and is pushed; the report's page is one of its attachments even though it forgot the line
+    # points at it and is pushed; the report's page is not one of its attachments
     def handed():
         rows = bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
         return [r for r in rows if r["type"] == "reply" and r["session_id"] == "api_c" and r["m"]]
@@ -450,9 +452,8 @@ def test_a_finished_task_is_handed_back_to_the_conversation_that_asked(bridges, 
     assert not [i for i in boite_items(bridge) if i["session_id"] == "api_c"]
     timeline = bridge.get(f"/v1/threads/{row['c']}/timeline", headers=AUTH, params={"agent": "wellness"}).json()
     [said] = [i for i in timeline["items"] if i["id"] == row["m"]]
-    assert said["text"] == MESSAGE and [a["path"] for a in said["attachments"]] == [page]
-    assert said["attachments"][0]["kind"] == "page"
-    # the full report, one of the agent's pages (served like any MEDIA file)
+    assert said["text"] == MESSAGE and not said.get("attachments")
+    # the full report, still one of the agent's pages (served like any MEDIA file)
     shown = bridge.get("/v1/media", headers=AUTH, params={"path": page})
     assert shown.status_code == 200 and "<li><strong>Uniqlo</strong> : 79 €, laine mérinos</li>" in shown.text
     assert wait_until(lambda: [p for p in fakes.apns.payloads() if p.get("m") == row["m"]])
@@ -500,14 +501,10 @@ def test_a_task_whose_conversation_is_gone_is_told_by_the_template(bridges, fake
     assert wait_until(told, timeout=40)
     item = told()[0]
     assert item["session_id"] == "api_s1"
-    # its words in the agent's language (English here); the report's page holds the key points, not the text too
-    # (2026-10-31: one message, one version)
+    # its words in the agent's language (English here), then the report itself (04/12: no report page to open)
     assert item["text"].startswith("Done: “Veste”.") or item["text"].startswith("C'est fait : « Veste ».")
-    assert "Uniqlo" not in item["text"]
-    # the full report's page is the Boîte message's attachment (the apps show its card), no MEDIA line in its words
-    page = f"/bipagents/pages/wellness/rapport-{jobs(bridge)[0]['id']}.html"
-    assert "MEDIA:" not in item["text"] and [a["path"] for a in item["attachments"]] == [page]
-    assert item["attachments"][0]["kind"] == "page"
+    assert "Uniqlo" in item["text"]
+    assert "MEDIA:" not in item["text"] and not item.get("attachments")
     assert bridge.logged("handback delivered")[0]["by_agent"] is False
 
 

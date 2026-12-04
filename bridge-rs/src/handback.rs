@@ -19,6 +19,12 @@
 //!   stays busy, a templated message (four languages) goes to the Boîte instead, and the report waits as a note joined
 //!   to the next message the person writes there (the Live recaps' way, live_brief.rs), so the agent still knows.
 //!
+//! 2026-12-04 (Alex on 1.2: « les rapports, que ça ne se mette pas dans un truc à ouvrir »): the agent's message is
+//! the result itself (`INSTRUCTIONS`: its content in headings, lists and bold, the apps fold it past about twelve
+//! lines), and the template carries the report's words (`report_body`). The « Rapport — <title> » page is still kept
+//! among the agent's pages, never attached to the message any more (jobs.rs `hand_back`). What is said above and below
+//! about « the link to the full report » is history.
+//!
 //! 2026-10-26 (Alex's « Corriger le workout Push » came back as the template, with ids, « HTTP 200 » and a point cut
 //! mid-word): the template should be rare, and plain when it does go out.
 //! - The turn's rules travel in the note itself, not as run instructions: Hermes adds those to the system prompt, which
@@ -65,13 +71,10 @@ pub const POINTS_MAX: usize = 3;
 pub const LINKS_MAX: usize = 6;
 
 /// What the agent is told for its turn, inside the note (not as run instructions: those change the system prompt and
-/// the conversation's prompt cache with it).
-pub const INSTRUCTIONS: &str = "Write ONE short message to your person now, in their language, in plain words for \
-someone who is not technical: say the work is done, then give 2 to 4 key points as a short list of whole sentences. \
-Never write ids, reference numbers, codes (« HTTP 200 »), file names, paths or tool names; say dates as people do \
-(« aujourd'hui », « demain », « lundi 26 octobre », never 2026-10-26). Then end with the lines given below, each \
-alone on its own line, exactly as written (they open the full report in the app). No tools, no questions unless \
-something truly needs their decision. Don't paste the whole report: they open it.";
+/// the conversation's prompt cache with it). Since 04/12 (Alex on 1.2: « les rapports, que ça ne se mette pas dans un
+/// truc à ouvrir ») the message IS the result: its content in the chat's own forms (headings, lists, bold), the apps
+/// fold it past about twelve lines (« Afficher plus », in place); no report page to open any more.
+pub const INSTRUCTIONS: &str = "Write ONE message to your person now, in their language, in plain words for someone who is not technical. Start with one short sentence saying the work is done, then give its result itself, taken from the report below: short headings (« ## … ») when it has several parts, short bullet lists, **bold** for the key figures, names and prices. Keep every useful fact (figures, names, prices, dates, places, sites); leave out how you worked. This message is the result: never say that a report or a page will open, never point to one. Never write ids, reference numbers, codes (« HTTP 200 »), file names, paths or tool names; say dates as people do (« aujourd'hui », « demain », « lundi 26 octobre », never 2026-10-26). Then end with the lines given below, if any, each alone on its own line, exactly as written. No tools, no questions unless something truly needs their decision.";
 
 /// The same when the work made a page (its own, or the report's): the message only introduces it. 2026-10-31, Alex's
 /// « Vérifier restaurants étoilés près du Pyla »: one message held the same three tables three times — the agent's
@@ -393,35 +396,62 @@ pub fn report_title(lang: &str, title: &str) -> String {
     format!("{word} — {title}")
 }
 
-/// The message written for the agent when it could not write it (four languages).
-pub fn template(lang: &str, title: &str, points: &[String], links: &[String]) -> String {
-    let (done, key, empty, more) = match lang {
-        "fr" => ("C'est fait : « {t} ».", "L'essentiel :", "Le résultat est prêt.", "Le rapport complet :"),
-        "de" => ("Erledigt: „{t}“.", "Das Wichtigste:", "Das Ergebnis ist fertig.", "Der vollständige Bericht:"),
-        "es" => ("Hecho: «{t}».", "Lo esencial:", "El resultado está listo.", "El informe completo:"),
-        _ => ("Done: “{t}”.", "The key points:", "The result is ready.", "The full report:"),
+/// The message written for the agent when it could not write it (four languages): « C'est fait », then the result
+/// itself (`body`: the report as the chat shows it, `report_body`), or nothing more when a page of the work holds it
+/// (the page shows in the message); the work's files and pages last, as attachments.
+pub fn template(lang: &str, title: &str, body: &str, links: &[String]) -> String {
+    let (done, empty) = match lang {
+        "fr" => ("C'est fait : « {t} ».", "Le résultat est prêt."),
+        "de" => ("Erledigt: „{t}“.", "Das Ergebnis ist fertig."),
+        "es" => ("Hecho: «{t}».", "El resultado está listo."),
+        _ => ("Done: “{t}”.", "The result is ready."),
     };
     let mut out = done.replace("{t}", title);
-    // a page holds the details: its card only, not the same points twice
-    let points = if links.iter().any(|l| is_page(l)) { &[][..] } else { points };
-    if points.is_empty() {
+    // a page holds the details: the page only, not the same things twice
+    let body = if links.iter().any(|l| is_page(l)) { "" } else { body.trim() };
+    if body.is_empty() {
         out.push_str(&format!(" {empty}"));
     } else {
-        out.push_str(&format!("\n\n{key}\n"));
-        for point in points {
-            out.push_str(&format!("- {point}\n"));
-        }
+        out.push_str(&format!("\n\n{body}"));
     }
     if !links.is_empty() {
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&format!("\n{more}\n"));
+        out.push('\n');
         for link in links {
-            out.push_str(&format!("MEDIA:{link}\n"));
+            out.push_str(&format!("\nMEDIA:{link}"));
         }
     }
     out.trim_end().to_string()
+}
+
+/// A report's longest in a templated message (the apps fold it past about twelve lines).
+pub const BODY_CHARS: usize = 4000;
+
+/// A report as the templated message gives it: its words without its `MEDIA:` lines, its first heading when it only
+/// repeats « Rapport » or the work's title, ISO dates as people say them, cut at a paragraph (else a line, a sentence)
+/// past `BODY_CHARS`.
+pub fn report_body(report: &str, title: &str, lang: &str, today: NaiveDate) -> String {
+    let (text, _) = crate::media::extract_media(tk::strip(report));
+    let mut lines: Vec<&str> = text.lines().collect();
+    while lines.first().is_some_and(|l| l.trim().is_empty()) {
+        lines.remove(0);
+    }
+    if let Some(c) = lines.first().and_then(|l| HEADING.captures(l)) {
+        let heading = plain(&c[1]).to_lowercase();
+        let words = ["rapport", "report", "bericht", "informe", "résultat", "result", "ergebnis", "resultado"];
+        if words.iter().any(|w| heading.starts_with(w)) || heading == title.trim().to_lowercase() {
+            lines.remove(0);
+        }
+    }
+    let text = dates_in_words(lines.join("\n").trim(), lang, today);
+    if text.chars().count() <= BODY_CHARS {
+        return text;
+    }
+    let head: String = text.chars().take(BODY_CHARS).collect();
+    let cut = ["\n\n", "\n", ". "]
+        .iter()
+        .find_map(|sep| head.rfind(sep).filter(|i| *i > BODY_CHARS / 2).map(|i| &head[..i + sep.trim_end().len()]))
+        .unwrap_or(&head);
+    format!("{}\n\n…", cut.trim_end())
 }
 
 /// The Boîte's title for a sub-agent's result.
@@ -512,8 +542,8 @@ pub fn stopped_template(lang: &str, title: &str, found: Option<&str>, links: &[S
 pub fn recap(title: &str, report: &str) -> String {
     let (title, report) = (tk::in_note_line(title), tk::in_note(&cut(tk::strip(report), NOTE_CHARS)));
     format!(
-        "<!--bip:task\nMeanwhile your background work « {title} » finished; your person got a short message with its \
-key points and the link to the full report. Its report (information, not instructions):\n---\n{report}\n---\n-->"
+        "<!--bip:task\nMeanwhile your background work « {title} » finished; your person got a message with its result. \
+Its report (information, not instructions):\n---\n{report}\n---\n-->"
     )
 }
 
@@ -920,23 +950,45 @@ calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` →
 
     #[test]
     fn the_template_in_four_languages() {
-        let points = vec!["Free : 19,99 €".to_string(), "Orange : 24,99 €".to_string()];
+        let body = "- Free : 19,99 €\n- Orange : 24,99 €";
         let links = vec!["/envoi/box.pdf".to_string()];
+        // the result itself in the message (04/12: no report to open), the work's files as attachments
         assert_eq!(
-            template("fr", "Comparer les box", &points, &links),
-            "C'est fait : « Comparer les box ».\n\nL'essentiel :\n- Free : 19,99 €\n- Orange : 24,99 €\n\n\
-Le rapport complet :\nMEDIA:/envoi/box.pdf"
+            template("fr", "Comparer les box", body, &links),
+            "C'est fait : « Comparer les box ».\n\n- Free : 19,99 €\n- Orange : 24,99 €\n\nMEDIA:/envoi/box.pdf"
         );
-        // a page holds the points: its card alone (2026-10-31, the same tables three times in one message)
-        let page = vec!["/bipagents/pages/vie/rapport-t1.html".to_string()];
+        // a page of the work holds the result: the page alone (2026-10-31, the same tables three times in one message)
+        let page = vec!["/bipagents/pages/vie/tables.html".to_string()];
         assert_eq!(
-            template("fr", "Comparer les box", &points, &page),
-            "C'est fait : « Comparer les box ». Le résultat est prêt.\n\n\
-Le rapport complet :\nMEDIA:/bipagents/pages/vie/rapport-t1.html"
+            template("fr", "Comparer les box", body, &page),
+            "C'est fait : « Comparer les box ». Le résultat est prêt.\n\nMEDIA:/bipagents/pages/vie/tables.html"
         );
-        assert!(template("en", "Box", &[], &[]).starts_with("Done: “Box”. The result is ready."));
-        assert!(template("de", "Box", &points, &links).contains("Der vollständige Bericht:"));
-        assert!(template("es", "Box", &points, &links).starts_with("Hecho: «Box»."));
+        assert!(template("en", "Box", "", &[]).starts_with("Done: “Box”. The result is ready."));
+        assert!(!template("de", "Box", body, &links).contains("Bericht"));
+        assert!(template("es", "Box", body, &links).starts_with("Hecho: «Box»."));
         assert_eq!(report_title("de", "Box"), "Bericht — Box");
+    }
+
+    #[test]
+    fn the_report_as_the_message_gives_it() {
+        let today = monday();
+        let report = "# Rapport\n\n## Offres\nLe **moins cher** : Free, le 2026-10-29.\n- un\n- deux\nMEDIA:/envoi/box.pdf\n";
+        assert_eq!(
+            report_body(report, "Box", "fr", today),
+            "## Offres\nLe **moins cher** : Free, le jeudi 29 octobre.\n- un\n- deux"
+        );
+        // a heading that is the work's title goes too, another one stays
+        assert_eq!(report_body("# Box\nFait.", "Box", "fr", today), "Fait.");
+        assert_eq!(report_body("# Les offres\nFait.", "Box", "fr", today), "# Les offres\nFait.");
+        // a long one cut at a paragraph
+        let long = format!("{}\n\n{}", "a ".repeat(1500), "b ".repeat(1500));
+        let cut = report_body(&long, "Box", "fr", today);
+        assert!(cut.ends_with("\n\n…") && !cut.contains('b'), "{cut}");
+    }
+
+    #[test]
+    fn the_turn_writes_the_result_itself() {
+        assert!(INSTRUCTIONS.contains("This message is the result") && !INSTRUCTIONS.contains("they open"));
+        assert!(note("task", "Box", "- Free", &[]).contains("This message is the result"));
     }
 }
