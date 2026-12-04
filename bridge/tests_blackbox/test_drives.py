@@ -72,6 +72,7 @@ class FakeDrives:
         # drive.file: only what was picked (and, here, what a picked folder holds)
         self.google_seen = {"gf", "gd", "gp"}
         self.sessions, self.written, self.deleted, self.made = {}, [], [], 0
+        self.folders_made = 0       # BipAgents' own Google folder, made at most once
         self.ms_sessions, self.links = {}, []
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -179,6 +180,9 @@ class FakeDrives:
                 if url.path == "/g/about":
                     return self.send(200, {"user": {"emailAddress": "g@example.org"}})
                 if url.path == "/g/files":
+                    # BipAgents' own folder for writing (04/12), looked for by its mark: there once made
+                    if "appProperties has { key='bipagents' and value='writing' }" in q.get("q", ""):
+                        return self.send(200, {"files": [fake.google["gapp"]] if "gapp" in fake.google else []})
                     # a picked folder's content: nothing (drive.file may not give it)
                     return self.send(200, {"files": []})
                 if url.path.startswith("/g/files/"):
@@ -248,6 +252,14 @@ class FakeDrives:
                     return self.send(200, {"metadata": found})
                 if url.path == "/g/files" and parse_qs(url.query).get("uploadType") == ["resumable"]:
                     return self.google_session(None, body)
+                if url.path == "/g/files" and body.get("appProperties") == {"bipagents": "writing"}:
+                    # BipAgents' own folder, made in the root (drive.file: the app sees what it made)
+                    assert body["mimeType"] == GOOGLE_FOLDER and body["name"] == "BipAgents", body
+                    fake.folders_made += 1
+                    fake.google["gapp"] = {"id": "gapp", "name": "BipAgents", "mimeType": GOOGLE_FOLDER,
+                                           "parents": ["groot"], "appProperties": body["appProperties"]}
+                    fake.google_seen.add("gapp")
+                    return self.send(200, fake.google["gapp"])
                 if url.path == "/dbx/sharing/list_shared_links":
                     if "sharing.read" not in fake.scope.split():
                         return self.send(401, {"error_summary": "missing_scope/",
@@ -535,10 +547,14 @@ def test_google_keeps_what_was_picked_in_its_window(bridges, fakes):
         assert started["redirect_uri"] == "com.googleusercontent.apps.g-client:/oauth2redirect"
         asked = service.authorized[0]
         assert asked["scope"] == "https://www.googleapis.com/auth/drive.file", "never the whole Drive"
-        assert asked["trigger_onepick"] == "true" and asked["allow_folder_selection"] == "true"
+        # files only (04/12), even for an app that asks for folders (the apps before 1.2)
+        assert asked["trigger_onepick"] == "true" and "allow_folder_selection" not in asked
         assert asked["allow_multiple"] == "true" and asked["prompt"] == "consent"
         assert shown["account"] == "g@example.org"
-        assert shown["folders"] == [{"id": "gf", "name": "Maison", "file": False, "agents": ["wellness"]}]
+        # Maison, as an older window let the person pick it, and BipAgents' own folder for writing
+        assert shown["folders"] == [
+            {"id": "gapp", "name": "BipAgents", "file": False, "agents": ["wellness"], "app": True},
+            {"id": "gf", "name": "Maison", "file": False, "agents": ["wellness"]}]
         read, failed = tool(bridge, "drive_read", file="google_drive:gd")
         assert not failed and "Le bail commence le 1er mars." in read
         # A picked folder whose content Google doesn't give: the agent knows what the person can do.
@@ -548,7 +564,8 @@ def test_google_keeps_what_was_picked_in_its_window(bridges, fakes):
         service.picked = "gp"
         _, shown = connect(bridge, service, "google_drive", agents=["wellness"], pick="files")
         assert "allow_folder_selection" not in service.authorized[1] and service.authorized[1]["allow_multiple"] == "true"
-        assert [(f["id"], f["file"]) for f in shown["folders"]] == [("gf", False), ("gp", True)]
+        assert [(f["id"], f["file"]) for f in shown["folders"]] == [("gapp", False), ("gf", False), ("gp", True)]
+        assert service.folders_made == 1, "never made twice"
         found, _ = tool(bridge, "drive_search", words="edf")
         assert "Facture EDF.txt — google_drive:gp" in found
         assert "facture edf" in tool(bridge, "drive_read", file="google_drive:gp")[0]
@@ -804,6 +821,39 @@ def test_google_and_onedrive_write_and_the_whole_drive(bridges, fakes):
         assert not failed and "Docs" in listed and "Partagé" not in listed, listed
         read, failed = tool(bridge, "drive_read", file="onedrive:X")
         assert not failed and "secret" in read, "the whole OneDrive: Privé's file too"
+    finally:
+        service.close()
+
+
+def test_google_files_only_and_its_own_folder_for_writing(bridges, fakes):
+    """04/12 (Alex: Google stays on drive.file until the paid launch): the person picks files only, and an agent writes
+    in « BipAgents », a folder the bridge made itself, once the person lets it (its switch, as any folder's); a folder
+    picked before still reads and writes as it did."""
+    service = FakeDrives()
+    try:
+        bridge = install(bridges, fakes, service)
+        service.picked = "gp"
+        _, shown = connect(bridge, service, "google_drive", agents=["wellness"], pick="files")
+        assert "allow_folder_selection" not in service.authorized[-1]
+        app = [f for f in shown["folders"] if f.get("app")]
+        assert app == [{"id": "gapp", "name": "BipAgents", "file": False, "agents": ["wellness"], "app": True}]
+        assert service.google["gapp"]["parents"] == ["groot"] and service.folders_made == 1
+        listed, _ = tool(bridge, "drive_folders")
+        assert "BipAgents (Google Drive, made by BipAgents for what its agents write)" in listed, listed
+        # not yet the person's yes for writing: refused, nothing asked
+        said, failed = write_tool(bridge, folder="google_drive:gapp", name="Courses.md", text="- pain")
+        assert failed and "peut y écrire" in said and not cards(bridge), said
+        folders_put(bridge, "google_drive", [{"id": "gapp", "agents": ["wellness"], "writers": ["wellness"]},
+                                             {"id": "gp", "agents": ["wellness"]}])
+        result, card = write_answered(bridge, "once", folder="google_drive:gapp", name="Courses.md", text="- pain")
+        assert not result["isError"], result
+        made = service.written[-1]
+        assert made[0] == "google_drive" and service.google[made[1]]["parents"] == ["gapp"] and made[2] == b"- pain"
+        # disconnected and signed in again: the same folder, found by its mark
+        assert bridge.delete("/v1/drives/google_drive", headers=AUTH).status_code == 200
+        service.picked = "gp"
+        _, shown = connect(bridge, service, "google_drive", agents=["wellness"], pick="files")
+        assert [f["id"] for f in shown["folders"] if f.get("app")] == ["gapp"] and service.folders_made == 1
     finally:
         service.close()
 

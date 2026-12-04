@@ -368,21 +368,20 @@ async fn a_finished_task_is_handed_back_to_the_conversation_it_came_from() {
     // its rules in the note, the system prompt (and the conversation's prompt cache) untouched
     assert!(turn.get("instructions").is_none(), "{turn}");
     let note = &common::without_now(turn["input"].as_str().unwrap());
-    // the report's page holds the points: the message introduces it
-    assert!(note.contains(bipbridge::handback::PAGE_INSTRUCTIONS));
+    // the message is the result itself (04/12, Alex: no report to open): no page in it, the report's words to write
+    assert!(note.contains(bipbridge::handback::INSTRUCTIONS));
     let page = format!("/bipagents/pages/coach/rapport-{id}.html");
     assert!(note.starts_with("<!--bip:task\nYour background work « Écoles » is finished."), "{note}");
-    assert!(
-        note.contains("- Pasteur : cantine bio") && note.contains(&format!("MEDIA:{page}")) && note.ends_with("-->")
-    );
-    // the report page, in the agent's pages
+    assert!(note.contains("- Pasteur : cantine bio") && !note.contains("MEDIA:") && note.ends_with("-->"), "{note}");
+    // the report page, still in the agent's pages (never attached to the message)
     let kept = dir.path().join(format!("data/agent-pages/coach/rapport-{id}.html"));
     let html = std::fs::read_to_string(kept).unwrap();
     assert!(html.contains("<li><strong>Jules Ferry</strong> : la plus proche</li>"));
     let done = jobs::load(&config, &id).unwrap();
     assert_eq!(done["state"], "done");
     assert_eq!(done["handed_back"]["by_agent"], true);
-    assert_eq!(done["handed_back"]["links"], json!([page]));
+    assert_eq!(done["handed_back"]["links"], json!([]));
+    assert_eq!(done["handed_back"]["report_page"], json!(page));
     // the turn's tokens are the task's too (its usage: 100,000 read, 5,000 written), each where it belongs: until 27/11
     // its 105,000 all went in as input, its answer at the input price
     assert_eq!(done["tokens"]["input"], 200_000);
@@ -937,6 +936,22 @@ fn two_tasks_set_up_at_once_get_ports_of_their_own() {
     let ports = |job: &str| bipbridge::browsers::ports_of(&config, &bipbridge::browsers::task_browser("coach", job)).unwrap();
     let (a, b) = (ports("t1"), ports("t2"));
     assert!(a["cdp"] != b["cdp"] && a["vnc"] != b["vnc"], "the same ports for two tasks' browsers: {a:?} {b:?}");
+}
+
+/// 04/12 (Alex's Vinted job, background work): a task's own browser asked the phone exit's hub as `<agent>--<job>`
+/// (`proxy_config` takes the browser's id): WHY found no reason, ASK no card (« not the person's own »), STATE never
+/// the « Oui ». Its settings name the agent itself, with the hub's socket, as the agent's own browser does.
+#[test]
+fn a_tasks_browser_asks_the_phone_exit_as_its_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut config, _agent) = setup(dir.path(), "http://127.0.0.1:9");
+    agent_browser(&mut config, dir.path(), 64 * 1024 * 1024);
+    config.phone_exit.enabled = true;
+    let path = bipbridge::browsers::setup_task(&config, "coach", "t9", "s_t9").unwrap().expect("a task browser");
+    let settings: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(settings["agent"], json!("coach"), "{settings}");
+    assert!(settings["exit_sock"].as_str().is_some_and(|s| s.ends_with("hub.sock")), "{settings}");
+    assert_eq!(settings["task"]["agent"], json!("coach"));
 }
 
 /// Review 2: an agent deleted while its task runs: the task fails (« this agent isn't on this install any more »,

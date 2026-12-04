@@ -647,6 +647,11 @@ def test_each_place_s_ai_credit_state_is_written_where_its_bridge_reads_it(tmp_p
     assert json.loads((two / agent.CREDIT).read_text()) == {"state": "stopped"}
     # a place left out (its subscription over): its file removed, ok
     assert not (one / agent.CREDIT).exists()
+    # the guichet's week (02/12): its period too, the bridge words the pause a week's; anything else left out
+    agent.keep_credit({"credit": {"1": {"state": "full", "resumes": 1796612400, "period": "week"},
+                                  "2": {"state": "full", "resumes": 1796612400, "period": "$(reboot)"}}}, homes)
+    assert json.loads((one / agent.CREDIT).read_text()) == {"state": "full", "resumes": 1796612400.0, "period": "week"}
+    assert json.loads((two / agent.CREDIT).read_text()) == {"state": "full", "resumes": 1796612400.0}
     assert agent.CREDIT == ".local/state/bipagents/credit.json"
 
 

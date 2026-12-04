@@ -410,6 +410,23 @@ pub fn check_task_text(site: &str, kind: &str) -> String {
     )
 }
 
+/// A task's own browser waited for its person's answer about their phone for `site`, in vain so far (the card stays).
+pub fn check_task_wait_text(site: &str) -> String {
+    format!(
+        "Your person has a card asking to let {site} go through their phone, and hasn't answered yet (it stays). Don't \
+         give up on {site} and don't end your task only for this: do the rest first, then call ask_phone_exit for \
+         {site}: it waits for their answer. Once they say yes, open {site} again."
+    )
+}
+
+/// A task's own browser: its person said no to their phone for `site`, or the card is gone.
+pub fn check_task_phone_no_text(site: &str) -> String {
+    format!(
+        "Your person didn't let {site} go through their phone (they said no, or the card is gone): don't open {site} \
+         again; go on without it and say so in your report."
+    )
+}
+
 /// The person still holds the browser when the wait ends.
 pub fn check_held_text(site: &str) -> String {
     format!(
@@ -1174,12 +1191,14 @@ pub fn own_refusal(response: &Dict) -> bool {
         .and_then(Value::as_str)
         .unwrap_or("");
     [PASSWORD_REFUSED, SCRIPT_PASSWORD_REFUSED, SCRIPT_SENDS_REFUSED, PASSWORD_SHOWN, TERMS_REFUSED, RESCUE_REFUSED,
-     crate::credit::BROWSER_REFUSED, CARD_REFUSED, SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
+     CARD_REFUSED, SCRIPT_CARD_REFUSED, PROVIDER_SCRIPT_REFUSED,
      // the hotfix's (15/11): what a script may do, said to the agent, not a step the page failed
      SCRIPT_CHANGES_PAGE_REFUSED, SCRIPT_UNCHECKED_REFUSED, SCRIPT_STORAGE_REFUSED, SCRIPT_ON_CARDS_REFUSED,
      // vault-no-readback (16/11)
      SELECTOR_VALUE_REFUSED, TEXT_MATCH_REFUSED, SHOT_UNMASKED_REFUSED]
         .contains(&text)
+        // the credit used (the month's, or the week's with its day back)
+        || crate::credit::is_browser_refused(text)
         // the first form to a site (audit 1.2): the person's OK to ask, no failure of the page
         || text.starts_with(SEND_ASK_START)
         // a site whose bot check was handed over (antibot-guard), a form whose captcha is the person's
@@ -3475,9 +3494,11 @@ impl Proxy {
             log(&format!("{named}: called with a script, run as execute_script"));
         }
         let tool = params.as_ref().and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
-        if calling && self.credit_used() {
-            // The month's AI credit used (credit.rs): the browser isn't started, the agent told plainly (chat goes on).
-            let mut answer = refused(crate::credit::BROWSER_REFUSED);
+        if let Some(credit) = calling.then(|| self.credit_used()).flatten() {
+            // The AI credit used (credit.rs): the browser isn't started, the agent told plainly when it comes back
+            // (chat goes on).
+            let text = crate::credit::browser_refused(&credit, crate::py::time_time(), crate::credit::home_zone());
+            let mut answer = refused(&text);
             if self.answered_call(&named, named != tool, &mut answer) {
                 self.add_hint("", &mut answer).await;
             }
@@ -4489,7 +4510,11 @@ impl Proxy {
     fn exit_keys(&self) -> (String, String) {
         let pick = |c: &Dict| {
             let text = |k: &str| c.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-            (text("exit_sock"), text("agent"))
+            // a task's own browser asks as its agent (browsers.rs `setup_task`): its settings written before 04/12 name
+            // the task's browser (`<agent>--<job>`), which the hub knows nothing of (Alex's Vinted job: no reason
+            // said, no card, the « Oui » never seen)
+            let task = c.get("task").and_then(|t| t.get("agent")).and_then(Value::as_str).filter(|a| !a.is_empty());
+            (text("exit_sock"), task.map(str::to_string).unwrap_or_else(|| text("agent")))
         };
         let (sock, agent) = pick(&self.config);
         if !sock.is_empty() {
@@ -4538,7 +4563,16 @@ impl Proxy {
                     if code != "NONE" && ago <= 60 {
                         // named as the hub keys it (`site_key`, fix-ios-exit-card)
                         let card_site = crate::phone_exit::checks::site_key(&host);
-                        lines.push(crate::phone_exit::agent::refusal_text(code, &card_site));
+                        // a task's own browser: a card about the site waiting for its person (a « Toujours » site
+                        // whose phone stopped) is waited for, never a reason to give up (04/12, Alex's Vinted job)
+                        let waiting = self.config.contains_key("task")
+                            && ask_hub(sock, &format!("STATE {agent} {host}")).await.as_deref().map(str::trim)
+                                == Some("WAITING");
+                        if waiting {
+                            lines = self.task_waits_for_phone(sock, agent, &host, &card_site, None).await;
+                        } else {
+                            lines.push(crate::phone_exit::agent::refusal_text(code, &card_site));
+                        }
                     }
                 }
             }
@@ -4617,10 +4651,16 @@ impl Proxy {
     /// servers.
     async fn banned(&self, host: &str, site: &str, kind: &'static str, exit: Option<&(String, String)>) -> Vec<String> {
         let answer = match exit {
-            Some((sock, agent)) => ask_hub(sock, &format!("ASK {agent} {host} {kind}")).await,
+            Some((sock, agent)) => ask_hub(sock, &ask_line(agent, host, kind)).await,
             None => None,
         };
         log(&format!("{site} bans servers ({kind}): said at once, phone exit {}", answer.as_deref().unwrap_or("off")));
+        // a task's own browser: nobody in its conversation to answer and see it go on, so its call waits for the
+        // person's answer to the card, as a conversation's waits for their hand (04/12, Alex's Vinted job)
+        let asked = matches!(answer.as_deref().and_then(|a| a.split_whitespace().next()), Some("CARD" | "WAITING"));
+        if let (true, true, Some((sock, agent))) = (asked, self.config.contains_key("task"), exit) {
+            return self.task_waits_for_phone(sock, agent, host, site, Some(kind)).await;
+        }
         vec![crate::phone_exit::agent::ban_text(site, answer.as_deref())]
     }
 
@@ -4695,7 +4735,7 @@ impl Proxy {
         // hand; never before the check had its moment to clear (review 2, B3)
         let mut phone = None;
         if let Some((sock, agent)) = exit {
-            if let Some(answer) = ask_hub(sock, &format!("ASK {agent} {host} {kind}")).await {
+            if let Some(answer) = ask_hub(sock, &ask_line(agent, host, kind)).await {
                 if matches!(answer.split_whitespace().next(), Some("CARD" | "WAITING")) {
                     phone = Some((sock.clone(), agent.clone()));
                 }
@@ -4746,6 +4786,10 @@ impl Proxy {
         let now = crate::py::time_time();
         self.checked.lock().unwrap_or_else(|e| e.into_inner()).insert(site.to_string(), (now, kind.to_string()));
         if self.config.contains_key("task") {
+            // nobody takes a task's browser over; its person's phone, when offered (their card), is waited for
+            if let Some((sock, agent)) = phone.as_ref() {
+                return self.task_waits_for_phone(sock, agent, host, site, Some(kind)).await;
+            }
             log(&format!("a bot check on {site} ({kind}) still blocks a task's browser: the agent stops there"));
             return vec![check_task_text(site, kind)];
         }
@@ -4826,6 +4870,43 @@ impl Proxy {
         ended
     }
 
+    /// A task's own browser waits for its person's answer to the card about their phone for `site` (04/12, Alex's Vinted
+    /// job: the call stopped at once, the task said « carte pas validée à temps » and gave up): where the phone stands
+    /// asked every 3 s (`STATE`, never a new card) for what is left of Hermes' time (`hand_wait_left`). « Oui » (LIVE):
+    /// reload the page and go on; « Non », or the card gone (NONE): go on without the site (`kind`: a bot check's, else
+    /// the site's refusal); no answer yet: the task keeps going and asks again with ask_phone_exit, which waits too
+    /// (agent_tools.rs), the site not refused meanwhile (`check_refusal`).
+    async fn task_waits_for_phone(&self, sock: &str, agent: &str, host: &str, site: &str, kind: Option<&str>) -> Vec<String> {
+        log(&format!("{site}: a task's browser waits for its person's answer about their phone"));
+        let deadline = crate::py::monotonic() + self.hand_wait_left();
+        loop {
+            match ask_hub(sock, &format!("STATE {agent} {host}")).await.as_deref().map(str::trim) {
+                Some("LIVE") => {
+                    log(&format!("{site} goes through the person's phone now: the task reloads its page"));
+                    self.checked.lock().unwrap_or_else(|e| e.into_inner()).remove(site);
+                    return vec![check_phone_text(site)];
+                }
+                Some("NONE") => {
+                    log(&format!("the phone's card for {site} refused or gone: the task goes on without it"));
+                    return vec![match kind {
+                        Some(kind) => check_task_text(site, kind),
+                        None => check_task_phone_no_text(site),
+                    }];
+                }
+                _ => {}
+            }
+            if crate::py::monotonic() >= deadline {
+                log(&format!("no answer yet about the phone for {site}: the task is told to ask again later"));
+                self.checked.lock().unwrap_or_else(|e| e.into_inner()).remove(site);
+                return vec![check_task_wait_text(site)];
+            }
+            if self.in_flight_cancelled() {
+                return Vec::new();
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+
     /// When the check of `site` was handed over and its kind, while it holds: not past `CHECK_KEEP_SECONDS`, the run
     /// that met it not ended since (`ended`, touched by the bridge).
     fn checked_now(&self, site: &str) -> Option<(f64, String)> {
@@ -4901,10 +4982,10 @@ impl Proxy {
         let _ = std::fs::remove_file(&self.restarted_path);
     }
 
-    /// The plan's AI credit used: the config's `credit` file (tests), else the place's own (credit.rs).
-    fn credit_used(&self) -> bool {
+    /// The plan's AI credit when it is used: the config's `credit` file (tests), else the place's own (credit.rs).
+    fn credit_used(&self) -> Option<crate::credit::Credit> {
         let file = self.config.get("credit").and_then(Value::as_str).filter(|p| !p.is_empty()).map(PathBuf::from);
-        crate::credit::now_at(file.as_deref()).paused()
+        Some(crate::credit::now_at(file.as_deref())).filter(crate::credit::Credit::paused)
     }
 
     fn cache_has(&self, key: &str) -> bool {
@@ -5207,6 +5288,18 @@ impl Proxy {
         for proxy in tasks {
             proxy.stop_child().await;
         }
+    }
+}
+
+/// The hub's `ASK` line: with the call's Hermes session (patch 0028) after the host when known (`@<session>`), so the
+/// card goes to the conversation whose turn browses — a task's, a sub-agent's parent's (04/12) —, never a guess.
+fn ask_line(agent: &str, host: &str, kind: &str) -> String {
+    let session = crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten().filter(|s| {
+        !s.is_empty() && s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-.:".contains(c))
+    });
+    match session {
+        Some(session) => format!("ASK {agent} {host} @{session} {kind}"),
+        None => format!("ASK {agent} {host} {kind}"),
     }
 }
 

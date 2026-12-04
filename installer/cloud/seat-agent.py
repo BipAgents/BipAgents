@@ -9,7 +9,7 @@ closed (and why) or its last sealing failed (the `vault_keys` order, below),
 and for the server its memory, swap, disk and load, and for each place the memory it holds now and its highest since the
 last beat ("places") -- yes or no, a version, a time and numbers, nothing of anyone. The
 guichet answers with each place's AI credit state ("credit": ok, low, full, stopped; written where the place's bridge
-reads it, which pauses its routines, browser and background tasks while the month's credit is used), whether each
+reads it, which pauses its routines, browser and background tasks while the plan's credit is used), whether each
 place's agents may pay by card ("offer_cards": Kerfy Studio's remote switch, `bipguichet cards off`; a false written
 for the place's bridge in OFFER_CARDS_DIR, which stops card payments there) and its orders, and the agent does one only when the guichet's Ed25519 key signed it (checked with
 openssl against /etc/bipagents/guichet.pub), for this server, not expired, not done before. There are three orders:
@@ -76,6 +76,7 @@ SETUP = ".config/bipagents/setup.json"     # its bridge's pairing secret while i
 LOCKED = ".local/share/bipagents/space/locked.json"   # its encrypted space not open yet, and why (space.rs)
 CREDIT = ".local/state/bipagents/credit.json"   # its plan's AI credit as the guichet says it (bridge-rs/src/credit.rs)
 CREDIT_STATES = ("ok", "low", "full", "stopped")
+CREDIT_PERIODS = ("week", "month")   # the guichet's credit period (an older guichet says none: the month)
 # Kerfy Studio's remote switch for the agents' card payments (guichet-rs/src/offer_cards.rs, bridge-rs/src/cards.rs
 # `remote_off`): <uid>.json per place, root's, outside the places' homes (nothing of the place can remove it, never in
 # its backups nor moved with it, kept across reboots)
@@ -1710,8 +1711,9 @@ def write_credit(path, value, uid, gid, home):
 
 
 def keep_credit(answer, homes=None):
-    """Each place's AI credit state in the guichet's answer, written where its bridge reads it (credit.rs); a place the
-    answer leaves out (no running subscription) has its file removed: ok. An older guichet's answer changes nothing.
+    """Each place's AI credit state in the guichet's answer (`state`, `resumes`, `period`), written where its bridge
+    reads it (credit.rs); a place the answer leaves out (no running subscription) has its file removed: ok. An older
+    guichet's answer changes nothing.
     `homes`: number -> (home, uid, gid), the places' accounts by default."""
     credit = answer.get("credit") if isinstance(answer, dict) else None
     if not isinstance(credit, dict):
@@ -1735,6 +1737,8 @@ def keep_credit(answer, homes=None):
             resumes = given.get("resumes")
             if isinstance(resumes, (int, float)) and not isinstance(resumes, bool):
                 value["resumes"] = float(resumes)
+            if given.get("period") in CREDIT_PERIODS:   # "week" since 02/12: the bridge words its pause a week's
+                value["period"] = given["period"]
             if home_json(home, CREDIT) == value:   # a regular file of the place's, reached without a link
                 continue
             write_credit(path, value, uid, gid, home)

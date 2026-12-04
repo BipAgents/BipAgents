@@ -1196,6 +1196,22 @@ pub fn age(meta: &Dict, now: Option<f64>) -> String {
 mod tests {
     use super::*;
 
+    /// Alex's Tricount (04/12, on 1.2: « le bouton Ajouter ne marche pas »): the Android app makes inert, before any page
+    /// is shown, `<link`, `<iframe`, `<frame`, `<object`, `<embed`, `<base` and the attributes `srcdoc`, `http-equiv`
+    /// and `ping` (AgentPageLock.inert), blind, wherever they stand, a script's text included. guard.js's ` srcdoc =`
+    /// became ` x-srcdoc =`, a syntax error: on Android the whole kit (Bip, its store, its guard) never ran, and no page
+    /// using it worked. Nothing the kit carries may look like them (AgentPageLockTest checks the files the same way).
+    #[test]
+    fn the_kit_goes_through_the_android_inert_pass_unchanged() {
+        let tags = Regex::new(r"(?i)<(?:link|iframe|frame|object|embed|base)").expect("valid regex");
+        let words = Regex::new(r#"(?i)[\s/"'](?:srcdoc|http-equiv|ping)\s*="#).expect("valid regex");
+        for store in [false, true] {
+            let kit = kit_with(Some("health"), store);
+            assert!(tags.find(&kit).is_none(), "{:?}", tags.find(&kit).map(|m| &kit[m.start().saturating_sub(60)..m.end() + 20]));
+            assert!(words.find(&kit).is_none(), "{:?}", words.find(&kit).map(|m| &kit[m.start().saturating_sub(60)..m.end() + 20]));
+        }
+    }
+
     /// Obligatory (1.2, Alex 28/11 and 29/11): a page goes 7 days after its last change, unless it stays: a signet
     /// (the person's) or its agent kept it, linked to the Carnet, shared (a group's, an agent other people talk to),
     /// typed in by a person, kept up to date by its agent (page_data, a routine that names it). Red before: no page

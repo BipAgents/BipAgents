@@ -204,7 +204,7 @@ pub fn browser_tool(tool: &str) -> bool {
         || tool.contains("vault_confirm_login")
 }
 
-fn delegate_tool(tool: &str) -> bool {
+pub fn delegate_tool(tool: &str) -> bool {
     tool == DELEGATE_TOOL || tool.ends_with(&format!("_{DELEGATE_TOOL}"))
 }
 

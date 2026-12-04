@@ -434,13 +434,15 @@ def test_a_finished_task_is_handed_back_to_the_conversation_that_asked(bridges, 
     turn = hermes.started["r2"]
     page = f"/bipagents/pages/wellness/rapport-{job['id']}.html"
     # its rules in the note: the system prompt, and the conversation's prompt cache, untouched
-    assert turn["session_id"] == "api_c" and not turn.get("instructions") and "Write ONE short message" in turn["input"]
+    assert turn["session_id"] == "api_c" and not turn.get("instructions") and "Write ONE message" in turn["input"]
     assert turn["input"].startswith("<!--bip:task\nYour background work « Veste en laine » is finished.")
     assert "bip:newer" not in turn["input"], "nothing came since it started: the note as always"
-    assert "- Arket : 129 €" in turn["input"] and turn["input"].endswith(f"MEDIA:{page}\n-->")
+    # the message is the result itself (04/12, Alex: « que ça ne se mette pas dans un truc à ouvrir »): no page in it
+    assert "This message is the result" in turn["input"] and "MEDIA:" not in turn["input"]
+    assert "- Arket : 129 €" in turn["input"] and turn["input"].endswith("in this conversation.\n-->")
 
     # the agent's message is the conversation's own item (background_turn.rs: no Boîte copy of it), its journal row
-    # points at it and is pushed; the report's page is one of its attachments even though it forgot the line
+    # points at it and is pushed; the report's page is not one of its attachments
     def handed():
         rows = bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
         return [r for r in rows if r["type"] == "reply" and r["session_id"] == "api_c" and r["m"]]
@@ -450,9 +452,8 @@ def test_a_finished_task_is_handed_back_to_the_conversation_that_asked(bridges, 
     assert not [i for i in boite_items(bridge) if i["session_id"] == "api_c"]
     timeline = bridge.get(f"/v1/threads/{row['c']}/timeline", headers=AUTH, params={"agent": "wellness"}).json()
     [said] = [i for i in timeline["items"] if i["id"] == row["m"]]
-    assert said["text"] == MESSAGE and [a["path"] for a in said["attachments"]] == [page]
-    assert said["attachments"][0]["kind"] == "page"
-    # the full report, one of the agent's pages (served like any MEDIA file)
+    assert said["text"] == MESSAGE and not said.get("attachments")
+    # the full report, still one of the agent's pages (served like any MEDIA file)
     shown = bridge.get("/v1/media", headers=AUTH, params={"path": page})
     assert shown.status_code == 200 and "<li><strong>Uniqlo</strong> : 79 €, laine mérinos</li>" in shown.text
     assert wait_until(lambda: [p for p in fakes.apns.payloads() if p.get("m") == row["m"]])
@@ -500,14 +501,10 @@ def test_a_task_whose_conversation_is_gone_is_told_by_the_template(bridges, fake
     assert wait_until(told, timeout=40)
     item = told()[0]
     assert item["session_id"] == "api_s1"
-    # its words in the agent's language (English here); the report's page holds the key points, not the text too
-    # (2026-10-31: one message, one version)
+    # its words in the agent's language (English here), then the report itself (04/12: no report page to open)
     assert item["text"].startswith("Done: “Veste”.") or item["text"].startswith("C'est fait : « Veste ».")
-    assert "Uniqlo" not in item["text"]
-    # the full report's page is the Boîte message's attachment (the apps show its card), no MEDIA line in its words
-    page = f"/bipagents/pages/wellness/rapport-{jobs(bridge)[0]['id']}.html"
-    assert "MEDIA:" not in item["text"] and [a["path"] for a in item["attachments"]] == [page]
-    assert item["attachments"][0]["kind"] == "page"
+    assert "Uniqlo" in item["text"]
+    assert "MEDIA:" not in item["text"] and not item.get("attachments")
     assert bridge.logged("handback delivered")[0]["by_agent"] is False
 
 
@@ -634,3 +631,78 @@ def test_review2_the_persons_start_task_beside_a_followed_task_is_never_refused(
     time.sleep(1.0)   # the hub follows its run
     second = call(bridge, "start_task", {"title": "Comparer", "instructions": "Compare les offres."}, session="api_person")
     assert not second["isError"], text_of(second)
+
+
+def background_of(bridge, session):
+    """The conversation's `pending.background` (bg_work.rs) and the agent's `background` in /v1/status; nothing while
+    the bridge does not know the conversation yet (its list of Hermes' sessions is read again now and then)."""
+    resolved = bridge.get("/v1/threads/resolve", headers=AUTH, params={"agent": "wellness", "session_id": session})
+    if resolved.status_code != 200:
+        return [], 0
+    page = bridge.get(f"/v1/threads/{resolved.json()['thread']['id']}/timeline", headers=AUTH,
+                      params={"agent": "wellness"}).json()
+    status = bridge.get("/v1/status", headers=AUTH).json()["agents"]["wellness"]
+    return page["pending"]["background"], status.get("background", 0)
+
+
+@pytest.mark.slow
+def test_a_task_at_work_shows_its_agent_working_until_its_message_lands(bridges, fakes):
+    """04/12 (Alex on 1.2: « il faudrait au moins montrer qu'il travaille en arrière-plan », « pas différent d'une
+    réflexion normale »): while a task launched from a conversation works, that conversation's page lists it in
+    `pending.background` (the apps then show the agent working, as during a turn) and /v1/status counts it for the
+    home; once the agent's message about it is written, neither does."""
+    bridge = with_device(bridges, {})
+    give_token(bridge)
+    hermes = fakes.hermes
+    hermes.rounds = 100_000   # the task works until told otherwise
+    hermes.add_session("api_c", [{"role": "user", "content": ASKED}], title="Veste")
+    gate = threading.Event()
+    hermes.runs["run_c"] = [sse("tool.started", run_id="run_c", tool="mcp_bipagents_start_task", preview="x"), gate,
+                            sse("run.completed", run_id="run_c", output="Je m'en occupe en arrière-plan.")]
+    bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_c", "session_id": "api_c"})
+    assert wait_until(lambda: hermes.seen("/v1/runs/run_c/events"))
+    time.sleep(0.3)
+    assert not call(bridge, "start_task", {"title": "Veste en laine", "instructions": ASKED})["isError"]
+    gate.set()
+    assert wait_until(lambda: jobs(bridge) and jobs(bridge)[0]["state"] == "running", timeout=20)
+    assert wait_until(lambda: background_of(bridge, "api_c")[0], timeout=10)
+    works, counted = background_of(bridge, "api_c")
+    assert [(w["kind"], w["agent"]) for w in works] == [("task", "wellness")]
+    assert "title" not in works[0]   # no raw title on the wire, only its plain line
+    assert isinstance(works[0]["started"], (int, float)) and counted == 1
+    assert works[0]["line"] == "Veste en laine…"   # its subject on the working line
+    # its end, then the agent's message: no more
+    hermes.add_session("api_c", [{"role": "user", "content": ASKED}, {"role": "assistant", "content": MESSAGE}], title="Veste")
+    hermes.run_outputs = {"r1": REPORT, "r2": MESSAGE}
+    hermes.rounds = 1
+    assert wait_until(lambda: jobs(bridge)[0].get("handed_back"), timeout=60)
+    assert background_of(bridge, "api_c") == ([], 0)
+
+
+DISPATCHED = json.dumps({"status": "dispatched", "mode": "background", "count": 1, "delegation_id": "deleg_ab12",
+                         "goals": ["Compare les trois devis de toiture"]})
+
+
+@pytest.mark.slow
+def test_a_sub_agent_at_work_shows_its_agent_working_until_its_report_comes(bridges, fakes):
+    """The same for a sub-agent Hermes runs in the background (`delegate_task` answered « dispatched »): listed until
+    the « [ASYNC DELEGATION … deleg_ab12] » report comes in the conversation's rows."""
+    bridge = with_device(bridges, {})
+    hermes = fakes.hermes
+    now = time.time()
+    rows = [{"role": "user", "content": "Compare les devis", "timestamp": now - 30},
+            {"role": "assistant", "content": "", "timestamp": now - 29, "tool_calls": [
+                {"id": "call_d", "type": "function", "function": {"name": "delegate_task", "arguments": "{}"}}]},
+            {"role": "tool", "content": DISPATCHED, "tool_call_id": "call_d", "tool_name": "delegate_task",
+             "timestamp": now - 28},
+            {"role": "assistant", "content": "Je compare les devis.", "timestamp": now - 27}]
+    hermes.add_session("api_d", rows, title="Devis")
+    assert wait_until(lambda: background_of(bridge, "api_d")[0], timeout=45)
+    works, counted = background_of(bridge, "api_d")
+    assert [(w["kind"], w["id"]) for w in works] == [("subagent", "deleg_ab12")]
+    assert works[0]["line"] == "Compare les trois devis de toiture…"
+    assert counted == 1
+    hermes.add_session("api_d", rows + [{"role": "user", "content": "[ASYNC DELEGATION COMPLETE — deleg_ab12]\n\nTrois devis.",
+                                         "timestamp": now}], title="Devis")
+    # (the tip's rows are read again within 30 s when nothing touches the conversation: threads/source.rs TIP_TTL)
+    assert wait_until(lambda: background_of(bridge, "api_d") == ([], 0), timeout=45)
