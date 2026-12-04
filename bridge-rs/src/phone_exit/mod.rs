@@ -315,7 +315,8 @@ type Note = (String, String, Instant);
 /// Codes about the whole session (every host of the site): the others (a tracker the home DNS blocks: `private`, a
 /// host down: `dns`, `connect`…) are told only for a page on that very host (lab 6/11: a refused `dd.leboncoin.fr`
 /// made the agent think the page itself had failed).
-const SITE_WIDE: [&str; 7] = ["paused", "wifi_only", "off", "expired", "not_allowed", "rate", "network_changed"];
+const SITE_WIDE: [&str; 8] =
+    ["paused", "not_started", "wifi_only", "off", "expired", "not_allowed", "rate", "network_changed"];
 
 #[derive(Default)]
 pub struct Hub {
@@ -651,9 +652,13 @@ async fn read_phone(state: AppState, tunnel: Arc<Tunnel>, mut stream: futures::s
     }
 }
 
-/// `GET /v1/exit/tunnel`: the phone's WebSocket (the bridge key, or the debug token).
+/// `GET /v1/exit/tunnel`: the phone's WebSocket — the keys every other route takes (auth.rs `require_bridge_key`: the
+/// bridge key, or a device's own key, device_keys.rs), or the debug token. 04/12 (1.2 pre-test): the bridge key only,
+/// so every phone but the first one of a place (a device approved from another, with a key of its own) got a 401 —
+/// « Your server refused this phone's connection » on the iPhone, a relay stopped without a word on Android.
 async fn tunnel_route(
     State(state): State<AppState>,
+    crate::auth::ClientAddr(address): crate::auth::ClientAddr,
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
@@ -662,13 +667,22 @@ async fn tunnel_route(
     if !settings.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if state.guard.blocked(address.as_deref()) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     let presented = crate::auth::bearer_of(&headers);
     let by_token = !settings.token_sha256.is_empty()
         && presented.as_deref().is_some_and(|p| {
             let seen = hex::encode(Sha256::digest(p.as_bytes()));
             crate::auth::key_matches(&settings.token_sha256, Some(&seen))
         });
-    if !(by_token || crate::auth::key_matches(&config.bridge_key, presented.as_deref())) {
+    let admitted = by_token
+        || crate::auth::key_matches(&config.bridge_key, presented.as_deref())
+        || crate::device_keys::of(&config).match_key(presented.as_deref()).is_some();
+    if !admitted {
+        if presented.is_some() {
+            state.guard.fail(address.as_deref(), "bridge key");
+        }
         tracing::info!(target: "bipbridge::phone_exit", "phone exit: tunnel refused (credentials)");
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -1002,7 +1016,9 @@ async fn decide(state: &AppState, host: &str, agent: &str) -> Result<(String, Ar
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
-            return Err("paused".into());
+            // accepted, and no phone ever carried it (its tunnel refused, the relay never started): not « paused » —
+            // the agent read « lost its network » there and blamed the person's Wi-Fi (Alex's Android, 04/12)
+            return Err(if s.ever_active { "paused" } else { "not_started" }.into());
         }
         if let Some(ended) = store.recent_end(agent, host, py::time_time()) {
             return Err(match ended.ended.as_deref() {
@@ -1582,7 +1598,8 @@ pub fn admin_router() -> Router<AppState> {
         .route("/exit/journal", get(journal_route))
 }
 
-/// Under /v1 without the bridge key: the phone's tunnel (the bridge key or the debug token, checked there).
+/// Under /v1 without the bridge key: the phone's tunnel (the bridge key, a device's own key or the debug token, checked
+/// there).
 pub fn open_router() -> Router<AppState> {
     Router::new().route("/exit/tunnel", get(tunnel_route))
 }
