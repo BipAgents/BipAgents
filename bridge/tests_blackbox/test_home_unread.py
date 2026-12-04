@@ -1,0 +1,72 @@
+"""04/12 (Alex, iPhone, 1.2 pre-test): « une notif que j'arrive pas à faire partir sur Vie ». Since 1.2 an agent is one
+conversation on the phone (no list, no Boîte): what lands in another of its conversations (a background task's own
+« 🧩 … », where a sub-agent it launched reports back; a routine's run; an older side conversation) is a journal row the
+person can never open from the home, so its dot stayed for good. Opening the agent (its main conversation) now reads
+the agent's message rows of its other conversations too; a room's own rows and a card still waiting stay."""
+import time
+
+import pytest
+
+from bbkit.common import AUTH
+from bbkit.servers import wait_until
+
+TOKEN = "d" * 64
+NOW = "2026-12-04T13:00:00.000Z"
+REPORT = "[ASYNC DELEGATION RESULT] Done: three wool jackets compared, Uniqlo 79 EUR is the best."
+TOLD = "Le sous-agent a fini : la veste Uniqlo à 79 € est la meilleure des trois."
+
+
+def unread(bridge):
+    return bridge.get("/v1/notifications/unread", headers=AUTH).json()
+
+
+@pytest.mark.slow
+def test_opening_the_agent_reads_what_a_sub_agent_left_in_its_task_conversation(bridges, fakes):
+    """A background task's conversation (« 🧩 … ») launched a sub-agent; its report came back there once the task was
+    over, the watcher had the agent tell it (handback.rs): a reply row in that conversation, pushed. The person opens the
+    agent from the home (its main conversation): the dot goes, and the badge with it."""
+    bridge = bridges.new(change=lambda c: c.update(cron={"watch": True, "interval_seconds": 0.3, "window_hours": 12}))
+    bridge.seed_db([("INSERT INTO devices (token, environment, agent_ids, created_at, updated_at) VALUES (?,?,?,?,?)",
+                     (TOKEN, "sandbox", '["wellness"]', NOW, NOW))])
+    hermes = fakes.hermes
+    hermes.v0225 = True
+    hermes.rounds = 1
+    hermes.run_output = TOLD
+    hermes.add_session("api_main", [{"role": "user", "content": "Trouve-moi une veste en laine"},
+                                    {"role": "assistant", "content": "Je m'en occupe en arrière-plan."}],
+                       title="Bot Chat", last_active=time.time() - 120, started_at=1)
+    hermes.add_session("api_task", [{"role": "user", "content": "Compare des vestes en laine."},
+                                    {"role": "assistant", "content": "J'ai lancé un sous-agent pour comparer."}],
+                       title="🧩 Veste en laine", last_active=time.time() - 60, started_at=2)
+    bridge.start()
+    main = bridge.get("/v1/threads/main", params={"agent": "wellness"}, headers=AUTH).json()
+    assert any(s["session_id"] == "api_main" for s in main["segments"]), main
+    assert wait_until(lambda: hermes.seen("/api/sessions/api_task/messages") or hermes.seen("/api/sessions", "GET"),
+                      timeout=20)
+    time.sleep(1.0)   # first sight: what is there is old
+    hermes.messages[("", "api_task")].append({"role": "user", "content": REPORT})
+    hermes.sessions[""]["api_task"]["message_count"] = 3
+    assert wait_until(lambda: "r1" in hermes.started, timeout=20)
+    assert hermes.started["r1"]["session_id"] == "api_task"
+    hermes.messages[("", "api_task")].append({"role": "assistant", "content": TOLD})   # what Hermes keeps of the turn
+
+    def told():
+        rows = bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
+        return [r for r in rows if r["type"] == "reply" and r["session_id"] == "api_task"]
+
+    assert wait_until(told, timeout=20)
+    row = told()[0]
+    assert row["c"] and row["c"] != main["id"] and row["read_at"] is None
+    before = unread(bridge)
+    assert before["agents"].get("wellness") == 1 and before["total"] == 1
+    assert before.get("messages", {}).get("wellness", 1) == 1   # the 1.2 home's dot (a bridge before it: none said)
+
+    # the person opens Vie from the home: its main conversation, read as the apps do
+    done = bridge.post("/v1/notifications/read", headers=AUTH, json={"agent": "wellness", "thread": main["id"]}).json()
+    assert row["id"] in done["read"], done
+    after = unread(bridge)
+    assert after["agents"].get("wellness", 0) == 0, after
+    assert after["total"] == 0 and after["threads"] == {} and not after.get("messages"), after
+    # its other devices are told, as for any read
+    assert wait_until(lambda: any(p.get("reason") == "read" and row["id"] in p.get("n", "")
+                                  for p in fakes.apns.payloads()))

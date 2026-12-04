@@ -6,14 +6,17 @@
 //!
 //! ```text
 //! GET    /v1/notifications?agent=&thread=&since=&unread=1&limit=     newest first
-//! GET    /v1/notifications/unread                                    {total, agents, threads, boite}
+//! GET    /v1/notifications/unread                                    {total, agents, threads, boite, messages}
 //! GET    /v1/notifications/{id}                                      one row, with its text
 //!
 //! `total` (the badges: the app icon's, the Boîte tab's) counts what the Boîte shows and nothing else (`BOITE_*`):
 //! its messages unread and the cards waiting (a card's row stays unread only while its card waits: `read_gone`).
 //! `boite` is that count by agent (an app adds its own agents'). `agents` and `threads` count every unread row (the
 //! home's dots: a room's reply, a held e-mail…). Alex's iPhone, 5/11: « Boîte 1 » for ever on an empty Boîte, the row
-//! of a card gone counted.
+//! of a card gone counted. `messages` (1.2) counts by agent its messages unread only (`BOITE_MESSAGES`): an agent's
+//! dot on the home, as Android counts it from the rows; a card says itself on the row (design C), a room's reply on
+//! the room's, and a held e-mail or a date to find no longer light a dot nothing on the home can take away (Alex
+//! 04/12, Vie's dot).
 //!
 //! A `boite` row carries its message as the Boîte shows it (`boite`: title, the whole text, attachments, has_audio,
 //! audio_url — the audio at `/v1/outbox/{id}/audio`): the apps read the Boîte from here alone. Its `created_at` is
@@ -284,12 +287,14 @@ fn served(row: &crate::store::Row, full: bool) -> Value {
 
 async fn counts(store: &Store) -> anyhow::Result<Value> {
     let sql = format!(
-        "SELECT agent, thread_id, type IN ({}) AS shown, COUNT(*) AS n FROM notifications \
-         WHERE read_at IS NULL AND hidden = 0 GROUP BY agent, thread_id, shown",
-        boite_types()
+        "SELECT agent, thread_id, type IN ({}) AS shown, type IN ({}) AS said, COUNT(*) AS n FROM notifications \
+         WHERE read_at IS NULL AND hidden = 0 GROUP BY agent, thread_id, shown, said",
+        boite_types(),
+        quoted(&BOITE_MESSAGES)
     );
     let rows = store.run(&sql, vec![]).await?;
     let (mut agents, mut threads, mut boite, mut total) = (Map::new(), Map::new(), Map::new(), 0i64);
+    let mut messages = Map::new();
     let add = |map: &mut Map<String, Value>, key: &str, n: i64| {
         let prior = map.get(key).and_then(Value::as_i64).unwrap_or(0);
         map.insert(key.to_string(), json!(prior + n));
@@ -306,8 +311,12 @@ async fn counts(store: &Store) -> anyhow::Result<Value> {
             total += n;
             add(&mut boite, a, n);
         }
+        // the home's dot of an agent (1.2): its messages unread, as Android counts them from the rows
+        if r["said"].as_i64().unwrap_or(0) == 1 {
+            add(&mut messages, a, n);
+        }
     }
-    Ok(json!({"total": total, "agents": agents, "threads": threads, "boite": boite}))
+    Ok(json!({"total": total, "agents": agents, "threads": threads, "boite": boite, "messages": messages}))
 }
 
 /// The rows served, a Boîte row with its message (`boite`, see the module's doc).
@@ -409,7 +418,19 @@ impl Validate for ReadBody {
 /// Builds the unread-row selection for `POST /v1/notifications/read`. When reading a conversation of an agent
 /// (never a group room, never an explicit `ids` list), also includes that agent's threadless notes (`family`, `scan`,
 /// `task`, `boite`, `reply`, `subtask` with `thread_id IS NULL`), older rows included (1.2: no Boîte left to read them).
-pub(crate) fn read_query(ids: Option<&[String]>, agent: Option<&str>, thread: Option<&str>) -> (String, Vec<Param>) {
+///
+/// `main`: that conversation is the agent's main one, the only one 1.2's apps open from the home (one conversation per
+/// agent, no list). Then the same notes of the agent's OTHER conversations are read too: a background task's own
+/// « 🧩 … » where a sub-agent it launched reported back, a routine's run, a side conversation of 1.1, a work
+/// conversation a hand-back fell back to. Nothing on the phone opens them, so their row kept the agent's dot and the
+/// badge lit for good (Alex 04/12, Vie: « une notif que j'arrive pas à faire partir »). Never a room's rows (the room
+/// is on the home, read when opened) nor a card's (it stays unread while its card waits: `read_card`, `read_gone`).
+pub(crate) fn read_query(
+    ids: Option<&[String]>,
+    agent: Option<&str>,
+    thread: Option<&str>,
+    main: bool,
+) -> (String, Vec<Param>) {
     let mut sql = "SELECT id, agent, thread_id FROM notifications WHERE read_at IS NULL".to_string();
     let mut params = Vec::new();
     if let Some(ids) = ids {
@@ -418,7 +439,12 @@ pub(crate) fn read_query(ids: Option<&[String]>, agent: Option<&str>, thread: Op
     }
     let include_threadless = ids.is_none() && agent.is_some() && thread.is_some_and(|t| !t.starts_with("room:"));
     if let Some(t) = thread {
-        if include_threadless {
+        if include_threadless && main {
+            sql.push_str(&format!(
+                " AND (thread_id = ? OR ((thread_id IS NULL OR thread_id NOT LIKE 'room:%') AND type IN ({})))",
+                quoted(&THREADLESS_NOTES)
+            ));
+        } else if include_threadless {
             sql.push_str(&format!(
                 " AND (thread_id = ? OR (thread_id IS NULL AND type IN ({})))",
                 quoted(&THREADLESS_NOTES)
@@ -441,11 +467,20 @@ async fn read(State(state): State<AppState>, Json(body): Json<ReadBody>) -> ApiR
         return Ok(web::ok(json!({"read": [], "unread": counts(&state.store).await?})));
     }
     let mut thread = body.thread.clone();
+    let mut main = false;
     if thread.as_deref() == Some("main") {
         let agent = crate::app::agent_or_404(&state.config(), body.agent.as_deref())?;
         thread = Some(crate::threads::threads_of(&state).main(&agent).await?.id);
+        main = true;
+    } else if let (None, Some(agent), Some(t)) = (&body.ids, body.agent.as_deref(), thread.as_deref()) {
+        // the apps read an open conversation by its id: the agent's main one is its thread of kind `main` (a store
+        // read, never Hermes)
+        if !t.starts_with("room:") {
+            let found = crate::threads::threads_of(&state).get(t).await.ok().flatten();
+            main = found.is_some_and(|f| f.kind == "main" && f.agent == agent);
+        }
     }
-    let (sql, params) = read_query(body.ids.as_deref(), body.agent.as_deref(), thread.as_deref());
+    let (sql, params) = read_query(body.ids.as_deref(), body.agent.as_deref(), thread.as_deref(), main);
     let rows = state.store.run(&sql, params).await?;
     let ids: Vec<String> = rows.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
     if !ids.is_empty() {
@@ -673,6 +708,8 @@ mod tests {
         // the badges: a message and a card waiting, not a room's reply, a held e-mail or a date to find
         assert_eq!(c["total"], 2);
         assert_eq!(c["boite"], json!({"vie": 1, "ghibli": 1}));
+        // an agent's dot on the 1.2 home: its messages only (Alex 04/12: a dot nothing on the home took away)
+        assert_eq!(c["messages"], json!({"vie": 1}));
         assert_eq!(unread_total(&store).await.unwrap(), 2);
     }
 
@@ -702,17 +739,73 @@ mod tests {
             insert(&store, &r).await.unwrap();
         }
         // Opening a group room must NOT clear the agent's private threadless notes
-        let (sql, params) = read_query(None, Some("vie"), Some("room:r1"));
+        let (sql, params) = read_query(None, Some("vie"), Some("room:r1"), false);
         let room_ids: Vec<String> =
             store.run(&sql, params).await.unwrap().into_iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
         assert_eq!(room_ids, vec!["n_room"]);
 
         // Opening Vie's main thread clears its thread rows + its own threadless family/scan/task/boite notes,
         // leaving cards and other agents untouched
-        let (sql, params) = read_query(None, Some("vie"), Some("t_main"));
+        let (sql, params) = read_query(None, Some("vie"), Some("t_main"), true);
         let mut vie_ids: Vec<String> =
             store.run(&sql, params).await.unwrap().into_iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
         vie_ids.sort();
         assert_eq!(vie_ids, vec!["n_boite", "n_family", "n_reply", "n_scan", "n_task"]);
+    }
+
+    /// Alex 04/12 (Vie, 1.2 pre-test): a dot that never went. What an agent's other conversations hold unread (a
+    /// background task's « 🧩 … », a routine's run, a side conversation of 1.1) is read with its main one, the only one
+    /// the 1.2 apps open from the home; a room's rows, a card still waiting, another agent's rows stay. Reading any
+    /// other conversation reads only its own rows (and the threadless notes, as before).
+    #[tokio::test]
+    async fn opening_the_main_conversation_reads_what_the_agents_other_conversations_left() {
+        let store = Store::open(":memory:").unwrap();
+        let row = |id: &'static str, agent: &'static str, kind: &'static str, thread: Option<&'static str>| NewRow {
+            id,
+            agent,
+            kind,
+            thread,
+            title: "x",
+            state: "open",
+            dedupe: id,
+            ..Default::default()
+        };
+        for r in [
+            row("n_main", "vie", "reply", Some("t_main")),
+            row("n_task_reply", "vie", "reply", Some("t_task")),
+            row("n_task_boite", "vie", "boite", Some("t_task")),
+            row("n_routine", "vie", "boite", Some("t_routine")),
+            row("n_side_sub", "vie", "subtask", Some("t_side")),
+            row("n_task_card", "vie", "approval", Some("t_task")),
+            row("n_task_question", "vie", "question", Some("t_task")),
+            row("n_room", "vie", "room_reply", Some("room:r1")),
+            row("n_other", "sante", "reply", Some("t_sante")),
+            row("n_threadless", "vie", "scan", None),
+        ] {
+            insert(&store, &r).await.unwrap();
+        }
+        let ids = |rows: Vec<crate::store::Row>| {
+            let mut ids: Vec<String> = rows.into_iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
+            ids.sort();
+            ids
+        };
+        let (sql, params) = read_query(None, Some("vie"), Some("t_main"), true);
+        assert_eq!(
+            ids(store.run(&sql, params).await.unwrap()),
+            vec!["n_main", "n_routine", "n_side_sub", "n_task_boite", "n_task_reply", "n_threadless"]
+        );
+        // another conversation of hers opened (a notification's): its rows only, as before
+        let (sql, params) = read_query(None, Some("vie"), Some("t_task"), false);
+        assert_eq!(
+            ids(store.run(&sql, params).await.unwrap()),
+            vec!["n_task_boite", "n_task_card", "n_task_question", "n_task_reply", "n_threadless"]
+        );
+        // a room: its rows only
+        let (sql, params) = read_query(None, Some("vie"), Some("room:r1"), true);
+        assert_eq!(ids(store.run(&sql, params).await.unwrap()), vec!["n_room"]);
+        // rows given by id: those only, whatever `main` says
+        let given = vec!["n_task_reply".to_string()];
+        let (sql, params) = read_query(Some(&given), Some("vie"), None, true);
+        assert_eq!(ids(store.run(&sql, params).await.unwrap()), vec!["n_task_reply"]);
     }
 }

@@ -1016,7 +1016,7 @@ mod tests {
             assert!(r["thread_id"].is_null(), "family common threadless note must keep thread_id NULL: {r:?}");
             assert!(r["message_id"].is_null(), "family common thread must not get an outbox pointer: {r:?}");
         }
-        let (sql, params) = crate::notifications::read_query(None, Some("famille"), Some("t_famille"));
+        let (sql, params) = crate::notifications::read_query(None, Some("famille"), Some("t_famille"), true);
         let cleared = store.run(&sql, params).await.unwrap();
         assert_eq!(cleared.len(), 3, "opening t_famille must still clear family threadless notifications: {cleared:?}");
         let fam_outbox = store.run("SELECT id FROM outbox WHERE agent = 'famille'", vec![]).await.unwrap();
@@ -1176,7 +1176,7 @@ mod tests {
         assert_eq!(crate::notifications::unread_total(&store).await.unwrap(), 1, "counted in the badge");
 
         // what the apps do when Vie's conversation opens (ConversationModel+Timeline.swift, ChatTimeline.kt)
-        let (sql, params) = crate::notifications::read_query(None, Some("vie"), Some("t_vie"));
+        let (sql, params) = crate::notifications::read_query(None, Some("vie"), Some("t_vie"), true);
         let read = store.run(&sql, params).await.unwrap();
         assert_eq!(read.len(), 1, "a row nothing will ever read (badge and dot stuck): unread={rows:?}, read={read:?}");
     }
