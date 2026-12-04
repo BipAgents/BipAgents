@@ -41,9 +41,12 @@ def test_opening_the_agent_reads_what_a_sub_agent_left_in_its_task_conversation(
     bridge.start()
     main = bridge.get("/v1/threads/main", params={"agent": "wellness"}, headers=AUTH).json()
     assert any(s["session_id"] == "api_main" for s in main["segments"]), main
-    assert wait_until(lambda: hermes.seen("/api/sessions/api_task/messages") or hermes.seen("/api/sessions", "GET"),
-                      timeout=20)
-    time.sleep(1.0)   # first sight: what is there is old
+    # two rounds of the watcher over the agent's conversations from here (the watcher starts 10 s after the bridge):
+    # the task's conversation is seen before its report comes (a bridge before 04/12's « fresh conversation » takes a
+    # report there at first sight for old)
+    listed = lambda: len([r for r in hermes.seen("/api/sessions", "GET") if r.path == "/api/sessions"])   # noqa: E731
+    base = listed()
+    assert wait_until(lambda: listed() >= base + 2, timeout=40)
     hermes.messages[("", "api_task")].append({"role": "user", "content": REPORT})
     hermes.sessions[""]["api_task"]["message_count"] = 3
     assert wait_until(lambda: "r1" in hermes.started, timeout=20)
