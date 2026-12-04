@@ -252,6 +252,11 @@ fn without_technical(text: &str) -> String {
 }
 
 fn tidy(text: &str) -> String {
+    crate::dates::words::capitalized(&tidied(text))
+}
+
+/// `tidy` without the capital letter.
+fn tidied(text: &str) -> String {
     let mut text = tk::squeeze(text);
     for _ in 0..2 {
         text = EMPTY_MARKS.replace_all(&text, "").into_owned();
@@ -260,8 +265,36 @@ fn tidy(text: &str) -> String {
         text = tk::squeeze(&text);
     }
     let text = text.trim_start_matches([',', ';', ':', '.', '—', '–', '-', ' ']);
-    let text = text.trim_end_matches([',', ';', ':', '—', '–', '-', ' ']);
-    crate::dates::words::capitalized(text)
+    text.trim_end_matches([',', ';', ':', '—', '–', '-', ' ']).to_string()
+}
+
+static BLANK_LINES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").expect("valid regex"));
+
+/// A line of a report as the templated message gives it (`report_body`): its heading or list mark and its bold kept,
+/// its words as `plain_point` keeps them (no id, code, path or tool name: Alex 26/10) but never shortened; a blank line
+/// as it is; None when nothing readable is left. A capital first only when its first words went.
+fn plain_line(line: &str) -> Option<String> {
+    if line.trim().is_empty() {
+        return Some(String::new());
+    }
+    let (mark, words) = match HEADING.captures(line).or_else(|| BULLET.captures(line)).and_then(|c| c.get(1)) {
+        Some(m) => (&line[..m.start()], m.as_str()),
+        None => ("", line),
+    };
+    let words = MD_LINK.replace_all(words, "$1").replace('`', "");
+    let words = PAREN.replace_all(&words, |c: &Captures| if technical(&c[1]) { String::new() } else { c[0].to_string() });
+    let mut out = tidied(&without_technical(&words));
+    if out.matches("**").count() % 2 == 1 {
+        out = out.replace("**", "");
+    }
+    if !out.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    let first = |s: &str| s.trim_start_matches(['*', '_', ' ']).chars().next();
+    if first(&out) != first(words.trim()) {
+        out = crate::dates::words::capitalized(&out);
+    }
+    Some(format!("{mark}{out}"))
 }
 
 /// At most `n` characters of whole sentences, else of whole phrases ended with a full stop; None when even the first
@@ -427,8 +460,8 @@ pub fn template(lang: &str, title: &str, body: &str, links: &[String]) -> String
 pub const BODY_CHARS: usize = 4000;
 
 /// A report as the templated message gives it: its words without its `MEDIA:` lines, its first heading when it only
-/// repeats « Rapport » or the work's title, ISO dates as people say them, cut at a paragraph (else a line, a sentence)
-/// past `BODY_CHARS`.
+/// repeats « Rapport » or the work's title, each line in plain words (`plain_line`), ISO dates as people say them, cut
+/// at a paragraph (else a line, a sentence) past `BODY_CHARS`.
 pub fn report_body(report: &str, title: &str, lang: &str, today: NaiveDate) -> String {
     let (text, _) = crate::media::extract_media(tk::strip(report));
     let mut lines: Vec<&str> = text.lines().collect();
@@ -442,7 +475,9 @@ pub fn report_body(report: &str, title: &str, lang: &str, today: NaiveDate) -> S
             lines.remove(0);
         }
     }
-    let text = dates_in_words(lines.join("\n").trim(), lang, today);
+    // in plain words, line by line (review of B+C, 04/12: Alex's rule of 26/10 holds for the whole message too)
+    let joined = lines.iter().filter_map(|l| plain_line(l)).collect::<Vec<String>>().join("\n");
+    let text = dates_in_words(&BLANK_LINES.replace_all(joined.trim(), "\n\n"), lang, today);
     if text.chars().count() <= BODY_CHARS {
         return text;
     }
@@ -990,5 +1025,27 @@ calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` →
     fn the_turn_writes_the_result_itself() {
         assert!(INSTRUCTIONS.contains("This message is the result") && !INSTRUCTIONS.contains("they open"));
         assert!(note("task", "Box", "- Free", &[]).contains("This message is the result"));
+    }
+
+    /// Review of B+C (04/12): the template gives the report itself since C (`report_body`), and Alex's plain-words rule
+    /// of 26/10 (« Corriger le workout Push »: no id, « HTTP 200 » or tool name) still applies to it.
+    #[test]
+    fn the_template_stays_in_plain_words() {
+        let today = monday();
+        let report = "Correction faite.\n\n- Correction faite.\n\
+- Le workout planifié du 26/10 est maintenant la version 3 séries.\n\
+- Nouveau workout : 1742306630 « Muscu Push - Pecs/Epaules/Triceps (3 series) », planifié le 2026-10-26 (instance \
+de calendrier 1821303040, relue HTTP 200 avec contrôle des 3 séries et des charges, ancienne version supprimée du \
+calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` → HTTP 204.";
+        let title = "Corriger le workout Push";
+        let message = template("fr", title, &report_body(report, title, "fr", today), &[]);
+        for bad in ["HTTP", "1742300001", "1742306630", "1821303040", "delete_workout"] {
+            assert!(!message.contains(bad), "« {bad} » in the template:\n{message}");
+        }
+        // what a person reads stays, as the list it was
+        assert!(message.contains("- Ancien workout supprimé."), "{message}");
+        assert!(message.contains("- Nouveau workout : « Muscu Push - Pecs/Epaules/Triceps (3 series) »"), "{message}");
+        // a line with nothing readable left goes; a heading, a list and bold stay
+        assert_eq!(report_body("## Fait\n- **Free** : 29 €\n- `GET /api/x` → 200", "Box", "fr", today), "## Fait\n- **Free** : 29 €");
     }
 }
