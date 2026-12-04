@@ -201,6 +201,7 @@ pub mod launch;
 pub mod welcome;
 pub mod background_turn;
 pub mod handback;
+pub mod bg_work;
 pub mod health;
 pub mod jobs;
 pub mod task_cost;

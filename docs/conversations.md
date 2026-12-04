@@ -297,7 +297,14 @@ Answer:
   phone), the agent's queue for this thread (msg_queue.rs, each item with its `client_id`), `tasks` (1.2: how many
   background tasks launched from this conversation are still under way, in this agent or in another one it started
   there: jobs.rs `launched_from`; `POST /v1/threads/{t}/stop` stops them, so the apps keep the stop button while it is
-  above 0, after the turn too), the approvals and the questions waiting (the run hub's). Each card carries `id`: the item it becomes once answered (`a_…`, also
+  above 0, after the turn too), `background` (04/12, bg_work.rs: the work launched from here at work now, oldest first,
+  `[{id, kind: task|subagent, agent, title, started, line}]` (`line`: its subject ready for the working line, plain
+  words cut on a word, « Analyse tes dépenses de novembre… »; null when nothing plain is left) — a task under way, or over until the agent's message about it is
+  written; a sub-agent Hermes runs in the background until its report comes. While it is not empty and no turn runs, the
+  apps show the agent working exactly as during a turn, their usual working line, its words the works' `line`s in turn
+  (6 s each; none: their usual words), its clock from the oldest `started`;
+  Alex: « ça ne doit pas être différent d'une réflexion normale »), the approvals and the questions waiting (the run
+  hub's). Each card carries `id`: the item it becomes once answered (`a_…`, also
   `item_id` in the run's `approval.request` / `clarify.request` events), so a card is one row on every device and
   an answer given on one replaces it in place on the others (the answer bumps the thread: `thread` hint). Once a run ends
   its messages are items; the app reads the page again and draws them in place of its live rows. Items carry no
