@@ -1247,3 +1247,33 @@ def test_after_an_idle_end_the_site_is_asked_again_never_paused_with_no_card(bri
     assert asyncio.run(streams()) == ["ERR paused", "ERR not_allowed", "ERR paused"]
     [card] = cards(bridge)
     assert card["bip_exit"]["site"] == "always.example" and card["bip_exit"]["kind"] == "restart", card
+
+
+@pytest.mark.slow
+def test_a_yes_after_the_person_stopped_the_task_never_starts_it_again(bridges, fakes):
+    """Review of 476126456 (B1): the person stops the conversation (« le stop arrête l'agent et tout ce qu'il a lancé »,
+    jobs.rs `stop_launched`) while the task's phone card still waits (2 h). Their later « Oui » to that card brings
+    nothing back — no turn telling the agent to start that task again, neither where it was asked nor in the task's
+    own conversation (card_place.rs `resume`, as tool_asks.rs `hold_back`)."""
+    from test_cards_resume import QUIET, resumed
+    from test_sandbox import TOKENS
+    bridge = vie_install(bridges, fakes, task_wait_seconds=1)
+    job, gate = task_from(bridge, fakes, "api_stop")
+    said = text_of(call(bridge, "ask_phone_exit", {"site": SITE, "reason": "Access denied"},
+                        token=TOKENS["vie"], session=job["session_id"]))
+    assert "hasn't answered" in said, said
+    thread = bridge.get("/v1/threads/resolve", headers=AUTH, params={"agent": "vie", "session_id": "api_stop"})
+    thread = thread.json()["thread"]["id"]
+    stopped = bridge.post(f"/v1/threads/{thread}/stop", headers=AUTH, json={"agent": "vie"})
+    assert stopped.status_code == 200, stopped.text
+    gate.set()
+    fakes.hermes.rounds = 3
+    assert wait_until(lambda: tasks(bridge)[0]["state"] == "done", timeout=30), tasks(bridge)
+    assert tasks(bridge)[0].get("reason") == "stopped", tasks(bridge)
+    [card] = cards(bridge)
+    assert bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": card["run_id"],
+                                                          "request_id": card["request_id"], "choice": "once"}).status_code == 200
+    time.sleep(QUIET + 5)
+    turns = [(s, str(t.get("input"))) for s in ("api_stop", job["session_id"]) for t in resumed(fakes, s)]
+    assert turns == [], [(s, t[t.find("<!--bip:card"):][:200]) for s, t in turns]
+    assert bridge.logged("a phone card of a task the person stopped: answered, nothing resumes")

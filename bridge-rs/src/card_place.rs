@@ -911,20 +911,28 @@ fn forget(config: &Config, run_id: &str) {
     update(config, run_id, |p| p.decided = None);
 }
 
-/// A phone exit's card asked in a background task that is over now (done, failed): the conversation that task was
-/// asked from, and its title. Its answer goes on there, where the person is, never in the task's own conversation
-/// nobody sees (1.2): Alex's Vinted job, 04/12 (« Réponds Oui à la carte et je relance le tour complet »). None: any
-/// other card, or a task still under way (its own turn learns the answer, or resumes there).
-fn task_over(config: &Config, card: &str, place: &Place) -> Option<(String, String)> {
+/// The background task whose own conversation asked phone exit card `card` (None: any other card, or a card asked in
+/// another conversation).
+fn phone_task(config: &Config, card: &str, place: &Place) -> Option<Dict> {
     if !card.starts_with(crate::phone_exit::store::RUN_PREFIX) {
         return None;
     }
     let session = place.session.as_deref()?;
-    let asked_from = place.report.as_deref().filter(|r| *r != session)?;
-    let task = crate::jobs::tasks(config).into_iter().find(|j| {
+    crate::jobs::tasks(config).into_iter().find(|j| {
         j.get("agent").and_then(Value::as_str) == Some(place.agent.as_str())
             && j.get("session_id").and_then(Value::as_str) == Some(session)
-    })?;
+    })
+}
+
+/// A phone exit's card asked in a background task that is over now (done, failed): the conversation that task was
+/// asked from, and its title. Its answer goes on there, where the person is, never in the task's own conversation
+/// nobody sees (1.2): Alex's Vinted job, 04/12 (« Réponds Oui à la carte et je relance le tour complet »). None: any
+/// other card, or a task still under way (its own turn learns the answer, or resumes there). A task the person stopped
+/// never gets here (`resume`: nothing goes on behind their stop).
+fn task_over(config: &Config, card: &str, place: &Place) -> Option<(String, String)> {
+    let task = phone_task(config, card, place)?;
+    let session = place.session.as_deref()?;
+    let asked_from = place.report.as_deref().filter(|r| *r != session)?;
     let state = task.get("state").and_then(Value::as_str).unwrap_or("");
     if !["done", "failed"].contains(&state) {
         return None;
@@ -1178,6 +1186,14 @@ fn resume(state: &AppState, card: &str, place: &Place, decision: &Decision) {
         forget(&config, card);
         return;
     };
+    // a phone card of a background task the person stopped (their conversation's stop stops what it launched): their
+    // later « Oui » resumes nothing — never « start it again » behind their stop (review of 476126456; as tool_asks.rs
+    // `hold_back`, jobs.rs « nothing goes on behind the person's stop »). The session it made stays, unused.
+    if phone_task(&config, card, place).is_some_and(|task| crate::jobs::task_stopped(Some(&state.hub), &config, &task)) {
+        tracing::info!(agent = %agent.name, card, "a phone card of a task the person stopped: answered, nothing resumes");
+        forget(&config, card);
+        return;
+    }
     if !claim(&config, card) {
         return;
     }

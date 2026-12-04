@@ -260,7 +260,8 @@ never as a refusal.
   its browser's call, after a block or ban page or a refusal while a card waits, asks where the phone stands (`STATE`)
   for what is left of Hermes' time (≤ 10 min): « Oui »: reload and go on; no answer yet: ask again with
   `ask_phone_exit`, which waits too (`task_wait_seconds`). A « Oui » given after the task ended brings the agent back in
-  the conversation the task was asked from (never the task's own, hidden one), to start it again.
+  the conversation the task was asked from (never the task's own, hidden one), to start it again — never after the
+  person stopped it (their conversation's stop): then it resumes nothing.
 
 ## 8. Apps
 
