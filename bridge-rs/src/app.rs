@@ -289,7 +289,7 @@ impl AppState {
         let config = self.config();
         if config.cron_watch {
             // the agents' turns no run of ours carries: Bot Chat replies, sub-agents' reports (cronwatch.rs)
-            let watcher = CronWatcher::new(
+            let mut watcher = CronWatcher::new(
                 self.config.clone(),
                 self.hermes.clone(),
                 self.outbox.clone(),
@@ -298,6 +298,8 @@ impl AppState {
                 Some(self.push.clone()),
                 Some(self.presence.clone()),
             );
+            // a task's sub-agent the agent could not tell: its recap kept for the next message (handback.rs)
+            watcher.briefs = Some(self.briefs.clone());
             self.spawn(Arc::new(watcher).run());
         }
         self.spawn(purge_loop(self.clone()));
