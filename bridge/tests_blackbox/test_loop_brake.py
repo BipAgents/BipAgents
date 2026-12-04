@@ -426,12 +426,24 @@ def test_a_turn_nobody_follows_gets_no_rescue_turn(bridges, fakes):
     token = agent_token(alex, "vie")
     fakes.hermes.runs["r1"] = diagnosis("r1", 5)
     # the ask waits for Cuisine's answer: in the background, the brake stops its turn meanwhile
-    asking = threading.Thread(target=ask_agent, args=(alex, token, "bip/cuisine__lea", "tu as vu l'erreur de cette nuit ?"),
-                              daemon=True)
+    answer = {}
+
+    def ask():
+        answer["told"] = ask_agent(alex, token, "bip/cuisine__lea", "tu as vu l'erreur de cette nuit ?")
+
+    asking = threading.Thread(target=ask, daemon=True)
     asking.start()
-    assert wait_until(lambda: fakes.hermes.seen("/p/cuisine/v1/runs/r1/stop", "POST"))
-    assert wait_until(lambda: lea.logged("going round in circles: run stopped"))
-    assert list(fakes.hermes.started) == ["r1"], "no rescue turn started"
+    try:
+        assert wait_until(lambda: fakes.hermes.seen("/p/cuisine/v1/runs/r1/stop", "POST"))
+        assert wait_until(lambda: lea.logged("going round in circles: run stopped"))
+        assert list(fakes.hermes.started) == ["r1"], "no rescue turn started"
+    finally:
+        # never past the test: the ask runs on alex's client, which the bridges' teardown closes. Left running, it hit
+        # « Bad file descriptor » and the next test's connections (the pretest CI of 04/12: « Server disconnected
+        # without sending a response » in test_agent_proactive.py, right after this file)
+        asking.join(90)
+    assert not asking.is_alive(), "the ask to Cuisine never ended"
+    assert "told" in answer, "the ask to Cuisine failed"
 
 
 def test_the_agent_is_told_before_the_stop_and_a_turn_that_changes_approach_goes_on(bridges, fakes):
