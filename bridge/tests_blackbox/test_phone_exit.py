@@ -120,6 +120,41 @@ def test_the_tunnel_needs_its_key_and_a_session(bridges):
         assert bye == "no_session"
 
 
+def test_a_phone_with_its_own_device_key_carries_the_site(bridges):
+    """04/12 (1.2 pre-test, Alex's two places): every phone but the first of a place has a key of its own
+    (device_keys.rs, approved from another device): the tunnel took the bridge key only, so those phones got a 401 —
+    « Your server refused this phone's connection » on the iPhone, a relay stopped without a word on Android. The
+    tunnel takes what every other route takes: a device's own key carries, a removed one is refused, a wrong one
+    counts as a wrong key."""
+    bridge = exit_bridge(bridges)
+    made = bridge.post("/v1/device-keys", headers=AUTH, json={"name": "Pixel"})
+    assert made.status_code == 200, made.text
+    device_key, device_id = made.json()["key"], made.json()["id"]
+    session = start_session(bridge)
+
+    async def steps(phone, got):
+        assert [s["id"] for s in phone.welcomes[0]["sessions"]] == [session["id"]]
+        return await carry(bridge, 50_000)
+
+    assert asyncio.run(with_phone(bridge, steps, [session["id"]], token=device_key))
+    assert bridge.delete(f"/v1/device-keys/{device_id}", headers=AUTH).status_code == 200
+    with pytest.raises(InvalidStatus) as refused:
+        open_ws(bridge.ws_url("/v1/exit/tunnel"), {"Authorization": f"Bearer {device_key}"})
+    assert refused.value.response.status_code == 401
+    assert bridge.logged("phone exit: tunnel refused (credentials)")
+    # a session no phone carried right after a phone was refused: `phone_refused` (it tried), told in its own words —
+    # never `not_started` (no phone came) nor « paused » (the agent blamed the person's Wi-Fi, 04/12)
+    start_session(bridge, ["refused.example"])
+
+    async def after_refusal():
+        line, _, writer = await exit_stream(sock(bridge), "www.refused.example")
+        writer.close()
+        return line, await hub_line(sock(bridge), "WHY wellness www.refused.example")
+
+    line, why = asyncio.run(after_refusal())
+    assert line == "ERR phone_refused" and why.split()[0] == "phone_refused", (line, why)
+
+
 def test_the_card_flow(bridges):
     """The agent asks; the card (« Oui » / « Non » only, 1.2); « once » makes the session the phone carries; an older
     app's « always » is a plain « Oui », no site kept for good; « Non » makes nothing; the tool says what happened and
@@ -148,8 +183,9 @@ def test_the_card_flow(bridges):
     # answered already
     assert bridge.post("/v1/approve", headers=AUTH, json={"agent": "wellness", "run_id": card["run_id"],
                                                            "choice": "once"}).status_code == 404
-    # the tool now knows: a session covers the site (not relaying yet)
-    assert "not relaying" in text_of(call(bridge, "ask_phone_exit", {"site": SITE}))
+    # the tool now knows: a session covers the site (its phone not started yet: never a network trouble of theirs)
+    told = text_of(call(bridge, "ask_phone_exit", {"site": SITE}))
+    assert "has not started yet" in told and "Do NOT blame their Wi-Fi" in told, told
     # the decision is kept with the person's others
     log = (bridge.state_dir / "approvals" / "wellness.jsonl").read_text()
     assert card["run_id"] in log and '"once"' in log
@@ -257,8 +293,9 @@ def test_refused_before_the_phone_is_asked(bridges):
 
 
 def test_no_phone_never_the_datacenter_and_the_agent_told_why(bridges):
-    """A session accepted but no phone relaying: refused `paused` (after a short wait for a phone starting), the
-    reason kept for the browser tool; a « Toujours » site with no session makes a card to restart the relay."""
+    """A session accepted but no phone relaying: refused `not_started` (after a short wait for a phone starting; 04/12:
+    it was `paused`, read by the agent as « their phone lost its network »), the reason kept for the browser tool; a
+    « Toujours » site with no session makes a card to restart the relay."""
     bridge = exit_bridge(bridges)
     start_session(bridge)
     bridge.put("/v1/exit/sites/always.example", headers=AUTH, json={"mode": "always"})
@@ -273,13 +310,14 @@ def test_no_phone_never_the_datacenter_and_the_agent_told_why(bridges):
         return line, why, none, always
 
     line, why, none, always = asyncio.run(steps())
-    assert line == "ERR paused" and why.split()[0] == "paused" and none == "NONE"
+    assert line == "ERR not_started" and why.split()[0] == "not_started" and none == "NONE"
     assert always == "ERR paused"
     [card] = cards(bridge)
     assert card["bip_exit"]["kind"] == "restart" and card["choices"] == ["once", "deny"]
     assert card["bip_exit"]["site"] == "always.example"
     assert "Toujours" in card["description"] or "Always" in card["description"]
-    assert bridge.logged("phone exit refused")[-1]["reason"] == "paused"
+    reasons = [e["reason"] for e in bridge.logged("phone exit refused")]
+    assert reasons[-2:] == ["not_started", "paused"], reasons
 
 
 def test_a_challenge_page_asks_the_person(bridges):
@@ -607,7 +645,7 @@ def test_welcome_only_narrows_the_phone_s_list(bridges):
 
     first, refused, last, opened, ok = asyncio.run(with_phone(bridge, steps, [mine["id"]]))
     assert [s["id"] for s in first["sessions"]] == [mine["id"]] and first["refused"] == []
-    assert refused == "ERR paused" and ok   # the other session is not carried: never opened on this phone
+    assert refused == "ERR not_started" and ok   # the other session is not carried: never opened on this phone
     assert [s["id"] for s in last["sessions"]] == [mine["id"]]
     assert last["refused"] == [{"id": "made-up", "why": "unknown"}]
     assert opened == [HOST] and other["id"] not in str(first) + str(last)

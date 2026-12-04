@@ -44,7 +44,7 @@ may reconnect (network change, app restart) and the session goes on with the sam
 
 | State | Meaning | Streams |
 |---|---|---|
-| `accepted` | The person said yes; no phone carries it yet | refused `paused` |
+| `accepted` | The person said yes; no phone carries it yet | refused `not_started` (after `start_wait_seconds`) |
 | `active` | A tunnel carries it (listed in the phone's `HELLO`/`SESSIONS`, not paused) | opened through the phone |
 | `paused` | It was active; the tunnel is gone, or the phone said `PAUSE` (Wi-Fi only on 4G, the app put away, person's pause) | refused `paused` (`wifi_only` when that is why) |
 | `ended` | Over, with a reason (below); it is in the journal | refused with the end reason for 10 min, then `not_allowed` |
@@ -152,8 +152,10 @@ activity, allowed).
 `GET /v1/exit/tunnel`, WebSocket over the place's HTTPS door (port 443; a LAN door's certificate is pinned like the
 app's other requests, a `*.bipagents.com` name has a public certificate).
 
-- **Auth**: `Authorization: Bearer <bridge key>` (the app's key for this place). Debug builds and tests may use the
-  `[phone_exit] token_sha256` token. Wrong or missing: `401`. Feature off: `404`.
+- **Auth**: `Authorization: Bearer <key>`: the app's key for this place, the bridge key or the device's own key
+  (device_keys.rs: every phone but the first of a place holds one; until 04/12 the tunnel took the bridge key only, and
+  those phones got a `401`). Debug builds and tests may use the `[phone_exit] token_sha256` token. Wrong or missing:
+  `401` (counted by the wrong-key guard, `429` once blocked, as the other routes). Feature off: `404`.
 - One tunnel per place: a new one replaces the one before (`BYE replaced` to the old).
 - The bridge pings every 20 s; clients answer pongs (WebSocket libraries do).
 - A frame is one **binary** message: `type u8 | stream u32 BE | length u32 BE | payload`, payload ≤ 64 KiB.
@@ -208,7 +210,9 @@ Codes (snake_case; `OPEN_ERR` payloads, the hub's answers to the proxy, the agen
 
 | Code | Who | Meaning |
 |---|---|---|
-| `paused` | bridge | no phone carries a session for this site now (stopped, network lost, not started) |
+| `paused` | bridge | the phone that carried this site's session carries it no more (stopped, put away, network lost) |
+| `not_started` | bridge | the person said yes but no phone ever carried the session (no phone came: the relay never started on it): never told as a network trouble |
+| `phone_refused` | bridge | the same, and a phone's tunnel was refused for its key in the last 2 min (it tried, it was not accepted) |
 | `wifi_only` | both | the phone is on mobile data and the person allows Wi-Fi only |
 | `not_allowed` | both | the site is not in a live session or « Toujours » for this agent (or the agent is not the person's own) |
 | `expired` | bridge | the session's time limit is reached |
@@ -226,8 +230,10 @@ never as a refusal.
 ## 7. What the agent is told
 
 - The browser tool appends one plain line to a page that failed because the phone refused (the bridge keeps each
-  agent's last refusals for 2 min), e.g. « Phone exit: this site goes through your person's phone, which is not
-  relaying now (paused). Do not say the site blocks you … ».
+  agent's last refusals for 2 min), e.g. « Phone exit (vinted.fr, not_started): your person said yes, but their phone
+  has not started opening this site … Do NOT say the site blocks you, do NOT blame their Wi-Fi or mobile network …
+  Never say « relay », « server » or « session ». » (04/12: `paused` read « … or it lost its network », and the agent
+  blamed the person's Wi-Fi when their phone had been refused).
 - A page that is a challenge or block page for servers (Cloudflare « Just a moment », DataDome, PerimeterX,
   « Access denied » 403) gets a line too: the card was made for the person (or why not: « Jamais », not the person's
   own agent, feature off), and « never solve a CAPTCHA ». When the phone exit doesn't take it (no card: live
