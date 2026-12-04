@@ -2278,6 +2278,37 @@ pub fn task_of_session(config: &crate::config::Config, agent: &str, session: &st
     })
 }
 
+/// The task is over (`done` or `failed`): a sub-agent it launched that reports later is told where the task was asked
+/// (cronwatch.rs `check_report`). Under way (new, running, stopping, paused), its report waits.
+pub fn is_over(job: &Dict) -> bool {
+    ["done", "failed"].contains(&state_of(job).as_str())
+}
+
+/// The reports of a task's sub-agents told, kept on its file (their latest prints).
+const SUBAGENT_TOLD_MAX: usize = 16;
+
+/// Notes on the task's file that its sub-agent's report `print` is told now (cronwatch.rs `check_report`), before the
+/// turn: false when it already was (a restart of the bridge reads the same report as new again: `FRESH`). Read and
+/// written at once, as the task's other writers (`writes`).
+pub fn subagent_told(config: &crate::config::Config, job_id: &str, print: &str) -> bool {
+    let _held = writes();
+    let Some(mut job) = load(config, job_id) else {
+        return true;
+    };
+    let mut told = job.get("subagent_told").and_then(Value::as_array).cloned().unwrap_or_default();
+    if told.iter().any(|p| p.as_str() == Some(print)) {
+        return false;
+    }
+    told.push(json!(print));
+    let older = told.len().saturating_sub(SUBAGENT_TOLD_MAX);
+    told.drain(..older);
+    job.insert("subagent_told".into(), Value::Array(told));
+    if let Err(e) = save(config, &job) {
+        tracing::warn!(job = %job_id, error = %e, "a task's sub-agent: its report's print not kept");
+    }
+    true
+}
+
 /// The person's conversation session this tool call came from (never a hidden pair, room, task, or
 /// background/routine session): rejects background (`st.background`, including `Kind::Routine` / `Kind::Trigger`
 /// / `Kind::Task`) and room (`st.room_id.is_some()`) runs before trusting `CALL_SESSION`, prefers `CALL_SESSION`
@@ -3108,6 +3139,32 @@ mod tests {
         assert_eq!(found["from_session"], "api_c");
         assert!(task_of_session(&config, "coach", "api_task").is_none(), "another agent's conversation");
         assert!(task_of_session(&config, "vie", "api_c").is_none(), "the conversation that asked is not the task's");
+    }
+
+    /// Review of subtask-result-to-origin (04/12, points 2 and 3): only a task that is over has its sub-agent's report
+    /// told elsewhere; each report told once (its print on the task's file, kept across a restart), the latest kept.
+    #[test]
+    fn a_task_s_sub_agent_report_is_told_once_the_task_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        for (state, over) in [("new", false), ("running", false), ("stopping", false), ("paused", false),
+                              ("done", true), ("failed", true)] {
+            assert_eq!(is_over(&a_task("t0000000000f1", "vie", state, json!({}))), over, "{state}");
+        }
+        save(&config, &a_task("t0000000000f1", "vie", "done", json!({"session_id": "api_task"}))).unwrap();
+        assert!(subagent_told(&config, "t0000000000f1", "00000000000000aa"));
+        assert!(!subagent_told(&config, "t0000000000f1", "00000000000000aa"), "the same report: already told");
+        assert!(subagent_told(&config, "t0000000000f1", "00000000000000bb"), "another sub-agent's report");
+        let job = load(&config, "t0000000000f1").unwrap();
+        assert_eq!(job["subagent_told"], json!(["00000000000000aa", "00000000000000bb"]));
+        assert_eq!(job["state"], "done", "the rest of the file as it was");
+        for n in 0..SUBAGENT_TOLD_MAX {
+            assert!(subagent_told(&config, "t0000000000f1", &format!("{n:016x}")));
+        }
+        let told = load(&config, "t0000000000f1").unwrap()["subagent_told"].as_array().unwrap().clone();
+        assert_eq!(told.len(), SUBAGENT_TOLD_MAX);
+        assert_eq!(told.last().unwrap(), &json!(format!("{:016x}", SUBAGENT_TOLD_MAX - 1)));
     }
 
     /// The stop of a conversation reaches what was launched from it (`launched_from`): the agent's own tasks asked

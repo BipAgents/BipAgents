@@ -156,15 +156,15 @@ def test_a_subtask_report_left_without_a_reply_is_told_by_the_agent(bridges, fak
     assert len(hermes.started) == 1   # once
 
 
-def a_done_task(bridge, job_id: str, from_session=None):
-    """A background task of Wellness already over, its own conversation « 🧩 Prénoms de lapin » (`api_task`): the
-    bridge keeps it as a file (no route since 1.2)."""
+def a_done_task(bridge, job_id: str, from_session=None, **extra):
+    """A background task of Wellness already over (else as `extra` says), its own conversation « 🧩 Prénoms de lapin »
+    (`api_task`): the bridge keeps it as a file (no route since 1.2)."""
     folder = bridge.data / "jobs"
     folder.mkdir(parents=True, exist_ok=True)
     job = {"id": job_id, "kind": "task", "agent": "wellness", "title": "Prénoms de lapin",
            "prompt": "Fais trouver trois prénoms de lapin par un sous-agent.", "state": "done", "reason": "",
            "session_id": "api_task", "created": time.time() - 300, "updated": time.time() - 240,
-           "tokens": {"input": 0, "output": 0, "cached": 0}}
+           "tokens": {"input": 0, "output": 0, "cached": 0}, **extra}
     if from_session:
         job["from_session"] = from_session
     (folder / f"{job_id}.json").write_text(json.dumps(job, ensure_ascii=False))
@@ -222,3 +222,116 @@ def test_a_tasks_sub_agent_is_told_where_the_task_was_asked(bridges, fakes, aske
     assert [t["session_id"] for t in hermes.started.values()] == [origin], "a turn in the task's own conversation"
     assert not [r for r in bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
                 if r.get("session_id") == "api_task"]
+
+
+TOLD = "Le sous-agent a fini : **Noisette**, **Caramel** et **Pompon** pour ton lapin."
+SUB_AGENT_NOTE = "<!--bip:subtask\nThe sub-agent your background work « Prénoms de lapin » launched"
+
+
+def a_tasks_sub_agent_scene(bridges, fakes, **task):
+    """The lab's scene of 04/12 (`test_a_tasks_sub_agent_is_told_where_the_task_was_asked`), the task asked in
+    `api_asked`, its file as `task` says: the bridge started, the task's conversation seen before its sub-agent's
+    report. A task said running runs on Hermes (`task-run`) until the test ends it."""
+    bridge = bridges.new(change=lambda c: c.update(cron={"watch": True, "interval_seconds": 0.3, "window_hours": 12}))
+    bridge.seed_db([("INSERT INTO devices (token, environment, agent_ids, created_at, updated_at) VALUES (?,?,?,?,?)",
+                     (TOKEN, "sandbox", '["wellness"]', NOW, NOW))])
+    hermes = fakes.hermes
+    hermes.v0225 = True
+    hermes.rounds = 1
+    hermes.run_output = TOLD
+    hermes.run_info["task-run"] = {"status": "running"}
+    hermes.add_session("api_main", [{"role": "user", "content": "Bonjour"}, {"role": "assistant", "content": "Bonjour !"}],
+                       title="Bot Chat", last_active=time.time() - 900, started_at=1)
+    hermes.add_session("api_asked", [{"role": "user", "content": "Trouve trois prénoms de lapin en arrière-plan"},
+                                     {"role": "assistant", "content": "C'est lancé."}],
+                       title="Lapin", last_active=time.time() - 600, started_at=2)
+    hermes.add_session("api_task", [{"role": "user", "content": "Fais trouver trois prénoms de lapin par un sous-agent."},
+                                    {"role": "assistant", "content": "Le sous-agent cherche, je reviens vers toi."}],
+                       title="🧩 Prénoms de lapin", last_active=time.time() - 300, started_at=3)
+    a_done_task(bridge, "t0000000000ab", "api_asked", **task)
+    bridge.start()
+    listed = lambda: len([r for r in hermes.seen("/api/sessions", "GET") if r.path == "/api/sessions"])   # noqa: E731
+    base = listed()
+    assert wait_until(lambda: listed() >= base + 2, timeout=40)   # the task's conversation seen before its report
+    return bridge, hermes
+
+
+def the_report_comes(hermes):
+    """The sub-agent's report, stored by Hermes as the last (user) turn of the task's conversation, which moves now."""
+    hermes.messages[("", "api_task")].append(
+        {"role": "user", "content": "[ASYNC DELEGATION RESULT] Three rabbit names: Noisette, Caramel, Pompon."})
+    hermes.sessions[""]["api_task"]["message_count"] = 3
+    hermes.sessions[""]["api_task"]["last_active"] = time.time()
+
+
+@pytest.mark.slow
+def test_a_stopped_tasks_sub_agent_is_told_nowhere(bridges, fakes):
+    """Review of 04/12 (point 1): the person stopped the task; its sub-agent's report, back later in the task's
+    conversation, is told nowhere, neither a turn where the task was asked nor a notification (jobs.rs `ended`: nothing
+    goes on behind the person's stop; Alex 28/11). Before, it was told in the conversation the person had stopped."""
+    bridge, hermes = a_tasks_sub_agent_scene(bridges, fakes, reason="stopped")
+    the_report_comes(hermes)
+    assert wait_until(lambda: hermes.started or bridge.logged("a task's sub-agent: its task was stopped, nothing told"),
+                      timeout=20)
+    time.sleep(1.0)
+    assert not hermes.started, f"told in {[t['session_id'] for t in hermes.started.values()]} behind the stop"
+    assert not fakes.apns.pushes()
+
+
+@pytest.mark.slow
+def test_a_running_tasks_sub_agent_waits_for_the_task_to_end(bridges, fakes):
+    """Review of 04/12 (point 2): the task still runs (a long tool) while its sub-agent's report is last in its
+    conversation: nothing is told « after that work ended » yet; the report waits, read again at each poll, and is told
+    where the task was asked once the task ended (its own result told there too), once, never in the task's own."""
+    bridge, hermes = a_tasks_sub_agent_scene(bridges, fakes, state="running", run_id="task-run", reason=None,
+                                             budget_eur=1.0, started=time.time() - 60, step_started=time.time() - 60)
+    fetched = lambda: len(hermes.seen("/api/sessions/api_task/messages"))   # noqa: E731
+    the_report_comes(hermes)
+    seen = fetched()
+    assert wait_until(lambda: hermes.started or fetched() >= seen + 6, timeout=20)
+    time.sleep(1.0)
+    assert not hermes.started, "told « after that work ended » while the task still runs"
+    # the task ends: its own result where it was asked, then its sub-agent's
+    hermes.run_info["task-run"] = {"status": "completed", "output": "C'est fait, le sous-agent cherche encore.",
+                                   "usage": {"input_tokens": 1_000, "output_tokens": 100}}
+    told = lambda: [t for t in hermes.started.values() if t["input"].startswith(SUB_AGENT_NOTE)]   # noqa: E731
+    assert wait_until(told, timeout=40)
+    assert told()[0]["session_id"] == "api_asked"
+    assert "Three rabbit names: Noisette, Caramel, Pompon." in told()[0]["input"]
+    assert wait_until(lambda: len(bridge.logged("handback delivered")) >= 2, timeout=30)
+    time.sleep(1.0)
+    assert len(told()) == 1
+    assert [t["session_id"] for t in hermes.started.values()] == ["api_asked", "api_asked"], hermes.started
+
+
+@pytest.mark.slow
+def test_a_tasks_sub_agent_is_told_once_across_a_restart(bridges, fakes):
+    """Review of 04/12 (point 3): the agent tells the report where the task was asked, so it stays last in the task's
+    conversation; a restart of the bridge within `FRESH` of that conversation's last move read it as new again and told
+    it a second time. Its print on the task's file: told once."""
+    bridge, hermes = a_tasks_sub_agent_scene(bridges, fakes)
+    the_report_comes(hermes)
+    assert wait_until(lambda: "r1" in hermes.started, timeout=20)
+    assert hermes.started["r1"]["session_id"] == "api_asked"
+    hermes.messages[("", "api_asked")].append({"role": "assistant", "content": TOLD})   # what Hermes keeps of the turn
+    assert wait_until(lambda: bridge.logged("handback delivered"), timeout=20)
+    bridge.restart()
+    assert wait_until(lambda: len(hermes.started) > 1
+                      or bridge.logged("a task's sub-agent: its report was already told"), timeout=40)
+    time.sleep(1.0)
+    assert list(hermes.started) == ["r1"], f"told again after the restart: {hermes.started}"
+
+
+@pytest.mark.slow
+def test_a_tasks_sub_agent_the_agent_could_not_tell_keeps_its_recap(bridges, fakes):
+    """Review of 04/12 (point 4): the agent could not write (Hermes refuses its turn): the task's template goes where
+    the task was asked, and the report's recap waits for the next message there (live_brief.rs), the report being in
+    no conversation the agent reads. Before, the watcher's turns had no briefs: no recap was kept."""
+    bridge, hermes = a_tasks_sub_agent_scene(bridges, fakes)
+    hermes.start_failures = 10**6
+    the_report_comes(hermes)
+    assert wait_until(lambda: bridge.logged("handback: the agent did not write, template sent"), timeout=90)
+    assert bridge.logged("handback: the agent did not write, template sent")[0]["session"] == "api_asked"
+    recap = bridge.state_dir / "call-recaps" / "wellness" / "api_asked.txt"
+    assert recap.exists(), "no recap kept: at « je prends Caramel », the agent would not know what it is about"
+    assert "Noisette, Caramel, Pompon" in recap.read_text()
