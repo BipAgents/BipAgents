@@ -973,7 +973,7 @@ impl Jobs {
     /// agent nor `RUNNING_MAX` for the install.
     pub(crate) fn may_run(&self, agent: &str) -> Result<Slot, JobError> {
         if self.credit_used() {
-            return Err(JobError(crate::credit::JOBS_REFUSED.into()));
+            return Err(JobError(self.credit_refused()));
         }
         // (a place too full or pressed doesn't refuse: the task is queued at its start, `launch`, heavy_work.rs)
         let mut reserved = self.reserved.lock().unwrap_or_else(|e| e.into_inner());
@@ -993,9 +993,15 @@ impl Jobs {
         Ok(Slot { reserved: self.reserved.clone(), agent: agent.to_string() })
     }
 
-    /// The month's AI credit used (credit.rs): what runs by itself pauses.
+    /// The plan's AI credit used (credit.rs): what runs by itself pauses.
     pub fn credit_used(&self) -> bool {
         crate::credit::now_at(self.credit_file.as_deref()).paused()
+    }
+
+    /// What a task asked while the credit is used is told: when it comes back (credit.rs `jobs_refused`).
+    fn credit_refused(&self) -> String {
+        let zone = crate::credit::place_zone(std::path::Path::new(&self.config.get().data_dir()));
+        crate::credit::jobs_refused(&crate::credit::now_at(self.credit_file.as_deref()), crate::py::time_time(), zone)
     }
 
     /// The place too full (heavy_work.rs's backstop): every running task stopped at its next step, paused with the
@@ -1336,7 +1342,7 @@ impl Jobs {
         turn.busy_wait = 0.0; // its own conversation: a route never waits here
         let run_id = match pipeline.start(&turn).await {
             Ok((run_id, _)) => run_id,
-            Err(NotRun::Credit) => return Err(JobError(crate::credit::JOBS_REFUSED.into()).into()),
+            Err(NotRun::Credit) => return Err(JobError(self.credit_refused()).into()),
             Err(NotRun::Refused(err)) => return Err(refused(err)),
             Err(NotRun::Gone) => return Err(refused(HermesError::http(404, ""))),
             Err(why) => return Err(JobError(format!("the agent refused the task ({why})")).into()),

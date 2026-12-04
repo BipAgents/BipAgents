@@ -981,8 +981,10 @@ impl Scans {
         if self.running(&agent.name) {
             return Err(scan_error("a step is already under way"));
         }
-        if crate::credit::now_at(self.credit_file.as_deref()).paused() {
-            return Err(scan_error(crate::credit::JOBS_REFUSED));
+        let credit = crate::credit::now_at(self.credit_file.as_deref());
+        if credit.paused() {
+            let zone = crate::credit::place_zone(std::path::Path::new(&config.data_dir()));
+            return Err(scan_error(&crate::credit::jobs_refused(&credit, py::time_time(), zone)));
         }
         let cost = estimate(&job, since, until);
         job.insert("state".into(), json!("running"));
@@ -1013,8 +1015,10 @@ impl Scans {
         let Some(mut job) = job.filter(|j| j.get("step").is_some_and(py::truthy) && !self.running(&agent.name)) else {
             return Err(scan_error("nothing to resume"));
         };
-        if crate::credit::now_at(self.credit_file.as_deref()).paused() {
-            return Err(scan_error(crate::credit::JOBS_REFUSED));
+        let credit = crate::credit::now_at(self.credit_file.as_deref());
+        if credit.paused() {
+            let zone = crate::credit::place_zone(std::path::Path::new(&config.data_dir()));
+            return Err(scan_error(&crate::credit::jobs_refused(&credit, py::time_time(), zone)));
         }
         if let Some(max) = max_tokens.filter(|m| *m != 0) {
             if let Some(Value::Object(step)) = job.get_mut("step") {
