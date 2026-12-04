@@ -261,10 +261,12 @@ not help for this site: never solve it; ask your person to do this step themselv
                     session.sites.join(", ")
                 ),
                 _ => format!(
-                    "Your person accepted, but their phone is not relaying {} right now (it is starting, or it lost its \
-network). Wait a little and retry once; if it still fails, tell them their phone's relay is stopped (not that the site \
-blocks you).",
-                    session.sites.join(", ")
+                    "Your person said yes, but their phone is not opening {} right now ({}). Do NOT blame their Wi-Fi \
+or mobile network. Wait a little and retry once; if it still fails, tell them in one short sentence that their phone \
+could not open the site and that they can try again (not that the site blocks you; never say « relay », « server » or \
+« session »).",
+                    session.sites.join(", "),
+                    if session.ever_active { "stopped, or put away" } else { "it has not started yet" }
                 ),
             };
             (text, false, None)
@@ -273,12 +275,44 @@ blocks you).",
     }
 }
 
+/// What a background task's `ask_phone_exit` says once it waited for its person's card (mod.rs `wait_in_task`).
+pub fn waited_text(waited: super::Waited, raw: &str) -> String {
+    let site = super::checks::site_of(raw).unwrap_or_else(|_| raw.trim().to_string());
+    match waited {
+        super::Waited::Yes => format!(
+            "Your person said yes: {site} goes through their phone now. Open {site} again now and go on with your task."
+        ),
+        super::Waited::No => format!(
+            "Your person didn't let {site} go through their phone (they said no, or the card is gone): don't open \
+             {site} again; go on without it and say so in your report."
+        ),
+        super::Waited::NotYet => format!(
+            "Your person hasn't answered the card about {site} yet (it stays, with its notification). If your task has \
+             other things to do, do them, then call ask_phone_exit for {site} again: it waits for their answer. If \
+             nothing else can be done without {site}, end your task saying it goes on once they say yes: their answer \
+             brings you back."
+        ),
+    }
+}
+
 /// The line the agent reads when the phone exit refused a stream to this site (the browser tool adds it).
 pub fn refusal_text(code: &str, site: &str) -> String {
     let what = match code {
-        "paused" => "this site goes through your person's phone, which is not relaying right now (stopped, starting, \
-or it lost its network). Do NOT say the site blocks you. Wait a little and retry once; if it still fails, tell your \
-person their phone's relay is stopped (they restart it from the card or the notification).",
+        "paused" => "this site goes through your person's phone, which stopped opening it for now (stopped, put \
+away, or between two networks). Do NOT say the site blocks you, do NOT guess about their Wi-Fi or mobile network. \
+Wait a little and retry once; if it still fails, tell them in one short sentence that their phone stopped opening the \
+site and that they can start it again from the card or the notification. Never say « relay », « server » or \
+« session ».",
+        "not_started" => "your person said yes, but their phone never connected to open this site (the relay did \
+not start on it). Do NOT say the site blocks you, do NOT blame their Wi-Fi or mobile network. Retry once in a little \
+while; if it still fails, tell them in one short sentence that their phone did not connect and that they can open the \
+app and try again (e.g. « Ton téléphone ne s'est pas connecté. Ouvre l'app et réessaie. », in their language). Never \
+say « relay », « server » or « session ».",
+        "phone_refused" => "your person said yes, but their phone tried to connect and was not accepted (its link \
+to here is not valid any more). Do NOT say the site blocks you, do NOT blame their Wi-Fi or mobile network, do not \
+retry in a loop. Tell them in one short sentence that their phone was not accepted and that they can open the app and \
+try again (e.g. « Ton téléphone n'a pas été accepté. Ouvre l'app et réessaie. », in their language). Never say \
+« relay », « server » or « session ».",
         "wifi_only" => "your person's phone is on mobile data and they allow it on Wi-Fi only. Tell them; wait until \
 they are on Wi-Fi or they change it.",
         "network_changed" => "your person's phone changed network and the page's connections were cut: reload the \
@@ -289,8 +323,10 @@ you still need it.",
         "not_allowed" => "this site is not in your person's phone list for this task. Call ask_phone_exit if you \
 need it.",
         "rate" => "too many new connections in a minute: go on more slowly.",
-        "dns" | "connect" => "your person's phone could not reach the site (its network or the site is down). Retry \
-later.",
+        "dns" | "connect" => "your person's phone is connected, but it could not reach this site itself (its own \
+network, or the site is down). Retry later; if it still fails, tell them in one short sentence that their phone \
+could not reach the site (e.g. « Ton téléphone n'arrive pas à joindre le site. »). Never say « relay », « server » or \
+« session ».",
         "private" => "your person's phone refused this address (a local or blocked address on their network: an \
 ad blocker, for example). Not an error of the site.",
         _ => "your person's phone refused this connection. Don't say the site blocks you.",
@@ -581,7 +617,18 @@ Reference #18.6b2d1402.1796113600.3c1f9a2";
     #[test]
     fn the_agent_is_told_why_never_that_the_site_blocks() {
         let paused = refusal_text("paused", "ameli.fr");
-        assert!(paused.contains("not relaying") && paused.contains("Do NOT say the site blocks you"));
+        assert!(paused.contains("stopped opening it") && paused.contains("Do NOT say the site blocks you"));
+        // 04/12 (Alex's Android): a phone that never carried the site is no network trouble of theirs
+        // and each case in its own words, so the person's next try tells which one it was
+        let never = refusal_text("not_started", "vinted.fr");
+        assert!(never.contains("never connected") && never.contains("do NOT blame their Wi-Fi"), "{never}");
+        assert!(never.contains("Ton téléphone ne s'est pas connecté"), "{never}");
+        let refused = refusal_text("phone_refused", "vinted.fr");
+        assert!(refused.contains("was not accepted") && refused.contains("Ton téléphone n'a pas été accepté"), "{refused}");
+        assert!(refusal_text("connect", "vinted.fr").contains("Ton téléphone n'arrive pas à joindre le site"));
+        for code in ["paused", "not_started", "phone_refused", "dns"] {
+            assert!(refusal_text(code, "vinted.fr").contains("Never say « relay », « server » or « session »"));
+        }
         assert!(refusal_text("wifi_only", "ameli.fr").contains("Wi-Fi only"));
         assert!(refusal_text("not_allowed", "x.fr").contains("ask_phone_exit"));
         assert!(challenge_text("DataDome", "leboncoin.fr", "CARD").contains("just got a card"));

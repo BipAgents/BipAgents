@@ -44,10 +44,10 @@ may reconnect (network change, app restart) and the session goes on with the sam
 
 | State | Meaning | Streams |
 |---|---|---|
-| `accepted` | The person said yes; no phone carries it yet | refused `paused` |
+| `accepted` | The person said yes; no phone carries it yet | refused `not_started` (after `start_wait_seconds`) |
 | `active` | A tunnel carries it (listed in the phone's `HELLO`/`SESSIONS`, not paused) | opened through the phone |
 | `paused` | It was active; the tunnel is gone, or the phone said `PAUSE` (Wi-Fi only on 4G, the app put away, person's pause) | refused `paused` (`wifi_only` when that is why) |
-| `ended` | Over, with a reason (below); it is in the journal | refused with the end reason for 10 min, then `not_allowed` |
+| `ended` | Over, with a reason (below); it is in the journal | refused with the end reason for 10 min, then `not_allowed`; after `idle` at once as if never asked (a « Toujours » site gets its restart card, any other `not_allowed`: ask again) |
 
 A card refused (« Non ») makes no session.
 
@@ -61,7 +61,7 @@ after the first page ended it, « Bip a fini » on the relay screen, the next pa
 
 | Limit | Value | Where |
 |---|---|---|
-| Idle | 10 min without any stream open → `idle` | bridge.toml `idle_minutes` |
+| Idle | 10 min without any stream open → `idle`, never while its agent works (a turn, a background task the run hub follows: its browser restarting mid-task is no idleness, 04/12); counted from that work's end | bridge.toml `idle_minutes` |
 | Time | 2 h from acceptance → `expired` (generous, a brake for a forgotten session) | bridge.toml `max_minutes` |
 | New streams | 120 per minute per tunnel (refused `rate` beyond) | bridge.toml `connections_per_minute` |
 
@@ -152,8 +152,13 @@ activity, allowed).
 `GET /v1/exit/tunnel`, WebSocket over the place's HTTPS door (port 443; a LAN door's certificate is pinned like the
 app's other requests, a `*.bipagents.com` name has a public certificate).
 
-- **Auth**: `Authorization: Bearer <bridge key>` (the app's key for this place). Debug builds and tests may use the
-  `[phone_exit] token_sha256` token. Wrong or missing: `401`. Feature off: `404`.
+- **Auth**: `Authorization: Bearer <key>`: the app's key for this place, the bridge key or the device's own key
+  (device_keys.rs: every phone but the first of a place holds one; until 04/12 the tunnel took the bridge key only, and
+  those phones got a `401`). Debug builds and tests may use the `[phone_exit] token_sha256` token. Wrong or missing:
+  `401` (counted by the wrong-key guard, `429` once blocked, as the other routes; only a key presented and refused
+  makes the agent say `phone_refused`). Feature off: `404`.
+- The key goes, the tunnel goes: a device removed (`DELETE /v1/device-keys/{id}`) closes the tunnel it opened, a
+  reopen (every key changed) closes any, `BYE unauthorized` (the key is checked again once the tunnel is the hub's).
 - One tunnel per place: a new one replaces the one before (`BYE replaced` to the old).
 - The bridge pings every 20 s; clients answer pongs (WebSocket libraries do).
 - A frame is one **binary** message: `type u8 | stream u32 BE | length u32 BE | payload`, payload ≤ 64 KiB.
@@ -208,7 +213,9 @@ Codes (snake_case; `OPEN_ERR` payloads, the hub's answers to the proxy, the agen
 
 | Code | Who | Meaning |
 |---|---|---|
-| `paused` | bridge | no phone carries a session for this site now (stopped, network lost, not started) |
+| `paused` | bridge | the phone that carried this site's session carries it no more (stopped, put away, network lost) |
+| `not_started` | bridge | the person said yes but no phone ever carried the session (no phone came: the relay never started on it): never told as a network trouble |
+| `phone_refused` | bridge | the same, and a phone's tunnel was refused for its key in the last 2 min (it tried, it was not accepted) |
 | `wifi_only` | both | the phone is on mobile data and the person allows Wi-Fi only |
 | `not_allowed` | both | the site is not in a live session or « Toujours » for this agent (or the agent is not the person's own) |
 | `expired` | bridge | the session's time limit is reached |
@@ -226,8 +233,10 @@ never as a refusal.
 ## 7. What the agent is told
 
 - The browser tool appends one plain line to a page that failed because the phone refused (the bridge keeps each
-  agent's last refusals for 2 min), e.g. « Phone exit: this site goes through your person's phone, which is not
-  relaying now (paused). Do not say the site blocks you … ».
+  agent's last refusals for 2 min), e.g. « Phone exit (vinted.fr, not_started): your person said yes, but their phone
+  has not started opening this site … Do NOT say the site blocks you, do NOT blame their Wi-Fi or mobile network …
+  Never say « relay », « server » or « session ». » (04/12: `paused` read « … or it lost its network », and the agent
+  blamed the person's Wi-Fi when their phone had been refused).
 - A page that is a challenge or block page for servers (Cloudflare « Just a moment », DataDome, PerimeterX,
   « Access denied » 403) gets a line too: the card was made for the person (or why not: « Jamais », not the person's
   own agent, feature off), and « never solve a CAPTCHA ». When the phone exit doesn't take it (no card: live
@@ -243,6 +252,16 @@ never as a refusal.
 - `ask_phone_exit` (bridge MCP tool, owned agents only, listed while the person's « Autoriser » is on, always in view
   then: tool_diet.rs): `{"site", "reason"}` makes the card (or says it is waiting,
   already live, or why not); `done` (an older tool list) is answered and ends nothing.
+- **Where the card goes** (04/12): in the conversation whose turn asked (card_place.rs), with its push. The browser's
+  `ASK` says its call's Hermes session (`ASK <agent> <host> @<session> <kind>`); a sub-agent (`delegate_task`: a session
+  of its own) asks for the turn it was delegated from (its parent in Hermes' store); a background task's card shows
+  where the task was asked too (`report_of`). A task's own browser asks as its agent (it asked as `<agent>--<job>`).
+- **A background task waits** for the person's answer (04/12, Alex's Vinted job gave up « carte pas validée à temps »):
+  its browser's call, after a block or ban page or a refusal while a card waits, asks where the phone stands (`STATE`)
+  for what is left of Hermes' time (≤ 10 min): « Oui »: reload and go on; no answer yet: ask again with
+  `ask_phone_exit`, which waits too (`task_wait_seconds`). A « Oui » given after the task ended brings the agent back in
+  the conversation the task was asked from (never the task's own, hidden one), to start it again — never after the
+  person stopped it (their conversation's stop): then it resumes nothing.
 
 ## 8. Apps
 
@@ -268,6 +287,7 @@ enabled = true            # the feature on this place (unwritten: on for every p
 max_minutes = 120         # internal time limit per session (not a setting of the person)
 idle_minutes = 10
 connections_per_minute = 120
+# task_wait_seconds = 600 # a background task's ask_phone_exit waits this long for the person's answer (max 1500)
 # token_sha256 = "…"      # tests and debug builds only: SHA-256 of a debug token accepted instead of the bridge key
 # hub_resolve = true      # the hub also resolves and refuses names pointing to private addresses here
 ```

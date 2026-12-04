@@ -91,6 +91,9 @@ pub struct Settings {
     /// A stream for a session the phone is about to carry (just accepted, or reconnecting after a network change)
     /// waits this long for it instead of being refused at once (seconds).
     pub start_wait_seconds: f64,
+    /// A background task's `ask_phone_exit` waits this long for its person's answer to the card (seconds; under the
+    /// agent tools' timeout in Hermes, agent_tools.rs `TOOL_TIMEOUT`).
+    pub task_wait_seconds: f64,
 }
 
 impl Default for Settings {
@@ -103,6 +106,7 @@ impl Default for Settings {
             connections_per_minute: 120,
             hub_resolve: true,
             start_wait_seconds: 15.0,
+            task_wait_seconds: 600.0,
         }
     }
 }
@@ -122,6 +126,7 @@ impl Settings {
             table.get("connections_per_minute").and_then(Value::as_u64).unwrap_or(out.connections_per_minute);
         out.hub_resolve = table.get("hub_resolve").and_then(Value::as_bool).unwrap_or(true);
         out.start_wait_seconds = real("start_wait_seconds", out.start_wait_seconds);
+        out.task_wait_seconds = real("task_wait_seconds", out.task_wait_seconds).min(1500.0);
         out
     }
 }
@@ -235,6 +240,9 @@ impl Live {
 pub struct Tunnel {
     id: u64,
     device: String,
+    /// The device key it came in with (device_keys.rs id); None: the bridge key or the debug token. That device
+    /// removed, or every key changed (a reopen): the tunnel is closed (`close_tunnels`).
+    key: Option<String>,
     network: Mutex<String>,
     out: mpsc::Sender<Vec<u8>>,
     streams: Mutex<HashMap<u32, Slot>>,
@@ -315,7 +323,8 @@ type Note = (String, String, Instant);
 /// Codes about the whole session (every host of the site): the others (a tracker the home DNS blocks: `private`, a
 /// host down: `dns`, `connect`…) are told only for a page on that very host (lab 6/11: a refused `dd.leboncoin.fr`
 /// made the agent think the page itself had failed).
-const SITE_WIDE: [&str; 7] = ["paused", "wifi_only", "off", "expired", "not_allowed", "rate", "network_changed"];
+const SITE_WIDE: [&str; 9] =
+    ["paused", "not_started", "phone_refused", "wifi_only", "off", "expired", "not_allowed", "rate", "network_changed"];
 
 #[derive(Default)]
 pub struct Hub {
@@ -324,6 +333,9 @@ pub struct Hub {
     live: Mutex<HashMap<String, Arc<Live>>>,
     /// Per agent: (host, refusal code, when) — what the browser tool tells it (`WHY`).
     notes: Mutex<HashMap<String, Vec<Note>>>,
+    /// When a phone's tunnel was last refused for its key (`tunnel_route`): a session no phone ever carried is then
+    /// told `phone_refused` (the phone tried, it was not accepted), else `not_started` (no phone came at all).
+    refused_tunnel: Mutex<Option<Instant>>,
 }
 
 pub fn hub() -> &'static Hub {
@@ -332,6 +344,11 @@ pub fn hub() -> &'static Hub {
 }
 
 impl Hub {
+    /// A phone's tunnel refused for its key in the last `NOTE_KEEP`.
+    fn tunnel_refused_lately(&self) -> bool {
+        self.refused_tunnel.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < NOTE_KEEP)
+    }
+
     fn tunnel(&self) -> Option<Arc<Tunnel>> {
         self.current.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|t| !t.stop.is_cancelled())
     }
@@ -651,34 +668,70 @@ async fn read_phone(state: AppState, tunnel: Arc<Tunnel>, mut stream: futures::s
     }
 }
 
-/// `GET /v1/exit/tunnel`: the phone's WebSocket (the bridge key, or the debug token).
+/// `GET /v1/exit/tunnel`: the phone's WebSocket — the keys every other route takes (auth.rs `require_bridge_key`: the
+/// bridge key, or a device's own key, device_keys.rs), or the debug token. 04/12 (1.2 pre-test): the bridge key only,
+/// so every phone but the first one of a place (a device approved from another, with a key of its own) got a 401 —
+/// « Your server refused this phone's connection » on the iPhone, a relay stopped without a word on Android.
 async fn tunnel_route(
     State(state): State<AppState>,
+    crate::auth::ClientAddr(address): crate::auth::ClientAddr,
     headers: HeaderMap,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let config = state.config();
-    let settings = config.phone_exit.clone();
-    if !settings.enabled {
+    if !config.phone_exit.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
+    if state.guard.blocked(address.as_deref()) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     let presented = crate::auth::bearer_of(&headers);
-    let by_token = !settings.token_sha256.is_empty()
-        && presented.as_deref().is_some_and(|p| {
-            let seen = hex::encode(Sha256::digest(p.as_bytes()));
-            crate::auth::key_matches(&settings.token_sha256, Some(&seen))
-        });
-    if !(by_token || crate::auth::key_matches(&config.bridge_key, presented.as_deref())) {
+    let Some(device) = admitted(&config, presented.as_deref()) else {
+        // only a key that was presented and refused makes a phone « not accepted » (review of c6dd00d31: an address
+        // probed without any key must not make the agent say so: `not_started` then)
+        if presented.is_some() {
+            state.guard.fail(address.as_deref(), "bridge key");
+            *hub().refused_tunnel.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
         tracing::info!(target: "bipbridge::phone_exit", "phone exit: tunnel refused (credentials)");
         return StatusCode::UNAUTHORIZED.into_response();
-    }
+    };
     let Ok(ws) = ws else { return StatusCode::BAD_REQUEST.into_response() };
     ws.max_message_size(MAX_PAYLOAD + 64)
         .max_frame_size(MAX_PAYLOAD + 64)
-        .on_upgrade(move |socket| run_tunnel(state, socket))
+        .on_upgrade(move |socket| run_tunnel(state, socket, presented, device))
 }
 
-async fn run_tunnel(state: AppState, socket: WebSocket) {
+/// The key a phone came in with, still valid: Some(None) for the bridge key or the debug token, Some(Some(id)) for a
+/// device's own key (device_keys.rs), None: refused.
+fn admitted(config: &Config, presented: Option<&str>) -> Option<Option<String>> {
+    let settings = &config.phone_exit;
+    let by_token = !settings.token_sha256.is_empty()
+        && presented.is_some_and(|p| {
+            let seen = hex::encode(Sha256::digest(p.as_bytes()));
+            crate::auth::key_matches(&settings.token_sha256, Some(&seen))
+        });
+    if by_token || crate::auth::key_matches(&config.bridge_key, presented) {
+        return Some(None);
+    }
+    crate::device_keys::of(config).match_key(presented).map(Some)
+}
+
+/// Why a tunnel is closed when the key it came in with goes: the apps say « Ton téléphone n'a pas été accepté ».
+const KEY_GONE: &str = "unauthorized";
+
+/// The tunnel a removed device key opened (`Some(id)`), or any (None: every key changed, a reopen), closed at once:
+/// what a removed device left open opens nothing more (review of c6dd00d31). Its sessions wait `paused` for a phone
+/// that comes back with a valid key.
+pub fn close_tunnels(device: Option<&str>) {
+    let current = hub().current.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(t) = current.filter(|t| device.is_none() || t.key.as_deref() == device) {
+        tracing::info!(target: "bipbridge::phone_exit", tunnel = t.id, "phone exit: tunnel closed (its key is gone)");
+        t.end(KEY_GONE);
+    }
+}
+
+async fn run_tunnel(state: AppState, socket: WebSocket, presented: Option<String>, key: Option<String>) {
     let (mut sink, mut stream) = socket.split();
     // HELLO first: who the phone is, its network, the sessions it carries
     let hello = match tokio::time::timeout(HELLO_WAIT, stream.next()).await {
@@ -703,6 +756,7 @@ async fn run_tunnel(state: AppState, socket: WebSocket) {
     let tunnel = Arc::new(Tunnel {
         id: the_hub.tunnels.fetch_add(1, Ordering::Relaxed) + 1,
         device: text("device"),
+        key,
         network: Mutex::new(text("network")),
         out,
         streams: Mutex::new(HashMap::new()),
@@ -720,6 +774,11 @@ async fn run_tunnel(state: AppState, socket: WebSocket) {
     // one tunnel at a time: a new one (the phone reconnecting after a network change) replaces the one before
     if let Some(old) = the_hub.current.lock().unwrap_or_else(|e| e.into_inner()).replace(tunnel.clone()) {
         old.end("replaced");
+    }
+    // its key checked again now that `close_tunnels` sees it: a device removed (or a reopen) while it said HELLO
+    // never leaves it open
+    if admitted(&state.config(), presented.as_deref()).is_none() {
+        tunnel.end(KEY_GONE);
     }
     for s in &carry {
         the_hub.live_of(s);
@@ -896,7 +955,14 @@ async fn watch(state: AppState) {
                     && live.open.load(Ordering::Relaxed) == 0
                     && idle.as_secs_f64() >= s.idle_minutes * 60.0
                 {
-                    end_session(&config, &session.id, "idle");
+                    // never while its agent still works (a turn, a background task): its browser restarting, the model
+                    // thinking or writing between two pages is no idleness, and a new « Oui » for it was asked in the
+                    // middle of Alex's Vinted job (04/12). The idle time counts from that work's end.
+                    if state.hub.live_runs(&session.agent).is_empty() {
+                        end_session(&config, &session.id, "idle");
+                    } else {
+                        live.touch();
+                    }
                 }
             }
         }
@@ -942,14 +1008,63 @@ async fn tell_boite(state: &AppState) {
 const BROWSER_TOOL: &str = "mcp__stealth__navigate";
 
 /// A card the hub made (a challenge page, a « Toujours » site with no phone): placed in the turn browsing, after its
-/// item, like the other bridge cards (card_place.rs `place_made`), then pushed.
-async fn place_and_notify(state: &AppState, card: &store::Card) {
+/// item, like the other bridge cards (card_place.rs `place_made`), then pushed. `session`: the browser's call said
+/// its Hermes session (`ASK … @<session>`): that conversation's turn — a background task's (then shown where it was
+/// asked from too), a sub-agent's parent's —, never a guess between the agent's runs (04/12).
+async fn place_and_notify(state: &AppState, card: &store::Card, session: Option<String>) {
     let config = state.config();
-    if let Some(agent) = config.agent(Some(&card.agent)) {
+    if let Some(agent) = config.agent(Some(&card.agent)).cloned() {
         let run = format!("{}{}", store::RUN_PREFIX, card.id);
-        crate::card_place::place_made(state, agent, &run, BROWSER_TOOL).await;
+        let turn =
+            crate::runs::CALL_SESSION.scope(session, crate::card_place::asking_turn(state, &agent, BROWSER_TOOL)).await;
+        crate::card_place::place_for(state, &agent, &run, turn.map(|(run, _)| run).as_deref()).await;
     }
     agent::notify(&state.push, &config, card).await;
+}
+
+/// What a background task's `ask_phone_exit` got while it waited for its person's card about a site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waited {
+    /// « Oui »: the phone carries the site.
+    Yes,
+    /// « Non », or the card gone (expired).
+    No,
+    /// No answer within `task_wait_seconds` (the card stays).
+    NotYet,
+}
+
+/// A background task's call waits for its person's answer to the card about the site of `raw` (04/12, Alex's Vinted
+/// job: nobody in the task's conversation to answer and see it go on; it gave up « pas validée à temps »). Asked where
+/// the phone stands every second (`agent::state`, never a new card), at most `task_wait_seconds`. An answer the call
+/// returns is the turn's: never told again by a resumed turn (card_place.rs `taken`).
+pub async fn wait_in_task(state: &AppState, agent: &str, raw: &str) -> Waited {
+    let card = {
+        let (config, a, r) = (state.config(), agent.to_string(), raw.to_string());
+        tokio::task::spawn_blocking(move || {
+            let site = checks::site_of(&r).ok()?;
+            store::load(&config).cards.iter().find(|c| c.agent == a && c.site == site).map(|c| c.id.clone())
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    let Some(card) = card else { return Waited::NotYet };
+    let run_id = format!("{}{card}", store::RUN_PREFIX);
+    let deadline = Instant::now() + Duration::from_secs_f64(state.config().phone_exit.task_wait_seconds);
+    let waited = loop {
+        let (config, a, r) = (state.config(), agent.to_string(), raw.to_string());
+        let now = tokio::task::spawn_blocking(move || agent::state(&config, &a, &r)).await.unwrap_or("WAITING");
+        match now {
+            "LIVE" => break Waited::Yes,
+            "NONE" => break Waited::No,
+            _ if Instant::now() >= deadline => return Waited::NotYet,
+            _ => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    };
+    crate::card_place::taken(&state.config(), &run_id);
+    tracing::info!(target: "bipbridge::phone_exit", agent, card = %card, answer = ?waited,
+        "phone exit: a task's call had its person's answer");
+    waited
 }
 
 /// The refusal before the phone is asked for a name and port (None: go on to the sessions).
@@ -1002,21 +1117,31 @@ async fn decide(state: &AppState, host: &str, agent: &str) -> Result<(String, Ar
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
-            return Err("paused".into());
+            // accepted, and no phone ever carried it: not « paused » — the agent read « lost its network » there and
+            // blamed the person's Wi-Fi (Alex's Android, 04/12). A phone refused for its key lately: `phone_refused`
+            // (it tried); none: `not_started` (no phone came). Each said in its own words (agent.rs `refusal_text`).
+            if s.ever_active {
+                return Err("paused".into());
+            }
+            return Err(if hub().tunnel_refused_lately() { "phone_refused" } else { "not_started" }.into());
         }
         if let Some(ended) = store.recent_end(agent, host, py::time_time()) {
-            return Err(match ended.ended.as_deref() {
-                Some("expired") => "expired",
-                Some("off") => "off",
-                _ => "paused",
+            match ended.ended.as_deref() {
+                Some("expired") => return Err("expired".into()),
+                Some("off") => return Err("off".into()),
+                // over because nothing used it for its idle limit (never while its agent worked: `watch`): no ten
+                // minutes of « paused » telling the agent to restart it « from the card » when there is none (Alex's
+                // Vinted job, 04/12: « carte de réactivation pas validée à temps », the task gave up). A « Toujours »
+                // site asks its restart card below; any other is asked again (`not_allowed`: ask_phone_exit)
+                Some("idle") => {}
+                _ => return Err("paused".into()),
             }
-            .into());
         }
         if store.always_site(host).is_some() {
             let (c, a, h) = (config.clone(), agent.to_string(), host.to_string());
             let asked = tokio::task::spawn_blocking(move || agent::ask(&c, &a, &h, "relay stopped")).await;
             if let Ok(Ok(agent::Asked::Card(card, true))) = asked {
-                place_and_notify(state, &card).await;
+                place_and_notify(state, &card, None).await;
             }
             return Err("paused".into());
         }
@@ -1066,14 +1191,19 @@ async fn local_stream(state: AppState, conn: tokio::net::UnixStream) {
             .unwrap_or("NONE");
             let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
         }
-        // the browser tool: the agent's page is a challenge for servers; its person asked (a card) if possible
+        // the browser tool: the agent's page is a challenge for servers; its person asked (a card) if possible. After
+        // the host, `@<session>`: the call's Hermes session (browser_mcp.rs `ask_line`), where the card goes
         ["ASK", agent, host, reason @ ..] => {
+            let (session, reason) = match reason.split_first() {
+                Some((first, rest)) if first.starts_with('@') => (Some(first[1..].to_string()).filter(|s| !s.is_empty()), rest),
+                _ => (None, reason),
+            };
             let (config, a, h, r) = (state.config(), agent.to_string(), host.to_string(), reason.join(" "));
             let asked = tokio::task::spawn_blocking(move || agent::ask(&config, &a, &h, &r)).await;
             let answer = match asked {
                 Ok(Ok(agent::Asked::Card(card, made))) => {
                     if made {
-                        place_and_notify(&state, &card).await;
+                        place_and_notify(&state, &card, session).await;
                         tracing::info!(target: "bipbridge::phone_exit", agent = %card.agent, site = %card.site,
                             reason = %card.reason, "phone exit card made (a challenge page)");
                         "CARD\n".to_string()
@@ -1582,7 +1712,8 @@ pub fn admin_router() -> Router<AppState> {
         .route("/exit/journal", get(journal_route))
 }
 
-/// Under /v1 without the bridge key: the phone's tunnel (the bridge key or the debug token, checked there).
+/// Under /v1 without the bridge key: the phone's tunnel (the bridge key, a device's own key or the debug token, checked
+/// there).
 pub fn open_router() -> Router<AppState> {
     Router::new().route("/exit/tunnel", get(tunnel_route))
 }

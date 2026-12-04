@@ -159,6 +159,8 @@ pub fn reopen(state: &AppState, name: &str) -> anyhow::Result<String> {
     crate::data_export::forget_all(&config);
     let (_, key) = keys.mint(name)?;
     rotate_bridge_key(state)?;
+    // every phone's open tunnel goes with the keys (phone_exit): each comes back with its new key
+    crate::phone_exit::close_tunnels(None);
     // and any SSH key put in the account since the place started (security review 2026-11-26, E3; the app adds none
     // since 26/11, ssh_keys.rs): nothing a removed device left may open it. After the keys above, so that nothing in
     // those files can keep a removed device's key valid. Only in the place's home from the config, never $HOME
