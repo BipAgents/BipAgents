@@ -47,7 +47,7 @@ may reconnect (network change, app restart) and the session goes on with the sam
 | `accepted` | The person said yes; no phone carries it yet | refused `not_started` (after `start_wait_seconds`) |
 | `active` | A tunnel carries it (listed in the phone's `HELLO`/`SESSIONS`, not paused) | opened through the phone |
 | `paused` | It was active; the tunnel is gone, or the phone said `PAUSE` (Wi-Fi only on 4G, the app put away, person's pause) | refused `paused` (`wifi_only` when that is why) |
-| `ended` | Over, with a reason (below); it is in the journal | refused with the end reason for 10 min, then `not_allowed` |
+| `ended` | Over, with a reason (below); it is in the journal | refused with the end reason for 10 min, then `not_allowed`; after `idle` at once as if never asked (a « Toujours » site gets its restart card, any other `not_allowed`: ask again) |
 
 A card refused (« Non ») makes no session.
 

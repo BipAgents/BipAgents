@@ -2658,6 +2658,33 @@ async fn a_tasks_browser_with_no_answer_yet_keeps_the_site_for_later() {
     proxy.stop_child().await;
 }
 
+static RESTART_STATES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The lab of 04/12 (Alex's « carte de réactivation »): a « Toujours » site whose phone stopped — its page refused, its
+/// restart card made by the hub — told a task « their phone stopped opening it… restart it from the card », and the
+/// task gave up at once. A task's own browser waits for that card's answer instead, then reloads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tasks_browser_waits_for_the_card_of_a_site_its_phone_stopped_carrying() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().to_path_buf();
+    let (_short, sock, asked) = fake_hub(|line| match line.split_whitespace().next() {
+        Some("WHY") if line.contains("vinted") => "paused 1",
+        Some("STATE") if RESTART_STATES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 1 => "WAITING",
+        Some("STATE") => "LIVE",
+        _ => "NONE",
+    });
+    let out = Out::default();
+    let proxy = Proxy::new(task_browser(&tmp, 60.0, &sock), Box::new(out.clone()));
+    proxy.handle(init()).await;
+    proxy.handle(go_in(1, "https://www.vinted.fr/catalog", "api_task_t1")).await;
+    let last = said(&out).last().unwrap().clone();
+    assert_eq!(last, browser_mcp::check_phone_text("vinted.fr"));
+    let lines = asked.lock().unwrap().clone();
+    assert!(lines.iter().filter(|l| l.starts_with("STATE")).count() >= 2, "{lines:?}");
+    assert!(!lines.iter().any(|l| l.starts_with("ASK")), "never a card of its own: {lines:?}");
+    proxy.stop_child().await;
+}
+
 /// Review 2 (R11): the hand given back on a form whose box is still not answered: the agent reads so, never « passed ».
 #[tokio::test(flavor = "multi_thread")]
 async fn the_hand_given_back_with_the_forms_box_unanswered_is_said_so() {

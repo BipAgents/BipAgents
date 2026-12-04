@@ -1220,3 +1220,30 @@ def test_a_late_yes_to_a_tasks_card_goes_on_where_the_task_was_asked(bridges, fa
                                                           "request_id": card["request_id"], "choice": "once"}).status_code == 200
     told = once(fakes, "api_ask2")
     assert "ALLOWED" in told and f"open {SITE} again now" in told and "start_task" in told, told
+
+
+def test_after_an_idle_end_the_site_is_asked_again_never_paused_with_no_card(bridges):
+    """The lab of 04/12 (Alex's « carte de réactivation pas validée à temps »): a session over `idle` answered its sites
+    `paused` for ten minutes — « their phone stopped opening it… restart it from the card or the notification » — with
+    no card anywhere, and a « Toujours » site got its restart card only after those ten minutes. Now at once: a
+    « Toujours » site asks its restart card, any other is asked again (`not_allowed`: ask_phone_exit). A session the
+    person stopped still answers `paused` (no new card behind their « Arrêter »)."""
+    bridge = exit_bridge(bridges, idle_minutes=0.05)
+    bridge.put("/v1/exit/sites/always.example", headers=AUTH, json={"mode": "always"})
+    idle = start_session(bridge, ["always.example", SITE])
+    stopped = start_session(bridge, ["stopped.example"])
+    assert bridge.delete(f"/v1/exit/sessions/{stopped['id']}", headers=AUTH).status_code == 200
+    assert wait_for(lambda: idle["id"] in [j["id"] for j in bridge.get("/v1/exit/journal", headers=AUTH).json()["sessions"]
+                                           if j["ended"] == "idle"], timeout=15)
+
+    async def streams():
+        lines = []
+        for host in ("www.always.example", HOST, "www.stopped.example"):
+            line, _, writer = await exit_stream(sock(bridge), host)
+            writer.close()
+            lines.append(line)
+        return lines
+
+    assert asyncio.run(streams()) == ["ERR paused", "ERR not_allowed", "ERR paused"]
+    [card] = cards(bridge)
+    assert card["bip_exit"]["site"] == "always.example" and card["bip_exit"]["kind"] == "restart", card

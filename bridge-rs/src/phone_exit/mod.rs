@@ -1126,12 +1126,16 @@ async fn decide(state: &AppState, host: &str, agent: &str) -> Result<(String, Ar
             return Err(if hub().tunnel_refused_lately() { "phone_refused" } else { "not_started" }.into());
         }
         if let Some(ended) = store.recent_end(agent, host, py::time_time()) {
-            return Err(match ended.ended.as_deref() {
-                Some("expired") => "expired",
-                Some("off") => "off",
-                _ => "paused",
+            match ended.ended.as_deref() {
+                Some("expired") => return Err("expired".into()),
+                Some("off") => return Err("off".into()),
+                // over because nothing used it for its idle limit (never while its agent worked: `watch`): no ten
+                // minutes of « paused » telling the agent to restart it « from the card » when there is none (Alex's
+                // Vinted job, 04/12: « carte de réactivation pas validée à temps », the task gave up). A « Toujours »
+                // site asks its restart card below; any other is asked again (`not_allowed`: ask_phone_exit)
+                Some("idle") => {}
+                _ => return Err("paused".into()),
             }
-            .into());
         }
         if store.always_site(host).is_some() {
             let (c, a, h) = (config.clone(), agent.to_string(), host.to_string());
