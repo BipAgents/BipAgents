@@ -141,7 +141,8 @@ fn cut_on_word(text: &str, n: usize) -> String {
 }
 
 /// The conversation's `pending.background`: its tasks at work (from jobs.rs `launched_all`), then its sub-agents;
-/// oldest first. `line`: the work's subject for the working line (`line_of`, in `lang`), when it has a plain one.
+/// oldest first. `line`: the work's subject for the working line (`line_of`, in `lang`), when it has a plain one; the
+/// raw title never goes on the wire (review 04/12).
 pub fn entries(tasks: &[Dict], subagents: &[Subagent], agent: &str, lang: &str, today: chrono::NaiveDate, now: f64) -> Vec<Value> {
     let mut out: Vec<(f64, Value)> = Vec::new();
     for job in tasks.iter().filter(|j| crate::jobs::at_work_now(j, now)) {
@@ -150,13 +151,13 @@ pub fn entries(tasks: &[Dict], subagents: &[Subagent], agent: &str, lang: &str, 
         out.push((
             started,
             json!({"id": tk::str_or_empty(job.get("id")), "kind": "task", "agent": tk::str_or_empty(job.get("agent")),
-                   "title": title_of(&title), "started": started, "line": line_of(&title, lang, today)}),
+                   "started": started, "line": line_of(&title, lang, today)}),
         ));
     }
     for sub in subagents {
         out.push((
             sub.started,
-            json!({"id": sub.id, "kind": "subagent", "agent": agent, "title": sub.title, "started": sub.started,
+            json!({"id": sub.id, "kind": "subagent", "agent": agent, "started": sub.started,
                    "line": line_of(&sub.title, lang, today)}),
         ));
     }
@@ -303,6 +304,20 @@ mod tests {
         assert!(entries(&[failed, stopped], &[], "vie", "fr", day(), 400.0).is_empty());
         // waiting its turn (room): at work
         assert_eq!(entries(&[job("paused", json!({"reason": "memory"}))], &[], "vie", "fr", day(), 400.0).len(), 1);
+        assert!(e[0].get("title").is_none(), "no raw title on the wire");
+    }
+
+    /// Review 04/12: a wait without an end never keeps the line spinning: the credit (a pack, the next month) never;
+    /// room only until the person is told it goes once there is room (`WAIT_TOLD_AFTER`); a move while it lasts.
+    #[test]
+    fn a_long_wait_does_not_keep_the_line_spinning() {
+        let at = |extra: Value, now: f64| entries(&[job("paused", extra)], &[], "vie", "fr", day(), now).len();
+        assert_eq!(at(json!({"reason": "credit"}), 400.0), 0, "the credit's wait has no end");
+        assert_eq!(at(json!({"reason": "space", "waiting_since": 300.0}), 400.0), 1, "a short wait for room");
+        assert_eq!(at(json!({"reason": "memory", "waiting_since": 300.0, "wait_told": true}), 400.0), 0, "told: no more");
+        assert_eq!(at(json!({"reason": "memory", "waiting_since": 300.0}), 300.0 + crate::jobs::WAIT_TOLD_AFTER + 1.0), 0);
+        assert_eq!(at(json!({"reason": "moving"}), 400.0 + 86_400.0), 1, "a move");
+        assert_eq!(at(json!({"reason": "budget"}), 400.0), 0, "waits for the person");
     }
 
     #[test]

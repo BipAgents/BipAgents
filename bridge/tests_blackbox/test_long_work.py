@@ -667,7 +667,8 @@ def test_a_task_at_work_shows_its_agent_working_until_its_message_lands(bridges,
     assert wait_until(lambda: jobs(bridge) and jobs(bridge)[0]["state"] == "running", timeout=20)
     assert wait_until(lambda: background_of(bridge, "api_c")[0], timeout=10)
     works, counted = background_of(bridge, "api_c")
-    assert [(w["kind"], w["agent"], w["title"]) for w in works] == [("task", "wellness", "Veste en laine")]
+    assert [(w["kind"], w["agent"]) for w in works] == [("task", "wellness")]
+    assert "title" not in works[0]   # no raw title on the wire, only its plain line
     assert isinstance(works[0]["started"], (int, float)) and counted == 1
     assert works[0]["line"] == "Veste en laine…"   # its subject on the working line
     # its end, then the agent's message: no more
@@ -698,7 +699,7 @@ def test_a_sub_agent_at_work_shows_its_agent_working_until_its_report_comes(brid
     hermes.add_session("api_d", rows, title="Devis")
     assert wait_until(lambda: background_of(bridge, "api_d")[0], timeout=45)
     works, counted = background_of(bridge, "api_d")
-    assert [(w["kind"], w["id"], w["title"]) for w in works] == [("subagent", "deleg_ab12", "Compare les trois devis de toiture")]
+    assert [(w["kind"], w["id"]) for w in works] == [("subagent", "deleg_ab12")]
     assert works[0]["line"] == "Compare les trois devis de toiture…"
     assert counted == 1
     hermes.add_session("api_d", rows + [{"role": "user", "content": "[ASYNC DELEGATION COMPLETE — deleg_ab12]\n\nTrois devis.",

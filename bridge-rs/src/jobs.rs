@@ -2042,9 +2042,20 @@ pub fn launched_all(config: &crate::config::Config, agent: &str, sessions: &[Str
 pub const LINE_HANDBACK_MAX: f64 = 20.0 * 60.0;
 
 /// A task at work on the conversation it was launched from (bg_work.rs: the conversation shows the agent working):
-/// while under way, and once over until its message is written (`handed_back`), `LINE_HANDBACK_MAX` at most. Over
-/// without anything to tell (it failed, or the person stopped it): no more.
+/// while running or starting, and once over until its message is written (`handed_back`), `LINE_HANDBACK_MAX` at
+/// most. Over without anything to tell (it failed, or the person stopped it): no more. Paused, only while the wait is
+/// short: a move, or room (« memory », « space ») until the person is told it goes once there is room
+/// (`WAIT_TOLD_AFTER`); never the credit (a pack or the next month): a line never spins for days (review 04/12).
+/// The Stop button still counts every wait (`launched_from`).
 pub fn at_work_now(job: &Dict, now: f64) -> bool {
+    if state_of(job) == "paused" {
+        let reason = tk::str_or_empty(job.get("reason"));
+        let since = job.get("waiting_since").and_then(Value::as_f64);
+        return reason == "moving"
+            || ([MEMORY_REASON, SPACE_REASON].contains(&reason.as_str())
+                && job.get("wait_told") != Some(&json!(true))
+                && since.is_none_or(|s| now - s < WAIT_TOLD_AFTER));
+    }
     if under_way(job) {
         return true;
     }
