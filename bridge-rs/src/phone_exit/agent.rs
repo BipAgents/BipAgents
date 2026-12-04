@@ -283,10 +283,15 @@ away, or between two networks). Do NOT say the site blocks you, do NOT guess abo
 Wait a little and retry once; if it still fails, tell them in one short sentence that their phone stopped opening the \
 site and that they can start it again from the card or the notification. Never say « relay », « server » or \
 « session ».",
-        "not_started" => "your person said yes, but their phone has not started opening this site (it could not \
-connect, or it was stopped). Do NOT say the site blocks you, do NOT blame their Wi-Fi or mobile network. Retry once in \
-a little while; if it still fails, tell them in one short sentence that their phone could not open the site and that \
-they can try again (e.g. « Ton téléphone n'a pas pu ouvrir le site. Réessaie. », in their language). Never say \
+        "not_started" => "your person said yes, but their phone never connected to open this site (the relay did \
+not start on it). Do NOT say the site blocks you, do NOT blame their Wi-Fi or mobile network. Retry once in a little \
+while; if it still fails, tell them in one short sentence that their phone did not connect and that they can open the \
+app and try again (e.g. « Ton téléphone ne s'est pas connecté. Ouvre l'app et réessaie. », in their language). Never \
+say « relay », « server » or « session ».",
+        "phone_refused" => "your person said yes, but their phone tried to connect and was not accepted (its link \
+to here is not valid any more). Do NOT say the site blocks you, do NOT blame their Wi-Fi or mobile network, do not \
+retry in a loop. Tell them in one short sentence that their phone was not accepted and that they can open the app and \
+try again (e.g. « Ton téléphone n'a pas été accepté. Ouvre l'app et réessaie. », in their language). Never say \
 « relay », « server » or « session ».",
         "wifi_only" => "your person's phone is on mobile data and they allow it on Wi-Fi only. Tell them; wait until \
 they are on Wi-Fi or they change it.",
@@ -298,8 +303,10 @@ you still need it.",
         "not_allowed" => "this site is not in your person's phone list for this task. Call ask_phone_exit if you \
 need it.",
         "rate" => "too many new connections in a minute: go on more slowly.",
-        "dns" | "connect" => "your person's phone could not reach the site (its network or the site is down). Retry \
-later.",
+        "dns" | "connect" => "your person's phone is connected, but it could not reach this site itself (its own \
+network, or the site is down). Retry later; if it still fails, tell them in one short sentence that their phone \
+could not reach the site (e.g. « Ton téléphone n'arrive pas à joindre le site. »). Never say « relay », « server » or \
+« session ».",
         "private" => "your person's phone refused this address (a local or blocked address on their network: an \
 ad blocker, for example). Not an error of the site.",
         _ => "your person's phone refused this connection. Don't say the site blocks you.",
@@ -592,9 +599,14 @@ Reference #18.6b2d1402.1796113600.3c1f9a2";
         let paused = refusal_text("paused", "ameli.fr");
         assert!(paused.contains("stopped opening it") && paused.contains("Do NOT say the site blocks you"));
         // 04/12 (Alex's Android): a phone that never carried the site is no network trouble of theirs
+        // and each case in its own words, so the person's next try tells which one it was
         let never = refusal_text("not_started", "vinted.fr");
-        assert!(never.contains("not started") && never.contains("do NOT blame their Wi-Fi"), "{never}");
-        for code in ["paused", "not_started"] {
+        assert!(never.contains("never connected") && never.contains("do NOT blame their Wi-Fi"), "{never}");
+        assert!(never.contains("Ton téléphone ne s'est pas connecté"), "{never}");
+        let refused = refusal_text("phone_refused", "vinted.fr");
+        assert!(refused.contains("was not accepted") && refused.contains("Ton téléphone n'a pas été accepté"), "{refused}");
+        assert!(refusal_text("connect", "vinted.fr").contains("Ton téléphone n'arrive pas à joindre le site"));
+        for code in ["paused", "not_started", "phone_refused", "dns"] {
             assert!(refusal_text(code, "vinted.fr").contains("Never say « relay », « server » or « session »"));
         }
         assert!(refusal_text("wifi_only", "ameli.fr").contains("Wi-Fi only"));

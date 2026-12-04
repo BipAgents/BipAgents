@@ -315,8 +315,8 @@ type Note = (String, String, Instant);
 /// Codes about the whole session (every host of the site): the others (a tracker the home DNS blocks: `private`, a
 /// host down: `dns`, `connect`…) are told only for a page on that very host (lab 6/11: a refused `dd.leboncoin.fr`
 /// made the agent think the page itself had failed).
-const SITE_WIDE: [&str; 8] =
-    ["paused", "not_started", "wifi_only", "off", "expired", "not_allowed", "rate", "network_changed"];
+const SITE_WIDE: [&str; 9] =
+    ["paused", "not_started", "phone_refused", "wifi_only", "off", "expired", "not_allowed", "rate", "network_changed"];
 
 #[derive(Default)]
 pub struct Hub {
@@ -325,6 +325,9 @@ pub struct Hub {
     live: Mutex<HashMap<String, Arc<Live>>>,
     /// Per agent: (host, refusal code, when) — what the browser tool tells it (`WHY`).
     notes: Mutex<HashMap<String, Vec<Note>>>,
+    /// When a phone's tunnel was last refused for its key (`tunnel_route`): a session no phone ever carried is then
+    /// told `phone_refused` (the phone tried, it was not accepted), else `not_started` (no phone came at all).
+    refused_tunnel: Mutex<Option<Instant>>,
 }
 
 pub fn hub() -> &'static Hub {
@@ -333,6 +336,11 @@ pub fn hub() -> &'static Hub {
 }
 
 impl Hub {
+    /// A phone's tunnel refused for its key in the last `NOTE_KEEP`.
+    fn tunnel_refused_lately(&self) -> bool {
+        self.refused_tunnel.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at.elapsed() < NOTE_KEEP)
+    }
+
     fn tunnel(&self) -> Option<Arc<Tunnel>> {
         self.current.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|t| !t.stop.is_cancelled())
     }
@@ -684,6 +692,7 @@ async fn tunnel_route(
             state.guard.fail(address.as_deref(), "bridge key");
         }
         tracing::info!(target: "bipbridge::phone_exit", "phone exit: tunnel refused (credentials)");
+        *hub().refused_tunnel.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(ws) = ws else { return StatusCode::BAD_REQUEST.into_response() };
@@ -1016,9 +1025,13 @@ async fn decide(state: &AppState, host: &str, agent: &str) -> Result<(String, Ar
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
-            // accepted, and no phone ever carried it (its tunnel refused, the relay never started): not « paused » —
-            // the agent read « lost its network » there and blamed the person's Wi-Fi (Alex's Android, 04/12)
-            return Err(if s.ever_active { "paused" } else { "not_started" }.into());
+            // accepted, and no phone ever carried it: not « paused » — the agent read « lost its network » there and
+            // blamed the person's Wi-Fi (Alex's Android, 04/12). A phone refused for its key lately: `phone_refused`
+            // (it tried); none: `not_started` (no phone came). Each said in its own words (agent.rs `refusal_text`).
+            if s.ever_active {
+                return Err("paused".into());
+            }
+            return Err(if hub().tunnel_refused_lately() { "phone_refused" } else { "not_started" }.into());
         }
         if let Some(ended) = store.recent_end(agent, host, py::time_time()) {
             return Err(match ended.ended.as_deref() {

@@ -211,7 +211,8 @@ Codes (snake_case; `OPEN_ERR` payloads, the hub's answers to the proxy, the agen
 | Code | Who | Meaning |
 |---|---|---|
 | `paused` | bridge | the phone that carried this site's session carries it no more (stopped, put away, network lost) |
-| `not_started` | bridge | the person said yes but no phone ever carried the session (its tunnel refused, the relay never started): never told as a network trouble |
+| `not_started` | bridge | the person said yes but no phone ever carried the session (no phone came: the relay never started on it): never told as a network trouble |
+| `phone_refused` | bridge | the same, and a phone's tunnel was refused for its key in the last 2 min (it tried, it was not accepted) |
 | `wifi_only` | both | the phone is on mobile data and the person allows Wi-Fi only |
 | `not_allowed` | both | the site is not in a live session or « Toujours » for this agent (or the agent is not the person's own) |
 | `expired` | bridge | the session's time limit is reached |
