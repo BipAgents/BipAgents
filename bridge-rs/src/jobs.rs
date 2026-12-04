@@ -3105,6 +3105,33 @@ mod tests {
         assert!(ids(&["s2"], true).is_empty());
     }
 
+    /// Review 04/12: the Stop button counts every wait (`launched_from`), told or not; the working line only a short
+    /// one (`at_work_now`: a move; room until the person is told; never the credit).
+    #[test]
+    fn the_stop_counts_every_wait_the_line_only_a_short_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let waits = [
+            ("t0000000000e1", crate::credit::REASON),
+            ("t0000000000e2", MEMORY_REASON),
+            ("t0000000000e3", SPACE_REASON),
+            ("t0000000000e4", "moving"),
+        ];
+        for (id, reason) in waits {
+            let extra = json!({"reason": reason, "from_session": "s1", "waiting_since": 100.0, "wait_told": true});
+            save(&config, &a_task(id, "quotidien", "paused", extra)).unwrap();
+        }
+        let stop = launched_from(&config, "quotidien", &["s1".to_string()], false);
+        let mut ids: Vec<String> = stop.iter().map(|j| tk::str_or_empty(j.get("id"))).collect();
+        ids.sort();
+        assert_eq!(ids, waits.map(|(id, _)| id), "the Stop button: every wait");
+        let later = 100.0 + WAIT_TOLD_AFTER + 1.0;
+        let line: Vec<String> =
+            stop.iter().filter(|j| at_work_now(j, later)).map(|j| tk::str_or_empty(j.get("id"))).collect();
+        assert_eq!(line, ["t0000000000e4"], "the line: a move only");
+    }
+
     #[test]
     fn numbers_and_counters() {
         let session: Dict =
