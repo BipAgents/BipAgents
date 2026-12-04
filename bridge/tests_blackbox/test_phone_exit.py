@@ -1198,3 +1198,25 @@ def test_a_tasks_card_shows_where_it_was_asked_and_its_call_waits_for_the_yes(br
     fakes.hermes.rounds = 3   # the task's run, and the turn telling its end, over as Hermes says
     none_for_a_while(fakes, job["session_id"])
     none_for_a_while(fakes, "api_ask")
+
+
+@pytest.mark.slow
+def test_a_late_yes_to_a_tasks_card_goes_on_where_the_task_was_asked(bridges, fakes):
+    """The same card unanswered within the call's wait: the task is told it stays (never « give up »); its run then
+    ends. The person's « Oui » later brings the agent back where the task was asked — where they are —, never in the
+    task's own conversation nobody sees: « start it again »."""
+    from test_cards_resume import once
+    from test_sandbox import TOKENS
+    bridge = vie_install(bridges, fakes, task_wait_seconds=1)
+    job, gate = task_from(bridge, fakes, "api_ask2")
+    said = text_of(call(bridge, "ask_phone_exit", {"site": SITE, "reason": "Access denied"},
+                        token=TOKENS["vie"], session=job["session_id"]))
+    assert "hasn't answered" in said and "brings you back" in said, said
+    gate.set()
+    fakes.hermes.rounds = 3   # the task's run, and the turn telling its end, over as Hermes says
+    assert wait_until(lambda: tasks(bridge)[0]["state"] == "done", timeout=30), tasks(bridge)
+    [card] = cards(bridge)
+    assert bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": card["run_id"],
+                                                          "request_id": card["request_id"], "choice": "once"}).status_code == 200
+    told = once(fakes, "api_ask2")
+    assert "ALLOWED" in told and f"open {SITE} again now" in told and "start_task" in told, told

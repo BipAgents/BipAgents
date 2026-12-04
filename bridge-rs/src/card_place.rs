@@ -911,6 +911,28 @@ fn forget(config: &Config, run_id: &str) {
     update(config, run_id, |p| p.decided = None);
 }
 
+/// A phone exit's card asked in a background task that is over now (done, failed): the conversation that task was
+/// asked from, and its title. Its answer goes on there, where the person is, never in the task's own conversation
+/// nobody sees (1.2): Alex's Vinted job, 04/12 (« Réponds Oui à la carte et je relance le tour complet »). None: any
+/// other card, or a task still under way (its own turn learns the answer, or resumes there).
+fn task_over(config: &Config, card: &str, place: &Place) -> Option<(String, String)> {
+    if !card.starts_with(crate::phone_exit::store::RUN_PREFIX) {
+        return None;
+    }
+    let session = place.session.as_deref()?;
+    let asked_from = place.report.as_deref().filter(|r| *r != session)?;
+    let task = crate::jobs::tasks(config).into_iter().find(|j| {
+        j.get("agent").and_then(Value::as_str) == Some(place.agent.as_str())
+            && j.get("session_id").and_then(Value::as_str) == Some(session)
+    })?;
+    let state = task.get("state").and_then(Value::as_str).unwrap_or("");
+    if !["done", "failed"].contains(&state) {
+        return None;
+    }
+    let title = task.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+    Some((asked_from.to_string(), title))
+}
+
 /// Where the agent goes on: the conversation whose turn asked (a task's own), else the one it showed in, else main.
 pub fn resume_in(place: &Place) -> String {
     place.session.clone().or_else(|| place.report.clone()).unwrap_or_else(|| "main".to_string())
@@ -1159,15 +1181,26 @@ fn resume(state: &AppState, card: &str, place: &Place, decision: &Decision) {
     if !claim(&config, card) {
         return;
     }
-    let key = (agent.name.clone(), resume_in(place));
+    let over = task_over(&config, card, place);
+    let conversation = match &over {
+        Some((asked_from, _)) => asked_from.clone(),
+        None => resume_in(place),
+    };
+    let key = (agent.name.clone(), conversation);
     let first = {
         let mut waiting = RESUMES.lock().unwrap_or_else(|e| e.into_inner());
         let list = waiting.entry(key.clone()).or_default();
         // « Je le taperai moi-même »: the person signed in themselves, the agent goes on (secrets.rs)
         let ok = allowed(&decision.choice) || decision.choice == crate::secrets::SELF;
-        let words = crate::secrets::resume_words(card, &decision.choice, &place.summary)
+        let mut words = crate::secrets::resume_words(card, &decision.choice, &place.summary)
             .or_else(|| crate::phone_exit::agent::resume_words(&config, &place.agent, card, ok))
             .unwrap_or_else(|| told_words(&config, card, &place.summary, ok));
+        if let (Some((_, title)), true) = (&over, ok) {
+            words.push_str(&format!(
+                " (your background task « {title} » that needed it is over: start it again with start_task to finish \
+                 it, now that it can)"
+            ));
+        }
         list.push((card.to_string(), words, ok));
         list.len() == 1
     };
