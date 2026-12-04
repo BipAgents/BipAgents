@@ -524,11 +524,11 @@ guarda también la dirección de correo escrita, en claro, y una huella de la di
 **Tu contrato.** La fecha de inicio, la del correo de confirmación y, si desistes del contrato, la fecha y la hora de
 tu desistimiento.
 
-**Crédito de IA usado.** El importe que la clave de IA de cada servidor ha gastado en el mes, consultado en el enrutador
-de IA una vez por minuto como máximo, y el crédito traspasado: un importe, nunca tus mensajes.
+**Crédito de IA usado.** El importe que la clave de IA de cada servidor ha gastado en la semana, consultado en el
+enrutador de IA una vez por minuto como máximo: un importe, nunca tus mensajes.
 
 **En un plan Duo o Familia**, el crédito de IA es compartido: la persona que paga ve en su app el importe que cada
-servidor ha usado en el mes (y su estimación en mensajes) y el límite mensual que le haya dado. Una persona invitada ve
+servidor ha usado esta semana (y su estimación en mensajes) y el límite semanal que le haya dado. Una persona invitada ve
 lo que queda para todos, lo que ha usado y su límite, nunca lo que han usado los demás. Estos importes no dicen nada
 del contenido: **nadie ve lo que escribe cada uno ni lo que hacen sus agentes**. Finalidad: permitir a la persona que
 paga seguir el crédito de la familia y fijar límites, y a cada persona saber lo que le queda; base jurídica: la
@@ -637,7 +637,8 @@ responde, si su Hermes Agent funciona o duerme, su versión de BipAgents, la hor
 correcta, la memoria que usa, si hay una tarea en curso, el número de sus agentes que tienen su propio espacio y tu
 zona horaria (la hora de su última solicitud de la app y de su próxima rutina también se envían, pero el guichet no
 las guarda). **Nunca contenido.** Estos datos sirven para detectar una avería, trasladar los servidores (durante tu noche,
-nunca en plena tarea), hacer las actualizaciones por oleadas y avisar a Kerfy Studio.
+nunca en plena tarea), recargar tu crédito de IA el lunes a las 4:00 a tu hora, hacer las actualizaciones por oleadas
+y avisar a Kerfy Studio.
 
 Cuando la máquina de tu servidor se avería, se traslada o vuelve, tus teléfonos reciben un aviso a través del relé de
 notificaciones, con un texto genérico: para ello, el guichet guarda los tokens sellados de tus teléfonos vinculados a

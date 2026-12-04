@@ -68,7 +68,7 @@ diese Bedingungen.
 **Das Jahresabo** kostet höchstens 10 Monate für 12 und wird auf einmal, im Voraus, für die 12 Monate bezahlt. Es
 verlängert sich jedes Jahr zum selben Preis, außer bei einer vorher angekündigten Preisänderung (Abschnitt 5), bis du
 es kündigst; vor jeder Verlängerung erinnert dich Kerfy Studio daran (Abschnitt 5: immer bei der Website, in der App,
-wenn wir deine E-Mail-Adresse kennen). Sein KI-Guthaben gibt es Monat für Monat, wie beim Monatsabo (Abschnitt 6). Die
+wenn wir deine E-Mail-Adresse kennen). Sein KI-Guthaben gibt es Woche für Woche, wie beim Monatsabo (Abschnitt 6). Die
 Preise auf der Website sind niedriger als in den Stores.
 
 **Die Preise der Website in jeder Währung.** Auf der Website hat jede Währung ihre eigenen Preise, von Kerfy Studio
@@ -93,9 +93,10 @@ Für jede Person des Tarifs:
 - **Die Stimmen der Bips**, auf ihrem Telefon, wenn es das kann, sonst von ihrem Server.
 - **Eine verschlüsselte Sicherung wenige Minuten nach jeder Aktivität und mindestens einmal am Tag** (Abschnitt 9).
 
-**Das KI-Guthaben des Tarifs**: 5,00 € (Solo), 9,00 € (Duo) oder 16,00 € (Familie) Nutzung des KI-Modells pro Monat,
-geteilt von allen Personen des Tarifs, in der App als geschätzte Zahl von Nachrichten angezeigt: etwa 7.000, 13.000
-oder 24.000 Nachrichten pro Monat mit dem Modell des Angebots (Abschnitt 6).
+**Das KI-Guthaben des Tarifs**: 1,20 € Nutzung des KI-Modells pro Person und pro Woche, also 1,20 € (Solo), 2,40 €
+(Duo) oder 7,20 € (Familie), geteilt von allen Personen des Tarifs. Es kommt jeden Montag neu. Die App zeigt es als
+geschätzte Zahl von Nachrichten: etwa 1.800, 3.600 oder 10.800 Nachrichten pro Woche mit dem Modell des Angebots
+(Abschnitt 6).
 
 **Wo.** Die Server werden zuerst bei OVHcloud gemietet (Rechenzentren in der Europäischen Union), dann bei Hetzner
 (Deutschland oder Finnland), dann bei OVHcloud für kleinere Server, je nachdem, was verfügbar ist. Sie stehen alle in
@@ -132,8 +133,8 @@ Abschnitt 5.10).
   zeigt dir, ob sie gilt, wann sie endet und welcher Preis danach folgt. Deine Karte wird bei der Zahlung abgefragt,
   aber vor dem Ende der Woche wird nichts abgebucht; die Bestätigungs-E-Mail nennt dir ihr Enddatum und diesen Preis
   noch einmal.
-- Während der kostenlosen Woche funktioniert alles wie im Tarif; das KI-Guthaben des Tarifs (Abschnitt 6) gilt für die
-  ganze Woche.
+- Während der kostenlosen Woche funktioniert alles wie im Tarif, außer dem KI-Guthaben: Jede Person hat ein eigenes
+  Guthaben für die ganze kostenlose Woche, einmal gegeben; es wird montags nicht neu aufgeladen.
 - **Am Ende der Woche beginnt das kostenpflichtige Abo von selbst**, außer du hast es vor dem Ende gekündigt: im Store
   (im App Store mindestens 24 Stunden vor dem Ende, nach den Bedingungen von Apple) oder, auf der Website, auf der
   Kundenseite von Stripe (Abschnitt 11). Nichts wird abgebucht, wenn du vorher aufhörst.
@@ -175,35 +176,39 @@ Abschnitt 5.10).
 
 ## 6. Das KI-Guthaben und das Modell
 
-- Jeder Tarif hat ein **KI-Guthaben pro Monat: 5,00 € für Solo, 9,00 € für Duo, 16,00 € für Familie**: Nutzung des
-  Modells, berechnet zu dem Preis, den der Anbieter Kerfy Studio in Rechnung stellt. Bei Duo oder Familie **gehört
-  dieses Guthaben allen Personen des Tarifs**: Ihre Agenten nutzen es gemeinsam, ohne festen Anteil für jede Person.
-- **In Nachrichten**: Die App zeigt das Guthaben als **geschätzte Zahl von Nachrichten** mit dem Modell des Angebots. Als Anhaltspunkt,
-  mit dem heutigen Modell und abgerundet: **etwa 7.000 Nachrichten pro Monat für Solo, 13.000 für Duo und
-  24.000 für die ganze Familie**. Es ist eine Schätzung, kein Versprechen: Was eine Nachricht kostet, hängt von ihrer
-  Länge, den angehängten Dateien und dem Modell ab. Eine Nachricht ist hier ein einfacher Austausch: Eine **Aufgabe im
-  Browser** oder eine **Hintergrundaufgabe** reiht viele Aufrufe des Modells aneinander und zählt viel mehr, oft so
-  viel wie mehrere Dutzend Nachrichten; die App zeigt laufend, was übrig ist.
-- **Übertrag**: Das Guthaben des Tarifs, das du nicht genutzt hast, geht in den nächsten Monat über, für höchstens
-  einen Monat mehr.
-- **Jahresabo**: Sein KI-Guthaben ist das des Monatsabos und wird jeden Monat gegeben (nicht die 12 Monate auf einmal),
-  mit demselben Übertrag.
-- **Zusätzliches Guthaben**: Du kannst in der App welches kaufen (Einstellungen › Alles-inklusive-Angebot ›
-  KI-Guthaben hinzufügen), in zwei Paketen: **2 € inkl. MwSt. für 1,40 € Guthaben** und **5 € inkl. MwSt. für
-  3,50 € Guthaben** (MwSt. und die Provision des App-Stores machen etwa 30 % aus); die App zeigt für jedes die
-  geschätzte Zahl der Nachrichten mit dem Modell des Angebots (dieselbe Schätzung wie oben), der Store seinen Preis. Es kommt zum Guthaben des Tarifs hinzu, für alle seine Personen. **Es verfällt nie**: Ist beim Ende des Abos noch welches übrig, bleibt es auf deinem Konto
-  und kommt mit deinem nächsten Abo zurück. Es geht nur verloren, wenn du dein Konto löschst.
-- **Guthaben des Monats verbraucht**: Die Gespräche gehen weiter, auf einem Spielraum von 20 % des monatlichen
+- Jeder Tarif hat ein **KI-Guthaben pro Woche: 1,20 € pro Person des Tarifs, also 1,20 € für Solo, 2,40 € für Duo,
+  7,20 € für Familie**: Nutzung des Modells, berechnet zu dem Preis, den der Anbieter Kerfy Studio in Rechnung stellt.
+  Bei Duo oder Familie **gehört dieses Guthaben allen Personen des Tarifs**: Ihre Agenten nutzen es gemeinsam, ohne
+  festen Anteil für jede Person.
+- **In Nachrichten**: Die App zeigt das Guthaben als **geschätzte Zahl von Nachrichten** mit dem Modell des Angebots.
+  Als Anhaltspunkt: Mit dem heutigen Modell ergeben 1,20 € etwa 1.850 Nachrichten, hier auf 1.800 pro Person abgerundet:
+  **etwa 1.800 Nachrichten pro Woche für Solo, 3.600 für Duo und 10.800 für die ganze Familie**. Es ist eine Schätzung,
+  kein Versprechen: Was eine Nachricht kostet, hängt von ihrer Länge, den angehängten Dateien und dem Modell ab. Eine
+  Nachricht ist hier ein einfacher Austausch: Eine **Aufgabe im Browser** oder eine **Hintergrundaufgabe** reiht viele
+  Aufrufe des Modells aneinander und zählt viel mehr, oft so viel wie mehrere Dutzend Nachrichten; die App zeigt
+  laufend, was übrig ist.
+- **Jeden Montag**: Das Guthaben wird um 4 Uhr morgens neu aufgeladen (Uhrzeit deines Servers). Guthaben der Woche,
+  das du nicht genutzt hast, geht nicht in die nächste Woche über.
+- **Jahresabo**: Sein KI-Guthaben ist das des Monatsabos und wird jede Woche gegeben (nicht das ganze Jahr auf
+  einmal), ebenfalls ohne Übertrag.
+- **Zusätzliches Guthaben**: Du kannst in der App welches kaufen (Einstellungen › Alles-inklusive-Angebot › KI-Guthaben
+  hinzufügen), in zwei Paketen: **2 € inkl. MwSt. für 1,40 € Guthaben** und **5 € inkl. MwSt. für 3,50 € Guthaben**
+  (MwSt. und die Provision des App-Stores machen etwa 30 % aus); die App zeigt für jedes die geschätzte Zahl der
+  Nachrichten mit dem Modell des Angebots (dieselbe Schätzung wie oben), der Store seinen Preis. Es kommt zum Guthaben
+  des Tarifs hinzu, für alle seine Personen. Es wird genutzt, wenn das Guthaben der Woche verbraucht ist, und bleibt von
+  Woche zu Woche. **Es verfällt nie**: Ist beim Ende des Abos noch welches übrig, bleibt es auf deinem Konto und kommt
+  mit deinem nächsten Abo zurück. Es geht nur verloren, wenn du dein Konto löschst.
+- **Guthaben der Woche verbraucht**: Die Gespräche gehen weiter, auf einem Spielraum von 20 % des wöchentlichen
   Guthabens des Tarifs, geteilt wie das Guthaben; Routinen, der Browser der Agenten und Hintergrundaufgaben pausieren.
-  Sie laufen von selbst wieder am 1. des nächsten Monats oder sobald die Person, die zahlt, Guthaben hinzufügt. Was
+  Sie laufen von selbst wieder am nächsten Montag um 4 Uhr oder sobald die Person, die zahlt, Guthaben hinzufügt. Was
   auf dem Spielraum verbraucht wird, zählt wie das übrige Guthaben (es wird vom hinzugefügten Guthaben genommen); es
-  wird nicht in den nächsten Monat übertragen.
+  wird nicht vom Guthaben der nächsten Woche genommen.
 - **Spielraum auch verbraucht**: Die Agenten aller Personen des Tarifs rufen das KI-Modell nicht mehr auf, bis zum
-  nächsten Monat oder bis die Person, die zahlt, Guthaben hinzufügt. Die Server, die Dateien und die Sicherungen
+  nächsten Montag oder bis die Person, die zahlt, Guthaben hinzufügt. Die Server, die Dateien und die Sicherungen
   laufen weiter; die App sagt es jeder Person und bietet die Pakete an.
-- **Limit pro Person** (Duo und Familie): Die Person, die zahlt, kann jeder Person ein monatliches Limit geben
+- **Limit pro Person** (Duo und Familie): Die Person, die zahlt, kann jeder Person ein wöchentliches Limit geben
   (Einstellungen › Alles-inklusive-Angebot). Ist ihr Limit erreicht, rufen die Agenten dieser Person das KI-Modell bis
-  zum nächsten Monat nicht mehr auf; der Rest des Guthabens bleibt den anderen. Die Person sieht ihr Limit in ihrer
+  zum nächsten Montag nicht mehr auf; der Rest des Guthabens bleibt den anderen. Die Person sieht ihr Limit in ihrer
   App.
 - Das Guthaben ist kein Geld: Es dient nur der Nutzung des KI-Modells im Angebot, ist nicht übertragbar und wird nicht
   erstattet, vorbehaltlich der Rechte, die dir das Gesetz gibt (Abschnitte 12 und 13).
@@ -257,7 +262,7 @@ Abschnitt 5.10).
   das des Tarifs, geteilt (Abschnitt 6). **Weder die Person, die zahlt, noch Kerfy Studio lesen ihre Agenten oder ihre Unterhaltungen**, außer dem,
   was sie teilen möchte: ein Agent, den sie zum Lesen teilt, was sie in einem Familienagenten schreibt (von seinen
   Mitgliedern gelesen), und ihr Kalender, wenn sie ihn für einen Familienagenten öffnet.
-- **Was die Person, die zahlt, sieht**: wie viel vom KI-Guthaben jede Person im Monat verbraucht hat (ein Betrag in
+- **Was die Person, die zahlt, sieht**: wie viel vom KI-Guthaben jede Person in dieser Woche verbraucht hat (ein Betrag in
   Euro und seine Schätzung in Nachrichten), um das Guthaben der Familie zu verfolgen und Limits zu setzen. **Nie, was
   jemand schreibt oder was seine Agenten tun.** Jede eingeladene Person sieht, was vom Guthaben für alle übrig ist,
   was sie verbraucht hat und ihr Limit, falls es eines gibt, nie, was die anderen verbraucht haben.

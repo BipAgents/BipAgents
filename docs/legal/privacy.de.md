@@ -566,11 +566,11 @@ Fingerabdruck der IP-Adresse (unten) höchstens 2 Tage auf.
 **Dein Vertrag.** Das Datum des Beginns, das Datum der Bestätigungs-E-Mail und, wenn du den Vertrag widerrufst, Datum
 und Uhrzeit deines Widerrufs.
 
-**Genutztes KI-Guthaben.** Der Betrag, den der KI-Schlüssel jedes Servers im Monat ausgegeben hat, höchstens einmal
-pro Minute beim KI-Router abgefragt, und das übertragene Guthaben: ein Betrag, nie deine Nachrichten.
+**Genutztes KI-Guthaben.** Der Betrag, den der KI-Schlüssel jedes Servers in der Woche ausgegeben hat, höchstens
+einmal pro Minute beim KI-Router abgefragt: ein Betrag, nie deine Nachrichten.
 
 **Bei einem Duo- oder Familien-Tarif** ist das KI-Guthaben geteilt: Die Person, die zahlt, sieht in ihrer App den
-Betrag, den jeder Server im Monat verbraucht hat (und seine Schätzung in Nachrichten), und das monatliche Limit, das
+Betrag, den jeder Server in dieser Woche verbraucht hat (und seine Schätzung in Nachrichten), und das wöchentliche Limit, das
 sie ihm gegeben hat. Eine eingeladene Person sieht, was für alle übrig ist, was sie verbraucht hat und ihr Limit, nie,
 was die anderen verbraucht haben. Diese Beträge sagen nichts über den Inhalt: **Niemand sieht, was jemand schreibt
 oder was seine Agenten tun**. Zweck: der Person, die zahlt, ermöglichen, das Guthaben der Familie zu verfolgen und
@@ -687,8 +687,8 @@ jeden Server, ob seine Bridge antwortet, ob sein Hermes Agent läuft oder schlä
 Uhrzeit seiner letzten erfolgreichen Sicherung, den Arbeitsspeicher, den er nutzt, ob darin gerade eine Aufgabe läuft,
 die Zahl seiner Agenten mit eigenem Bereich und deine Zeitzone (die Uhrzeit seiner letzten Anfrage der App und seiner
 nächsten Routine werden auch geschickt, aber der Guichet bewahrt sie nicht auf). **Nie Inhalte.** Diese Daten dienen
-dazu, einen Ausfall zu erkennen, Server zu verlegen (in deiner Nacht, nie mitten in einer Aufgabe), Updates in Wellen
-auszurollen und Kerfy Studio zu alarmieren.
+dazu, einen Ausfall zu erkennen, Server zu verlegen (in deiner Nacht, nie mitten in einer Aufgabe), dein KI-Guthaben
+montags um 4 Uhr deiner Zeit aufzuladen, Updates in Wellen auszurollen und Kerfy Studio zu alarmieren.
 
 Wenn die Maschine deines Servers ausfällt, verlegt wird oder zurückkommt, werden deine Telefone über das Relay für
 Benachrichtigungen informiert, mit einem allgemeinen Text: Dafür bewahrt der Guichet die versiegelten Tokens deiner

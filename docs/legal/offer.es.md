@@ -68,7 +68,7 @@ condiciones.
 **La suscripción anual** cuesta como mucho 10 meses por 12 y se paga de una vez, por adelantado, por los 12 meses.
 Se renueva cada año al mismo precio, salvo un cambio de precio anunciado con antelación (sección 5), hasta que la
 canceles; antes de cada renovación, Kerfy Studio te la recuerda (sección 5: siempre en el sitio, en la app si conocemos
-tu correo electrónico). Su crédito de IA se da mes a mes, como en la suscripción mensual (sección 6). Los precios del
+tu correo electrónico). Su crédito de IA se da semana a semana, como en la suscripción mensual (sección 6). Los precios del
 sitio son más bajos que los de las tiendas.
 
 **Los precios del sitio en cada moneda.** En el sitio, cada moneda tiene sus propios precios, fijados por Kerfy Studio
@@ -92,9 +92,9 @@ Para cada persona del plan:
 - **Las voces de los Bips**, en su teléfono cuando este lo permite; si no, desde su servidor.
 - **Una copia de seguridad cifrada unos minutos después de cada actividad, y al menos una vez al día** (sección 9).
 
-**El crédito de IA del plan**: 5,00 € (Solo), 9,00 € (Duo) o 16,00 € (Familia) de uso del modelo de IA cada mes,
-compartido por todas las personas del plan, que la app muestra como un número estimado de mensajes: unos 7.000, 13.000
-o 24.000 mensajes al mes con el modelo de la oferta (sección 6).
+**El crédito de IA del plan**: 1,20 € de uso del modelo de IA por persona y por semana, es decir 1,20 € (Solo), 2,40 €
+(Duo) o 7,20 € (Familia), compartido por todas las personas del plan. Vuelve cada lunes. La app lo muestra como un
+número estimado de mensajes: unos 1.800, 3.600 o 10.800 mensajes a la semana con el modelo de la oferta (sección 6).
 
 **Dónde.** Los servidores se alquilan primero a OVHcloud (centros de datos en la Unión Europea), después a Hetzner
 (Alemania o Finlandia) y después a OVHcloud para servidores más pequeños, según lo que esté disponible. Todos están en
@@ -130,8 +130,8 @@ y luego se borra ([política de privacidad](privacy.es.md), sección 5.10).
 - La semana gratis se aplica también **en el sitio**, con la misma regla (una por persona): la
   página de pedido te dice si se aplica, cuándo termina y el precio que la sigue. Tu tarjeta se pide al pagar, pero no
   se cobra nada antes del final de la semana; el correo de confirmación te recuerda su fecha de fin y ese precio.
-- Durante la semana gratis, todo funciona como en el plan; el crédito de IA del plan (sección 6) sirve para toda la
-  semana.
+- Durante la semana gratis, todo funciona como en el plan, salvo el crédito de IA: cada persona tiene un crédito aparte
+  para toda la semana gratis, dado una sola vez; no se recarga el lunes.
 - **Al final de la semana, la suscripción de pago empieza sola**, salvo que la hayas cancelado antes del final: en la
   tienda (en el App Store, al menos 24 horas antes del final, según las condiciones de Apple) o, en el sitio, en la
   página de cliente de Stripe (sección 11). No se cobra nada si lo dejas antes.
@@ -171,34 +171,38 @@ y luego se borra ([política de privacidad](privacy.es.md), sección 5.10).
 
 ## 6. El crédito de IA y el modelo
 
-- Cada plan tiene un **crédito de IA al mes: 5,00 € para Solo, 9,00 € para Duo, 16,00 € para Familia**: uso del modelo
-  contado al precio que el proveedor factura a Kerfy Studio. En un Duo o una Familia, este crédito **es de todas las
-  personas del plan**: sus agentes lo usan juntos, sin una parte fija para cada una.
-- **En mensajes**: la app muestra el crédito como un **número estimado de mensajes** con el modelo de la oferta. A título orientativo,
-  con el modelo actual y redondeado a la baja: **unos 7.000 mensajes al mes para Solo, 13.000
-  para Duo y 24.000 para toda la familia**. Es una estimación, no una promesa: el coste de un mensaje depende de su
-  longitud, de los archivos adjuntos y del modelo. Aquí, un mensaje es un intercambio sencillo: una **tarea en el
-  navegador** o una **tarea en segundo plano** encadena muchas llamadas al modelo y cuenta mucho más, a menudo lo
-  que varias decenas de mensajes; la app muestra lo que queda en todo momento.
-- **Traspaso**: el crédito del plan que no has usado pasa al mes siguiente, por un mes más como máximo.
-- **Suscripción anual**: su crédito de IA es el de la suscripción mensual, dado cada mes (no los 12 meses de golpe), con
-  el mismo traspaso.
+- Cada plan tiene un **crédito de IA por semana: 1,20 € por persona del plan, es decir 1,20 € para Solo, 2,40 € para
+  Duo, 7,20 € para Familia**: uso del modelo contado al precio que el proveedor factura a Kerfy Studio. En un Duo o una
+  Familia, este crédito **es de todas las personas del plan**: sus agentes lo usan juntos, sin una parte fija para cada
+  una.
+- **En mensajes**: la app muestra el crédito como un **número estimado de mensajes** con el modelo de la oferta. A
+  título orientativo, con el modelo actual, 1,20 € dan unos 1.850 mensajes, redondeados aquí a la baja a 1.800 por
+  persona: **unos 1.800 mensajes a la semana para Solo, 3.600 para Duo y 10.800 para toda la familia**. Es una
+  estimación, no una promesa: el coste de un mensaje depende de su longitud, de los archivos adjuntos y del modelo.
+  Aquí, un mensaje es un intercambio sencillo: una **tarea en el navegador** o una **tarea en segundo plano** encadena
+  muchas llamadas al modelo y cuenta mucho más, a menudo lo que varias decenas de mensajes; la app muestra lo que queda
+  en todo momento.
+- **Cada lunes**: el crédito se recarga a las 4 de la mañana (hora de tu servidor). El crédito de la semana que no has
+  usado no pasa a la semana siguiente.
+- **Suscripción anual**: su crédito de IA es el de la suscripción mensual, dado cada semana (no el año entero de golpe),
+  y tampoco se traspasa.
 - **Crédito adicional**: puedes comprarlo en la app (Ajustes › Plan todo incluido › Añadir crédito de IA), en dos
   recargas: **2 € IVA incluido por 1,40 € de crédito** y **5 € IVA incluido por 3,50 € de crédito** (el IVA y la
-  comisión de la tienda de aplicaciones se llevan alrededor del 30 %); la app indica para cada una el número estimado
-  de mensajes con el modelo de la oferta (la misma estimación que arriba), y la tienda su precio. Se añade al crédito del plan, para todas sus personas. **Nunca caduca**: si queda
-  cuando la suscripción termina, se conserva en tu cuenta y vuelve con tu próxima suscripción. Solo se pierde si
-  eliminas tu cuenta.
-- **Crédito del mes usado**: las conversaciones siguen, con un margen del 20 % del crédito mensual del plan,
+  comisión de la tienda de aplicaciones se llevan alrededor del 30 %); la app indica para cada una el número estimado de
+  mensajes con el modelo de la oferta (la misma estimación que arriba), y la tienda su precio. Se añade al crédito del
+  plan, para todas sus personas. Se usa una vez gastado el crédito de la semana y pasa de una semana a otra. **Nunca
+  caduca**: si queda cuando la suscripción termina, se conserva en tu cuenta y vuelve con tu próxima suscripción. Solo
+  se pierde si eliminas tu cuenta.
+- **Crédito de la semana usado**: las conversaciones siguen, con un margen del 20 % del crédito semanal del plan,
   compartido como el crédito; las rutinas, el navegador de los agentes y las tareas en segundo plano se pausan.
-  Vuelven solas el día 1 del mes siguiente o en cuanto la persona que paga añada crédito. Lo usado en el margen
-  cuenta como el resto del crédito (se toma del crédito añadido); no se traslada al mes siguiente.
-- **Margen usado también**: los agentes de todas las personas del plan dejan de llamar al modelo de IA hasta el mes
+  Vuelven solas el lunes siguiente a las 4:00 o en cuanto la persona que paga añada crédito. Lo usado en el margen
+  cuenta como el resto del crédito (se toma del crédito añadido); no se toma del crédito de la semana siguiente.
+- **Margen usado también**: los agentes de todas las personas del plan dejan de llamar al modelo de IA hasta el lunes
   siguiente o hasta que la persona que paga añada crédito. Los servidores, los archivos y las copias de seguridad siguen;
   la app avisa a cada persona y propone las recargas.
-- **Límite por persona** (Duo y Familia): la persona que paga puede dar a cada persona un límite mensual (Ajustes ›
+- **Límite por persona** (Duo y Familia): la persona que paga puede dar a cada persona un límite semanal (Ajustes ›
   Plan todo incluido). Una vez alcanzado su límite, los agentes de esa persona dejan de llamar al modelo de IA hasta
-  el mes siguiente; el resto del crédito queda para los demás. La persona ve su límite en su app.
+  el lunes siguiente; el resto del crédito queda para los demás. La persona ve su límite en su app.
 - El crédito no es dinero: solo sirve para usar el modelo de IA dentro de la oferta, no se transfiere y no se
   reembolsa, sin perjuicio de los derechos que te da la ley (secciones 12 y 13).
 - **El modelo**: lo elige Kerfy Studio, el mismo para todas las personas de la oferta (hoy GLM-5.3 Flash); no puedes
@@ -249,7 +253,7 @@ y luego se borra ([política de privacidad](privacy.es.md), sección 5.10).
   (sección 6). **Ni la persona que paga ni Kerfy Studio leen sus agentes ni sus conversaciones**, salvo lo que ella
   decida compartir: un agente que comparte en lectura, lo que escribe en un agente de la familia (que leen sus
   miembros) y su agenda si la abre a un agente de la familia.
-- **Lo que ve la persona que paga**: cuánto del crédito de IA ha usado cada persona en el mes (un importe en euros, y
+- **Lo que ve la persona que paga**: cuánto del crédito de IA ha usado cada persona esta semana (un importe en euros, y
   su estimación en mensajes), para seguir el crédito de la familia y fijar límites. **Nunca lo que escribe cada uno ni
   lo que hacen sus agentes.** Cada persona invitada ve lo que queda del crédito para todos, lo que ha usado y su
   límite si lo hay, nunca lo que han usado los demás.

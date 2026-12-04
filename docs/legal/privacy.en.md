@@ -499,11 +499,11 @@ tries, it also keeps the email address typed, in clear, and a fingerprint of the
 **Your contract.** The start date, the date of the confirmation email and, if you withdraw from the contract, the date
 and time of your withdrawal.
 
-**AI credit used.** The amount each server's AI key spent in the month, read from the AI router once a minute at most,
-and the credit carried over: an amount, never your messages.
+**AI credit used.** The amount each server's AI key spent in the week, read from the AI router once a minute at most:
+an amount, never your messages.
 
 **On a Duo or a Family plan**, the AI credit is shared: the person who pays sees in their app the amount each server
-used in the month (and its estimate in messages) and the monthly limit they may have given it. An invited person sees
+used this week (and its estimate in messages) and the weekly limit they may have given it. An invited person sees
 what is left for everyone, what they used and their limit, never what the others used. These amounts say nothing of
 the content: **nobody sees what anyone writes or what their agents do**. Purpose: letting the person who pays follow
 the family's credit and set limits, and letting each person know what they have left; legal basis: the performance of
@@ -609,7 +609,8 @@ bridge answers, whether its Hermes Agent runs or sleeps, its BipAgents version, 
 backup, the memory it uses, whether a task is running in it, the number of its agents that have their own space and
 your time zone (the time of its latest request from the app and of its next routine are sent too, but the guichet
 does not keep them). **Never any content.** This data is used to spot an outage, move servers (during your night,
-never in the middle of a task), roll out updates in waves and alert Kerfy Studio.
+never in the middle of a task), refill your AI credit on Monday at 4 a.m. your time, roll out updates in waves and
+alert Kerfy Studio.
 
 When the machine of your server goes down, is moved or comes back, your phones are told through the notification relay, with
 a generic text: for this, the guichet keeps your phones' sealed tokens linked to your server.

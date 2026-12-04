@@ -534,11 +534,11 @@ essais, il garde aussi l'adresse e-mail tapée, en clair, et une empreinte de l'
 **Ton contrat.** La date de début, celle de l'e-mail de confirmation et, si tu renonces au contrat, la date et l'heure
 de ta rétractation.
 
-**Crédit d'IA utilisé.** Le montant que la clé d'IA de chaque place a dépensé dans le mois, lu chez le routeur d'IA
-une fois par minute au plus, et le crédit reporté : un montant, jamais tes messages.
+**Crédit d'IA utilisé.** Le montant que la clé d'IA de chaque place a dépensé dans la semaine, lu chez le routeur
+d'IA une fois par minute au plus : un montant, jamais tes messages.
 
 **Sur un forfait Duo ou Famille**, le crédit d'IA est partagé : la personne qui paie voit dans son app le montant que
-chaque place a utilisé dans le mois (et son estimation en messages) et la limite mensuelle qu'elle a pu lui donner.
+chaque place a utilisé cette semaine (et son estimation en messages) et la limite par semaine qu'elle a pu lui donner.
 Une personne invitée voit ce qu'il reste pour tout le monde, ce qu'elle a utilisé et sa limite, jamais ce qu'ont
 utilisé les autres. Ces montants ne disent rien du contenu : **personne ne voit ce que chacun écrit ni ce que font ses
 agents**. Finalité : permettre à la personne qui paie de suivre le crédit de la famille et de fixer des limites, et à
@@ -647,8 +647,8 @@ si son bridge répond, si son Hermes Agent tourne ou dort, sa version de BipAgen
 sauvegarde réussie, la mémoire qu'elle utilise, si une tâche y est en cours, le nombre de ses agents qui ont leur
 propre espace et ton fuseau horaire (l'heure de sa dernière demande de l'app et de sa prochaine routine partent
 aussi, mais le guichet ne les garde pas). **Jamais de contenu.** Ces données servent
-à repérer une panne, à déplacer les places (pendant ta nuit, jamais en pleine tâche), à faire les mises à jour par
-vagues et à prévenir Kerfy Studio.
+à repérer une panne, à déplacer les places (pendant ta nuit, jamais en pleine tâche), à recharger ton crédit d'IA le
+lundi à 4 h à ton heure, à faire les mises à jour par vagues et à prévenir Kerfy Studio.
 
 Quand le serveur de ta place tombe en panne, est déplacé ou revient, tes téléphones sont prévenus par le relais de
 notifications, avec un texte générique : pour cela, le guichet garde les jetons scellés de tes téléphones liés à ta

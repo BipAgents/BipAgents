@@ -66,7 +66,7 @@ conditions.
 **L'abonnement annuel** coûte au plus 10 mois pour 12 et se paie en une fois, d'avance, pour les 12 mois. Il se
 renouvelle chaque année au même prix, sauf changement de prix annoncé à l'avance (section 5), jusqu'à ce que tu le
 résilies ; avant chaque renouvellement, Kerfy Studio te le rappelle (section 5 : toujours pour le site, dans l'app si
-nous connaissons ton adresse e-mail). Son crédit d'IA est donné mois par mois, comme pour l'abonnement mensuel
+nous connaissons ton adresse e-mail). Son crédit d'IA est donné semaine par semaine, comme pour l'abonnement mensuel
 (section 6). Les prix du site sont plus bas que ceux des stores.
 
 **Les prix du site dans chaque monnaie.** Sur le site, chaque monnaie a ses propres prix, fixés par Kerfy Studio (ce
@@ -91,9 +91,10 @@ Pour chaque personne du forfait :
 - **Les voix des Bips**, sur son téléphone quand il le permet, sinon par sa place.
 - **Une sauvegarde chiffrée quelques minutes après chaque activité, et au moins une fois par jour** (section 9).
 
-**Le crédit d'IA du forfait** : 5,00 € (Solo), 9,00 € (Duo) ou 16,00 € (Famille) d'utilisation du modèle d'IA chaque
-mois, partagé par toutes les personnes du forfait, affiché dans l'app en nombre estimé de messages : environ 7 000,
-13 000 ou 24 000 messages par mois avec le modèle de l'offre (section 6).
+**Le crédit d'IA du forfait** : 1,20 € d'utilisation du modèle d'IA par personne et par semaine, soit 1,20 € (Solo),
+2,40 € (Duo) ou 7,20 € (Famille), partagé par toutes les personnes du forfait. Il revient chaque lundi. L'app l'affiche
+en nombre estimé de messages : environ 1 800, 3 600 ou 10 800 messages par semaine avec le modèle de l'offre
+(section 6).
 
 **Où.** Les serveurs sont loués à OVHcloud d'abord (centres de données dans l'Union européenne), puis à Hetzner
 (Allemagne ou Finlande), puis à OVHcloud pour des serveurs plus petits, selon ce qui est disponible. Ils sont tous
@@ -130,8 +131,8 @@ temps de le remplir, puis effacé ([politique de confidentialité](privacy.fr.md
 - La semaine gratuite s'applique aussi **sur le site**, avec la même règle (une seule par personne) : la page de
   commande te dit si elle s'applique, quand elle finit et le prix qui suivra. Ta carte est demandée au paiement, mais
   rien n'est prélevé avant la fin de la semaine ; l'e-mail de confirmation te redonne sa date de fin et ce prix.
-- Pendant la semaine gratuite, tout fonctionne comme dans le forfait ; le crédit d'IA du forfait (section 6) sert pour
-  toute la semaine.
+- Pendant la semaine gratuite, tout fonctionne comme dans le forfait, sauf le crédit d'IA : chaque personne a un
+  crédit à part pour toute la semaine gratuite, donné une fois ; il ne se recharge pas le lundi.
 - **À la fin de la semaine, l'abonnement payant commence tout seul**, sauf si tu l'as résilié avant la fin : dans le
   store (sur l'App Store, au moins 24 heures avant la fin, selon les conditions d'Apple) ou, sur le site, sur la page
   client de Stripe (section 11). Rien n'est prélevé si tu arrêtes avant.
@@ -172,36 +173,39 @@ temps de le remplir, puis effacé ([politique de confidentialité](privacy.fr.md
 
 ## 6. Le crédit d'IA et le modèle
 
-- Chaque forfait a un **crédit d'IA par mois : 5,00 € pour Solo, 9,00 € pour Duo, 16,00 € pour Famille** : de
-  l'utilisation du modèle comptée au prix que le fournisseur facture à Kerfy Studio. Sur un Duo ou une Famille, ce
-  crédit est **celui de toutes les personnes du forfait** : leurs agents l'utilisent ensemble, sans part fixe pour
-  chacun.
+- Chaque forfait a un **crédit d'IA par semaine : 1,20 € par personne du forfait, soit 1,20 € pour Solo, 2,40 € pour
+  Duo, 7,20 € pour Famille** : de l'utilisation du modèle comptée au prix que le fournisseur facture à Kerfy Studio.
+  Sur un Duo ou une Famille, ce crédit est **celui de toutes les personnes du forfait** : leurs agents l'utilisent
+  ensemble, sans part fixe pour chacun.
 - **En messages** : l'app affiche le crédit en **nombre estimé de messages** avec le modèle de l'offre. À titre indicatif, avec le
-  modèle d'aujourd'hui et arrondi vers le bas : **environ 7 000 messages par mois pour Solo, 13 000 pour
-  Duo et 24 000 pour toute la famille**. C'est une estimation, pas une promesse : le coût d'un message dépend de sa
-  longueur, des fichiers joints et du modèle. Un message, ici, c'est un échange simple : une **tâche dans le
-  navigateur** ou une **tâche de fond** enchaîne de nombreux appels au modèle et compte pour bien plus, souvent
-  l'équivalent de plusieurs dizaines de messages ; l'app montre ce qui reste au fur et à mesure.
-- **Report** : le crédit du forfait que tu n'as pas utilisé passe au mois suivant, pour un mois de plus au maximum.
-- **Abonnement annuel** : son crédit d'IA est celui de l'abonnement mensuel, donné chaque mois (pas les 12 mois d'un
-  coup), avec le même report.
-- **Crédit en plus** : tu peux en acheter dans l'app (Réglages › Offre tout compris › Ajouter du crédit d'IA), en
-  deux recharges : **2 € TTC pour 1,40 € de crédit** et **5 € TTC pour 3,50 € de crédit** (la TVA et la commission du
-  magasin d'applications prennent environ 30 %) ; l'app indique pour chacune le nombre estimé de messages avec le
-  modèle de l'offre (même estimation que plus haut), et le magasin son prix. Il s'ajoute au crédit du forfait, pour toutes ses personnes. **Il ne périme jamais** :
-  s'il en reste quand l'abonnement prend fin, il est gardé sur ton compte et revient avec ton prochain abonnement. Il
-  n'est perdu que si tu supprimes ton compte.
-- **Crédit du mois utilisé** : les discussions continuent, sur une marge de 20 % du crédit mensuel du forfait,
-  partagée comme le crédit ; les routines, le navigateur des agents et les tâches de fond se mettent en pause. Ils
-  reprennent d'eux-mêmes le 1er du mois suivant ou dès que la personne qui paie ajoute du crédit. Ce qui est utilisé
-  sur la marge compte comme le reste du crédit (il est pris sur le crédit ajouté) ; il n'est pas reporté sur le mois
-  suivant.
+  modèle d'aujourd'hui, 1,20 € font environ 1 850 messages, arrondis ici vers le bas à 1 800 par personne :
+  **environ 1 800 messages par semaine pour Solo, 3 600 pour Duo et 10 800 pour toute la famille**. C'est une
+  estimation, pas une promesse : le coût d'un message dépend de sa longueur, des fichiers joints et du modèle.
+  Un message, ici, c'est un échange simple : une **tâche dans le navigateur** ou une **tâche de fond** enchaîne de
+  nombreux appels au modèle et compte pour bien plus, souvent l'équivalent de plusieurs dizaines de messages ; l'app
+  montre ce qui reste au fur et à mesure.
+- **Chaque lundi** : le crédit se recharge à 4 h du matin (heure de ta place). Le crédit de la semaine que tu n'as pas
+  utilisé ne passe pas à la semaine suivante.
+- **Abonnement annuel** : son crédit d'IA est celui de l'abonnement mensuel, donné chaque semaine (pas l'année d'un
+  coup), sans report non plus.
+- **Crédit en plus** : tu peux en acheter dans l'app (Réglages › Offre tout compris › Ajouter du crédit d'IA), en deux
+  recharges : **2 € TTC pour 1,40 € de crédit** et **5 € TTC pour 3,50 € de crédit** (la TVA et la commission du magasin
+  d'applications prennent environ 30 %) ; l'app indique pour chacune le nombre estimé de messages avec le modèle de
+  l'offre (même estimation que plus haut), et le magasin son prix. Il s'ajoute au crédit du forfait, pour toutes ses
+  personnes. Il sert une fois le crédit de la semaine utilisé et passe d'une semaine à l'autre. **Il ne périme
+  jamais** : s'il en reste quand l'abonnement prend fin, il est gardé sur ton compte et revient avec ton prochain
+  abonnement. Il n'est perdu que si tu supprimes ton compte.
+- **Crédit de la semaine utilisé** : les discussions continuent, sur une marge de 20 % du crédit de la semaine du
+  forfait, partagée comme le crédit ; les routines, le navigateur des agents et les tâches de fond se mettent en pause.
+  Ils reprennent d'eux-mêmes le lundi suivant à 4 h ou dès que la personne qui paie ajoute du crédit. Ce qui est
+  utilisé sur la marge compte comme le reste du crédit (il est pris sur le crédit ajouté) ; il n'est pas pris sur le
+  crédit de la semaine suivante.
 - **Marge utilisée aussi** : les agents de toutes les personnes du forfait n'appellent plus le modèle d'IA jusqu'au
-  mois suivant ou jusqu'à ce que la personne qui paie ajoute du crédit. Les places, les fichiers et les sauvegardes
+  lundi suivant ou jusqu'à ce que la personne qui paie ajoute du crédit. Les places, les fichiers et les sauvegardes
   continuent ; l'app prévient chacun et propose les recharges.
-- **Limite par personne** (Duo et Famille) : la personne qui paie peut donner à chaque personne une limite mensuelle
+- **Limite par personne** (Duo et Famille) : la personne qui paie peut donner à chaque personne une limite par semaine
   (Réglages › Offre tout compris). Une fois sa limite atteinte, les agents de cette personne n'appellent plus le
-  modèle d'IA jusqu'au mois suivant ; le reste du crédit reste aux autres. La personne voit sa limite dans son app.
+  modèle d'IA jusqu'au lundi suivant ; le reste du crédit reste aux autres. La personne voit sa limite dans son app.
 - Le crédit n'est pas de l'argent : il ne sert qu'à utiliser le modèle d'IA dans l'offre, ne se transfère pas et ne se
   rembourse pas, sous réserve des droits que la loi te donne (sections 12 et 13).
 - **Le modèle** : Kerfy Studio le choisit, le même pour toutes les personnes de l'offre (aujourd'hui GLM-5.3 Flash) ;
@@ -255,7 +259,7 @@ temps de le remplir, puis effacé ([politique de confidentialité](privacy.fr.md
   (section 6). **Ni la personne qui paie ni Kerfy Studio ne lisent ses agents ou ses conversations**, sauf ce qu'elle
   choisit de partager : un agent qu'elle partage en lecture, ce qu'elle écrit dans un agent de la famille (lu par ses
   membres) et son agenda si elle l'ouvre à un agent de la famille.
-- **Ce que voit la personne qui paie** : combien du crédit d'IA chaque personne a utilisé dans le mois (un montant en
+- **Ce que voit la personne qui paie** : combien du crédit d'IA chaque personne a utilisé cette semaine (un montant en
   euros, et son estimation en messages), pour suivre le crédit de la famille et fixer des limites. **Jamais ce que
   chacun écrit ni ce que font ses agents.** Chaque personne invitée voit ce qu'il reste du crédit pour tout le monde,
   ce qu'elle a utilisé et sa limite s'il y en a une, jamais ce qu'ont utilisé les autres.
