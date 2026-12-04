@@ -1737,7 +1737,7 @@ def keep_credit(answer, homes=None):
             resumes = given.get("resumes")
             if isinstance(resumes, (int, float)) and not isinstance(resumes, bool):
                 value["resumes"] = float(resumes)
-            if given.get("period") in CREDIT_PERIODS:   # « week » since 02/12: the bridge words its pause a week's
+            if given.get("period") in CREDIT_PERIODS:   # "week" since 02/12: the bridge words its pause a week's
                 value["period"] = given["period"]
             if home_json(home, CREDIT) == value:   # a regular file of the place's, reached without a link
                 continue
