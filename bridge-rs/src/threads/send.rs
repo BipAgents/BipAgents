@@ -460,23 +460,36 @@ async fn tip_of(state: &AppState, threads: &Threads, agent: &AgentConfig, thread
     let first: String = words.chars().take(60).collect();
     // Hermes refuses a title another conversation holds (400 `invalid_title`): a new conversation opened with the same
     // words as an earlier one (« Bonjour », the console's « ＋ », a relative's) failed with « isn't answering » and left
-    // an empty thread (release bench of 4/11). Numbered then, as the background turns' work conversations are.
-    let (mut attempt, mut waited) = (1, 0);
+    // an empty thread (release bench of 4/11). Numbered then, « Bonjour (2) », « Bonjour (3) »…, with no cap (until
+    // 4/12 the 9th failed the same way).
+    let named = |n: u32| if n == 1 { first.clone() } else { format!("{first} ({n})") };
+    let mut waited = 0;
     let session = loop {
-        let title = if attempt == 1 { first.clone() } else { format!("{first} ({attempt})") };
-        match state.hermes.create_session(agent, &title).await {
+        match state.hermes.create_numbered_session(agent, &first, &named).await {
             Ok(session) => break session,
-            Err(crate::hermes::HermesError::Http { status: 400 | 409, .. }) if attempt < 9 => attempt += 1,
             // its gateway restarting (the bridge's own restart): the conversation made once Hermes answers again
             Err(exc) if down_for_restart(agent, &exc) && waited < RESTART_WAIT => {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 waited += 2;
             }
-            Err(_) => return Err(HttpError::new(502, "your agent isn't answering right now: try again in a moment")),
+            Err(exc) => return Err(not_made(&exc)),
         }
     };
     threads.link(agent, thread, &session).await?;
     Ok(session)
+}
+
+/// What the person reads when Hermes did not make a new conversation's session: « isn't answering » only when it
+/// did not answer (unreachable, its door down); a refusal says it was one, never that the agent is silent.
+fn not_made(exc: &crate::hermes::HermesError) -> HttpError {
+    match exc.status() {
+        None | Some(502..=504) => HttpError::new(502, "your agent isn't answering right now: try again in a moment"),
+        Some(401 | 403) => HttpError::new(502, "your agent refused this request"),
+        Some(_) if exc.title_taken() => {
+            HttpError::new(502, "your agent could not start this conversation: its title is taken, try other words")
+        }
+        Some(status) => HttpError::new(502, format!("your agent could not start this conversation (Hermes answered {status})")),
+    }
 }
 
 /// A message sent again (its answer lost on the way, or the person's « Réessayer »): `known`, and where it is now, so

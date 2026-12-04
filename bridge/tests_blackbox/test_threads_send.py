@@ -341,6 +341,41 @@ def test_a_new_conversation_with_the_same_first_words_as_an_earlier_one(bridges,
     assert titles == ["Bonjour", "Bonjour (2)", "Bonjour (3)"]
     assert len({fakes.hermes.started[r]["session_id"] for r in ("r1", "r2", "r3")}) == 3
 
+def test_any_number_of_new_conversations_with_the_same_first_words(bridges, fakes):
+    """4/12: the numbering stopped at « (8) », so the 9th conversation opened with the same words (« Bonjour ») failed
+    with 502 « your agent isn't answering ». Now any number of them start, numbered in order."""
+    bridge, _ = setup(bridges, fakes)
+    fakes.hermes.unique_titles = True
+    count = 12
+    threads = []
+    for n in range(1, count + 1):
+        run = f"same{n}"
+        fakes.hermes.runs[run] = [sse("run.started", run_id=run), sse("run.completed", run_id=run, output="Salut !")]
+        sent = send(bridge, "new", f"C1D00000-0000-4000-8000-0000000001{n:02d}", "Bonjour")
+        assert sent.status_code == 200, (n, sent.text)
+        threads.append(sent.json()["thread"])
+    assert len(set(threads)) == count
+    titles = [body["title"] for _, body in fakes.hermes.created[-count:]]
+    assert titles == ["Bonjour"] + [f"Bonjour ({n})" for n in range(2, count + 1)]
+    # the next one starts after the last number known: not every taken title tried again
+    before = len(fakes.hermes.requests)
+    fakes.hermes.runs["same13"] = [sse("run.started", run_id="same13"), sse("run.completed", run_id="same13", output="Salut !")]
+    sent = send(bridge, "new", "C1D00000-0000-4000-8000-000000000113", "Bonjour")
+    assert sent.status_code == 200, sent.text
+    assert fakes.hermes.created[-1][1]["title"] == "Bonjour (13)"
+    tries = [r for r in fakes.hermes.requests[before:] if r.method == "POST" and r.path.endswith("/api/sessions")]
+    assert len(tries) == 2, [r.path for r in tries]   # « Bonjour » (maybe freed since), then « Bonjour (13) »
+
+
+def test_a_new_conversation_hermes_refuses_says_so(bridges, fakes):
+    """4/12: a new conversation's session refused for another reason than its title is not « isn't answering »."""
+    bridge, _ = setup(bridges, fakes)
+    fakes.hermes.refuse_new_sessions = True
+    sent = send(bridge, "new", "C1D00000-0000-4000-8000-0000000002A1", "Bonjour")
+    assert sent.status_code == 502, sent.text
+    assert "isn't answering" not in sent.text and "could not start this conversation" in sent.text, sent.text
+
+
 def watch(bridge, thread, hints, stop):
     """Another device showing the conversation: its hints."""
     with httpx.Client(base_url=bridge.url, headers=AUTH, timeout=30) as client:

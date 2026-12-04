@@ -1669,26 +1669,24 @@ async fn make_fresh(
 ) -> Option<String> {
     let base = thread.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "Conversation".into());
     let base: String = base.chars().take(50).collect();
-    for attempt in 1..=9 {
-        let title = format!("{base} · {}", if attempt == 1 { since.chars().take(16).collect::<String>() } else { format!("{since} ({attempt})") });
-        match hermes.create_session(agent, &title).await {
-            Ok(session) => {
-                if let Err(exc) = threads.link(agent, thread, &session).await {
-                    tracing::warn!(agent = %agent.name, error = %format!("{exc:#}"), "a new session not linked");
-                    return None;
-                }
-                tracing::info!(target: "bipbridge::agents", agent = %agent.name, thread = %thread.id,
-                    "a conversation goes on in a new session, without what was said before");
-                return Some(session);
-            }
-            Err(crate::hermes::HermesError::Http { status: 400 | 409, .. }) => continue,
-            Err(exc) => {
-                tracing::warn!(agent = %agent.name, error = %exc, "a new session not made for a conversation");
+    let named = |n: u32| {
+        format!("{base} · {}", if n == 1 { since.chars().take(16).collect::<String>() } else { format!("{since} ({n})") })
+    };
+    match hermes.create_numbered_session(agent, &format!("{base} · {since}"), named).await {
+        Ok(session) => {
+            if let Err(exc) = threads.link(agent, thread, &session).await {
+                tracing::warn!(agent = %agent.name, error = %format!("{exc:#}"), "a new session not linked");
                 return None;
             }
+            tracing::info!(target: "bipbridge::agents", agent = %agent.name, thread = %thread.id,
+                "a conversation goes on in a new session, without what was said before");
+            Some(session)
+        }
+        Err(exc) => {
+            tracing::warn!(agent = %agent.name, error = %exc, "a new session not made for a conversation");
+            None
         }
     }
-    None
 }
 
 /// Review 2, B2-a: before a turn of the agent starts (the send path): an outside model it went to without the bridge
