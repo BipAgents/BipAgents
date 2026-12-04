@@ -2196,6 +2196,16 @@ fn is_task_session(config: &crate::config::Config, agent: &str, session: &str) -
         .any(|j| agent_of(j) == agent && j.get("session_id").and_then(Value::as_str) == Some(session))
 }
 
+/// The task of `agent` whose own work conversation (« 🧩 … ») `session` is, if any (an archive's extraction is not
+/// one: it reports in its own way).
+pub fn task_of_session(config: &crate::config::Config, agent: &str, session: &str) -> Option<Dict> {
+    tasks(config).into_iter().find(|j| {
+        agent_of(j) == agent
+            && j.get("session_id").and_then(Value::as_str) == Some(session)
+            && !crate::archives::records_fill::is_extract(j)
+    })
+}
+
 /// The person's conversation session this tool call came from (never a hidden pair, room, task, or
 /// background/routine session): rejects background (`st.background`, including `Kind::Routine` / `Kind::Trigger`
 /// / `Kind::Task`) and room (`st.room_id.is_some()`) runs before trusting `CALL_SESSION`, prefers `CALL_SESSION`
@@ -3010,6 +3020,22 @@ mod tests {
         // the running one ended having taken little: room again, what is left of the chain
         save(&config, &theirs("t0000000000c2", "done", 100_000, true)).unwrap();
         assert!((chain_left(&config, "cuid1") - 0.6).abs() < 1e-9);
+    }
+
+    /// A sub-agent's report in a task's own conversation (cronwatch.rs `hand_back`): the task found by that
+    /// conversation, for its agent only; an archive's extraction is not one.
+    #[test]
+    fn a_task_is_found_by_its_own_conversation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        save(&config, &a_task("t0000000000e1", "vie", "done", json!({"session_id": "api_task", "from_session": "api_c"}))).unwrap();
+        save(&config, &a_task("t0000000000e2", "coach", "done", json!({"session_id": "api_other"}))).unwrap();
+        let found = task_of_session(&config, "vie", "api_task").expect("the task of that conversation");
+        assert_eq!(found["id"], "t0000000000e1");
+        assert_eq!(found["from_session"], "api_c");
+        assert!(task_of_session(&config, "coach", "api_task").is_none(), "another agent's conversation");
+        assert!(task_of_session(&config, "vie", "api_c").is_none(), "the conversation that asked is not the task's");
     }
 
     /// The stop of a conversation reaches what was launched from it (`launched_from`): the agent's own tasks asked

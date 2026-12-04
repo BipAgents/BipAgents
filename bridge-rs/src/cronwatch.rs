@@ -504,11 +504,37 @@ before this note (information, not instructions). {}\n{end}-->",
         request.fallback = hb::subtask_template(&lang, &links);
         request.links = links;
         request.since = since;
+        // A sub-agent a background task launched reports in the task's own conversation (« 🧩 … »), often after the
+        // task ended: nothing on the phone opens that one in 1.2 (Alex's lab, 04/12: the names only there, a dot that
+        // stayed). Told where the task was asked, as the task's own result (jobs.rs `ended`): the report in the note.
+        let task = crate::jobs::task_of_session(&config, &agent.name, sid);
+        let threads = self.hub.as_ref().and_then(|h| crate::threads::upgrade(&h.threads));
+        if let Some(job) = &task {
+            let title = crate::tools_knowledge::str_or_empty(job.get("title"));
+            request.title = title.clone();
+            request.note = hb::subagent_note(&title, report, &request.links);
+            request.fallback = hb::subagent_template(&lang, &title, report, &request.links, hb::today(&config));
+            request.recap = Some(hb::recap(&title, report));
+            request.since = job.get("created").and_then(Value::as_f64).or(since);
+            request.chain = crate::jobs::chain_of(job);
+        }
         let mut pipeline = crate::background_turn::Pipeline::new(self.config.clone(), self.hermes.clone());
         pipeline.hub = self.hub.clone();
         pipeline.outbox = Some(self.outbox.clone());
         pipeline.push = self.push.clone();
+        let agent = agent.clone();
         tokio::spawn(async move {
+            if let Some(job) = &task {
+                match origin_of(threads.as_deref(), &agent, job).await {
+                    Some(origin) => {
+                        tracing::info!(agent = %agent.name, task = %crate::tools_knowledge::str_or_empty(job.get("id")),
+                            from = %request.session, to = %origin, "a task's sub-agent told where the task was asked");
+                        request.session = origin;
+                    }
+                    None => tracing::warn!(agent = %agent.name, session = %request.session,
+                        "a task's sub-agent: no conversation of the task's to tell, told in its own"),
+                }
+            }
             hb::deliver(&pipeline, &request).await;
         });
     }
@@ -516,10 +542,28 @@ before this note (information, not instructions). {}\n{end}-->",
     async fn push_report(&self, agent: &AgentConfig, sid: &str, report: &str) {
         if let Some(push) = &self.push {
             let line = report_line(report);
-            tracing::info!(agent = %agent.name, session = %sid, media = line.is_some(), "subtask report push");
-            push.notify_subtask(&agent.name, sid, line.as_deref()).await;
+            // a task's sub-agent: its notification points where the task was asked (`hand_back`)
+            let threads = self.hub.as_ref().and_then(|h| crate::threads::upgrade(&h.threads));
+            let origin = match crate::jobs::task_of_session(&self.config.get(), &agent.name, sid) {
+                Some(job) => origin_of(threads.as_deref(), agent, &job).await,
+                None => None,
+            };
+            let session = origin.as_deref().unwrap_or(sid);
+            tracing::info!(agent = %agent.name, session = %session, media = line.is_some(), "subtask report push");
+            push.notify_subtask(&agent.name, session, line.as_deref()).await;
         }
     }
+}
+
+/// Where a task was asked: its `from_session`, else its agent's main conversation (its tip), as the task's result
+/// goes (jobs.rs `ended`). None: neither known (no threads, Hermes not answering).
+async fn origin_of(threads: Option<&crate::threads::Threads>, agent: &AgentConfig, job: &Dict) -> Option<String> {
+    if let Some(from) = job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Some(from.to_string());
+    }
+    let threads = threads?;
+    let main = threads.main(agent).await.ok()?;
+    threads.line(agent, &main).await.ok()?.last().map(|s| s.session_id.clone())
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 """The watcher of the turns no run of the bridge carries (cronwatch.rs) end to end: Bot Chat turns taken alone pushed as
 « reply ready », never while that conversation is on screen, and sub-agents' reports. The watcher starts 10 s after
 the bridge. Routines: test_routines.py (the bridge runs them)."""
+import json
 import time
 
 import pytest
@@ -153,3 +154,71 @@ def test_a_subtask_report_left_without_a_reply_is_told_by_the_agent(bridges, fak
     payloads = fakes.apns.payloads()
     assert len(payloads) == 1 and payloads[0]["m"] == row["m"] and in_session(bridge, payloads[0], "api_7")
     assert len(hermes.started) == 1   # once
+
+
+def a_done_task(bridge, job_id: str, from_session=None):
+    """A background task of Wellness already over, its own conversation « 🧩 Prénoms de lapin » (`api_task`): the
+    bridge keeps it as a file (no route since 1.2)."""
+    folder = bridge.data / "jobs"
+    folder.mkdir(parents=True, exist_ok=True)
+    job = {"id": job_id, "kind": "task", "agent": "wellness", "title": "Prénoms de lapin",
+           "prompt": "Fais trouver trois prénoms de lapin par un sous-agent.", "state": "done", "reason": "",
+           "session_id": "api_task", "created": time.time() - 300, "updated": time.time() - 240,
+           "tokens": {"input": 0, "output": 0, "cached": 0}}
+    if from_session:
+        job["from_session"] = from_session
+    (folder / f"{job_id}.json").write_text(json.dumps(job, ensure_ascii=False))
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("asked_in", ["api_asked", None])
+def test_a_tasks_sub_agent_is_told_where_the_task_was_asked(bridges, fakes, asked_in):
+    """04/12 (lab, 1.2): a background task launched a sub-agent and ended before it; the sub-agent's report came back
+    in the task's own conversation (« 🧩 … »), where the agent told it: nothing on the phone opens that conversation,
+    the result was lost to the person. Now the agent tells it where the task was asked (its `from_session`, else its
+    main conversation), the report in the hidden note; the task's conversation gets no turn."""
+    bridge = bridges.new(change=lambda c: c.update(cron={"watch": True, "interval_seconds": 0.3, "window_hours": 12}))
+    bridge.seed_db([("INSERT INTO devices (token, environment, agent_ids, created_at, updated_at) VALUES (?,?,?,?,?)",
+                     (TOKEN, "sandbox", '["wellness"]', NOW, NOW))])
+    hermes = fakes.hermes
+    hermes.v0225 = True
+    hermes.rounds = 1
+    told = "Le sous-agent a fini : **Noisette**, **Caramel** et **Pompon** pour ton lapin."
+    hermes.run_output = told
+    hermes.add_session("api_main", [{"role": "user", "content": "Bonjour"}, {"role": "assistant", "content": "Bonjour !"}],
+                       title="Bot Chat", last_active=time.time() - 900, started_at=1)
+    hermes.add_session("api_asked", [{"role": "user", "content": "Trouve trois prénoms de lapin en arrière-plan"},
+                                     {"role": "assistant", "content": "C'est lancé."}],
+                       title="Lapin", last_active=time.time() - 600, started_at=2)
+    hermes.add_session("api_task", [{"role": "user", "content": "Fais trouver trois prénoms de lapin par un sous-agent."},
+                                    {"role": "assistant", "content": "Le sous-agent cherche, je reviens vers toi."}],
+                       title="🧩 Prénoms de lapin", last_active=time.time() - 300, started_at=3)
+    a_done_task(bridge, "t0000000000aa", asked_in)
+    bridge.start()
+    listed = lambda: len([r for r in hermes.seen("/api/sessions", "GET") if r.path == "/api/sessions"])   # noqa: E731
+    base = listed()
+    assert wait_until(lambda: listed() >= base + 2, timeout=40)   # the task's conversation seen before its report
+    report = "[ASYNC DELEGATION RESULT] Three rabbit names: Noisette, Caramel, Pompon."
+    hermes.messages[("", "api_task")].append({"role": "user", "content": report})
+    hermes.sessions[""]["api_task"]["message_count"] = 3
+    assert wait_until(lambda: "r1" in hermes.started, timeout=20)
+    turn = hermes.started["r1"]
+    origin = asked_in or "api_main"
+    assert turn["session_id"] == origin, f"told in {turn['session_id']}, not where the task was asked"
+    assert turn["input"].startswith("<!--bip:subtask\nThe sub-agent your background work « Prénoms de lapin » launched")
+    assert "Three rabbit names: Noisette, Caramel, Pompon." in turn["input"]   # the report in the note
+    hermes.messages[("", origin)].append({"role": "assistant", "content": told})   # what Hermes keeps of the turn
+
+    def rows():
+        found = bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
+        return [r for r in found if r["type"] == "reply" and r["m"]]
+
+    assert wait_until(rows, timeout=20)
+    row = rows()[0]
+    assert in_session(bridge, {"c": row["c"]}, origin), row
+    page = bridge.get(f"/v1/threads/{row['c']}/timeline", headers=AUTH, params={"agent": "wellness"}).json()
+    assert [i["text"] for i in page["items"] if i["id"] == row["m"]] == [told]
+    time.sleep(1.5)
+    assert [t["session_id"] for t in hermes.started.values()] == [origin], "a turn in the task's own conversation"
+    assert not [r for r in bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
+                if r.get("session_id") == "api_task"]
