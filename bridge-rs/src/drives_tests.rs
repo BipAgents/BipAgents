@@ -96,6 +96,10 @@ async fn fake(seen: Seen, method: Method, uri: Uri, headers: HeaderMap, body: St
             (Some("authorization_code"), Some(code), _) if code == "good" && form.contains_key("code_verifier") => {
                 reply(200, json!({"access_token": "at-1", "refresh_token": "rt-1", "expires_in": 3600}))
             }
+            // a Google sign-in whose Drive makes BipAgents' folder for writing (04/12)
+            (Some("authorization_code"), Some(code), _) if code == "app" && form.contains_key("code_verifier") => {
+                reply(200, json!({"access_token": "at-app", "refresh_token": "rt-app", "expires_in": 3600}))
+            }
             // another account
             (Some("authorization_code"), Some(code), _) if code == "other" && form.contains_key("code_verifier") => {
                 reply(200, json!({"access_token": "at-b", "refresh_token": "rt-b", "expires_in": 3600}))
@@ -144,7 +148,7 @@ async fn fake(seen: Seen, method: Method, uri: Uri, headers: HeaderMap, body: St
     if path == "/revoke" || path == "/dbx/auth/token/revoke" {
         return reply(200, json!({}));
     }
-    if !matches!(auth.as_deref(), Some("Bearer at-1") | Some("Bearer at-2") | Some("Bearer at-b")) {
+    if !matches!(auth.as_deref(), Some("Bearer at-1") | Some("Bearer at-2") | Some("Bearer at-b") | Some("Bearer at-app")) {
         return reply(401, json!({"error": "no token"}));
     }
     // Graph
@@ -231,6 +235,19 @@ async fn fake(seen: Seen, method: Method, uri: Uri, headers: HeaderMap, body: St
     }
     if path == "/g/files/gm" && query.get("alt").map(String::as_str) == Some("media") {
         return raw("deux parents");
+    }
+    // BipAgents' own folder for writing (04/12), for a sign-in that makes it (`code=app`): looked for by its mark (found
+    // once made), made with it
+    if path == "/g/files" && auth.as_deref() == Some("Bearer at-app") {
+        let folder = json!({"id": "gapp", "name": "BipAgents", "mimeType": "application/vnd.google-apps.folder", "parents": ["groot"]});
+        if method == Method::POST {
+            assert!(body.contains(r#""appProperties":{"bipagents":"writing"}"#) && body.contains("BipAgents"), "{body}");
+            return reply(200, folder);
+        }
+        if query.get("q").is_some_and(|q| q.contains("appProperties has { key='bipagents' and value='writing' }")) {
+            let made = seen.lock().unwrap().iter().any(|(m, p, _)| m == "POST" && p == "/g/files");
+            return reply(200, json!({"files": if made { vec![folder] } else { vec![] }}));
+        }
     }
     if path == "/g/files" {
         // a search of every level: hits inside and outside the picked folders
@@ -378,7 +395,7 @@ fn the_sign_in_addresses() {
     // the Picker in the sign-in, drive.file alone, PKCE, a renewal
     assert_eq!(q["scope"], "https://www.googleapis.com/auth/drive.file");
     assert_eq!(q["trigger_onepick"], "true");
-    assert_eq!(q["allow_folder_selection"], "true");
+    assert!(!q.contains_key("allow_folder_selection"), "files only (04/12), even asked for folders");
     assert_eq!(q["prompt"], "consent");
     assert_eq!(q["access_type"], "offline");
     assert_eq!(q["code_challenge_method"], "S256");
@@ -633,18 +650,77 @@ fn what_the_services_answers_mean() {
     assert_eq!((e.status.as_u16(), e.detail["code"].as_str()), (429, Some("rate_limited")));
 }
 
+/// 04/12 (Alex: Google stays on `drive.file`, where a picked folder gives nothing of its content): Google's window
+/// offers files only, several at once, whatever the app asks (an app before 1.2 asks `folders`).
 #[test]
-fn google_picks_files_only_when_asked() {
+fn google_picks_files_only() {
     let (_dir, config) = setup("http://127.0.0.1:9");
     let google = endpoints(&config, Provider::Google).unwrap();
-    let files = connections::callback_query(&authorize_url(&google, "st", "v", Pick::Files));
-    assert_eq!(files["allow_multiple"], "true");
-    assert!(!files.contains_key("allow_folder_selection"), "files only");
-    let started = start(&config, "google_drive", &["vie".into()], Pick::Files, "ios").unwrap();
-    assert!(!started["authorize_url"].as_str().unwrap().contains("allow_folder_selection"));
+    for pick in [Pick::Files, Pick::Folders] {
+        let asked = connections::callback_query(&authorize_url(&google, "st", "v", pick));
+        assert_eq!((asked["trigger_onepick"].as_str(), asked["allow_multiple"].as_str()), ("true", "true"));
+        assert!(!asked.contains_key("allow_folder_selection"), "files only: {pick:?}");
+        let started = start(&config, "google_drive", &["vie".into()], pick, "ios").unwrap();
+        assert!(!started["authorize_url"].as_str().unwrap().contains("allow_folder_selection"));
+    }
     // the family's or a project's agents never get a drive; an unknown one neither
     let e = start(&config, "google_drive", &["nobody".into()], Pick::Folders, "ios").unwrap_err();
     assert_eq!(e.detail["code"], "agent");
+}
+
+/// 04/12 (Alex): what the agents write in Google Drive goes to a folder BipAgents makes itself, « BipAgents »
+/// (`drive.file` lets it), without asking the person to pick one: made at the sign-in, found again by its mark after a
+/// new one, never made twice. Readers and writers stay the person's, as any folder's.
+#[tokio::test]
+async fn google_makes_its_own_folder_for_writing_once() {
+    let (base, seen) = serve().await;
+    let (_dir, config) = setup(&base);
+    let sign_in = |picked: &'static str| {
+        let config = config.clone();
+        async move {
+            let started = start(&config, "google_drive", &["vie".into()], Pick::Files, "ios").unwrap();
+            let state = started["state"].as_str().unwrap().to_string();
+            finish(&config, &format!("bipagents://oauth/callback?code=app&state={state}&picked_file_ids={picked}"))
+                .await
+                .unwrap()
+        }
+    };
+    let made = |seen: &Seen| seen.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p == "/g/files").count();
+    let shown = sign_in("gp").await;
+    let folders = shown["folders"].as_array().unwrap().clone();
+    assert_eq!(folders.len(), 2, "{folders:?}");
+    let app = folders.iter().find(|f| f["app"] == true).expect("its folder for writing");
+    assert_eq!((app["id"].as_str(), app["name"].as_str(), app["file"].as_bool()), (Some("gapp"), Some("BipAgents"), Some(false)));
+    assert_eq!(app["agents"], json!(["vie"]), "read by the agents given at the sign-in");
+    assert!(app.get("writers").is_none(), "writing: the person's switch, off");
+    assert!(folders.iter().any(|f| f["id"] == "gp" && f["file"] == true && f.get("app").is_none()));
+    assert_eq!(made(&seen), 1);
+    // the agent is told what it is
+    let vie = config.agents["vie"].clone();
+    let listed = text(&call(&config, &vie, "drive_folders", &Dict::new()).await);
+    assert!(listed.contains("BipAgents (Google Drive, made by BipAgents for what its agents write)"), "{listed}");
+    // « Ajouter des fichiers »: kept as it is, not looked for again
+    let looked = |seen: &Seen| seen.lock().unwrap().iter().filter(|(m, p, _)| m == "GET" && p == "/g/files").count();
+    let before = looked(&seen);
+    let shown = sign_in("gd").await;
+    assert_eq!(shown["folders"].as_array().unwrap().iter().filter(|f| f["app"] == true).count(), 1);
+    assert_eq!((made(&seen), looked(&seen)), (1, before));
+    // the person lets Vie write there: its mark kept with the writers
+    let chosen: Vec<Chosen> = ["gapp", "gp", "gd"]
+        .iter()
+        .map(|id| Chosen { id: id.to_string(), agents: vec!["vie".into()], writers: (*id == "gapp").then(|| vec!["vie".into()]) })
+        .collect();
+    let set = set_folders(&config, "google_drive", &chosen).await.unwrap();
+    let app = set["folders"].as_array().unwrap().iter().find(|f| f["id"] == "gapp").unwrap().clone();
+    assert_eq!((app["app"].as_bool(), app["writers"].clone()), (Some(true), json!(["vie"])));
+    let listed = text(&call(&config, &vie, "drive_folders", &Dict::new()).await);
+    assert!(listed.contains("you may write in it"), "{listed}");
+    // disconnected, then signed in again: found by its mark, never made twice
+    disconnect(&config, "google_drive").await.unwrap();
+    let shown = sign_in("gp").await;
+    let apps: Vec<&Value> = shown["folders"].as_array().unwrap().iter().filter(|f| f["app"] == true).collect();
+    assert_eq!((apps.len(), apps[0]["id"].as_str()), (1, Some("gapp")));
+    assert_eq!(made(&seen), 1);
 }
 
 #[tokio::test]
@@ -655,7 +731,9 @@ async fn google_on_android_through_the_web_client() {
     assert!(started.get("authorize_url").is_none());
     assert_eq!(started["server_client_id"], "g-web");
     assert_eq!(started["scopes"], json!(["https://www.googleapis.com/auth/drive.file"]));
-    assert_eq!(started["token_params"]["allow_folder_selection"], "true");
+    // files only on Android too (the app asked `folders`)
+    assert_eq!(started["token_params"]["allow_multiple"], "true");
+    assert!(started["token_params"].get("allow_folder_selection").is_none(), "{}", started["token_params"]);
     let query: HashMap<String, String> =
         [("state", started["state"].as_str().unwrap()), ("code", "android"), ("picked_file_ids", "gf,gp")]
             .into_iter()

@@ -23,8 +23,9 @@
 //! « Oui » everything is checked again before writing: a folder taken back (or its switch turned off) while the card
 //! waited, a file changed meanwhile: nothing written.
 //!
-//! Google stays on `drive.file`: it lets the app create files in a folder picked in Google's window and change files
-//! it made or that were picked. A file only inside a picked folder: not documented by Google; tried, and its refusal
+//! Google stays on `drive.file`: it lets the app create files in a folder picked in Google's window (before 04/12) or
+//! in the folder it made itself, « BipAgents » (drives.rs [`drives::GOOGLE_APP_FOLDER`], since 04/12: the window offers
+//! files only), and change files it made or that were picked. A file only inside a picked folder: not documented by Google; tried, and its refusal
 //! said plainly (« pick that file in the app »). No wider scope is ever asked.
 //!
 //! No Python counterpart.
