@@ -1007,6 +1007,11 @@ agents' results due at the same time each land in their own conversation (test b
 **Tests.** The new file (3 tests): two served profiles' completions at once, each row only in its own store (none in
 the other's or the default's); an event naming a profile for a session it does not own, or for none, stays held and
 logs once; no shared listener without multiplexing or without an `api_server` adapter. The first two fail without the
-patch with the lab's exact held line. With `tests/gateway` (the 3 Feishu files left out: no `lark_oapi` on the Mac):
-same results with and without the patch apart from the new file.
+patch with the lab's exact held line. `scripts/run_tests.sh -j 8 tests/gateway` on the build server (04/12), with
+and without the patch: the same failures either way, none from it (`test_update_command.py` 2,
+`test_update_streaming.py` 1, `test_journey_compress_restart_fifo.py` 2, `test_gateway_inline_bootstrap_identity.py`
+not collected: no `scripts.build`; without the patch also `test_native_profile_registry_grant.py` 1, flaky).
+Lab (04/12, GLM-5.3 Flash, the branch's bridge and patch set): a hub agent told to use `delegate_task` gets its report
+in its conversation 10-50 s later and tells it (cronwatch hand-back); two hub agents delegating at the same time each
+get only their own result.
 
