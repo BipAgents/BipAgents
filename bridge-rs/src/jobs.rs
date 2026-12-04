@@ -1663,6 +1663,9 @@ impl Jobs {
         }
         tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), state = %state_of(job),
             reason = %reason, tokens = spent(job), eur = eur_spent(&self.config.get(), job), "job ended");
+        // the conversation it was launched from reads again whether its agent still works (bg_work.rs): over without a
+        // result, no more; over with one, until the agent's message is written
+        self.touch_asker(job).await;
         if state_of(job) != "done" || reason == STOPPED_REASON {
             return; // nothing goes on behind the person's stop
         }
@@ -1759,6 +1762,18 @@ tell them in one plain sentence that {} finished it and has its result for them;
         tracing::info!(agent = %agent.name, asker = %asker.name, job = %id, by_agent = outcome.by_agent, health, "a started task's report told to the agent that asked");
     }
 
+    /// The conversation a task was launched from is told something changed (its version grows, the apps read it):
+    /// another agent's, when that one started it (`launched`), else its own agent's (`from_session`, none: main).
+    async fn touch_asker(&self, job: &Dict) {
+        let Some(threads) = self.hub.as_ref().and_then(|h| crate::threads::upgrade(&h.threads)) else { return };
+        let launched = |k: &str| job.get("launched").and_then(|l| l.get(k)).and_then(Value::as_str).map(str::to_string);
+        let (agent, session) = match launched("agent") {
+            Some(by) if launched("job").is_none() => (by, launched("session")),
+            _ => (agent_of(job), job.get("from_session").and_then(Value::as_str).map(str::to_string)),
+        };
+        threads.touch(&agent, session.as_deref(), "background").await;
+    }
+
     /// The agent's main conversation's tip (its thread's last session), where what came from nowhere reports.
     async fn main_session(&self, agent: &AgentConfig) -> Option<String> {
         let threads = crate::threads::upgrade(&self.hub.as_ref()?.threads)?;
@@ -1789,21 +1804,25 @@ tell them in one plain sentence that {} finished it and has its result for them;
         links.dedup();
         links.truncate(hb::LINKS_MAX - 1);
         // a task that made its own page delivers it: no « Rapport — » page beside it saying the same (2026-10-31, the
-        // Pyla's starred tables shown three times in one message)
+        // Pyla's starred tables shown three times in one message). Since 04/12 the report is the message itself
+        // (handback.rs `INSTRUCTIONS`): its page is still kept among the agent's pages, never attached to the message
+        // (Alex: « que ça ne se mette pas dans un truc à ouvrir »).
+        let mut report_page = None;
         if why.is_none() && !tk::strip(report).is_empty() && !links.iter().any(|l| hb::is_page(l)) {
             let page_title = hb::report_title(&lang, &title);
             let html = hb::report_html(&page_title, report);
             match crate::pages::save(&config, &agent.name, &html, &page_title, Some(&format!("rapport-{id}"))) {
-                Ok(page) => links.push(tk::str_or_empty(page.get("path"))),
+                Ok(page) => report_page = Some(tk::str_or_empty(page.get("path"))),
                 Err(err) => tracing::warn!(agent = %agent.name, job = %id, error = %format!("{err:#}"),
                     "handback: the report page could not be kept"),
             }
         }
-        let points = hb::key_points(report, hb::POINTS_MAX, &lang, hb::today(&config));
+        let today = hb::today(&config);
+        let points = hb::key_points(report, hb::POINTS_MAX, &lang, today);
         let mut request = match why {
             None => {
                 let mut request = hb::Request::new(agent, from, id.clone(), &title, hb::note("task", &title, report, &links));
-                request.fallback = hb::template(&lang, &title, &points, &links);
+                request.fallback = hb::template(&lang, &title, &hb::report_body(report, &title, &lang, today), &links);
                 request.recap = Some(hb::recap(&title, report));
                 request
             }
@@ -1832,7 +1851,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         latest.insert(
             "handed_back".into(),
             json!({"session": from, "by_agent": outcome.by_agent, "why": outcome.why, "superseded": outcome.superseded, "at": py::time_time(),
-                "links": links}),
+                "links": links, "report_page": report_page}),
         );
         let _ = save(&config, &latest);
         *job = latest;
@@ -1978,6 +1997,12 @@ fn under_way(job: &Dict) -> bool {
 /// (their `launched`: its conversation, none for its main one), and, in turn, what any of those launched from its own
 /// run (`launched.job`), in whichever agent. An archive's extraction has its own stop (records_fill.rs).
 pub fn launched_from(config: &crate::config::Config, agent: &str, sessions: &[String], main: bool) -> Vec<Dict> {
+    launched_all(config, agent, sessions, main).into_iter().filter(under_way).collect()
+}
+
+/// `launched_from`'s tasks in every state (the conversation's line of work in the background, bg_work.rs, also shows
+/// one over whose message is not written yet, and one stopped without a result).
+pub fn launched_all(config: &crate::config::Config, agent: &str, sessions: &[String], main: bool) -> Vec<Dict> {
     let all: Vec<Dict> = tasks(config).into_iter().filter(|j| !crate::archives::records_fill::is_extract(j)).collect();
     let here = |session: Option<&str>| match session.filter(|s| !s.is_empty()) {
         Some(s) => sessions.iter().any(|x| x == s),
@@ -2009,7 +2034,48 @@ pub fn launched_from(config: &crate::config::Config, agent: &str, sessions: &[St
         }
         taken.extend(more);
     }
-    all.into_iter().filter(|j| taken.contains(&tk::str_or_empty(j.get("id"))) && under_way(j)).collect()
+    all.into_iter().filter(|j| taken.contains(&tk::str_or_empty(j.get("id")))).collect()
+}
+
+/// How long after its end a task whose message is still not written stays « at work » on its conversation's line:
+/// beyond, the hand-back is lost (a restart) and the line goes (handback.rs: a turn's 6 min and 10 min of busy wait).
+pub const LINE_HANDBACK_MAX: f64 = 20.0 * 60.0;
+
+/// A task at work on the conversation it was launched from (bg_work.rs: the conversation shows the agent working):
+/// while running or starting, and once over until its message is written (`handed_back`), `LINE_HANDBACK_MAX` at
+/// most. Over without anything to tell (it failed, or the person stopped it): no more. Paused, only while the wait is
+/// short: a move, or room (« memory », « space ») until the person is told it goes once there is room
+/// (`WAIT_TOLD_AFTER`); never the credit (a pack or the next month): a line never spins for days (review 04/12).
+/// The Stop button still counts every wait (`launched_from`).
+pub fn at_work_now(job: &Dict, now: f64) -> bool {
+    if state_of(job) == "paused" {
+        let reason = tk::str_or_empty(job.get("reason"));
+        let since = job.get("waiting_since").and_then(Value::as_f64);
+        return reason == "moving"
+            || ([MEMORY_REASON, SPACE_REASON].contains(&reason.as_str())
+                && job.get("wait_told") != Some(&json!(true))
+                && since.is_none_or(|s| now - s < WAIT_TOLD_AFTER));
+    }
+    if under_way(job) {
+        return true;
+    }
+    let finished = job.get("finished").and_then(Value::as_f64).unwrap_or(0.0);
+    state_of(job) == "done"
+        && tk::str_or_empty(job.get("reason")) != STOPPED_REASON
+        && job.get("handed_back").is_none_or(Value::is_null)
+        && now - finished < LINE_HANDBACK_MAX
+}
+
+/// Each agent's tasks at work now, from any conversation (`/v1/status`'s `background`, the home's line).
+pub fn at_work(config: &crate::config::Config) -> HashMap<String, usize> {
+    let now = py::time_time();
+    let mut out = HashMap::new();
+    for job in tasks(config) {
+        if !crate::archives::records_fill::is_extract(&job) && at_work_now(&job, now) {
+            *out.entry(agent_of(&job)).or_insert(0) += 1;
+        }
+    }
+    out
 }
 
 /// What a task over before its end had found (its words so far, else its done steps and what each found: the
@@ -3037,6 +3103,33 @@ mod tests {
         assert_eq!(ids(&["s1"], false), ["t0000000000d1", "t0000000000d2", "t0000000000d3", "t0000000000d7"]);
         assert_eq!(ids(&["s9"], false), ["t0000000000d4"]);
         assert!(ids(&["s2"], true).is_empty());
+    }
+
+    /// Review 04/12: the Stop button counts every wait (`launched_from`), told or not; the working line only a short
+    /// one (`at_work_now`: a move; room until the person is told; never the credit).
+    #[test]
+    fn the_stop_counts_every_wait_the_line_only_a_short_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let waits = [
+            ("t0000000000e1", crate::credit::REASON),
+            ("t0000000000e2", MEMORY_REASON),
+            ("t0000000000e3", SPACE_REASON),
+            ("t0000000000e4", "moving"),
+        ];
+        for (id, reason) in waits {
+            let extra = json!({"reason": reason, "from_session": "s1", "waiting_since": 100.0, "wait_told": true});
+            save(&config, &a_task(id, "quotidien", "paused", extra)).unwrap();
+        }
+        let stop = launched_from(&config, "quotidien", &["s1".to_string()], false);
+        let mut ids: Vec<String> = stop.iter().map(|j| tk::str_or_empty(j.get("id"))).collect();
+        ids.sort();
+        assert_eq!(ids, waits.map(|(id, _)| id), "the Stop button: every wait");
+        let later = 100.0 + WAIT_TOLD_AFTER + 1.0;
+        let line: Vec<String> =
+            stop.iter().filter(|j| at_work_now(j, later)).map(|j| tk::str_or_empty(j.get("id"))).collect();
+        assert_eq!(line, ["t0000000000e4"], "the line: a move only");
     }
 
     #[test]

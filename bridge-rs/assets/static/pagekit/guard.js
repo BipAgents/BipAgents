@@ -205,7 +205,9 @@
     var adj = E.insertAdjacentHTML, write = D.write, writeln = D.writeln, exec = D.execCommand;
     var parse = win.DOMParser.prototype.parseFromString, ctx = win.Range && win.Range.prototype.createContextualFragment;
     var setUnsafe = E.setHTMLUnsafe, srSetUnsafe = SR && SR.setHTMLUnsafe, parseUnsafe = win.Document.parseHTMLUnsafe;
-    var setAttr = E.setAttribute, setAttrNS = E.setAttributeNS, srcdoc = win.HTMLIFrameElement && gopd(win.HTMLIFrameElement.prototype, "srcdoc");
+    // (no variable named after an attribute the Android app makes inert in a page's whole text, scripts included: its
+    // assignment became a syntax error and the kit never ran there, Alex's Tricount of 04/12; pages.rs checks it)
+    var setAttr = E.setAttribute, setAttrNS = E.setAttributeNS, inlineDoc = win.HTMLIFrameElement && gopd(win.HTMLIFrameElement.prototype, "srcdoc");
     var frameWin = win.HTMLIFrameElement && gopd(win.HTMLIFrameElement.prototype, "contentWindow");
     var frameDoc = win.HTMLIFrameElement && gopd(win.HTMLIFrameElement.prototype, "contentDocument");
     var inert = parse.call(new win.DOMParser(), "", "text/html"), scratch = inert.createElement("div");
@@ -327,7 +329,7 @@
       scrubDoc(win, d, scratch);
       return d;
     } });
-    if (srcdoc && srcdoc.set) lock(win.HTMLIFrameElement.prototype, "srcdoc", { get: srcdoc.get, set: function (v) { srcdoc.set.call(this, markup(v)); } });
+    if (inlineDoc && inlineDoc.set) lock(win.HTMLIFrameElement.prototype, "srcdoc", { get: inlineDoc.get, set: function (v) { inlineDoc.set.call(this, markup(v)); } });
     // attributes set one by one: a handler only as inline handlers above, srcdoc cleaned, links safe
     var attrOk = function (el, name, value) {
       var n = String(name).toLowerCase();

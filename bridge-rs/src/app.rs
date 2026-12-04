@@ -1166,12 +1166,22 @@ async fn status(State(state): State<AppState>, headers: HeaderMap, q: QueryMap) 
         futures::future::join_all(config.agents.iter().filter(|(n, _)| wanted(n)).map(|(_, a)| hermes_ok(a.clone())));
     let (results, model) = tokio::join!(checks, model_ok);
     let restarts = crate::agent_restart::status_fields(&config);
+    // work going on in the background, for the home's row (bg_work.rs): its tasks and the sub-agents last seen at work
+    let at_work = {
+        let c = config.clone();
+        tokio::task::spawn_blocking(move || crate::jobs::at_work(&c)).await.unwrap_or_default()
+    };
+    let now = crate::py::time_time();
     let agents: Map<String, Value> = names
         .into_iter()
         .zip(results)
         .map(|(name, mut result)| {
             if let Some(last) = restarts.get(&name) {
                 result["last_restart"] = last.clone(); // {at, reason}: diagnostics (agent_restart.rs)
+            }
+            let background = at_work.get(&name).copied().unwrap_or(0) + crate::bg_work::seen_subagents(&name, now);
+            if background > 0 {
+                result["background"] = json!(background);
             }
             (name, result)
         })

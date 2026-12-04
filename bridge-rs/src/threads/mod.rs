@@ -1344,14 +1344,28 @@ async fn timeline_route(
     let config = state.config();
     // the background tasks launched from here still under way (its stop stops them, jobs.rs `launched_from`): the
     // apps keep the stop button while it is above 0, after the turn too (review of bridge-work-1-2, 29/11)
-    let tasks = {
+    let (tasks, launched) = {
         let (c, name, main) = (config.clone(), agent.name.clone(), thread.kind == "main");
         let sessions: Vec<String> = segments.iter().map(|s| s.session_id.clone()).collect();
-        tokio::task::spawn_blocking(move || crate::jobs::launched_from(&c, &name, &sessions, main).len())
-            .await
-            .unwrap_or(0)
+        tokio::task::spawn_blocking(move || {
+            let all = crate::jobs::launched_all(&c, &name, &sessions, main);
+            (crate::jobs::launched_from(&c, &name, &sessions, main).len(), all)
+        })
+        .await
+        .unwrap_or_default()
     };
-    let pending = json!({"run": run, "queue": queue, "tasks": tasks,
+    // the work going on in the background from here, during which the apps show the agent working as during a turn
+    // (bg_work.rs): its tasks, and the sub-agents Hermes runs for it (read from the tip's rows the page just read)
+    let now = crate::py::time_time();
+    let subagents = match tip.as_deref() {
+        Some(t) => threads.source(&agent).rows(t, true).await.map(|r| crate::bg_work::subagents(&r, now)).unwrap_or_default(),
+        None => Vec::new(),
+    };
+    crate::bg_work::saw(&agent.name, &thread.id, subagents.len(), now);
+    let lang = crate::handback::language_of(&config, &agent);
+    let background =
+        crate::bg_work::entries(&launched, &subagents, &agent.name, &lang, crate::handback::today(&config), now);
+    let pending = json!({"run": run, "queue": queue, "tasks": tasks, "background": background,
                          "approvals": approvals, "questions": questions});
     let common = crate::family_thread::is_common(&config, &agent.name) && thread.kind == "main";
     let mut pending = pending;
