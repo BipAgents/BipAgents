@@ -41,6 +41,7 @@ upstream PRs: 0027, 0025, 0020, 0026, 0011, 0017, 0009's `!name`, 0013.
 | 0029 calls to a `call_context` server go side by side per session | `tools/mcp_tool.py`, `tools/mcp_tool_handlers.py`, `tools/mcp_tool_sampling.py`, `tools/mcp_tool_server_run.py` |
 | 0030 Bot Desktop in the sandbox: its env file allowlisted, its values kept in the sandbox (security backport) | `tools/bot_desktop/sandbox_host.py`, `tools/bot_desktop/runtime.py`, `tools/computer_use/cua_backend.py`, `tools/environments/local.py` |
 | 0031 a program the sandbox's memory ceiling stopped says so | `tools/environments/docker.py`, `tools/code_kernel_remote.py` |
+| 0032 a hub agent's background sub-agent reports back (shared `api_server` listener) | `gateway/run_notifications.py` |
 
 ## How the patches are kept
 
@@ -789,13 +790,20 @@ takes (session chat and its stream, `/v1/runs`, the session authority's admissio
 mark is set again at every turn (`_create_agent` on the direct path, the TurnRunner's resolved agent), so a cached
 agent's next turn runs them again. A malformed value closes nothing (logged). The bridge sends it on a Live call's
 turns and warm-up (`bridge-rs/src/live_turns.rs` `LIVE_CLOSED_TOOLS`); a Hermes without the patch ignores the key.
+Since 04/12 a turn may also carry `closed_tools_notes` (exact tool name → text of 600 characters at most): those
+tools' own refusal in place of the voice call's, for a tool closed for another reason (the turn's other closed tools
+keep the voice call's). The bridge closes `delegate_task` that way for a project agent
+still in the shared hub, its first seconds while it moves into its own space (`bridge-rs/src/hermes.rs`
+`with_closed_delegation`: what a sub-agent did there would be lost with the hub's copy, lab 03/12). A bad note (not
+text, empty, too long) falls back to the voice call's words.
 
 **Files.** `agent/closed_tools.py` (new), `agent/agent_runtime_helpers.py` (`invoke_tool`), `agent/tool_executor.py`
 (`_dispatch_authorized_once`), `gateway/platforms/api_server.py` (`_create_agent`), `gateway/run_turn_runner.py`.
 
 **Tests.** `tests/agent/test_closed_tools.py`: parsing (a malformed value ignored), the request's tools unchanged, the
-next turn's tools back, exact names and prefixes refused, `invoke_tool` and the policy gate refusing without running
-anything, `_create_agent` marking the agent from its `model_options`. With 0018's tests and the gateway's turn runner
+next turn's tools back, exact names and prefixes refused, a turn's own note (and the fallback for a bad one),
+`invoke_tool` and the policy gate refusing without running anything, `_create_agent` marking the agent from its
+`model_options`. With 0018's tests and the gateway's turn runner
 tests: green on v0.22.5 with the whole set, 0023 under it.
 
 ## 0025 — a colon mid-sentence no longer holds back the rest of a reply
@@ -965,4 +973,40 @@ and `tests/tools/test_code_kernel_remote.py`.
 `test_base_environment.py`: 156 passed; the same 3 failures as without the patch (container reuse fingerprints, the
 build server's environment). Measured on Debian 13 (01/12, rootless podman 5.4, kernel 6.12): a drawing script in
 a sandbox with a ceiling is stopped in 3 s, the container keeps running, `oom_kill` reads 1 from inside.
+
+## 0032 — a hub agent's background sub-agent reports back (shared `api_server` listener)
+
+**Problem.** In the shared hub every agent is a served profile of one gateway (`gateway.multiplex_profiles`), all on
+the default profile's one `api_server` listener (`/p/<agent>/`). Hermes saves their conversations as received by the
+default profile's bot (`transport_profile: default`, runtime profile the agent). For a runtime other than the primary
+it trusts that restored transport only where a `profile_routes` entry sends the chat to that runtime
+(`gateway/authz_mixin.py` `_restored_transport_trusted`), and an `api_server` route is platform-wide: one listener
+serving several agents cannot have one. So the result of a `delegate_task` an agent sent off in the background
+(asynchronous on the API: `status: dispatched, mode: background`) was held for ever, « Async completion held: the
+api_server bot of profile 'default' that received this chat (runtime profile '<agent>') is not connected » (lab
+03/12 17:32 UTC), though the listener was up. A project agent's own space has a route since 03/12 (the bridge's
+`spaces.rs` `route_own_profile`); the hub can't.
+
+**What the patch does.** `_completion_delivery_ready`: when no adapter resolves for an `api_server` source,
+`_served_api_server_listener` gives the shared listener, only when the session the completion names (its
+`origin_session_id`, else the chat id: the raw API session id) is in the delegating profile's OWN store
+(`gateway.wake.session_owned_by_profile`, the proof the Kanban notifier and the process wakes already use: the row in
+that profile's `state.db`, stamped for it). Another profile's session, a missing row, the primary profile, a
+standalone gateway, no listener: still held, nothing written. The delivery itself is unchanged: the inject path
+already falls back to the shared listener for a served profile, and writes the `async_delegation_complete` row in the
+delegating profile's scope (`_completion_event_scope`), so in its own store; the bridge's cronwatch.rs hands it back
+as for any conversation. Upstream wording: `_names_receiving_bot` already exempts the shared-listener platforms
+(`SHARED_LISTENER_MIRROR_PLATFORMS`), the delivery readiness did not.
+
+**Safety.** A result goes only to the conversation that delegated: the profile comes from the delegating session's
+saved routing, the session must be in that profile's own store, and the row is written in that store only. Two
+agents' results due at the same time each land in their own conversation (test below, and the lab).
+
+**Files.** `gateway/run_notifications.py`; new `tests/gateway/test_async_delegation_served_apiserver.py`.
+
+**Tests.** The new file (3 tests): two served profiles' completions at once, each row only in its own store (none in
+the other's or the default's); an event naming a profile for a session it does not own, or for none, stays held and
+logs once; no shared listener without multiplexing or without an `api_server` adapter. The first two fail without the
+patch with the lab's exact held line. With `tests/gateway` (the 3 Feishu files left out: no `lark_oapi` on the Mac):
+same results with and without the patch apart from the new file.
 

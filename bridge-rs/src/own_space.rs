@@ -9,7 +9,9 @@
 //!
 //! - made (project_agent.rs), it leaves the hub at once (`leave_soon`), no turn awaited: its space is made while the
 //!   hub still serves it, a turn going on there ends there and its end is copied over (`finish`); its friends' share
-//!   opens once that move ended (read_shares.rs `create`, `out_of_hub`);
+//!   opens once that move ended (read_shares.rs `create`, `out_of_hub`); until then its turns can't send a sub-agent
+//!   off (`delegate_task` closed, hermes.rs `with_closed_delegation`: its result would come back to a hub that forgot
+//!   the agent, lab 03/12);
 //! - one found in the hub at start (made before 24/11), or whose move at creation failed, leaves once idle
 //!   (`tidy_at_start`, tried again later after a failure).
 //!
@@ -51,6 +53,11 @@ pub fn may_hold(config: &Config, agent: &AgentConfig) -> bool {
 pub const LATER_FOR_AGENT: &str = "Setting up a safe place to keep this access did not work this time; nothing was \
 asked or kept. Tell the person in one plain sentence that you will try again a bit later (no technical words, never \
 another way to give you the password), and call again later.";
+
+/// What a project agent still in the shared hub gets for a `delegate_task` call (hermes.rs `with_closed_delegation`):
+/// in its first seconds, while it moves into its own space, what a sub-agent did there would be lost. Read by the
+/// model, never shown.
+pub const DELEGATE_LATER: &str = "You are still being set up for a few seconds: a sub-agent can't be started yet. Do this yourself here now, or, for long work, tell your person in one plain sentence that you will start it in a minute, and start it with delegate_task in your next answer.";
 
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 /// The agents whose move out of the hub is under way (`Leaving`).

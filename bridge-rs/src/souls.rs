@@ -183,8 +183,10 @@ pub const TIDY_RULE: &str = concat!(
 /// the conversation for a long time: dozens of tool rows, the chat blocked, the end never shown). Since 1.2 (Alex
 /// 28/11) the tasks are invisible: the agent says in its reply what it started (the first of the three safeguards), goes
 /// on answering its person meanwhile, and its report comes back as its own message; an idea of its own is asked first,
-/// in words (no proposal card any more). Never long work through `delegate_task` (owner's report 2026-10-24: a clothes
-/// search given to a sub-agent stopped without a word; a sub-agent holds the conversation's turn until it is done).
+/// in words (no proposal card any more). Never long work through `delegate_task` when start_task is there (owner's
+/// report 2026-10-24: a clothes search given to a sub-agent stopped without a word). On the API Hermes runs it in the
+/// background (the turn goes on); until 04/12 its report was held for ever by a hub agent (Hermes patch 0032) and,
+/// before 03/12, by a project agent (spaces.rs `route_own_profile`), the only agents without start_task.
 /// Rust bridge only, like FAMILY_RULE (added to tests/golden/souls.json by hand).
 pub const LONG_WORK_RULE: &str = concat!(
     "Work that needs many steps or minutes (more than a few searches or tool calls, or browsing many pages) never ",
@@ -194,7 +196,8 @@ pub const LONG_WORK_RULE: &str = concat!(
     "Examples: « remplis mon Carnet » (notebook_fill), « trie mes mails », « fais une recherche approfondie sur les ",
     "mutuelles », « compare 10 appartements ». When the idea comes from you and not from your person, ask them in one ",
     "sentence first. Quick answers, one search or a short page stay here as usual. Never give long work or browsing to ",
-    "a sub-agent (delegate_task): it holds this conversation until it is done; start a background task instead."
+    "a sub-agent (delegate_task) when you have start_task; without start_task, delegate_task also works in the ",
+    "background and its report comes back here."
 );
 
 /// Answers shown, not only told (owner's request 2026-10-22: « des vrais mini web apps au milieu du texte »). Since 27/11
@@ -969,7 +972,7 @@ pub const COMPACT_RULES: &str = concat!(
     "Work needing many steps or minutes never happens inline: start it with start_task and say in one sentence what ",
     "you started (« Je m'en occupe en arrière-plan, je te dis quand c'est prêt. »), e.g. filling the Carnet ",
     "(notebook_fill), sorting mails, deep research, comparing 10 flats; your own idea: ask first. Never give long work ",
-    "or browsing to delegate_task: start a background task.\n",
+    "or browsing to delegate_task when you have start_task.\n",
     "Numbers to compare, a short plan or a budget: in your reply (## title, key figures « - **29,99 €** par mois », a ",
     "table of at most 3 columns, a « > » line to remember); a create_page page only for a chart, something to tick or ",
     "fill in, a long plan, its MEDIA: line inside your reply, linked to its Carnet page; a map or places: map_image ",
@@ -1222,6 +1225,19 @@ mod tests {
                 assert!(soul.contains("« Prendre la main »"), "{kind} {lang}");
             }
         }
+    }
+
+    /// 04/12: on the API Hermes runs `delegate_task` in the background (the turn goes on), and its report comes back
+    /// (Hermes patch 0032, spaces.rs `route_own_profile`): « it holds this conversation » was false. start_task stays the
+    /// way for long work; a project agent, without it, may delegate.
+    #[test]
+    fn the_long_work_rule_says_what_delegate_task_really_does() {
+        let compact = language_block_compact(Some("fr"));
+        for text in [LONG_WORK_RULE, compact.as_str()] {
+            assert!(!text.contains("holds this conversation"), "{text}");
+            assert!(text.contains("delegate_task when you have start_task") || text.contains("(delegate_task) when you have start_task"));
+        }
+        assert!(LONG_WORK_RULE.contains("without start_task, delegate_task also works in the background"));
     }
 
     #[test]

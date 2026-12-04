@@ -15,12 +15,12 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 Bip-Patch: 0024-closed-tools-per-turn
 ---
  agent/agent_runtime_helpers.py   |   5 ++
- agent/closed_tools.py            |  73 ++++++++++++++++++++
- agent/tool_executor.py           |   4 ++
+ agent/closed_tools.py            |  85 +++++++++++++++++++
+ agent/tool_executor.py           |   4 +
  gateway/platforms/api_server.py  |   3 +
- gateway/run_turn_runner.py       |   4 ++
- tests/agent/test_closed_tools.py | 114 +++++++++++++++++++++++++++++++
- 6 files changed, 203 insertions(+)
+ gateway/run_turn_runner.py       |   4 +
+ tests/agent/test_closed_tools.py | 138 +++++++++++++++++++++++++++++++
+ 6 files changed, 239 insertions(+)
  create mode 100644 agent/closed_tools.py
  create mode 100644 tests/agent/test_closed_tools.py
 
@@ -42,10 +42,10 @@ index 4506c5a1f8d01e801ca5ad3d7053cbdfeeac874d..11c3bff3272fe9162ffeebc5e30c8143
      try:
 diff --git a/agent/closed_tools.py b/agent/closed_tools.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..d48342f9ae5289037e96e9fd091c19e729844b3d
+index 0000000000000000000000000000000000000000..bef72622e1f68057b0f1f987b22f4ec56d503e11
 --- /dev/null
 +++ b/agent/closed_tools.py
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,85 @@
 +"""Tools refused for one turn of the agent's own person (BipAgents patch 0024).
 +
 +A client (BipAgents' bridge) names, in a turn's ``model_options``, tools that turn must not run:
@@ -58,6 +58,10 @@ index 0000000000000000000000000000000000000000..d48342f9ae5289037e96e9fd091c19e7
 +model server's prompt cache is shared (one prefix for every turn). Everything else is the person's usual turn too.
 +``model_options`` already rides every path a turn takes (the session chat, its stream, ``/v1/runs``, the session
 +authority's admission), and each turn sets the mark again (``apply``), so a cached agent's next turn runs them again.
++
++``"closed_tools_notes"`` (optional: exact tool name -> text of at most ``MAX_NOTE`` characters) is that turn's own
++refusal for those tools, closed for another reason than a voice call (BipAgents: ``delegate_task`` while a new agent
++is still being set up); any other closed tool gets the voice call's.
 +
 +A name ending in ``*`` closes every tool it starts (an MCP server's: ``mcp__stealth__*``). A malformed value closes
 +nothing (logged): the mark only spares a turn from waiting, it guards no data.
@@ -72,8 +76,10 @@ index 0000000000000000000000000000000000000000..d48342f9ae5289037e96e9fd091c19e7
 +logger = logging.getLogger(__name__)
 +
 +KEY = "closed_tools"
++NOTE_KEY = "closed_tools_notes"
 +MAX_NAMES = 128
 +MAX_NAME = 200
++MAX_NOTE = 600
 +REFUSAL = (
 +    "This tool is closed during this voice call. Say it instead (pronounce or spell words, describe, explain), and "
 +    "offer to make the audio, image, page or file after the call (note it with after_call when you have that tool)."
@@ -97,6 +103,11 @@ index 0000000000000000000000000000000000000000..d48342f9ae5289037e96e9fd091c19e7
 +    """Mark ``agent`` for the turn about to run (cleared when ``model_options`` closes nothing)."""
 +    closed = parse(model_options)
 +    agent._closed_tools = closed
++    notes = model_options.get(NOTE_KEY) if closed else None
++    agent._closed_tools_notes = {
++        name: note.strip() for name, note in notes.items()
++        if isinstance(name, str) and isinstance(note, str) and 0 < len(note.strip()) <= MAX_NOTE
++    } if isinstance(notes, dict) else {}
 +    if closed:
 +        logger.info("turn with closed tools: %s", ", ".join(closed))
 +
@@ -113,7 +124,8 @@ index 0000000000000000000000000000000000000000..d48342f9ae5289037e96e9fd091c19e7
 +    if not is_closed(agent, name):
 +        return None
 +    logger.info("closed tool %s refused", name)
-+    return REFUSAL
++    notes = getattr(agent, "_closed_tools_notes", None)
++    return (notes.get(name) if isinstance(notes, dict) else None) or REFUSAL
 +
 +
 +def refusal_result(agent: Any, name: str) -> Optional[str]:
@@ -165,10 +177,10 @@ index 4fdbb17725534fcd3e6dc7630549f5ce18a7b86d..d4b7c4a4aee79a13d39ca6bc59ed3478
              agent._pending_fallback_notice = pending_fallback_notice
 diff --git a/tests/agent/test_closed_tools.py b/tests/agent/test_closed_tools.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..9cbdebf4811cb04ab188ffafbce5d06ba4bfff56
+index 0000000000000000000000000000000000000000..f3a239fd1df6aeb16a51b434d4f776c1e15c3f71
 --- /dev/null
 +++ b/tests/agent/test_closed_tools.py
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,138 @@
 +"""Tools closed for one turn of the person's own (BipAgents patch 0024): a voice call's turns have the tools that make
 +media or long outputs refused, through ``model_options.closed_tools``, the tool list sent unchanged."""
 +
@@ -224,6 +236,30 @@ index 0000000000000000000000000000000000000000..9cbdebf4811cb04ab188ffafbce5d06b
 +        assert closed_tools.refusal(agent, name) == closed_tools.REFUSAL
 +    for name in ["web_search", "mcp__bipagents__create_audio_x", "mcp__bipagents__calendar_list", "mcp__stealthy"]:
 +        assert closed_tools.refusal(agent, name) is None
++
++
++def test_a_turn_s_own_note_replaces_the_voice_call_refusal():
++    """BipAgents: ``delegate_task`` closed while a new agent is still being set up says so, not « voice call »; the
++    other tools closed in the same turn keep their usual words."""
++    agent = _agent()
++    note = "Sending work to a sub-agent is not possible yet: do it here yourself."
++    closed_tools.apply(agent, {"closed_tools": ["delegate_task", "text_to_speech"],
++                               "closed_tools_notes": {"delegate_task": f"  {note} "}})
++    assert closed_tools.refusal(agent, "delegate_task") == note
++    assert json.loads(closed_tools.refusal_result(agent, "delegate_task")) == {"error": note}
++    assert closed_tools.refusal(agent, "text_to_speech") == closed_tools.REFUSAL
++    assert closed_tools.refusal(agent, "web_search") is None
++    # A bad note (not text, empty, too long, not a map) falls back to the usual words; the next turn without one too.
++    for bad in [{"delegate_task": 42}, {"delegate_task": "   "}, {"delegate_task": "x" * (closed_tools.MAX_NOTE + 1)},
++                note, ["delegate_task"]]:
++        closed_tools.apply(agent, {"closed_tools": ["delegate_task"], "closed_tools_notes": bad})
++        assert closed_tools.refusal(agent, "delegate_task") == closed_tools.REFUSAL
++    closed_tools.apply(agent, {"closed_tools": ["delegate_task"], "closed_tools_notes": {"delegate_task": note}})
++    closed_tools.apply(agent, {"closed_tools": ["delegate_task"]})
++    assert closed_tools.refusal(agent, "delegate_task") == closed_tools.REFUSAL
++    # A note with nothing closed closes nothing.
++    closed_tools.apply(agent, {"closed_tools_notes": {"delegate_task": note}})
++    assert closed_tools.refusal(agent, "delegate_task") is None
 +
 +
 +def test_invoke_tool_returns_the_refusal_without_running_anything(monkeypatch):
