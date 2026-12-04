@@ -160,12 +160,13 @@ def test_not_offered_without_a_hermes_of_their_own(bridges, fakes):
 
 
 # What the installer's `browser add --all` wrote into an agent of theirs before 3/12 (Alex's aibox): the bridge's own
-# browser entry, Hermes' `browser.cdp_url` and `vault_only`, `platform_toolsets` from `tools enable browser`.
+# browser entry, Hermes' `browser.cdp_url` and `vault_only`, `platform_toolsets` from `tools enable browser`; no
+# `tools:` section (Hermes' own config.yaml has none: lab of 4/12): the setting adds one and takes it away.
 OLD_VIE = ("# Hermes Agent configuration (mine)\nbrowser:\n  inactivity_timeout: 120\n  cdp_url: http://127.0.0.1:19601\n"
            "  vault_only: true\nmodel:\n  default: glm-5.3  # the one I like\n  provider: lmstudio\n\n"
            "# my servers\nmcp_servers:\n  stealth:\n    command: /opt/old/bip-browser-mcp\n    args:\n"
            "    - /opt/old/browsers/vie/mcp.json\n    connect_timeout: 90\n  # notes\n  notion:\n    command: npx\n"
-           "\ntools:\n  # mine\n  order_first: []\nplatform_toolsets:\n  api_server:\n  - browser\n")
+           "platform_toolsets:\n  api_server:\n  - browser\n")
 
 
 def test_an_agent_the_old_installer_wired_and_its_state_back_after_off(bridges, fakes):
@@ -179,7 +180,7 @@ def test_an_agent_the_old_installer_wired_and_its_state_back_after_off(bridges, 
     on = bridge.put("/v1/fast-browser", headers=AUTH, json={"on": True}, timeout=60)
     assert {"id": "vie", "state": "adopted"} in on.json()["agents"], on.text
     text = (vie / "config.yaml").read_text()
-    for key in ("\n  stealth:\n", "vault_only:", "tool_search:", "cdp_url:", "\n  bipagents:\n"):
+    for key in ("\n  stealth:\n", "vault_only:", "tool_search:", "cdp_url:", "\n  bipagents:\n", "\ntools:\n"):
         assert text.count(key) == 1, (key, text)
     data = yaml.safe_load(text)
     assert data["mcp_servers"]["stealth"]["call_context"] is True

@@ -210,8 +210,9 @@ async fn the_entry_is_kept_up_to_date_after_the_bridge_restarts() {
 }
 
 /// What the installer's `browser add --all` wrote into an agent of theirs before 3/12 (Alex's aibox): the bridge's own
-/// browser entry, Hermes' `browser.cdp_url` and `vault_only`, the skill (an older text), no `tool_search`.
-const OLD_INSTALLER: &str = "# Hermes Agent configuration (mine)\nbrowser:\n  inactivity_timeout: 120\n  cdp_url: http://127.0.0.1:19601\n  vault_only: true\nmodel:\n  default: glm-5.3  # the one I like\n  provider: custom\n\nmcp_servers:\n  bipagents:\n    url: http://127.0.0.1:8650/mcp\n  stealth:\n    command: /home/x/.local/share/bipagents/bin/bip-browser-mcp\n    args:\n    - /home/x/.local/share/bipagents/browsers/vie/mcp.json\n    connect_timeout: 90\n    timeout: 300\n  # my notes\n  notion:\n    command: npx\ntools:\n  order_first: []  # mine\nplatform_toolsets:\n  api_server:\n  - browser\n";
+/// browser entry, Hermes' `browser.cdp_url` and `vault_only`, the skill (an older text), no `tools:` section at all
+/// (Hermes' own config.yaml has none: lab of 4/12).
+const OLD_INSTALLER: &str = "# Hermes Agent configuration (mine)\nbrowser:\n  inactivity_timeout: 120\n  cdp_url: http://127.0.0.1:19601\n  vault_only: true\nmodel:\n  default: glm-5.3  # the one I like\n  provider: custom\n\nmcp_servers:\n  bipagents:\n    url: http://127.0.0.1:8650/mcp\n  stealth:\n    command: /home/x/.local/share/bipagents/bin/bip-browser-mcp\n    args:\n    - /home/x/.local/share/bipagents/browsers/vie/mcp.json\n    connect_timeout: 90\n    timeout: 300\n  # my notes\n  notion:\n    command: npx\nplatform_toolsets:\n  api_server:\n  - browser\n";
 
 #[tokio::test]
 async fn an_agent_the_old_installer_wired_gets_no_second_entry_and_off_puts_that_state_back() {
@@ -226,7 +227,7 @@ async fn an_agent_the_old_installer_wired_gets_no_second_entry_and_off_puts_that
 
     fast_browser::set(&s.shared, true, &s.run, &s.host).await.unwrap();
     let text = read(&vie.join("config.yaml"));
-    for (key, times) in [("\n  stealth:\n", 1), ("vault_only:", 1), ("tool_search:", 1), ("cdp_url:", 1), ("\n  bipagents:\n", 1)] {
+    for (key, times) in [("\n  stealth:\n", 1), ("vault_only:", 1), ("tool_search:", 1), ("cdp_url:", 1), ("\n  bipagents:\n", 1), ("\ntools:\n", 1)] {
         assert_eq!(text.matches(key).count(), times, "{key} in {text}");
     }
     let data = pyyaml::load(&text).unwrap();

@@ -100,6 +100,9 @@ pub struct Added {
     /// the offer's tool diet has them; hermes/patches 0009). Only where they had no `tool_search` of their own.
     #[serde(default)]
     pub tool_search: bool,
+    /// It wrote the `tools:` section itself (Hermes' own config has none: lab of 4/12), taken away with it.
+    #[serde(default)]
+    pub tools_section: bool,
     /// They had a `tools.tool_search` of their own: left as it is, nothing added to their list (to decide later).
     #[serde(default)]
     pub tool_search_theirs: bool,
@@ -205,9 +208,15 @@ pub fn add(folder: &Path, entry: &Yaml, skill: &str, before: Option<&Added>) -> 
     crate::profile_files::own_browser(folder, true);
     let mut vault_only = added.vault_only;
     let (mut tool_search, mut tool_search_theirs) = (added.tool_search, false);
+    let mut tools_section = added.tools_section;
     let written = crate::profile_files::edit_in_place_with(&path, &[TOOL_SEARCH], |data| {
         // the browser's tools in view, not behind Hermes' tool search (lab of 3/12: 4 `tool_search` and a
-        // `tool_describe` before its first page): only in a `tools:` section of theirs without a `tool_search`
+        // `tool_describe` before its first page): in a `tools:` section of theirs without a `tool_search`, or in one
+        // it adds (Hermes' own config.yaml has no `tools:` section: lab of 4/12, the old installer's state)
+        if data.get("tools").is_none() {
+            data.insert("tools", Yaml::map());
+            tools_section = true;
+        }
         if let Some(tools) = data.get_mut("tools").filter(|t| t.is_map()) {
             if tools.get("tool_search").is_none() || tool_search {
                 tools.insert("tool_search", tool_search_entry());
@@ -237,6 +246,7 @@ pub fn add(folder: &Path, entry: &Yaml, skill: &str, before: Option<&Added>) -> 
     added.vault_only = vault_only;
     added.tool_search = tool_search;
     added.tool_search_theirs = tool_search_theirs;
+    added.tools_section = tools_section && tool_search;
     add_skill(folder, skill, &mut added)?;
     Ok(added)
 }
@@ -313,6 +323,9 @@ pub fn remove(added: &Added) -> anyhow::Result<()> {
                     Ok(())
                 })?;
             }
+            if added.tools_section {
+                drop_empty_tools(folder, &path)?;
+            }
         }
         crate::profile_files::own_browser(folder, false);
     }
@@ -328,6 +341,21 @@ pub fn remove(added: &Added) -> anyhow::Result<()> {
         for dir in added.made.iter().rev() {
             let _ = std::fs::remove_dir(dir); // only when empty
         }
+    }
+    Ok(())
+}
+
+/// The `tools:` section the setting added, left empty (`tools: {}`) once its `tool_search` went: its line taken away,
+/// so their file comes back as it was. Only that exact line, and only when the section is empty.
+fn drop_empty_tools(folder: &Path, path: &Path) -> anyhow::Result<()> {
+    let _lock = crate::profile_files::lock(folder)?;
+    let text = std::fs::read_to_string(path)?;
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let Some(at) = lines.iter().rposition(|l| l.trim_end_matches(['\n', '\r']) == "tools: {}") else { return Ok(()) };
+    let back = format!("{}{}", lines[..at].concat(), lines[at + 1..].concat());
+    let reads = pyyaml::load(&back).is_ok_and(|d| d.get("tools").is_none());
+    if reads {
+        crate::profile_files::write_atomic(path, back.as_bytes())?;
     }
     Ok(())
 }
