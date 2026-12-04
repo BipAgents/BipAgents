@@ -1698,13 +1698,22 @@ pub async fn setup(config: &Config, agent: &AgentConfig, run: &Run, home: &str) 
     setup_with(&Host::real(config), config, agent, run, home).await
 }
 
-pub async fn setup_with(
-    host: &Host,
-    config: &Config,
-    agent: &AgentConfig,
-    run: &Run,
-    home: &str,
-) -> anyhow::Result<AgentConfig> {
+/// What [`prepare_with`] made ready for an agent's browser, outside its Hermes profile.
+pub struct Prepared {
+    pub engine: String,
+    pub ports: IndexMap<String, u16>,
+    /// The DevTools relay's secret (Hermes' `browser.cdp_url`).
+    pub secret: String,
+    /// bip-browser-mcp's settings for it (`mcp.json`) when it starts on its first use, else None.
+    pub proxy: Option<PathBuf>,
+    /// Its desktop's VNC password file.
+    pub password: PathBuf,
+}
+
+/// The agent's browser made ready in this bridge's own folders and units, nothing written in its Hermes profile: its
+/// ports, unit, secrets and bip-browser-mcp settings, started (or left for its first use). [`setup_with`] then points
+/// the profile at it; « Navigateur rapide » (fast_browser.rs) writes its own entry in a Hermes the person brought.
+pub async fn prepare_with(host: &Host, config: &Config, agent: &AgentConfig, run: &Run) -> anyhow::Result<Prepared> {
     if host.system != "Linux" {
         return Err(BrowserError("the visible browser needs Linux".into()).into());
     }
@@ -1793,7 +1802,18 @@ pub async fn setup_with(
             run(args(&["systemctl", "--user", "restart", &stem]), no_env()).await?;
         }
     }
+    Ok(Prepared { engine, ports, secret, proxy, password })
+}
 
+pub async fn setup_with(
+    host: &Host,
+    config: &Config,
+    agent: &AgentConfig,
+    run: &Run,
+    home: &str,
+) -> anyhow::Result<AgentConfig> {
+    let Prepared { engine, ports, secret, proxy, password } = prepare_with(host, config, agent, run).await?;
+    let name = agent.name.as_str();
     let env = hermes_env(home);
     let hermes = config.hermes.bin.as_str();
     let cdp = ports.get("cdp").copied().unwrap_or(0);
@@ -1812,10 +1832,13 @@ pub async fn setup_with(
     set_vault_only(home, name)?;
     let skill_path =
         Path::new(home).join("profiles").join(name).join("skills").join("visible-browser").join("SKILL.md");
-    if let Some(parent) = skill_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    // the person's own Hermes: its skill comes with « Navigateur rapide » (fast_browser.rs), as its entries do
+    if !crate::profile_files::hands_off(&skill_path) {
+        if let Some(parent) = skill_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&skill_path, skill())?;
     }
-    std::fs::write(&skill_path, skill())?;
 
     let mut agent = agent.clone();
     agent.desktop_vnc = Some(format!("tcp://127.0.0.1:{vnc}"));
@@ -1901,7 +1924,8 @@ pub fn vault_only(home: &str, agent: &str) -> bool {
 /// tools stay, so every page the agent opens is in its visible browser (the `stealth` tools), the one « Bureau »
 /// shows. Hermes reads it at its next request. A Hermes without the patch ignores it.
 pub fn set_vault_only(home: &str, agent: &str) -> anyhow::Result<()> {
-    if vault_only(home, agent) {
+    // the person's own Hermes: « Navigateur rapide » writes it there, and takes it back (fast_browser.rs)
+    if vault_only(home, agent) || crate::profile_files::hands_off(&profile_config(home, agent)) {
         return Ok(());
     }
     crate::profile_files::edit(&profile_config(home, agent), |data| {
@@ -2014,7 +2038,10 @@ pub async fn vault_only_all(config: &Config) {
         // Its skill as this bridge has it (it tells the agent which tools to browse with).
         let skill_path =
             Path::new(&home).join("profiles").join(&agent.name).join("skills").join("visible-browser").join("SKILL.md");
-        if skill_path.exists() && std::fs::read_to_string(&skill_path).map(|t| t != skill()).unwrap_or(true) {
+        // never in the person's own Hermes: « Navigateur rapide » keeps the skill it wrote there, and its record with it
+        // (fast_browser.rs `at_start`; review of 4/12: rewritten here, « off » then left it behind)
+        let theirs = crate::profile_files::hands_off(&skill_path);
+        if !theirs && skill_path.exists() && std::fs::read_to_string(&skill_path).map(|t| t != skill()).unwrap_or(true) {
             if let Err(exc) = std::fs::write(&skill_path, skill()) {
                 tracing::warn!(agent = %agent.name, error = %exc, "browser skill not updated");
             }

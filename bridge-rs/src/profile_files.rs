@@ -75,6 +75,40 @@ static HANDS_OFF: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::
 /// The MCP servers the bridge may write in a hands-off profile: the one that gives it its tools.
 const HANDS_OFF_SERVERS: &[&str] = &[crate::agent_tools::SERVER_NAME];
 
+/// The profiles of a hands-off Hermes where « Navigateur rapide » is on and the browser's entry
+/// (`mcp_servers.stealth`) is the bridge's own (fast_browser.rs added it): there the bridge may write that entry too
+/// (its program after an update, `browsers::with_proxy`; on and off from Bureau, `browsers::mark`), nothing else.
+static OWN_BROWSER: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+
+/// The browser's entry in the hands-off profile `folder` is the bridge's own (`own`), or no more.
+pub fn own_browser(folder: &Path, own: bool) {
+    let mut folders = OWN_BROWSER.write().unwrap_or_else(|e| e.into_inner());
+    folders.retain(|f| f != folder);
+    if own {
+        folders.push(folder.to_path_buf());
+    }
+}
+
+/// Whether the browser's entry of the hands-off profile `folder` is the bridge's own.
+pub fn owns_browser(folder: &Path) -> bool {
+    OWN_BROWSER.read().unwrap_or_else(|e| e.into_inner()).iter().any(|f| f == folder)
+}
+
+/// The keys (`<section>.<name>`) the bridge may write in the hands-off config file at `path`: its tools' entry, and
+/// with « Navigateur rapide » the browser's entry and `browser.vault_only` (fast_browser.rs).
+pub fn hands_off_servers(path: &Path) -> Vec<String> {
+    let mut keys: Vec<String> = HANDS_OFF_SERVERS.iter().map(|n| format!("mcp_servers.{n}")).collect();
+    if owns_browser(&folder_of(path)) {
+        keys.push(format!("mcp_servers.{}", crate::tool_diet::BROWSER_SERVER));
+        keys.push(VAULT_ONLY.into());
+    }
+    keys
+}
+
+/// Hermes' own browser tools but the vault's off (hermes/patches 0007), as the offer's agents have it: with
+/// « Navigateur rapide » the agent browses with the bridge's browser, not Hermes' (fast_browser.rs).
+pub const VAULT_ONLY: &str = "browser.vault_only";
+
 /// Hands off the profiles under `home` (None: nothing to add). Never taken back while the bridge runs: the record
 /// that says so doesn't change then (and tests in one process each have a home of their own).
 pub fn set_hands_off(home: Option<PathBuf>) {
@@ -104,27 +138,29 @@ pub fn hands_off(path: &Path) -> bool {
     HANDS_OFF.read().unwrap_or_else(|e| e.into_inner()).iter().any(|home| path.starts_with(home))
 }
 
-/// What may change in a hands-off config file: `before`, with only the bridge's own tools' entry taken from `after`.
-pub fn hands_off_change(before: &Yaml, after: &Yaml) -> Yaml {
+/// What may change in a hands-off config file: `before`, with only the keys of `keys` (`<section>.<name>`: the
+/// bridge's own tools' entry, [`hands_off_servers`]) taken from `after`.
+pub fn hands_off_change(before: &Yaml, after: &Yaml, keys: &[String]) -> Yaml {
     let mut kept = if before.is_map() { before.clone() } else { Yaml::map() };
-    for name in HANDS_OFF_SERVERS {
-        let old = before.get("mcp_servers").and_then(|s| s.get(name)).cloned();
-        let new = after.get("mcp_servers").and_then(|s| s.get(name)).cloned();
+    for key in keys {
+        let Some((section, name)) = key.split_once('.') else { continue };
+        let old = before.get(section).and_then(|s| s.get(name)).cloned();
+        let new = after.get(section).and_then(|s| s.get(name)).cloned();
         if old == new {
             continue;
         }
         match new {
             Some(entry) => {
-                if !kept.get("mcp_servers").is_some_and(Yaml::is_map) {
-                    kept.insert("mcp_servers", Yaml::map());
+                if !kept.get(section).is_some_and(Yaml::is_map) {
+                    kept.insert(section, Yaml::map());
                 }
-                if let Some(servers) = kept.get_mut("mcp_servers") {
-                    servers.insert(name, entry);
+                if let Some(entries) = kept.get_mut(section) {
+                    entries.insert(name, entry);
                 }
             }
             None => {
-                if let Some(servers) = kept.get_mut("mcp_servers") {
-                    servers.remove(name);
+                if let Some(entries) = kept.get_mut(section) {
+                    entries.remove(name);
                 }
             }
         }
@@ -137,17 +173,22 @@ pub fn hands_off_change(before: &Yaml, after: &Yaml) -> Yaml {
 /// line stays as it is, comments included: the entry's lines under `mcp_servers:` are replaced, added at the end of
 /// that block, or with the block at the end of the file. None when the file's shape is not one this edits line by
 /// line, or when the result wouldn't read back as `data`: the caller then writes the document whole, as before.
-pub fn hands_off_text(text: &str, data: &Yaml) -> Option<String> {
+pub fn hands_off_text(text: &str, data: &Yaml, keys: &[String]) -> Option<String> {
     let mut text = text.to_string();
-    for name in HANDS_OFF_SERVERS {
-        let entry = data.get("mcp_servers").and_then(|s| s.get(name));
-        text = server_lines(&text, name, entry)?;
+    let now = pyyaml::load(&text).ok()?;
+    for key in keys {
+        let (section, name) = key.split_once('.')?;
+        let entry = data.get(section).and_then(|s| s.get(name));
+        if now.get(section).and_then(|s| s.get(name)) == entry {
+            continue; // unchanged: its lines as they are (an entry in flow style stays so)
+        }
+        text = server_lines(&text, section, name, entry)?;
     }
     (pyyaml::load(&text).ok()? == *data).then_some(text)
 }
 
-/// `text` with the lines of `mcp_servers.<name>` set to `entry` (None: taken out).
-fn server_lines(text: &str, name: &str, entry: Option<&Yaml>) -> Option<String> {
+/// `text` with the lines of `<section>.<name>` set to `entry` (None: taken out).
+fn server_lines(text: &str, section: &str, name: &str, entry: Option<&Yaml>) -> Option<String> {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
     let bare = |line: &str| line.trim_end_matches(['\n', '\r']).to_string();
     let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
@@ -159,7 +200,7 @@ fn server_lines(text: &str, name: &str, entry: Option<&Yaml>) -> Option<String> 
     };
     let top = lines
         .iter()
-        .position(|l| bare(l).strip_prefix("mcp_servers").is_some_and(|rest| rest.trim_start().starts_with(':')));
+        .position(|l| bare(l).strip_prefix(section).is_some_and(|rest| rest.trim_start().starts_with(':')));
     let Some(top) = top else {
         if entry.is_none() {
             return Some(text.to_string());
@@ -167,21 +208,21 @@ fn server_lines(text: &str, name: &str, entry: Option<&Yaml>) -> Option<String> 
         if let Some(last) = lines.last_mut().filter(|l| !l.ends_with('\n')) {
             last.push('\n');
         }
-        lines.push("mcp_servers:\n".into());
+        lines.push(format!("{section}:\n"));
         lines.push(block(2));
         return Some(lines.concat());
     };
     let after_colon = bare(&lines[top]).split_once(':').map(|(_, rest)| rest.to_string()).unwrap_or_default();
     let value = after_colon.split(" #").next().unwrap_or_default().trim().to_string();
     if !value.is_empty() {
-        // `mcp_servers: {}` (or null) becomes a block with the entry; any other inline value is left to a whole write
+        // `<section>: {}` (or null) becomes a block with the entry; any other inline value is left to a whole write
         if !matches!(value.as_str(), "{}" | "null" | "~") {
             return None;
         }
         if entry.is_none() {
             return Some(text.to_string());
         }
-        lines[top] = "mcp_servers:\n".into();
+        lines[top] = format!("{section}:\n");
         lines.insert(top + 1, block(2));
         return Some(lines.concat());
     }
@@ -210,7 +251,7 @@ fn server_lines(text: &str, name: &str, entry: Option<&Yaml>) -> Option<String> 
             let left =
                 lines[top + 1..].iter().take_while(|l| blank(l) || indent(l) > 0).any(|l| !blank(l) && !comment(l));
             if entry.is_none() && !left {
-                lines[top] = "mcp_servers: {}\n".into(); // as the whole document writes an empty one
+                lines[top] = format!("{section}: {{}}\n"); // as the whole document writes an empty one
             }
         }
         None => {
@@ -224,6 +265,44 @@ fn server_lines(text: &str, name: &str, entry: Option<&Yaml>) -> Option<String> 
         }
     }
     Some(lines.concat())
+}
+
+/// The exact text of the lines of `mcp_servers.<name>` in `text` (its `name:` line to the last line of its value), None
+/// when the file has no such block entry (fast_browser.rs: an entry taken over is put back as these very lines).
+pub fn server_text(text: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let (start, stop) = server_span(&lines, name)?;
+    Some(lines[start..stop].concat())
+}
+
+/// `text` with the lines of `mcp_servers.<name>` replaced by `entry_text` (exact lines, as [`server_text`] gave them).
+pub fn with_server_text(text: &str, name: &str, entry_text: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let (start, stop) = server_span(&lines, name)?;
+    Some(format!("{}{}{}", lines[..start].concat(), entry_text, lines[stop..].concat()))
+}
+
+/// The lines (start, end) of `mcp_servers.<name>` in a block `mcp_servers:`, trailing blank lines left out.
+fn server_span(lines: &[&str], name: &str) -> Option<(usize, usize)> {
+    let bare = |line: &str| line.trim_end_matches(['\n', '\r']).to_string();
+    let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
+    let blank = |line: &str| line.trim().is_empty();
+    let comment = |line: &str| line.trim_start().starts_with('#');
+    let top = lines.iter().position(|l| bare(l) == "mcp_servers:" || bare(l).starts_with("mcp_servers: #"))?;
+    let end = lines[top + 1..].iter().position(|l| !blank(l) && indent(l) == 0).map_or(lines.len(), |i| top + 1 + i);
+    let spaces = lines[top + 1..end].iter().find(|l| !blank(l) && !comment(l)).map(|l| indent(l))?;
+    let start = top
+        + 1
+        + lines[top + 1..end].iter().position(|l| {
+            indent(l) == spaces
+                && bare(l)[spaces..].strip_prefix(name).is_some_and(|rest| rest.trim_start().starts_with(':'))
+        })?;
+    let mut stop =
+        lines[start + 1..end].iter().position(|l| !blank(l) && indent(l) <= spaces).map_or(end, |i| start + 1 + i);
+    while stop > start + 1 && blank(lines[stop - 1]) {
+        stop -= 1;
+    }
+    Some((start, stop))
 }
 
 fn folder_of(path: &Path) -> PathBuf {
@@ -335,16 +414,71 @@ fn edit_held(path: &Path, change: impl FnOnce(&mut Yaml) -> anyhow::Result<()>) 
     let before = load(path)?;
     let mut data = if before.is_map() { before.clone() } else { Yaml::map() };
     change(&mut data)?;
-    if hands_off(path) {
-        data = hands_off_change(&before, &data);
+    let servers = hands_off(path).then(|| hands_off_servers(path));
+    if let Some(servers) = &servers {
+        data = hands_off_change(&before, &data, servers);
     }
     if data == before {
         return Ok(false);
     }
     // the person's own file as it is but for that entry (G8, test of 1/12); anything else written whole
-    let theirs = hands_off(path).then(|| std::fs::read_to_string(path).ok()).flatten();
-    let text = theirs.and_then(|theirs| hands_off_text(&theirs, &data)).unwrap_or_else(|| pyyaml::dump(&data));
+    let text = match &servers {
+        Some(servers) => {
+            let theirs = std::fs::read_to_string(path).ok();
+            match theirs.and_then(|theirs| hands_off_text(&theirs, &data, servers)) {
+                Some(text) => text,
+                // the browser's entry (« Navigateur rapide ») is never worth their file written flat
+                None if browser_entry(&before) != browser_entry(&data) || vault_only_of(&before) != vault_only_of(&data) => {
+                    anyhow::bail!("{}: not a shape edited line by line, left as it is", path.display())
+                }
+                None => pyyaml::dump(&data),
+            }
+        }
+        None => pyyaml::dump(&data),
+    };
     write_atomic(path, text.as_bytes())?;
+    Ok(true)
+}
+
+/// `browser.vault_only` of a config document, if any.
+fn vault_only_of(data: &Yaml) -> Option<&Yaml> {
+    data.get("browser").and_then(|b| b.get("vault_only"))
+}
+
+/// The browser's entry of a config document (`mcp_servers.stealth`), if any.
+fn browser_entry(data: &Yaml) -> Option<&Yaml> {
+    data.get("mcp_servers").and_then(|s| s.get(crate::tool_diet::BROWSER_SERVER))
+}
+
+/// [`try_edit`] of a hands-off config file whose result must keep the person's file as it is but for the lines of
+/// the entries the bridge may write there ([`hands_off_servers`]): Err, and nothing written, when it can't (never their
+/// file written flat). Whether it was written. fast_browser.rs, under the profile's lock.
+pub fn edit_in_place(path: &Path, change: impl FnOnce(&mut Yaml) -> anyhow::Result<()>) -> anyhow::Result<bool> {
+    edit_in_place_with(path, &[], change)
+}
+
+/// [`edit_in_place`] that may also write the keys of `extra` (`<section>.<name>`): keys only the caller writes, never
+/// a reconcile (fast_browser.rs: `tools.tool_search`, which the offer's tool diet would otherwise fill whole).
+pub fn edit_in_place_with(
+    path: &Path,
+    extra: &[&str],
+    change: impl FnOnce(&mut Yaml) -> anyhow::Result<()>,
+) -> anyhow::Result<bool> {
+    let _lock = lock(&folder_of(path))?;
+    let text = std::fs::read_to_string(path)?;
+    let before = load(path)?;
+    let mut data = if before.is_map() { before.clone() } else { Yaml::map() };
+    change(&mut data)?;
+    let mut servers = hands_off_servers(path);
+    servers.extend(extra.iter().map(|k| k.to_string()));
+    let data = hands_off_change(&before, &data, &servers);
+    if data == before {
+        return Ok(false);
+    }
+    let Some(after) = hands_off_text(&text, &data, &servers) else {
+        anyhow::bail!("{}: not a shape edited line by line, left as it is", path.display());
+    };
+    write_atomic(path, after.as_bytes())?;
     Ok(true)
 }
 

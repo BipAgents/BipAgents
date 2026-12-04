@@ -387,6 +387,8 @@ impl AppState {
         self.spawn(crate::card_place::sweep(self.clone()));
         // the agents' browsers that stopped answering, or burn CPU with nothing going on, restarted
         self.spawn(crate::browser_watchdog::watch_forever(self.config.clone(), self.hub.clone()));
+        // « Navigateur rapide » on: an agent of the person's own Hermes shown since gets it too
+        self.spawn(crate::fast_browser::follow(self.config.clone()));
         let jobs = jobs_of(self);
         self.spawn(async move {
             jobs.clone().resume_following().await;
@@ -1950,6 +1952,7 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     let config = state.config();
     // An existing Hermes the person brought: its profiles left as they are, but for the bridge's tools' entry
     crate::profile_files::set_hands_off(crate::profile_files::hands_off_home(&config));
+    crate::fast_browser::at_start(&config); // but for the browser's entry « Navigateur rapide » added (fast_browser.rs)
     // before anything reads the vault: the data folder held (no sealing meanwhile), the place key from memory if sealed
     crate::sealed_keys::at_start(&config)?;
     // a place of the offer: no SSH key left in its account (no SSH there since 26/11), whatever put one there, a
@@ -2029,6 +2032,7 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::plans::sources::router())
         .merge(crate::routines::router())
         .merge(crate::approval_level::router())
+        .merge(crate::fast_browser::router())
         .merge(crate::handover::app_router())
         .merge(crate::link_wallet::app_router())
         .merge(crate::place_backup::router())
