@@ -15,8 +15,9 @@
 //!
 //! Google, files only (Alex 04/12): it stays on `drive.file` until the paid launch, where a folder picked in its
 //! window gives nothing of its content. The window offers files only ([`picker_params`]); what the agents write goes
-//! to a folder the bridge makes itself, « BipAgents » ([`GOOGLE_APP_FOLDER`], `app: true`). Folders picked before stay
-//! as they were: their own files read as before (only those picked or made by BipAgents), written into as before.
+//! to a folder the bridge makes itself, « BipAgents » ([`GOOGLE_APP_FOLDER`], `app: true`); taken off the list by the
+//! person, it never comes back on that connection (`Link::app_declined`). Folders picked before stay as they were:
+//! their own files read as before (only those picked or made by BipAgents), written into as before.
 //!
 //! Writing (Alex 23/11, « Oui, ajoute »): a folder's `writers` (« {Agent} peut y écrire », off by default) may write
 //! there, in the three services. The write right is asked at the sign-in only once a folder has a writer (review C6:
@@ -814,6 +815,10 @@ pub struct Link {
     /// The person lets the Carnet's search look in this drive's chosen folders (off by default).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub carnet: bool,
+    /// Google: the person took BipAgents' own folder off the list (« Retirer »): on this connection it is never looked
+    /// for, made nor listed again (review B2, 4/12); « Déconnecter » forgets it with the rest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_declined: bool,
 }
 
 /// Which connection kept in the store: a drive, the Google calendar (google_calendar.rs: the same Google clients,
@@ -1255,11 +1260,12 @@ pub async fn finish_query(config: &Config, query: HashMap<String, String>) -> Ap
             }
         }
     }
-    // Google: its folder for writing, unless this account's connection has it already (looked for or made before
-    // the lock: two calls to Google)
+    // Google: its folder for writing, unless this account's connection has it already or the person took it off the
+    // list (looked for or made before the lock: two calls to Google)
     let app_folder = if flow.provider == Provider::Google {
         let kept = connections::store_of(config).read()?.drives.get(flow.provider.id()).is_some_and(|l| {
-            (l.account.is_none() || account.is_none() || l.account == account) && l.folders.iter().any(|f| f.app)
+            (l.account.is_none() || account.is_none() || l.account == account)
+                && (l.app_declined || l.folders.iter().any(|f| f.app))
         });
         if kept {
             None
@@ -1286,6 +1292,7 @@ pub async fn finish_query(config: &Config, query: HashMap<String, String>) -> Ap
     let same = previous.filter(|l| l.account.is_none() || account.is_none() || l.account == account);
     // and the person's switch for the Carnet (review 1 of S3, R1: read after `remove`, it was always off)
     let carnet = same.as_ref().is_some_and(|l| l.carnet);
+    let app_declined = same.as_ref().is_some_and(|l| l.app_declined);
     let mut folders = same.map(|l| l.folders).unwrap_or_default();
     for f in picked {
         if let Some(old) = folders.iter_mut().find(|old| old.id == f.id) {
@@ -1299,7 +1306,7 @@ pub async fn finish_query(config: &Config, query: HashMap<String, String>) -> Ap
             folders.push(f);
         }
     }
-    if let Some(item) = app_folder.filter(|_| !folders.iter().any(|f| f.app)) {
+    if let Some(item) = app_folder.filter(|_| !app_declined && !folders.iter().any(|f| f.app)) {
         match folders.iter_mut().find(|f| f.id == item.id) {
             Some(known) => known.app = true,
             // first in the list: never the one left out by FOLDERS_MAX
@@ -1319,6 +1326,7 @@ pub async fn finish_query(config: &Config, query: HashMap<String, String>) -> Ap
         folders,
         agents: Vec::new(),
         carnet,
+        app_declined,
     };
     stored.drives.insert(flow.provider.id().to_string(), link.clone());
     store.write(&stored)?;
@@ -1705,7 +1713,7 @@ impl Api {
         Ok(match self.provider() {
             Provider::Google => {
                 let folder = folder.ok_or(Fault::Other(
-                    "Google Drive has no root here: the person picks folders in Google's window".into(),
+                    "Google Drive has no root here: the person picks files in Google's window".into(),
                 ))?;
                 let q = format!("'{}' in parents and trashed = false", google_quoted(&folder.id));
                 let fields = format!("nextPageToken,files({GOOGLE_FIELDS})");
@@ -2655,7 +2663,7 @@ pub async fn set_folders(config: &Config, id: &str, chosen: &[Chosen]) -> ApiRes
                 return Err(coded(
                     422,
                     "whole_drive",
-                    "Google Drive can't be given whole: folders and files are picked in Google's window",
+                    "Google Drive can't be given whole: files are picked in Google's window",
                 ));
             }
             folders.retain(|f| f.id != ROOT_ID);
@@ -2690,6 +2698,10 @@ pub async fn set_folders(config: &Config, id: &str, chosen: &[Chosen]) -> ApiRes
     let store = connections::store_of(config);
     let mut stored = store.read()?;
     let link = stored.drives.get_mut(provider.id()).ok_or_else(not_connected)?;
+    // BipAgents' own Google folder taken off the list: never back on this connection (review B2)
+    if link.folders.iter().any(|f| f.app) && !folders.iter().any(|f| f.app) {
+        link.app_declined = true;
+    }
     link.folders = folders;
     let shown = view(provider, true, Some(&*link));
     store.write(&stored)?;
@@ -2814,7 +2826,11 @@ impl Validate for CarnetBody {
 pub async fn browse(config: &Config, id: &str, folder: Option<&str>) -> ApiResult<Value> {
     let (provider, _) = ready(config, id)?;
     if provider == Provider::Google {
-        return Err(coded(422, "not_folder", "Google Drive's folders are picked in Google's own window"));
+        return Err(coded(
+            422,
+            "not_folder",
+            "Google Drive has no folders to browse here: files are picked in Google's own window",
+        ));
     }
     connected_link(config, provider)?;
     let api = access(config, provider).await.map_err(|f| f.http(provider))?;

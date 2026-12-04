@@ -723,6 +723,45 @@ async fn google_makes_its_own_folder_for_writing_once() {
     assert_eq!(made(&seen), 1);
 }
 
+/// Review B2 (4/12): the person took BipAgents' folder off the list (« Retirer »). At the next « Ajouter des fichiers »
+/// or « Reconnecter » it is neither looked for, nor made again (put in the bin too: never a new one), nor listed: on
+/// this connection, until « Déconnecter ».
+#[tokio::test]
+async fn a_removed_app_folder_stays_removed() {
+    let (base, seen) = serve().await;
+    let (_dir, config) = setup(&base);
+    let sign_in = |picked: &'static str| {
+        let config = config.clone();
+        async move {
+            let started = start(&config, "google_drive", &["vie".into()], Pick::Files, "ios").unwrap();
+            let state = started["state"].as_str().unwrap().to_string();
+            finish(&config, &format!("bipagents://oauth/callback?code=app&state={state}&picked_file_ids={picked}"))
+                .await
+                .unwrap()
+        }
+    };
+    let asked = |seen: &Seen| seen.lock().unwrap().iter().filter(|(_, p, _)| p == "/g/files").count();
+    let shown = sign_in("gp").await;
+    assert!(shown["folders"].as_array().unwrap().iter().any(|f| f["app"] == true));
+    // « Retirer » on BipAgents
+    let chosen = vec![Chosen { id: "gp".into(), agents: vec!["vie".into()], writers: None }];
+    let set = set_folders(&config, "google_drive", &chosen).await.unwrap();
+    assert!(set["folders"].as_array().unwrap().iter().all(|f| f["app"] != true));
+    let before = asked(&seen);
+    // « Ajouter des fichiers », then « Reconnecter »
+    for picked in ["gd", ""] {
+        let shown = sign_in(picked).await;
+        assert!(shown["folders"].as_array().unwrap().iter().all(|f| f["app"] != true), "back after the person removed it");
+    }
+    assert_eq!(asked(&seen), before, "looked for or made again after the person removed it");
+    let stored = connections::store_of(&config).read().unwrap();
+    assert!(stored.drives["google_drive"].folders.iter().all(|f| !f.app));
+    // « Déconnecter », then a new connection: found again by its mark, as at any first connection
+    disconnect(&config, "google_drive").await.unwrap();
+    let shown = sign_in("gp").await;
+    assert_eq!(shown["folders"].as_array().unwrap().iter().filter(|f| f["app"] == true).count(), 1);
+}
+
 #[tokio::test]
 async fn google_on_android_through_the_web_client() {
     let (base, _seen) = serve().await;
