@@ -22,7 +22,7 @@
 //! audio_url — the audio at `/v1/outbox/{id}/audio`): the apps read the Boîte from here alone. Its `created_at` is
 //! the message's arrival (the outbox's, one per millisecond), not its push's: the apps list by it, so the Boîte shows
 //! its messages in the order they came, however long each one's audio took (`since` sees it by that date too).
-//! POST   /v1/notifications/read  {ids?, agent?, thread?}             → {read: [ids], unread}
+//! POST   /v1/notifications/read  {ids?, agent?, thread?, others?}    → {read: [ids], read_elsewhere: [ids], unread}
 //! DELETE /v1/notifications/{id}                                      hidden from the Boîte
 //! ```
 //!
@@ -402,6 +402,11 @@ pub struct ReadBody {
     pub agent: Option<String>,
     #[serde(default)]
     pub thread: Option<String>,
+    /// The agent's main conversation opened by a 1.2 app (one conversation per agent): the messages of its other
+    /// conversations are read too (`read_query`, `main`), their notifications kept (`read_elsewhere`). A 1.1 app sends
+    /// nothing: its side conversations keep their « nouveau » (review of fix-home-preview-unread, B1).
+    #[serde(default)]
+    pub others: bool,
 }
 
 impl Validate for ReadBody {
@@ -419,8 +424,8 @@ impl Validate for ReadBody {
 /// (never a group room, never an explicit `ids` list), also includes that agent's threadless notes (`family`, `scan`,
 /// `task`, `boite`, `reply`, `subtask` with `thread_id IS NULL`), older rows included (1.2: no Boîte left to read them).
 ///
-/// `main`: that conversation is the agent's main one, the only one 1.2's apps open from the home (one conversation per
-/// agent, no list). Then the same notes of the agent's OTHER conversations are read too: a background task's own
+/// `main`: that conversation is the agent's main one, opened by a 1.2 app (`others`), the only one it opens from the
+/// home (one conversation per agent, no list). Then the same notes of the agent's OTHER conversations are read too: a background task's own
 /// « 🧩 … » where a sub-agent it launched reported back, a routine's run, a side conversation of 1.1, a work
 /// conversation a hand-back fell back to. Nothing on the phone opens them, so their row kept the agent's dot and the
 /// badge lit for good (Alex 04/12, Vie: « une notif que j'arrive pas à faire partir »). Never a room's rows (the room
@@ -461,7 +466,11 @@ pub(crate) fn read_query(
     (sql, params)
 }
 
-/// Marks rows read; the person's devices are told (a silent push `reason=read`, the `read` event).
+/// Marks rows read; the person's devices are told (a silent push `reason=read`, the `read` event). The rows of the
+/// agent's other conversations read with its main one (`others`) come back apart (`read_elsewhere`): never in `read`,
+/// the `read` event nor the push's `n`, so their notifications stay in the notification centre (review of
+/// fix-home-preview-unread, B1: a background task's « 🧩 » reply, readable on a 1.2 phone only through its
+/// notification, went unseen). The dot and the badge follow the counts.
 async fn read(State(state): State<AppState>, Json(body): Json<ReadBody>) -> ApiResult<Response> {
     if body.ids.as_ref().is_some_and(Vec::is_empty) {
         return Ok(web::ok(json!({"read": [], "unread": counts(&state.store).await?})));
@@ -480,9 +489,12 @@ async fn read(State(state): State<AppState>, Json(body): Json<ReadBody>) -> ApiR
             main = found.is_some_and(|f| f.kind == "main" && f.agent == agent);
         }
     }
+    let main = main && body.others;
     let (sql, params) = read_query(body.ids.as_deref(), body.agent.as_deref(), thread.as_deref(), main);
     let rows = state.store.run(&sql, params).await?;
     let ids: Vec<String> = rows.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
+    // another conversation's row read with the main one: its notification kept
+    let elsewhere = |r: &crate::store::Row| main && r["thread_id"].as_str().is_some_and(|c| Some(c) != thread.as_deref());
     if !ids.is_empty() {
         let mut params = vec![text(&iso(utcnow()))];
         params.extend(ids.iter().map(|i| text(i)));
@@ -497,11 +509,16 @@ async fn read(State(state): State<AppState>, Json(body): Json<ReadBody>) -> ApiR
     let unread = counts(&state.store).await?;
     // tell the devices, per agent
     let mut by_agent: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    let (mut shown, mut kept) = (Vec::new(), Vec::new());
     for r in &rows {
-        by_agent
-            .entry(r["agent"].as_str().unwrap_or("").to_string())
-            .or_default()
-            .push(r["id"].as_str().unwrap_or("").to_string());
+        let id = r["id"].as_str().unwrap_or("").to_string();
+        let read = by_agent.entry(r["agent"].as_str().unwrap_or("").to_string()).or_default();
+        if elsewhere(r) {
+            kept.push(id);
+        } else {
+            read.push(id.clone());
+            shown.push(id);
+        }
     }
     let threads = crate::threads::threads_of(&state);
     for (agent, read) in by_agent {
@@ -514,7 +531,7 @@ async fn read(State(state): State<AppState>, Json(body): Json<ReadBody>) -> ApiR
             push.notify_silent(&agent, "read", extra).await;
         });
     }
-    Ok(web::ok(json!({"read": ids, "unread": unread})))
+    Ok(web::ok(json!({"read": shown, "read_elsewhere": kept, "unread": unread})))
 }
 
 /// Mounted under /v1 with the bridge key.

@@ -918,7 +918,7 @@ ship right after): the push carries the pointer only, no legacy field (`run_id` 
 GET    /v1/notifications?agent=&thread=&since=<iso>&unread=1&limit=50   the Boîte's list, newest first
 GET    /v1/notifications/{id}                                            one row, `preview` = its whole text
 GET    /v1/notifications/unread                                          {total, agents: {a: n}, threads: {t: n}, boite: {a: n}, messages: {a: n}}
-POST   /v1/notifications/read   {ids?: [...], agent?, thread? (an id or main)}   marks read; answers {read, unread}
+POST   /v1/notifications/read   {ids?: [...], agent?, thread? (an id or main), others?}   marks read; answers {read, read_elsewhere, unread}
 DELETE /v1/notifications/{id}                                            hidden from the Boîte (row kept)
 ```
 
@@ -934,9 +934,11 @@ DELETE /v1/notifications/{id}                                            hidden 
   for ever on an empty Boîte (a card's row whose card had gone). `messages` (1.2) is an agent's dot on the home: its
   messages unread only (the Boîte's message types), as Android counts them from the rows; a card says itself on the
   agent's row, a room's reply on the room's (Alex 04/12: Vie's dot that nothing took away).
-- Opening an agent's main conversation (the one the 1.2 home opens) also reads its threadless notes and the messages
-  its other conversations hold (a background task's « 🧩 … », a routine's run, a side conversation of 1.1): nothing
-  on the phone opens those. Never a room's rows nor a card still waiting.
+- A 1.2 app opening an agent's main conversation (the one its home opens) sends `others: true`: the messages its other
+  conversations hold (a background task's « 🧩 … », a routine's run, a side conversation of 1.1) are read too, since
+  nothing on the phone opens those; they come back in `read_elsewhere`, never in `read`, the `read` event nor the
+  push's `n`: their notifications stay (the only way to them on a 1.2 phone). Never a room's rows nor a card still
+  waiting. A 1.1 app sends nothing: its side conversations keep their « nouveau ».
 - A `boite` row's `created_at` is its message's arrival (the outbox's stamp, one per millisecond), not its push's
   (which waits for the message's audio): the apps list the Boîte by `created_at`, so its messages keep the order they
   came in. The list's tie-breaker is the row's `id`.
