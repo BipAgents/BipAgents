@@ -2810,9 +2810,12 @@ mod tests {
         let options = client.turn_options(&config.agents["fete"], None).expect("options");
         assert!(options["closed_tools"].as_array().unwrap().contains(&json!("delegate_task")), "{options}");
         assert_eq!(options["closed_tools_notes"], json!({"delegate_task": note}));
-        for word in ["space", "hub", "Hermes", "container", "server"] {
+        for word in ["space", "hub", "Hermes", "container", "server", "seconds", "minute", "next answer"] {
             assert!(!note.contains(word), "{word}");
         }
+        // it can't keep a promise (nothing starts again without a new message): it never makes one
+        assert!(note.contains("don't call delegate_task again in this answer"));
+        assert!(note.contains("Do the work yourself in this answer") && note.contains("Never promise"));
     }
 
     /// Alex 21/11: what comes from someone else runs as a guest turn, and no agent leaves the hub because others talk

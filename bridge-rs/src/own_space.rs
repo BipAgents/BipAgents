@@ -55,11 +55,12 @@ asked or kept. Tell the person in one plain sentence that you will try again a b
 another way to give you the password), and call again later.";
 
 /// What a project agent still in the shared hub gets for a `delegate_task` call (hermes.rs `with_closed_delegation`):
-/// in its first seconds, while it moves into its own space, what a sub-agent did there would be lost. Read by the
-/// model, never shown.
-pub const DELEGATE_LATER: &str = "You are still being set up for a few seconds: a sub-agent can't be started yet, \
-don't call delegate_task again in this answer. Do the work yourself here now; for long work, tell your person in one \
-plain sentence that you will start it in a minute, and start it with delegate_task in your next answer.";
+/// in its first seconds, while it moves into its own space (or ~15 min after a move that failed, until `tidy` tries
+/// again), what a sub-agent did there would be lost. No duration, no promise: nothing starts again without a new
+/// message from the person (review of 04/12). Read by the model, never shown.
+pub const DELEGATE_LATER: &str = "A sub-agent can't be started for you yet; don't call delegate_task again in this \
+answer. Do the work yourself in this answer; if it is too long, say plainly that you can start it when your person \
+asks you again a bit later. Never promise to start or finish anything later by yourself.";
 
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 /// The agents whose move out of the hub is under way (`Leaving`).
