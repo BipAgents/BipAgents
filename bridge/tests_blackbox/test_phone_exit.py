@@ -983,3 +983,76 @@ def test_the_session_a_yes_made_lives_on_whatever_the_agent_says(bridges):
     assert asyncio.run(with_phone(bridge, steps, [session["id"]])) == (True, True)
     live = [s for s in bridge.get("/v1/exit", headers=AUTH).json()["sessions"] if s["id"] == session["id"]]
     assert live and live[0]["state"] in ("active", "paused", "accepted"), live
+
+
+# --- 04/12 (Alex's Vinted job, background work; the review of c6dd00d31) ------------------------------------------------
+
+def test_a_removed_devices_tunnel_is_closed_at_once(bridges):
+    """Review of c6dd00d31: a tunnel opened with a device's own key stayed open after that device was removed, until it
+    dropped by itself. Closed at once (`unauthorized`: « Ton téléphone n'a pas été accepté » on the iPhone), its session
+    waiting `paused` for a phone with a valid key; another device removed leaves it alone."""
+    bridge = exit_bridge(bridges)
+    mine = bridge.post("/v1/device-keys", headers=AUTH, json={"name": "Pixel"}).json()
+    other = bridge.post("/v1/device-keys", headers=AUTH, json={"name": "iPad"}).json()
+    session = start_session(bridge)
+
+    async def steps(phone, got):
+        assert await carry(bridge, 1000)
+        assert bridge.delete(f"/v1/device-keys/{other['id']}", headers=AUTH).status_code == 200
+        await asyncio.sleep(1)
+        alive = not phone.closed.is_set()
+        assert bridge.delete(f"/v1/device-keys/{mine['id']}", headers=AUTH).status_code == 200
+        await asyncio.wait_for(phone.closed.wait(), 10)
+        return alive, phone.bye
+
+    alive, bye = asyncio.run(with_phone(bridge, steps, [session["id"]], token=mine["key"]))
+    assert alive, "another device's removal closed this phone's tunnel"
+    assert bye == "unauthorized"
+    assert wait_for(lambda: [s["state"] for s in bridge.get("/v1/exit/sessions", headers=AUTH).json()["sessions"]]
+                    == ["paused"])
+    assert bridge.logged("phone exit: tunnel closed (its key is gone)")
+
+
+def test_a_reopen_closes_every_phones_tunnel(bridges, fakes):
+    """A device removed from the account, or an account recovered (the guichet's order, cloud_setup.rs `reopen`): every
+    key changes, so every phone's open tunnel goes too (the bridge key's included); each comes back with its new key."""
+    from test_cloud_setup import CLAIM_CONTEXT, b64, claim_body, cloud_bridge
+    bridge, cloud = cloud_bridge(bridges, fakes, start=False)
+    bridge.config["phone_exit"] = {"enabled": True, "token_sha256": hashlib.sha256(TOKEN.encode()).hexdigest(),
+                                   "start_wait_seconds": 0.5}
+    bridge.start()
+    session = start_session(bridge)
+    assert CLAIM_CONTEXT
+
+    async def steps(phone, got):
+        assert await carry(bridge, 1000)
+        secret = bytes(range(32, 64))
+        cloud.setup_file.write_text(json.dumps({"pair": b64(secret), "reopen": True}))
+        cloud.done()
+        request = json.dumps({"reopen": {"name": "Nouvel iPhone"}})
+        again = bridge.post("/v1/setup/claim", json=claim_body(cloud.challenge(), request, secret=secret))
+        assert again.status_code == 200 and again.json()["reopened"], again.text
+        await asyncio.wait_for(phone.closed.wait(), 10)
+        return phone.bye
+
+    assert asyncio.run(with_phone(bridge, steps, [session["id"]], token=BRIDGE_KEY)) == "unauthorized"
+
+
+def test_a_tunnel_probed_without_a_key_never_says_the_phone_was_refused(bridges):
+    """Review of c6dd00d31: a request with no key at all (a robot knocking on /v1/exit/tunnel) made the agent say « your
+    phone was not accepted ». Only a key that was presented and refused does; with none, no phone came: `not_started`."""
+    bridge = exit_bridge(bridges)
+    start_session(bridge)
+    with pytest.raises(InvalidStatus) as refused:
+        open_ws(bridge.ws_url("/v1/exit/tunnel"), {})
+    assert refused.value.response.status_code == 401
+
+    async def stream():
+        line, _, writer = await exit_stream(sock(bridge), HOST)
+        writer.close()
+        return line
+
+    assert asyncio.run(stream()) == "ERR not_started"
+    with pytest.raises(InvalidStatus):
+        open_ws(bridge.ws_url("/v1/exit/tunnel"), {"Authorization": "Bearer nope"})
+    assert asyncio.run(stream()) == "ERR phone_refused"

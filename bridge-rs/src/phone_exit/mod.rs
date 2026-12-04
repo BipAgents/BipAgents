@@ -235,6 +235,9 @@ impl Live {
 pub struct Tunnel {
     id: u64,
     device: String,
+    /// The device key it came in with (device_keys.rs id); None: the bridge key or the debug token. That device
+    /// removed, or every key changed (a reopen): the tunnel is closed (`close_tunnels`).
+    key: Option<String>,
     network: Mutex<String>,
     out: mpsc::Sender<Vec<u8>>,
     streams: Mutex<HashMap<u32, Slot>>,
@@ -671,37 +674,59 @@ async fn tunnel_route(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let config = state.config();
-    let settings = config.phone_exit.clone();
-    if !settings.enabled {
+    if !config.phone_exit.enabled {
         return StatusCode::NOT_FOUND.into_response();
     }
     if state.guard.blocked(address.as_deref()) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     let presented = crate::auth::bearer_of(&headers);
-    let by_token = !settings.token_sha256.is_empty()
-        && presented.as_deref().is_some_and(|p| {
-            let seen = hex::encode(Sha256::digest(p.as_bytes()));
-            crate::auth::key_matches(&settings.token_sha256, Some(&seen))
-        });
-    let admitted = by_token
-        || crate::auth::key_matches(&config.bridge_key, presented.as_deref())
-        || crate::device_keys::of(&config).match_key(presented.as_deref()).is_some();
-    if !admitted {
+    let Some(device) = admitted(&config, presented.as_deref()) else {
+        // only a key that was presented and refused makes a phone « not accepted » (review of c6dd00d31: an address
+        // probed without any key must not make the agent say so: `not_started` then)
         if presented.is_some() {
             state.guard.fail(address.as_deref(), "bridge key");
+            *hub().refused_tunnel.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         }
         tracing::info!(target: "bipbridge::phone_exit", "phone exit: tunnel refused (credentials)");
-        *hub().refused_tunnel.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
         return StatusCode::UNAUTHORIZED.into_response();
-    }
+    };
     let Ok(ws) = ws else { return StatusCode::BAD_REQUEST.into_response() };
     ws.max_message_size(MAX_PAYLOAD + 64)
         .max_frame_size(MAX_PAYLOAD + 64)
-        .on_upgrade(move |socket| run_tunnel(state, socket))
+        .on_upgrade(move |socket| run_tunnel(state, socket, presented, device))
 }
 
-async fn run_tunnel(state: AppState, socket: WebSocket) {
+/// The key a phone came in with, still valid: Some(None) for the bridge key or the debug token, Some(Some(id)) for a
+/// device's own key (device_keys.rs), None: refused.
+fn admitted(config: &Config, presented: Option<&str>) -> Option<Option<String>> {
+    let settings = &config.phone_exit;
+    let by_token = !settings.token_sha256.is_empty()
+        && presented.is_some_and(|p| {
+            let seen = hex::encode(Sha256::digest(p.as_bytes()));
+            crate::auth::key_matches(&settings.token_sha256, Some(&seen))
+        });
+    if by_token || crate::auth::key_matches(&config.bridge_key, presented) {
+        return Some(None);
+    }
+    crate::device_keys::of(config).match_key(presented).map(Some)
+}
+
+/// Why a tunnel is closed when the key it came in with goes: the apps say « Ton téléphone n'a pas été accepté ».
+const KEY_GONE: &str = "unauthorized";
+
+/// The tunnel a removed device key opened (`Some(id)`), or any (None: every key changed, a reopen), closed at once:
+/// what a removed device left open opens nothing more (review of c6dd00d31). Its sessions wait `paused` for a phone
+/// that comes back with a valid key.
+pub fn close_tunnels(device: Option<&str>) {
+    let current = hub().current.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(t) = current.filter(|t| device.is_none() || t.key.as_deref() == device) {
+        tracing::info!(target: "bipbridge::phone_exit", tunnel = t.id, "phone exit: tunnel closed (its key is gone)");
+        t.end(KEY_GONE);
+    }
+}
+
+async fn run_tunnel(state: AppState, socket: WebSocket, presented: Option<String>, key: Option<String>) {
     let (mut sink, mut stream) = socket.split();
     // HELLO first: who the phone is, its network, the sessions it carries
     let hello = match tokio::time::timeout(HELLO_WAIT, stream.next()).await {
@@ -726,6 +751,7 @@ async fn run_tunnel(state: AppState, socket: WebSocket) {
     let tunnel = Arc::new(Tunnel {
         id: the_hub.tunnels.fetch_add(1, Ordering::Relaxed) + 1,
         device: text("device"),
+        key,
         network: Mutex::new(text("network")),
         out,
         streams: Mutex::new(HashMap::new()),
@@ -743,6 +769,11 @@ async fn run_tunnel(state: AppState, socket: WebSocket) {
     // one tunnel at a time: a new one (the phone reconnecting after a network change) replaces the one before
     if let Some(old) = the_hub.current.lock().unwrap_or_else(|e| e.into_inner()).replace(tunnel.clone()) {
         old.end("replaced");
+    }
+    // its key checked again now that `close_tunnels` sees it: a device removed (or a reopen) while it said HELLO
+    // never leaves it open
+    if admitted(&state.config(), presented.as_deref()).is_none() {
+        tunnel.end(KEY_GONE);
     }
     for s in &carry {
         the_hub.live_of(s);

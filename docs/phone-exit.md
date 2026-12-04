@@ -155,7 +155,10 @@ app's other requests, a `*.bipagents.com` name has a public certificate).
 - **Auth**: `Authorization: Bearer <key>`: the app's key for this place, the bridge key or the device's own key
   (device_keys.rs: every phone but the first of a place holds one; until 04/12 the tunnel took the bridge key only, and
   those phones got a `401`). Debug builds and tests may use the `[phone_exit] token_sha256` token. Wrong or missing:
-  `401` (counted by the wrong-key guard, `429` once blocked, as the other routes). Feature off: `404`.
+  `401` (counted by the wrong-key guard, `429` once blocked, as the other routes; only a key presented and refused
+  makes the agent say `phone_refused`). Feature off: `404`.
+- The key goes, the tunnel goes: a device removed (`DELETE /v1/device-keys/{id}`) closes the tunnel it opened, a
+  reopen (every key changed) closes any, `BYE unauthorized` (the key is checked again once the tunnel is the hub's).
 - One tunnel per place: a new one replaces the one before (`BYE replaced` to the old).
 - The bridge pings every 20 s; clients answer pongs (WebSocket libraries do).
 - A frame is one **binary** message: `type u8 | stream u32 BE | length u32 BE | payload`, payload ≤ 64 KiB.

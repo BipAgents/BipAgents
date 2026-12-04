@@ -198,6 +198,8 @@ async fn removed(State(state): State<AppState>, Path(device): Path<String>) -> A
     }
     // what it was being sent of the person's archive stops at once (data_export.rs; review 27/11, R3)
     crate::data_export::device_removed(&state.config(), &device);
+    // its phone's open tunnel too (phone_exit: the key it came in with is gone)
+    crate::phone_exit::close_tunnels(Some(&device));
     Ok(web::ok(json!({"ok": true})))
 }
 
