@@ -79,6 +79,10 @@ pub struct Record {
     pub on: bool,
     #[serde(default)]
     pub agents: BTreeMap<String, Added>,
+    /// The person answered the offer (or set the switch themselves): never offered again (the switch stays in
+    /// Réglages › Avancé).
+    #[serde(default)]
+    pub answered: bool,
 }
 
 /// What the setting added to one agent's profile (and the bridge's config).
@@ -330,9 +334,29 @@ pub fn remove(added: &Added) -> anyhow::Result<()> {
 
 // -- the install ----------------------------------------------------------------------------------------------------
 
+/// Whether the bridge offers the setting once (Alex 4/12, « on allume chez moi et propose aux autres »): shown here, not
+/// on yet, never answered, and agents of theirs to give it to. Also after an update, for people already connected:
+/// the record of an older bridge has no answer.
+pub fn offered(config: &Config) -> bool {
+    let record = record(config);
+    !record.on && !record.answered && shown(config) && !concerned(config).is_empty()
+}
+
+/// The offer's words (one short line, « Oui » first, « Pas maintenant »), in `lang` (fr, en, de, es; else en).
+pub fn offer_words(lang: &str) -> Value {
+    let (line, yes, no) = match crate::schedule_words::lang(lang) {
+        "fr" => ("Tes agents ouvrent les sites plus vite, et tu les vois faire. On allume ?", "Oui", "Pas maintenant"),
+        "de" => ("Deine Agenten öffnen Websites schneller, und du siehst ihnen zu. Einschalten?", "Ja", "Nicht jetzt"),
+        "es" => ("Tus agentes abren las webs más rápido, y los ves hacerlo. ¿Lo activamos?", "Sí", "Ahora no"),
+        _ => ("Your agents open websites faster, and you can watch them. Turn it on?", "Yes", "Not now"),
+    };
+    json!({"line": line, "yes": yes, "no": no})
+}
+
 /// The setting as the app reads it: shown or not, on or not, and each agent's state (`on`, `kept`: its own visible
-/// browser kept, `failed`: not given this time; `adopted`: the bridge's browser it had, taken over).
-pub fn view(config: &Config, failed: &[String]) -> Value {
+/// browser kept, `failed`: not given this time; `adopted`: the bridge's browser it had, taken over); `offer`: the
+/// card to show once (its words in `lang`), absent when not offered.
+pub fn view(config: &Config, failed: &[String], lang: &str) -> Value {
     let record = record(config);
     let agents: Vec<Value> = if record.on {
         concerned(config)
@@ -351,7 +375,21 @@ pub fn view(config: &Config, failed: &[String]) -> Value {
     } else {
         Vec::new()
     };
-    json!({"shown": shown(config), "on": record.on, "agents": agents})
+    let mut out = json!({"shown": shown(config), "on": record.on, "agents": agents});
+    if offered(config) {
+        out["offer"] = offer_words(lang);
+    }
+    out
+}
+
+/// The person answered (the offer, or the switch): kept, never offered again.
+pub fn answer(config: &Config) -> anyhow::Result<()> {
+    let mut record = record(config);
+    if !record.answered {
+        record.answered = true;
+        save(config, &record)?;
+    }
+    Ok(())
 }
 
 /// The setting turned on or off for this install (`host`: this machine). On: the agents not given it yet get it (an
@@ -472,27 +510,53 @@ pub async fn follow(shared: SharedConfig) {
 
 // -- the routes -----------------------------------------------------------------------------------------------------
 
-async fn get_view(State(state): State<AppState>) -> ApiResult<Response> {
-    Ok(web::ok(view(&state.config(), &[])))
+fn lang_of(q: &web::QueryMap) -> String {
+    web::query_str(q, "lang", false, Some(16)).ok().flatten().unwrap_or_else(|| "fr".into())
 }
 
-async fn put_view(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
-    let body: Value = serde_json::from_slice(&body).map_err(|_| HttpError::new(422, "on: true or false"))?;
-    let on = body.get("on").and_then(Value::as_bool).ok_or_else(|| HttpError::new(422, "on: true or false"))?;
+async fn get_view(State(state): State<AppState>, q: web::QueryMap) -> ApiResult<Response> {
+    Ok(web::ok(view(&state.config(), &[], &lang_of(&q))))
+}
+
+async fn turn(state: &AppState, on: bool, lang: &str) -> ApiResult<Response> {
     let config = state.config();
     if on && !shown(&config) {
         return Err(HttpError::new(409, "only for a Hermes of one's own, with a browser to give"));
     }
+    answer(&config).map_err(|e| HttpError::new(500, format!("{e:#}")))?;
     let run = crate::agents_admin::default_run();
     let failed = set(&state.config, on, &run, &Host::real(&config))
         .await
         .map_err(|e| HttpError::new(500, format!("{e:#}")))?;
-    Ok(web::ok(view(&state.config(), &failed)))
+    Ok(web::ok(view(&state.config(), &failed, lang)))
 }
 
-/// Mounted under /v1 with the bridge key.
+/// The switch (Réglages › Avancé): `{on}`. Counts as an answer to the offer.
+async fn put_view(State(state): State<AppState>, q: web::QueryMap, body: Bytes) -> ApiResult<Response> {
+    let body: Value = serde_json::from_slice(&body).map_err(|_| HttpError::new(422, "on: true or false"))?;
+    let on = body.get("on").and_then(Value::as_bool).ok_or_else(|| HttpError::new(422, "on: true or false"))?;
+    turn(&state, on, &lang_of(&q)).await
+}
+
+/// The offer's card answered: `{answer: "yes"}` turns it on, `{answer: "no"}` (« Pas maintenant ») only keeps the
+/// answer. Either way never offered again.
+async fn post_offer(State(state): State<AppState>, q: web::QueryMap, body: Bytes) -> ApiResult<Response> {
+    let body: Value = serde_json::from_slice(&body).map_err(|_| HttpError::new(422, "answer: yes or no"))?;
+    match body.get("answer").and_then(Value::as_str) {
+        Some("yes") => turn(&state, true, &lang_of(&q)).await,
+        Some("no") => {
+            let config = state.config();
+            answer(&config).map_err(|e| HttpError::new(500, format!("{e:#}")))?;
+            Ok(web::ok(view(&config, &[], &lang_of(&q))))
+        }
+        _ => Err(HttpError::new(422, "answer: yes or no")),
+    }
+}
+
 pub fn router() -> Router<AppState> {
-    Router::new().route("/fast-browser", get(get_view).put(put_view))
+    Router::new()
+        .route("/fast-browser", get(get_view).put(put_view))
+        .route("/fast-browser/offer", axum::routing::post(post_offer))
 }
 
 #[cfg(test)]

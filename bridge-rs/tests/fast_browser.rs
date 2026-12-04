@@ -101,13 +101,15 @@ async fn on_gives_their_agents_the_browser_and_off_puts_every_file_back() {
     let s = setup(true);
     let config = s.shared.get();
     assert!(fast_browser::shown(&config));
-    assert_eq!(fast_browser::view(&config, &[]), json!({"shown": true, "on": false, "agents": []}));
+    let view = fast_browser::view(&config, &[], "fr");
+    assert_eq!(view["offer"], fast_browser::offer_words("fr"), "offered while never answered");
+    assert_eq!((view["shown"].clone(), view["on"].clone()), (json!(true), json!(false)));
     let before = tree(&s.home);
 
     let failed = fast_browser::set(&s.shared, true, &s.run, &s.host).await.unwrap();
     assert!(failed.is_empty());
     let config = s.shared.get();
-    let view = fast_browser::view(&config, &failed);
+    let view = fast_browser::view(&config, &failed, "fr");
     assert_eq!(view["on"], true);
     let mut agents = view["agents"].as_array().unwrap().clone();
     agents.sort_by_key(|a| a["id"].as_str().unwrap().to_string());
@@ -154,7 +156,7 @@ async fn on_gives_their_agents_the_browser_and_off_puts_every_file_back() {
     let failed = fast_browser::set(&s.shared, false, &s.run, &s.host).await.unwrap();
     assert!(failed.is_empty());
     assert_eq!(tree(&s.home), before, "their Hermes home byte for byte as it was");
-    assert_eq!(fast_browser::view(&s.shared.get(), &[]), json!({"shown": true, "on": false, "agents": []}));
+    assert_eq!(fast_browser::view(&s.shared.get(), &[], "fr")["agents"], json!([]));
     assert!(s.shared.get().agent(Some("vie")).unwrap().desktop_vnc.is_none());
     assert!(s.commands.lock().unwrap().contains(&vec!["systemctl".into(), "--user".into(), "stop".into(),
                                                        "bipagents-browser-vie".into()]));
@@ -170,7 +172,7 @@ async fn a_server_of_theirs_named_stealth_is_kept_as_it_is() {
     let theirs = "model:\n  default: glm-5.3\nmcp_servers:\n  bipagents:\n    url: http://127.0.0.1:8650/mcp\n  stealth:\n    url: https://my.own/mcp\n";
     std::fs::write(s.home.join("profiles/cuisine/config.yaml"), theirs).unwrap();
     fast_browser::set(&s.shared, true, &s.run, &s.host).await.unwrap();
-    let view = fast_browser::view(&s.shared.get(), &[]);
+    let view = fast_browser::view(&s.shared.get(), &[], "fr");
     assert!(view["agents"].as_array().unwrap().contains(&json!({"id": "cuisine", "state": "kept"})), "{view}");
     assert_eq!(read(&s.home.join("profiles/cuisine/config.yaml")), theirs);
     fast_browser::set(&s.shared, false, &s.run, &s.host).await.unwrap();
@@ -181,7 +183,7 @@ async fn a_server_of_theirs_named_stealth_is_kept_as_it_is() {
 async fn an_install_with_its_own_hermes_does_not_show_it() {
     let s = setup(false);
     assert!(!fast_browser::shown(&s.shared.get()));
-    assert_eq!(fast_browser::view(&s.shared.get(), &[])["shown"], false);
+    assert_eq!(fast_browser::view(&s.shared.get(), &[], "fr")["shown"], false);
 }
 
 #[tokio::test]
@@ -205,4 +207,79 @@ async fn the_entry_is_kept_up_to_date_after_the_bridge_restarts() {
     assert!(text.starts_with("# Hermes Agent configuration (mine)\n"));
     fast_browser::set(&s.shared, false, &s.run, &s.host).await.unwrap();
     assert_eq!(read(&vie.join("config.yaml")), VIE);
+}
+
+/// What the installer's `browser add --all` wrote into an agent of theirs before 3/12 (Alex's aibox): the bridge's own
+/// browser entry, Hermes' `browser.cdp_url` and `vault_only`, the skill (an older text), no `tool_search`.
+const OLD_INSTALLER: &str = "# Hermes Agent configuration (mine)\nbrowser:\n  inactivity_timeout: 120\n  cdp_url: http://127.0.0.1:19601\n  vault_only: true\nmodel:\n  default: glm-5.3  # the one I like\n  provider: custom\n\nmcp_servers:\n  bipagents:\n    url: http://127.0.0.1:8650/mcp\n  stealth:\n    command: /home/x/.local/share/bipagents/bin/bip-browser-mcp\n    args:\n    - /home/x/.local/share/bipagents/browsers/vie/mcp.json\n    connect_timeout: 90\n    timeout: 300\n  # my notes\n  notion:\n    command: npx\ntools:\n  order_first: []  # mine\nplatform_toolsets:\n  api_server:\n  - browser\n";
+
+#[tokio::test]
+async fn an_agent_the_old_installer_wired_gets_no_second_entry_and_off_puts_that_state_back() {
+    let s = setup(true);
+    let vie = s.home.join("profiles/vie");
+    std::fs::write(vie.join("config.yaml"), OLD_INSTALLER).unwrap();
+    std::fs::create_dir_all(vie.join("skills/visible-browser")).unwrap();
+    std::fs::write(vie.join("skills/visible-browser/SKILL.md"), "older skill\n").unwrap();
+    let before = tree(&s.home);
+    // the switch says off: what the old installer wrote is theirs now, and it lacks what makes it fast
+    assert_eq!(fast_browser::view(&s.shared.get(), &[], "fr")["on"], false);
+
+    fast_browser::set(&s.shared, true, &s.run, &s.host).await.unwrap();
+    let text = read(&vie.join("config.yaml"));
+    for (key, times) in [("\n  stealth:\n", 1), ("vault_only:", 1), ("tool_search:", 1), ("cdp_url:", 1), ("\n  bipagents:\n", 1)] {
+        assert_eq!(text.matches(key).count(), times, "{key} in {text}");
+    }
+    let data = pyyaml::load(&text).unwrap();
+    let entry = pyyaml::to_json(data.get("mcp_servers").unwrap().get("stealth").unwrap());
+    assert_eq!(entry["call_context"], true, "the offer's entry in place of the old one: {text}");
+    let defer = pyyaml::to_json(data.get("tools").unwrap().get("tool_search").unwrap());
+    assert!(defer["defer"].as_array().unwrap().contains(&json!("!mcp__stealth__navigate")), "{defer}");
+    assert_eq!(read(&vie.join("skills/visible-browser/SKILL.md")), bipbridge::browsers::skill());
+    let view = fast_browser::view(&s.shared.get(), &[], "fr");
+    assert!(view["agents"].as_array().unwrap().contains(&json!({"id": "vie", "state": "adopted"})), "{view}");
+
+    // again, a restart (its start, a reconcile): still one of each
+    let on = tree(&s.home);
+    fast_browser::set(&s.shared, true, &s.run, &s.host).await.unwrap();
+    bipbridge::profile_files::own_browser(&vie, false);
+    fast_browser::at_start(&s.shared.get());
+    for agent in s.shared.get().agents.values() {
+        bipbridge::profile_files::reconcile(&s.shared.get(), agent).unwrap();
+    }
+    assert_eq!(tree(&s.home), on);
+
+    fast_browser::set(&s.shared, false, &s.run, &s.host).await.unwrap();
+    assert_eq!(tree(&s.home), before, "the old installer's state byte for byte: its entries stay, they are theirs");
+}
+
+#[tokio::test]
+async fn offered_until_answered_then_never_again() {
+    let s = setup(true);
+    assert!(fast_browser::offered(&s.shared.get()));
+    fast_browser::answer(&s.shared.get()).unwrap();
+    assert!(!fast_browser::offered(&s.shared.get()));
+    assert!(fast_browser::view(&s.shared.get(), &[], "en").get("offer").is_none());
+    // turned on then off from Réglages: still never offered again
+    fast_browser::set(&s.shared, true, &s.run, &s.host).await.unwrap();
+    fast_browser::set(&s.shared, false, &s.run, &s.host).await.unwrap();
+    assert!(!fast_browser::offered(&s.shared.get()) && fast_browser::record(&s.shared.get()).answered);
+    // not offered without a Hermes of their own
+    let other = setup(false);
+    assert!(!fast_browser::offered(&other.shared.get()));
+    assert!(fast_browser::view(&other.shared.get(), &[], "fr").get("offer").is_none());
+}
+
+#[test]
+fn the_offer_says_one_short_line_in_each_language() {
+    for lang in ["fr", "en", "de", "es", "nl", "fr-FR"] {
+        let words = fast_browser::offer_words(lang);
+        let line = words["line"].as_str().unwrap();
+        assert!(line.chars().count() <= 90, "{lang}: {line}");
+        for banned in ["place", "pont", "serveur", "server", "Hermes", "jeton", "token", "session"] {
+            assert!(!line.to_lowercase().contains(&banned.to_lowercase()), "{lang}: {line}");
+        }
+        assert!(!words["yes"].as_str().unwrap().is_empty() && !words["no"].as_str().unwrap().is_empty());
+    }
+    assert_eq!(fast_browser::offer_words("fr")["yes"], "Oui");
+    assert_eq!(fast_browser::offer_words("fr")["no"], "Pas maintenant");
 }

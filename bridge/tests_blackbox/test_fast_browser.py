@@ -27,13 +27,13 @@ def files(home):
             for p in sorted(home.rglob("*")) if not p.name.startswith(".bipagents-profile.lock")}
 
 
-def start(bridges, fakes, existing=True):
+def start(bridges, fakes, existing=True, vie=VIE):
     bridge = bridges.new()
     hub = managed_install(bridge, fakes, agents=("vie", "cuisine"))
     if existing:
         (bridge.root / "existing-hermes.json").write_text(json.dumps({"preexisting": True, "gateway": "service"}))
     bridge.config.setdefault("browser", {}).update({"enabled": True, "runtime": "podman"})
-    (profile(hub, "vie") / "config.yaml").write_text(VIE)
+    (profile(hub, "vie") / "config.yaml").write_text(vie)
     (profile(hub, "cuisine") / "config.yaml").write_text(CUISINE)
     bridge.start()
     wait_registered(bridge, ["vie", "cuisine"])
@@ -49,7 +49,9 @@ def test_on_gives_their_agents_the_browser_and_off_puts_their_hermes_back(bridge
     cuisine_registered = (cuisine / "config.yaml").read_text()   # the bridge's tools' entry added at start
     assert "bipagents:" in registered and registered.startswith(VIE.split("\nmcp_servers:")[0])
     assert bridge.get("/v1/fast-browser").status_code == 401
-    assert bridge.get("/v1/fast-browser", headers=AUTH).json() == {"shown": True, "on": False, "agents": []}
+    got = bridge.get("/v1/fast-browser", headers=AUTH).json()
+    assert {k: got[k] for k in ("shown", "on", "agents")} == {"shown": True, "on": False, "agents": []}
+    assert got["offer"]["yes"] == "Oui", got   # offered while never answered
 
     on = bridge.put("/v1/fast-browser", headers=AUTH, json={"on": True}, timeout=60)
     assert on.status_code == 200, on.text
@@ -93,7 +95,7 @@ def test_on_gives_their_agents_the_browser_and_off_puts_their_hermes_back(bridge
 
     bridge.commands.clear()
     off = bridge.put("/v1/fast-browser", headers=AUTH, json={"on": False}, timeout=60)
-    assert off.status_code == 200 and off.json() == {"shown": True, "on": False, "agents": []}
+    assert off.status_code == 200 and off.json() == {"shown": True, "on": False, "agents": []}   # answered: no offer
     assert files(hub) == theirs, "their Hermes byte for byte as before"
     assert ["--user", "stop", "bipagents-browser-vie"] in bridge.commands.of("systemctl")
 
@@ -120,3 +122,73 @@ def test_the_installers_browser_add_writes_nothing_in_their_hermes(bridges, fake
     assert files(hub) == theirs
     assert not any(a[-4:] == ["enable", "browser", "--platform", "api_server"] for a in bridge.commands.of("hermes"))
     assert (bridge.data / "browsers" / "vie" / "mcp.json").exists()   # its browser made ready on the bridge's side
+
+
+def test_offered_once_and_the_answer_kept(bridges, fakes):
+    """The bridge offers « Navigateur rapide » once (Alex 4/12): `offer` in the setting with its words in the app's
+    language, until the person answers; « Pas maintenant » keeps the answer (a restart too), the switch stays."""
+    bridge, hub = start(bridges, fakes)
+    theirs = files(hub)
+    offer = bridge.get("/v1/fast-browser?lang=en", headers=AUTH).json()["offer"]
+    assert offer["yes"] == "Yes" and offer["no"] == "Not now" and len(offer["line"]) <= 90
+    assert bridge.get("/v1/fast-browser?lang=de", headers=AUTH).json()["offer"]["no"] == "Nicht jetzt"
+    assert bridge.post("/v1/fast-browser/offer", headers=AUTH, json={"answer": "maybe"}).status_code == 422
+    no = bridge.post("/v1/fast-browser/offer?lang=en", headers=AUTH, json={"answer": "no"})
+    assert no.status_code == 200 and no.json() == {"shown": True, "on": False, "agents": []}, no.text
+    assert files(hub) == theirs, "« Pas maintenant »: nothing of theirs written"
+    bridge.stop()
+    bridge.start()
+    time.sleep(2)
+    assert "offer" not in bridge.get("/v1/fast-browser", headers=AUTH).json()
+
+
+def test_yes_to_the_offer_turns_it_on(bridges, fakes):
+    bridge, hub = start(bridges, fakes)
+    yes = bridge.post("/v1/fast-browser/offer", headers=AUTH, json={"answer": "yes"}, timeout=60)
+    assert yes.status_code == 200, yes.text
+    assert yes.json()["on"] is True and "offer" not in yes.json()
+    assert "!mcp__stealth__navigate" in (profile(hub, "vie") / "config.yaml").read_text()
+    # off from Réglages afterwards: still never offered again
+    bridge.put("/v1/fast-browser", headers=AUTH, json={"on": False}, timeout=60)
+    assert "offer" not in bridge.get("/v1/fast-browser", headers=AUTH).json()
+
+
+def test_not_offered_without_a_hermes_of_their_own(bridges, fakes):
+    bridge, _ = start(bridges, fakes, existing=False)
+    assert "offer" not in bridge.get("/v1/fast-browser?lang=fr", headers=AUTH).json()
+    assert bridge.post("/v1/fast-browser/offer", headers=AUTH, json={"answer": "yes"}).status_code == 409
+
+
+# What the installer's `browser add --all` wrote into an agent of theirs before 3/12 (Alex's aibox): the bridge's own
+# browser entry, Hermes' `browser.cdp_url` and `vault_only`, `platform_toolsets` from `tools enable browser`.
+OLD_VIE = ("# Hermes Agent configuration (mine)\nbrowser:\n  inactivity_timeout: 120\n  cdp_url: http://127.0.0.1:19601\n"
+           "  vault_only: true\nmodel:\n  default: glm-5.3  # the one I like\n  provider: lmstudio\n\n"
+           "# my servers\nmcp_servers:\n  stealth:\n    command: /opt/old/bip-browser-mcp\n    args:\n"
+           "    - /opt/old/browsers/vie/mcp.json\n    connect_timeout: 90\n  # notes\n  notion:\n    command: npx\n"
+           "\ntools:\n  # mine\n  order_first: []\nplatform_toolsets:\n  api_server:\n  - browser\n")
+
+
+def test_an_agent_the_old_installer_wired_and_its_state_back_after_off(bridges, fakes):
+    """The state of a « J'ai déjà Hermes » installed before 3/12: on adds no second entry (one `stealth`, one
+    `vault_only`, one `tool_search`), a restart keeps it, off gives back that state byte for byte (the old installer's
+    entries stay: they are theirs now). The switch shows off before: it lacks what makes the browser fast."""
+    bridge, hub = start(bridges, fakes, vie=OLD_VIE)
+    vie = profile(hub, "vie")
+    theirs = files(hub)
+    assert bridge.get("/v1/fast-browser", headers=AUTH).json()["on"] is False
+    on = bridge.put("/v1/fast-browser", headers=AUTH, json={"on": True}, timeout=60)
+    assert {"id": "vie", "state": "adopted"} in on.json()["agents"], on.text
+    text = (vie / "config.yaml").read_text()
+    for key in ("\n  stealth:\n", "vault_only:", "tool_search:", "cdp_url:", "\n  bipagents:\n"):
+        assert text.count(key) == 1, (key, text)
+    data = yaml.safe_load(text)
+    assert data["mcp_servers"]["stealth"]["call_context"] is True
+    assert "!mcp__stealth__navigate" in data["tools"]["tool_search"]["defer"]
+    with_it = files(hub)
+    bridge.stop()
+    bridge.start()
+    time.sleep(3)
+    assert files(hub) == with_it
+    off = bridge.put("/v1/fast-browser", headers=AUTH, json={"on": False}, timeout=60)
+    assert off.status_code == 200
+    assert files(hub) == theirs, "the old installer's state byte for byte"
