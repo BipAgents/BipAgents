@@ -851,16 +851,16 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
         }
     }
 
-    /// Second bench 20/11: what a layout check didn't see on Tricounts and dashboards — HTML shown as words (Bip.set
-    /// given markup), the store's starting lines written on open (refused, never saved), a script error at the first
+    /// Second bench 20/11: what a layout check didn't see on Tricounts and dashboards — HTML shown as words (markup
+    /// put in as text; since 03/12 Bip.set draws markup, cleaned by the guard, so the page sets textContent itself), the store's starting lines written on open (refused, never saved), a script error at the first
     /// tap, and a number broken between two digits.
     #[test]
     fn a_real_browser_catches_what_the_second_bench_found() {
         let Some(config) = real_config() else { return };
         let _one = fresh();
         let html = "<html lang=\"fr\"><h1>Tricount</h1><p id=\"x\"></p><button onclick=\"nope()\">Ajouter</button>\
-<p style=\"width:40px;overflow-wrap:anywhere;font-size:20px\">12345678</p><script>Bip.set(\"#x\",\
-\"<div class='row'>Sam doit 12 €</div>\");Bip.store.add(\"depenses\",{what:\"Gîte\",cents:48000})</script>";
+<p style=\"width:40px;overflow-wrap:anywhere;font-size:20px\">12345678</p><script>document.querySelector(\"#x\").\
+textContent=\"<div class='row'>Sam doit 12 €</div>\";Bip.store.add(\"depenses\",{what:\"Gîte\",cents:48000})</script>";
         let (locked, _) = crate::pages::lock_with(html, "Tricount", Some("home"));
         let found = check(&config, &locked).expect("checked");
         let all = problems(&found).join("\n");
