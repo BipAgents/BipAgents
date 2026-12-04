@@ -74,7 +74,7 @@ def test_review2_a_page_that_remembers_never_draws_what_people_typed_as_html(bri
     that does not rely on the model is wanted: here create_page refusing such a page (or at least telling the model,
     as `no_page_in` does) — or the kit handing typed strings to the page already inert."""
     give_token(bridge)
+    # 03/12 (Alex: pages are free): « the kit handing typed strings to the page already inert » it is: the page is
+    # made, and its innerHTML is cleaned as it goes in (guard.js; run in Chromium: test_page_guard_chrome.py)
     made = call(bridge, "create_page", {"html": SLOPPY_SHEET, "title": "Dépenses"})
-    said = text_of(made)
-    assert made["isError"] is True or "Bip.rows" in said or "textContent" in said, \
-        f"a page drawing typed lines with innerHTML was kept silently: {said[:200]}"
+    assert made["isError"] is False and "MEDIA:" in text_of(made), text_of(made)[:200]

@@ -22,7 +22,7 @@ fn p1_a_page_drawing_typed_text_as_kit_chart_colours_is_safe() {
   });
   draw();
 </script>"##;
-    assert!(pages::draws_typed_html(source).is_none(), "a page drawing with the kit only is no HTML of its own");
+    assert!(pages::draws_typed_link(source).is_none(), "a page drawing with the kit only is no HTML of its own");
     let kit = pages::kit_js();
     assert!(kit.contains("var color = function (spec, i) { return paint(spec.colors && spec.colors[i]"), "kit colours unchecked");
     assert!(kit.contains("paint(spec.color, \"var(--accent)\")"), "spark colour unchecked");

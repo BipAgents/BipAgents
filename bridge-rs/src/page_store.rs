@@ -1128,8 +1128,8 @@ pub fn call(config: &Config, agent: &AgentConfig, arguments: &Dict) -> Dict {
 //   untouched) is one line; later, or twice in one call, two lines (a reading each morning: review R1). A `drop` of a
 //   line that isn't there is done, and said (« op N: no line <id> in <key> »: gone already, or a wrong id: R2);
 //   `set`, `del` and `edit` change nothing the second time.
-// - What it writes may come from what it read (a web page, a mail): data all the same. The page draws it as text (the
-//   create_page guard, pages.rs `draws_typed_html`); its reading wraps it as untrusted, its own lines named (`yours`).
+// - What it writes may come from what it read (a web page, a mail): data all the same. HTML the page makes of it is
+//   cleaned as it goes in (pagekit/guard.js); its reading wraps it as untrusted, its own lines named (`yours`).
 // - Shared pages: everyone who sees the page sees its store (the family through the relay, at its next poll; a
 //   project's friends in the page's sealed item, at the share's next round: read_shares.rs `SYNC_SECONDS`).
 

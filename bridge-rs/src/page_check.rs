@@ -643,7 +643,7 @@ fn fixes(lines: &[String]) -> String {
         out.push("let text wrap (no white-space:nowrap, fixed widths or overflow:hidden on words) and stack boxes that don't fit side by side");
     }
     if has("HTML shown as words") {
-        out.push("Bip.set writes text only: make elements yourself (innerHTML only with your own markup, Bip.esc on what people typed) or use Bip.rows");
+        out.push("HTML put in as text (textContent) shows its tags: put it in with innerHTML or Bip.set(el, html) (cleaned as it goes in, safe with what people typed)");
     }
     if has("page data not kept") {
         out.push("keep less in the page: each saved value under 32 KB, its data in a few keys");
@@ -899,7 +899,7 @@ id=\"l\"></ul><script>Bip.store.onChange(function(){})</script>";
         phone.markup = vec!["<div> « <label class='toggle'> »".into()];
         phone.refused = vec!["store_full".into()];
         let n = note("tricount", "durbuy", Some(&[phone]), 0.0);
-        assert!(n.contains("Bip.set writes text only") && n.contains("each saved value under 32 KB"), "{n}");
+        assert!(n.contains("put it in with innerHTML or Bip.set(el, html)") && n.contains("each saved value under 32 KB"), "{n}");
         assert!(n.contains("page data not kept at 390 px: more than 256 KB in all"), "{n}");
         assert!(!n.contains("let text wrap"), "no layout problem here: {n}");
     }
