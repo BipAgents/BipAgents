@@ -423,10 +423,11 @@ pub fn journal_line(lang: &str, agent: &str, s: &Session) -> String {
     let why = why_words(lang, s.ended.as_deref().unwrap_or(""));
     if !s.ever_active {
         return match lang {
-            "fr" => format!("{agent} n'a pas pu passer par ton téléphone pour {sites} : aucun téléphone n'a relayé ({why})."),
-            "de" => format!("{agent} konnte für {sites} nicht über dein Telefon gehen: kein Telefon hat weitergeleitet ({why})."),
-            "es" => format!("{agent} no pudo pasar por tu teléfono para {sites}: ningún teléfono hizo de relé ({why})."),
-            _ => format!("{agent} could not go through your phone for {sites}: no phone relayed ({why})."),
+            // plain words (review of c6dd00d31): never « relayé »
+            "fr" => format!("{agent} n'a pas pu passer par ton téléphone pour {sites} : ton téléphone ne s'est pas connecté ({why})."),
+            "de" => format!("{agent} konnte für {sites} nicht über dein Telefon gehen: dein Telefon hat sich nicht verbunden ({why})."),
+            "es" => format!("{agent} no pudo pasar por tu teléfono para {sites}: tu teléfono no se conectó ({why})."),
+            _ => format!("{agent} could not go through your phone for {sites}: your phone didn't connect ({why})."),
         };
     }
     match lang {
@@ -575,6 +576,13 @@ mod tests {
         assert_eq!(journal_line("fr", "Vie", &s), "Vie a navigué via ton téléphone : ameli.fr · 6,2 Mo · 4 min · tâche finie");
         assert_eq!(megabytes("en", 123_456_789), "123 MB");
         s.ever_active = false;
-        assert!(journal_line("de", "Vie", &s).contains("kein Telefon"));
+        // plain words, never « relais » (review of c6dd00d31)
+        assert!(journal_line("de", "Vie", &s).contains("dein Telefon hat sich nicht verbunden"));
+        let fr = journal_line("fr", "Vie", &s);
+        assert_eq!(fr, "Vie n'a pas pu passer par ton téléphone pour ameli.fr : ton téléphone ne s'est pas connecté (tâche finie).");
+        for lang in ["fr", "de", "es", "en"] {
+            let line = journal_line(lang, "Vie", &s).to_lowercase();
+            assert!(!line.contains("relay") && !line.contains("relé") && !line.contains("weitergeleitet"), "{line}");
+        }
     }
 }
