@@ -57,7 +57,9 @@ another way to give you the password), and call again later.";
 /// What a project agent still in the shared hub gets for a `delegate_task` call (hermes.rs `with_closed_delegation`):
 /// in its first seconds, while it moves into its own space, what a sub-agent did there would be lost. Read by the
 /// model, never shown.
-pub const DELEGATE_LATER: &str = "You are still being set up for a few seconds: a sub-agent can't be started yet. Do this yourself here now, or, for long work, tell your person in one plain sentence that you will start it in a minute, and start it with delegate_task in your next answer.";
+pub const DELEGATE_LATER: &str = "You are still being set up for a few seconds: a sub-agent can't be started yet, \
+don't call delegate_task again in this answer. Do the work yourself here now; for long work, tell your person in one \
+plain sentence that you will start it in a minute, and start it with delegate_task in your next answer.";
 
 static LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
 /// The agents whose move out of the hub is under way (`Leaving`).
