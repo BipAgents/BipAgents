@@ -258,6 +258,17 @@ fn message_count(session: &Dict) -> Option<i64> {
     }
 }
 
+/// A conversation first seen this soon after its last activity has its last sub-task report read as new: a
+/// conversation made a moment ago whose `delegate_task` finished before the first poll (lab 04/12: the report in 11 s,
+/// the first sight 30 s after the conversation was made, read as old, never handed back). One still unanswered is
+/// due anyway: once the agent replied, the report is no longer last (`subtask_report`).
+const FRESH: f64 = 300.0;
+
+/// Whether `session`'s `last_active` (Hermes' epoch seconds) is within [`FRESH`] of `now`.
+fn just_active(session: &Dict, now: f64) -> bool {
+    session.get("last_active").and_then(Value::as_f64).is_some_and(|at| at > 0.0 && now - at <= FRESH)
+}
+
 #[derive(Default)]
 struct WatchState {
     /// Bot Chat (or conversation) key -> message count at the last poll.
@@ -416,8 +427,11 @@ impl CronWatcher {
             let mut st = lock(&self.state);
             let first = !st.bot_count.contains_key(&key);
             if first || (st.bot_count.get(&key) == Some(&Some(count)) && !st.report_candidate.contains_key(&key)) {
-                st.bot_count.insert(key, Some(count)); // first sight: what is there is old
-                return Ok(());
+                st.bot_count.insert(key.clone(), Some(count)); // first sight: what is there is old…
+                // …unless the conversation moved just now: a report already there is read as new (`FRESH`)
+                if !(first && just_active(session, crate::py::time_time())) {
+                    return Ok(());
+                }
             }
         }
         let messages = self.hermes.session_messages(agent, sid).await?;
@@ -556,6 +570,15 @@ mod tests {
     const REPORT: &str =
         "[ASYNC DELEGATION BATCH COMPLETE — deleg_1194136c]\n\nTask 1 (completed): mini podcast generated, \
                           saved to /home/hermes/.hermes/media/podcast_jeudi0810.mp3 (58 s).";
+
+    #[test]
+    fn only_a_conversation_active_just_now_reads_its_first_report_as_new() {
+        let now = 1_000_000.0;
+        assert!(just_active(&dict(json!({"last_active": now - 30.0})), now));
+        assert!(!just_active(&dict(json!({"last_active": now - FRESH - 1.0})), now));
+        assert!(!just_active(&dict(json!({"last_active": 0.0})), now));
+        assert!(!just_active(&dict(json!({})), now));
+    }
 
     #[test]
     fn report_helpers() {
