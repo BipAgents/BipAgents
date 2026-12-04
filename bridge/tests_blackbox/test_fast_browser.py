@@ -132,6 +132,7 @@ def test_offered_once_and_the_answer_kept(bridges, fakes):
     offer = bridge.get("/v1/fast-browser?lang=en", headers=AUTH).json()["offer"]
     assert offer["yes"] == "Yes" and offer["no"] == "Not now" and len(offer["line"]) <= 90
     assert bridge.get("/v1/fast-browser?lang=de", headers=AUTH).json()["offer"]["no"] == "Nicht jetzt"
+    assert bridge.get("/v1/fast-browser?lang=nl", headers=AUTH).json()["offer"]["no"] == "Niet nu"
     assert bridge.post("/v1/fast-browser/offer", headers=AUTH, json={"answer": "maybe"}).status_code == 422
     no = bridge.post("/v1/fast-browser/offer?lang=en", headers=AUTH, json={"answer": "no"})
     assert no.status_code == 200 and no.json() == {"shown": True, "on": False, "agents": []}, no.text
@@ -157,6 +158,10 @@ def test_not_offered_without_a_hermes_of_their_own(bridges, fakes):
     bridge, _ = start(bridges, fakes, existing=False)
     assert "offer" not in bridge.get("/v1/fast-browser?lang=fr", headers=AUTH).json()
     assert bridge.post("/v1/fast-browser/offer", headers=AUTH, json={"answer": "yes"}).status_code == 409
+    # nothing to answer nor to turn off here: refused, nothing written
+    assert bridge.post("/v1/fast-browser/offer", headers=AUTH, json={"answer": "no"}).status_code == 409
+    assert bridge.put("/v1/fast-browser", headers=AUTH, json={"on": False}).status_code == 409
+    assert not (bridge.data / "fast-browser.json").exists()
 
 
 # What the installer's `browser add --all` wrote into an agent of theirs before 3/12 (Alex's aibox): the bridge's own

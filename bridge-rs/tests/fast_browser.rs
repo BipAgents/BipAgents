@@ -257,7 +257,7 @@ async fn an_agent_the_old_installer_wired_gets_no_second_entry_and_off_puts_that
 async fn offered_until_answered_then_never_again() {
     let s = setup(true);
     assert!(fast_browser::offered(&s.shared.get()));
-    fast_browser::answer(&s.shared.get()).unwrap();
+    fast_browser::answer(&s.shared.get()).await.unwrap();
     assert!(!fast_browser::offered(&s.shared.get()));
     assert!(fast_browser::view(&s.shared.get(), &[], "en").get("offer").is_none());
     // turned on then off from Réglages: still never offered again
@@ -283,4 +283,57 @@ fn the_offer_says_one_short_line_in_each_language() {
     }
     assert_eq!(fast_browser::offer_words("fr")["yes"], "Oui");
     assert_eq!(fast_browser::offer_words("fr")["no"], "Pas maintenant");
+    assert_eq!(fast_browser::offer_words("nl")["no"], "Niet nu");
+    for lang in ["fr", "en", "de", "es", "nl"] {
+        assert!(fast_browser::failed_words(lang).chars().count() <= 90);
+    }
+}
+
+/// Review of 4/12: on, then an update whose skill text changed, a restart, then off: nothing of ours left in their
+/// Hermes (the start brings the skill and its record to the new text, so « off » still knows it as ours).
+#[tokio::test]
+async fn the_skill_updated_at_a_start_is_still_taken_away_at_off() {
+    let s = setup(true);
+    let before = tree(&s.home);
+    fast_browser::set(&s.shared, true, &s.run, &s.host).await.unwrap();
+    let vie = s.home.join("profiles/vie");
+    let skill = vie.join("skills/visible-browser/SKILL.md");
+    // as an older bridge wrote it: its text in the file and in the record
+    std::fs::write(&skill, "older skill text\n").unwrap();
+    let path = std::path::PathBuf::from(s.shared.get().data_dir()).join(fast_browser::RECORD);
+    let mut record: serde_json::Value = serde_json::from_str(&read(&path)).unwrap();
+    record["agents"]["vie"]["skill"] = json!("older skill text\n");
+    std::fs::write(&path, record.to_string()).unwrap();
+
+    bipbridge::profile_files::own_browser(&vie, false); // a new process
+    fast_browser::at_start(&s.shared.get());
+    assert_eq!(read(&skill), bipbridge::browsers::skill(), "the new text at the start");
+    assert_eq!(fast_browser::record(&s.shared.get()).agents["vie"].skill.as_deref(), Some(bipbridge::browsers::skill()));
+
+    fast_browser::set(&s.shared, false, &s.run, &s.host).await.unwrap();
+    assert!(!skill.exists() && !vie.join("skills/visible-browser").exists(), "no skill of ours left");
+    assert_eq!(tree(&s.home), before, "their Hermes byte for byte");
+}
+
+#[tokio::test]
+async fn a_skill_the_person_changed_is_left_at_the_start() {
+    let s = setup(true);
+    fast_browser::set(&s.shared, true, &s.run, &s.host).await.unwrap();
+    let skill = s.home.join("profiles/vie/skills/visible-browser/SKILL.md");
+    let path = std::path::PathBuf::from(s.shared.get().data_dir()).join(fast_browser::RECORD);
+    let mut record: serde_json::Value = serde_json::from_str(&read(&path)).unwrap();
+    record["agents"]["vie"]["skill"] = json!("older skill text\n");
+    std::fs::write(&path, record.to_string()).unwrap();
+    std::fs::write(&skill, "mine now\n").unwrap();
+    fast_browser::at_start(&s.shared.get());
+    assert_eq!(read(&skill), "mine now\n");
+}
+
+#[tokio::test]
+async fn an_agent_left_out_is_said_under_the_switch() {
+    let s = setup(true);
+    fast_browser::set(&s.shared, true, &s.run, &s.host).await.unwrap();
+    let view = fast_browser::view(&s.shared.get(), &["vie".to_string()], "fr");
+    assert_eq!(view["note"], fast_browser::failed_words("fr"));
+    assert!(fast_browser::view(&s.shared.get(), &[], "fr").get("note").is_none());
 }

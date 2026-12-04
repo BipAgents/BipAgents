@@ -2038,8 +2038,9 @@ pub async fn vault_only_all(config: &Config) {
         // Its skill as this bridge has it (it tells the agent which tools to browse with).
         let skill_path =
             Path::new(&home).join("profiles").join(&agent.name).join("skills").join("visible-browser").join("SKILL.md");
-        let theirs = crate::profile_files::hands_off(&skill_path)
-            && !crate::profile_files::owns_browser(&Path::new(&home).join("profiles").join(&agent.name));
+        // never in the person's own Hermes: « Navigateur rapide » keeps the skill it wrote there, and its record with it
+        // (fast_browser.rs `at_start`; review of 4/12: rewritten here, « off » then left it behind)
+        let theirs = crate::profile_files::hands_off(&skill_path);
         if !theirs && skill_path.exists() && std::fs::read_to_string(&skill_path).map(|t| t != skill()).unwrap_or(true) {
             if let Err(exc) = std::fs::write(&skill_path, skill()) {
                 tracing::warn!(agent = %agent.name, error = %exc, "browser skill not updated");

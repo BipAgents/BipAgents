@@ -164,10 +164,44 @@ pub fn concerned(config: &Config) -> Vec<(AgentConfig, PathBuf)> {
 
 /// At the bridge's start, before anything reconciles the profiles: the entries the setting added are the bridge's to
 /// keep up to date (profile_files.rs `own_browser`).
+/// Also the skill it wrote, when this bridge's text changed since (an update) and the person didn't touch it: written
+/// anew with its record, so « off » still knows it as ours (review of 4/12: browsers.rs `vault_only_all` rewrote it,
+/// the record kept the old text, and « off » left it in their Hermes as if the person had changed it).
 pub fn at_start(config: &Config) {
-    for added in record(config).agents.values().filter(|a| a.entry) {
+    let mut record = record(config);
+    for added in record.agents.values().filter(|a| a.entry) {
         crate::profile_files::own_browser(&added.profile, true);
     }
+    let mut changed = false;
+    for (name, added) in record.agents.iter_mut().filter(|(_, a)| a.skill.is_some()) {
+        match refresh_skill(added, browsers::skill()) {
+            Ok(true) => changed = true,
+            Ok(false) => {}
+            Err(exc) => tracing::warn!(target: "bipbridge::agents", agent = %name, error = %format!("{exc:#}"), "fast browser skill not updated"),
+        }
+    }
+    if changed {
+        if let Err(exc) = save(config, &record) {
+            tracing::warn!(target: "bipbridge::agents", error = %format!("{exc:#}"), "fast browser record not saved");
+        }
+    }
+}
+
+/// The skill `added` wrote brought to `skill` (this bridge's text), when the file is still the one it wrote; its record
+/// with it. Whether it changed. Under the profile's lock.
+pub fn refresh_skill(added: &mut Added, skill: &str) -> anyhow::Result<bool> {
+    let Some(written) = added.skill.clone() else { return Ok(false) };
+    if written == skill {
+        return Ok(false);
+    }
+    let _lock = crate::profile_files::lock(&added.profile)?;
+    let path = skill_path(&added.profile);
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(written.as_str()) {
+        return Ok(false); // changed by the person since (or gone): theirs, left as it is
+    }
+    crate::profile_files::write_atomic(&path, skill.as_bytes())?;
+    added.skill = Some(skill.to_string());
+    Ok(true)
 }
 
 // -- one profile ----------------------------------------------------------------------------------------------------
@@ -370,15 +404,27 @@ pub fn offered(config: &Config) -> bool {
     !record.on && !record.answered && shown(config) && !concerned(config).is_empty()
 }
 
-/// The offer's words (one short line, « Oui » first, « Pas maintenant »), in `lang` (fr, en, de, es; else en).
+/// The offer's words (one short line, « Oui » first, « Pas maintenant »), in `lang` (fr, en, de, es, nl; else en).
 pub fn offer_words(lang: &str) -> Value {
     let (line, yes, no) = match crate::schedule_words::lang(lang) {
         "fr" => ("Tes agents ouvrent les sites plus vite, et tu les vois faire. On allume ?", "Oui", "Pas maintenant"),
         "de" => ("Deine Agenten öffnen Websites schneller, und du siehst ihnen zu. Einschalten?", "Ja", "Nicht jetzt"),
         "es" => ("Tus agentes abren las webs más rápido, y los ves hacerlo. ¿Lo activamos?", "Sí", "Ahora no"),
+        "nl" => ("Je agents openen websites sneller, en je kijkt mee. Aanzetten?", "Ja", "Niet nu"),
         _ => ("Your agents open websites faster, and you can watch them. Turn it on?", "Yes", "Not now"),
     };
     json!({"line": line, "yes": yes, "no": no})
+}
+
+/// The line under the switch when some agents didn't get it (each tried again at the next « on »), in `lang`.
+pub fn failed_words(lang: &str) -> &'static str {
+    match crate::schedule_words::lang(lang) {
+        "fr" => "Certains agents ne l'ont pas encore : rallume plus tard pour réessayer.",
+        "de" => "Einige Agenten haben ihn noch nicht: schalte ihn später noch mal ein.",
+        "es" => "Algunos agentes aún no lo tienen: vuelve a activarlo más tarde.",
+        "nl" => "Sommige agents hebben het nog niet: zet het later opnieuw aan.",
+        _ => "Some agents don't have it yet: turn it on again later.",
+    }
 }
 
 /// The setting as the app reads it: shown or not, on or not, and each agent's state (`on`, `kept`: its own visible
@@ -403,15 +449,21 @@ pub fn view(config: &Config, failed: &[String], lang: &str) -> Value {
     } else {
         Vec::new()
     };
+    let missing = agents.iter().any(|a| a["state"] == "failed");
     let mut out = json!({"shown": shown(config), "on": record.on, "agents": agents});
+    if missing {
+        out["note"] = json!(failed_words(lang)); // never « on » in silence while an agent was left out
+    }
     if offered(config) {
         out["offer"] = offer_words(lang);
     }
     out
 }
 
-/// The person answered (the offer, or the switch): kept, never offered again.
-pub fn answer(config: &Config) -> anyhow::Result<()> {
+/// The person answered (the offer, or the switch): kept, never offered again. Under the setting's lock, so a change
+/// going on (the start's `follow`) never saves its older record over it.
+pub async fn answer(config: &Config) -> anyhow::Result<()> {
+    let _one = ONE.lock().await;
     let mut record = record(config);
     if !record.answered {
         record.answered = true;
@@ -546,12 +598,20 @@ async fn get_view(State(state): State<AppState>, q: web::QueryMap) -> ApiResult<
     Ok(web::ok(view(&state.config(), &[], &lang_of(&q))))
 }
 
+/// Not for this install (the offer's places, a Hermes installed with BipAgents): refused, nothing written. Only an
+/// « off » with something left to take away still goes through.
+fn refused(config: &Config, on: bool) -> Option<HttpError> {
+    let record = record(config);
+    let left = record.on || !record.agents.is_empty();
+    (!shown(config) && (on || !left)).then(|| HttpError::new(409, "only for a Hermes of one's own, with a browser to give"))
+}
+
 async fn turn(state: &AppState, on: bool, lang: &str) -> ApiResult<Response> {
     let config = state.config();
-    if on && !shown(&config) {
-        return Err(HttpError::new(409, "only for a Hermes of one's own, with a browser to give"));
+    if let Some(no) = refused(&config, on) {
+        return Err(no);
     }
-    answer(&config).map_err(|e| HttpError::new(500, format!("{e:#}")))?;
+    answer(&config).await.map_err(|e| HttpError::new(500, format!("{e:#}")))?;
     let run = crate::agents_admin::default_run();
     let failed = set(&state.config, on, &run, &Host::real(&config))
         .await
@@ -574,7 +634,10 @@ async fn post_offer(State(state): State<AppState>, q: web::QueryMap, body: Bytes
         Some("yes") => turn(&state, true, &lang_of(&q)).await,
         Some("no") => {
             let config = state.config();
-            answer(&config).map_err(|e| HttpError::new(500, format!("{e:#}")))?;
+            if let Some(no) = refused(&config, true) {
+                return Err(no);
+            }
+            answer(&config).await.map_err(|e| HttpError::new(500, format!("{e:#}")))?;
             Ok(web::ok(view(&config, &[], &lang_of(&q))))
         }
         _ => Err(HttpError::new(422, "answer: yes or no")),
