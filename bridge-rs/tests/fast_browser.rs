@@ -119,7 +119,7 @@ async fn on_gives_their_agents_the_browser_and_off_puts_every_file_back() {
     let vie = s.home.join("profiles/vie");
     let text = read(&vie.join("config.yaml"));
     assert!(text.starts_with("# Hermes Agent configuration (mine)\nmodel:\n  default: glm-5.3  # the one I like\n"), "{text}");
-    assert!(text.contains("  # my notes\n  notion:\n    command: npx\n") && text.ends_with("\nagent:\n  max_turns: 60\n"), "{text}");
+    assert!(text.contains("  # my notes\n  notion:\n    command: npx\n") && text.contains("\nagent:\n  max_turns: 60\ntools:\n  tool_search:\n    defer:\n"), "{text}");
     let data = pyyaml::load(&text).unwrap();
     let entry = pyyaml::to_json(data.get("mcp_servers").unwrap().get("stealth").unwrap());
     assert_eq!(entry["args"], json!([s.tmp.join("browsers/vie/mcp.json").to_string_lossy()]));
