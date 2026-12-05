@@ -642,6 +642,12 @@ async fn run_inner(
         record.insert("reason".into(), json!("monthly cap reached"));
         return Ok(());
     }
+    // a passage of an agent other people talk to in this call (its turns, a line of its memory to sort): the agent a
+    // line of the answer names is only the model's word, so no health of the answer is filed (`apply`)
+    let facing = crate::vault::others_facing_agents(config);
+    let faces = |agent: &str| agent.contains(crate::households::SEPARATOR) || facing.contains(&agent.trim().to_lowercase());
+    let mixed = gathered.iter().any(|g| !g.kept.is_empty() && faces(&g.agent.name))
+        || sent_inbox.iter().any(|line| inbox_agent(config, line).is_some_and(|a| faces(&a)));
     let mut user = format!(
         "{index}\n\nConversations:\n{}",
         if kept_blocks.is_empty() { "(none)".into() } else { kept_blocks.join("\n\n") }
@@ -698,7 +704,7 @@ async fn run_inner(
     let c = config.clone();
     let agents: Vec<(String, bool)> = gathered.iter().map(|g| (g.agent.name.clone(), g.health)).collect();
     let applied = tokio::task::spawn_blocking(move || {
-        let applied = apply(&c, &answer, &agents, &sent_inbox)?;
+        let applied = apply(&c, &answer, &agents, &sent_inbox, mixed)?;
         let _guard = super::lock();
         super::mark_tried(&c, &sent_unsorted)?;
         anyhow::Ok(applied)
@@ -733,19 +739,27 @@ fn agent_tag(config: &Config, agent: &str) -> String {
 /// A line of « À ranger » with the tag of the agent whose memory it came from (its attribution, « — *Kerfy
 /// Studio, 2026-10-25* »); a line no agent of this install wrote is sent untagged.
 fn inbox_line(config: &Config, line: &str) -> String {
-    let (_, by) = super::split_attribution(line.trim_start_matches("- "));
-    match by.and_then(|(name, _)| super::assign::agent_named(config, &name)) {
+    match inbox_agent(config, line) {
         Some(agent) => format!("- [{}] {}", agent_tag(config, &agent), line.trim_start_matches("- ")),
         None => line.to_string(),
     }
 }
 
+/// The agent of this install that wrote a line of « À ranger » (its attribution), if one did.
+fn inbox_agent(config: &Config, line: &str) -> Option<String> {
+    let (_, by) = super::split_attribution(line.trim_start_matches("- "));
+    by.and_then(|(name, _)| super::assign::agent_named(config, &name))
+}
+
 /// The model's lines applied (each checked as an agent's write would be). Returns how many changed something.
+/// `mixed`: the call held a passage of an agent other people talk to — no health of the answer is filed apart then
+/// (review of carnet-health-file-apart, 05/12: the agent a line names is the model's word, not a proof).
 pub fn apply(
     config: &Config,
     answer: &str,
     agents: &[(String, bool)],
     inbox: &[String],
+    mixed: bool,
 ) -> anyhow::Result<usize> {
     let _guard = super::lock();
     let mut applied = 0;
@@ -762,38 +776,68 @@ pub fn apply(
         let private = op.get("private").map(py::truthy).unwrap_or(false);
         let w = super::words(&super::language(config));
         let page = s("page");
-        // never health, anyone's (lexicon::extracted_health, wider than the strict filing: « contrôle cardiaque »,
-        // « rendez-vous médical »): that stays with the health agent, in the private part; nor a page made for it
-        let health = super::lexicon::extracted_health;
-        if private
-            || super::fold(&page) == super::fold(w.health)
-            || agents.iter().any(|(a, h)| *a == agent && *h)
-            || health(&page)
-        {
+        // a line marked private, or of an agent that holds the person's health (its conversations never reach the
+        // pass: `run`): that stays with the health agent, in the private part
+        if private || agents.iter().any(|(a, h)| *a == agent && *h) {
             continue;
         }
+        // health, anyone's (lexicon::extracted_health, wider than the strict filing: « contrôle cardiaque »,
+        // « rendez-vous médical »): never in the shared part, nor a page made for it. Filed apart as an agent's note is
+        // (Alex, 05/12: `file_apart`, `task_apart_locked`: the private health part, else « À ranger »), never dropped —
+        // only when the whole call held passages of the person's own agents alone (not `mixed`) and the line names one
+        // of them. Otherwise it may be someone else's (the family's agent, a project's, one shared with a relative:
+        // vault::others_facing; another household's; an untagged line): left out, as before.
+        let health = super::lexicon::extracted_health;
+        let own = !mixed
+            && config.agent(Some(&agent)).is_some()
+            && !agent.contains(crate::households::SEPARATOR)
+            && !crate::vault::others_facing(config, &agent);
+        let health_page = super::fold(&page) == super::fold(w.health) || health(&page);
         let part = Part::Main;
+        // only what the person asked or committed to (never a proposal: that is the agents', with the person)
+        let origin = if s("origin") == "own" { "own" } else { "asked" };
         let result: anyhow::Result<bool> = match s("op").as_str() {
             "note" => {
-                // nor a fact nor a summary that tells it: left out, not parked in « À ranger »
+                let kind = if super::KINDS.contains(&s("kind").as_str()) { s("kind") } else { "subject".into() };
                 let facts: Vec<String> = match op.get("facts") {
-                    Some(Value::Array(f)) => f.iter().map(py::py_str).filter(|f| !health(f)).collect(),
+                    Some(Value::Array(f)) => f.iter().map(py::py_str).collect(),
                     _ => Vec::new(),
                 };
+                // a fact or a summary that tells it (all of a page made for it): apart
+                let (mut apart, facts): (Vec<String>, Vec<String>) =
+                    facts.into_iter().partition(|f| health_page || health(f));
                 let summary = s("summary");
-                let summary = if health(&summary) { "" } else { summary.as_str() };
-                let kind = if super::KINDS.contains(&s("kind").as_str()) { s("kind") } else { "subject".into() };
-                super::note_locked(config, part, &kind, &page, &s("section"), &facts, &[], "", summary, &who)
-                    .map(|w| !w.added.is_empty() || w.created)
+                let summary = if !summary.trim().is_empty() && (health_page || health(&summary)) {
+                    apart.extend(summary.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from));
+                    ""
+                } else {
+                    summary.as_str()
+                };
+                let filed = if own && !apart.is_empty() {
+                    super::file_apart(config, &kind, &page, &s("section"), &apart, &[], &who).map(|n| n > 0)
+                } else {
+                    Ok(false)
+                };
+                filed.and_then(|filed| {
+                    if health_page {
+                        return Ok(filed);
+                    }
+                    super::note_locked(config, part, &kind, &page, &s("section"), &facts, &[], "", summary, &who)
+                        .map(|w| filed || !w.added.is_empty() || w.created)
+                })
             }
-            // nor a task about it (« Emmener papa à sa prise de sang »)
-            "task" if health(&s("title")) => Ok(false),
-            "task" => {
-                // only what the person asked or committed to (never a proposal: that is the agents', with the person)
-                let origin = if s("origin") == "own" { "own" } else { "asked" };
-                super::add_task_locked(config, part, &s("title"), &s("due"), &page, origin, "", &who)
-                    .map(|added| !added.existing)
+            // a task about it (« Emmener papa à sa prise de sang »)
+            "task" if health(&s("title")) || health_page => {
+                if own {
+                    super::task_apart_locked(config, &s("title"), &s("due"), &page, origin, &who)
+                } else {
+                    Ok(false)
+                }
             }
+            "task" => super::add_task_locked(config, part, &s("title"), &s("due"), &page, origin, "", &who)
+                .map(|added| !added.existing),
+            // nothing else on a page made for it
+            _ if health_page => Ok(false),
             "refile" => super::refile_locked(config, &page, &s("fact"), &s("section"), &Who::tidy(config)),
             "merge" => super::merge_locked(config, Part::Main, &s("from"), &s("into"), &who).map(|m| m.is_some()),
             "trip" => super::trip::convert_locked(config, &page, &Who::tidy(config)),
@@ -929,7 +973,8 @@ mod tests {
 
     /// Model bench of 01/12 (carnet-no-health): a model files health said without a word the strict filing knows
     /// (« contrôle cardiaque », « rendez-vous médical », « prise de sang », « cardiologie »). The night's pass never
-    /// files it: not as a fact, a summary, a page nor a task, and does not park it in « À ranger » either.
+    /// files it in the shared part: not as a fact, a summary, a page nor a task. A line no agent of the person's tagged
+    /// may be anyone's: not parked in « À ranger » either.
     #[test]
     fn the_night_pass_never_files_health() {
         let dir = tempfile::tempdir().unwrap();
@@ -950,7 +995,7 @@ mod tests {
         ]
         .map(|v| v.to_string())
         .join("\n");
-        apply(&config, &answer, &[], &[]).unwrap();
+        apply(&config, &answer, &[], &[], false).unwrap();
         let mut written: Vec<String> =
             super::super::all_pages(&config, Part::Main).into_iter().map(|(_, p)| p.render()).collect();
         written.extend(super::super::tasks(&config, Part::Main).into_iter().map(|t| t.title));
@@ -960,6 +1005,126 @@ mod tests {
         }
         assert!(all.contains("aime le jardinage") && all.contains("reserver le restaurant le jardin"), "{written:?}");
         assert!(super::super::inbox(&config).1.is_empty());
+    }
+
+    fn with_agents(dir: &std::path::Path) -> Config {
+        let mut config = super::super::tests_config(dir);
+        for name in ["quotidien", "sante", "famille"] {
+            let agent = AgentConfig { name: name.into(), display_name: name.into(), ..Default::default() };
+            config.agents.insert(name.into(), agent);
+        }
+        let data = std::path::PathBuf::from(config.data_dir());
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("family-agent.json"), r#"{"agent": "famille", "created": 1.0, "lang": "fr"}"#).unwrap();
+        assert!(crate::vault::others_facing(&config, "famille"));
+        super::super::update_state(&config, |s| {
+            s.insert("language".into(), json!("fr"));
+        })
+        .unwrap();
+        config
+    }
+
+    /// The bench's answer, each line tagged with `agent`.
+    fn health_answer(agent: &str) -> String {
+        [
+            json!({"op": "note", "agent": agent, "kind": "person", "page": "Papa", "section": "agreed",
+                   "facts": ["Contrôle cardiaque le 3 décembre", "Aime le jardinage"], "summary": "Suivi en cardiologie"}),
+            json!({"op": "note", "agent": agent, "kind": "subject", "page": "Rendez-vous médical de papa",
+                   "section": "status", "facts": ["Le 3 décembre, Hugo l'emmène"]}),
+            json!({"op": "task", "agent": agent, "origin": "asked", "title": "Emmener papa à sa prise de sang",
+                   "due": "2099-12-03"}),
+            json!({"op": "task", "agent": agent, "origin": "asked", "title": "Réserver le restaurant Le Jardin",
+                   "due": ""}),
+        ]
+        .map(|v| v.to_string())
+        .join("\n")
+    }
+
+    /// Everything the shared part holds but « À ranger », folded.
+    fn shared_text(config: &Config) -> String {
+        let inbox = super::super::words("fr").inbox_path();
+        let mut written: Vec<String> = super::super::all_pages(config, Part::Main)
+            .into_iter()
+            .filter(|(path, _)| *path != inbox)
+            .map(|(_, p)| p.render())
+            .collect();
+        written.extend(super::super::tasks(config, Part::Main).into_iter().map(|t| t.title));
+        super::super::fold(&written.join("\n"))
+    }
+
+    /// Alex, 05/12 (audit of 1.2, C1-4): health the night's pass finds in a conversation of the person's own agents is
+    /// filed apart as an agent's note is, never dropped — in « À ranger » without a health agent (with its date), in
+    /// the private health part with one (its task there, dated) — and never in the shared part. From the family's agent
+    /// (other people talk to it), or from a call that also held its passages, it may be someone else's: left out, as
+    /// before.
+    #[test]
+    fn the_night_pass_files_the_persons_own_health_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = with_agents(dir.path());
+        apply(&config, &health_answer("quotidien"), &[], &[], false).unwrap();
+        let shared = shared_text(&config);
+        for word in ["cardi", "medical", "prise de sang"] {
+            assert!(!shared.contains(word), "{word} in the shared part: {shared}");
+        }
+        assert!(shared.contains("aime le jardinage") && shared.contains("reserver le restaurant le jardin"), "{shared}");
+        let (_, parked) = super::super::inbox(&config);
+        let parked = parked.join("\n");
+        for line in [
+            "Contrôle cardiaque le 3 décembre",
+            "Papa : Suivi en cardiologie",
+            "Rendez-vous médical de papa : Le 3 décembre, Hugo l'emmène",
+            "Emmener papa à sa prise de sang : 2099-12-03",
+        ] {
+            assert!(parked.contains(line), "{line} not parked: {parked}");
+        }
+        // the night after: those lines stay in « À ranger », never sent to the pass's model
+        assert!(to_sort(parked.lines().map(String::from).collect()).is_empty(), "{parked}");
+
+        // with a health agent: its private part, the task dated there
+        let dir = tempfile::tempdir().unwrap();
+        let config = with_agents(dir.path());
+        crate::health::set_enabled(&config, "sante", true).unwrap();
+        apply(&config, &health_answer("quotidien"), &[], &[], false).unwrap();
+        let shared = shared_text(&config);
+        assert!(!shared.contains("cardi") && !shared.contains("prise de sang"), "{shared}");
+        assert!(super::super::inbox(&config).1.is_empty());
+        let private: Vec<String> =
+            super::super::all_pages(&config, Part::Health).into_iter().map(|(_, p)| p.render()).collect();
+        let private = private.join("\n");
+        assert!(private.contains("# Papa") && private.contains("Contrôle cardiaque le 3 décembre"), "{private}");
+        assert!(private.contains("Le 3 décembre, Hugo l'emmène"), "{private}");
+        let tasks = super::super::open_tasks(&config, Part::Health);
+        assert!(
+            tasks.iter().any(|t| t.title.starts_with("Emmener papa à sa prise de sang") && t.due == "2099-12-03"),
+            "{tasks:?}"
+        );
+
+        // the family's agent: nothing of it anywhere, the rest filed
+        let dir = tempfile::tempdir().unwrap();
+        let config = with_agents(dir.path());
+        apply(&config, &health_answer("famille"), &[], &[], false).unwrap();
+        assert!(super::super::inbox(&config).1.is_empty());
+        let shared = shared_text(&config);
+        assert!(!shared.contains("cardi") && shared.contains("aime le jardinage"), "{shared}");
+        assert!(super::super::all_pages(&config, Part::Health).is_empty());
+
+        // review of carnet-health-file-apart (05/12): the call also held the family's agent's passages, so the agent a
+        // line names is only the model's word (« quotidien » here may be Marie's « ma prise de sang jeudi »): nothing
+        // of its health is filed, with or without a health agent; the rest is
+        for health_agent in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = with_agents(dir.path());
+            if health_agent {
+                crate::health::set_enabled(&config, "sante", true).unwrap();
+            }
+            apply(&config, &health_answer("quotidien"), &[], &[], true).unwrap();
+            assert!(super::super::inbox(&config).1.is_empty(), "{:?}", super::super::inbox(&config).1);
+            assert!(super::super::all_pages(&config, Part::Health).is_empty());
+            assert!(super::super::open_tasks(&config, Part::Health).is_empty());
+            let shared = shared_text(&config);
+            assert!(!shared.contains("cardi") && !shared.contains("prise de sang"), "{shared}");
+            assert!(shared.contains("aime le jardinage") && shared.contains("reserver le restaurant"), "{shared}");
+        }
     }
 
     /// Alex, 01/12 (carnet-no-health): a health fact parked in « À ranger » (no health agent to hold it) is never lost:

@@ -129,6 +129,13 @@ pub struct Routine {
     /// everyone, its runs are counted to her.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    /// The family member whose own words made it (her household): set only by its creation card made in her own turn
+    /// (`set_card_by`), cleared for good as soon as anyone else proposes a change or a resume for it (another member,
+    /// its creator, the agent on its own) or its creator edits its words. Unlike `by` (whose cards they are, which can
+    /// move), only this says whose health its runs note (family_thread::routine_member; review of
+    /// carnet-health-file-apart, 05/12): none, the health is not filed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<String>,
     /// A plan's moment (plans.rs): the words it delivers as written at its time, one Boîte line, no turn of the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub say: Option<String>,
@@ -713,6 +720,7 @@ pub fn create_framed(
         change: None,
         awaits_start: proposed,
         by: None,
+        asker: None,
         say: None,
         urgent: false,
         plan: None,
@@ -817,6 +825,7 @@ pub fn create_said(
         awaits_start: false,
         change: None,
         by: None,
+        asker: None,
         say: Some(say.to_string()),
         urgent,
         plan: Some(plan.to_string()),
@@ -1083,12 +1092,31 @@ pub fn card_by(config: &Config, agent: &str, card_id: &str) -> Option<String> {
         .and_then(|r| r.by)
 }
 
-/// The routine of card `card_id` (its start or a change) is `household`'s: a family member asked for it.
+/// The routine of card `card_id` (its start or a change) is `household`'s: a family member asked for it. Its start card:
+/// her own words, she is its `asker`; another's change or resume: it no longer is anybody's (`asker`).
 pub fn set_card_by(config: &Config, agent: &str, card_id: &str, household: &str) {
     change(config, |b| {
         for r in b.routines.iter_mut().filter(|r| r.agent == agent) {
-            if r.card.as_ref().is_some_and(|c| c.id == card_id) || r.change.as_ref().is_some_and(|c| c.card.id == card_id) {
+            let start = r.card.as_ref().is_some_and(|c| c.id == card_id);
+            if start || r.change.as_ref().is_some_and(|c| c.card.id == card_id) {
                 r.by = Some(household.to_string());
+                if start {
+                    r.asker = Some(household.to_string());
+                } else if r.asker.as_deref() != Some(household) {
+                    r.asker = None;
+                }
+            }
+        }
+    });
+}
+
+/// A card for the routine of card `card_id` made outside a family member's own turn (her creator's turn, the agent's
+/// own: a change, a resume): its words are no longer only hers, it is nobody's (`asker`).
+pub fn drop_asker(config: &Config, agent: &str, card_id: &str) {
+    change(config, |b| {
+        for r in b.routines.iter_mut().filter(|r| r.agent == agent && r.asker.is_some()) {
+            if r.card.as_ref().is_some_and(|c| c.id == card_id) || r.change.as_ref().is_some_and(|c| c.card.id == card_id) {
+                r.asker = None;
             }
         }
     });
@@ -2367,6 +2395,7 @@ pub async fn migrate(state: &AppState, agent: &AgentConfig) {
             awaits_start: false,
             change: None,
             by: None,
+            asker: None,
             say: None,
             urgent: false,
             plan: None,
@@ -2827,6 +2856,10 @@ fn person_edit(r: &mut Routine, b: Body, zone: Tz) -> Result<Option<String>, Str
             r.say = Some(r.prompt.clone());
         }
     }
+    if words {
+        // its creator's words now, not a family member's alone (`asker`)
+        r.asker = None;
+    }
     if let Some(m) = b.muted {
         r.muted = m;
         // its card's question answered on its page; one made by its agent and never started keeps it: the card is
@@ -3050,6 +3083,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
             awaits_start: false,
             change: None,
             by: None,
+            asker: None,
             say: None,
             urgent: false,
             plan: None,
@@ -3106,6 +3140,27 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         let words = Body { prompt: Some("L’enregistrement du TP 433 est ouvert.".into()), ..Body::default() };
         update(&config, &r.id, |x| person_edit(x, words, Tz::UTC).map(drop)).unwrap();
         assert_eq!(get(&config, &r.id).unwrap().say.as_deref(), Some("L’enregistrement du TP 433 est ouvert."));
+    }
+
+    /// Review of carnet-health-file-apart (05/12): a family member's routine whose words its creator edits on its page
+    /// is no longer hers alone (`asker`: its runs' health is nobody's); its silence switched, it stays hers.
+    #[test]
+    fn the_creators_edit_of_a_members_words_makes_her_routine_nobodys() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(&dir);
+        let r = create(&config, "vie", "Traitement", "every day at 7:00", "x", None, Maker::Person { muted: false }).unwrap();
+        update(&config, &r.id, |x| {
+            (x.by, x.asker) = (Some("marie".into()), Some("marie".into()));
+            Ok(())
+        })
+        .unwrap();
+        let mute = Body { muted: Some(true), ..Body::default() };
+        update(&config, &r.id, |x| person_edit(x, mute, Tz::UTC).map(drop)).unwrap();
+        assert_eq!(get(&config, &r.id).unwrap().asker.as_deref(), Some("marie"));
+        let words = Body { schedule: Some("every day at 8:00".into()), ..Body::default() };
+        update(&config, &r.id, |x| person_edit(x, words, Tz::UTC).map(drop)).unwrap();
+        let r = get(&config, &r.id).unwrap();
+        assert_eq!((r.by.as_deref(), r.asker), (Some("marie"), None));
     }
 
     /// Review 1 of plans (R7): a plan's moment says its agent's proposed words once the person said « Oui ».

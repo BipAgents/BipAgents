@@ -1,11 +1,12 @@
 //! The Carnet filled from an imported chat: the agent's own model reads the chat a window at a time (no tools at all:
 //! a message trying to steer it can at worst skew a line) and answers in strict JSON — the people and what they talk
 //! about, the subjects, the dates coming up, the person's tasks. The bridge checks each item (a person's name must be
-//! in the window, no card or account number, no health detail — anyone's, whatever the model wrote:
-//! notebook::lexicon::extracted_health —, dates readable and still ahead) and files it with the Carnet's own
+//! in the window, no card or account number, dates readable and still ahead) and files it with the Carnet's own
 //! functions (notebook::note, notebook::add_task): the same page for the same person, facts not repeated, each fact
 //! pointing to its month of the chat in the Archives (`[[archive:<ref>|…]]`). The chat itself never goes into the
-//! Carnet.
+//! Carnet. Health — anyone's, whatever the model wrote: notebook::lexicon::extracted_health — never goes to the shared
+//! part: it is filed apart as an agent's note is (Alex, 05/12: notebook::note_apart_as, notebook::task_apart: the
+//! private health part, else « À ranger »), never dropped, with its date and its link.
 //!
 //! The cost is the archives' records' (records_fill.rs): the same model choice and prices, the estimate shown before
 //! anything is sent, and a cap in euros the run never passes (it stops before a call that could).
@@ -248,6 +249,21 @@ pub struct Found {
     pub dates: Vec<(String, String, String)>,
     /// (title, due)
     pub tasks: Vec<(String, String)>,
+    /// What tells health, anyone's (notebook::lexicon::extracted_health): filed apart, never in the shared part.
+    pub apart: Apart,
+}
+
+/// The health an answer told, in the same shape as [`Found`]: a fact that tells it, every fact of a person or a
+/// subject named for it (« Dr Martin », « Contrôle cardiaque de papa »), a date or a task about it (Alex, 05/12: filed
+/// apart like an agent's note, never dropped; the same checks and date rules as the rest).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Apart {
+    pub people: Vec<Person>,
+    pub subjects: Vec<Person>,
+    /// (date, what, person)
+    pub dates: Vec<(String, String, String)>,
+    /// (title, due)
+    pub tasks: Vec<(String, String)>,
 }
 
 fn s(v: Option<&Value>) -> String {
@@ -257,9 +273,7 @@ fn s(v: Option<&Value>) -> String {
 fn clean_fact(text: &str) -> Option<String> {
     let t = tk::squeeze(text.replace(['\n', '\r'], " ").trim());
     let t = t.trim_start_matches(['-', '*', ' ']).trim().to_string();
-    // never a health detail, anyone's, whatever the model wrote (model bench of 01/12: GLM-5.3 Flash noted « contrôle
-    // cardiaque de papa » 3 times out of 5 despite the instructions)
-    if t.is_empty() || records_fill::sensitive(&t) || t.contains("[[") || notebook::lexicon::extracted_health(&t) {
+    if t.is_empty() || records_fill::sensitive(&t) || t.contains("[[") {
         return None;
     }
     Some(tk::head(&t, 200).to_string())
@@ -282,42 +296,52 @@ pub fn parse_answer(answer: &str, window: &Window, me: &str, today: NaiveDate) -
     let list = |k: &str| value.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
     let mut found = Found::default();
     let me_folded = notebook::fold(me);
-    for item in list("people") {
-        let name = tk::head(&s(item.get("name")), 60).to_string();
-        // a name the chat really holds (the model invents none), never the person themself, never a carer's
-        if name.is_empty()
-            || !in_text(&name)
-            || (!me_folded.is_empty() && notebook::fold(&name) == me_folded)
-            || notebook::lexicon::extracted_health(&name)
-        {
-            continue;
-        }
-        let mut facts: Vec<String> = item
+    // health, anyone's, whatever the model wrote (model bench of 01/12: GLM-5.3 Flash noted « contrôle cardiaque de
+    // papa » 3 times out of 5 despite the instructions): never in the shared part, filed apart (Alex, 05/12)
+    let health = notebook::lexicon::extracted_health;
+    // an item's facts: those for the shared part, and those that tell health (all of them for a page named for it)
+    let facts_of = |item: &Value, named_for_health: bool| -> (Vec<String>, Vec<String>) {
+        let all: Vec<String> = item
             .get("facts")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|f| f.as_str().and_then(clean_fact)).collect())
             .unwrap_or_default();
+        let (mut apart, mut facts): (Vec<String>, Vec<String>) =
+            all.into_iter().partition(|f| named_for_health || health(f));
+        facts.truncate(FACTS_PER_PAGE);
+        apart.truncate(FACTS_PER_PAGE);
+        (facts, apart)
+    };
+    for item in list("people") {
+        let name = tk::head(&s(item.get("name")), 60).to_string();
+        // a name the chat really holds (the model invents none), never the person themself
+        if name.is_empty() || !in_text(&name) || (!me_folded.is_empty() && notebook::fold(&name) == me_folded) {
+            continue;
+        }
+        // a carer's (« Dr Martin »): all of it apart
+        let carer = health(&name);
+        let (mut facts, apart) = facts_of(&item, carer);
         let relation = s(item.get("relation"));
-        if facts.is_empty() && ["family", "friend", "work"].contains(&relation.as_str()) {
+        if facts.is_empty() && !carer && ["family", "friend", "work"].contains(&relation.as_str()) {
             facts.push(relation_fact(&relation));
         }
-        facts.truncate(FACTS_PER_PAGE);
+        if !apart.is_empty() {
+            found.apart.people.push(Person { name: name.clone(), facts: apart, relation: relation.clone() });
+        }
         if !facts.is_empty() {
             found.people.push(Person { name, facts, relation });
         }
     }
     for item in list("subjects") {
         let title = tk::head(&s(item.get("title")), 60).to_string();
-        // nor a page made for a health matter (« Contrôle cardiaque de papa »)
-        if title.is_empty() || notebook::self_word(&title) || notebook::lexicon::extracted_health(&title) {
+        if title.is_empty() || notebook::self_word(&title) {
             continue;
         }
-        let mut facts: Vec<String> = item
-            .get("facts")
-            .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|f| f.as_str().and_then(clean_fact)).collect())
-            .unwrap_or_default();
-        facts.truncate(FACTS_PER_PAGE);
+        // a page made for a health matter (« Contrôle cardiaque de papa »): all of it apart
+        let (facts, apart) = facts_of(&item, health(&title));
+        if !apart.is_empty() {
+            found.apart.subjects.push(Person { name: title.clone(), facts: apart, relation: String::new() });
+        }
         if !facts.is_empty() {
             found.subjects.push(Person { name: title, facts, relation: String::new() });
         }
@@ -331,16 +355,18 @@ pub fn parse_answer(answer: &str, window: &Window, me: &str, today: NaiveDate) -
         }
         let person = tk::head(&s(item.get("person")), 60).to_string();
         let person = if in_text(&person) && notebook::fold(&person) != me_folded { person } else { String::new() };
-        found.dates.push((date.format("%Y-%m-%d").to_string(), tk::head(&what, 150).to_string(), person));
+        let dates = if health(&what) || health(&person) { &mut found.apart.dates } else { &mut found.dates };
+        dates.push((date.format("%Y-%m-%d").to_string(), tk::head(&what, 150).to_string(), person));
     }
     let last = NaiveDateTime::parse_from_str(&window.last, "%Y-%m-%d %H:%M:%S").map(|d| d.date()).unwrap_or(today);
     for item in list("tasks") {
         let Some(title) = clean_fact(&s(item.get("title"))) else { continue };
+        let tasks = if health(&title) { &mut found.apart.tasks } else { &mut found.tasks };
         let due = s(item.get("due"));
         match day(&due) {
-            Some(d) if d >= today => found.tasks.push((title, d.format("%Y-%m-%d").to_string())),
+            Some(d) if d >= today => tasks.push((title, d.format("%Y-%m-%d").to_string())),
             Some(_) => {}
-            None if (today - last).num_days() <= UNDATED_TASK_DAYS => found.tasks.push((title, String::new())),
+            None if (today - last).num_days() <= UNDATED_TASK_DAYS => tasks.push((title, String::new())),
             None => {}
         }
     }
@@ -366,6 +392,10 @@ pub struct Counts {
     pub subjects: BTreeSet<String>,
     pub dates: usize,
     pub tasks: usize,
+    /// Health lines and tasks filed apart (the private health part, else « À ranger »): the log only.
+    pub apart: usize,
+    /// Of which tasks (at most `MAX_TASKS` too).
+    pub apart_tasks: usize,
 }
 
 impl Counts {
@@ -480,6 +510,44 @@ pub fn write(
         };
         if !added.existing {
             counts.tasks += 1;
+        }
+    }
+    write_apart(config, &found.apart, home, &link, counts, &who)
+}
+
+/// The health an answer told, filed apart as an agent's note is (Alex, 05/12): on the page it was meant for in the
+/// private health part when an agent of the person's holds it, else in « À ranger » (notebook::note_apart_as,
+/// notebook::task_apart); never in the shared part, never dropped. Its date and its link to the chat kept.
+fn write_apart(
+    config: &Config,
+    apart: &Apart,
+    home: &Home,
+    link: &str,
+    counts: &mut Counts,
+    who: &Who,
+) -> anyhow::Result<()> {
+    let with_link = |facts: &[String]| facts.iter().map(|f| format!("{f}{link}")).collect::<Vec<_>>();
+    let pages = apart.people.iter().map(|p| ("person", p)).chain(apart.subjects.iter().map(|s| ("subject", s)));
+    for (kind, page) in pages {
+        if let Some(filed) = kept(notebook::note_apart_as(config, kind, &page.name, &with_link(&page.facts), who))? {
+            counts.apart += filed;
+        }
+    }
+    for (date, what, person) in &apart.dates {
+        let (kind, title) =
+            if person.is_empty() { (home.kind, home.title.as_str()) } else { ("person", person.as_str()) };
+        let fact = format!("{what} : {date}{link}");
+        if let Some(filed) = kept(notebook::note_apart_as(config, kind, title, &[fact], who))? {
+            counts.apart += filed;
+        }
+    }
+    for (title, due) in &apart.tasks {
+        if counts.apart_tasks >= MAX_TASKS {
+            break;
+        }
+        if let Some(true) = kept(notebook::task_apart(config, title, due, &home.title, "own", who))? {
+            counts.apart += 1;
+            counts.apart_tasks += 1;
         }
     }
     Ok(())

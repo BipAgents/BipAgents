@@ -228,6 +228,29 @@ pub fn turn_author(config: &Config, agent: &str, run_id: &str, creator: &str) ->
     turns.iter().any(|(a, r)| a == agent && r == run_id).then_some(author)
 }
 
+/// The member whose routine runs in `session` (routines.rs: its `asker`, set only when she asked for it in her own turn
+/// and gone once anyone else changed it; its `last_session`, saved before each run): the health its run notes is hers,
+/// filed in her own private Carnet (Alex, 05/12). Never its `by`: whose its cards are moves to whoever proposes a change
+/// (review of carnet-health-file-apart: Tom's « 8 h plutôt » on Marie's routine). None for any other session — a
+/// routine with no asker (the creator's, one the agent made on its own, one someone else changed), a background task
+/// (no asker kept), a conversation turn (`turn_author`).
+pub fn routine_member(config: &Config, agent: &str, session: &str) -> Option<Author> {
+    if session.is_empty() {
+        return None;
+    }
+    let household = crate::routines::all(config, Some(agent)).into_iter().find(|r| r.last_session == session)?.asker?;
+    if household.trim().is_empty() {
+        return None;
+    }
+    let data = shares::read(&shares::owner_path(config));
+    let person = shares::object(&data, "conversations")
+        .and_then(|all| all.get(&key_of(agent, &household)))
+        .map(|c| str_of(c, "person"))
+        .unwrap_or_default();
+    let name = if person.is_empty() { shares::shown_household(config, &household) } else { person };
+    Some(Author { household, name })
+}
+
 /// The run instructions of a turn in the family conversation (a member's; none for the creator's).
 pub fn instructions_for(config: &Config, agent: &str, author: &Author) -> Option<String> {
     (!author.is_creator()).then(|| {
@@ -900,6 +923,81 @@ mod tests {
         note_creator_turn("cuisine", "run-his-message");
         assert_eq!(turn_author(&config, "cuisine", "run-his-message", "Alex"), Some(Author::creator("Alex")));
         assert_eq!(turn_author(&config, "potager", "run-his-message", "Alex"), None, "another agent's run");
+    }
+
+    /// Alex, 05/12 (audit of 1.2, C1-4): the health a routine's run notes is its asker's when a member asked for it in
+    /// her own turn (routines.rs `asker`), found by the session the run is in. Any other unknown run is nobody's — a
+    /// routine with no asker (the creator's, one the agent made on its own), a background task, another agent's
+    /// routine: nothing is filed for it. Review of carnet-health-file-apart (05/12): another's proposal, even refused,
+    /// never makes it his — Tom's « 8 h plutôt » on Marie's routine makes it nobody's, not Tom's.
+    #[test]
+    fn a_members_routine_run_is_hers_and_any_other_unknown_run_nobodys() {
+        use crate::routines;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::notebook::tests_config(dir.path());
+        config.agents.insert(
+            "cuisine".into(),
+            AgentConfig { name: "cuisine".into(), display_name: "Cuisine".into(), ..Default::default() },
+        );
+        std::fs::create_dir_all(config.data_dir()).unwrap();
+        // the routine tool's call as agent_tools.rs makes it: in a member's own turn (`set_card_by`), else
+        // (`drop_asker`); its card id
+        let call = |arguments: Value, member: Option<&str>| -> String {
+            let Value::Object(arguments) = arguments else { panic!("an object") };
+            let called = routines::call_in_turn(&config, "cuisine", &arguments, None, true, None);
+            let (_, card) = called.card.unwrap_or_else(|| panic!("a card: {:?}", called.result));
+            match member {
+                Some(household) => routines::set_card_by(&config, "cuisine", &card, household),
+                None => routines::drop_asker(&config, "cuisine", &card),
+            }
+            card
+        };
+        let make = |name: &str, words: &str, member: Option<&str>| {
+            call(json!({"action": "create", "name": name, "schedule": "every day at 7:00", "prompt": words}), member);
+            let r = routines::all(&config, Some("cuisine")).into_iter().find(|r| r.name == name).unwrap();
+            let session = format!("s-{}", r.id);
+            routines::update(&config, &r.id, |x| {
+                x.last_session = session.clone();
+                Ok(())
+            })
+            .unwrap();
+            session
+        };
+        let at_8 = |name: &str, member: Option<&str>| {
+            call(json!({"action": "update", "name": name, "schedule": "every day at 8:00"}), member);
+        };
+        let whose = |session: &str| routine_member(&config, "cuisine", session).map(|a| a.household);
+
+        // Marie asks for hers in her own turn: hers
+        let marie = make("Traitement", "Rappelle-moi mon traitement contre le diabète", Some("marie"));
+        assert_eq!(whose(&marie).as_deref(), Some("marie"));
+        assert!(routine_member(&config, "cuisine", &marie).is_some_and(|a| !a.is_creator() && !a.name.is_empty()));
+        // Tom proposes « 8 h plutôt » (Marie may say no): its cards are his to see, its health nobody's
+        at_8("Traitement", Some("tom"));
+        let r = routines::all(&config, Some("cuisine")).into_iter().find(|r| r.name == "Traitement").unwrap();
+        assert_eq!(r.by.as_deref(), Some("tom"), "the cards follow as before");
+        assert_eq!(whose(&marie), None, "never Tom's");
+        // and it does not come back to Marie with a later proposal of hers
+        at_8("Traitement", Some("marie"));
+        assert_eq!(whose(&marie), None);
+
+        // Léa's own change on her own routine: still hers
+        let lea = make("Menus", "Propose-moi trois menus", Some("lea"));
+        at_8("Menus", Some("lea"));
+        assert_eq!(whose(&lea).as_deref(), Some("lea"));
+        // her creator's change, outside her turn: nobody's
+        at_8("Menus", None);
+        assert_eq!(whose(&lea), None);
+
+        // the creator's routine: nobody's, and a member's proposal does not make it hers
+        let his = make("Courses", "Fais la liste des courses", None);
+        assert_eq!(whose(&his), None);
+        at_8("Courses", Some("tom"));
+        assert_eq!(whose(&his), None);
+
+        assert_eq!(routine_member(&config, "potager", &marie), None, "another agent's");
+        assert_eq!(whose("s-background"), None, "no routine's");
+        assert_eq!(whose(""), None);
     }
 
     #[test]

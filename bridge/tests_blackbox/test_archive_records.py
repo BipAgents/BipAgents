@@ -245,3 +245,37 @@ def test_the_agent_samples_and_proposes_and_the_command_line_reports(bridges, fa
     assert "4 already read" in status.stdout and "nightly pass on new documents: on" in status.stdout
     assert bridge.cli("archive", "extract", "--agent", AGENT, "--run").returncode == 2   # no cap given
     assert json.loads(json.dumps(records_state(bridge)["sample"]))["mode"] == "sample"
+
+
+def test_a_record_with_health_is_filed_apart_never_in_the_shared_records(bridges, fakes):
+    """Alex, 05/12 (audit of 1.2, C1-4): a record the model finds with health — a doctor's booking — is never dropped
+    and never in the shared records: filed whole apart as an agent's is (« À ranger » with no health agent: no other
+    agent reads it); the shared records keep what tells no health (the booking's reference here, as since 01/12)."""
+    day = (date.today() + timedelta(days=60)).isoformat()
+    bridge = bridges.new(change=lambda c: c.update(notebook={"base_url": fakes.model.url + "/v1", "key": "sk-nb",
+                                                             "model": "small-model"}))
+    folder = mails(bridge.root)
+    (folder / "rdv.md").write_text(
+        "---\ntitle: Confirmation de réservation Doctolib\nfrom: Doctolib <n@doctolib.example>\ndate: 2024-04-02\n---\n"
+        f"Rendez-vous confirmé le {day} à 10 h avec le Dr Martin, cardiologue, Clinique du Parc. "
+        "Référence de réservation RDV778.\n")
+    bridge.config["archives"] = [{"agent": AGENT, "name": "Mails", "folder": str(folder)}]
+    bridge.start()
+    wait_ready(bridge, AGENT, "mails", documents=7)
+    settings = bridge.patch("/v1/notebook/settings", json={"language": "fr"}, headers=AUTH)
+    assert settings.status_code == 200, settings.text
+    fakes.model.records_by_word = {**ANSWERS, "Doctolib": [
+        {"type": "booking", "fields": {"date": day, "what": "Consultation cardiologue", "provider": "Clinique du Parc",
+                                       "reference": "RDV778"}}]}
+    run = bridge.post(f"/v1/agents/{AGENT}/archives/mails/records/run", json={"budget_eur": 0}, headers=AUTH)
+    assert run.status_code == 200, run.text
+    job_id = run.json()["id"]
+    assert wait_until(lambda: job_of(bridge, job_id)["state"] == "done", timeout=30), job_of(bridge, job_id)
+    found = carnet_records(bridge)
+    assert "cardio" not in json.dumps(found, ensure_ascii=False).lower(), found
+    assert [i["item"] for i in found["purchase"]] == ["Vélo électrique"]       # the rest as before
+    carnet = bridge.state_dir / "notebook" / "carnet"
+    shared = "".join(p.read_text() for p in carnet.rglob("*.md") if p.name != "À ranger.md")
+    assert "cardio" not in shared.lower(), shared
+    inbox = (carnet / "À ranger.md").read_text()
+    assert "Consultation cardiologue" in inbox and "Clinique du Parc" in inbox and day in inbox, inbox

@@ -12,9 +12,11 @@
 //!    types and their fields, nothing else. The bridge checks every record: a known type, only its fields (an invented
 //!    field rejects the record), readable dates, and the values that must come from the document (a booking reference,
 //!    a contract number, a price, a name) really in its text; never a card number or an IBAN, never a health detail
-//!    (notebook::lexicon::extracted_health: that field left out; a doctor's booking or a medicine, whose main field it
-//!    is, so left out whole). What passes is written through records.rs (`upsert`: merged on the type's key, so the
-//!    same order seen twice is one record), its
+//!    in the shared records (notebook::lexicon::extracted_health: that field left out of them; a doctor's booking or a
+//!    medicine, whose main field it is, has no shared record). A record with health is filed whole apart instead, as an
+//!    agent's is (Alex, 05/12: notebook::tools::record_apart, the private health part, else « À ranger »), when the
+//!    archive is the person's own (not an agent other people talk to). What passes is written through records.rs
+//!    (`upsert`: merged on the type's key, so the same order seen twice is one record), its
 //!    `source` the document's reference (`archive:<agent>/<archive>/<16 hex>`, which the apps open). Bookings that
 //!    make time away start a trip page (notebook/trip_auto.rs: strict rules, human names, past ones archived); a
 //!    purchase's class (goods, service, ticket…) decides whether it has the legal warranty (records.rs). The mails themselves are never copied into the Carnet.
@@ -620,6 +622,8 @@ pub struct Parsed {
     pub found: Vec<Found>,
     /// Why records were refused (an invented field, a value not in the document…).
     pub rejected: Vec<String>,
+    /// Records a field of which tells health, whole: filed apart, never in the shared records (`check_split`).
+    pub apart: Vec<Found>,
 }
 
 /// Only letters and digits, folded (« AB-12 34 » → « ab1234 »).
@@ -651,8 +655,25 @@ const VERBATIM: [&str; 2] = ["number", "reference"];
 /// Fields with a name that must be in the document (one of its words of four letters or more).
 const NAMED: [&str; 6] = ["item", "store", "service", "provider", "document", "what"];
 
-/// One record of the answer checked against its document: Ok((type, fields)) or Err(why).
+/// One record of the answer checked against its document: Ok((type, fields)) or Err(why). A field that tells health is
+/// never in it ([`check_split`]).
 pub fn check(value: &Value, text: &str, doc_date: &str) -> Result<(&'static Kind, Dict), String> {
+    let (kind, shared, _) = check_split(value, text, doc_date)?;
+    shared.map(|fields| (kind, fields)).ok_or_else(|| format!("{} without its main fields", kind.id))
+}
+
+/// One record of the answer checked against its document: (type, the record for the shared records, the record whole
+/// when a field of it tells health). Health, anyone's (notebook::lexicon::extracted_health: carnet-no-health, model
+/// bench of 01/12), never reaches the shared records: that field is left out of them, not the record (review: a
+/// purchase lost whole for one word), and a record whose main field it was (a doctor's booking, a medicine) has none
+/// there. The record whole, its health fields checked as the others are (one not in the document left out, not the
+/// record), is filed apart instead (Alex, 05/12: the private health part, else « À ranger »; never dropped). Err when
+/// neither is left.
+pub fn check_split(
+    value: &Value,
+    text: &str,
+    doc_date: &str,
+) -> Result<(&'static Kind, Option<Dict>, Option<Dict>), String> {
     let Some(object) = value.as_object() else { return Err("not an object".into()) };
     let type_name = object.get("type").and_then(Value::as_str).unwrap_or("");
     let Some(kind) = records::TYPES.iter().find(|t| t.id == type_name) else {
@@ -662,7 +683,35 @@ pub fn check(value: &Value, text: &str, doc_date: &str) -> Result<(&'static Kind
     let folded_text = fold(text);
     let words: HashSet<&str> = folded_text.split(' ').collect();
     let text_alnum = alnum(text);
+    // a value checked against the document: what to keep (None: left out), or why the record is refused
+    let verified = |key: &str, value: String| -> Result<Option<Value>, String> {
+        if VERBATIM.contains(&key) {
+            let a = alnum(&value);
+            if a.len() < 3 || !text_alnum.contains(&a) {
+                return Err(format!("{key} {value:?} is not in the document"));
+            }
+        }
+        if key == "price" {
+            let d = digits(&value);
+            if d.is_empty() || !text_alnum.contains(&d) {
+                return Err(format!("price {value:?} is not in the document"));
+            }
+        }
+        if key == "class" {
+            // one of the classes, else left out (the Carnet guesses it from the words)
+            return Ok(records::class_id(&value).map(|class| json!(class)));
+        }
+        if NAMED.contains(&key) {
+            let long: Vec<String> = fold(&value).split(' ').filter(|w| w.len() >= 4).map(str::to_string).collect();
+            if !long.is_empty() && !long.iter().any(|w| words.contains(w.as_str()) || folded_text.contains(w.as_str()))
+            {
+                return Err(format!("{key} {value:?} is not in the document"));
+            }
+        }
+        Ok(Some(json!(value)))
+    };
     let mut fields = Dict::new();
+    let mut health = Dict::new();
     for (key, raw) in given {
         if key == "source" || !kind.fields.iter().any(|f| f.id == key) {
             return Err(format!("{} has no field {key}", kind.id));
@@ -685,52 +734,39 @@ pub fn check(value: &Value, text: &str, doc_date: &str) -> Result<(&'static Kind
             }
             continue;
         }
-        // never a health detail, anyone's (carnet-no-health, model bench of 01/12): that field left out, not the record
-        // (review: a purchase lost whole for one word); a record whose main field it was is then incomplete (below)
         if !records::is_date_field(key) && crate::notebook::lexicon::extracted_health(&value) {
-            continue;
-        }
-        if VERBATIM.contains(&key.as_str()) {
-            let a = alnum(&value);
-            if a.len() < 3 || !text_alnum.contains(&a) {
-                return Err(format!("{key} {value:?} is not in the document"));
-            }
-        }
-        if key == "price" {
-            let d = digits(&value);
-            if d.is_empty() || !text_alnum.contains(&d) {
-                return Err(format!("price {value:?} is not in the document"));
-            }
-        }
-        if key == "class" {
-            // one of the classes, else left out (the Carnet guesses it from the words)
-            if let Some(class) = records::class_id(&value) {
-                fields.insert(key.clone(), json!(class));
+            // never in the shared records; apart when the document holds it
+            if let Ok(Some(kept)) = verified(key, value) {
+                health.insert(key.clone(), kept);
             }
             continue;
         }
-        if NAMED.contains(&key.as_str()) {
-            let long: Vec<String> = fold(&value).split(' ').filter(|w| w.len() >= 4).map(str::to_string).collect();
-            if !long.is_empty() && !long.iter().any(|w| words.contains(w.as_str()) || folded_text.contains(w.as_str()))
-            {
-                return Err(format!("{key} {value:?} is not in the document"));
-            }
+        if let Some(kept) = verified(key, value)? {
+            fields.insert(key.clone(), kept);
         }
-        fields.insert(key.clone(), json!(value));
     }
-    let mut fields = records::prepare(kind, &fields);
     // dates: readable, and their year in the document (or its own date)
-    for f in kind.fields.iter().filter(|f| records::is_date_field(f.id)) {
-        let value = tk::str_or_empty(fields.get(f.id));
-        if value.is_empty() {
-            continue;
+    let dated = |fields: &Dict| {
+        let mut fields = records::prepare(kind, fields);
+        for f in kind.fields.iter().filter(|f| records::is_date_field(f.id)) {
+            let value = tk::str_or_empty(fields.get(f.id));
+            if value.is_empty() {
+                continue;
+            }
+            let year_ok =
+                ISO_DAY.captures(&value).map(|c| text.contains(&c[1]) || doc_date.starts_with(&c[1])).unwrap_or(false);
+            if !year_ok {
+                fields.remove(f.id);
+            }
         }
-        let year_ok =
-            ISO_DAY.captures(&value).map(|c| text.contains(&c[1]) || doc_date.starts_with(&c[1])).unwrap_or(false);
-        if !year_ok {
-            fields.remove(f.id);
-        }
-    }
+        fields
+    };
+    let apart = (!health.is_empty()).then(|| {
+        let mut whole = fields.clone();
+        whole.extend(health);
+        dated(&whole)
+    });
+    let fields = dated(&fields);
     let has = |k: &str| !tk::str_or_empty(fields.get(k)).is_empty();
     let complete = match kind.id {
         "purchase" => has("item"),
@@ -740,10 +776,10 @@ pub fn check(value: &Value, text: &str, doc_date: &str) -> Result<(&'static Kind
         "booking" => has("what") || has("reference"),
         _ => false,
     };
-    if !complete {
+    if !complete && apart.is_none() {
         return Err(format!("{} without its main fields", kind.id));
     }
-    Ok((kind, fields))
+    Ok((kind, complete.then_some(fields), apart))
 }
 
 /// The JSON object in an answer (a fence or words around it tolerated).
@@ -768,8 +804,12 @@ pub fn parse_answer(answer: &str, docs: &[DocIn]) -> Result<Parsed, String> {
         };
         let doc = &docs[n as usize - 1];
         for record in entry.get("records").and_then(Value::as_array).into_iter().flatten().take(8) {
-            match check(record, &doc.text, &doc.row.hit.date) {
-                Ok((kind, fields)) => out.found.push(Found { kind: kind.id, fields, doc: n as usize - 1 }),
+            match check_split(record, &doc.text, &doc.row.hit.date) {
+                Ok((kind, shared, apart)) => {
+                    let doc = n as usize - 1;
+                    out.found.extend(shared.map(|fields| Found { kind: kind.id, fields, doc }));
+                    out.apart.extend(apart.map(|fields| Found { kind: kind.id, fields, doc }));
+                }
                 Err(why) => out.rejected.push(why),
             }
         }
@@ -888,6 +928,8 @@ pub struct Tally {
     pub error: Option<String>,
     pub seconds: f64,
     pub trips: usize,
+    /// Records with health filed apart (the private health part, else « À ranger »; a sample only counts them).
+    pub apart: usize,
 }
 
 impl Tally {
@@ -1051,6 +1093,7 @@ pub async fn run(
             let applied = outcome?;
             tally.rejected += applied.rejected;
             tally.failed += applied.failed;
+            tally.apart += applied.apart;
             for (kind, action, example, booking) in applied.done {
                 let map = match action {
                     Upserted::Added => &mut tally.added,
@@ -1093,6 +1136,7 @@ struct Applied {
     done: Vec<Done>,
     rejected: usize,
     failed: usize,
+    apart: usize,
 }
 
 fn apply(
@@ -1113,11 +1157,25 @@ fn apply(
                     store.mark(&doc.row.hit.key, &sig_of(&doc.row), &doc.hash, 0, false)?;
                 }
             }
-            return Ok(Applied { done: Vec::new(), rejected: 0, failed: batch.len() });
+            return Ok(Applied { done: Vec::new(), rejected: 0, failed: batch.len(), apart: 0 });
         }
     };
-    let mut out = Applied { done: Vec::new(), rejected: parsed.rejected.len(), failed: 0 };
+    let mut out = Applied { done: Vec::new(), rejected: parsed.rejected.len(), failed: 0, apart: 0 };
     let mut per_doc = vec![0usize; batch.len()];
+    // health, filed apart as an agent's note is (Alex, 05/12) when the archive is the person's own: one of an agent
+    // other people talk to (the family's, a project's, one shared with a relative) may hold someone else's, so its
+    // health stays left out, as before
+    let own = !archive.agent.contains(crate::households::SEPARATOR)
+        && !crate::vault::others_facing(config, &archive.agent);
+    for found in parsed.apart.iter().filter(|_| own) {
+        let Some(kind) = records::kind(found.kind) else { continue };
+        if writes {
+            let who = Who::agent(config, &archive.agent);
+            crate::notebook::tools::record_apart(config, kind, &records::prepare(kind, &found.fields), &who)?;
+        }
+        per_doc[found.doc] += 1;
+        out.apart += 1;
+    }
     for found in &parsed.found {
         let Some(kind) = records::kind(found.kind) else { continue };
         let doc = &batch[found.doc];
@@ -1194,7 +1252,8 @@ pub fn report(plan: &Plan, tally: &Tally) -> Value {
         "same": Tally::total(&tally.same), "rejected": tally.rejected, "failed": tally.failed,
         "examples": tally.examples.iter().map(|e| json!({"type": e.kind, "summary": e.summary, "title": e.title,
             "date": e.date, "ref": e.reference, "action": e.action})).collect::<Vec<_>>(),
-        "stopped": tally.stopped, "error": tally.error, "trips": tally.trips, "at": py::time_time(),
+        "stopped": tally.stopped, "error": tally.error, "trips": tally.trips, "apart": tally.apart,
+        "at": py::time_time(),
     });
     if let Mode::Sample(_) = plan.mode {
         // the whole archive, from the documents this sample sent

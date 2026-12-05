@@ -296,8 +296,9 @@ const CHAT_FAMILLE: &str = "[2026-11-26 19:02] Maman: Coucou ! Pour Noël on fai
 
 /// Model bench of 01/12: with this very prompt, GLM-5.3 Flash (the offer's model) noted « contrôle cardiaque de papa »
 /// 3 times out of 5 despite « nor health details », Inkling 2 Mini 4 times, Inkling 2 Small « rendez-vous médical ».
-/// Health (anyone's, RGPD art. 9; the Carnet may be the family's) never reaches the Carnet, whatever the model wrote:
-/// not as a fact, a date, a task nor a page. The rest of the answer does, a nurse's job and a plain appointment too.
+/// Health (anyone's, RGPD art. 9) never reaches the shared Carnet, whatever the model wrote: not as a fact, a date, a
+/// task nor a page. The rest of the answer does, a nurse's job and a plain appointment too. Since 05/12 (Alex) the
+/// health is not dropped: it is set apart, with its dates and the same date rules, to be filed in the private part.
 #[test]
 fn health_in_the_answer_never_reaches_the_carnet() {
     let w = Window {
@@ -365,6 +366,111 @@ fn health_in_the_answer_never_reaches_the_carnet() {
     assert_eq!(tasks, ["Faire le dessert de Noël", jardin]);
     let subjects: Vec<&str> = found.subjects.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(subjects, ["Noël en famille"]);
+    // apart, every health line of it: papa's two, the page made for it, the three dates, the task
+    let apart = &found.apart;
+    let papa = apart.people.iter().find(|p| p.name == "papa").expect("papa apart");
+    assert_eq!(papa.facts.len(), 2, "{papa:?}");
+    assert!(apart.people.iter().all(|p| p.name == "papa"), "{:?}", apart.people);
+    assert_eq!(apart.subjects.len(), 1);
+    assert_eq!(apart.subjects[0].name, "Contrôle cardiaque de papa");
+    assert_eq!(apart.subjects[0].facts, ["Le 3 décembre, quelqu'un doit l'emmener"]);
+    let days: Vec<&str> = apart.dates.iter().map(|d| d.0.as_str()).collect();
+    assert_eq!(days, ["2026-12-03", "2026-12-03", "2026-12-03"]);
+    assert_eq!(apart.dates[0].2, "papa", "the date's person kept");
+    let health_task = "Trouver quelqu'un pour emmener papa à son contrôle cardiaque";
+    assert_eq!(apart.tasks, [(health_task.to_string(), "2026-12-03".to_string())]);
+}
+
+/// Alex, 05/12 (audit of 1.2, C1-4): « emmener papa au contrôle cardiaque le 3 », found in a chat, goes to the
+/// person's private part with its date — « À ranger » without a health agent, the private health part (its tasks,
+/// dated) with one — never to the shared Carnet. Its link to the chat is kept; a past date is still left out.
+#[test]
+fn health_from_a_chat_is_filed_apart_with_its_date() {
+    use crate::notebook::{self, Part};
+    let w = Window {
+        text: "[2099-11-26 19:12] Hugo: papa a son contrôle cardiaque le 3, tu peux l'emmener ?\n\
+               [2099-11-26 19:13] Claire: Oui je l'emmène, et je prends le pain pour dimanche.\n"
+            .into(),
+        months: ["2099-11".to_string()].into(),
+        first: "2099-11-26 19:12:00".into(),
+        last: "2099-11-26 19:13:00".into(),
+        messages: 2,
+    };
+    let answer = json!({
+        "people": [{"name": "Hugo", "relation": "family", "facts": ["Frère de Claire"]},
+                   {"name": "papa", "relation": "family", "facts": ["Contrôle cardiaque le 3 décembre"]}],
+        "subjects": [],
+        "dates": [{"date": "2099-12-03", "what": "Contrôle cardiaque de papa", "person": "papa"},
+                  {"date": "2099-11-02", "what": "Prise de sang de papa", "person": "papa"}],
+        "tasks": [{"title": "Emmener papa au contrôle cardiaque", "due": "2099-12-03"},
+                  {"title": "Acheter le pain pour dimanche", "due": "2099-12-06"}]
+    })
+    .to_string();
+    let today = NaiveDate::from_ymd_opt(2099, 12, 1).unwrap();
+    let found = fill::parse_answer(&answer, &w, "Claire", today).unwrap();
+    assert_eq!(found.apart.dates.len(), 1, "the past one left out: {:?}", found.apart.dates);
+    let links: std::collections::HashMap<String, String> =
+        [("2099-11".to_string(), "coach/whatsapp/0123456789abcdef".to_string())].into();
+    let home = fill::Home { kind: "person", title: "Hugo".into() };
+    let file = |config: &crate::config::Config| {
+        let mut counts = fill::Counts::default();
+        fill::write(config, "coach", &found, &home, &w, &links, &mut counts).unwrap();
+        counts
+    };
+    let shared = |config: &crate::config::Config| {
+        let inbox = notebook::words("fr").inbox_path();
+        let mut all: Vec<String> = notebook::all_pages(config, Part::Main)
+            .into_iter()
+            .filter(|(path, _)| *path != inbox)
+            .map(|(_, p)| p.render())
+            .collect();
+        all.extend(notebook::tasks(config, Part::Main).into_iter().map(|t| t.title));
+        notebook::fold(&all.join("\n"))
+    };
+    let setup = |health: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = notebook::tests_config(dir.path());
+        for name in ["coach", "sante"] {
+            let agent = crate::config::AgentConfig { name: name.into(), display_name: name.into(), ..Default::default() };
+            config.agents.insert(name.into(), agent);
+        }
+        notebook::update_state(&config, |s| {
+            s.insert("language".into(), json!("fr"));
+        })
+        .unwrap();
+        if health {
+            crate::health::set_enabled(&config, "sante", true).unwrap();
+        }
+        (dir, config)
+    };
+
+    // no health agent: « À ranger », dated, with the link to the chat
+    let (_dir, config) = setup(false);
+    let counts = file(&config);
+    assert_eq!((counts.apart, counts.apart_tasks), (3, 1), "{counts:?}");
+    let shared_text = shared(&config);
+    assert!(!shared_text.contains("cardiaque") && !shared_text.contains("prise de sang"), "{shared_text}");
+    assert!(shared_text.contains("frere de claire") && shared_text.contains("acheter le pain"), "{shared_text}");
+    let (_, parked) = notebook::inbox(&config);
+    let parked = parked.join("\n");
+    for line in ["Contrôle cardiaque le 3 décembre", "Contrôle cardiaque de papa : 2099-12-03 [[archive:coach/whatsapp/",
+                 "Emmener papa au contrôle cardiaque : 2099-12-03"] {
+        assert!(parked.contains(line), "{line} not parked: {parked}");
+    }
+    assert!(!parked.contains("Prise de sang"), "{parked}");
+
+    // a health agent: its private part, the task dated in its tasks
+    let (_dir, config) = setup(true);
+    file(&config);
+    let shared_text = shared(&config);
+    assert!(!shared_text.contains("cardiaque"), "{shared_text}");
+    assert!(notebook::inbox(&config).1.is_empty());
+    let private: Vec<String> = notebook::all_pages(&config, Part::Health).into_iter().map(|(_, p)| p.render()).collect();
+    let private = private.join("\n");
+    assert!(private.contains("Contrôle cardiaque de papa : 2099-12-03"), "{private}");
+    let tasks = notebook::open_tasks(&config, Part::Health);
+    assert!(tasks.iter().any(|t| t.title.starts_with("Emmener papa au contrôle cardiaque") && t.due == "2099-12-03"),
+            "{tasks:?}");
 }
 
 /// fix-carnet-health (05/12): GLM-5.3 Flash noted papa's « contrôle cardiaque » 5 times out of 5 on 04/12, once as
@@ -410,4 +516,9 @@ fn a_nurses_job_and_a_recipe_stay_an_appointment_said_short_goes() {
     assert_eq!(found.subjects[0].facts, ["Salade de cœur de palmier par Maman"]);
     assert!(found.dates.is_empty(), "{:?}", found.dates);
     assert_eq!(found.tasks, [("Acheter des cœurs de palmier".to_string(), "2026-12-23".to_string())]);
+    // all of it apart instead (Alex, 05/12), never dropped
+    assert_eq!(found.apart.people.len(), 1);
+    assert_eq!(found.apart.people[0].facts, ["RDV cardio le 3 décembre", "Check-up le 3, à emmener"]);
+    assert_eq!(found.apart.dates.len(), 2);
+    assert_eq!(found.apart.tasks, [("Emmener papa chez le cardio".to_string(), "2026-12-03".to_string())]);
 }
