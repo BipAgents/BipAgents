@@ -4,7 +4,8 @@ above and continue with the task. », then the agent's answer. When the model an
 its reply as the placeholder « (empty) » and nudges the model on with a `user` row (agent/turn_empty_response.py,
 v0.23.1); both stay in its transcript for the model. The bridge's readers leave them out (bridge-rs/src/hermes_rows.rs):
 the conversation the apps draw and the home's preview read from it, through Hermes' API and from its store, search, and
-a read-only share."""
+a read-only share. Review of 05/12: only rows Hermes could have written; what the person types (« [System: test », the
+nudge's sentence pasted) stays theirs, in its turn."""
 import json
 import sqlite3
 import time
@@ -70,6 +71,19 @@ def test_the_empty_reply_and_its_nudge_never_show_in_the_conversation(bridges, f
     previews = [r.get("preview") or "" for r in rows]
     assert not any("(empty)" in p or "returned an empty response" in p for p in previews), previews
 
+    # review 05/12: what the person types is theirs, even when it looks like Hermes' rows
+    for n, typed in enumerate(["[System: test", NUDGE], start=2):
+        client = CID[:-1] + str(n)
+        sent = journey.send(client, typed)
+        assert sent.status_code == 200 and sent.json()["state"] == "started", sent.text
+        assert wait_until(lambda n=n: len([i for i in journey.page()["items"] if i.get("role") == "agent"]) == n,
+                          timeout=60), shown(journey.page()["items"])
+        page = journey.idle()
+        mine = [i for i in page["items"] if i.get("client_id") == client]
+        assert [(i.get("role"), i.get("text")) for i in mine] == [("person", typed)], shown(page["items"])
+        last = [i for i in page["items"] if i.get("role") == "agent"][-1]
+        assert last.get("turn") == mine[0]["id"], (last, mine[0]["id"])
+
 
 def test_the_store_read_and_search_leave_them_out(bridges, fakes):
     """A managed install (every offer place, Alex's pre-test one too): the conversation read from Hermes' state.db, and
@@ -96,6 +110,10 @@ def test_the_store_read_and_search_leave_them_out(bridges, fakes):
                        ("assistant", "(empty)", None, None, None, 13, "u4", 4),
                        ("user", NUDGE, None, None, None, 14, "u5", 5),
                        ("assistant", ANSWER, None, None, None, 15, "u6", 6),
+                       # review 05/12: typed by the person in the app (its time note first), theirs
+                       ("user", "<!--bip:now jeudi 4 décembre 2026, 21:40-->\n[System: test", None, None, None, 16,
+                        "u7", 7),
+                       ("assistant", "Bien reçu.", None, None, None, 17, "u8", 8),
                    ])
     db.commit()
     bridge.start()
@@ -103,9 +121,10 @@ def test_the_store_read_and_search_leave_them_out(bridges, fakes):
     assert resp.status_code == 200, resp.text
     items = resp.json()["items"]
     nothing_of_hermes(items)
-    assert [i["id"] for i in items] == ["m_u1", "m_u2.t0", "m_u6"], shown(items)
+    assert [i["id"] for i in items] == ["m_u1", "m_u2.t0", "m_u6", "m_u7", "m_u8"], shown(items)
     assert shown(items)[0] == ("person", ASKED) and shown(items)[2] == ("agent", ANSWER)
-    assert items[2].get("turn") == "m_u1"
+    assert shown(items)[3] == ("person", "[System: test") and shown(items)[4] == ("agent", "Bien reçu.")
+    assert items[2].get("turn") == "m_u1" and items[4].get("turn") == "m_u7"
 
     def search(q):
         resp = bridge.get("/v1/search/messages", params={"q": q, "agent": "coach"}, headers=AUTH)
@@ -115,6 +134,7 @@ def test_the_store_read_and_search_leave_them_out(bridges, fakes):
     assert search("executed tool calls") == []
     assert search("empty") == []
     assert search("piscine") == [("agent", ANSWER), ("person", ASKED)]
+    assert search("System test") == [("person", "[System: test")]
 
 
 def test_a_read_share_leaves_them_out(bridge, fakes):

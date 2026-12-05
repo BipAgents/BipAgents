@@ -130,7 +130,7 @@ pub fn turns(messages: &[Dict]) -> Vec<Turn> {
             continue;
         }
         match role {
-            "user" if crate::hermes_rows::wrote(&crate::threads::timeline::NOTES.replace_all(&content(message), "")) => {}
+            "user" if crate::hermes_rows::wrote_row(&content(message)) => {}
             // without the app's note that it answered at once (instant_reply.rs): not the person's words
             "user" => out.push(Turn {
                 person: tk::squeeze(&crate::instant_reply::without_note(&content(message))),

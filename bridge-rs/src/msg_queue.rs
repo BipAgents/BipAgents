@@ -627,7 +627,7 @@ impl Queues {
                 q.steers
                     .iter()
                     .filter(|s| s.run_id == run_id)
-                    .filter_map(|s| crate::threads::timeline::person_text(&s.text))
+                    .filter_map(|s| crate::threads::timeline::own_text(&s.text))
                     .collect()
             })
             .unwrap_or_default()
@@ -643,7 +643,7 @@ impl Queues {
             let steered: Vec<Steer> = q.steers.iter().filter(|s| s.run_id == run_id).cloned().collect();
             let words: Vec<(String, Option<String>)> = steered
                 .iter()
-                .filter_map(|s| crate::threads::timeline::person_text(&s.text).map(|w| (w, s.client_id.clone())))
+                .filter_map(|s| crate::threads::timeline::own_text(&s.text).map(|w| (w, s.client_id.clone())))
                 .collect();
             if words.is_empty() || q.items.len() + words.len() > ITEMS_MAX {
                 return (false, false);

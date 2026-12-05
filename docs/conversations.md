@@ -353,6 +353,8 @@ own steers (`[bipagents:…]`), restore notes (`<!--bip:restore…-->`), user ro
 user rows Hermes writes itself (its nudges, e.g. « You just executed tool calls but returned an empty response… », its
 process notices, a compaction's rows: bridge-rs/src/hermes_rows.rs, Alex 04/12) and its « (empty) » placeholder of a
 reply without words. A nudge never opens a turn; a process notice does. Hermes' transcript keeps them for the model.
+Never taken for one: a row the person sent (it opens on the bridge's time note), words added during an answer (in
+Hermes' steer wrapper), the words the bridge keeps as theirs (review 05/12: « [System: test » typed stays theirs).
 
 A conversation Hermes compacted in place keeps several rows per message (`message_uid`): the summarized one
 (compacted), the copies each compaction makes of the messages it keeps (the originals left inactive), and a summary

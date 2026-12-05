@@ -2717,7 +2717,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         let pending = as_str(terminal.data.get("pending_steer")).filter(|p| !p.trim().is_empty());
         let queues = self.queues.get().and_then(std::sync::Weak::upgrade);
         let mut added = queues.as_ref().map(|q| q.steered_words(&sub.agent.name, &sub.run_id)).unwrap_or_default();
-        if let Some(words) = pending.as_deref().and_then(crate::threads::timeline::person_text) {
+        if let Some(words) = pending.as_deref().and_then(crate::threads::timeline::own_text) {
             if !added.iter().any(|a| words.contains(a.as_str())) {
                 added.push(words);
             }

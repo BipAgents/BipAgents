@@ -174,6 +174,11 @@ pub fn recap_in_note(recap: &str) -> String {
 }
 
 fn content(message: &Dict) -> String {
+    visible(&raw_content(message))
+}
+
+/// A row's text as stored, its notes in.
+fn raw_content(message: &Dict) -> String {
     match message.get("content") {
         Some(Value::Array(parts)) => {
             let joined: Vec<String> = parts
@@ -184,9 +189,9 @@ fn content(message: &Dict) -> String {
                     _ => String::new(),
                 })
                 .collect();
-            visible(&joined.join(" "))
+            joined.join(" ")
         }
-        Some(Value::String(s)) => visible(s),
+        Some(Value::String(s)) => s.clone(),
         _ => String::new(),
     }
 }
@@ -201,10 +206,14 @@ pub fn exchanges(messages: &[Dict]) -> Vec<(String, String)> {
         {
             continue;
         }
-        let text = content(message);
         // the person's own words (threads/timeline.rs): Hermes' wrapper of words added during a turn, the bridge's
-        // steers and a sub-agent's report are not something they said
-        let text = if role == "user" { crate::threads::timeline::person_text(&text).unwrap_or_default() } else { text };
+        // steers and a sub-agent's report are not something they said; read with the row's notes in (a row the person
+        // sent opens on one: hermes_rows.rs)
+        let text = if role == "user" {
+            crate::threads::timeline::person_text(&raw_content(message)).map(|w| visible(&w)).unwrap_or_default()
+        } else {
+            content(message)
+        };
         // nor Hermes' « (empty) » placeholder of a reply without words (hermes_rows.rs)
         if !text.is_empty() && !(role == "assistant" && crate::hermes_rows::empty_reply(&text)) {
             out.push((role.to_string(), text));

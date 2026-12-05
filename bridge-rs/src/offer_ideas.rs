@@ -1479,7 +1479,9 @@ fn brings_files(message: &Dict) -> bool {
 
 /// Whether a `user` row is one Hermes wrote itself, never the person (hermes_rows.rs `wrote`): a compaction's summary
 /// may say again what a mail or a photo of the compacted turns said (strict B2, 24/11). Its flag `_compressed_summary`
-/// when a reader gives it (the store's rows), else its words, the bridge's notes off.
+/// when a reader gives it (the store's rows), else its words, the bridge's notes off. By content alone, on purpose
+/// stricter than the conversation's `wrote_row`: a summary merged after a kept message opens on that message's time
+/// note, and a turn left out on a doubt only costs a pass an idea, never a message of the person's.
 fn hermes_wrote(message: &Dict) -> bool {
     let words = crate::threads::timeline::NOTES.replace_all(&crate::notebook::tidy::content(message), "").into_owned();
     message.get("_compressed_summary").is_some_and(crate::py::truthy) || crate::hermes_rows::wrote(&words)

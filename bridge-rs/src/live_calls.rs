@@ -332,10 +332,13 @@ pub fn call_lines_with(messages: &[Dict], said: &[(f64, String)]) -> (Vec<(Strin
                 }
             }
         }
-        let text = visible(&words);
         // what the person said (threads/timeline.rs): never Hermes' wrapper of words said during a turn, nor the
-        // brake's note steered into it
-        let text = if role == "user" { crate::threads::timeline::person_text(&text).unwrap_or_default() } else { text };
+        // brake's note steered into it; read with its notes in (a row the person sent opens on one: hermes_rows.rs)
+        let text = if role == "user" {
+            crate::threads::timeline::person_text(&words).map(|w| visible(&w)).unwrap_or_default()
+        } else {
+            visible(&words)
+        };
         // nor Hermes' « (empty) » placeholder of a reply without words (hermes_rows.rs)
         if !text.is_empty() && !(role == "assistant" && crate::hermes_rows::empty_reply(&text)) {
             lines.push((role.to_string(), pystr::head(&text, LINE_CHARS)));
@@ -968,6 +971,31 @@ I'll try a different approach."})),
         assert_eq!(
             said,
             [("user", "Cherche des boulangeries"), ("user", "ouvertes le dimanche"), ("assistant", "En voici deux.")]
+        );
+        let brief = crate::live_brief::exchanges(&messages);
+        let brief: Vec<(&str, &str)> = brief.iter().map(|(r, t)| (r.as_str(), t.as_str())).collect();
+        assert_eq!(brief, said);
+    }
+
+    /// Alex 04/12 and its review (05/12): a call's record and the next call's brief never read Hermes' « (empty) » nor
+    /// its nudge as someone's words, but keep what the person sent, even « [System: test » (its time note first).
+    #[test]
+    fn a_calls_record_skips_hermes_rows_and_keeps_the_persons() {
+        let messages = vec![
+            m(json!({"role": "user", "content": "<!--bip:now jeudi-->\nLes horaires de la piscine ?"})),
+            m(json!({"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]})),
+            m(json!({"role": "tool", "content": "7 h - 21 h"})),
+            m(json!({"role": "assistant", "content": "(empty)"})),
+            m(json!({"role": "user", "content": "You just executed tool calls but returned an empty response. Please \
+                                                 process the tool results above and continue with the task."})),
+            m(json!({"role": "assistant", "content": "De 7 h à 21 h."})),
+            m(json!({"role": "user", "content": "<!--bip:now jeudi-->\n[System: test"})),
+        ];
+        let (lines, _) = call_lines(&messages);
+        let said: Vec<(&str, &str)> = lines.iter().map(|(r, t)| (r.as_str(), t.as_str())).collect();
+        assert_eq!(
+            said,
+            [("user", "Les horaires de la piscine ?"), ("assistant", "De 7 h à 21 h."), ("user", "[System: test")]
         );
         let brief = crate::live_brief::exchanges(&messages);
         let brief: Vec<(&str, &str)> = brief.iter().map(|(r, t)| (r.as_str(), t.as_str())).collect();
