@@ -234,6 +234,52 @@ des parcours ; Android le vérifie) ; Quick Talk dans les apps (sa voix : manuel
 - Un vrai Hermes derrière le pont (le serveur de build en a un : `~/qc`), une fois par grosse sortie, pour vérifier
   que le faux modèle garde les choses comme lui.
 
+## Conditions réelles (05/12)
+
+Pourquoi : le 05/12 au matin, le Tailscale de l'iPhone d'Alex était coupé depuis la nuit. Les conversations passaient
+par la porte du réseau local, mais les groupes de l'accueil et le Carnet restaient sur l'adresse tailnet : plus de
+sections, plus de « Déplacer vers… », le Carnet « Hors connexion ». Aucun parcours ne coupait jamais le tailnet, et
+aucun ne faisait tourner les NOUVELLES applis face à un pont PLUS ANCIEN (ce que vivent les installations à la maison :
+les stores mettent les applis à jour avant que la personne mette à jour son serveur). Alex, 05/12 : « Ok pour tes
+points » (point 2 : batterie en conditions réelles).
+
+Trois voies, dans la batterie avec `--real-conditions` (en option d'abord), après les parcours et les tests UI :
+
+| Voie (suite) | Commande seule | Ce qu'elle fait |
+|---|---|---|
+| Tailnet coupé (`routes`) | `scripts/release-routes.py --modes down,blackhole` | Les vraies applis appairées (tailnet allumé, comme à la maison) à un pont qui a son adresse tailnet ET sa porte ; puis, dès le lancement : le tailnet refusé (`down` : Tailscale éteint, le nom introuvable) ou un trou noir (`blackhole` : aucune réponse, jusqu'au délai de connexion de l'appli) ; la porte répond |
+| Pont lent (`slow`) | `scripts/release-routes.py --modes slow:3,slow:10` | Le même pont, chaque réponse retardée de 3 s puis de 10 s, sur les deux chemins : quels écrans passent « hors ligne » ou restent vides alors que le pont vit |
+| Applis du jour face au pont d'avant (`previous`) | `scripts/release-compat.py --previous-bridge [--control <dossier des parcours>]` | Les applis du candidat et leurs parcours (son harnais) face au pont de `previous_public` (`scripts/release-battery/budgets.json`) : les scénarios de la colonne Pont, joués par les applis |
+
+Les contrôles des deux premières voies (iPhone `BipAgentsUITests/ReleaseJourneysRoutesTests.swift`, Android
+`journeys/ReleaseJourneysRoutesTest.kt`), ce que la personne voit :
+
+1. l'accueil : Vie dans la section de son groupe (« Perso »), et « Déplacer vers… » sur un appui long ;
+2. le Carnet en ligne : son sommaire venu du pont, jamais « Hors connexion » ;
+3. un message envoyé dans la conversation de Vie, et sa réponse ;
+4. une page dans une réponse, ouverte en plein écran avec son contenu ;
+5. les notifications : une réponse arrivée appli fermée met « Nouveau message » sur la ligne de Vie (iPhone ; Android :
+   le point de l'accueil), et ouvrir la conversation la lit sur le pont.
+
+Le banc (`bridge/tests_blackbox/serve_journeys_routes.py`, `bbkit/route_proxy.py`) : le pont des parcours avec ses
+deux chemins, chacun derrière un mandataire que les tests pilotent par un port de contrôle
+(`GET /route?tailnet=up|down|blackhole|hang&delay=<s>`). Le tailnet est `https://localhost:<port>` pour l'iPhone (il
+n'appaire qu'une adresse https ; le mandataire termine le TLS comme `tailscale serve`, avec une autorité de test ajoutée
+au trousseau du simulateur) et `http://localhost:<port>` pour Android (accepté en debug) ; la porte est
+`https://127.0.0.1:<port>` (le certificat du pont, épinglé). Deux hôtes différents : les applis essaient le tailnet,
+puis la porte (pas une place « porte seule »). `blackhole` laisse tomber chaque SYN (une écoute sans place libre,
+Linux) ; par le tunnel ssh de l'iPhone, le Mac accepte la connexion puis plus rien ne vient. Le retard ne touche jamais
+la poignée de main TLS : 3 s, c'est 3 s par réponse. `up` (témoin : rien de cassé) prouve que les contrôles passent
+quand tout répond. `hang` (accepté, jamais répondu) garde ce que l'appli demande encore au tailnet.
+
+Règles : un contrôle n'est jamais relancé (comme un parcours) ; un ❌ bloque (NO-GO). `--expected iphone/home:<pourquoi>`
+montre un rouge connu en ⚠️ sans le compter (jamais à une sortie). La voie `previous` compare chaque rouge, sans le
+relancer, au même test des mêmes applis face au pont du candidat (le dossier des parcours de la batterie) : un parcours
+que la version d'avant avait et qui casse = « écart » = NO-GO ; un parcours nouveau = « nouveauté » (montré, l'appli
+doit le dire simplement) ; rouge aussi face au pont du jour = déjà compté par les parcours.
+
+Durées et premiers résultats : DURATIONS_AND_RESULTS
+
 ## Lancer
 
 ```sh
