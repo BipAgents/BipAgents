@@ -16,6 +16,12 @@ from bbkit.imap import _self_signed
 from bbkit.route_proxy import RouteProxy
 from bbkit.servers import free_port
 
+# Timings are what this file reads: alone, after the parallel pass (scripts/blackbox-parallel.sh), never beside 12 workers
+# at the load's peak (05/12 review: not in durations.json, it ran first); its upper bounds keep room for a loaded machine
+# and still tell one delay from two (1.5 s each: an answer delayed twice, or the TLS handshake delayed too, takes 3 s)
+pytestmark = pytest.mark.serial
+ONE_DELAY_MAX = 2.9   # one 1.5-s delay plus the machine's own time, below two delays (3 s)
+
 
 class _Hello(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -65,7 +71,7 @@ def test_up_down_and_blackhole(proxy):
     t0 = time.monotonic()
     with pytest.raises(httpx.TransportError):
         httpx.get(f"{proxy.tailnet_url}/v1/agents", timeout=5)
-    assert time.monotonic() - t0 < 2, "« down » must fail at once, as a name not found"
+    assert time.monotonic() - t0 < 3, "« down » must fail at once, as a name not found (never its 5-s timeout)"
     proxy.set(tailnet="blackhole")   # no connection ever made (Linux: the SYN dropped): the connect times out
     t0 = time.monotonic()
     with pytest.raises(httpx.ConnectTimeout if sys.platform.startswith("linux") else httpx.TimeoutException):
@@ -105,15 +111,15 @@ def test_the_delay_is_per_answer_never_on_the_handshake(proxy):
     with httpx.Client(timeout=10) as client:
         _, first = _timed(client, f"{proxy.tailnet_url}/x")
         _, second = _timed(client, f"{proxy.tailnet_url}/y")
-    assert 1.4 <= first < 2.5 and 1.4 <= second < 2.5, (first, second)
+    assert 1.4 <= first < ONE_DELAY_MAX and 1.4 <= second < ONE_DELAY_MAX, (first, second)
     with httpx.Client(timeout=10, verify=False) as client:
         _, first = _timed(client, f"{proxy.door_url}/x")    # a new TLS connection: the handshake not delayed
         _, second = _timed(client, f"{proxy.door_url}/y")   # the same connection
-    assert 1.4 <= first < 2.5 and 1.4 <= second < 2.5, (first, second)
+    assert 1.4 <= first < ONE_DELAY_MAX and 1.4 <= second < ONE_DELAY_MAX, (first, second)
     proxy.set(delay=0)
     with httpx.Client(timeout=10, verify=False) as client:
         _, quick = _timed(client, f"{proxy.door_url}/z")
-    assert quick < 1, quick
+    assert quick < 1.4, quick   # (below the 1.5-s delay: none)
 
 
 def test_the_control_port(proxy):
@@ -138,14 +144,14 @@ def test_the_tailnet_in_https_as_tailscale_serve_ends_it(tmp_path):
         trust = ssl.create_default_context(cafile=str(tmp_path / "ca.pem"))   # the CA the phone is given
         with httpx.Client(verify=trust, timeout=5) as client:
             assert client.get(f"{p.tailnet_url}/v1/status").json() == {"ok": True}
-            p.set(delay=1.2)
+            p.set(delay=1.5)
             _, took = _timed(client, f"{p.tailnet_url}/v1/agents")
-            assert 1.1 <= took < 2.5, took
+            assert 1.4 <= took < ONE_DELAY_MAX, took
         p.set(tailnet="down", delay=0)
         t0 = time.monotonic()
         with pytest.raises(httpx.TransportError):
             httpx.get(f"{p.tailnet_url}/v1/agents", verify=trust, timeout=5)
-        assert time.monotonic() - t0 < 2
+        assert time.monotonic() - t0 < 3   # (never its 5-s timeout)
         p.set(tailnet="hang")   # its HTTPS answered, the request swallowed: what was asked is kept
         with pytest.raises(httpx.ReadTimeout):
             httpx.get(f"{p.tailnet_url}/v1/notifications/unread", verify=trust, timeout=1.5)

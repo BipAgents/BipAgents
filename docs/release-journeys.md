@@ -282,11 +282,55 @@ ci-dessus a changé, « (1.2) ») = « redéfini », à expliquer comme un insta
 une fois décidé) ; un parcours nouveau = « nouveauté » (montré, l'appli doit le dire simplement) ; rouge aussi face au
 pont du jour = déjà compté par les parcours.
 
+### Quand c'est NO-GO (relecture du 05/12 : jamais un GO pour une mauvaise raison)
+
+Une voie dit NO-GO dès qu'une de ces lignes est vraie :
+
+- **Un rouge.** Un contrôle ❌ (`routes`, `slow`), un « écart » ❌ (`previous`). Jamais relancé.
+- **Pas de témoin, ou « non vérifié ».**
+  - `routes` et `slow` : le témoin `up` (tout répond) passe en premier sur chaque appli, ajouté même s'il n'est pas
+    demandé (≈ 2 min par appli et par voie, mesuré le 05/12 : iPhone 122 s, Android 108 s en parallèle). S'il n'est pas
+    tout vert, le banc est cassé pour cette appli : ses autres modes ne sont pas joués et sont « non vérifié » ❓.
+  - `previous` : un rouge sans résultat face au pont du jour est « sans témoin » ❌ ; une appli qui ne donne aucun
+    test (pas construite, pas de pont, Mac pas prêt) est « non vérifié » ❌.
+- **Une appli ou un mode pas joué.**
+  - `routes` et `slow` : chaque (appli, mode) prévu et sans résultat à la fin est « pas joué » ❌. C'est le cas si la
+    voie de l'appli s'est arrêtée sur une erreur (notée dans le résumé), si Gradle est coupé au bout d'une heure (tué
+    aussi sur le serveur), ou après un arrêt. Un contrôle « sauté » compte aussi : seul un pont absent en fait sauter un.
+  - `previous` (et `compat`) : une appli jamais atteinte est « pas jouée » ❌. Un test de l'arbre de l'appli sans
+    résultat est « pas joué » ❌ : 8 tests joués sur 43 ne donnent jamais un GO.
+- **Un « harnais » 🔁 ou un « redéfini » 🔁 pas encore expliqué.** Ils sont rangés avec les instables
+  (`reruns.tsv` `pass`) : NO-GO (instables à expliquer) jusqu'à leur explication.
+  - « redéfini » ne vient que d'un changement de sens du parcours : sa colonne « Parcours » ou « Ce que la personne
+    doit voir » a changé depuis la version d'avant. La colonne « Automatisé » ne compte pas (J08 n'y a gagné que « A »).
+  - Pour lever l'un ou l'autre, regarder d'abord l'erreur et la capture, puis :
+    `python3 scripts/release-battery/report.py explain <dossier de la batterie> '<id du test ou un morceau>' test
+    '<pourquoi>' --follow-up '<où c'est suivi>'`. Utiliser `bug` au lieu de `test` si c'est un vrai défaut de
+    l'appli : cela reste NO-GO jusqu'au correctif.
+  - Un écart décidé par Alex s'inscrit dans `budgets.json` `previous_bridge.expected` (parcours, mots de l'erreur,
+    pourquoi). Il sort ensuite « voulu » ✅, sans bloquer. Inscrits le 05/12 (13:08) :
+    - J67 et J71 : « Alex 05/12 : accepté ; avec un serveur 1.1, Vie reste Basique ; il faut mettre le serveur à
+      jour » ;
+    - J39 et J46 : « avec un serveur 1.1, la personne voit le comportement 1.1 des tâches de fond ».
+
+Écarts connus du banc par rapport au vrai réseau :
+
+- **iPhone, `down`** : par le tunnel ssh, le Mac accepte la connexion puis la ferme. L'appli voit −1005 (« la
+  connexion a été perdue »). Un vrai Tailscale éteint donne plutôt −1003 (« nom introuvable »).
+- **iPhone, `blackhole`** : le Mac accepte la connexion puis rien ne vient. L'appli coupe à son délai de lecture, au
+  lieu d'un délai de connexion. Sur le serveur (Android), le SYN est vraiment perdu.
+
+Un arrêt de la batterie (Ctrl-C, ou la limite de temps) laisse 30 s aux étapes `routes`, `journeys` et `compat`, comme
+aux labos. Leur nettoyage arrête d'abord le tunnel et le simulateur, puis s'occupe du serveur (Gradle, ponts servis,
+dossier).
+
 Durées mesurées le 05/12 (Mac mini, aibox ; sans compter l'attente des créneaux iOS, 0 à 22 min ce jour-là) :
 tailnet coupé ≈ 17 min (iPhone ≈ 6 min en `down`, ≈ 10 min en `blackhole` où chaque rouge attend 60 s ; Android
 ≈ 3,5 + 4 min, en parallèle) ; pont lent ≈ 22 min (iPhone 10 + 12 min ; Android 3 + 7 min) ; applis du jour face au
 pont d'avant : Android 9 min (pont d'avant en cache), iPhone ≈ 40 min estimées (construction complète de l'arbre du candidat
 comprise ; le 05/12, arrêté après 8 tests sur 43 pour laisser les créneaux iOS à l'intégration 1.2). Le témoin `up` : 10/10 en 5 min.
+Il passe désormais en tête de `routes` et de `slow` : ≈ 2 min de plus par voie (iPhone 122 s ; Android 108 s, en
+parallèle), ≈ 4 min pour les deux.
 
 Premiers résultats (int-1.2.1 `7cbe04e3f`, 05/12) — le brief
 `BipAgents-reprise/passation-pro/briefs/battery-real-conditions.md` les détaille :
