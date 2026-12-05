@@ -633,3 +633,36 @@ def test_the_nightly_pass_files_the_persons_own_health_apart(bridges, fakes):
     assert tidy(bridge)["model_called"] is True
     assert "cardiaque" not in fakes.model.chats[-1]["body"]["messages"][1]["content"]
     assert "Emmener papa au contrôle cardiaque : 2099-12-03" in (carnet / "À ranger.md").read_text()
+
+
+def test_the_nightly_pass_files_no_health_from_a_call_holding_the_familys_agent(bridges, fakes):
+    """Review of carnet-health-file-apart (05/12): the agent a line of the answer names is the model's word. When the
+    night's call also holds the family's agent's conversation (every member writes there), a health line labelled
+    « vie » may be Marie's: nothing of its health is filed, anywhere; the rest is filed as before."""
+    def change(c):
+        c["agents"] = {a.title(): {"hermes_url": f"{fakes.hermes.url}/p/{a}", "hermes_key": f"{a}-key-" + "x" * 24}
+                       for a in ("famille", "vie")}
+        c.update(notebook={"base_url": fakes.model.url + "/v1", "key": "sk-nb", "model": "small-eu"})
+    bridge = bridges.new(change=change)
+    bridge.state_dir.mkdir(parents=True, exist_ok=True)
+    (bridge.state_dir / "family-agent.json").write_text(json.dumps({"agent": "famille", "created": 1.0, "lang": "fr"}))
+    bridge.start()
+    in_french(bridge)
+    fakes.hermes.add_session("f1", [{"role": "user", "content": "Ma prise de sang est jeudi 3 décembre"},
+                                    {"role": "assistant", "content": "Noté."}], last_active=time.time(), agent="famille")
+    fakes.hermes.add_session("v1", [{"role": "user", "content": "Mon frère Paul arrive le 3 novembre"},
+                                    {"role": "assistant", "content": "Super !"}], last_active=time.time(), agent="vie")
+    fakes.model.notebook_lines = [
+        {"op": "note", "agent": "vie", "kind": "person", "page": "Marie", "section": "agreed",
+         "facts": ["Prise de sang jeudi 3 décembre"]},
+        {"op": "task", "agent": "vie", "origin": "own", "title": "Accompagner Marie à sa prise de sang",
+         "due": "2099-12-03"},
+        {"op": "note", "agent": "vie", "kind": "person", "page": "Paul", "section": "family",
+         "facts": ["Frère, arrive le 3 novembre"]}]
+    run = tidy(bridge)
+    assert run["model_called"] is True, run
+    sent = fakes.model.chats[-1]["body"]["messages"][1]["content"]
+    assert "prise de sang" in sent.lower() and "Paul" in sent      # both conversations in the one call
+    written = "".join(p.read_text() for p in notebook(bridge).rglob("*.md"))
+    assert "prise de sang" not in written.lower(), written
+    assert "Frère, arrive le 3 novembre" in (notebook(bridge) / "carnet" / "Personnes" / "Paul.md").read_text()

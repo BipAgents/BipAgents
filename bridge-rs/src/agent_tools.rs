@@ -2520,6 +2520,11 @@ async fn mcp_call(
             // its pause or delete, one line in the Boîte, not pushed (audit PI-6 O3)
             crate::routines::tell_done(&state, &agent, routine, *done, origin.as_deref()).await;
         }
+        if let (Some((_, card)), None) = (&called.card, &member) {
+            // a card made outside a family member's own turn (her creator's, the agent's own): her routine's words are
+            // no longer hers alone, its runs' health is nobody's (routines.rs `asker`)
+            crate::routines::drop_asker(&state.config(), &agent.name, card);
+        }
         if let (Some((_, card)), Some(m)) = (&called.card, &member) {
             // asked by a family member in the family's conversation (family_thread.rs): her card, answered from her
             // bridge (it follows her turn: her Boîte, her push), never the creator's; its reports for everyone
