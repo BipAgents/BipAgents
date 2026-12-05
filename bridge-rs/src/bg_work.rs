@@ -50,11 +50,16 @@ pub fn subagents(rows: &[Row], now: f64) -> Vec<Subagent> {
             }
             "user" => {
                 let text = row_text(&row.content);
-                let text = text.trim_start();
-                if crate::cronwatch::REPORT_PREFIXES.iter().any(|p| text.starts_with(p)) {
-                    let head: String = text.lines().next().unwrap_or("").to_string();
-                    if open.iter().any(|s| head.contains(&s.id)) {
-                        open.retain(|s| !head.contains(&s.id));
+                // one report, or several behind Hermes' batch header (hermes_rows.rs `report`): each report's first
+                // line names its sub-agent
+                if let Some(report) = crate::hermes_rows::report(&text, row.display_kind.as_deref()) {
+                    let heads: Vec<&str> = report
+                        .lines()
+                        .filter(|l| crate::cronwatch::REPORT_PREFIXES.iter().any(|p| l.starts_with(p)))
+                        .collect();
+                    let named = |s: &Subagent| heads.iter().any(|h| h.contains(&s.id));
+                    if open.iter().any(named) {
+                        open.retain(|s| !named(s));
                     } else {
                         open.retain(|s| s.started > row.timestamp);
                     }
@@ -239,6 +244,30 @@ mod tests {
         let found = subagents(&rows, 100.0);
         assert_eq!(found.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["deleg_cd34"]);
         assert!(subagents(&rows, 30.0 + SUBAGENT_MAX + 1.0).is_empty());
+    }
+
+    /// 05/12: two sub-agents finishing together report in one row behind Hermes' batch header: both are over.
+    #[test]
+    fn a_batch_of_reports_closes_each_sub_agent_it_names() {
+        let batch = "[IMPORTANT: 2 background subagent delegations completed for this session. Treat these results as one \
+            completion batch and send at most one consolidated user-facing response.]\n\n\
+            [ASYNC DELEGATION COMPLETE — deleg_ab12]\n--- RESULT ---\nDevis A : 9 800 €\n\n\
+            [ASYNC DELEGATION COMPLETE — deleg_cd34]\n--- RESULT ---\nDevis B : 11 200 €";
+        let mut rows = vec![
+            row("tool", DISPATCH, 11.0, None),
+            row("tool", &DISPATCH.replace("deleg_ab12", "deleg_cd34"), 12.0, None),
+            row("tool", &DISPATCH.replace("deleg_ab12", "deleg_ef56"), 13.0, None),
+        ];
+        assert_eq!(subagents(&rows, 100.0).len(), 3);
+        rows.push(row("user", batch, 50.0, None));
+        let found = subagents(&rows, 100.0);
+        assert_eq!(found.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["deleg_ef56"]);
+        // as Hermes records it for an API conversation: its kind, the header the same
+        rows.pop();
+        let mut kept = row("user", batch, 50.0, None);
+        kept.display_kind = Some(crate::hermes_rows::DELEGATION_KIND.into());
+        rows.push(kept);
+        assert_eq!(subagents(&rows, 100.0).len(), 1);
     }
 
     #[test]

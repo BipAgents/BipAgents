@@ -1484,7 +1484,10 @@ fn brings_files(message: &Dict) -> bool {
 /// note, and a turn left out on a doubt only costs a pass an idea, never a message of the person's.
 fn hermes_wrote(message: &Dict) -> bool {
     let words = crate::threads::timeline::NOTES.replace_all(&crate::notebook::tidy::content(message), "").into_owned();
-    message.get("_compressed_summary").is_some_and(crate::py::truthy) || crate::hermes_rows::wrote(&words)
+    let kind = message.get("display_kind").and_then(Value::as_str);
+    message.get("_compressed_summary").is_some_and(crate::py::truthy)
+        || crate::hermes_rows::wrote(&words)
+        || crate::hermes_rows::report(&words, kind).is_some()
 }
 
 /// The new turns of a conversation (`messages` after the cursor): the person's words (threads/timeline.rs

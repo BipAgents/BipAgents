@@ -16,6 +16,9 @@
 //!   search, a Live call's record and brief, a hand-back's « answered », the calendar's last words;
 //! - the Carnet's nightly pass (notebook/tidy.rs `turns`) and the offer ideas (offer_ideas.rs `new_turns`).
 //!
+//! A sub-agent's report is Hermes' row too, but told, not hidden ([`report`]): one, or several sub-agents' that finished
+//! together behind Hermes' batch header, read from the first report on (the apps' card, the hand-back, 05/12).
+//!
 //! The `user` rows, pinned Hermes v0.23.1 (3b4215785) with our patches, as Hermes itself tells them from the person's
 //! (agent/context_compressor.py `_is_synthetic_compression_user_turn`: by content, its store drops the flags):
 //! - [`MARKS`], anywhere in the row: a compaction's summary (`SUMMARY_PREFIX`, the five historical ones,
@@ -104,6 +107,40 @@ pub fn wrote_row(raw: &str) -> bool {
 pub fn within_turn(raw: &str) -> bool {
     let text = raw.trim();
     wrote_row(text) && !text.starts_with(PROCESS_NOTICE) && !process_batch(text)
+}
+
+/// Hermes' display kind of a sub-agent's result it recorded between turns as a `user` row, one or a batch
+/// (hermes_state_detached_results.py `append_delegation_delivery`, gateway/wake.py: an API conversation's delivery).
+pub const DELEGATION_KIND: &str = "async_delegation_complete";
+
+/// Hermes' header of the results of several sub-agents that finished together, posted as one row before their reports
+/// (gateway/run_notifications.py `_deliver_async_delegation_group_scoped`): « [IMPORTANT: <n> background subagent
+/// delegations completed for this session. Treat these results as one completion batch… »].
+const DELEGATION_BATCH: (&str, &str) = ("[IMPORTANT: ", " background subagent delegations completed for this session.");
+
+/// A `user` row that is a sub-agent's report (`display_kind`: Hermes' kind of the row, when the reader has it): its
+/// words from its first report on (`[ASYNC DELEGATION …`, cronwatch.rs `REPORT_PREFIXES`), never the person's. One
+/// report, or several behind Hermes' batch header ([`DELEGATION_BATCH`]), which is left out: the apps draw their card
+/// « Résultat d'une sous-tâche » from « [ASYNC DELEGATION » on, and the hand-back tells them all (05/12: two
+/// sub-agents finishing together showed as the person's bubble, and were never handed back).
+pub fn report<'a>(words: &'a str, display_kind: Option<&str>) -> Option<&'a str> {
+    let text = words.trim_start();
+    let starts = |t: &str| crate::cronwatch::REPORT_PREFIXES.iter().any(|p| t.starts_with(p));
+    if starts(text) {
+        return Some(text);
+    }
+    if display_kind != Some(DELEGATION_KIND) && !delegation_batch(text) {
+        return None;
+    }
+    let first = crate::cronwatch::REPORT_PREFIXES.iter().filter_map(|p| text.find(&format!("\n{p}"))).min();
+    Some(first.map_or(text, |at| &text[at + 1..]))
+}
+
+fn delegation_batch(text: &str) -> bool {
+    let (open, rest) = DELEGATION_BATCH;
+    text.strip_prefix(open)
+        .map(|after| after.trim_start_matches(|c: char| c.is_ascii_digit()))
+        .is_some_and(|after| after.len() < text.len() - open.len() && after.starts_with(rest))
 }
 
 /// Whether an `assistant` row's words say nothing: none, or Hermes' placeholder [`EMPTY`].
@@ -200,6 +237,31 @@ mod tests {
         }
         // Hermes' own rows, with no note of the bridge's
         assert!(wrote_row(nudge) && within_turn(nudge));
+    }
+
+    /// 05/12: two sub-agents finishing together come back as one row, Hermes' batch header then their reports; one
+    /// alone as its report. Both are reports, read from the first report on; a person's words never are.
+    #[test]
+    fn a_batch_of_sub_agent_results_is_a_report_from_its_first_one() {
+        let one = "[ASYNC DELEGATION COMPLETE — deleg_a]\nA background subagent you dispatched earlier has finished.\n\
+                   --- RESULT ---\nNoisette";
+        let two = "[ASYNC DELEGATION COMPLETE — deleg_b]\n--- RESULT ---\nCaramel";
+        let header = "[IMPORTANT: 2 background subagent delegations completed for this session. Treat these results as \
+                      one completion batch and send at most one consolidated user-facing response. If a result does \
+                      not change the current conclusion, absorb it silently.]";
+        let batch = format!("{header}\n\n{one}\n\n{two}");
+        assert_eq!(report(&batch, None), Some(format!("{one}\n\n{two}").as_str()));
+        assert_eq!(report(&batch, Some(DELEGATION_KIND)), report(&batch, None));
+        assert_eq!(report(one, None), Some(one));
+        assert_eq!(report(&format!("\n {one}"), Some(DELEGATION_KIND)), Some(one));
+        assert_eq!(report("[SUBAGENT d1] done", None), Some("[SUBAGENT d1] done"));
+        // Hermes' kind alone: its words as they are when no report opens them
+        assert_eq!(report("Résultat : Noisette", Some(DELEGATION_KIND)), Some("Résultat : Noisette"));
+        for words in ["Bonjour", "[IMPORTANT: lis ça]", "[IMPORTANT:  background subagent delegations completed for \
+                       this session.", "Il m'a dit [ASYNC DELEGATION COMPLETE — x] hier"] {
+            assert_eq!(report(words, None), None, "{words}");
+        }
+        assert!(!wrote(&batch) && !wrote_row(&batch), "a report is not a row to hide: it is told");
     }
 
     /// The person's own words stay theirs, even near Hermes' (a quote mid-message, a lookalike).

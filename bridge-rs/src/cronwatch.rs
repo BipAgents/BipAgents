@@ -123,18 +123,15 @@ pub fn final_reply(messages: &[Dict]) -> Option<String> {
     None
 }
 
-/// The sub-task report Hermes left as the conversation's last message, if any.
+/// The sub-task report Hermes left as the conversation's last message, if any: one, or several sub-agents' that
+/// finished together, from the first on (hermes_rows.rs `report`: Hermes' batch header and its display kind).
 pub fn subtask_report(messages: &[Dict]) -> Option<String> {
     let last = messages.last()?;
     if lowered(last, "role") != "user" {
         return None;
     }
     let text = message_text(last);
-    if REPORT_PREFIXES.iter().any(|p| text.starts_with(p)) {
-        Some(text)
-    } else {
-        None
-    }
+    crate::hermes_rows::report(&text, last.get("display_kind").and_then(Value::as_str)).map(str::to_string)
 }
 
 /// When the sub-task whose report ends `messages` was handed off: the last `delegate_task` call before the report
@@ -702,6 +699,27 @@ mod tests {
             Some("🖼️ Chart sleep")
         );
         assert_eq!(report_line("[ASYNC DELEGATION BATCH COMPLETE — x] done, nothing saved"), None);
+    }
+
+    /// 05/12: two sub-agents finishing together: Hermes' batch header, then their reports, in one row (its kind
+    /// `async_delegation_complete` in an API conversation). A report like one alone, from the first on.
+    #[test]
+    fn a_batch_of_sub_agent_results_is_a_subtask_report() {
+        let header = "[IMPORTANT: 2 background subagent delegations completed for this session. Treat these results as \
+                      one completion batch.]";
+        let reports = "[ASYNC DELEGATION COMPLETE — deleg_a]\n--- RESULT ---\nNoisette\n\n\
+                       [ASYNC DELEGATION COMPLETE — deleg_b]\n--- RESULT ---\nCaramel";
+        let batch = format!("{header}\n\n{reports}");
+        let asked = json!({"role": "user", "content": "Trouve deux prénoms"});
+        assert_eq!(subtask_report(&msgs(json!([asked, {"role": "user", "content": batch}]))).as_deref(), Some(reports));
+        let kept = json!({"role": "user", "content": batch, "display_kind": "async_delegation_complete"});
+        assert_eq!(subtask_report(&msgs(json!([asked, kept]))).as_deref(), Some(reports));
+        // its kind alone, words Hermes may write otherwise
+        let plain = json!({"role": "user", "content": "Résultat : Noisette", "display_kind": "async_delegation_complete"});
+        assert_eq!(subtask_report(&msgs(json!([asked, plain]))).as_deref(), Some("Résultat : Noisette"));
+        // answered: no longer last
+        let answer = json!({"role": "assistant", "content": "Noisette et Caramel."});
+        assert_eq!(subtask_report(&msgs(json!([asked, kept, answer]))), None);
     }
 
     #[test]

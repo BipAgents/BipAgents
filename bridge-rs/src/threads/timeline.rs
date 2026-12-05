@@ -356,7 +356,7 @@ pub fn person_said(raw: &str) -> Option<(String, bool)> {
 
 fn said(raw: &str, stored: bool) -> Option<(String, bool)> {
     let (words, steered) = person_words(raw, stored).ok().flatten()?;
-    if crate::cronwatch::REPORT_PREFIXES.iter().any(|p| words.starts_with(p)) {
+    if crate::hermes_rows::report(&words, None).is_some() {
         return None;
     }
     Some((words, steered))
@@ -400,7 +400,7 @@ pub(crate) fn has_machinery(title: &str) -> bool {
 /// sub-agent's report). For the bridge's own reading of a conversation (handback.rs: what came after a work started).
 pub fn person_message(content: &Value) -> Option<bool> {
     let (raw, images) = words_and_images(content);
-    if crate::cronwatch::REPORT_PREFIXES.iter().any(|p| raw.trim_start().starts_with(p)) {
+    if crate::hermes_rows::report(&raw, None).is_some() {
         return None;
     }
     let (_, attachments) = visible(&raw, "m", images);
@@ -678,6 +678,12 @@ pub fn segment_items(
                         rehearsal = false;
                         found
                     }
+                };
+                // a sub-agent's report, or several behind Hermes' batch header: from its first report on, where the
+                // apps draw their card (05/12: a batch showed as the person's bubble; hermes_rows.rs `report`)
+                let words = match crate::hermes_rows::report(&words, row.display_kind.as_deref()) {
+                    Some(report) => report.to_string(),
+                    None => words,
                 };
                 let (text, attachments) = visible(&words, &id, images);
                 if text.is_empty() && attachments.is_empty() {
@@ -1974,6 +1980,33 @@ not from your person: you have read the page 5 times\n[/OUT-OF-BAND USER MESSAGE
         let texts: Vec<&str> = got.iter().map(Item::text).collect();
         assert_eq!(texts, ["Lance la sauvegarde", "C'est lancé.", "La sauvegarde est finie."]);
         assert!(got[2].body.contains_key(OPENS) && !got[1].body.contains_key(OPENS));
+    }
+
+    /// 05/12: two sub-agents finishing together come back in one row, Hermes' batch header then their reports. Shown
+    /// from the first report on (the apps draw their card from « [ASYNC DELEGATION »), never the person's words; the
+    /// agent's answer after it as usual.
+    #[test]
+    fn a_batch_of_sub_agent_results_shows_from_its_first_report() {
+        let header = "[IMPORTANT: 2 background subagent delegations completed for this session. Treat these results as \
+                      one completion batch and send at most one consolidated user-facing response.]";
+        let reports = "[ASYNC DELEGATION COMPLETE — deleg_a]\n--- RESULT ---\nNoisette\n\n\
+                       [ASYNC DELEGATION COMPLETE — deleg_b]\n--- RESULT ---\nCaramel";
+        let batch = format!("{header}\n\n{reports}");
+        for kind in [None, Some(crate::hermes_rows::DELEGATION_KIND)] {
+            let mut kept = row(3, "user", json!(batch));
+            kept.display_kind = kind.map(str::to_string);
+            let got = items(&[
+                row(1, "user", json!("<!--bip:now x-->Trouve deux prénoms de lapin en arrière-plan")),
+                row(2, "assistant", json!("C'est lancé.")),
+                kept,
+                row(4, "assistant", json!("Noisette et Caramel.")),
+            ]);
+            let texts: Vec<&str> = got.iter().map(Item::text).collect();
+            assert_eq!(texts, ["Trouve deux prénoms de lapin en arrière-plan", "C'est lancé.", reports, "Noisette et Caramel."]);
+            assert!(!got.iter().any(|i| i.text().contains("[IMPORTANT")), "{kind:?}");
+        }
+        assert_eq!(person_text(&batch), None);
+        assert_eq!(person_message(&json!(batch)), None);
     }
 
     /// Review 05/12: what the person sends is theirs whatever it says. A message from the apps (its time note first)
