@@ -69,6 +69,50 @@ def test_the_agents_in_a_sandbox_read_each_others_shares_until_one_is_isolated(b
     assert not (hub / "profiles" / "vie" / "skills" / "shared-data").exists()
 
 
+def test_vie_reads_the_health_agent_unless_the_person_isolates_it(bridges, fakes):
+    """Alex 05/12: « Vie lit Wellness » (Oura, Garmin, the night's sleep, written by Wellness's routines at 07:40 and
+    08:20) came back empty with 1.2: the health agent was closed by rule (53e919aee). Now it has no rule of its own:
+    not isolated, Vie's sandbox mounts Wellness's folder read-only; isolated by the person (« Isoler cet agent ? »
+    Oui), the mount goes and Vie is told why in plain words (never « pas joignable »); taken out, the same mount comes
+    back and what Wellness had shared is there as it was. Red before: never mounted while Wellness had « Santé »."""
+    from test_sandbox import TOKENS, call, give_tokens
+    bridge, hub = sandboxed(bridges, fakes)
+    health = bridge.state_dir / "health"
+    health.mkdir(parents=True, exist_ok=True)
+    (health / "agents.json").write_text(json.dumps({"agents": ["wellness"], "categories": {"wellness": ["sleep"]}}))
+    root = bridge.state_dir / "shares"
+    (root / "wellness").mkdir(parents=True, exist_ok=True)
+    (root / "wellness" / "sommeil.csv").write_text("nuit;6h46")
+    bridge.start()
+    wait_registered(bridge, ["vie", "wellness", "budget"])
+    mounted = f"{root}/wellness:/lecture/wellness:ro,z"
+    assert wait_until(lambda: mounted in (volumes_now(hub, "vie") or []), timeout=20), (
+        volumes_now(hub, "vie"), bridge.log_tail(4000))
+    give_tokens(bridge, ["vie", "wellness"])
+    text, failed = call(bridge, "vie", "shared_files_list")
+    assert not failed and "Shared with you by Wellness (agent `wellness`, at /lecture/wellness" in text, text
+    assert "sommeil.csv" in text and "isolated" not in text, text
+    # isolated by the person: no mount, and Vie knows it is a setting
+    isolate = bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "wellness", "on": True})
+    assert isolate.status_code == 200, isolate.text
+    assert wait_until(lambda: mounted not in (volumes_now(hub, "vie") or []), timeout=20), volumes_now(hub, "vie")
+    give_tokens(bridge, ["vie", "wellness"])
+    text, failed = call(bridge, "vie", "shared_files_list")
+    assert not failed and "/lecture/wellness" not in text, text
+    assert "Not read by you while isolated" in text and "Wellness (agent `wellness`)" in text, text
+    text, failed = call(bridge, "vie", "shared_files_get", agent="wellness", path="sommeil.csv")
+    assert failed and "Wellness is isolated: you can change that on its page." in text, text
+    assert "joignable" not in text, text
+    # its « Santé » stayed with it; taken out: the same mount, what it shared as it was
+    assert json.loads((health / "agents.json").read_text())["agents"] == ["wellness"]
+    assert bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "wellness", "on": False}).status_code == 200
+    assert wait_until(lambda: mounted in (volumes_now(hub, "vie") or []), timeout=20), volumes_now(hub, "vie")
+    assert (root / "wellness" / "sommeil.csv").read_text() == "nuit;6h46"
+    give_tokens(bridge, ["vie", "wellness"])
+    text, failed = call(bridge, "vie", "shared_files_list")
+    assert not failed and "sommeil.csv" in text and "isolated" not in text, text
+
+
 def test_only_agents_in_a_sandbox_take_part(bridges, fakes):
     bridge, hub = sandboxed(bridges, fakes)
     bridge.start()

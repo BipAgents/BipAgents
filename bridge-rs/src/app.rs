@@ -1988,7 +1988,9 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     }
     // « Isoler », one switch (Alex 30/11), once: out of isolation only an agent that had everything (a model that is
     // not outside, or the person's yes for its outside provider), every other one isolated (fail-closed).
-    let migrated_isolation = crate::agent_shared_memory::migrate_isolation(&config);
+    let mut migrated_isolation = crate::agent_shared_memory::migrate_isolation(&config);
+    // the agents shared with a relative back among « tes agents » (Alex 05/12), once
+    migrated_isolation.extend(crate::agent_shared_memory::migrate_shared_back(&config));
     crate::peers::drop_bot_mode(&config, &state.links); // Hermes' Bot Mode off everywhere (Alex 21/11)
     if let Err(exc) = crate::peers::refresh(&config, &state.links, Some(&state.households)) {
         tracing::warn!(error = %exc, "agent contacts not written");

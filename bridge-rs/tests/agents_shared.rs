@@ -250,7 +250,8 @@ async fn a_relative_reads_a_shared_agent_and_never_writes_to_it() {
     std::fs::write(health.join("agents.json"), r#"{"agents": ["budget"]}"#).unwrap();
     let unconfirmed = a.send_json("PUT", "/v1/agents/budget/shares", &h, &json!({"households": ["marie"]})).await;
     assert_eq!(unconfirmed.status, 409);
-    assert_eq!(unconfirmed.json()["warning"]["private_tools"], json!(["health", "notebook"]));
+    // (the health agent passes files on like any other since Alex 05/12: said too)
+    assert_eq!(unconfirmed.json()["warning"]["private_tools"], json!(["health", "notebook", "files"]));
     assert!(unconfirmed.json()["detail"].as_str().unwrap().contains("ta santé"), "{}", unconfirmed.text());
     let asked = a.send_json("PUT", "/v1/agents/cuisine/shares", &h, &json!({"households": ["marie"]})).await;
     assert_eq!(asked.status, 409);

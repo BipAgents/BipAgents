@@ -386,7 +386,8 @@ def test_the_shared_folders_are_volumes_and_the_file_tools_follow_the_links(brid
     copy = volumes[("files", "vie")] / "partages" / "wellness" / "resume" / "semaine.md"
     assert copy.read_text() == "7 h de sommeil"
     text, failed = call(bridge, "budget", "shared_files_get", agent="wellness", path="resume/semaine.md")
-    assert failed and "shares nothing with you" in text
+    # Budget isolated: said as a setting (Alex 05/12), never « pas joignable »
+    assert failed and "I'm isolated: you can change that on my page." in text, text
     assert "wellness" not in call(bridge, "budget", "shared_files_list")[0].split("Your shared folder")[1]
     # Writes and deletes only in one's own folder.
     assert call(bridge, "vie", "shared_files_delete", path="resume/semaine.md")[1] is True     # not in vie's folder
@@ -1078,19 +1079,29 @@ def test_what_an_agent_reads_is_in_its_holder_and_a_change_of_reads_changes_no_p
     assert reading(hub, "vie") == before
 
 
-def test_a_health_folder_is_in_no_holder(bridges, fakes):
-    """Health data is read by its agent only: its shared folder is mounted in no other agent's holder."""
+def test_the_health_agents_folder_is_read_unless_the_person_isolates_it(bridges, fakes):
+    """Alex 05/12 (« Vie lit Wellness »: Oura, Garmin, the night's sleep, empty since 1.2): the health agent has no rule
+    of its own. With « Santé » on, after a restart too, its folder stays in Vie's holder; isolated by the person
+    (« Isoler cet agent ? » Oui), it leaves; taken out, it is there again, its volume as it was. Red before
+    (53e919aee): « Santé » on took it out of every holder."""
     bridge, hub, _ = isolated(bridges, fakes)
     started(bridge, hub, ["vie", "wellness"])
-    assert wait_until(lambda: holder_of(bridge, "vie") == ["bipagents-share-wellness:/lecture/wellness:ro"], timeout=15)
+    read = ["bipagents-share-wellness:/lecture/wellness:ro"]
+    assert wait_until(lambda: holder_of(bridge, "vie") == read, timeout=15)
     on = bridge.patch("/v1/agents/wellness/settings", headers=AUTH, json={"health": True})
     assert on.status_code == 200, on.text
-    bridge.commands.clear()
+    # (the holder is made again only when what it mounts changes: its last making is what Vie reads)
     bridge.restart()
     wait_registered(bridge, ["vie", "wellness"])
-    assert wait_until(lambda: holder_of(bridge, "vie") is not None, timeout=15), bridge.commands.of("podman")
-    assert holder_of(bridge, "vie") == []
+    assert holder_of(bridge, "vie") == read, bridge.commands.of("podman")
+    assert any(a.startswith("--volumes-from=bipagents-lecture-") for a in terminal(hub, "vie")["docker_extra_args"])
+    isolate = bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "wellness", "on": True})
+    assert isolate.status_code == 200, isolate.text
+    assert wait_until(lambda: holder_of(bridge, "vie") == [], timeout=15), holder_of(bridge, "vie")
     assert not any("/lecture/wellness" in v for v in terminal(hub, "vie")["docker_volumes"])
+    assert bridge.get("/v1/agents/wellness/settings", headers=AUTH).json()["health"]["on"] is True
+    assert bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "wellness", "on": False}).status_code == 200
+    assert wait_until(lambda: holder_of(bridge, "vie") == read, timeout=15), holder_of(bridge, "vie")
 
 
 def test_a_holder_that_cannot_be_made_leaves_its_agent_its_own_folder(bridges, fakes):

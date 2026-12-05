@@ -153,8 +153,12 @@ async fn the_screen_says_which_agent_is_apart_and_which_holds_the_health() {
     assert_eq!(said["famille"], (json!(true), json!(false), json!(true), json!(false)));
     assert_eq!(said["chantier"], (json!(false), json!(true), json!(true), json!(false)));
     assert_eq!(said["sante"], (json!(false), json!(false), json!(false), json!(true)));
-    // the apps show what the bridge does: the family's and the project agent apart, the health agent closed
-    assert_eq!(links(&screen), pairs(&[("vie", "wellness"), ("wellness", "vie")]));
+    // the apps show what the bridge does: the family's and the project agent apart, the health agent like any other
+    // (Alex 05/12: no rule of its own; the apps ask « Isoler cet agent ? » when « Santé » is turned on)
+    assert_eq!(
+        links(&screen),
+        pairs(&[("sante", "vie"), ("sante", "wellness"), ("vie", "sante"), ("vie", "wellness"), ("wellness", "sante"), ("wellness", "vie")])
+    );
     // an agent other people talk to has no « Isoler »
     let said = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "chantier", "on": true})).await;
     assert_eq!(said.status, 409, "{}", said.text());
@@ -218,8 +222,8 @@ async fn message_agent_and_send_files_obey_the_rules() {
     rules::change(&config, |r| r.isolated = vec!["coach".into()]).unwrap();
     assert!(!bipbridge::agent_messages::offered(&config, "quotidien"));
     let called = bipbridge::agent_messages::call(&http, None, &config, &quotidien, &ask("Combien ?"), None).await;
-    assert!(said(&called.result).contains("hasn't let you write to Coach"), "{}", said(&called.result));
-    assert!(give(&config).contains("can't pass things on to Coach"), "{}", give(&config));
+    assert!(said(&called.result).contains("Coach is isolated: you can change that on its page."), "{}", said(&called.result));
+    assert!(give(&config).contains("Coach is isolated: you can change that on its page."), "{}", give(&config));
     assert!(calls.0.lock().unwrap().is_empty());
     // open (the default of 1.2): asked, answered
     rules::change(&config, |r| r.isolated.clear()).unwrap();
@@ -227,11 +231,18 @@ async fn message_agent_and_send_files_obey_the_rules() {
     let called = bipbridge::agent_messages::call(&http, None, &config, &quotidien, &ask("Combien ?"), None).await;
     assert!(said(&called.result).contains("Sept heures."), "{}", said(&called.result));
     assert!(!give(&config).contains("can't pass things on"), "{}", give(&config));
-    // Coach holds the health (1.2: never written to by another agent): refused again
+    // Coach holds the health: asked like any other (Alex 05/12; 29/11 to 05/12 it was refused by rule)
     bipbridge::health::set_enabled(&config, "coach", true).unwrap();
     let called = bipbridge::agent_messages::call(&http, None, &config, &quotidien, &ask("Et demain ?"), None).await;
-    assert!(said(&called.result).contains("hasn't let you write to Coach"), "{}", said(&called.result));
-    assert!(give(&config).contains("can't pass things on to Coach"), "{}", give(&config));
+    assert!(said(&called.result).contains("Sept heures."), "{}", said(&called.result));
+    // (its files may still fail here for want of a folder: never because of the rules)
+    assert!(!give(&config).contains("isolated") && !give(&config).contains("apart"), "{}", give(&config));
+    // isolated by the person: the refusal says so, never « unreachable » as a failure
+    rules::change(&config, |r| r.isolated = vec!["coach".into()]).unwrap();
+    let called = bipbridge::agent_messages::call(&http, None, &config, &quotidien, &ask("Et demain ?"), None).await;
+    assert!(said(&called.result).contains("Coach is isolated: you can change that on its page."), "{}", said(&called.result));
+    assert!(give(&config).contains("Coach is isolated: you can change that on its page."), "{}", give(&config));
+    rules::change(&config, |r| r.isolated.clear()).unwrap();
     // a new agent is covered at once
     bipbridge::health::set_enabled(&config, "coach", false).unwrap();
     let mut jardin = config.agent(Some("coach")).unwrap().clone();

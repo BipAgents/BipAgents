@@ -521,8 +521,8 @@ fn pairs_json(pairs: &[(String, String)], a: &str, b: &str) -> Vec<Value> {
 }
 
 /// The whole screen (`refresh`: their agents and their side asked first). Each agent: `isolated` (« Isoler »),
-/// `apart` (other people talk to it: the family's, a project agent, one shared with a relative or another household
-/// writes to; no « Isoler » for it), `health` (never read nor written by another agent).
+/// `apart` (others talk to it as their own: the family's, a project agent or one another household writes to; no
+/// « Isoler » for it), `health` (« Santé » on: like any other agent unless isolated, Alex 05/12).
 pub async fn screen(state: &AppState, refresh: bool) -> Value {
     if refresh {
         refresh_households(state).await;
@@ -642,7 +642,11 @@ pub async fn isolate(state: &AppState, agent: &str, on: bool) -> ApiResult<()> {
     }
     // the outside model's defaults first: a model changed a moment ago never makes the person's choice undone later
     crate::agent_shared_memory::guard_and_follow(config.clone(), &found).await;
-    if !on && config.cloud && crate::agent_shared_memory::outside_now(&config, &found).is_some() {
+    // on the offer, or shared with a relative (Alex 05/12: it has « Isoler », never the yes for an outside provider)
+    if !on
+        && (config.cloud || !crate::agent_shared_memory::takes_outside_yes(&config, agent))
+        && crate::agent_shared_memory::outside_now(&config, &found).is_some()
+    {
         return Err(HttpError::json(
             409,
             json!({"code": crate::agent_shared_memory::OUTSIDE_MODEL,

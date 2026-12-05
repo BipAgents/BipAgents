@@ -200,7 +200,7 @@ fn perso_isoler_a_normal_agent_closes_its_private_tools_and_gives_them_back() {
 /// Review R2 of fix-perso-isoler, from rules as a place made before 21/11 had them (no agent-rules.json: its pairs in
 /// peers.json, « Certains »): at the update, an agent with no pair, the health agent and an agent whose shared memory
 /// was off keep Health, Carnet and their tools (none of them chose « Isoler »); only « à l'écart » (a version 1
-/// file's choice) is isolated in the new sense. The health agent stays out of the links by its own rule.
+/// file's choice) is isolated in the new sense. The health agent talks to the others like any agent (Alex 05/12).
 #[test]
 fn perso_r2_bis_the_update_from_rules_of_before_21_11_isolates_only_what_the_person_chose() {
     let dir = tempfile::tempdir().unwrap();
@@ -226,7 +226,7 @@ fn perso_r2_bis_the_update_from_rules_of_before_21_11_isolates_only_what_the_per
             "{name} lost its mailbox");
     }
     assert!(bipbridge::health::enabled(&config, "sante"), "the health agent lost Health");
-    assert!(!bipbridge::rules::allows(&config, "vie", "sante"), "the health agent stays out of the links (its rule)");
+    assert!(bipbridge::rules::allows(&config, "vie", "sante"), "the health agent: no rule of its own (Alex 05/12)");
     assert!(bipbridge::rules::allows(&config, "vie", "maison"), "1.2: the person's agents talk to each other");
     assert!(bipbridge::agent_shared_memory::read(&config).off.contains(&"secret".to_string()), "its shared memory off as before");
 }
