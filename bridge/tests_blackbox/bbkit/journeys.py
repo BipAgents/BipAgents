@@ -150,7 +150,7 @@ JOURNEY_FLOOR = 5
 
 def journey_bridge(bridges, fakes, word_gap: float = 0.06, name: str = "journeys",
                    family_relay: Optional[str] = None, tool_asks: bool = False, browser: bool = False,
-                   proactive: Any = False) -> Journey:
+                   proactive: Any = False, routes: Any = None) -> Journey:
     from test_connectors import IMAGE, SERVER
     from test_sandbox import TOKENS, isolated, started
     from conftest import profile
@@ -177,6 +177,17 @@ def journey_bridge(bridges, fakes, word_gap: float = 0.06, name: str = "journeys
     bridge.config["lan"] = {"enabled": True, "address": "127.0.0.1", "host": "127.0.0.1", "port": door}
     bridge.config["public_url"] = f"https://127.0.0.1:{door}"
     agent["public_url"] = f"https://127.0.0.1:{door}/hermes/{AGENT}"   # an agent without one is not listed to a phone
+    if routes is not None:
+        # the real-condition journeys (bbkit/route_proxy.py, serve_journeys_routes.py): a home's two ways, each behind
+        # a proxy they can break. The tailnet (`public_url`, the QR code's address) another host than the door, so the
+        # apps try it first and fall back to the door (not a door-only place); the door bound on 127.0.0.2, its port
+        # announced on 127.0.0.1 where the proxy's door front answers (the QR code's and `GET /v1/agents`' lan.url)
+        door = routes.door_port
+        bridge.config["lan"] = {"enabled": True, "address": "127.0.0.1", "host": "127.0.0.2", "port": door}
+        bridge.config["public_url"] = routes.tailnet_url
+        agent["public_url"] = f"{routes.tailnet_url}/hermes/{AGENT}"
+        routes.tailnet_target = ("127.0.0.1", bridge.port)
+        routes.door_target = ("127.0.0.2", door)
     if family_relay:   # J58: Kerfy Studio's relay, for a home's invitation (bbkit/kerfy_relay.py)
         bridge.config["family"] = {"relay_url": family_relay}
     if tool_asks:   # J59–J63: the agent asks for a tool it has off, on a card (tool_asks.rs)
