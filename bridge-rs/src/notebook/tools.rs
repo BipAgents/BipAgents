@@ -818,6 +818,20 @@ fn short_line(kind: &super::records::Kind, record: &Dict) -> String {
     parts.join(" · ")
 }
 
+/// A health record filed apart, never in the shared records (Alex, 01/12 for an agent's; 05/12 for the archives'
+/// records, archives/records_fill.rs): its line (`written_line`) on its type's page (« Achats ») in the private health
+/// part, else in « À ranger » (notebook::note_apart). Takes the Carnet's lock.
+pub(crate) fn record_apart(
+    config: &Config,
+    kind: &super::records::Kind,
+    record: &Dict,
+    who: &Who,
+) -> anyhow::Result<usize> {
+    let path = super::records::path_of(&super::language(config), kind);
+    let title = path.rsplit('/').next().unwrap_or("").trim_end_matches(".md").to_string();
+    super::note_apart(config, &title, &[written_line(kind, record)], who)
+}
+
 /// A record as an add or an update left it: every field but its numbers (the class and warranty the Carnet set).
 fn written_line(kind: &super::records::Kind, record: &Dict) -> String {
     kind.fields
@@ -930,10 +944,7 @@ fn record(config: &Config, agent: &str, arguments: &Dict, turn: &Turn) -> anyhow
                 !records::is_date_field(k) && k != "source" && lexicon::extracted_health(&tk::str_or_empty(Some(v)))
             });
             if health {
-                let path = records::path_of(&super::language(config), kind);
-                let title = path.rsplit('/').next().unwrap_or("").trim_end_matches(".md").to_string();
-                let line = written_line(kind, &records::prepare(kind, &fields));
-                super::note_apart(config, &title, &[line], &who)?;
+                record_apart(config, kind, &records::prepare(kind, &fields), &who)?;
                 return Ok(tool_text("Saved apart (health): in their private part, not in the shared records.", false));
             }
             let (record, done) = records::upsert(config, kind, &s(arguments, "id"), &fields, action == "update", &who)?;
@@ -1165,6 +1176,19 @@ mod tests {
             super::super::open_tasks(&config, Part::Health).into_iter().map(|t| t.title).collect();
         assert_eq!(private, ["Prise de sang lundi"]);
         assert_eq!(super::super::open_tasks(&config, Part::Main).len(), 1);
+        // and a health record: a line of its table's page there (05/12: it was refused, « Achats » being a table's
+        // name, and the record never filed)
+        let (said, error) = record(json!({"action": "add", "type": "purchase",
+            "fields": {"item": "Doliprane 500 mg", "store": "Pharmacie du Centre", "price": "2,10 €"}}));
+        assert!(!error && said.contains("apart"), "{said}");
+        let private: Vec<String> =
+            super::super::all_pages(&config, Part::Health).into_iter().map(|(_, page)| page.render()).collect();
+        assert!(private.iter().any(|p| p.contains("# Achats") && p.contains("Doliprane 500 mg")), "{private:?}");
+        let items: Vec<String> = super::super::records::records(&config, purchases)
+            .iter()
+            .map(|r| tk::str_or_empty(r.get("item")))
+            .collect();
+        assert_eq!(items, ["Casque de vélo"]);
     }
 
     #[test]

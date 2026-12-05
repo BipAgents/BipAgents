@@ -1016,17 +1016,24 @@ pub fn call_tool(
 /// Health the agent was asked to note (`HealthApart`) filed in the asking member's own private Carnet (Alex, 01/12):
 /// the creator's on this place (notebook::note_apart: the private health part, else « À ranger »), a member's by her
 /// own bridge (family_thread::health_to_member). Only for a turn whose writer is known for sure
-/// (family_thread::turn_author: never a routine, a rescue or a background turn put on the creator); else nothing is
-/// filed. The words for the agent (English: it tells the person where it went, or that nothing was saved).
+/// (family_thread::turn_author: never a routine, a rescue or a background turn put on the creator), or a routine a
+/// member asked for (family_thread::routine_member, Alex 05/12: hers, by the session the call says); else nothing is
+/// filed — a background task, a routine with no member's name. The words for the agent (English: it tells the person
+/// where it went, or that nothing was saved).
 pub async fn file_health(state: &AppState, agent: &AgentConfig, apart: &HealthApart) -> String {
     const NEVER: &str = "Health information is never written in the family Carnet (every member reads it)";
     if apart.lines.is_empty() {
         return format!("{NEVER}: nothing written there.");
     }
     let config = state.config();
-    let author = state.hub.turn_of(&agent.name, NOTEBOOK_WRITE).and_then(|turn| {
-        crate::family_thread::turn_author(&config, &agent.name, &turn.run_id, &state.households.name())
-    });
+    let author = state
+        .hub
+        .turn_of(&agent.name, NOTEBOOK_WRITE)
+        .and_then(|turn| crate::family_thread::turn_author(&config, &agent.name, &turn.run_id, &state.households.name()))
+        .or_else(|| {
+            let session = crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten()?;
+            crate::family_thread::routine_member(&config, &agent.name, &session)
+        });
     let Some(author) = author else {
         return format!("{NEVER}, and whose turn this is is unknown: nothing saved. Ask the person to note it with \
                         their own agent.");

@@ -228,6 +228,28 @@ pub fn turn_author(config: &Config, agent: &str, run_id: &str, creator: &str) ->
     turns.iter().any(|(a, r)| a == agent && r == run_id).then_some(author)
 }
 
+/// The member whose routine runs in `session` (routines.rs: its `by`, set when she asked for it in her own turn,
+/// agent_tools.rs `set_card_by`; its `last_session`, saved before each run): the health its run notes is hers, filed in
+/// her own private Carnet (Alex, 05/12). None for any other session — a routine with no `by` (the creator's, or one
+/// the agent made on its own: whose is not known for sure), a background task (no asker kept), a conversation turn
+/// (`turn_author`).
+pub fn routine_member(config: &Config, agent: &str, session: &str) -> Option<Author> {
+    if session.is_empty() {
+        return None;
+    }
+    let household = crate::routines::all(config, Some(agent)).into_iter().find(|r| r.last_session == session)?.by?;
+    if household.trim().is_empty() {
+        return None;
+    }
+    let data = shares::read(&shares::owner_path(config));
+    let person = shares::object(&data, "conversations")
+        .and_then(|all| all.get(&key_of(agent, &household)))
+        .map(|c| str_of(c, "person"))
+        .unwrap_or_default();
+    let name = if person.is_empty() { shares::shown_household(config, &household) } else { person };
+    Some(Author { household, name })
+}
+
 /// The run instructions of a turn in the family conversation (a member's; none for the creator's).
 pub fn instructions_for(config: &Config, agent: &str, author: &Author) -> Option<String> {
     (!author.is_creator()).then(|| {
@@ -900,6 +922,41 @@ mod tests {
         note_creator_turn("cuisine", "run-his-message");
         assert_eq!(turn_author(&config, "cuisine", "run-his-message", "Alex"), Some(Author::creator("Alex")));
         assert_eq!(turn_author(&config, "potager", "run-his-message", "Alex"), None, "another agent's run");
+    }
+
+    /// Alex, 05/12 (audit of 1.2, C1-4): the health a routine's run notes is its asker's when a member asked for it
+    /// (its `by`, set from her own turn), found by the session the run is in. Any other unknown run is nobody's — a
+    /// routine with no member's name (the creator's, or one the agent made on its own), a background task, another
+    /// agent's routine: nothing is filed for it.
+    #[test]
+    fn a_members_routine_run_is_hers_and_any_other_unknown_run_nobodys() {
+        use crate::routines::{self, Maker};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::notebook::tests_config(dir.path());
+        config.agents.insert(
+            "cuisine".into(),
+            AgentConfig { name: "cuisine".into(), display_name: "Cuisine".into(), ..Default::default() },
+        );
+        std::fs::create_dir_all(config.data_dir()).unwrap();
+        let routine = |name: &str, by: Option<&str>, session: &str| {
+            let r = routines::create(&config, "cuisine", name, "every 2h", "x", None, Maker::Person { muted: false })
+                .unwrap();
+            routines::update(&config, &r.id, |x| {
+                x.by = by.map(String::from);
+                x.last_session = session.into();
+                Ok(())
+            })
+            .unwrap();
+        };
+        routine("Menus", Some("marie"), "s-menus");
+        routine("Courses", None, "s-courses");
+        let marie = routine_member(&config, "cuisine", "s-menus").expect("her routine");
+        assert_eq!(marie.household, "marie");
+        assert!(!marie.is_creator() && !marie.name.is_empty(), "{marie:?}");
+        assert_eq!(routine_member(&config, "cuisine", "s-courses"), None, "no member's name");
+        assert_eq!(routine_member(&config, "potager", "s-menus"), None, "another agent's");
+        assert_eq!(routine_member(&config, "cuisine", "s-background"), None, "no routine's");
+        assert_eq!(routine_member(&config, "cuisine", ""), None);
     }
 
     #[test]

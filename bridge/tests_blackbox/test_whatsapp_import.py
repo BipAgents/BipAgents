@@ -195,3 +195,75 @@ def test_who_is_me_is_asked_and_the_answer_kept_on_toi(bridges, fakes):
     assert "Léa Martin" not in "".join(p.read_text() for p in carnet.rglob("*.md") if p.name != "Toi.md")
     # the next chat: the bridge's own guess is now that name
     assert parse(bridge, FIRST.replace("Coucou", "Salut"), name="WhatsApp Chat - Léa 2.zip").json()["me"] == "Léa Martin"
+
+
+HEALTH = (
+    f"{stamp(3, 9)} Léa Martin: Papa a son contrôle cardiaque le {SOON}, tu peux l'emmener ?\n"
+    f"{stamp(3, 10)} Alex Dubois: Oui je l'emmène. Et je t'apporte le gâteau samedi\n"
+)
+HEALTH_ANSWER = {
+    "people": [{"name": "Léa Martin", "relation": "friend",
+                "facts": ["Apporte le gâteau samedi", "Son père a un contrôle cardiaque"]}],
+    "subjects": [{"title": "Contrôle cardiaque de papa", "facts": ["Alex l'emmène"]}],
+    "dates": [{"date": SOON, "what": "Contrôle cardiaque de papa", "person": ""}],
+    "tasks": [{"title": "Emmener papa au contrôle cardiaque", "due": SOON},
+              {"title": "Acheter le gâteau", "due": SOON}],
+}
+
+
+def shared_text(bridge):
+    """The shared Carnet, but « À ranger » (where health waits when no agent holds it)."""
+    carnet = bridge.state_dir / "notebook" / "carnet"
+    return "".join(p.read_text() for p in carnet.rglob("*.md") if p.name != "À ranger.md")
+
+
+def test_health_in_a_chat_is_filed_apart_never_in_the_shared_carnet(bridges, fakes):
+    """Alex, 05/12 (audit of 1.2, C1-4): health the model finds in a chat — anyone's — never reaches the shared
+    Carnet and is never dropped: filed apart as an agent's note is, with its date. No health agent: « À ranger » (no
+    other agent reads it, the nightly pass leaves it there); one: the private health part, the task in its tasks."""
+    bridge = bridges.new(change=lambda c: c.update(notebook={"base_url": fakes.model.url + "/v1", "key": "sk-nb",
+                                                             "model": "small-model"}))
+    home = managed_install(bridge, fakes, agents=("coach", "sante"))
+    for name in ("coach", "sante"):
+        (profile(home, name) / "SOUL.md").write_text(f"Tu es {name.title()}.\n")
+        (profile(home, name) / "config.yaml").write_text("model:\n  provider: lmstudio\n")
+    (bridge.state_dir / "notebook").mkdir(parents=True, exist_ok=True)
+    (bridge.state_dir / "notebook" / "state.json").write_text('{"language": "fr"}')
+    bridge.start()
+
+    fakes.model.whatsapp_answer = HEALTH_ANSWER
+    summary = parse(bridge, HEALTH).json()
+    assert bridge.post("/v1/import/whatsapp/apply", headers=AUTH,
+                       json={"agent": "coach", "upload": summary["upload"]}).status_code == 202
+    assert wait_until(lambda: status(bridge)["state"] == "done", timeout=15), status(bridge)
+    shared = shared_text(bridge)
+    assert "cardiaque" not in shared, shared
+    assert "Apporte le gâteau samedi" in shared and "Acheter le gâteau" in shared
+    inbox = (bridge.state_dir / "notebook" / "carnet" / "À ranger.md").read_text()
+    assert "Son père a un contrôle cardiaque" in inbox and "Alex l'emmène" in inbox, inbox
+    assert f"Contrôle cardiaque de papa : {SOON}" in inbox and "[[archive:coach/whatsapp/" in inbox, inbox
+    assert f"Emmener papa au contrôle cardiaque : {SOON}" in inbox, inbox
+    private = bridge.state_dir / "notebook" / "private"
+    assert "cardiaque" not in "".join(p.read_text() for p in private.rglob("*.md"))
+
+    # an agent holds the person's health now: the next chat's health goes to the private part
+    on = bridge.patch("/v1/agents/sante/settings", headers=AUTH, json={"health": True})
+    assert on.status_code == 200 and on.json()["health"]["on"] is True, on.text
+    fakes.model.whatsapp_answer = {
+        "people": [], "subjects": [],
+        "dates": [{"date": SOON, "what": "Prise de sang de papa", "person": ""}],
+        "tasks": [{"title": "Emmener papa à sa prise de sang", "due": SOON}],
+    }
+    other = (f"{stamp(2, 9)} Paul Durand: La prise de sang de papa, c'est le {SOON}\n"
+             f"{stamp(2, 10)} Alex Dubois: Je l'emmène\n")
+    again = parse(bridge, other, name="WhatsApp Chat - Paul.zip").json()
+    assert again["new_messages"] == 2, again
+    assert bridge.post("/v1/import/whatsapp/apply", headers=AUTH,
+                       json={"agent": "coach", "upload": again["upload"]}).status_code == 202
+    assert wait_until(lambda: status(bridge)["state"] == "done" and status(bridge).get("chat_title") == "Paul",
+                      timeout=15), status(bridge)
+    assert "prise de sang" not in shared_text(bridge).lower()
+    assert "prise de sang" not in (bridge.state_dir / "notebook" / "carnet" / "À ranger.md").read_text().lower()
+    kept = "".join(p.read_text() for p in private.rglob("*.md"))
+    assert f"Prise de sang de papa : {SOON}" in kept, kept
+    assert "Emmener papa à sa prise de sang" in kept and SOON in kept, kept

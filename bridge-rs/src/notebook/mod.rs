@@ -1943,8 +1943,10 @@ fn note_locked_with(
         return note_locked(config, part, "area", &group, &section, &lines, &[], "", "", who);
     }
     // a records table named as a page (« Abonnements », « Achats »): its rows go through notebook_record (carnet
-    // review, 2026-11-03: seven subscriptions filed as notes on a « person » page « Abonnements »)
-    if let (None, false, Some(t)) = (&found, is_self, records::kind(&title)) {
+    // review, 2026-11-03: seven subscriptions filed as notes on a « person » page « Abonnements »). The shared part
+    // only: the private health part has no tables, a health record is a line of its page there (`file_apart`, Alex
+    // 01/12 and 05/12: « Réservations › 2026-12-03 · Consultation cardiologue »), else it was never filed
+    if let (Part::Main, None, false, Some(t)) = (part, &found, is_self, records::kind(&title)) {
         let fields: Vec<&str> = t.fields.iter().map(|f| f.id).filter(|f| *f != "source" && *f != "class").collect();
         return refuse(format!(
             "« {title} » is the Carnet's {} table: add each one with notebook_record (action add, type {}, fields {}), \
@@ -4265,8 +4267,40 @@ pub(crate) fn file_apart(
 /// [`file_apart`] from outside the Carnet (the family's agent writing for one of its members, family_agent.rs): its
 /// lock taken.
 pub fn note_apart(config: &Config, title: &str, facts: &[String], who: &Who) -> anyhow::Result<usize> {
+    note_apart_as(config, "subject", title, facts, who)
+}
+
+/// [`note_apart`] on a page of `kind` (a person's, a subject's): what the WhatsApp import finds of health (Alex,
+/// 05/12: filed apart like an agent's note, never dropped, never in the shared part).
+pub fn note_apart_as(config: &Config, kind: &str, title: &str, facts: &[String], who: &Who) -> anyhow::Result<usize> {
     let _guard = lock();
-    file_apart(config, "subject", title, "", facts, &[], who)
+    file_apart(config, kind, title, "", facts, &[], who)
+}
+
+/// A health task filed apart, never in the shared tasks (Alex, 01/12 for an agent's; 05/12 for the paths that fill the
+/// Carnet on their own: the WhatsApp import, the nightly pass): the private health part's tasks, with its date, when an
+/// agent of the person's holds it; else a line of « À ranger » with its date (`file_apart`), as notebook_task does.
+/// Under the Carnet's lock. Whether something was added.
+pub(crate) fn task_apart_locked(
+    config: &Config,
+    title: &str,
+    due: &str,
+    page: &str,
+    origin: &str,
+    who: &Who,
+) -> anyhow::Result<bool> {
+    if any_health_agent(config) {
+        return Ok(!add_task_locked(config, Part::Health, title, due, page, origin, "", who)?.existing);
+    }
+    let (title, due) = (title.trim(), due.trim());
+    let line = if due.is_empty() { title.to_string() } else { format!("{title} : {due}") };
+    Ok(file_apart(config, "subject", page, "", &[line], &[], who)? > 0)
+}
+
+/// [`task_apart_locked`], its lock taken.
+pub fn task_apart(config: &Config, title: &str, due: &str, page: &str, origin: &str, who: &Who) -> anyhow::Result<bool> {
+    let _guard = lock();
+    task_apart_locked(config, title, due, page, origin, who)
 }
 
 /// `entries` (health facts with no health agent to hold them) added to « À ranger » under `who`'s name: the other

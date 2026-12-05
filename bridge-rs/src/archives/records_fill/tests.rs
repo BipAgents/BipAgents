@@ -117,6 +117,77 @@ Commande du 2 mai 2024 chez Boutique Cycles : casque de vélo, 49,00 €.";
     assert!(check(&speaker, text, "2024-05-02").is_ok());
 }
 
+/// Alex, 05/12 (audit of 1.2, C1-4): a record with health is never dropped. Its shared record, when one is left, is
+/// without the health field (as since 01/12); the record whole is filed apart as an agent's is: « À ranger » without a
+/// health agent, the private health part with one. A health field not in the document is left out, not filed. An
+/// archive of an agent other people talk to (the family's) keeps leaving its health out.
+#[test]
+fn health_records_are_filed_apart() {
+    let text = "Doctolib : rendez-vous confirmé le 3 décembre 2026 à 10 h avec le Dr Martin, cardiologue, Clinique du \
+Parc. Centre dentaire du Parc, 2 mai 2024 : brosse à dents électrique, 59,00 €.";
+    let answer = json!({"documents": [{"doc": 1, "records": [
+        {"type": "booking", "fields": {"date": "2026-12-03", "what": "Consultation cardiologue",
+                                       "provider": "Clinique du Parc"}},
+        {"type": "purchase", "fields": {"item": "Brosse à dents électrique", "store": "Centre dentaire du Parc",
+                                        "price": "59,00 €"}},
+        {"type": "booking", "fields": {"what": "Consultation Dr Inventé", "provider": "Hôpital Imaginaire"}}
+    ]}]})
+    .to_string();
+    let docs = vec![doc_in("Doctolib", text)];
+    let parsed = parse_answer(&answer, &docs).unwrap();
+    assert_eq!(parsed.found.len(), 1, "{parsed:?}");
+    assert!(!parsed.found[0].fields.contains_key("store"));
+    assert_eq!(parsed.apart.len(), 2, "{parsed:?}");
+    assert_eq!(tk::str_or_empty(parsed.apart[0].fields.get("what")), "Consultation cardiologue");
+    assert_eq!(tk::str_or_empty(parsed.apart[1].fields.get("store")), "Centre dentaire du Parc");
+    assert_eq!(parsed.rejected.len(), 1, "the invented one: {parsed:?}");
+
+    let apply_to = |config: &Config, archive: &Archive| {
+        apply(config, archive, &docs, Ok(parsed.clone()), true, &mut Preview::default()).unwrap().apart
+    };
+    let bookings = || records::kind("booking").unwrap();
+    let purchases = || records::kind("purchase").unwrap();
+
+    // (an agent of its own: one indexing of an archive at a time, archives::update, and other tests use « vie »)
+    // no health agent: « À ranger », the shared purchase without its shop
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _, archive) = setup(dir.path(), "http://127.0.0.1:9/v1", "fiches");
+    assert_eq!(apply_to(config.as_ref(), &archive), 2);
+    assert!(records::records(&config, bookings()).is_empty());
+    let bought = records::records(&config, purchases());
+    assert_eq!(bought.len(), 1);
+    assert!(tk::str_or_empty(bought[0].get("store")).is_empty(), "{bought:?}");
+    let (_, parked) = crate::notebook::inbox(&config);
+    let parked = parked.join("\n");
+    assert!(parked.contains("Consultation cardiologue") && parked.contains("2026-12-03"), "{parked}");
+    assert!(parked.contains("Centre dentaire du Parc") && !parked.contains("Inventé"), "{parked}");
+
+    // a health agent: its private part
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _, archive) = setup(dir.path(), "http://127.0.0.1:9/v1", "fiches");
+    crate::health::set_enabled(&config, "fiches", true).unwrap();
+    assert_eq!(apply_to(config.as_ref(), &archive), 2);
+    assert!(crate::notebook::inbox(&config).1.is_empty());
+    let private: Vec<String> = crate::notebook::all_pages(&config, crate::notebook::Part::Health)
+        .into_iter()
+        .map(|(_, p)| p.render())
+        .collect();
+    let private = private.join("\n");
+    assert!(private.contains("Consultation cardiologue") && private.contains("Centre dentaire du Parc"), "{private}");
+    assert!(records::records(&config, bookings()).is_empty());
+
+    // the family's agent's archive: left out, as before
+    let dir = tempfile::tempdir().unwrap();
+    let (config, _, archive) = setup(dir.path(), "http://127.0.0.1:9/v1", "fiches");
+    std::fs::write(Path::new(&config.data_dir()).join("family-agent.json"), r#"{"agent": "fiches", "created": 1.0}"#)
+        .unwrap();
+    assert!(crate::vault::others_facing(&config, "fiches"));
+    assert_eq!(apply_to(config.as_ref(), &archive), 0);
+    assert!(crate::notebook::inbox(&config).1.is_empty());
+    assert!(crate::notebook::all_pages(&config, crate::notebook::Part::Health).is_empty());
+    assert_eq!(records::records(&config, purchases()).len(), 1);
+}
+
 fn doc_in(title: &str, text: &str) -> DocIn {
     DocIn {
         row: Row {

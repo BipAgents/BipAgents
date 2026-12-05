@@ -578,7 +578,7 @@ pub async fn run_fill(
     set_status(&agent.name, out.clone());
     tracing::info!(target: "bipbridge::whatsapp", agent = %agent.name, state = %state, eur = eur,
         people = counts.people.len(), subjects = counts.subjects.len(), dates = counts.dates, tasks = counts.tasks,
-        "whatsapp chat filled the Carnet");
+        apart = counts.apart, "whatsapp chat filled the Carnet");
     out
 }
 

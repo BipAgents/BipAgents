@@ -602,3 +602,34 @@ def test_old_pages_are_refiled_and_the_rest_sorted_by_the_nightly_pass(bridges, 
     # Once: not again, and a line the model already saw is not sent again.
     again = tidy(bridge)
     assert "refiled" not in again and again["unsorted"] == 0 and again["model_called"] is False
+
+
+def test_the_nightly_pass_files_the_persons_own_health_apart(bridges, fakes):
+    """Alex, 05/12 (audit of 1.2, C1-4): health the nightly pass finds in the person's talks with their own agents is
+    never dropped and never in the shared Carnet: filed apart as an agent's note is (« À ranger » with no health
+    agent, the task with its date), and the next passes leave it there, never sent to their model."""
+    bridge = nightly(bridges, fakes)
+    in_french(bridge)
+    fakes.hermes.add_session("s1", [
+        {"role": "user", "content": "Mon père a son contrôle cardiaque le 3 décembre, je l'emmène"},
+        {"role": "assistant", "content": "D'accord !"}], last_active=time.time())
+    fakes.model.notebook_lines = [
+        {"op": "note", "agent": "wellness", "kind": "person", "page": "Papa", "section": "agreed",
+         "facts": ["Contrôle cardiaque le 3 décembre", "Aime le jardinage"]},
+        {"op": "task", "agent": "wellness", "origin": "own", "title": "Emmener papa au contrôle cardiaque",
+         "due": "2099-12-03"}]
+    run = tidy(bridge)
+    assert run["model_called"] is True and run["applied"] == 2, run
+    carnet = notebook(bridge) / "carnet"
+    shared = "".join(p.read_text() for p in carnet.rglob("*.md") if p.name != "À ranger.md")
+    assert "cardiaque" not in shared and "Aime le jardinage" in shared, shared
+    inbox = (carnet / "À ranger.md").read_text()
+    assert "Papa : Contrôle cardiaque le 3 décembre" in inbox, inbox
+    assert "Emmener papa au contrôle cardiaque : 2099-12-03" in inbox, inbox
+    # the next pass: those lines stay, never sent to its model
+    fakes.hermes.add_session("s2", [{"role": "user", "content": "Ma sœur Léa arrive le 12 juin"},
+                                    {"role": "assistant", "content": "Super !"}], last_active=time.time())
+    fakes.model.notebook_lines = []
+    assert tidy(bridge)["model_called"] is True
+    assert "cardiaque" not in fakes.model.chats[-1]["body"]["messages"][1]["content"]
+    assert "Emmener papa au contrôle cardiaque : 2099-12-03" in (carnet / "À ranger.md").read_text()
