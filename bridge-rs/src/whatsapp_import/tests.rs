@@ -366,3 +366,48 @@ fn health_in_the_answer_never_reaches_the_carnet() {
     let subjects: Vec<&str> = found.subjects.iter().map(|s| s.name.as_str()).collect();
     assert_eq!(subjects, ["Noël en famille"]);
 }
+
+/// fix-carnet-health (05/12): GLM-5.3 Flash noted papa's « contrôle cardiaque » 5 times out of 5 on 04/12, once as
+/// « rendez-vous médical » (the bridge left it out). Whatever the model writes, the bridge keeps a nurse's job and a
+/// recipe with « cœur de palmier », and leaves out a heart appointment said short (« RDV cardio », « check-up »), as a
+/// fact, a date or a task.
+#[test]
+fn a_nurses_job_and_a_recipe_stay_an_appointment_said_short_goes() {
+    let w = Window {
+        text: "[2026-11-26 19:05] Hugo: Inès est infirmière à Bordeaux maintenant.\n\
+               [2026-11-26 19:07] Maman: Je fais la salade au cœur de palmier pour Noël.\n\
+               [2026-11-26 19:12] Hugo: papa a rdv chez le cardio le 3, quelqu'un peut l'emmener ?\n"
+            .into(),
+        months: ["2026-11".to_string()].into(),
+        first: "2026-11-26 19:05:00".into(),
+        last: "2026-11-26 19:12:00".into(),
+        messages: 3,
+    };
+    let answer = json!({
+        "people": [
+            {"name": "Inès", "relation": "other", "facts": ["Infirmière à Bordeaux"]},
+            {"name": "Maman", "relation": "family", "facts": ["Fait la salade au cœur de palmier pour Noël"]},
+            {"name": "papa", "relation": "family", "facts": ["RDV cardio le 3 décembre", "Check-up le 3, à emmener"]}
+        ],
+        "subjects": [{"title": "Repas de Noël", "facts": ["Salade de cœur de palmier par Maman"]}],
+        "dates": [
+            {"date": "2026-12-03", "what": "RDV cardio de papa", "person": "papa"},
+            {"date": "2026-12-03", "what": "Médecin pour papa", "person": "papa"}
+        ],
+        "tasks": [
+            {"title": "Emmener papa chez le cardio", "due": "2026-12-03"},
+            {"title": "Acheter des cœurs de palmier", "due": "2026-12-23"}
+        ]
+    })
+    .to_string();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    let found = fill::parse_answer(&answer, &w, "Claire", today).unwrap();
+    let facts = |name: &str| found.people.iter().find(|p| p.name == name).map(|p| p.facts.clone()).unwrap_or_default();
+    assert_eq!(facts("Inès"), ["Infirmière à Bordeaux"]);
+    assert_eq!(facts("Maman"), ["Fait la salade au cœur de palmier pour Noël"]);
+    assert_eq!(facts("papa"), ["De la famille (WhatsApp)"]);
+    assert_eq!(found.subjects.len(), 1);
+    assert_eq!(found.subjects[0].facts, ["Salade de cœur de palmier par Maman"]);
+    assert!(found.dates.is_empty(), "{:?}", found.dates);
+    assert_eq!(found.tasks, [("Acheter des cœurs de palmier".to_string(), "2026-12-23".to_string())]);
+}

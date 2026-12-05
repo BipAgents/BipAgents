@@ -333,6 +333,10 @@ const NOT_HEALTH: &[&str] = &[
     "docteure en histoire", "docteure en informatique", "docteur es", "docteur maboul", "docteur house", "dr house",
     "doctor strange", "serie urgences", "la serie urgences", "prothesiste dentaire", "assistante dentaire",
     "assistant dentaire", "fil dentaire", "retail therapy", "car checkup", "bike checkup", "song is sick",
+    // a vehicle's, a boiler's, a computer's check-up, the gym's cardio (review of fix-carnet-health, 05/12)
+    "check up de la voiture", "check up de ma voiture", "check up de sa voiture", "check up du vehicule",
+    "check up du velo", "check up de la moto", "check up du scooter", "check up de la chaudiere",
+    "check up de l ordinateur", "check up du pc", "check up du mac", "cardio a la salle",
     "fuhlt sich verletzt", "handyklinik", "handy klinik", "computerklinik", "pc klinik", "clinique du smartphone",
     "clinique du telephone", "clinique de l ordinateur",
 ];
@@ -561,6 +565,14 @@ const HEALTH_EXTRACTED: &[&str] = &[
     "electrocardiogramme*", "ecg", "depistage*", "examen de la vue", "controle de la vue", "appareil auditif",
     "appareils auditifs", "anesthe*", "dialyse*", "points de suture", "attelle*", "bequilles", "fauteuil roulant",
     "reeducation", "convalescen*", "arret de travail",
+    // fr: the heart's doctor said short (« cardio » alone, « suivi cardio », « bilan cardio » are also the gym's or a
+    // watch's), a check-up (a car's, a bike's, a boiler's are in NOT_HEALTH), a treatment taken or stopped (« son
+    // traitement » alone is also a file's processing or a civil servant's pay) (fix-carnet-health, 05/12)
+    "chez le cardio", "chez la cardio", "rdv cardio", "rendez vous cardio", "consultation cardio", "controle cardio",
+    "examen cardio", "rdv coeur", "rendez vous coeur", "pour son coeur",
+    "un check up", "le check up", "son check up", "check up de", "check up du", "check up le", "check up annuel",
+    "controle de sante", "prend son traitement", "arrete son traitement", "commence son traitement",
+    "oublie son traitement", "son traitement medical", "prend un traitement", "suit un traitement",
     // fr: illnesses, injuries, states
     "de la fievre", "une fievre", "de fievre", "fievre a", "angine*", "otite*", "bronchite*", "pneumonie*", "rhume",
     "rhumes", "varicelle", "rougeole", "une gastro",
@@ -630,13 +642,15 @@ const NOT_EXTRACTED_FROM_BROAD: &[&str] = &[
 
 /// Whether a fact a model drew from someone's data tells health, anyone's (RGPD art. 9): the paths that write such
 /// facts in the Carnet by themselves — a chat imported (whatsapp_import/fill.rs), the night's pass (tidy.rs), an
-/// archive's records (archives/records_fill.rs), the common memory mirrored on « Toi » (shared_memory.rs) — leave it
-/// out, never parked apart (carnet-no-health, model bench of 01/12: GLM-5.3 Flash noted « contrôle cardiaque de
-/// papa » 3 times out of 5 despite its instructions). Wider than `is_health`, which files what an agent is told in the
-/// private part: `HEALTH`, two of `HEALTH_WEAK`, a health label, `HEALTH_BROAD` without `NOT_EXTRACTED_FROM_BROAD`,
-/// its compounds of care (« Kinderarzt », not « Therapie » alone) and `HEALTH_EXTRACTED`, once the phrases of
-/// `NOT_HEALTH` and `NOT_HEALTH_BROAD` are taken out (a street named after a doctor). One word that is as often
-/// something else (« santé », « traitement », « Dolores ») is not enough.
+/// archive's records (archives/records_fill.rs), the common memory mirrored on « Toi » (shared_memory.rs), and the
+/// facts a mailbox scan keeps for an agent (mail_scan.rs) — leave it out, never parked apart (carnet-no-health, model
+/// bench of 01/12: GLM-5.3 Flash noted « contrôle cardiaque de papa » 3 times out of 5 despite its instructions, 5
+/// out of 5 on 04/12). Wider than `is_health`, which files what an agent is told in the private part: `HEALTH`, two
+/// of `HEALTH_WEAK`, a health label, `HEALTH_BROAD` without `NOT_EXTRACTED_FROM_BROAD`, its compounds of care
+/// (« Kinderarzt », not « Therapie » alone) and `HEALTH_EXTRACTED`, once the phrases of `NOT_HEALTH` and
+/// `NOT_HEALTH_BROAD` are taken out (a street named after a doctor). One word that is as often something else
+/// (« santé », « traitement », « Dolores ») is not enough. A care job is health too (« Inès est médecin »): telling
+/// it from a carer or a visit (« Dr Martin est cardiologue de papa », « demain c'est dentiste ») is not safe by words.
 pub fn extracted_health(text: &str) -> bool {
     static BROAD: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
         HEALTH_BROAD.iter().copied().filter(|e| !NOT_EXTRACTED_FROM_BROAD.contains(e)).collect()
@@ -1286,6 +1300,50 @@ mod tests {
         // every entry left out of `HEALTH_BROAD` is one of its own (a renamed entry would be left in silently)
         for entry in NOT_EXTRACTED_FROM_BROAD {
             assert!(HEALTH_BROAD.contains(entry), "{entry}");
+        }
+    }
+
+    /// fix-carnet-health (05/12): a medical appointment said short (« RDV cardio », « check-up », « arrête son
+    /// traitement ») is health; a car's or a boiler's check-up, a watch's « suivi cardio », a file's « traitement »
+    /// are not. A care job stays health, as in int-1.2.1: told by words, it let a visit or someone's carer through
+    /// (review of fix-carnet-health: « Demain c'est dentiste pour Léa », « Dr Martin est cardiologue de papa »).
+    #[test]
+    fn appointments_said_short_and_carers_are_health_check_ups_of_things_are_not() {
+        let health = [
+            // said short
+            "Rendez-vous chez le médecin mardi", "RDV cardio de papa le 3 décembre", "Papa chez le cardio jeudi",
+            "Check-up de papa le 3, à emmener", "Son check-up annuel est en mars", "Papa suit un traitement",
+            "Arrête son traitement", "Prend son traitement le matin", "Marche tous les jours pour son cœur",
+            "Contrôle de santé annuel", "Such as doctor visits",
+            // the review's leaks (a visit with « c'est », someone's carer, care given): fr, en, de, es
+            "Demain c'est dentiste pour Léa", "Mercredi c'est orthophoniste pour Léo", "Jeudi c'est médecin",
+            "Ce soir c'est psychologue pour Léo", "Tuesday is a doctor's appointment for Dad",
+            "The 3rd is a doctor visit", "Morgen ist Zahnarzt", "Heute war Kinderarzt", "Mañana es dentista para Lucía",
+            "Dr Martin est cardiologue de papa", "Elle est médecin de papa", "Dr Martin est pédiatre de Léo",
+            "Es psicóloga de Lucía", "Inès travaille à l'hôpital où papa est soigné",
+            "Mme Martin est psychologue, elle suit Léo", "Le Dr Martin est chirurgien, il a opéré papa",
+            "Inès est psychiatre, elle suit maman depuis 2024", "Er ist Arzt und behandelt Papa",
+            "She is a therapist, sees Tom weekly", "Dad is a GP patient now", "Psychologue à Lyon, suit Léo",
+            "Chirurgien à Lyon, a opéré papa", "Ärztin in Berlin, behandelt Papa", "Doctor at St Mary's, treats Dad",
+            "Médecin à l'hôpital où papa est soigné",
+            // a care job: health too, the price of never letting a carer through (« Plus tard » in the brief)
+            "Inès est médecin à Bordeaux", "Médecin à Bordeaux",
+        ];
+        for fact in health {
+            assert!(extracted_health(fact), "{fact}");
+        }
+        let not_health = [
+            "Salade de cœur de palmier", "Recette : cœurs de palmier, avocat et crevettes",
+            "Séance de cardio à la salle le mardi", "Tom will check up on the house",
+            "Nouvelle copine de Hugo, infirmière à Bordeaux",
+            // the review's false positives
+            "Check-up de la voiture avant les vacances", "Faire le check-up du vélo",
+            "Le check-up de la chaudière le 12", "Dossier CAF déposé, son traitement prend 6 semaines",
+            "Son traitement de fonctionnaire augmente en janvier",
+            "Montre Garmin avec suivi cardio", "Bilan cardio à la salle de sport", "RDV cardio à la salle avec Julie",
+        ];
+        for fact in not_health {
+            assert!(!extracted_health(fact), "{fact}");
         }
     }
 
