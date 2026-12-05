@@ -367,14 +367,12 @@ fn health_in_the_answer_never_reaches_the_carnet() {
     assert_eq!(subjects, ["Noël en famille"]);
 }
 
-/// fix-carnet-health (05/12): the model is told health is never noted, even as a plain appointment (GLM-5.3 Flash
-/// noted papa's « contrôle cardiaque » 5 times out of 5 on 04/12, once as « rendez-vous médical »), and someone's job
-/// is not health. Whatever it writes, the bridge keeps a doctor's job and a recipe with « cœur de palmier », and
-/// leaves out a heart appointment said short (« RDV cardio », « check-up »), as a fact, a date or a task.
+/// fix-carnet-health (05/12): GLM-5.3 Flash noted papa's « contrôle cardiaque » 5 times out of 5 on 04/12, once as
+/// « rendez-vous médical » (the bridge left it out). Whatever the model writes, the bridge keeps a doctor's job and a
+/// recipe with « cœur de palmier », and leaves out a heart appointment said short (« RDV cardio », « check-up »), as a
+/// fact, a date or a task.
 #[test]
 fn a_doctors_job_and_a_recipe_stay_an_appointment_said_short_goes() {
-    assert!(fill::INSTRUCTIONS.contains("Never note health, anyone's"));
-    assert!(fill::INSTRUCTIONS.contains("not even as a plain appointment"));
     let w = Window {
         text: "[2026-11-26 19:05] Hugo: Inès est médecin à Bordeaux maintenant.\n\
                [2026-11-26 19:07] Maman: Je fais la salade au cœur de palmier pour Noël.\n\

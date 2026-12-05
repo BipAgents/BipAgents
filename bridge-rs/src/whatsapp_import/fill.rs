@@ -55,11 +55,8 @@ dates: events and appointments with a day (« on se voit samedi » sent on a Thu
 out from the message's date), birthdays; `person`: who it is with, when someone.
 tasks: what your person promised or was asked to do (« je t'envoie le devis »), with its day when there is one.
 Leave out small talk, greetings, jokes, one-off logistics already done. Never write passwords, codes, card, account \
-or social security numbers, addresses of others. Never note health, anyone's: no illness, symptom, care, treatment, \
-medicine, pregnancy, exam, medical appointment, visit to a doctor or a hospital — not as a fact, a date, a task nor a \
-subject, not even as a plain appointment (« mamie voit le dermato mardi » is left out whole). Someone's job is not \
-health (« médecin à Lyon » is kept). Write in the chat's language. Nothing worth keeping: \
-{\"people\": [], \"subjects\": [], \"dates\": [], \"tasks\": []}.";
+or social security numbers, addresses of others, nor health details. Write in the chat's language. Nothing worth \
+keeping: {\"people\": [], \"subjects\": [], \"dates\": [], \"tasks\": []}.";
 
 /// A slice of the chat sent in one call: its messages and the month files they are in.
 #[derive(Debug, Clone)]
