@@ -2,4 +2,9 @@
 pocket-tts==4.0.1
 lameenc==1.8.4
 fastapi>=0.110
+# FastAPI (0.142+) calls opentelemetry's get_logger positionally on every request; opentelemetry-api 1.46.0
+# (2026-12-04) made it keyword-only and every request answered 500 (fastapi/fastapi discussion #16870). Kept
+# below 1.46 until a FastAPI release supports it (1.46.1 put the positional call back, but FastAPI still looks for
+# the logs' provider where 1.45 kept it).
+opentelemetry-api<1.46
 uvicorn>=0.30
