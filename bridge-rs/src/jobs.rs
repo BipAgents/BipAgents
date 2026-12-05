@@ -2944,7 +2944,9 @@ pub fn repair_reports(config: &crate::config::Config) -> usize {
         let (id, agent) = (tk::str_or_empty(job.get("id")), agent_of(&job));
         let mut repaired = false;
         let report = tk::str_or_empty(job.get("report"));
-        let clean = if crate::spoken::has_mark(&report) { crate::spoken::strip(&report) } else { report.clone() };
+        // written for good: only when no mark is left open (one may be words naming it), else read clean each time
+        let settled = crate::spoken::has_mark(&report) && crate::spoken::closed(&report);
+        let clean = if settled { crate::spoken::strip(&report) } else { report.clone() };
         if clean != report {
             job.insert("report".into(), json!(clean));
             match save(config, &job) {
@@ -3102,6 +3104,35 @@ mod tests {
             assert!(clean, "{id}: {kept}");
         }
         assert_eq!(repair_reports(&config), 0, "once");
+    }
+
+    /// Review of 05/12: the repair at start writes for good. A report that names the mark (quoted, or a line starting
+    /// with it) never closed is never cut; only the soul's own note left open still is, as before.
+    #[test]
+    fn a_report_quoting_the_mark_is_never_cut_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let quoting = [
+            ("t00000000002a", "La marque `<bip:say>` n'est pas la bonne. Voici la suite : tout va bien."),
+            ("t00000000002b", "J'utilise `<!--bip:say` pour la voix. La suite reste."),
+            ("t00000000002c", "La marque <bip:say> n'est pas la bonne. Voici la suite : tout va bien."),
+            ("t00000000002d", "Le nom :\nbip:say est la marque.\nLa suite reste."),
+        ];
+        let old = ("t00000000002e", "Les tickets.\n<!--bip:say J'ai retrouvé la facture");
+        for (id, report) in quoting.iter().chain([&old]) {
+            let mut job = Dict::new();
+            let fields = [("id", json!(id)), ("kind", json!("task")), ("agent", json!("vie"))];
+            for (k, v) in fields.into_iter().chain([("report", json!(report))]) {
+                job.insert(k.into(), v);
+            }
+            save(&config, &job).unwrap();
+        }
+        assert_eq!(repair_reports(&config), 1, "the soul's own note only");
+        for (id, report) in quoting {
+            assert_eq!(load(&config, id).unwrap()["report"], report, "{id}");
+        }
+        assert_eq!(load(&config, old.0).unwrap()["report"], "Les tickets.");
     }
 
     /// Review of 25/11: `report` keeps the first `REPORT_CHARS` of the words, the page all of them. A long report's
