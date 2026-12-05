@@ -1861,10 +1861,8 @@ fn note_locked_with(
     let facts: Vec<String> = facts.iter().filter(|f| !forget::is_forgotten(config, f, &title)).cloned().collect();
     let summary = if forget::is_forgotten(config, summary, &title) { "" } else { summary };
     let health_page = part == Part::Main && !is_self && lexicon::extracted_health(&title);
-    // (on someone's page, a line that starts with a care job is their job: « Médecin à Bordeaux », fix-carnet-health)
-    let fact_health = if kind == "person" { lexicon::extracted_health_of_someone } else { lexicon::extracted_health };
     let (mut health_facts, facts): (Vec<String>, Vec<String>) = if part == Part::Main {
-        facts.iter().cloned().partition(|f| health_page || fact_health(f))
+        facts.iter().cloned().partition(|f| health_page || lexicon::extracted_health(f))
     } else {
         (Vec::new(), facts.to_vec())
     };

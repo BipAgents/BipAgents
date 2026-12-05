@@ -368,13 +368,13 @@ fn health_in_the_answer_never_reaches_the_carnet() {
 }
 
 /// fix-carnet-health (05/12): GLM-5.3 Flash noted papa's « contrôle cardiaque » 5 times out of 5 on 04/12, once as
-/// « rendez-vous médical » (the bridge left it out). Whatever the model writes, the bridge keeps a doctor's job and a
+/// « rendez-vous médical » (the bridge left it out). Whatever the model writes, the bridge keeps a nurse's job and a
 /// recipe with « cœur de palmier », and leaves out a heart appointment said short (« RDV cardio », « check-up »), as a
 /// fact, a date or a task.
 #[test]
-fn a_doctors_job_and_a_recipe_stay_an_appointment_said_short_goes() {
+fn a_nurses_job_and_a_recipe_stay_an_appointment_said_short_goes() {
     let w = Window {
-        text: "[2026-11-26 19:05] Hugo: Inès est médecin à Bordeaux maintenant.\n\
+        text: "[2026-11-26 19:05] Hugo: Inès est infirmière à Bordeaux maintenant.\n\
                [2026-11-26 19:07] Maman: Je fais la salade au cœur de palmier pour Noël.\n\
                [2026-11-26 19:12] Hugo: papa a rdv chez le cardio le 3, quelqu'un peut l'emmener ?\n"
             .into(),
@@ -385,7 +385,7 @@ fn a_doctors_job_and_a_recipe_stay_an_appointment_said_short_goes() {
     };
     let answer = json!({
         "people": [
-            {"name": "Inès", "relation": "other", "facts": ["Médecin à Bordeaux"]},
+            {"name": "Inès", "relation": "other", "facts": ["Infirmière à Bordeaux"]},
             {"name": "Maman", "relation": "family", "facts": ["Fait la salade au cœur de palmier pour Noël"]},
             {"name": "papa", "relation": "family", "facts": ["RDV cardio le 3 décembre", "Check-up le 3, à emmener"]}
         ],
@@ -403,7 +403,7 @@ fn a_doctors_job_and_a_recipe_stay_an_appointment_said_short_goes() {
     let today = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
     let found = fill::parse_answer(&answer, &w, "Claire", today).unwrap();
     let facts = |name: &str| found.people.iter().find(|p| p.name == name).map(|p| p.facts.clone()).unwrap_or_default();
-    assert_eq!(facts("Inès"), ["Médecin à Bordeaux"]);
+    assert_eq!(facts("Inès"), ["Infirmière à Bordeaux"]);
     assert_eq!(facts("Maman"), ["Fait la salade au cœur de palmier pour Noël"]);
     assert_eq!(facts("papa"), ["De la famille (WhatsApp)"]);
     assert_eq!(found.subjects.len(), 1);

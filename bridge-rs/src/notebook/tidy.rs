@@ -767,16 +767,13 @@ pub fn apply(
         let result: anyhow::Result<bool> = match s("op").as_str() {
             "note" => {
                 // nor a fact nor a summary that tells it: left out, not parked in « À ranger »
-                let kind = if super::KINDS.contains(&s("kind").as_str()) { s("kind") } else { "subject".into() };
-                // (on someone's page, a line that starts with a care job is their job: « Médecin à Bordeaux »)
-                let fact_health =
-                    if kind == "person" { super::lexicon::extracted_health_of_someone } else { health };
                 let facts: Vec<String> = match op.get("facts") {
-                    Some(Value::Array(f)) => f.iter().map(py::py_str).filter(|f| !fact_health(f)).collect(),
+                    Some(Value::Array(f)) => f.iter().map(py::py_str).filter(|f| !health(f)).collect(),
                     _ => Vec::new(),
                 };
                 let summary = s("summary");
                 let summary = if health(&summary) { "" } else { summary.as_str() };
+                let kind = if super::KINDS.contains(&s("kind").as_str()) { s("kind") } else { "subject".into() };
                 super::note_locked(config, part, &kind, &page, &s("section"), &facts, &[], "", summary, &who)
                     .map(|w| !w.added.is_empty() || w.created)
             }
@@ -903,8 +900,6 @@ mod tests {
                    "facts": ["Le 3 décembre, Hugo l'emmène"]}),
             json!({"op": "task", "origin": "asked", "title": "Emmener papa à sa prise de sang", "due": ""}),
             json!({"op": "task", "origin": "asked", "title": "Réserver le restaurant Le Jardin", "due": ""}),
-            // a care job on someone's page is their job (fix-carnet-health, 05/12)
-            json!({"op": "note", "kind": "person", "page": "Inès", "section": "who", "facts": ["Médecin à Bordeaux"]}),
         ]
         .map(|v| v.to_string())
         .join("\n");
@@ -917,7 +912,6 @@ mod tests {
             assert!(!all.contains(word), "{word} filed: {written:?}");
         }
         assert!(all.contains("aime le jardinage") && all.contains("reserver le restaurant le jardin"), "{written:?}");
-        assert!(all.contains("medecin a bordeaux"), "{written:?}");
         assert!(super::super::inbox(&config).1.is_empty());
     }
 

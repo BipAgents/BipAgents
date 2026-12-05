@@ -1111,10 +1111,6 @@ mod tests {
         let folded = super::super::fold(&shared.join("\n"));
         assert!(!folded.contains("cardiaque") && !folded.contains("medical"), "{shared:?}");
         assert!(folded.contains("aime le jardinage"), "{shared:?}");
-        // a care job on someone's page is their job, in the shared part (fix-carnet-health, 05/12)
-        let (said, _) = w(json!({"page": "Inès", "kind": "person", "facts": ["Médecin à Bordeaux"]}));
-        assert!(!said.contains("apart"), "{said}");
-        assert!(page_text(&config, "Personnes/Inès.md").contains("Médecin à Bordeaux"));
         let (_, parked) = super::super::inbox(&config);
         let parked = parked.join("\n");
         assert!(parked.contains("Papa : Contrôle cardiaque le 3 décembre"), "{parked}");

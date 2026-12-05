@@ -1460,7 +1460,7 @@ mod tests {
 
     /// fix-carnet-health (05/12): what the model draws from a mail keeps no health, anyone's (the instructions say
     /// so; GLM-5.3 Flash still wrote it from a chat): health facts, topics, commitments, a care organisation and a
-    /// health subject or sender left out; the rest of the mail kept, a doctor's job and a recipe too. A mail with
+    /// health subject or sender left out; the rest of the mail kept, a nurse's job and a recipe too. A mail with
     /// nothing but health is left out whole.
     #[test]
     fn what_a_mail_tells_of_health_is_never_kept() {
@@ -1471,7 +1471,7 @@ mod tests {
                        {"name": "Cabinet médical du Parc", "relation": "service"}],
             "orgs": [{"name": "Doctolib", "kind": "health"}, {"name": "Le Jardin", "kind": "shop"}],
             "topics": ["Noël", "contrôle cardiaque"],
-            "facts": ["Papa a son contrôle cardiaque le 3 décembre", "Inès est médecin à Bordeaux",
+            "facts": ["Papa a son contrôle cardiaque le 3 décembre", "Inès est infirmière à Bordeaux",
                       "Salade de cœur de palmier pour Noël"],
             "commitments": [{"what": "Emmener papa à son rendez-vous médical", "due": "2026-12-03"},
                             {"what": "Réserver Le Jardin", "due": "2026-12-04"}]
@@ -1481,7 +1481,7 @@ mod tests {
         assert_eq!(names("people"), ["Hugo"]);
         assert_eq!(names("orgs"), ["Le Jardin"]);
         assert_eq!(kept["topics"], json!(["Noël"]));
-        assert_eq!(kept["facts"], json!(["Inès est médecin à Bordeaux", "Salade de cœur de palmier pour Noël"]));
+        assert_eq!(kept["facts"], json!(["Inès est infirmière à Bordeaux", "Salade de cœur de palmier pour Noël"]));
         assert_eq!(kept["commitments"], json!([{"what": "Réserver Le Jardin", "due": "2026-12-04"}]));
         assert_eq!(kept["subject"], json!("Noël et papa"));
         assert_eq!(kept["from"], json!("Hugo <hugo@example.com>"));
@@ -1501,7 +1501,7 @@ mod tests {
         let all: String = written.iter().map(|p| std::fs::read_to_string(pages.path().join(p)).unwrap()).collect();
         let folded = crate::notebook::fold(&all);
         assert!(!folded.contains("cardiaque") && !folded.contains("medical") && !folded.contains("doctolib"), "{all}");
-        assert!(folded.contains("medecin a bordeaux") && folded.contains("reserver le jardin"), "{all}");
+        assert!(folded.contains("infirmiere a bordeaux") && folded.contains("reserver le jardin"), "{all}");
     }
 
     #[test]

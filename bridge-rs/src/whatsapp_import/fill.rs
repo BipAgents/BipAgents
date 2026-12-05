@@ -255,20 +255,11 @@ fn s(v: Option<&Value>) -> String {
 }
 
 fn clean_fact(text: &str) -> Option<String> {
-    clean_with(text, notebook::lexicon::extracted_health)
-}
-
-/// A fact on someone's page: a line that starts with a care job is their job (« Médecin à Bordeaux »), kept.
-fn clean_fact_of_someone(text: &str) -> Option<String> {
-    clean_with(text, notebook::lexicon::extracted_health_of_someone)
-}
-
-fn clean_with(text: &str, health: fn(&str) -> bool) -> Option<String> {
     let t = tk::squeeze(text.replace(['\n', '\r'], " ").trim());
     let t = t.trim_start_matches(['-', '*', ' ']).trim().to_string();
     // never a health detail, anyone's, whatever the model wrote (model bench of 01/12: GLM-5.3 Flash noted « contrôle
-    // cardiaque de papa » 3 times out of 5 despite the instructions, 5 out of 5 on 04/12)
-    if t.is_empty() || records_fill::sensitive(&t) || t.contains("[[") || health(&t) {
+    // cardiaque de papa » 3 times out of 5 despite the instructions)
+    if t.is_empty() || records_fill::sensitive(&t) || t.contains("[[") || notebook::lexicon::extracted_health(&t) {
         return None;
     }
     Some(tk::head(&t, 200).to_string())
@@ -304,7 +295,7 @@ pub fn parse_answer(answer: &str, window: &Window, me: &str, today: NaiveDate) -
         let mut facts: Vec<String> = item
             .get("facts")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|f| f.as_str().and_then(clean_fact_of_someone)).collect())
+            .map(|a| a.iter().filter_map(|f| f.as_str().and_then(clean_fact)).collect())
             .unwrap_or_default();
         let relation = s(item.get("relation"));
         if facts.is_empty() && ["family", "friend", "work"].contains(&relation.as_str()) {
