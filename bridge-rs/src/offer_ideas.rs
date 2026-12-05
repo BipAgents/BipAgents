@@ -1487,6 +1487,7 @@ fn hermes_wrote(message: &Dict) -> bool {
     let kind = message.get("display_kind").and_then(Value::as_str);
     message.get("_compressed_summary").is_some_and(crate::py::truthy)
         || crate::hermes_rows::wrote(&words)
+        // by its words alone too, as Hermes' other rows here (strict B2)
         || crate::hermes_rows::report(&words, kind).is_some()
 }
 

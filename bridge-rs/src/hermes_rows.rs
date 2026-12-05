@@ -97,9 +97,14 @@ pub fn wrote(words: &str) -> bool {
 /// theirs and stays in the conversation. For the rest, Hermes' own test, by content
 /// (`_is_synthetic_compression_user_turn`).
 pub fn wrote_row(raw: &str) -> bool {
-    !raw.trim_start().starts_with(BRIDGE_NOTE)
-        && !raw.contains(crate::threads::timeline::STEER_OPEN)
-        && wrote(&crate::threads::timeline::NOTES.replace_all(raw, ""))
+    hermes_may_have_written(raw) && wrote(&crate::threads::timeline::NOTES.replace_all(raw, ""))
+}
+
+/// Whether Hermes may have written this `user` row as stored: not one opening on a note of the bridge's (a message the
+/// person sent, a turn the bridge started), not one holding Hermes' wrapper of the person's words added during an
+/// answer.
+fn hermes_may_have_written(raw: &str) -> bool {
+    !raw.trim_start().starts_with(BRIDGE_NOTE) && !raw.contains(crate::threads::timeline::STEER_OPEN)
 }
 
 /// Whether Hermes wrote that row (as stored, [`wrote_row`]) within a turn going on (a nudge, a compaction's rows):
@@ -134,6 +139,16 @@ pub fn report<'a>(words: &'a str, display_kind: Option<&str>) -> Option<&'a str>
     }
     let first = crate::cronwatch::REPORT_PREFIXES.iter().filter_map(|p| text.find(&format!("\n{p}"))).min();
     Some(first.map_or(text, |at| &text[at + 1..]))
+}
+
+/// [`report`] for a `user` row as stored (the bridge's notes in): only one Hermes may have written, as [`wrote_row`]
+/// (its display kind says so itself). Review of 05/12: a message the person typed « [IMPORTANT: 2 background subagent
+/// delegations… » or « [ASYNC DELEGATION… », or added during an answer, stays theirs, whole.
+pub fn report_row<'a>(raw: &'a str, display_kind: Option<&str>) -> Option<&'a str> {
+    if display_kind != Some(DELEGATION_KIND) && !hermes_may_have_written(raw) {
+        return None;
+    }
+    report(raw, display_kind)
 }
 
 fn delegation_batch(text: &str) -> bool {
@@ -262,6 +277,25 @@ mod tests {
             assert_eq!(report(words, None), None, "{words}");
         }
         assert!(!wrote(&batch) && !wrote_row(&batch), "a report is not a row to hide: it is told");
+    }
+
+    /// Review of 05/12 (probes): what the person typed in the app (its time note first), or added during an answer,
+    /// is never a report, whatever it opens on; Hermes' rows are, with their kind or without.
+    #[test]
+    fn a_row_the_person_sent_is_never_a_report() {
+        let batch = "[IMPORTANT: 2 background subagent delegations completed for this session. C'est quoi ce message ?";
+        let pasted = "[IMPORTANT: 2 background subagent delegations completed for this session.] Regarde :\n\n\
+                      [ASYNC DELEGATION COMPLETE — x]\n--- RESULT ---\nNoisette";
+        for typed in [batch, pasted, "[ASYNC DELEGATION COMPLETE — x] copié", "[SUBAGENT d1] done"] {
+            assert!(report(typed, None).is_some(), "by its words alone: {typed}");
+            let sent = format!("<!--bip:now jeudi 4 décembre 2026, 21:35-->\n{typed}");
+            assert_eq!(report_row(&sent, None), None, "{sent}");
+            let steer = format!("[OUT-OF-BAND USER MESSAGE from the user]\n{typed}\n[/OUT-OF-BAND USER MESSAGE]");
+            assert_eq!(report_row(&steer, None), None, "{steer}");
+            assert!(report_row(typed, None).is_some(), "a row of Hermes' store without a note: {typed}");
+        }
+        let kept = "[ASYNC DELEGATION COMPLETE — deleg_a]\n--- RESULT ---\nNoisette";
+        assert_eq!(report_row(kept, Some(DELEGATION_KIND)), Some(kept));
     }
 
     /// The person's own words stay theirs, even near Hermes' (a quote mid-message, a lookalike).

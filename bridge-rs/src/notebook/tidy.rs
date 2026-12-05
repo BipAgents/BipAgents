@@ -134,7 +134,7 @@ pub fn turns(messages: &[Dict]) -> Vec<Turn> {
             "user" if crate::hermes_rows::wrote_row(&content(message)) => {}
             // a sub-agent's report (hermes_rows.rs): no words of the person's, and what the agent says of it next is
             // not the reply of their turn before
-            "user" if crate::hermes_rows::report(&content(message), kind).is_some() => {
+            "user" if crate::hermes_rows::report_row(&content(message), kind).is_some() => {
                 out.push(Turn { person: String::new(), reply: String::new(), covered: false })
             }
             // without the app's note that it answered at once (instant_reply.rs): not the person's words

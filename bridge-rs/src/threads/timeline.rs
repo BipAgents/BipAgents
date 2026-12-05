@@ -356,7 +356,9 @@ pub fn person_said(raw: &str) -> Option<(String, bool)> {
 
 fn said(raw: &str, stored: bool) -> Option<(String, bool)> {
     let (words, steered) = person_words(raw, stored).ok().flatten()?;
-    if crate::hermes_rows::report(&words, None).is_some() {
+    // a sub-agent's report: only a row of Hermes' store it may have written (hermes_rows.rs `report_row`), never words
+    // the person typed or added during an answer (review 05/12)
+    if stored && !steered && crate::hermes_rows::report_row(raw, None).is_some() {
         return None;
     }
     Some((words, steered))
@@ -400,7 +402,7 @@ pub(crate) fn has_machinery(title: &str) -> bool {
 /// sub-agent's report). For the bridge's own reading of a conversation (handback.rs: what came after a work started).
 pub fn person_message(content: &Value) -> Option<bool> {
     let (raw, images) = words_and_images(content);
-    if crate::hermes_rows::report(&raw, None).is_some() {
+    if crate::hermes_rows::report_row(&raw, None).is_some() {
         return None;
     }
     let (_, attachments) = visible(&raw, "m", images);
@@ -680,10 +682,14 @@ pub fn segment_items(
                     }
                 };
                 // a sub-agent's report, or several behind Hermes' batch header: from its first report on, where the
-                // apps draw their card (05/12: a batch showed as the person's bubble; hermes_rows.rs `report`)
-                let words = match crate::hermes_rows::report(&words, row.display_kind.as_deref()) {
-                    Some(report) => report.to_string(),
-                    None => words,
+                // apps draw their card (05/12: a batch showed as the person's bubble; hermes_rows.rs `report`). Only a
+                // row Hermes may have written (`report_row`): a message the person typed stays whole (review 05/12)
+                let kind = row.display_kind.as_deref();
+                let words = match crate::hermes_rows::report(&words, kind) {
+                    Some(report) if !steered && crate::hermes_rows::report_row(&raw, kind).is_some() => {
+                        report.to_string()
+                    }
+                    _ => words,
                 };
                 let (text, attachments) = visible(&words, &id, images);
                 if text.is_empty() && attachments.is_empty() {
@@ -2007,6 +2013,27 @@ not from your person: you have read the page 5 times\n[/OUT-OF-BAND USER MESSAGE
         }
         assert_eq!(person_text(&batch), None);
         assert_eq!(person_message(&json!(batch)), None);
+    }
+
+    /// Review of 05/12 (probes): a message the person typed that opens like Hermes' batch header or a report, or
+    /// added during an answer, stays theirs, whole: for the conversation and every reader.
+    #[test]
+    fn a_message_the_person_typed_is_never_a_report() {
+        let question = "[IMPORTANT: 2 background subagent delegations completed for this session. C'est quoi ce message ?";
+        let pasted = "[IMPORTANT: 2 background subagent delegations completed for this session.] Regarde :\n\n\
+                      [ASYNC DELEGATION COMPLETE — x]\n--- RESULT ---\nNoisette";
+        for typed in [question, pasted, "[ASYNC DELEGATION COMPLETE — x] copié d'un mail"] {
+            let sent = format!("<!--bip:now jeudi 4 décembre 2026, 21:35-->\n{typed}");
+            assert_eq!(person_text(&sent).as_deref(), Some(typed));
+            assert_eq!(person_message(&json!(sent)), Some(false));
+            assert_eq!(own_text(typed).as_deref(), Some(typed));
+            let steer = format!("[OUT-OF-BAND USER MESSAGE from the user]\n{typed}\n[/OUT-OF-BAND USER MESSAGE]");
+            assert_eq!(person_said(&steer), Some((typed.to_string(), true)));
+            let got = items(&[row(1, "user", json!(sent)), row(2, "assistant", json!("C'est un message de Hermes."))]);
+            let texts: Vec<&str> = got.iter().map(Item::text).collect();
+            assert_eq!(texts, [typed, "C'est un message de Hermes."]);
+            assert_eq!(got[0].body["role"], "person");
+        }
     }
 
     /// Review 05/12: what the person sends is theirs whatever it says. A message from the apps (its time note first)

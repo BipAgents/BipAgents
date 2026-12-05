@@ -52,7 +52,7 @@ pub fn subagents(rows: &[Row], now: f64) -> Vec<Subagent> {
                 let text = row_text(&row.content);
                 // one report, or several behind Hermes' batch header (hermes_rows.rs `report`): each report's first
                 // line names its sub-agent
-                if let Some(report) = crate::hermes_rows::report(&text, row.display_kind.as_deref()) {
+                if let Some(report) = crate::hermes_rows::report_row(&text, row.display_kind.as_deref()) {
                     let heads: Vec<&str> = report
                         .lines()
                         .filter(|l| crate::cronwatch::REPORT_PREFIXES.iter().any(|p| l.starts_with(p)))
