@@ -496,9 +496,40 @@ pub async fn extract(
         fact.insert("topics".into(), texts(item.get("topics").filter(|v| py::truthy(v)), 40, 4));
         fact.insert("facts".into(), texts(item.get("facts").filter(|v| py::truthy(v)), 200, 5));
         fact.insert("commitments".into(), named(item.get("commitments").filter(|v| py::truthy(v)), "what", 3));
-        facts.push(fact);
+        facts.extend(without_health(fact));
     }
     Ok((facts, spent))
+}
+
+/// A mail's facts without health, anyone's, whatever the model wrote (the instructions say « nor health details »;
+/// GLM-5.3 Flash still noted « contrôle cardiaque de papa » from a chat 5 times out of 5, bench of 04/12): the same
+/// filter as the Carnet's automatic paths (notebook::lexicon::extracted_health). Its health facts, topics and
+/// commitments are left out, a person or an organisation named for it (« Cabinet médical », « Doctolib ») too, and a
+/// subject or a sender that tells it is blanked. None: nothing but health in the mail (« Votre rendez-vous
+/// Doctolib »).
+fn without_health(mut fact: Dict) -> Option<Dict> {
+    use crate::notebook::lexicon::extracted_health;
+    let text_of = |v: &Value, key: &str| match key {
+        "" => py::py_str(v),
+        _ => py::py_str(v.get(key).unwrap_or(&Value::Null)),
+    };
+    let (mut held, mut left) = (false, false);
+    for (field, key) in [("facts", ""), ("topics", ""), ("commitments", "what"), ("people", "name"), ("orgs", "name")] {
+        if let Some(Value::Array(items)) = fact.get_mut(field) {
+            let before = items.len();
+            items.retain(|v| !extracted_health(&text_of(v, key)));
+            held |= items.len() < before;
+            left |= !items.is_empty() && matches!(field, "facts" | "commitments");
+        }
+    }
+    for field in ["subject", "from"] {
+        if extracted_health(&tk::str_or_empty(fact.get(field))) {
+            fact.insert(field.into(), json!(""));
+            held = true;
+        }
+    }
+    let empty = !left && tk::str_or_empty(fact.get("subject")).is_empty();
+    (!(held && empty)).then_some(fact)
 }
 
 // -- the pages ---------------------------------------------------------------------------------------------------------
@@ -1426,6 +1457,52 @@ pub fn router() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// fix-carnet-health (05/12): what the model draws from a mail keeps no health, anyone's (the instructions say
+    /// so; GLM-5.3 Flash still wrote it from a chat): health facts, topics, commitments, a care organisation and a
+    /// health subject or sender left out; the rest of the mail kept, a doctor's job and a recipe too. A mail with
+    /// nothing but health is left out whole.
+    #[test]
+    fn what_a_mail_tells_of_health_is_never_kept() {
+        let fact = |v: Value| v.as_object().cloned().unwrap();
+        let kept = without_health(fact(json!({
+            "date": "2026-11-28", "from": "Hugo <hugo@example.com>", "subject": "Noël et papa",
+            "people": [{"name": "Hugo", "relation": "family"},
+                       {"name": "Cabinet médical du Parc", "relation": "service"}],
+            "orgs": [{"name": "Doctolib", "kind": "health"}, {"name": "Le Jardin", "kind": "shop"}],
+            "topics": ["Noël", "contrôle cardiaque"],
+            "facts": ["Papa a son contrôle cardiaque le 3 décembre", "Inès est médecin à Bordeaux",
+                      "Salade de cœur de palmier pour Noël"],
+            "commitments": [{"what": "Emmener papa à son rendez-vous médical", "due": "2026-12-03"},
+                            {"what": "Réserver Le Jardin", "due": "2026-12-04"}]
+        })))
+        .expect("the rest of the mail");
+        let names = |k: &str| items(&json!(kept), k).iter().map(|v| py::py_str(&v["name"])).collect::<Vec<_>>();
+        assert_eq!(names("people"), ["Hugo"]);
+        assert_eq!(names("orgs"), ["Le Jardin"]);
+        assert_eq!(kept["topics"], json!(["Noël"]));
+        assert_eq!(kept["facts"], json!(["Inès est médecin à Bordeaux", "Salade de cœur de palmier pour Noël"]));
+        assert_eq!(kept["commitments"], json!([{"what": "Réserver Le Jardin", "due": "2026-12-04"}]));
+        assert_eq!(kept["subject"], json!("Noël et papa"));
+        assert_eq!(kept["from"], json!("Hugo <hugo@example.com>"));
+        // a Doctolib reminder: nothing left
+        let doctolib = fact(json!({
+            "date": "2026-11-28", "from": "Doctolib <no-reply@doctolib.fr>", "subject": "Rappel : rendez-vous médical",
+            "orgs": [{"name": "Doctolib", "kind": "health"}], "topics": ["rendez-vous médical"],
+            "facts": ["Rendez-vous chez le cardiologue le 3 décembre"], "commitments": []
+        }));
+        assert!(without_health(doctolib).is_none());
+        // a mail without health, even with no fact, is kept as it was
+        let plain = fact(json!({"date": "2026-11-28", "from": "Sam <sam@example.com>", "subject": "Repas dimanche",
+                                "people": [], "orgs": [], "topics": [], "facts": [], "commitments": []}));
+        assert_eq!(without_health(plain.clone()), Some(plain));
+        let pages = tempfile::tempdir().unwrap();
+        let written = write_pages(pages.path(), &[json!(kept)], NaiveDate::from_ymd_opt(2026, 12, 1)).unwrap();
+        let all: String = written.iter().map(|p| std::fs::read_to_string(pages.path().join(p)).unwrap()).collect();
+        let folded = crate::notebook::fold(&all);
+        assert!(!folded.contains("cardiaque") && !folded.contains("medical") && !folded.contains("doctolib"), "{all}");
+        assert!(folded.contains("medecin a bordeaux") && folded.contains("reserver le jardin"), "{all}");
+    }
 
     #[test]
     fn the_notifications_line_in_the_agents_language() {

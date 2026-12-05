@@ -55,8 +55,11 @@ dates: events and appointments with a day (« on se voit samedi » sent on a Thu
 out from the message's date), birthdays; `person`: who it is with, when someone.
 tasks: what your person promised or was asked to do (« je t'envoie le devis »), with its day when there is one.
 Leave out small talk, greetings, jokes, one-off logistics already done. Never write passwords, codes, card, account \
-or social security numbers, addresses of others, nor health details. Write in the chat's language. Nothing worth \
-keeping: {\"people\": [], \"subjects\": [], \"dates\": [], \"tasks\": []}.";
+or social security numbers, addresses of others. Never note health, anyone's: no illness, symptom, care, treatment, \
+medicine, pregnancy, exam, medical appointment, visit to a doctor or a hospital — not as a fact, a date, a task nor a \
+subject, not even as a plain appointment (« mamie voit le dermato mardi » is left out whole). Someone's job is not \
+health (« médecin à Lyon » is kept). Write in the chat's language. Nothing worth keeping: \
+{\"people\": [], \"subjects\": [], \"dates\": [], \"tasks\": []}.";
 
 /// A slice of the chat sent in one call: its messages and the month files they are in.
 #[derive(Debug, Clone)]
@@ -255,11 +258,20 @@ fn s(v: Option<&Value>) -> String {
 }
 
 fn clean_fact(text: &str) -> Option<String> {
+    clean_with(text, notebook::lexicon::extracted_health)
+}
+
+/// A fact on someone's page: a line that starts with a care job is their job (« Médecin à Bordeaux »), kept.
+fn clean_fact_of_someone(text: &str) -> Option<String> {
+    clean_with(text, notebook::lexicon::extracted_health_of_someone)
+}
+
+fn clean_with(text: &str, health: fn(&str) -> bool) -> Option<String> {
     let t = tk::squeeze(text.replace(['\n', '\r'], " ").trim());
     let t = t.trim_start_matches(['-', '*', ' ']).trim().to_string();
     // never a health detail, anyone's, whatever the model wrote (model bench of 01/12: GLM-5.3 Flash noted « contrôle
-    // cardiaque de papa » 3 times out of 5 despite the instructions)
-    if t.is_empty() || records_fill::sensitive(&t) || t.contains("[[") || notebook::lexicon::extracted_health(&t) {
+    // cardiaque de papa » 3 times out of 5 despite the instructions, 5 out of 5 on 04/12)
+    if t.is_empty() || records_fill::sensitive(&t) || t.contains("[[") || health(&t) {
         return None;
     }
     Some(tk::head(&t, 200).to_string())
@@ -295,7 +307,7 @@ pub fn parse_answer(answer: &str, window: &Window, me: &str, today: NaiveDate) -
         let mut facts: Vec<String> = item
             .get("facts")
             .and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(|f| f.as_str().and_then(clean_fact)).collect())
+            .map(|a| a.iter().filter_map(|f| f.as_str().and_then(clean_fact_of_someone)).collect())
             .unwrap_or_default();
         let relation = s(item.get("relation"));
         if facts.is_empty() && ["family", "friend", "work"].contains(&relation.as_str()) {

@@ -373,11 +373,122 @@ fn holds(text: &str, list: &[&str]) -> bool {
     hits(&format!(" {} ", fold(text)), list) > 0
 }
 
+/// The jobs of care (folded, a word or two): someone who has one is not a health fact (« Inès est médecin à
+/// Bordeaux », as « infirmière à Bordeaux »), said after a frame of being or working (`CARE_JOB_FRAMES`). A German word
+/// ending in -arzt / -ärztin (« Kinderärztin ») is one too. fix-carnet-health (05/12): « médecin » as a job was lost.
+const CARE_JOBS: &[&str] = &[
+    // fr
+    "medecin", "medecins", "docteur", "docteure", "dentiste", "dentistes", "pediatre", "pediatres", "psychologue",
+    "psychologues", "psychiatre", "psychiatres", "psychotherapeute", "pharmacien", "pharmacienne", "pharmaciens",
+    "chirurgien", "chirurgienne", "chirurgiens", "cardiologue", "generaliste", "urgentiste", "anesthesiste",
+    "radiologue", "dermatologue", "gynecologue", "ophtalmologue", "orthophoniste", "osteopathe", "kinesitherapeute",
+    "infirmier", "infirmiere", "infirmiers", "infirmieres", "aide soignant", "aide soignante", "sage femme",
+    // en
+    "doctor", "doctors", "gp", "nurse", "nurses", "dentist", "physician", "surgeon", "pharmacist", "psychologist",
+    "psychiatrist", "therapist", "paediatrician", "pediatrician", "midwife", "physiotherapist", "cardiologist",
+    // de
+    "arzt", "arztin", "arzte", "psychologe", "psychologin", "apotheker", "apothekerin", "chirurg", "chirurgin",
+    "hebamme", "krankenpfleger", "krankenpflegerin", "krankenschwester", "physiotherapeut", "physiotherapeutin",
+    // es
+    "medico", "medica", "medicos", "enfermero", "enfermera", "dentista", "cirujano", "cirujana", "farmaceutico",
+    "farmaceutica", "psicologo", "psicologa", "pediatra", "matrona", "fisioterapeuta",
+];
+
+/// What makes a care word someone's job when it follows (« est médecin », « works as a nurse », « ist Ärztin », « es
+/// médica », « Métier : médecin »). No article in French (« c'est un médecin qui l'a opéré » stays health); English
+/// only with one (« such as doctor visits » stays health).
+const CARE_JOB_FRAMES: &[&str] = &[
+    "est", "etait", "sont", "etaient", "devenu", "devenue", "devenus", "devenues", "devenir", "comme", "en tant que",
+    "metier", "profession", "is a", "is an", "was a", "was an", "as a", "as an", "became a", "become a", "job", "ist",
+    "war", "wird", "als", "beruf", "es", "era", "como", "trabaja de", "profesion",
+];
+
+/// What may follow a care job and belongs to it (« médecin hospitalier », « médecin de garde »).
+const CARE_JOB_KINDS: &[&str] = &[
+    "hospitalier", "hospitaliere", "hospitaliers", "hospitalieres", "generaliste", "liberal", "liberale", "urgentiste",
+    "scolaire", "specialiste", "de garde", "du travail", "de famille", "du sport", "de familia",
+];
+
+/// Where a care job is done, after it or after « travaille » (« infirmière à l'hôpital », « travaille aux urgences »).
+const CARE_PLACES: &[&str] = &[
+    "a l hopital", "a la clinique", "au chu", "aux urgences", "en clinique", "en hopital", "dans un hopital",
+    "dans une clinique", "at the hospital", "at a hospital", "in a hospital", "at the clinic", "im krankenhaus",
+    "in der klinik", "in einer klinik", "en el hospital", "en un hospital", "en la clinica", "en urgencias",
+];
+
+const WORK_VERBS: &[&str] =
+    &["travaille", "travaillent", "travaillait", "works", "worked", "arbeitet", "arbeitete", "trabaja", "trabajaba"];
+
+/// What makes the care job before it someone's job (« Médecin de profession »).
+const CARE_JOB_AFTER: &[&str] = &["de profession", "by profession", "von beruf", "de profesion"];
+
+/// The words that may follow a care job at the start of a line about someone, before where it is done (« Médecin à
+/// Bordeaux », « Ärztin in Berlin », « Doctor at St Mary's »), for `extracted_health_of_someone`.
+const CARE_JOB_WHERE: &[&str] = &["a", "au", "aux", "en", "chez", "dans", "at", "in", "bei", "im", "am"];
+
+/// Words that make a line starting with a care job an appointment, not someone's job (« Médecin pour papa »,
+/// « Dentiste demain »), for `extracted_health_of_someone`.
+const VISIT_WORDS: &[&str] = &[
+    "rdv", "rendez", "visite", "voir", "consulter", "consultation", "controle", "examen", "pour", "demain", "soir",
+    "matin", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche", "janvier", "fevrier", "mars",
+    "avril", "mai", "juin", "juillet", "aout", "septembre", "octobre", "novembre", "decembre", "appointment", "visit",
+    "for", "tomorrow", "termin", "fur", "morgen", "cita", "para", "manana",
+];
+
+/// The longest entry of `list` (words separated by one space) that `words` hold from `at`: its number of words.
+fn phrase_at(words: &[&str], at: usize, list: &[&str]) -> Option<usize> {
+    list.iter()
+        .filter_map(|entry| {
+            let mut n = 0;
+            for part in entry.split(' ') {
+                if words.get(at + n) != Some(&part) {
+                    return None;
+                }
+                n += 1;
+            }
+            Some(n)
+        })
+        .max()
+}
+
+fn care_job_at(words: &[&str], at: usize) -> Option<usize> {
+    phrase_at(words, at, CARE_JOBS).or_else(|| {
+        words.get(at).filter(|w| w.len() > 5 && (w.ends_with("arzt") || w.ends_with("arztin"))).map(|_| 1)
+    })
+}
+
+/// Folded `text` without the care jobs it gives someone (frame, job, its kind and its place: « est médecin
+/// hospitalier à l'hôpital »), nor « travaille à l'hôpital ». The rest is read as before (« est médecin et a un
+/// cancer » still tells health).
+fn without_care_jobs(folded: &str) -> String {
+    let words: Vec<&str> = folded.split(' ').filter(|w| !w.is_empty()).collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let job = phrase_at(&words, i, CARE_JOB_FRAMES)
+            .and_then(|frame| care_job_at(&words, i + frame).map(|job| i + frame + job))
+            .map(|end| end + phrase_at(&words, end, CARE_JOB_KINDS).unwrap_or(0))
+            .map(|end| end + phrase_at(&words, end, CARE_PLACES).unwrap_or(0));
+        let work = phrase_at(&words, i, WORK_VERBS)
+            .and_then(|verb| phrase_at(&words, i + verb, CARE_PLACES).map(|place| i + verb + place));
+        let by_trade = care_job_at(&words, i)
+            .and_then(|job| phrase_at(&words, i + job, CARE_JOB_AFTER).map(|after| i + job + after));
+        match job.or(work).or(by_trade) {
+            Some(end) => i = end,
+            None => {
+                kept.push(words[i]);
+                i += 1;
+            }
+        }
+    }
+    kept.join(" ")
+}
+
 /// A health fact (body, care, treatments, illnesses, pregnancy…): wherever it would be written, it goes to the
 /// private health part (or « À ranger » without a health agent), never to the shared part. Strict: a word of
-/// `HEALTH`, or two of `HEALTH_WEAK`, once the phrases of `NOT_HEALTH` are taken out.
+/// `HEALTH`, or two of `HEALTH_WEAK`, once the phrases of `NOT_HEALTH` and someone's care job are taken out.
 pub fn is_health(text: &str) -> bool {
-    let mut padded = format!(" {} ", fold(text));
+    let mut padded = format!(" {} ", without_care_jobs(&fold(text)));
     for phrase in NOT_HEALTH {
         padded = padded.replace(&format!(" {phrase} "), " ");
     }
@@ -561,6 +672,13 @@ const HEALTH_EXTRACTED: &[&str] = &[
     "electrocardiogramme*", "ecg", "depistage*", "examen de la vue", "controle de la vue", "appareil auditif",
     "appareils auditifs", "anesthe*", "dialyse*", "points de suture", "attelle*", "bequilles", "fauteuil roulant",
     "reeducation", "convalescen*", "arret de travail",
+    // fr: the heart's doctor said short (« cardio » alone is also the gym's), a check-up, a treatment someone takes
+    // (fix-carnet-health, 05/12)
+    "chez le cardio", "chez la cardio", "rdv cardio", "rendez vous cardio", "consultation cardio", "controle cardio",
+    "bilan cardio", "examen cardio", "suivi cardio", "rdv coeur", "rendez vous coeur", "pour son coeur",
+    "un check up", "le check up", "son check up", "check up de", "check up du", "check up le", "check up annuel",
+    "controle de sante",
+    "son traitement", "ses traitements", "prend un traitement", "suit un traitement",
     // fr: illnesses, injuries, states
     "de la fievre", "une fievre", "de fievre", "fievre a", "angine*", "otite*", "bronchite*", "pneumonie*", "rhume",
     "rhumes", "varicelle", "rougeole", "une gastro",
@@ -630,18 +748,19 @@ const NOT_EXTRACTED_FROM_BROAD: &[&str] = &[
 
 /// Whether a fact a model drew from someone's data tells health, anyone's (RGPD art. 9): the paths that write such
 /// facts in the Carnet by themselves — a chat imported (whatsapp_import/fill.rs), the night's pass (tidy.rs), an
-/// archive's records (archives/records_fill.rs), the common memory mirrored on « Toi » (shared_memory.rs) — leave it
-/// out, never parked apart (carnet-no-health, model bench of 01/12: GLM-5.3 Flash noted « contrôle cardiaque de
-/// papa » 3 times out of 5 despite its instructions). Wider than `is_health`, which files what an agent is told in the
-/// private part: `HEALTH`, two of `HEALTH_WEAK`, a health label, `HEALTH_BROAD` without `NOT_EXTRACTED_FROM_BROAD`,
-/// its compounds of care (« Kinderarzt », not « Therapie » alone) and `HEALTH_EXTRACTED`, once the phrases of
-/// `NOT_HEALTH` and `NOT_HEALTH_BROAD` are taken out (a street named after a doctor). One word that is as often
-/// something else (« santé », « traitement », « Dolores ») is not enough.
+/// archive's records (archives/records_fill.rs), the common memory mirrored on « Toi » (shared_memory.rs), and the
+/// facts a mailbox scan keeps for an agent (mail_scan.rs) — leave it out, never parked apart (carnet-no-health, model
+/// bench of 01/12: GLM-5.3 Flash noted « contrôle cardiaque de papa » 3 times out of 5 despite its instructions, 5
+/// out of 5 on 04/12). Wider than `is_health`, which files what an agent is told in the private part: `HEALTH`, two
+/// of `HEALTH_WEAK`, a health label, `HEALTH_BROAD` without `NOT_EXTRACTED_FROM_BROAD`, its compounds of care
+/// (« Kinderarzt », not « Therapie » alone) and `HEALTH_EXTRACTED`, once the phrases of `NOT_HEALTH` and
+/// `NOT_HEALTH_BROAD` (a street named after a doctor) and someone's care job (« est médecin », `without_care_jobs`)
+/// are taken out. One word that is as often something else (« santé », « traitement », « Dolores ») is not enough.
 pub fn extracted_health(text: &str) -> bool {
     static BROAD: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| {
         HEALTH_BROAD.iter().copied().filter(|e| !NOT_EXTRACTED_FROM_BROAD.contains(e)).collect()
     });
-    let mut padded = format!(" {} ", fold(text));
+    let mut padded = format!(" {} ", without_care_jobs(&fold(text)));
     for phrase in NOT_HEALTH.iter().chain(NOT_HEALTH_BROAD) {
         padded = padded.replace(&format!(" {phrase} "), " ");
     }
@@ -653,6 +772,26 @@ pub fn extracted_health(text: &str) -> bool {
             .split(' ')
             .any(|w| w.len() > 6 && HEALTH_BROAD_ENDINGS.iter().any(|e| w.len() > e.len() && w.ends_with(e)))
         || split_label(text).and_then(|(l, _)| label_of(&l)).is_some_and(|l| l.health)
+}
+
+/// `extracted_health` for a line on someone's page, where a line that is a care job, alone or with where it is done,
+/// is that person's job (« Médecin », « Médecin à Bordeaux », « Ärztin in Berlin », as « Infirmière à Bordeaux »):
+/// read as « est … ». Anything else after the job is their carer or a visit, health (« Médecin traitant : Dr Martin »,
+/// « Médecin de papa », « Dentiste demain »), and so is a line with a number or a word of a visit (« Médecin à voir
+/// mardi »).
+pub fn extracted_health_of_someone(text: &str) -> bool {
+    if !extracted_health(text) {
+        return false;
+    }
+    let folded = fold(text);
+    let words: Vec<&str> = folded.split(' ').collect();
+    let Some(job) = care_job_at(&words, 0) else { return true };
+    let after = job + phrase_at(&words, job, CARE_JOB_KINDS).unwrap_or(0);
+    let named_job = words.len() == after || (words.len() > after + 1 && CARE_JOB_WHERE.contains(&words[after]));
+    if !named_job || folded.chars().any(|c| c.is_ascii_digit()) || hits(&format!(" {folded} "), VISIT_WORDS) > 0 {
+        return true;
+    }
+    extracted_health(&format!("est {folded}"))
 }
 
 /// A money fact (budget, salary, rent, loans…, or an amount).
@@ -1286,6 +1425,59 @@ mod tests {
         // every entry left out of `HEALTH_BROAD` is one of its own (a renamed entry would be left in silently)
         for entry in NOT_EXTRACTED_FROM_BROAD {
             assert!(HEALTH_BROAD.contains(entry), "{entry}");
+        }
+    }
+
+    /// fix-carnet-health (05/12): a care job is someone's job, not health (« médecin » as a job was lost, as
+    /// « infirmière » is not), a recipe with « cœur de palmier » is a recipe; a medical appointment said short
+    /// (« RDV cardio », « check-up », « son traitement ») is health, and stays so beside a job.
+    #[test]
+    fn care_jobs_and_recipes_are_not_health_appointments_said_short_are() {
+        let not_health = [
+            // recipes, the gym
+            "Salade de cœur de palmier", "Recette : cœurs de palmier, avocat et crevettes",
+            "Séance de cardio à la salle le mardi", "Tom will check up on the house",
+            // care jobs, in the four languages
+            "Inès est médecin à Bordeaux", "Tom est médecin généraliste à Lyon", "Travaille comme médecin",
+            "Sa sœur est médecin hospitalier à l'hôpital de Nantes", "Médecin de profession, vit à Lille",
+            "Métier : médecin", "Travaille à l'hôpital Necker", "Il est dentiste à Annecy", "Elle est psychologue",
+            "Sofia is a doctor at St Mary's", "Works as a nurse in Leeds", "Sie ist Kinderärztin in Berlin",
+            "Arbeitet als Arzt im Krankenhaus", "Es médica en Madrid", "Trabaja como enfermera en Sevilla",
+        ];
+        for fact in not_health {
+            assert!(!extracted_health(fact), "{fact}");
+            assert!(!extracted_health_of_someone(fact), "{fact}");
+        }
+        for fact in ["Inès est médecin à Bordeaux", "Sofia is a doctor at St Mary's", "Il est dentiste à Annecy"] {
+            assert!(!is_health(fact), "{fact}");
+        }
+        let health = [
+            "Rendez-vous chez le médecin mardi", "C'est un médecin qui l'a opéré du genou", "Papa est chez le médecin",
+            "Son médecin lui a dit de se reposer", "Médecin traitant : Dr Martin",
+            "Tom est médecin et a un cancer du poumon", "Est médecin, suivi en cardiologie depuis l'an dernier",
+            "RDV cardio de papa le 3 décembre", "Check-up de papa le 3, à emmener",
+            "Papa chez le cardio jeudi", "Check-up de papa le 3", "Papa suit un traitement", "Arrête son traitement",
+            "Marche tous les jours pour son cœur", "Such as doctor visits", "Contrôle de santé annuel",
+        ];
+        for fact in health {
+            assert!(extracted_health(fact), "{fact}");
+            assert!(extracted_health_of_someone(fact), "{fact}");
+        }
+        // a line on someone's page that starts with their care job is their job; a visit is not
+        for fact in ["Médecin à Bordeaux", "Médecin au CHU de Bordeaux", "Médecin", "Ärztin in Berlin",
+                     "Infirmière à l'hôpital de Bordeaux", "Médecin généraliste à Lyon", "Doctor at St Mary's"]
+        {
+            assert!(!extracted_health_of_someone(fact), "{fact}");
+        }
+        for fact in ["Médecin le 3 décembre", "Dentiste demain", "Médecin pour son cœur", "Médecin à voir mardi",
+                     "Docteur Martin, son cardiologue", "Contrôle cardiaque le 3 décembre", "Médecin à Bordeaux"]
+        {
+            assert!(extracted_health(fact), "{fact}");
+        }
+        for fact in ["Médecin le 3 décembre", "Dentiste demain", "Médecin pour son cœur", "Médecin à voir mardi",
+                     "Docteur Martin, son cardiologue", "Contrôle cardiaque le 3 décembre"]
+        {
+            assert!(extracted_health_of_someone(fact), "{fact}");
         }
     }
 
