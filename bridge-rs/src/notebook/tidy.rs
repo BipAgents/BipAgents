@@ -126,11 +126,17 @@ pub fn turns(messages: &[Dict]) -> Vec<Turn> {
     let mut out: Vec<Turn> = Vec::new();
     for message in messages {
         let role = message.get("role").and_then(Value::as_str).unwrap_or("");
-        if message.get("display_kind").and_then(Value::as_str) == Some("hidden") {
+        let kind = message.get("display_kind").and_then(Value::as_str);
+        if kind == Some("hidden") {
             continue;
         }
         match role {
             "user" if crate::hermes_rows::wrote_row(&content(message)) => {}
+            // a sub-agent's report (hermes_rows.rs): no words of the person's, and what the agent says of it next is
+            // not the reply of their turn before
+            "user" if crate::hermes_rows::report_row(&content(message), kind).is_some() => {
+                out.push(Turn { person: String::new(), reply: String::new(), covered: false })
+            }
             // without the app's note that it answered at once (instant_reply.rs): not the person's words
             "user" => out.push(Turn {
                 person: tk::squeeze(&crate::instant_reply::without_note(&content(message))),
@@ -881,6 +887,25 @@ mod tests {
         let kept = keep(all);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].person, "Mon frère Paul arrive samedi");
+    }
+
+    /// 05/12: a sub-agent's report (one, or a batch behind Hermes' header) is no turn of the person's, and the agent's
+    /// words after it are not the reply to their turn before.
+    #[test]
+    fn a_sub_agent_report_is_no_turn_of_the_persons() {
+        let all = turns(&[
+            message("user", "Mon frère Paul arrive samedi à 10 h"),
+            message("assistant", "Noté."),
+            message(
+                "user",
+                "[IMPORTANT: 2 background subagent delegations completed for this session.]\n\n\
+                 [ASYNC DELEGATION COMPLETE — d1]\nLe train de Paul arrive à 9 h 52.",
+            ),
+            message("assistant", "Le train de Paul arrive à 9 h 52."),
+        ]);
+        assert_eq!(all.len(), 2, "{all:?}");
+        assert_eq!((all[0].person.as_str(), all[0].reply.as_str()), ("Mon frère Paul arrive samedi à 10 h", "Noté."));
+        assert_eq!(all[1].person, "");
     }
 
     /// Alex 04/12: Hermes' nudge after an empty reply is a `user` row, its « (empty) » placeholder the reply before it.

@@ -707,6 +707,9 @@ pub fn newer_than(rows: &[crate::Dict], since: f64) -> Newer {
         }
         let role = row.get("role").and_then(serde_json::Value::as_str).unwrap_or("");
         match role {
+            // a sub-agent's result Hermes recorded (hermes_rows.rs): never a message of the person's
+            "user" if row.get("display_kind").and_then(serde_json::Value::as_str)
+                == Some(crate::hermes_rows::DELEGATION_KIND) => {}
             "user" => {
                 let content = row.get("content").cloned().unwrap_or(serde_json::Value::Null);
                 if let Some(files) = crate::threads::timeline::person_message(&content) {
