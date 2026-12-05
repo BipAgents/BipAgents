@@ -145,3 +145,47 @@ def test_a_bad_bundle_is_refused_and_the_health_check_says_it_can(bridges, fakes
         resp = bridge.post("/v1/templates/import", headers=AUTH, json={"template": bad})
         assert resp.status_code == 400, resp.text
     assert bridge.post("/v1/agents/nobody/template", headers=AUTH, json={}).status_code == 404
+
+
+def test_the_review_speaks_the_apps_language(bridges, fakes):
+    """05/12, Alex's Android in English: « Remove » next to « Sa personnalité et ses consignes », and the tools as
+    Hermes' ids (« terminal, code_execution, image_gen »). The review's words follow the app's `lang`, the tools by the
+    names « Applis et outils » shows (never `clarify`, never an id); the agent's own content stays as it is."""
+    fakes.hermes.toolsets = [
+        {"name": n, "label": label, "description": "", "enabled": True, "configured": True}
+        for n, label in [("web", "🔍 Web Search & Scraping"), ("terminal", "💻 Terminal & Processes"),
+                         ("code_execution", "⚡ Code Execution"), ("image_gen", "🎨 Image Generation"),
+                         ("clarify", "❓ Clarifying Questions"), ("moa", "🧠 Mixture of Agents")]]
+    bridge, hub, work = setup(bridges, fakes)
+    (hub / "profiles" / "vie" / "SOUL.md").write_text("You are Vie, a running coach.\n")
+
+    def review(lang):
+        resp = bridge.post("/v1/agents/vie/template", headers=AUTH,
+                           json={"lang": lang, "intro": "Write to lea.martin@laposte.net"})
+        assert resp.status_code == 200, resp.text
+        answer = resp.json()
+        parts = {p["id"]: p for p in answer["parts"]}
+        return answer, parts, parts["tools"]["detail"].split(", ")
+
+    english, parts, tools = review("en-GB")
+    assert parts["look"]["title"] == "Its look and name" and parts["intro"]["title"] == "Its short introduction"
+    assert parts["instructions"]["title"] == "Its personality and instructions" and parts["tools"]["title"] == "Its tools"
+    assert parts["instructions"]["detail"] == "You are Vie, a running coach."   # its own words, untouched
+    assert tools[:5] == ["Web search", "Run commands", "Run code", "Images", "Mixture of Agents"], tools
+    assert english["never"][0] == "Its memory and its Notebook" and len(english["never"]) == 6
+    assert [f["label"] for f in english["flags"]] == ["An e-mail address"]
+    shown = json.dumps([english["parts"], english["never"], english["flags"]], ensure_ascii=False)
+    for french in ("Sa ", "Ses ", "Son ", "Les ", "Le petit", "Savoir-faire", "Connecteur", "fichier", "Une "):
+        assert french not in shown, french
+    assert not any("_" in t or "Clarif" in t for t in tools), tools
+
+    french, parts, tools = review("fr")
+    assert parts["instructions"]["title"] == "Sa personnalité et ses consignes" and parts["tools"]["title"] == "Ses outils"
+    assert tools[:5] == ["Recherche web", "Lancer des commandes", "Exécuter du code", "Images", "Mixture of Agents"], tools
+    assert french["never"][0] == "Sa mémoire et son Carnet"
+    assert [f["label"] for f in french["flags"]] == ["Une adresse e-mail"]
+
+    german, parts, tools = review("de")
+    assert parts["tools"]["title"] == "Seine Werkzeuge" and tools[:3] == ["Websuche", "Befehle ausführen", "Code ausführen"]
+    # the bundle itself doesn't change with the app's language
+    assert german["template"] == french["template"] == english["template"]

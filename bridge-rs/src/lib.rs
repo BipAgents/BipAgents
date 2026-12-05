@@ -107,6 +107,7 @@ pub mod read_shares;
 pub mod templates;
 pub mod templates_catalogue;
 pub mod templates_scrub;
+pub mod templates_words;
 pub mod agents_admin;
 /// Spare agents made ahead, so a new agent is files only (no Python counterpart).
 pub mod agent_making;

@@ -23,18 +23,6 @@ pub struct Flag {
     pub excerpt: String,
 }
 
-pub fn label(kind: &str) -> &'static str {
-    match kind {
-        "email" => "Une adresse e-mail",
-        "phone" => "Un numéro de téléphone",
-        "iban" => "Un IBAN",
-        "address" => "Une adresse postale",
-        "key" => "Une clé ou un mot de passe",
-        "url_token" => "Un lien avec un jeton",
-        _ => "À vérifier",
-    }
-}
-
 static EMAIL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b").unwrap());
 static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>()\[\]{}]+"#).unwrap());
@@ -219,11 +207,11 @@ pub fn scan(text: &str) -> Vec<Flag> {
 }
 
 /// The flags of one part's text as the export lists them.
-pub fn flags_json(part: &str, file: Option<&str>, text: &str) -> Vec<Value> {
+pub fn flags_json(part: &str, file: Option<&str>, text: &str, words: &crate::templates_words::Words) -> Vec<Value> {
     scan(text)
         .into_iter()
         .map(|f| {
-            json!({"part": part, "file": file, "line": f.line, "kind": f.kind, "label": label(f.kind),
+            json!({"part": part, "file": file, "line": f.line, "kind": f.kind, "label": words.flag(f.kind),
                    "excerpt": f.excerpt})
         })
         .collect()

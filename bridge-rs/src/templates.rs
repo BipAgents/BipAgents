@@ -61,16 +61,6 @@ pub const DEFAULT_GUICHET: &str = "https://guichet.bipagents.com";
 type Files = Vec<(PathBuf, bool, Vec<u8>)>;
 const STD: base64::engine::general_purpose::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
-/// What never travels, in the person's words (shown on the review screen).
-pub const NEVER: [&str; 6] = [
-    "Sa mémoire et son Carnet",
-    "Les conversations",
-    "Les fichiers, archives et pages",
-    "Les mots de passe, le coffre et l'état des connecteurs",
-    "Les boîtes mail, l'agenda, les contacts et la santé",
-    "Les liens avec ta famille et tes autres agents",
-];
-
 fn bad(detail: impl Into<String>) -> HttpError {
     HttpError::new(400, detail.into())
 }
@@ -294,28 +284,14 @@ fn connector_bundle(state: &AppState, config: &Config, agent: &AgentConfig, conn
     }))
 }
 
-/// A tool's name on the review, in the agent's language `lang`.
-fn tool_label(name: &str, lang: &str) -> String {
-    let n = crate::names::names(lang);
-    let (browser, weather, web) = match n.lang {
-        "fr" => ("Navigateur", "Météo", "Recherche web"),
-        "de" => ("Browser", "Wetter", "Websuche"),
-        "es" => ("Navegador", "Tiempo", "Búsqueda web"),
-        _ => ("Browser", "Weather", "Web search"),
-    };
-    match name {
-        "browser" => browser.into(),
-        "weather" => weather.into(),
-        "notebook" => n.notebook.into(),
-        "web" => web.into(),
-        other => other.to_string(),
-    }
-}
-
 /// The whole review: the bundle with `leave_out` taken out, the parts (all of them, each `included` or not), the flags.
-/// Over the size: `(413, {detail, size, max, biggest})`, the part to take out named.
+/// Over the size: `(413, {detail, size, max, biggest})`, the part to take out named. Its words are in `lang`, the
+/// asking app's language (an older app sends none: the place's), the agent's own content in its own.
 pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16, Value) {
     let config = state.config();
+    let asked = body.get("lang").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty());
+    let words =
+        crate::templates_words::words(&asked.map(str::to_string).unwrap_or_else(|| crate::notebook::language(&config)));
     let leave_out: BTreeSet<String> = body
         .get("leave_out")
         .and_then(Value::as_array)
@@ -346,7 +322,7 @@ pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16
     parts.push(Part {
         id: "look".into(),
         kind: "look",
-        title: "Son apparence et son nom".into(),
+        title: words.look.into(),
         detail: name.clone(),
         removable: false,
         extra: Dict::new(),
@@ -355,12 +331,12 @@ pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16
         let id = "intro";
         if !leave_out.contains(id) {
             bundle.insert("intro".into(), json!(intro));
-            flags.extend(scrub::flags_json(id, None, &intro));
+            flags.extend(scrub::flags_json(id, None, &intro, words));
         }
         parts.push(Part {
             id: id.into(),
             kind: "intro",
-            title: "Le petit mot de présentation".into(),
+            title: words.intro.into(),
             detail: head(&intro, 200),
             removable: true,
             extra: Dict::new(),
@@ -373,12 +349,12 @@ pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16
         let id = "instructions";
         if !leave_out.contains(id) {
             bundle.insert("instructions".into(), json!(instructions));
-            flags.extend(scrub::flags_json(id, None, &instructions));
+            flags.extend(scrub::flags_json(id, None, &instructions, words));
         }
         parts.push(Part {
             id: id.into(),
             kind: "instructions",
-            title: "Sa personnalité et ses consignes".into(),
+            title: words.instructions.into(),
             detail: head(&instructions, 200),
             removable: true,
             extra: Dict::new(),
@@ -387,21 +363,32 @@ pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16
     // the tools: Hermes' toolsets (when it answers), the browser, weather, the Carnet; never health
     let settings = agents_admin::read_settings(&config, agent, &state.http).await.unwrap_or(json!({}));
     let mut toolsets = Map::new();
+    let mut labels = BTreeMap::new();
     for t in settings.get("toolsets").and_then(Value::as_array).cloned().unwrap_or_default() {
         let n = s(&t, "name");
         if !n.is_empty() && n.len() <= 40 {
-            toolsets.insert(n, json!(t.get("enabled").and_then(Value::as_bool).unwrap_or(false)));
+            toolsets.insert(n.clone(), json!(t.get("enabled").and_then(Value::as_bool).unwrap_or(false)));
+            labels.insert(n, s(&t, "label"));
         }
     }
     let browser = settings.get("browser").and_then(|b| b.get("on")).and_then(Value::as_bool);
     let weather = crate::weather::enabled(&config, &agent.name);
     let notebook = crate::notebook::enabled(&config, &agent.name);
-    let lang = crate::handback::language_of(&config, agent);
-    let mut on: Vec<String> =
-        toolsets.iter().filter(|(_, v)| v.as_bool() == Some(true)).map(|(k, _)| tool_label(k, &lang)).collect();
-    for (flag, label) in [(browser == Some(true), "browser"), (weather, "weather"), (notebook, "notebook")] {
-        if flag {
-            on.push(tool_label(label, &lang));
+    // by the names « Applis et outils » shows, each once (Hermes' browser and its own read the same)
+    let mut on: Vec<String> = Vec::new();
+    let shown = toolsets
+        .iter()
+        .filter(|(k, v)| v.as_bool() == Some(true) && !crate::templates_words::HIDDEN_TOOLS.contains(&k.as_str()))
+        .map(|(k, _)| k.as_str())
+        .chain(
+            [(browser == Some(true), "browser"), (weather, "weather"), (notebook, "notebook")]
+                .into_iter()
+                .filter_map(|(flag, id)| flag.then_some(id)),
+        );
+    for id in shown {
+        let name = crate::templates_words::tool_name(id, labels.get(id).map(String::as_str).unwrap_or(""), words);
+        if !on.contains(&name) {
+            on.push(name);
         }
     }
     if !leave_out.contains("tools") {
@@ -413,8 +400,8 @@ pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16
     parts.push(Part {
         id: "tools".into(),
         kind: "tools",
-        title: "Ses outils".into(),
-        detail: head(&on.join(", "), 200),
+        title: words.tools.into(),
+        detail: crate::templates_words::list_line(&on, 200),
         removable: true,
         extra: Dict::new(),
     });
@@ -436,7 +423,7 @@ pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16
         if !leave_out.contains(&id) {
             for f in &files {
                 if let Some(text) = f.get("text").and_then(Value::as_str) {
-                    flags.extend(scrub::flags_json(&id, Some(&s(f, "path")), text));
+                    flags.extend(scrub::flags_json(&id, Some(&s(f, "path")), text, words));
                 }
             }
             skill_names.insert(skill.clone());
@@ -445,7 +432,7 @@ pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16
         parts.push(Part {
             id,
             kind: "skill",
-            title: format!("Savoir-faire : {skill}"),
+            title: words.skill(&skill),
             detail: head(&description, 200),
             removable: true,
             extra: Dict::new(),
@@ -464,7 +451,7 @@ pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16
             .map(|s| s.get("display").and_then(Value::as_str).unwrap_or("").to_string())
             .unwrap_or_default();
         if !leave_out.contains(&id) {
-            flags.extend(scrub::flags_json(&id, None, &s(&shared, "prompt")));
+            flags.extend(scrub::flags_json(&id, None, &s(&shared, "prompt"), words));
             // only the skills that travel with it
             let kept: Vec<Value> = shared
                 .get("skills")
@@ -480,7 +467,7 @@ pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16
         parts.push(Part {
             id,
             kind: "routine",
-            title: format!("Routine : {shown}"),
+            title: words.routine(&shown),
             detail: display,
             removable: true,
             extra: Dict::new(),
@@ -499,12 +486,12 @@ pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16
         if !leave_out.contains(&id) {
             for f in item.get("files").and_then(Value::as_array).cloned().unwrap_or_default() {
                 if let Some(text) = f.get("text").and_then(Value::as_str) {
-                    flags.extend(scrub::flags_json(&id, Some(&s(&f, "path")), text));
+                    flags.extend(scrub::flags_json(&id, Some(&s(&f, "path")), text, words));
                 }
             }
-            flags.extend(scrub::flags_json(&id, None, &conn.description));
+            flags.extend(scrub::flags_json(&id, None, &conn.description, words));
             if let Some(schedule) = &conn.schedule {
-                flags.extend(scrub::flags_json(&id, None, &schedule.arguments.to_string()));
+                flags.extend(scrub::flags_json(&id, None, &schedule.arguments.to_string(), words));
             }
             conns.push(item);
         }
@@ -514,8 +501,8 @@ pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16
         parts.push(Part {
             id,
             kind: "connector",
-            title: format!("Connecteur : {}", conn.name),
-            detail: format!("{} · {count} fichier{}", conn.sites.join(", "), if count > 1 { "s" } else { "" }),
+            title: words.connector(&conn.name),
+            detail: format!("{} · {}", conn.sites.join(", "), words.files(count)),
             removable: true,
             extra,
         });
@@ -544,13 +531,14 @@ pub async fn review(state: &AppState, agent: &AgentConfig, body: &Value) -> (u16
             .map(|p| p.id.clone());
         return (
             413,
-            json!({"detail": "ce modèle est trop lourd : retire une partie", "size": size, "max": MAX_BYTES,
+            json!({"detail": words.too_big, "size": size, "max": MAX_BYTES,
                             "biggest": biggest, "parts": parts_json}),
         );
     }
     (
         200,
-        json!({"template": bundle, "parts": parts_json, "never": NEVER, "flags": flags, "size": size, "max": MAX_BYTES}),
+        json!({"template": bundle, "parts": parts_json, "never": words.never, "flags": flags, "size": size,
+               "max": MAX_BYTES}),
     )
 }
 
