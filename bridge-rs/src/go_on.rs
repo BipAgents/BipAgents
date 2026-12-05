@@ -82,8 +82,8 @@ static PROMISE: LazyLock<Regex> = LazyLock::new(|| {
 /// A link, whose `?` asks nothing.
 static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://\S+").expect("valid regex"));
 
-/// Words that are not the agent's own to its person: the hidden spoken version (`<!--bip:say …-->`), a block (a
-/// ```draft to send, code).
+/// Words that are not the agent's own to its person: a hidden note, a block (a ```draft to send, code). The hidden
+/// spoken version, in any of its forms, is out before (spoken.rs `strip`).
 static HIDDEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<!--.*?-->|```.*?(?:```|$)").expect("valid regex"));
 
 /// Quoted words (an example, a line of a story, a quoted message): someone else's « je cherche ».
@@ -109,7 +109,7 @@ static SIGNED: LazyLock<Regex> = LazyLock::new(|| {
 /// The agent's own words to its person: without its hidden notes and blocks, a drafted letter (up to its signature),
 /// quoted words (unless the whole reply is quoted) and links.
 fn own_words(reply: &str) -> String {
-    let text = reply.replace(['\u{2019}', '\u{02BC}'], "'");
+    let text = crate::spoken::strip(reply).replace(['\u{2019}', '\u{02BC}'], "'");
     let mut text = HIDDEN.replace_all(&text, "").to_string();
     if let Some(signed) = SIGNED.find_iter(&text).last() {
         let mut rest = &text[signed.end()..];
@@ -768,6 +768,7 @@ mod tests {
             "Je regarde : 3 × 4,99 € = 14,97 €, tu restes bien sous les 15 €.",
             "Voilà le texto :\n\n```draft\nSalut Léa, je regarde ça ce soir et je te redis demain !\n```",
             "C'est noté.\n<!--bip:say Je te prépare ça plus tard si tu veux.-->",
+            "C'est noté.\nbip:sayJe te prépare ça plus tard si tu veux.</bip:say>",
         ];
         let taken: Vec<&str> = said.iter().copied().filter(|s| promises(s)).collect();
         assert!(taken.is_empty(), "taken for a promise of work: {taken:#?}");

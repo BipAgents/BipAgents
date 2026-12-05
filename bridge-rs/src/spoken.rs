@@ -12,7 +12,8 @@
 //!   across deltas, and the end's `output`; `strip` for push notifications; the general `<!--bip:…-->` notes rule of
 //!   the timeline, the Boîte, shares, search and the Carnet's reading of conversations) and gives it as `spoken` next
 //!   to the text (the end event, the timeline's message items). The apps' « Écouter » and voice replies read `spoken`
-//!   when there is one.
+//!   when there is one. Models also write it in other forms (05/12: « bip:sayJe regarde…</bip:say> », `<bip:say>…`,
+//!   upper case): taken out the same way (`SayFilter`). A message that is only its spoken version shows its words.
 //! - **the speech structure** (`structure`): without a spoken version, markdown's structure becomes spoken structure
 //!   before the speech-text rules (tts.rs `prepare`, also `/v1/tts/prepare` for the phones' Bip voices): lists as
 //!   « d'abord… ensuite… enfin » (three or fewer) or « premièrement… deuxièmement… » (announced), headings as short
@@ -26,6 +27,12 @@ use regex::Regex;
 /// The hidden spoken version's mark (`<!--bip:say …-->`), like the apps' other `<!--bip:…-->` notes.
 pub const OPEN: &str = "<!--bip:say";
 const CLOSE: &str = "-->";
+const NAME: &str = "bip:say";
+
+/// Where a mark ends: its note's `-->`, or the XML-like `</bip:say>` a model writes instead (05/12).
+static CLOSING: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)-->|<\s*/\s*bip:say\s*>"));
+/// Where a `<bip:say>` mark ends: its own tag only (« <bip:say>A --> B</bip:say> »).
+static TAG_CLOSING: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)<\s*/\s*bip:say\s*>"));
 
 /// What the agent reads in its soul (souls.rs, the language block): a spoken version for structured replies only.
 /// Short: paid on every call.
@@ -34,16 +41,35 @@ links, or over 150 words) ends with its hidden spoken version, read aloud when i
 the mark: <!--bip:say 2 or 3 short spoken sentences, what is there and the essential, never the list itself-->. Any \
 other reply has none (a short answer, a number, thanks, small talk), nor a voice call.";
 
-/// A text without its spoken versions, and those (joined; a mark never closed takes the rest of the text).
+/// Whether a text may hold a spoken version, in any of its forms (`bip:say` in any case).
+pub fn has_mark(text: &str) -> bool {
+    text.as_bytes().windows(NAME.len()).any(|w| w.eq_ignore_ascii_case(NAME.as_bytes()))
+}
+
+/// A text without its spoken versions, and those (joined; a mark never closed takes the rest of the text). A text
+/// that is only marks shows their words (`SayFilter::finish`).
 pub fn split(text: &str) -> (String, Option<String>) {
-    if !text.contains("bip:say") {
+    if !has_mark(text) {
         return (text.to_string(), None);
     }
     let mut filter = SayFilter::default();
     let mut shown = filter.feed(text);
     shown.push_str(&filter.finish());
-    let shown = if filter.spoken().is_some() { shown.trim_end().to_string() } else { shown };
+    let shown = match (filter.given, filter.spoken().is_some()) {
+        (true, _) => shown.trim().to_string(),
+        (_, true) => shown.trim_end().to_string(),
+        _ => shown,
+    };
     (shown, filter.spoken())
+}
+
+/// Whether a text's spoken versions may be cut from it for good (jobs.rs `repair_reports` rewrites reports on disk):
+/// no mark left open at its end but the soul's own note (`<!--bip:say …`, cut as before). Another form never closed
+/// may be words naming the mark: shown, it is cut all the same, but read again each time from the words kept.
+pub fn closed(text: &str) -> bool {
+    let mut filter = SayFilter::default();
+    filter.feed(text);
+    !(filter.inside || filter.rest) || filter.form == Form::Note
 }
 
 /// A text without its spoken versions.
@@ -52,14 +78,48 @@ pub fn strip(text: &str) -> String {
 }
 
 /// The spoken versions taken out of a text that comes in pieces (a run's deltas): what may still become a mark is
-/// held back until it is known.
-#[derive(Debug, Default)]
+/// held back until it is known. The mark as the soul teaches it (`<!--bip:say …-->`, spaces after `<!--` too), and as
+/// models also write it (Alex 05/12, a first bubble « bip:sayJe regarde la vidéo…</bip:say> »): `<bip:say>…`, a bare
+/// `bip:say…` at the start of the message or of a line (never inside a sentence), closed by `-->` or `</bip:say>`
+/// (`<bip:say>` by `</bip:say>` only), in any case; these forms never in code (a block, or inline). A message that is
+/// only marks (no words of its own) shows their words: its text and its spoken version alike, never an empty bubble.
+#[derive(Debug)]
 pub struct SayFilter {
     held: String,
     inside: bool,
     /// An empty mark met (`<!--bip:say-->`, 10/11: GLM wrote its spoken version after it): the rest is spoken.
     rest: bool,
+    /// A mark just closed by `</bip:say>`: a `-->` right after it is still its own (`<!--bip:say …</bip:say>-->`).
+    tagged: bool,
+    /// The form of the last mark opened.
+    form: Form,
+    /// The next character starts a line (the message's first, or one after a newline): a bare `bip:say` opens a mark
+    /// only there.
+    line_start: bool,
+    /// What the message showed so far (whether it has words of its own).
+    shown: String,
+    /// The marks' words as written: the message's text when it has none of its own.
+    marks: Vec<String>,
+    /// Those words were given as the message's text.
+    given: bool,
     spoken: Vec<String>,
+}
+
+impl Default for SayFilter {
+    fn default() -> Self {
+        SayFilter {
+            held: String::new(),
+            inside: false,
+            rest: false,
+            tagged: false,
+            form: Form::Note,
+            line_start: true,
+            shown: String::new(),
+            marks: Vec::new(),
+            given: false,
+            spoken: Vec::new(),
+        }
+    }
 }
 
 impl SayFilter {
@@ -75,44 +135,75 @@ impl SayFilter {
                 return out;
             }
             if self.inside {
-                let Some(end) = rest.find(CLOSE) else {
+                let closing = if self.form == Form::Tag { &TAG_CLOSING } else { &CLOSING };
+                let Some(close) = closing.find(rest) else {
                     self.held = rest.to_string();
                     return out;
                 };
-                self.rest = rest[..end].trim().is_empty();
-                self.said(&rest[..end]);
+                self.rest = !self.said(&rest[..close.start()]);
+                self.tagged = close.as_str() != CLOSE;
                 self.inside = false;
-                rest = &rest[end + CLOSE.len()..];
+                rest = &rest[close.end()..];
                 continue;
             }
-            match find_open(rest) {
-                Open::At(at, len) => {
-                    out.push_str(&rest[..at]);
+            if self.tagged {
+                match eat(rest.trim_start(), CLOSE) {
+                    Eat::Done(after) => {
+                        self.tagged = false;
+                        rest = after;
+                        continue;
+                    }
+                    Eat::More => {
+                        self.held = rest.to_string();
+                        return out;
+                    }
+                    Eat::No => self.tagged = false,
+                }
+            }
+            match self.find_open(rest) {
+                Open::At(at, len, form) => {
+                    self.show(&mut out, &rest[..at]);
                     rest = &rest[at + len..];
-                    self.inside = true;
+                    (self.inside, self.form) = (true, form);
                 }
                 Open::Maybe(at) => {
-                    out.push_str(&rest[..at]);
+                    self.show(&mut out, &rest[..at]);
                     self.held = rest[at..].to_string();
                     return out;
                 }
                 Open::No => {
-                    out.push_str(rest);
+                    self.show(&mut out, rest);
                     return out;
                 }
             }
         }
     }
 
-    /// The end of the text: what was held back and never became a mark (a mark never closed is spoken, not shown).
+    /// The end of the text: what was held back and never became a mark (a mark never closed is spoken, not shown);
+    /// the marks' words when the text has none of its own.
     pub fn finish(&mut self) -> String {
         let held = std::mem::take(&mut self.held);
+        let mut out = String::new();
         if self.inside || self.rest {
-            (self.inside, self.rest) = (false, false);
             self.said(&held);
-            return String::new();
+        } else {
+            self.show(&mut out, &held);
         }
-        held
+        (self.inside, self.rest, self.tagged) = (false, false, false);
+        if !self.given && !self.marks.is_empty() && !has_words(&self.shown) {
+            self.given = true;
+            let words = self.marks.join("\n\n");
+            self.show(&mut out, &words);
+        }
+        out
+    }
+
+    /// A message of the reply over (its model call ended on a tool call: media.rs at `tool.started`): its end as
+    /// `finish` gives it, and the next message starts afresh, its own words, marks and spoken version.
+    pub fn cut(&mut self) -> String {
+        let out = self.finish();
+        *self = SayFilter::default();
+        out
     }
 
     /// The spoken versions met so far.
@@ -121,61 +212,143 @@ impl SayFilter {
         (!all.is_empty()).then_some(all)
     }
 
-    fn said(&mut self, words: &str) {
-        let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !words.is_empty() {
-            self.spoken.push(words);
+    fn show(&mut self, out: &mut String, words: &str) {
+        if words.is_empty() {
+            return;
         }
+        out.push_str(words);
+        self.shown.push_str(words);
+        self.line_start = words.ends_with('\n');
+    }
+
+    /// A mark's words (a `>` or `:` after its name is the mark's): kept; whether there were any.
+    fn said(&mut self, words: &str) -> bool {
+        let words = words.trim_start();
+        let words = words.strip_prefix(['>', ':']).unwrap_or(words).trim();
+        if words.is_empty() {
+            return false;
+        }
+        self.marks.push(words.to_string());
+        self.spoken.push(words.split_whitespace().collect::<Vec<_>>().join(" "));
+        true
+    }
+
+    /// The first mark's opening in `text`, or where one may still start. A form other than the soul's own note never
+    /// opens in code (a block, or inline: words naming the mark).
+    fn find_open(&self, text: &str) -> Open {
+        let mut starts_line = self.line_start;
+        for (i, c) in text.char_indices() {
+            let found = match c {
+                '<' => tagged_opening(&text[i..]),
+                _ if starts_line => bare_opening(&text[i..]).filter(|_| !self.in_code(&text[..i])),
+                _ => None,
+            };
+            starts_line = c == '\n';
+            match found {
+                Some(Some((_, form))) if form != Form::Note && self.in_code(&text[..i]) => {}
+                Some(Some((len, form))) => return Open::At(i, len, form),
+                Some(None) => return Open::Maybe(i),
+                None => {}
+            }
+        }
+        Open::No
+    }
+
+    /// Whether what comes after what was shown and `before` is code: in a block (``` or ~~~ fences) or inline (an odd
+    /// number of backticks before it on its line).
+    fn in_code(&self, before: &str) -> bool {
+        let fence = |line: &str| {
+            let line = line.trim_start();
+            line.starts_with("```") || line.starts_with("~~~")
+        };
+        let all = format!("{}{before}", self.shown);
+        let line = all.rsplit('\n').next().unwrap_or_default();
+        all.lines().filter(|l| fence(l)).count() % 2 == 1 || line.matches('`').count() % 2 == 1
     }
 }
 
+/// Whether a message shows words of its own: anything but spaces and the apps' notes (`<!--bip:…-->`).
+fn has_words(shown: &str) -> bool {
+    !crate::threads::timeline::NOTES.replace_all(shown, "").trim().is_empty()
+}
+
 enum Open {
-    /// A mark starts at this byte, its opening this long.
-    At(usize, usize),
+    /// A mark starts at this byte, its opening this long, in this form.
+    At(usize, usize, Form),
     /// What starts at this byte may still become one.
     Maybe(usize),
     No,
 }
 
-/// `<!--`, spaces, `bip:say`, then a space or the end of the note.
-fn find_open(text: &str) -> Open {
-    let mut from = 0;
-    while let Some(i) = text[from..].find('<').map(|i| i + from) {
-        match opening(&text[i..]) {
-            Some(Some(len)) => return Open::At(i, len),
-            Some(None) => return Open::Maybe(i),
-            None => from = i + 1,
-        }
-    }
-    Open::No
+/// How a mark opened.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Form {
+    /// `<!--bip:say ` or `<!--bip:say-->`, as the soul teaches it.
+    Note,
+    /// Another `<!--…bip:say` (another case, no space after it).
+    Loose,
+    /// `<bip:say…`: closed by `</bip:say>` only.
+    Tag,
+    /// `bip:say…` starting a line.
+    Bare,
 }
 
-/// The opening at the start of `text`: Some(Some(its length)), Some(None) when the text ends before it is known,
-/// None when it is not one.
-fn opening(text: &str) -> Option<Option<usize>> {
-    let mut rest = text;
-    for (i, part) in ["<!--", "", "bip:say"].iter().enumerate() {
-        if i == 1 {
-            rest = rest.trim_start();
-            if rest.is_empty() {
-                return Some(None);
-            }
-            continue;
-        }
-        if rest.len() < part.len() {
-            return part.starts_with(rest).then_some(None);
-        }
-        if !rest.starts_with(part) {
-            return None;
-        }
-        rest = &rest[part.len()..];
+enum Eat<'a> {
+    /// The word, then this.
+    Done(&'a str),
+    /// The text ends inside the word.
+    More,
+    No,
+}
+
+/// `word` (any case) at the start of `text`.
+fn eat<'a>(text: &'a str, word: &str) -> Eat<'a> {
+    let n = word.len().min(text.len());
+    if !text.as_bytes()[..n].eq_ignore_ascii_case(&word.as_bytes()[..n]) {
+        Eat::No
+    } else if n < word.len() {
+        Eat::More
+    } else {
+        Eat::Done(&text[n..])
     }
-    match rest.chars().next() {
-        None => Some(None),
-        Some(c) if c.is_whitespace() => Some(Some(text.len() - rest.len() + c.len_utf8())),
-        Some('-') if rest.len() < CLOSE.len() => CLOSE.starts_with(rest).then_some(None),
-        Some('-') if rest.starts_with(CLOSE) => Some(Some(text.len() - rest.len())),
-        _ => None,
+}
+
+/// `<!--`, spaces, `bip:say`; or `<bip:say` (`<bip:say>…</bip:say>`): Some(Some(the opening's length, its form)),
+/// Some(None) when the text ends before it is known, None when it is not one.
+fn tagged_opening(text: &str) -> Option<Option<(usize, Form)>> {
+    match eat(text, "<!--") {
+        Eat::Done(rest) => {
+            let rest = rest.trim_start();
+            let Some((len, after)) = named(text, rest)? else { return Some(None) };
+            // the soul's own note: `bip:say` then a space or `-->` (its next character tells)
+            let exact = rest.starts_with(NAME);
+            return Some(match after.chars().next() {
+                None => None,
+                Some(c) if exact && c.is_whitespace() => Some((len, Form::Note)),
+                Some('-') if exact && after.starts_with(CLOSE) => Some((len, Form::Note)),
+                Some('-') if exact && CLOSE.starts_with(after) => None,
+                Some(_) => Some((len, Form::Loose)),
+            });
+        }
+        Eat::More => return Some(None),
+        Eat::No => {}
+    }
+    let rest = text.strip_prefix('<')?;
+    Some(named(text, rest)?.map(|(len, _)| (len, Form::Tag)))
+}
+
+/// A line's spaces, then `bip:say`.
+fn bare_opening(text: &str) -> Option<Option<(usize, Form)>> {
+    Some(named(text, text.trim_start_matches([' ', '\t']))?.map(|(len, _)| (len, Form::Bare)))
+}
+
+/// The mark's name at the start of `rest` (the end of `text`): the opening's length from `text`'s start and what
+/// follows it; Some(None) when the text ends before it is known.
+fn named<'a>(text: &str, rest: &'a str) -> Option<Option<(usize, &'a str)>> {
+    match eat(rest, NAME) {
+        Eat::Done(after) => Some(Some((text.len() - after.len(), after))),
+        Eat::More => Some(None),
+        Eat::No => None,
     }
 }
 
@@ -554,6 +727,150 @@ cher, A, a une terrasse : 95 euros.-->";
         }
         assert_eq!(strip("Ok <!--bip:say un--> et <!--bip:say deux-->"), "Ok  et");
         assert_eq!(split("Ok <!--bip:say un--> et <!--bip:say deux-->").1.as_deref(), Some("un deux"));
+    }
+
+    /// Alex 05/12 08:00 (iPhone): an agent's first bubble showed, raw, its spoken version in a form the soul never
+    /// taught (no `<!--`, an XML-like close). Every form models write leaves the text, whatever the cuts.
+    #[test]
+    fn the_forms_models_write_leave_the_text_whatever_the_cuts() {
+        let written = "Voici la liste :\n- A\n- B";
+        for mark in [
+            "<bip:say>Deux choses, A et B.</bip:say>",
+            "bip:sayDeux choses, A et B.</bip:say>",
+            "  Bip:Say: Deux choses, A et B.</bip:say >",
+            "<!--bip:say Deux choses, A et B.</bip:say>",
+            "<!--bip:say Deux choses, A et B.</bip:say>-->",
+            "<!-- bip:say Deux choses, A et B. -->",
+            "<!--BIP:SAY Deux choses, A et B.-->",
+            "<BIP:SAY>Deux choses,\nA et B.</BIP:SAY>",
+            "<!--bip:sayDeux choses, A et B.-->",
+        ] {
+            let reply = format!("{written}\n{mark}");
+            let spoken = Some("Deux choses, A et B.".to_string());
+            assert_eq!(split(&reply), (written.to_string(), spoken.clone()), "{mark}");
+            for step in [1, 2, 3, 5, 7, 64] {
+                let (shown, said) = streamed(&reply, step);
+                assert_eq!((shown.trim_end(), said.clone()), (written, spoken.clone()), "{mark}, step {step}");
+            }
+            // words after the mark stay
+            let more = format!("{written}\n{mark}\nLa suite.");
+            assert_eq!(split(&more).0.replace("\n\n", "\n"), format!("{written}\nLa suite."), "{mark}");
+            for step in [1, 3, 64] {
+                assert_eq!(streamed(&more, step).0.replace("\n\n", "\n"), format!("{written}\nLa suite."), "{mark}");
+            }
+        }
+    }
+
+    /// The reply of 05/12 was only its spoken version: its words are the message, shown and spoken. The same for the
+    /// note as the soul teaches it (alone, it left an empty message), an empty mark before the words, a mark never
+    /// closed, and one after another note of the app's.
+    #[test]
+    fn a_message_that_is_only_its_spoken_version_shows_its_words() {
+        let sentence = "Je regarde la vidéo et je vous prépare la transcription, le résumé et la vérification des \
+chiffres — cela me prend quelques minutes.";
+        for reply in [
+            format!("bip:say{sentence}</bip:say>"),
+            format!("<!--bip:say {sentence}-->"),
+            format!("\n<bip:say>\n{sentence}\n</bip:say>\n"),
+            format!("<!--bip:say-->\n{sentence}"),
+            format!("bip:say {sentence}"),
+        ] {
+            assert_eq!(split(&reply), (sentence.to_string(), Some(sentence.to_string())), "{reply}");
+            for step in [1, 2, 3, 5, 7, 64, 400] {
+                let (shown, said) = streamed(&reply, step);
+                assert_eq!((shown.trim(), said.as_deref()), (sentence, Some(sentence)), "{reply}, step {step}");
+            }
+        }
+        let renamed = "<!--bip:renamed bip Léon-->\n<!--bip:say Je m'appelle Léon.-->";
+        assert_eq!(
+            split(renamed),
+            ("<!--bip:renamed bip Léon-->\nJe m'appelle Léon.".to_string(), Some("Je m'appelle Léon.".into()))
+        );
+        // its lines kept as written in the text, on one line in the spoken version
+        assert_eq!(split("<!--bip:say Une.\nDeux.-->"), ("Une.\nDeux.".to_string(), Some("Une. Deux.".into())));
+        // a file of the reply is its own: the mark stays out
+        assert_eq!(split("MEDIA:/p/x.png\n<!--bip:say La photo.-->").0, "MEDIA:/p/x.png");
+    }
+
+    /// A run's messages (a call between them, media.rs): each its own. The first, only its spoken version, gives its
+    /// words at the cut; the next starts at a line's start, without the first's spoken version.
+    #[test]
+    fn a_call_ends_the_message_before_it() {
+        let mut filter = SayFilter::default();
+        assert_eq!(filter.feed("bip:sayJe regarde.</bi"), "");
+        assert_eq!(filter.feed("p:say>"), "");
+        assert_eq!(filter.cut(), "Je regarde.");
+        assert_eq!(filter.spoken(), None, "the next message's own");
+        let mut shown = filter.feed("bip:sayC'est lancé.</bip:say>");
+        shown.push_str(&filter.finish());
+        assert_eq!((shown.as_str(), filter.spoken().as_deref()), ("C'est lancé.", Some("C'est lancé.")));
+        // a message with words: nothing more at the cut, its spoken version gone with it
+        let mut filter = SayFilter::default();
+        assert_eq!(filter.feed("Liste :\n- a\n<!--bip:say Une chose.-->"), "Liste :\n- a\n");
+        assert_eq!(filter.cut(), "");
+        assert_eq!(filter.feed("Ok."), "Ok.");
+        assert_eq!((filter.finish(), filter.spoken()), (String::new(), None));
+        // what was held back as a maybe-mark goes out at the cut, never into the next message
+        let mut filter = SayFilter::default();
+        assert_eq!(filter.feed("Voilà\nbi"), "Voilà\n");
+        assert_eq!(filter.cut(), "bi");
+    }
+
+    /// « bip:say » in a sentence, in code, or a line that only starts like it: never a mark.
+    #[test]
+    fn bip_say_in_prose_and_code_stays() {
+        for text in [
+            "Le mot bip:say ne sert à rien ici.",
+            "Écris `bip:say` puis ta phrase.",
+            "```\nbip:say bonjour\n```",
+            "Exemple :\n~~~\nbip:say x</bip:say>\n~~~\nFin.",
+            "Voir <b>gras</b>, a<b et <p>bip</p>",
+            "Le bipeur\nbips\nbip:",
+            "  bonjour\n\tbip bip",
+            "B",
+        ] {
+            assert_eq!(split(text), (text.to_string(), None), "{text}");
+            for step in [1, 2, 3, 64] {
+                assert_eq!(streamed(text, step), (text.to_string(), None), "{text}, step {step}");
+            }
+        }
+        assert!(has_mark("x BIP:Say y") && !has_mark("bip:sa y"));
+    }
+
+    /// Review of 05/12: a text that names the mark (in inline code or a code block) keeps its words, and a
+    /// `<bip:say>` mark closes on `</bip:say>` only.
+    #[test]
+    fn a_quoted_mark_stays_and_a_tag_closes_on_its_tag() {
+        for text in [
+            "La marque `<bip:say>` n'est pas la bonne. Voici la suite : tout va bien.",
+            "J'utilise `<!--bip:say` pour la voix. La suite reste.",
+            "Exemple :\n```html\n<bip:say>Bonjour</bip:say>\n```\nFin.",
+        ] {
+            assert_eq!(split(text), (text.to_string(), None), "{text}");
+            for step in [1, 3, 64] {
+                assert_eq!(streamed(text, step), (text.to_string(), None), "{text}, step {step}");
+            }
+        }
+        let reply = "Texte.\n<bip:say>A --> B</bip:say>";
+        assert_eq!(split(reply), ("Texte.".to_string(), Some("A --> B".to_string())));
+        assert_eq!(streamed(reply, 1).1.as_deref(), Some("A --> B"));
+    }
+
+    /// What may be cut for good (jobs.rs `repair_reports`): every mark closed, or only the soul's own note left open.
+    #[test]
+    fn only_closed_marks_or_the_souls_note_are_settled() {
+        let settled = ["Voilà.\n<bip:say>Deux.</bip:say>", "Voilà.\n<!--bip:say La suite", "Ok <!--bip:say-->\nDit."];
+        for text in settled.into_iter().chain(["Rien."]) {
+            assert!(closed(text), "{text}");
+        }
+        for text in [
+            "La marque <bip:say> n'est pas la bonne. Voici la suite.",
+            "Le nom :\nbip:say est la marque.\nLa suite reste.",
+            "Voilà <!--bip:sayX la suite",
+            "Voilà <!--BIP:SAY la suite",
+        ] {
+            assert!(!closed(text), "{text}");
+        }
     }
 
     #[test]

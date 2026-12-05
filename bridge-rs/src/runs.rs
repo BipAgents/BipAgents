@@ -2041,6 +2041,7 @@ impl RunHub {
         // the model's words as Hermes keeps them (to recognise its reply), the apps' without MEDIA lines
         let written = as_str(event.data.get("output"));
         let delta = is_delta(&event.r#type);
+        let kind = event.r#type.clone();
         let mut shown = st.media.event(event);
         shown.extend(auto);
         // each step's time, the turn's (turn_status.rs), for the apps that read them
@@ -2074,7 +2075,8 @@ impl RunHub {
         if delta || shown.is_empty() {
             return; // its words and files passed on: nothing else to do with a delta
         }
-        let event = shown.remove(0);
+        // the event itself (a call's comes after the words of the message it ends: media.rs `cut`)
+        let event = shown.remove(shown.iter().position(|e| e.r#type == kind).unwrap_or(0));
         let kind = event.r#type.as_str();
         if kind == "tool.started" || kind == "tool.completed" || kind == SUBAGENT_START || kind == SUBAGENT_DONE {
             self.handoff(sub, &mut st, &event);
