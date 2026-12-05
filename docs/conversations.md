@@ -349,7 +349,10 @@ An agent message may carry `renamed: [{agent, name}]` (the agent renamed itself 
 updates the name at once, whenever it reads the item.
 
 Never items: hidden rows (`display_kind` hidden, inactive rows unless compacted, compression summaries), the bridge's
-own steers (`[bipagents:…]`), restore notes (`<!--bip:restore…-->`), user rows made only of `<!--bip:…-->` notes.
+own steers (`[bipagents:…]`), restore notes (`<!--bip:restore…-->`), user rows made only of `<!--bip:…-->` notes, the
+user rows Hermes writes itself (its nudges, e.g. « You just executed tool calls but returned an empty response… », its
+process notices, a compaction's rows: bridge-rs/src/hermes_rows.rs, Alex 04/12) and its « (empty) » placeholder of a
+reply without words. A nudge never opens a turn; a process notice does. Hermes' transcript keeps them for the model.
 
 A conversation Hermes compacted in place keeps several rows per message (`message_uid`): the summarized one
 (compacted), the copies each compaction makes of the messages it keeps (the originals left inactive), and a summary

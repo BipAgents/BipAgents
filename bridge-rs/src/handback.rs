@@ -717,7 +717,8 @@ pub fn newer_than(rows: &[crate::Dict], since: f64) -> Newer {
             }
             "assistant" if newer.messages > 0 => {
                 let calls = row.get("tool_calls").is_some_and(crate::py::truthy);
-                if !calls && !crate::cronwatch::message_text(row).is_empty() {
+                // Hermes' « (empty) » placeholder answers nothing (hermes_rows.rs)
+                if !calls && !crate::hermes_rows::empty_reply(&crate::cronwatch::message_text(row)) {
                     newer.answered = true;
                 }
             }

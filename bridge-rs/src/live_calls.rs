@@ -336,7 +336,8 @@ pub fn call_lines_with(messages: &[Dict], said: &[(f64, String)]) -> (Vec<(Strin
         // what the person said (threads/timeline.rs): never Hermes' wrapper of words said during a turn, nor the
         // brake's note steered into it
         let text = if role == "user" { crate::threads::timeline::person_text(&text).unwrap_or_default() } else { text };
-        if !text.is_empty() {
+        // nor Hermes' « (empty) » placeholder of a reply without words (hermes_rows.rs)
+        if !text.is_empty() && !(role == "assistant" && crate::hermes_rows::empty_reply(&text)) {
             lines.push((role.to_string(), pystr::head(&text, LINE_CHARS)));
         }
     }

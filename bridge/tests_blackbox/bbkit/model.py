@@ -20,6 +20,7 @@ Installed as `FakeHermes.override`, it takes only the runs it starts (every othe
 | `#carte` | a map with the bridge's `map_image` tool (else a picture in the maps' folder), names it |
 | `#trajet` | a map with `map_image`, its card pasted into a `create_page` page, names the page only (as agents do) |
 | `#outil` | a tool call (`tool.started` / `tool.completed`, stored as Hermes' tool rows) before its words |
+| `#vide` | a tool call, then the model's empty reply: Hermes stores its « (empty) » placeholder and its nudge as a `user` row (agent/turn_empty_response.py, v0.23.1), then the words (Alex 04/12) |
 | `#question` | asks a question (`clarify.request`) and waits for the answer, then says it |
 | `#approbation` | asks to run a command (`approval.request`), waits, says what was decided |
 | `#secret` | calls the bridge's `ask_secret` (a card in the conversation) and waits for the person |
@@ -343,6 +344,14 @@ class ScriptedModel:
             opening = self.say(run, "Je cherche ça. ")
             self.tool(run, "web_search", {"query": "horaires piscine"},
                       lambda: "3 résultats : piscine Jean-Bouin, ouverte de 7 h à 21 h.", calls, results)
+        if "#vide" in words:
+            # no words before the call, none after its result: Hermes keeps « (empty) » and nudges the model on with a
+            # user row (agent/turn_empty_response.py), which then answers
+            self.tool(run, "web_search", {"query": "horaires piscine"},
+                      lambda: "3 résultats : piscine Jean-Bouin, ouverte de 7 h à 21 h.", calls, results)
+            results += [{"role": "assistant", "content": "(empty)", "timestamp": time.time()},
+                        {"role": "user", "content": EMPTY_TOOL_RESPONSE_NUDGE, "timestamp": time.time()}]
+            lines.append("La piscine Jean-Bouin est ouverte de 7 h à 21 h.")
         if "#note" in words:
             # the turn acts first (a note to its memory): words sent while it then answers wait for its next step
             # (Hermes' steer) and never restart it (bridge-rs/src/turn_restart.rs: only a turn that did nothing yet is)
@@ -496,6 +505,10 @@ class ScriptedModel:
         run.emit("run.completed", output=opening + reply, usage={"input_tokens": 1200, "output_tokens": 80})
         run.finish()
 
+
+# Hermes v0.23.1 agent/conversation_loop.py `_EMPTY_TOOL_RESPONSE_NUDGE`: its user row after an empty reply after tools
+EMPTY_TOOL_RESPONSE_NUDGE = ("You just executed tool calls but returned an empty response. Please process the tool "
+                             "results above and continue with the task.")
 
 REEL = ("Bonne idée ! Pour ton week-end à Lyon, commence samedi matin par le marché de la Croix-Rousse, puis balade-toi "
         "sur les quais de Saône jusqu’au Vieux Lyon. L’après-midi, le parc de la Tête d’Or est parfait s’il fait beau. "

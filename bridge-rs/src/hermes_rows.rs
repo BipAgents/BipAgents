@@ -1,0 +1,178 @@
+//! The rows Hermes writes itself into a conversation: never the person's words, never the agent's reply.
+//!
+//! 04/12, Alex on his iPhone (Vie, pre-test place): after tool calls an agent bubble « (empty) », then a bubble of his
+//! own « You just executed tool calls but returned an empty response. Please process the tool results above and
+//! continue with the task. », then the answer. When the model answers nothing after tools, Hermes stores its reply as
+//! the placeholder « (empty) » and nudges it on with a `user` row (agent/turn_empty_response.py); our patch 0010's
+//! retries write the same pair with their own line. Hermes keeps them in its transcript for the model, which must still
+//! see them: only the bridge's readers leave them out, all by this one rule (`wrote`, `empty_reply`):
+//!
+//! - the timeline the apps draw (threads/timeline.rs `person_words`, `segment_items`), and so the home's preview, read
+//!   from it (AgentStore `refreshLatest`, AgentStore.kt `mainLine`);
+//! - every reader of the person's words through `person_said` / `person_text` / `person_message`: search, read-only
+//!   shares, a Live call's record and the next call's brief, a rescued task's request, the calendar, a hand-back's
+//!   « wrote since »;
+//! - the agent's reply: a turn Hermes ended in its store (cronwatch.rs `final_reply`, its push), a read-only share,
+//!   search, a Live call's record and brief, a hand-back's « answered », the calendar's last words;
+//! - the Carnet's nightly pass (notebook/tidy.rs `turns`) and the offer ideas (offer_ideas.rs `new_turns`).
+//!
+//! The `user` rows, pinned Hermes v0.23.1 (3b4215785) with our patches, as Hermes itself tells them from the person's
+//! (agent/context_compressor.py `_is_synthetic_compression_user_turn`: by content, its store drops the flags):
+//! - [`MARKS`], anywhere in the row: a compaction's summary (`SUMMARY_PREFIX`, the five historical ones,
+//!   `LEGACY_SUMMARY_PREFIX`), a summary merged after a kept message (`_MERGED_SUMMARY_DELIMITER`,
+//!   `_SUMMARY_END_MARKER`), its task list carried over (tools/todo_tool.py `TODO_INJECTION_HEADER`);
+//! - [`OPENINGS`], the row's start: its recovery nudges (agent/conversation_loop.py: the length and network
+//!   continuations, a dropped tool call's, a reasoning-only reply's, an acknowledgment's, a fragment's; the
+//!   verify-on-stop and kanban guards, agent/verification_stop.py, agent/kanban_stop.py), patch 0023's turn notes, all
+//!   « [System: … »; the language server's late verdicts (agent/turn_stop_gates.py `_late_lsp_verdicts`, a durable
+//!   row); a background process's notice (`_BACKGROUND_PROCESS_NOTIFICATION_PREFIX`, its watch matches too:
+//!   gateway/run.py) and a batch of them (gateway/run_notifications.py), the input of a run of its own;
+//! - [`LINES`], the whole row: the continuation markers after a compaction, the request at the end of the tool budget
+//!   (`MAX_ITERATIONS_SUMMARY_REQUEST`), the dropped tool call's and the empty reply's nudges
+//!   (`_DROPPED_TOOLCALL_NUDGE_CONTENT`, `_EMPTY_TOOL_RESPONSE_NUDGE`), patch 0010's « answer now » retries.
+
+/// Hermes' reply placeholder: a model's turn with no words (after its retries, or before its nudge after tools).
+pub const EMPTY: &str = "(empty)";
+
+/// In a `user` row, anywhere: Hermes' compaction rows.
+const MARKS: [&str; 5] = [
+    "[CONTEXT COMPACTION",
+    "[CONTEXT SUMMARY]:",
+    "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]",
+    "--- END OF CONTEXT SUMMARY",
+    "[Your active task list was preserved across context compression]",
+];
+
+/// A `user` row starting so: Hermes' nudges and notes, its background process notices.
+const OPENINGS: [&str; 3] = [
+    "[System: ",
+    "[System note: the language server reported problems in files you edited this turn",
+    PROCESS_NOTICE,
+];
+
+/// Hermes' notice that a process it ran in the background ended (or matched its watch pattern): a run of its own.
+const PROCESS_NOTICE: &str = "[IMPORTANT: Background process ";
+
+/// A batch of those notices: « [IMPORTANT: <n> background processes completed for this session. ».
+const PROCESS_BATCH: (&str, &str) = ("[IMPORTANT: ", " background processes completed for this session.");
+
+/// A `user` row that is exactly one of these (spaces around trimmed).
+const LINES: [&str; 7] = [
+    "Continue from the compressed conversation context above. This marker exists because no human user turn was available.",
+    "Continue from the compressed conversation context above. This marker exists because the compacted transcript \
+     contained no preserved user turn.",
+    "You've reached the maximum number of tool-calling iterations allowed. Please provide a final response summarizing \
+     what you've found and accomplished so far, without calling any more tools.",
+    "Your previous turn indicated a tool call but none was included. Do not narrate a plan or restate intent — issue \
+     the actual tool call now to continue the task.",
+    "You just executed tool calls but returned an empty response. Please process the tool results above and continue \
+     with the task.",
+    // patch 0010 (agent/turn_empty_response.py `_ANSWER_NOW`, `_ANSWER_NOW_NO_TOOLS`)
+    "Answer the person now in plain text, or call one of the tools listed in this request (a tool that is not listed: \
+     find it with tool_search, run it with tool_call).",
+    "Answer the person now, in plain text, with what you already have.",
+];
+
+/// Whether a `user` row's words (the bridge's notes already off) are Hermes' own: never the person's.
+pub fn wrote(words: &str) -> bool {
+    let text = words.trim();
+    MARKS.iter().any(|m| text.contains(m))
+        || OPENINGS.iter().any(|o| text.starts_with(o))
+        || process_batch(text)
+        || LINES.contains(&text)
+}
+
+/// Whether Hermes wrote that row within a turn going on (a nudge, a compaction's rows): unlike its background
+/// process notices, the input of a run of its own, it never opens a turn.
+pub fn within_turn(words: &str) -> bool {
+    let text = words.trim();
+    wrote(text) && !text.starts_with(PROCESS_NOTICE) && !process_batch(text)
+}
+
+/// Whether an `assistant` row's words say nothing: none, or Hermes' placeholder [`EMPTY`].
+pub fn empty_reply(words: &str) -> bool {
+    let text = words.trim();
+    text.is_empty() || text == EMPTY
+}
+
+fn process_batch(text: &str) -> bool {
+    let (open, rest) = PROCESS_BATCH;
+    text.strip_prefix(open)
+        .map(|after| after.trim_start_matches(|c: char| c.is_ascii_digit()))
+        .is_some_and(|after| after.len() < text.len() - open.len() && after.starts_with(rest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Alex's sequence of 04/12: the nudge after an empty reply after tools, its placeholder, then the answer.
+    #[test]
+    fn the_empty_reply_and_its_nudge_are_hermes() {
+        assert!(wrote(
+            "You just executed tool calls but returned an empty response. Please process the tool results above and \
+             continue with the task."
+        ));
+        assert!(wrote("  You just executed tool calls but returned an empty response. Please process the tool results \
+                       above and continue with the task.\n"));
+        assert!(empty_reply("(empty)") && empty_reply(" (empty)\n") && empty_reply("") && empty_reply("  "));
+        assert!(!empty_reply("Voici les horaires.") && !empty_reply("(empty) mais non"));
+    }
+
+    /// Every line of the list, as Hermes v0.23.1 and patch 0010 write it.
+    #[test]
+    fn every_nudge_line_and_note_is_hermes() {
+        for line in LINES {
+            assert!(wrote(line) && within_turn(line), "{line}");
+        }
+        for nudge in [
+            "[System: Your previous response was truncated by the output length limit. Continue exactly where you left \
+             off. Do not restart or repeat prior text. Finish the answer directly.]",
+            "[System: The previous response was cut off by a network error mid-stream — a transport interruption, NOT \
+             a change in your capabilities.]",
+            "[System: Your previous tool call (write_file) was too large and the stream timed out before it could be \
+             delivered.]",
+            "[System: Continue now. Execute the required tool calls and only send your final answer after completing \
+             the task.]",
+            "[System: Your previous message ended the turn with a fragment that is not a usable answer.]",
+            "[System: You are a Hermes kanban worker. A plain-text reply is NOT a valid way to end.]",
+            "[System note: the language server reported problems in files you edited this turn, after those tool \
+             results had returned. Fix them if they are real, then give your final answer.]\n\nmain.py:3: error",
+            "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted.",
+            "D'accord\n\n[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\n\n[CONTEXT COMPACTION — REFERENCE ONLY] …",
+            "[Your active task list was preserved across context compression]\n- [ ] book",
+        ] {
+            assert!(wrote(nudge) && within_turn(nudge), "{nudge}");
+        }
+    }
+
+    /// Its background process notices are Hermes' too, but the input of a run of its own: they open a turn.
+    #[test]
+    fn a_process_notice_is_hermes_and_opens_a_run() {
+        for notice in [
+            "[IMPORTANT: Background process proc_1 completed normally] Command: ls",
+            "[IMPORTANT: Background process proc_2 matched watch pattern \"done\".\nCommand: make]",
+            "[IMPORTANT: 3 background processes completed for this session.\nTreat these results as one batch.",
+        ] {
+            assert!(wrote(notice) && !within_turn(notice), "{notice}");
+        }
+        assert!(!wrote("[IMPORTANT:  background processes completed for this session."));
+    }
+
+    /// The person's own words stay theirs, even near Hermes' (a quote mid-message, a lookalike).
+    #[test]
+    fn the_persons_words_are_never_hermes() {
+        for words in [
+            "Bonjour",
+            "Quels sont les horaires de la piscine ?",
+            "Il m'a répondu [System: rien] hier",
+            "System: test",
+            "(empty)",
+            "[IMPORTANT: lis ça] stp",
+            "Answer the person now",
+            "You just executed tool calls but returned an empty response.",
+        ] {
+            assert!(!wrote(words), "{words}");
+        }
+    }
+}

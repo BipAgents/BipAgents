@@ -119,7 +119,9 @@ pub struct Turn {
     pub covered: bool,
 }
 
-/// The turns of `messages` (oldest first).
+/// The turns of `messages` (oldest first). A row Hermes wrote itself (its nudge after an empty reply, a compaction's
+/// rows: hermes_rows.rs) is no turn of the person's: the agent's words after it stay in the turn it went on with, and
+/// its « (empty) » placeholder is no reply.
 pub fn turns(messages: &[Dict]) -> Vec<Turn> {
     let mut out: Vec<Turn> = Vec::new();
     for message in messages {
@@ -128,6 +130,7 @@ pub fn turns(messages: &[Dict]) -> Vec<Turn> {
             continue;
         }
         match role {
+            "user" if crate::hermes_rows::wrote(&crate::threads::timeline::NOTES.replace_all(&content(message), "")) => {}
             // without the app's note that it answered at once (instant_reply.rs): not the person's words
             "user" => out.push(Turn {
                 person: tk::squeeze(&crate::instant_reply::without_note(&content(message))),
@@ -140,7 +143,7 @@ pub fn turns(messages: &[Dict]) -> Vec<Turn> {
                         turn.covered = true;
                     }
                     let text = tk::squeeze(&crate::spoken::strip(&content(message))); // its words (spoken.rs)
-                    if !text.is_empty() {
+                    if !crate::hermes_rows::empty_reply(&text) {
                         turn.reply = text;
                     }
                 }
@@ -878,6 +881,25 @@ mod tests {
         let kept = keep(all);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].person, "Mon frère Paul arrive samedi");
+    }
+
+    /// Alex 04/12: Hermes' nudge after an empty reply is a `user` row, its « (empty) » placeholder the reply before it.
+    /// Neither is a turn of the person's nor the agent's reply: the answer after the nudge is the person's turn's.
+    #[test]
+    fn hermes_nudge_and_empty_reply_are_no_turn() {
+        let all = turns(&[
+            message("user", "Mon frère Paul arrive samedi à 10 h"),
+            message("assistant", "(empty)"),
+            message(
+                "user",
+                "You just executed tool calls but returned an empty response. Please process the tool results above \
+                 and continue with the task.",
+            ),
+            message("assistant", "Noté, Paul arrive samedi à 10 h."),
+        ]);
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].person, "Mon frère Paul arrive samedi à 10 h");
+        assert_eq!(all[0].reply, "Noté, Paul arrive samedi à 10 h.");
     }
 
     /// Model bench of 01/12 (carnet-no-health): a model files health said without a word the strict filing knows

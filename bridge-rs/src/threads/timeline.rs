@@ -25,8 +25,6 @@ const FAILED_NOT_PROCESSED: &str =
 pub(crate) const STEER_OPEN: &str = "[OUT-OF-BAND USER MESSAGE";
 const STEER_CLOSE: &str = "[/OUT-OF-BAND USER MESSAGE]";
 const RESCUE_MARK: &str = "[bipagents:loop_rescue]";
-/// Hermes' own word to the agent, posted as a user turn, when a process it ran in the background ends: never shown.
-const PROCESS_NOTICE: &str = "[IMPORTANT: Background process";
 /// Hermes patch 0023's turn notes (the memory written since the prompt, a run's instructions): joined to the API copy
 /// of the person's message (`api_content`), not its `content`; left out should one ever land in the words.
 const TURN_NOTES: [&str; 2] =
@@ -306,7 +304,8 @@ pub fn renamed_in(raw: &str) -> Vec<Value> {
 /// his own bubble, its `<!--bip:now-->` line in front of the mark): its notes, Hermes' wrapper of words added during
 /// the answer, 0023's turn notes. `Err(rescue line)` when the row is the brake's rescue input (its first paragraph,
 /// in the person's language: the only words of it they read); `Ok(None)` when nothing of it is the person's (a
-/// bridge steer, Hermes' process notice, notes only); else `Ok(Some((words, steered)))`.
+/// bridge steer, a row Hermes wrote itself — its nudges, its process notices, hermes_rows.rs `wrote`: Alex 04/12, its
+/// nudge after an empty reply shown as his own bubble —, notes only); else `Ok(Some((words, steered)))`.
 fn person_words(raw: &str) -> Result<Option<(String, bool)>, String> {
     let bare = NOTES.replace_all(raw, "");
     let bare = bare.trim();
@@ -315,7 +314,7 @@ fn person_words(raw: &str) -> Result<Option<(String, bool)>, String> {
     if let Some(rest) = words.strip_prefix(RESCUE_MARK) {
         return Err(rest.trim().split("\n\n").next().unwrap_or("").trim().to_string());
     }
-    if words.starts_with(PROCESS_NOTICE) {
+    if crate::hermes_rows::wrote(&words) {
         return Ok(None);
     }
     words = unwrapped(&words);
@@ -735,6 +734,9 @@ pub fn segment_items(
                 let text = if rehearsal { crate::urgent_pay::without_verdict(&text).unwrap_or(text) } else { text };
                 // a rescue turn the brake stopped too: Hermes' line closing it is not the agent's
                 let text = if rescuing && calls.is_empty() { crate::background_turn::without_hermes_lines(&text) } else { text };
+                // Hermes' « (empty) » placeholder of a reply without words is no message (Alex 04/12: a bubble « (empty) »
+                // after tool calls, before Hermes' nudge and the answer; hermes_rows.rs)
+                let text = if crate::hermes_rows::empty_reply(&text) { String::new() } else { text };
                 let renamed = renamed_in(&raw);
                 if !text.is_empty() || !attachments.is_empty() || !renamed.is_empty() {
                     // the rescue turn answered: its words say the rest
@@ -1111,12 +1113,15 @@ pub const OPENS: &str = "_opens";
 pub const REPLACES: &str = "_replaces";
 
 /// A row of the person's role with nothing of theirs that opens a turn: the input of a run Hermes or the bridge
-/// started (notes only, Hermes' process notice). Never a steer within a turn (the bridge's, wrapped by Hermes), nor
-/// the bridge's note going on with the turn after a stop (`go_on`).
+/// started (notes only, Hermes' process notice). Never a steer within a turn (the bridge's, wrapped by Hermes), the
+/// bridge's note going on with the turn after a stop (`go_on`), nor a row Hermes wrote within the turn going on (its
+/// nudge after an empty reply, 04/12: hermes_rows.rs `within_turn`).
 fn opens_turn(row: &Row, raw: &str) -> bool {
+    let bare = NOTES.replace_all(raw, "");
     row.display_kind.as_deref() != Some("steer")
-        && steer_words(NOTES.replace_all(raw, "").trim()).is_none()
+        && steer_words(bare.trim()).is_none()
         && !raw.contains(crate::go_on::MARK)
+        && !crate::hermes_rows::within_turn(&bare)
 }
 
 /// An item a waiting card can go after: one the apps draw a line for under its own id. Not a message drawn only by
@@ -1899,6 +1904,63 @@ not from your person: you have read the page 5 times\n[/OUT-OF-BAND USER MESSAGE
         let got = items(&[photo]);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].body["attachments"][0]["kind"], "image");
+    }
+
+    /// Alex 04/12 (iPhone, Vie, pre-test place): after tool calls the model answered nothing; Hermes stored its reply as
+    /// « (empty) » and nudged it with a `user` row, then the answer came. Shown: an agent bubble « (empty) », the nudge as
+    /// his own message, the answer in a turn of its own. Now: his message, the tool, the answer, in his turn
+    /// (hermes_rows.rs). Every nudge of Hermes' alike; its background process notice still opens a run of its own.
+    #[test]
+    fn hermes_empty_reply_and_its_nudge_never_show() {
+        let alex = |nudge: &str| {
+            let mut rows = vec![
+                row(1, "user", json!("<!--bip:now x-->Les horaires de la piscine ?")),
+                row(2, "assistant", json!("")),
+                row(3, "tool", json!("Piscine Jean-Bouin : 7 h - 21 h.")),
+                row(4, "assistant", json!("(empty)")),
+                row(5, "user", json!(nudge)),
+                row(6, "assistant", json!("La piscine Jean-Bouin est ouverte de 7 h à 21 h.")),
+            ];
+            rows[1].tool_calls = Some(json!([{"id": "c1", "function": {"name": "web_search", "arguments": "{}"}}]));
+            rows[2].tool_call_id = Some("c1".into());
+            items(&rows)
+        };
+        for nudge in [
+            "You just executed tool calls but returned an empty response. Please process the tool results above and \
+             continue with the task.",
+            "Answer the person now, in plain text, with what you already have.",
+            "You've reached the maximum number of tool-calling iterations allowed. Please provide a final response \
+             summarizing what you've found and accomplished so far, without calling any more tools.",
+            "[System: Continue now. Execute the required tool calls and only send your final answer after completing the \
+             task.]",
+        ] {
+            let got = alex(nudge);
+            let shown: Vec<(&str, &str)> =
+                got.iter().map(|i| (i.body.get("role").and_then(Value::as_str).unwrap_or(i.kind()), i.text())).collect();
+            assert_eq!(
+                shown,
+                [
+                    ("person", "Les horaires de la piscine ?"),
+                    ("tool", ""),
+                    ("agent", "La piscine Jean-Bouin est ouverte de 7 h à 21 h.")
+                ],
+                "{nudge}"
+            );
+            // the answer is in his turn: the nudge opened none (a waiting card, a background turn's code word)
+            assert!(got.iter().all(|i| i.turn == got[0].id && !i.body.contains_key(OPENS)), "{nudge}");
+            assert_eq!(person_text(nudge), None);
+            assert_eq!(person_message(&json!(nudge)), None);
+        }
+        // Hermes' process notice: never his words either, but the run it starts opens a turn
+        let got = items(&[
+            row(1, "user", json!("Lance la sauvegarde")),
+            row(2, "assistant", json!("C'est lancé.")),
+            row(3, "user", json!("[IMPORTANT: Background process proc_1 completed normally] Command: backup")),
+            row(4, "assistant", json!("La sauvegarde est finie.")),
+        ]);
+        let texts: Vec<&str> = got.iter().map(Item::text).collect();
+        assert_eq!(texts, ["Lance la sauvegarde", "C'est lancé.", "La sauvegarde est finie."]);
+        assert!(got[2].body.contains_key(OPENS) && !got[1].body.contains_key(OPENS));
     }
 
     #[test]

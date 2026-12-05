@@ -796,6 +796,13 @@ fn a_compaction_summary_and_hermes_own_user_rows_never_reach_a_pass() {
     assert_eq!(people, 2, "{turns:?}");
     assert_eq!(turns, vec![("Je prépare le semi".to_string(), "Super.".to_string()),
                            ("Et samedi ?".to_string(), "Footing léger.".to_string())]);
+    // Alex 04/12: Hermes' « (empty) » placeholder is never the agent's words, its nudge after it never the person's
+    let empty_nudge = message("user", "You just executed tool calls but returned an empty response. Please process the \
+        tool results above and continue with the task.");
+    let retry = message("user", "Answer the person now, in plain text, with what you already have.");
+    let (turns, people) =
+        new_turns(&[message("user", "Je prépare le semi"), message("assistant", "(empty)"), empty_nudge, retry]);
+    assert_eq!((turns, people), (vec![("Je prépare le semi".to_string(), String::new())], 1));
 }
 
 /// Bench 1.1 (24/11, `briefs/bench-1-1.md` problem 6): every pass of DeepSeek V4.1 Flash gave exactly its 400 output

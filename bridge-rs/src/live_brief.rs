@@ -205,7 +205,8 @@ pub fn exchanges(messages: &[Dict]) -> Vec<(String, String)> {
         // the person's own words (threads/timeline.rs): Hermes' wrapper of words added during a turn, the bridge's
         // steers and a sub-agent's report are not something they said
         let text = if role == "user" { crate::threads::timeline::person_text(&text).unwrap_or_default() } else { text };
-        if !text.is_empty() {
+        // nor Hermes' « (empty) » placeholder of a reply without words (hermes_rows.rs)
+        if !text.is_empty() && !(role == "assistant" && crate::hermes_rows::empty_reply(&text)) {
             out.push((role.to_string(), text));
         }
     }

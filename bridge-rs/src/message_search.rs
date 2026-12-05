@@ -512,8 +512,11 @@ pub fn search_store(
         let mut text = message_text(&content);
         if role == "user" {
             // the person's words only (threads/timeline.rs): not the bridge's words to the agent (a continuation's
-            // note quoting the reply, its steers), the app's notes, nor Hermes' wrapper of words added during a turn
+            // note quoting the reply, its steers), the app's notes, Hermes' wrapper of words added during a turn, nor a
+            // row Hermes wrote itself (its nudges: hermes_rows.rs)
             text = crate::threads::timeline::person_text(&text).unwrap_or_default();
+        } else if role == "assistant" && crate::hermes_rows::empty_reply(&text) {
+            continue; // Hermes' « (empty) » placeholder: no words of the agent's
         }
         if !matches_all(&text, words) {
             continue;

@@ -104,7 +104,8 @@ pub fn message_text(message: &Dict) -> String {
 ///
 /// Anything else means the run is still going: a tool result (the agent will continue), or an assistant
 /// message calling a tool, even with a comment ("je passe par terminal…") while a long tool runs (the
-/// podcast's synthesis takes minutes, so such a comment would otherwise look final).
+/// podcast's synthesis takes minutes, so such a comment would otherwise look final). Hermes' « (empty) »
+/// placeholder of a reply without words is no answer (hermes_rows.rs): never pushed as one.
 pub fn final_reply(messages: &[Dict]) -> Option<String> {
     for message in messages.iter().rev() {
         if lowered(message, "role") == "assistant" {
@@ -112,10 +113,10 @@ pub fn final_reply(messages: &[Dict]) -> Option<String> {
                 return None;
             }
             let text = message_text(message);
-            if !text.is_empty() {
+            if !crate::hermes_rows::empty_reply(&text) {
                 return Some(text);
             }
-            continue; // empty assistant message
+            continue; // empty assistant message, or Hermes' placeholder
         }
         return None; // a tool result or the prompt: still running
     }
@@ -645,6 +646,25 @@ mod tests {
             final_reply(&msgs(json!([prompt, calling, {"role": "tool", "content": "ok"},
                 {"role": "assistant", "content": "MEDIA:/m/podcast.mp3\n🎙️ Point du matin"}]))),
             Some("MEDIA:/m/podcast.mp3\n🎙️ Point du matin".into())
+        );
+    }
+
+    /// Alex 04/12: Hermes' « (empty) » placeholder (a reply without words) is never pushed as the agent's answer: not
+    /// before its nudge, not when the turn ended on it; the answer after the nudge is (hermes_rows.rs).
+    #[test]
+    fn hermes_empty_placeholder_is_no_final_reply() {
+        let prompt = json!({"role": "user", "content": "Les horaires de la piscine ?"});
+        let calling = json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "web_search"}}]});
+        let result = json!({"role": "tool", "content": "7 h - 21 h"});
+        let empty = json!({"role": "assistant", "content": "(empty)"});
+        let nudge = json!({"role": "user", "content": "You just executed tool calls but returned an empty response. \
+                           Please process the tool results above and continue with the task."});
+        assert_eq!(final_reply(&msgs(json!([prompt, calling, result, empty]))), None);
+        assert_eq!(final_reply(&msgs(json!([prompt, calling, result, empty, nudge]))), None);
+        let answer = json!({"role": "assistant", "content": "Ouverte de 7 h à 21 h."});
+        assert_eq!(
+            final_reply(&msgs(json!([prompt, calling, result, empty, nudge, answer]))),
+            Some("Ouverte de 7 h à 21 h.".into())
         );
     }
 

@@ -446,8 +446,11 @@ pub fn items_of(config: &Config, share: &Value, messages: &[Dict]) -> Vec<(Strin
                 None => continue,
             }
         } else {
-            // the agent's words: never its hidden spoken version nor a note of the app's (spoken.rs, timeline.rs)
-            split_media(&crate::threads::timeline::NOTES.replace_all(&crate::spoken::strip(&raw), ""))
+            // the agent's words: never its hidden spoken version nor a note of the app's (spoken.rs, timeline.rs), nor
+            // Hermes' « (empty) » placeholder (hermes_rows.rs)
+            let (words, paths) =
+                split_media(&crate::threads::timeline::NOTES.replace_all(&crate::spoken::strip(&raw), ""));
+            (if crate::hermes_rows::empty_reply(&words) { String::new() } else { words }, paths)
         };
         let mut media = Vec::new();
         if role == "assistant" {
@@ -1333,5 +1336,31 @@ mod tests {
         // a message that waited behind the turn, then started its own (msg_queue.rs)
         let queued = crate::instant_reply::with_note("Trouve un dentiste", crate::instant_reply::Mode::Queued);
         assert_eq!(person_text(&format!("<!--bip:now x-->\n{queued}")).as_deref(), Some("Trouve un dentiste"));
+    }
+
+    /// Alex 04/12: after tool calls, Hermes' « (empty) » placeholder and its nudge as a `user` row, then the answer. A
+    /// viewer reads the person's message and the answer only (hermes_rows.rs).
+    #[test]
+    fn a_viewer_never_reads_hermes_empty_reply_nor_its_nudge() {
+        let mut config = Config::with_key("k");
+        let dir = std::env::temp_dir().join(format!("rshare-nudge-{}", std::process::id()));
+        config.outbox.db_path = dir.join("outbox.db").to_string_lossy().into_owned();
+        let share = json!({"agent": "bip", "title": "Piscine", "from": "Alex", "ends": 2.0e9});
+        let messages: Vec<Dict> = [
+            json!({"role": "user", "content": "Les horaires de la piscine ?", "id": 1}),
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": "x"}], "id": 2}),
+            json!({"role": "tool", "content": "7 h - 21 h", "id": 3}),
+            json!({"role": "assistant", "content": "(empty)", "id": 4}),
+            json!({"role": "user", "content": "You just executed tool calls but returned an empty response. Please \
+                   process the tool results above and continue with the task.", "id": 5}),
+            json!({"role": "assistant", "content": "Ouverte de 7 h à 21 h.", "id": 6}),
+        ]
+        .into_iter()
+        .map(|v| v.as_object().unwrap().clone())
+        .collect();
+        let items = items_of(&config, &share, &messages);
+        let ids: Vec<&str> = items.iter().map(|(id, _)| id.as_str()).collect();
+        assert_eq!(ids, vec!["meta", "m-1", "m-6"]);
+        assert_eq!(items[2].1["text"], "Ouverte de 7 h à 21 h.");
     }
 }

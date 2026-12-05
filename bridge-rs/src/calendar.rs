@@ -227,7 +227,7 @@ pub fn add_asked(messages: &[Dict]) -> bool {
         .rev()
         .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
         .map(crate::cronwatch::message_text)
-        .find(|text| !text.trim().is_empty())
+        .find(|text| !crate::hermes_rows::empty_reply(text))
         .is_some_and(|text| questions_of(&text).iter().any(|q| ADD_OFFERED.iter().any(|w| q.contains(w)) && !a_choice(q)))
 }
 
