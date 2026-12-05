@@ -85,8 +85,8 @@ def test_a_relative_never_sees_the_pair_conversation(bridges, fakes):
     a = household(bridges, fakes, "alex", ["quotidien", "coach"])
     b = household(bridges, fakes, "marie", ["vie"])
     link(a, b)
-    # (1.2: Alex's own agents write to each other by default, « Isoler » aside; an agent shared with a relative is out
-    # of that circle, rules.rs `in_circle`: the pair is made before Coach is shared)
+    # (1.2: Alex's own agents write to each other by default, « Isoler » aside; since Alex 05/12 an agent shared with a
+    # relative too, unless the person answers « Oui » to « Isoler cet agent ? » at the share)
     give_tokens(a, TOKENS)
     fakes.hermes.run_output = "Sept heures."
     text, failed = ask(a, "quotidien", target="bip/coach", message="Combien d'heures ?")
@@ -96,7 +96,12 @@ def test_a_relative_never_sees_the_pair_conversation(bridges, fakes):
     assert b.post("/v1/shared-agents/coach__alex/add", headers=AUTH).status_code == 200
     give_tokens(a, TOKENS)
     text, failed = ask(a, "quotidien", target="bip/coach", message="Et hier ?")
-    assert failed, text   # shared with Marie: no more of Quotidien's messages
+    assert not failed, text   # shared with Marie: still one of Alex's agents
+    # « Isoler cet agent ? » Oui: no more of Quotidien's messages, said as a setting
+    assert a.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "coach", "on": True}).status_code == 200
+    give_tokens(a, TOKENS)
+    text, failed = ask(a, "quotidien", target="bip/coach", message="Et avant-hier ?")
+    assert failed and "Coach is isolated: you can change that on its page." in text, text
     # Marie's view of Coach: Alex's own conversations with it (read-only, none since the share), never the pair's
     mine = b.get("/v1/threads", params={"agent": "coach__alex"}, headers=AUTH)
     assert mine.status_code == 200, mine.text

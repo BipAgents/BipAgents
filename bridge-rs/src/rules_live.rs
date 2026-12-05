@@ -521,8 +521,8 @@ fn pairs_json(pairs: &[(String, String)], a: &str, b: &str) -> Vec<Value> {
 }
 
 /// The whole screen (`refresh`: their agents and their side asked first). Each agent: `isolated` (« Isoler »),
-/// `apart` (other people talk to it: the family's, a project agent, one shared with a relative or another household
-/// writes to; no « Isoler » for it), `health` (never read nor written by another agent).
+/// `apart` (others talk to it as their own: the family's, a project agent or one another household writes to; no
+/// « Isoler » for it), `health` (« Santé » on: like any other agent unless isolated, Alex 05/12).
 pub async fn screen(state: &AppState, refresh: bool) -> Value {
     if refresh {
         refresh_households(state).await;
@@ -530,6 +530,7 @@ pub async fn screen(state: &AppState, refresh: bool) -> Value {
     let config = state.config();
     let world = World::of(&config, true);
     let current = rules::load(&config);
+    let asks = crate::agent_shared_memory::read(&config).ask_isolate;
     let agents: Vec<Value> = config
         .agents
         .values()
@@ -541,6 +542,7 @@ pub async fn screen(state: &AppState, refresh: bool) -> Value {
                    "project": seen.is_some_and(|x| x.project),
                    "isolated": current.is_isolated(&a.name), "apart": apart,
                    "health": seen.is_some_and(|x| x.health),
+                   "ask": asks.contains(&a.name) && !current.is_isolated(&a.name),
                    "why_not": crate::shares::why_not(&config, a),
                    "managed": crate::peers::managed_home(&config, a).is_some()})
         })
@@ -574,7 +576,7 @@ pub async fn screen(state: &AppState, refresh: bool) -> Value {
         .collect();
     json!({
         "version": rules::VERSION,
-        "isolated": current.isolated, "family_talks": current.family_talks,
+        "isolated": current.isolated, "family_talks": current.family_talks, "family_only": current.family_only,
         "family": family, "family_elsewhere": elsewhere, "agents": agents, "households": households,
         "effective": {"links": pairs_json(&rules::effective_links(&world, &current), "from", "to"),
                       "reads": pairs_json(&rules::effective_reads(&world, &current), "reader", "source")},
@@ -642,7 +644,11 @@ pub async fn isolate(state: &AppState, agent: &str, on: bool) -> ApiResult<()> {
     }
     // the outside model's defaults first: a model changed a moment ago never makes the person's choice undone later
     crate::agent_shared_memory::guard_and_follow(config.clone(), &found).await;
-    if !on && config.cloud && crate::agent_shared_memory::outside_now(&config, &found).is_some() {
+    // on the offer, or shared with a relative (Alex 05/12: it has « Isoler », never the yes for an outside provider)
+    if !on
+        && (config.cloud || !crate::agent_shared_memory::takes_outside_yes(&config, agent))
+        && crate::agent_shared_memory::outside_now(&config, &found).is_some()
+    {
         return Err(HttpError::json(
             409,
             json!({"code": crate::agent_shared_memory::OUTSIDE_MODEL,
@@ -655,6 +661,10 @@ pub async fn isolate(state: &AppState, agent: &str, on: bool) -> ApiResult<()> {
         crate::agent_shared_memory::apply_isolation(&config, &found, on, py::time_time())?
     };
     tracing::info!(agent, isolated = on, "agent rules: « Isoler »");
+    // « Isoler cet agent ? » answered (its « Oui », or the switch itself): never asked again
+    if let Err(err) = crate::agent_shared_memory::answered(&config, agent) {
+        tracing::warn!(agent, error = %err, "« Isoler cet agent ? » answer not noted");
+    }
     if guard.links.is_some() {
         follow(state, &told).await;
     }
@@ -672,10 +682,28 @@ async fn set_isolated(State(state): State<AppState>, JsonObject(body): JsonObjec
     Ok(web::ok(screen(&state, false).await))
 }
 
+/// « Isoler cet agent ? » answered « Non » (contracts/shared-memory `routes.ask`): never asked again, nothing else
+/// changes. 400: not an agent of this place.
+async fn set_asked(State(state): State<AppState>, JsonObject(body): JsonObject) -> ApiResult<Response> {
+    let config = state.config();
+    let agent = text(&body, "agent");
+    if agent.contains(crate::households::SEPARATOR) || config.agent(Some(&agent)).is_none() {
+        return Err(HttpError::new(400, format!("unknown agent {agent}")));
+    }
+    crate::agent_shared_memory::answered(&config, &agent).map_err(|e| HttpError::new(500, e.to_string()))?;
+    tracing::info!(agent = %agent, "« Isoler cet agent ? »: « Non »");
+    Ok(web::ok(json!({"ok": true})))
+}
+
 /// « Parle à tes agents »: the family's agent may ask this person's own agents (rules.rs `family_talks`).
 async fn set_family_talks(State(state): State<AppState>, JsonObject(body): JsonObject) -> ApiResult<Response> {
     let on = flag(&body, "on")?;
-    changed(&state, Vec::new(), |r| r.family_talks = on).await
+    // the person's own choice: every one of their agents from now on (the 1.1 list the migration kept goes)
+    changed(&state, Vec::new(), |r| {
+        r.family_talks = on;
+        r.family_only = None;
+    })
+    .await
 }
 
 /// The rule asked for one way with a household, checked: under `only`, your own agents (way in), or ids of theirs
@@ -748,6 +776,7 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route("/agent-rules", get(get_screen))
         .route("/agent-rules/isolated", put(set_isolated))
+        .route("/agent-rules/asked", put(set_asked))
         .route("/agent-rules/family", put(set_family_talks))
         .route("/agent-rules/households/{id}", put(set_household))
         .route("/agent-rules/households/{id}/answer", post(answer_household))

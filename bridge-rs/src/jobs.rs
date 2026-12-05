@@ -96,10 +96,10 @@ pub const STOP_GRACE: f64 = 120.0;
 /// Finished tasks kept in the list, per agent.
 pub const KEPT_PER_AGENT: usize = 40;
 pub const REPORT_CHARS: usize = 4000;
-/// What goes back to the agent that started a task (`report_back`) instead of the report of an agent that holds its
-/// person's health data: it receives, never gives (souls.rs `SHARED_MEMORY_HEALTH_RULE`).
-pub const HEALTH_KEPT: &str = "Its result stays with your person in its own conversation (it holds their health data, \
-which never goes to another agent).";
+/// What goes back to the agent that started a task (`report_back`) instead of the report, once the two may no longer
+/// write to each other (« Isoler » turned on meanwhile; since Alex 05/12 the health agent has no rule of its own).
+pub const KEPT: &str = "Its result stays with your person in its own conversation: you two may no longer write to each \
+other (« Isoler »).";
 /// On a home install (its own model: no credit spent) the hidden limit is this many times the offer's: at the
 /// `[notebook]` prices 1 € is 1.8 M tokens, a cache read counting a tenth (task_cost.rs). Still a ceiling: the run hub
 /// stops a run before a call past it (runs.rs `cap`), the loop brake is untouched.
@@ -1694,8 +1694,8 @@ impl Jobs {
     /// A task another agent started with `back: true` (agent_messages.rs `launch`): its report told to that agent too,
     /// in the conversation it asked from (else its main one), as a note of its own short turn there; the pair's
     /// thread keeps it as the answer (its exchange's line counts it). That turn carries the task's chain on (what the
-    /// asker starts again from it counts there). An agent that holds its person's health data never sends a report to
-    /// another agent: the asker only hears that the task is over, its result stays with the person. No turn at all when
+    /// asker starts again from it counts there). Once the two may no longer write to each other (« Isoler » meanwhile),
+    /// the asker only hears that the task is over, its result stays with the person. No turn at all when
     /// others read that conversation of the asker's (agent_messages.rs `others_read`): the report stays in the pair's
     /// thread.
     async fn report_back(
@@ -1718,10 +1718,10 @@ impl Jobs {
         let (id, title) = (tk::str_or_empty(job.get("id")), tk::str_or_empty(job.get("title")));
         let shown = crate::agent_files::shown(agent).to_string();
         let over = why.map(|_| " (it stopped before its end)").unwrap_or("");
-        // its health switch on now (maybe since the start): nothing of what it found leaves its conversation
-        let health = crate::health::enabled(&config, &agent.name);
-        let said = if health {
-            HEALTH_KEPT.to_string()
+        // isolated now (maybe since the start): nothing of what it found leaves its conversation
+        let kept = !crate::rules::allows(&config, &agent.name, &asker.name);
+        let said = if kept {
+            KEPT.to_string()
         } else if report.trim().is_empty() {
             "(nothing written)".to_string()
         } else {
@@ -1737,9 +1737,9 @@ impl Jobs {
                 "a started task's report not told: others read the asker's conversation");
             return;
         }
-        let note = if health {
+        let note = if kept {
             format!(
-                "<!--bip:task\nThe task you gave {} (« {} ») is over{over}. {HEALTH_KEPT} If it matters to your person, \
+                "<!--bip:task\nThe task you gave {} (« {} ») is over{over}. {KEPT} If it matters to your person, \
 tell them in one plain sentence that {} finished it and has its result for them; else answer [SILENT].\n-->",
                 tk::in_note_line(&shown),
                 tk::in_note_line(&title),
@@ -1765,7 +1765,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         request.since = job.get("created").and_then(Value::as_f64);
         request.chain = chain_of(job);
         let outcome = hb::deliver(handback, &request).await;
-        tracing::info!(agent = %agent.name, asker = %asker.name, job = %id, by_agent = outcome.by_agent, health, "a started task's report told to the agent that asked");
+        tracing::info!(agent = %agent.name, asker = %asker.name, job = %id, by_agent = outcome.by_agent, kept, "a started task's report told to the agent that asked");
     }
 
     /// The conversation a task was launched from is told something changed (its version grows, the apps read it):

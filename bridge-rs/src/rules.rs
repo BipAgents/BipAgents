@@ -6,20 +6,24 @@
 //! - **« Isoler »** (`isolated`): an isolated agent reads no one and no one reads it, receives no message from the
 //!   others and writes to none, and is out of the shared memory (agent_shared_memory.rs keeps its `off` with it). The
 //!   protection of an outside model isolates the agent (agent_shared_memory.rs `guard`).
-//! - **Health stays closed**: the agent the person gave their health to (health.rs) is never read by another agent,
-//!   never written to and never writes to one, here or in another household (as shared_memory.rs: it gives nothing).
-//! - **Agents other people talk to stay apart**, both ways: the family's agent, a project agent, an agent shared with
-//!   a relative (agent_shares.rs) or one another household's agents may write to (`RECEIVERS_FACE_OTHERS`): they are
-//!   not « tes agents » for these rules (vault::others_facing_agents, as the shared memory).
+//! - **No rule of its own for health or a share** (Alex 05/12: « Il faut demander si on isole l'agent ou pas, pas
+//!   l'isoler par défaut »): the agent the person gave their health to (health.rs) and one shared with a relative
+//!   (agent_shares.rs) are « tes agents » like the others; the apps ask « Isoler cet agent ? » when « Santé » is turned
+//!   on and when an agent is shared, and « Oui » is the plain « Isoler ». (29/11 to 05/12 the health agent was closed
+//!   both ways and a shared one kept apart, by rule: that cut « Vie lit Wellness » and the podcast's sleep data.)
+//! - **Agents others talk to as their own stay apart**, both ways: the family's agent, a project agent (Alex 05/12:
+//!   always, no switch) and one another household's agents may write to (`RECEIVERS_FACE_OTHERS`): they are not
+//!   « tes agents » for these rules.
 //! - **« Parle à tes agents »** (`family_talks`): the family's agent may ask the person's own agents, each person for
 //!   their own (rules_live.rs; household_asks.rs for a family's agent living on a relative's place). Off by default.
+//!   Made from 1.1, only for the agents its list « Peut demander à » held (`family_only`), until the person sets it.
 //! - **A linked household** (`households`, by id): « ses agents écrivent aux tiens » (`in`: which of YOUR agents
 //!   theirs may write to) and « les tiens écrivent aux siens » (`out`: which of THEIR agents yours may write to), each
 //!   none | all | only [agents]: the agents named are always the receiving side's. A way works only when both
 //!   households allow it: what works is what both rules allow (`effective`), the other side's rule as its bridge last
 //!   told it (`theirs`, rules_live.rs: `POST /family/rules`, signed with the link's own key). Until it said, nothing.
-//!   Every agent of the sending side writes along a way that works, but for its isolated agents, its health agent and
-//!   its family's agent: each bridge leaves its own out. The messages go through the two bridges (household_asks.rs),
+//!   Every agent of the sending side writes along a way that works, but for its isolated agents and its family's
+//!   agent: each bridge leaves its own out. The messages go through the two bridges (household_asks.rs),
 //!   never Hermes' Bot Mode (Alex 21/11).
 //!
 //! Every gate asks this module (`may_write`, `may_read`, through `allows` / `reads_of` for a config): agent_files.rs
@@ -30,8 +34,8 @@
 //! `<data>/agent-rules.json` (0600), version 2. Made once at start from the version 1 file (`migrate_v1`, the rule of
 //! 28/11: « on garde ce qui protège, on remet le reste au défaut »): isolated, every agent that was « à l'écart », had
 //! its « Mémoire partagée » off, or had no link at all with another of the person's agents (under « Aucun » or
-//! « Certains »); the others open; the reads open (they were closed by default: nobody had closed them), health
-//! closed; « Parle à tes agents » on only where the family's agent could ask one of them; the households as they were.
+//! « Certains »); the others open; the reads open (they were closed by default: nobody had closed them); « Parle à
+//! tes agents » on only where the family's agent could ask one of them; the households as they were.
 //! What it did is said in its `migrated` record and the log. A place with no file at all (before 21/11): the pairs of
 //! peers.json and shares.json give the same (`migrate_v0`).
 //!
@@ -366,6 +370,11 @@ pub struct Rules {
     /// « Parle à tes agents »: the family's agent may ask this person's own agents.
     #[serde(default)]
     pub family_talks: bool,
+    /// « Parle à tes agents » as the migration from 1.1 made it: only the agents the family's agent could ask then, no
+    /// more (the review of health-isolated-default, point 5: the health agent was never in a 1.1 list by itself). None:
+    /// every one of the person's agents, the switch's own meaning (the person set it, or a new account).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family_only: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub households: BTreeMap<String, Household>,
     /// The shared folders' links the sandboxes were last mounted for (shares.rs): a change of the rules mounts them
@@ -395,6 +404,7 @@ impl Default for Rules {
             version: VERSION,
             isolated: Vec::new(),
             family_talks: false,
+            family_only: None,
             households: BTreeMap::new(),
             applied_reads: None,
             migrated: None,
@@ -418,9 +428,15 @@ impl Rules {
         self.closed || self.isolated.iter().any(|a| a == agent)
     }
 
+    /// Whether « Parle à tes agents » reaches `agent` (on, and in the 1.1 list the migration kept, if any).
+    pub fn family_reaches(&self, agent: &str) -> bool {
+        self.family_talks && self.family_only.as_ref().is_none_or(|only| only.iter().any(|a| a == agent))
+    }
+
     /// Sorted lists, no repeats: two equal rules are equal files.
     pub fn tidy(mut self) -> Rules {
         self.isolated = sorted(self.isolated);
+        self.family_only = self.family_only.map(sorted);
         for household in self.households.values_mut() {
             household.incoming = std::mem::take(&mut household.incoming).tidy();
             household.out = std::mem::take(&mut household.out).tidy();
@@ -435,6 +451,9 @@ impl Rules {
     /// An agent gone (deleted): out of every list naming it as one of yours.
     pub fn forget_agent(&mut self, agent: &str) {
         self.isolated.retain(|a| a != agent);
+        if let Some(only) = self.family_only.as_mut() {
+            only.retain(|a| a != agent);
+        }
         for household in self.households.values_mut() {
             if household.incoming.mode == Scope::Only {
                 household.incoming.agents.retain(|a| a != agent);
@@ -456,10 +475,12 @@ pub struct Agent {
     /// A project agent, shown to friends (project_agent.rs).
     #[serde(default)]
     pub project: bool,
-    /// Shared with a relative (agent_shares.rs): other people talk to it.
+    /// Shared with a relative (agent_shares.rs): like any other of the person's agents for these rules unless isolated
+    /// (Alex 05/12; the screen says it).
     #[serde(default)]
     pub shared: bool,
-    /// The person's health is given to it (health.rs): never read nor written by another agent.
+    /// The person's health is given to it (health.rs): like any other of the person's agents for these rules unless
+    /// isolated (Alex 05/12; the screen says it).
     #[serde(default)]
     pub health: bool,
     /// It can share and read folders (shares.rs `why_not`).
@@ -533,10 +554,9 @@ impl World {
     }
 }
 
-/// Your agents that take part in the households' rules: not isolated, not the health agent, not the family's agent
-/// nor a project agent.
+/// Your agents that take part in the households' rules: not isolated, not the family's agent nor a project agent.
 pub fn eligible(world: &World, rules: &Rules) -> Vec<String> {
-    world.agents.iter().filter(|a| !a.apart() && !a.health && !rules.is_isolated(&a.id)).map(|a| a.id.clone()).collect()
+    world.agents.iter().filter(|a| !a.apart() && !rules.is_isolated(&a.id)).map(|a| a.id.clone()).collect()
 }
 
 /// Whether another household's agents may write to `agent` (both sides agreeing), when that makes it one other people
@@ -549,10 +569,10 @@ fn receives_from_households(world: &World, rules: &Rules, agent: &str) -> bool {
             .any(|(id, h)| world.linked.contains(id) && h.effective(Way::In).contains(agent))
 }
 
-/// Whether `agent` is one of the person's own agents for the rules between them: not the family's, a project agent,
-/// one shared with a relative or that another household writes to, and not isolated.
+/// Whether `agent` is one of the person's own agents for the rules between them: not the family's, a project agent or
+/// one another household writes to, and not isolated. One shared with a relative is (Alex 05/12: asked at the share).
 pub fn in_circle(world: &World, rules: &Rules, agent: &Agent) -> bool {
-    !agent.apart() && !agent.shared && !rules.is_isolated(&agent.id) && !receives_from_households(world, rules, &agent.id)
+    !agent.apart() && !rules.is_isolated(&agent.id) && !receives_from_households(world, rules, &agent.id)
 }
 
 /// Whether `from` may write to `to` (an agent of this place by its id, another household's as `agent__household`).
@@ -562,19 +582,18 @@ pub fn may_write(world: &World, rules: &Rules, from: &str, to: &str) -> bool {
     }
     match (world.agent(from), world.agent(to)) {
         (Some(a), Some(b)) => {
-            if rules.is_isolated(&a.id) || rules.is_isolated(&b.id) || a.health || b.health {
+            if rules.is_isolated(&a.id) || rules.is_isolated(&b.id) {
                 return false;
             }
             if a.family {
-                // « Parle à tes agents »: the person's own agents only
-                return rules.family_talks && in_circle(world, rules, b);
+                // « Parle à tes agents »: the person's own agents only (those of its 1.1 list after the migration)
+                return rules.family_reaches(&b.id) && in_circle(world, rules, b);
             }
             in_circle(world, rules, a) && in_circle(world, rules, b)
         }
         (Some(a), None) => {
             let Some((agent, household)) = world.remote(to) else { return false };
             !a.apart()
-                && !a.health
                 && !rules.is_isolated(&a.id)
                 && world.linked.contains(&household)
                 && rules.households.get(&household).is_some_and(|h| h.effective(Way::Out).contains(&agent))
@@ -584,8 +603,7 @@ pub fn may_write(world: &World, rules: &Rules, from: &str, to: &str) -> bool {
             if world.family_elsewhere.contains(from) {
                 // the family's agent of another household: « Parle à tes agents », the person's own agents only
                 return world.linked.contains(&household)
-                    && rules.family_talks
-                    && !b.health
+                    && rules.family_reaches(&b.id)
                     && !rules.is_isolated(&b.id)
                     && in_circle(world, rules, b);
             }
@@ -600,21 +618,19 @@ pub fn opens_to(world: &World, rules: &Rules, household: &str, agent: &str) -> b
     let Some(b) = world.agent(agent) else { return false };
     !rules.closed
         && !b.apart()
-        && !b.health
         && !rules.is_isolated(&b.id)
         && world.linked.contains(household)
         && rules.households.get(household).is_some_and(|h| h.effective(Way::In).contains(&b.id))
 }
 
-/// Whether `reader` may read what `source` shares (both of this place, both able to share). The health agent reads
-/// the others' folders (as it receives the shared memory), no one reads its own.
+/// Whether `reader` may read what `source` shares (both of this place, both able to share): « Vie lit Wellness »,
+/// the health agent's folder too unless it is isolated (Alex 05/12).
 pub fn may_read(world: &World, rules: &Rules, reader: &str, source: &str) -> bool {
     let (Some(r), Some(s)) = (world.agent(reader), world.agent(source)) else { return false };
     r.id != s.id
         && !rules.closed
         && r.can_share
         && s.can_share
-        && !s.health
         && in_circle(world, rules, r)
         && in_circle(world, rules, s)
 }
@@ -703,7 +719,6 @@ pub fn household_receivers(world: &World, rules: &Rules) -> BTreeSet<String> {
 pub fn writes_to_households(world: &World, rules: &Rules, agent: &str) -> bool {
     let Some(a) = world.agent(agent) else { return false };
     !a.apart()
-        && !a.health
         && !rules.is_isolated(agent)
         && rules.households.iter().any(|(id, h)| world.linked.contains(id) && !h.effective(Way::Out).is_none())
 }
@@ -711,7 +726,7 @@ pub fn writes_to_households(world: &World, rules: &Rules, agent: &str) -> bool {
 /// The households whose agents may write to `agent`, or `agent` to theirs (vault.rs `others_names`).
 pub fn households_of(world: &World, rules: &Rules, agent: &str) -> Vec<String> {
     let Some(a) = world.agent(agent) else { return Vec::new() };
-    if a.apart() || a.health || rules.is_isolated(agent) {
+    if a.apart() || rules.is_isolated(agent) {
         return Vec::new();
     }
     rules
@@ -979,8 +994,8 @@ fn strings_of(data: &Value, key: &str) -> Vec<String> {
 ///
 /// Isolated: « à l'écart », the shared memory off, and, under « Aucun » or « Certains », every agent of the person's
 /// own (not the family's nor a project agent) that wrote to no other of them, was written to by none, read none and
-/// was read by none. Under « Tous » nobody lacked a link (a new agent joined at once). The reads open, the health
-/// closed (`may_read`); « Parle à tes agents » on when a family's agent of this place could ask one of them.
+/// was read by none. Under « Tous » nobody lacked a link (a new agent joined at once). The reads open (`may_read`);
+/// « Parle à tes agents » on when a family's agent of this place could ask one of them.
 pub fn migrate_v1(world: &World, v1: &Value, memory_off: &[String]) -> (Rules, Vec<String>) {
     let mut notes = Vec::new();
     // (a version 1 file always says both; one written by hand without them: fail-closed « Aucun »)
@@ -1067,27 +1082,34 @@ pub fn migrate_v1(world: &World, v1: &Value, memory_off: &[String]) -> (Rules, V
         };
         notes.push(format!("{}: no link with another of the person's agents, isolated{extra}", agent.id));
     }
-    let family_talks = v1
+    // « Parle à tes agents »: on where a family's agent of this place could ask some of the person's agents, for
+    // exactly those (review of health-isolated-default, point 5: never wider than 1.1, the health agent included)
+    let family_list: BTreeSet<String> = v1
         .get("family")
         .and_then(Value::as_object)
-        .is_some_and(|m| m.iter().any(|(fa, targets)| {
-            world.agent(fa).is_some_and(|a| a.family) && targets.as_array().is_some_and(|t| !t.is_empty())
-        }));
+        .into_iter()
+        .flat_map(|m| m.iter())
+        .filter(|(fa, _)| world.agent(fa).is_some_and(|a| a.family))
+        .flat_map(|(_, targets)| targets.as_array().cloned().unwrap_or_default())
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect();
+    let family_talks = !family_list.is_empty();
     if family_talks {
-        notes.push(
-            "the family's agent could ask some of the person's agents: « Parle à tes agents » on \
-             (covers every non-isolated own agent except health, including linked households' family agents)"
-                .to_string(),
-        );
+        notes.push(format!(
+            "the family's agent could ask some of the person's agents: « Parle à tes agents » on for them only ({})",
+            family_list.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
     }
+    let family_only = family_talks.then(|| family_list.into_iter().collect());
     let applied_reads = v1.get("applied_reads").cloned().and_then(|a| serde_json::from_value(a).ok());
     if read != "all" {
-        notes.push("the shared folders: read by the person's other agents now (the health agent's never)".to_string());
+        notes.push("the shared folders: read by the person's other agents now".to_string());
     }
     let rules = Rules {
         version: VERSION,
         isolated: isolated.into_iter().collect(),
         family_talks,
+        family_only,
         households,
         applied_reads,
         migrated: None,
@@ -1429,17 +1451,25 @@ mod tests {
         assert!(!writes_to_households(&w, &r, "kerfy") && households_of(&w, &r, "kerfy").is_empty());
     }
 
-    /// Obligatory (1.2): health is never read nor written by another agent (as shared_memory.rs: it gives nothing):
-    /// no one reads its folder, no one writes to it, it writes to no one, no household either way; it still reads the
-    /// others' folders. Red before: under « Tous » the health agent wrote and was written to like any other.
+    /// Alex 05/12 (« Il faut demander si on isole l'agent ou pas, pas l'isoler par défaut »): the health agent has no
+    /// rule of its own. Not isolated, « Vie lit Wellness » and Vie asks it, both ways, as with any of the person's
+    /// agents (the households and « Parle à tes agents » as for any of them); isolated by the person, it reads no one,
+    /// no one reads it, no message either way, no household. Red before (53e919aee, 29/11): closed by rule, isolated
+    /// or not.
     #[test]
-    fn health_is_never_read_nor_written_by_another_agent() {
+    fn the_health_agent_is_like_any_other_unless_the_person_isolates_it() {
         let w = world(&["vie", "sante", "famille", "wellness"], &["chi"]);
         let mut r = Rules { family_talks: true, ..Rules::default() };
-        assert!(may_read(&w, &r, "sante", "vie"), "it reads the others, as it receives the shared memory");
-        assert!(!may_read(&w, &r, "vie", "sante") && !may_read(&w, &r, "wellness", "sante"));
-        assert!(!effective_reads(&w, &r).iter().any(|(_, s)| s == "sante"));
+        assert!(may_read(&w, &r, "vie", "sante") && may_read(&w, &r, "sante", "vie"), "« Vie lit Wellness »");
+        assert!(may_write(&w, &r, "vie", "sante") && may_write(&w, &r, "sante", "vie"));
+        assert!(may_write(&w, &r, "famille", "sante"), "« Parle à tes agents » as for any of them");
         r.households.insert("chi".into(), chi(Rule::all(), Rule::all(), Some((Rule::all(), Rule::all()))));
+        // their agents writing to it make it one other people talk to, as for any of the person's agents
+        assert!(opens_to(&w, &r, "chi", "sante") && writes_to_households(&w, &r, "sante"));
+        assert!(eligible(&w, &r).contains(&"sante".to_string()));
+        // isolated by the person: out of everything, here and with the households
+        r.isolated.push("sante".into());
+        assert!(!may_read(&w, &r, "vie", "sante") && !may_read(&w, &r, "sante", "vie"));
         for other in ["vie", "wellness", "famille", "bip__chi"] {
             assert!(!may_write(&w, &r, other, "sante"), "{other} → sante");
             assert!(!may_write(&w, &r, "sante", other), "sante → {other}");
@@ -1447,15 +1477,61 @@ mod tests {
         assert!(!opens_to(&w, &r, "chi", "sante") && !writes_to_households(&w, &r, "sante"));
         assert!(!eligible(&w, &r).contains(&"sante".to_string()), "never told to a household");
         assert!(!effective_links(&w, &r).iter().any(|(a, b)| a == "sante" || b == "sante"));
+        assert!(!effective_reads(&w, &r).iter().any(|(a, b)| a == "sante" || b == "sante"));
+        // taken out again: as before, nothing kept from the isolation (the household writing to it, it is one other
+        // people talk to, apart from the person's other agents like any such agent)
+        r.isolated.clear();
+        assert!(opens_to(&w, &r, "chi", "sante") && may_write(&w, &r, "bip__chi", "sante"));
+        assert!(!may_write(&w, &r, "vie", "sante"));
+        r.households.clear();
+        assert!(may_read(&w, &r, "vie", "sante") && may_write(&w, &r, "vie", "sante"));
     }
 
-    /// The agents other people talk to stay apart from the person's own, both ways: the family's agent (but for
-    /// « Parle à tes agents »), a project agent, one shared with a relative, one another household writes to.
+    /// Un-isolating the health agent opens nothing more than un-isolating any agent of the person's: the same links,
+    /// reads and household ways as an ordinary agent in its place (Alex 05/12: « households, family and agents shared
+    /// with other people keep their own rules »).
+    #[test]
+    fn un_isolating_the_health_agent_opens_what_un_isolating_any_agent_opens() {
+        let mut w = world(&["vie", "sante", "famille", "projet"], &["chi"]);
+        w.family_elsewhere.insert("famille__alex".into());
+        let mut r = Rules { family_talks: false, ..Rules::default() };
+        r.households.insert("chi".into(), chi(Rule::only(["vie"]), Rule::all(), Some((Rule::all(), Rule::all()))));
+        let links = |w: &World, r: &Rules, id: &str| -> Vec<(String, String)> {
+            effective_links(w, r).into_iter().filter(|(a, b)| a == id || b == id)
+                .map(|(a, b)| (a.replace(id, "X"), b.replace(id, "X"))).collect()
+        };
+        let health = links(&w, &r, "sante");
+        let mut plain = w.clone();
+        plain.agents.iter_mut().for_each(|a| a.health = false);
+        assert_eq!(health, links(&plain, &r, "sante"), "the same as an ordinary agent");
+        // a household's way in names Vie only: never the health agent by itself, nor the family's or a project agent
+        assert!(!may_write(&w, &r, "bip__chi", "sante") && !opens_to(&w, &r, "chi", "sante"));
+        assert!(!may_write(&w, &r, "famille", "sante") && !may_write(&w, &r, "famille__alex", "sante"), "switch off");
+        assert!(!may_write(&w, &r, "projet", "sante") && !may_write(&w, &r, "sante", "projet"));
+    }
+
+    /// Alex 05/12: an agent shared with a relative is one of the person's agents for these rules unless isolated (the
+    /// apps ask « Isoler cet agent ? » when it is shared); a project agent always stays apart, with no switch. Red
+    /// before (53e919aee): `in_circle` left every shared agent out.
+    #[test]
+    fn an_agent_shared_with_a_relative_is_like_any_other_unless_isolated() {
+        let w = world(&["vie", "cuisine", "projet"], &[]);
+        let mut r = Rules::default();
+        assert!(may_write(&w, &r, "vie", "cuisine") && may_write(&w, &r, "cuisine", "vie"));
+        assert!(may_read(&w, &r, "vie", "cuisine") && may_read(&w, &r, "cuisine", "vie"));
+        assert!(!may_write(&w, &r, "vie", "projet") && !may_write(&w, &r, "projet", "vie"), "a project agent: apart");
+        r.isolated.push("cuisine".into());
+        assert!(!may_write(&w, &r, "vie", "cuisine") && !may_write(&w, &r, "cuisine", "vie"));
+        assert!(!may_read(&w, &r, "vie", "cuisine") && !may_read(&w, &r, "cuisine", "vie"));
+    }
+
+    /// The agents others talk to as their own stay apart from the person's own, both ways: the family's agent (but
+    /// for « Parle à tes agents »), a project agent, one another household writes to.
     #[test]
     fn agents_other_people_talk_to_stay_apart() {
-        let w = world(&["vie", "wellness", "projet", "cuisine", "famille"], &["chi"]);
+        let w = world(&["vie", "wellness", "projet", "famille"], &["chi"]);
         let mut r = Rules::default();
-        for apart in ["projet", "cuisine", "famille"] {
+        for apart in ["projet", "famille"] {
             for own in ["vie", "wellness"] {
                 assert!(!may_write(&w, &r, own, apart) && !may_read(&w, &r, own, apart), "{own} → {apart}");
                 assert!(!may_write(&w, &r, apart, own) && !may_read(&w, &r, apart, own), "{apart} → {own}");
@@ -1467,8 +1543,9 @@ mod tests {
         assert!(!may_write(&w, &r, "vie", "wellness") && !may_read(&w, &r, "wellness", "vie"));
     }
 
-    /// « Parle à tes agents » (1.2): off, the family's agent asks no one; on, only the person's own agents (never the
-    /// health agent, an isolated one, one shared with a relative, a project agent); no one writes to it.
+    /// « Parle à tes agents » (1.2): off, the family's agent asks no one; on, only the person's own agents (never an
+    /// isolated one nor a project agent; the health agent and one shared with a relative as any other since 05/12);
+    /// no one writes to it.
     #[test]
     fn the_familys_agent_talks_to_your_agents_only_when_you_say_so() {
         let w = world(&["vie", "wellness", "sante", "cuisine", "projet", "famille"], &[]);
@@ -1476,21 +1553,20 @@ mod tests {
         assert!(!may_write(&w, &r, "famille", "vie"));
         r.family_talks = true;
         assert!(may_write(&w, &r, "famille", "vie") && may_write(&w, &r, "famille", "wellness"));
-        for never in ["sante", "cuisine", "projet"] {
-            assert!(!may_write(&w, &r, "famille", never), "{never}");
-        }
+        assert!(may_write(&w, &r, "famille", "sante") && may_write(&w, &r, "famille", "cuisine"));
+        assert!(!may_write(&w, &r, "famille", "projet"));
         r.isolated.push("wellness".into());
         assert!(!may_write(&w, &r, "famille", "wellness"));
         assert!(!may_write(&w, &r, "vie", "famille") && !may_read(&w, &r, "famille", "vie"));
     }
 
     /// « Parle à tes agents » decides for the family's agent of another household too (its messages come through the
-    /// household link): never by the household's rules alone, never the health agent nor an isolated one.
+    /// household link): never by the household's rules alone, never an isolated one.
     #[test]
     fn the_familys_agent_elsewhere_follows_your_switch_not_the_households_rules() {
         let mut w = world(&["vie", "sante", "kerfy"], &["alex"]);
         w.family_elsewhere.insert("famille__alex".into());
-        let mut r = Rules { isolated: vec!["kerfy".into()], ..Rules::default() };
+        let mut r = Rules { isolated: vec!["kerfy".into(), "sante".into()], ..Rules::default() };
         r.households.insert("alex".into(), chi(Rule::all(), Rule::none(), Some((Rule::all(), Rule::none()))));
         assert!(may_write(&w, &r, "bip__alex", "vie"), "the household's rules for its other agents");
         assert!(!may_write(&w, &r, "famille__alex", "vie"), "its family's agent: the switch off");
@@ -1503,8 +1579,8 @@ mod tests {
     }
 
     /// Obligatory (1.2): what protected stays after the migration (« on garde ce qui protège »): « à l'écart », the
-    /// shared memory off, no link under « Certains » or « Aucun » → isolated; the others open, the reads open, health
-    /// closed; « Parle à tes agents » only where the family's agent could ask; the households as they were.
+    /// shared memory off, no link under « Certains » or « Aucun » → isolated; the others open, the reads open; « Parle à
+    /// tes agents » only where the family's agent could ask; the households as they were.
     #[test]
     fn the_migration_keeps_what_protected() {
         let w = world(&["vie", "wellness", "kerfy", "jardin", "budget", "famille"], &["chi"]);
@@ -1520,6 +1596,7 @@ mod tests {
         let (r, notes) = migrate_v1(&w, &v1, &["budget".to_string()]);
         assert_eq!(r.isolated, ["budget", "jardin", "kerfy"], "{notes:?}");
         assert!(r.family_talks);
+        assert_eq!(r.family_only, Some(vec!["vie".to_string()]), "1.1's list, no more");
         assert_eq!(r.households["chi"].incoming, Rule::only(["vie"]));
         assert_eq!(r.applied_reads, Some(p(&[("budget", "vie")])));
         assert!(may_write(&w, &r, "vie", "wellness") && may_read(&w, &r, "wellness", "vie"), "the others open");
@@ -1537,6 +1614,33 @@ mod tests {
         let (r, _) = migrate_v0(&w, Some(p(&[("vie", "wellness")])), None, &[]);
         assert_eq!(r.isolated, ["budget", "jardin", "kerfy"]);
         assert!(r.households.is_empty(), "the households' links are asked again");
+    }
+
+    /// Review of health-isolated-default, point 5 (the reviewer's probe): made from 1.1, « Parle à tes agents » reaches
+    /// exactly the agents the family's agent could ask then. Red before: on for one, it reached every agent of the
+    /// person's, the health agent too (no rule of its own since 05/12), and the whole family read its answers. Once the
+    /// person sets the switch, it means all of their agents.
+    #[test]
+    fn parle_a_tes_agents_from_1_1_reaches_its_1_1_list_only() {
+        let w = world(&["vie", "wellness", "sante", "famille"], &[]);
+        let v1 = json!({"version": 1, "write": "all", "read": "all", "family": {"famille": ["vie"]}});
+        let (mut r, notes) = migrate_v1(&w, &v1, &[]);
+        assert!(r.family_talks && r.family_only == Some(vec!["vie".to_string()]), "{notes:?}");
+        assert!(may_write(&w, &r, "famille", "vie"));
+        assert!(!may_write(&w, &r, "famille", "sante") && !may_write(&w, &r, "famille", "wellness"), "wider than 1.1");
+        assert!(!effective_links(&w, &r).iter().any(|(a, b)| a == "famille" && b == "sante"));
+        let mut elsewhere = w.clone();
+        elsewhere.linked.insert("alex".into());
+        elsewhere.family_elsewhere.insert("famille__alex".into());
+        assert!(!may_write(&elsewhere, &r, "famille__alex", "sante"));
+        // the person sets « Parle à tes agents » (rules_live.rs): every one of their agents
+        r.family_only = None;
+        assert!(may_write(&w, &r, "famille", "sante") && may_write(&w, &r, "famille", "wellness"));
+        // an agent gone leaves the list
+        let mut r = migrate_v1(&w, &v1, &[]).0;
+        r.forget_agent("vie");
+        assert_eq!(r.family_only, Some(Vec::new()));
+        assert!(!may_write(&w, &r, "famille", "vie"));
     }
 
     #[test]

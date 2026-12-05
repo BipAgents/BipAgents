@@ -41,6 +41,44 @@ def ask(bridge, who, **arguments):
     return result["content"][0]["text"], not_done(result)
 
 
+FRENCH = ("<!-- bipagents:language -->\nLanguage: answer in the language your person writes in. When you write first "
+          "(a routine, a report, a reminder), write in French.\n<!-- /bipagents:language -->\n")
+
+
+def test_the_health_agent_is_asked_like_any_other_unless_the_person_isolates_it(bridges, fakes):
+    """Alex 05/12 (Vie's morning podcast: « Wellness n'est pas joignable »): the agent the person gave their health to
+    has no rule of its own. Not isolated, Quotidien asks it and gets its answer; isolated by the person (« Isoler cet
+    agent ? » Oui), the refusal gives the sentence to relay in the person's language, never « pas joignable »; taken
+    out, asked again. Red before (53e919aee): refused, isolated or not, with « kept apart (… its health …) »."""
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    hub = managed_install(bridge, fakes, agents=("quotidien", "coach", "budget"))
+    for name in ("quotidien", "coach", "budget"):
+        (profile(hub, name) / "config.yaml").write_text("model:\n  provider: custom\n  base_url: http://gpu:8888/v1\n")
+    (profile(hub, "quotidien") / "SOUL.md").write_text(f"Tu es Quotidien.\n\n{FRENCH}")
+    health = bridge.state_dir / "health"
+    health.mkdir(parents=True, exist_ok=True)
+    (health / "agents.json").write_text(json.dumps({"agents": ["coach"], "categories": {"coach": ["sleep"]}}))
+    bridge.start()
+    wait_registered(bridge, ["quotidien", "coach", "budget"])
+    give_tokens(bridge, TOKENS)
+    fakes.hermes.run_output = "Tu as dormi 6 h 46 en moyenne cette semaine."
+    text, failed = ask(bridge, "quotidien", target="bip/coach", message="Combien d'heures a-t-il dormi cette semaine ?")
+    assert not failed and "6 h 46" in text, text
+    isolate = bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "coach", "on": True})
+    assert isolate.status_code == 200, isolate.text
+    give_tokens(bridge, TOKENS)
+    text, failed = ask(bridge, "quotidien", target="bip/coach", message="Et hier ?")
+    assert failed and "« Coach est isolé : tu peux changer ça sur sa page. »" in text, text
+    assert "joignable" not in text and "kept apart" not in text, text
+    # its « Santé » stays with it while isolated (the person isolates it so that it stays there)
+    assert bridge.get("/v1/agents/coach/settings", headers=AUTH).json()["health"]["on"] is True
+    assert bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "coach", "on": False}).status_code == 200
+    give_tokens(bridge, TOKENS)
+    text, failed = ask(bridge, "quotidien", target="bip/coach", message="Et hier ?")
+    assert not failed, text
+
+
 def test_the_persons_agents_get_message_agent_and_its_call_brings_the_answer(bridges, fakes):
     """1.2 (« Isoler », rules.rs; before: a link ticked in « Qui peut écrire à qui »): the person's own agents write to
     each other by default, so each has `message_agent` at once; an isolated agent writes to none and none to it."""

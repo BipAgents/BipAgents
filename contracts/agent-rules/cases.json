@@ -1,5 +1,5 @@
 {
-  "about": "« Entre tes agents » in 1.2 (rules.rs, Alex 28/11: « juste \"Isoler\" »). Since 30/11 « Isoler » is the one switch: an isolated agent also has none of the person's private tools, no shared memory, Carnet or Health (agent_shared_memory.rs `isolated_now`, contracts/shared-memory), and an agent on an outside or unknown model is isolated by default; the links below are the rules' part. Each case: this place's agents (`family`: the family's agent; `project`: a project agent, shown to friends; `shared`: shared with a relative; `health`: the agent the person gave their health to; `can_share`: false for one that can't share folders), the households linked, the rules as GET /v1/agent-rules gives them (`isolated`, `family_talks`, `households`), and what they allow: `links` (writer, recipient) and `reads` (reader, source), sorted; `may_write` spot checks [from, to, allowed]; `ways` the state of each way with a household (off | waiting | proposed | agreed | declined). Another household's agent is `agent__household`. The bridge's tests replay every case (bridge-rs/src/rules.rs `the_contract_cases`); the apps reuse them for their screens.",
+  "about": "« Entre tes agents » in 1.2 (rules.rs, Alex 28/11: « juste \"Isoler\" »). Since 30/11 « Isoler » is the one switch: an isolated agent also has none of the person's private tools, no shared memory, Carnet or Health (agent_shared_memory.rs `isolated_now`, contracts/shared-memory), and an agent on an outside or unknown model is isolated by default; the links below are the rules' part. Each case: this place's agents (`family`: the family's agent; `project`: a project agent, shown to friends; `shared`: shared with a relative, like any other of the person's agents unless isolated (Alex 05/12: the apps ask « Isoler cet agent ? » when it is shared); `health`: the agent the person gave their health to, like any other of their agents (Alex 05/12: no rule of its own; the apps ask « Isoler cet agent ? » when its « Santé » is turned on); `can_share`: false for one that can't share folders), the households linked, the rules as GET /v1/agent-rules gives them (`isolated`, `family_talks`, `households`), and what they allow: `links` (writer, recipient) and `reads` (reader, source), sorted; `may_write` spot checks [from, to, allowed]; `ways` the state of each way with a household (off | waiting | proposed | agreed | declined). Another household's agent is `agent__household`. The bridge's tests replay every case (bridge-rs/src/rules.rs `the_contract_cases`); the apps reuse them for their screens.",
   "version": 2,
   "cases": [
     {
@@ -130,7 +130,7 @@
       ]
     },
     {
-      "name": "the health agent: never read nor written by another agent, it reads the others",
+      "name": "the health agent the person isolated (« Isoler »): it reads no one, no one reads it, it writes to none and no one writes to it",
       "agents": [
         {
           "id": "vie"
@@ -144,7 +144,11 @@
         }
       ],
       "linked": [],
-      "rules": {},
+      "rules": {
+        "isolated": [
+          "sante"
+        ]
+      },
       "links": [
         [
           "vie",
@@ -156,14 +160,6 @@
         ]
       ],
       "reads": [
-        [
-          "sante",
-          "vie"
-        ],
-        [
-          "sante",
-          "wellness"
-        ],
         [
           "vie",
           "wellness"
@@ -183,6 +179,87 @@
           "sante",
           "vie",
           false
+        ]
+      ]
+    },
+    {
+      "name": "the health agent: read and written like any other of the person's agents (no rule of its own, Alex 05/12)",
+      "agents": [
+        {
+          "id": "vie"
+        },
+        {
+          "id": "wellness"
+        },
+        {
+          "id": "sante",
+          "health": true
+        }
+      ],
+      "linked": [],
+      "rules": {},
+      "links": [
+        [
+          "sante",
+          "vie"
+        ],
+        [
+          "sante",
+          "wellness"
+        ],
+        [
+          "vie",
+          "sante"
+        ],
+        [
+          "vie",
+          "wellness"
+        ],
+        [
+          "wellness",
+          "sante"
+        ],
+        [
+          "wellness",
+          "vie"
+        ]
+      ],
+      "reads": [
+        [
+          "sante",
+          "vie"
+        ],
+        [
+          "sante",
+          "wellness"
+        ],
+        [
+          "vie",
+          "sante"
+        ],
+        [
+          "vie",
+          "wellness"
+        ],
+        [
+          "wellness",
+          "sante"
+        ],
+        [
+          "wellness",
+          "vie"
+        ]
+      ],
+      "may_write": [
+        [
+          "vie",
+          "sante",
+          true
+        ],
+        [
+          "sante",
+          "vie",
+          true
         ]
       ]
     },
@@ -238,7 +315,7 @@
       ]
     },
     {
-      "name": "« Parle à tes agents »: the family's agent asks the person's own agents, never the health agent",
+      "name": "« Parle à tes agents »: the family's agent asks the person's own agents, never an isolated one (here the health agent the person isolated)",
       "agents": [
         {
           "id": "vie"
@@ -257,6 +334,9 @@
       ],
       "linked": [],
       "rules": {
+        "isolated": [
+          "sante"
+        ],
         "family_talks": true
       },
       "links": [
@@ -278,14 +358,6 @@
         ]
       ],
       "reads": [
-        [
-          "sante",
-          "vie"
-        ],
-        [
-          "sante",
-          "wellness"
-        ],
         [
           "vie",
           "wellness"
@@ -309,7 +381,7 @@
       ]
     },
     {
-      "name": "a project agent and one shared with a relative stay apart, both ways",
+      "name": "a project agent stays apart, both ways; one shared with a relative is like any other of the person's agents",
       "agents": [
         {
           "id": "vie"
@@ -328,6 +400,105 @@
       ],
       "linked": [],
       "rules": {},
+      "links": [
+        [
+          "cuisine",
+          "vie"
+        ],
+        [
+          "cuisine",
+          "wellness"
+        ],
+        [
+          "vie",
+          "cuisine"
+        ],
+        [
+          "vie",
+          "wellness"
+        ],
+        [
+          "wellness",
+          "cuisine"
+        ],
+        [
+          "wellness",
+          "vie"
+        ]
+      ],
+      "reads": [
+        [
+          "cuisine",
+          "vie"
+        ],
+        [
+          "cuisine",
+          "wellness"
+        ],
+        [
+          "vie",
+          "cuisine"
+        ],
+        [
+          "vie",
+          "wellness"
+        ],
+        [
+          "wellness",
+          "cuisine"
+        ],
+        [
+          "wellness",
+          "vie"
+        ]
+      ],
+      "may_write": [
+        [
+          "vie",
+          "cuisine",
+          true
+        ],
+        [
+          "cuisine",
+          "vie",
+          true
+        ],
+        [
+          "projet",
+          "vie",
+          false
+        ],
+        [
+          "vie",
+          "projet",
+          false
+        ]
+      ]
+    },
+    {
+      "name": "one shared with a relative that the person isolated: apart both ways, like any isolated agent",
+      "agents": [
+        {
+          "id": "vie"
+        },
+        {
+          "id": "wellness"
+        },
+        {
+          "id": "projet",
+          "project": true
+        },
+        {
+          "id": "cuisine",
+          "shared": true
+        }
+      ],
+      "linked": [],
+      "rules": {
+        "isolated": [
+          "cuisine"
+        ]
+      },
       "links": [
         [
           "vie",
@@ -356,11 +527,6 @@
         ],
         [
           "cuisine",
-          "vie",
-          false
-        ],
-        [
-          "projet",
           "vie",
           false
         ]
@@ -531,7 +697,80 @@
       }
     },
     {
-      "name": "your agents write to theirs when both agree, the isolated and the health agent never",
+      "name": "your agents write to theirs when both agree, never an isolated one (here also the health agent the person isolated)",
+      "agents": [
+        {
+          "id": "vie"
+        },
+        {
+          "id": "kerfy"
+        },
+        {
+          "id": "sante",
+          "health": true
+        }
+      ],
+      "linked": [
+        "chi"
+      ],
+      "rules": {
+        "isolated": [
+          "kerfy",
+          "sante"
+        ],
+        "households": {
+          "chi": {
+            "in": {
+              "mode": "none"
+            },
+            "out": {
+              "mode": "all"
+            },
+            "theirs": {
+              "in": {
+                "mode": "none"
+              },
+              "out": {
+                "mode": "all"
+              }
+            },
+            "agents": [
+              [
+                "bip",
+                "Bip"
+              ]
+            ]
+          }
+        }
+      },
+      "links": [
+        [
+          "vie",
+          "bip__chi"
+        ]
+      ],
+      "reads": [],
+      "may_write": [
+        [
+          "kerfy",
+          "bip__chi",
+          false
+        ],
+        [
+          "sante",
+          "bip__chi",
+          false
+        ]
+      ],
+      "ways": {
+        "chi": {
+          "in": "off",
+          "out": "agreed"
+        }
+      }
+    },
+    {
+      "name": "the health agent: read and written like any other of the person's agents (no rule of its own, Alex 05/12)",
       "agents": [
         {
           "id": "vie"
@@ -578,14 +817,30 @@
       },
       "links": [
         [
+          "sante",
+          "bip__chi"
+        ],
+        [
+          "sante",
+          "vie"
+        ],
+        [
           "vie",
           "bip__chi"
+        ],
+        [
+          "vie",
+          "sante"
         ]
       ],
       "reads": [
         [
           "sante",
           "vie"
+        ],
+        [
+          "vie",
+          "sante"
         ]
       ],
       "may_write": [
@@ -597,6 +852,11 @@
         [
           "sante",
           "bip__chi",
+          true
+        ],
+        [
+          "bip__chi",
+          "sante",
           false
         ]
       ],

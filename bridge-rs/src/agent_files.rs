@@ -81,6 +81,92 @@ pub(crate) fn may_write(config: &Config, from: &str, to: &str) -> bool {
     crate::rules::allows(config, from, to) && config.agent(Some(to)).is_some()
 }
 
+/// Whether « Isoler » is what keeps `from` and `to` apart now (one of them isolated, by the person or its model).
+pub(crate) fn isolation_between(config: &Config, from: &str, to: &str) -> bool {
+    let rules = crate::rules::gated(config);
+    !rules.closed && (rules.is_isolated(from) || rules.is_isolated(to))
+}
+
+/// Why `from` may not write to `to` (both of this place), told to `from` with a sentence to relay to its person in
+/// their language (Alex 05/12: Vie told Alex « Wellness n'est pas joignable » for an isolation). An isolation or a
+/// setting is never said « unreachable »: that word is for a real failure. `done`: what did not happen (« Nothing was
+/// sent »). A refusal the person lifts in the app (`lifted_in_the_app`).
+pub(crate) fn refused(config: &Config, from: &AgentConfig, to: &AgentConfig, done: &str) -> Dict {
+    use crate::approval_text::pick;
+    let lang = crate::handback::language_of(config, from);
+    let shown = shown(to);
+    let rules = crate::rules::gated(config);
+    let world = crate::rules::World::of(config, false);
+    // what lifts it: the person on the agent's page, or nothing while its model keeps it isolated
+    let lifted = |agent: &AgentConfig| {
+        let outside = crate::agent_shared_memory::outside_now(config, agent).is_some();
+        !crate::agent_shared_memory::locked(config, agent)
+            && !(outside && (config.cloud || !crate::agent_shared_memory::takes_outside_yes(config, &agent.name)))
+    };
+    let apart = |agent: &AgentConfig| {
+        world.agent(&agent.name).is_some_and(|a| {
+            !crate::rules::in_circle(&world, &crate::rules::Rules { isolated: Vec::new(), ..rules.clone() }, a)
+        })
+    };
+    let (what, plain) = if rules.closed {
+        (
+            format!("{done}: the rules between the agents can't be read on this server for now (a real failure)."),
+            pick(&lang, "Je ne peux pas écrire à {} pour l'instant : un réglage de ton serveur est illisible.",
+                 "I can't write to {} for now: a setting on your server can't be read.",
+                 "Ich kann {} gerade nicht schreiben: Eine Einstellung auf deinem Server ist unlesbar.",
+                 "No puedo escribir a {} por ahora: un ajuste de tu servidor no se puede leer.")
+                .replace("{}", shown),
+        )
+    } else if apart(from) {
+        // first: an agent others read (friends, the family) never hears which of the person's agents are isolated
+        (
+            format!("{done}: other people talk to you as their own agent, so you stay apart from your person's other agents."),
+            pick(&lang, "D'autres personnes me parlent : je reste à part de tes autres agents.",
+                 "Other people talk to me: I stay apart from your other agents.",
+                 "Andere Menschen sprechen mit mir: Ich bleibe getrennt von deinen anderen Agenten.",
+                 "Otras personas me hablan: me quedo aparte de tus otros agentes.")
+                .to_string(),
+        )
+    } else if rules.is_isolated(&from.name) {
+        let plain = if lifted(from) {
+            pick(&lang, "Je suis isolé : tu peux changer ça sur ma page.", "I'm isolated: you can change that on my page.",
+                 "Ich bin isoliert: Du kannst das auf meiner Seite ändern.", "Estoy aislado: puedes cambiarlo en mi página.")
+        } else {
+            pick(&lang, "Je suis isolé à cause de mon modèle.", "I'm isolated because of my model.",
+                 "Ich bin wegen meines Modells isoliert.", "Estoy aislado por mi modelo.")
+        };
+        (format!("{done}: you are isolated (« Isoler » on your page): no message, file or shared folder between you and the \
+other agents. A setting, not a failure: never say {shown} is unreachable."), plain.to_string())
+    } else if rules.is_isolated(&to.name) {
+        let plain = if lifted(to) {
+            pick(&lang, "{} est isolé : tu peux changer ça sur sa page.", "{} is isolated: you can change that on its page.",
+                 "{} ist isoliert: Du kannst das auf seiner Seite ändern.", "{} está aislado: puedes cambiarlo en su página.")
+        } else {
+            pick(&lang, "{} est isolé à cause de son modèle.", "{} is isolated because of its model.",
+                 "{} ist wegen seines Modells isoliert.", "{} está aislado por su modelo.")
+        };
+        (format!("{done}: {shown} is isolated (« Isoler » on its page): no message, file or shared folder between it and \
+the other agents. A setting, not a failure: never say it is unreachable."), plain.replace("{}", shown))
+    } else if apart(to) {
+        (
+            format!("{done}: other people talk to {shown} as their own agent, so it stays apart from your person's other agents."),
+            pick(&lang, "D'autres personnes parlent à {} : il reste à part de tes autres agents.",
+                 "Other people talk to {}: it stays apart from your other agents.",
+                 "Andere Menschen sprechen mit {}: Er bleibt getrennt von deinen anderen Agenten.",
+                 "Otras personas hablan con {}: se queda aparte de tus otros agentes.")
+                .replace("{}", shown),
+        )
+    } else {
+        (
+            format!("{done}: the person hasn't let you write to {shown}."),
+            pick(&lang, "Je ne peux pas écrire à {} d'ici.", "I can't write to {} from here.",
+                 "Ich kann {} von hier aus nicht schreiben.", "No puedo escribir a {} desde aquí.")
+                .replace("{}", shown),
+        )
+    };
+    crate::tool_answers::lifted_in_the_app(tool_failure(&what, &plain))
+}
+
 /// The outbox of an agent set up by hand: mounted at /envoi by its administrator (`shares-mounts`).
 pub fn external_outbox(config: &Config, agent: &str) -> PathBuf {
     PathBuf::from(config.data_dir()).join("envoi").join(agent)
@@ -343,14 +429,7 @@ pub fn call(config: &Config, agent: &AgentConfig, arguments: &Dict) -> Dict {
         return tool_text("That is you: name another agent.", true);
     }
     if !may_write(config, &agent.name, &target.name) {
-        return crate::tool_answers::lifted_in_the_app(tool_failure(
-            &format!("The person hasn't let you write to {}.", shown(&target)),
-            &format!(
-                "I can't pass things on to {}: in the app it is kept apart (« Isoler » on, its health, or an agent \
-                 other people talk to).",
-                shown(&target)
-            ),
-        ));
+        return refused(config, agent, &target, "Nothing was given");
     }
     let seen = match seen_root(config, &target) {
         Ok(root) => root,

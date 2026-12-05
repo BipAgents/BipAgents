@@ -28,12 +28,13 @@
 //! others read (a project agent's friends, a relative it is shared with, the people its main conversation is
 //! « Partagée en lecture » with: the task and its result land in its main conversation; `others_read`), even through a
 //! link of « Certains »; its report never goes back as a turn of the asker's in a conversation others read either
-//! (jobs.rs `report_back`); an agent holding its person's health data is started without `back` (its report never
-//! goes to another agent, jobs.rs `report_back`). The hop cap counts it (agent_hops.rs: the
-//! task's run and its report turns carry the chain on), the tasks agents start among themselves in a chain share one
-//! money limit (jobs.rs `chain_left`), a task an agent was started on never starts that agent in turn (no ping-pong
-//! between two agents), and the person's stop of the asker's conversation stops the task too (jobs.rs
-//! `stop_launched`, its `launched`).
+//! (jobs.rs `report_back`), nor once the two may no longer write to each other (« Isoler » meanwhile). The health
+//! agent is started and reports back like any other (Alex 05/12: no rule of its own). A refusal says why in the
+//! person's language, never « unreachable » for a setting (agent_files.rs `refused`). The hop cap counts it
+//! (agent_hops.rs: the task's run and its report turns carry the chain on), the tasks agents start among themselves in
+//! a chain share one money limit (jobs.rs `chain_left`), a task an agent was started on never starts that agent in
+//! turn (no ping-pong between two agents), and the person's stop of the asker's conversation stops the task too
+//! (jobs.rs `stop_launched`, its `launched`).
 //! The family's agent gets it too since 21/11 (Alex: « si la personne donne le droit à écrire, même pas besoin de
 //! carte »), for its creator's agents the links allow (family_agent.rs `closed_call`): the target's note says it is
 //! the family's agent asking for that member, its answer read by the whole family (agent_pairs.rs `framed_for`); its
@@ -173,11 +174,7 @@ async fn launched(
     }
     let shown = crate::agent_files::shown(&target).to_string();
     if !crate::agent_files::may_write(&config, &agent.name, &target.name) {
-        let plain = format!(
-            "I can't write to {shown}: in the app it is kept apart (« Isoler » on, its health, or an agent other \
-             people talk to)."
-        );
-        return crate::tool_answers::lifted_in_the_app(tool_failure(&format!("The person hasn't let you write to {shown}."), &plain));
+        return crate::agent_files::refused(&config, agent, &target, "Not started");
     }
     // its task works and tells in its main conversation: never one that others read (a link of « Certains » allows
     // writing to it, not this)
@@ -217,11 +214,9 @@ back to it."),
             true,
         );
     }
-    // its result back to the asker too, when asked (jobs.rs `report_to`), unless it holds its person's health data: it
-    // receives, never gives (souls.rs `SHARED_MEMORY_HEALTH_RULE`)
-    let asked_back = arguments.get("back").is_some_and(crate::py::truthy);
-    let health = crate::health::enabled(&config, &target.name);
-    let back = asked_back && !health;
+    // its result back to the asker too, when asked (jobs.rs `report_to`; the health agent's too since Alex 05/12: only
+    // « Isoler » keeps it, and an isolated agent is never started)
+    let back = arguments.get("back").is_some_and(crate::py::truthy);
     let asker = crate::agent_files::shown(agent).to_string();
     let goes_back = if back {
         format!(
@@ -324,15 +319,8 @@ approvals; what you find goes to your person in your conversation with them.{goe
     if let Err(err) = crate::agent_pairs::record(&config, &agent.name, &target.name, "ask", &message, crate::py::time_time()) {
         tracing::warn!(agent = %agent.name, target = %target.name, error = %format!("{err:#}"), "the start not kept in the pair's thread");
     }
-    tracing::info!(agent = %agent.name, target = %target.name, job = %id, back, health, "another agent started on a task");
-    let back_words = if back {
-        " Its report comes back to you here when it ends.".to_string()
-    } else if asked_back {
-        format!(" Its report won't come back to you: {shown} holds your person's health data, which never goes to another \
-agent; its result reaches your person in its own conversation.")
-    } else {
-        String::new()
-    };
+    tracing::info!(agent = %agent.name, target = %target.name, job = %id, back, "another agent started on a task");
+    let back_words = if back { " Its report comes back to you here when it ends." } else { "" };
     tool_text(
         &format!(
             "{shown} is on it as a task of its own, in its conversation with your person, which it tells itself.{back_words} \
@@ -433,10 +421,7 @@ async fn answer(
                 "I can't write to {shown}: {} can allow it in the app, with « Parle à tes agents ».",
                 f.creator_or("the member of the family who made me")
             ),
-            None => format!(
-                "I can't write to {shown}: in the app it is kept apart (« Isoler » on, its health, or an agent other \
-                 people talk to)."
-            ),
+            None => return crate::agent_files::refused(config, agent, &target, "Nothing was sent"),
         };
         return crate::tool_answers::lifted_in_the_app(tool_failure(&format!("The person hasn't let you write to {shown}."), &plain));
     }

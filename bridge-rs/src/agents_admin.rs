@@ -2601,9 +2601,11 @@ pub async fn write_settings(
     {
         return Err(AgentError("a project agent is shown to friends: these tools stay off".into()).into());
     }
-    if (body.notebook == Some(true) || body.health == Some(true))
-        && crate::agent_shared_memory::isolated_now(&config, agent)
-    {
+    // « Santé » on an isolated agent: refused only on an outside (or unknown) model, since isolating keeps « Santé »
+    // elsewhere (review of health-isolated-default, point 4: « Isoler » then « Santé » as « Santé » then « Isoler »)
+    let health_outside =
+        body.health == Some(true) && crate::agent_shared_memory::outside_now(&config, agent).is_some();
+    if (body.notebook == Some(true) || health_outside) && crate::agent_shared_memory::isolated_now(&config, agent) {
         return Err(AgentError(crate::agent_shared_memory::isolated_refusal_message(&config, &agent.name)).into());
     }
     if !skills.is_empty() {

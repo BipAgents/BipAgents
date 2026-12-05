@@ -1460,6 +1460,40 @@ fn error(text: &str) -> Dict {
     tool_text(text, true)
 }
 
+/// What « Isoler » keeps from `agent`'s shared folders, said plainly (Alex 05/12: Vie found Wellness's folder empty
+/// and called it « pas joignable »): it is isolated itself, or which of the person's agents are.
+fn isolation_lines(config: &Config, agent: &AgentConfig) -> Vec<String> {
+    // never to an agent whose conversations others read (friends, the family, a relative): the person isolated those
+    // agents to keep them apart, their names included (review of health-isolated-default, point 2)
+    if crate::vault::others_facing(config, &agent.name) {
+        return Vec::new();
+    }
+    let rules = crate::rules::gated(config);
+    if rules.closed {
+        return Vec::new();
+    }
+    if rules.is_isolated(&agent.name) {
+        return vec!["\nYou are isolated (« Isoler » on your page): you read no other agent's shared folder and none reads \
+yours. A setting your person can change on your page, not a failure."
+            .to_string()];
+    }
+    let isolated: Vec<String> = config
+        .agents
+        .values()
+        .filter(|a| a.name != agent.name && rules.is_isolated(&a.name))
+        .filter(|a| crate::agent_shared_memory::can_isolate(config, &a.name))
+        .map(|a| format!("{} (agent `{}`)", crate::agent_files::shown(a), a.name))
+        .collect();
+    if isolated.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "\nNot read by you while isolated (« Isoler » on their page; a setting your person can change there, not a \
+failure): {}.",
+        isolated.join(", ")
+    )]
+}
+
 /// One call of a file tool, for `agent` (blocking: files only).
 pub fn call(config: &Config, agent: &AgentConfig, name: &str, arguments: &Dict) -> Dict {
     let reads = shares::load(config);
@@ -1511,6 +1545,7 @@ agent reads it).",
                 ));
                 out.extend(files);
             }
+            out.extend(isolation_lines(config, agent));
             let linked: Vec<&str> = reads.iter().filter(|(r, _)| r == &agent.name).map(|(_, s)| s.as_str()).collect();
             for (source, ids) in mates.iter().filter(|(m, _)| !linked.contains(&m.as_str())) {
                 let shown =
@@ -1533,6 +1568,12 @@ only, read-only: copy a file with {GET}): {}",
             let source = Some(text("agent")).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| agent.name.clone());
             let source = source.trim().to_lowercase();
             let Some(roots) = readable(&agent.name, &source, &reads, &mates) else {
+                // « Isoler » said as what it is, a setting (Alex 05/12: never « pas joignable »)
+                if let Some(other) = config.agent(Some(&source)).filter(|o| o.name != agent.name) {
+                    if crate::agent_files::isolation_between(config, &agent.name, &other.name) {
+                        return crate::agent_files::refused(config, agent, other, "Nothing was read");
+                    }
+                }
                 return error(&format!("{source} shares nothing with you (the person decides in the app)."));
             };
             let Some(relative) = plain_relative(&text("path")) else {
@@ -2039,6 +2080,35 @@ mod tests {
         (dir, config, agent, share, home)
     }
 
+    /// Review of health-isolated-default, point 2 (the reviewer's probe): which of the person's agents are isolated is
+    /// never told to an agent others read (a project agent's friends, the family, a relative): neither in its list of
+    /// shared folders nor in a refusal. The person's own agents are told, plainly. Red before: a project agent read
+    /// « Not read by you while isolated … Therapie (agent `therapie`) ».
+    #[test]
+    fn the_isolated_agents_are_never_named_to_an_agent_others_read() {
+        let (dir, mut config, vie, _share, _home) = tools_setup();
+        for name in ["therapie", "projet"] {
+            config.agents.insert(name.into(), AgentConfig { name: name.into(), display_name: name.to_uppercase(), ..AgentConfig::default() });
+        }
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(
+            dir.path().join("data/project-agents.json"),
+            r#"{"projects": {"projet": {"created": 1.0, "ends": 4102444800.0}}}"#,
+        )
+        .unwrap();
+        crate::rules::change(&config, |r| r.isolated = vec!["therapie".into()]).unwrap();
+        let projet = config.agents["projet"].clone();
+        let therapie = config.agents["therapie"].clone();
+        assert!(isolation_lines(&config, &projet).is_empty());
+        assert!(isolation_lines(&config, &vie).concat().contains("THERAPIE (agent `therapie`)"));
+        let said = crate::agent_files::refused(&config, &projet, &therapie, "Nothing was sent");
+        let text = said["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        assert!(!text.contains("isolated") && text.contains("Other people talk to me"), "{text}");
+        let said = crate::agent_files::refused(&config, &vie, &therapie, "Nothing was sent");
+        let text = said["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("THERAPIE is isolated: you can change that on its page."), "{text}");
+    }
+
     /// Ours once the machine has it, Hermes' default back when it is gone, the person's own image never touched.
     #[test]
     fn the_sandbox_image_follows_the_machine() {
@@ -2191,10 +2261,11 @@ mod tests {
             .unwrap();
         }
         let qa_files = dir.path().join("qa-files");
-        // 1.2: the person's own agents read each other's folders by default (rules.rs); Vie shared with a relative is
-        // apart from them, so only a discussion's folder opens
-        let shared = std::path::PathBuf::from(config.data_dir()).join("agent-shares.json");
-        std::fs::write(&shared, r#"{"shared": {"vie": ["lea"]}}"#).unwrap();
+        // 1.2: the person's own agents read each other's folders by default (rules.rs); Vie as a project agent is apart
+        // from them (one shared with a relative is not since Alex 05/12), so only a discussion's folder opens
+        let shared = std::path::PathBuf::from(config.data_dir()).join("project-agents.json");
+        let project = r#"{"projects": {"vie": {"created": 1.0, "ends": 4102444800.0}}}"#;
+        std::fs::write(&shared, project).unwrap();
         std::fs::write(crate::households::path_for(&config), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
         let write = |path: &str| assert!(!tool(&config, &front, WRITE, json!({"path": path, "content": path})).0);
         write("salons/g000000000001/courses.html");
@@ -2233,9 +2304,9 @@ mod tests {
         let (failed, said) = tool(&config, &sante, GET, json!({"agent": "vie", "path": "salons/g000000000002/autre.html"}));
         assert!(!failed, "{said}");
         // Vie the person's alone again: its whole folder, as any of their agents'
-        std::fs::write(&shared, r#"{"shared": {}}"#).unwrap();
+        std::fs::write(&shared, r#"{"projects": {}}"#).unwrap();
         assert!(!fetch("sante/bilan.md").0);
-        std::fs::write(&shared, r#"{"shared": {"vie": ["lea"]}}"#).unwrap();
+        std::fs::write(&shared, project).unwrap();
 
         // copies of what it may no longer read go: outside the discussion's folder, then the discussion gone
         drop_stale_copies(&config, "qa", &[]);

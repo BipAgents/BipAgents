@@ -1,18 +1,19 @@
 """An agent that starts another on a task (agent_messages.rs `start`), beyond the red tests of the review of
-bridge-work-1-2 (29/11, test_review_bw12_red.py): an agent holding its person's health data is started without
-`back` (its report never goes to another agent), a project agent is never started (friends read its conversation),
+bridge-work-1-2 (29/11, test_review_bw12_red.py): the health agent is started and reports back like any other unless
+isolated (Alex 05/12), a project agent is never started (friends read its conversation),
 and the stop of a conversation reaches what was started from a task launched there, in a third agent."""
 import json
 
 from bbkit.common import AUTH, tasks
 from bbkit.servers import wait_until
 from test_review_bw12_red import PLAN, call_in_session, linked, two_agents
-from test_agent_messages import ask
+from test_agent_messages import TOKENS, ask, give_tokens
 
 
-def test_a_health_agent_is_started_without_back(bridges, fakes):
-    """1.2 (rules.rs v2): a health agent is kept completely closed (never written to nor started by another agent,
-    even stronger than starting without `back`)."""
+def test_a_health_agent_is_started_with_back_like_any_other_unless_isolated(bridges, fakes):
+    """Alex 05/12: the health agent has no rule of its own. Not isolated, it is started with `back` and its report
+    comes back like any other's; isolated by the person, it is not started, and the refusal says it is isolated, never
+    « pas joignable ». Red before (94d6e3b13, 53e919aee): refused for its health."""
     bridge = two_agents(bridges, fakes)
     health = bridge.state_dir / "health"
     health.mkdir(exist_ok=True)
@@ -20,8 +21,16 @@ def test_a_health_agent_is_started_without_back(bridges, fakes):
     fakes.hermes.rounds = 1000
     fakes.hermes.runs["r1"] = []
     text, failed = ask(bridge, "quotidien", target="bip/coach", start=True, back=True, message=PLAN)
-    assert failed and "health" in text, text
-    assert tasks(bridge, "coach") == []
+    assert not failed and "Its report comes back to you here when it ends." in text, text
+    [task] = tasks(bridge, "coach")
+    assert task.get("report_to", {}).get("agent") == "quotidien", task
+    isolate = bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "coach", "on": True})
+    assert isolate.status_code == 200, isolate.text
+    give_tokens(bridge, TOKENS)                                     # registered again (its list changed)
+    text, failed = ask(bridge, "quotidien", target="bip/coach", start=True, back=True, message=PLAN + " Encore.")
+    assert failed and "Coach is isolated: you can change that on its page." in text, text
+    assert "joignable" not in text and "health" not in text, text
+    assert len(tasks(bridge, "coach")) == 1
 
 
 def test_a_project_agent_is_never_started(bridges, fakes):
