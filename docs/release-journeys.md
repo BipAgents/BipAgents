@@ -275,10 +275,31 @@ quand tout répond. `hang` (accepté, jamais répondu) garde ce que l'appli dema
 Règles : un contrôle n'est jamais relancé (comme un parcours) ; un ❌ bloque (NO-GO). `--expected iphone/home:<pourquoi>`
 montre un rouge connu en ⚠️ sans le compter (jamais à une sortie). La voie `previous` compare chaque rouge, sans le
 relancer, au même test des mêmes applis face au pont du candidat (le dossier des parcours de la batterie) : un parcours
-que la version d'avant avait et qui casse = « écart » = NO-GO ; un parcours nouveau = « nouveauté » (montré, l'appli
-doit le dire simplement) ; rouge aussi face au pont du jour = déjà compté par les parcours.
+que la version d'avant avait, inchangé, et qui casse = « écart » = NO-GO ; un parcours redéfini depuis (sa ligne
+ci-dessus a changé, « (1.2) ») = « redéfini », à expliquer comme un instable (`budgets.json` `previous_bridge.expected`
+une fois décidé) ; un parcours nouveau = « nouveauté » (montré, l'appli doit le dire simplement) ; rouge aussi face au
+pont du jour = déjà compté par les parcours.
 
-Durées et premiers résultats : DURATIONS_AND_RESULTS
+Durées mesurées le 05/12 (Mac mini, aibox ; sans compter l'attente des créneaux iOS, 0 à 22 min ce jour-là) :
+tailnet coupé ≈ 17 min (iPhone ≈ 6 min en `down`, ≈ 10 min en `blackhole` où chaque rouge attend 60 s ; Android
+≈ 3,5 + 4 min, en parallèle) ; pont lent ≈ 22 min (iPhone 10 + 12 min ; Android 3 + 7 min) ; applis du jour face au
+pont d'avant : Android 9 min (pont d'avant en cache), iPhone PREVIOUS_IOS_MINUTES (construction complète de l'arbre du candidat
+comprise). Le témoin `up` : 10/10 en 5 min.
+
+Premiers résultats (int-1.2.1 `7cbe04e3f`, 05/12) — le brief
+`BipAgents-reprise/passation-pro/briefs/battery-real-conditions.md` les détaille :
+
+- **Tailnet coupé** : l'iPhone est rouge sur l'accueil (ni section « Perso » ni « Déplacer vers… ») et sur le Carnet
+  (« Ton ordinateur semble éteint ou hors ligne. », « Tes agents tardent à répondre. ») dans les deux modes : le défaut
+  du 05/12. Rouges aussi, sur les deux applis : les notifications (« Nouveau message » jamais vu : les compteurs lus
+  au lancement par le tailnet, avant que la porte soit trouvée, jamais relus) ; en trou noir, la conversation (le
+  message « Pas envoyé », « Hors ligne : les derniers messages gardés sur ce téléphone. ») et donc la page. Android :
+  le Carnet suit la route du moment où il est construit (`NotebookStore.all`, gardé tant que les agents sont les
+  mêmes) : construit avant que la porte soit trouvée, « Hors connexion » pour de bon.
+- **Pont lent** : Android affiche « Hors connexion · à jour du 5 déc. » sur le Carnet alors que le pont répond
+  lentement (3 s : dès 6 s, puis le sommaire du pont à 14 s ; 10 s : dès 20 s, puis à 35 s). iPhone, 10 s : les groupes ne viennent jamais
+  (`GET /v1/agents` plafonné à 8 s) ; la page : un toucher sur son aperçu ne l'ouvre pas (3 s et 10 s).
+- **Applis du jour face au pont d'avant** (`4089a6903`) : PREVIOUS_RESULTS
 
 ## Lancer
 
