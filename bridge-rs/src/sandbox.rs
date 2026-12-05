@@ -1463,6 +1463,11 @@ fn error(text: &str) -> Dict {
 /// What « Isoler » keeps from `agent`'s shared folders, said plainly (Alex 05/12: Vie found Wellness's folder empty
 /// and called it « pas joignable »): it is isolated itself, or which of the person's agents are.
 fn isolation_lines(config: &Config, agent: &AgentConfig) -> Vec<String> {
+    // never to an agent whose conversations others read (friends, the family, a relative): the person isolated those
+    // agents to keep them apart, their names included (review of health-isolated-default, point 2)
+    if crate::vault::others_facing(config, &agent.name) {
+        return Vec::new();
+    }
     let rules = crate::rules::gated(config);
     if rules.closed {
         return Vec::new();
@@ -2073,6 +2078,35 @@ mod tests {
         std::fs::set_permissions(home.join("secret.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
         (dir, config, agent, share, home)
+    }
+
+    /// Review of health-isolated-default, point 2 (the reviewer's probe): which of the person's agents are isolated is
+    /// never told to an agent others read (a project agent's friends, the family, a relative): neither in its list of
+    /// shared folders nor in a refusal. The person's own agents are told, plainly. Red before: a project agent read
+    /// « Not read by you while isolated … Therapie (agent `therapie`) ».
+    #[test]
+    fn the_isolated_agents_are_never_named_to_an_agent_others_read() {
+        let (dir, mut config, vie, _share, _home) = tools_setup();
+        for name in ["therapie", "projet"] {
+            config.agents.insert(name.into(), AgentConfig { name: name.into(), display_name: name.to_uppercase(), ..AgentConfig::default() });
+        }
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(
+            dir.path().join("data/project-agents.json"),
+            r#"{"projects": {"projet": {"created": 1.0, "ends": 4102444800.0}}}"#,
+        )
+        .unwrap();
+        crate::rules::change(&config, |r| r.isolated = vec!["therapie".into()]).unwrap();
+        let projet = config.agents["projet"].clone();
+        let therapie = config.agents["therapie"].clone();
+        assert!(isolation_lines(&config, &projet).is_empty());
+        assert!(isolation_lines(&config, &vie).concat().contains("THERAPIE (agent `therapie`)"));
+        let said = crate::agent_files::refused(&config, &projet, &therapie, "Nothing was sent");
+        let text = said["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        assert!(!text.contains("isolated") && text.contains("Other people talk to me"), "{text}");
+        let said = crate::agent_files::refused(&config, &vie, &therapie, "Nothing was sent");
+        let text = said["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        assert!(text.contains("THERAPIE is isolated: you can change that on its page."), "{text}");
     }
 
     /// Ours once the machine has it, Hermes' default back when it is gone, the person's own image never touched.

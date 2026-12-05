@@ -16,6 +16,7 @@
 //!   « tes agents » for these rules.
 //! - **« Parle à tes agents »** (`family_talks`): the family's agent may ask the person's own agents, each person for
 //!   their own (rules_live.rs; household_asks.rs for a family's agent living on a relative's place). Off by default.
+//!   Made from 1.1, only for the agents its list « Peut demander à » held (`family_only`), until the person sets it.
 //! - **A linked household** (`households`, by id): « ses agents écrivent aux tiens » (`in`: which of YOUR agents
 //!   theirs may write to) and « les tiens écrivent aux siens » (`out`: which of THEIR agents yours may write to), each
 //!   none | all | only [agents]: the agents named are always the receiving side's. A way works only when both
@@ -369,6 +370,11 @@ pub struct Rules {
     /// « Parle à tes agents »: the family's agent may ask this person's own agents.
     #[serde(default)]
     pub family_talks: bool,
+    /// « Parle à tes agents » as the migration from 1.1 made it: only the agents the family's agent could ask then, no
+    /// more (the review of health-isolated-default, point 5: the health agent was never in a 1.1 list by itself). None:
+    /// every one of the person's agents, the switch's own meaning (the person set it, or a new account).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family_only: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub households: BTreeMap<String, Household>,
     /// The shared folders' links the sandboxes were last mounted for (shares.rs): a change of the rules mounts them
@@ -398,6 +404,7 @@ impl Default for Rules {
             version: VERSION,
             isolated: Vec::new(),
             family_talks: false,
+            family_only: None,
             households: BTreeMap::new(),
             applied_reads: None,
             migrated: None,
@@ -421,9 +428,15 @@ impl Rules {
         self.closed || self.isolated.iter().any(|a| a == agent)
     }
 
+    /// Whether « Parle à tes agents » reaches `agent` (on, and in the 1.1 list the migration kept, if any).
+    pub fn family_reaches(&self, agent: &str) -> bool {
+        self.family_talks && self.family_only.as_ref().is_none_or(|only| only.iter().any(|a| a == agent))
+    }
+
     /// Sorted lists, no repeats: two equal rules are equal files.
     pub fn tidy(mut self) -> Rules {
         self.isolated = sorted(self.isolated);
+        self.family_only = self.family_only.map(sorted);
         for household in self.households.values_mut() {
             household.incoming = std::mem::take(&mut household.incoming).tidy();
             household.out = std::mem::take(&mut household.out).tidy();
@@ -438,6 +451,9 @@ impl Rules {
     /// An agent gone (deleted): out of every list naming it as one of yours.
     pub fn forget_agent(&mut self, agent: &str) {
         self.isolated.retain(|a| a != agent);
+        if let Some(only) = self.family_only.as_mut() {
+            only.retain(|a| a != agent);
+        }
         for household in self.households.values_mut() {
             if household.incoming.mode == Scope::Only {
                 household.incoming.agents.retain(|a| a != agent);
@@ -570,8 +586,8 @@ pub fn may_write(world: &World, rules: &Rules, from: &str, to: &str) -> bool {
                 return false;
             }
             if a.family {
-                // « Parle à tes agents »: the person's own agents only
-                return rules.family_talks && in_circle(world, rules, b);
+                // « Parle à tes agents »: the person's own agents only (those of its 1.1 list after the migration)
+                return rules.family_reaches(&b.id) && in_circle(world, rules, b);
             }
             in_circle(world, rules, a) && in_circle(world, rules, b)
         }
@@ -587,7 +603,7 @@ pub fn may_write(world: &World, rules: &Rules, from: &str, to: &str) -> bool {
             if world.family_elsewhere.contains(from) {
                 // the family's agent of another household: « Parle à tes agents », the person's own agents only
                 return world.linked.contains(&household)
-                    && rules.family_talks
+                    && rules.family_reaches(&b.id)
                     && !rules.is_isolated(&b.id)
                     && in_circle(world, rules, b);
             }
@@ -1066,19 +1082,25 @@ pub fn migrate_v1(world: &World, v1: &Value, memory_off: &[String]) -> (Rules, V
         };
         notes.push(format!("{}: no link with another of the person's agents, isolated{extra}", agent.id));
     }
-    let family_talks = v1
+    // « Parle à tes agents »: on where a family's agent of this place could ask some of the person's agents, for
+    // exactly those (review of health-isolated-default, point 5: never wider than 1.1, the health agent included)
+    let family_list: BTreeSet<String> = v1
         .get("family")
         .and_then(Value::as_object)
-        .is_some_and(|m| m.iter().any(|(fa, targets)| {
-            world.agent(fa).is_some_and(|a| a.family) && targets.as_array().is_some_and(|t| !t.is_empty())
-        }));
+        .into_iter()
+        .flat_map(|m| m.iter())
+        .filter(|(fa, _)| world.agent(fa).is_some_and(|a| a.family))
+        .flat_map(|(_, targets)| targets.as_array().cloned().unwrap_or_default())
+        .filter_map(|t| t.as_str().map(str::to_string))
+        .collect();
+    let family_talks = !family_list.is_empty();
     if family_talks {
-        notes.push(
-            "the family's agent could ask some of the person's agents: « Parle à tes agents » on \
-             (covers every non-isolated own agent, including linked households' family agents)"
-                .to_string(),
-        );
+        notes.push(format!(
+            "the family's agent could ask some of the person's agents: « Parle à tes agents » on for them only ({})",
+            family_list.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
     }
+    let family_only = family_talks.then(|| family_list.into_iter().collect());
     let applied_reads = v1.get("applied_reads").cloned().and_then(|a| serde_json::from_value(a).ok());
     if read != "all" {
         notes.push("the shared folders: read by the person's other agents now".to_string());
@@ -1087,6 +1109,7 @@ pub fn migrate_v1(world: &World, v1: &Value, memory_off: &[String]) -> (Rules, V
         version: VERSION,
         isolated: isolated.into_iter().collect(),
         family_talks,
+        family_only,
         households,
         applied_reads,
         migrated: None,
@@ -1573,6 +1596,7 @@ mod tests {
         let (r, notes) = migrate_v1(&w, &v1, &["budget".to_string()]);
         assert_eq!(r.isolated, ["budget", "jardin", "kerfy"], "{notes:?}");
         assert!(r.family_talks);
+        assert_eq!(r.family_only, Some(vec!["vie".to_string()]), "1.1's list, no more");
         assert_eq!(r.households["chi"].incoming, Rule::only(["vie"]));
         assert_eq!(r.applied_reads, Some(p(&[("budget", "vie")])));
         assert!(may_write(&w, &r, "vie", "wellness") && may_read(&w, &r, "wellness", "vie"), "the others open");
@@ -1590,6 +1614,33 @@ mod tests {
         let (r, _) = migrate_v0(&w, Some(p(&[("vie", "wellness")])), None, &[]);
         assert_eq!(r.isolated, ["budget", "jardin", "kerfy"]);
         assert!(r.households.is_empty(), "the households' links are asked again");
+    }
+
+    /// Review of health-isolated-default, point 5 (the reviewer's probe): made from 1.1, « Parle à tes agents » reaches
+    /// exactly the agents the family's agent could ask then. Red before: on for one, it reached every agent of the
+    /// person's, the health agent too (no rule of its own since 05/12), and the whole family read its answers. Once the
+    /// person sets the switch, it means all of their agents.
+    #[test]
+    fn parle_a_tes_agents_from_1_1_reaches_its_1_1_list_only() {
+        let w = world(&["vie", "wellness", "sante", "famille"], &[]);
+        let v1 = json!({"version": 1, "write": "all", "read": "all", "family": {"famille": ["vie"]}});
+        let (mut r, notes) = migrate_v1(&w, &v1, &[]);
+        assert!(r.family_talks && r.family_only == Some(vec!["vie".to_string()]), "{notes:?}");
+        assert!(may_write(&w, &r, "famille", "vie"));
+        assert!(!may_write(&w, &r, "famille", "sante") && !may_write(&w, &r, "famille", "wellness"), "wider than 1.1");
+        assert!(!effective_links(&w, &r).iter().any(|(a, b)| a == "famille" && b == "sante"));
+        let mut elsewhere = w.clone();
+        elsewhere.linked.insert("alex".into());
+        elsewhere.family_elsewhere.insert("famille__alex".into());
+        assert!(!may_write(&elsewhere, &r, "famille__alex", "sante"));
+        // the person sets « Parle à tes agents » (rules_live.rs): every one of their agents
+        r.family_only = None;
+        assert!(may_write(&w, &r, "famille", "sante") && may_write(&w, &r, "famille", "wellness"));
+        // an agent gone leaves the list
+        let mut r = migrate_v1(&w, &v1, &[]).0;
+        r.forget_agent("vie");
+        assert_eq!(r.family_only, Some(Vec::new()));
+        assert!(!may_write(&w, &r, "famille", "vie"));
     }
 
     #[test]

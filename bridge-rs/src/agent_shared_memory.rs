@@ -226,10 +226,13 @@ pub struct Stored {
     /// The one-time migration to the single « Isoler » switch (Alex 30/11) ran.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub isolation_migrated: bool,
-    /// The one-time return of the agents shared with a relative to « tes agents » (Alex 05/12) ran
-    /// ([`migrate_shared_back`]).
+    /// The agents « Isoler cet agent ? » is still to be asked of, once, after the update of 05/12 (they had « Santé » or
+    /// a share before it: [`ask_after_update`]); an answer takes them out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ask_isolate: Vec<String>,
+    /// [`ask_after_update`] ran.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub shared_back_migrated: bool,
+    pub ask_isolate_made: bool,
     /// The tools to give back to an agent that left isolation ([`Guarded::tools`]): tool_access::sync puts it back in
     /// those lists, then forgets them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1027,7 +1030,13 @@ pub fn view(config: &Config, agent: &AgentConfig) -> Option<Value> {
         let since = stored.outside.get(&agent.name).filter(|g| g.provider == provider).map(|g| g.at);
         json!({"provider": provider, "label": label, "since": since})
     });
-    Some(json!({"on": isolated_now(config, agent), "outside": outside, "locked": locked(config, agent)}))
+    let on = isolated_now(config, agent);
+    let mut view = json!({"on": on, "outside": outside, "locked": locked(config, agent)});
+    // « Isoler cet agent ? » still to ask, once (`ask_after_update`)
+    if !on && stored.ask_isolate.contains(&agent.name) {
+        view["ask"] = json!(true);
+    }
+    Some(view)
 }
 
 /// Turns `what` off for `agent` and notes it in `off` when it was on (an isolation's own write).
@@ -1329,7 +1338,10 @@ pub fn migrate_isolation(config: &Config) -> Vec<String> {
         .filter(|name| can_isolate(config, name) && rules.is_isolated(name) && !aside(name))
         .filter_map(|name| {
             let memory_off = noted(&name, "its shared memory was off");
-            (memory_off || noted(&name, "no link with another")).then_some((name, memory_off))
+            // one shared with a relative had « Isoler » only since 05/12: out only when 1.1 linked it (review of
+            // health-isolated-default, point 1: no link then, none now, while a relative talks to it)
+            let no_link = !shared_only(config, &name) && noted(&name, "no link with another");
+            (memory_off || no_link).then_some((name, memory_off))
         })
         .collect();
     if !links_only.is_empty() {
@@ -1364,6 +1376,7 @@ pub fn migrate_isolation(config: &Config) -> Vec<String> {
                 Some((provider, _)) => {
                     let outlook_chosen = outlook_accounts.iter().any(|a| a.link.agents.iter().any(|x| x == name));
                     !config.cloud
+                        && takes_outside_yes(config, name)
                         && (stored.private_tools.get(name) == Some(provider)
                             || (!stored.private_tools_migrated
                                 && all_back_on_1_1(config, &stored, &rules, name, provider, outlook_chosen)))
@@ -1426,51 +1439,47 @@ fn noted_in(notes: &[String], name: &str, what: &str) -> bool {
     notes.iter().any(|n| n.starts_with(&format!("{name}: ")) && n.contains(what))
 }
 
-/// Once (Alex 05/12: « Il faut demander si on isole l'agent ou pas, pas l'isoler par défaut »): an agent shared with a
-/// relative that the version 2 rules made from 1.1's isolated for its links only (no link with another of the
-/// person's agents, or its shared memory off: rules.rs `migrate_v1`'s notes) comes out of `isolated`, as in 1.1. The
-/// return of review R2 in [`migrate_isolation`] left it there while a shared agent had no « Isoler ». One « à l'écart »
-/// before stays isolated; an outside model's protection stays (rules.rs `gated`, every call). Fails closed: an
-/// unreadable file defers it to the next start, nothing written. The agents changed, to follow ([`follow_migrated`]).
-pub fn migrate_shared_back(config: &Config) -> Vec<String> {
+/// Once, at the start of this version (coordinator 05/12, the review of health-isolated-default, question 1 b): the
+/// agents that already had « Santé » or were already shared with a relative, have « Isoler » and are not isolated, are
+/// asked « Isoler cet agent ? » by the apps, once (`isolation.ask`, [`view`]): nothing isolates them by itself, and the
+/// person decides for those of before as for a new one. Fails closed: an unreadable file defers it, nothing written.
+pub fn ask_after_update(config: &Config) {
     let stored = match read_checked(config) {
         Ok(s) => s,
         Err(err) => {
-            tracing::warn!(error = %err, "shared agents' return deferred: agent_shared_memory.json unreadable");
-            return Vec::new();
+            tracing::warn!(error = %err, "« Isoler cet agent ? » deferred: agent_shared_memory.json unreadable");
+            return;
         }
     };
-    if stored.shared_back_migrated {
-        return Vec::new();
+    if stored.ask_isolate_made {
+        return;
     }
-    let rules = crate::rules::load(config);
-    if rules.closed {
-        tracing::warn!("shared agents' return deferred: agent-rules.json unreadable");
-        return Vec::new();
+    if crate::rules::load(config).closed {
+        tracing::warn!("« Isoler cet agent ? » deferred: agent-rules.json unreadable");
+        return;
     }
-    let notes = migration_notes(&rules);
-    let back: Vec<String> = config
+    let asked: Vec<String> = config
         .agents
         .values()
+        .filter(|a| crate::health::enabled(config, &a.name) || !crate::agent_shares::shared_with(config, &a.name).is_empty())
+        .filter(|a| can_isolate(config, &a.name) && !isolated_now(config, a))
         .map(|a| a.name.clone())
-        .filter(|name| shared_only(config, name) && rules.is_isolated(name))
-        .filter(|name| !noted_in(&notes, name, "« à l'écart » before"))
-        .filter(|name| noted_in(&notes, name, "no link with another") || noted_in(&notes, name, "its shared memory was off"))
         .collect();
-    if !back.is_empty() {
-        if let Err(err) = crate::rules::change(config, |r| r.isolated.retain(|a| !back.contains(a))) {
-            tracing::warn!(error = %format!("{err:#}"), "shared agents' return deferred: agent-rules.json not written");
-            return Vec::new();
-        }
-        for name in &back {
-            tracing::info!(target: "bipbridge::agents", agent = %name,
-                "shared with a relative and isolated by 1.1's rules for its links only: not isolated (Alex 05/12)");
-        }
+    let made = asked.clone();
+    if let Err(err) = update(config, |s| {
+        s.ask_isolate = made;
+        s.ask_isolate_made = true;
+    }) {
+        tracing::warn!(error = %err, "« Isoler cet agent ? » not noted");
+        return;
     }
-    if let Err(err) = update(config, |s| s.shared_back_migrated = true) {
-        tracing::warn!(error = %err, "shared agents' return flag not written");
-    }
-    back
+    tracing::info!(agents = ?asked, "« Isoler cet agent ? » to ask once (Santé or a share before 05/12)");
+}
+
+/// The person answered « Isoler cet agent ? » for `agent` (« Oui »: isolated; « Non »: `PUT /v1/agent-rules/asked`):
+/// never asked again, on any phone.
+pub fn answered(config: &Config, agent: &str) -> std::io::Result<()> {
+    update(config, |s| s.ask_isolate.retain(|a| a != agent))
 }
 
 /// Background follow-up for the agents [`migrate_isolation`] changed.
@@ -2514,12 +2523,15 @@ mod tests {
         assert!(!can_isolate(&config, "budget") && view(&config, config.agent(Some("budget")).unwrap()).is_none());
     }
 
-    /// Alex 05/12, once: an agent shared with a relative that 1.1's rules isolated for its links only is not isolated
-    /// any more, as in 1.1; « à l'écart » before stays isolated; the second start changes nothing (the person's own
-    /// « Isoler » since stays).
+    /// Review of health-isolated-default, point 1 (the reviewer's probe): at the update from 1.1, an agent shared with
+    /// a relative that had no link then stays isolated (it would write to the person's agents and read their folders,
+    /// the health agent's too, while a relative talks to it); it comes out only when its shared memory alone was off
+    /// (it had its links). Red before: « no link with another » took it out like any agent.
     #[test]
-    fn the_shared_agents_isolated_for_their_links_only_come_back_once() {
+    fn the_update_never_opens_a_shared_agent_that_had_no_link() {
         let (_dir, config) = place();
+        set_model(&config, "gpt", EUROUTER);
+        set_model(&config, "budget", EUROUTER);
         let data = PathBuf::from(config.data_dir());
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("households.json"), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
@@ -2527,19 +2539,57 @@ mod tests {
         std::fs::write(
             data.join(crate::rules::FILE),
             serde_json::to_string(&json!({"version": 2, "isolated": ["budget", "gpt"], "migrated": {"notes": [
-                "budget: « à l'écart » before, isolated",
                 "gpt: no link with another of the person's agents, isolated",
+                "budget: its shared memory was off, isolated",
             ]}}))
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(migrate_shared_back(&config), ["gpt"]);
-        assert_eq!(crate::rules::load(&config).isolated, ["budget"]);
-        assert!(read(&config).shared_back_migrated);
-        // the person isolates it again: a later start leaves it so
-        crate::rules::change(&config, |r| r.isolated.push("gpt".into())).unwrap();
-        assert!(migrate_shared_back(&config).is_empty());
-        assert_eq!(crate::rules::load(&config).isolated, ["budget", "gpt"]);
+        migrate_isolation(&config);
+        let rules = crate::rules::load(&config);
+        assert!(rules.is_isolated("gpt"), "no link in 1.1, none now: {:?}", rules.isolated);
+        assert!(!rules.is_isolated("budget"), "its links of 1.1 kept");
+        assert!(!crate::rules::allows(&config, "gpt", "budget") && !crate::rules::allows(&config, "budget", "gpt"));
+        // a later start never undoes it (no other pass reads the notes again)
+        ask_after_update(&config);
+        migrate_isolation(&config);
+        assert!(crate::rules::load(&config).is_isolated("gpt"));
+    }
+
+    /// Coordinator 05/12 (the review's question 1 b): once after the update, the apps ask « Isoler cet agent ? » for
+    /// each agent that already had « Santé » or a share and is not isolated (`isolation.ask`); either answer ends it;
+    /// a later start asks nothing more, and an agent given « Santé » after it is asked on the spot by the apps.
+    #[test]
+    fn isoler_cet_agent_is_asked_once_after_the_update() {
+        let (_dir, mut config) = place();
+        set_model(&config, "gpt", EUROUTER);
+        set_model(&config, "budget", EUROUTER);
+        let space = config.agents["budget"].space.clone().unwrap().replace("budget", "vie");
+        std::fs::create_dir_all(std::path::Path::new(&space).join("profiles/vie/memories")).unwrap();
+        std::fs::write(std::path::Path::new(&space).join("profiles/vie/config.yaml"), EUROUTER).unwrap();
+        config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), space: Some(space), ..Default::default() });
+        crate::health::set_enabled(&config, "gpt", true).unwrap();
+        let data = PathBuf::from(config.data_dir());
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("households.json"), r#"{"households": {"lea": {"name": "Léa"}}}"#).unwrap();
+        std::fs::write(data.join("agent-shares.json"), r#"{"shared": {"budget": ["lea"]}}"#).unwrap();
+        ask_after_update(&config);
+        assert_eq!(read(&config).ask_isolate, ["budget", "gpt"]);
+        let gpt = config.agent(Some("gpt")).unwrap().clone();
+        let vie = config.agent(Some("vie")).unwrap().clone();
+        assert_eq!(view(&config, &gpt).unwrap()["ask"], json!(true));
+        assert!(view(&config, &vie).unwrap().get("ask").is_none(), "neither « Santé » nor a share");
+        // « Non »
+        answered(&config, "gpt").unwrap();
+        assert!(view(&config, &gpt).unwrap().get("ask").is_none());
+        // « Oui »: isolated (rules_live.rs answers it too); never asked while isolated anyway
+        let budget = config.agent(Some("budget")).unwrap().clone();
+        take_out(&config, &budget, false, 1.0).unwrap();
+        assert!(view(&config, &budget).unwrap().get("ask").is_none());
+        // once: a later start adds nothing (« Santé » given later is asked by the apps on the spot)
+        crate::health::set_enabled(&config, "vie", true).unwrap();
+        ask_after_update(&config);
+        assert!(view(&config, &vie).unwrap().get("ask").is_none());
     }
 
     #[test]

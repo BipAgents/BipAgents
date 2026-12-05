@@ -117,6 +117,16 @@ pub(crate) fn refused(config: &Config, from: &AgentConfig, to: &AgentConfig, don
                  "No puedo escribir a {} por ahora: un ajuste de tu servidor no se puede leer.")
                 .replace("{}", shown),
         )
+    } else if apart(from) {
+        // first: an agent others read (friends, the family) never hears which of the person's agents are isolated
+        (
+            format!("{done}: other people talk to you as their own agent, so you stay apart from your person's other agents."),
+            pick(&lang, "D'autres personnes me parlent : je reste à part de tes autres agents.",
+                 "Other people talk to me: I stay apart from your other agents.",
+                 "Andere Menschen sprechen mit mir: Ich bleibe getrennt von deinen anderen Agenten.",
+                 "Otras personas me hablan: me quedo aparte de tus otros agentes.")
+                .to_string(),
+        )
     } else if rules.is_isolated(&from.name) {
         let plain = if lifted(from) {
             pick(&lang, "Je suis isolé : tu peux changer ça sur ma page.", "I'm isolated: you can change that on my page.",
@@ -137,15 +147,6 @@ other agents. A setting, not a failure: never say {shown} is unreachable."), pla
         };
         (format!("{done}: {shown} is isolated (« Isoler » on its page): no message, file or shared folder between it and \
 the other agents. A setting, not a failure: never say it is unreachable."), plain.replace("{}", shown))
-    } else if apart(from) {
-        (
-            format!("{done}: other people talk to you as their own agent, so you stay apart from your person's other agents."),
-            pick(&lang, "D'autres personnes me parlent : je reste à part de tes autres agents.",
-                 "Other people talk to me: I stay apart from your other agents.",
-                 "Andere Menschen sprechen mit mir: Ich bleibe getrennt von deinen anderen Agenten.",
-                 "Otras personas me hablan: me quedo aparte de tus otros agentes.")
-                .to_string(),
-        )
     } else if apart(to) {
         (
             format!("{done}: other people talk to {shown} as their own agent, so it stays apart from your person's other agents."),

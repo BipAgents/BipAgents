@@ -147,3 +147,43 @@ def test_on_the_offer_only_a_model_run_in_the_union_reads_health(bridges, fakes)
     (folder / "config.yaml").write_text(model.format("glm-5.3-flash"))
     read = mcp_call(bridge, "health", {"detail": "days"}, token=COACH)
     assert not read["isError"] and "9000 steps" in text_of(read)
+
+
+def test_isoler_then_sante_works_like_sante_then_isoler(bridges, fakes):
+    """Review of health-isolated-default, point 4: isolating keeps « Santé » on the person's own model, so « Santé »
+    turned on for an isolated agent is no longer refused (no order between the two); on an outside model it still is
+    (test_shared_memory_setting). Red before: 400, « take it out of « Isoler » first »."""
+    bridge = two_agents(bridges, fakes)
+    assert bridge.put("/v1/agent-rules/isolated", headers=AUTH, json={"agent": "coach", "on": True}).status_code == 200
+    assert settings(bridge, "coach", health=True)["on"] is True
+    shown = bridge.get("/v1/agents/coach/settings", headers=AUTH).json()
+    assert shown["isolation"]["on"] is True and shown["health"]["on"] is True
+
+
+def test_isoler_cet_agent_is_asked_once_for_a_health_agent_of_before(bridges, fakes):
+    """Coordinator 05/12 (the review's question 1 b): an agent that had « Santé » before this version and is not
+    isolated comes with `isolation.ask`, once; « Non » (`PUT /v1/agent-rules/asked`) or « Oui » ends it for every
+    phone, a restart too. An agent without « Santé » is never asked."""
+    bridge = bridges.new()
+    home = managed_install(bridge, fakes, agents=("coach", "vie"))
+    for name in ("coach", "vie"):
+        (profile(home, name) / "SOUL.md").write_text(f"Tu es {name.title()}.\n")
+    health = bridge.state_dir / "health"
+    health.mkdir(parents=True, exist_ok=True)
+    (health / "agents.json").write_text(json.dumps({"agents": ["coach"], "categories": {"coach": ["sleep"]}}))
+    bridge.start()
+    if "health_categories" not in bridge.get("/health").json().get("features", []):
+        pytest.skip("this bridge has no health categories")
+    wait_registered(bridge, ["coach", "vie"])
+    iso = lambda name: bridge.get(f"/v1/agents/{name}/settings", headers=AUTH).json()["isolation"]
+    assert iso("coach").get("ask") is True and iso("coach")["on"] is False
+    assert "ask" not in iso("vie")
+    screen = {a["id"]: a for a in bridge.get("/v1/agent-rules", headers=AUTH).json()["agents"]}
+    assert screen["coach"]["ask"] is True and screen["vie"]["ask"] is False
+    assert bridge.put("/v1/agent-rules/asked", headers=AUTH, json={"agent": "nobody"}).status_code == 400
+    answer = bridge.put("/v1/agent-rules/asked", headers=AUTH, json={"agent": "coach"})
+    assert answer.status_code == 200 and answer.json() == {"ok": True}, answer.text
+    assert "ask" not in iso("coach") and iso("coach")["on"] is False, "« Non » changes nothing else"
+    bridge.restart()
+    wait_registered(bridge, ["coach", "vie"])
+    assert "ask" not in iso("coach")
