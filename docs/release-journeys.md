@@ -283,8 +283,8 @@ pont du jour = déjà compté par les parcours.
 Durées mesurées le 05/12 (Mac mini, aibox ; sans compter l'attente des créneaux iOS, 0 à 22 min ce jour-là) :
 tailnet coupé ≈ 17 min (iPhone ≈ 6 min en `down`, ≈ 10 min en `blackhole` où chaque rouge attend 60 s ; Android
 ≈ 3,5 + 4 min, en parallèle) ; pont lent ≈ 22 min (iPhone 10 + 12 min ; Android 3 + 7 min) ; applis du jour face au
-pont d'avant : Android 9 min (pont d'avant en cache), iPhone PREVIOUS_IOS_MINUTES (construction complète de l'arbre du candidat
-comprise). Le témoin `up` : 10/10 en 5 min.
+pont d'avant : Android 9 min (pont d'avant en cache), iPhone ≈ 40 min estimées (construction complète de l'arbre du candidat
+comprise ; le 05/12, arrêté après 8 tests sur 43 pour laisser les créneaux iOS à l'intégration 1.2). Le témoin `up` : 10/10 en 5 min.
 
 Premiers résultats (int-1.2.1 `7cbe04e3f`, 05/12) — le brief
 `BipAgents-reprise/passation-pro/briefs/battery-real-conditions.md` les détaille :
@@ -299,7 +299,10 @@ Premiers résultats (int-1.2.1 `7cbe04e3f`, 05/12) — le brief
 - **Pont lent** : Android affiche « Hors connexion · à jour du 5 déc. » sur le Carnet alors que le pont répond
   lentement (3 s : dès 6 s, puis le sommaire du pont à 14 s ; 10 s : dès 20 s, puis à 35 s). iPhone, 10 s : les groupes ne viennent jamais
   (`GET /v1/agents` plafonné à 8 s) ; la page : un toucher sur son aperçu ne l'ouvre pas (3 s et 10 s).
-- **Applis du jour face au pont d'avant** (`4089a6903`) : PREVIOUS_RESULTS
+- **Applis du jour face au pont d'avant** (`4089a6903`) : Android 35/40. Un écart : J47, la ligne du Carnet sous la
+  réponse (iPhone : la réponse ne vient pas). Quatre parcours redéfinis en 1.2, à expliquer : J39 et J46 viennent du
+  harnais (le faux modèle lance la tâche avec `start_task`, outil 1.2) ; J67 et J71 sont réels (Vie reste « Basique »
+  sur le pont 1.1, et l'appli 1.2 n'a plus le réglage). L'iPhone, arrêté après 8 tests, montre les mêmes J47, J39, J46.
 
 ## Lancer
 
