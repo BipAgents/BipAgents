@@ -13,6 +13,8 @@ SENTENCE = ("Je regarde la vidéo et je vous prépare la transcription, le résu
             "cela me prend quelques minutes.")
 FIRST = f"bip:say{SENTENCE}</bip:say>"   # Alex's first bubble, as the model wrote it
 SECOND = "C'est lancé en arrière-plan : je te préviens dès que la transcription est prête."
+# a whole reply in that form (Alex's first bubble is a promise: alone at a turn's end it starts a continuation, go_on.rs)
+TRAIN = "Le train de 9 h 12 part du quai 3, il est à l'heure."
 
 
 def clean(value) -> bool:
@@ -66,16 +68,18 @@ def test_a_runs_events_give_the_first_message_as_words_before_its_call(bridge, f
 
 
 def test_a_reply_that_is_only_its_spoken_version_is_notified_and_kept_as_its_words(bridges, fakes):
+    reply = f"bip:say{TRAIN}</bip:say>"
     fakes.hermes.v0225 = True
-    fakes.hermes.add_session("api_main", [conversation()[0], {"role": "assistant", "content": FIRST}],
+    fakes.hermes.add_session("api_main", [{"role": "user", "content": "Mon train ?"},
+                                          {"role": "assistant", "content": reply}],
                              title="Bot Chat", last_active=10, started_at=1)
     bridge = with_device(bridges).start()
-    fakes.hermes.runs["r1"] = [sse("run.completed", output=FIRST)]
+    fakes.hermes.runs["r1"] = [sse("run.completed", output=reply)]
     bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "r1", "session_id": "api_main"})
     assert wait_until(lambda: fakes.apns.payloads())
     row = bridge.get(f"/v1/notifications/{fakes.apns.payloads()[0]['n']}", headers=AUTH).json()
-    assert row["preview"].startswith("Je regarde la vidéo") and clean(row), row
+    assert row["preview"].startswith("Le train de 9 h 12") and clean(row), row
     assert clean(fakes.apns.payloads())
     # a routine's report in the Boîte, only its spoken version: its words
-    item = boite_message(bridge, fakes, f"<BIP:SAY>{SENTENCE}</BIP:SAY>")
-    assert item["text"] == SENTENCE and clean(item), item
+    item = boite_message(bridge, fakes, f"<BIP:SAY>{TRAIN}</BIP:SAY>")
+    assert item["text"] == TRAIN and clean(item), item
