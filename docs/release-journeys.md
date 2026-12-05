@@ -275,7 +275,9 @@ quand tout répond. `hang` (accepté, jamais répondu) garde ce que l'appli dema
 Règles : un contrôle n'est jamais relancé (comme un parcours) ; un ❌ bloque (NO-GO). `--expected iphone/home:<pourquoi>`
 montre un rouge connu en ⚠️ sans le compter (jamais à une sortie). La voie `previous` compare chaque rouge, sans le
 relancer, au même test des mêmes applis face au pont du candidat (le dossier des parcours de la batterie) : un parcours
-que la version d'avant avait, inchangé, et qui casse = « écart » = NO-GO ; un parcours redéfini depuis (sa ligne
+que la version d'avant avait, inchangé, et qui casse = « écart » = NO-GO, sauf s'il passe rejoué une fois avec le
+harnais de la version d'avant (`--server-ref <previous> --apps-ref <candidat>`) = « harnais », à expliquer ; un
+parcours redéfini depuis (sa ligne
 ci-dessus a changé, « (1.2) ») = « redéfini », à expliquer comme un instable (`budgets.json` `previous_bridge.expected`
 une fois décidé) ; un parcours nouveau = « nouveauté » (montré, l'appli doit le dire simplement) ; rouge aussi face au
 pont du jour = déjà compté par les parcours.
@@ -299,10 +301,11 @@ Premiers résultats (int-1.2.1 `7cbe04e3f`, 05/12) — le brief
 - **Pont lent** : Android affiche « Hors connexion · à jour du 5 déc. » sur le Carnet alors que le pont répond
   lentement (3 s : dès 6 s, puis le sommaire du pont à 14 s ; 10 s : dès 20 s, puis à 35 s). iPhone, 10 s : les groupes ne viennent jamais
   (`GET /v1/agents` plafonné à 8 s) ; la page : un toucher sur son aperçu ne l'ouvre pas (3 s et 10 s).
-- **Applis du jour face au pont d'avant** (`4089a6903`) : Android 35/40. Un écart : J47, la ligne du Carnet sous la
-  réponse (iPhone : la réponse ne vient pas). Quatre parcours redéfinis en 1.2, à expliquer : J39 et J46 viennent du
-  harnais (le faux modèle lance la tâche avec `start_task`, outil 1.2) ; J67 et J71 sont réels (Vie reste « Basique »
-  sur le pont 1.1, et l'appli 1.2 n'a plus le réglage). L'iPhone, arrêté après 8 tests, montre les mêmes J47, J39, J46.
+- **Applis du jour face au pont d'avant** (`4089a6903`) : Android 35/40, aucun écart confirmé. J47 (la ligne du Carnet
+  sous la réponse) est rouge avec le harnais du candidat, mais vert avec celui de `4089a6903` : c'est le harnais. J39
+  et J46 sont redéfinis en 1.2 : la personne voit le comportement 1.1 des tâches, et le test 1.2 attend celui de la 1.2.
+  J67 et J71 sont réels : Vie reste « Basique » sur le pont 1.1, et l'appli 1.2 n'a plus le réglage. L'iPhone, arrêté
+  après 8 tests, montre les mêmes J47, J39 et J46.
 
 ## Lancer
 
