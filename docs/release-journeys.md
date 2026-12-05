@@ -234,6 +234,123 @@ des parcours ; Android le vérifie) ; Quick Talk dans les apps (sa voix : manuel
 - Un vrai Hermes derrière le pont (le serveur de build en a un : `~/qc`), une fois par grosse sortie, pour vérifier
   que le faux modèle garde les choses comme lui.
 
+## Conditions réelles (05/12)
+
+Pourquoi : le 05/12 au matin, le Tailscale de l'iPhone d'Alex était coupé depuis la nuit. Les conversations passaient
+par la porte du réseau local, mais les groupes de l'accueil et le Carnet restaient sur l'adresse tailnet : plus de
+sections, plus de « Déplacer vers… », le Carnet « Hors connexion ». Aucun parcours ne coupait jamais le tailnet, et
+aucun ne faisait tourner les NOUVELLES applis face à un pont PLUS ANCIEN (ce que vivent les installations à la maison :
+les stores mettent les applis à jour avant que la personne mette à jour son serveur). Alex, 05/12 : « Ok pour tes
+points » (point 2 : batterie en conditions réelles).
+
+Trois voies, dans la batterie avec `--real-conditions` (en option d'abord), après les parcours et les tests UI :
+
+| Voie (suite) | Commande seule | Ce qu'elle fait |
+|---|---|---|
+| Tailnet coupé (`routes`) | `scripts/release-routes.py --modes down,blackhole` | Les vraies applis appairées (tailnet allumé, comme à la maison) à un pont qui a son adresse tailnet ET sa porte ; puis, dès le lancement : le tailnet refusé (`down` : Tailscale éteint, le nom introuvable) ou un trou noir (`blackhole` : aucune réponse, jusqu'au délai de connexion de l'appli) ; la porte répond |
+| Pont lent (`slow`) | `scripts/release-routes.py --modes slow:3,slow:10` | Le même pont, chaque réponse retardée de 3 s puis de 10 s, sur les deux chemins : quels écrans passent « hors ligne » ou restent vides alors que le pont vit |
+| Applis du jour face au pont d'avant (`previous`) | `scripts/release-compat.py --previous-bridge [--control <dossier des parcours>]` | Les applis du candidat et leurs parcours (son harnais) face au pont de `previous_public` (`scripts/release-battery/budgets.json`) : les scénarios de la colonne Pont, joués par les applis |
+
+Les contrôles des deux premières voies (iPhone `BipAgentsUITests/ReleaseJourneysRoutesTests.swift`, Android
+`journeys/ReleaseJourneysRoutesTest.kt`), ce que la personne voit :
+
+1. l'accueil : Vie dans la section de son groupe (« Perso »), et « Déplacer vers… » sur un appui long ;
+2. le Carnet en ligne : son sommaire venu du pont, jamais « Hors connexion » ;
+3. un message envoyé dans la conversation de Vie, et sa réponse ;
+4. une page dans une réponse, ouverte en plein écran avec son contenu ;
+5. les notifications : une réponse arrivée appli fermée met « Nouveau message » sur la ligne de Vie (iPhone ; Android :
+   le point de l'accueil), et ouvrir la conversation la lit sur le pont.
+
+Le banc (`bridge/tests_blackbox/serve_journeys_routes.py`, `bbkit/route_proxy.py`) : le pont des parcours avec ses
+deux chemins, chacun derrière un mandataire que les tests pilotent par un port de contrôle
+(`GET /route?tailnet=up|down|blackhole|hang&delay=<s>`). Le tailnet est `https://localhost:<port>` pour l'iPhone (il
+n'appaire qu'une adresse https ; le mandataire termine le TLS comme `tailscale serve`, avec une autorité de test ajoutée
+au trousseau du simulateur) et `http://localhost:<port>` pour Android (accepté en debug) ; la porte est
+`https://127.0.0.1:<port>` (le certificat du pont, épinglé). Deux hôtes différents : les applis essaient le tailnet,
+puis la porte (pas une place « porte seule »). `blackhole` laisse tomber chaque SYN (une écoute sans place libre,
+Linux) ; par le tunnel ssh de l'iPhone, le Mac accepte la connexion puis plus rien ne vient. Le retard ne touche jamais
+la poignée de main TLS : 3 s, c'est 3 s par réponse. `up` (témoin : rien de cassé) prouve que les contrôles passent
+quand tout répond. `hang` (accepté, jamais répondu) garde ce que l'appli demande encore au tailnet.
+
+Règles : un contrôle n'est jamais relancé (comme un parcours) ; un ❌ bloque (NO-GO). `--expected iphone/home:<pourquoi>`
+montre un rouge connu en ⚠️ sans le compter (jamais à une sortie). La voie `previous` compare chaque rouge, sans le
+relancer, au même test des mêmes applis face au pont du candidat (le dossier des parcours de la batterie) : un parcours
+que la version d'avant avait, inchangé, et qui casse = « écart » = NO-GO, sauf s'il passe rejoué une fois avec le
+harnais de la version d'avant (`--server-ref <previous> --apps-ref <candidat>`) = « harnais », à expliquer ; un
+parcours redéfini depuis (sa ligne
+ci-dessus a changé, « (1.2) ») = « redéfini », à expliquer comme un instable (`budgets.json` `previous_bridge.expected`
+une fois décidé) ; un parcours nouveau = « nouveauté » (montré, l'appli doit le dire simplement) ; rouge aussi face au
+pont du jour = déjà compté par les parcours.
+
+### Quand c'est NO-GO (relecture du 05/12 : jamais un GO pour une mauvaise raison)
+
+Une voie dit NO-GO dès qu'une de ces lignes est vraie :
+
+- **Un rouge.** Un contrôle ❌ (`routes`, `slow`), un « écart » ❌ (`previous`). Jamais relancé.
+- **Pas de témoin, ou « non vérifié ».**
+  - `routes` et `slow` : le témoin `up` (tout répond) passe en premier sur chaque appli, ajouté même s'il n'est pas
+    demandé (≈ 2 min par appli et par voie, mesuré le 05/12 : iPhone 122 s, Android 108 s en parallèle). S'il n'est pas
+    tout vert, le banc est cassé pour cette appli : ses autres modes ne sont pas joués et sont « non vérifié » ❓.
+  - `previous` : un rouge sans résultat face au pont du jour est « sans témoin » ❌ ; une appli qui ne donne aucun
+    test (pas construite, pas de pont, Mac pas prêt) est « non vérifié » ❌.
+- **Une appli ou un mode pas joué.**
+  - `routes` et `slow` : chaque (appli, mode) prévu et sans résultat à la fin est « pas joué » ❌. C'est le cas si la
+    voie de l'appli s'est arrêtée sur une erreur (notée dans le résumé), si Gradle est coupé au bout d'une heure (tué
+    aussi sur le serveur), ou après un arrêt. Un contrôle « sauté » compte aussi : seul un pont absent en fait sauter un.
+  - `previous` (et `compat`) : une appli jamais atteinte est « pas jouée » ❌. Un test de l'arbre de l'appli sans
+    résultat est « pas joué » ❌ : 8 tests joués sur 43 ne donnent jamais un GO.
+- **Un « harnais » 🔁 ou un « redéfini » 🔁 pas encore expliqué.** Ils sont rangés avec les instables
+  (`reruns.tsv` `pass`) : NO-GO (instables à expliquer) jusqu'à leur explication.
+  - « redéfini » ne vient que d'un changement de sens du parcours : sa colonne « Parcours » ou « Ce que la personne
+    doit voir » a changé depuis la version d'avant. La colonne « Automatisé » ne compte pas (J08 n'y a gagné que « A »).
+  - Pour lever l'un ou l'autre, regarder d'abord l'erreur et la capture, puis :
+    `python3 scripts/release-battery/report.py explain <dossier de la batterie> '<id du test ou un morceau>' test
+    '<pourquoi>' --follow-up '<où c'est suivi>'`. Utiliser `bug` au lieu de `test` si c'est un vrai défaut de
+    l'appli : cela reste NO-GO jusqu'au correctif.
+  - Un écart décidé par Alex s'inscrit dans `budgets.json` `previous_bridge.expected` (parcours, mots de l'erreur,
+    pourquoi). Il sort ensuite « voulu » ✅, sans bloquer. Inscrits le 05/12 (13:08) :
+    - J67 et J71 : « Alex 05/12 : accepté ; avec un serveur 1.1, Vie reste Basique ; il faut mettre le serveur à
+      jour » ;
+    - J39 et J46 : « avec un serveur 1.1, la personne voit le comportement 1.1 des tâches de fond ».
+
+Écarts connus du banc par rapport au vrai réseau :
+
+- **iPhone, `down`** : par le tunnel ssh, le Mac accepte la connexion puis la ferme. L'appli voit −1005 (« la
+  connexion a été perdue »). Un vrai Tailscale éteint donne plutôt −1003 (« nom introuvable »).
+- **iPhone, `blackhole`** : le Mac accepte la connexion puis rien ne vient. L'appli coupe à son délai de lecture, au
+  lieu d'un délai de connexion. Sur le serveur (Android), le SYN est vraiment perdu.
+
+Un arrêt de la batterie (Ctrl-C, ou la limite de temps) laisse 30 s aux étapes `routes`, `journeys` et `compat`, comme
+aux labos. Leur nettoyage arrête d'abord le tunnel et le simulateur, puis s'occupe du serveur (Gradle, ponts servis,
+dossier).
+
+Durées mesurées le 05/12 (Mac mini, aibox ; sans compter l'attente des créneaux iOS, 0 à 22 min ce jour-là) :
+tailnet coupé ≈ 17 min (iPhone ≈ 6 min en `down`, ≈ 10 min en `blackhole` où chaque rouge attend 60 s ; Android
+≈ 3,5 + 4 min, en parallèle) ; pont lent ≈ 22 min (iPhone 10 + 12 min ; Android 3 + 7 min) ; applis du jour face au
+pont d'avant : Android 9 min (pont d'avant en cache), iPhone ≈ 40 min estimées (construction complète de l'arbre du candidat
+comprise ; le 05/12, arrêté après 8 tests sur 43 pour laisser les créneaux iOS à l'intégration 1.2). Le témoin `up` : 10/10 en 5 min.
+Il passe désormais en tête de `routes` et de `slow` : ≈ 2 min de plus par voie (iPhone 122 s ; Android 108 s, en
+parallèle), ≈ 4 min pour les deux.
+
+Premiers résultats (int-1.2.1 `7cbe04e3f`, 05/12) — le brief
+`BipAgents-reprise/passation-pro/briefs/battery-real-conditions.md` les détaille :
+
+- **Tailnet coupé** : l'iPhone est rouge sur l'accueil (ni section « Perso » ni « Déplacer vers… ») et sur le Carnet
+  (« Ton ordinateur semble éteint ou hors ligne. », « Tes agents tardent à répondre. ») dans les deux modes : le défaut
+  du 05/12. Rouges aussi, sur les deux applis : les notifications (« Nouveau message » jamais vu : les compteurs lus
+  au lancement par le tailnet, avant que la porte soit trouvée, jamais relus) ; en trou noir, la conversation (le
+  message « Pas envoyé », « Hors ligne : les derniers messages gardés sur ce téléphone. ») et donc la page. Android :
+  le Carnet suit la route du moment où il est construit (`NotebookStore.all`, gardé tant que les agents sont les
+  mêmes) : construit avant que la porte soit trouvée, « Hors connexion » pour de bon.
+- **Pont lent** : Android affiche « Hors connexion · à jour du 5 déc. » sur le Carnet alors que le pont répond
+  lentement (3 s : dès 6 s, puis le sommaire du pont à 14 s ; 10 s : dès 20 s, puis à 35 s). iPhone, 10 s : les groupes ne viennent jamais
+  (`GET /v1/agents` plafonné à 8 s) ; la page : un toucher sur son aperçu ne l'ouvre pas (3 s et 10 s).
+- **Applis du jour face au pont d'avant** (`4089a6903`) : Android 35/40, aucun écart confirmé. J47 (la ligne du Carnet
+  sous la réponse) est rouge avec le harnais du candidat, mais vert avec celui de `4089a6903` : c'est le harnais. J39
+  et J46 sont redéfinis en 1.2 : la personne voit le comportement 1.1 des tâches, et le test 1.2 attend celui de la 1.2.
+  J67 et J71 sont réels : Vie reste « Basique » sur le pont 1.1, et l'appli 1.2 n'a plus le réglage. L'iPhone, arrêté
+  après 8 tests, montre les mêmes J47, J39 et J46.
+
 ## Lancer
 
 ```sh
