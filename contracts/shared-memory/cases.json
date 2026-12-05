@@ -1,11 +1,11 @@
 {
  "about": "« Isoler » on an agent's page (since 30/11 the one switch: it took « Mémoire partagée » and « Outils privés »), and the defaults for an agent on an outside model (Alex 23/11: « on construit et on met un pop-up explicatif quand c'est un modèle externe : la mémoire partagée et le Carnet sont désactivés par défaut pour un modèle connecté »; passation-pro briefs/status-shared-memory.md). The bridge keeps it (bridge-rs/src/agent_shared_memory.rs, outside_model.rs, shared_memory.rs) and tells it in the agent's settings; the apps draw it (AgentPageView.swift, AgentPageScreen.kt). Read by bridge/tests_blackbox/test_shared_memory_setting.py (the bridge's answers), HermesKit AgentSharedMemoryTests and Android AgentSharedMemoryTest (what the apps read and draw). Additions only: an app 1.0 ignores `shared_memory` and draws nothing; the bridge applies the defaults and the cleaning all the same.",
  "routes": {
-  "settings": "GET /v1/agents/{agent_id}/settings: + `isolation: {on, outside: {provider, label, since} | null, locked}` (« Isoler », the one switch of Alex 30/11, which replaced « Mémoire partagée » and « Outils privés »); absent for an agent other people talk to (the family's agent, a project agent, an agent shared with a relative or linked with another household's agents: apart already). An agent set up by hand, unmanaged or from the person's own Hermes has it too. `on`: isolated now, by the person or by default on a model outside or unknown; `outside.since`: when the protection applied (the pop-up is shown again after a new one). `outside.provider` « unknown »: a model the bridge cannot tell (protected as outside), `label` then says so in the person's language. Its presence is the capability: the apps draw the switch only then. No `private_tools` any more.",
+  "settings": "GET /v1/agents/{agent_id}/settings: + `isolation: {on, outside: {provider, label, since} | null, locked}` (« Isoler », the one switch of Alex 30/11, which replaced « Mémoire partagée » and « Outils privés »); absent for an agent other people talk to (the family's agent, a project agent, or linked with another household's agents: apart already; an agent shared with a relative has it since Alex 05/12). An agent set up by hand, unmanaged or from the person's own Hermes has it too. `on`: isolated now, by the person or by default on a model outside or unknown; `outside.since`: when the protection applied (the pop-up is shown again after a new one). `outside.provider` « unknown »: a model the bridge cannot tell (protected as outside), `label` then says so in the person's language. Its presence is the capability: the apps draw the switch only then. No `private_tools` any more.",
   "put": "PUT /v1/agent-rules/isolated {agent, on} → the rules' screen (rules_live.rs). `on: true` isolates; `on: false` takes it out of isolation, and on an outside or unknown model it is the person's yes (the apps ask Oui / Non first), kept for that provider. 400: not an agent of this place. 409 {\"code\": \"others_facing\"}: an agent other people talk to. 409 {\"code\": \"outside_model\"}: on the offer, an outside model stays isolated. PUT /v1/agents/{agent_id}/private-tools and PUT /v1/agents/{agent_id}/shared-memory: gone (404).",
   "file": "<data>/agent_shared_memory.json (0600): {\"off\": [agent], \"outside\": {agent: {provider, label, at, off: [\"shared_memory\" | \"notebook\" | \"health\" | \"links\"], health: [category]}}, \"private_tools\": {agent: provider}, \"kept\": {agent: {off, health}}}. `private_tools`: the person's yes out of isolation for that outside provider (the key's name is the switch of 29/11); `kept`: what the person's isolation turned off on a model that is not outside, given back when they take it out.",
   "off": "Out of the shared memory's circle; what it received from the common list taken out of its USER.md (the keys the bridge wrote there; for what it received before 23/11, the common entries learnt by someone else and what was in the list once), what it wrote itself kept; the handovers another agent left in its MEMORY.md (« ↪ Passé par … ») taken out too; memories/.prompt-day.json removed; `memory.user_profile_enabled: false` in its profile's config.yaml (a `false` the person wrote stays); no Carnet news; no handover into its MEMORY.md; no imported facts in its USER.md; each of its conversations goes on in a new Hermes session (the same thread: the apps keep showing what was said; Hermes no longer replays the history); its conversations' prompts refreshed. The same cleaning when it leaves the circle for any other reason (its Carnet off, shared with a relative).",
-  "isolated": "Isolated: none of the person's private tools (mails, the phone's and Google's calendars, contacts, reminders, Drive, Notion, Finary, Link, Outlook, Obsidian, Health: every gate refuses 409 {\"code\": \"isolated\"}, the tools' lists leave it out, `GET /v1/tools/access` says `never: {id, why: \"isolated\"}`), out of the shared memory, its Carnet and Health off, no exchange with the other agents either way (rules.rs `isolated`), and its conversations go on in new sessions. A mail routine of an isolated agent gets no more mail (triggers_mail.rs `offer`, triggers.rs `fire`). Taken out of isolation, what isolation turned off comes back. An agent with « Santé » on is the exception (Alex 05/12): isolated by default, it keeps its private tools, Santé, Carnet and shared memory, and only its exchanges with the other agents stop (`isolation.on` true, its tools as they were).",
+  "isolated": "Isolated: none of the person's private tools (mails, the phone's and Google's calendars, contacts, reminders, Drive, Notion, Finary, Link, Outlook, Obsidian: every gate refuses 409 {\"code\": \"isolated\"}, the tools' lists leave it out, `GET /v1/tools/access` says `never: {id, why: \"isolated\"}`), out of the shared memory, its Carnet off, no exchange with the other agents either way (rules.rs `isolated`), and its conversations go on in new sessions. A mail routine of an isolated agent gets no more mail (triggers_mail.rs `offer`, triggers.rs `fire`). Taken out of isolation, what isolation turned off comes back. Isolating never turns « Santé » off (Alex 05/12): an isolated agent with « Santé » keeps it and its `health` tool.",
   "outside": "« Modèle extérieur »: one of the models of its profile's config.yaml (else the hub's) — `model`, `fallback_model`, `fallback_providers`, `auxiliary.*`, `delegation`, `smart_model_routing` — is neither the person's own (an address of this machine, the local network, their Tailscale network; Ollama, LM Studio, llama.cpp, vLLM named without an address, but never an Ollama `…:cloud` model) nor one of our European providers (exactly eurouter.ai or mistral.ai); a provider Hermes knows by name (OpenAI, Anthropic…) counts whatever address is beside it; `custom` without its address follows the profile's CUSTOM_BASE_URL / OPENROUTER_BASE_URL, else OpenRouter. A model the bridge cannot tell is protected as outside when nothing is noted yet. Then, once per provider: isolated by default (see `isolated`), an agent set up by hand, unmanaged or from the person's own Hermes included; at its creation (a model of the catalogue too), before a model route writes an outside model, at the bridge's start and every 15 s; a model changed by SSH counts at once (every gate reads where its model runs). Its in-conversation asks for the Carnet and Health are not offered, nor « Aussi pour… » for it, nor an older card's « Oui ». The person may take it out of isolation, knowingly (the apps ask Oui / Non), for that provider only; another outside provider isolates it again. Back on a model that is not outside, what the bridge had turned off and the person never touched comes back on. On the offer, an outside model never leaves isolation.",
   "outlook": "GET /v1/outlook: `agents` lists only those that use it now; an isolated agent stays chosen, left out of `agents`, and gets it back once taken out of isolation. No `outside` listing any more (no « Rallumer Outlook ? »). PUT /v1/outlook/agents and the sign-in refuse an isolated agent (409 {\"code\": \"isolated\"}).",
   "locked": "`locked` (Alex 30/11, Google's « Limited Use »; reduced the same evening: « le problème est DeepSeek »): one of the agent's models goes to DeepSeek's own API (`provider: deepseek` or an address at api.deepseek.com) or to OpenRouter (`provider: openrouter`, an address at openrouter.ai, or `custom` without an address, which Hermes sends to OpenRouter). Such an agent never leaves isolation: `on` is true, `PUT … {on: false}` answers 409 {\"code\": \"may_train\"}, the apps show « Isoler » on and greyed with no question and no line; taken out before, the bridge isolates it again at its start, every 15 s and at each model change, without a window. Every other model (Gemini, Mistral, ChatGPT's sign-in, a custom server, a model the bridge cannot tell, the person's own, EUrouter, OpenAI, Anthropic, xAI) is not locked."
@@ -37,21 +37,6 @@
    },
    "notebook": {
     "on": false
-   }
-  },
-  {
-   "name": "health_agent_default",
-   "about": "An agent with « Santé » on: isolated by default (Alex 05/12), its Carnet, Santé and tools kept.",
-   "agent": "own",
-   "model": "eurouter",
-   "isolated_by_person": null,
-   "health": true,
-   "isolation": {
-    "on": true,
-    "outside": null
-   },
-   "notebook": {
-    "on": true
    }
   },
   {
@@ -210,10 +195,11 @@
    "where": "On the agent's page, « Isoler » in the group under « Validations » (1.2; « Mémoire partagée » until 1.1). Since Alex 30/11 it is the only switch: « Outils privés » is gone.",
    "hidden": "No `shared_memory` in the settings (an app 1.1 on an older bridge, an agent without the setting): nothing drawn, not even the heading.",
    "line": "The grey line says what the state does: `line_on` / `line_off`; on but out of the circle (its Carnet off): `line_on_carnet_off`; for an agent on an outside model, `line_outside_on` (in the circle) / `line_outside_off` with {provider} = `outside.label`.",
-   "tap": "Turning « Isoler » on: at once, PUT /v1/agent-rules/isolated {agent, on: true}. Turning it off for an agent with `outside` (an outside or unknown model): first `unisolate_title` / `unisolate_text` with `unisolate_yes` and `unisolate_no`; only `unisolate_yes` sends PUT {on: false} (the bridge takes it as the person's yes). Turning it off for an agent with « Santé » on (its settings' `health.on`, Alex 05/12): first `unisolate_health_text` alone, with `unisolate_health_yes` and `unisolate_health_no`; only `unisolate_health_yes` sends PUT {on: false} (an agent on an outside model too: its question first, then this one after its `unisolate_yes`). Otherwise at once. Then the agent's settings are read again (its Carnet, Santé and tools follow on the bridge); a failure puts the previous state back with the app's usual error line.",
+   "tap": "Turning « Isoler » on: at once, PUT /v1/agent-rules/isolated {agent, on: true}. Turning it off for an agent with `outside` (an outside or unknown model): first `unisolate_title` / `unisolate_text` with `unisolate_yes` and `unisolate_no`; only `unisolate_yes` sends PUT {on: false} (the bridge takes it as the person's yes). Otherwise at once. Then the agent's settings are read again (its Carnet, Santé and tools follow on the bridge); a failure puts the previous state back with the app's usual error line.",
    "popup": "Once per agent, provider and protection (`outside.provider`, `outside.since`), on this phone: when the app reads the settings of an agent with `outside` that is isolated (opening its page or its conversation, its tools), an alert `popup_title` / `popup_text`, {agent} = its name and {provider} = `outside.label`, one button `popup_ok`. Never in the demo, never for an agent that is not isolated.",
    "demo": "The demo keeps the switch on the phone (on for every agent, none on an outside model).",
-   "isolated": "Isolated (Alex 30/11): none of the person's private tools (mails, agenda of the phone and Google, contacts, reminders, Drive, Notion, Finary, Link, Outlook, Obsidian, Santé), nothing of what the other agents know (shared memory, Carnet), no exchanges with the other agents. By default for an agent on an outside or unknown model on a self-hosted place, set up by hand too. No tool page asks « Rallumer … ? » any more: they offer nothing to an isolated agent (`never` why `isolated` in GET /v1/tools/access). An agent with « Santé » on is isolated by default (Alex 05/12: its « Santé » turned on isolates it, and the bridge did it once for those of before); isolated, it keeps its private tools, Santé, Carnet and shared memory: only its exchanges with the other agents stop. The person takes it out like any agent, after `unisolate_health_text`."
+   "isolated": "Isolated (Alex 30/11): none of the person's private tools (mails, agenda of the phone and Google, contacts, reminders, Drive, Notion, Finary, Link, Outlook, Obsidian), nothing of what the other agents know (shared memory, Carnet), no exchanges with the other agents. By default for an agent on an outside or unknown model on a self-hosted place, set up by hand too. No tool page asks « Rallumer … ? » any more: they offer nothing to an isolated agent (`never` why `isolated` in GET /v1/tools/access). Isolating never turns « Santé » off (Alex 05/12: the person isolates a health agent so that what it knows of their health stays with it); its other private tools, Carnet and shared memory go as for any agent.",
+   "ask": "Alex 05/12 (« Il faut demander si on isole l'agent ou pas »): when « Santé » is turned on for an agent (its switch, its consent, a new agent made with it) and when an agent is shared with a relative, the app asks `isolate_ask_title` alone, with `isolate_ask_yes` (PUT /v1/agent-rules/isolated {agent, on: true}) and `isolate_ask_no` (nothing sent: it stays like any other agent). Not asked for an agent isolated already, nor in the demo's tours. Nothing is ever isolated by itself for health or a share; taking it out later is the usual « Isoler » off."
   },
   "cases": [
    {
@@ -389,9 +375,9 @@
    "unisolate_text": "Tes données iront à {provider}.",
    "unisolate_yes": "Oui",
    "unisolate_no": "Non",
-   "unisolate_health_text": "Tes autres agents pourront lire ce qu’il sait de ta santé.",
-   "unisolate_health_yes": "Ne plus isoler",
-   "unisolate_health_no": "Annuler"
+   "isolate_ask_title": "Isoler cet agent ?",
+   "isolate_ask_yes": "Oui",
+   "isolate_ask_no": "Non"
   },
   "en": {
    "title": "Shared memory",
@@ -408,9 +394,9 @@
    "unisolate_text": "Your data will go to {provider}.",
    "unisolate_yes": "Yes",
    "unisolate_no": "No",
-   "unisolate_health_text": "Your other agents will be able to read what it knows about your health.",
-   "unisolate_health_yes": "Stop isolating",
-   "unisolate_health_no": "Cancel"
+   "isolate_ask_title": "Isolate this agent?",
+   "isolate_ask_yes": "Yes",
+   "isolate_ask_no": "No"
   },
   "de": {
    "title": "Gemeinsames Gedächtnis",
@@ -427,9 +413,9 @@
    "unisolate_text": "Deine Daten gehen an {provider}.",
    "unisolate_yes": "Ja",
    "unisolate_no": "Nein",
-   "unisolate_health_text": "Deine anderen Agenten können lesen, was er über deine Gesundheit weiß.",
-   "unisolate_health_yes": "Nicht mehr isolieren",
-   "unisolate_health_no": "Abbrechen"
+   "isolate_ask_title": "Diesen Agenten isolieren?",
+   "isolate_ask_yes": "Ja",
+   "isolate_ask_no": "Nein"
   },
   "es": {
    "title": "Memoria compartida",
@@ -446,9 +432,9 @@
    "unisolate_text": "Tus datos irán a {provider}.",
    "unisolate_yes": "Sí",
    "unisolate_no": "No",
-   "unisolate_health_text": "Tus otros agentes podrán leer lo que sabe de tu salud.",
-   "unisolate_health_yes": "Dejar de aislar",
-   "unisolate_health_no": "Cancelar"
+   "isolate_ask_title": "¿Aislar este agente?",
+   "isolate_ask_yes": "Sí",
+   "isolate_ask_no": "No"
   },
   "nl": {
    "title": "Gedeeld geheugen",
@@ -464,7 +450,10 @@
    "unisolate_title": "{agent} niet meer isoleren?",
    "unisolate_text": "Je gegevens gaan naar {provider}.",
    "unisolate_yes": "Ja",
-   "unisolate_no": "Nee"
+   "unisolate_no": "Nee",
+   "isolate_ask_title": "Deze agent isoleren?",
+   "isolate_ask_yes": "Ja",
+   "isolate_ask_no": "Nee"
   }
  }
 }
