@@ -149,7 +149,9 @@ class _ServerWatch:
 
 def tailnet_certificate(folder) -> Tuple[ssl.SSLContext, str]:
     """A test CA and its certificate for `localhost` (the tailnet front's HTTPS): the server context, the CA's PEM (what
-    the phone is told to trust). 30 days, P-256, SHA-256: what iOS asks of a certificate under a root added by hand."""
+    the phone is told to trust). 30 days, P-256, SHA-256: what iOS asks of a certificate under a root added by hand.
+    Key identifiers on both (05/12): Python 3.13+ verifies with VERIFY_X509_STRICT, which refuses a certificate without
+    an Authority Key Identifier (aibox's Python 3.14: « Missing Authority Key Identifier »)."""
     from pathlib import Path
 
     from cryptography import x509
@@ -167,6 +169,7 @@ def tailnet_certificate(folder) -> Tuple[ssl.SSLContext, str]:
           .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1))
           .not_valid_after(now + datetime.timedelta(days=30))
           .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+          .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
           .add_extension(x509.KeyUsage(digital_signature=True, key_cert_sign=True, crl_sign=True, content_commitment=False,
                                        key_encipherment=False, data_encipherment=False, key_agreement=False,
                                        encipher_only=False, decipher_only=False), critical=True)
@@ -180,6 +183,8 @@ def tailnet_certificate(folder) -> Tuple[ssl.SSLContext, str]:
                                                         x509.IPAddress(ipaddress.ip_address("::1"))]), critical=False)
             .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()), critical=False)
             .sign(ca_key, hashes.SHA256()))
     pem = lambda c: c.public_bytes(serialization.Encoding.PEM)
     (folder / "tailnet.pem").write_bytes(pem(leaf) + pem(ca))
