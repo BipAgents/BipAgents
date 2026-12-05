@@ -153,7 +153,8 @@ pub fn content_type_of(path: &str) -> Option<String> {
 /// interim, the end's `output`) loses them at once, the end's files added to its `attachments` (`offset`: where each
 /// line was). What the model wrote is kept whole (`said`) for the bridge's own reading of the reply (made_files.rs,
 /// sent_files.rs). The reply's hidden spoken version (`<!--bip:say …-->`, spoken.rs) goes out the same way, given
-/// at the end as the end event's `spoken`.
+/// at the end as the end event's `spoken`; a call (`tool.started`) ends the message before it (`SayFilter::cut`: a
+/// message that was only its spoken version shows its words, then, before the call).
 #[derive(Debug, Default)]
 pub struct MediaFilter {
     held: String,
@@ -162,6 +163,8 @@ pub struct MediaFilter {
     say: crate::spoken::SayFilter,
     /// Characters of the words passed on so far (a file event's `offset`).
     shown: usize,
+    /// The last delta's type, data and text key: the words a call's cut gives go out as one.
+    last_delta: Option<(String, Map<String, Value>, String)>,
 }
 
 /// A file of the reply being written, as one of the end's `attachments` (`offset`: characters of the words before it
@@ -266,18 +269,32 @@ impl MediaFilter {
     /// An event as the apps get it: a delta as its words and files (none: all held back), any other one alone.
     pub fn event(&mut self, event: SSEEvent) -> Vec<SSEEvent> {
         if !crate::hermes::is_delta(&event.r#type) {
-            return vec![self.whole(event)];
+            let mut out = if event.r#type == "tool.started" { self.cut() } else { Vec::new() };
+            out.push(self.whole(event));
+            return out;
         }
         let Some((key, Value::String(text))) =
             ["delta", "text", "content"].iter().find_map(|k| event.data.get(*k).map(|v| (*k, v.clone())))
         else {
             return vec![event];
         };
+        self.last_delta = Some((event.r#type.clone(), event.data.clone(), key.to_string()));
         let pieces = self.text(&text);
         if pieces == [Piece::Words(text)] {
             return vec![event];
         }
         self.events(pieces, &event.r#type, event.data, key)
+    }
+
+    /// The model calls a tool: the message it wrote before is over (spoken.rs `SayFilter::cut`), its words held back
+    /// as a spoken version given as a delta when they were all of it.
+    fn cut(&mut self) -> Vec<SSEEvent> {
+        let words = self.say.cut();
+        let Some((kind, delta, key)) = self.last_delta.clone().filter(|_| !words.is_empty()) else {
+            return Vec::new();
+        };
+        let pieces = self.lines(&words);
+        self.events(pieces, &kind, delta, &key)
     }
 
     fn events(&self, pieces: Vec<Piece>, kind: &str, delta: Map<String, Value>, key: &str) -> Vec<SSEEvent> {
@@ -318,12 +335,14 @@ impl MediaFilter {
         let mut spoken = None;
         for key in TEXT_KEYS {
             let Some(Value::String(mut text)) = data.get(key).cloned() else { continue };
-            if text.contains(crate::spoken::OPEN) {
+            if crate::spoken::has_mark(&text) {
                 let (shown, said) = crate::spoken::split(&text);
-                spoken = spoken.or(said);
-                text = shown;
-                data.insert(key.into(), Value::String(text.clone()));
-                changed = true;
+                if shown != text || said.is_some() {
+                    spoken = spoken.or(said);
+                    text = shown;
+                    data.insert(key.into(), Value::String(text.clone()));
+                    changed = true;
+                }
             }
             if !MEDIA_RE.is_match(&text) {
                 continue;
@@ -520,6 +539,50 @@ dans la conversation.-->";
             .event(SSEEvent::new("run.completed", json!({"output": "Ok <!--bip:end-->"}).as_object().cloned().unwrap(), "RAW"))
             .remove(0);
         assert_eq!((end.raw.as_str(), end.data.get("spoken")), ("RAW", None));
+    }
+
+    /// Alex 05/12 08:00: a run's first message was only its spoken version, in a form the soul never taught, then a
+    /// call, then its words. The first message's words go out before the call (never the mark), the end's `spoken` is
+    /// not the first message's.
+    #[test]
+    fn a_message_only_spoken_shows_its_words_before_the_call() {
+        let sentence = "Je regarde la vidéo et je vous prépare la transcription, le résumé et la vérification des \
+chiffres — cela me prend quelques minutes.";
+        let first = format!("bip:say{sentence}</bip:say>");
+        let second = "C'est lancé : je te préviens dès que c'est prêt.";
+        let event = |kind: &str, data: serde_json::Value| SSEEvent::new(kind, data.as_object().cloned().unwrap(), "{}");
+        for step in [1, 3, 8, 400] {
+            let mut filter = MediaFilter::default();
+            let mut events = Vec::new();
+            for text in [first.as_str(), "", second] {
+                if text.is_empty() {
+                    events.extend(filter.event(event("tool.started", json!({"run_id": "r", "tool": "web_search"}))));
+                    events.extend(filter.event(event("tool.completed", json!({"run_id": "r", "tool": "web_search"}))));
+                    continue;
+                }
+                let chars: Vec<char> = text.chars().collect();
+                for piece in chars.chunks(step) {
+                    let delta = json!({"run_id": "r", "delta": piece.iter().collect::<String>()});
+                    events.extend(filter.event(event("message.delta", delta)));
+                }
+            }
+            events.extend(filter.flush_events("message.delta", &json!("r")));
+            events.extend(filter.event(event("run.completed", json!({"run_id": "r", "output": second}))));
+            let data = |e: &SSEEvent| serde_json::to_string(&e.data).unwrap() + &e.raw;
+            assert!(events.iter().all(|e| !data(e).contains("bip:") && !data(e).contains("</")), "step {step}");
+            let call = events.iter().position(|e| e.r#type == "tool.started").unwrap();
+            let words = |range: &[SSEEvent]| -> String {
+                range.iter().filter(|e| e.r#type == "message.delta").map(|e| e.text()).collect()
+            };
+            assert_eq!(words(&events[..call]), sentence, "step {step}");
+            assert_eq!(words(&events[call..]), second, "step {step}");
+            let end = events.last().unwrap();
+            assert_eq!((end.data["output"].as_str(), end.data.get("spoken")), (Some(second), None), "step {step}");
+        }
+        // the end of a reply that is only its spoken version: its words as the output and as `spoken`
+        let mut filter = MediaFilter::default();
+        let end = filter.event(event("run.completed", json!({"output": first}))).remove(0);
+        assert_eq!((end.data["output"].as_str(), end.data["spoken"].as_str()), (Some(sentence), Some(sentence)));
     }
 
     #[test]

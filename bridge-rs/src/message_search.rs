@@ -235,7 +235,7 @@ pub fn snippet(text: &str, words: &[String]) -> (String, Vec<(String, bool)>) {
 /// would match every « octobre »).
 pub(crate) fn message_text(content: &str) -> String {
     let text = row_text(content);
-    if text.contains("bip:") {
+    if text.contains("bip:") || crate::spoken::has_mark(&text) {
         crate::live_brief::visible(&text)
     } else {
         text
@@ -635,6 +635,9 @@ mod tests {
         assert_eq!(message_text("[pas du json"), "[pas du json");
         let now = "<!--bip:now jeudi 29 octobre 2026, 08:40, Europe/Paris (UTC+01:00)-->";
         assert_eq!(message_text(&format!("{now}\nLa piscine ouvre ?")), "La piscine ouvre ?");
+        // a reply's spoken version in any form (spoken.rs, 05/12): never found; alone, its words are the message
+        assert_eq!(message_text("Trois piscines.\n<BIP:SAY>Il y a trois piscines.</BIP:SAY>"), "Trois piscines.");
+        assert_eq!(message_text("bip:sayJe regarde la vidéo.</bip:say>"), "Je regarde la vidéo.");
     }
 
     #[test]

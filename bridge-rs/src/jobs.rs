@@ -2921,9 +2921,16 @@ pub fn repair_titles(config: &crate::config::Config) -> usize {
     changed
 }
 
-/// The hidden spoken version as the report's page escaped it (handback.rs `report_html`).
-static ESCAPED_SAY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"&lt;!--\s*bip:say[\s\S]*?--&gt;").expect("valid regex"));
+/// The hidden spoken version as the report's page escaped it (handback.rs `report_html`), in the forms spoken.rs
+/// takes out: `<!--bip:say …-->`, `<bip:say>…`, a bare `bip:say…` starting a paragraph, a line or an item, closed by
+/// `-->` or `</bip:say>`, any case.
+static ESCAPED_SAY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(<p>|<br>|<li>)[ \t]*bip:say[\s\S]*?(?:--&gt;|&lt;\s*/\s*bip:say\s*&gt;(?:\s*--&gt;)?)",
+        r"|&lt;(?:!--\s*)?bip:say[\s\S]*?(?:--&gt;|&lt;\s*/\s*bip:say\s*&gt;(?:\s*--&gt;)?)"
+    ))
+    .expect("valid regex")
+});
 
 /// The tasks ended before 25/11 kept their report's hidden spoken version (spoken.rs) in its words: shown on the
 /// task's screens (« En bref », « Lire le résultat complet ») and, escaped, on its « Rapport » page (Alex 25/11,
@@ -2937,8 +2944,9 @@ pub fn repair_reports(config: &crate::config::Config) -> usize {
         let (id, agent) = (tk::str_or_empty(job.get("id")), agent_of(&job));
         let mut repaired = false;
         let report = tk::str_or_empty(job.get("report"));
-        if report.contains("bip:say") {
-            job.insert("report".into(), json!(crate::spoken::strip(&report)));
+        let clean = if crate::spoken::has_mark(&report) { crate::spoken::strip(&report) } else { report.clone() };
+        if clean != report {
+            job.insert("report".into(), json!(clean));
             match save(config, &job) {
                 Ok(()) => repaired = true,
                 Err(err) => tracing::warn!(job = %id, error = %err, "a task's report not repaired"),
@@ -2947,7 +2955,7 @@ pub fn repair_reports(config: &crate::config::Config) -> usize {
         let page = format!("rapport-{id}");
         let source = crate::pages::root(config).join(&agent).join(format!("{page}.source"));
         if let Ok(html) = tk::read_text(&source) {
-            let clean = ESCAPED_SAY.replace_all(&html, "");
+            let clean = ESCAPED_SAY.replace_all(&html, "$1");
             if clean != html {
                 match crate::pages::save(config, &agent, &clean, "", Some(&page)) {
                     Ok(_) => repaired = true,
@@ -3050,6 +3058,48 @@ mod tests {
             let kept = std::fs::read_to_string(folder.join(name)).unwrap();
             let words_only = kept.contains("Tuyau : 39,90 €") && !kept.contains("bip:") && !kept.contains("retrouvé");
             assert!(words_only, "{name}: {kept}");
+        }
+        assert_eq!(repair_reports(&config), 0, "once");
+    }
+
+    /// 05/12: models also write the spoken version as « bip:say…</bip:say> » starting a line, or `<BIP:SAY>…`
+    /// (spoken.rs). A report kept with one is cleaned at start too, its page with it.
+    #[test]
+    fn a_report_kept_with_another_form_of_it_is_cleaned_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let words = "Les deux tickets sont ci-dessous.\n\n- Tuyau : 39,90 €";
+        for (id, mark) in [
+            ("t00000000001a", "bip:sayJ'ai retrouvé la facture du tuyau.</bip:say>"),
+            ("t00000000001b", "<BIP:SAY>J'ai retrouvé la facture du tuyau.</BIP:SAY>"),
+            ("t00000000001c", "Voilà. <!--bip:say J'ai retrouvé la facture du tuyau.</bip:say>-->"),
+        ] {
+            let report = format!("{words}\n\n{mark}");
+            let mut job = Dict::new();
+            for (k, v) in [
+                ("id", json!(id)),
+                ("kind", json!("task")),
+                ("agent", json!("vie")),
+                ("title", json!("Tickets")),
+                ("state", json!("done")),
+                ("report", json!(report)),
+            ] {
+                job.insert(k.into(), v);
+            }
+            save(&config, &job).unwrap();
+            let page = crate::handback::report_html("Rapport — Tickets", &report);
+            crate::pages::save(&config, "vie", &page, "Rapport — Tickets", Some(&format!("rapport-{id}"))).unwrap();
+        }
+        assert_eq!(repair_reports(&config), 3);
+        let folder = crate::pages::root(&config).join("vie");
+        for id in ["t00000000001a", "t00000000001b", "t00000000001c"] {
+            let report = load(&config, id).unwrap()["report"].as_str().unwrap().to_string();
+            assert!(report.starts_with(words) && !report.contains("bip:") && !report.contains("retrouvé"), "{report}");
+            let kept = std::fs::read_to_string(folder.join(format!("rapport-{id}.html"))).unwrap();
+            let clean =
+                kept.contains("Tuyau : 39,90 €") && !kept.to_lowercase().contains("bip:") && !kept.contains("retrouvé");
+            assert!(clean, "{id}: {kept}");
         }
         assert_eq!(repair_reports(&config), 0, "once");
     }
