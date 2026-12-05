@@ -380,7 +380,8 @@ pub fn writes(config: &Config, agent: &str) -> bool {
 }
 
 /// An agent of this place the calendar may be given to: never the family's agent or any agent other people talk to
-/// (1.2, Alex 28/11: the family's agent has only the socle; project/shared/household-facing agents never get tools).
+/// (1.2: the family's agent has only the socle, Alex 28/11; a project agent no connected tool, Alex 05/12; an agent
+/// shared with a relative or that another household writes to neither, from review apps-tools-fix-1-2, point 5).
 fn chosen(config: &Config, given: &str) -> Option<String> {
     config
         .agent(Some(given))
