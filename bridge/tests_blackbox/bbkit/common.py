@@ -20,6 +20,22 @@ AUTH = {"Authorization": f"Bearer {BRIDGE_KEY}"}
 # `proxy_headers` with `forwarded_allow_ips="127.0.0.1"`): wrong keys are only counted for such addresses.
 REMOTE = "203.0.113.50"
 
+# The Hermes session of the run whose tool call this thread makes (bbkit/model.py `ScriptedModel.tool` sets it while
+# the call runs): Hermes says it in each tools/call's `_meta` to a server registered with `call_context: true` (patch
+# 0028), as the bridge registers its own (agent_tools.rs), so the bridge tells an agent's runs apart (a conversation's
+# turn and a background task at once) instead of guessing (runs.rs `turn_of`).
+CALL_SESSION_META = "hermes-agent/session_id"
+calling = threading.local()
+
+
+def call_params(name: str, arguments: Any) -> dict:
+    """A tools/call's params as the agent's Hermes sends them: its session in `_meta` when a run makes the call."""
+    params = {"name": name, "arguments": arguments}
+    session = getattr(calling, "session", None)
+    if session:
+        params["_meta"] = {CALL_SESSION_META: session}
+    return params
+
 
 def make_wav(pcm: bytes, rate: int = 24000, channels: int = 1, bits: int = 16, tag: int = 1) -> bytes:
     block = channels * bits // 8

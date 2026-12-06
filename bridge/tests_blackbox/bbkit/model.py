@@ -51,7 +51,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from starlette.responses import JSONResponse, StreamingResponse
 
-from .common import sse
+from .common import calling, sse
 from .fakes import split_agent, tiny_png
 
 NOTES = re.compile(r"<!--\s*bip:[\s\S]*?(?:-->|$)")
@@ -92,8 +92,23 @@ class Run:
         self.answered = threading.Event()
         self.pending: List[Dict[str, Any]] = []   # Hermes' `pending_controls` while it waits
         self.output = ""
+        # words steered into the run (`POST /v1/runs/{id}/steer`), each with when it came, and when its last step
+        # (a tool's result, an answer to its question or approval) ended: Hermes hands steered words to the model at
+        # its next step; those that came after the last one are its `pending_steer` (`leftover`)
+        self.steers: List[tuple] = []
+        self.last_step = 0.0
+
+    def leftover(self) -> str:
+        """What Hermes v0.23.1 gives back as `pending_steer` on the run's end (agent/turn_finalizer.py, then
+        gateway/platforms/api_server_runs.py): the steered words no step took, which the bridge sends again as the
+        person's next message (msg_queue.rs `run_ended`). A step after them took them (the scripted model reads none)."""
+        return "\n".join(text for at, text in self.steers if at >= self.last_step and text)
 
     def emit(self, event: str, **data: Any) -> None:
+        if event == "tool.completed":
+            self.last_step = time.time()
+        elif event == "run.completed" and "pending_steer" not in data and self.leftover():
+            data["pending_steer"] = self.leftover()
         with self.cond:
             self.events.append(sse(event, run_id=self.id, **data))
             self.cond.notify_all()
@@ -165,6 +180,7 @@ class ScriptedModel:
             return StreamingResponse(self.stream(run), media_type="text/event-stream")
         if len(parts) == 4 and parts[3] in ("approval", "clarify") and seen.method == "POST":
             run.answer = {"kind": parts[3], **(seen.json() or {})}
+            run.last_step = time.time()   # the answer is the waiting tool's result: steered words go in with it
             run.answered.set()
             kind = "approval_response" if parts[3] == "approval" else "clarify_response"
             return JSONResponse({"object": f"hermes.run.{kind}", "resolved": 1})
@@ -173,6 +189,7 @@ class ScriptedModel:
             self.hermes.steers.append({"agent": agent, "run_id": run.id, "body": body})
             if run.done or run.status != "running":
                 return JSONResponse({"error": {"code": "run_not_accepting_steer"}}, status_code=409)
+            run.steers.append((time.time(), str(body.get("input") or "")))
             return JSONResponse({"object": "hermes.run.steer", "run_id": run.id, "accepted": True}, status_code=202)
         if len(parts) == 4 and parts[3] == "stop" and seen.method == "POST":
             run.stopped.set()
@@ -182,6 +199,8 @@ class ScriptedModel:
             status = {"status": run.status, "pending_controls": list(run.pending)}
             if run.done:
                 status.update(output=run.output, usage={"input_tokens": 1200, "output_tokens": 80})
+                if run.status == "completed" and run.leftover():
+                    status["pending_steer"] = run.leftover()
                 if getattr(run, "error", None):
                     status["error"] = run.error
             return JSONResponse(status)
@@ -309,11 +328,15 @@ class ScriptedModel:
              results: List[Dict]) -> str:
         call_id = f"call_{run.id}_{len(calls)}"
         run.emit("tool.started", tool=name, preview=json.dumps(arguments, ensure_ascii=False)[:120])
+        # the call made in this run's session: its MCP calls to the bridge say it (common.py `call_params`)
+        before, calling.session = getattr(calling, "session", None), run.session
         try:
             text = result()
             failed = False
         except Exception as exc:  # noqa: BLE001 - a tool that fails is a failed step, not a crashed run
             text, failed = f"Error: {exc}", True
+        finally:
+            calling.session = before
         run.emit("tool.completed", tool=name, error=failed)
         calls.append({"id": call_id, "type": "function",
                       "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)}})

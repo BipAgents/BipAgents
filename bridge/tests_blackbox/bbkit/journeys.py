@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .common import AUTH
+from .common import AUTH, call_params
 from .mcp import not_done
 from .model import ScriptedModel, picture
 from .servers import free_port, wait_until
@@ -86,7 +86,7 @@ class Journey:
         return json.loads(made.stdout)
 
     def mcp(self, path: str, name: str, arguments: Dict[str, Any], timeout: float = 1800) -> str:
-        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call_params(name, arguments)}
         resp = self.bridge.post(path, json=body, headers={"Authorization": f"Bearer {self.token}"}, timeout=timeout)
         assert resp.status_code == 200, resp.text
         result = resp.json()["result"]
