@@ -31,7 +31,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from starlette.responses import JSONResponse
 
-from .common import AUTH
+from .common import AUTH, call_params
 from .fakes import Fake
 from .mcp import not_done
 from .servers import wait_until
@@ -390,7 +390,7 @@ class ProjectShare:
 
 def mcp_as(bridge, token: str, path: str, name: str, arguments: Dict[str, Any], timeout: float = 120) -> str:
     """One of the bridge's tools called as an agent's Hermes does (its own token)."""
-    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}}
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": call_params(name, arguments)}
     resp = bridge.post(path, json=body, headers={"Authorization": f"Bearer {token}"}, timeout=timeout)
     assert resp.status_code == 200, resp.text
     result = resp.json()["result"]
