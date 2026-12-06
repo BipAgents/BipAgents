@@ -101,6 +101,41 @@ def test_j03_several_photos_each_show_with_their_size(journey):
     assert shown == pictures, "the photos are not the ones sent, in their order"
 
 
+def test_j03_photos_alone_after_a_conversation_emptied_while_its_turn_was_ending(bridges, fakes):
+    """06/12 (1.2 battery, iPhone J03 « 0 is less than 3 »): the apps' journeys empty the conversation before each
+    journey (stop, then DELETE) while the turn of the journey before may still be writing its reply. Ending after the
+    deletion, it wrote into the deleted session: the fake Hermes kept that session's rows and brought them all back
+    (Hermes deletes them), the emptied thread took the session again, and the three photos sent next took the older
+    photo row (a photo sent alone takes the first person's row with files, 2 min of slack): their own row had no
+    `client_id`, the iPhone drew three file chips. The conversation stays empty; the photos are on their own row."""
+    journey = journey_bridge(bridges, fakes, word_gap=0.2)   # a reply written in about 3 s
+    started(journey.send(cid(31), "", photos=[photo(1)]))
+    reply_done(journey, "1 photo")
+    # a turn still writing its reply when the conversation is emptied, as J02's last message when J03 starts
+    started(journey.send(cid(32), "Envoyé d’ailleurs"))
+    tip = journey.page()["thread"]["tip"]
+    time.sleep(1.2)
+    journey.bridge.post(f"/v1/threads/{journey.thread}/stop", headers=AUTH, json={"agent": AGENT})
+    resp = journey.bridge.delete(f"/v1/threads/{journey.thread}", headers=AUTH, params={"agent": AGENT})
+    assert resp.status_code in (200, 204), resp.text
+    journey.idle()
+    # the app opened again: its conversation by the session it held (ConversationModel.loadTimeline `resolve`)
+    journey.bridge.get("/v1/threads/resolve", headers=AUTH, params={"agent": AGENT, "session_id": tip})
+    journey.idle()
+    time.sleep(3)   # the photos chosen and sent (J03 sends them 7 s after its launch)
+    pictures = [photo(n) for n in (3, 4, 5)]
+    started(journey.send(cid(33), "", photos=pictures))
+    page = reply_done(journey, "3 photos")
+    people = person_items(page)
+    # never the deleted conversation's messages (the photo sent before, « Envoyé d'ailleurs »), nor its photo row
+    # taken for these photos
+    assert [i.get("client_id") for i in people] == [cid(33)], [(i["id"], i.get("client_id"), i.get("text")) for i in people]
+    assert not any("1 photo" in (i.get("text") or "") for i in agent_items(page)), [i.get("text") for i in agent_items(page)]
+    atts = the_message(page, cid(33))["attachments"]
+    assert [displayable._download(journey.bridge, a["url"])[1] for a in atts] == pictures
+    displayable.check(journey.bridge, page, AGENT)
+
+
 def test_j04_a_document_shows_with_its_size_and_opens(journey):
     pdf = b"%PDF-1.4\n% devis\n" + b"0" * 3000
     stored = journey.upload("devis-cuisine.pdf", pdf, "application/pdf")

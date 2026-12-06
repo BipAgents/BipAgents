@@ -534,6 +534,10 @@ class FakeHermes(Fake):
             self.deleted.append(session_id)
             if mine.pop(session_id, None) is None:
                 return JSONResponse({"error": f"Session not found: {session_id}"}, status_code=404)
+            # its messages with it, as Hermes deletes them: a turn still ending that writes into it afterwards brings
+            # back its own row only, never the conversation deleted (06/12, release journeys J03: J02's photo row came
+            # back and was taken for the photos sent next)
+            self.messages.pop((agent, session_id), None)
             if self.revive and any(c["agent"] == agent and c["session"] == session_id for c in self.chats):
                 self.revive -= 1
 
