@@ -50,7 +50,7 @@
    "properties": {
     "page": {
      "type": "string",
-     "description": "« Léa Martin » (person), « Rénovation cuisine » (subject), « Maison » (area)"
+     "description": "« <First Last> » (person), « Rénovation cuisine » (subject), « Maison » (area)"
     },
     "kind": {
      "type": "string",

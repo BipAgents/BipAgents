@@ -472,7 +472,7 @@ pub fn tell_family_tool() -> Value {
         "name": TELL_FAMILY,
         "description": "Propose to pass something on to someone of your person's family, through their own agent: when \
     what your person tells you concerns them (« je rentre tard ce soir », « j'ai pris rendez-vous chez le dentiste \
-    pour Léa », « je commande à manger ce midi »). Nothing is sent: your person sees the proposal in the app, may \
+    pour <prénom> », « je commande à manger ce midi »). Nothing is sent: your person sees the proposal in the app, may \
     change the words or the recipients, and sends it or not. It reaches the person; one of their agents reads it too \
     only where both persons allowed it (family_members lists those). Write the message for the other person, short, in your \
     person's words and language, with nothing private they did not say could be shared. Then tell your person in \

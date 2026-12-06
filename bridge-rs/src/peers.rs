@@ -198,7 +198,7 @@ Use `message_agent` with one of these targets (the person allowed exactly these;
 
 Each one answers in the same call, another household's agent too (through your person's bridge and theirs). A
 message an agent of another household writes to you comes signed with its household, for example « Message from
-Vie (Alex) (@vie__alex) », in your own conversation with it: just answer there, in text.
+<agent> (<first name>) (@<agent>__<household>) », in your own conversation with it: just answer there, in text.
 
 Another agent never sees your files, your shared folder /partage included, nor a path of yours you write to it. To
 give files to one of your person's agents, use `send_files_to_agent` (it says the path that agent reads them at),
