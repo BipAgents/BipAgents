@@ -1082,7 +1082,12 @@ impl Page {
             .filter(|i| i.kind() == "message")
             .flat_map(|i| i.body.get(REPLACES).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str))
             .map(str::to_string);
-        sent.chain(carried).collect()
+        // never an item of this page: a message no turn took is its own `s_` item, `not_sent` (no `sending` any more,
+        // `with_lost`), and was named here too. The apps 1.1 and 1.2 dropped it before looking for the item a catch-up
+        // after it `joins`: the page became their whole window, the message « Pas envoyé » alone on the screen, the
+        // newer messages and replies gone (06/12, release journeys J74)
+        let here: HashSet<&str> = self.items.iter().map(|i| i.id.as_str()).collect();
+        sent.chain(carried).filter(|id| !here.contains(id.as_str())).collect()
     }
 
     /// Its `s_` items lost (send.rs `lost`): `not_sent` instead of `sending` (the apps draw « Pas envoyé », a tap sends
@@ -2286,6 +2291,34 @@ not from your person: you have read the page 5 times\n[/OUT-OF-BAND USER MESSAGE
         assert_eq!(json["replaced"], json!(["s_C1"]));
         let none = page(vec![], &want).answer(json!({"id": "t_1"}), 1, Value::Null, false);
         assert!(none.get("replaced").is_none());
+    }
+
+    /// 06/12 (1.2 checks, release journeys J74): a message no turn took (`not_sent`, `with_lost`) is never named in its
+    /// own page's `replaced`: the apps dropped it before looking for the item the catch-up after it joins, and the page
+    /// became their whole window (the message alone under « Messages précédents »). A message stored since its `s_`
+    /// item was read is still named.
+    #[test]
+    fn a_message_not_sent_is_never_named_replaced_by_its_own_page() {
+        let now = chrono::Utc::now().timestamp() as f64;
+        let mut all = vec![
+            said("m_1", 1, now - 60.0, json!({"kind": "message", "role": "person", "text": "a", "client_id": "C1"})),
+            said("m_2", 2, now - 50.0, json!({"kind": "message", "role": "agent", "text": "ok"})),
+        ];
+        let mut lost = said("s_C2", 2, now - 3600.0, json!({"kind": "message", "role": "person", "text": "Hello?",
+                                                            "client_id": "C2", "sending": true}));
+        lost.pos = (all[1].pos.0, all[1].pos.1, all[1].pos.2 + 1);
+        all.push(lost);
+        // the catch-up after it, as a phone holding it last asks (no turn runs: `with_lost`)
+        let held = all[2].cursor();
+        let again = page(all.clone(), &Want { after: Some(held.clone()), chosen: true, ..Default::default() }).with_lost();
+        assert_eq!(again.items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), vec!["s_C2"]);
+        assert_eq!(again.items[0].body.get("not_sent"), Some(&json!(true)));
+        let json = again.answer(json!({"id": "t_1"}), 1, Value::Null, false);
+        assert_eq!(json["joins"], json!(held));
+        assert!(json.get("replaced").is_none(), "{:?}", json.get("replaced"));
+        // the latest page: the same
+        let latest = page(all, &Want { chosen: true, ..Default::default() }).with_lost();
+        assert_eq!(latest.answer(json!({"id": "t_1"}), 1, Value::Null, false)["replaced"], json!(["s_C1"]));
     }
 
     /// Thin apps, brick 4: the bridge chooses the sizes and says how a page goes into the phone's window: `reset` (it is
