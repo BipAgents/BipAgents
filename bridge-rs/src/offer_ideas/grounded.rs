@@ -222,14 +222,16 @@ fn tokens(text: &str) -> Vec<Token> {
                 // « Lea's », « I'm », « I'll »: the word before the apostrophe
                 word = head.to_string();
             }
+            // (an emoji or a mark alone, « 🎁 Un cadeau ? », « → Un rappel ? »: what follows starts as it would have)
+            let kept_start = word.is_empty() && (start || opens);
             if !word.is_empty() {
                 out.push(Token { word: word.clone(), start: start || opens, possessive, before: fold(&before), next_capital: false });
                 if let Some(prev) = out.len().checked_sub(2).and_then(|i| out.get_mut(i)) {
                     prev.next_capital = capital(&word);
                 }
+                before = word;
             }
-            before = word;
-            start = raw_word.ends_with(ENDING) || matches!(*raw_word, "-" | "–" | "—" | "•" | "*" | "«");
+            start = kept_start || raw_word.ends_with(ENDING) || matches!(*raw_word, "-" | "–" | "—" | "•" | "*" | "«");
             // a closing quote ends nothing; an opening one alone starts what follows
             if matches!(*raw_word, "«" | "\"" | "“" | "„") {
                 start = true;
@@ -516,6 +518,16 @@ mod tests {
         assert_eq!(kept("nl", &gift, &said), Ok(()));
         let weather = idea("Het weer van zaterdag voor je etentje?", "Kijk het weer van zaterdag na. Met Kerstmis ook.", "Weer");
         assert_eq!(kept("nl", &weather, &empty), Ok(()));
+    }
+
+    #[test]
+    fn an_emoji_or_a_mark_before_the_first_word_keeps_it_a_sentence_start() {
+        let picnic = pass_input("fr", &["Pique-nique samedi au parc"], &[], &[]);
+        let weather = idea("🌦️ Météo de samedi pour ton pique-nique ?", "Regarde le temps qu'il fera samedi.", "pique-nique");
+        assert_eq!(kept("fr", &weather, &picnic), Ok(()));
+        assert_eq!(kept("fr", &idea("→ Un rappel pour samedi ?", "Ajoute un rappel.", "rappel"), &picnic), Ok(()));
+        // a name made up after it: still dropped
+        assert!(kept("fr", &idea("🎁 Un cadeau pour Léa ?", "Cherche 3 idées de cadeau pour Léa.", "cadeau"), &picnic).is_err());
     }
 
     #[test]
