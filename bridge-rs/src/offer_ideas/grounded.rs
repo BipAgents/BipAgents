@@ -81,6 +81,12 @@ const ORDINARY: &[&str] = &[
     "europe", "france",
 ];
 
+/// English words a sentence starts with before « 's » that is no possessive (« Let's », « Here's », « That's »).
+const EN_CONTRACTED: &[&str] = &[
+    "let", "here", "there", "that", "what", "who", "where", "how", "it", "he", "she", "when", "why", "this", "one",
+    "nobody", "somebody", "everybody", "everything", "nothing", "something",
+];
+
 /// German: before a bare name (« für Lea », « mit Paul »), never before a noun with its article.
 const DE_BEFORE_NAME: &[&str] =
     &["fur", "von", "mit", "bei", "zu", "an", "und", "oder", "wie", "nach", "ohne", "gegen", "um", "uber", "fuer", "ueber"];
@@ -279,10 +285,10 @@ fn names_in(text: &str, lang: &str, lower: &BTreeSet<String>) -> Vec<String> {
         if letters.len() < 2 || letters.iter().all(|c| c.is_uppercase()) {
             continue;
         }
-        if t.start && !t.possessive {
+        let folded = fold(&t.word).replace(' ', "-");
+        if t.start && (!t.possessive || EN_CONTRACTED.contains(&folded.as_str())) {
             continue;
         }
-        let folded = fold(&t.word).replace(' ', "-");
         if folded.is_empty() || ordinary(&folded) || lower.contains(&folded) {
             continue;
         }
@@ -478,6 +484,13 @@ mod tests {
         let weather = idea("Saturday's weather for your dinner?", "Look up Saturday's weather. I'll tell you in a line.", "Weather");
         assert_eq!(kept("en", &weather, &empty), Ok(()));
         assert_eq!(kept("en", &idea("Weather For Your Saturday Dinner", "Look it up.", "Weather"), &empty), Ok(()));
+        // « Let's », « Here's »: no one's name at a sentence's start; a name after them is still read
+        let picnic = pass_input("en", &["Picnic in the park on Saturday"], &[], &[]);
+        for label in ["Let's check the weather for your Saturday picnic?", "Here's Saturday's forecast for your picnic",
+                      "That's your picnic day: want the forecast?"] {
+            assert_eq!(kept("en", &idea(label, "Look up Saturday's forecast for the park.", "picnic weather"), &picnic), Ok(()), "{label}");
+        }
+        assert!(kept("en", &idea("Let's find a gift for Lea?", "Look for gift ideas for Lea.", "gift"), &picnic).is_err());
     }
 
     #[test]
