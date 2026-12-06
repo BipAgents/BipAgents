@@ -11,8 +11,11 @@
 //! agents work with, a capitalised word the candidate also writes in lower case, a field written in Title Case, an
 //! acronym; in German (every noun capitalised) a word is a name only after a preposition that takes a bare name (« für
 //! Lea », « von Lea ») or as a genitive before a noun (« Leas Geburtstag »), and never a common noun or one with a noun's
-//! ending. A date is grounded when the input has the same day (with its year if both give one), when it is today or
-//! tomorrow, or when it falls in the next 7 days on a weekday the data names (« samedi » said, « samedi 12 » offered).
+//! ending. A date is grounded when the input has the same day (with its year if both give one; « 12/11 » the person
+//! wrote read both ways), when it is today or tomorrow, when it falls in the next 7 days on a weekday the data names
+//! (« samedi » said, « samedi 12 » offered; « ce week-end » names Saturday and Sunday, « après-demain » its day), when
+//! the data says its day of the month alone in the month to come (« le 18 »), or when it is the day of a holiday the
+//! data names (« Noël », « le 25 décembre »).
 
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -137,6 +140,11 @@ fn month_of(word: &str) -> Option<u32> {
 
 /// The calendar dates a text states: (month, day, year when given).
 pub fn dates_in(text: &str) -> Vec<(u32, u32, Option<i32>)> {
+    dates_of(text, false)
+}
+
+/// `dates_in`, and with `both` « 12/11 » read both ways (what the person wrote: the American month first too).
+fn dates_of(text: &str, both: bool) -> Vec<(u32, u32, Option<i32>)> {
     let folded = tk::ascii_fold(&text.to_lowercase());
     let mut out = Vec::new();
     let year = |c: &regex::Captures, i: usize| -> Option<i32> {
@@ -160,8 +168,8 @@ pub fn dates_in(text: &str) -> Vec<(u32, u32, Option<i32>)> {
                 continue;
             }
             push(b, a, y);
-            // the American month first (« 12/11 »), when it can only be that or is both
-            if re.as_str() == SLASHED.as_str() && a <= 12 && b > 12 {
+            // the American month first (« 12/11 »), when it can only be that, or in what the person wrote
+            if re.as_str() == SLASHED.as_str() && a <= 12 && (b > 12 || both) {
                 push(a, b, y);
             }
         }
@@ -327,7 +335,28 @@ fn data_part(input: &str) -> &str {
     &input[from..to]
 }
 
-fn date_grounded(date: (u32, u32, Option<i32>), known: &[(u32, u32, Option<i32>)], said_days: &BTreeSet<u32>, today: NaiveDate) -> bool {
+/// A day of the month said alone in the data (« le 18 », « on the 18th », « am 18. », « el 18 »).
+static BARE_DAY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:le|du|au|the|am|el|op)\s+(\d{1,2})(?:er|e|eme|st|nd|rd|th|\.)?\b").expect("valid regex")
+});
+
+/// Words of the data that say days without a date: the weekend (its Saturday and Sunday), the day after tomorrow.
+const WEEKEND: &[&str] = &["week-end", "weekend", "week end", "wochenende", "fin de semana", "weekeinde"];
+const AFTER_TOMORROW: &[&str] =
+    &["apres-demain", "apres demain", "day after tomorrow", "ubermorgen", "uebermorgen", "pasado manana", "overmorgen"];
+
+/// The fixed days a holiday named in the data falls on (« pour Noël » said, « le 25 décembre » offered).
+const HOLIDAY_DAYS: &[(&[&str], &[(u32, u32)])] = &[
+    (&["noel", "christmas", "xmas", "weihnacht", "navidad", "nochebuena", "kerst"], &[(12, 24), (12, 25)]),
+    (&["reveillon", "sylvestre", "silvester", "nochevieja", "oudejaar", "oudjaar", "nouvel an", "new year", "neujahr",
+       "ano nuevo", "nieuwjaar", "hogmanay"], &[(12, 31), (1, 1)]),
+    (&["valentin", "valentine"], &[(2, 14)]),
+    (&["halloween"], &[(10, 31)]),
+    (&["toussaint"], &[(11, 1)]),
+];
+
+fn date_grounded(date: (u32, u32, Option<i32>), known: &[(u32, u32, Option<i32>)], said_days: &BTreeSet<u32>,
+                 bare_days: &BTreeSet<u32>, today: NaiveDate) -> bool {
     let (m, d, y) = date;
     if known.iter().any(|&(km, kd, ky)| km == m && kd == d && (y.is_none() || ky.is_none() || y == ky)) {
         return true;
@@ -338,7 +367,9 @@ fn date_grounded(date: (u32, u32, Option<i32>), known: &[(u32, u32, Option<i32>)
         .or_else(|| NaiveDate::from_ymd_opt(today.year() + 1, m, d));
     let Some(next) = next else { return false };
     let ahead = (next - today).num_days();
-    (0..=1).contains(&ahead) || ((0..=7).contains(&ahead) && said_days.contains(&next.weekday().num_days_from_monday()))
+    (0..=1).contains(&ahead)
+        || ((0..=7).contains(&ahead) && said_days.contains(&next.weekday().num_days_from_monday()))
+        || ((0..=31).contains(&ahead) && bare_days.contains(&d))
 }
 
 /// Why a pass's candidate is dropped: a name or a date of its label, prompt or topic not in what the pass read
@@ -356,17 +387,30 @@ pub fn check(candidate: &Value, input: &str, agent: &str, lang: &str, today: Nai
         .collect();
     let mut known_words = words_of(input);
     known_words.extend(words_of(agent));
-    let known_dates = dates_in(input);
+    let mut known_dates = dates_of(input, true);
     let data = fold(data_part(input));
-    let said_days: BTreeSet<u32> = data
+    let mut said_days: BTreeSet<u32> = data
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter_map(|w| WEEKDAYS.iter().find(|(name, _)| *name == w).map(|(_, d)| d.num_days_from_monday()))
         .collect();
+    if WEEKEND.iter().any(|w| data.contains(w)) {
+        said_days.extend([Weekday::Sat.num_days_from_monday(), Weekday::Sun.num_days_from_monday()]);
+    }
+    if AFTER_TOMORROW.iter().any(|w| data.contains(w)) {
+        said_days.insert((today + chrono::Days::new(2)).weekday().num_days_from_monday());
+    }
+    for (words, days) in HOLIDAY_DAYS {
+        if words.iter().any(|w| data.contains(w)) {
+            known_dates.extend(days.iter().map(|&(m, d)| (m, d, None)));
+        }
+    }
+    let bare_days: BTreeSet<u32> =
+        BARE_DAY.captures_iter(&data).filter_map(|c| c[1].parse().ok()).filter(|d| (1..=31).contains(d)).collect();
     for (field, text) in &fields {
         if names_in(text, lang, &lower).iter().any(|w| !named_in(w, &known_words)) {
             return Err(format!("a name not in its input ({field})"));
         }
-        if dates_in(text).into_iter().any(|d| !date_grounded(d, &known_dates, &said_days, today)) {
+        if dates_in(text).into_iter().any(|d| !date_grounded(d, &known_dates, &said_days, &bare_days, today)) {
             return Err(format!("a date not in its input ({field})"));
         }
     }
@@ -461,6 +505,41 @@ mod tests {
         // today and tomorrow, always
         let empty = pass_input("fr", &[], &[], &[]);
         assert_eq!(kept("fr", &idea("La météo de demain, 7 décembre ?", "Regarde la météo.", "Météo"), &empty), Ok(()));
+    }
+
+    #[test]
+    fn a_day_said_otherwise_than_by_its_date_is_kept() {
+        let gift = idea("Un cadeau pour son anniversaire le 11 décembre ?", "Cherche 3 idées de cadeau.", "Cadeau");
+        // the weekend, the day after tomorrow: their days in the week to come
+        let weekend = pass_input("fr", &["On fait une rando ce week-end"], &[], &[]);
+        assert_eq!(kept("fr", &idea("La météo du samedi 12 décembre pour ta rando ?", "Regarde la météo.", "rando"), &weekend), Ok(()));
+        assert!(kept("fr", &gift, &weekend).is_err(), "a Friday the weekend does not say");
+        let market = pass_input("fr", &["Je vais au marché après-demain"], &[], &[]);
+        assert_eq!(kept("fr", &idea("La météo du mardi 8 décembre pour le marché ?", "Regarde la météo.", "marché"), &market), Ok(()));
+        // a day of the month said alone, in the month to come
+        let dentist = pass_input("fr", &["J'ai le dentiste le 18 à 14 h"], &[], &[]);
+        assert_eq!(kept("fr", &idea("Un rappel pour ton dentiste du 18 décembre ?", "Ajoute un rappel.", "dentiste"), &dentist), Ok(()));
+        assert!(kept("fr", &gift, &dentist).is_err());
+        let en = pass_input("en", &["Dentist on the 18th"], &[], &[]);
+        assert_eq!(kept("en", &idea("A reminder for your dentist on December 18?", "Add a reminder.", "dentist"), &en), Ok(()));
+        // a holiday named, its day
+        let christmas = pass_input("fr", &["Je dois trouver les cadeaux de Noël"], &[], &[]);
+        assert_eq!(kept("fr", &idea("Des idées de cadeaux pour Noël, le 25 décembre ?", "Cherche des idées.", "cadeaux"), &christmas), Ok(()));
+        assert!(kept("fr", &gift, &christmas).is_err());
+        // « 12/11 » the person wrote, the American way: « December 11 » offered
+        let us = pass_input("en", &["Nora's party is on 12/11, I need a gift"], &[], &[]);
+        assert_eq!(kept("en", &idea("Gift ideas for Nora's party on December 11?", "Look for 3 gift ideas for Nora.", "gift"), &us), Ok(()));
+        // the year's end: « samedi 2 janvier » from the 30th of December
+        let end = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let brunch = |turns: &[&str], events: &[&str]| {
+            let conversations = vec![("s1".to_string(), turns.iter().map(|t| (t.to_string(), String::new())).collect::<Vec<_>>())];
+            let events: Vec<String> = events.iter().map(|e| e.to_string()).collect();
+            super::super::input("Wednesday 2026-12-30 09:00 (Europe/Paris)", "fr", &[], None, &conversations, &events, &[], 3500)
+        };
+        let saturday = idea("La météo du samedi 2 janvier pour le brunch ?", "Regarde la météo.", "brunch");
+        assert_eq!(check(&saturday, &brunch(&[], &["Sat 2027-01-02 12:00 · Brunch"]), "vie", "fr", end), Ok(()));
+        assert_eq!(check(&saturday, &brunch(&["brunch samedi"], &[]), "vie", "fr", end), Ok(()));
+        assert_eq!(check(&idea("La météo du 1er janvier ?", "Regarde la météo.", "météo"), &brunch(&["on fête le nouvel an chez nous"], &[]), "vie", "fr", end), Ok(()));
     }
 
     #[test]
