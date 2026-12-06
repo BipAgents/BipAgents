@@ -56,8 +56,8 @@ const WEEKDAYS: &[(&str, Weekday)] = &[
     ("vrijdag", Weekday::Fri), ("zaterdag", Weekday::Sat), ("zondag", Weekday::Sun),
 ];
 
-/// Capitalised words that are never someone made up: the year's holidays, the services the agents work with, pronouns
-/// of politeness, languages (folded).
+/// Capitalised words that are never someone made up: the year's holidays, titles, the services the agents work with,
+/// pronouns of politeness, languages (folded).
 const ORDINARY: &[&str] = &[
     // holidays and their words
     "noel", "christmas", "xmas", "weihnachten", "navidad", "kerstmis", "kerst", "paques", "easter", "ostern", "pascua",
@@ -66,6 +66,15 @@ const ORDINARY: &[&str] = &[
     "nouvel", "new", "year", "years", "eve", "day", "mother", "mothers", "father", "fathers", "saint", "st",
     "saint-valentin", "valentine", "valentines", "black", "cyber", "koningsdag", "carnaval", "karneval", "fasching",
     "fete", "jour", "an", "dia",
+    "sylvestre", "reveillon", "heiligabend", "nochebuena", "oudejaarsavond", "oudjaar", "nieuwjaar", "nieuwjaarsdag",
+    "neujahr", "rois", "chandeleur", "ascension", "assomption", "armistice", "gras", "meres", "peres", "muttertag",
+    "vatertag", "madre", "padre", "moederdag", "vaderdag", "pinksteren", "hemelvaart", "epiphany", "boxing", "hogmanay",
+    "juneteenth", "independence", "memorial", "labor", "labour", "veterans", "remembrance", "kwanzaa", "hanukah",
+    "chanukah", "hanouka", "kippour", "kippur", "yom", "rosh", "hashanah", "hashana", "hachana", "pessah", "pesach",
+    "passover", "purim", "shavuot", "sukkot", "souccot", "shabbat", "sabbat", "carnival", "musique", "nationale",
+    // titles (the name after one is read as any)
+    "dr", "pr", "prof", "mme", "mmes", "mlle", "mr", "mrs", "ms", "sr", "sra", "srta", "dhr", "mevr", "herr", "frau",
+    "doktor",
     // the services and the app's own words
     "google", "gmail", "apple", "icloud", "outlook", "microsoft", "office", "proton", "garmin", "strava", "withings",
     "fitbit", "whatsapp", "telegram", "signal", "instagram", "facebook", "youtube", "spotify", "deezer", "netflix",
@@ -89,7 +98,8 @@ const EN_CONTRACTED: &[&str] = &[
 
 /// German: before a bare name (« für Lea », « mit Paul »), never before a noun with its article.
 const DE_BEFORE_NAME: &[&str] =
-    &["fur", "von", "mit", "bei", "zu", "an", "und", "oder", "wie", "nach", "ohne", "gegen", "um", "uber", "fuer", "ueber"];
+    &["fur", "von", "mit", "bei", "zu", "an", "und", "oder", "wie", "nach", "ohne", "gegen", "um", "uber", "fuer", "ueber",
+      "herr", "frau", "dr", "prof", "doktor"];
 
 /// German nouns an offer says often (and the end of a compound: « Geburtstagsgeschenk »).
 const DE_NOUNS: &[&str] = &[
@@ -472,6 +482,31 @@ mod tests {
             assert!(got.is_ok() || got == Err("a date not in its input (prompt)".into()), "{label}: {got:?}");
         }
         assert_eq!(kept("fr", &idea("Idées Cadeaux ?", "Cherche des idées de cadeaux.", "Idées Cadeaux"), &empty), Ok(()));
+    }
+
+    #[test]
+    fn a_title_is_no_name_the_name_after_it_is_read() {
+        let falcon = pass_input("fr", &["rdv chez le docteur Falcon mardi à 9 h"], &[], &[]);
+        let route = idea("Le trajet jusqu'au cabinet du Dr Falcon mardi ?", "Calcule le trajet jusqu'au cabinet du docteur Falcon.", "trajet");
+        assert_eq!(kept("fr", &route, &falcon), Ok(()));
+        let ortiz = pass_input("fr", &["réunion avec madame Ortiz jeudi"], &[], &[]);
+        assert_eq!(kept("fr", &idea("Je te prépare la réunion avec Mme Ortiz jeudi ?", "Fais une page de notes.", "réunion"), &ortiz), Ok(()));
+        let weber = pass_input("de", &["Termin mit Frau Weber am Dienstag"], &[], &[]);
+        assert_eq!(kept("de", &idea("Notizen für das Treffen mit Frau Weber?", "Mach eine Seite.", "Treffen"), &weber), Ok(()));
+        // a doctor nobody named
+        let dentist = pass_input("fr", &["rdv chez le dentiste mardi"], &[], &[]);
+        assert!(kept("fr", &route, &dentist).is_err());
+        assert!(kept("de", &idea("Notizen für das Treffen mit Frau Weber?", "Mach eine Seite.", "Treffen"), &pass_input("de", &[], &[], &[])).is_err());
+    }
+
+    #[test]
+    fn the_year_s_holidays_are_no_names() {
+        let party = pass_input("fr", &["On reçoit pour le 31"], &[], &[]);
+        for label in ["Des idées de menu pour la Saint-Sylvestre ?", "Des idées pour le Réveillon ?"] {
+            assert_eq!(kept("fr", &idea(label, "Cherche des idées de menu.", "menu"), &party), Ok(()), "{label}");
+        }
+        let es = pass_input("es", &["Cenamos en casa de mis padres el 24"], &[], &[]);
+        assert_eq!(kept("es", &idea("¿Ideas de postre para Nochebuena?", "Busca tres postres.", "postre"), &es), Ok(()));
     }
 
     #[test]
