@@ -1446,8 +1446,8 @@ trigger's turn when what you found calls for an action, rather than with a quest
 their language (« Je te fais la liste de bagages ? »); about: what it is about, a few words (« Lisbonne »). Nothing is \
 done before their yes; then the app does it itself, or you get your prompt to do, exactly as written: drafts only, never \
 book, pay or send (each of those keeps its own card later). What only informs (the weather, a travel time, a simple \
-search) is never an offer: do it now and say it in a line (« La semaine prochaine, pour ton anniversaire, il fera beau, \
-18 °C. »). Never for the past, a « maybe », someone else's life, or what they just refused; at most 2 offers per reply; \
+search) is never an offer: do it now and say it in a line (« <the day>, for <their plan>: <the weather>, <n> °C. »). \
+Never for the past, a « maybe », someone else's life, or what they just refused; at most 2 offers per reply; \
 don't ask them again in words. What you can offer here, now:\n{}",
         lines.join("\n")
     );
@@ -2152,8 +2152,8 @@ fn direct_called(offer: &Offer) -> Called {
     let outside = if offer.outside { format!(" {FROM_OUTSIDE}") } else { String::new() };
     let text = format!(
         "No card: this only informs, so it needs no « Oui ». Do it now, in this reply: {}{outside} Then say what you \
-         found in one or two short lines, in their language, as your own words (« La semaine prochaine, pour ton \
-         anniversaire, il fera beau, 18 °C. »). Don't ask them first, and don't offer it again.",
+         found in one or two short lines, in their language, as your own words (« <the day>, for <their plan>: <the \
+         weather>, <n> °C. »). Don't ask them first, and don't offer it again.",
         offer.prompt
     );
     Called { result: tool_text(&text, false), card: None, offers: Vec::new() }
@@ -2350,7 +2350,7 @@ pub fn direct_note(offer: &Offer) -> String {
         "<!--bip:offer\nNot from the person's words. Nobody asked: the app lets you tell them this on your own, now, \
          as your own message: « {} » ({}).\nDo it now: {}{outside}\nIt only informs: use {with} and nothing else; never \
          book, pay, send, write or change anything. Then tell them what you found in one or two short lines, plainly, in \
-         their language, as your own words (« La semaine prochaine, pour ton anniversaire, il fera beau, 18 °C. »): no \
+         their language, as your own words (« <the day>, for <their plan>: <the weather>, <n> °C. »): no \
          question, no offer, no card. If there is nothing useful to tell, {}\n-->",
         offer.label,
         offer.about,
