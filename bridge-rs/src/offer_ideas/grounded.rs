@@ -6,12 +6,17 @@
 //! date, that is not in what the pass got (`input`: the conversations' turns, the calendar's events, the Carnet's
 //! dates, what the agent can use). Deterministic, no model; accents and case ignored when matching.
 //!
-//! Never a drop for ordinary words: the first word of a sentence (after « . ! ? : ; », a quote, a dash, a new line),
-//! weekdays, months and the year's holidays, relative days (« samedi », « demain »: no date), the names of services the
-//! agents work with, a capitalised word the candidate also writes in lower case, a field written in Title Case, an
-//! acronym; in German (every noun capitalised) a word is a name only after a preposition that takes a bare name (« für
-//! Lea », « von Lea ») or as a genitive before a noun (« Leas Geburtstag »), and never a common noun or one with a noun's
-//! ending. A date is grounded when the input has the same day (with its year if both give one; « 12/11 » the person
+//! A backstop behind the pass's instructions: a good idea dropped is lost for every person, so it is precision first, a
+//! rare made-up name may pass. Never a drop for ordinary words: the first word of a sentence (after « . ! ? : ; », a
+//! quote, a dash, an emoji, a new line), weekdays, months and the year's holidays, relative days (« samedi », « demain »:
+//! no date), titles, what one calls one's family, the names of services the agents work with, a frequent word of the
+//! language, a capitalised word the candidate also writes in lower case, a field written in Title Case, a topic's
+//! capitals, an acronym; in German (every noun capitalised) a word is a name only as a genitive before a noun (« Leas
+//! Geburtstag ») or after a title (« Frau Weber »), never after « für » or « mit » (« für Gäste », « mit Hund »). A first
+//! name of `FIRST_NAMES` (the demos' and each language's most given, none a word of a language) is read everywhere: at a
+//! sentence's start, in a topic, in Title Case, in German, beside its lower-case writing (« Léa fête ses 30 ans »).
+//! Scores are no dates (« au moins 8/10 »).
+//! A date is grounded when the input has the same day (with its year if both give one; « 12/11 » the person
 //! wrote read both ways), when it is today or tomorrow, when it falls in the next 7 days on a weekday the data names
 //! (« samedi » said, « samedi 12 » offered; « ce week-end » names Saturday and Sunday, « après-demain » its day), when
 //! the data says its day of the month alone in the month to come (« le 18 »), or when it is the day of a holiday the
@@ -75,6 +80,10 @@ const ORDINARY: &[&str] = &[
     "juneteenth", "independence", "memorial", "labor", "labour", "veterans", "remembrance", "kwanzaa", "hanukah",
     "chanukah", "hanouka", "kippour", "kippur", "yom", "rosh", "hashanah", "hashana", "hachana", "pessah", "pesach",
     "passover", "purim", "shavuot", "sukkot", "souccot", "shabbat", "sabbat", "carnival", "musique", "nationale",
+    // what one calls one's family (« pour Maman » when they wrote « ma mère »)
+    "maman", "papa", "mamie", "papi", "papy", "mamy", "tata", "tatie", "tonton", "mom", "mum", "mommy", "mummy", "dad",
+    "daddy", "grandma", "grandpa", "granny", "nana", "mama", "mami", "oma", "opa", "mutti", "vati", "abuela", "abuelo",
+    "abuelita", "abuelito", "tia", "tio", "mams", "paps",
     // titles (the name after one is read as any)
     "dr", "pr", "prof", "mme", "mmes", "mlle", "mr", "mrs", "ms", "sr", "sra", "srta", "dhr", "mevr", "herr", "frau",
     "doktor",
@@ -99,10 +108,57 @@ const EN_CONTRACTED: &[&str] = &[
     "nobody", "somebody", "everybody", "everything", "nothing", "something",
 ];
 
-/// German: before a bare name (« für Lea », « mit Paul »), never before a noun with its article.
-const DE_BEFORE_NAME: &[&str] =
-    &["fur", "von", "mit", "bei", "zu", "an", "und", "oder", "wie", "nach", "ohne", "gegen", "um", "uber", "fuer", "ueber",
-      "herr", "frau", "dr", "prof", "doktor"];
+/// First names a model may make up (the demos', the examples' and each language's most given), folded: read even at a
+/// sentence's start, in a topic, in German anywhere, and never made ordinary by a frequent word or a lower-case
+/// writing (« cadeau léa »). Never one that is also a word of fr, en, de, es or nl (« Will », « Rose », « Max »,
+/// « Ella », « Ben », « Jade », « Lily », « Nina », « Lisa »): those are read as any other capital.
+const FIRST_NAMES: &[&str] = &[
+    // the demos' and the fixtures'
+    "lea", "marc", "paul", "ines", "tom", "marie", "sam", "zoe", "camille", "claire", "sophie", "lucas", "leon", "martin",
+    "alex", "emma", "hugo", "julie", "jules", "margaux", "nadia", "camila",
+    // French
+    "louis", "gabriel", "raphael", "arthur", "adam", "noah", "nathan", "ethan", "sacha", "theo", "mathis", "antoine",
+    "thomas", "nicolas", "julien", "maxime", "alexandre", "victor", "louise", "alice", "chloe", "lina", "mila", "lena",
+    "manon", "sarah", "juliette", "clara", "anna", "eva", "lucie", "pauline", "elise", "laura", "mathilde", "agathe",
+    "baptiste", "romain", "quentin", "lucile", "louna", "jeanne", "celine", "isabelle", "nathalie",
+    "valerie", "sylvie", "francois", "philippe", "olivier", "christophe", "sebastien", "stephane", "frederic",
+    // English
+    "james", "john", "michael", "david", "daniel", "matthew", "emily", "olivia", "sophia", "isabella", "charlie",
+    "oliver", "harry", "george", "jack", "amelia", "ava", "mia", "liam", "jessica", "rachel", "megan",
+    // German
+    "lukas", "finn", "felix", "jonas", "elias", "emil", "anton", "hannah", "leonie", "johanna", "moritz", "niklas",
+    "lara", "julia", "katharina", "stefan", "andreas", "peter", "jurgen", "klaus", "sabine", "petra", "ursula",
+    // Spanish
+    "lucia", "martina", "maria", "sofia", "paula", "daniela", "valeria", "mateo", "pablo", "alvaro", "alejandro",
+    "manuel", "javier", "carlos", "jose", "juan", "pedro", "luis", "ana", "carmen", "marta", "elena", "diego", "sergio",
+    // Dutch
+    "daan", "sem", "levi", "luuk", "bram", "jesse", "sanne", "tess", "lotte", "anouk", "femke", "thijs", "ruben",
+    // Hebrew
+    "noa", "yael", "tamar", "avi", "yosef", "moshe", "ariel", "maya",
+];
+
+fn first_name(folded: &str) -> bool {
+    FIRST_NAMES.contains(&folded)
+}
+
+/// A frequent word of `lang` (its 3000 first, `pronounce`'s lists of words of at most 5 letters: fr, de, es) that is no
+/// first name of `FIRST_NAMES` (subtitles' lists rank « Paul » 1041, « Sam » 688).
+fn frequent(lang: &str, folded: &str) -> bool {
+    static FOLDED: LazyLock<std::collections::HashMap<(String, String), u32>> = LazyLock::new(|| {
+        let mut out = std::collections::HashMap::new();
+        for lang in ["fr", "de", "es"] {
+            for (word, rank) in crate::pronounce::common_words(lang) {
+                let e = out.entry((lang.to_string(), fold(word))).or_insert(rank);
+                *e = (*e).min(rank);
+            }
+        }
+        out
+    });
+    !first_name(folded) && FOLDED.get(&(lang.to_string(), folded.to_string())).is_some_and(|rank| *rank <= 3000)
+}
+
+/// German: after a title, a name (« Frau Weber »).
+const DE_TITLES: &[&str] = &["herr", "frau", "dr", "prof", "doktor"];
 
 /// German nouns an offer says often (and the end of a compound: « Geburtstagsgeschenk »).
 const DE_NOUNS: &[&str] = &[
@@ -138,12 +194,22 @@ fn month_of(word: &str) -> Option<u32> {
     MONTHS.iter().find(|(m, _)| *m == word).map(|(_, n)| *n)
 }
 
+/// Whether `before` (folded) ends with a word that announces a day (« le », « du », « on », « am », a weekday).
+fn after_a_day_word(before: &str) -> bool {
+    const DAY_WORDS: &[&str] = &["le", "du", "au", "des", "jusqu", "the", "on", "from", "until", "by", "am", "vom", "bis",
+                                 "zum", "el", "del", "hasta", "desde", "op", "tot", "van"];
+    before.split(|c: char| !c.is_ascii_alphanumeric()).rfind(|w| !w.is_empty()).is_some_and(|w| {
+        DAY_WORDS.contains(&w) || WEEKDAYS.iter().any(|(d, _)| *d == w)
+    })
+}
+
 /// The calendar dates a text states: (month, day, year when given).
 pub fn dates_in(text: &str) -> Vec<(u32, u32, Option<i32>)> {
     dates_of(text, false)
 }
 
-/// `dates_in`, and with `both` « 12/11 » read both ways (what the person wrote: the American month first too).
+/// `dates_in`, and with `both` (what the person wrote) every reading: « 12/11 » both ways (the American month first
+/// too), « 8/10 » a day even with no day's word before it.
 fn dates_of(text: &str, both: bool) -> Vec<(u32, u32, Option<i32>)> {
     let folded = tk::ascii_fold(&text.to_lowercase());
     let mut out = Vec::new();
@@ -165,6 +231,11 @@ fn dates_of(text: &str, both: bool) -> Vec<(u32, u32, Option<i32>)> {
             let y = year(&c, 3);
             // « 1/2 », « 24/7 »: no day (as the Carnet reads them, categories.rs `without_fractions`)
             if y.is_none() && ((c[1].len() == 1 && c[2].len() == 1) || (a, b) == (24, 7)) {
+                continue;
+            }
+            // « notés au moins 8/10 »: a score, unless a day's word is just before (« le 8/10 », « samedi 8/10 »)
+            // (in what the person wrote, `both`, any reading counts)
+            if !both && re.as_str() == SLASHED.as_str() && y.is_none() && b == 10 && a <= 10 && !after_a_day_word(&no_iso[..c.get(0).map_or(0, |m| m.start())]) {
                 continue;
             }
             push(b, a, y);
@@ -213,6 +284,8 @@ struct Token {
     before: String,
     /// Whether the next word is capitalised.
     next_capital: bool,
+    /// Whether the word ends its raw text (no comma, no mark after it: « Leas Geburtstag », not « Snacks, Getränke »).
+    joined: bool,
 }
 
 const OPENING: [char; 6] = ['«', '"', '“', '„', '¿', '¡'];
@@ -249,7 +322,8 @@ fn tokens(text: &str) -> Vec<Token> {
             // (an emoji or a mark alone, « 🎁 Un cadeau ? », « → Un rappel ? »: what follows starts as it would have)
             let kept_start = word.is_empty() && (start || opens);
             if !word.is_empty() {
-                out.push(Token { word: word.clone(), start: start || opens, possessive, before: fold(&before), next_capital: false });
+                let joined = raw_word.chars().last().is_some_and(char::is_alphanumeric);
+                out.push(Token { word: word.clone(), start: start || opens, possessive, before: fold(&before), next_capital: false, joined });
                 if let Some(prev) = out.len().checked_sub(2).and_then(|i| out.get_mut(i)) {
                     prev.next_capital = capital(&word);
                 }
@@ -277,6 +351,14 @@ fn ordinary(folded: &str) -> bool {
     one(folded) || folded.split('-').all(one)
 }
 
+/// An ordinary German word: a noun (`german_noun`), a frequent word, or one with a plural's or a case's ending
+/// (« Gäste », « Getränken », « Snacks », « Weihnachtsmärkte »).
+fn german_ordinary(folded: &str) -> bool {
+    german_noun(folded)
+        || frequent("de", folded)
+        || ["e", "en", "n", "er", "ern", "s", "es"].iter().any(|end| folded.ends_with(end))
+}
+
 /// A German noun: one an offer says often, a compound ending with one, or a noun's ending; with its plural or case
 /// ending (« Rezepten », « Geschenken »).
 fn german_noun(folded: &str) -> bool {
@@ -288,11 +370,8 @@ fn german_noun(folded: &str) -> bool {
 
 /// The words of `text` that look like a name (a person, a place, anything proper): capitalised inside a sentence and
 /// none of the ordinary ones. `lower`: the words the candidate also writes in lower case (folded).
-fn names_in(text: &str, lang: &str, lower: &BTreeSet<String>) -> Vec<String> {
-    // (German capitalises every noun: its sentences look like Title Case)
-    if lang != "de" && title_case(text) {
-        return Vec::new();
-    }
+/// `first_names_only`: a topic's (1 to 3 words, its capitals say little: « Météo Soirée »), only `FIRST_NAMES`.
+fn names_in(text: &str, lang: &str, lower: &BTreeSet<String>, first_names_only: bool) -> Vec<String> {
     let mut out = Vec::new();
     for t in tokens(text) {
         if !capital(&t.word) || t.word.chars().any(|c| c.is_ascii_digit()) {
@@ -304,16 +383,33 @@ fn names_in(text: &str, lang: &str, lower: &BTreeSet<String>) -> Vec<String> {
             continue;
         }
         let folded = fold(&t.word).replace(' ', "-");
+        if folded.is_empty() || ordinary(&folded) {
+            continue;
+        }
+        // a first name of the list: wherever it is (« Léa fête ses 30 ans : un cadeau ? », « cadeau léa » beside it)
+        if first_name(&folded) {
+            out.push(folded);
+            continue;
+        }
+        // (German capitalises every noun: its sentences look like Title Case)
+        if first_names_only || (lang != "de" && title_case(text)) {
+            continue;
+        }
         if t.start && (!t.possessive || EN_CONTRACTED.contains(&folded.as_str())) {
             continue;
         }
-        if folded.is_empty() || ordinary(&folded) || lower.contains(&folded) {
+        if lower.contains(&folded) || frequent(lang, &folded) {
             continue;
         }
         if lang == "de" {
-            let after_name_word = DE_BEFORE_NAME.contains(&t.before.as_str());
-            let genitive = folded.ends_with('s') && t.next_capital;
-            if !(after_name_word || genitive) || german_noun(&folded) {
+            // every noun has a capital: a name only in a name's places, a genitive before a noun (« Leas
+            // Geburtstag ») or after a title (« Frau Weber »); a name of the list anywhere (above). Not after « für »
+            // or « mit »: nouns go there bare too (« für Gäste », « für Camping », « mit Hund »), and without a
+            // German lexicon a noun can't be told from a name there
+            let stem = folded.strip_suffix('s').unwrap_or(&folded);
+            let genitive = folded.ends_with('s') && t.next_capital && t.joined && stem.len() >= 2 && !german_ordinary(stem);
+            let after_title = DE_TITLES.contains(&t.before.as_str());
+            if !(genitive || after_title) {
                 continue;
             }
         }
@@ -410,7 +506,7 @@ pub fn check(candidate: &Value, input: &str, agent: &str, lang: &str, today: Nai
     let bare_days: BTreeSet<u32> =
         BARE_DAY.captures_iter(&data).filter_map(|c| c[1].parse().ok()).filter(|d| (1..=31).contains(d)).collect();
     for (field, text) in &fields {
-        if names_in(text, lang, &lower).iter().any(|w| !named_in(w, &known_words)) {
+        if names_in(text, lang, &lower, *field == "topic").iter().any(|w| !named_in(w, &known_words)) {
             return Err(format!("a name not in its input ({field})"));
         }
         if dates_in(text).into_iter().any(|d| !date_grounded(d, &known_dates, &said_days, &bare_days, today)) {
@@ -592,6 +688,37 @@ mod tests {
     }
 
     #[test]
+    fn a_first_name_made_up_is_read_even_at_a_sentence_start_or_beside_its_lower_case() {
+        let empty = pass_input("fr", &[], &[], &[]);
+        let start = idea("Léa fête ses 30 ans : un cadeau ?", "Cherche des idées de cadeau pour son anniversaire.", "Léa");
+        assert!(kept("fr", &start, &empty).is_err());
+        let lower = idea("Un cadeau pour Léa ?", "Cherche des idées de cadeau.", "cadeau léa");
+        assert!(kept("fr", &lower, &empty).is_err());
+        assert!(kept("en", &idea("Gift Ideas For Lea's Birthday", "Look for gift ideas.", "gift"), &empty).is_err());
+        // said: kept
+        let said = pass_input("fr", &["c'est l'anniversaire de léa jeudi"], &[], &[]);
+        assert_eq!(kept("fr", &start, &said), Ok(()));
+        assert_eq!(kept("fr", &lower, &said), Ok(()));
+        // a topic's capitals say little (« Météo Soirée »), its first name is read
+        let dinner = pass_input("fr", &["On dîne dehors samedi soir"], &[], &[]);
+        assert_eq!(kept("fr", &idea("La météo de samedi pour ton dîner ?", "Regarde la météo de samedi soir.", "Météo Soirée"), &dinner), Ok(()));
+        assert!(kept("fr", &idea("La météo de samedi pour ton dîner ?", "Regarde la météo de samedi soir.", "Dîner Margaux"), &dinner).is_err());
+        // what one calls one's family
+        let mother = pass_input("en", &["My mother's birthday is Thursday"], &[], &[]);
+        assert_eq!(kept("en", &idea("Gift ideas for Mom's birthday on Thursday?", "Look for gift ideas.", "gift"), &mother), Ok(()));
+    }
+
+    #[test]
+    fn a_score_is_no_date() {
+        let resto = pass_input("fr", &["Dîner samedi, on cherche un resto"], &[], &[]);
+        assert_eq!(kept("fr", &idea("Des restos pour samedi ?", "Cherche des restaurants notés au moins 8/10.", "resto"), &resto), Ok(()));
+        assert!(kept("fr", &idea("Des restos pour le 8/10 ?", "Cherche des restaurants.", "resto"), &resto).is_err());
+        // what the person wrote « 8/10 » is a day
+        let said = pass_input("fr", &["rdv chez le garagiste 8/10"], &[], &[]);
+        assert_eq!(kept("fr", &idea("Un rappel pour le garagiste le 8 octobre ?", "Ajoute un rappel.", "garage"), &said), Ok(()));
+    }
+
+    #[test]
     fn english() {
         let empty = pass_input("en", &[], &[], &[]);
         let gift = idea("A gift for Lea's birthday on December 11?", "Look for 3 gift ideas for Lea's birthday.", "Lea gift");
@@ -626,6 +753,25 @@ mod tests {
         assert_eq!(kept("de", &weather, &empty), Ok(()));
         let list = idea("Eine Einkaufsliste für die Woche?", "Mach eine Seite mit der Einkaufsliste und Rezepten für Montag.", "Einkauf");
         assert_eq!(kept("de", &list, &empty), Ok(()));
+        // ordinary German, a noun after a preposition (review 06/12): never a name
+        let grill = pass_input("de", &["Samstag kommen Freunde zum Grillen"], &[], &[]);
+        for (label, prompt) in [
+            ("Eine Einkaufsliste mit Snacks und Getränken für Samstag?", "Mach eine Seite mit der Einkaufsliste."),
+            ("Wie lange zu Fuß zum Restaurant am Samstag?", "Berechne den Weg zum Restaurant."),
+            ("Rezeptideen für Gäste am Samstag?", "Suche drei Rezepte."),
+            ("Tipps für Weihnachtsmärkte am Samstag?", "Suche Weihnachtsmärkte in der Nähe."),
+            ("Snacks, Getränke und Deko für Samstag?", "Mach eine Liste mit Brot, Milch und Obst für Gäste."),
+            ("Das Wetter am Samstag bei Wind und Regen?", "Schau, ob es bei Wind und Sonnenschein mit Fahrrad geht."),
+            ("Tipps für Camping und Yoga am Samstag?", "Suche Orte für Picknick mit Hund."),
+        ] {
+            assert_eq!(kept("de", &idea(label, prompt, "Einkauf"), &grill), Ok(()), "{label}");
+        }
+        // a name made up: after « für » or a title, as a genitive, a first name at a sentence's start
+        for label in ["Ein Geschenk für Ines?", "Ein Treffen mit Frau Weber?", "Zu Ines' Feier: ein Geschenk?",
+                      "Ein Geschenk für Lea?",
+                      "Lea wird 30: ein Geschenk?", "Zu Margots Geburtstag ein Geschenk?"] {
+            assert!(kept("de", &idea(label, "Suche drei Geschenkideen.", "Geschenk"), &empty).is_err(), "{label}");
+        }
     }
 
     #[test]
