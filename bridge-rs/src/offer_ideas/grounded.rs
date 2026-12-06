@@ -345,8 +345,11 @@ const WEEKEND: &[&str] = &["week-end", "weekend", "week end", "wochenende", "fin
 const AFTER_TOMORROW: &[&str] =
     &["apres-demain", "apres demain", "day after tomorrow", "ubermorgen", "uebermorgen", "pasado manana", "overmorgen"];
 
+/// A holiday's words and its fixed days (month, day).
+type Holiday = (&'static [&'static str], &'static [(u32, u32)]);
+
 /// The fixed days a holiday named in the data falls on (« pour Noël » said, « le 25 décembre » offered).
-const HOLIDAY_DAYS: &[(&[&str], &[(u32, u32)])] = &[
+const HOLIDAY_DAYS: &[Holiday] = &[
     (&["noel", "christmas", "xmas", "weihnacht", "navidad", "nochebuena", "kerst"], &[(12, 24), (12, 25)]),
     (&["reveillon", "sylvestre", "silvester", "nochevieja", "oudejaar", "oudjaar", "nouvel an", "new year", "neujahr",
        "ano nuevo", "nieuwjaar", "hogmanay"], &[(12, 31), (1, 1)]),
