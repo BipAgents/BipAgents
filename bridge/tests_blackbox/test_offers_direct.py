@@ -76,7 +76,7 @@ def test_what_only_informs_makes_no_card_the_agent_does_it_now_and_says_it(bridg
 def test_a_pass_s_idea_that_only_informs_is_told_as_the_agent_s_own_message(bridges, fakes):
     bridge = smart_place(bridges, fakes, gap_hours=0)
     assert look(bridge) == []
-    add(fakes, "s1", talk(3, words="C'est l'anniversaire de Léa samedi prochain"))
+    add(fakes, "s1", talk(3, words="C'est l'anniversaire de Léa samedi prochain à Lyon"))
     fakes.model.idea_lines = [dict(weather(), conversation="c1")]
     fakes.hermes.run_output = TOLD
     [run] = look(bridge)
@@ -95,7 +95,7 @@ def test_a_pass_s_idea_that_only_informs_is_told_as_the_agent_s_own_message(brid
     # its reply is the agent's own message there, pushed as one
     assert wait_until(lambda: [p for p in fakes.apns.payloads() if p.get("r") == rid], timeout=30)
     # the next pass with the same, said otherwise and by another tool: not told again
-    add(fakes, "s1", talk(3, words="C'est l'anniversaire de Léa samedi prochain") + talk(3, words="On sera dix"))
+    add(fakes, "s1", talk(3, words="C'est l'anniversaire de Léa samedi prochain à Lyon") + talk(3, words="On sera dix"))
     fakes.model.idea_lines = [dict(weather(label="Tu veux la météo pour l'anniversaire ?", topic="Météo anniversaire",
                                            tool="web_search"), conversation="c1")]
     [run] = look(bridge)

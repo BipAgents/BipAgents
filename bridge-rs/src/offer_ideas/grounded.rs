@@ -1,0 +1,533 @@
+//! A pass's idea is about what the pass read, never about someone or a day it made up (06/12: a pass with nothing in
+//! its input offered « un cadeau pour l'anniversaire de Léa le 11 décembre », copied from an example of its
+//! instructions; nobody of that name, no such date anywhere).
+//!
+//! `check` drops a candidate whose label, prompt or topic names a person or another proper noun, or states a calendar
+//! date, that is not in what the pass got (`input`: the conversations' turns, the calendar's events, the Carnet's
+//! dates, what the agent can use). Deterministic, no model; accents and case ignored when matching.
+//!
+//! Never a drop for ordinary words: the first word of a sentence (after « . ! ? : ; », a quote, a dash, a new line),
+//! weekdays, months and the year's holidays, relative days (« samedi », « demain »: no date), the names of services the
+//! agents work with, a capitalised word the candidate also writes in lower case, a field written in Title Case, an
+//! acronym; in German (every noun capitalised) a word is a name only after a preposition that takes a bare name (« für
+//! Lea », « von Lea ») or as a genitive before a noun (« Leas Geburtstag »), and never a common noun or one with a noun's
+//! ending. A date is grounded when the input has the same day (with its year if both give one), when it is today or
+//! tomorrow, or when it falls in the next 7 days on a weekday the data names (« samedi » said, « samedi 12 » offered).
+
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+use chrono::{Datelike, NaiveDate, Weekday};
+use regex::Regex;
+use serde_json::Value;
+
+use super::{DATA_END, DATA_START};
+use crate::tools_knowledge as tk;
+
+/// Lower case, no accents, the typographic marks made spaces.
+fn fold(text: &str) -> String {
+    tk::ascii_fold(&tk::spaced_punctuation(text)).to_lowercase()
+}
+
+const MONTHS: &[(&str, u32)] = &[
+    ("janvier", 1), ("fevrier", 2), ("mars", 3), ("avril", 4), ("mai", 5), ("juin", 6), ("juillet", 7), ("aout", 8),
+    ("septembre", 9), ("octobre", 10), ("novembre", 11), ("decembre", 12),
+    ("january", 1), ("february", 2), ("march", 3), ("april", 4), ("may", 5), ("june", 6), ("july", 7), ("august", 8),
+    ("september", 9), ("october", 10), ("november", 11), ("december", 12),
+    ("januar", 1), ("februar", 2), ("marz", 3), ("maerz", 3), ("juni", 6), ("juli", 7), ("oktober", 10), ("dezember", 12),
+    ("enero", 1), ("febrero", 2), ("marzo", 3), ("abril", 4), ("mayo", 5), ("junio", 6), ("julio", 7), ("agosto", 8),
+    ("septiembre", 9), ("setiembre", 9), ("octubre", 10), ("noviembre", 11), ("diciembre", 12),
+    ("januari", 1), ("februari", 2), ("maart", 3), ("mei", 5), ("augustus", 8),
+    ("jan", 1), ("janv", 1), ("feb", 2), ("fev", 2), ("fevr", 2), ("mar", 3), ("apr", 4), ("avr", 4), ("jun", 6),
+    ("jul", 7), ("juil", 7), ("aug", 8), ("sep", 9), ("sept", 9), ("oct", 10), ("okt", 10), ("nov", 11), ("dec", 12),
+    ("dez", 12), ("dic", 12), ("abr", 4), ("mrt", 3),
+];
+
+const WEEKDAYS: &[(&str, Weekday)] = &[
+    ("lundi", Weekday::Mon), ("mardi", Weekday::Tue), ("mercredi", Weekday::Wed), ("jeudi", Weekday::Thu),
+    ("vendredi", Weekday::Fri), ("samedi", Weekday::Sat), ("dimanche", Weekday::Sun),
+    ("monday", Weekday::Mon), ("tuesday", Weekday::Tue), ("wednesday", Weekday::Wed), ("thursday", Weekday::Thu),
+    ("friday", Weekday::Fri), ("saturday", Weekday::Sat), ("sunday", Weekday::Sun),
+    ("montag", Weekday::Mon), ("dienstag", Weekday::Tue), ("mittwoch", Weekday::Wed), ("donnerstag", Weekday::Thu),
+    ("freitag", Weekday::Fri), ("samstag", Weekday::Sat), ("sonnabend", Weekday::Sat), ("sonntag", Weekday::Sun),
+    ("lunes", Weekday::Mon), ("martes", Weekday::Tue), ("miercoles", Weekday::Wed), ("jueves", Weekday::Thu),
+    ("viernes", Weekday::Fri), ("sabado", Weekday::Sat), ("domingo", Weekday::Sun),
+    ("maandag", Weekday::Mon), ("dinsdag", Weekday::Tue), ("woensdag", Weekday::Wed), ("donderdag", Weekday::Thu),
+    ("vrijdag", Weekday::Fri), ("zaterdag", Weekday::Sat), ("zondag", Weekday::Sun),
+];
+
+/// Capitalised words that are never someone made up: the year's holidays, the services the agents work with, pronouns
+/// of politeness, languages (folded).
+const ORDINARY: &[&str] = &[
+    // holidays and their words
+    "noel", "christmas", "xmas", "weihnachten", "navidad", "kerstmis", "kerst", "paques", "easter", "ostern", "pascua",
+    "pasen", "pfingsten", "pentecote", "pentecost", "halloween", "toussaint", "thanksgiving", "hanukkah", "hanoucca",
+    "ramadan", "aid", "eid", "diwali", "sinterklaas", "nikolaus", "reyes", "epiphanie", "silvester", "nochevieja",
+    "nouvel", "new", "year", "years", "eve", "day", "mother", "mothers", "father", "fathers", "saint", "st",
+    "saint-valentin", "valentine", "valentines", "black", "cyber", "koningsdag", "carnaval", "karneval", "fasching",
+    "fete", "jour", "an", "dia",
+    // the services and the app's own words
+    "google", "gmail", "apple", "icloud", "outlook", "microsoft", "office", "proton", "garmin", "strava", "withings",
+    "fitbit", "whatsapp", "telegram", "signal", "instagram", "facebook", "youtube", "spotify", "deezer", "netflix",
+    "amazon", "carnet", "bip", "bips", "bipagents", "hermes", "plans", "maps", "waze", "openstreetmap", "wikipedia",
+    "doctolib", "sncf", "uber", "airbnb", "booking", "ikea", "meteo-france", "caldav", "internet", "web", "sante",
+    "health", "agenda", "calendar", "kalender",
+    // English days said with a capital in a possessive (« Today's weather »)
+    "today", "tomorrow", "tonight", "yesterday", "this", "next", "week", "weekend", "everyone", "someone",
+    // pronouns of politeness, the English « I »
+    "i", "sie", "ihr", "ihre", "ihren", "ihrem", "ihrer", "ihres", "ihnen", "usted", "ustedes", "u", "uw",
+    // languages, Europe
+    "francais", "french", "english", "anglais", "deutsch", "german", "espanol", "spanish", "dutch", "nederlands",
+    "europe", "france",
+];
+
+/// German: before a bare name (« für Lea », « mit Paul »), never before a noun with its article.
+const DE_BEFORE_NAME: &[&str] =
+    &["fur", "von", "mit", "bei", "zu", "an", "und", "oder", "wie", "nach", "ohne", "gegen", "um", "uber", "fuer", "ueber"];
+
+/// German nouns an offer says often (and the end of a compound: « Geburtstagsgeschenk »).
+const DE_NOUNS: &[&str] = &[
+    "wetter", "geschenk", "geschenke", "geschenken", "geburtstag", "geburtstage", "essen", "abendessen", "mittagessen",
+    "fruhstuck", "termin", "termine", "terminen", "reise", "reisen", "route", "fahrt", "zeit", "tag", "tage", "tagen",
+    "woche", "wochen", "wochenende", "monat", "jahr", "abend", "morgen", "mittag", "nachmittag", "vormittag", "nacht",
+    "liste", "listen", "seite", "suche", "idee", "ideen", "tipp", "tipps", "einkauf", "einkaufe", "kalender", "familie",
+    "kind", "kinder", "kindern", "freund", "freunde", "freunden", "freundin", "arbeit", "schule", "urlaub", "ausflug",
+    "party", "feier", "fest", "restaurant", "kino", "konzert", "sport", "training", "arzt", "hause", "haus", "stadt",
+    "bahn", "zug", "auto", "bus", "flug", "hotel", "spaziergang", "regen", "sonne", "temperatur", "grad", "uhr",
+    "minuten", "stunden", "euro", "preis", "preise", "angebot", "angebote", "mail", "nachricht", "plan", "ticket",
+    "tickets", "rezept", "rezepte", "menu", "kuchen",
+];
+
+const DE_NOUN_ENDINGS: &[&str] =
+    &["ung", "ungen", "heit", "keit", "schaft", "tion", "tionen", "tat", "ment", "nis", "tum", "chen", "ismus", "plan"];
+
+static ISO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b").expect("valid regex"));
+static SLASHED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b").expect("valid regex"));
+/// « 11.12. » or « 11.12.2026 » (never « 18.5 », a number).
+static DOTTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(\d{1,2})\.(\d{1,2})\.(\d{4})?").expect("valid regex"));
+static DAY_MONTH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(\d{1,2})(?:er|e|st|nd|rd|th|\.)?\s+(?:de\s+|of\s+)?([a-z]{3,10})\b\.?(?:,?\s+(?:de\s+)?(\d{4}))?")
+        .expect("valid regex")
+});
+static MONTH_DAY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b([a-z]{3,10})\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(\d{4}))?").expect("valid regex")
+});
+
+fn month_of(word: &str) -> Option<u32> {
+    MONTHS.iter().find(|(m, _)| *m == word).map(|(_, n)| *n)
+}
+
+/// The calendar dates a text states: (month, day, year when given).
+pub fn dates_in(text: &str) -> Vec<(u32, u32, Option<i32>)> {
+    let folded = tk::ascii_fold(&text.to_lowercase());
+    let mut out = Vec::new();
+    let year = |c: &regex::Captures, i: usize| -> Option<i32> {
+        c.get(i).and_then(|y| y.as_str().parse::<i32>().ok()).map(|y| if y < 100 { 2000 + y } else { y })
+    };
+    let mut push = |m: u32, d: u32, y: Option<i32>| {
+        if (1..=12).contains(&m) && (1..=31).contains(&d) {
+            out.push((m, d, y));
+        }
+    };
+    for c in ISO.captures_iter(&folded) {
+        push(c[2].parse().unwrap_or(0), c[3].parse().unwrap_or(0), c[1].parse().ok());
+    }
+    let no_iso = ISO.replace_all(&folded, " ");
+    for re in [&*SLASHED, &*DOTTED] {
+        for c in re.captures_iter(&no_iso) {
+            let (a, b): (u32, u32) = (c[1].parse().unwrap_or(0), c[2].parse().unwrap_or(0));
+            let y = year(&c, 3);
+            // « 1/2 », « 24/7 »: no day (as the Carnet reads them, categories.rs `without_fractions`)
+            if y.is_none() && ((c[1].len() == 1 && c[2].len() == 1) || (a, b) == (24, 7)) {
+                continue;
+            }
+            push(b, a, y);
+            // the American month first (« 12/11 »), when it can only be that or is both
+            if re.as_str() == SLASHED.as_str() && a <= 12 && b > 12 {
+                push(a, b, y);
+            }
+        }
+    }
+    for c in DAY_MONTH.captures_iter(&no_iso) {
+        if let Some(m) = month_of(&c[2]) {
+            push(m, c[1].parse().unwrap_or(0), year(&c, 3));
+        }
+    }
+    for c in MONTH_DAY.captures_iter(&no_iso) {
+        if let Some(m) = month_of(&c[1]) {
+            push(m, c[2].parse().unwrap_or(0), year(&c, 3));
+        }
+    }
+    out
+}
+
+/// Every word of `text`, folded (and a genitive's « s » off: « Leas » is « lea » too).
+fn words_of(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for w in fold(text).split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()) {
+        if w.len() > 3 {
+            if let Some(stem) = w.strip_suffix('s') {
+                out.insert(stem.to_string());
+            }
+        }
+        out.insert(w.to_string());
+    }
+    out
+}
+
+/// One word of a field, as `names_in` reads it.
+struct Token {
+    /// The word itself (elision and possessive off, no punctuation around).
+    word: String,
+    /// The first of a sentence.
+    start: bool,
+    /// An English possessive (« Lea's »).
+    possessive: bool,
+    /// The word before it, folded.
+    before: String,
+    /// Whether the next word is capitalised.
+    next_capital: bool,
+}
+
+const OPENING: [char; 6] = ['«', '"', '“', '„', '¿', '¡'];
+const ENDING: [char; 6] = ['.', '!', '?', ':', ';', '…'];
+const ELISIONS: [&str; 12] = ["d", "l", "j", "qu", "n", "s", "c", "m", "t", "jusqu", "lorsqu", "puisqu"];
+
+fn capital(word: &str) -> bool {
+    word.chars().next().is_some_and(char::is_uppercase)
+}
+
+fn tokens(text: &str) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::new();
+    for line in text.lines() {
+        let mut start = true;
+        let mut before = String::new();
+        let raw: Vec<&str> = line.split_whitespace().collect();
+        for raw_word in raw.iter() {
+            let opens = raw_word.starts_with(OPENING) || matches!(*raw_word, "-" | "–" | "—" | "•" | "*");
+            let trimmed = raw_word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’');
+            let trimmed = trimmed.trim_matches(|c: char| c == '\'' || c == '’');
+            let mut word = trimmed.to_string();
+            // « d'Inès », « l’Agenda »: the word after the elision
+            if let Some((head, rest)) = word.split_once(['\'', '’']) {
+                if ELISIONS.contains(&head.to_lowercase().as_str()) && !rest.is_empty() {
+                    word = rest.to_string();
+                }
+            }
+            let mut possessive = false;
+            if let Some((head, tail)) = word.split_once(['\'', '’']) {
+                possessive = tail.eq_ignore_ascii_case("s");
+                // « Lea's », « I'm », « I'll »: the word before the apostrophe
+                word = head.to_string();
+            }
+            if !word.is_empty() {
+                out.push(Token { word: word.clone(), start: start || opens, possessive, before: fold(&before), next_capital: false });
+                if let Some(prev) = out.len().checked_sub(2).and_then(|i| out.get_mut(i)) {
+                    prev.next_capital = capital(&word);
+                }
+            }
+            before = word;
+            start = raw_word.ends_with(ENDING) || matches!(*raw_word, "-" | "–" | "—" | "•" | "*" | "«");
+            // a closing quote ends nothing; an opening one alone starts what follows
+            if matches!(*raw_word, "«" | "\"" | "“" | "„") {
+                start = true;
+            }
+        }
+    }
+    out
+}
+
+/// Whether a field is written in Title Case (« Weather For Saturday's Dinner »): its capitals say nothing.
+fn title_case(text: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().filter(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 3).collect();
+    words.len() >= 3 && words.iter().filter(|w| capital(w.trim_start_matches(|c: char| !c.is_alphanumeric()))).count() * 10 >= words.len() * 7
+}
+
+/// A word (or every part of « Saint-Valentin ») among the ordinary ones, the months and the weekdays.
+fn ordinary(folded: &str) -> bool {
+    let one = |w: &str| ORDINARY.contains(&w) || month_of(w).is_some() || WEEKDAYS.iter().any(|(d, _)| *d == w);
+    one(folded) || folded.split('-').all(one)
+}
+
+/// A German noun: one an offer says often, a compound ending with one, or a noun's ending; with its plural or case
+/// ending (« Rezepten », « Geschenken »).
+fn german_noun(folded: &str) -> bool {
+    ["", "n", "en", "e", "s", "es", "er", "ern"].iter().filter_map(|end| folded.strip_suffix(end)).any(|stem| {
+        DE_NOUNS.iter().any(|n| stem == *n || (n.len() >= 4 && stem.ends_with(n)))
+            || DE_NOUN_ENDINGS.iter().any(|e| stem.ends_with(e) && stem.len() > e.len() + 2)
+    })
+}
+
+/// The words of `text` that look like a name (a person, a place, anything proper): capitalised inside a sentence and
+/// none of the ordinary ones. `lower`: the words the candidate also writes in lower case (folded).
+fn names_in(text: &str, lang: &str, lower: &BTreeSet<String>) -> Vec<String> {
+    // (German capitalises every noun: its sentences look like Title Case)
+    if lang != "de" && title_case(text) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for t in tokens(text) {
+        if !capital(&t.word) || t.word.chars().any(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        // an acronym (« SNCF », « PDF »), a letter (« un plan B »)
+        let letters: Vec<char> = t.word.chars().filter(|c| c.is_alphabetic()).collect();
+        if letters.len() < 2 || letters.iter().all(|c| c.is_uppercase()) {
+            continue;
+        }
+        if t.start && !t.possessive {
+            continue;
+        }
+        let folded = fold(&t.word).replace(' ', "-");
+        if folded.is_empty() || ordinary(&folded) || lower.contains(&folded) {
+            continue;
+        }
+        if lang == "de" {
+            let after_name_word = DE_BEFORE_NAME.contains(&t.before.as_str());
+            let genitive = folded.ends_with('s') && t.next_capital;
+            if !(after_name_word || genitive) || german_noun(&folded) {
+                continue;
+            }
+        }
+        out.push(folded);
+    }
+    out
+}
+
+/// Whether `word` (folded, a name of the candidate) is in the input's words: whole, or each part of a compound.
+fn named_in(word: &str, input: &BTreeSet<String>) -> bool {
+    let found = |w: &str| input.contains(w) || (w.len() > 3 && w.ends_with('s') && input.contains(&w[..w.len() - 1]));
+    found(&word.replace('-', "")) || word.split('-').filter(|p| !p.is_empty()).all(|p| found(p) || ordinary(p))
+}
+
+/// The data part of a pass's input (between its markers): where a weekday said counts.
+fn data_part(input: &str) -> &str {
+    let from = input.find(DATA_START).map(|i| i + DATA_START.len()).unwrap_or(input.len());
+    let to = input.rfind(DATA_END).filter(|&i| i >= from).unwrap_or(input.len());
+    &input[from..to]
+}
+
+fn date_grounded(date: (u32, u32, Option<i32>), known: &[(u32, u32, Option<i32>)], said_days: &BTreeSet<u32>, today: NaiveDate) -> bool {
+    let (m, d, y) = date;
+    if known.iter().any(|&(km, kd, ky)| km == m && kd == d && (y.is_none() || ky.is_none() || y == ky)) {
+        return true;
+    }
+    let next = y
+        .and_then(|y| NaiveDate::from_ymd_opt(y, m, d))
+        .or_else(|| NaiveDate::from_ymd_opt(today.year(), m, d).filter(|x| *x >= today))
+        .or_else(|| NaiveDate::from_ymd_opt(today.year() + 1, m, d));
+    let Some(next) = next else { return false };
+    let ahead = (next - today).num_days();
+    (0..=1).contains(&ahead) || ((0..=7).contains(&ahead) && said_days.contains(&next.weekday().num_days_from_monday()))
+}
+
+/// Why a pass's candidate is dropped: a name or a date of its label, prompt or topic not in what the pass read
+/// (`input`, the pass's whole input, and the agent's name). Never the word itself (a pass keeps numbers only).
+pub fn check(candidate: &Value, input: &str, agent: &str, lang: &str, today: NaiveDate) -> Result<(), String> {
+    let fields: Vec<(&str, String)> = ["label", "prompt", "topic"]
+        .iter()
+        .map(|f| (*f, candidate.get(*f).and_then(Value::as_str).unwrap_or("").to_string()))
+        .collect();
+    let lower: BTreeSet<String> = fields
+        .iter()
+        .flat_map(|(_, text)| {
+            text.split(|c: char| !c.is_alphanumeric() && c != '-').filter(|w| w.chars().next().is_some_and(char::is_lowercase)).map(fold).collect::<Vec<_>>()
+        })
+        .collect();
+    let mut known_words = words_of(input);
+    known_words.extend(words_of(agent));
+    let known_dates = dates_in(input);
+    let data = fold(data_part(input));
+    let said_days: BTreeSet<u32> = data
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter_map(|w| WEEKDAYS.iter().find(|(name, _)| *name == w).map(|(_, d)| d.num_days_from_monday()))
+        .collect();
+    for (field, text) in &fields {
+        if names_in(text, lang, &lower).iter().any(|w| !named_in(w, &known_words)) {
+            return Err(format!("a name not in its input ({field})"));
+        }
+        if dates_in(text).into_iter().any(|d| !date_grounded(d, &known_dates, &said_days, today)) {
+            return Err(format!("a date not in its input ({field})"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// Sunday 6 December 2026, the morning of the bug.
+    fn today() -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, 6).unwrap()
+    }
+
+    /// A pass's input as `offer_ideas::input` writes it.
+    fn pass_input(lang: &str, turns: &[&str], events: &[&str], dates: &[&str]) -> String {
+        let can_use = vec!["{\"tool\": \"web_search\"} web search".to_string(), "{\"tool\": \"weather\"} the weather".to_string()];
+        let conversations = vec![("s1".to_string(), turns.iter().map(|t| (t.to_string(), String::new())).collect::<Vec<_>>())];
+        let events: Vec<String> = events.iter().map(|e| e.to_string()).collect();
+        let dates: Vec<String> = dates.iter().map(|d| d.to_string()).collect();
+        super::super::input("Sunday 2026-12-06 03:10 (Europe/Paris)", lang, &can_use, None, &conversations, &events, &dates, 3500)
+    }
+
+    fn idea(label: &str, prompt: &str, topic: &str) -> Value {
+        json!({"label": label, "prompt": prompt, "topic": topic, "uses": [{"tool": "web_search"}]})
+    }
+
+    fn kept(lang: &str, candidate: &Value, input: &str) -> Result<(), String> {
+        check(candidate, input, "vie", lang, today())
+    }
+
+    #[test]
+    fn the_06_12_case_a_birthday_made_up_from_nothing_is_dropped() {
+        let empty = pass_input("fr", &[], &[], &[]);
+        let made_up = idea("Un cadeau pour l'anniversaire de Léa le 11 décembre ?",
+                           "Cherche 3 idées de cadeau pour l'anniversaire de Léa, le 11 décembre.", "Cadeau Léa");
+        assert_eq!(kept("fr", &made_up, &empty), Err("a name not in its input (label)".into()));
+        // its date alone, no name: dropped too
+        let date_only = idea("Un cadeau pour son anniversaire le 11 décembre ?", "Cherche 3 idées de cadeau.", "Cadeau");
+        assert_eq!(kept("fr", &date_only, &empty), Err("a date not in its input (label)".into()));
+        // the instructions' old example, word for word
+        let example = idea("La météo de samedi pour l'anniversaire de Léa", "Regarde la météo de samedi.", "Météo");
+        assert!(kept("fr", &example, &empty).is_err());
+    }
+
+    #[test]
+    fn a_name_the_person_wrote_is_kept_accents_and_case_aside() {
+        let said = pass_input("fr", &["C'est l'anniversaire de Léa dimanche", "Elle adore la céramique"], &[], &[]);
+        let gift = idea("Je te cherche 3 idées de cadeau pour Léa ?", "Cherche 3 idées de cadeau pour Léa, autour de 40 €.", "Cadeau Léa");
+        assert_eq!(kept("fr", &gift, &said), Ok(()));
+        let plain = pass_input("fr", &["c'est l'anniversaire de LEA dimanche"], &[], &[]);
+        assert_eq!(kept("fr", &gift, &plain), Ok(()));
+        // « d'Inès », « Inès's »: the name after the elision
+        let ines = pass_input("fr", &["le dîner chez Ines samedi"], &[], &[]);
+        assert_eq!(kept("fr", &idea("La route jusqu'à chez Inès samedi ?", "Calcule la route jusqu'à chez Inès.", "Route"), &ines), Ok(()));
+        // the name said, a date not: dropped
+        let dated = idea("Un cadeau pour Léa le 11 décembre ?", "Cherche 3 idées de cadeau pour Léa.", "Cadeau Léa");
+        assert_eq!(kept("fr", &dated, &said), Err("a date not in its input (label)".into()));
+        // another person than the one said
+        let other = idea("Je te cherche 3 idées de cadeau pour Marc ?", "Cherche 3 idées de cadeau pour Marc.", "Cadeau");
+        assert!(kept("fr", &other, &said).is_err());
+    }
+
+    #[test]
+    fn a_date_of_the_notebook_or_the_calendar_is_kept_one_absent_is_dropped() {
+        let gift = idea("Un cadeau pour l'anniversaire de Léa le 11 décembre ?", "Cherche 3 idées de cadeau pour Léa.", "Cadeau Léa");
+        let notebook = pass_input("fr", &[], &[], &["2026-12-11 · Anniversaire de Léa (Léa)"]);
+        assert_eq!(kept("fr", &gift, &notebook), Ok(()));
+        let calendar = pass_input("fr", &[], &["Fri 2026-12-11 19:00 · Anniversaire Léa"], &[]);
+        assert_eq!(kept("fr", &gift, &calendar), Ok(()));
+        let another_day = pass_input("fr", &[], &["Sat 2026-12-12 19:00 · Anniversaire Léa"], &[]);
+        assert_eq!(kept("fr", &gift, &another_day), Err("a date not in its input (label)".into()));
+        // written otherwise in the turn (« 11/12 ») or by the model (« 11/12 », « 2026-12-11 »)
+        let said = pass_input("fr", &["Léa fête ses 30 ans le 11/12"], &[], &[]);
+        assert_eq!(kept("fr", &gift, &said), Ok(()));
+        assert_eq!(kept("fr", &idea("Un cadeau pour Léa le 11/12 ?", "Cherche pour le 2026-12-11.", "Cadeau"), &notebook), Ok(()));
+    }
+
+    #[test]
+    fn a_day_to_come_said_as_a_weekday_or_today_or_tomorrow_is_never_dropped() {
+        let dinner = pass_input("fr", &[], &["Sat 2026-12-12 20:00 · Dîner"], &[]);
+        let weather = idea("La météo de samedi pour ton dîner ?", "Regarde la météo de samedi soir pour le dîner.", "Météo dîner");
+        assert_eq!(kept("fr", &weather, &dinner), Ok(()));
+        assert_eq!(kept("fr", &weather, &pass_input("fr", &[], &[], &[])), Ok(()), "no name, no date: nothing to ground");
+        // « samedi » said, « samedi 12 décembre » offered: that Saturday; a Friday never said is not
+        let said = pass_input("fr", &["On fait quoi samedi ?"], &[], &[]);
+        assert_eq!(kept("fr", &idea("La météo du samedi 12 décembre ?", "Regarde la météo.", "Météo"), &said), Ok(()));
+        assert!(kept("fr", &idea("La météo du vendredi 11 décembre ?", "Regarde la météo.", "Météo"), &said).is_err());
+        // today and tomorrow, always
+        let empty = pass_input("fr", &[], &[], &[]);
+        assert_eq!(kept("fr", &idea("La météo de demain, 7 décembre ?", "Regarde la météo.", "Météo"), &empty), Ok(()));
+    }
+
+    #[test]
+    fn ordinary_capitals_are_never_names() {
+        let empty = pass_input("fr", &[], &[], &[]);
+        for (label, prompt) in [
+            ("Des idées de cadeaux pour Noël ?", "Cherche des idées de cadeaux pour Noël sur le web, sans rien acheter."),
+            ("Je regarde la météo de Samedi ?", "Regarde la météo de samedi. Ensuite, dis-moi s'il pleut."),
+            ("Je te fais la liste des courses ?", "Fais une page avec la liste. « Courses de la semaine » en titre."),
+            ("Un rappel dans ton Agenda Google ?", "Ajoute le rappel à ton agenda Google."),
+            ("La météo de Saint-Valentin ?", "Regarde la météo du 14/2… SNCF ou TGV : regarde aussi."),
+            ("Tes Courses De La Semaine ?", "Fais la liste des courses."),
+            // (bench 06/12, DeepSeek: « un plan B »)
+            ("La météo de samedi pour le pique-nique ?", "Dis s'il faut prévoir des couvertures ou un plan B."),
+        ] {
+            let candidate = idea(label, prompt, "Courses");
+            // (« 14/2 »: a date not said, the only reason it may be dropped)
+            let got = kept("fr", &candidate, &empty);
+            assert!(got.is_ok() || got == Err("a date not in its input (prompt)".into()), "{label}: {got:?}");
+        }
+        assert_eq!(kept("fr", &idea("Idées Cadeaux ?", "Cherche des idées de cadeaux.", "Idées Cadeaux"), &empty), Ok(()));
+    }
+
+    #[test]
+    fn english() {
+        let empty = pass_input("en", &[], &[], &[]);
+        let gift = idea("A gift for Lea's birthday on December 11?", "Look for 3 gift ideas for Lea's birthday.", "Lea gift");
+        assert!(kept("en", &gift, &empty).is_err());
+        let said = pass_input("en", &["It's Lea's birthday on Dec 11th"], &[], &[]);
+        assert_eq!(kept("en", &gift, &said), Ok(()));
+        let weather = idea("Saturday's weather for your dinner?", "Look up Saturday's weather. I'll tell you in a line.", "Weather");
+        assert_eq!(kept("en", &weather, &empty), Ok(()));
+        assert_eq!(kept("en", &idea("Weather For Your Saturday Dinner", "Look it up.", "Weather"), &empty), Ok(()));
+    }
+
+    #[test]
+    fn german() {
+        let empty = pass_input("de", &[], &[], &[]);
+        let gift = idea("Ein Geschenk für Lea zum Geburtstag am 11. Dezember?", "Suche 3 Geschenkideen für Lea.", "Geschenk Lea");
+        assert!(kept("de", &gift, &empty).is_err());
+        let genitive = idea("Ein Geschenk zu Leas Geburtstag?", "Suche 3 Geschenkideen.", "Geschenk");
+        assert!(kept("de", &genitive, &empty).is_err());
+        let said = pass_input("de", &["Lea hat am 11. Dezember Geburtstag"], &[], &[]);
+        assert_eq!(kept("de", &gift, &said), Ok(()));
+        assert_eq!(kept("de", &genitive, &said), Ok(()));
+        // every noun capitalised: none is a name
+        let weather = idea("Das Wetter am Samstag für dein Abendessen?", "Schau dir das Wetter für Samstag an und sag mir die Temperatur.",
+                           "Wetter Abendessen");
+        assert_eq!(kept("de", &weather, &empty), Ok(()));
+        let list = idea("Eine Einkaufsliste für die Woche?", "Mach eine Seite mit der Einkaufsliste und Rezepten für Montag.", "Einkauf");
+        assert_eq!(kept("de", &list, &empty), Ok(()));
+    }
+
+    #[test]
+    fn spanish() {
+        let empty = pass_input("es", &[], &[], &[]);
+        let gift = idea("¿Un regalo para el cumpleaños de Lea el 11 de diciembre?", "Busca 3 ideas de regalo para Lea.", "Regalo Lea");
+        assert!(kept("es", &gift, &empty).is_err());
+        let said = pass_input("es", &["El 11 de diciembre es el cumpleaños de Lea"], &[], &[]);
+        assert_eq!(kept("es", &gift, &said), Ok(()));
+        let weather = idea("¿El tiempo del sábado para tu cena?", "Mira el tiempo del sábado. ¿Llueve? Dímelo.", "Tiempo");
+        assert_eq!(kept("es", &weather, &empty), Ok(()));
+    }
+
+    #[test]
+    fn dutch() {
+        let empty = pass_input("nl", &[], &[], &[]);
+        let gift = idea("Een cadeau voor de verjaardag van Lea op 11 december?", "Zoek 3 cadeau-ideeën voor Lea.", "Cadeau Lea");
+        assert!(kept("nl", &gift, &empty).is_err());
+        let said = pass_input("nl", &["Lea is op 11 december jarig"], &[], &[]);
+        assert_eq!(kept("nl", &gift, &said), Ok(()));
+        let weather = idea("Het weer van zaterdag voor je etentje?", "Kijk het weer van zaterdag na. Met Kerstmis ook.", "Weer");
+        assert_eq!(kept("nl", &weather, &empty), Ok(()));
+    }
+
+    #[test]
+    fn the_dates_a_text_states() {
+        assert_eq!(dates_in("le 11 décembre"), vec![(12, 11, None)]);
+        assert_eq!(dates_in("le 1er mai 2027"), vec![(5, 1, Some(2027))]);
+        assert_eq!(dates_in("December 11th, 2026"), vec![(12, 11, Some(2026))]);
+        assert_eq!(dates_in("am 11. Dezember"), vec![(12, 11, None)]);
+        assert_eq!(dates_in("el 11 de diciembre"), vec![(12, 11, None)]);
+        assert_eq!(dates_in("op 11 december"), vec![(12, 11, None)]);
+        assert_eq!(dates_in("2026-12-11 · x"), vec![(12, 11, Some(2026))]);
+        // never a day: a temperature, an hour, a fraction, 24/7, a decimal
+        assert!(dates_in("18 °C, à 18 h 30, 1/2 litre, 24/7, 18.5 km, 3 idées").is_empty());
+    }
+}

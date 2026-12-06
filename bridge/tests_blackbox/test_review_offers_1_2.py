@@ -46,7 +46,7 @@ def test_review_a_pass_s_direct_turn_can_only_inform(bridges, fakes):
     tools but the reading ones.)"""
     bridge = smart_place(bridges, fakes, gap_hours=0)
     assert look(bridge) == []
-    add(fakes, "s1", talk(3, words="C'est l'anniversaire de Léa samedi prochain"))
+    add(fakes, "s1", talk(3, words="C'est l'anniversaire de Léa samedi prochain à Lyon"))
     fakes.model.idea_lines = [dict(weather(), conversation="c1")]
     fakes.hermes.run_output = TOLD
     # the turn the pass starts goes on while the test calls (its events held, its status « running »)
