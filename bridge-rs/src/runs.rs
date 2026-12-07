@@ -4078,14 +4078,20 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         }
         // a script « dans son espace » only when the agent's programs really run in its sandbox (audit #14); on the
         // offer no command line in the sentence
-        let (lang, place) = match &self.config {
+        // the MCP gate's tool by the title its service gives it, when known (service_titles.rs; asked in the
+        // background the first time, never waited for)
+        let gate = crate::approval_level::trust_gate(&event.data);
+        let (lang, place, title) = match &self.config {
             Some(shared) => {
                 let config = shared.get();
                 let agent = config.agent(Some(&sub.agent.name)).cloned().unwrap_or_else(|| sub.agent.clone());
                 let place = crate::approval_text::Place::of(crate::sandbox::isolates(&config, &agent), config.cloud);
-                (crate::handback::language_of(&config, &agent), place)
+                let title = gate.as_ref().and_then(|(tool, server)| {
+                    crate::service_titles::title_of(Some(&*config), &agent, server, tool)
+                });
+                (crate::handback::language_of(&config, &agent), place, title)
             }
-            None => ("en".to_string(), crate::approval_text::Place::Machine),
+            None => ("en".to_string(), crate::approval_text::Place::Machine, None),
         };
         let last = st.backlog.iter().rev().find(|e| e.r#type == "tool.started").map(|e| {
             let text = |key: &str| e.data.get(key).and_then(Value::as_str).unwrap_or("").to_string();
@@ -4093,7 +4099,11 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             crate::approval_text::LastTool { name: if tool.is_empty() { text("name") } else { tool }, preview: text("preview") }
         });
         let name = if sub.agent.display_name.trim().is_empty() { &sub.agent.name } else { &sub.agent.display_name };
-        let Some(described) = crate::approval_text::describe(name, &lang, &event.data, last.as_ref(), place) else { return event };
+        let Some(described) =
+            crate::approval_text::describe_titled(name, &lang, &event.data, last.as_ref(), place, title.as_deref())
+        else {
+            return event;
+        };
         let mut data = event.data;
         data.insert("bip_summary".into(), json!(described.summary));
         if let Some(detail) = described.detail {

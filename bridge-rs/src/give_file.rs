@@ -41,7 +41,7 @@ pub const FOLDER: &str = "BipAgents";
 pub const DRIVE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 const TITLE_MAX: usize = 80;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(180);
-const PROTOCOL_VERSION: &str = "2025-06-18";
+pub(crate) const PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub fn tool() -> Value {
     json!({
@@ -398,16 +398,19 @@ pub fn link_of(result: &Value, link: &str) -> Option<String> {
 }
 
 /// One JSON-RPC message to the server: the session it gave (on `initialize`) and the answer (None for a notification).
-async fn post(
+/// `token` empty: no `Authorization` header (service_titles.rs asks a service that needs none).
+pub(crate) async fn post(
     http: &reqwest::Client,
     url: &str,
     token: &str,
     session: Option<&str>,
     body: &Value,
 ) -> Result<(Option<String>, Option<Value>), String> {
-    let mut request = http
-        .post(url)
-        .bearer_auth(token)
+    let mut request = http.post(url);
+    if !token.is_empty() {
+        request = request.bearer_auth(token);
+    }
+    let mut request = request
         .header("accept", "application/json, text/event-stream")
         .header("mcp-protocol-version", PROTOCOL_VERSION)
         .json(body);
