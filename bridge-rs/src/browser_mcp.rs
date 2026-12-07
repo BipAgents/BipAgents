@@ -87,6 +87,39 @@ pub const AFTER_RUN_SECONDS: u64 = 480;
 /// to never restart a browser while the agent uses it.
 pub const ACTED_FILE: &str = "acted";
 pub const ACTED_EVERY: Duration = Duration::from_secs(15);
+/// A composed call the person stopped between two of its gestures (its answer is never passed on).
+const STOPPED_MID_CALL: &str = "Stopped by the person: the rest of this call was not done.";
+/// Beside `busy`: one file per proxy process (its pid) holding how many of its tool calls run now. The direct
+/// DevTools path acts in Chrome without the container's gate, which counts only the real server's calls: a card
+/// payment waits for these too (card_pay.rs `calls_done`, review of the combination 07/12, blocker 2).
+pub const CALLS_RUNNING_DIR: &str = "calls-running";
+
+/// This process's tool calls under way (`CALLS_RUNNING_DIR`).
+static CALLS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn note_calls_running(folder: &Path, count: usize) {
+    let dir = folder.join(CALLS_RUNNING_DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(std::process::id().to_string()), count.to_string());
+}
+
+/// Whether a proxy of the browser whose folder is `folder` runs a tool call now (its process still alive): files of
+/// processes gone are removed.
+pub fn calls_running(folder: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(folder.join(CALLS_RUNNING_DIR)) else { return false };
+    let proc_known = Path::new("/proc/self").exists();
+    let mut running = false;
+    for entry in entries.flatten() {
+        let pid = entry.file_name().to_string_lossy().to_string();
+        if proc_known && !Path::new("/proc").join(&pid).exists() {
+            let _ = std::fs::remove_file(entry.path());
+            continue;
+        }
+        let count = std::fs::read_to_string(entry.path()).unwrap_or_default();
+        running |= count.trim() != "0";
+    }
+    running
+}
 /// Beside `busy`: the bridge's watchdog restarted this browser while the agent was working with it
 /// (`{"at": <unix seconds>, "reason": "silent" | "cpu"}`); the next answer of a call tells the agent (`restart_note`),
 /// once.
@@ -2296,25 +2329,31 @@ async fn human_pause(min_ms: u64, max_ms: u64) {
 }
 
 /// Type text into the currently focused element at human keystroke cadence (`keyDown`/`keyUp` per character).
-async fn cdp_type_human(cdp: &mut crate::card_fill::Cdp, session: &str, text: &str) {
+/// Whether every key went through: typing stops at the first one DevTools refused (a connection the relay closed for a
+/// hold, a tab gone), never reported as typed (review of the combination 07/12).
+async fn cdp_type_human(cdp: &mut crate::card_fill::Cdp, session: &str, text: &str) -> bool {
     for ch in text.chars() {
         let s = ch.to_string();
         let (key, payload_text) = if ch == '\n' { ("Enter", "\r") } else { (s.as_str(), s.as_str()) };
-        let _ = cdp
+        let down = cdp
             .call(
                 "Input.dispatchKeyEvent",
                 json!({"type": "keyDown", "key": key, "text": payload_text, "unmodifiedText": payload_text}),
                 Some(session),
             )
             .await;
-        let _ = cdp
+        let up = cdp
             .call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key}), Some(session))
             .await;
+        if down.is_err() || up.is_err() {
+            return false;
+        }
         human_pause(HUMAN_KEY_MIN_MS, HUMAN_KEY_MAX_MS).await;
         if matches!(ch, ' ' | '@' | ',' | '.') {
             human_pause(20, 45).await;
         }
     }
+    true
 }
 
 /// Parse optional `then_click` from tool arguments, ignoring empty or sentinel strings ("", "none", "null", "n/a").
@@ -3051,6 +3090,11 @@ struct Acting {
 
 impl Acting {
     fn start(path: PathBuf) -> Acting {
+        // counted before any of the call's looks at the holds (`host_held`): a payment that sets its hold, then reads
+        // the count, always sees either this call or its own hold seen by the call
+        if let Some(folder) = path.parent() {
+            note_calls_running(folder, CALLS_RUNNING.fetch_add(1, Ordering::SeqCst) + 1);
+        }
         touch_file(&path);
         let beat = path.clone();
         let ticker = tokio::spawn(async move {
@@ -3066,6 +3110,9 @@ impl Acting {
 impl Drop for Acting {
     fn drop(&mut self) {
         self.ticker.abort();
+        if let Some(folder) = self.path.parent() {
+            note_calls_running(folder, CALLS_RUNNING.fetch_sub(1, Ordering::SeqCst).saturating_sub(1));
+        }
         touch_file(&self.path);
     }
 }
@@ -3381,13 +3428,15 @@ impl Proxy {
             .filter(|s| !s.is_empty())
     }
 
-    /// Host-side hold marker beside `busy` (fast 1 µs check: never bypass a person's take-over or a card hold).
+    /// Host-side hold markers beside `busy` (fast 1 µs check: never bypass a person's take-over or a card hold): the
+    /// person's token, or a payment's (or a vault fill's) marker (browsers.rs `CARD_HOLD`, review of the combination
+    /// 07/12, blocker 2). Held: the call goes the real server's way, whose gate waits.
     fn host_held(&self) -> bool {
-        self.config
-            .get("busy")
-            .and_then(Value::as_str)
-            .filter(|p| !p.is_empty())
-            .is_some_and(|b| Path::new(b).with_file_name(crate::browsers::HOLD_TOKEN).exists())
+        self.config.get("busy").and_then(Value::as_str).filter(|p| !p.is_empty()).is_some_and(|b| {
+            let busy = Path::new(b);
+            busy.with_file_name(crate::browsers::HOLD_TOKEN).exists()
+                || busy.with_file_name(crate::browsers::CARD_HOLD).exists()
+        })
     }
 
     async fn cdp_connect(&self) -> Option<crate::card_fill::Cdp> {
@@ -3862,6 +3911,11 @@ impl Proxy {
             if idx > 0 {
                 // Pause briefly between fields in a batch fill so it stays at natural human cadence
                 human_pause(HUMAN_FIELD_MIN_MS, HUMAN_FIELD_MAX_MS).await;
+                if self.in_flight_cancelled() {
+                    // the person's stop between two gestures of one composed call: none after it (review of the combination 07/12)
+                    log("composed call stopped between two gestures");
+                    return Some(refused(STOPPED_MID_CALL));
+                }
             }
             // Check every field individually in the guard's isolated world BEFORE touching the DOM
             if let Some(t) = txt {
@@ -3937,7 +3991,10 @@ impl Proxy {
                         )
                         .await;
                 }
-                cdp_type_human(&mut cdp, &session, t).await;
+                if !cdp_type_human(&mut cdp, &session, t).await {
+                    errors.push(format!("{sel}: typing stopped (the browser stopped answering)"));
+                    break;
+                }
                 let commit_js = format!(
                     "(() => {{ const el = document.querySelector({sel_json}); \
                       if (el) {{ el.dispatchEvent(new Event('input', {{bubbles: true}})); \
@@ -4034,6 +4091,11 @@ impl Proxy {
             .to_string();
         if errors.is_empty() && then_click.is_some() {
             human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
+            if self.in_flight_cancelled() {
+                // the person's stop between two gestures of one composed call: none after it (review of the combination 07/12)
+                log("composed call stopped between two gestures");
+                return Some(refused(STOPPED_MID_CALL));
+            }
             let click_target = then_click.as_deref().unwrap_or("");
             let holds_pw = before
                 .and_then(|b| b.get("sh"))
@@ -4084,6 +4146,11 @@ impl Proxy {
             }
         } else if errors.is_empty() && press_enter {
             human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
+            if self.in_flight_cancelled() {
+                // the person's stop between two gestures of one composed call: none after it (review of the combination 07/12)
+                log("composed call stopped between two gestures");
+                return Some(refused(STOPPED_MID_CALL));
+            }
             let enter_hosts: Vec<String> = last_enter_host.into_iter().collect();
             if let Some(host) = self.first_refused(&enter_hosts) {
                 log(&format!("type_text press_enter: form send to {host} requires approval"));
@@ -4206,6 +4273,11 @@ impl Proxy {
                     cur_url = u;
                     cur_loader = l;
                     human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
+                    if self.in_flight_cancelled() {
+                        // the person's stop between two gestures of one composed call: none after it (review of the combination 07/12)
+                        log("composed call stopped between two gestures");
+                        return Some(refused(STOPPED_MID_CALL));
+                    }
                     let looks_sel = next_txt.starts_with('#')
                         || next_txt.starts_with('.')
                         || next_txt.starts_with('[')
@@ -4462,6 +4534,11 @@ impl Proxy {
             }
             // Wait a short human pause after page 1 settled before clicking the link/button
             human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
+            if self.in_flight_cancelled() {
+                // the person's stop between two gestures of one composed call: none after it (review of the combination 07/12)
+                log("composed call stopped between two gestures");
+                return Some(refused(STOPPED_MID_CALL));
+            }
             match self.cdp_find_and_click(&mut cdp, &session, None, Some(&click_txt)).await {
                 Err(refusal_msg) => {
                     if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
@@ -7078,6 +7155,23 @@ pub fn main(args: Vec<String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calls_running_counts_live_proxies_only() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!calls_running(dir.path()));
+        note_calls_running(dir.path(), 1);
+        assert!(calls_running(dir.path()));
+        note_calls_running(dir.path(), 0);
+        assert!(!calls_running(dir.path()));
+        // a proxy gone while it counted a call: never waited for
+        let gone = dir.path().join(CALLS_RUNNING_DIR).join("4194304999");
+        std::fs::write(&gone, "1").unwrap();
+        if Path::new("/proc/self").exists() {
+            assert!(!calls_running(dir.path()));
+            assert!(!gone.exists());
+        }
+    }
 
     /// One browser per running task (19/11): a task's tools/call (its Hermes session, patch 0028, in the agent's
     /// `sessions.json`) goes to its own browser's settings; the person's calls, a session nobody announced, an older

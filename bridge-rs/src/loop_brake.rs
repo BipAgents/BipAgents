@@ -1887,7 +1887,7 @@ mod tests {
         assert_eq!(browser_steps("mcp__stealth__navigate", Some(nav)), ["mcp__stealth__navigate", "take_screenshot", "click_element"]);
         let none = r#"{"url":"https://a.test/","screenshot":false,"then_click":null}"#;
         assert_eq!(browser_steps("mcp__stealth__navigate", Some(none)), ["mcp__stealth__navigate"]);
-        let form = r#"{"fields":[{"selector":"#a","text":"x"},{"selector":"#b","text":"y"},{"selector":"#c","select":"z"}],"then_click":"Continue"}"#;
+        let form = r##"{"fields":[{"selector":"#a","text":"x"},{"selector":"#b","text":"y"},{"selector":"#c","select":"z"}],"then_click":"Continue"}"##;
         assert_eq!(browser_steps("mcp__stealth__type_text", Some(form)).len(), 4);
         let limits = Settings::default().conversation;
         let mut count = TurnCount::default();

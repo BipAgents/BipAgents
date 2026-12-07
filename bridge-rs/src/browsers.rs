@@ -1089,6 +1089,8 @@ pub async fn end_payment_hold(config: &Config, agent: &str, own: &str, person: b
     let code = (host.exec)(vec![engine, "exec".into(), container(agent), "sh".into(), "-c".into(), command]).await;
     if code != 0 {
         tracing::warn!(agent = %agent, code = code, "payment hold not handed to the person");
+    } else {
+        unmark_card_hold(config, agent, own); // the person's token holds it now (`HOLD_TOKEN`)
     }
     code == 0
 }
@@ -1099,6 +1101,24 @@ fn alnum(token: &str) -> bool {
 
 /// Where the person's hold keeps its token (`<browser root>/<agent>/hold.token`, the bridge's alone).
 pub const HOLD_TOKEN: &str = "hold.token";
+/// Beside it while a payment's (or a vault fill's) hold is set: its token. The proxy's direct DevTools path reads it
+/// (browser_mcp.rs `host_held`) and leaves the browser to the real server, whose gate waits.
+pub const CARD_HOLD: &str = "card.hold";
+
+fn mark_card_hold(config: &Config, agent: &str, token: &str) {
+    let path = folder(config, agent).join(CARD_HOLD);
+    if crate::py::write_with_mode(&path.to_string_lossy(), token.as_bytes(), 0o600).is_err() {
+        tracing::warn!(agent = %agent, "payment hold marker not kept");
+    }
+}
+
+/// The marker goes only when it is `token`'s (a late lift never clears another payment's).
+fn unmark_card_hold(config: &Config, agent: &str, token: &str) {
+    let path = folder(config, agent).join(CARD_HOLD);
+    if std::fs::read_to_string(&path).is_ok_and(|kept| kept.trim() == token) {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 /// The token of the person's hold on the agent's browser, while they hold it.
 pub fn hold_token(config: &Config, agent: &str) -> Option<String> {
@@ -1209,14 +1229,24 @@ async fn stop_unit(host: &Host, agent: &str) {
 /// hold, except the bridge's own DevTools connections, which show `token` (`X-Bip-Card`, browser/devtools_relay.py).
 /// Taken, unless anything holds it already (false). Given back by `lift_payment_hold` with the same token.
 pub async fn hold_for_payment(config: &Config, agent: &str, token: &str) -> bool {
-    run_hold_command(config, agent, token, payment_hold_command, "payment hold not set").await
+    // marked before the flag is set: the proxy's direct path stops at once; taken away again if no hold was set
+    mark_card_hold(config, agent, token);
+    let set = run_hold_command(config, agent, token, payment_hold_command, "payment hold not set").await;
+    if !set {
+        unmark_card_hold(config, agent, token);
+    }
+    set
 }
 
 /// The hold `token` set (a payment's, a vault fill's, or the sweep's re-key) given back: only that one. A late or
 /// queued lift (a vault fill's guard after the sweep ended its hold and a payment took the browser, a release that
 /// ran on) never ends a hold it did not set (fix review 11/11, 4th check, problem 1).
 pub async fn lift_payment_hold(config: &Config, agent: &str, token: &str) -> bool {
-    run_hold_command(config, agent, token, payment_release_command, "payment hold not lifted").await
+    let lifted = run_hold_command(config, agent, token, payment_release_command, "payment hold not lifted").await;
+    if lifted {
+        unmark_card_hold(config, agent, token);
+    }
+    lifted
 }
 
 async fn run_hold_command(
@@ -1281,7 +1311,11 @@ pub async fn stale_payment_hold(config: &Config, agent: &str, token: &str) -> bo
             (host.exec)(vec![engine.clone(), "exec".into(), container(agent), "sh".into(), "-c".into(), command]);
         async move { tokio::time::timeout(STALE_LOOK, exec).await.unwrap_or(-1) }
     };
-    run(stale_check_command()).await == STALE_HOLD && run(rekey_hold_command(token)).await == 0
+    let stale = run(stale_check_command()).await == STALE_HOLD && run(rekey_hold_command(token)).await == 0;
+    if stale {
+        mark_card_hold(config, agent, token);
+    }
+    stale
 }
 
 /// How long one of the sweep's looks into a browser container may take.
