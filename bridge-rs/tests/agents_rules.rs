@@ -454,7 +454,9 @@ async fn two_households_agree_way_by_way() {
     assert_eq!(way(&screen, "out")["state"], "proposed");
     let items = b.get("/v1/approvals", &h).await.json()["items"].clone();
     let card = items.as_array().unwrap().iter().find(|i| i["run_id"].as_str().unwrap().starts_with("bip-rules-")).unwrap().clone();
-    assert_eq!(card["description"], "Alex ouvre son agent Vie à tes agents");
+    // in her agent's language (no Carnet, no personality here: English; a French one reads « Alex ouvre son agent Vie
+    // à tes agents »)
+    assert_eq!(card["description"], "Alex opens their agent Vie to your agents");
     assert_eq!(card["bip_rules"]["agents"], json!([{"id": "vie", "name": "Vie"}]));
     assert_eq!(card["choices"], json!(["once", "deny"]));
     // what crossed was signed with the link's own key: an unsigned side is refused
@@ -543,7 +545,7 @@ async fn two_households_agree_way_by_way() {
     // Alex proposes his agents write to Léa's Cuisine; she says « Non merci »: he sees it, nothing works
     a.send_json("PUT", "/v1/agent-rules/households/lea", &h, &json!({"way": "out", "mode": "only", "agents": ["cuisine"]})).await;
     let card = common::answer_card(&b, "bip-rules-in-", "deny").await;
-    assert_eq!(card["description"], "Alex propose que ses agents écrivent à ton agent Cuisine");
+    assert_eq!(card["description"], "Alex suggests their agents write to your agent Cuisine");
     let screen = a.get("/v1/agent-rules", &h).await.json();
     assert_eq!(way(&screen, "out")["state"], "declined");
     assert!(!links(&screen).iter().any(|(_, to)| to == "cuisine__lea"));

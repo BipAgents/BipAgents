@@ -298,7 +298,7 @@ def test_a_steered_run_that_stops_without_handing_over_gets_its_task_started(bri
     notice = events[-2][1]
     assert notice["code"] == "handoff_started" and "job_id" not in notice
     assert notice["title"] == "Cherche-moi une veste en laine bleue, taille M, moins de 150…"
-    assert notice["text"].startswith("Je continue en arrière-plan : « Cherche-moi"), notice
+    assert notice["text"].startswith("I'm carrying on in the background: “Cherche-moi"), notice
     job = jobs(bridge)[0]
     assert (job["state"], job["proposed_by"], job["budget_eur"], job["from_session"]) == (
         "running", "rescue", LIMIT_EUR, "api_c")
@@ -380,7 +380,7 @@ def test_a_refused_start_task_is_said(bridges, fakes):
     events = follow(bridge, "run_f")
     notice = dict(events)["bridge.notice"]
     assert notice["code"] == "handoff_failed" and "already has five background tasks" in notice["reason"]
-    assert "Reprends" in notice["text"] and "Démarrer" not in notice["text"]
+    assert "Go on" in notice["text"] and "Démarrer" not in notice["text"]
     assert not [j for j in jobs(bridge) if j["state"] == "proposed"] and len(jobs(bridge)) == 5
     assert bridge.logged("long run: hand-over refused")
 

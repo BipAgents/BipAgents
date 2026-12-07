@@ -238,8 +238,8 @@ def test_a_card_first_then_the_password_typed_into_password_fields_only_never_re
         assert card["choices"] == ["once", "deny"] and card["session_id"] is None
         assert card["bip_login_site"] == "shop.example" and card["bip_login_username"] == "alex@example.org"
         assert card["bip_login_reason"] == "Pour commander le cadeau d'Inès"
-        assert card["description"] == ("Vie veut créer un compte sur shop.example (identifiant alex@example.org) "
-                                       "avec un mot de passe du coffre")
+        assert card["description"] == ("Vie wants to create an account on shop.example (username alex@example.org) "
+                                       "with a password from the vault")
         assert result["isError"] is False, result
         text = result["content"][0]["text"]
         assert "saved as « shop.example »" in text and "vault_confirm_login" in text

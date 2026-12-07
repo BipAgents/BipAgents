@@ -145,7 +145,7 @@ async fn no_family_agent_on_a_hermes_without_the_guest_turn_patch() {
     // 400 with a sentence: both apps show a family agent's refusal in the bridge's words (409 reads as « exists »)
     assert_eq!(got.status, 400, "{}", got.text());
     assert_eq!(got.json()["code"], bipbridge::agent_shares::GUEST_TURNS_OPEN);
-    assert!(got.json()["detail"].as_str().unwrap().ends_with("sur ton ordinateur."));
+    assert!(got.json()["detail"].as_str().unwrap().ends_with("on your computer."), "an English place");
     assert_eq!(app.app.state.config().agents.len(), 1);
 }
 
@@ -252,7 +252,7 @@ async fn a_relative_reads_a_shared_agent_and_never_writes_to_it() {
     assert_eq!(unconfirmed.status, 409);
     // (the health agent passes files on like any other since Alex 05/12: said too)
     assert_eq!(unconfirmed.json()["warning"]["private_tools"], json!(["health", "notebook", "files"]));
-    assert!(unconfirmed.json()["detail"].as_str().unwrap().contains("ta santé"), "{}", unconfirmed.text());
+    assert!(unconfirmed.json()["detail"].as_str().unwrap().contains("your health data"), "{}", unconfirmed.text());
     let asked = a.send_json("PUT", "/v1/agents/cuisine/shares", &h, &json!({"households": ["marie"]})).await;
     assert_eq!(asked.status, 409);
     assert_eq!(b.get("/v1/shared-agents", &h).await.json()["agents"], json!([]));

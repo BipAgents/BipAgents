@@ -178,7 +178,7 @@ def test_a_connector_end_to_end_the_secret_never_reaches_the_agent_the_model_or_
     assert card["bip_secret_identifier_required"] is True and card["bip_secret_identifier"] == ""
     assert card["bip_secret_identifier_label"] == "E-mail de ton compte Garmin"
     assert card["bip_secret_kind"] == "password" and card["choices"] == ["once", "deny"]
-    assert card["description"] == "Vie a besoin de ton accès Garmin (connect.garmin.example)"
+    assert card["description"] == "Vie needs your access to Garmin (connect.garmin.example)"  # an English place
     assert "garmin" in text(result) and PASSWORD not in json.dumps(result) and EMAIL not in json.dumps(result)
     # the same name again (27/11: a watcher told « if a password is refused, ask for it again with ask_secret » was
     # refused « already in the vault » again and again): a card to type it anew, for the same account; refused here,
@@ -206,10 +206,10 @@ def test_a_connector_end_to_end_the_secret_never_reaches_the_agent_the_model_or_
     # 2. the connector: ONE approval card, then its own entry in the agent's Hermes
     result, card = approve_next(bridge, "connector_register", REGISTER)
     assert "approved" in text(result), text(result)
-    assert card["description"] == "Vie a créé le connecteur Garmin" and card["bip_connector_change"] == "new"
+    assert card["description"] == "Vie created the connector Garmin" and card["bip_connector_change"] == "new"
     assert card["bip_connector_sites"] == ["connect.garmin.example", "sso.garmin.example"]
     assert card["bip_connector_secrets"][0]["identifier"] == EMAIL and card["bip_connector_secrets"][0]["saved"] is True
-    assert card["bip_connector_unofficial"] is True and card["bip_connector_schedule"] == "Sur demande"
+    assert card["bip_connector_unofficial"] is True and card["bip_connector_schedule"] == "On request"
     conn = bridge.get("/v1/agents/vie/connectors", headers=AUTH).json()["items"][0]
     assert conn["status"] == "approved" and conn["runs"] and conn["icon"]["sf"] == "figure.run"
     assert [t["name"] for t in conn["tools"]] == ["push_workouts"]
@@ -273,7 +273,7 @@ def test_a_changed_connector_does_not_run_before_a_new_approval(bridges, fakes):
     assert not_done(refused) and "changed since the person approved" in text(refused)
     assert len([a for a in bridge.commands.of("podman") if a[:3] == ["run", "--rm", "-i"]]) == before  # not run
     detail = bridge.get(f"/v1/agents/vie/connectors/{conn['id']}", headers=AUTH).json()
-    assert detail["status"] == "reapprove" and detail["status_text"] == "À réapprouver" and not detail["runs"]
+    assert detail["status"] == "reapprove" and detail["status_text"] == "To approve again" and not detail["runs"]
     assert detail["last_run"]["ok"] is False
     card = wait_card(bridge, "bip-conn-", seen=(first["request_id"],))
     assert card["bip_connector_change"] == "changed"

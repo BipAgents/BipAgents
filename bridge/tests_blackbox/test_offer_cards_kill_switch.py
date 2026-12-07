@@ -17,7 +17,7 @@ from bbkit.servers import wait_until
 from test_card_payments import (ARGS, FROM_PHONE_A, NUMBER, PAY, PHONE_CARD, TOKEN, FakeChrome, pay_bridge, pay_from_phone,
                                 tool, turn_on)
 
-NOTICE = "Les paiements par carte sont suspendus pour le moment."
+NOTICE = "Card payments are paused for now."  # the place's language: English here
 SAID = "Les paiements par carte sont suspendus pour le moment"   # what the agent is told to tell the person
 
 

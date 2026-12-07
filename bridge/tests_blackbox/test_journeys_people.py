@@ -161,7 +161,7 @@ def test_j35_an_agent_shared_with_a_relative_she_reads_it(homes):
     words, its reply, through her bridge), « Nouveau » until she opened it, and can't write to it (Alex 12/11)."""
     a, b = homes.alex, homes.marie
     asked = a.put("/v1/agents/cuisine/shares", headers=AUTH, json={"households": ["marie"]})
-    assert asked.status_code == 409 and "pourront lire" in asked.json()["detail"], asked.text
+    assert asked.status_code == 409 and "will be able to read" in asked.json()["detail"], asked.text
     shared = a.put("/v1/agents/cuisine/shares", headers=AUTH, json={"households": ["marie"], "confirmed": True})
     assert shared.status_code == 200, shared.text
     assert shared.json()["households"][0]["history"] == "from_now", shared.json()

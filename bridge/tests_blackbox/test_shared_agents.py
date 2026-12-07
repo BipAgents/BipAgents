@@ -80,8 +80,8 @@ def test_a_relative_reads_the_owners_conversations_from_the_share_on(bridges, fa
     assert a.put("/v1/agents/cuisine/shares", headers=AUTH, json={"households": ["paul"]}).status_code == 400
     # the confirmation, asked at every share: what she will read, that she can't write, the private tools named
     refused, shared = share(a, b)
-    assert "Tes proches pourront lire tes conversations avec Cuisine" in refused["detail"], refused
-    assert "ni lui écrire" in refused["detail"] and "ton Carnet" in refused["detail"], refused
+    assert "Your relatives will be able to read your conversations with Cuisine" in refused["detail"], refused
+    assert "write to it" in refused["detail"] and "your Notebook" in refused["detail"], refused
     assert refused["warning"]["private_tools"] == ["notebook", "files"]
     assert shared["told"] == {"marie": True}
     [marie] = shared["households"]
@@ -221,7 +221,7 @@ def test_the_owner_may_show_the_conversations_of_before_too(bridges, fakes):
     assert "Mon ancien secret" not in json.dumps(page())
     # « Aussi les conversations d'avant »: asked again, as it shows more of Alex's words
     refused, shared = share(a, b, history={"marie": "all"})
-    assert "pourront lire" in refused["detail"]
+    assert "will be able to read" in refused["detail"]
     assert shared["households"][0]["history"] == "all"
     assert texts(page())[:2] == [("person", "Mon ancien secret"), ("agent", "Noté.")], page()["items"]
     # back to « À partir de maintenant »: no confirmation needed, the share's moment kept
@@ -247,8 +247,8 @@ def test_an_agent_reading_the_owners_health_is_shared_only_with_its_own_consent(
     assert refused.status_code == 409, refused.text
     refused = refused.json()
     assert refused["health"] is True
-    assert refused["health_line"] == "Ton proche verra aussi ce que l’agent a lu dans ta santé. Coche la case pour l’accepter."
-    assert refused["health_consent"] == "J’accepte que mon proche voie mes données de santé dans ces conversations."
+    assert refused["health_line"] == "Your relative will also see what the agent read from your health data. Tick the box to accept."
+    assert refused["health_consent"] == "I agree that my relative can see my health data in these conversations."
     assert a.get("/v1/agents/cuisine/shares", headers=AUTH).json()["households"][0]["shared"] is False
     assert a.put("/v1/agents/cuisine/shares", headers=AUTH,
                  json={**body, "health_consent": False}).status_code == 409
