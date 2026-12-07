@@ -5346,7 +5346,14 @@ impl Proxy {
             .clone()
             .filter(|id| id != "bip-cdp");
         let given = match given {
-            Some(id) if self.devtools_port().is_some() && !self.cdp_capable(tool, params) && known_real.as_deref() != Some(id) => {
+            Some(id)
+                if self.devtools_port().is_some()
+                    && !self.cdp_capable(tool, params)
+                    && (id == "bip-cdp"
+                        || id.eq_ignore_ascii_case("main")
+                        || id.eq_ignore_ascii_case("default")
+                        || (known_real.is_some() && known_real.as_deref() != Some(id))) =>
+            {
                 None
             }
             other => other,
