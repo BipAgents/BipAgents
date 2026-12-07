@@ -15,7 +15,7 @@
 //! peers.rs `drop_bot_mode`: no agent leaves the shared hub for it). During a relative's turn or in a shared
 //! conversation the tool is closed like the person's other data (agent_shares.rs `RELATIVE_TOOLS`).
 //! Since 6/11 (Hermes 0.23 study §4.4-3): at most `agent_hops::MAX_HOPS` messages between agents since the person
-//! last spoke, counted by the bridge, not the model (agent_hops.rs); past them the call is refused at once (`CAPPED`)
+//! last spoke, counted by the bridge, not the model (agent_hops.rs); past them the call is refused at once (`capped_label`)
 //! and the person gets a « Continuer » card. A message to an agent waiting for this very exchange is answered at once
 //! too (agent_pairs.rs `Cycle`): never a wait on the pair's turn.
 //! **Starting another agent on a task** (Alex 28/11, 1.2): with `start: true` the message does not wait for an answer
@@ -105,8 +105,16 @@ pub fn signed(sender: &AgentConfig, message: &str) -> String {
     format!("Message from {} (@{}): {}", crate::agent_files::shown(sender), sender.name, message.trim())
 }
 
-/// What the agent is told at the cap (agent_hops.rs): the label the person may see, then what to do.
-pub const CAPPED: &str = "Limite d'échanges entre agents atteinte : réponds à la personne ou demande-lui de continuer.";
+/// What the agent is told at the cap (agent_hops.rs): the label the person may see, in `lang`, then what to do.
+pub fn capped_label(lang: &str) -> &'static str {
+    crate::approval_text::pick(
+        lang,
+        "Limite d'échanges entre agents atteinte : réponds à la personne ou demande-lui de continuer.",
+        "Limit of messages between agents reached: answer your person or ask them whether to go on.",
+        "Grenze für Nachrichten zwischen Agenten erreicht: Antworte deiner Person oder frag sie, ob es weitergeht.",
+        "Límite de mensajes entre agentes alcanzado: responde a tu persona o pregúntale si seguir.",
+    )
+}
 
 /// The card a call at the cap made for the person (agent_hops.rs): placed by the caller in the conversation the chain
 /// started from.
@@ -253,7 +261,7 @@ approvals; what you find goes to your person in your conversation with them.{goe
                 agent: chain.root_agent.clone(),
                 root_run: chain.root_run.clone(),
             });
-            return capped();
+            return capped(crate::tool_asks::lang_of(&config, &agent.name));
         }
     }
     // the chain the task carries on (its run and report turns rejoin it: jobs.rs `launch`, `report_back`)
@@ -462,7 +470,7 @@ with {} first (it tells you the path {shown} reads it at), then write again with
                 agent: chain.root_agent.clone(),
                 root_run: chain.root_run.clone(),
             });
-            return capped();
+            return capped(crate::tool_asks::lang_of(config, &agent.name));
         }
     };
     // trace the originating conversation/task across pair turns (not across family/guest turns)
@@ -577,7 +585,7 @@ household's agents get no files): write what it needs in the message itself."),
                 agent: chain.root_agent.clone(),
                 root_run: chain.root_run.clone(),
             });
-            return capped();
+            return capped(crate::tool_asks::lang_of(config, &agent.name));
         }
     }
     let kept = format!("its answer will be in your conversation with {shown}, which your person can open");
@@ -639,15 +647,22 @@ fn own_path(config: &Config, sender: &AgentConfig, target: &AgentConfig, message
 }
 
 /// The cap reached (agent_hops.rs): refused, and what to do instead.
-fn capped() -> Dict {
+pub(crate) fn capped(lang: &str) -> Dict {
     tool_failure(
         &format!(
-            "{CAPPED}\n({} messages between agents since your person last spoke: the most there may be.) Don't write \
+            "{}\n({} messages between agents since your person last spoke: the most there may be.) Don't write \
 to another agent now and don't retry: answer your person with what you have, or ask them whether to go on. A \
 « Continuer » card is in their conversation; once they tap it, you may write again.",
+            capped_label(lang),
             crate::agent_hops::MAX_HOPS
         ),
-        "Nous avons échangé plusieurs messages entre agents : je m'arrête là. Dis-moi si on continue.",
+        crate::approval_text::pick(
+            lang,
+            "Nous avons échangé plusieurs messages entre agents : je m'arrête là. Dis-moi si on continue.",
+            "We agents have exchanged several messages: I'm stopping here. Tell me if we go on.",
+            "Wir Agenten haben mehrere Nachrichten ausgetauscht: Ich höre hier auf. Sag mir, ob wir weitermachen.",
+            "Los agentes hemos intercambiado varios mensajes: me detengo aquí. Dime si seguimos.",
+        ),
     )
 }
 
@@ -705,7 +720,7 @@ mod tests {
 
     #[test]
     fn the_cap_is_a_clear_error() {
-        let refused = capped();
+        let refused = capped("fr");
         assert_eq!(refused["isError"], json!(true));
         let text = refused["content"][0]["text"].as_str().unwrap();
         assert!(text.starts_with("Limite d'échanges entre agents atteinte : réponds à la personne"), "{text}");

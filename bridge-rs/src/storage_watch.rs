@@ -552,16 +552,18 @@ fn to_send(config: &Config, agent: &str, kind: &str) -> Vec<Item> {
 
 // --- cards and notes -----------------------------------------------------------------------------------------------
 
-fn kind_fr(kind: &str) -> &'static str {
+/// What takes the room, as the person reads it in `lang`.
+fn kind_in(lang: &str, kind: &str) -> &'static str {
+    let p = |fr, en, de, es| crate::approval_text::pick(lang, fr, en, de, es);
     match kind {
-        "audio" => "les podcasts et audios",
-        "pages" => "les pages",
-        "received" => "les fichiers reçus",
-        "made" => "les fichiers faits",
-        "space" => "l'espace de travail",
-        "browser" => "le navigateur",
-        "archives" => "les archives",
-        _ => "les données des connexions",
+        "audio" => p("les podcasts et audios", "podcasts and audio", "Podcasts und Audios", "los pódcasts y audios"),
+        "pages" => p("les pages", "pages", "Seiten", "las páginas"),
+        "received" => p("les fichiers reçus", "files received", "empfangene Dateien", "los archivos recibidos"),
+        "made" => p("les fichiers faits", "files made", "erstellte Dateien", "los archivos hechos"),
+        "space" => p("l'espace de travail", "the working space", "der Arbeitsbereich", "el espacio de trabajo"),
+        "browser" => p("le navigateur", "the browser", "der Browser", "el navegador"),
+        "archives" => p("les archives", "archives", "Archive", "los archivos guardados"),
+        _ => p("les données des connexions", "connection data", "Verbindungsdaten", "los datos de las conexiones"),
     }
 }
 
@@ -596,35 +598,75 @@ fn size_en(bytes: u64) -> String {
     size_fr(bytes).replace(',', ".").replace("Go", "GB").replace("Mo", "MB").replace("Ko", "KB")
 }
 
-const WORKING_SPACE: &str = "Ton espace sert au travail de tes agents, pas à tout garder.";
+/// « 300 Mo », « 300 MB », « 1,2 GB » in `lang`.
+fn size_in(lang: &str, bytes: u64) -> String {
+    match lang {
+        "fr" => size_fr(bytes),
+        "en" => size_en(bytes),
+        _ => size_fr(bytes).replace("Go", "GB").replace("Mo", "MB").replace("Ko", "KB"),
+    }
+}
+
+/// « Ton espace sert au travail de tes agents, pas à tout garder. » in `lang`.
+fn working_space(lang: &str) -> &'static str {
+    crate::approval_text::pick(
+        lang,
+        "Ton espace sert au travail de tes agents, pas à tout garder.",
+        "Your space is for your agents' work, not for keeping everything.",
+        "Dein Bereich ist für die Arbeit deiner Agenten da, nicht um alles aufzubewahren.",
+        "Tu espacio sirve para el trabajo de tus agentes, no para guardarlo todo.",
+    )
+}
 
 fn shown(config: &Config, agent: &str) -> String {
     config.agent(Some(agent)).map(|a| a.display_name.clone()).filter(|n| !n.is_empty()).unwrap_or(agent.to_string())
 }
 
-/// The sentence on a card (and in the answered row), in French like the bridge's other cards: the apps rebuild it in
-/// their own language from `bip_space`.
+/// The sentence on a card (and in the answered row), in its agent's language (the apps also draw their own from
+/// `bip_space`).
 pub fn sentence(config: &Config, card: &Card) -> String {
+    let lang = crate::tool_asks::lang_of(config, &card.agent);
+    let who = shown(config, &card.agent);
     if card.stage == "sent" {
-        return format!(
-            "Je t'ai envoyé {} fichier{} ({}). Une fois enregistrés sur ton téléphone, je les efface d'ici ?",
-            card.send_count,
-            if card.send_count > 1 { "s" } else { "" },
-            size_fr(card.send_bytes)
-        );
+        let (n, size) = (card.send_count, size_in(lang, card.send_bytes));
+        return match (lang, n > 1) {
+            ("fr", true) => format!("Je t'ai envoyé {n} fichiers ({size}). Une fois enregistrés sur ton téléphone, je les efface d'ici ?"),
+            ("fr", false) => format!("Je t'ai envoyé {n} fichier ({size}). Une fois enregistré sur ton téléphone, je l'efface d'ici ?"),
+            ("de", true) => format!("Ich habe dir {n} Dateien geschickt ({size}). Sobald sie auf deinem Telefon sind, lösche ich sie hier?"),
+            ("de", false) => format!("Ich habe dir {n} Datei geschickt ({size}). Sobald sie auf deinem Telefon ist, lösche ich sie hier?"),
+            ("es", true) => format!("Te he enviado {n} archivos ({size}). Cuando estén en tu teléfono, ¿los borro de aquí?"),
+            ("es", false) => format!("Te he enviado {n} archivo ({size}). Cuando esté en tu teléfono, ¿lo borro de aquí?"),
+            (_, true) => format!("I sent you {n} files ({size}). Once they're saved on your phone, shall I delete them here?"),
+            (_, false) => format!("I sent you {n} file ({size}). Once it's saved on your phone, shall I delete it here?"),
+        };
     }
-    let full = if card.level >= 100 { "Il est plein".to_string() } else { format!("Il est plein à {} %", card.level) };
-    let mut text = format!(
-        "{WORKING_SPACE} {full} ; {} de {} prennent {}.",
-        kind_fr(&card.kind),
-        shown(config, &card.agent),
-        size_fr(card.kind_bytes)
-    );
+    let level = card.level;
+    let full = match (lang, level >= 100) {
+        ("fr", true) => "Il est plein".to_string(),
+        ("fr", false) => format!("Il est plein à {level} %"),
+        ("de", true) => "Er ist voll".to_string(),
+        ("de", false) => format!("Er ist zu {level} % voll"),
+        ("es", true) => "Está lleno".to_string(),
+        ("es", false) => format!("Está lleno al {level} %"),
+        (_, true) => "It's full".to_string(),
+        (_, false) => format!("It's {level}% full"),
+    };
+    let (what, size) = (kind_in(lang, &card.kind), size_in(lang, card.kind_bytes));
+    let space = working_space(lang);
+    let mut text = match lang {
+        "fr" => format!("{space} {full} ; {what} de {who} prennent {size}."),
+        "de" => format!("{space} {full}; {what} von {who} belegen {size}."),
+        "es" => format!("{space} {full}; {what} de {who} ocupan {size}."),
+        _ => format!("{space} {full}; {who}'s {what} take {size}."),
+    };
     if card.paused {
-        text.push_str(&format!(
-            " Le travail de {} est en pause tant que l'espace est plein.",
-            shown(config, &card.agent)
-        ));
+        text.push(' ');
+        text.push_str(&match lang {
+            "fr" => format!("Le travail de {who} est en pause tant que l'espace est plein."),
+            "de" => format!("Die Arbeit von {who} pausiert, solange der Bereich voll ist."),
+            "es" => format!("El trabajo de {who} está en pausa mientras el espacio esté lleno."),
+            _ => format!("{who}'s work is paused while the space is full."),
+        });
     }
     text
 }
@@ -845,7 +887,7 @@ pub fn refuse_tool(config: &Config, agent: &str) -> Option<Dict> {
     Some(tk::tool_failure(
         "Your person's space has no room left: nothing new can be saved for now. A card with the choices (keep the last ones, \
 archive, send to the phone, delete) waits in your person's approvals.",
-        "Ton espace est plein : je ne peux plus rien enregistrer pour l'instant. Je t'ai mis une carte pour choisir quoi garder.",
+        "My space is full: I can't save anything new for now. I've put a card for you to choose what to keep.",
     ))
 }
 
@@ -1049,7 +1091,7 @@ pub fn freed_line(lang: &str, freed: u64) -> Option<String> {
 /// The agent's message carrying the files sent to the phone (« Te l'envoyer »), in its language: in its main
 /// conversation (the outbox's messages show there, 1.2), the card to delete them here right after.
 pub fn send_message(config: &Config, agent: &AgentConfig, paths: &[String]) -> crate::outbox::BoiteMessage {
-    let lead = match crate::handback::language_of(config, agent).as_str() {
+    let lead = match crate::names::lang(&crate::handback::language_of(config, agent)) {
         "en" => "Here are the files to save on your phone. Once they're saved, tell me on the card and I'll delete them from your space.",
         "de" => "Hier sind die Dateien zum Speichern auf deinem Telefon. Sobald sie gespeichert sind, sag es mir auf der Karte, dann lösche ich sie aus deinem Bereich.",
         "es" => "Aquí tienes los archivos para guardar en tu teléfono. Cuando estén guardados, dímelo en la tarjeta y los borro de tu espacio.",
@@ -1604,7 +1646,8 @@ mod tests {
         assert!(take_note(&config, "vie").is_none());
         let item = &pending_items(&config, Some("vie"))[0];
         assert!(item["run_id"].as_str().unwrap().starts_with(RUN_PREFIX));
-        assert!(item["description"].as_str().unwrap().starts_with(WORKING_SPACE));
+        // the place has no language: English (a French person reads it in French: person_texts_tests.rs)
+        assert!(item["description"].as_str().unwrap().starts_with(working_space("en")), "{}", item["description"]);
         assert_eq!(item["choices"], json!(["keep_last", "archive", "delete", "deny"]));
     }
 

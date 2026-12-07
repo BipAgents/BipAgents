@@ -1018,13 +1018,17 @@ pub fn card_sentence(config: &Config, r: &Routine) -> String {
         let end = card_end_of(r, zone, lang);
         return start_sentence_with(lang, &who, &name, &when_in(r, &r.schedule, zone, lang), end.as_deref());
     }
-    let question = match lang {
+    format!("{} {}", made_sentence(config, r), question(lang))
+}
+
+/// `QUESTION` in `lang`.
+pub(crate) fn question(lang: &str) -> &'static str {
+    match lang {
         "fr" => QUESTION,
         "de" => "Möchtest du erfahren, was diese Routine findet?",
         "es" => "¿Quieres enterarte de lo que encuentre esta rutina?",
         _ => "Do you want to hear what this routine finds?",
-    };
-    format!("{} {question}", made_sentence(config, r))
+    }
 }
 
 /// The suggested way of a card from before 11/11: silent when the agent said so, else told each time.
@@ -1058,7 +1062,8 @@ pub fn card_item(config: &Config, r: &Routine, card: &Card) -> Dict {
             "bip_summary": summary, "bip_detail": prompt,
             "bip_routine": {"id": r.id, "name": name, "prompt": prompt,
                             "schedule_display": view(r, zone)["schedule_display"], "when": shown_when(config, r),
-                            "suggested": suggested(r), "muted": r.muted, "question": QUESTION},
+                            "suggested": suggested(r), "muted": r.muted,
+                            "question": question(crate::tool_asks::lang_of(config, &r.agent))},
         })
     };
     item.as_object().cloned().unwrap_or_default()

@@ -409,6 +409,8 @@ pub fn report_line(lang: &str, chat: &str, counts: &Value, new_messages: usize, 
     let n = |k: &str| counts.get(k).and_then(Value::as_u64).unwrap_or(0);
     let (p, s, d, t) = (n("people"), n("subjects"), n("dates"), n("tasks"));
     let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    // fr, en, de, es; another language (nl…): English, as the apps
+    let lang = crate::task_frame::lang_of(lang);
     let (head, parts, tail, nothing, budget) = match lang {
         "de" => (
             format!("Chat « {chat} » importiert ({new_messages} neue Nachrichten im Archiv)"),
@@ -447,6 +449,7 @@ pub fn report_line(lang: &str, chat: &str, counts: &Value, new_messages: usize, 
             "stopped at the cost limit: share the chat again to go on",
         ),
         _ => (
+            // fr
             format!("Discussion « {chat} » importée ({new_messages} nouveaux messages dans les Archives)"),
             vec![
                 plural(p, "personne", "personnes"),

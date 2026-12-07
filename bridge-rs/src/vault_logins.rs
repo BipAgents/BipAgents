@@ -395,9 +395,14 @@ pub fn still_granted(at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(at) <= RETRY_WINDOW
 }
 
-/// The sentence on a card (and in older apps' detail).
-pub fn sentence(shown: &str, host: &str, username: &str) -> String {
-    format!("{shown} veut créer un compte sur {host} (identifiant {username}) avec un mot de passe du coffre")
+/// The sentence on a card (and in older apps' detail), in `lang`.
+pub fn sentence(lang: &str, shown: &str, host: &str, username: &str) -> String {
+    match crate::task_frame::lang_of(lang) {
+        "fr" => format!("{shown} veut créer un compte sur {host} (identifiant {username}) avec un mot de passe du coffre"),
+        "de" => format!("{shown} möchte ein Konto auf {host} anlegen (Benutzername {username}), mit einem Passwort aus dem Tresor"),
+        "es" => format!("{shown} quiere crear una cuenta en {host} (usuario {username}) con una contraseña de la caja fuerte"),
+        _ => format!("{shown} wants to create an account on {host} (username {username}) with a password from the vault"),
+    }
 }
 
 fn shown_name(config: &Config, agent: &str) -> String {
@@ -415,7 +420,7 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
                 "run_id": format!("{RUN_PREFIX}{id}"),
                 "request_id": id,
                 "command": format!("{} · {}", a.host, a.username),
-                "description": sentence(&shown_name(config, &a.agent), &a.host, &a.username),
+                "description": sentence(crate::tool_asks::lang_of(config, &a.agent), &shown_name(config, &a.agent), &a.host, &a.username),
                 "choices": ["once", "deny"],
                 "created_at": a.at,
                 "session_id": null,
@@ -440,7 +445,7 @@ pub fn answer(config: &Config, agent: &str, id: &str, allow: bool, via: &str) ->
     let fields = json!({
         "session_id": null, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id,
         "command": format!("{host} · {username}"),
-        "description": sentence(&shown_name(config, agent), &host, &username),
+        "description": sentence(crate::tool_asks::lang_of(config, agent), &shown_name(config, agent), &host, &username),
         "topic": "vault_login", "choice": if allow { "once" } else { "deny" }, "via": via,
     });
     if let Some(map) = fields.as_object() {

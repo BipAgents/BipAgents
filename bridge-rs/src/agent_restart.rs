@@ -676,7 +676,7 @@ pub(crate) async fn activity(state: &AppState, config: &Config, agent: &AgentCon
     let zone = crate::routines::zone(config);
     let items: Vec<Value> = crate::routines::list(config, Some(name))
         .iter()
-        .filter_map(|r| crate::autonomous::routine_item(name, crate::routines::view(r, zone).as_object()?))
+        .filter_map(|r| crate::autonomous::routine_item(name, crate::routines::view(r, zone).as_object()?, "en"))
         .collect();
     let routine = routine_busy(&items, now, config.agent_restart.routine_margin_minutes);
     // a turn going on, or one that just ended: its person is reading the answer and may write again at once

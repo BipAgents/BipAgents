@@ -175,6 +175,9 @@ pub mod turn_restart;
 pub mod terms_consent;
 /// A card « Oui / Non » while an agent's call waits: a form to a new site, an event deleted (audit 17/11).
 pub mod person_ok;
+/// The bridge's own words for a person in their language: the class guard (tracker row `bridge-texts-language`).
+#[cfg(test)]
+mod person_texts_tests;
 /// The first form an agent's browser sends to a site: « Envoyer sur ce site ? » (audit 1.2).
 pub mod form_send;
 pub mod tool_kinds;

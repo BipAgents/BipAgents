@@ -82,6 +82,7 @@ pub fn money(lang: &str, cents: i64, currency: &str) -> String {
 
 /// The urgent push's words (the agent's name is its title): what, how much, where.
 pub fn found_line(lang: &str, about: &About) -> String {
+    let lang = crate::names::lang(lang);
     let price = money(lang, about.cents, &about.currency);
     let (what, site) = (about.merchant.as_str(), about.site.as_str());
     match lang {
@@ -94,6 +95,7 @@ pub fn found_line(lang: &str, about: &About) -> String {
 
 /// The « trop tard » line (the « Panier prêt » card's push).
 pub fn late_line(lang: &str, about: &About) -> String {
+    let lang = crate::names::lang(lang);
     let (what, site) = (about.merchant.as_str(), about.site.as_str());
     match lang {
         "de" => format!("Zu spät zum Bezahlen, der Warenkorb wartet auf dich: {what} auf {site}"),
@@ -106,6 +108,7 @@ pub fn late_line(lang: &str, about: &About) -> String {
 /// The « Panier prêt » line of a payment whose pay button showed another amount than the one approved (card_pay.rs
 /// `amount_differs`, audit 17/11 2.2): `about` with the page's amount, `approved` the person's.
 pub fn changed_line(lang: &str, about: &About, approved: i64) -> String {
+    let lang = crate::names::lang(lang);
     let (shown, approved) = (money(lang, about.cents, &about.currency), money(lang, approved, &about.currency));
     let site = about.site.as_str();
     match lang {
@@ -122,6 +125,7 @@ pub fn changed_line(lang: &str, about: &About, approved: i64) -> String {
 
 /// « Faire un essai »'s alert.
 pub fn test_line(lang: &str) -> &'static str {
+    let lang = crate::names::lang(lang);
     match lang {
         "de" => "Test: So wirst du gewarnt, wenn schnell bezahlt werden muss.",
         "es" => "Prueba: así se te avisa cuando hay que pagar rápido.",
@@ -801,6 +805,7 @@ pub fn rehearsal_note_in(raw: &str) -> bool {
 
 /// The person's line after a rehearsal that said nothing besides its verdict.
 pub fn rehearsal_line(lang: &str, site: &str, ok: bool, blocked: &str) -> String {
+    let lang = crate::names::lang(lang);
     let blocked = if blocked.is_empty() { String::new() } else { format!(" : {blocked}") };
     match (lang, ok) {
         ("de", true) => format!("Probe auf {site} gemacht: Bis zur Bezahlung ist alles bereit."),
@@ -815,7 +820,8 @@ pub fn rehearsal_line(lang: &str, site: &str, ok: bool, blocked: &str) -> String
 }
 
 /// What blocked a rehearsal the brake stopped, or that ended without a word (`stopped`: false), for the checklist.
-fn cut_reason(lang: &str, stopped: bool) -> &'static str {
+pub(crate) fn cut_reason(lang: &str, stopped: bool) -> &'static str {
+    let lang = crate::names::lang(lang);
     match (lang, stopped) {
         ("de", true) => "abgebrochen, ich habe mich im Kreis gedreht",
         ("de", false) => "nicht zu Ende gebracht",
@@ -830,6 +836,7 @@ fn cut_reason(lang: &str, stopped: bool) -> &'static str {
 
 /// The person's line after a set-up turn that ended without a word (failed, out of time, cut).
 pub fn unfinished_line(lang: &str, site: &str) -> String {
+    let lang = crate::names::lang(lang);
     match lang {
         "de" => format!("Ich konnte auf {site} nicht fertig werden. Versuch es gleich noch einmal."),
         "es" => format!("No he podido terminar en {site}. Inténtalo de nuevo en un momento."),

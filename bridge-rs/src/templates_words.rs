@@ -248,7 +248,8 @@ mod tests {
     use super::*;
 
     /// Words a reader of another language must never see on this screen (the review's French until 05/12).
-    const FRENCH: &str = "Sa |Ses |Son |Les |Le petit|Savoir-faire|Connecteur|fichier|Jamais|Une |Un |À vérifier";
+    const FRENCH: &str =
+        "Sa |Ses |Son |Les |Le petit|Savoir-faire|Connecteur|fichier|Jamais|Une |Un |À vérifier|trop lourd| : ";
 
     #[test]
     fn every_language_has_its_own_words() {

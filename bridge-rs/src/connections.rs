@@ -1165,12 +1165,23 @@ async fn browser_callback(State(state): State<AppState>, Query(query): Query<Has
         );
         return (axum::http::StatusCode::FOUND, [(axum::http::header::LOCATION, location)]).into_response();
     }
+    // the place's language: nothing else is known of the person here
+    let lang = crate::names::names(&crate::notebook::language(&state.config())).lang;
+    let p = |fr, en, de, es| crate::approval_text::pick(lang, fr, en, de, es);
     let (status, text) = match result {
-        Ok(_) => (axum::http::StatusCode::OK, "C'est connecté. Tu peux revenir dans l'app."),
-        Err(_) => (axum::http::StatusCode::BAD_REQUEST, "La connexion n'a pas abouti. Recommence depuis l'app."),
+        Ok(_) => (
+            axum::http::StatusCode::OK,
+            p("C'est connecté. Tu peux revenir dans l'app.", "It's connected. You can go back to the app.",
+              "Verbunden. Du kannst zur App zurückkehren.", "Conectado. Puedes volver a la app."),
+        ),
+        Err(_) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            p("La connexion n'a pas abouti. Recommence depuis l'app.", "The connection didn't go through. Start again from the app.",
+              "Die Verbindung hat nicht geklappt. Fang in der App neu an.", "La conexión no se completó. Vuelve a empezar desde la app."),
+        ),
     };
     let page = format!(
-        "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>BipAgents</title>\
+        "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><html lang={lang}><title>BipAgents</title>\
          <p style=\"font:17px -apple-system,sans-serif;margin:2em\">{text}</p>"
     );
     (status, [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], page).into_response()

@@ -162,6 +162,12 @@ pub const NAMES: [Names; 4] = [
     },
 ];
 
+/// The bridge's four languages for what a person reads: « fr », « en », « de » or « es » from any code (« fr-FR »,
+/// « Deutsch »…); another language (« nl »…) reads English, as the apps do.
+pub fn lang(code: &str) -> &'static str {
+    names(code).lang
+}
+
 /// The names in `lang` (« fr-FR », « Deutsch »… as `souls::agent_language` reads them); English for another language.
 pub fn names(lang: &str) -> &'static Names {
     let code = crate::souls::agent_language(Some(lang));

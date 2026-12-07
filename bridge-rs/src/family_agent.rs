@@ -450,7 +450,7 @@ days and dates) too. {} {}",
 // -- the family Carnet ----------------------------------------------------------------------------------------------
 
 fn words(lang: &str) -> [&'static str; 3] {
-    match lang.get(..2).unwrap_or("fr") {
+    match crate::names::lang(lang) {
         "en" => ["Shopping", "Tasks", "Dates"],
         "de" => ["Einkäufe", "Aufgaben", "Termine"],
         "es" => ["Compras", "Tareas", "Fechas"],

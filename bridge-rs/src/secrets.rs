@@ -98,15 +98,6 @@ pub fn env_names(name: &str, kind: &str) -> (String, String) {
     (format!("{base}_USERNAME"), format!("{base}_{value}"))
 }
 
-/// What the person reads for a kind.
-pub fn kind_words(kind: &str) -> &'static str {
-    match kind {
-        "token" => "clé d'accès",
-        "code" => "code à usage unique",
-        _ => "mot de passe",
-    }
-}
-
 // --- blanking ------------------------------------------------------------------------------------------------------
 
 fn percent(value: &str, keep: fn(u8) -> bool, upper: bool, plus: bool) -> String {
@@ -600,32 +591,17 @@ pub fn service_of(request: &Request) -> String {
     }
 }
 
-/// The card's sentence.
-pub fn sentence(shown: &str, request: &Request) -> String {
-    let host = request.host();
-    let what = match request.kind.as_str() {
-        "code" => "du code reçu pour",
-        "token" => "de ta clé d'accès",
-        _ => "de ton accès",
-    };
-    if host.is_empty() {
-        format!("{shown} a besoin {what} {}", service_of(request))
-    } else {
-        format!("{shown} a besoin {what} {} ({host})", service_of(request))
-    }
-}
-
-/// The card's sentence in `lang`, for its push (the card's own is French: the apps rebuild it in theirs; Alex,
-/// 2026-11-01: « Vie a besoin de ton accès » reached an English person).
-pub fn sentence_in(lang: &str, shown: &str, request: &Request) -> String {
+/// The card's sentence in `lang` (its push, its row, the decision kept; Alex, 2026-11-01: « Vie a besoin de ton
+/// accès » reached an English person).
+pub fn sentence(lang: &str, shown: &str, request: &Request) -> String {
     let lang = crate::names::names(lang).lang;
-    if lang == "fr" {
-        return sentence(shown, request);
-    }
     let service = service_of(request);
     let host = request.host();
     let site = if host.is_empty() { String::new() } else { format!(" ({host})") };
     match (lang, request.kind.as_str()) {
+        ("fr", "code") => format!("{shown} a besoin du code reçu pour {service}{site}"),
+        ("fr", "token") => format!("{shown} a besoin de ta clé d'accès {service}{site}"),
+        ("fr", _) => format!("{shown} a besoin de ton accès {service}{site}"),
         ("de", "code") => format!("{shown} braucht den Code, den du für {service} erhalten hast{site}"),
         ("de", "token") => format!("{shown} braucht deinen Zugangsschlüssel für {service}{site}"),
         ("de", _) => format!("{shown} braucht deinen Zugang zu {service}{site}"),
@@ -704,7 +680,7 @@ fn item_of(config: &Config, id: &str, card: &Card) -> Dict {
         "run_id": format!("{RUN_PREFIX}{id}"),
         "request_id": id,
         "command": if r.host().is_empty() { r.name.clone() } else { format!("{} · {}", r.name, r.host()) },
-        "description": sentence(&shown_name(config, &card.agent), r),
+        "description": sentence(crate::tool_asks::lang_of(config, &card.agent), &shown_name(config, &card.agent), r),
         "choices": ["once", "deny"],
         "created_at": card.at,
         "session_id": null,
@@ -758,7 +734,7 @@ fn record(config: &Config, agent: &str, id: &str, request: &Request, choice: &st
     let fields = json!({
         "session_id": shown, "run_id": run_id, "request_id": id,
         "command": if request.host().is_empty() { request.name.clone() } else { format!("{} · {}", request.name, request.host()) },
-        "description": sentence(&shown_name(config, agent), request),
+        "description": sentence(crate::tool_asks::lang_of(config, agent), &shown_name(config, agent), request),
         "topic": "secret", "choice": choice, "via": via,
     });
     if let Some(map) = fields.as_object() {
@@ -1266,11 +1242,10 @@ mod tests {
             kind: "password".into(),
             ..Default::default()
         };
-        assert_eq!(sentence("Vie", &r), "Vie a besoin de ton accès Garmin (connect.garmin.com)");
-        assert_eq!(sentence_in("fr", "Vie", &r), sentence("Vie", &r));
-        assert_eq!(sentence_in("en", "Vie", &r), "Vie needs your access to Garmin (connect.garmin.com)");
-        assert_eq!(sentence_in("de", "Vie", &r), "Vie braucht deinen Zugang zu Garmin (connect.garmin.com)");
+        assert_eq!(sentence("fr", "Vie", &r), "Vie a besoin de ton accès Garmin (connect.garmin.com)");
+        assert_eq!(sentence("en", "Vie", &r), "Vie needs your access to Garmin (connect.garmin.com)");
+        assert_eq!(sentence("de", "Vie", &r), "Vie braucht deinen Zugang zu Garmin (connect.garmin.com)");
         let code = Request { name: "bank".into(), kind: "code".into(), ..Default::default() };
-        assert_eq!(sentence_in("es", "Vie", &code), "Vie necesita el código recibido para Bank");
+        assert_eq!(sentence("es", "Vie", &code), "Vie necesita el código recibido para Bank");
     }
 }

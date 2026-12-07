@@ -384,26 +384,7 @@ pub fn later_text(lang: &str, later: &[String]) -> Option<String> {
 
 /// How often a watcher looks, in words.
 fn every_words(lang: &str, minutes: u32) -> String {
-    let h = minutes / 60;
-    let d = minutes / 1440;
-    match (lang, minutes) {
-        ("fr", _) => crate::watchers::every_text(minutes),
-        ("de", 60) => "stündlich".into(),
-        ("de", 1440) => "täglich".into(),
-        ("de", m) if m % 1440 == 0 => format!("alle {d} Tage"),
-        ("de", m) if m % 60 == 0 => format!("alle {h} Std."),
-        ("de", m) => format!("alle {m} Min."),
-        ("es", 60) => "cada hora".into(),
-        ("es", 1440) => "cada día".into(),
-        ("es", m) if m % 1440 == 0 => format!("cada {d} días"),
-        ("es", m) if m % 60 == 0 => format!("cada {h} h"),
-        ("es", m) => format!("cada {m} min"),
-        (_, 60) => "every hour".into(),
-        (_, 1440) => "every day".into(),
-        (_, m) if m % 1440 == 0 => format!("every {d} days"),
-        (_, m) if m % 60 == 0 => format!("every {h} hours"),
-        (_, m) => format!("every {m} min"),
-    }
+    crate::watchers::every_text(lang, minutes)
 }
 
 // -- what the agent has here, now ----------------------------------------------------------------------------------------

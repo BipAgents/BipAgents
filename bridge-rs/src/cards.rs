@@ -160,8 +160,16 @@ pub fn remote_off_at(path: &std::path::Path) -> bool {
     off
 }
 
-/// What the person reads in the app while Kerfy Studio's switch is off.
-pub const REMOTE_OFF_NOTICE: &str = "Les paiements par carte sont suspendus pour le moment.";
+/// What the person reads in the app while Kerfy Studio's switch is off, in the place's language.
+pub fn remote_off_notice(config: &Config) -> &'static str {
+    crate::approval_text::pick(
+        crate::names::names(&crate::notebook::language(config)).lang,
+        "Les paiements par carte sont suspendus pour le moment.",
+        "Card payments are paused for now.",
+        "Kartenzahlungen sind gerade ausgesetzt.",
+        "Los pagos con tarjeta están en pausa por ahora.",
+    )
+}
 
 /// How often `follow_remote_switch` looks (a stat, the file read only when it changed).
 const REMOTE_LOOK: std::time::Duration = std::time::Duration::from_secs(5);

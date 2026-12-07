@@ -540,20 +540,24 @@ fn shown_name(config: &Config, agent: &str) -> String {
     config.agent(Some(agent)).map(|a| a.display_name.clone()).filter(|n| !n.is_empty()).unwrap_or(agent.to_string())
 }
 
-pub fn schedule_text(schedule: &Option<Schedule>) -> String {
+/// When it runs, in `lang`: « Chaque jour à 7 h », else « Sur demande ».
+pub fn schedule_text(lang: &str, schedule: &Option<Schedule>) -> String {
     match schedule.as_ref().and_then(|s| runner::parse_when(&s.when).ok()) {
-        Some(when) => runner::when_text(&when),
-        None => "Sur demande".into(),
+        Some(when) => runner::when_text(lang, &when),
+        None => crate::approval_text::pick(lang, "Sur demande", "On request", "Auf Anfrage", "Bajo petición").into(),
     }
 }
 
-/// The card's sentence, in `lang` for its push (the card's own is French: the apps rebuild it in theirs).
-pub fn sentence_in(lang: &str, shown: &str, conn: &Connector, change: &str) -> String {
+/// The card's sentence, in `lang` (its push, its row, the decision kept).
+pub fn sentence(lang: &str, shown: &str, conn: &Connector, change: &str) -> String {
     let n = crate::names::names(lang);
     let what = if conn.watch.is_some() { n.watcher } else { n.connector };
     let name = &conn.name;
     match (n.lang, change) {
-        ("fr", _) => sentence(shown, conn, change),
+        ("fr", "new") => format!("{shown} a créé le {what} {name}"),
+        ("fr", "update") => format!("{shown} a modifié le {what} {name}"),
+        ("fr", "template") => format!("{shown} : le {what} {name} vient d'un modèle, à approuver"),
+        ("fr", _) => format!("Le {what} {name} de {shown} a changé : à réapprouver"),
         ("de", "new") => format!("{shown} hat den {what} {name} erstellt"),
         ("de", "update") => format!("{shown} hat den {what} {name} geändert"),
         ("de", "template") => format!("{shown}: Der {what} {name} kommt aus einer Vorlage, bitte bestätigen"),
@@ -569,27 +573,16 @@ pub fn sentence_in(lang: &str, shown: &str, conn: &Connector, change: &str) -> S
     }
 }
 
-/// The card's sentence.
-pub fn sentence(shown: &str, conn: &Connector, change: &str) -> String {
-    let what = if conn.watch.is_some() { "veilleur" } else { "connecteur" };
-    match change {
-        "new" => format!("{shown} a créé le {what} {}", conn.name),
-        "update" => format!("{shown} a modifié le {what} {}", conn.name),
-        "template" => format!("{shown} : le {what} {} vient d'un modèle, à approuver", conn.name),
-        _ => format!("Le {what} {} de {shown} a changé : à réapprouver", conn.name),
-    }
-}
-
-/// When it runs, as the card and the apps say it: a watcher's check (and its end), else its schedule.
-pub fn when_line(conn: &Connector) -> String {
-    when_line_in(conn, chrono_tz::Tz::UTC)
+/// When it runs, as the card and the apps say it, in `lang`: a watcher's check (and its end), else its schedule.
+pub fn when_line(lang: &str, conn: &Connector) -> String {
+    when_line_in(lang, conn, chrono_tz::Tz::UTC)
 }
 
 /// `when_line`, a watcher's end on the routines' clock `zone`.
-pub fn when_line_in(conn: &Connector, zone: chrono_tz::Tz) -> String {
+pub fn when_line_in(lang: &str, conn: &Connector, zone: chrono_tz::Tz) -> String {
     match &conn.watch {
-        Some(watch) => crate::watchers::card_text_in(watch, zone),
-        None => schedule_text(&conn.schedule),
+        Some(watch) => crate::watchers::card_text_in(lang, watch, zone),
+        None => schedule_text(lang, &conn.schedule),
     }
 }
 
@@ -631,12 +624,13 @@ fn tool_names(conn: &Connector) -> Vec<String> {
 }
 
 fn card_item(state: Option<&AppState>, config: &Config, agent: &str, conn: &Connector, card: &CardInfo) -> Dict {
+    let lang = crate::tool_asks::lang_of(config, agent);
     let item = json!({
         "agent": agent,
         "run_id": format!("{RUN_PREFIX}{}", card.id),
         "request_id": card.id,
         "command": format!("{} · {}", conn.name, conn.sites.join(", ")),
-        "description": sentence(&shown_name(config, agent), conn, &card.change),
+        "description": sentence(lang, &shown_name(config, agent), conn, &card.change),
         "choices": ["once", "deny"],
         "created_at": card.at,
         "session_id": null,
@@ -645,11 +639,10 @@ fn card_item(state: Option<&AppState>, config: &Config, agent: &str, conn: &Conn
         "bip_connector_description": conn.description,
         "bip_connector_sites": conn.sites,
         "bip_connector_secrets": secrets_view(state, agent, conn),
-        "bip_connector_schedule": when_line_in(conn, crate::routines::zone(config)),
-        "bip_connector_watch": conn.watch.as_ref().map(|w| crate::watchers::watch_view_in(w,
-            crate::task_frame::lang_of_agent(config, agent), crate::routines::zone(config))),
+        "bip_connector_schedule": when_line_in(lang, conn, crate::routines::zone(config)),
+        "bip_connector_watch": conn.watch.as_ref().map(|w| crate::watchers::watch_view_in(w, lang, crate::routines::zone(config))),
         // a purchase watcher: that it buys, shown on the card itself
-        "bip_connector_purchase": conn.watch.as_ref().and_then(|w| w.purchase.as_ref()).map(crate::watchers::purchase_text),
+        "bip_connector_purchase": conn.watch.as_ref().and_then(|w| w.purchase.as_ref()).map(|p| crate::watchers::purchase_text(lang, p)),
         "bip_connector_tools": tool_names(conn),
         "bip_connector_icon": {"symbol": icon_of(&conn.icon).get("key").cloned().unwrap_or(Value::Null),
                                "image": icon_url(agent, conn)},
@@ -687,7 +680,7 @@ pub(crate) fn new_card(change: &str) -> CardInfo {
 
 pub(crate) async fn announce(state: &AppState, agent: &str, conn: &Connector, card: &CardInfo) {
     let config = state.config();
-    let line = sentence_in(&crate::names::agent_language(&config, agent), &shown_name(&config, agent), conn, &card.change);
+    let line = sentence(crate::tool_asks::lang_of(&config, agent), &shown_name(&config, agent), conn, &card.change);
     tracing::info!(target: "bipbridge::connectors", agent, connector = %conn.id, change = %card.change, card = %card.id, "connector card raised");
     waiters().insert(card.id.clone(), (Arc::new(Notify::new()), None));
     state.push.notify_bridge_card(agent, &line, "connector_request", &card.id).await;
@@ -730,7 +723,7 @@ fn record(config: &Config, agent: &str, conn: &Connector, card: &CardInfo, allow
     let fields = json!({
         "session_id": null, "run_id": format!("{RUN_PREFIX}{}", card.id), "request_id": card.id,
         "command": format!("{} · {}", conn.name, conn.sites.join(", ")),
-        "description": sentence(&shown_name(config, agent), conn, &card.change),
+        "description": sentence(crate::tool_asks::lang_of(config, agent), &shown_name(config, agent), conn, &card.change),
         "topic": "connector", "choice": if allow { "once" } else { "deny" }, "via": via,
     });
     if let Some(map) = fields.as_object() {
@@ -1369,11 +1362,12 @@ fn listing_for_agent(state: &AppState, agent: &AgentConfig) -> Dict {
     if list.is_empty() {
         return text("You have no connector yet.");
     }
+    let lang = crate::tool_asks::lang_of(&config, &agent.name);
     let rows: Vec<Value> = list
         .iter()
         .map(|c| {
-            json!({"name": c.name, "state": status_text(c), "tools": tool_names(c), "sites": c.sites,
-                   "secrets": c.secrets, "schedule": when_line(c), "folder": c.folder,
+            json!({"name": c.name, "state": status_text(lang, c), "tools": tool_names(c), "sites": c.sites,
+                   "secrets": c.secrets, "schedule": when_line(lang, c), "folder": c.folder,
                    "last_run": c.last_run.as_ref().map(|r| json!({"at": r.at, "ok": r.ok, "message": r.message}))})
         })
         .collect();
@@ -1468,7 +1462,11 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
         name: name.clone(),
         origin,
         kind: kind.clone(),
-        identifier_label: if identifier_label.is_empty() && kind == "password" { "Identifiant".into() } else { identifier_label },
+        identifier_label: if identifier_label.is_empty() && kind == "password" {
+            identifier_word(crate::tool_asks::lang_of(&config, &agent.name)).into()
+        } else {
+            identifier_label
+        },
         identifier,
         reason,
         edit: false,
@@ -1477,8 +1475,7 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
         login_url,
     };
     let lang = crate::names::agent_language(&config, &agent.name);
-    let line = secrets::sentence_in(&lang, &shown_name(&config, &agent.name), &request);
-    let line_fr = secrets::sentence(&shown_name(&config, &agent.name), &request); // the card's own, as card_place keeps it
+    let line = secrets::sentence(&lang, &shown_name(&config, &agent.name), &request);
     let id = match secrets::open(&agent.name, request) {
         Ok(id) => id,
         // a card waits already, or enough were asked: nothing failed, the person has to answer first (never « Not
@@ -1531,7 +1528,7 @@ for them in the app, and go on with what you can do without it."
                 }
                 secrets::HandEnd::StillHeld => {
                     // kept for a later turn, even when answered before the card was placed in the conversation
-                    crate::card_place::answered_unplaced(state, agent, &run_id, ASK_SECRET, secrets::SELF, &line_fr)
+                    crate::card_place::answered_unplaced(state, agent, &run_id, ASK_SECRET, secrets::SELF, &line)
                         .await;
                     text(secrets::NOT_BACK)
                 }
@@ -1724,17 +1721,25 @@ pub fn router() -> Router<AppState> {
 
 // --- the apps' routes (bridge key) -----------------------------------------------------------------------------------
 
-pub fn status_text(conn: &Connector) -> &'static str {
+/// A login's « Identifiant » field in `lang`.
+fn identifier_word(lang: &str) -> &'static str {
+    crate::approval_text::pick(lang, "Identifiant", "Username", "Benutzername", "Usuario")
+}
+
+/// Its state in `lang`.
+pub fn status_text(lang: &str, conn: &Connector) -> &'static str {
+    let p = |fr, en, de, es| crate::approval_text::pick(lang, fr, en, de, es);
     match conn.status.as_str() {
-        APPROVED if conn.enabled => "Autorisé",
-        APPROVED => "Coupé",
-        REAPPROVE => "À réapprouver",
-        _ => "En attente de ton accord",
+        APPROVED if conn.enabled => p("Autorisé", "Allowed", "Erlaubt", "Permitido"),
+        APPROVED => p("Coupé", "Off", "Aus", "Apagado"),
+        REAPPROVE => p("À réapprouver", "To approve again", "Erneut bestätigen", "Por aprobar de nuevo"),
+        _ => p("En attente de ton accord", "Waiting for your OK", "Wartet auf dein OK", "Espera tu permiso"),
     }
 }
 
 /// A connector as the apps show it.
 pub fn view(state: &AppState, config: &Config, agent: &AgentConfig, conn: &Connector) -> Value {
+    let lang = crate::tool_asks::lang_of(config, &agent.name);
     let icon = icon_of(&conn.icon);
     let tools: Vec<Value> = if conn.tools.is_empty() {
         conn.declared_tools.iter().map(|t| json!({"name": t.name, "description": t.description})).collect()
@@ -1750,10 +1755,10 @@ pub fn view(state: &AppState, config: &Config, agent: &AgentConfig, conn: &Conne
         "made_by": if agent.display_name.is_empty() { agent.name.clone() } else { agent.display_name.clone() },
         "icon": {"symbol": icon.get("key").cloned().unwrap_or(Value::Null), "sf": icon.get("sf").cloned().unwrap_or(Value::Null),
                  "material": icon.get("material").cloned().unwrap_or(Value::Null), "image": icon_url(&agent.name, conn)},
-        "status": conn.status, "status_text": status_text(conn), "enabled": conn.enabled,
+        "status": conn.status, "status_text": status_text(lang, conn), "enabled": conn.enabled,
         "runs": conn.status == APPROVED && conn.enabled,
         "sites": conn.sites, "secrets": secrets_view(Some(state), &agent.name, conn), "tools": tools,
-        "schedule": conn.schedule.as_ref().map(|s| json!({"when": s.when, "text": schedule_text(&conn.schedule),
+        "schedule": conn.schedule.as_ref().map(|s| json!({"when": s.when, "text": schedule_text(lang, &conn.schedule),
                                                           "mechanical": s.mechanical, "tool": s.tool})),
         "watch": conn.watch.as_ref().map(|w| {
             let mut view = crate::watchers::detail_view(config, &agent.name, conn, w);
@@ -1883,14 +1888,21 @@ async fn edit_secret_route(
         .and_then(|i| i.origin.clone())
         .or_else(|| conn.sites.iter().find(|s| !s.starts_with("*.")).map(|s| format!("https://{s}")))
         .unwrap_or_default();
-    let label = info.get("identifier_label").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("Identifiant");
+    let lang = crate::tool_asks::lang_of(&config, &agent.name);
+    let label =
+        info.get("identifier_label").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(identifier_word(lang));
     let request = secrets::Request {
         name: name.clone(),
         origin,
         kind,
         identifier_label: label.to_string(),
         identifier: item.and_then(|i| i.identifier).unwrap_or_default(),
-        reason: format!("Pour le connecteur {}", conn.name),
+        reason: match lang {
+            "fr" => format!("Pour le connecteur {}", conn.name),
+            "de" => format!("Für den Connector {}", conn.name),
+            "es" => format!("Para el conector {}", conn.name),
+            _ => format!("For the connector {}", conn.name),
+        },
         edit: true,
         connector: Some(conn.name.clone()),
         browser_login: false,
@@ -2016,7 +2028,8 @@ mod tests {
         apply_fields(&mut conn, &args(good.clone()), true).unwrap();
         assert_eq!(conn.sites, ["connect.garmin.com", "sso.garmin.com"]);
         assert_eq!(conn.kind, "mcp");
-        assert_eq!(schedule_text(&conn.schedule), "Tous les jours à 7\u{a0}h");
+        assert_eq!(schedule_text("fr", &conn.schedule), "Chaque jour à 7\u{a0}h");
+        assert_eq!(schedule_text("en", &conn.schedule), "Every day at 7:00 AM");
         let bad = |patch: Value| {
             let mut v = good.clone();
             for (k, x) in patch.as_object().unwrap() {
@@ -2041,8 +2054,8 @@ mod tests {
         apply_fields(&mut watcher, &args(fields), true).unwrap();
         assert_eq!((watcher.kind.as_str(), watcher.schedule.is_none()), ("script", true));
         assert_eq!(watcher.watch.as_ref().unwrap().every, "15m");
-        assert_eq!(when_line(&watcher), "Vérifie toutes les 15 min, ne réveille l'agent que si ça change");
-        assert_eq!(sentence("Vie", &watcher, "new"), "Vie a créé le veilleur Prix du vélo");
+        assert_eq!(when_line("fr", &watcher), "Vérifie toutes les 15 min, ne réveille l'agent que si ça change");
+        assert_eq!(sentence("fr", "Vie", &watcher, "new"), "Vie a créé le veilleur Prix du vélo");
         assert!(bad(json!({"watch": {"every": "1m", "notify": "on_change"}})).contains("watch.every"));
         // 22/11 (enquete-antibot): an ask_secret with a connector's fields is connector_register
         let mut meant = args(json!({"name": "openmeteo", "kind": "token", "site": "api.open-meteo.com", "reason": "r"}));
@@ -2077,7 +2090,8 @@ mod tests {
     /// that the watcher buys, what and where (review 2, 13/11).
     #[test]
     fn the_card_the_person_approves_says_the_watcher_buys_and_what() {
-        let config = Config::with_key("k");
+        let mut config = Config::with_key("k");
+        config.browser.language = "fr".into(); // a French person (no Carnet, no personality: the place's language)
         let purchase =
             Purchase { site: "shop.example".into(), what: "2 billets Stromae".into(), cents: 4500, currency: "EUR".into() };
         let conn = Connector {

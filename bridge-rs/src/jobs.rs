@@ -474,10 +474,6 @@ pub fn drafts_line(config: &crate::config::Config, agent: &crate::config::AgentC
     ))
 }
 
-/// An archive's extraction's pushes (archives/records_fill.rs), in French; in the agent's language from names.rs.
-pub const DONE_BODY: &str = "Tâche de fond terminée";
-pub const PAUSED_BODY: &str = "Tâche de fond en pause";
-
 /// Python's `JobError` (safe to show).
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
@@ -2908,7 +2904,10 @@ pub fn repair_titles(config: &crate::config::Config) -> usize {
             continue;
         }
         let clean = crate::threads::timeline::title_text(&title)
-            .unwrap_or_else(|| crate::runs::rescue_title(""));
+            .unwrap_or_else(|| {
+                let agent = tk::str_or_empty(job.get("agent"));
+                crate::runs::rescue_title(crate::tool_asks::lang_of(config, &agent), "")
+            });
         job.insert("title".into(), json!(tk::head(&clean, 80)));
         match save(config, &job) {
             Ok(()) => changed += 1,
@@ -3002,6 +3001,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = crate::config::Config::with_key("k");
         config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        config.browser.language = "fr".into(); // a French person: « Suite de la conversation »
         let shared = crate::config::SharedConfig::new(config.clone());
         let jobs = Jobs::new(shared, HermesClient::new(reqwest::Client::new()), None, None, None);
         let agent = AgentConfig { name: "vie".into(), ..Default::default() };

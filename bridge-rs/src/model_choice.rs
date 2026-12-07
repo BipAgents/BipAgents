@@ -309,6 +309,7 @@ pub fn view(config: &Config, agent: &AgentConfig) -> Option<Value> {
 
 /// The plain sentence a failed turn ends with, in the agent's language.
 pub fn failure_sentence(agent: &str, lang: &str) -> String {
+    let lang = crate::names::lang(lang);
     match lang {
         "en" => format!("{agent}'s model didn't answer (key refused, server out of reach, or no funds left). Check it in {agent}'s settings (Model), or go back to the default model."),
         "de" => format!("Das Modell von {agent} hat nicht geantwortet (Schlüssel abgelehnt, Server nicht erreichbar oder kein Guthaben). Prüf es in den Einstellungen von {agent} (Modell), oder nimm wieder das Standardmodell."),
