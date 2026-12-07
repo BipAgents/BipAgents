@@ -258,18 +258,24 @@ handle, origin = sys.argv[1], sys.argv[2]
 scripts = []
 
 class Supervisor:
-    """The browser's side of a fill (its CDP supervisor), as Chrome would answer on the item's login page."""
-    def evaluate_runtime(self, expression):
+    """The browser's side of a fill (its CDP supervisor), as Chrome would answer on the item's login page. One page
+    session all along: since Hermes v0.23.6 the fill pins the session it checked (``current_page_session``)."""
+    def current_page_session(self):
+        return "page-1"
+
+    def evaluate_runtime(self, expression, **kw):
         if expression == "window.location.href":
             return {"ok": True, "result": origin + "/login"}
-        if "expectedOrigin" in expression:
+        if "let landed = 0" in expression:   # v0.23.6's read-back of what was written: it held
+            return {"ok": True, "result": json.dumps({"landed": 1, "reverted": 0, "missing": 0})}
+        if "expectedOrigin" in expression or "const fills = " in expression:   # the fill script (v0.23.6: its guard)
             scripts.append(expression)
             return {"ok": True, "result": json.dumps({"filled": 1})}
         return {"ok": True, "result": json.dumps([{"index": 0, "type": "password", "autocomplete": "current-password",
                                                    "name": "password", "label": "Mot de passe", "formIndex": 0}])}
 
-    def focus_page(self, origin, accept=None):
-        return {"ok": True, "url": origin}
+    def focus_page(self, origin, accept=None, **kw):
+        return {"ok": True, "url": origin, "session_id": "page-1"}
 
 supervisor = Supervisor()
 tool._ensure_supervisor = lambda task_id: supervisor
