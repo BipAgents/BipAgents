@@ -51,7 +51,7 @@ const USAGE: &str = "usage: bipbridge [-h] [--config CONFIG] [--agent AGENT] [--
                  [{add,remove,start}]
 ";
 
-const HELP: &str = "
+pub(crate) const HELP: &str = "
 BipAgents bridge for Hermes agents
 
 positional arguments:
@@ -76,7 +76,7 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --config CONFIG       config path (default: $BRIDGE_CONFIG or
-                        ~/.config/hermes-ios/bridge.toml)
+                        ~/.config/bipagents/bridge.toml)
   --agent AGENT         qr: one agent's own code (default: the install's code,
                         which adds every agent)
   --png PNG             qr: also save the QR code as a PNG (one agent)
