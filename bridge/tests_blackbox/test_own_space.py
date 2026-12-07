@@ -190,7 +190,8 @@ def test_a_hub_of_the_person_s_own_agents_keeps_secrets_without_moving(bridges, 
         call = pool.submit(tool, bridge, "ask_secret", ASK)
         assert wait_until(lambda: secret_cards(bridge), timeout=20), bridge.log_tail(4000)
         card = secret_cards(bridge)[0]
-        assert card["description"] == "Coach a besoin de ton accès Garmin (connect.garmin.example)"
+        # Coach's personality says English: its card in English (a place nobody knows the language of: French)
+        assert card["description"] == "Coach needs your access to Garmin (connect.garmin.example)"
         sent = bridge.post(f"/v1/vault/secrets/requests/{card['request_id']}", headers=AUTH,
                            json={"allow": True, "value": "Fake-Pa55word", "identifier": "alex@example.org"})
         assert sent.status_code == 200, sent.text

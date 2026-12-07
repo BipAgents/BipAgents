@@ -887,7 +887,7 @@ pub fn refuse_tool(config: &Config, agent: &str) -> Option<Dict> {
     Some(tk::tool_failure(
         "Your person's space has no room left: nothing new can be saved for now. A card with the choices (keep the last ones, \
 archive, send to the phone, delete) waits in your person's approvals.",
-        "My space is full: I can't save anything new for now. I've put a card for you to choose what to keep.",
+        "Ton espace est plein : je ne peux plus rien enregistrer pour l'instant. Je t'ai mis une carte pour choisir quoi garder.",
     ))
 }
 
