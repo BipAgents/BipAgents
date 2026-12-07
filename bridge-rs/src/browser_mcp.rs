@@ -5563,11 +5563,9 @@ impl Proxy {
             && !instance.is_empty()
             && !crate::py::truthy(args.get("include_frames").unwrap_or(&Value::Null))
         {
-            if self.cdp_capable(tool, params) {
-                if self.conceal_frames(&instance).await {
-                    if let Some(readable) = Box::pin(self.cdp_get_page_content(&instance)).await {
-                        return Ok(readable);
-                    }
+            if self.cdp_capable(tool, params) && self.conceal_frames(&instance).await {
+                if let Some(readable) = Box::pin(self.cdp_get_page_content(&instance)).await {
+                    return Ok(readable);
                 }
             }
             self.ensure_server().await?;
