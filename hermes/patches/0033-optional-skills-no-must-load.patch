@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BipAgents <noreply@bipagents.com>
+Date: Mon, 7 Dec 2026 07:25:00 +0100
+Subject: Skills marked metadata.hermes.optional are not forced by MUST load
+
+Reference-manual skills (such as visible-browser) carry rules for edge cases
+(vault logins, payments, captchas) while basic browsing needs no skill_view.
+Hermes' default "## Skills" header tells the model it MUST load any matching
+skill, costing an extra model round-trip (~2-3 s) and ~3.9k tokens per later
+call. Skills with ``metadata.hermes.optional: true`` are tagged ``[optional]``
+with a short note exempting them from mandatory loading on basic tasks.
+
+BipAgents patch, documented in hermes/patches/README.md of the BipAgents repository.
+
+Bip-Patch: 0033-optional-skills-no-must-load
+---
+ agent/prompt_builder.py | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/agent/prompt_builder.py b/agent/prompt_builder.py
+index 5f47000e6d4855c6aeea8a4c98815f9eadcbc8b0..5f47000e6d4855c6aeea8a4c98815f9eadcbc8b0 100644
+--- a/agent/prompt_builder.py
++++ b/agent/prompt_builder.py
+@@ -1144,6 +1144,9 @@ def _build_snapshot_entry(skill_file: Path, skills_dir: Path, frontmatter: dict,
+         "conditions": extract_skill_conditions(frontmatter),
+         "requires_apps": _requires_apps_list(frontmatter),
+     }
++    hermes_meta = (frontmatter.get("metadata") or {}).get("hermes") if isinstance(frontmatter.get("metadata"), dict) else None
++    if isinstance(hermes_meta, dict) and hermes_meta.get("optional") is True:
++        entry["optional"] = True
+     return entry
+ 
+ 
+@@ -1282,6 +1285,8 @@ def _label_visible_entries(visible_entries: list[dict], skills_by_category: dict
+         desc = entry.get("description", "")
+         if entry["tier"] == TIER_PROJECT:
+             desc = f"[project] {desc}".strip()
++        if entry.get("optional"):
++            desc = f"[optional] {desc}".strip()
+         category = entry.get("category") or "general"
+         skills_by_category.setdefault(category, []).append((entry["load_name"], desc))
+ 
+@@ -1307,6 +1312,13 @@ def _render_skills_index(
+     if unloadable:
+         hidden_note += (f"\n(A copy of {', '.join(unloadable)} is not listed: it shares both its name and its path "
+                         "with a different skill in the same skills directory tier (e.g. another external_dirs entry), "
+                         "so skill_view cannot load it — rename one.)")
++    has_optional = any(
++        desc.startswith("[optional]") or " [optional] " in desc
++        for entries in skills_by_category.values() for _, desc in entries
++    )
++    if has_optional:
++        hidden_note += ("\n(Skills marked [optional] are reference manuals for edge cases only: do NOT call "
++                        "skill_view on them for basic tasks — only load them when their description says you need them.)")
+     # Don't name web_search when the session has no web tools (dangling reference).
+     _basic_tools = "terminal" if available_tools is not None and "web_search" not in available_tools else "web_search or terminal"
+-- 
+2.43.0
