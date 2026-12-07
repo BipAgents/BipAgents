@@ -1542,6 +1542,37 @@ fn keep_answer(config: &Config, id: &str, answer: &Value) -> anyhow::Result<()> 
     })
 }
 
+/// How long agents made from one agent's « Créer X » cards count as made together (several cards in a row).
+const TOGETHER: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The agents made lately from each agent's « Créer X » cards, by place and creator: when, its id and shown name.
+type MadeLately = std::collections::HashMap<(String, String), Vec<(std::time::Instant, String, String)>>;
+static MADE_LATELY: std::sync::LazyLock<Mutex<MadeLately>> = std::sync::LazyLock::new(Default::default);
+
+/// `agent` just made from a card of `from`'s: whether the app opens it, and the agents made together with it (Alex
+/// 07/12: « s'il en crée plein, il reste dans Bip »). Opened only when it is the one agent: no other « Créer … » card
+/// of `from`'s still waits, and none of them made another in the last [`TOGETHER`]. Else the person stays in `from`'s
+/// conversation, and the app names them all there, each opened with a tap.
+fn made_together(config: &Config, from: &str, card: &str, agent: &AgentConfig) -> (bool, Vec<Value>) {
+    let key = (config.data_dir(), from.to_string());
+    let made = {
+        let mut lately = MADE_LATELY.lock().unwrap_or_else(|e| e.into_inner());
+        lately.retain(|_, list| {
+            list.retain(|(at, _, _)| at.elapsed() < TOGETHER);
+            !list.is_empty()
+        });
+        let list = lately.entry(key).or_default();
+        list.retain(|(_, id, _)| *id != agent.name);
+        list.push((std::time::Instant::now(), agent.name.clone(), agent.display_name.clone()));
+        list.clone()
+    };
+    let others_waiting = load(config).proposals.iter().any(|p| {
+        str_of(p, "id") != card && str_of(p, "agent") == from && p.get("type").and_then(Value::as_str) == Some("agent")
+    });
+    let together: Vec<Value> = made.iter().map(|(_, id, name)| json!({"id": id, "name": name})).collect();
+    (together.len() == 1 && !others_waiting, together)
+}
+
 /// « Créer X »: the agent made as the form makes it (or the family's, through its route), its look, the tiles that
 /// need nothing, its handover and first words; the card's answer kept for a tap again. Run in a task of its own
 /// (`accept`): nothing here depends on the request still being there.
@@ -1650,8 +1681,9 @@ async fn agent_card(
         crate::welcome::wait_for_role(&config, &agent, &kind, lang, Some(&role));
     }
     let launching = started.elapsed();
+    let (open, together) = made_together(&config, &from.name, id, &agent);
     let answer = json!({"type": "agent", "kind": kind, "agent": created_json(&config, &agent), "family": false,
-                        "suggested": suggested, "launched": launched});
+                        "suggested": suggested, "launched": launched, "open": open, "together": together});
     keep_answer(&config, id, &answer)?;
     refresh_soon(&state.config); // the guide's list of agents, after the answer
     let ms = |d: std::time::Duration| d.as_millis() as u64;
@@ -1904,6 +1936,48 @@ mod tests {
             hermes_url: format!("http://h/p/{name}"),
             ..AgentConfig::default()
         }
+    }
+
+    #[test]
+    fn one_agent_made_alone_is_opened_several_keep_the_person_with_their_creator() {
+        // Alex 07/12: « s'il en crée plein, il reste dans Bip »
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::parse_config(
+            &json!({"bridge_key": "k".repeat(32), "data_dir": dir.path().to_string_lossy()}),
+            None,
+        )
+        .unwrap();
+        // one card, nothing else waiting: opened
+        let (open, together) = made_together(&config, "bip", "c1", &agent("coach", "Coach"));
+        assert!(open);
+        assert_eq!(together, [json!({"id": "coach", "name": "Coach"})]);
+        // a second card of Bip's tapped right after: stays in Bip, both named
+        let (open, together) = made_together(&config, "bip", "c2", &agent("budget", "Budget"));
+        assert!(!open);
+        assert_eq!(together, [json!({"id": "coach", "name": "Coach"}), json!({"id": "budget", "name": "Budget"})]);
+        // another agent's cards, and another place, count apart
+        assert!(made_together(&config, "vie", "c3", &agent("jardin", "Jardin")).0);
+        let other = tempfile::tempdir().unwrap();
+        let elsewhere = crate::config::parse_config(
+            &json!({"bridge_key": "k".repeat(32), "data_dir": other.path().to_string_lossy()}),
+            None,
+        )
+        .unwrap();
+        assert!(made_together(&elsewhere, "bip", "c1", &agent("coach", "Coach")).0);
+        // the first of several cards Bip proposed at once: the others still wait, it stays in Bip too
+        let third = tempfile::tempdir().unwrap();
+        let config = crate::config::parse_config(
+            &json!({"bridge_key": "k".repeat(32), "data_dir": third.path().to_string_lossy()}),
+            None,
+        )
+        .unwrap();
+        change(&config, |s| {
+            s.proposals.push(json!({"id": "c9", "type": "agent", "agent": "bip"}).as_object().unwrap().clone());
+            s.proposals.push(json!({"id": "c8", "type": "switch", "agent": "bip"}).as_object().unwrap().clone());
+        })
+        .unwrap();
+        let (open, together) = made_together(&config, "bip", "c1", &agent("coach", "Coach"));
+        assert!(!open && together.len() == 1);
     }
 
     #[test]

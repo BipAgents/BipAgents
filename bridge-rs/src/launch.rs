@@ -46,6 +46,31 @@ const TURN_WAIT: Duration = Duration::from_secs(300);
 /// One launch turn at a time on the whole place.
 static TURNS: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// The agents whose launch turn runs now: they ask for no tool on a card then (tool_asks.rs; Alex 07/12: « je ne
+/// peux pas avoir à toucher un outil »), the person did not start that turn and may be in another conversation.
+static LAUNCHING: LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Whether `agent`'s launch turn runs now.
+pub fn launching(agent: &str) -> bool {
+    LAUNCHING.lock().unwrap_or_else(|e| e.into_inner()).contains(agent)
+}
+
+/// `agent` marked as launching until dropped.
+pub struct Launching(String);
+
+impl Launching {
+    pub fn mark(agent: &str) -> Launching {
+        LAUNCHING.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.to_string());
+        Launching(agent.to_string())
+    }
+}
+
+impl Drop for Launching {
+    fn drop(&mut self) {
+        LAUNCHING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
+
 fn sentence(text: &str) -> String {
     let t = tk::squeeze(text);
     let t = t.trim_end_matches(['.', ' ']);
@@ -192,6 +217,8 @@ pub async fn launch(state: &AppState, from: &AgentConfig, agent: &AgentConfig, b
         return false;
     };
     let agent = state.config().agent(Some(&agent.name)).cloned().unwrap_or_else(|| agent.clone());
+    // from before its message: its turn may call a tool before `send` answers
+    let _launching = Launching::mark(&agent.name);
     let text = crate::agent_messages::signed(from, &message(lang, &agent.display_name, brief));
     let message = crate::threads::send::NewMessage {
         agent: None,
@@ -279,6 +306,15 @@ mod tests {
         let text = message("fr", "Forme", &long);
         assert!(tk::chars(&text) <= MESSAGE_MAX, "{}", tk::chars(&text));
         assert!(text.ends_with("rien ne part sans accord.") && text.contains("Pour commencer : Préparer"), "{text}");
+    }
+
+    #[test]
+    fn an_agent_is_launching_until_its_mark_is_dropped() {
+        assert!(!launching("launch-test-agent"));
+        let mark = Launching::mark("launch-test-agent");
+        assert!(launching("launch-test-agent") && !launching("launch-test-other"));
+        drop(mark);
+        assert!(!launching("launch-test-agent"));
     }
 
     #[test]

@@ -11,7 +11,8 @@
 //!   on here. Kept out of the tool search (tool_diet.rs), so a model sees it without a discovery round-trip.
 //! - **Never** for the family's agent, a project agent, an agent set up by hand or the guide (`eligible`), never in a
 //!   turn nobody follows (a routine, a task, a trigger: `RunHub::nobody_there_for`, answered at once, no card, D2 A),
-//!   nor in a group discussion (asked in the agent's own conversation instead).
+//!   nor in a group discussion (asked in the agent's own conversation instead), nor in a new agent's first turn its
+//!   creator started (launch.rs `launching`, Alex 07/12: an agent Bip makes has nothing to validate).
 //! - **The card** (`bip-tool-<id>`, kept on disk): the tool as this file names it (never the agent's words), the
 //!   agent's reason (one line, cut, quoted), the person's other agents it could be given to as well (`also`: their own
 //!   agents only, never ticked in advance, D3 A), an amber line when the turn read outside content just before
@@ -1147,6 +1148,9 @@ pub fn reading_kind(tool: &str) -> Option<&'static str> {
 
 const UNATTENDED: &str = "Nobody is here to answer (this turn runs on its own): no card was made. Do what you can \
 without it, and in your report say in one sentence that « {label} » would let you do it.";
+const LAUNCH: &str = "Your first step, started by the agent that made you: no card now. Do it with the tools you \
+have; if « {label} » would let you do more, say so in one short sentence, and ask for it later in a turn your person \
+starts.";
 const FOR_AN_AGENT: &str = "Another agent wrote to you here: no card. Say in one sentence that « {label} » would let \
 you do it; the person can ask you in your own conversation.";
 const IN_A_ROOM: &str = "Not in a group discussion: say in one sentence that « {label} » would let you do it; the \
@@ -1181,6 +1185,11 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, run: 
     if state.hub.nobody_there_for(&agent.name, run).is_some() {
         tracing::info!(target: "bipbridge::tool_asks", agent = %agent.name, tool = %item.id, "asked in a turn nobody follows: no card");
         return tool_text(&words(UNATTENDED), false);
+    }
+    // its first turn, started by the agent that made it (launch.rs): its base tools are on, nothing to ask the person
+    if crate::launch::launching(&agent.name) {
+        tracing::info!(target: "bipbridge::tool_asks", agent = %agent.name, tool = %item.id, "asked in its launch turn: no card");
+        return tool_text(&words(LAUNCH), false);
     }
     let room = state.hub.subscription(&agent.name, run).and_then(|s| s.state.lock().unwrap_or_else(|e| e.into_inner()).room_id.clone());
     if room.is_some() {
