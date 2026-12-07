@@ -6,6 +6,24 @@
       "file": "tools/mcp_tool_sampling.py",
       "function": "_format_elicitation_schema_summary",
       "text": "Approval requested by MCP server '{server_name}'."
+    },
+    "trust_gate_head": {
+      "file": "tools/mcp_tool_handlers.py",
+      "function": "_ask_for_call",
+      "text": "MCP tool '{tool_name}' on UNTRUSTED server '{server_name}' wants to run.",
+      "variable": "head"
+    },
+    "trust_gate_scope": {
+      "file": "tools/mcp_tool_handlers.py",
+      "function": "_ask_for_call",
+      "text": "once | once, for this session, or always",
+      "variable": "scope"
+    },
+    "trust_gate_description": {
+      "file": "tools/mcp_tool_handlers.py",
+      "function": "_ask_for_call",
+      "text": "Server '{server_name}' is configured 'trust: untrusted'. Approve to run '{tool_name}' {scope}, or deny to block it.",
+      "variable": "description"
     }
   }
 }

@@ -124,6 +124,36 @@ def test_a_routines_approval_is_kept_past_its_turn_and_done_after_a_late_oui(bri
     assert answered(fakes, "r2") == ["once"]
 
 
+def test_a_routines_mcp_gate_without_its_key_is_held_as_the_service_s_card(bridges, fakes):
+    """07/12 (Alex's « Compta Kerfy »): Hermes 0.23.1 sends its MCP trust gate with no pattern_key; the routine's held
+    card read « veut lancer une commande » and its kind was « command ». Now the service's card, its kind the
+    service's; the same call asked again joins it."""
+    bridge = bridge_with_device(bridges, fakes)
+    hermes = fakes.hermes
+    job = routine(bridge, "Compta du lundi")
+    gate = ("MCP tool 'ask_alex' on UNTRUSTED server 'compta' wants to run. This tool is write-capable (no "
+            "readOnlyHint=true annotation) and may modify external state.\n\nArguments:\n{\n  \"kind\": \"autre\"\n}")
+    why = ("Server 'compta' is configured 'trust: untrusted'. Approve to run 'ask_alex' once, for this session, or "
+           "always, or deny to block it.")
+
+    def keyless(run, request):
+        return sse("approval.request", run_id=run, request_id=request, choices=["once", "deny", "session", "always"],
+                   command=gate, description=why)
+
+    hermes.runs["r1"] = [keyless("r1", "q1"), 1.0, sse("run.completed", run_id="r1", output="")]
+    run_now(bridge, job)
+    assert wait_until(lambda: held_cards(bridge), timeout=30)
+    assert wait_until(lambda: answered(fakes, "r1") == ["deny"], timeout=20), fakes.hermes.approvals
+    [card] = held_cards(bridge)
+    assert card["bip_held"]["kind"] == "service_send", card
+    summary = card.get("bip_summary", "")
+    assert "Compta" in summary and "ask_alex" in summary and "command" not in summary, summary
+    hermes.runs["r2"] = [keyless("r2", "q2"), 1.0, sse("run.completed", run_id="r2", output="")]
+    run_now(bridge, job)
+    assert wait_until(lambda: answered(fakes, "r2") == ["deny"], timeout=30), fakes.hermes.approvals
+    assert [c["run_id"] for c in held_cards(bridge)] == [card["run_id"]], "the same call: one card"
+
+
 def test_a_refused_held_card_is_told_and_nothing_is_done(bridges, fakes):
     bridge = bridge_with_device(bridges, fakes)
     hermes = fakes.hermes
