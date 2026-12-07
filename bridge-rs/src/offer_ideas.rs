@@ -99,8 +99,11 @@ pub const FAMILIES: [&str; 9] = ["search", "browser", "mail", "calendar", "page"
 pub const GRANT_SECONDS: f64 = 1200.0;
 /// Candidates a pass may answer.
 pub const CANDIDATES_MAX: usize = 2;
-/// What a pass's model may answer (tokens).
-pub const MAX_OUTPUT_TOKENS: i64 = 400;
+/// What a pass's model may answer (tokens), its thinking included: GLM through EUrouter can't stop thinking and counts
+/// it in `max_tokens` (at its « low » floor, glm-offers-truncation 07/12: up to ~370 tokens in all on a pass's input;
+/// two ideas are ~200 of answer). Only the tokens used are paid: the room costs nothing more on an ordinary pass,
+/// and a cut answer keeps only its finished ideas (`candidates`).
+pub const MAX_OUTPUT_TOKENS: i64 = 800;
 /// One turn's text sent, at most (the person's words; the agent's, half).
 pub const TURN_CHARS: usize = 500;
 /// The runs kept (for the owner's measures).
@@ -1655,18 +1658,46 @@ fn clip(text: &str, n: usize) -> String {
     crate::notebook::tidy::clip(text, n)
 }
 
-/// The candidates a pass's model answered: JSON objects, one a line (or a list), `CANDIDATES_MAX` at most.
+/// The candidates a pass's model answered: its JSON objects (one a line, a list, in a fence or not), `CANDIDATES_MAX`
+/// at most. Each complete object is read alone, so an answer cut at its token limit (`finish_reason: length`) keeps
+/// the ideas it finished and never yields the one it was writing: that one is no closed object (glm-offers-truncation).
 pub fn candidates(answer: &str) -> Vec<Value> {
-    let answer = answer.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(answer) {
-        return items.into_iter().filter(Value::is_object).take(CANDIDATES_MAX).collect();
+    objects(answer).into_iter().filter(Value::is_object).take(CANDIDATES_MAX).collect()
+}
+
+/// The top-level `{…}` of `text` that are JSON, in order (braces in strings and escapes skipped).
+fn objects(text: &str) -> Vec<Value> {
+    let (mut out, mut depth, mut start, mut in_string, mut escaped) = (Vec::new(), 0usize, 0usize, false, false);
+    for (i, c) in text.char_indices() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' if depth > 0 => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = i;
+                }
+                depth += 1;
+            }
+            '}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Ok(v) = serde_json::from_str::<Value>(&text[start..=i]) {
+                        out.push(v);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    answer
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l.trim().trim_end_matches(',')).ok())
-        .filter(Value::is_object)
-        .take(CANDIDATES_MAX)
-        .collect()
+    out
 }
 
 // -- the model and where it is -------------------------------------------------------------------------------------------
@@ -1890,7 +1921,7 @@ pub fn home_prices(on_offer: bool, base: &str, model: &str) -> Option<crate::tas
 async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zone: Tz) -> Value {
     let agent = g.agent.clone();
     let mut record = json!({"at": now, "agent": agent.name, "model_called": false, "tokens_in": 0, "tokens_out": 0,
-                            "eur": 0.0, "candidates": 0, "refused": 0, "placed": false, "told": false,
+                            "eur": 0.0, "candidates": 0, "refused": 0, "placed": false, "told": false, "cut": false,
                             "new_messages": g.look.new_messages, "events": g.look.events});
     let model = pass_model(config, &agent);
     let local = model.as_ref().is_some_and(|m| m.3);
@@ -1982,6 +2013,12 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
     let answer = data.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or("").to_string();
     let found = candidates(&answer);
     record["candidates"] = json!(found.len());
+    // cut at `MAX_OUTPUT_TOKENS` (glm-offers-truncation): only its finished ideas are read; counted, to be seen
+    let cut = data.pointer("/choices/0/finish_reason").and_then(Value::as_str) == Some("length");
+    record["cut"] = json!(cut);
+    if cut {
+        tracing::info!(target: "bipbridge::offer_ideas", agent = %agent.name, tokens_out, kept = found.len(), "a pass's answer cut at its token limit");
+    }
     let mut refused = 0;
     let mut ungrounded = 0;
     for candidate in found {
@@ -2009,6 +2046,8 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
         "told"
     } else if refused > 0 {
         "refused"
+    } else if cut {
+        "cut"
     } else {
         "nothing"
     });
@@ -2017,7 +2056,8 @@ async fn pass(state: &AppState, config: &Config, g: &mut Gathered, now: f64, zon
 
 /// A pass's request: no tools, `MAX_OUTPUT_TOKENS`, never thinking where the model can be told (`no_thinking`): a
 /// thinking model spent them all before any answer (bench 1.1, DeepSeek V4.1 Flash: 400 tokens of thinking, 0 idea in
-/// 10 days). GLM through EUrouter keeps its « low » floor (about 150 tokens out in all).
+/// 10 days). GLM through EUrouter keeps its « low » floor (about 150 tokens out in all; without it, its default
+/// thinking took 300 to over 2 000 tokens and was cut 19 times in 20 at the old 400: glm-offers-truncation 07/12).
 pub fn pass_body(model: &str, base: &str, user: &str, provider_order: &[String]) -> Value {
     let mut body = json!({"model": model, "temperature": 0, "max_tokens": MAX_OUTPUT_TOKENS,
                           "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": user}]});

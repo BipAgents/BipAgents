@@ -637,6 +637,9 @@ class FakeModel(Fake):
         #: never from another journey's (J71 on the apps' journeys bridge, 2/12: a first pass over J01-J66 placed it)
         self.idea_when: Optional[str] = None
         self.idea_delay = 0.0   # how long a pass's answer takes (review-smart-offers: two looks at once)
+        #: A pass's answer cut at its token limit (glm-offers-truncation): this unfinished line after the ideas, and
+        #: `finish_reason: length`
+        self.idea_cut: Optional[str] = None
 
     def records_answer(self, user: str) -> str:
         documents = []
@@ -698,8 +701,11 @@ class FakeModel(Fake):
                 read = json.dumps(body["messages"], ensure_ascii=False)
                 ideas = self.idea_lines if self.idea_when is None or self.idea_when in read else []
                 content = "\n".join(json.dumps(line, ensure_ascii=False) for line in ideas)
+                if self.idea_cut is not None:
+                    content = "\n".join(part for part in (content, self.idea_cut) if part)
                 sent = sum(len(m["content"]) for m in body["messages"])
-                return JSONResponse({"choices": [{"message": {"content": content}}],
+                return JSONResponse({"choices": [{"message": {"content": content},
+                                                  "finish_reason": "length" if self.idea_cut is not None else "stop"}],
                                      "usage": {"prompt_tokens": -(-sent * 2 // 7), "completion_tokens": max(1, -(-len(content) * 2 // 7))}},
                                     status_code=self.status)
             if body["messages"][0]["content"].startswith("You tidy"):
