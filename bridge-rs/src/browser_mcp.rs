@@ -3417,7 +3417,10 @@ impl Proxy {
 
     /// True when this tool call can execute directly against Chrome DevTools without booting Python stealth-browser-mcp.
     fn cdp_capable(&self, tool: &str, params: Option<&Value>) -> bool {
-        if self.devtools_port().is_none() || self.host_held() || self.container_prefix().is_none_or(|p| p.is_empty()) {
+        if self.devtools_port().is_none()
+            || self.host_held()
+            || !self.container_prefix().is_some_and(|p| p.iter().any(|a| a == "exec"))
+        {
             return false;
         }
         let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object);
@@ -3480,14 +3483,15 @@ impl Proxy {
             open.push(crate::browsers::OPEN_BROWSER.to_string());
             let _ = run(&open, false).await;
         }
+        let chrome_wait = patience.min(12.0);
         loop {
             if self.chrome_answers().await {
                 self.touch();
                 log(&format!("chrome ready in {:.2} s", crate::py::monotonic() - started));
                 return Ok(());
             }
-            if crate::py::monotonic() - started > patience {
-                return Err(format!("its Chrome did not answer within {patience:.0} s"));
+            if crate::py::monotonic() - started > chrome_wait {
+                return Err(format!("its Chrome did not answer within {chrome_wait:.0} s"));
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
