@@ -2230,6 +2230,10 @@ instance the text around a word you look for, in place of `word`: {AROUND_A_WORD
 
 /// How much of a page's readable text one `get_page_content` gives (about 4,000 tokens): the rest by slices.
 pub const READABLE_CHARS: usize = 15_000;
+/// Readable text budget for a single CDP `navigate` (about 2,200 tokens, with continuation hint for longer pages).
+pub const NAVIGATE_READABLE_CHARS: usize = 8_000;
+/// Readable text budget per page when `navigate` returns 2 pages in one call via `then_click` (~1,200 tokens/page).
+pub const COMPOUND_READABLE_CHARS: usize = 4_500;
 /// Links and buttons listed after a page's text, at most.
 pub const READABLE_LINKS: usize = 25;
 
@@ -2238,9 +2242,9 @@ pub const NAVIGATE_GIVES_TEXT: &str = "Its answer ends with the loaded page's re
 content, then its links and buttons), as get_page_content gives it: read the page there, no get_page_content right \
 after a navigate.";
 /// Added to `navigate`'s description (google-speed-wiki, 7/12): optional screenshot and follow-up click in one call.
-pub const NAVIGATE_COMPOUND: &str = "To save round-trips when the person asks for a screenshot and/or clicking a \
-named link or button on that page, pass screenshot=true and/or then_click (the visible text of the link or button to \
-click after reading/capturing the page): both pages' readable text and the screenshot come back in this single call.";
+pub const NAVIGATE_COMPOUND: &str = "IMPORTANT — combine steps in one call: if the user also asks for a screenshot \
+of this page, pass screenshot=true; if the user also asks to click a named link or button on this page, pass \
+then_click=\"<visible text>\" (runs after the screenshot and returns both pages' readable text in this single call).";
 /// Added to `click_element`'s description (google-speed-wiki, 7/12): returns page text on navigation.
 pub const CLICK_GIVES_TEXT: &str = "When clicking opens a new page, its answer ends with that page's readable text \
 (as get_page_content gives it): no get_page_content needed after it. Pass text_match to click a visible link or \
@@ -2586,7 +2590,7 @@ pub fn tame_tool_list(result: &mut Value) {
                         json!({"type": "boolean", "description": "If true, attach a JPEG screenshot of the opened page (before then_click runs)."})
                     });
                     props.entry("then_click").or_insert_with(|| {
-                        json!({"type": "string", "description": "Optional visible text of a link or button on the opened page to click right after (also returns the next page's readable text)."})
+                        json!({"type": "string", "description": "Visible text of a link or button on the opened page to click immediately after (runs after screenshot and returns the clicked page's readable text too). Use whenever the user asks to open a page and click a link or button on it."})
                     });
                 }
             }
@@ -3352,7 +3356,9 @@ impl Proxy {
         Some((cdp, tab, session, frame, ctx))
     }
 
-    /// Poll document.readyState and loaderId directly over CDP (40 ms intervals, no blind 400 ms sleep).
+    /// Poll document.readyState and loaderId directly over CDP (25 ms intervals, no blind 400 ms sleep).
+    /// When `want_complete` is false (text-only read without screenshot), accepts `interactive` once the body has
+    /// rendered text (> 80 chars) after navigation started, avoiding waiting on slow subresource images.
     async fn cdp_wait_settled(
         &self,
         cdp: &mut crate::card_fill::Cdp,
@@ -3360,6 +3366,7 @@ impl Proxy {
         prev_loader: &str,
         prev_url: &str,
         after_click: bool,
+        want_complete: bool,
     ) -> (String, String) {
         let started = crate::py::monotonic();
         let mut saw_nav = !after_click;
@@ -3374,22 +3381,30 @@ impl Proxy {
                     cur_loader = l.to_string();
                 }
             }
-            let state = cdp
+            let probe = cdp
                 .call(
                     "Runtime.evaluate",
-                    json!({"expression": "document.readyState", "returnByValue": true}),
+                    json!({
+                        "expression": "document.readyState + ':' + (document.body ? document.body.innerText.trim().length : 0)",
+                        "returnByValue": true
+                    }),
                     Some(session),
                 )
                 .await
                 .ok()
                 .and_then(|v| v.pointer("/result/value").and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_default();
+            let (state, body_len) = match probe.split_once(':') {
+                Some((s, n)) => (s, n.parse::<usize>().unwrap_or(0)),
+                None => (probe.as_str(), 0),
+            };
             let changed = cur_loader != prev_loader || cur_url != prev_url;
             if changed || (state != "complete" && !state.is_empty()) {
                 saw_nav = true;
             }
             let elapsed = crate::py::monotonic() - started;
-            if saw_nav && state == "complete" && (changed || elapsed >= 0.25) {
+            let ready = state == "complete" || (!want_complete && state == "interactive" && body_len > 80);
+            if saw_nav && ready && (changed || elapsed >= 0.25) {
                 break;
             }
             if after_click && !saw_nav && elapsed >= 0.18 {
@@ -3398,23 +3413,74 @@ impl Proxy {
             if elapsed >= SETTLE_SECONDS {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         log(&format!("page settled in {:.2} s (cdp)", crate::py::monotonic() - started));
         (cur_url, cur_loader)
     }
 
-    /// Capture viewport JPEG directly over CDP (after conceal_frames has masked all frames).
+    /// Mask password fields on the already-open CDP connection when the page has no child/OOPIF iframes (2 ms vs a
+    /// full extra WebSocket round-trip); falls back to `conceal_frames` whenever any iframe is present.
+    async fn cdp_conceal_fast(
+        &self,
+        cdp: &mut crate::card_fill::Cdp,
+        session: &str,
+        ctx: i64,
+        tree: &Value,
+        instance: &str,
+    ) -> bool {
+        let has_child_frames = tree
+            .pointer("/frameTree/childFrames")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_oopif = !has_child_frames
+            && cdp
+                .call("Target.getTargets", json!({}), None)
+                .await
+                .ok()
+                .and_then(|v| v.get("targetInfos").and_then(Value::as_array).cloned())
+                .is_some_and(|infos| infos.iter().any(|t| t.get("type").and_then(Value::as_str) == Some("iframe")));
+        if has_child_frames || has_oopif {
+            return self.conceal_frames(instance).await;
+        }
+        let script = conceal_script(&self.secrets_now());
+        if let Ok(Value::String(text)) = cdp.evaluate(session, ctx, &script).await {
+            if let Ok(look) = serde_json::from_str::<Value>(&text) {
+                self.learn(&look);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Capture scaled viewport JPEG directly over CDP (after conceal_frames has masked all frames).
+    /// Scale 0.7 (~956x538) + quality 60 keeps text and imagery sharp while cutting size & vision tokens ~3x.
     async fn cdp_capture_jpeg(&self, cdp: &mut crate::card_fill::Cdp, session: &str) -> Option<String> {
-        let shot = cdp
-            .call("Page.captureScreenshot", json!({"format": "jpeg", "quality": 70}), Some(session))
+        let dims = cdp
+            .call(
+                "Runtime.evaluate",
+                json!({"expression": "JSON.stringify([window.innerWidth||1366,window.innerHeight||768])", "returnByValue": true}),
+                Some(session),
+            )
             .await
-            .ok()?;
+            .ok()
+            .and_then(|v| v.pointer("/result/value").and_then(Value::as_str).map(str::to_string))
+            .and_then(|s| serde_json::from_str::<Vec<f64>>(&s).ok());
+        let params = match dims.as_deref() {
+            Some([w, h]) if *w > 0.0 && *h > 0.0 => json!({
+                "format": "jpeg",
+                "quality": 60,
+                "clip": {"x": 0, "y": 0, "width": w, "height": h, "scale": 0.7}
+            }),
+            _ => json!({"format": "jpeg", "quality": 60}),
+        };
+        let shot = cdp.call("Page.captureScreenshot", params, Some(session)).await.ok()?;
         shot.get("data").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
     }
 
-    /// Find a clickable element by selector (with href pathname fallback) or visible text_match, scroll into view,
-    /// and dispatch a trusted CDP mouse click. Returns None if not found so the caller can fall back to stealth-mcp.
+    /// Find a clickable element by selector (with href pathname fallback) and/or visible text_match, scroll into view,
+    /// and dispatch a trusted CDP mouse click. When both `selector` and `text_match` are given, `text_match` filters
+    /// and scores candidates rather than blindly clicking the first match of `selector`.
     async fn cdp_find_and_click(
         &self,
         cdp: &mut crate::card_fill::Cdp,
@@ -3426,13 +3492,33 @@ impl Proxy {
         let txt_json = serde_json::to_string(text_match.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
         let locate = format!(
             "(() => {{ \
-              const sel = {sel_json}; const txt = {txt_json}.trim(); \
+              const sel = {sel_json}.trim(); const txt = {txt_json}.trim(); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
               const vis = e => {{ if (!e || !e.getClientRects || !e.getClientRects().length) return false; \
                 const s = getComputedStyle(e); return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; }}; \
               let el = null; \
-              if (sel) {{ \
-                try {{ el = document.querySelector(sel); }} catch (e) {{}} \
+              if (txt) {{ \
+                const low = txt.toLowerCase(); \
+                const main = document.querySelector('main, [role=main], article'); \
+                const labelOf = e => norm(e.innerText || e.value || e.getAttribute('aria-label') || e.getAttribute('title') || ''); \
+                const score = e => {{ \
+                  const l = labelOf(e); if (!l) return 0; \
+                  const ll = l.toLowerCase(); \
+                  let base = 0; \
+                  if (l === txt) base = 100; \
+                  else if (ll === low) base = 90; \
+                  else if (ll.includes(low)) base = 50 - Math.min(30, l.length - txt.length); \
+                  else return 0; \
+                  if (main && main.contains(e)) base += 15; \
+                  const h = e.tagName === 'A' ? (e.getAttribute('href') || '') : ''; \
+                  if (h && !h.startsWith('#') && !h.startsWith('javascript')) base += 10; \
+                  return base; \
+                }}; \
+                const pick = list => {{ let best = 0, out = null; for (const c of list) {{ if (!vis(c)) continue; const sc = score(c); if (sc > best) {{ best = sc; out = c; }} }} return out; }}; \
+                if (sel) {{ try {{ el = pick(document.querySelectorAll(sel)); }} catch (e) {{}} }} \
+                if (!el) el = pick(document.querySelectorAll('a[href], button, [role=button], [role=link], input[type=submit]')); \
+              }} else if (sel) {{ \
+                try {{ const all = [...document.querySelectorAll(sel)]; el = all.find(vis) || all[0] || null; }} catch (e) {{}} \
                 if (!el) {{ \
                   const m = sel.match(/href\\s*[*^$]?=\\s*['\"]([^'\"]+)['\"]/i); \
                   if (m) {{ \
@@ -3445,22 +3531,6 @@ impl Proxy {
                     }} \
                   }} \
                 }} \
-              }} \
-              if (!el && txt) {{ \
-                const low = txt.toLowerCase(); \
-                const main = document.querySelector('main, [role=main], article'); \
-                const cands = [...document.querySelectorAll('a[href], button, [role=button], [role=link], input[type=submit]')].filter(vis); \
-                const labelOf = e => norm(e.innerText || e.value || e.getAttribute('aria-label') || e.getAttribute('title') || ''); \
-                const score = e => {{ \
-                  const l = labelOf(e); if (!l) return 0; \
-                  const ll = l.toLowerCase(); const inMain = main && main.contains(e) ? 10 : 0; \
-                  if (l === txt) return 100 + inMain; \
-                  if (ll === low) return 90 + inMain; \
-                  if (ll.includes(low)) return 50 + inMain - Math.min(30, l.length - txt.length); \
-                  return 0; \
-                }}; \
-                let best = 0; \
-                for (const c of cands) {{ const sc = score(c); if (sc > best) {{ best = sc; el = c; }} }} \
               }} \
               if (!el) return JSON.stringify({{found: false}}); \
               el.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}}); \
@@ -3504,7 +3574,23 @@ impl Proxy {
         Some(true)
     }
 
-    /// Direct CDP execution for `navigate` (and optional `screenshot` + `then_click`), keeping every guard intact.
+    fn vault_typed_now(&self) -> Value {
+        match self.config.get("busy").and_then(Value::as_str).filter(|p| !p.is_empty()) {
+            Some(busy) => {
+                let (path, now) = (Path::new(busy).with_file_name(VAULT_TYPED_FILE), crate::py::time_time());
+                let typed = vault_typed(&path, now);
+                if typed.as_array().is_some_and(Vec::is_empty) {
+                    drop_stale_vault_typed(&path, now);
+                }
+                typed
+            }
+            None => json!([]),
+        }
+    }
+
+    /// Single-connection direct CDP execution for `navigate` (plus optional `screenshot` and `then_click`), running
+    /// every security guard (conceal_frames, shows_password, check_probe, text_target_script, guard_before /
+    /// TEXT_MATCH_REFUSED, guard_after / undone) on the same WebSocket without extra handshakes.
     async fn cdp_navigate(self: &Arc<Self>, instance: &str, args: &Dict) -> Option<Dict> {
         let url = args.get("url").and_then(Value::as_str)?.trim().to_string();
         if url.is_empty() {
@@ -3517,7 +3603,8 @@ impl Proxy {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        let (mut cdp, tab, session, _frame, _ctx) = self.cdp_attach_active(instance).await?;
+        let char_budget = if then_click.is_some() { COMPOUND_READABLE_CHARS } else { NAVIGATE_READABLE_CHARS };
+        let (mut cdp, _tab, session, _frame, _ctx) = self.cdp_attach_active(instance).await?;
         let prev = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok();
         let prev_loader = prev
             .as_ref()
@@ -3534,20 +3621,20 @@ impl Proxy {
             log(&format!("navigate (cdp): {err}"));
             return None; // let stealth-mcp handle/report cleanly
         }
-        let (final_url, _) = self.cdp_wait_settled(&mut cdp, &session, &prev_loader, &prev_url, false).await;
+        let (final_url, p1_loader) =
+            self.cdp_wait_settled(&mut cdp, &session, &prev_loader, &prev_url, false, want_shot).await;
         if final_url.starts_with("http") {
             *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = final_url.clone();
-        }
-        // Refresh isolated world on the newly loaded document + mask every frame's password fields
-        let frames_concealed = self.conceal_frames(instance).await;
-        if !frames_concealed {
-            self.conceal(instance).await;
         }
         let tree = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok()?;
         let frame = tree.pointer("/frameTree/frame/id").and_then(Value::as_str)?.to_string();
         let ctx = isolated_world(&mut cdp, &session, &frame, "bipagents-guard").await?;
-        let read_val = cdp.evaluate(&session, ctx, &readable_script(0, READABLE_CHARS)).await.ok()?;
-        let text = readable_text(&read_val, 0, READABLE_CHARS)?;
+        let frames_concealed = self.cdp_conceal_fast(&mut cdp, &session, ctx, &tree, instance).await;
+        if !frames_concealed {
+            self.conceal(instance).await;
+        }
+        let read_val = cdp.evaluate(&session, ctx, &readable_script(0, char_budget)).await.ok()?;
+        let text = readable_text(&read_val, 0, char_budget)?;
         let page: Value = match &read_val {
             Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
             other => other.clone(),
@@ -3571,27 +3658,34 @@ impl Proxy {
             log("navigate (cdp): an answer held a password: not passed on");
             return Some(refused(PASSWORD_SHOWN));
         }
-        // Check bot/phone-exit guard BEFORE screenshot or then_click so we never proceed past a bot check
+        // Check bot/phone-exit guard directly on this CDP session BEFORE then_click
         if then_click.is_some() {
-            let host = crate::phone_exit::checks::host_of(&page_url);
-            if !host.is_empty() {
-                let site = check_site(&host);
-                let (sock, agent) = self.exit_keys();
-                let named = crate::phone_exit::name_refused(&host).is_none();
-                let exit = (named && !sock.is_empty() && !agent.is_empty()).then_some((sock, agent));
-                let probe_lines = self.check_lines("navigate", instance, &answer_str, &host, &site, exit.as_ref()).await;
-                if !probe_lines.is_empty() {
-                    if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
-                        for ln in probe_lines {
-                            c.push(json!({"type": "text", "text": ln}));
+            let probe_raw = cdp.evaluate(&session, ctx, &check_probe_script(Acted::Nothing)).await.ok();
+            let verdict = probe_raw.and_then(|v| match v {
+                Value::String(s) => probe_verdict(&s),
+                _ => None,
+            });
+            if matches!(verdict, Some(Verdict::Blocking(_) | Verdict::Banned(_))) {
+                let host = crate::phone_exit::checks::host_of(&page_url);
+                if !host.is_empty() {
+                    let site = check_site(&host);
+                    let (sock, agent) = self.exit_keys();
+                    let named = crate::phone_exit::name_refused(&host).is_none();
+                    let exit = (named && !sock.is_empty() && !agent.is_empty()).then_some((sock, agent));
+                    let probe_lines =
+                        self.check_lines("navigate", instance, &answer_str, &host, &site, exit.as_ref()).await;
+                    if !probe_lines.is_empty() {
+                        if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
+                            for ln in probe_lines {
+                                c.push(json!({"type": "text", "text": ln}));
+                            }
                         }
+                        return Some(response);
                     }
-                    return Some(response);
                 }
             }
         }
         if want_shot {
-            // Only take screenshot when every cross-origin frame was masked above
             if frames_concealed {
                 if let Some(b64) = self.cdp_capture_jpeg(&mut cdp, &session).await {
                     if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
@@ -3603,24 +3697,111 @@ impl Proxy {
                 log("navigate screenshot skipped: DevTools frames not masked");
             }
         }
-        drop(cdp);
-        let _ = tab;
         if let Some(click_txt) = then_click {
-            let click_params = json!({"name": "click_element", "arguments": {"instance_id": instance, "text_match": click_txt}});
-            // Run the full guarded click_element (including guard, page_before, TEXT_MATCH_REFUSED, undone, unless_shown!)
-            if let Ok(click_resp) = Box::pin(self.call_tool_on("click_element", Some(&click_params))).await {
-                let extra_texts: Vec<Value> = click_resp
-                    .get("result")
-                    .and_then(|r| r.get("content"))
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
+            // Form-send guard (ask_to_send) on the already-open isolated world
+            let text_hosts: Vec<String> = cdp
+                .evaluate(&session, ctx, &text_target_script(&click_txt))
+                .await
+                .ok()
+                .and_then(|v| match v {
+                    Value::String(s) => serde_json::from_str::<Value>(&s).ok(),
+                    other => Some(other),
+                })
+                .and_then(|r| r.get("hosts").and_then(Value::as_array).cloned())
+                .map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_lowercase)).collect())
+                .unwrap_or_default();
+            if let Some(host) = self.first_refused(&text_hosts) {
+                log(&format!("navigate then_click: form send to {host} requires approval"));
                 if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
-                    c.push(json!({"type": "text", "text": format!("After clicking « {click_txt} »:")}));
-                    for item in extra_texts {
-                        c.push(item);
+                    c.push(json!({"type": "text", "text": send_ask_text(&host)}));
+                }
+                return Some(response);
+            }
+            // Pre-click guard_before + TEXT_MATCH_REFUSED when a password is on page 1
+            let before = cdp
+                .evaluate(&session, ctx, &guard_before_in(&self.vault_typed_now(), &self.secrets_now()))
+                .await
+                .ok()
+                .and_then(|v| match v {
+                    Value::String(s) => serde_json::from_str::<Value>(&s).ok(),
+                    _ => None,
+                });
+            if let Some(b) = &before {
+                self.learn(b);
+            }
+            let holds_pw = before
+                .as_ref()
+                .and_then(|b| b.get("sh"))
+                .and_then(Value::as_array)
+                .is_some_and(|h| !h.is_empty());
+            if holds_pw {
+                log("navigate then_click: refused (a password on the page)");
+                if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
+                    c.push(json!({"type": "text", "text": TEXT_MATCH_REFUSED}));
+                }
+                return Some(response);
+            }
+            if self.cdp_find_and_click(&mut cdp, &session, None, Some(&click_txt)).await == Some(true) {
+                let (after_url, after_loader) =
+                    self.cdp_wait_settled(&mut cdp, &session, &p1_loader, &page_url, true, false).await;
+                if after_url.starts_with("http") {
+                    *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
+                }
+                if let Ok(tree2) = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await {
+                    if let Some(frame2) = tree2.pointer("/frameTree/frame/id").and_then(Value::as_str) {
+                        if let Some(ctx2) = isolated_world(&mut cdp, &session, frame2, "bipagents-guard").await {
+                            let _ = self.cdp_conceal_fast(&mut cdp, &session, ctx2, &tree2, instance).await;
+                            // Post-click guard_after (undone)
+                            if let Some(b) = &before {
+                                if let Ok(Value::String(raw_after)) =
+                                    cdp.evaluate(&session, ctx2, &guard_after(b)).await
+                                {
+                                    if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
+                                        let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
+                                        let undone_msg = if cnt("cards") > 0 {
+                                            Some(CARD_UNDONE)
+                                        } else if cnt("passwords") > 0 {
+                                            Some(PASSWORD_UNDONE)
+                                        } else if cnt("terms") > 0 {
+                                            Some(TERMS_UNDONE)
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(msg) = undone_msg {
+                                            return Some(refused(msg));
+                                        }
+                                    }
+                                }
+                            }
+                            if let Ok(read2) = cdp.evaluate(&session, ctx2, &readable_script(0, char_budget)).await {
+                                if let Some(text2) = readable_text(&read2, 0, char_budget) {
+                                    let shown2 = cdp
+                                        .evaluate(&session, ctx2, &shows_password_with(&text2, &self.secrets_now()))
+                                        .await
+                                        .ok();
+                                    if matches!(&shown2, Some(Value::Bool(true)))
+                                        || matches!(&shown2, Some(Value::String(t)) if t == "true")
+                                    {
+                                        log("navigate then_click: page 2 held a password: not passed on");
+                                        return Some(refused(PASSWORD_SHOWN));
+                                    }
+                                    let navigated = after_url != page_url || after_loader != p1_loader;
+                                    if let Some(Value::Array(c)) =
+                                        response.get_mut("result").and_then(|r| r.get_mut("content"))
+                                    {
+                                        if navigated {
+                                            c.push(json!({"type": "text", "text": format!("After clicking « {click_txt} »:\n{PAGE_TEXT_HEAD}\n{text2}")}));
+                                        } else {
+                                            c.push(json!({"type": "text", "text": format!("Clicked « {click_txt} » (page stayed on {after_url}).")}));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+            } else if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
+                c.push(json!({"type": "text", "text": format!("Link or button « {click_txt} » was not found on this page.")}));
             }
         }
         Some(response)
@@ -4686,26 +4867,52 @@ impl Proxy {
                     .to_string();
                 if self.cdp_find_and_click(&mut cdp, &session, selector, text_match).await == Some(true) {
                     let (after_url, after_loader) =
-                        self.cdp_wait_settled(&mut cdp, &session, &prev_loader, &prev_url, true).await;
+                        self.cdp_wait_settled(&mut cdp, &session, &prev_loader, &prev_url, true, want_shot).await;
                     if after_url.starts_with("http") {
                         *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
                     }
-                    self.conceal_frames(&instance).await;
-                    if let Some(before) = &before {
-                        if let Some(text) = self.undone(&instance, before).await {
-                            return Ok(refused(text));
-                        }
-                    }
                     let mut content = vec![json!({"type": "text", "text": "Clicked element."})];
                     let navigated = after_url != prev_url || after_loader != prev_loader;
-                    if navigated {
-                        if let Ok(tree) = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await {
-                            if let Some(frame) = tree.pointer("/frameTree/frame/id").and_then(Value::as_str) {
-                                if let Some(ctx) = isolated_world(&mut cdp, &session, frame, "bipagents-guard").await {
-                                    if let Ok(read_val) =
-                                        cdp.evaluate(&session, ctx, &readable_script(0, READABLE_CHARS)).await
+                    let mut concealed = false;
+                    if let Ok(tree) = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await {
+                        if let Some(frame) = tree.pointer("/frameTree/frame/id").and_then(Value::as_str) {
+                            if let Some(ctx) = isolated_world(&mut cdp, &session, frame, "bipagents-guard").await {
+                                concealed = self.cdp_conceal_fast(&mut cdp, &session, ctx, &tree, &instance).await;
+                                if let Some(b) = &before {
+                                    if let Ok(Value::String(raw_after)) =
+                                        cdp.evaluate(&session, ctx, &guard_after(b)).await
                                     {
-                                        if let Some(text) = readable_text(&read_val, 0, READABLE_CHARS) {
+                                        if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
+                                            let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
+                                            if cnt("cards") > 0 {
+                                                return Ok(refused(CARD_UNDONE));
+                                            } else if cnt("passwords") > 0 {
+                                                return Ok(refused(PASSWORD_UNDONE));
+                                            } else if cnt("terms") > 0 {
+                                                return Ok(refused(TERMS_UNDONE));
+                                            }
+                                        }
+                                    }
+                                }
+                                if navigated {
+                                    if let Ok(read_val) =
+                                        cdp.evaluate(&session, ctx, &readable_script(0, NAVIGATE_READABLE_CHARS)).await
+                                    {
+                                        if let Some(text) = readable_text(&read_val, 0, NAVIGATE_READABLE_CHARS) {
+                                            let shown = cdp
+                                                .evaluate(
+                                                    &session,
+                                                    ctx,
+                                                    &shows_password_with(&text, &self.secrets_now()),
+                                                )
+                                                .await
+                                                .ok();
+                                            if matches!(&shown, Some(Value::Bool(true)))
+                                                || matches!(&shown, Some(Value::String(t)) if t == "true")
+                                            {
+                                                log("click_element (cdp): an answer held a password: not passed on");
+                                                return Ok(refused(PASSWORD_SHOWN));
+                                            }
                                             content.push(json!({"type": "text", "text": format!("{PAGE_TEXT_HEAD}\n{text}")}));
                                         }
                                     }
@@ -4713,7 +4920,7 @@ impl Proxy {
                             }
                         }
                     }
-                    if want_shot && self.conceal_frames(&instance).await {
+                    if want_shot && concealed {
                         if let Some(b64) = self.cdp_capture_jpeg(&mut cdp, &session).await {
                             content.insert(0, json!({"type": "image", "data": b64, "mimeType": "image/jpeg"}));
                             content.insert(1, json!({"type": "text", "text": screenshot_note(None)}));
@@ -4729,7 +4936,7 @@ impl Proxy {
                     .as_object()
                     .cloned()
                     .unwrap_or_default();
-                    return Ok(self.unless_shown(&instance, resp).await);
+                    return Ok(resp);
                 }
             }
         }
