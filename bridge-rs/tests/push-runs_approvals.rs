@@ -348,10 +348,11 @@ async fn app_follows_run_through_bridge_and_replays_on_reattach() {
 }
 
 /// 07/12, Alex's iPhone (1.2): a small empty grey bubble under Vie's lines, « Je réfléchis… · 5 min » under it, filled
-/// minutes later with the reply. GLM writes a blank text (« \n\n ») before a call of its task list: the bridge holds it
-/// (`WholeWords`) and lets it out alone, just before that call, then holds the reply the model writes for minutes.
+/// minutes later with the reply. GLM writes a blank text (« \n\n ») before a call of its task list: the bridge 1.2 held
+/// it (`WholeWords`) and let it out alone, just before that call, then held the reply the model wrote for minutes. Now
+/// a blank text never comes out alone: it goes with the next words.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_blank_text_before_a_task_list_call_comes_out_alone() {
+async fn a_blank_text_before_a_task_list_call_waits_for_the_next_words() {
     let c = client_with(|data| data["status"] = json!({"enabled": false})).await;
     let run = "run_blank";
     let todos = json!([{"id": "1", "content": "Écrire le podcast", "status": "in_progress"}]);
@@ -385,12 +386,11 @@ async fn a_blank_text_before_a_task_list_call_comes_out_alone() {
             ("message.delta", Some("Données reçues de Wellness. Je rédige et fabrique le podcast.")),
             ("tool.started", Some("agent_ask")),
             ("tool.completed", Some("agent_ask")),
-            // the blank text, alone, before the task list's call
-            ("message.delta", Some("\n\n")),
+            // the blank text never alone: with the reply
             ("tool.started", Some("todo")),
             ("steps.updated", None),
             ("tool.completed", Some("todo")),
-            ("message.delta", Some("Voici ton podcast de la semaine.")),
+            ("message.delta", Some("\n\nVoici ton podcast de la semaine.")),
             ("run.completed", None),
         ]
     );
