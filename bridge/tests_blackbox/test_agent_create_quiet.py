@@ -52,7 +52,9 @@ def test_one_card_alone_is_opened_with_its_web_search_on_whatever_the_card_liste
 def test_several_cards_keep_the_person_with_bip_and_name_the_agents_made(bridges, fakes):
     bridge, _ = place(bridges, fakes, agents=("coach",))
     bip(bridge)
-    budget, courses, sport = card(bridge, "Budget"), card(bridge, "Courses"), card(bridge, "Sport", kind="wellness")
+    # (one card per kind: a card of the same kind takes the place of the one before, guide.rs `key_of`)
+    budget, courses, sport = card(bridge, "Budget", kind="finance"), card(bridge, "Courses", kind="home"), \
+        card(bridge, "Sport", kind="wellness")
     first = accept(bridge, budget)
     # the others still wait: not opened
     assert first["open"] is False and [a["name"] for a in first["together"]] == ["Budget"]
