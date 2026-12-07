@@ -1701,9 +1701,10 @@ pub fn send_ask_text(host: &str) -> String {
     format!(
         "Not done: this sends a form to {host}, and your browser never sends anything to a site for the first time \
          without your person's OK (reading stays free). Call ask_to_send with site \"{host}\" and, in a few plain \
-         words, what you send: a card asks your person « Envoyer sur ce site ? ». Once they say yes, do the same step \
-         again. If you have no ask_to_send, tell them they can allow {host} in your « Sites autorisés ». Nothing was \
-         sent."
+         words, what you send: a card asks your person « Envoyer sur ce site ? », and ask_to_send answers once they \
+         did. Put the same step again in the same reply, right after ask_to_send: it goes through if they said yes, and \
+         is refused again if not. If you have no ask_to_send, tell them they can allow {host} in your « Sites \
+         autorisés ». Nothing was sent."
     )
 }
 
@@ -2236,7 +2237,7 @@ pub const NAVIGATE_READABLE_CHARS: usize = 8_000;
 /// Readable text budget per page when `navigate` returns 2 pages in one call via `then_click` (~1,200 tokens/page).
 pub const COMPOUND_READABLE_CHARS: usize = 4_500;
 /// Links and buttons listed after a page's text, at most.
-pub const READABLE_LINKS: usize = 25;
+pub const READABLE_LINKS: usize = 40;
 
 /// Added to `navigate`'s description (nav-speed, 2/12): its answer carries the page's text.
 pub const NAVIGATE_GIVES_TEXT: &str = "Its answer ends with the loaded page's readable text (title, address, main \
@@ -2378,11 +2379,11 @@ pub fn readable_script(start: usize, limit: usize) -> String {
 const m = document.querySelector('main, [role=main], article'); const mt = m ? f(m.innerText) : ''; \
 const main = mt.length >= 400 && mt.length >= all.length * 0.3; const t = main ? mt : all; const links = []; \
 const fields = []; \
-if ({start} === 0 && b) {{ const seen = new Set(); for (const e of b.querySelectorAll('a[href], button, \
-[role=button], input[type=submit]')) {{ if (links.length >= {READABLE_LINKS}) break; if (!e.getClientRects().length) \
+if ({start} === 0 && b) {{ const seen = new Set(); const pick = (root) => {{ for (const e of root.querySelectorAll('a[href], \
+button, [role=button], input[type=submit]')) {{ if (links.length >= {READABLE_LINKS}) break; if (!e.getClientRects().length) \
 continue; const n = f(e.innerText || e.value || e.getAttribute('aria-label') || e.getAttribute('title') || '').slice(0, 60); if (!n || \
 seen.has(n)) continue; seen.add(n); const h = e.tagName === 'A' ? e.href : ''; links.push(h && !h.startsWith('javascript') \
-? n + ' -> ' + h.slice(0, 120) : n); }} \
+? n + ' -> ' + h.slice(0, 120) : n); }} }}; if (m) pick(m); pick(b); \
 for (const e of b.querySelectorAll('input, select, textarea')) {{ if (fields.length >= 20) break; \
 if (!e.getClientRects().length || getComputedStyle(e).visibility === 'hidden') continue; \
 const tp = (e.getAttribute('type') || (e.tagName === 'SELECT' ? 'select' : (e.tagName === 'TEXTAREA' ? 'textarea' : 'text'))).toLowerCase(); \
