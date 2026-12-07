@@ -714,6 +714,9 @@ pub struct SubscriptionState {
     pub continued_by: Option<String>,
     /// The person tapped Stop on this run (threads/send.rs `stop`): even once it ended, no continuation (`go_on`).
     pub stop_asked: bool,
+    /// When they did (Unix seconds): what they sent after it is their next message, never held by that Stop
+    /// (msg_queue.rs `run_ended`).
+    pub stop_asked_at: Option<f64>,
     /// A message of another household's agent (peers.rs): a guest's turn, never continued (`go_on`).
     pub guest: bool,
     /// Followed again after a bridge restart (`resume`): what started it (a person, a routine, a continuation…) is
@@ -821,6 +824,7 @@ impl Default for SubscriptionState {
             go_on_of: None,
             continued_by: None,
             stop_asked: false,
+            stop_asked_at: None,
             answers: HashMap::new(),
             guest: false,
             resumed: false,
@@ -1470,7 +1474,9 @@ impl RunHub {
     /// The person tapped Stop on this run (threads/send.rs `stop`), whether Hermes still had it or not.
     pub fn ask_stop(&self, agent: &str, run_id: &str) {
         if let Some(sub) = self.subscription(agent, run_id) {
-            lock(&sub.state).stop_asked = true;
+            let mut st = lock(&sub.state);
+            st.stop_asked = true;
+            st.stop_asked_at.get_or_insert_with(crate::py::time_time);
         }
     }
 
@@ -2183,7 +2189,9 @@ impl RunHub {
                 let pending = as_str(event.data.get("pending_steer"));
                 // a continuation the bridge stopped (the person wrote while it started): not their Stop, nothing paused
                 let kind = if st.dropped { "run.completed" } else { kind };
-                queues.run_ended(&sub.agent.name, &sub.run_id, st.session_id.as_deref(), kind, pending.as_deref())
+                let stopped_at = st.stop_asked_at.filter(|_| !st.dropped);
+                let session = st.session_id.as_deref();
+                queues.run_ended(&sub.agent.name, &sub.run_id, session, kind, pending.as_deref(), stopped_at)
             });
             if let (true, Some(push)) = (st.watched && st.end_push && st.followers() == 0 && !follows, self.push.clone()) {
                 let (agent, run_id, session) = (sub.agent.name.clone(), sub.run_id.clone(), st.session_id.clone());

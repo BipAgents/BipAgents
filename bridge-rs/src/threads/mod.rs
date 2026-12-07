@@ -1248,6 +1248,10 @@ async fn rename(
     Ok(web::ok(served(&threads, &agent, &thread, true).await.map_err(unavailable)?))
 }
 
+/// How long a deletion waits for the turn it stopped to end (a tool call ends first): past it, refused (409), nothing
+/// deleted.
+const DELETE_WAIT: Duration = Duration::from_secs(20);
+
 /// Deletes a thread: its Hermes sessions and its journal rows. The main thread keeps its id and starts again empty
 /// (its next conversation becomes its first segment).
 async fn delete_thread(
@@ -1263,16 +1267,48 @@ async fn delete_thread(
     if thread.kind == "main" && crate::family_thread::is_common(&state.config(), &agent.name) {
         return Err(HttpError::new(409, "the family's conversation is everyone's: it can't be deleted"));
     }
+    // A turn going on in it (a reply being written, or one just stopped and still ending): stopped as the person's Stop
+    // stops it, and its end waited for. Hermes deletes no session a turn still holds (v0.23.1: 409
+    // `session_active_turn`). 07/12, measured on the real Hermes: « stop » then delete at once was refused, the
+    // stopped turn wrote its cut reply a moment later, and the conversation stayed, cut reply in it (J03 follow-ups).
+    let deadline = tokio::time::Instant::now() + DELETE_WAIT;
+    let held: Vec<String> = threads.segments(&thread.id).await?.into_iter().map(|s| s.session_id).collect();
+    for run in held.iter().filter_map(|s| state.hub.session_run(&agent.name, s)) {
+        state.hub.withdraw_restart(&agent.name, &run);
+        state.hub.ask_stop(&agent.name, &run);
+        if let Err(exc) = state.hermes.stop_run(&agent, &run).await {
+            tracing::info!(agent = %agent.name, run_id = %run, error = %exc, "deletion: turn not stopped (over?)");
+        }
+    }
+    let running = |s: &String| state.hub.session_run(&agent.name, s).is_some();
+    while held.iter().any(running) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let _guard = threads.registry.lock().await;
     let segments = threads.segments(&thread.id).await?;
     for segment in &segments {
-        match threads.hermes.delete_session(&agent, &segment.session_id).await {
-            Ok(()) | Err(crate::hermes::HermesError::Http { status: 404, .. }) => {}
-            Err(exc) => return Err(HttpError::new(502, format!("Hermes refused the deletion: {}", exc.type_name()))),
+        loop {
+            match threads.hermes.delete_session(&agent, &segment.session_id).await {
+                Ok(()) | Err(crate::hermes::HermesError::Http { status: 404, .. }) => break,
+                // its turn's end not quite written yet (Hermes frees the session right after)
+                Err(crate::hermes::HermesError::Http { status: 409, .. }) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Err(crate::hermes::HermesError::Http { status: 409, .. }) => {
+                    let still = "a reply is still ending in this conversation: try again in a moment";
+                    return Err(HttpError::new(409, still));
+                }
+                Err(exc) => {
+                    return Err(HttpError::new(502, format!("Hermes refused the deletion: {}", exc.type_name())));
+                }
+            }
         }
+        threads.source(&agent).forget(&segment.session_id);
     }
-    // where its long turns' time went (sites): with it (turn_status.rs, review R1)
+    // what waited to start in it goes with it (it would start in a session Hermes no longer has)
     let sessions: Vec<String> = segments.iter().map(|s| s.session_id.clone()).collect();
+    crate::msg_queue::queues_of(&state).forget_sessions(&agent.name, &sessions);
+    // where its long turns' time went (sites): with it (turn_status.rs, review R1)
     threads.store.forget_turn_times(&agent.name, &sessions).await?;
     threads.store.run("DELETE FROM thread_segments WHERE thread_id = ?", vec![text(&thread.id)]).await?;
     threads.store.run("DELETE FROM notifications WHERE thread_id = ?", vec![text(&thread.id)]).await?;

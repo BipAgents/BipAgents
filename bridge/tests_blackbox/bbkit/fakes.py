@@ -300,6 +300,12 @@ class FakeHermes(Fake):
                                          sse("run.completed", run_id="run_l1", output="Salut")]
         self.patched: List[Dict[str, Any]] = []
         self.deleted: List[str] = []
+        # Hermes v0.23.1 as measured on 07/12 (J03 follow-ups): a session a turn still holds is not deleted (409
+        # `session_active_turn`: a stopped turn holds it until its cut reply is written), and a deleted one is gone for
+        # good (read: 404; a run started in it: 409 `not_found`). `turn_holds(agent, session)`: whether a turn holds it
+        # (the scripted model's runs, bbkit/model.py).
+        self.turn_holds: Callable[[str, str], bool] = lambda agent, session: False
+        self.retired: set = set()   # (agent, session id) deleted
         # Hermes' titler writing a deleted session that had a chat back (an empty row titled from the request, source
         # « unknown »), `revive` times, `revive_after` seconds after its deletion.
         self.revive, self.revive_after = 0, 1.0
@@ -518,6 +524,9 @@ class FakeHermes(Fake):
         if len(parts) == 3 and method == "GET":
             if session_id in mine:
                 return JSONResponse({"session": self._session_counters(agent, session_id)})
+            if (agent, session_id) in self.retired:
+                return JSONResponse({"error": {"message": f"Session not found: {session_id}",
+                                               "code": "session_not_found"}}, status_code=404)
             return JSONResponse({"id": session_id, **self.default_session})
         if len(parts) == 3 and method == "PATCH":
             body = seen.json() or {}
@@ -531,7 +540,12 @@ class FakeHermes(Fake):
                 mine[session_id].update(body)
             return JSONResponse({})
         if len(parts) == 3 and method == "DELETE":
+            if session_id in mine and self.turn_holds(agent, session_id):
+                return JSONResponse({"error": {"message": f"session '{session_id}' (or a delegate child) has an active "
+                                               "turn lease or compression lock", "code": "session_active_turn"}},
+                                    status_code=409)
             self.deleted.append(session_id)
+            self.retired.add((agent, session_id))
             if mine.pop(session_id, None) is None:
                 return JSONResponse({"error": f"Session not found: {session_id}"}, status_code=404)
             # its messages with it, as Hermes deletes them: a turn still ending that writes into it afterwards brings
