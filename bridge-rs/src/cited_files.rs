@@ -96,6 +96,92 @@ pub fn cited(config: &Config, agent: &AgentConfig, text: &str) -> Vec<String> {
     out
 }
 
+/// Whether `path` is another agent's file this one only reads (`/lecture/<agent>/…`, or its copy fetched into
+/// `/fichiers/partages/<agent>/…`): never handed to the person from a work's hand-back (its holder decides).
+fn others(path: &str) -> bool {
+    path.starts_with("/lecture/") || path.starts_with("/fichiers/partages/")
+}
+
+/// The files a finished background work hands over with its message, besides the `MEDIA:` lines of its report
+/// (Alex 07/12: Wellness's task wrote its report in `/partage`, then said « le rapport est là »; nothing was in the
+/// conversation). Its agent's own files only (the rules above), never another agent's it reads ([`others`]):
+/// - the ones its report cites, wherever they are in its folders (`/partage`, `/envoi`, `/workspace`, `~/…`);
+/// - the ones its tool calls name (`calls`: their arguments, a `write_file` path, a shell command) that changed since
+///   the work started (`since`, seconds since the epoch): what it wrote, not what it only read.
+pub fn of_work(config: &Config, agent: &AgentConfig, report: &str, calls: &[String], since: f64) -> Vec<String> {
+    let carried: Vec<String> = crate::media::extract_media(report).1.iter().map(|p| as_seen(p)).collect();
+    let mut out: Vec<String> = cited(config, agent, report).into_iter().filter(|p| !others(p)).collect();
+    // a second of slack: a file system's times may be rounded
+    let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64((since - 1.0).max(0.0));
+    for call in calls.iter().filter(|c| may_cite(c)) {
+        for path in cited_paths(call) {
+            if out.len() >= MAX_CARDS {
+                return out;
+            }
+            if others(&path) || carried.contains(&path) || out.contains(&path) {
+                continue;
+            }
+            let written = crate::sent_files::cited_file_meta(config, agent, &path)
+                .and_then(|meta| meta.modified().ok())
+                .is_some_and(|at| at >= since);
+            if written {
+                tracing::info!(target: "bipbridge::media", agent = %agent.name, path = %path,
+                    "a file the background work wrote handed over with its message");
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// What the tool calls of a conversation (Hermes' rows, oldest first) were given: each call's arguments, their texts
+/// one per line (a `write_file`'s path and content, a shell command), for [`of_work`].
+pub fn call_texts(rows: &[crate::Dict]) -> Vec<String> {
+    fn texts(value: &serde_json::Value, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(s) => out.push(s.clone()),
+            serde_json::Value::Array(items) => items.iter().for_each(|v| texts(v, out)),
+            serde_json::Value::Object(map) => map.values().for_each(|v| texts(v, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(serde_json::Value::Array(calls)) = row.get("tool_calls") else { continue };
+        for call in calls {
+            let Some(arguments) = call.get("function").and_then(|f| f.get("arguments")) else { continue };
+            // Hermes keeps them as the model wrote them: a JSON text (else already an object)
+            let parsed = match arguments {
+                serde_json::Value::String(raw) => serde_json::from_str(raw).unwrap_or(arguments.clone()),
+                other => other.clone(),
+            };
+            let mut found = Vec::new();
+            texts(&parsed, &mut found);
+            if !found.is_empty() {
+                out.push(found.join("\n"));
+            }
+        }
+    }
+    out
+}
+
+/// The text of a written report among `files` (Markdown or plain text), at most `chars` characters: what the
+/// hand-back's message gives when the work's own answer only points to it (« c'est dans /partage/rapport.md »).
+pub fn report_text(config: &Config, agent: &AgentConfig, files: &[String], chars: usize) -> Option<String> {
+    use std::io::Read;
+    files.iter().find_map(|path| {
+        let lower = path.to_lowercase();
+        if ![".md", ".markdown", ".txt"].iter().any(|ext| lower.ends_with(ext)) {
+            return None;
+        }
+        let (_, file) = crate::sent_files::open_working(config, agent, path).ok()?;
+        let mut bytes = Vec::new();
+        file.take((chars * 4) as u64).read_to_end(&mut bytes).ok()?;
+        let text: String = String::from_utf8_lossy(&bytes).chars().take(chars).collect();
+        (!text.trim().is_empty()).then_some(text)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +248,45 @@ mod tests {
         // over the size limit: nothing
         config.limits.upload_max_bytes = 3;
         assert_eq!(cited(&config, &agent, "/envoi/notes.md"), Vec::<String>::new());
+    }
+
+    /// Alex 07/12: a background task wrote its report in a file and only said where; the hand-back attaches what it
+    /// wrote since it started (named in its tool calls) and what its report cites, gives the report's text, and never
+    /// another agent's file it reads.
+    #[test]
+    fn a_works_files_are_the_ones_it_wrote_or_cites_never_another_agents() {
+        let (_dir, config, agent) = setup();
+        let outbox = crate::agent_files::external_outbox(&config, "vie");
+        std::fs::create_dir_all(&outbox).unwrap();
+        let started = crate::py::time_time();
+        std::fs::write(outbox.join("rapport.md"), "# Sommeil\n- 7 h 10 en moyenne\n").unwrap();
+        std::fs::write(outbox.join("vieux.md"), "ancien").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(outbox.join("vieux.md")).unwrap().set_modified(old).unwrap();
+        std::fs::write(outbox.join("cite.pdf"), b"%PDF").unwrap();
+        let rows: Vec<crate::Dict> = serde_json::from_value(serde_json::json!([
+            {"role": "user", "content": "Fais un rapport"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "read_file", "arguments": "{\"path\": \"/envoi/vieux.md\"}"}},
+                {"function": {"name": "write_file",
+                              "arguments": "{\"path\": \"/envoi/rapport.md\", \"content\": \"# Sommeil\\n\"}"}},
+                {"function": {"name": "terminal", "arguments": {"command": "cp /lecture/wellness/x.md /tmp/y.md"}}},
+            ]},
+            {"role": "tool", "content": "ok"},
+        ]))
+        .unwrap();
+        let calls = call_texts(&rows);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(calls[1].contains("/envoi/rapport.md") && calls[1].contains("# Sommeil\n"), "{calls:?}");
+        let report = "Le rapport est prêt, dans le dossier partagé. Voir aussi /envoi/cite.pdf et /lecture/wellness/x.md.";
+        let files = of_work(&config, &agent, report, &calls, started);
+        // cited first, then written; the file it only read (older than the work) and another agent's: never
+        assert_eq!(files, ["/envoi/cite.pdf", "/envoi/rapport.md"]);
+        assert_eq!(report_text(&config, &agent, &files, 6000).as_deref(), Some("# Sommeil\n- 7 h 10 en moyenne\n"));
+        assert_eq!(report_text(&config, &agent, &files, 9).as_deref(), Some("# Sommeil"));
+        // a file it hands over already (`MEDIA:`): not twice
+        let carried = format!("{report}\nMEDIA:/envoi/rapport.md");
+        assert_eq!(of_work(&config, &agent, &carried, &calls, started), ["/envoi/cite.pdf"]);
+        assert!(others("/lecture/wellness/x.md") && others("/fichiers/partages/wellness/x.md") && !others("/partage/x.md"));
     }
 }

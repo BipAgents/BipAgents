@@ -1659,6 +1659,8 @@ impl Jobs {
             job.insert("error".into(), json!(tk::head(error, 300)));
             job.insert("finished".into(), json!(now));
         }
+        // what the bridge made for its run (made_files.rs: a page, an audio), handed over with its message
+        let made = crate::made_files::MADE.in_run(&agent.name, &run_id);
         job.insert("stopping".into(), Value::Null);
         job.insert("stop_asked".into(), Value::Null);
         job.insert("run_id".into(), Value::Null);
@@ -1687,7 +1689,7 @@ impl Jobs {
             return;
         };
         let why = (!reason.is_empty()).then_some(reason.as_str());
-        self.hand_back(&handback, agent, job, &from, &full, why).await;
+        self.hand_back(&handback, agent, job, &from, &full, why, made).await;
         self.report_back(&handback, agent, job, &full, why).await;
     }
 
@@ -1800,6 +1802,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         from: &str,
         report: &str,
         why: Option<&str>,
+        made: Vec<String>,
     ) {
         use crate::handback as hb;
         let config = self.config.get();
@@ -1807,8 +1810,45 @@ tell them in one plain sentence that {} finished it and has its result for them;
         let title = tk::str_or_empty(job.get("title"));
         let lang = hb::language_of(&config, agent);
         let (_, mut links) = crate::media::extract_media(report);
-        links.dedup();
-        links.truncate(hb::LINKS_MAX - 1);
+        // the work's files wherever it wrote them, not only its `MEDIA:` lines (Alex 07/12: Wellness's report written
+        // in /partage, its message « le rapport est là » with nothing in the conversation): what the bridge made for
+        // its run, what its report cites, what its tool calls wrote since it started (cited_files.rs `of_work`)
+        links.extend(made);
+        let rows = self.hermes.session_messages(agent, &tk::str_or_empty(job.get("session_id"))).await.unwrap_or_default();
+        let calls = crate::cited_files::call_texts(&rows);
+        let since = job.get("created").and_then(Value::as_f64).unwrap_or(0.0);
+        let (shared, owner, said, before) = (self.config.clone(), agent.clone(), report.to_string(), links.clone());
+        let found = tokio::task::spawn_blocking(move || {
+            let config = shared.get();
+            let mut files = before;
+            files.extend(crate::cited_files::of_work(&config, &owner, &said, &calls, since));
+            let mut seen = std::collections::HashSet::new();
+            files.retain(|l| seen.insert(l.clone()));
+            files.truncate(hb::LINKS_MAX - 1);
+            let text = crate::cited_files::report_text(&config, &owner, &files, hb::NOTE_CHARS);
+            (files, text)
+        })
+        .await;
+        let text = match found {
+            Ok((files, text)) => {
+                links = files;
+                text
+            }
+            Err(_) => {
+                links.dedup();
+                links.truncate(hb::LINKS_MAX - 1);
+                None
+            }
+        };
+        // its answer only points to the report it wrote (« c'est dans /partage/rapport.md »): the message gives the
+        // report's own words (handback.rs `INSTRUCTIONS`: the message is the result), the file attached beside them
+        let told = match text.map(|t| t.trim().to_string()) {
+            Some(text) if !report.contains(&text) && tk::strip(report).chars().count() < text.chars().count() => {
+                format!("{}\n\n{text}", report.trim_end())
+            }
+            _ => report.to_string(),
+        };
+        let report = told.as_str();
         // a task that made its own page delivers it: no « Rapport — » page beside it saying the same (2026-10-31, the
         // Pyla's starred tables shown three times in one message). Since 04/12 the report is the message itself
         // (handback.rs `INSTRUCTIONS`): its page is still kept among the agent's pages, never attached to the message

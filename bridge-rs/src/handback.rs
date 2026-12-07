@@ -74,7 +74,7 @@ pub const LINKS_MAX: usize = 6;
 /// the conversation's prompt cache with it). Since 04/12 (Alex on 1.2: « les rapports, que ça ne se mette pas dans un
 /// truc à ouvrir ») the message IS the result: its content in the chat's own forms (headings, lists, bold), the apps
 /// fold it past about twelve lines (« Afficher plus », in place); no report page to open any more.
-pub const INSTRUCTIONS: &str = "Write ONE message to your person now, in their language, in plain words for someone who is not technical. Start with one short sentence saying the work is done, then give its result itself, taken from the report below: short headings (« ## … ») when it has several parts, short bullet lists, **bold** for the key figures, names and prices. Keep every useful fact (figures, names, prices, dates, places, sites); leave out how you worked. This message is the result: never say that a report or a page will open, never point to one. Never write ids, reference numbers, codes (« HTTP 200 »), file names, paths or tool names; say dates as people do (« aujourd'hui », « demain », « lundi 26 octobre », never 2026-10-26). Then end with the lines given below, if any, each alone on its own line, exactly as written. No tools, no questions unless something truly needs their decision.";
+pub const INSTRUCTIONS: &str = "Write ONE message to your person now, in their language, in plain words for someone who is not technical. Start with one short sentence saying the work is done, then give its result itself, taken from the report below: short headings (« ## … ») when it has several parts, short bullet lists, **bold** for the key figures, names and prices. Keep every useful fact (figures, names, prices, dates, places, sites); leave out how you worked. This message is the result: never say that a report or a page will open, never point to one, never say the result is somewhere else (a file, a folder, the shared folder): your person sees only this message and the files attached to it. Never write ids, reference numbers, codes (« HTTP 200 »), file names, paths or tool names; say dates as people do (« aujourd'hui », « demain », « lundi 26 octobre », never 2026-10-26). Then end with the lines given below, if any, each alone on its own line, exactly as written. No tools, no questions unless something truly needs their decision.";
 
 /// The same when the work made a page (its own, or the report's): the message only introduces it. 2026-10-31, Alex's
 /// « Vérifier restaurants étoilés près du Pyla »: one message held the same three tables three times — the agent's
@@ -532,7 +532,7 @@ stands).",
 fn note_saying(kind: &str, head: &str, report: &str, links: &[String]) -> String {
     let lines: String = links.iter().map(|l| format!("MEDIA:{l}\n")).collect();
     let end = if lines.is_empty() {
-        "No link to give: the result is in this conversation.".to_string()
+        "No file to attach: the result is your message itself.".to_string()
     } else {
         format!("End your message with these lines:\n{}", lines.trim_end())
     };
@@ -1015,7 +1015,7 @@ calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` →
         assert!(note.starts_with("<!--bip:subtask\nThe sub-agent your background work « Prénoms de lapin » launched"));
         assert!(note.contains("after that work ended") && note.contains(INSTRUCTIONS));
         assert!(note.contains("- Noisette\n- Caramel") && note.matches("-->").count() == 1, "{note}");
-        assert!(note.contains("No link to give"));
+        assert!(note.contains("No file to attach: the result is your message itself."));
         let today = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
         let text = subagent_template("fr", "Prénoms de lapin", "- Noisette\n- Caramel", &[], today);
         assert!(text.starts_with("C'est fait : « Prénoms de lapin »") && text.contains("Noisette"), "{text}");

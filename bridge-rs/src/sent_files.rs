@@ -309,6 +309,12 @@ fn open_source(config: &Config, agent: &AgentConfig, path: &str) -> Result<std::
 /// folders mounted by hand; never copied out of a container), a regular file reached name by name without a link,
 /// not secret-looking, a type the apps open, at most the upload limit.
 pub(crate) fn cited_file(config: &Config, agent: &AgentConfig, path: &str) -> Option<u64> {
+    cited_file_meta(config, agent, path).map(|meta| meta.len())
+}
+
+/// `cited_file`'s file, its size and its last change: a finished work's hand-back tells the files it wrote (changed
+/// since it started) from the ones it only read (jobs.rs `hand_back`, cited_files.rs `of_work`).
+pub(crate) fn cited_file_meta(config: &Config, agent: &AgentConfig, path: &str) -> Option<std::fs::Metadata> {
     crate::media::content_type_of(path)?;
     for (prefix, folders) in places_of(config, agent, false) {
         let Some(rest) = under(path, &prefix) else { continue };
@@ -318,7 +324,7 @@ pub(crate) fn cited_file(config: &Config, agent: &AgentConfig, path: &str) -> Op
         }
         let file = folders.iter().filter_map(|folder| open_beneath(folder, &relative).ok()).max_by_key(modified)?;
         let meta = file.metadata().ok().filter(|m| m.is_file())?;
-        return (meta.len() <= config.limits.upload_max_bytes).then_some(meta.len());
+        return (meta.len() <= config.limits.upload_max_bytes).then_some(meta);
     }
     None
 }

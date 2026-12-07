@@ -439,7 +439,7 @@ def test_a_finished_task_is_handed_back_to_the_conversation_that_asked(bridges, 
     assert "bip:newer" not in turn["input"], "nothing came since it started: the note as always"
     # the message is the result itself (04/12, Alex: « que ça ne se mette pas dans un truc à ouvrir »): no page in it
     assert "This message is the result" in turn["input"] and "MEDIA:" not in turn["input"]
-    assert "- Arket : 129 €" in turn["input"] and turn["input"].endswith("in this conversation.\n-->")
+    assert "- Arket : 129 €" in turn["input"] and turn["input"].endswith("the result is your message itself.\n-->")
 
     # the agent's message is the conversation's own item (background_turn.rs: no Boîte copy of it), its journal row
     # points at it and is pushed; the report's page is not one of its attachments
