@@ -37,11 +37,12 @@ pub fn tool() -> Value {
     json!({
         "name": TOOL_NAME,
         "description": "The BipAgents app's help: where a setting or feature is (exact labels, iPhone and Android) and \
-    what it does. Read it before answering any question about the app.",
+    what it does. Read it before answering any question about the app (where to change something, how to do it), \
+    even about your own voice, name or settings.",
         "inputSchema": {"type": "object", "properties": {
             "topic": {"type": "string", "enum": topics()},
-            "lang": {"type": "string", "description": "fr, en, de or es; default: yours"},
-        }, "required": ["topic"]},
+            "lang": {"type": "string", "enum": ["fr", "en", "de", "es"], "description": "the language your person wrote in"},
+        }, "required": ["topic", "lang"]},
         "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
     })
 }
