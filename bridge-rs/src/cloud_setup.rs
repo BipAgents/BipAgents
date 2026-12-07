@@ -1103,6 +1103,11 @@ fn become_guide(config: &SharedConfig, id: &str, lang: &str) -> anyhow::Result<(
     let agent = snapshot.agents.get(id).ok_or_else(|| anyhow::anyhow!("no agent {id}"))?;
     crate::guide::guide_from_claim(&snapshot, agent, lang)?;
     crate::guide::sync_soul(&snapshot, agent);
+    // its tool diet as the guide's (tool_diet.rs: its cards in view), written now: the claim restarts nothing, and the
+    // prepared agent's diet (an everyday agent's, propose_agent behind the tool search) stayed until the bridge's next
+    // start (07/12, a beta tester's renewed place: asked for an agent, GLM-5.3 Flash's call ended on the in-view
+    // propose_task until the brake, whose rescue started empty background tasks; no card)
+    crate::profile_files::reconcile(&snapshot, agent)?;
     Ok(())
 }
 

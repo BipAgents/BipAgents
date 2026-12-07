@@ -986,6 +986,50 @@ async fn the_apps_placeholder_claims_bip_the_guide_with_its_welcome() {
     assert_eq!(bipbridge::guide::view(&shared.get())["welcome"], json!({}));
 }
 
+/// The guide's cards in view from its first conversation (bug 07/12, a beta tester's place renewed: Bip, made the
+/// guide at the claim, kept the prepared agent's tool diet, its cards behind the tool search, until the bridge's next
+/// restart; asked « Crée-moi un agent … », GLM-5.3 Flash started empty background tasks instead of the card).
+#[tokio::test]
+async fn the_guide_made_at_the_claim_has_its_cards_in_view() {
+    let _claims = CLAIMS.lock().await;
+    use axum::routing::{any, get};
+    let gateway = common::spawn_fake(
+        Router::new()
+            .route("/p/{profile}/v1/capabilities", get(|| async { axum::Json(json!({})) }))
+            .fallback(any(|| async { (axum::http::StatusCode::CREATED, axum::Json(json!({"id": "s1"}))) })),
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = cloud(dir.path());
+    config.hermes.hub_url = gateway.clone();
+    config.agents.clear();
+    let home = dir.path().join(".hermes");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.yaml"), "model:\n  provider: openrouter\n  default: openrouter/auto\n").unwrap();
+    std::fs::write(home.join(".env"), "# Hermes\nAPI_SERVER_ENABLED=true\n").unwrap();
+    let shared = bipbridge::config::SharedConfig::new(config.clone());
+    let run = fake_hermes(home.clone(), Arc::default());
+    let http = reqwest::Client::new();
+    done(&config, false);
+    assert_eq!(cloud_setup::prepare_place(&shared, &http, Some(run.clone())).await.unwrap(), Some("agent".into()));
+    let in_view = |name: &str| {
+        std::fs::read_to_string(home.join("profiles/agent/config.yaml"))
+            .unwrap()
+            .contains(&format!("!mcp__bipagents__{name}"))
+    };
+    assert!(in_view("start_task"), "the prepared agent's diet is written");
+    assert!(!in_view("suggest_switch"), "not the guide yet");
+    let wanted = ClaimRequest::from_value(&json!({
+        "model": {"provider": "custom", "name": "glm-5.3", "key": "sk-eu-0123456789", "base_url": "https://api.eurouter.example/v1"},
+        "agents": [{"name": "Agent", "kind": "daily"}], "language": "fr"}))
+    .unwrap();
+    cloud_setup::claim_server(&shared, &wanted, &http, Some(run)).await.unwrap();
+    assert_eq!(bipbridge::guide::view(&shared.get())["guide"], "agent");
+    for card in ["propose_agent", "propose_team", "suggest_switch"] {
+        assert!(in_view(card), "{card} in view without a restart");
+    }
+}
+
 #[test]
 fn the_first_agents_name_at_the_claim() {
     assert_eq!(cloud_setup::first_agent_name("Agent"), "Bip");
