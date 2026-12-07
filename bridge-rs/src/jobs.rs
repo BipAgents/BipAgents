@@ -1659,8 +1659,10 @@ impl Jobs {
             job.insert("error".into(), json!(tk::head(error, 300)));
             job.insert("finished".into(), json!(now));
         }
-        // what the bridge made for its run (made_files.rs: a page, an audio), handed over with its message
-        let made = crate::made_files::MADE.in_run(&agent.name, &run_id);
+        // its last run, whose made files (made_files.rs: a page, an audio) its message hands over (`hand_back`)
+        if !run_id.is_empty() {
+            job.insert("last_run_id".into(), json!(run_id));
+        }
         job.insert("stopping".into(), Value::Null);
         job.insert("stop_asked".into(), Value::Null);
         job.insert("run_id".into(), Value::Null);
@@ -1689,7 +1691,7 @@ impl Jobs {
             return;
         };
         let why = (!reason.is_empty()).then_some(reason.as_str());
-        self.hand_back(&handback, agent, job, &from, &full, why, made).await;
+        self.hand_back(&handback, agent, job, &from, &full, why).await;
         self.report_back(&handback, agent, job, &full, why).await;
     }
 
@@ -1802,7 +1804,6 @@ tell them in one plain sentence that {} finished it and has its result for them;
         from: &str,
         report: &str,
         why: Option<&str>,
-        made: Vec<String>,
     ) {
         use crate::handback as hb;
         let config = self.config.get();
@@ -1813,7 +1814,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
         // the work's files wherever it wrote them, not only its `MEDIA:` lines (Alex 07/12: Wellness's report written
         // in /partage, its message « le rapport est là » with nothing in the conversation): what the bridge made for
         // its run, what its report cites, what its tool calls wrote since it started (cited_files.rs `of_work`)
-        links.extend(made);
+        links.extend(crate::made_files::MADE.in_run(&agent.name, &tk::str_or_empty(job.get("last_run_id"))));
         let rows = self.hermes.session_messages(agent, &tk::str_or_empty(job.get("session_id"))).await.unwrap_or_default();
         let calls = crate::cited_files::call_texts(&rows);
         let since = job.get("created").and_then(Value::as_f64).unwrap_or(0.0);
