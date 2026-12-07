@@ -2295,7 +2295,7 @@ async fn human_pause(min_ms: u64, max_ms: u64) {
 }
 
 /// Type text into the currently focused element at human keystroke cadence (`keyDown`/`keyUp` per character).
-async fn cdp_type_human(cdp: &mut Cdp, session: &str, text: &str) {
+async fn cdp_type_human(cdp: &mut crate::card_fill::Cdp, session: &str, text: &str) {
     for ch in text.chars() {
         let s = ch.to_string();
         let (key, payload_text) = if ch == '\n' { ("Enter", "\r") } else { (s.as_str(), s.as_str()) };
@@ -4155,6 +4155,144 @@ impl Proxy {
         .cloned()
     }
 
+    /// Direct CDP execution for `click_element` (extracted from `call_tool` to keep its async stack frame small).
+    async fn cdp_click_element(
+        self: &Arc<Self>,
+        instance: &str,
+        args: &Dict,
+        before: Option<&Value>,
+        holds: bool,
+        want_shot: bool,
+    ) -> Option<Dict> {
+        let selector = args.get("selector").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+        let text_match = args.get("text_match").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+        let follow_clicks: Vec<String> = match args.get("then_click") {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                .take(6)
+                .collect(),
+            Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
+            _ => Vec::new(),
+        };
+        let (mut cdp, _tab, session) = self.cdp_attach_tab(instance).await?;
+        let prev = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok();
+        let prev_loader = prev
+            .as_ref()
+            .and_then(|t| t.pointer("/frameTree/frame/loaderId").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let prev_url = prev
+            .as_ref()
+            .and_then(|t| t.pointer("/frameTree/frame/url").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        match self.cdp_find_and_click(&mut cdp, &session, selector, text_match).await {
+            Err(refusal_msg) => Some(refused(&refusal_msg)),
+            Ok(true) => {
+                let mut step_notes = vec!["Clicked element.".to_string()];
+                let mut cur_loader = prev_loader.clone();
+                let mut cur_url = prev_url.clone();
+                for next_txt in &follow_clicks {
+                    if holds {
+                        return Some(refused(TEXT_MATCH_REFUSED));
+                    }
+                    let (u, l) = self.cdp_wait_settled(&mut cdp, &session, &cur_loader, &cur_url, true, false).await;
+                    cur_url = u;
+                    cur_loader = l;
+                    human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
+                    let looks_sel = next_txt.starts_with('#')
+                        || next_txt.starts_with('.')
+                        || next_txt.starts_with('[')
+                        || next_txt.contains('>');
+                    let res = if looks_sel {
+                        self.cdp_find_and_click(&mut cdp, &session, Some(next_txt), None).await
+                    } else {
+                        self.cdp_find_and_click(&mut cdp, &session, None, Some(next_txt)).await
+                    };
+                    match res {
+                        Err(refusal_msg) => return Some(refused(&refusal_msg)),
+                        Ok(true) => step_notes.push(format!("Clicked « {next_txt} ».")),
+                        Ok(false) => {
+                            step_notes.push(format!("Follow-up « {next_txt} » not found."));
+                            break;
+                        }
+                    }
+                }
+                let (after_url, after_loader) =
+                    self.cdp_wait_settled(&mut cdp, &session, &prev_loader, &prev_url, true, want_shot).await;
+                if after_url.starts_with("http") {
+                    *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
+                }
+                let mut content = vec![json!({"type": "text", "text": step_notes.join(" ")})];
+                let navigated = after_url != prev_url || after_loader != prev_loader;
+                let mut concealed = false;
+                if let Ok(tree) = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await {
+                    if let Some(frame) = tree.pointer("/frameTree/frame/id").and_then(Value::as_str) {
+                        if let Some(ctx) = isolated_world(&mut cdp, &session, frame, "bipagents-guard").await {
+                            concealed = self.cdp_conceal_fast(&mut cdp, &session, ctx, &tree, instance).await;
+                            if let Some(b) = before {
+                                if let Ok(Value::String(raw_after)) =
+                                    cdp.evaluate(&session, ctx, &guard_after(b)).await
+                                {
+                                    if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
+                                        let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
+                                        if cnt("cards") > 0 {
+                                            return Some(refused(CARD_UNDONE));
+                                        } else if cnt("passwords") > 0 {
+                                            return Some(refused(PASSWORD_UNDONE));
+                                        } else if cnt("terms") > 0 {
+                                            return Some(refused(TERMS_UNDONE));
+                                        }
+                                    }
+                                }
+                            }
+                            if navigated {
+                                if let Ok(read_val) =
+                                    cdp.evaluate(&session, ctx, &readable_script(0, NAVIGATE_READABLE_CHARS)).await
+                                {
+                                    if let Some(text) = readable_text(&read_val, 0, NAVIGATE_READABLE_CHARS) {
+                                        let shown = cdp
+                                            .evaluate(
+                                                &session,
+                                                ctx,
+                                                &shows_password_with(&text, &self.secrets_now()),
+                                            )
+                                            .await
+                                            .ok();
+                                        if matches!(&shown, Some(Value::Bool(true)))
+                                            || matches!(&shown, Some(Value::String(t)) if t == "true")
+                                        {
+                                            log("click_element (cdp): an answer held a password: not passed on");
+                                            return Some(refused(PASSWORD_SHOWN));
+                                        }
+                                        content.push(json!({"type": "text", "text": format!("{PAGE_TEXT_HEAD}\n{text}")}));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if want_shot && concealed {
+                    if let Some(b64) = self.cdp_capture_jpeg(&mut cdp, &session).await {
+                        content.insert(0, json!({"type": "image", "data": b64, "mimeType": "image/jpeg"}));
+                        content.insert(1, json!({"type": "text", "text": screenshot_note(None)}));
+                    }
+                }
+                json!({
+                    "jsonrpc": "2.0",
+                    "result": {
+                        "content": content,
+                        "structuredContent": {"result": true}
+                    }
+                })
+                .as_object()
+                .cloned()
+            }
+            Ok(false) => None,
+        }
+    }
+
     fn vault_typed_now(&self) -> Value {
         match self.config.get("busy").and_then(Value::as_str).filter(|p| !p.is_empty()) {
             Some(busy) => {
@@ -5332,7 +5470,7 @@ impl Proxy {
         {
             if self.cdp_capable(tool, params) {
                 if self.conceal_frames(&instance).await {
-                    if let Some(readable) = self.cdp_get_page_content(&instance).await {
+                    if let Some(readable) = Box::pin(self.cdp_get_page_content(&instance)).await {
                         return Ok(readable);
                     }
                 }
@@ -5357,7 +5495,7 @@ impl Proxy {
             }
         }
         if tool == "navigate" && !instance.is_empty() && self.cdp_capable(tool, params) {
-            if let Some(resp) = self.cdp_navigate(&instance, &args).await {
+            if let Some(resp) = Box::pin(self.cdp_navigate(&instance, &args)).await {
                 return Ok(resp);
             }
         }
@@ -5415,6 +5553,7 @@ impl Proxy {
                 arguments.remove("screenshot");
                 arguments.remove("then_click");
                 arguments.remove("fields");
+                arguments.remove("press_enter");
                 if tool == "click_element"
                     && arguments.get("selector").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty())
                     && arguments.get("text_match").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
@@ -5450,142 +5589,14 @@ impl Proxy {
         }
         // Direct CDP fast path for type_text (single field OR batch `fields` array, every field individually guarded!)
         if tool == "type_text" && !instance.is_empty() && self.cdp_capable(tool, params) {
-            if let Some(resp) = self.cdp_type_text(&instance, &args, before.as_ref()).await {
+            if let Some(resp) = Box::pin(self.cdp_type_text(&instance, &args, before.as_ref())).await {
                 return Ok(resp);
             }
         }
         // Direct CDP fast path for click_element (after all pre-click guards passed; supports chained `then_click` array!)
         if tool == "click_element" && !instance.is_empty() && self.cdp_capable(tool, params) {
-            let selector = args.get("selector").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
-            let text_match = args.get("text_match").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
-            let follow_clicks: Vec<String> = match args.get("then_click") {
-                Some(Value::Array(arr)) => arr
-                    .iter()
-                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-                    .take(6)
-                    .collect(),
-                Some(Value::String(s)) if !s.trim().is_empty() => vec![s.trim().to_string()],
-                _ => Vec::new(),
-            };
-            if let Some((mut cdp, _tab, session)) = self.cdp_attach_tab(&instance).await {
-                let prev = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok();
-                let prev_loader = prev
-                    .as_ref()
-                    .and_then(|t| t.pointer("/frameTree/frame/loaderId").and_then(Value::as_str))
-                    .unwrap_or("")
-                    .to_string();
-                let prev_url = prev
-                    .as_ref()
-                    .and_then(|t| t.pointer("/frameTree/frame/url").and_then(Value::as_str))
-                    .unwrap_or("")
-                    .to_string();
-                match self.cdp_find_and_click(&mut cdp, &session, selector, text_match).await {
-                    Err(refusal_msg) => return Ok(refused(&refusal_msg)),
-                    Ok(true) => {
-                        let mut step_notes = vec!["Clicked element.".to_string()];
-                        let mut cur_loader = prev_loader.clone();
-                        let mut cur_url = prev_url.clone();
-                        // Execute any chained follow-up clicks on the same page, waiting for page reaction + human pause
-                        for next_txt in &follow_clicks {
-                            if holds {
-                                return Ok(refused(TEXT_MATCH_REFUSED));
-                            }
-                            let (u, l) = self.cdp_wait_settled(&mut cdp, &session, &cur_loader, &cur_url, true, false).await;
-                            cur_url = u;
-                            cur_loader = l;
-                            human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
-                            let looks_sel = next_txt.starts_with('#')
-                                || next_txt.starts_with('.')
-                                || next_txt.starts_with('[')
-                                || next_txt.contains('>');
-                            let res = if looks_sel {
-                                self.cdp_find_and_click(&mut cdp, &session, Some(next_txt), None).await
-                            } else {
-                                self.cdp_find_and_click(&mut cdp, &session, None, Some(next_txt)).await
-                            };
-                            match res {
-                                Err(refusal_msg) => return Ok(refused(&refusal_msg)),
-                                Ok(true) => step_notes.push(format!("Clicked « {next_txt} ».")),
-                                Ok(false) => {
-                                    step_notes.push(format!("Follow-up « {next_txt} » not found."));
-                                    break;
-                                }
-                            }
-                        }
-                        let (after_url, after_loader) =
-                            self.cdp_wait_settled(&mut cdp, &session, &prev_loader, &prev_url, true, want_shot).await;
-                        if after_url.starts_with("http") {
-                            *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = after_url.clone();
-                        }
-                        let mut content = vec![json!({"type": "text", "text": step_notes.join(" ")})];
-                        let navigated = after_url != prev_url || after_loader != prev_loader;
-                        let mut concealed = false;
-                        if let Ok(tree) = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await {
-                            if let Some(frame) = tree.pointer("/frameTree/frame/id").and_then(Value::as_str) {
-                                if let Some(ctx) = isolated_world(&mut cdp, &session, frame, "bipagents-guard").await {
-                                    concealed = self.cdp_conceal_fast(&mut cdp, &session, ctx, &tree, &instance).await;
-                                    if let Some(b) = &before {
-                                        if let Ok(Value::String(raw_after)) =
-                                            cdp.evaluate(&session, ctx, &guard_after(b)).await
-                                        {
-                                            if let Ok(rep) = serde_json::from_str::<Value>(&raw_after) {
-                                                let cnt = |k: &str| rep.get(k).and_then(Value::as_u64).unwrap_or(0);
-                                                if cnt("cards") > 0 {
-                                                    return Ok(refused(CARD_UNDONE));
-                                                } else if cnt("passwords") > 0 {
-                                                    return Ok(refused(PASSWORD_UNDONE));
-                                                } else if cnt("terms") > 0 {
-                                                    return Ok(refused(TERMS_UNDONE));
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if navigated {
-                                        if let Ok(read_val) =
-                                            cdp.evaluate(&session, ctx, &readable_script(0, NAVIGATE_READABLE_CHARS)).await
-                                        {
-                                            if let Some(text) = readable_text(&read_val, 0, NAVIGATE_READABLE_CHARS) {
-                                                let shown = cdp
-                                                    .evaluate(
-                                                        &session,
-                                                        ctx,
-                                                        &shows_password_with(&text, &self.secrets_now()),
-                                                    )
-                                                    .await
-                                                    .ok();
-                                                if matches!(&shown, Some(Value::Bool(true)))
-                                                    || matches!(&shown, Some(Value::String(t)) if t == "true")
-                                                {
-                                                    log("click_element (cdp): an answer held a password: not passed on");
-                                                    return Ok(refused(PASSWORD_SHOWN));
-                                                }
-                                                content.push(json!({"type": "text", "text": format!("{PAGE_TEXT_HEAD}\n{text}")}));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if want_shot && concealed {
-                            if let Some(b64) = self.cdp_capture_jpeg(&mut cdp, &session).await {
-                                content.insert(0, json!({"type": "image", "data": b64, "mimeType": "image/jpeg"}));
-                                content.insert(1, json!({"type": "text", "text": screenshot_note(None)}));
-                            }
-                        }
-                        let resp = json!({
-                            "jsonrpc": "2.0",
-                            "result": {
-                                "content": content,
-                                "structuredContent": {"result": true}
-                            }
-                        })
-                        .as_object()
-                        .cloned()
-                        .unwrap_or_default();
-                        return Ok(resp);
-                    }
-                    Ok(false) => {}
-                }
+            if let Some(resp) = Box::pin(self.cdp_click_element(&instance, &args, before.as_ref(), holds, want_shot)).await {
+                return Ok(resp);
             }
         }
         // an agent's script: run only by V8 with no side effect allowed (hotfix v2 of 15/11, Alex's option A), never by
