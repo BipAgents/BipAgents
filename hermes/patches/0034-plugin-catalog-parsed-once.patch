@@ -22,10 +22,10 @@ Bip-Patch: 0034-plugin-catalog-parsed-once
  create mode 100644 tests/hermes_cli/test_plugin_catalog_read_once.py
 
 diff --git a/hermes_cli/plugin_catalog.py b/hermes_cli/plugin_catalog.py
-index 0278f6cb82c37abf5b1c7e2349f6af7e35c11ba7..749c10a0aa02dafbf55895421685f658f23651fc 100644
+index b2303c90815338f25ff01046d3d38a613e760da2..11a87ea5357184dd39c89217afca24d11c3458bb 100644
 --- a/hermes_cli/plugin_catalog.py
 +++ b/hermes_cli/plugin_catalog.py
-@@ -241,13 +241,35 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
+@@ -282,13 +282,35 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
      for path in sorted(root.glob("*.yaml")):
          if path.name == "removed.yaml":
              continue

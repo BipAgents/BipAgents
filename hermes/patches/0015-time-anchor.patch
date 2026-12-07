@@ -16,7 +16,7 @@ Bip-Patch: 0015-time-anchor
  create mode 100644 tests/agent/test_now_line.py
 
 diff --git a/agent/prompt_builder.py b/agent/prompt_builder.py
-index f4873143fcf237b8eeba9536d328209583582798..aacd0cf7dd124ab16c9e7c8cbf7d1e6f6df95090 100644
+index a73642f4542064460b5c1e6a3c7b1da88bb46456..8c179bcb91aee64172b05f1796db684572c415eb 100644
 --- a/agent/prompt_builder.py
 +++ b/agent/prompt_builder.py
 @@ -443,7 +443,6 @@ OPENAI_MODEL_EXECUTION_GUIDANCE = (
@@ -52,7 +52,7 @@ index f4873143fcf237b8eeba9536d328209583582798..aacd0cf7dd124ab16c9e7c8cbf7d1e6f
  
  
 diff --git a/agent/system_prompt.py b/agent/system_prompt.py
-index e0c2987eea6a350d550a6df9bbe11c00f52a3b4b..23170ce8e239863361f6bbe6439305efe0335849 100644
+index 581824d7fb8c42a3b98434149688dcf86412fded..8d5d4cd0e15c42dfd60b8ff218d552e22187b2aa 100644
 --- a/agent/system_prompt.py
 +++ b/agent/system_prompt.py
 @@ -518,6 +518,14 @@ def _zone_bits(now: Any, tz: Any) -> list[str]:
@@ -84,10 +84,10 @@ index e0c2987eea6a350d550a6df9bbe11c00f52a3b4b..23170ce8e239863361f6bbe6439305ef
          timestamp_line = f"Timezone: {', '.join(_bits)}" if _bits else ""
      trailer = (("Session ID", agent.session_id if agent.pass_session_id else None), ("Model", agent.model),
 diff --git a/persistence/sqlite/conversation/_store/sql_common.py b/persistence/sqlite/conversation/_store/sql_common.py
-index d9968a7c6f12b4a707754748174d3c434e280dca..89d08fff26cbc0c3e937d2f175f54362b26b71b0 100644
+index 8d5c09da380c28fc3d853ca680019fc06107e744..278f5ace853d59b79c74c489955d0c3efd372838 100644
 --- a/persistence/sqlite/conversation/_store/sql_common.py
 +++ b/persistence/sqlite/conversation/_store/sql_common.py
-@@ -29,7 +29,10 @@ def escape_like(text: str) -> str:
+@@ -31,7 +31,10 @@ def escape_like(text: str) -> str:
      return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
  
  
@@ -137,7 +137,7 @@ index 0000000000000000000000000000000000000000..49ab8228f6e6ac06dd66d2cccdf458b6
 +    previews = [_shape_preview(raw) for (raw,) in db.execute(f"SELECT {_PREVIEW_RAW_SELECT} FROM messages m")]
 +    assert previews == ["On part à Lisbonne quand ?", "Sans heure", "<!--bip:now cut"]
 diff --git a/tests/agent/test_system_prompt.py b/tests/agent/test_system_prompt.py
-index 2391fcdb27eb9db290601e58db1b1732ab7729e0..0f98662380171b31ba201274f2bcb001af9fcb70 100644
+index 392ea3b91aee52c3a287cf8ba32b49218b44c1cf..18d5d3a24324f190e21830c13dabbd32ecfcef05 100644
 --- a/tests/agent/test_system_prompt.py
 +++ b/tests/agent/test_system_prompt.py
 @@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
@@ -149,7 +149,7 @@ index 2391fcdb27eb9db290601e58db1b1732ab7729e0..0f98662380171b31ba201274f2bcb001
  
  
  def _make_agent(**overrides):
-@@ -523,7 +523,7 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
+@@ -543,7 +543,7 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
          "WORKSPACE",
          "Operator instructions (from config):\nOPERATOR",
          expected_profile,
@@ -158,7 +158,7 @@ index 2391fcdb27eb9db290601e58db1b1732ab7729e0..0f98662380171b31ba201274f2bcb001
      ))
  
      with (
-@@ -929,10 +929,11 @@ class TestConversationStartedTwoLine:
+@@ -949,10 +949,11 @@ class TestConversationStartedTwoLine:
          parts = sp.build_system_prompt_parts(agent)
          return parts["volatile"]
  

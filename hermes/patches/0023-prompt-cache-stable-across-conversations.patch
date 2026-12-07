@@ -25,10 +25,10 @@ Bip-Patch: 0023-prompt-cache-stable-across-conversations
  create mode 100644 tests/agent/test_prompt_cache_stable.py
 
 diff --git a/agent/agent_init.py b/agent/agent_init.py
-index 4da4cc1b6b2bcca1356337a325243eeddb955d1a..3ade8e9b5032b958a185ddcd701e8e1a47767938 100644
+index 225f4788221795dd365886c1d660157b943fd2de..489a024749c6aeb0ec59bacdf40935d59f886533 100644
 --- a/agent/agent_init.py
 +++ b/agent/agent_init.py
-@@ -1181,6 +1181,8 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
+@@ -1163,6 +1163,8 @@ def _init_memory(agent, _agent_cfg, skip_memory, platform, memory_manager=None):
                      user_char_limit=mem_config.get("user_char_limit", 1375),
                      memory_enabled=agent._memory_enabled,
                      user_profile_enabled=agent._user_profile_enabled,
@@ -39,7 +39,7 @@ index 4da4cc1b6b2bcca1356337a325243eeddb955d1a..3ade8e9b5032b958a185ddcd701e8e1a
  
 diff --git a/agent/prompt_cache_notes.py b/agent/prompt_cache_notes.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..f6a7d71e7a0fba62144c3601d7cc6d0b314c1ce7
+index 0000000000000000000000000000000000000000..61ef4a17856a20ac65520d4bc078979bf57333b7
 --- /dev/null
 +++ b/agent/prompt_cache_notes.py
 @@ -0,0 +1,196 @@
@@ -126,7 +126,7 @@ index 0000000000000000000000000000000000000000..f6a7d71e7a0fba62144c3601d7cc6d0b
 +
 +def _live_entries(store: Any, target: str) -> list[str]:
 +    """The entries on disk now (another process may have written them), threat-flagged ones left out."""
-+    from tools.threat_patterns import scan_for_threats
++    from approval.threat_patterns import scan_for_threats
 +    entries = list(dict.fromkeys(store._read_file(store._path_for(target))))
 +    return [e for e in entries if not scan_for_threats(e, scope="strict")]
 +
@@ -240,10 +240,10 @@ index 0000000000000000000000000000000000000000..f6a7d71e7a0fba62144c3601d7cc6d0b
 +    agent._instructions_note = ""
 +    return note if isinstance(note, str) else ""
 diff --git a/agent/system_prompt.py b/agent/system_prompt.py
-index 23170ce8e239863361f6bbe6439305efe0335849..922e1f764fedfff962323e8a81cea3ec80b854ca 100644
+index 8d5d4cd0e15c42dfd60b8ff218d552e22187b2aa..c7caf206a1eb71892b721381dc0ac41c8e87be5a 100644
 --- a/agent/system_prompt.py
 +++ b/agent/system_prompt.py
-@@ -740,7 +740,7 @@ def _coding_parts(agent: Any) -> tuple[list[str], list[str], list[str]]:
+@@ -742,7 +742,7 @@ def _coding_parts(agent: Any) -> tuple[list[str], list[str], list[str]]:
  def _post_workspace_parts(agent: Any) -> list[str]:
      """Blocks that follow the worktree-specific context: environment probe
      (config.yaml agent.environment_probe; one line, nothing when clean, skipped
@@ -252,7 +252,7 @@ index 23170ce8e239863361f6bbe6439305efe0335849..922e1f764fedfff962323e8a81cea3ec
      parts: list[str] = []
      if getattr(agent, "_environment_probe", True):
          try:
-@@ -748,8 +748,8 @@ def _post_workspace_parts(agent: Any) -> list[str]:
+@@ -750,8 +750,8 @@ def _post_workspace_parts(agent: Any) -> list[str]:
              parts.append(get_environment_probe_line())
          except Exception:
              pass  # Probe failure must never block prompt build.
@@ -263,7 +263,7 @@ index 23170ce8e239863361f6bbe6439305efe0335849..922e1f764fedfff962323e8a81cea3ec
      parts.append(platform_hint(agent))
      return parts
  
-@@ -831,6 +831,10 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None)
+@@ -833,6 +833,10 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None)
      # The profile line names this home's path, so it rides in the volatile tier: the stable
      # prefix then stays byte-identical across every profile (and home) on the host.
      volatile_parts.append(_active_profile_line(agent))
@@ -275,7 +275,7 @@ index 23170ce8e239863361f6bbe6439305efe0335849..922e1f764fedfff962323e8a81cea3ec
      # Keep the renderer-owned runtime anchor after all user/plugin prose so quoted
      # host examples cannot shadow it during persisted-prompt validation.
 diff --git a/agent/turn_context.py b/agent/turn_context.py
-index eac857ec4d0ccc0e995cf7dc42267bcea8fa6d82..79c07d903307b66def85acf33298452b54270960 100644
+index 05c80cbd72a6681506b7d9fa109ccae2558fe80c..b0994a47f27639bf549212a01d6ed36378f8094a 100644
 --- a/agent/turn_context.py
 +++ b/agent/turn_context.py
 @@ -982,10 +982,11 @@ def _merge_gateway_notes(
@@ -498,7 +498,7 @@ index 0000000000000000000000000000000000000000..97a05015ccfe355d1103660f83e876e4
 +    assert merged.index("[System: I]") < merged.index("[System: M]")
 +    assert agent._instructions_note == "" and agent._memory_note == ""
 diff --git a/tools/memory_tool_store.py b/tools/memory_tool_store.py
-index fc0c193f107051d2dcf9c2dbb8c5288f7e804d3a..d67632a43078e71f3d3aa8ac8a604d15f3a3cf44 100644
+index bec538a146fe17e48a149919ab2a3bd4217ad042..a5409bcdbf76ecce5c5064397e3612e4050098fb 100644
 --- a/tools/memory_tool_store.py
 +++ b/tools/memory_tool_store.py
 @@ -186,12 +186,16 @@ class MemoryStore:

@@ -19,7 +19,7 @@ Bip-Patch: 0032-approval-request-pattern-key
  create mode 100644 tests/gateway/test_approval_request_pattern_key.py
 
 diff --git a/gateway/session_pending_controls.py b/gateway/session_pending_controls.py
-index e549340eddb8a30f40397758a7f9c0851ca04eb0..013cbdb61b18655404632cecffa0dd473c070990 100644
+index 7f0b2dd2d9442947ae97fb5ef32fa318e3beda1f..a848c7a3db775bd98b0f7e374a6f6ce46e3a9c8d 100644
 --- a/gateway/session_pending_controls.py
 +++ b/gateway/session_pending_controls.py
 @@ -30,6 +30,10 @@ class PendingControls:

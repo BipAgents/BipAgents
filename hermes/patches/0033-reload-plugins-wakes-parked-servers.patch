@@ -15,22 +15,22 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0033-reload-plugins-wakes-parked-servers
 ---
- gateway/run_plugin_rewire.py                | 13 +++--
- tests/tools/test_mcp_reload_wakes_parked.py | 62 +++++++++++++++++++++
- tools/mcp_tool_discovery.py                 | 22 ++++++++
+ gateway/run_plugin_rewire.py                  | 13 ++--
+ .../tools/mcp/test_mcp_reload_wakes_parked.py | 62 +++++++++++++++++++
+ tools/mcp/discovery.py                        | 22 +++++++
  3 files changed, 92 insertions(+), 5 deletions(-)
- create mode 100644 tests/tools/test_mcp_reload_wakes_parked.py
+ create mode 100644 tests/tools/mcp/test_mcp_reload_wakes_parked.py
 
 diff --git a/gateway/run_plugin_rewire.py b/gateway/run_plugin_rewire.py
-index f24544f9e190e8bc9d765228bce91aabceaef520..7b552364d0d7721845db81d2d3c1200383215673 100644
+index cbc555a79bebdb4f55c40643224cf80f355c6bdb..fbf826400824d51a9c412afb095e867e05b33765 100644
 --- a/gateway/run_plugin_rewire.py
 +++ b/gateway/run_plugin_rewire.py
 @@ -144,17 +144,20 @@ def _reconcile_plugin_mcp_servers(runner: Any, home: Path) -> None:
  
      def _reconcile() -> None:
-         from tools.mcp_oauth import suppress_interactive_oauth
--        from tools.mcp_tool_discovery import reconcile_mcp_servers_with_config
-+        from tools import mcp_tool_discovery as discovery
+         from tools.mcp.oauth import suppress_interactive_oauth
+-        from tools.mcp.discovery import reconcile_mcp_servers_with_config
++        from tools.mcp import discovery
          scope = _profile_runtime_scope(home) if multiplex else GatewayTurnMixin._standalone_launch_scope()
          try:
              with scope, suppress_interactive_oauth():
@@ -51,11 +51,11 @@ index f24544f9e190e8bc9d765228bce91aabceaef520..7b552364d0d7721845db81d2d3c12003
  
      thread = threading.Thread(target=_reconcile, name="reload-plugins-mcp", daemon=True)
      thread.start()
-diff --git a/tests/tools/test_mcp_reload_wakes_parked.py b/tests/tools/test_mcp_reload_wakes_parked.py
+diff --git a/tests/tools/mcp/test_mcp_reload_wakes_parked.py b/tests/tools/mcp/test_mcp_reload_wakes_parked.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..5fbf2c3bf37deadfc461c51bc4f39335fc2048fe
+index 0000000000000000000000000000000000000000..50cf35077d413ec6d0f1331827dd8bcf3361f850
 --- /dev/null
-+++ b/tests/tools/test_mcp_reload_wakes_parked.py
++++ b/tests/tools/mcp/test_mcp_reload_wakes_parked.py
 @@ -0,0 +1,62 @@
 +"""BipAgents patch 0033: an explicit ``reload-plugins`` wakes the profile's parked MCP servers.
 +
@@ -71,8 +71,8 @@ index 0000000000000000000000000000000000000000..5fbf2c3bf37deadfc461c51bc4f39335
 +import threading
 +from types import SimpleNamespace
 +
-+from tools import mcp_tool as core
-+from tools import mcp_tool_discovery as discovery
++from tools.mcp import client as core
++from tools.mcp import discovery
 +
 +
 +def _parked(name, scope, **extra):
@@ -109,7 +109,7 @@ index 0000000000000000000000000000000000000000..5fbf2c3bf37deadfc461c51bc4f39335
 +
 +def test_the_reload_verb_wakes_them_after_its_reconcile(monkeypatch):
 +    from gateway import run_plugin_rewire
-+    import tools.mcp_tool_discovery as d
++    import tools.mcp.discovery as d
 +    calls = []
 +    monkeypatch.setattr(d, "reconcile_mcp_servers_with_config", lambda: calls.append("reconcile") or
 +                        {"removed": [], "added": [], "pending": []})
@@ -119,11 +119,11 @@ index 0000000000000000000000000000000000000000..5fbf2c3bf37deadfc461c51bc4f39335
 +                        staticmethod(lambda: __import__("contextlib").nullcontext()))
 +    run_plugin_rewire._reconcile_plugin_mcp_servers(runner, __import__("pathlib").Path("/h"))
 +    assert calls == ["reconcile", "wake"]
-diff --git a/tools/mcp_tool_discovery.py b/tools/mcp_tool_discovery.py
-index 8329e3dcd7eab131bc0d62d2e3d695a3bf96df21..d53397265f482784439a01c6544e3a76639d6294 100644
---- a/tools/mcp_tool_discovery.py
-+++ b/tools/mcp_tool_discovery.py
-@@ -702,6 +702,28 @@ def reconcile_mcp_servers_with_config() -> dict[str, list[str]]:
+diff --git a/tools/mcp/discovery.py b/tools/mcp/discovery.py
+index 319ac66540aab701537ab87004a530f4649c6693..27d855bdbfa7445699ea0101ac7ce209271a8453 100644
+--- a/tools/mcp/discovery.py
++++ b/tools/mcp/discovery.py
+@@ -706,6 +706,28 @@ def reconcile_mcp_servers_with_config() -> dict[str, list[str]]:
              "pending": sorted(connecting - wanted)}
  
  

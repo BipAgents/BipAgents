@@ -14,10 +14,10 @@ Bip-Patch: 0026-runs-todo-updated
  create mode 100644 tests/gateway/test_api_server_runs_todo.py
 
 diff --git a/gateway/platforms/api_server_runs.py b/gateway/platforms/api_server_runs.py
-index 383a992cfd5a3d944198726623efa4cb41d4f9a8..9cb48d8df4800a42ffe487b9698876ecae7c264c 100644
+index 8a3055dd36901ebc0cc352000406d595d606312a..5205cece5c21abae6ff6c7e153af2f1e8c10e8d2 100644
 --- a/gateway/platforms/api_server_runs.py
 +++ b/gateway/platforms/api_server_runs.py
-@@ -158,6 +158,40 @@ def _tool_completed_preview(result: Any, redact_sensitive_text: Callable[..., st
+@@ -184,6 +184,40 @@ def _tool_completed_preview(result: Any, redact_sensitive_text: Callable[..., st
      return preview if len(preview) <= limit else preview[: limit - 3] + "..."
  
  
@@ -58,7 +58,7 @@ index 383a992cfd5a3d944198726623efa4cb41d4f9a8..9cb48d8df4800a42ffe487b9698876ec
  _RUN_STREAM_SUBSCRIBER_OVERFLOW = object()
  _RUN_STREAM_WRITE_TIMEOUT = 5.0
  
-@@ -388,6 +422,11 @@ def _make_run_event_callback(self, run_id: str, loop: asyncio.AbstractEventLoop,
+@@ -414,6 +448,11 @@ def _make_run_event_callback(self, run_id: str, loop: asyncio.AbstractEventLoop,
                  event_fields["preview"] = _tool_completed_preview(
                      kwargs.get("result"), redact_sensitive_text)
              _push(_run_event(run_id, event_type, **event_fields))
@@ -70,7 +70,7 @@ index 383a992cfd5a3d944198726623efa4cb41d4f9a8..9cb48d8df4800a42ffe487b9698876ec
          elif event_type == "model.usage":
              _push(_run_event(run_id, event_type, **kwargs["usage"]))
          elif event_type in {"subagent.start", "subagent.complete"}:
-@@ -1164,7 +1203,9 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
+@@ -1190,7 +1229,9 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
              def _tool_complete(call_id, name, args, result):
                  from agent.display import _detect_tool_failure
                  is_error, _ = _detect_tool_failure(name, result)

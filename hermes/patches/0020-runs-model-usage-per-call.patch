@@ -57,10 +57,10 @@ index 83d370b282583ef5fe9b3eb0cbae73d046b13da4..5a3e5d8419eae510beeac9fb3d43eb73
      with suppress(Exception):
          hist = getattr(agent, "_api_latency_history", None)
 diff --git a/gateway/platforms/api_server_runs.py b/gateway/platforms/api_server_runs.py
-index 961c35733ad2d3cac1a46dd5ea20b1a378540797..383a992cfd5a3d944198726623efa4cb41d4f9a8 100644
+index b7be78bff2d72a85cf0b098204a2847c8a3c252d..8a3055dd36901ebc0cc352000406d595d606312a 100644
 --- a/gateway/platforms/api_server_runs.py
 +++ b/gateway/platforms/api_server_runs.py
-@@ -388,6 +388,8 @@ def _make_run_event_callback(self, run_id: str, loop: asyncio.AbstractEventLoop,
+@@ -414,6 +414,8 @@ def _make_run_event_callback(self, run_id: str, loop: asyncio.AbstractEventLoop,
                  event_fields["preview"] = _tool_completed_preview(
                      kwargs.get("result"), redact_sensitive_text)
              _push(_run_event(run_id, event_type, **event_fields))
@@ -69,7 +69,7 @@ index 961c35733ad2d3cac1a46dd5ea20b1a378540797..383a992cfd5a3d944198726623efa4cb
          elif event_type in {"subagent.start", "subagent.complete"}:
              event = _run_event(run_id, event_type)
              if preview is not None:
-@@ -928,6 +930,34 @@ def _run_usage(agent) -> dict[str, int]:
+@@ -954,6 +956,34 @@ def _run_usage(agent) -> dict[str, int]:
      return usage
  
  
@@ -104,7 +104,7 @@ index 961c35733ad2d3cac1a46dd5ea20b1a378540797..383a992cfd5a3d944198726623efa4cb
  def _served_runtime(agent) -> dict[str, str]:
      """The ``{provider, model}`` pair that actually served the turn. After a ``fallback_providers``
      switch the agent keeps the fallback runtime until the NEXT turn restores the primary, so when
-@@ -1139,17 +1169,24 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
+@@ -1165,17 +1195,24 @@ async def _execute_run(self, run: _RunLaunch, *, _api_server) -> None:
              with observe_api_controls(run.admission, _control_cb):
                  result, usage = await observe_api_turn(
                      run.admission, stream_delta_callback=_text_cb,
@@ -132,7 +132,7 @@ index 961c35733ad2d3cac1a46dd5ea20b1a378540797..383a992cfd5a3d944198726623efa4cb
              result, usage, served_runtime = await _submit_api_worker(
                  loop, lambda: _run_agent_sync(self, run, agent, approval_notify, _api_server=_api_server))
 diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
-index 16f94b574034c5f7d6aa7d0f17f33ca685962cf7..50cb31a19a9bf1c9a14967f2149f20c47f1decb3 100644
+index da597a5372390adee6be819a1cb3a57bbdbf88c7..88c268ac4aa7450369d50d0fd411bcf635ed959e 100644
 --- a/gateway/run_turn_runner.py
 +++ b/gateway/run_turn_runner.py
 @@ -85,6 +85,8 @@ _LEDGER_PASSTHROUGH_KEYS = (
@@ -144,7 +144,7 @@ index 16f94b574034c5f7d6aa7d0f17f33ca685962cf7..50cb31a19a9bf1c9a14967f2149f20c4
  _FAILURE_DESCRIPTOR_KEYS = (
      "free_tier", "failure_retryable", "failure_resets_at", "usage_window_message", "primary_auth_failure")
  
-@@ -553,6 +555,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+@@ -564,6 +566,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
          agent.status_callback, agent.notice_callback = ctx._status_callback_sync, (
              self._local_notice_callback_sync if local_viewer_turn(self) else self._notice_callback_sync)
          agent.reasoning_callback = None  # per turn: a reused agent never keeps an earlier API turn's sink
@@ -152,7 +152,7 @@ index 16f94b574034c5f7d6aa7d0f17f33ca685962cf7..50cb31a19a9bf1c9a14967f2149f20c4
          if self._approval_owner is not None:
              from gateway.session_api_turn import api_execution, wire_api_observers
              if api_execution.get() is not None:
-@@ -1130,6 +1133,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+@@ -1141,6 +1144,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
              captured = execution_result.get()
              before = (getattr(agent, 'session_prompt_tokens', 0) or 0,
                        getattr(agent, 'session_completion_tokens', 0) or 0)
@@ -160,7 +160,7 @@ index 16f94b574034c5f7d6aa7d0f17f33ca685962cf7..50cb31a19a9bf1c9a14967f2149f20c4
              with notification_turn(agent, muted=ctx.mute_notification_reply, session_id=ctx.session_id or ""):
                  from gateway.response_filters import silence_allowed
                  # Where a bare marker would become the "needed a reply" warning, the agent ends a
-@@ -1144,7 +1148,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+@@ -1155,7 +1159,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                  incoming = max(0, (getattr(agent, 'session_prompt_tokens', 0) or 0) - before[0])
                  outgoing = max(0, (getattr(agent, 'session_completion_tokens', 0) or 0) - before[1])
                  captured['usage'] = {'input_tokens': incoming, 'output_tokens': outgoing,
@@ -173,10 +173,10 @@ index 16f94b574034c5f7d6aa7d0f17f33ca685962cf7..50cb31a19a9bf1c9a14967f2149f20c4
              return result
          finally:
 diff --git a/gateway/session_api_turn.py b/gateway/session_api_turn.py
-index 7f949d1b895f18d3601a959fed5621d339873370..5ddc5ccc911a938faca76f8ad4743704966d11dd 100644
+index 9926615509319d618f81c4661d440e1e2f9f33d5..ec53796ab472180c61405e844e56e94a182c8309 100644
 --- a/gateway/session_api_turn.py
 +++ b/gateway/session_api_turn.py
-@@ -20,7 +20,8 @@ api_execution: ContextVar[dict | None] = ContextVar('api_execution', default=Non
+@@ -23,7 +23,8 @@ api_execution: ContextVar[dict | None] = ContextVar('api_execution', default=Non
  _SETTINGS_PREFIX = 'gateway.api.settings.v1.'
  # Request-owned sinks an API observer may register for its admission's execution.
  _OBSERVER_KEYS = ('stream_delta_callback', 'tool_start_callback', 'tool_complete_callback',
@@ -186,7 +186,7 @@ index 7f949d1b895f18d3601a959fed5621d339873370..5ddc5ccc911a938faca76f8ad4743704
  _TOOL_SINKS = {'tool_start_callback', 'tool_complete_callback'}
  _SETTING_KEYS = ('ephemeral_system_prompt', 'requested_model', 'requested_provider',
                   'model_options', 'route', 'session_model', 'confirmed_runtime_lock',
-@@ -502,6 +503,10 @@ def wire_api_observers(agent, owner, want_interim):
+@@ -546,6 +547,10 @@ def wire_api_observers(agent, owner, want_interim):
          if progress is not None:
              return progress(event_type, *args, **kwargs)
      agent.reasoning_callback = lambda text: publish('reasoning_callback', text)

@@ -1,0 +1,178 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BipAgents <noreply@bipagents.com>
+Date: Mon, 7 Dec 2026 16:23:58 +0100
+Subject: A deferred tool the conversation called by its name stays in the
+ request
+
+The tool search defers tools by kind, not by use: after a restart, or once enough tools are loaded, a tool the
+model has been calling directly can leave the request for the tool_search listing. The history still shows the
+direct calls, the model calls it again by name in its own format, and a server that only turns the request's
+tools into calls returns that call as text: the turn ends empty (GLM-5.3-Flash on a custom server, 07/12;
+DeepSeek before it, patch 0010). Each request now also carries the definitions of the deferred tools the
+conversation called by name, at the tail. Tools reached through tool_call stay deferred.
+
+BipAgents patch, documented in hermes/patches/README.md of the BipAgents repository.
+
+Bip-Patch: 0035-tool-search-keeps-called-tools
+---
+ agent/called_tools_kept.py            | 62 +++++++++++++++++++++++++
+ agent/turn_api_request.py             |  2 +
+ tests/agent/test_called_tools_kept.py | 67 +++++++++++++++++++++++++++
+ 3 files changed, 131 insertions(+)
+ create mode 100644 agent/called_tools_kept.py
+ create mode 100644 tests/agent/test_called_tools_kept.py
+
+diff --git a/agent/called_tools_kept.py b/agent/called_tools_kept.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..05fbfc4e2a6696b1d248f6db6ef0f021a86f9ad8
+--- /dev/null
++++ b/agent/called_tools_kept.py
+@@ -0,0 +1,62 @@
++"""A tool the conversation already called by its name stays in the request (BipAgents patch 0035).
++
++The tool search defers tools by kind, not by use: after a restart, or once enough tools are
++loaded, a tool the model has been calling directly all along can leave the request for the
++``tool_search`` listing. The history still shows those direct calls, and models follow the
++history: they call it again by name, in their own format. The server only turns into tool calls
++the tools of the request, so the call comes back as text and the turn ends empty (GLM on a
++custom server, DeepSeek before it: patch 0010).
++
++So each request also carries the definitions of the deferred tools the conversation called
++directly, at the tail (what was already sent keeps its bytes). Only those: tools reached through
++``tool_call`` stay deferred (the history shows ``tool_call``, which the request has), and no
++tool is added to a conversation that never called a deferred tool by name: the token cost is
++the few schemas of tools the model is known to use. The call itself is then routed through
++``tool_call`` by ``agent/turn_tool_validation.py`` (``_route_deferred_call``).
++"""
++
++from __future__ import annotations
++
++import logging
++from typing import Any, Iterable
++
++logger = logging.getLogger("agent.conversation_loop")
++
++
++def directly_called_names(messages: Iterable[Any]) -> set:
++    """The tool names the assistant called by name in ``messages`` (the bridge tools aside)."""
++    from tools.tool_search_catalog import BRIDGE_TOOL_NAMES
++
++    names = set()
++    for m in messages or ():
++        if not isinstance(m, dict) or m.get("role") != "assistant":
++            continue
++        for call in m.get("tool_calls") or ():
++            fn = call.get("function") if isinstance(call, dict) else getattr(call, "function", None)
++            name = fn.get("name") if isinstance(fn, dict) else getattr(fn, "name", None)
++            if isinstance(name, str) and name and name not in BRIDGE_TOOL_NAMES:
++                names.add(name)
++    return names
++
++
++def keep_called_tools(agent: Any, tools_for_api: Any, api_messages: Any) -> Any:
++    """``tools_for_api`` plus the deferred tools the conversation called by name. Unchanged
++    without the tool search, without such a call, or on any error."""
++    try:
++        called = directly_called_names(api_messages)
++        if not called:
++            return tools_for_api
++        from agent.turn_api_request import deferred_tool_defs
++
++        current = list(tools_for_api if tools_for_api is not None else (getattr(agent, "tools", None) or []))
++        extra = deferred_tool_defs(agent, current, wanted=called)
++        if not extra:
++            return tools_for_api
++        names = sorted((t.get("function") or {}).get("name") for t in extra)
++        if names != getattr(agent, "_called_tools_kept_logged", None):
++            agent._called_tools_kept_logged = names
++            logger.info("Deferred tools the conversation called by name kept in the request: %s", names)
++        return current + extra
++    except Exception:
++        logger.debug("called tools could not be kept in the request", exc_info=True)
++        return tools_for_api
+diff --git a/agent/turn_api_request.py b/agent/turn_api_request.py
+index 6b83e9469e90d388bfb2159cf16e0e056278f25f..d157ce37a758c0a5d2b86b0841ea624588824697 100644
+--- a/agent/turn_api_request.py
++++ b/agent/turn_api_request.py
+@@ -225,6 +225,8 @@ def build_request_payload(
+     )
+     # A model that rejected image content gets text only; history keeps the images.
+     strip_images_for_rejecting_model(agent, api_messages)
++    from agent.called_tools_kept import keep_called_tools
++    tools_for_api = keep_called_tools(agent, tools_for_api, api_messages)   # BipAgents 0035
+     tools_for_api = one_shot_request_tools(agent, tools_for_api)
+     observe_request_tools(agent, tools_for_api)
+     _thinking_off_once = bool(getattr(agent, "_ephemeral_reasoning_off", False))
+diff --git a/tests/agent/test_called_tools_kept.py b/tests/agent/test_called_tools_kept.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..492eb354749affd50b031824e6b1b0253e60f1ce
+--- /dev/null
++++ b/tests/agent/test_called_tools_kept.py
+@@ -0,0 +1,67 @@
++"""BipAgents patch 0035: a deferred tool the conversation called by its name stays in the request.
++
++The history of a long conversation shows direct calls to a tool (made before the tool search
++deferred it, e.g. before a restart); the model calls it again by name, in its own format, and a
++server that only parses calls to the request's tools returns that call as text: an empty turn."""
++from types import SimpleNamespace
++
++from agent import tool_executor
++from agent.called_tools_kept import directly_called_names, keep_called_tools
++from tools import schemas as tool_schemas
++
++
++def _def(name):
++    return {"type": "function", "function": {"name": name, "parameters": {"type": "object"}}}
++
++
++BRIDGE = [_def("tool_search"), _def("tool_describe"), _def("tool_call")]
++VISIBLE = [_def("terminal"), _def("memory")] + BRIDGE
++
++
++def _world(monkeypatch, deferred=("health_read", "web_search", "mcp__notion__search")):
++    raw = [_def(n) for n in ("health_read", "memory", "mcp__notion__search", "terminal", "web_search")]
++    monkeypatch.setattr(tool_schemas, "get_tool_definitions", lambda **kw: [dict(t) for t in raw])
++    monkeypatch.setattr(tool_executor, "_tool_search_scoped_names", lambda agent: frozenset(deferred))
++    return SimpleNamespace(tools=list(VISIBLE), enabled_toolsets=None, disabled_toolsets=None)
++
++
++def _call(*names):
++    return {"role": "assistant", "content": "", "tool_calls": [
++        {"id": f"c{i}", "type": "function", "function": {"name": n, "arguments": "{}"}} for i, n in enumerate(names)]}
++
++
++def _history():
++    return [{"role": "user", "content": "mes pas ?"}, _call("health_read", "terminal"),
++            {"role": "tool", "tool_call_id": "c0", "content": "{}"},
++            _call("tool_call"),   # web_search reached through the bridge: it stays deferred
++            {"role": "tool", "tool_call_id": "c0", "content": "{}"},
++            {"role": "user", "content": "et cette semaine ?"}]
++
++
++def test_a_deferred_tool_called_by_name_is_in_the_request_at_the_tail(monkeypatch):
++    agent = _world(monkeypatch)
++    sent = keep_called_tools(agent, VISIBLE, _history())
++    assert [t["function"]["name"] for t in sent] == [t["function"]["name"] for t in VISIBLE] + ["health_read"]
++    assert sent[:len(VISIBLE)] == VISIBLE   # what was sent keeps its bytes and order
++
++
++def test_only_direct_calls_count_never_the_bridge_tools():
++    assert directly_called_names(_history()) == {"health_read", "terminal"}
++    objects = [{"role": "assistant", "tool_calls": [SimpleNamespace(function=SimpleNamespace(name="mcp__notion__search"))]}]
++    assert directly_called_names(objects) == {"mcp__notion__search"}
++
++
++def test_nothing_changes_without_such_a_call_or_without_the_tool_search(monkeypatch):
++    agent = _world(monkeypatch)
++    plain = [{"role": "user", "content": "bonjour"}, _call("terminal")]
++    assert keep_called_tools(agent, VISIBLE, plain) is VISIBLE             # never called a deferred tool
++    no_search = [_def("terminal"), _def("health_read")]
++    assert keep_called_tools(agent, no_search, _history()) is no_search    # no tool_call: nothing deferred
++    agent = _world(monkeypatch, deferred=())
++    assert keep_called_tools(agent, VISIBLE, _history()) is VISIBLE        # out of this session's scope
++
++
++def test_the_request_tools_are_the_agents_when_none_were_planned(monkeypatch):
++    agent = _world(monkeypatch)
++    sent = keep_called_tools(agent, None, _history())
++    assert [t["function"]["name"] for t in sent][-1] == "health_read" and agent.tools == VISIBLE

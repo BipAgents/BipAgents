@@ -7,16 +7,16 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0013-mcp-results-vault-scrub
 ---
- tests/tools/test_mcp_vault_scrub.py | 92 +++++++++++++++++++++++++++++
- tools/mcp_tool_handlers.py          | 52 +++++++++++++++-
+ tests/tools/mcp/test_mcp_vault_scrub.py | 92 +++++++++++++++++++++++++
+ tools/mcp/handlers.py                   | 52 +++++++++++++-
  2 files changed, 143 insertions(+), 1 deletion(-)
- create mode 100644 tests/tools/test_mcp_vault_scrub.py
+ create mode 100644 tests/tools/mcp/test_mcp_vault_scrub.py
 
-diff --git a/tests/tools/test_mcp_vault_scrub.py b/tests/tools/test_mcp_vault_scrub.py
+diff --git a/tests/tools/mcp/test_mcp_vault_scrub.py b/tests/tools/mcp/test_mcp_vault_scrub.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..a95f260d4db4b5b02e419cbd91aeb5ea9863a2fb
+index 0000000000000000000000000000000000000000..c2c4c19548a7867f0bffc0be8fe9c6ca63ccb10a
 --- /dev/null
-+++ b/tests/tools/test_mcp_vault_scrub.py
++++ b/tests/tools/mcp/test_mcp_vault_scrub.py
 @@ -0,0 +1,92 @@
 +"""An MCP tool's result never carries a vault password to the model (BipAgents patch 0013)."""
 +import json
@@ -24,11 +24,11 @@ index 0000000000000000000000000000000000000000..a95f260d4db4b5b02e419cbd91aeb5ea
 +
 +import pytest
 +
-+from tools import mcp_tool_handlers as handlers
-+# Imported before any test patches tools.mcp_tool_scope._resolve_server_key: these bind it at import time,
++from tools.mcp import handlers
++# Imported before any test patches tools.mcp.scope._resolve_server_key: these bind it at import time,
 +# so a first import under the patch would keep it for every later test of the process.
-+import tools.mcp_tool_discovery  # noqa: E402,F401
-+import tools.mcp_tool_registration  # noqa: E402,F401
++import tools.mcp.discovery  # noqa: E402,F401
++import tools.mcp.registration  # noqa: E402,F401
 +
 +
 +@pytest.fixture()
@@ -92,7 +92,7 @@ index 0000000000000000000000000000000000000000..a95f260d4db4b5b02e419cbd91aeb5ea
 +    monkeypatch.setattr(handlers, "_acquire_call_server", lambda *a: (server, None))
 +    monkeypatch.setattr(handlers, "_tool_is_read_only", lambda *a: True)
 +    # read-only as last listed (v0.23.5 checks the hint again inside the call, after admission)
-+    monkeypatch.setattr("tools.mcp_tool_scope._resolve_server_key", lambda name, *a, **k: name)
++    monkeypatch.setattr("tools.mcp.scope._resolve_server_key", lambda name, *a, **k: name)
 +    monkeypatch.setitem(handlers._core._tool_read_only_hints, "stealth", {"execute_script": True})
 +    monkeypatch.setattr(handlers, "_call_tool_racing_stdio_death", call_tool)
 +    monkeypatch.setattr(handlers, "_dispatch", dispatch)
@@ -110,11 +110,11 @@ index 0000000000000000000000000000000000000000..a95f260d4db4b5b02e419cbd91aeb5ea
 +    monkeypatch.setattr(handlers, "_track_inflight_rpc", Inflight)
 +    out = handlers._make_tool_handler("stealth", "execute_script", 30)({"script": "f.value"})
 +    assert "hunter2-hunter2" not in out and "«redacted-vault-secret»" in out
-diff --git a/tools/mcp_tool_handlers.py b/tools/mcp_tool_handlers.py
-index c3c9c94a38c61ea077dfda9ef455e0884e533452..87003db0f0e51a346d47c3d08a11c9239cca0a1e 100644
---- a/tools/mcp_tool_handlers.py
-+++ b/tools/mcp_tool_handlers.py
-@@ -856,6 +856,56 @@ async def _tool_call_scope(server, parallel: bool, turn_callbacks: tuple):
+diff --git a/tools/mcp/handlers.py b/tools/mcp/handlers.py
+index 77ee324656b7b27dfbecff6577f449f40725456b..a8f252e631391b27f8d4aecd260e072e4c63b688 100644
+--- a/tools/mcp/handlers.py
++++ b/tools/mcp/handlers.py
+@@ -963,6 +963,56 @@ async def _tool_call_scope(server, parallel: bool, turn_callbacks: tuple):
      yield
  
  
@@ -171,7 +171,7 @@ index c3c9c94a38c61ea077dfda9ef455e0884e533452..87003db0f0e51a346d47c3d08a11c923
  def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *, native_images: bool = False):
      """Sync handler (``handler(args_dict, **kwargs)``) calling an MCP tool via the background loop. Always a JSON
      string, except with ``native_images`` (the registry handler the agent loop dispatches): a result carrying
-@@ -925,7 +975,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
+@@ -1035,7 +1085,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
              if getattr(server, "_mark_session_proven", None) is not None:  # round-trip done: transport healthy
                  server._mark_session_proven()
              image_paths.clear()

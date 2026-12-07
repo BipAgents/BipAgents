@@ -12,10 +12,10 @@ Bip-Patch: 0005-vault-fill-reattach-supervisor
  2 files changed, 64 insertions(+), 7 deletions(-)
 
 diff --git a/tests/tools/test_browser_vault.py b/tests/tools/test_browser_vault.py
-index 6d77b783fe69555314cdc0af1a063011f5b66e45..1d78806c6346a67d4ec18a8f8eab44631d68b110 100644
+index 52d013a74f49cc91116a9fac6652693a2aa0c0db..43097bf9613630e51f118f085f1641d76a418d2a 100644
 --- a/tests/tools/test_browser_vault.py
 +++ b/tests/tools/test_browser_vault.py
-@@ -1475,6 +1475,58 @@ class TestBrowserVaultTools:
+@@ -1482,6 +1482,58 @@ class TestBrowserVaultTools:
          reg.get_or_start.assert_not_called()
          assert "s3cret-pw" not in json.dumps([str(c) for c in reg.mock_calls]) and "s3cret-pw" not in raw
  
@@ -30,9 +30,9 @@ index 6d77b783fe69555314cdc0af1a063011f5b66e45..1d78806c6346a67d4ec18a8f8eab4463
 +            def evaluate_runtime(self, expression, session_id=None, await_promise=True):
 +                return {"ok": True, "result": "https://example.com/login"}
 +
-+        with patch("tools.browser_supervisor.SUPERVISOR_REGISTRY") as reg, \
-+             patch("tools.browser_session.session_for_task", return_value={}), \
-+             patch("tools.browser_session_cdp.get_cdp_override",
++        with patch("browser.supervisor.SUPERVISOR_REGISTRY") as reg, \
++             patch("browser.session.session_for_task", return_value={}), \
++             patch("browser.session_cdp.get_cdp_override",
 +                   return_value="ws://127.0.0.1:9222/devtools/browser/current"):
 +            reg.get.return_value = None
 +            reg.get_or_start.return_value = Supervisor()
@@ -46,10 +46,10 @@ index 6d77b783fe69555314cdc0af1a063011f5b66e45..1d78806c6346a67d4ec18a8f8eab4463
 +        from tools import browser_vault_tool
 +
 +        fresh = object()
-+        with patch("tools.browser_supervisor.SUPERVISOR_REGISTRY") as reg, \
-+             patch("tools.browser_session.session_for_task",
++        with patch("browser.supervisor.SUPERVISOR_REGISTRY") as reg, \
++             patch("browser.session.session_for_task",
 +                   return_value={"cdp_url": "ws://127.0.0.1:9222/devtools/browser/before-restart"}), \
-+             patch("tools.browser_session_cdp.get_cdp_override",
++             patch("browser.session_cdp.get_cdp_override",
 +                   return_value="ws://127.0.0.1:9222/devtools/browser/after-restart"):
 +            reg.get.return_value = None
 +            reg.get_or_start.return_value = fresh
@@ -59,15 +59,15 @@ index 6d77b783fe69555314cdc0af1a063011f5b66e45..1d78806c6346a67d4ec18a8f8eab4463
 +    def test_without_a_configured_browser_the_session_endpoint_is_used_as_before(self):
 +        from tools import browser_vault_tool
 +
-+        with patch("tools.browser_supervisor.SUPERVISOR_REGISTRY") as reg, \
-+             patch("tools.browser_session_cdp.get_cdp_override", return_value=""), \
-+             patch("tools.browser_session_cdp.resolve_cdp_override", side_effect=lambda url: url + "/resolved"), \
-+             patch("tools.browser_session.session_for_task", return_value={"cdp_url": "http://127.0.0.1:9333"}):
++        with patch("browser.supervisor.SUPERVISOR_REGISTRY") as reg, \
++             patch("browser.session_cdp.get_cdp_override", return_value=""), \
++             patch("browser.session_cdp.resolve_cdp_override", side_effect=lambda url: url + "/resolved"), \
++             patch("browser.session.session_for_task", return_value={"cdp_url": "http://127.0.0.1:9333"}):
 +            reg.get.return_value = None
 +            browser_vault_tool._ensure_supervisor("task-1")
 +            assert reg.get_or_start.call_args.kwargs["cdp_url"] == "http://127.0.0.1:9333/resolved"
 +            reg.get_or_start.reset_mock()
-+            with patch("tools.browser_session.session_for_task", return_value={}):
++            with patch("browser.session.session_for_task", return_value={}):
 +                assert browser_vault_tool._ensure_supervisor("task-1") is None
 +            reg.get_or_start.assert_not_called()
 +
@@ -75,10 +75,10 @@ index 6d77b783fe69555314cdc0af1a063011f5b66e45..1d78806c6346a67d4ec18a8f8eab4463
      def test_vault_canary_redacted_from_browser_cdp_results(self, store):
          """P1-1 regression: a filled, non-token-shaped canary password must be
 diff --git a/tools/browser_vault_tool.py b/tools/browser_vault_tool.py
-index 08877f403648569bcf1f2bc6c05960b5da27003f..4c6b60cb199161ed123c346dbaaa2b4d9542f871 100644
+index 34e8b5c3cae5d3969c860b8567b461b56bfc5c39..1d09cf75647092f4010cf981ba9acfc692189984 100644
 --- a/tools/browser_vault_tool.py
 +++ b/tools/browser_vault_tool.py
-@@ -238,26 +238,31 @@ def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
+@@ -239,26 +239,31 @@ def _eval_js(task_id: str, expression: str) -> dict[str, Any]:
  
  
  def _ensure_supervisor(task_id: str):
@@ -90,14 +90,14 @@ index 08877f403648569bcf1f2bc6c05960b5da27003f..4c6b60cb199161ed123c346dbaaa2b4d
 +    ``ensure_cdp_supervisor`` uses. The configured endpoint is resolved afresh, because a browser restarted
 +    since the last attach has a new browser id and a task may never have opened a browser_exec session on it.
 +    None when no endpoint is known; a fill then refuses rather than touching argv."""
-     from tools.browser_supervisor import SUPERVISOR_REGISTRY
+     from browser.supervisor import SUPERVISOR_REGISTRY
  
      supervisor = SUPERVISOR_REGISTRY.get(task_id)
      if supervisor is not None:
          return supervisor
-     from tools.browser_session import session_for_task
--    from tools.browser_session_cdp import get_dialog_policy_config, resolve_cdp_override
-+    from tools.browser_session_cdp import get_cdp_override, get_dialog_policy_config, resolve_cdp_override
+     from browser.session import session_for_task
+-    from browser.session_cdp import get_dialog_policy_config, resolve_cdp_override
++    from browser.session_cdp import get_cdp_override, get_dialog_policy_config, resolve_cdp_override
  
 -    cdp_url = str(session_for_task(task_id).get("cdp_url") or "")
 +    cdp_url = get_cdp_override()

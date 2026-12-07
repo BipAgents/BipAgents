@@ -231,7 +231,7 @@ def test_hermes_is_pinned_and_patched(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))   # no Hermes installed there
     runner = hermes.Runner(dry=True)
     hermes.install(runner, browser=False)
-    assert "--commit a428f5344f" in runner.log[0] and "--skip-browser" in runner.log[0]   # v0.23.5
+    assert "--commit a6d60eda2a" in runner.log[0] and "--skip-browser" in runner.log[0]   # v0.23.6
     hermes.apply_patches(runner, ROOT / "hermes" / "patches")
     applied = [line for line in runner.log if " apply " in line and "--check" not in line]
     assert [line.rsplit("/", 1)[-1].strip("'") for line in applied] == [

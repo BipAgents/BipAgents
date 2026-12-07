@@ -22,10 +22,10 @@ Bip-Patch: 0025-stream-colon-mid-sentence
  2 files changed, 53 insertions(+), 1 deletion(-)
 
 diff --git a/agent/chat_completion_helpers.py b/agent/chat_completion_helpers.py
-index 0ab743bd9b67c911655abccf45fd99d582c53934..5eb837fd8962182edcdc09cb48923024026faf51 100644
+index 5a2facaec754f6a9e850b662ee692ac76334e093..aaeffc410085b326d090c6e85ab0214afff7efb4 100644
 --- a/agent/chat_completion_helpers.py
 +++ b/agent/chat_completion_helpers.py
-@@ -2985,6 +2985,10 @@ class _StreamingCall(StreamingWaitMonitor):
+@@ -2970,6 +2970,10 @@ class _StreamingCall(StreamingWaitMonitor):
          refusal_parts: list[str] = []
          reasoning_details: list = []  # OpenRouter replay data (signatures, encrypted blocks)
          pending_text_parts: list[str] = []
@@ -36,7 +36,7 @@ index 0ab743bd9b67c911655abccf45fd99d582c53934..5eb837fd8962182edcdc09cb48923024
          from agent.chat_completion_helpers_tool_calls import _ToolCallAccumulator
          tool_calls = _ToolCallAccumulator()
          tool_calls_acc = tool_calls.acc
-@@ -3127,12 +3131,13 @@ class _StreamingCall(StreamingWaitMonitor):
+@@ -3112,12 +3116,13 @@ class _StreamingCall(StreamingWaitMonitor):
              delta_content = flatten_message_text(getattr(delta, "content", None), sep="")
              if delta_content:
                  content_parts.append(delta_content)

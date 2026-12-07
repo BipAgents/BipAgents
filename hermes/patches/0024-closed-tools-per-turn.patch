@@ -25,10 +25,10 @@ Bip-Patch: 0024-closed-tools-per-turn
  create mode 100644 tests/agent/test_closed_tools.py
 
 diff --git a/agent/agent_runtime_helpers.py b/agent/agent_runtime_helpers.py
-index aabe6a645fb9748d679736d9140e6c30bf24b84b..49178be0adc8627e5a4e4fb1fdc460e22a68f2af 100644
+index 37143c62678ed49b6ddc655343f51c50a585c49c..760a1807c2702ef565778f56e3fad7aece8959e4 100644
 --- a/agent/agent_runtime_helpers.py
 +++ b/agent/agent_runtime_helpers.py
-@@ -2035,6 +2035,11 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
+@@ -2008,6 +2008,11 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
      guest_refused = _guest_refusal_result(agent, function_name)
      if guest_refused is not None:
          return guest_refused
@@ -120,10 +120,10 @@ index 0000000000000000000000000000000000000000..d48342f9ae5289037e96e9fd091c19e7
 +    message = refusal(agent, name)
 +    return None if message is None else json.dumps({"error": message}, ensure_ascii=False)
 diff --git a/agent/tool_executor.py b/agent/tool_executor.py
-index d198bb3e2e3efb94a51858a7d1bcc15a8c1a9470..2bae0fc433cf725168531bc045273288d1c3c1f7 100644
+index 36a47a35195c17959d78122b2d45abd4e5b328e0..c1a543de98a427fc003bfb55f8a93cb6ea58d802 100644
 --- a/agent/tool_executor.py
 +++ b/agent/tool_executor.py
-@@ -718,6 +718,10 @@ def _dispatch_authorized_once(
+@@ -720,6 +720,10 @@ def _dispatch_authorized_once(
          # A guest turn runs only its own tools (patch 0018), before any plugin may rewrite the call.
          from agent.guest_turn import refusal as _guest_refusal
          block_message, block_error_type = _guest_refusal(agent, ref.name), "guest_turn_block"
@@ -135,10 +135,10 @@ index d198bb3e2e3efb94a51858a7d1bcc15a8c1a9470..2bae0fc433cf725168531bc045273288
          block_error_type = "plugin_block"
          resolve = lambda: _pre_tool_block(agent, ref)
 diff --git a/gateway/platforms/api_server.py b/gateway/platforms/api_server.py
-index bc9f8128b77cf8875ff8d53e5eb3c6c5e61daf3d..b306447bc98e3660c4cf8436a620e4b1e2954bf2 100644
+index a95c93ffb92e564658310d3280cbaf60424b4276..0e6a3965440839a2f575fcdc3e1426a111db16b4 100644
 --- a/gateway/platforms/api_server.py
 +++ b/gateway/platforms/api_server.py
-@@ -2261,6 +2261,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
+@@ -2256,6 +2256,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
              from agent.guest_turn import apply as _apply_guest_turn
              _apply_guest_turn(agent, guest_tools)
          attach_primary_auth_failure(agent, failure_for_route(_primary_auth_failure, resolved_route, runtime_kwargs))
@@ -149,10 +149,10 @@ index bc9f8128b77cf8875ff8d53e5eb3c6c5e61daf3d..b306447bc98e3660c4cf8436a620e4b1
              "session_model_lock" if confirmed_runtime_lock
              else "session_model_override" if session_override
 diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
-index 50cb31a19a9bf1c9a14967f2149f20c47f1decb3..91f4d859c4c63de551a31c76a05c0725001d7aff 100644
+index 88c268ac4aa7450369d50d0fd411bcf635ed959e..68151034fdea60d39c24f7d86f99d402b578ecee 100644
 --- a/gateway/run_turn_runner.py
 +++ b/gateway/run_turn_runner.py
-@@ -1471,6 +1471,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+@@ -1482,6 +1482,10 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
          agent, reused_cached_agent = self._resolve_turn_agent(
              turn_route, platform_key, combined_ephemeral, max_iterations, reasoning_config, pr,
          )
@@ -165,7 +165,7 @@ index 50cb31a19a9bf1c9a14967f2149f20c47f1decb3..91f4d859c4c63de551a31c76a05c0725
              agent._pending_fallback_notice = pending_fallback_notice
 diff --git a/tests/agent/test_closed_tools.py b/tests/agent/test_closed_tools.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..0afe794502f20d62d01d306e24edbf0cad53437f
+index 0000000000000000000000000000000000000000..fcf4e236bdc9739d139515b53d79c51c5c51dcc4
 --- /dev/null
 +++ b/tests/agent/test_closed_tools.py
 @@ -0,0 +1,114 @@
@@ -228,9 +228,9 @@ index 0000000000000000000000000000000000000000..0afe794502f20d62d01d306e24edbf0c
 +
 +def test_invoke_tool_returns_the_refusal_without_running_anything(monkeypatch):
 +    from agent import agent_runtime_helpers
-+    import model_tools
++    from tools import calls as call_path
 +    ran = []
-+    monkeypatch.setattr(model_tools, "handle_function_call", lambda *a, **k: ran.append(a) or "{}")
++    monkeypatch.setattr(call_path, "handle_function_call", lambda *a, **k: ran.append(a) or "{}")
 +    agent = _agent()
 +    closed_tools.apply(agent, OPTIONS)
 +    result = agent_runtime_helpers.invoke_tool(agent, "text_to_speech", {"text": "bonjour"}, "task-1")

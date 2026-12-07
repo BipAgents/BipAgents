@@ -77,7 +77,9 @@ KEPT_FILES = ("SOUL.md", "profile.yaml", "memories")
 SPARE_GB = 1.5   # beyond the copies: the target's own new tools (a Python, a Node: ~0.6 GB measured)
 # Hermes files that BipAgents fixes of earlier sets changed and today's don't (0001, 0004, 0012, 0014, older variants;
 # on the move to v0.23.1: 0006, 0019, the routine parts of 0008 and 0015; on the move to v0.23.5: 0030, upstream since
-# v0.23.2; from the history of hermes/patches/): a Hermes patched with an older BipAgents may still carry them.
+# v0.23.2; on the move to v0.23.6: the files of the patches upstream moved (model_tools.py, tools/mcp_tool*.py,
+# tools/tool_search.py, tools/environments/…: now tools/schemas.py, tools/mcp/, tools/deferral.py, terminal_backends/);
+# from the history of hermes/patches/): a Hermes patched with an older BipAgents may still carry them.
 EARLIER_FIX_FILES = frozenset({
     "agent/image_store.py", "agent/session_persistence.py", "cli-config.yaml.example", "gateway/run.py",
     "gateway/run_state_db_housekeeping.py", "hermes_state_maintenance.py", "hermes_state_sessions.py",
@@ -88,6 +90,12 @@ EARLIER_FIX_FILES = frozenset({
     "tests/tools/test_cronjob_session_reports.py",
     "tests/tools/test_bot_desktop_published_env.py", "tools/bot_desktop/runtime.py", "tools/bot_desktop/sandbox_host.py",
     "tools/computer_use/cua_backend.py", "tools/environments/local.py",
+    "model_tools.py", "tools/bot_mode_dm.py", "tools/environments/base.py", "tools/environments/docker.py",
+    "tools/mcp_tool.py", "tools/mcp_tool_agent.py", "tools/mcp_tool_discovery.py", "tools/mcp_tool_handlers.py",
+    "tools/mcp_tool_registration.py", "tools/mcp_tool_sampling.py", "tools/mcp_tool_server_run.py",
+    "tools/tool_search.py", "tests/tools/test_docker_environment.py", "tests/tools/test_mcp_call_context.py",
+    "tests/tools/test_mcp_call_context_parallel.py", "tests/tools/test_mcp_reload_wakes_parked.py",
+    "tests/tools/test_mcp_vault_scrub.py", "tests/tools/test_refresh_agent_mcp_tools.py",
 })
 
 

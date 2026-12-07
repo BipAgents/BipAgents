@@ -27,7 +27,7 @@ Bip-Patch: 0021-api-bot-chat-stays-api
  create mode 100644 tests/gateway/test_api_bot_chat_stays_api.py
 
 diff --git a/gateway/platforms/api_server_bot_chat.py b/gateway/platforms/api_server_bot_chat.py
-index b229fc149506765ff71f726941fe8e0aad237641..4c7f5a5e0501df49a7313197279a480b3bcae28f 100644
+index 6c98222497a7caecc62867b11c5755241dd28b77..4b6ae2eb0cdbcfebb5df4e70d964137fe66edb68 100644
 --- a/gateway/platforms/api_server_bot_chat.py
 +++ b/gateway/platforms/api_server_bot_chat.py
 @@ -44,6 +44,8 @@ async def create_peer_bot_chat(adapter, body):
@@ -51,7 +51,7 @@ index b229fc149506765ff71f726941fe8e0aad237641..4c7f5a5e0501df49a7313197279a480b
          # The title is held by an API conversation no FIFO can own (#140769, MSG-21): the owner
          # moves it aside and mints the local Bot Chat for the peer, as ``create_peer_bot_chat`` does.
 diff --git a/gateway/session_bot.py b/gateway/session_bot.py
-index eb4b90cdeb22c9881d6e731615e430f24b640bb8..a514df81ad76ec0dad5c9b11c2be61ea74da368b 100644
+index c7d0ee938322b689bc1e70eb530ee12d336ec4dc..b7deae2db07c202d01765d6dc5dda340a73f1123 100644
 --- a/gateway/session_bot.py
 +++ b/gateway/session_bot.py
 @@ -222,6 +222,8 @@ def displaceable_bot_chat(authority, row, subject=None):
@@ -186,7 +186,7 @@ index 0000000000000000000000000000000000000000..c98289ee06de1ac097eb7dc57a1869cd
 +    row = headless.authority.persistence.sessions.get_by_title('Bot Chat')
 +    assert str(row.chat_id).startswith('local-'), row
 diff --git a/tests/gateway/test_peer_dm_bot_chat_headless.py b/tests/gateway/test_peer_dm_bot_chat_headless.py
-index 518e032728854b85b6ee9461e5f338f691136c21..8f4ae49f37627fc698ea8492acf08c0cbf248999 100644
+index 368eb38f5173de6c7fb36436e92270f8b1cec988..4eb778f7ef68bac40a8c639676d0adf494cec803 100644
 --- a/tests/gateway/test_peer_dm_bot_chat_headless.py
 +++ b/tests/gateway/test_peer_dm_bot_chat_headless.py
 @@ -133,9 +133,11 @@ async def test_concurrent_peer_creates_mint_one_local_bot_chat(headless):

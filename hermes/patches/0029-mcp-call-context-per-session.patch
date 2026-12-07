@@ -16,19 +16,19 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0029-mcp-call-context-per-session
 ---
- tests/tools/test_mcp_call_context_parallel.py | 212 ++++++++++++++++++
- tools/mcp_tool.py                             |  96 +++++++-
- tools/mcp_tool_handlers.py                    |  18 +-
- tools/mcp_tool_sampling.py                    |  21 +-
- tools/mcp_tool_server_run.py                  |   3 +-
+ .../mcp/test_mcp_call_context_parallel.py     | 212 ++++++++++++++++++
+ tools/mcp/client.py                           |  96 +++++++-
+ tools/mcp/handlers.py                         |  18 +-
+ tools/mcp/sampling.py                         |  21 +-
+ tools/mcp/server_run.py                       |   3 +-
  5 files changed, 342 insertions(+), 8 deletions(-)
- create mode 100644 tests/tools/test_mcp_call_context_parallel.py
+ create mode 100644 tests/tools/mcp/test_mcp_call_context_parallel.py
 
-diff --git a/tests/tools/test_mcp_call_context_parallel.py b/tests/tools/test_mcp_call_context_parallel.py
+diff --git a/tests/tools/mcp/test_mcp_call_context_parallel.py b/tests/tools/mcp/test_mcp_call_context_parallel.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..f9d4b6bf80d1bb7e66dd3878ecf4059c018c8ef7
+index 0000000000000000000000000000000000000000..ee6be41709732aa18687a1938e9b36a0b70b9663
 --- /dev/null
-+++ b/tests/tools/test_mcp_call_context_parallel.py
++++ b/tests/tools/mcp/test_mcp_call_context_parallel.py
 @@ -0,0 +1,212 @@
 +"""Calls to a server that asks for its calls' context (``call_context: true``) are serialised per Hermes session, not
 +per server: one session's call blocked for minutes (a card waiting for its person) never holds up another session's
@@ -44,13 +44,13 @@ index 0000000000000000000000000000000000000000..f9d4b6bf80d1bb7e66dd3878ecf4059c
 +import pytest
 +
 +pytest.importorskip("mcp.client.auth.oauth2")
-+from tools import mcp_tool as core
-+# Imported before any test patches tools.mcp_tool_scope._resolve_server_key: these bind it at import time,
++from tools.mcp import client as core
++# Imported before any test patches tools.mcp.scope._resolve_server_key: these bind it at import time,
 +# so a first import under the patch would keep it for every later test of the process.
-+import tools.mcp_tool_discovery  # noqa: E402,F401
-+import tools.mcp_tool_registration  # noqa: E402,F401
-+from tools import mcp_tool_loop as loop
-+from tools.mcp_tool_handlers import _make_tool_handler
++import tools.mcp.discovery  # noqa: E402,F401
++import tools.mcp.registration  # noqa: E402,F401
++from tools.mcp import loop
++from tools.mcp.handlers import _make_tool_handler
 +
 +
 +def result_of(text):
@@ -102,7 +102,7 @@ index 0000000000000000000000000000000000000000..f9d4b6bf80d1bb7e66dd3878ecf4059c
 +@pytest.fixture()
 +def place(monkeypatch, tmp_path):
 +    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
-+    monkeypatch.setattr("tools.mcp_tool_scope._resolve_server_key", lambda name, *a, **k: name)
++    monkeypatch.setattr("tools.mcp.scope._resolve_server_key", lambda name, *a, **k: name)
 +    loop._ensure_mcp_loop()
 +    made = []
 +
@@ -195,7 +195,7 @@ index 0000000000000000000000000000000000000000..f9d4b6bf80d1bb7e66dd3878ecf4059c
 +def test_an_ambiguous_elicitation_is_declined_by_the_handler():
 +    """Several sessions' calls in flight and no session named: the elicitation is declined, never asked."""
 +    from types import SimpleNamespace
-+    from tools.mcp_tool_sampling import ElicitationHandler
++    from tools.mcp.sampling import ElicitationHandler
 +    server = core.MCPServerTask("bipagents_pay")
 +    server._session_call_contexts["a"] = (contextvars.copy_context(), ())
 +    server._session_call_contexts["b"] = (contextvars.copy_context(), ())
@@ -242,11 +242,11 @@ index 0000000000000000000000000000000000000000..f9d4b6bf80d1bb7e66dd3878ecf4059c
 +    except RuntimeError:
 +        got = None
 +    assert got is not persons, "the task's approval routed to the person's other conversation"
-diff --git a/tools/mcp_tool.py b/tools/mcp_tool.py
-index 38c33f14a8771e67a2c919610eff3266c717a260..2b14d51b56539d8030b3e1195cbafbd0902ec440 100644
---- a/tools/mcp_tool.py
-+++ b/tools/mcp_tool.py
-@@ -10,6 +10,7 @@ all shared state; the ``mcp_tool_*`` siblings read that state back through ``too
+diff --git a/tools/mcp/client.py b/tools/mcp/client.py
+index bbcda603f3846f15a7355903e82df73277e61951..ff0ef55caeee0a1f9931763c72c68024a93a8319 100644
+--- a/tools/mcp/client.py
++++ b/tools/mcp/client.py
+@@ -10,6 +10,7 @@ all shared state; the sibling modules of ``tools.mcp`` read that state back thro
  call time (``_core``) and are imported directly by their callers."""
  
  import asyncio
@@ -331,7 +331,7 @@ index 38c33f14a8771e67a2c919610eff3266c717a260..2b14d51b56539d8030b3e1195cbafbd0
  class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthMixin):
      """One MCP server connection in one long-lived asyncio Task (the transport's anyio cancel
      scopes must enter/exit in the same Task). Run state machine, transport bring-up and
-@@ -475,7 +546,8 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
+@@ -480,7 +551,8 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
          self._refresh_lock = asyncio.Lock()
          # A stdio session is one JSON-RPC stream (a concurrent list_tools can wedge a tool
          # call): serialize client-initiated RPCs per server (HTTP too, for ordering).
@@ -341,7 +341,7 @@ index 38c33f14a8771e67a2c919610eff3266c717a260..2b14d51b56539d8030b3e1195cbafbd0
          self._pending_refresh_tasks: set[asyncio.Task] = set()
          # contextvars snapshot inside session.call_tool(): the SDK runs elicitation/create on a
          # task that does not inherit HERMES_SESSION_PLATFORM, so the callback replays this.
-@@ -483,6 +555,9 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
+@@ -488,6 +560,9 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
          # Same-call threading.local prompt callbacks (approval/sudo/vault) for the elicitation
          # consent hop — asyncio.to_thread carries neither contextvars nor thread locals.
          self._pending_call_callbacks: tuple = ()
@@ -351,7 +351,7 @@ index 38c33f14a8771e67a2c919610eff3266c717a260..2b14d51b56539d8030b3e1195cbafbd0
          self._lifecycle_started_at = self._last_tool_call_at = time.monotonic()
          self._idle_timeout_seconds = self._max_lifetime_seconds = self._recycled_reason = None
          # Handshake InitializeResult: the server's REAL advertised capabilities.
-@@ -496,6 +571,25 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
+@@ -501,6 +576,25 @@ class MCPServerTask(MCPServerRunMixin, MCPServerTransportMixin, MCPServerHealthM
          # Latched when ``ping`` returns -32601; keepalives then use list_tools. Reset per connect.
          self._ping_unsupported: bool = False
  
@@ -363,7 +363,7 @@ index 38c33f14a8771e67a2c919610eff3266c717a260..2b14d51b56539d8030b3e1195cbafbd0
 +        outside a tool call."""
 +        if self._pending_call_context is not None:
 +            return self._pending_call_context, self._pending_call_callbacks
-+        from tools.mcp_tool_handlers import CALL_CONTEXT_SESSION
++        from tools.mcp.handlers import CALL_CONTEXT_SESSION
 +        session = meta.get(CALL_CONTEXT_SESSION) if isinstance(meta, dict) else None
 +        if session:  # the session it names, or none: never another session's call
 +            if session in self._session_call_contexts:
@@ -377,11 +377,11 @@ index 38c33f14a8771e67a2c919610eff3266c717a260..2b14d51b56539d8030b3e1195cbafbd0
      # Content types a real Streamable-HTTP endpoint may return on the initial POST/GET;
      # anything else on a 2xx means the URL is not an MCP endpoint.
      _MCP_CONTENT_TYPES = ("application/json", "text/event-stream")
-diff --git a/tools/mcp_tool_handlers.py b/tools/mcp_tool_handlers.py
-index fc8e424c8db08321144d415e14b55c1dfa715a77..76e19018f27f95a06170dfdc5ad3c7faf07d210a 100644
---- a/tools/mcp_tool_handlers.py
-+++ b/tools/mcp_tool_handlers.py
-@@ -848,13 +848,25 @@ def _render_call_tool_result(result, server_name: str, image_paths: Optional[lis
+diff --git a/tools/mcp/handlers.py b/tools/mcp/handlers.py
+index 644c047699272f41a10f421993b88a0e4d3ccc8f..97754adbae12437592f72a85b7a220e1a9133174 100644
+--- a/tools/mcp/handlers.py
++++ b/tools/mcp/handlers.py
+@@ -955,13 +955,25 @@ def _render_call_tool_result(result, server_name: str, image_paths: Optional[lis
  
  
  @asynccontextmanager
@@ -408,23 +408,26 @@ index fc8e424c8db08321144d415e14b55c1dfa715a77..76e19018f27f95a06170dfdc5ad3c7fa
      async with server._rpc_lock:
          shared = (parallel and server._is_http() is True
                    and server._config.get("transport") != "sse" and not server._sse_fallback
-@@ -982,9 +994,11 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
+@@ -1088,12 +1100,14 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
          # to_thread executor that carries neither contextvars nor threading.local, so the
          # per-thread prompt callbacks travel next to the contextvars snapshot.
          turn_callbacks = capture_thread_callbacks()
 +        # a call_context server's call of a session: beside the other sessions' (BipAgents 0029), else as upstream
 +        session = meta.get(CALL_CONTEXT_SESSION) if meta else None
  
+         statuses: dict = {}  # this call's tools/call responses by JSON-RPC id (_claim_tool_call_401)
+ 
          async def _call(still_cleared: bool):
+             _TOOL_CALL_STATUSES.set(statuses)  # local to this attempt's task; its POSTs inherit it
 -            async with _tool_call_scope(server, parallel, turn_callbacks), _track_inflight_rpc(
 +            async with _tool_call_scope(server, parallel, turn_callbacks, session), _track_inflight_rpc(
                      server, server_name, op, retry_safe=read_only):
                  if still_cleared and _core._tool_read_only_hints.get(hint_key, {}).get(tool_name) is not True:
                      return await _refuse_unconsented_write(server_name, tool_name)
-diff --git a/tools/mcp_tool_sampling.py b/tools/mcp_tool_sampling.py
-index e78db670f1801265eefdb7b7c88722e0afbeaac1..1901e3966192749bbe9b3954a909da6467878707 100644
---- a/tools/mcp_tool_sampling.py
-+++ b/tools/mcp_tool_sampling.py
+diff --git a/tools/mcp/sampling.py b/tools/mcp/sampling.py
+index 4bc018d8ec65e1276dea78089806128de9712471..8166457c0492593cd4e91b66b2fee46fdf18c4c5 100644
+--- a/tools/mcp/sampling.py
++++ b/tools/mcp/sampling.py
 @@ -307,7 +307,8 @@ class ElicitationHandler:
  
      def __init__(self, server_name: str, config: dict,
@@ -479,11 +482,11 @@ index e78db670f1801265eefdb7b7c88722e0afbeaac1..1901e3966192749bbe9b3954a909da64
          try:  # off-thread: inline, the sync prompt would freeze the MCP loop and every RPC on it
              outcome = await asyncio.wait_for(
                  asyncio.to_thread(ask), timeout=self.timeout + self._OUTER_TIMEOUT_GRACE_SECONDS)
-diff --git a/tools/mcp_tool_server_run.py b/tools/mcp_tool_server_run.py
-index bbad78dc72908c7ab17113feae72d4c7b3b646ff..ef799fff12634b68ce5f3d7c9adb53153d9d92b9 100644
---- a/tools/mcp_tool_server_run.py
-+++ b/tools/mcp_tool_server_run.py
-@@ -286,7 +286,8 @@ class MCPServerRunMixin:
+diff --git a/tools/mcp/server_run.py b/tools/mcp/server_run.py
+index d62a3e3d15fc0d0a46d823f3286a615631ed33f2..9767af197f07edc4f179c7b5b460e6b83923fa74 100644
+--- a/tools/mcp/server_run.py
++++ b/tools/mcp/server_run.py
+@@ -301,7 +301,8 @@ class MCPServerRunMixin:
          elicitation_config = config.get("elicitation", {})
          self._elicitation = (_sampling.ElicitationHandler(self.name, elicitation_config,
                                                         call_context=lambda: self._pending_call_context,

@@ -72,10 +72,10 @@ index feec4f28b31b4b01a8eaf797c0932c6c9bb12fba..e1fe2862b8e987240b585408a10bcd82
  
  
 diff --git a/agent/vault_store.py b/agent/vault_store.py
-index dc981d48a219ca9099d5106771e797ad5bef57f9..584c346f10744e90125f56aa7bbf32a6635bb8c6 100644
+index 7e532a731d891ef46132baf4c152a8587aff4b6a..efa0ee9ef3e863b167fffb5120de2a4710f1261b 100644
 --- a/agent/vault_store.py
 +++ b/agent/vault_store.py
-@@ -52,9 +52,12 @@ PAYMENT_FIELDS = {
+@@ -53,9 +53,12 @@ PAYMENT_FIELDS = {
  ADDRESS_FIELDS = {
      "address_line1": "address-line1", "address_line2": "address-line2", "city": "address-level2",
      "state": "address-level1", "postal_code": "postal-code", "country": "country-name",
@@ -89,7 +89,7 @@ index dc981d48a219ca9099d5106771e797ad5bef57f9..584c346f10744e90125f56aa7bbf32a6
  
  _DEFAULT_PORTS = {"http": 80, "https": 443}
  
-@@ -592,6 +595,8 @@ class VaultStore:
+@@ -623,6 +626,8 @@ class VaultStore:
              missing = [f for f in REQUIRED_FIELDS[kind] if f not in secret]
              if missing:
                  raise VaultError(f"{kind} items require {', '.join(missing)}")
@@ -99,7 +99,7 @@ index dc981d48a219ca9099d5106771e797ad5bef57f9..584c346f10744e90125f56aa7bbf32a6
                  norm_origin = normalize_origin(origin)
  
 diff --git a/tests/tools/test_browser_vault.py b/tests/tools/test_browser_vault.py
-index 1d78806c6346a67d4ec18a8f8eab44631d68b110..e71f9744a7cc0903263ebe29447cec75e092cd68 100644
+index 43097bf9613630e51f118f085f1641d76a418d2a..18f594c45cd13f50bf9bda3a43faed8c4c694c12 100644
 --- a/tests/tools/test_browser_vault.py
 +++ b/tests/tools/test_browser_vault.py
 @@ -31,10 +31,14 @@ from agent.vault_login_classifier import (
@@ -134,7 +134,7 @@ index 1d78806c6346a67d4ec18a8f8eab44631d68b110..e71f9744a7cc0903263ebe29447cec75
      def test_unknown_kind_rejected(self, store):
          with pytest.raises(VaultError):
              store.add_item(kind="totp", label="x", secret={})
-@@ -217,6 +231,29 @@ class TestClassifier:
+@@ -224,6 +238,29 @@ class TestClassifier:
          res = classify_login_control(_ctrl(label="Username or account"))
          assert res.token == "username"
  

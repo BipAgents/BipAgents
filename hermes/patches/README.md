@@ -3,7 +3,7 @@
 Patches for [Hermes Agent](https://github.com/NousResearch/hermes-agent) that the BipAgents app relies on,
 until equivalent changes land upstream.
 
-- **Hermes base:** the stable release **v0.23.5** (`a428f5344f`, 2026-11-27), in `BASE`; the installer pins it
+- **Hermes base:** the stable release **v0.23.6** (`a6d60eda2a`, 2026-12-02), in `BASE`; the installer pins it
   (`HERMES_COMMIT`, installer/bipinstall/hermes.py). Every patch applies cleanly there, in order.
 - **Apply** from the root of a Hermes checkout at that commit: `git apply hermes/patches/<patch>`, in order.
 - Until 2026-11-01 the base was `517b5e10f` (upstream `main` of 2026-10-08): that set, its `next/` variants and the
@@ -13,6 +13,8 @@ until equivalent changes land upstream.
   the move: see « Moving to v0.23.1 » below.
 - From 2026-11-10 to the move to v0.23.5 the base was v0.23.1 (`3b42157858`): that set (23 patches, 0030 included) is
   in git history (`git show 4af6e1554:hermes/patches/`). See « Moving to v0.23.5 » below.
+- From 2026-12-01 to the move to v0.23.6 the base was v0.23.5 (`a428f5344f`): that set (25 patches) is in git history
+  (`git show ed029a17b:hermes/patches/`). See « Moving to v0.23.6 » below.
 
 **Upstream.** 0005 is proposed as NousResearch/hermes-agent#136660: since v0.23.1 the patch is that PR's head
 (`7d21b3b98a`) as is. The autumn clock change fix of the old 0008 is proposed as #146444 (open). Candidates for small
@@ -21,30 +23,31 @@ upstream PRs: 0027, 0025, 0020, 0026, 0011, 0017, 0009's `!name`, 0013.
 | Patch | Files touched (v0.23.5) |
 |---|---|
 | 0005 vault fills after the browser restarted | `tools/browser_vault_tool.py` |
-| 0007 `browser.vault_only` | `model_tools.py` |
-| 0008 time zone: in the terminal, followed without a restart | `hermes_time.py`, `tools/environments/base.py` |
-| 0009 tool search `!name`, compact skill categories | `tools/tool_search.py`, `tools/tool_search_catalog.py`, `agent/prompt_builder.py` |
-| 0010 empty replies: changed retries, tool calls written as text | `agent/leaked_tool_calls.py` (new), `agent/turn_*.py`, `agent/chat_completion_helpers.py` |
+| 0007 `browser.vault_only` | `tools/toolsets.py` |
+| 0008 time zone: in the terminal, followed without a restart | `hermes_time.py`, `terminal_backends/environment.py` |
+| 0009 tool search `!name`, compact skill categories | `tools/deferral.py`, `tools/tool_search_catalog.py`, `agent/prompt_builder.py` |
+| 0010 empty replies: changed retries, tool calls written as text, all tools after markup | `agent/leaked_tool_calls.py` (new), `agent/turn_*.py`, `agent/chat_completion_helpers.py` |
 | 0011 titles with GLM: thinking floored to low | `agent/auxiliary_reasoning_floor.py` |
-| 0013 MCP results: vault passwords scrubbed | `tools/mcp_tool_handlers.py` |
+| 0013 MCP results: vault passwords scrubbed | `tools/mcp/handlers.py` |
 | 0015 time anchor: the time with each message | `agent/prompt_builder.py`, `agent/system_prompt.py`, `persistence/sqlite/conversation/_store/sql_common.py` |
-| 0016 one `message_agent`, the bridge's (0012 folded in) | `tools/bot_mode_dm.py`, `tools/mcp_tool_agent.py` |
+| 0016 one `message_agent`, the bridge's (0012 folded in) | `tools/message_agent_tool.py`, `agent/tool_snapshot.py` |
 | 0017 address items with name, phone, e-mail | `agent/vault_store.py`, `agent/vault_login_classifier.py` |
 | 0018 guest turns: closed tools, no USER.md | `agent/guest_turn.py` (new), `agent/*`, `gateway/platforms/api_server*.py`, `gateway/session_api_turn.py`, `gateway/session_execution.py`, `gateway/run_turn_runner.py` |
 | 0020 Runs API: each model call's usage (`model.usage`) | `agent/turn_usage.py`, `gateway/platforms/api_server_runs.py`, `gateway/session_api_turn.py`, `gateway/run_turn_runner.py` |
 | 0021 an API client's own Bot Chat stays an API conversation | `gateway/platforms/api_server_bot_chat.py`, `gateway/session_bot.py` |
-| 0022 tools in one canonical order (`tools.order_first`) | `tools/tool_order.py` (new), `model_tools.py`, `tools/mcp_tool_agent.py` |
+| 0022 tools in one canonical order (`tools.order_first`) | `tools/tool_order.py` (new), `tools/schemas.py`, `agent/tool_snapshot.py` |
 | 0023 a system prompt stable across conversations (prefix cache) | `agent/prompt_cache_notes.py` (new), `agent/system_prompt.py`, `agent/turn_context.py`, `agent/agent_init.py`, `tools/memory_tool_store.py` |
 | 0024 tools refused for one turn (`model_options.closed_tools`) | `agent/closed_tools.py` (new), `agent/agent_runtime_helpers.py`, `agent/tool_executor.py`, `gateway/platforms/api_server.py`, `gateway/run_turn_runner.py` |
 | 0025 a colon mid-sentence no longer holds back a streamed reply | `agent/chat_completion_helpers.py` |
 | 0026 Runs API: `todo.updated`, the agent's task list (backport) | `gateway/platforms/api_server_runs.py` |
 | 0027 a safety-refused API turn no longer locks its conversation | `gateway/run_turn_runner.py` |
-| 0028 MCP calls carry their session to a server that asks (`call_context`) | `tools/mcp_tool.py`, `tools/mcp_tool_handlers.py`, `tools/mcp_tool_registration.py` |
-| 0029 calls to a `call_context` server go side by side per session | `tools/mcp_tool.py`, `tools/mcp_tool_handlers.py`, `tools/mcp_tool_sampling.py`, `tools/mcp_tool_server_run.py` |
-| 0031 a program the sandbox's memory ceiling stopped says so | `tools/environments/docker.py`, `tools/code_kernel_remote.py` |
+| 0028 MCP calls carry their session to a server that asks (`call_context`) | `tools/mcp/client.py`, `tools/mcp/handlers.py`, `tools/mcp/registration.py` |
+| 0029 calls to a `call_context` server go side by side per session | `tools/mcp/client.py`, `tools/mcp/handlers.py`, `tools/mcp/sampling.py`, `tools/mcp/server_run.py` |
+| 0031 a program the sandbox's memory ceiling stopped says so | `terminal_backends/docker.py`, `tools/code_kernel_remote.py` |
 | 0032 a conversation's approval request carries the gate's `pattern_key` | `gateway/session_pending_controls.py` |
-| 0033 an explicit `reload-plugins` wakes the profile's parked MCP servers | `tools/mcp_tool_discovery.py`, `gateway/run_plugin_rewire.py` |
+| 0033 an explicit `reload-plugins` wakes the profile's parked MCP servers | `tools/mcp/discovery.py`, `gateway/run_plugin_rewire.py` |
 | 0034 the in-tree plugin catalog parsed once per process | `hermes_cli/plugin_catalog.py` |
+| 0035 a deferred tool the conversation called by name stays in the request | `agent/called_tools_kept.py` (new), `agent/turn_api_request.py` |
 
 ## How the patches are kept
 
@@ -246,6 +249,18 @@ suffix names dropped) — 4 of them fail on the previous version of the patch. W
 
 **Bridge side.** The bridge keeps direct every tool an agent has been calling (tool_diet.rs), so the trigger should not
 come back; this patch is the net under it.
+
+**A reply that is only call markup (2026-12-07, v0.23.6).** The same trigger came back with GLM-5.3-Flash on the
+person's own server (Wellness, 07/12, ~150 messages, ~81k tokens): after a bridge restart `tool_search` deferred 109
+tools, the model called one by name in its native form (`<tool_call>name</tool_call>`, `content_markup=['tool_call']`,
+62 characters, `visible_chars=0`) and the ladder's last try, without tools, got GLM's `arg_key`/`arg_value` markup back:
+`empty_response_exhausted` at every « continue ». No format is taught for it (Alex's decision): when the empty reply's
+content is only tags (any tag but reasoning ones: `call_markup_only`, from `_markup_names`) and the session defers tools,
+the next request offers **every** tool, the deferred ones too, at the tail of the list (`one_shot_request_tools`,
+`deferred_tool_defs` in `agent/turn_api_request.py`, flag `_ephemeral_all_tools`), and the ladder never goes without
+tools after such a reply. The server then reads the call in the model's own format; a call by real name to a deferred
+tool goes through `tool_call` (upstream's `_route_deferred_call`, v0.23.2+). Without the tool search the ladder is as
+before. Patch 0035 keeps the trigger away: the tools a conversation called by name stay in its requests.
 
 ## 0011 — conversation titles with GLM: never thinking « none »
 
@@ -1082,3 +1097,59 @@ held it ~80 s (02/12), and each gateway start spent ~1.1-1.7 s per profile there
 
 **Files.** `hermes_cli/plugin_catalog.py`; new `tests/hermes_cli/test_plugin_catalog_read_once.py` (3 tests; the
 « parsed once » one fails without it).
+
+## 0035 — a deferred tool the conversation called by its name stays in the request
+
+**Problem.** The tool search defers tools by kind, not by use. After a restart, or once enough tools are loaded, a tool
+the model has been calling directly can leave the request for the `tool_search` listing; the history still shows those
+direct calls, and models follow the history: they call it again by name, in their own format. A server only turns into
+`tool_calls` the tools of the request, so the call comes back as text and the turn ends empty (GLM-5.3-Flash on a custom
+server, 07/12; DeepSeek before it: 0010). Upstream's « Tools already in your tool list need no search » (description)
+and `_route_deferred_call` (a real `tool_call` to a deferred tool by its name) do not help when the server never makes it
+a call.
+
+**What the patch does.** Each request also carries the raw definitions of the deferred tools the conversation called
+by name (assistant `tool_calls` in the request's messages, the three bridge tools aside), at the tail of the tool list:
+what was already sent keeps its bytes. Only those: tools reached through `tool_call` stay deferred (the history shows
+`tool_call`, which the request has), and a conversation that never called a deferred tool by name is unchanged, so the
+token cost is the few schemas of tools the model is known to use, and the prefix cache of the other conversations is
+untouched. Only names in the session's deferred scope (`_tool_search_scoped_names`) are added. The call is dispatched
+through `tool_call` (`_route_deferred_call`). Logged once per change: « Deferred tools the conversation called by name
+kept in the request: […] ». Depends on 0010's `deferred_tool_defs`.
+
+**Files.** `agent/called_tools_kept.py` (new), `agent/turn_api_request.py` (one line before 0010's one-shot tools);
+`tests/agent/test_called_tools_kept.py` (new, 4 tests).
+
+## Moving to v0.23.6 (2026-12-07)
+
+The series rebased from v0.23.5 (`a428f5344f`) on v0.23.6 (`a6d60eda2a`, 2026-12-02), branch `bip/patches-v0.23.6`
+(`git rebase --onto v0.23.6 v0.23.5`), the installer pins v0.23.6. The work and its checks: BipAgents-reprise
+`passation-pro/briefs/hermes-0.23.6.md`. v0.23.6 moves many modules (old paths kept as import shims, some removed):
+`model_tools.py` → `tools/schemas.py` + `tools/calls.py`, `toolsets.py` → `tools/toolsets.py`, `tools/tool_search.py` →
+`tools/deferral.py`, `tools/mcp_tool*.py` → `tools/mcp/`, `tools/environments/` → `terminal_backends/`,
+`tools/bot_mode_*` → `bots/` and `tools/message_agent_tool.py`, `tools/mcp_tool_agent.py` → `agent/tool_snapshot.py`,
+`tools/browser_*` → `browser/`, `tools/approval*` → `approval/`. A moved module without a shim raises « has moved » at
+import: inside a `try` that is silent, so every import the series adds was checked against the tree.
+
+| Patch | On v0.23.6 |
+|---|---|
+| 0011, 0017, 0018, 0020, 0021, 0024, 0025, 0026, 0027, 0028, 0032, 0034 | apply as is (0018: `guest_turn.py` reads `tools.schemas`; tests patch `tools.calls` / `tools.schemas`) |
+| 0005 | its supervisor and sessions from `browser.supervisor`, `browser.session`, `browser.session_cdp`; tests follow |
+| 0007 | moved to `tools/toolsets.py` (`_select_tool_names`) |
+| 0008 | moved to `terminal_backends/environment.py` |
+| 0009 | moved to `tools/deferral.py` |
+| 0010 | trivial (`_handoff_echo_retried` beside our flags); **new**: all tools after a markup-only reply (above) |
+| 0013, 0028, 0029, 0033 | on `tools/mcp/` (handlers, client, registration, discovery, scope); their tests moved to `tests/tools/mcp/` |
+| 0015 | applies |
+| 0016 | moved to `tools/message_agent_tool.py` and `agent/tool_snapshot.py` |
+| 0022 | moved to `tools/schemas.py` and `agent/tool_snapshot.py` |
+| 0023 | `scan_for_threats` from `approval.threat_patterns` (silent « has moved » otherwise: no memory turn note) |
+| 0031 | on `terminal_backends/docker.py` |
+| 0033 | v0.23.6 parks a server whose credentials were refused (`_header_auth_park`) and skips its self-probe while they are unchanged; an explicit wake still reconnects it, so 0033 is unchanged |
+| 0035 | **new** (above) |
+
+Sandbox containers: names and labels unchanged (`hermes-<8 hex>`, `hermes-handback-<12 hex>-<8 hex>`, now in
+`terminal_backends/docker.py` and `docker_ownership.py`): `OUR_CONTAINERS` (installer/cloud/place_check.py) still fits.
+Config stamp: v0.23.6 writes 56 (55: Labs platforms leaving core, 56: a retired MoA Codex model); a wave going back stamps
+down as for v0.23.5.
+
