@@ -167,7 +167,7 @@ async fn a_new_agents_first_turn_started_by_its_creator_raises_no_card() {
     let backend = FakeBackend::start().await;
     let app = app(dir.path(), &backend, true, 0.3);
     let _turn = followed(&app, &backend).await;
-    let launching = bipbridge::launch::Launching::mark("wellness");
+    let launching = bipbridge::launch::Launching::mark(&app.app.state.config(), "wellness");
     let text = ask(&app, "reminders", "Pour te rappeler le pain").await;
     assert!(text.contains("no card now") && text.contains("ask for it later"), "{text}");
     assert!(cards(&app).await.is_empty(), "no card in its launch turn");

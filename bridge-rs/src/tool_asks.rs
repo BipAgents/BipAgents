@@ -1187,7 +1187,7 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, run: 
         return tool_text(&words(UNATTENDED), false);
     }
     // its first turn, started by the agent that made it (launch.rs): its base tools are on, nothing to ask the person
-    if crate::launch::launching(&agent.name) {
+    if crate::launch::launching(&config, &agent.name) {
         tracing::info!(target: "bipbridge::tool_asks", agent = %agent.name, tool = %item.id, "asked in its launch turn: no card");
         return tool_text(&words(LAUNCH), false);
     }
