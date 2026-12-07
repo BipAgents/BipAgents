@@ -16,7 +16,7 @@ def git(checkout: Path, *args: str) -> str:
 def test_the_patches_are_made_on_the_pinned_hermes():
     folder = ROOT / "hermes" / "patches"
     base = (folder / "BASE").read_text().split()
-    assert base[0].startswith(hermes.HERMES_COMMIT) and base[1] == "v0.23.5"
+    assert base[0].startswith(hermes.HERMES_COMMIT) and base[1] == "v0.23.6"
     names = [p.name for p in hermes.set_patches(folder)]
     assert names[0].startswith("0005-") and not any(n.startswith(("0001-", "0004-", "0006-", "0012-", "0019-")) for n in names)
 
