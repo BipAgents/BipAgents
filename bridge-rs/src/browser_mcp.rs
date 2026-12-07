@@ -2787,7 +2787,7 @@ pub fn tame_tool_list(result: &mut Value) {
                 })
                 .collect();
             *text = lines.join("\n");
-            if name == "spawn_browser" && !text.contains(SPAWN_RARELY_NEEDED) {
+            if name == "spawn_browser" && !text.trim().eq_ignore_ascii_case("Args:") && !text.contains(SPAWN_RARELY_NEEDED) {
                 text.push_str("\n\n");
                 text.push_str(SPAWN_RARELY_NEEDED);
             }
@@ -5001,7 +5001,7 @@ impl Proxy {
             let mut response = if calling {
                 // bounded: a call the server never answers (a page's alert(), a promise that never settles, a frozen
                 // DevTools link) never holds this browser for the other conversations (review 5)
-                match self.bounded(self.call_tool(&tool, params.as_ref())).await {
+                match self.bounded(Box::pin(self.call_tool(&tool, params.as_ref()))).await {
                     Bounded::Done(answer) => answer?,
                     Bounded::Silent => {
                         self.stuck.store(true, Ordering::SeqCst);
@@ -5355,7 +5355,7 @@ impl Proxy {
             if !self.cdp_capable(tool, params) && id != "bip-cdp" {
                 *self.last_instance.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.to_string());
             }
-            return self.call_tool_on(tool, params).await;
+            return Box::pin(self.call_tool_on(tool, params)).await;
         }
         let direct_optional = tool == "navigate"
             || (self.devtools_port().is_some()
@@ -5369,7 +5369,7 @@ impl Proxy {
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
         if !direct_optional && !(self.devtools_port().is_some() && had_any_id) {
-            return self.call_tool_on(tool, params).await;
+            return Box::pin(self.call_tool_on(tool, params)).await;
         }
         if self.cdp_capable(tool, params) {
             let id = self.effective_instance(None);
@@ -5378,7 +5378,7 @@ impl Proxy {
                 patched["arguments"] = json!({});
             }
             patched["arguments"]["instance_id"] = json!(id);
-            return self.call_tool_on(tool, Some(&patched)).await;
+            return Box::pin(self.call_tool_on(tool, Some(&patched))).await;
         }
         // Fallback path (stealth-browser-mcp): reuse remembered id or spawn_browser
         let known = self.last_instance.lock().unwrap_or_else(|e| e.into_inner()).clone().filter(|id| id != "bip-cdp");
@@ -5388,7 +5388,7 @@ impl Proxy {
             self.ensure_server().await?;
             let spawn = json!({"name": "spawn_browser", "arguments": {}});
             let Some(id) = self.request("tools/call", Some(&spawn)).await.ok().as_ref().and_then(instance_in) else {
-                return self.call_tool_on(tool, params).await; // the real server's own answer about the missing id
+                return Box::pin(self.call_tool_on(tool, params)).await; // the real server's own answer about the missing id
             };
             *self.last_instance.lock().unwrap_or_else(|e| e.into_inner()) = Some(id.clone());
             log(&format!("{tool}: no instance_id, the browser {id} opened first"));
@@ -5399,7 +5399,7 @@ impl Proxy {
             params["arguments"] = json!({});
         }
         params["arguments"]["instance_id"] = json!(id);
-        let mut response = self.call_tool_on(tool, Some(&params)).await?;
+        let mut response = Box::pin(self.call_tool_on(tool, Some(&params))).await?;
         if opened_now && tool == "navigate" {
             if let Some(Value::Array(content)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
                 content.insert(0, json!({"type": "text", "text": format!("{OPENED_FOR_NAVIGATE}{id}")}));
