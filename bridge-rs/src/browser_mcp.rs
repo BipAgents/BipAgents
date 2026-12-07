@@ -5000,6 +5000,12 @@ impl Proxy {
         let result: Result<(), String> = async {
             if calling && self.cdp_capable(&tool, params.as_ref()) {
                 self.ensure_chrome().await?;
+                // review of the combination (07/12, blocker): with several tabs, which one the call acts on is the
+                // real server's to say (`ask_active_tab`), and so are the guard's looks: its server started first,
+                // never a guard that can't look and lets the call through
+                if self.cdp_sole_tab().await.is_none() {
+                    self.ensure_server().await?;
+                }
             } else {
                 self.ensure_server().await?;
             }
