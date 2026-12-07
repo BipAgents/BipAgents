@@ -2260,6 +2260,62 @@ press_enter=true to submit and return the next page; every field and click is ch
 pub const SHOT_USE_NAVIGATE: &str = "When opening a page with navigate, pass screenshot=true to navigate instead of \
 a separate take_screenshot call.";
 
+/// Human-like pacing bounds for compound gestures and typing (sans-perte criterion, Alex 07/12):
+/// a grouped gesture must never look faster than a person — wait for page reaction, pause briefly
+/// between steps/fields, and type at realistic human keystroke speed.
+const HUMAN_STEP_MIN_MS: u64 = 220;
+const HUMAN_STEP_MAX_MS: u64 = 380;
+const HUMAN_FIELD_MIN_MS: u64 = 180;
+const HUMAN_FIELD_MAX_MS: u64 = 320;
+const HUMAN_KEY_MIN_MS: u64 = 55;
+const HUMAN_KEY_MAX_MS: u64 = 95;
+const HUMAN_HOVER_MIN_MS: u64 = 45;
+const HUMAN_HOVER_MAX_MS: u64 = 90;
+const HUMAN_CLICK_MIN_MS: u64 = 35;
+const HUMAN_CLICK_MAX_MS: u64 = 70;
+
+fn human_jitter(min_ms: u64, max_ms: u64) -> u64 {
+    if max_ms <= min_ms {
+        return min_ms;
+    }
+    static SEED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x9e37_79b9_7f4a_7c15);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(1);
+    let mut x = SEED.fetch_add(0x517c_c1b7_2722_0a95, std::sync::atomic::Ordering::Relaxed) ^ now;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    min_ms + (x % (max_ms - min_ms + 1))
+}
+
+async fn human_pause(min_ms: u64, max_ms: u64) {
+    tokio::time::sleep(Duration::from_millis(human_jitter(min_ms, max_ms))).await;
+}
+
+/// Type text into the currently focused element at human keystroke cadence (`keyDown`/`keyUp` per character).
+async fn cdp_type_human(cdp: &mut Cdp, session: &str, text: &str) {
+    for ch in text.chars() {
+        let s = ch.to_string();
+        let (key, payload_text) = if ch == '\n' { ("Enter", "\r") } else { (s.as_str(), s.as_str()) };
+        let _ = cdp
+            .call(
+                "Input.dispatchKeyEvent",
+                json!({"type": "keyDown", "key": key, "text": payload_text, "unmodifiedText": payload_text}),
+                Some(session),
+            )
+            .await;
+        let _ = cdp
+            .call("Input.dispatchKeyEvent", json!({"type": "keyUp", "key": key}), Some(session))
+            .await;
+        human_pause(HUMAN_KEY_MIN_MS, HUMAN_KEY_MAX_MS).await;
+        if matches!(ch, ' ' | '@' | ',' | '.') {
+            human_pause(20, 45).await;
+        }
+    }
+}
+
 /// Parse optional `then_click` from tool arguments, ignoring empty or sentinel strings ("", "none", "null", "n/a").
 pub fn parse_then_click(args: &Dict) -> Option<String> {
     let raw = args.get("then_click").and_then(Value::as_str)?.trim();
@@ -3738,6 +3794,7 @@ impl Proxy {
         if cdp.call("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y}), Some(session)).await.is_err() {
             return Ok(false);
         }
+        human_pause(HUMAN_HOVER_MIN_MS, HUMAN_HOVER_MAX_MS).await;
         if cdp
             .call(
                 "Input.dispatchMouseEvent",
@@ -3749,6 +3806,7 @@ impl Proxy {
         {
             return Ok(false);
         }
+        human_pause(HUMAN_CLICK_MIN_MS, HUMAN_CLICK_MAX_MS).await;
         if cdp
             .call(
                 "Input.dispatchMouseEvent",
@@ -3795,7 +3853,11 @@ impl Proxy {
         let mut filled = Vec::new();
         let mut errors = Vec::new();
         let mut last_enter_host: Option<String> = None;
-        for (sel, txt, sel_opt) in &items {
+        for (idx, (sel, txt, sel_opt)) in items.iter().enumerate() {
+            if idx > 0 {
+                // Pause briefly between fields in a batch fill so it stays at natural human cadence
+                human_pause(HUMAN_FIELD_MIN_MS, HUMAN_FIELD_MAX_MS).await;
+            }
             // Check every field individually in the guard's isolated world BEFORE touching the DOM
             if let Some(t) = txt {
                 let card_num = crate::card_details::holds_card_number(t);
@@ -3870,7 +3932,7 @@ impl Proxy {
                         )
                         .await;
                 }
-                let _ = cdp.call("Input.insertText", json!({"text": t}), Some(&session)).await;
+                cdp_type_human(&mut cdp, &session, t).await;
                 let commit_js = format!(
                     "(() => {{ const el = document.querySelector({sel_json}); \
                       if (el) {{ el.dispatchEvent(new Event('input', {{bubbles: true}})); \
@@ -3966,6 +4028,7 @@ impl Proxy {
             .unwrap_or("")
             .to_string();
         if errors.is_empty() && then_click.is_some() {
+            human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
             let click_target = then_click.as_deref().unwrap_or("");
             let holds_pw = before
                 .and_then(|b| b.get("sh"))
@@ -4015,6 +4078,7 @@ impl Proxy {
                 }
             }
         } else if errors.is_empty() && press_enter {
+            human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
             let enter_hosts: Vec<String> = last_enter_host.into_iter().collect();
             if let Some(host) = self.first_refused(&enter_hosts) {
                 log(&format!("type_text press_enter: form send to {host} requires approval"));
@@ -4253,6 +4317,8 @@ impl Proxy {
                 }
                 return Some(response);
             }
+            // Wait a short human pause after page 1 settled before clicking the link/button
+            human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
             match self.cdp_find_and_click(&mut cdp, &session, None, Some(&click_txt)).await {
                 Err(refusal_msg) => {
                     if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
@@ -5417,12 +5483,17 @@ impl Proxy {
                     Err(refusal_msg) => return Ok(refused(&refusal_msg)),
                     Ok(true) => {
                         let mut step_notes = vec!["Clicked element.".to_string()];
-                        // Execute any chained follow-up clicks on the same page, checking every guard on each step
+                        let mut cur_loader = prev_loader.clone();
+                        let mut cur_url = prev_url.clone();
+                        // Execute any chained follow-up clicks on the same page, waiting for page reaction + human pause
                         for next_txt in &follow_clicks {
                             if holds {
                                 return Ok(refused(TEXT_MATCH_REFUSED));
                             }
-                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            let (u, l) = self.cdp_wait_settled(&mut cdp, &session, &cur_loader, &cur_url, true, false).await;
+                            cur_url = u;
+                            cur_loader = l;
+                            human_pause(HUMAN_STEP_MIN_MS, HUMAN_STEP_MAX_MS).await;
                             let looks_sel = next_txt.starts_with('#')
                                 || next_txt.starts_with('.')
                                 || next_txt.starts_with('[')
