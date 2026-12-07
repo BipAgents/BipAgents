@@ -4086,9 +4086,9 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                 let config = shared.get();
                 let agent = config.agent(Some(&sub.agent.name)).cloned().unwrap_or_else(|| sub.agent.clone());
                 let place = crate::approval_text::Place::of(crate::sandbox::isolates(&config, &agent), config.cloud);
-                let title = gate.as_ref().and_then(|(tool, server)| {
-                    crate::service_titles::title_of(Some(&*config), &agent, server, tool)
-                });
+                let title = gate
+                    .as_ref()
+                    .and_then(|(tool, server)| crate::service_titles::title_of(Some(&*config), &agent, server, tool));
                 (crate::handback::language_of(&config, &agent), place, title)
             }
             None => ("en".to_string(), crate::approval_text::Place::Machine, None),

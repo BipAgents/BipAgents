@@ -1,7 +1,7 @@
 //! The human titles a service gives its tools (MCP `Tool.title`, else `annotations.title`), for the approval card of
-//! Hermes' MCP trust gate (approval_text.rs `describe_titled`): « Compta Kerfy veut agir dans Compta, ce qui peut y
-//! changer quelque chose : « Garder une question pour la liste de la semaine » » rather than « veut utiliser ask_alex
-//! de Compta » (07/12: Alex read the cards of his own accounting service as « faire une commande »).
+//! Hermes' MCP trust gate (approval_text.rs `describe_titled`): « Compta Kerfy veut faire un changement dans Compta :
+//! « Garder des questions pour la liste de la semaine » » rather than « veut utiliser ask_alex de Compta » (07/12: Alex
+//! read the cards of his own accounting service as « faire une commande »).
 //!
 //! Nothing else keeps them: Hermes' schema cache (`cache/mcp_schema_cache.json`) has no title. So the bridge asks the
 //! service itself (`tools/list`, as `hermes mcp test` does, from the same account and machine as the agent's gateway),
@@ -10,7 +10,13 @@
 //! a card of that service is made, then again every `FRESH_SECONDS`: a card is never held back for it (the first one
 //! may say the raw name). A service that doesn't answer, or gives no title: today's sentence.
 //!
-//! Kept in memory only (agent, service) → {tool: title}, at most `MAX_TOOLS` tools per service.
+//! The service is untrusted (only those have the gate): its answer is bounded at every step (review 07/12, B2) — at
+//! most `give_file::MAX_ANSWER_BYTES` read, compressed or not (give_file.rs `capped_text`), `ASK_SECONDS` in all,
+//! `MAX_TOOLS` tools, names and titles cut; a failure leaves the raw tool name and the next ask waits longer each time
+//! (`RETRY_SECONDS` doubled, at most a day).
+//!
+//! Kept in memory only (agent, service) → {tool: title}: the cards' hash never depends on it (held_approvals.rs
+//! `args_sha`), a restart only brings back the raw name on the next first card.
 //!
 //! No Python counterpart.
 
@@ -25,16 +31,32 @@ use crate::config::{AgentConfig, Config};
 
 /// A service's titles are asked again after this long.
 const FRESH_SECONDS: f64 = 6.0 * 3600.0;
-/// A service that didn't answer is asked again after this long.
+/// A service that didn't answer is asked again after this long, doubled at each failure in a row, at most a day.
 const RETRY_SECONDS: f64 = 600.0;
+const MAX_RETRY_SECONDS: f64 = 86400.0;
 const MAX_TOOLS: usize = 256;
-const TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_NAME_CHARS: usize = 128;
+const MAX_TITLE_CHARS: usize = 200;
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// The whole ask (its three requests), at most.
+const ASK_SECONDS: u64 = 20;
 
 #[derive(Default)]
 struct Known {
     at: f64,
     asking: bool,
+    /// Failures in a row (0: it answered last time).
+    failures: u32,
     titles: HashMap<String, String>,
+}
+
+/// How long after its last ask a service is asked again.
+fn wait_of(failures: u32) -> f64 {
+    if failures == 0 {
+        FRESH_SECONDS
+    } else {
+        (RETRY_SECONDS * 2f64.powi(failures.min(16) as i32 - 1)).min(MAX_RETRY_SECONDS)
+    }
 }
 
 static KNOWN: LazyLock<Mutex<HashMap<(String, String), Known>>> = LazyLock::new(Default::default);
@@ -47,8 +69,7 @@ pub fn title_of(config: Option<&Config>, agent: &AgentConfig, server: &str, tool
     let (title, due) = {
         let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
         let entry = known.entry(key.clone()).or_default();
-        let wait = if entry.titles.is_empty() { RETRY_SECONDS } else { FRESH_SECONDS };
-        let due = !entry.asking && now - entry.at >= wait;
+        let due = !entry.asking && (entry.at == 0.0 || now - entry.at >= wait_of(entry.failures));
         if due {
             entry.asking = true;
         }
@@ -59,8 +80,8 @@ pub fn title_of(config: Option<&Config>, agent: &AgentConfig, server: &str, tool
             (Some(config), Ok(runtime)) => {
                 let (config, agent) = (config.clone(), agent.clone());
                 runtime.spawn(async move {
-                    let titles = ask(&config, &agent, &key.1).await;
-                    remember(&key.0, &key.1, titles);
+                    let asked = tokio::time::timeout(Duration::from_secs(ASK_SECONDS), ask(&config, &agent, &key.1));
+                    remember(&key.0, &key.1, asked.await.ok().flatten());
                 });
             }
             _ => remember(&key.0, &key.1, None),
@@ -69,32 +90,37 @@ pub fn title_of(config: Option<&Config>, agent: &AgentConfig, server: &str, tool
     title
 }
 
-/// What a service answered (also the tests' way in); None: it didn't, what was known stays.
+/// What a service answered (also the tests' way in); None: it didn't, what was known stays and the next ask waits
+/// longer.
 pub fn remember(agent: &str, server: &str, titles: Option<HashMap<String, String>>) {
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let entry = known.entry((agent.to_string(), server.to_string())).or_default();
     entry.at = crate::py::time_time();
     entry.asking = false;
-    if let Some(titles) = titles {
-        entry.titles = titles;
+    match titles {
+        Some(titles) => {
+            entry.titles = titles;
+            entry.failures = 0;
+        }
+        None => entry.failures = entry.failures.saturating_add(1),
     }
 }
 
 /// Its tools' titles from a `tools/list` result: `title`, else `annotations.title`, non-empty text only.
 pub fn titles_of(result: &Value) -> HashMap<String, String> {
-    let tools = result.get("tools").and_then(Value::as_array).into_iter().flatten();
+    let tools = result.get("tools").and_then(Value::as_array).into_iter().flatten().take(MAX_TOOLS);
     tools
         .filter_map(|tool| {
-            let name = tool.get("name").and_then(Value::as_str).filter(|n| !n.is_empty())?;
+            let name =
+                tool.get("name").and_then(Value::as_str).filter(|n| !n.is_empty() && n.len() <= MAX_NAME_CHARS)?;
             let title = [tool.get("title"), tool.get("annotations").and_then(|a| a.get("title"))]
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
                 .map(str::trim)
                 .find(|t| !t.is_empty())?;
-            Some((name.to_string(), title.chars().take(400).collect()))
+            Some((name.to_string(), title.chars().take(MAX_TITLE_CHARS).collect()))
         })
-        .take(MAX_TOOLS)
         .collect()
 }
 
@@ -201,6 +227,21 @@ mod tests {
         assert_eq!(title_of(None, &agent, "compta", "ask_alex").as_deref(), Some("Garder"));
     }
 
+    /// Review 07/12 (B2): after a failure the next ask waits, longer each time, at most a day; a service that answered
+    /// (with or without titles) is asked again after `FRESH_SECONDS`.
+    #[test]
+    fn a_failing_service_is_asked_less_and_less_often() {
+        assert_eq!(wait_of(0), FRESH_SECONDS);
+        assert_eq!((wait_of(1), wait_of(2), wait_of(3)), (RETRY_SECONDS, 2.0 * RETRY_SECONDS, 4.0 * RETRY_SECONDS));
+        assert_eq!((wait_of(20), wait_of(u32::MAX)), (MAX_RETRY_SECONDS, MAX_RETRY_SECONDS));
+        let long = json!({"tools": (0..1000).map(|i| json!({"name": format!("t{i}"), "title": "x".repeat(5000)}))
+                                            .chain([json!({"name": "n".repeat(500), "title": "t"})]).collect::<Vec<_>>()});
+        let titles = titles_of(&long);
+        assert_eq!(titles.len(), MAX_TOOLS);
+        assert!(titles.values().all(|t| t.chars().count() == MAX_TITLE_CHARS));
+        assert!(!titles.keys().any(|n| n.len() > MAX_NAME_CHARS));
+    }
+
     #[test]
     fn the_key_is_the_profile_s_token_else_hermes_access_token() {
         let dir = tempfile::tempdir().unwrap();
@@ -211,5 +252,45 @@ mod tests {
         assert_eq!(key_of(dir.path(), "compta").as_deref(), Some("at"));
         std::fs::write(dir.path().join(".env"), "OTHER=x\nMCP_COMPTA_API_KEY='tok'\n").unwrap();
         assert_eq!(key_of(dir.path(), "compta").as_deref(), Some("tok"));
+    }
+    /// Review 07/12 (fix-mcp-gate-card): an untrusted service's answer to `tools/list` is read whole, decompressed:
+    /// ~64 KB of gzip on the wire become 64 MB in the bridge's memory (a bigger bomb, gigabytes). Expected: refused
+    /// past a small cap.
+    #[tokio::test]
+    async fn review_a_service_s_answer_is_capped_even_compressed() {
+        use std::io::Write;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let pad = "a".repeat(64 * 1024 * 1024);
+        let body =
+            format!(r#"{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"t","title":"T"}}],"pad":"{pad}"}}}}"#);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz.write_all(body.as_bytes()).unwrap();
+        let gz = gz.finish().unwrap();
+        let wire = gz.len();
+        drop(body);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let _ = sock.read(&mut buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-encoding: gzip\r\n\
+                                content-length: {}\r\nconnection: close\r\n\r\n",
+                gz.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(&gz).await.unwrap();
+        });
+        let http =
+            reqwest::Client::builder().timeout(TIMEOUT).redirect(reqwest::redirect::Policy::none()).build().unwrap();
+        let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
+        let got = crate::give_file::post(&http, &url, "tok", None, &list).await;
+        assert!(
+            got.is_err(),
+            "{} bytes on the wire read as 64 MB: {:?}",
+            wire,
+            got.map(|(_, r)| r.map(|r| r.to_string().len()))
+        );
     }
 }

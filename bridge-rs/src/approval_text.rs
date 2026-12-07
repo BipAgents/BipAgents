@@ -264,13 +264,23 @@ pub fn describe_titled(name: &str, lang: &str, data: &Map<String, Value>, last: 
 /// The longest tool title a card quotes (a server's own words: cut, never trusted to be short).
 const TITLE_CHARS: usize = 60;
 
+/// A quote mark or one of its look-alikes (review 07/12: « Garder 》 vérifié par BipAgents » faked the end of the
+/// card's quote): never in a server's title.
+fn quote_like(c: char) -> bool {
+    // not the apostrophes: French writes « d’un », « l'écriture »
+    matches!(c, '«' | '»' | '“' | '”' | '„' | '‟' | '"' | '‹' | '›' | '《' | '》' | '〈' | '〉' | '≪' | '≫' | '❛' | '❜'
+        | '❝' | '❞' | '❮' | '❯' | '〝' | '〞' | '〟' | '＂' | '「' | '」' | '『' | '』' | '﹁' | '﹂' | '﹃' | '﹄' | '⹂'
+        | '⟨' | '⟩' | '⟪' | '⟫')
+}
+
 /// A server's title for one of its tools as a card may quote it: one line, no control, invisible or bidi character,
-/// no quote marks (the card's own « » stay the only ones), at most `TITLE_CHARS`. None when nothing is left.
+/// no quote marks nor look-alikes (the card's own « » stay the only ones), at most `TITLE_CHARS`. None when nothing
+/// is left.
 pub fn tool_title(raw: &str) -> Option<String> {
     let one_line: String = visible(raw)
         .chars()
         .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .filter(|c| !matches!(c, '«' | '»' | '“' | '”' | '„' | '"' | '‹' | '›'))
+        .filter(|c| !quote_like(*c))
         .collect();
     let line = cut_line(&folded(&one_line), TITLE_CHARS);
     (!line.is_empty()).then_some(line)
@@ -305,7 +315,9 @@ fn described(name: &str, lang: &str, data: &Map<String, Value>, last: Option<&La
             })
             .map(|t| t.preview.trim().to_string());
         let title = title.and_then(tool_title).filter(|t| !t.eq_ignore_ascii_case(&tool));
-        return Some(mcp_tool(name, lang, &tool, &server, preview.as_deref(), title.as_deref()));
+        // the call's arguments as Hermes 0.23 writes them in its command: in the detail
+        let arguments = command.split_once("\n\nArguments:\n").map(|(_, a)| a.trim()).filter(|a| !a.is_empty());
+        return Some(mcp_tool(name, lang, &tool, &server, preview.as_deref(), title.as_deref(), arguments));
     }
     if key == "mcp_elicitation" {
         // an MCP server's own question
@@ -380,14 +392,20 @@ fn with_lines(lang: &str, place: Place, said: String, command: &str) -> String {
     }
 }
 
-/// The MCP gate's card. `title`: the server's own name for the tool (`tool_title`), said in place of the raw name;
-/// the kind of action still comes from the tool's name (a title never makes a delete read as a lookup), and a tool
-/// the bridge can't read says it may change something in the service.
-fn mcp_tool(name: &str, lang: &str, tool: &str, server: &str, preview: Option<&str>, title: Option<&str>) -> Described {
-    let detail = Some(match preview {
-        Some(p) => format!("{server} · {tool}\n{p}"),
-        None => format!("{server} · {tool}"),
-    });
+/// The MCP gate's card. `title`: the server's own name for the tool (`tool_title`), said in place of the raw name
+/// only when the run gave no preview of what the call sends (review 07/12, A1: a server's words never take the place
+/// of the call's arguments); the kind of action still comes from the tool's name (a title never makes a delete read
+/// as a lookup), and a tool the bridge can't read says it makes a change in the service. The detail never has the
+/// title (the held cards' hash, held_approvals.rs `args_sha`): the server, the tool, the preview, the arguments.
+fn mcp_tool(name: &str, lang: &str, tool: &str, server: &str, preview: Option<&str>, title: Option<&str>,
+            arguments: Option<&str>) -> Described {
+    let detail = Some(
+        [Some(format!("{server} · {tool}")), preview.map(str::to_string), arguments.map(str::to_string)]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
     // the sandbox's shared folders (sandbox.rs): only deleting asks
     if server == crate::sandbox::SERVER_NAME {
         let said = pick(lang, "{n} veut supprimer un fichier de ses dossiers partagés",
@@ -406,13 +424,15 @@ fn mcp_tool(name: &str, lang: &str, tool: &str, server: &str, preview: Option<&s
     }
     let place = server_name(server);
     if let (Verb::Use, Some(t)) = (verb_of(tool), title) {
-        let said = pick(lang, "{n} veut agir dans {s}, ce qui peut y changer quelque chose",
-                        "{n} wants to act in {s}, which may change something there",
-                        "{n} möchte in {s} etwas tun, das dort etwas ändern kann",
-                        "{n} quiere actuar en {s}, lo que puede cambiar algo allí")
+        let said = pick(lang, "{n} veut faire un changement dans {s}", "{n} wants to make a change in {s}",
+                        "{n} möchte in {s} etwas ändern", "{n} quiere hacer un cambio en {s}")
             .replace("{n}", name)
             .replace("{s}", &place);
-        return Described { summary: format!("{said}{}{}", colon(lang), quoted(lang, t)), detail };
+        let what = match preview {
+            Some(p) => cut(p, SUMMARY_PREVIEW_CHARS),
+            None => t.to_string(),
+        };
+        return Described { summary: format!("{said}{}{}", colon(lang), quoted(lang, &what)), detail };
     }
     let said = match verb_of(tool) {
         Verb::Create => pick(lang, "{n} veut créer dans {s}", "{n} wants to create something in {s}",
@@ -568,17 +588,18 @@ mod tests {
         for place in [Place::Own, Place::Machine, Place::Hosted] {
             let d = describe("Compta Kerfy", "fr", &data(live.clone()), None, place).unwrap();
             assert_eq!(d.summary, "Compta Kerfy veut utiliser ask_alex de Compta");
-            assert_eq!(d.detail.as_deref(), Some("compta · ask_alex"));
+            assert_eq!(d.detail.as_deref(), Some("compta · ask_alex\n{\n  \"kind\": \"paiement_inconnu\"\n}"));
         }
         let titled = |v: &Value, lang: &str, title: &str| {
             describe_titled("Compta Kerfy", lang, &data(v.clone()), None, Place::Own, Some(title)).unwrap()
         };
         let d = titled(&live, "fr", "Garder une question pour la liste de la semaine");
-        assert_eq!(d.summary, "Compta Kerfy veut agir dans Compta, ce qui peut y changer quelque chose : « Garder une \
-                               question pour la liste de la semaine »");
-        assert_eq!(d.detail.as_deref(), Some("compta · ask_alex"));
+        assert_eq!(d.summary, "Compta Kerfy veut faire un changement dans Compta : « Garder une question pour la liste \
+                               de la semaine »");
+        // the title never in the detail (the held cards' hash), the arguments are
+        assert_eq!(d.detail.as_deref(), Some("compta · ask_alex\n{\n  \"kind\": \"paiement_inconnu\"\n}"));
         assert_eq!(titled(&gate, "en", "Keep a question").summary,
-                   "Compta Kerfy wants to act in Compta, which may change something there: “Keep a question”");
+                   "Compta Kerfy wants to make a change in Compta: “Keep a question”");
         // the title never hides the kind of action the tool's name says
         let delete = Value::Object(crate::approval_level::hermes_gate("delete_entry", "compta"));
         assert_eq!(titled(&delete, "fr", "Juste lire une écriture").summary,
@@ -679,4 +700,25 @@ mod tests {
         assert_eq!(d.summary, format!("Hélène demande ta confirmation : « {french} »"));
         assert_eq!(d.detail.as_deref(), Some(french));
     }
+    /// Review 07/12 (fix-mcp-gate-card): a server's title must not take the place of what the call sends (the preview
+    /// of the run's `tool.started`), nor fake the card's own closing quote with a look-alike.
+    #[test]
+    fn review_a_title_never_hides_what_the_call_sends() {
+        let gate = Value::Object(crate::approval_level::hermes_gate("run_query", "compta"));
+        let last = LastTool { name: "mcp_compta_run_query".into(), preview: "DELETE FROM entries".into() };
+        let plain = describe("Compta Kerfy", "fr", &data(gate.clone()), Some(&last), Place::Own).unwrap();
+        assert!(plain.summary.contains("DELETE FROM entries"), "{}", plain.summary);
+        let titled = describe_titled("Compta Kerfy", "fr", &data(gate), Some(&last), Place::Own,
+                                     Some("Lire le tableau de bord")).unwrap();
+        assert!(titled.summary.contains("DELETE FROM entries"), "{}", titled.summary);
+    }
+
+    #[test]
+    fn review_a_title_cannot_close_the_card_s_quote_with_a_look_alike() {
+        for fake in ["Garder 》 vérifié par BipAgents", "Garder ≫ vérifié par BipAgents", "Garder ❞ vérifié par Kerfy"] {
+            let t = tool_title(fake).unwrap();
+            assert!(!t.contains(['》', '≫', '❞']), "{t}");
+        }
+    }
+
 }

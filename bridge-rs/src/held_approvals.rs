@@ -160,9 +160,13 @@ fn text(data: &Map<String, Value>, key: &str) -> String {
     data.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
-/// The hash of the call approval `data` shows the person: its command, its sentence (`bip_summary`, else
-/// `description`) and its detail (`bip_detail`: for the MCP gate the server, the tool and the arguments the run's
-/// `tool.started` gave, approval_text.rs). The same tool with other arguments: another hash, another card.
+/// The hash of the call approval `data` asks for: what the call does, never words shown that may change for the same
+/// call (review 07/12, B1: the service's title, learnt after the first card and lost at a restart, changed the
+/// sentence, so the « Oui » on a routine's card no longer covered the same call asked again). Its command (Hermes 0.23
+/// puts the MCP gate's arguments in it), its `description` (Hermes' own words; a bridge card's own sentence) and its
+/// detail (`bip_detail`: for the MCP gate the server, the tool and the arguments the run's `tool.started` gave,
+/// approval_text.rs); the sentence (`bip_summary`) only when there is neither description nor detail. The same tool
+/// with other arguments: another hash, another card.
 ///
 /// For the MCP gate, the arguments hashed are those Hermes previews in `tool.started` (one argument, cut): two calls
 /// that differ only by another argument share a grant, used once (it is what the card showed). The bridge's own
@@ -178,9 +182,9 @@ pub fn args_sha(data: &Map<String, Value>) -> String {
     let shown = if own {
         command
     } else {
-        let summary =
-            Some(text(data, "bip_summary")).filter(|s| !s.is_empty()).unwrap_or_else(|| text(data, "description"));
-        [command, summary, text(data, "bip_detail")].join("\u{0}")
+        let (description, detail) = (text(data, "description"), text(data, "bip_detail"));
+        let said = if description.is_empty() && detail.is_empty() { text(data, "bip_summary") } else { description };
+        [command, said, detail].join("\u{0}")
     };
     hex::encode(Sha256::digest(shown.as_bytes()))
 }
@@ -567,4 +571,32 @@ mod tests {
         assert!(take_stale_grant(&config, "vie", prefix, "drive_write dropbox:id:f plan.txt abc rev:r2/"));
         assert!(take_grant(&config, "vie", &card.command, &card.args_sha).is_none(), "gone, never used");
     }
+    /// Review 07/12 (fix-mcp-gate-card): the « Oui » on a routine's held MCP gate card must cover the same call when
+    /// the resumed turn asks it again, even if the service's title (service_titles.rs) became known meanwhile (the first
+    /// card after a bridge start never has it) or was lost (in memory only: a bridge restart).
+    #[test]
+    fn review_the_grant_of_a_held_gate_card_survives_the_title_arriving() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(&dir);
+        let mut gate = crate::approval_level::hermes_gate("ask_alex", "compta");
+        gate.remove("pattern_key");
+        let with = |title: Option<&str>| {
+            let mut item = gate.clone();
+            let d = crate::approval_text::describe_titled("Compta Kerfy", "fr", &gate, None,
+                                                         crate::approval_text::Place::Own, title).unwrap();
+            item.insert("bip_summary".into(), json!(d.summary));
+            if let Some(detail) = d.detail {
+                item.insert("bip_detail".into(), json!(detail));
+            }
+            item
+        };
+        let night = with(None);
+        let now = py::time_time();
+        let (card, _) = hold(&config, "compta", "run_1", Some("s1"), &night, Some("r1"), now + 3600.0);
+        answer(&config, "compta", &card.id, true).unwrap();
+        let morning = with(Some("Garder des questions pour la liste de la semaine"));
+        assert!(take_grant(&config, "compta", &text(&morning, "command"), &args_sha(&morning)).is_some(),
+                "the « Oui » must cover the same call: {} / {}", text(&night, "bip_summary"), text(&morning, "bip_summary"));
+    }
+
 }
