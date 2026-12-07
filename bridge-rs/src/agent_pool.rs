@@ -20,7 +20,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -395,8 +395,28 @@ pub fn follow_hub_model(config: &Config, folder: &Path) -> anyhow::Result<bool> 
     Ok(changed)
 }
 
-/// A refill running (one at a time).
-static REFILLING: AtomicBool = AtomicBool::new(false);
+/// The places whose pool is being refilled now, by pool file: one refill at a time for a place. One flag for the whole
+/// process stopped the refill of every other place a process runs (7/12 public CI: another test's refill, running or
+/// cut short with its runtime, left `a_start_cleans_up_then_makes_the_pool_up`'s pool unfilled).
+static REFILLING: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
+/// A refill of the place's pool running, for as long as this lives: released when it ends, panics or is dropped cut
+/// short, so the next refill is never refused for good.
+struct Refilling(PathBuf);
+
+impl Refilling {
+    /// None: one runs already for this place.
+    fn start(config: &Config) -> Option<Self> {
+        let key = pool_path(config).unwrap_or_default();
+        REFILLING.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone()).then(|| Refilling(key))
+    }
+}
+
+impl Drop for Refilling {
+    fn drop(&mut self) {
+        REFILLING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+    }
+}
 
 /// How long a refill waits for the hub to be calm before making its profiles anyway (its restart, if one is needed,
 /// still waits for calm).
@@ -416,9 +436,10 @@ pub async fn clean_then_refill(shared: SharedConfig, http: reqwest::Client, run:
 /// The pool refilled in the background when spares are missing, once the hub's agents are all idle.
 pub fn refill_soon(shared: &SharedConfig, http: &reqwest::Client, run: &Run) {
     let config = shared.get();
-    if (wanted(&config) <= spares(&config).len() && abandoned(&config).is_empty()) || REFILLING.swap(true, Ordering::SeqCst) {
+    if wanted(&config) <= spares(&config).len() && abandoned(&config).is_empty() {
         return;
     }
+    let Some(refilling) = Refilling::start(&config) else { return };
     let (shared, http, run) = (shared.clone(), http.clone(), run.clone());
     tokio::spawn(async move {
         let started = std::time::Instant::now();
@@ -427,7 +448,7 @@ pub fn refill_soon(shared: &SharedConfig, http: &reqwest::Client, run: &Run) {
         }
         discard_abandoned(&shared.get(), &run).await;
         let made = refill(&shared, &http, &run).await;
-        REFILLING.store(false, Ordering::SeqCst);
+        drop(refilling);
         if !made.is_empty() {
             tracing::info!(spares = %made.join(","), "spare agents ready");
             // spares taken while it ran found it running (2/12 lab: three creations in 25 s, one spare left): the

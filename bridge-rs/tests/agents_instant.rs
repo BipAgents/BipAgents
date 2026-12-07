@@ -365,6 +365,41 @@ async fn a_start_cleans_up_then_makes_the_pool_up() {
     bipbridge::agent_pool::release(&["agent_c3000009".to_string()]);
 }
 
+/// 7/12 public CI: one flag for the whole process said « a refill runs »; another test's refill, running or cut short
+/// with its runtime, left `a_start_cleans_up_then_makes_the_pool_up`'s pool unfilled for good. A place's refill waits
+/// for its own only, and one cut short never stops the next.
+#[test]
+fn a_refill_elsewhere_or_cut_short_never_stops_the_next() {
+    let runtime = || tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let (main, cut) = (runtime(), runtime());
+    // A: its `hermes profile create` never ends; its refill runs on a runtime cut below
+    let a = main.block_on(place(&["agent_d4000010"], Duration::from_millis(10), Duration::from_secs(3600)));
+    a.shared.update(|c| c.place_spare_agents = Some(3));
+    cut.block_on(bipbridge::agent_pool::clean_then_refill(a.shared.clone(), reqwest::Client::new(), a.run.clone()));
+    let pool_a = || bipbridge::agent_pool::spares(&a.shared.get()).len();
+    main.block_on(async {
+        until("A's refill under way", Duration::from_secs(20), || {
+            a.commands.lock().unwrap().iter().any(|c| c.join(" ").contains(" profile create "))
+        })
+        .await;
+        let b = place(&["agent_e5000011"], Duration::from_millis(10), Duration::ZERO).await;
+        b.shared.update(|c| c.place_spare_agents = Some(2));
+        bipbridge::agent_pool::clean_then_refill(b.shared.clone(), reqwest::Client::new(), b.run.clone()).await;
+        until("B's pool made up while A's refill runs", Duration::from_secs(20), || {
+            bipbridge::agent_pool::spares(&b.shared.get()).len() == 2
+        })
+        .await;
+    });
+    assert_eq!(pool_a(), 1, "A's refill ended: the test proves nothing");
+    // its refill dropped with it (its workers gone before this returns)
+    cut.shutdown_timeout(Duration::from_secs(10));
+    let quick = fake_hermes(a.root.join(".hermes"), a.created.clone(), a.commands.clone(), Duration::ZERO);
+    main.block_on(async {
+        bipbridge::agent_pool::refill_soon(&a.shared, &reqwest::Client::new(), &quick);
+        until("A's pool made up after its refill was cut", Duration::from_secs(20), || pool_a() == 3).await;
+    });
+}
+
 /// 2/12 lab (Bip's burst of 10, 40 agents): the spares' queue ended first and mounted every agent's shared folders
 /// while the profiles of the burst were still being made; each agent's config written made its Hermes rebuild it
 /// (~2 s each, one at a time), and the new profiles were served only after all of them (61 s). The shared folders are
