@@ -137,25 +137,47 @@ pub fn of_work(config: &Config, agent: &AgentConfig, report: &str, calls: &[Stri
 /// What the tool calls of a conversation (Hermes' rows, oldest first) were given: each call's arguments, their texts
 /// one per line (a `write_file`'s path and content, a shell command), for [`of_work`].
 pub fn call_texts(rows: &[crate::Dict]) -> Vec<String> {
-    fn texts(value: &serde_json::Value, out: &mut Vec<String>) {
+    use serde_json::Value;
+    /// Arguments as the model wrote them: a JSON text (else already an object).
+    fn parsed(arguments: &Value) -> Value {
+        match arguments {
+            Value::String(raw) => serde_json::from_str(raw).unwrap_or_else(|_| arguments.clone()),
+            other => other.clone(),
+        }
+    }
+    /// The bridge's `shared_files_write` names its file in the shared folder (`rapport.md`): said as `/partage/…`.
+    fn shared_write(name: &str, arguments: &Value) -> Option<String> {
+        if !name.ends_with(crate::sandbox::WRITE) {
+            return None;
+        }
+        let path = arguments.get("path").and_then(Value::as_str)?.trim();
+        let path = path.strip_prefix("/partage/").unwrap_or(path).trim_start_matches('/');
+        (!path.is_empty()).then(|| format!("/partage/{path}"))
+    }
+    fn texts(value: &Value, out: &mut Vec<String>) {
         match value {
-            serde_json::Value::String(s) => out.push(s.clone()),
-            serde_json::Value::Array(items) => items.iter().for_each(|v| texts(v, out)),
-            serde_json::Value::Object(map) => map.values().for_each(|v| texts(v, out)),
+            Value::String(s) => out.push(s.clone()),
+            Value::Array(items) => items.iter().for_each(|v| texts(v, out)),
+            Value::Object(map) => {
+                // a call inside a call (Hermes' `tool_call` batch: {"calls": [{"name", "arguments"}]})
+                if let (Some(name), Some(arguments)) = (map.get("name").and_then(Value::as_str), map.get("arguments")) {
+                    out.extend(shared_write(name, &parsed(arguments)));
+                }
+                map.values().for_each(|v| texts(v, out))
+            }
             _ => {}
         }
     }
     let mut out = Vec::new();
     for row in rows {
-        let Some(serde_json::Value::Array(calls)) = row.get("tool_calls") else { continue };
+        let Some(Value::Array(calls)) = row.get("tool_calls") else { continue };
         for call in calls {
-            let Some(arguments) = call.get("function").and_then(|f| f.get("arguments")) else { continue };
-            // Hermes keeps them as the model wrote them: a JSON text (else already an object)
-            let parsed = match arguments {
-                serde_json::Value::String(raw) => serde_json::from_str(raw).unwrap_or(arguments.clone()),
-                other => other.clone(),
-            };
+            let Some(function) = call.get("function") else { continue };
+            let Some(arguments) = function.get("arguments") else { continue };
+            let parsed = parsed(arguments);
             let mut found = Vec::new();
+            let name = function.get("name").and_then(Value::as_str).unwrap_or_default();
+            found.extend(shared_write(name, &parsed));
             texts(&parsed, &mut found);
             if !found.is_empty() {
                 out.push(found.join("\n"));
@@ -264,6 +286,9 @@ mod tests {
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         std::fs::File::options().write(true).open(outbox.join("vieux.md")).unwrap().set_modified(old).unwrap();
         std::fs::write(outbox.join("cite.pdf"), b"%PDF").unwrap();
+        let shared = crate::shares::share_dir(&config, "vie");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::write(shared.join("bilan.md"), "# Bilan").unwrap();
         let rows: Vec<crate::Dict> = serde_json::from_value(serde_json::json!([
             {"role": "user", "content": "Fais un rapport"},
             {"role": "assistant", "content": "", "tool_calls": [
@@ -271,22 +296,25 @@ mod tests {
                 {"function": {"name": "write_file",
                               "arguments": "{\"path\": \"/envoi/rapport.md\", \"content\": \"# Sommeil\\n\"}"}},
                 {"function": {"name": "terminal", "arguments": {"command": "cp /lecture/wellness/x.md /tmp/y.md"}}},
+                // the bridge's own tool, its path in the shared folder, inside Hermes' batch (lab 07/12)
+                {"function": {"name": "tool_call", "arguments": "{\"calls\": [{\"name\": \"mcp__bipagents_files__shared_files_write\", \"arguments\": {\"path\": \"bilan.md\", \"content\": \"# Bilan\"}}]}"}},
             ]},
             {"role": "tool", "content": "ok"},
         ]))
         .unwrap();
         let calls = call_texts(&rows);
-        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert!(calls[3].starts_with("/partage/bilan.md\n"), "{calls:?}");
         assert!(calls[1].contains("/envoi/rapport.md") && calls[1].contains("# Sommeil\n"), "{calls:?}");
         let report = "Le rapport est prêt, dans le dossier partagé. Voir aussi /envoi/cite.pdf et /lecture/wellness/x.md.";
         let files = of_work(&config, &agent, report, &calls, started);
         // cited first, then written; the file it only read (older than the work) and another agent's: never
-        assert_eq!(files, ["/envoi/cite.pdf", "/envoi/rapport.md"]);
+        assert_eq!(files, ["/envoi/cite.pdf", "/envoi/rapport.md", "/partage/bilan.md"]);
         assert_eq!(report_text(&config, &agent, &files, 6000).as_deref(), Some("# Sommeil\n- 7 h 10 en moyenne\n"));
         assert_eq!(report_text(&config, &agent, &files, 9).as_deref(), Some("# Sommeil"));
         // a file it hands over already (`MEDIA:`): not twice
         let carried = format!("{report}\nMEDIA:/envoi/rapport.md");
-        assert_eq!(of_work(&config, &agent, &carried, &calls, started), ["/envoi/cite.pdf"]);
+        assert_eq!(of_work(&config, &agent, &carried, &calls, started), ["/envoi/cite.pdf", "/partage/bilan.md"]);
         assert!(others("/lecture/wellness/x.md") && others("/fichiers/partages/wellness/x.md") && !others("/partage/x.md"));
     }
 }

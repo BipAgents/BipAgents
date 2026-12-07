@@ -741,10 +741,13 @@ def test_a_report_the_task_wrote_in_a_file_comes_in_the_message(bridges, fakes):
     time.sleep(1.1)
     (shares / "wellness").mkdir(parents=True, exist_ok=True)
     (shares / "wellness" / "rapport-sommeil.md").write_text("# Sommeil\n\n- **7 h 10** en moyenne\n- Coucher 23 h 40\n")
-    args = json.dumps({"path": "/partage/rapport-sommeil.md", "content": "# Sommeil\n..."})
+    # as GLM did it at the lab (07/12): the bridge's shared_files_write, its path in the shared folder, inside Hermes'
+    # batch of calls
+    args = json.dumps({"calls": [{"name": "mcp__bipagents_files__shared_files_write",
+                                  "arguments": {"path": "rapport-sommeil.md", "content": "# Sommeil\n..."}}]})
     hermes.add_session(job["session_id"], [
         {"role": "user", "content": "Rapport sur mon sommeil"},
-        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "write_file", "arguments": args}}]},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "tool_call", "arguments": args}}]},
         {"role": "tool", "content": "ok", "tool_call_id": "c1"},
         {"role": "assistant", "content": "Le rapport est écrit dans le dossier partagé. Voir aussi /lecture/vie/notes.md."},
     ], title="🧩 Rapport sommeil")
