@@ -42,6 +42,7 @@ upstream PRs: 0027, 0025, 0020, 0026, 0011, 0017, 0009's `!name`, 0013.
 | 0030 Bot Desktop in the sandbox: its env file allowlisted, its values kept in the sandbox (security backport) | `tools/bot_desktop/sandbox_host.py`, `tools/bot_desktop/runtime.py`, `tools/computer_use/cua_backend.py`, `tools/environments/local.py` |
 | 0031 a program the sandbox's memory ceiling stopped says so | `tools/environments/docker.py`, `tools/code_kernel_remote.py` |
 | 0032 a hub agent's background sub-agent reports back (shared `api_server` listener) | `gateway/run_notifications.py` |
+| 0033 optional reference-manual skills exempted from mandatory `skill_view` (`metadata.hermes.optional`) | `agent/prompt_builder.py` |
 
 ## How the patches are kept
 
@@ -1014,4 +1015,12 @@ not collected: no `scripts.build`; without the patch also `test_native_profile_r
 Lab (04/12, GLM-5.3 Flash, the branch's bridge and patch set): a hub agent told to use `delegate_task` gets its report
 in its conversation 10-50 s later and tells it (cronwatch hand-back); two hub agents delegating at the same time each
 get only their own result.
+
+## 0033 — optional reference-manual skills exempted from mandatory `skill_view`
+
+**Problem.** Hermes' `## Skills` prompt instructs the model that it *MUST* load any skill matching the task. Reference-manual skills such as `visible-browser` hold rules for edge cases (vault logins, payments, captchas) while basic browsing (`navigate`, `take_screenshot`, `click_element`) works directly from the tool schemas. Forcing `skill_view` on basic browsing tasks adds an entire model round-trip (~2–3 s) and ~3.9k extra input tokens on every subsequent call in the turn.
+
+**What the patch does.** Skills declaring `metadata.hermes.optional: true` in their frontmatter are tagged `[optional]` in the rendered skills index (`agent/prompt_builder.py`), and a one-line note exempts `[optional]` skills from mandatory loading on basic tasks so the model only loads them when their description indicates an edge case applies.
+
+**Files.** `agent/prompt_builder.py`.
 

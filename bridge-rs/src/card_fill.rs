@@ -22,6 +22,7 @@
 //! document by itself.
 
 use std::collections::VecDeque;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
@@ -374,9 +375,14 @@ impl Cdp {
     /// at the page, browser_mcp.rs `isolated`).
     pub async fn connect_with(port: u16, secret: Option<String>, hold: Option<&str>) -> Result<Cdp, FillError> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let http =
-            reqwest::Client::builder().timeout(Duration::from_secs(5)).build().map_err(|e| protocol(e.to_string()))?;
-        let mut asking = http.get(format!("http://127.0.0.1:{port}/json/version"));
+        static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .expect("loopback CDP HTTP client")
+        });
+        let mut asking = HTTP.get(format!("http://127.0.0.1:{port}/json/version"));
         if let Some(secret) = &secret {
             asking = asking.header(crate::browsers::CDP_HEADER, secret);
         }
@@ -654,7 +660,7 @@ fn page_targets(targets: &Value) -> Vec<(String, bool)> {
 /// bar's suggestion popup, a page with no window since Chrome 157, which comes back as soon as it is closed), told by
 /// its address and its having no window: a real tab sent to such an address (an error page that keeps it) is a tab
 /// like any other (review of 13/11). A payment never waits for Chrome's UI to close, nor leaves it on an empty page.
-async fn tab_targets(cdp: &mut Cdp) -> Result<Vec<String>, FillError> {
+pub async fn tab_targets(cdp: &mut Cdp) -> Result<Vec<String>, FillError> {
     let targets = cdp.call("Target.getTargets", json!({}), None).await?;
     let mut tabs = Vec::new();
     for (id, ui) in page_targets(&targets) {
