@@ -96,8 +96,6 @@ pub const STOP_GRACE: f64 = 120.0;
 /// Finished tasks kept in the list, per agent.
 pub const KEPT_PER_AGENT: usize = 40;
 pub const REPORT_CHARS: usize = 4000;
-/// A task's answer shorter than this that only points to the report it wrote: the file's text is given with it (07/12).
-const THIN_REPORT: usize = 400;
 /// What goes back to the agent that started a task (`report_back`) instead of the report, once the two may no longer
 /// write to each other (« Isoler » turned on meanwhile; since Alex 05/12 the health agent has no rule of its own).
 pub const KEPT: &str = "Its result stays with your person in its own conversation: you two may no longer write to each \
@@ -1843,10 +1841,12 @@ tell them in one plain sentence that {} finished it and has its result for them;
                 None
             }
         };
-        // its answer only points to the report it wrote (« c'est dans /partage/rapport.md »): the message gives the
-        // report's own words (handback.rs `INSTRUCTIONS`: the message is the result), the file attached beside them
+        // the report it wrote, its text given with its answer: an answer that only points to it or describes it (lab
+        // 07/12: « écrit dans /partage/sieste.md… il contient 3 points ») leaves the message nothing to give; the
+        // message gives the report's own words (handback.rs `INSTRUCTIONS`: the message is the result), the file
+        // attached beside them (the note is cut at `NOTE_CHARS`)
         let told = match text.map(|t| t.trim().to_string()) {
-            Some(text) if !report.contains(&text) && tk::strip(report).chars().count() < THIN_REPORT => {
+            Some(text) if !report.contains(&text) => {
                 format!("{}\n\n{text}", report.trim_end())
             }
             _ => report.to_string(),
