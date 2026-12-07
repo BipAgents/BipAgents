@@ -56,6 +56,7 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "schedule", names: &[], prefixes: &["cronjob"], step: Some("schedule") },
     Kind { id: "proposeTask", names: &["propose_task"], prefixes: &[], step: Some("startTask") },
     Kind { id: "afterCall", names: &["after_call"], prefixes: &[], step: None },
+    Kind { id: "appHelp", names: &["app_help"], prefixes: &[], step: None },
     Kind { id: "startTask", names: &["start_task", "notebook_fill"], prefixes: &[], step: Some("startTask") },
     Kind { id: "proposeAgent", names: &["propose_agent"], prefixes: &[], step: Some("proposeAgent") },
     Kind { id: "payment", names: &["list_cards", "pay_with_card", "pay_with_link", "confirm_payment", "cancel_payment"], prefixes: &[], step: Some("payment") },
@@ -120,7 +121,7 @@ pub const KINDS: &[Kind] = &[
 ];
 
 /// The agent's bookkeeping (its memory, its to-do list, finding a tool…): never the call a turn « starts with ».
-pub const BOOKKEEPING: &[&str] = &["memory", "knowledge", "todo", "skills", "findTool", "voices", "pages", "clarify", "tool", "heavyWorkDone"];
+pub const BOOKKEEPING: &[&str] = &["memory", "knowledge", "todo", "skills", "findTool", "voices", "pages", "clarify", "tool", "heavyWorkDone", "appHelp"];
 
 /// A step's words in fr, en, de, es: one call, several (« {n} » the count); `backstage`: the agent's own workings
 /// (calculations, files, its notes…), never counted in an automatic « Étapes » list.
