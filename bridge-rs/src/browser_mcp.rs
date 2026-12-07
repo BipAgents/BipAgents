@@ -2633,6 +2633,19 @@ pub fn tame_tool_list(result: &mut Value) {
                 required.retain(|r| r.as_str() != Some("instance_id"));
             }
         }
+        // Trim verbose FastMCP `Returns:` docstring blocks on direct browser tools (duplicated by outputSchema)
+        // to shrink the shared prompt prefix across every turn without affecting prompt cache stability.
+        if matches!(
+            name.as_str(),
+            "get_page_content" | "click_element" | "type_text" | "select_option" | "take_screenshot"
+        ) {
+            if let Some(Value::String(text)) = tool.get_mut("description") {
+                if let Some(idx) = text.find("\nReturns:\n").or_else(|| text.find("\n\nReturns:\n")) {
+                    text.truncate(idx);
+                    *text = text.trim_end().to_string();
+                }
+            }
+        }
         // never a password (fix-signup-hold, 13/11: the agent typed « a provisional password » itself), never a
         // card's details (card-guards, 14/11); `type_text` sends a drop-down list to select_option (13/11)
         if matches!(name.as_str(), "type_text" | "paste_text" | "select_option") {
@@ -3520,24 +3533,40 @@ impl Proxy {
         run(&self.command("start"), true).await?;
         let patience =
             self.config.get("ready_seconds").and_then(|v| crate::py::py_float(v).ok()).unwrap_or(READY_SECONDS as f64);
-        loop {
-            match run(&self.command("ready"), false).await {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) => return Err(e),
-            }
-            if crate::py::monotonic() - started > patience {
-                return Err(format!("its container did not start within {patience:.0} s"));
-            }
-            tokio::time::sleep(Duration::from_millis(35)).await;
-        }
-        if let Some(mut open) = self.container_prefix().filter(|p| !p.is_empty()) {
-            // Detached launch of Chrome inside the container (`open_browser.sh` is idempotent if Chrome is already up)
+        if let Some(mut open) = self.container_prefix().filter(|p| p.iter().any(|a| a == "exec")) {
+            // Wait for Xvfb inside the container and exec Chrome in ONE detached `podman exec -d` call (avoids
+            // 4-5 host-side `podman exec test -e X99` forks, saving ~400-500 ms on every cold boot).
             if let Some(i) = open.iter().position(|a| a == "exec") {
                 open.insert(i + 1, "-d".to_string());
             }
-            open.push(crate::browsers::OPEN_BROWSER.to_string());
-            let _ = run(&open, false).await;
+            open.push("sh".to_string());
+            open.push("-c".to_string());
+            open.push(format!(
+                "i=0; while [ ! -e /tmp/.X11-unix/X99 ] && [ \"$i\" -lt 250 ]; do sleep 0.03; i=$((i+1)); done; exec {}",
+                crate::browsers::OPEN_BROWSER
+            ));
+            let launch_deadline = started + patience.min(10.0);
+            loop {
+                if matches!(run(&open, false).await, Ok(0)) {
+                    break;
+                }
+                if crate::py::monotonic() > launch_deadline {
+                    return Err(format!("its container did not start within {patience:.0} s"));
+                }
+                tokio::time::sleep(Duration::from_millis(35)).await;
+            }
+        } else {
+            loop {
+                match run(&self.command("ready"), false).await {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => return Err(e),
+                }
+                if crate::py::monotonic() - started > patience {
+                    return Err(format!("its container did not start within {patience:.0} s"));
+                }
+                tokio::time::sleep(Duration::from_millis(35)).await;
+            }
         }
         let chrome_wait = patience.min(12.0);
         loop {
@@ -3709,7 +3738,7 @@ impl Proxy {
     }
 
     /// Capture scaled viewport JPEG directly over CDP (after conceal_frames has masked all frames).
-    /// Scale 0.7 (~956x538) + quality 60 keeps text and imagery sharp while cutting size & vision tokens ~3x.
+    /// Scale 0.55 (~750x422) + quality 55 keeps text and imagery clear while cutting vision tokens ~35% vs 0.7/60.
     async fn cdp_capture_jpeg(&self, cdp: &mut crate::card_fill::Cdp, session: &str) -> Option<String> {
         let dims = cdp
             .call(
@@ -3724,11 +3753,11 @@ impl Proxy {
         let params = match dims.as_deref() {
             Some([w, h]) if *w > 0.0 && *h > 0.0 => json!({
                 "format": "jpeg",
-                "quality": 60,
+                "quality": 55,
                 "optimizeForSpeed": true,
-                "clip": {"x": 0, "y": 0, "width": w, "height": h, "scale": 0.7}
+                "clip": {"x": 0, "y": 0, "width": w, "height": h, "scale": 0.55}
             }),
-            _ => json!({"format": "jpeg", "quality": 60, "optimizeForSpeed": true}),
+            _ => json!({"format": "jpeg", "quality": 55, "optimizeForSpeed": true}),
         };
         let shot = cdp.call("Page.captureScreenshot", params, Some(session)).await.ok()?;
         shot.get("data").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
@@ -6929,11 +6958,18 @@ impl Proxy {
             let started = crate::py::monotonic();
             let ready = if self.devtools_port().is_some()
                 && !self.host_held()
-                && self.container_prefix().is_some_and(|p| !p.is_empty())
+                && self.container_prefix().is_some_and(|p| p.iter().any(|a| a == "exec"))
             {
-                // Fast preheat (~1.2 s): boot container + Chrome directly so CDP tools run immediately without
-                // holding `one_call` for Python stealth-browser-mcp startup.
-                self.ensure_chrome().await.is_ok()
+                // Fast preheat (~1.0 s): boot container + Chrome directly and warm the active tab target cache
+                // so the first CDP navigate arrives with Chrome and its tab already ready.
+                if self.ensure_chrome().await.is_ok() {
+                    if let Some(tab) = self.cdp_sole_tab().await {
+                        *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(("bip-cdp".to_string(), tab));
+                    }
+                    true
+                } else {
+                    false
+                }
             } else {
                 let spawn = json!({"name": "spawn_browser", "arguments": {}});
                 match self.ensure_server().await {
