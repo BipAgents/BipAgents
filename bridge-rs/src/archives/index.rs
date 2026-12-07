@@ -113,10 +113,10 @@ impl Index {
         if let Some(parent) = path.parent() {
             crate::py::makedirs(&parent.to_string_lossy(), 0o700)?;
         }
-        let conn = Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        // opened by the update, the app's view and the records passes, a new file by several at once
+        let conn = crate::store::open_wal(path, std::time::Duration::from_secs(30))?;
         // secure_delete: a document taken out (« Oublie ça ») leaves nothing in the file's free pages
-        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;")?;
+        conn.execute_batch("PRAGMA synchronous=NORMAL; PRAGMA secure_delete=ON;")?;
         // The app's view opens the index while the update writes it: a failed read is an error, never a reason to
         // start the tables again (that wiped a finished index), and the tables are made once, under the write lock.
         if schema_of(&conn)?.as_deref() != Some(SCHEMA) {
@@ -474,6 +474,30 @@ mod tests {
         let (expr, _) = match_expr("train", false).unwrap();
         assert_eq!(index.search(Some(&expr), "", "", 10, false).unwrap().1, 0);
         assert_eq!(index.count(), 1);
+    }
+
+    /// A new archive's index opened by several connections at once (its first update and the app's view): each waits
+    /// for the others, none fails with « database is locked » (turning a new file into WAL reads then writes its
+    /// header, and SQLite never waits to turn a read into a write).
+    #[test]
+    fn a_new_index_opened_by_several_connections_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..200 {
+            let path = dir.path().join(format!("i{round}.sqlite"));
+            let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+            let openers: Vec<_> = (0..4)
+                .map(|_| {
+                    let (path, start) = (path.clone(), start.clone());
+                    std::thread::spawn(move || {
+                        start.wait();
+                        Index::open(&path).map(|i| i.count()).map_err(|e| e.to_string())
+                    })
+                })
+                .collect();
+            for opener in openers {
+                assert_eq!(opener.join().unwrap(), Ok(0), "round {round}");
+            }
+        }
     }
 
     #[test]

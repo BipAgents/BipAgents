@@ -314,6 +314,27 @@ fn row_to_map(row: &rusqlite::Row<'_>, names: &[String]) -> rusqlite::Result<Row
     Ok(map)
 }
 
+/// A connection in WAL that waits up to `busy` for another connection's lock, for a database other connections open
+/// too. Turning a new file into WAL reads its header then writes it, and SQLite never waits to turn a read into a
+/// write (the busy timeout doesn't apply): two connections making the same file at once, one failed at once with
+/// « database is locked ». That switch is tried again until `busy` is spent (public CI 07/12: an archive's first
+/// records sample failed while the app's view and the nightly check opened the store it was making).
+pub fn open_wal(path: &std::path::Path, busy: std::time::Duration) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.busy_timeout(busy)?;
+    let started = std::time::Instant::now();
+    loop {
+        match conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(())) {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy && started.elapsed() < busy =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            other => return other.map(|()| conn),
+        }
+    }
+}
+
 impl Store {
     pub fn open(path: &str) -> anyhow::Result<Store> {
         if path != ":memory:" {
@@ -321,10 +342,9 @@ impl Store {
             py::makedirs(if dir.is_empty() { "." } else { &dir }, 0o700)
                 .with_context(|| format!("cannot create {dir}"))?;
         }
-        let conn = Connection::open(path).with_context(|| format!("cannot open {path}"))?;
         // Python's sqlite3 waits 5 s for a lock by default.
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.query_row("PRAGMA journal_mode=WAL", [], |_| Ok(()))?;
+        let conn = open_wal(std::path::Path::new(path), std::time::Duration::from_secs(5))
+            .with_context(|| format!("cannot open {path}"))?;
         conn.execute_batch(SCHEMA)?;
         Self::migrate(&conn)?;
         if path != ":memory:" {
