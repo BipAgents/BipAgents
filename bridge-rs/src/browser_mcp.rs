@@ -1301,7 +1301,7 @@ pub const OWN_REQUEST_SECONDS: f64 = 20.0;
 pub const PREHEAT_FILE: &str = "preheated";
 pub const PREHEAT_STARTING: &str = "starting";
 /// How often `watch_preheat` looks at that file: a file's time read, nothing more.
-pub const PREHEAT_LOOK: Duration = Duration::from_millis(50);
+pub const PREHEAT_LOOK: Duration = Duration::from_millis(20);
 
 /// A call running this long (or `own_limit` when shorter) starts asking whether its Chrome still answers, then every
 /// `SILENT_EVERY` (`Proxy::bounded`). A page load or a click answers well within it (lab of 2/12: 1.6-3.1 s).
@@ -2248,7 +2248,21 @@ then_click=\"<visible text>\" (runs after the screenshot and returns both pages'
 /// Added to `click_element`'s description (google-speed-wiki, 7/12): returns page text on navigation.
 pub const CLICK_GIVES_TEXT: &str = "When clicking opens a new page, its answer ends with that page's readable text \
 (as get_page_content gives it): no get_page_content needed after it. Pass text_match to click a visible link or \
-button directly by its visible text, and screenshot=true if you also need a screenshot.";
+button directly by its visible text, and screenshot=true if you also need a screenshot. When opening a page with \
+navigate and you already know the link/button text to click, pass then_click to navigate instead.";
+/// Added to `take_screenshot`'s description (google-speed-wiki, 7/12).
+pub const SHOT_USE_NAVIGATE: &str = "When opening a page with navigate, pass screenshot=true to navigate instead of \
+a separate take_screenshot call.";
+
+/// Parse optional `then_click` from tool arguments, ignoring empty or sentinel strings ("", "none", "null", "n/a").
+pub fn parse_then_click(args: &Dict) -> Option<String> {
+    let raw = args.get("then_click").and_then(Value::as_str)?.trim();
+    if raw.is_empty() || matches!(raw.to_ascii_lowercase().as_str(), "none" | "null" | "n/a" | "false") {
+        None
+    } else {
+        Some(raw.to_string())
+    }
+}
 /// Added to `spawn_browser`'s description (google-speed-wiki, 7/12).
 pub const SPAWN_RARELY_NEEDED: &str = "Rarely needed: navigate and all other browser tools open and reuse your one \
 browser automatically without instance_id.";
@@ -2565,7 +2579,17 @@ pub fn tame_tool_list(result: &mut Value) {
             }
             continue;
         }
-        // navigate answers with the page's text (nav-speed, 2/12) and optional screenshot + then_click (7/12)
+        // take_screenshot points to navigate(screenshot=true) when opening a page
+        if name == "take_screenshot" {
+            if let Some(Value::String(text)) = tool.get_mut("description") {
+                if !text.contains(SHOT_USE_NAVIGATE) {
+                    text.push_str("\n\n");
+                    text.push_str(SHOT_USE_NAVIGATE);
+                }
+            }
+            continue;
+        }
+        // navigate answers with the page's text (nav-speed, 2/12) and required screenshot + then_click (7/12)
         let said = match name.as_str() {
             "navigate" => Some(NAVIGATE_GIVES_TEXT),
             "get_page_content" => Some(READ_AFTER_NAVIGATE),
@@ -2574,24 +2598,38 @@ pub fn tame_tool_list(result: &mut Value) {
         if let Some(said) = said {
             let opens = (name == "navigate").then_some(NAVIGATE_OPENS);
             let compound = (name == "navigate").then_some(NAVIGATE_COMPOUND);
-            if let Some(Value::String(text)) = tool.get_mut("description") {
+            let has_instance_prop = tool
+                .get("inputSchema")
+                .and_then(|s| s.get("properties"))
+                .and_then(Value::as_object)
+                .is_some_and(|p| p.contains_key("instance_id") || p.contains_key("then_click"));
+            if name == "navigate" && has_instance_prop {
+                // Front-load compound navigate schema on real stealth-browser-mcp so both GLM and DeepSeek explicitly
+                // decide screenshot and then_click in Call 1 (still accepting optional instance_id if passed).
+                if let Some(Value::String(text)) = tool.get_mut("description") {
+                    *text = format!(
+                        "Open a URL in your visible browser and return its readable text.\n\n\
+                         {NAVIGATE_COMPOUND}\n\n{NAVIGATE_GIVES_TEXT}\n\n{NAVIGATE_OPENS}"
+                    );
+                }
+                if let Some(schema) = tool.get_mut("inputSchema").and_then(Value::as_object_mut) {
+                    schema.remove("additionalProperties");
+                    schema.insert(
+                        "properties".into(),
+                        json!({
+                            "url": {"type": "string", "description": "URL to open."},
+                            "screenshot": {"type": "boolean", "description": "true if the user asks for a screenshot of this page (taken before then_click), else false."},
+                            "then_click": {"type": "string", "description": "Visible text of a link or button on this page to click right after opening/screenshotting it (returns BOTH pages' readable text in 1 call), or empty string \"\" if no click is requested."}
+                        }),
+                    );
+                    schema.insert("required".into(), json!(["url", "screenshot", "then_click"]));
+                }
+            } else if let Some(Value::String(text)) = tool.get_mut("description") {
                 for said in [Some(said), opens, compound].into_iter().flatten() {
                     if !text.contains(said) {
                         text.push_str("\n\n");
                         text.push_str(said);
                     }
-                }
-            }
-            if name == "navigate" {
-                if let Some(props) =
-                    tool.get_mut("inputSchema").and_then(|s| s.get_mut("properties")).and_then(Value::as_object_mut)
-                {
-                    props.entry("screenshot").or_insert_with(|| {
-                        json!({"type": "boolean", "description": "If true, attach a JPEG screenshot of the opened page (before then_click runs)."})
-                    });
-                    props.entry("then_click").or_insert_with(|| {
-                        json!({"type": "string", "description": "Visible text of a link or button on the opened page to click immediately after (runs after screenshot and returns the clicked page's readable text too). Use whenever the user asks to open a page and click a link or button on it."})
-                    });
                 }
             }
             continue;
@@ -3295,7 +3333,7 @@ impl Proxy {
             if crate::py::monotonic() - started > patience {
                 return Err(format!("its container did not start within {patience:.0} s"));
             }
-            tokio::time::sleep(Duration::from_millis(80)).await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
         }
         if let Some(mut open) = self.container_prefix().filter(|p| !p.is_empty()) {
             // Detached launch of Chrome inside the container (`open_browser.sh` is idempotent if Chrome is already up)
@@ -3314,7 +3352,7 @@ impl Proxy {
             if crate::py::monotonic() - started > patience {
                 return Err(format!("its Chrome did not answer within {patience:.0} s"));
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
@@ -3328,8 +3366,8 @@ impl Proxy {
         (tabs.len() == 1).then(|| tabs[0].clone())
     }
 
-    /// Attach a fresh CDP connection to the active tab and create the guard's isolated world in one go.
-    async fn cdp_attach_active(&self, instance: &str) -> Option<(crate::card_fill::Cdp, String, String, String, i64)> {
+    /// Attach a fresh CDP connection to the active tab without creating a throw-away isolated world on the old page.
+    async fn cdp_attach_tab(&self, instance: &str) -> Option<(crate::card_fill::Cdp, String, String)> {
         let mut cdp = self.cdp_connect().await?;
         let seen = self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let tab = match seen {
@@ -3350,6 +3388,12 @@ impl Proxy {
         };
         let attached = cdp.call("Target.attachToTarget", json!({"targetId": tab, "flatten": true}), None).await.ok()?;
         let session = attached.get("sessionId").and_then(Value::as_str)?.to_string();
+        Some((cdp, tab, session))
+    }
+
+    /// Attach a fresh CDP connection to the active tab and create the guard's isolated world in one go.
+    async fn cdp_attach_active(&self, instance: &str) -> Option<(crate::card_fill::Cdp, String, String, String, i64)> {
+        let (mut cdp, tab, session) = self.cdp_attach_tab(instance).await?;
         let tree = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok()?;
         let frame = tree.pointer("/frameTree/frame/id").and_then(Value::as_str)?.to_string();
         let ctx = isolated_world(&mut cdp, &session, &frame, "bipagents-guard").await?;
@@ -3358,7 +3402,8 @@ impl Proxy {
 
     /// Poll document.readyState and loaderId directly over CDP (25 ms intervals, no blind 400 ms sleep).
     /// When `want_complete` is false (text-only read without screenshot), accepts `interactive` once the body has
-    /// rendered text (> 80 chars) after navigation started, avoiding waiting on slow subresource images.
+    /// rendered text (> 80 chars). When `want_complete` is true (screenshot), also accepts `interactive` once every
+    /// visible above-the-fold `<img>` is loaded (so cold HTTP caches don't block 1.5-2 s on off-screen images).
     async fn cdp_wait_settled(
         &self,
         cdp: &mut crate::card_fill::Cdp,
@@ -3372,6 +3417,21 @@ impl Proxy {
         let mut saw_nav = !after_click;
         let mut cur_url = prev_url.to_string();
         let mut cur_loader = prev_loader.to_string();
+        let expr = if want_complete {
+            "(() => { const rs = document.readyState; const bl = document.body ? document.body.innerText.trim().length : 0; \
+             if (rs === 'complete') return 'complete:' + bl + ':1'; \
+             if (rs !== 'interactive' || bl <= 80) return rs + ':' + bl + ':0'; \
+             const vw = window.innerWidth || 1366, vh = window.innerHeight || 768; \
+             for (const img of document.images) { \
+               const r = img.getBoundingClientRect(); \
+               if (r.width >= 24 && r.height >= 24 && r.top < vh && r.bottom > 0 && r.left < vw && r.right > 0) { \
+                 if (!img.complete || img.naturalWidth === 0) return 'interactive:' + bl + ':0'; \
+               } \
+             } \
+             return 'interactive:' + bl + ':1'; })()"
+        } else {
+            "document.readyState + ':' + (document.body ? document.body.innerText.trim().length : 0) + ':1'"
+        };
         loop {
             if let Ok(tree) = cdp.call("Page.getFrameTree", json!({}), Some(session)).await {
                 if let Some(u) = tree.pointer("/frameTree/frame/url").and_then(Value::as_str) {
@@ -3384,26 +3444,24 @@ impl Proxy {
             let probe = cdp
                 .call(
                     "Runtime.evaluate",
-                    json!({
-                        "expression": "document.readyState + ':' + (document.body ? document.body.innerText.trim().length : 0)",
-                        "returnByValue": true
-                    }),
+                    json!({"expression": expr, "returnByValue": true}),
                     Some(session),
                 )
                 .await
                 .ok()
                 .and_then(|v| v.pointer("/result/value").and_then(Value::as_str).map(str::to_string))
                 .unwrap_or_default();
-            let (state, body_len) = match probe.split_once(':') {
-                Some((s, n)) => (s, n.parse::<usize>().unwrap_or(0)),
-                None => (probe.as_str(), 0),
-            };
+            let mut parts = probe.split(':');
+            let state = parts.next().unwrap_or("");
+            let body_len = parts.next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+            let imgs_ok = parts.next() == Some("1");
             let changed = cur_loader != prev_loader || cur_url != prev_url;
             if changed || (state != "complete" && !state.is_empty()) {
                 saw_nav = true;
             }
             let elapsed = crate::py::monotonic() - started;
-            let ready = state == "complete" || (!want_complete && state == "interactive" && body_len > 80);
+            let ready = state == "complete"
+                || (state == "interactive" && body_len > 80 && (!want_complete || (imgs_ok && elapsed >= 0.12)));
             if saw_nav && ready && (changed || elapsed >= 0.25) {
                 break;
             }
@@ -3470,9 +3528,10 @@ impl Proxy {
             Some([w, h]) if *w > 0.0 && *h > 0.0 => json!({
                 "format": "jpeg",
                 "quality": 60,
+                "optimizeForSpeed": true,
                 "clip": {"x": 0, "y": 0, "width": w, "height": h, "scale": 0.7}
             }),
-            _ => json!({"format": "jpeg", "quality": 60}),
+            _ => json!({"format": "jpeg", "quality": 60, "optimizeForSpeed": true}),
         };
         let shot = cdp.call("Page.captureScreenshot", params, Some(session)).await.ok()?;
         shot.get("data").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
@@ -3597,14 +3656,9 @@ impl Proxy {
             return None;
         }
         let want_shot = crate::py::truthy(args.get("screenshot").unwrap_or(&Value::Null));
-        let then_click = args
-            .get("then_click")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let then_click = parse_then_click(args);
         let char_budget = if then_click.is_some() { COMPOUND_READABLE_CHARS } else { NAVIGATE_READABLE_CHARS };
-        let (mut cdp, _tab, session, _frame, _ctx) = self.cdp_attach_active(instance).await?;
+        let (mut cdp, _tab, session) = self.cdp_attach_tab(instance).await?;
         let prev = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok();
         let prev_loader = prev
             .as_ref()
@@ -4778,7 +4832,7 @@ impl Proxy {
         if tool == "take_screenshot" {
             let asked = args.get("file_path").and_then(|p| p.as_str().map(str::to_string));
             if self.cdp_capable(tool, params) {
-                if let Some((mut cdp, _tab, session, _frame, _ctx)) = self.cdp_attach_active(&instance).await {
+                if let Some((mut cdp, _tab, session)) = self.cdp_attach_tab(&instance).await {
                     if let Some(image) = self.cdp_capture_jpeg(&mut cdp, &session).await {
                         let mut response = json!({"jsonrpc": "2.0", "result": {"content": [], "structuredContent": {"result": ""}}})
                             .as_object()
@@ -4808,9 +4862,7 @@ impl Proxy {
         }
         // Strip proxy-only compound args (`screenshot`, `then_click`) before forwarding to stealth-browser-mcp
         let want_shot = crate::py::truthy(args.get("screenshot").unwrap_or(&Value::Null));
-        let then_click = (tool == "navigate")
-            .then(|| args.get("then_click").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
-            .flatten();
+        let then_click = (tool == "navigate").then(|| parse_then_click(&args)).flatten();
         let mut sent = params.cloned();
         if matches!(tool, "navigate" | "click_element") {
             if let Some(Value::Object(arguments)) = sent.as_mut().and_then(|p| p.get_mut("arguments")) {
@@ -4853,7 +4905,7 @@ impl Proxy {
         if tool == "click_element" && !instance.is_empty() && self.cdp_capable(tool, params) {
             let selector = args.get("selector").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
             let text_match = args.get("text_match").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
-            if let Some((mut cdp, _tab, session, _frame, _ctx)) = self.cdp_attach_active(&instance).await {
+            if let Some((mut cdp, _tab, session)) = self.cdp_attach_tab(&instance).await {
                 let prev = cdp.call("Page.getFrameTree", json!({}), Some(&session)).await.ok();
                 let prev_loader = prev
                     .as_ref()
@@ -6676,7 +6728,7 @@ out of your reach";
     fn the_skill_gives_the_same_script() {
         let skill = crate::browsers::skill();
         assert!(skill.contains(&format!("`{AROUND_A_WORD}`")), "visible-browser/SKILL.md § 2 and AROUND_A_WORD");
-        assert!(skill.contains("version: 1.17.0"));
+        assert!(skill.contains("version: 1.18.0"));
         // le coffre rassure (17/11): asked from the login page itself, where the person may sign in themselves
         assert!(skill.contains("from the site's login page itself") && skill.contains("sign in themselves"));
         // R1 (Alex, 16/11): another host of the site, nothing typed; the person saves the page or logs in
@@ -7017,16 +7069,23 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         ]});
         tame_tool_list(&mut list);
         tame_tool_list(&mut list);
-        // navigate gains screenshot + then_click and keeps only url required
+        // navigate gains required screenshot + then_click and drops instance_id from required
         assert!(list["tools"][0]["inputSchema"]["properties"]["screenshot"].is_object());
         assert!(list["tools"][0]["inputSchema"]["properties"]["then_click"].is_object());
-        assert_eq!(list["tools"][0]["inputSchema"]["required"], json!(["url"]));
+        assert_eq!(list["tools"][0]["inputSchema"]["required"], json!(["url", "screenshot", "then_click"]));
+        // parse_then_click ignores empty / sentinel values
+        let d = |v: Value| json!({"then_click": v}).as_object().unwrap().clone();
+        assert_eq!(parse_then_click(&d(json!(""))), None);
+        assert_eq!(parse_then_click(&d(json!("None"))), None);
+        assert_eq!(parse_then_click(&d(json!("null"))), None);
+        assert_eq!(parse_then_click(&d(json!("Gustave Eiffel"))).as_deref(), Some("Gustave Eiffel"));
         // click_element makes both instance_id and selector optional (for text_match clicks) and gains screenshot
         assert_eq!(list["tools"][1]["inputSchema"]["required"], json!([]));
         assert!(list["tools"][1]["inputSchema"]["properties"]["screenshot"].is_object());
         assert!(list["tools"][1]["description"].as_str().unwrap().contains(CLICK_GIVES_TEXT));
-        // take_screenshot makes instance_id optional
+        // take_screenshot makes instance_id optional and points to navigate
         assert_eq!(list["tools"][2]["inputSchema"]["required"], json!([]));
+        assert!(list["tools"][2]["description"].as_str().unwrap().contains(SHOT_USE_NAVIGATE));
         // spawn_browser notes it is rarely needed
         assert!(list["tools"][3]["description"].as_str().unwrap().contains(SPAWN_RARELY_NEEDED));
     }

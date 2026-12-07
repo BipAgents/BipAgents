@@ -1,7 +1,7 @@
 ---
 name: visible-browser
-description: "Reference manual for edge cases in your visible browser (`stealth` tools): logins with the vault, sign-ups, payments, downloads, captchas, sites that refuse you. Do NOT load it just to open, read, screenshot or click pages — `navigate` (with optional `screenshot` and `then_click`) and `click_element` already open the browser and return each page's readable text."
-version: 1.17.0
+description: "Logins, pay, captchas only. Browse: navigate(url,screenshot,then_click)."
+version: 1.18.0
 author: BipAgents
 license: MIT
 metadata:
