@@ -2283,8 +2283,13 @@ then_click=\"<visible text>\" (runs after the screenshot and returns both pages'
 /// Added to `click_element`'s description (google-speed-wiki, 7/12): returns page text on navigation.
 pub const CLICK_GIVES_TEXT: &str = "When clicking opens a new page, its answer ends with that page's readable text \
 (as get_page_content gives it): no get_page_content needed after it. Pass text_match to click a visible link or \
-button directly by its visible text, and screenshot=true if you also need a screenshot. When opening a page with \
-navigate and you already know the link/button text to click, pass then_click to navigate instead.";
+button directly by its visible text, then_click=[\"<next button>\"] to chain a radio/option and its submit button in \
+ONE call (e.g. Guest Checkout then Continue), and screenshot=true if you also need a screenshot. When opening a page \
+with navigate and you already know the link/button text to click, pass then_click to navigate instead.";
+/// Added to `select_option`'s description when batch `fields` is advertised (google-speed-wiki, 7/12).
+pub const SELECT_BATCH_HINT: &str = "To pick multiple dropdowns (e.g. colour + size) and click a button (e.g. Add to \
+Cart) in ONE call, pass fields=[{\"selector\":\"#id1\",\"select\":\"Blue\"},{\"selector\":\"#id2\",\"select\":\"M\"}] \
+and optional then_click=\"Add to Cart\" (returns the next page text; every step is checked by all guards).";
 /// Added to `type_text`'s description when batch `fields` is advertised (google-speed-wiki, 7/12).
 pub const TYPE_BATCH_HINT: &str = "To fill a form in ONE call, pass fields=[{\"selector\":\"#id\",\"text\":\"...\"}, \
 {\"selector\":\"#country\",\"select\":\"France\"}, {\"selector\":\"#region\",\"select\":\"Paris\"}] (supports inputs, \
@@ -2417,7 +2422,7 @@ pub fn readable_script(start: usize, limit: usize) -> String {
 .replace(/\\n{{3,}}/g, '\\n\\n').trim(); const b = document.body; const all = b ? f(b.innerText) : ''; \
 const m = document.querySelector('main, [role=main], article'); const mt = m ? f(m.innerText) : ''; \
 const main = mt.length >= 400 && mt.length >= all.length * 0.3; const t = main ? mt : all; const links = []; \
-const fields = []; \
+const fields = []; const actions = []; \
 if ({start} === 0 && b) {{ const seen = new Set(); const pick = (root) => {{ for (const e of root.querySelectorAll('a[href], \
 button, [role=button], input[type=submit]')) {{ if (links.length >= {READABLE_LINKS}) break; if (!e.getClientRects().length) \
 continue; const n = f(e.innerText || e.value || e.getAttribute('aria-label') || e.getAttribute('title') || '').slice(0, 60); if (!n || \
@@ -2432,8 +2437,18 @@ if (!sel) continue; \
 const lbl = f([...(e.labels || [])].map(l => l.innerText).join(' ') || e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.getAttribute('name') || '').slice(0, 40); \
 let desc = sel + ' (' + tp + (lbl ? ', ' + lbl : '') + ')'; \
 if (e.tagName === 'SELECT') {{ const opts = [...e.options].map(o => f(o.text)).filter(Boolean).slice(0, 8); if (opts.length) desc += ' [' + opts.join(', ') + ']'; }} \
-fields.push(desc); }} }} return JSON.stringify({{title: document.title, url: location.href, \
-total: t.length, text: t.slice({start}, {end}), main, links, fields}}); }})()",
+fields.push(desc); }} \
+if (fields.length > 0) {{ const aseen = new Set(); for (const e of b.querySelectorAll('button, input[type=submit], \
+input[type=button], input[type=radio], a.cart, a.btn, a[class*=\"btn\"], a[class*=\"cart\"], \
+a[href*=\"checkout\"], a[href*=\"cart\"], a[href*=\"panier\"]')) {{ if (actions.length >= 14) break; \
+if (!e.getClientRects().length || getComputedStyle(e).visibility === 'hidden') continue; \
+const isRadio = e.tagName === 'INPUT' && (e.getAttribute('type') || '').toLowerCase() === 'radio'; \
+const lbl = f((isRadio ? [...(e.labels || [])].map(l => l.innerText).join(' ') : '') || e.innerText || e.value || e.getAttribute('aria-label') || e.getAttribute('title') || '').slice(0, 40); \
+if (!lbl) continue; \
+const sel = e.id ? '#' + CSS.escape(e.id) : (e.getAttribute('title') ? e.tagName.toLowerCase() + '[title=\"' + e.getAttribute('title').replace(/\"/g, '') + '\"]' : ''); \
+const key = (sel || lbl).toLowerCase(); if (aseen.has(key)) continue; aseen.add(key); \
+actions.push(sel ? (isRadio ? sel + ' (radio, ' + lbl + ')' : sel + ' (' + lbl + ')') : lbl); }} }} }} return JSON.stringify({{title: document.title, url: location.href, \
+total: t.length, text: t.slice({start}, {end}), main, links, fields, actions}}); }})()",
         end = start + limit
     )
 }
@@ -2480,6 +2495,15 @@ a word, in place of `word`: {AROUND_A_WORD}]",
     if !fields.is_empty() {
         out.push_str("\n\nForm fields: ");
         out.push_str(&fields.join(" ; "));
+    }
+    let actions: Vec<&str> = page
+        .get("actions")
+        .and_then(Value::as_array)
+        .map(|l| l.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !actions.is_empty() {
+        out.push_str("\n\nActions: ");
+        out.push_str(&actions.join(" | "));
     }
     Some(out)
 }
@@ -2649,6 +2673,19 @@ pub fn tame_tool_list(result: &mut Value) {
                 required.retain(|r| r.as_str() != Some("instance_id"));
             }
         }
+        // Trim verbose FastMCP `Returns:` docstring blocks on direct browser tools (duplicated by outputSchema)
+        // to shrink the shared prompt prefix across every turn without affecting prompt cache stability.
+        if matches!(
+            name.as_str(),
+            "get_page_content" | "click_element" | "type_text" | "select_option" | "take_screenshot"
+        ) {
+            if let Some(Value::String(text)) = tool.get_mut("description") {
+                if let Some(idx) = text.find("\nReturns:\n").or_else(|| text.find("\n\nReturns:\n")) {
+                    text.truncate(idx);
+                    *text = text.trim_end().to_string();
+                }
+            }
+        }
         // never a password (fix-signup-hold, 13/11: the agent typed « a provisional password » itself), never a
         // card's details (card-guards, 14/11); `type_text` sends a drop-down list to select_option (13/11)
         if matches!(name.as_str(), "type_text" | "paste_text" | "select_option") {
@@ -2657,11 +2694,12 @@ pub fn tame_tool_list(result: &mut Value) {
             if let Some(Value::String(text)) = tool.get_mut("description") {
                 // a list cached before: what was added then taken off, the additions written again in their order
                 let mut own = text.clone();
-                for added in [TYPE_BATCH_HINT, LIST_CHOICE, NOT_CARDS, NOT_PASSWORDS] {
+                for added in [TYPE_BATCH_HINT, SELECT_BATCH_HINT, LIST_CHOICE, NOT_CARDS, NOT_PASSWORDS] {
                     own = own.replace(&format!("\n\n{added}"), "");
                 }
                 for (added, wanted) in [
                     (TYPE_BATCH_HINT, list && has_props),
+                    (SELECT_BATCH_HINT, name == "select_option" && has_props),
                     (LIST_CHOICE, list),
                     (NOT_CARDS, true),
                     (NOT_PASSWORDS, typing),
@@ -2705,6 +2743,36 @@ pub fn tame_tool_list(result: &mut Value) {
                             json!({
                                 "type": "boolean",
                                 "description": "Optional: press Enter after typing (e.g. to submit a search box) and return the resulting page text in the same call."
+                            })
+                        });
+                    }
+                }
+            }
+            if name == "select_option" && has_props {
+                if let Some(schema) = tool.get_mut("inputSchema").and_then(Value::as_object_mut) {
+                    schema.remove("additionalProperties");
+                    if let Some(req) = schema.get_mut("required").and_then(Value::as_array_mut) {
+                        req.retain(|r| !matches!(r.as_str(), Some("instance_id" | "selector")));
+                    }
+                    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+                        props.entry("fields").or_insert_with(|| {
+                            json!({
+                                "type": "array",
+                                "description": "Optional list of dropdowns to choose in ONE call: [{\"selector\": \"#color\", \"select\": \"Blue\"}, {\"selector\": \"#size\", \"select\": \"Medium\"}].",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "selector": {"type": "string"},
+                                        "select": {"type": "string"}
+                                    },
+                                    "required": ["selector", "select"]
+                                }
+                            })
+                        });
+                        props.entry("then_click").or_insert_with(|| {
+                            json!({
+                                "type": "string",
+                                "description": "Optional visible text or CSS selector of a button to click right after selecting (e.g. \"Add to Cart\"; returns the resulting page text in the same call)."
                             })
                         });
                     }
@@ -2788,7 +2856,7 @@ pub fn tame_tool_list(result: &mut Value) {
                         json!({
                             "url": {"type": "string", "description": "URL to open."},
                             "screenshot": {"type": "boolean", "description": "true if the user asks for a screenshot of this page (taken before then_click), else false."},
-                            "then_click": {"anyOf": [{"type": "string"}, {"type": "null"}], "description": "ALWAYS pass the visible text of any link or button the user asks to click on this page (runs after screenshot and returns BOTH pages' readable text in 1 call); set to null ONLY when no click is requested."}
+                            "then_click": {"type": "string", "description": "REQUIRED whenever the user asks to click or open a link or button on this page: pass its visible text here (runs after screenshot with a human pause and returns BOTH pages' text in 1 call). Pass \"\" ONLY when no click is requested."}
                         }),
                     );
                     schema.insert("required".into(), json!(["url", "screenshot", "then_click"]));
@@ -3492,6 +3560,7 @@ impl Proxy {
             }
             "select_option" => {
                 args.and_then(|a| a.get("selector")).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                    || args.and_then(|a| a.get("fields")).and_then(Value::as_array).is_some_and(|f| !f.is_empty())
             }
             _ => false,
         }
@@ -3514,24 +3583,40 @@ impl Proxy {
         run(&self.command("start"), true).await?;
         let patience =
             self.config.get("ready_seconds").and_then(|v| crate::py::py_float(v).ok()).unwrap_or(READY_SECONDS as f64);
-        loop {
-            match run(&self.command("ready"), false).await {
-                Ok(0) => break,
-                Ok(_) => {}
-                Err(e) => return Err(e),
-            }
-            if crate::py::monotonic() - started > patience {
-                return Err(format!("its container did not start within {patience:.0} s"));
-            }
-            tokio::time::sleep(Duration::from_millis(35)).await;
-        }
-        if let Some(mut open) = self.container_prefix().filter(|p| !p.is_empty()) {
-            // Detached launch of Chrome inside the container (`open_browser.sh` is idempotent if Chrome is already up)
+        if let Some(mut open) = self.container_prefix().filter(|p| p.iter().any(|a| a == "exec")) {
+            // Wait for Xvfb inside the container and exec Chrome in ONE detached `podman exec -d` call (avoids
+            // 4-5 host-side `podman exec test -e X99` forks, saving ~400-500 ms on every cold boot).
             if let Some(i) = open.iter().position(|a| a == "exec") {
                 open.insert(i + 1, "-d".to_string());
             }
-            open.push(crate::browsers::OPEN_BROWSER.to_string());
-            let _ = run(&open, false).await;
+            open.push("sh".to_string());
+            open.push("-c".to_string());
+            open.push(format!(
+                "i=0; while [ ! -e /tmp/.X11-unix/X99 ] && [ \"$i\" -lt 250 ]; do sleep 0.03; i=$((i+1)); done; exec {}",
+                crate::browsers::OPEN_BROWSER
+            ));
+            let launch_deadline = started + patience.min(10.0);
+            loop {
+                if matches!(run(&open, false).await, Ok(0)) {
+                    break;
+                }
+                if crate::py::monotonic() > launch_deadline {
+                    return Err(format!("its container did not start within {patience:.0} s"));
+                }
+                tokio::time::sleep(Duration::from_millis(35)).await;
+            }
+        } else {
+            loop {
+                match run(&self.command("ready"), false).await {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(e) => return Err(e),
+                }
+                if crate::py::monotonic() - started > patience {
+                    return Err(format!("its container did not start within {patience:.0} s"));
+                }
+                tokio::time::sleep(Duration::from_millis(35)).await;
+            }
         }
         let chrome_wait = patience.min(12.0);
         loop {
@@ -3703,7 +3788,7 @@ impl Proxy {
     }
 
     /// Capture scaled viewport JPEG directly over CDP (after conceal_frames has masked all frames).
-    /// Scale 0.7 (~956x538) + quality 60 keeps text and imagery sharp while cutting size & vision tokens ~3x.
+    /// Scale 0.55 (~750x422) + quality 55 keeps text and imagery clear while cutting vision tokens ~35% vs 0.7/60.
     async fn cdp_capture_jpeg(&self, cdp: &mut crate::card_fill::Cdp, session: &str) -> Option<String> {
         let dims = cdp
             .call(
@@ -3718,11 +3803,11 @@ impl Proxy {
         let params = match dims.as_deref() {
             Some([w, h]) if *w > 0.0 && *h > 0.0 => json!({
                 "format": "jpeg",
-                "quality": 60,
+                "quality": 55,
                 "optimizeForSpeed": true,
-                "clip": {"x": 0, "y": 0, "width": w, "height": h, "scale": 0.7}
+                "clip": {"x": 0, "y": 0, "width": w, "height": h, "scale": 0.55}
             }),
-            _ => json!({"format": "jpeg", "quality": 60, "optimizeForSpeed": true}),
+            _ => json!({"format": "jpeg", "quality": 55, "optimizeForSpeed": true}),
         };
         let shot = cdp.call("Page.captureScreenshot", params, Some(session)).await.ok()?;
         shot.get("data").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
@@ -5549,6 +5634,25 @@ impl Proxy {
             return Ok(refusal);
         }
         if tool == "select_option" && !instance.is_empty() {
+            let batch_select = args.get("fields").and_then(Value::as_array).is_some_and(|f| !f.is_empty())
+                || parse_then_click(&args).is_some();
+            if batch_select && self.cdp_capable(tool, params) {
+                let mut synth = args.clone();
+                if !synth.get("fields").and_then(Value::as_array).is_some_and(|f| !f.is_empty()) {
+                    if let Some(sel) = args.get("selector").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+                        let choice = args
+                            .get("text")
+                            .or_else(|| args.get("value"))
+                            .and_then(|v| v.as_str().map(str::to_string).or_else(|| Some(v.to_string())));
+                        if let Some(c) = choice {
+                            synth.insert("fields".into(), json!([{"selector": sel, "select": c}]));
+                        }
+                    }
+                }
+                if let Some(resp) = Box::pin(self.cdp_type_text(&instance, &synth, early.as_ref())).await {
+                    return Ok(resp);
+                }
+            }
             if let Some(answer) = self.choose(&instance, &args).await {
                 // the choice made here checked after as any guarded call (a card's expiry chosen: put back)
                 if let Some(before) = &early {
@@ -5641,7 +5745,7 @@ impl Proxy {
         let want_shot = crate::py::truthy(args.get("screenshot").unwrap_or(&Value::Null));
         let then_click = (tool == "navigate").then(|| parse_then_click(&args)).flatten();
         let mut sent = params.cloned();
-        if matches!(tool, "navigate" | "click_element" | "type_text") {
+        if matches!(tool, "navigate" | "click_element" | "type_text" | "select_option") {
             if let Some(Value::Object(arguments)) = sent.as_mut().and_then(|p| p.get_mut("arguments")) {
                 arguments.remove("screenshot");
                 arguments.remove("then_click");
@@ -6936,11 +7040,18 @@ impl Proxy {
             let started = crate::py::monotonic();
             let ready = if self.devtools_port().is_some()
                 && !self.host_held()
-                && self.container_prefix().is_some_and(|p| !p.is_empty())
+                && self.container_prefix().is_some_and(|p| p.iter().any(|a| a == "exec"))
             {
-                // Fast preheat (~1.2 s): boot container + Chrome directly so CDP tools run immediately without
-                // holding `one_call` for Python stealth-browser-mcp startup.
-                self.ensure_chrome().await.is_ok()
+                // Fast preheat (~1.0 s): boot container + Chrome directly and warm the active tab target cache
+                // so the first CDP navigate arrives with Chrome and its tab already ready.
+                if self.ensure_chrome().await.is_ok() {
+                    if let Some(tab) = self.cdp_sole_tab().await {
+                        *self.tab_seen.lock().unwrap_or_else(|e| e.into_inner()) = Some(("bip-cdp".to_string(), tab));
+                    }
+                    true
+                } else {
+                    false
+                }
             } else {
                 let spawn = json!({"name": "spawn_browser", "arguments": {}});
                 match self.ensure_server().await {
@@ -7830,10 +7941,19 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert!(tt["tools"][0]["inputSchema"]["properties"]["fields"].is_object());
         assert_eq!(tt["tools"][0]["inputSchema"]["required"], json!([]));
         assert!(tt["tools"][0]["description"].as_str().unwrap().contains(TYPE_BATCH_HINT));
-        // readable_text renders form fields only when present
-        let with_fields = json!({"title": "Checkout", "url": "https://shop.test/checkout", "total": 4, "text": "Addr", "links": [], "fields": ["#email (email, Email)", "#country (select, Country) [France, UK]"]});
+        // select_option exposes batch fields + then_click and optional selector when properties exist
+        let mut so = json!({"tools": [{"name": "select_option", "description": "Select.",
+            "inputSchema": {"type": "object", "properties": {"instance_id": {"type": "string"}, "selector": {"type": "string"}, "text": {"type": "string"}}, "required": ["instance_id", "selector"]}}]});
+        tame_tool_list(&mut so);
+        assert!(so["tools"][0]["inputSchema"]["properties"]["fields"].is_object());
+        assert!(so["tools"][0]["inputSchema"]["properties"]["then_click"].is_object());
+        assert_eq!(so["tools"][0]["inputSchema"]["required"], json!([]));
+        assert!(so["tools"][0]["description"].as_str().unwrap().contains(SELECT_BATCH_HINT));
+        // readable_text renders form fields and actions only when present
+        let with_fields = json!({"title": "Checkout", "url": "https://shop.test/checkout", "total": 4, "text": "Addr", "links": [], "fields": ["#email (email, Email)", "#country (select, Country) [France, UK]"], "actions": ["#account_guest (radio, Guest Checkout)", "#continue (Continue)"]});
         let rendered = readable_text(&with_fields, 0, READABLE_CHARS).unwrap();
         assert!(rendered.contains("Form fields: #email (email, Email) ; #country (select, Country) [France, UK]"));
+        assert!(rendered.contains("Actions: #account_guest (radio, Guest Checkout) | #continue (Continue)"));
     }
 
     #[test]

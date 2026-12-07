@@ -1154,7 +1154,7 @@ pub use crate::browser_mcp::{PREHEAT_FILE as PREHEATED_FILE, PREHEAT_STARTING};
 /// named. Not « page » or « web » alone (the Carnet's pages, the agent's own pages; a web search needs no browser).
 static WANTS_BROWSER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(
-        r"(?i)(https?://|\bwww\.|\b[a-z0-9][a-z0-9-]*\.(com|fr|org|net|eu|io|be|ch|de|nl|uk|info|gouv|app|dev|shop|store)\b|\bnavigat(eur|or|ion)\b|\bbrowser\b|\bsites?\b|\bwebsites?\b|\bwebpagina\b)",
+        r"(?i)(https?://|\bwww\.|\b[a-z0-9][a-z0-9-]*\.(com|fr|org|net|eu|io|be|ch|de|nl|uk|info|gouv|app|dev|shop|store)\b|\bnavigat(eur|or|ion)\b|\bbrowser\b|\bsites?\b|\bwebsites?\b|\bwebpagina\b|\bboutiques?\b)",
     )
     .expect("WANTS_BROWSER")
 });
@@ -1172,8 +1172,23 @@ pub fn wants_browser(words: &str) -> bool {
 /// (`preheat_over`): a wrong guess costs a Chrome for the turn's length.
 pub fn preheat(config: &Config, agent: &str, words: &str) {
     let place = folder(config, agent);
-    if !on_demand(config) || !place.is_dir() || !has_ports(config, agent) || !wants_browser(words) {
+    if !on_demand(config) || !place.is_dir() || !wants_browser(words) {
         return;
+    }
+    let Some(ports) = ports_of(config, agent).filter(|p| !p.is_empty()) else {
+        return;
+    };
+    // Fast 1 ms loopback check on the container's DevTools relay port: if it refuses connection, the container
+    // is stopped, so trigger `watch_preheat` synchronously without waiting for a `systemctl is-active` fork.
+    if let Some(&cdp) = ports.get("cdp") {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], cdp));
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(15)).is_err() {
+            if std::fs::write(place.join(PREHEATED_FILE), PREHEAT_STARTING).is_ok() {
+                tracing::info!(agent = %agent, "browser preheat asked (fast)");
+            }
+            return;
+        }
+        return; // relay already listening (container active): nothing to warm
     }
     let (config, agent) = (config.clone(), agent.to_string());
     tokio::spawn(async move {
