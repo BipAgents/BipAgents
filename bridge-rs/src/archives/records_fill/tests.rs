@@ -563,3 +563,28 @@ async fn red_review_l_manual_pass_preserves_nightly_zero() {
         "manual pass overwrote explicit nightly='0' back to '1'"
     );
 }
+
+/// A new archive's records store opened by several connections at once (CI 07/12: the sample's pass made the file
+/// while the app's view and the nightly check opened it): each waits for the others, none fails with « database is
+/// locked ». Turning a new file into WAL reads then writes its header, and SQLite never waits to turn a read into a
+/// write.
+#[test]
+fn a_new_store_opened_by_several_connections_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    for round in 0..200 {
+        let path = dir.path().join(format!("r{round}.sqlite"));
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let openers: Vec<_> = (0..4)
+            .map(|_| {
+                let (path, start) = (path.clone(), start.clone());
+                std::thread::spawn(move || {
+                    start.wait();
+                    Store::open(&path).and_then(|s| Ok(s.seen()?.len())).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        for opener in openers {
+            assert_eq!(opener.join().unwrap(), Ok(0), "round {round}");
+        }
+    }
+}

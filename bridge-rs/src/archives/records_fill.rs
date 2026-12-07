@@ -325,11 +325,10 @@ impl Store {
         if let Some(parent) = path.parent() {
             py::makedirs(&parent.to_string_lossy(), 0o700)?;
         }
-        let conn = Connection::open(path)?;
-        conn.busy_timeout(Duration::from_secs(30))?;
+        // a pass, a sample, the app's view and the nightly check open it, a new file by several at once
+        let conn = crate::store::open_wal(path, Duration::from_secs(30))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS done(key TEXT PRIMARY KEY, sig TEXT NOT NULL, hash TEXT NOT NULL,
                  schema TEXT NOT NULL, at REAL NOT NULL, records INTEGER NOT NULL DEFAULT 0,
                  tries INTEGER NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 0);",
