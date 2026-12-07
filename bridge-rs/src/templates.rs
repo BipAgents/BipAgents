@@ -1020,7 +1020,10 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
 /// The person's language for what an import says: the asking app's (`lang`), else the place's.
 fn person_lang(config: &crate::config::Config, body: &Value) -> &'static str {
     let asked = body.get("lang").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty());
-    crate::templates_words::words(&asked.map(str::to_string).unwrap_or_else(|| crate::notebook::language(config))).lang
+    match asked {
+        Some(lang) => crate::templates_words::words(lang).lang,
+        None => crate::names::person_lang(config, None),
+    }
 }
 
 /// What an import left out.
@@ -1061,7 +1064,7 @@ pub(crate) fn left_out_words(lang: &str, what: LeftOut, name: &str) -> String {
 
 async fn import_route(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
     if body.len() > MAX_BYTES + 64 * 1024 {
-        let lang = crate::names::names(&crate::notebook::language(&state.config())).lang;
+        let lang = crate::names::person_lang(&state.config(), None);
         return Err(HttpError::new(413, crate::templates_words::words(lang).too_big));
     }
     let body: Value = serde_json::from_slice(&body).map_err(|_| bad("a JSON body"))?;

@@ -59,7 +59,7 @@ def test_a_trip_proposes_the_project_agent_with_a_card(bridge):
     card = cards[0]
     assert card["choices"] == ["try", "later", "never"] and card["agent"] == "wellness"
     assert card["bip_tip"]["feature"] == "project" and card["bip_tip"]["action"] == {"kind": "message"}
-    assert card["description"].startswith("An agent for a project")
+    assert card["description"].startswith("Un agent pour un projet")
     assert "Lisbonne" not in tips_file(bridge).read_text(), "no content kept"
     done = approve(bridge, card, "try")
     assert done.status_code == 200

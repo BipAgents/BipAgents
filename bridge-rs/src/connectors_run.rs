@@ -718,7 +718,7 @@ pub async fn call_tool(
 ) -> Result<Value, RunError> {
     let outcome = run(state, agent, id, tool, arguments).await;
     let config = state.config();
-    let lang = crate::tool_asks::lang_of(&config, &agent.name);
+    let lang = crate::names::person_lang(&config, Some(&agent.name));
     let (ok, message) = match &outcome {
         Ok(result) => {
             let failed = result.get("isError").and_then(Value::as_bool).unwrap_or(false);

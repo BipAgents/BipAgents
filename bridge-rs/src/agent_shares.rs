@@ -160,7 +160,7 @@ pub fn guest_turns_closed(config: &Config, agent: Option<&AgentConfig>) -> bool 
 /// The refusal while `guest_turns_closed` is false, in the place's language: a plain sentence both apps show
 /// (`detail`), and `code` for an app that learns to say it in its own words.
 pub fn guest_turns_refused(config: &Config, status: u16) -> Response {
-    let text = match crate::names::lang(&crate::notebook::language(config)) {
+    let text = match crate::names::person_lang(config, None) {
         "en" => {
             "Your agents can't work with your family until your Hermes is up to date: run bipagents \
 hermes-update --fixes-only on your computer."
@@ -196,7 +196,7 @@ pub const READ_ONLY: &str = "shared_read_only";
 /// The refusal of a write to a personal shared agent: 403 `{detail, code}`, `detail` in the place's language (the
 /// apps' own line: « Tu peux lire, pas écrire. »).
 pub fn read_only_refused(config: &Config) -> HttpError {
-    let detail = match crate::names::lang(&crate::notebook::language(config)) {
+    let detail = match crate::names::person_lang(config, None) {
         "en" => "This agent is shared with you to read: you can read, not write.",
         "de" => "Dieser Agent ist mit dir zum Lesen geteilt: Du kannst lesen, nicht schreiben.",
         "es" => "Este agente se comparte contigo para leer: puedes leer, no escribir.",
@@ -356,7 +356,7 @@ pub fn private_tools(config: &Config, agent: &str) -> Vec<&'static str> {
 /// The confirmation before sharing (the 409's `detail`, in the place's language; the apps say the same in theirs):
 /// what the relatives will read, that they can't write, and what of the owner's private data may be in it.
 pub fn confirm_text(config: &Config, agent: &AgentConfig, private: &[&str]) -> String {
-    let lang = crate::names::lang(&crate::notebook::language(config)).to_string();
+    let lang = crate::names::person_lang(config, None).to_string();
     let name = Some(agent.display_name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| agent.name.clone());
     let word = |tool: &str| -> &'static str {
         let words: [&str; 4] = match tool {
@@ -417,7 +417,7 @@ pub fn reads_health(config: &Config, agent: &str) -> bool {
 
 /// The health consent's words, as the apps say them: the line, then the separate, unticked checkbox's.
 pub fn health_consent_text(config: &Config) -> (&'static str, &'static str) {
-    match crate::names::lang(&crate::notebook::language(config)) {
+    match crate::names::person_lang(config, None) {
         "en" => ("Your relative will also see what the agent read from your health data. Tick the box to accept.", "I agree that my relative can see my health data in these conversations."),
         "de" => ("Dein Angehöriger sieht auch, was der Agent aus deinen Gesundheitsdaten gelesen hat. Hake das Kästchen an, um zuzustimmen.", "Ich bin einverstanden, dass mein Angehöriger meine Gesundheitsdaten in diesen Unterhaltungen sieht."),
         "es" => ("Tu familiar también verá lo que el agente leyó de tus datos de salud. Marca la casilla para aceptarlo.", "Acepto que mi familiar vea mis datos de salud en estas conversaciones."),

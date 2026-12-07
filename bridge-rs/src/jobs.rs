@@ -2906,7 +2906,7 @@ pub fn repair_titles(config: &crate::config::Config) -> usize {
         let clean = crate::threads::timeline::title_text(&title)
             .unwrap_or_else(|| {
                 let agent = tk::str_or_empty(job.get("agent"));
-                crate::runs::rescue_title(crate::tool_asks::lang_of(config, &agent), "")
+                crate::runs::rescue_title(crate::names::person_lang(config, Some(&agent)), "")
             });
         job.insert("title".into(), json!(tk::head(&clean, 80)));
         match save(config, &job) {

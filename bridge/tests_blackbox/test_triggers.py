@@ -70,7 +70,7 @@ def test_a_new_email_starts_the_routine_through_idle_once(bridges, fakes):
     made = make(bridge, name="Factures", prompt="Range la facture dans mes dépenses et dis-moi le montant.",
                 kind="mail", mail={"account": account, "from": "banque.example", "words": "facture, relevé"})
     assert (made["state"], made["kind"], made["link"]) == ("active", "mail", None)
-    assert made["mail"]["account_label"] and made["when_text"] == "When an e-mail comes from banque.example with “facture, relevé”"
+    assert made["mail"]["account_label"] and made["when_text"] == "Quand un e-mail arrive de banque.example avec « facture, relevé »"
     # the bridge idles on the inbox (no polling): the old mail is never replayed
     assert wait_until(lambda: fakes.imap.idling >= 1, timeout=20), fakes.imap.commands
     time.sleep(0.5)
@@ -222,7 +222,7 @@ def test_an_agent_proposes_and_the_person_turns_it_on(bridges, fakes):
     cards = [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"] if c["run_id"].startswith("bip-trig-")]
     assert len(cards) == 1
     card = cards[0]
-    assert card["bip_summary"].startswith("Coach would like a routine “Mails de Sam” that starts when an e-mail comes from sam@example.com")
+    assert card["bip_summary"].startswith("Coach voudrait une routine « Mails de Sam » qui se lance quand un e-mail arrive de sam@example.com")
     view = bridge.get("/v1/triggers", headers=AUTH, params={"agent": "coach"}).json()["items"][0]
     assert view["state"] == "waiting" and view["by"] == "agent"
     # not on yet: no mailbox watched

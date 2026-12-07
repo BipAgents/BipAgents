@@ -1063,7 +1063,7 @@ pub fn card_item(config: &Config, r: &Routine, card: &Card) -> Dict {
             "bip_routine": {"id": r.id, "name": name, "prompt": prompt,
                             "schedule_display": view(r, zone)["schedule_display"], "when": shown_when(config, r),
                             "suggested": suggested(r), "muted": r.muted,
-                            "question": question(crate::tool_asks::lang_of(config, &r.agent))},
+                            "question": question(crate::names::person_lang(config, Some(&r.agent)))},
         })
     };
     item.as_object().cloned().unwrap_or_default()

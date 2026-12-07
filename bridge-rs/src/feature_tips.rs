@@ -1005,7 +1005,7 @@ fn item_of(config: &Config, card: &Card) -> Option<Dict> {
         "run_id": format!("{RUN_PREFIX}{}", card.id),
         "request_id": card.id,
         "command": format!("tip · {}", f.id),
-        "description": sentence(crate::tool_asks::lang_of(config, &card.agent), f, card.service.as_deref()),
+        "description": sentence(crate::names::person_lang(config, Some(&card.agent)), f, card.service.as_deref()),
         "choices": CHOICES,
         "created_at": card.at,
         "session_id": null,
@@ -1109,7 +1109,7 @@ pub fn answer(config: &Config, agent: &str, id: &str, choice: &str, via: &str) -
     if let Some(f) = feature(&card.feature) {
         let fields = json!({
             "session_id": null, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id,
-            "command": format!("tip · {}", f.id), "description": sentence(&lang, f, card.service.as_deref()),
+            "command": format!("tip · {}", f.id), "description": sentence(crate::names::person_lang(config, Some(agent)), f, card.service.as_deref()),
             "topic": "tip", "choice": choice, "via": via,
         });
         if let Some(map) = fields.as_object() {

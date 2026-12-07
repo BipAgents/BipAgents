@@ -1166,7 +1166,7 @@ async fn browser_callback(State(state): State<AppState>, Query(query): Query<Has
         return (axum::http::StatusCode::FOUND, [(axum::http::header::LOCATION, location)]).into_response();
     }
     // the place's language: nothing else is known of the person here
-    let lang = crate::names::names(&crate::notebook::language(&state.config())).lang;
+    let lang = crate::names::person_lang(&state.config(), None);
     let p = |fr, en, de, es| crate::approval_text::pick(lang, fr, en, de, es);
     let (status, text) = match result {
         Ok(_) => (

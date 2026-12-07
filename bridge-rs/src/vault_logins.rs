@@ -420,7 +420,7 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
                 "run_id": format!("{RUN_PREFIX}{id}"),
                 "request_id": id,
                 "command": format!("{} · {}", a.host, a.username),
-                "description": sentence(crate::tool_asks::lang_of(config, &a.agent), &shown_name(config, &a.agent), &a.host, &a.username),
+                "description": sentence(crate::names::person_lang(config, Some(&a.agent)), &shown_name(config, &a.agent), &a.host, &a.username),
                 "choices": ["once", "deny"],
                 "created_at": a.at,
                 "session_id": null,
@@ -445,7 +445,7 @@ pub fn answer(config: &Config, agent: &str, id: &str, allow: bool, via: &str) ->
     let fields = json!({
         "session_id": null, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id,
         "command": format!("{host} · {username}"),
-        "description": sentence(crate::tool_asks::lang_of(config, agent), &shown_name(config, agent), &host, &username),
+        "description": sentence(crate::names::person_lang(config, Some(agent)), &shown_name(config, agent), &host, &username),
         "topic": "vault_login", "choice": if allow { "once" } else { "deny" }, "via": via,
     });
     if let Some(map) = fields.as_object() {

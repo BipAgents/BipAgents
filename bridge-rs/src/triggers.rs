@@ -629,7 +629,7 @@ pub fn when_text(lang: &str, t: &Trigger) -> String {
 
 /// What the apps get (the link only for the person: never in an agent's tool result).
 pub fn view(config: &Config, t: &Trigger) -> Value {
-    let lang = crate::tool_asks::lang_of(config, &t.agent);
+    let lang = crate::names::person_lang(config, Some(&t.agent));
     let last = t.runs.last().map(|r| json!({"at": r.at, "ok": r.ok, "message": r.message, "tokens": r.tokens}));
     let link = (t.kind == LINK && !t.token.is_empty()).then(|| {
         let path = format!("{HOOK_PATH}/{}", t.token);
@@ -843,7 +843,7 @@ fn shown_agent(config: &Config, agent: &str) -> String {
 /// The card's sentence, in the agent's language: « Coach voudrait une routine « Factures » qui se lance quand un
 /// e-mail arrive de banque.fr (Gmail). ».
 pub fn card_sentence(config: &Config, t: &Trigger) -> String {
-    let lang = crate::tool_asks::lang_of(config, &t.agent);
+    let lang = crate::names::person_lang(config, Some(&t.agent));
     let who = shown_agent(config, &t.agent);
     let when = match t.kind.as_str() {
         MAIL => {
@@ -874,7 +874,7 @@ pub fn card_sentence(config: &Config, t: &Trigger) -> String {
 
 pub fn card_item(config: &Config, t: &Trigger, card: &Card) -> Dict {
     let summary = card_sentence(config, t);
-    let lang = crate::tool_asks::lang_of(config, &t.agent);
+    let lang = crate::names::person_lang(config, Some(&t.agent));
     let item = json!({
         "agent": t.agent, "run_id": format!("{RUN_PREFIX}{}", card.id), "request_id": card.id,
         "command": format!("{TOOL_NAME} {} · {}", t.kind, t.name), "description": summary,
@@ -1399,7 +1399,7 @@ pub fn call(config: &Config, agent: &str, arguments: &Dict) -> (Dict, Option<(St
         "list" => {
             let rows: Vec<Value> = of_agent(config, agent)
                 .iter()
-                .map(|t| json!({"name": t.name, "kind": t.kind, "state": state_of(t), "when": when_text(crate::tool_asks::lang_of(config, agent), t),
+                .map(|t| json!({"name": t.name, "kind": t.kind, "state": state_of(t), "when": when_text(crate::names::person_lang(config, Some(agent)), t),
                                 "prompt": tk::head(&t.prompt, 300), "runs": t.runs.len()}))
                 .collect();
             if rows.is_empty() {
@@ -1476,7 +1476,7 @@ pub fn autonomous_item(config: &Config, t: &Trigger) -> Value {
     let mut item = json!({
         "id": format!("trigger:{}:{}", t.agent, t.id), "kind": "trigger", "group": "on_change", "agent": t.agent,
         "ref": t.id, "title": t.name,
-        "when": {"kind": t.kind, "text": when_text(crate::tool_asks::lang_of(config, &t.agent), t), "from": t.mail.as_ref().map(|m| m.from.clone()),
+        "when": {"kind": t.kind, "text": when_text(crate::names::person_lang(config, Some(&t.agent)), t), "from": t.mail.as_ref().map(|m| m.from.clone()),
                  "words": t.mail.as_ref().map(|m| m.words.clone())},
         "state": state, "raw_state": state, "last_run": last, "next_run": null, "cost": null,
         "actions": actions, "main_action": main,

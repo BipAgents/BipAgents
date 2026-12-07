@@ -65,7 +65,7 @@ def test_80_percent_one_card_one_note_and_keep_the_last(bridge):
     assert len(cards) == 1
     card = cards[0]
     assert card["agent"] == "wellness" and card["choices"] == ["keep_last", "archive", "delete", "deny"]
-    assert card["description"].startswith("Your space is for your agents' work, not for keeping everything. It's 80% full")
+    assert card["description"].startswith("Ton espace sert au travail de tes agents, pas à tout garder. Il est plein à 80 %")
     assert card["bip_space"]["level"] == 80 and card["bip_space"]["kind"] == "audio"
     assert card["bip_space"]["count"] == 20 and card["bip_space"]["keep_last"] == 10
     # measured again: no second card, no second note this month
@@ -113,7 +113,7 @@ def test_a_full_place_a_tool_says_so_plainly(bridge):
     offer(bridge, FIVE_GB)
     result = call(bridge, "create_page", {"html": "<p>x</p>", "title": "Plan"})
     assert not_done(result) and "no room left" in text_of(result)
-    assert "My space is full" in text_of(result)
+    assert "Ton espace est plein" in text_of(result)
     assert len(space_cards(bridge)) == 1
     # the card is not made twice while it waits
     call(bridge, "create_page", {"html": "<p>x</p>", "title": "Plan"})
@@ -131,7 +131,7 @@ def test_sent_to_the_phone_then_deleted_here(bridge):
     assert done["sent"] == 2 and done["sent_bytes"] == 4_000_000
     sent = space_cards(bridge)
     assert len(sent) == 1 and sent[0]["bip_space"]["stage"] == "sent" and sent[0]["choices"] == ["delete", "deny"]
-    assert sent[0]["description"].startswith("I sent you 2 files")
+    assert sent[0]["description"].startswith("Je t'ai envoyé 2 fichiers")
     # the Boîte has the agent's message with the files, served to the app
     def boite():
         return {"items": boite_items(bridge, "wellness")}
@@ -195,10 +195,10 @@ def test_over_its_allowance_the_biggest_agent_s_sandbox_pauses_then_resumes(brid
     assert "label=hermes-profile=wellness" in ps
     cards = space_cards(bridge)
     assert len(cards) == 1 and cards[0]["bip_space"]["paused"] is True
-    assert "paused while the space is full" in cards[0]["description"]
+    assert "en pause tant que l'espace est plein" in cards[0]["description"]
     give_token(bridge)
     refused = call(bridge, "create_audio", {"text": "Bonjour"})
-    assert not_done(refused) and "My space is full" in text_of(refused)
+    assert not_done(refused) and "Ton espace est plein" in text_of(refused)
     # measured again while still over: not paused twice
     bridge.post("/v1/storage/measure", headers=AUTH)
     assert bridge.commands.of("podman").count(["pause", "c0ffee"]) == 1

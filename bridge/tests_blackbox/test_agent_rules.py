@@ -94,7 +94,7 @@ def test_a_home_and_a_place_agree_way_by_way_through_the_relay(bridges, fakes):
     assert set_in.json()["households"][0]["in"]["state"] == "waiting"
     assert wait_until(lambda: rule_cards(home), timeout=20), home.log_tail()
     [card] = rule_cards(home)
-    assert card["description"] == "Chi opens their agent Cuisine to your agents"  # an English place
+    assert card["description"] == "Chi ouvre son agent Cuisine à tes agents"
     assert card["bip_rules"]["way"] == "out" and card["bip_rules"]["agents"] == [{"id": "cuisine", "name": "Cuisine"}]
     assert screen(home)["households"][0]["out"]["state"] == "proposed"
     # « D'accord »: both agree; Alex's Vie asks Cuisine with the bridge's message_agent, its answer back in the same call
@@ -120,7 +120,7 @@ def test_a_home_and_a_place_agree_way_by_way_through_the_relay(bridges, fakes):
     place.put("/v1/agent-rules/households/alex", headers=AUTH, json={"way": "out", "mode": "only", "agents": ["vie"]})
     assert wait_until(lambda: rule_cards(home), timeout=20), home.log_tail()
     [card] = rule_cards(home)
-    assert card["description"] == "Chi suggests their agents write to your agent Vie"
+    assert card["description"] == "Chi propose que ses agents écrivent à ton agent Vie"
     assert home.post("/v1/approve", headers=AUTH, json={"agent": card["agent"], "run_id": card["run_id"],
                                                         "choice": "deny"}).status_code == 200
     assert wait_until(lambda: screen(place)["households"][0]["out"]["state"] == "declined", timeout=20)

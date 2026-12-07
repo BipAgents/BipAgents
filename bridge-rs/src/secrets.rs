@@ -680,7 +680,7 @@ fn item_of(config: &Config, id: &str, card: &Card) -> Dict {
         "run_id": format!("{RUN_PREFIX}{id}"),
         "request_id": id,
         "command": if r.host().is_empty() { r.name.clone() } else { format!("{} · {}", r.name, r.host()) },
-        "description": sentence(crate::tool_asks::lang_of(config, &card.agent), &shown_name(config, &card.agent), r),
+        "description": sentence(crate::names::person_lang(config, Some(&card.agent)), &shown_name(config, &card.agent), r),
         "choices": ["once", "deny"],
         "created_at": card.at,
         "session_id": null,
@@ -734,7 +734,7 @@ fn record(config: &Config, agent: &str, id: &str, request: &Request, choice: &st
     let fields = json!({
         "session_id": shown, "run_id": run_id, "request_id": id,
         "command": if request.host().is_empty() { request.name.clone() } else { format!("{} · {}", request.name, request.host()) },
-        "description": sentence(crate::tool_asks::lang_of(config, agent), &shown_name(config, agent), request),
+        "description": sentence(crate::names::person_lang(config, Some(agent)), &shown_name(config, agent), request),
         "topic": "secret", "choice": choice, "via": via,
     });
     if let Some(map) = fields.as_object() {

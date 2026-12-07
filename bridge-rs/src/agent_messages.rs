@@ -261,7 +261,7 @@ approvals; what you find goes to your person in your conversation with them.{goe
                 agent: chain.root_agent.clone(),
                 root_run: chain.root_run.clone(),
             });
-            return capped(crate::tool_asks::lang_of(&config, &agent.name));
+            return capped(crate::names::person_lang(&config, Some(&agent.name)));
         }
     }
     // the chain the task carries on (its run and report turns rejoin it: jobs.rs `launch`, `report_back`)
@@ -470,7 +470,7 @@ with {} first (it tells you the path {shown} reads it at), then write again with
                 agent: chain.root_agent.clone(),
                 root_run: chain.root_run.clone(),
             });
-            return capped(crate::tool_asks::lang_of(config, &agent.name));
+            return capped(crate::names::person_lang(config, Some(&agent.name)));
         }
     };
     // trace the originating conversation/task across pair turns (not across family/guest turns)
@@ -585,7 +585,7 @@ household's agents get no files): write what it needs in the message itself."),
                 agent: chain.root_agent.clone(),
                 root_run: chain.root_run.clone(),
             });
-            return capped(crate::tool_asks::lang_of(config, &agent.name));
+            return capped(crate::names::person_lang(config, Some(&agent.name)));
         }
     }
     let kept = format!("its answer will be in your conversation with {shown}, which your person can open");

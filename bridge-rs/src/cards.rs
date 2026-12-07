@@ -163,7 +163,7 @@ pub fn remote_off_at(path: &std::path::Path) -> bool {
 /// What the person reads in the app while Kerfy Studio's switch is off, in the place's language.
 pub fn remote_off_notice(config: &Config) -> &'static str {
     crate::approval_text::pick(
-        crate::names::names(&crate::notebook::language(config)).lang,
+        crate::names::person_lang(config, None),
         "Les paiements par carte sont suspendus pour le moment.",
         "Card payments are paused for now.",
         "Kartenzahlungen sind gerade ausgesetzt.",

@@ -102,7 +102,7 @@ def test_every_routine_watcher_and_trigger_has_an_owner_an_end_and_a_place(bridg
     font tout seuls » and on each one's own view."""
     bridge, value, conn, card = tw.setup(bridges, fakes)
     # the watcher's card already said how it ends: nothing given, asked (no default end): the line of today
-    assert card["bip_connector_schedule"] == "Checks every 15 minutes, wakes the agent only when something changes"
+    assert card["bip_connector_schedule"] == "Vérifie toutes les 15 min, ne réveille l'agent que si ça change"
     assert card["bip_connector_watch"]["once"] is False and card["bip_connector_watch"]["until"] is None
     assert card["bip_connector_watch"]["ends"] == {"kind": "never", "text": "until you stop it"}
     mine = bridge.post("/v1/agents/vie/routines", headers=AUTH,
@@ -436,7 +436,7 @@ def test_a_once_watcher_stops_once_it_told_its_person(bridges, fakes):
     assert card["bip_connector_watch"]["once"] is True
     assert card["bip_connector_watch"]["ends"] == {"kind": "once", "text": "once, then it stops"}
     assert card["bip_connector_schedule"] == \
-        "Checks every 15 minutes, wakes the agent only when something changes, once, then it stops"
+        "Vérifie toutes les 15 min, ne réveille l'agent que si ça change, une seule fois, puis il s'arrête"
     assert tw.check(bridge, conn)["step"] == "baseline"
     listed = lambda: bridge.get("/v1/agents/vie/connectors", headers=AUTH).json()["items"]  # noqa: E731
     # not yet what the person waits for: its agent keeps it to itself, the watcher goes on (review C2); its note says

@@ -170,7 +170,7 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
         .iter()
         .filter(|(_, a)| a.answer.is_none() && agent.is_none_or(|n| n == a.agent))
         .filter_map(|(id, a)| {
-            let summary = sentence(crate::tool_asks::lang_of(config, &a.agent), &shown_name(config, &a.agent), &a.host, &a.label);
+            let summary = sentence(crate::names::person_lang(config, Some(&a.agent)), &shown_name(config, &a.agent), &a.host, &a.label);
             let item = json!({
                 "agent": a.agent, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id,
                 "command": if a.terms_url.is_empty() { a.host.clone() } else { a.terms_url.clone() },
@@ -195,7 +195,7 @@ pub fn answer(config: &Config, agent: &str, id: &str, allow: bool, via: &str) ->
     };
     let fields = json!({
         "session_id": null, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id, "command": host,
-        "description": sentence(crate::tool_asks::lang_of(config, agent), &shown_name(config, agent), &host, &label),
+        "description": sentence(crate::names::person_lang(config, Some(agent)), &shown_name(config, agent), &host, &label),
         "topic": "terms_consent", "choice": if allow { "once" } else { "deny" }, "via": via,
     });
     if let Some(map) = fields.as_object() {
@@ -237,7 +237,7 @@ async fn ask_person(state: &AppState, agent: &AgentConfig, host: &str, label: &s
     let turn = state.hub.turn_of(&agent.name, TOOL).map(|t| t.run_id);
     crate::card_place::place_for(state, agent, &run, turn.as_deref()).await;
     let config = state.config();
-    let line = sentence(crate::tool_asks::lang_of(&config, &agent.name), &shown_name(&config, &agent.name), host, label);
+    let line = sentence(crate::names::person_lang(&config, Some(&agent.name)), &shown_name(&config, &agent.name), host, label);
     state.push.notify_bridge_card(&agent.name, &line, "mail_request", &run).await;
     tracing::info!(agent = %agent.name, site = %host, "terms asked of the person");
     let wait = Duration::from_secs(u64::from(state.config().browser.consent_seconds.max(1)));
@@ -399,7 +399,7 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
 
 /// What a held card for this box shows (held_approvals.rs): its grant answers the same box on the same site only.
 fn held_data(config: &Config, agent: &str, host: &str, label: &str, terms_url: &str, key: &str) -> Dict {
-    let summary = sentence(crate::tool_asks::lang_of(config, agent), &shown_name(config, agent), host, label);
+    let summary = sentence(crate::names::person_lang(config, Some(agent)), &shown_name(config, agent), host, label);
     let data = json!({"command": key, "description": summary, "bip_summary": summary, "bip_detail": terms_url,
                       "bip_kind": "terms_consent"});
     data.as_object().cloned().unwrap_or_default()

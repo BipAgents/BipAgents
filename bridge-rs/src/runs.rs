@@ -3998,7 +3998,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             }
             None => String::new(),
         };
-        let lang = crate::tool_asks::lang_of(&config, &sub.agent.name);
+        let lang = crate::names::person_lang(&config, Some(&sub.agent.name));
         let title = rescue_title(lang, &request);
         let prompt = rescue_prompt(&request, &steps, &said);
         // the turn's chain carried on (agent_hops.rs): a report's turn moved to a task still counts in its chain

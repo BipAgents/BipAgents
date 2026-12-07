@@ -488,7 +488,7 @@ pub async fn listing(state: &AppState, only: Option<&str>) -> Vec<Value> {
     for r in crate::routines::list(&config, None) {
         if let Some(agent) = agents.iter().find(|a| a.name == r.agent) {
             let mut item = crate::routines::view_of(&config, &r).as_object().and_then(|job| {
-                routine_item(&r.agent, job, crate::tool_asks::lang_of(&config, &r.agent))
+                routine_item(&r.agent, job, crate::names::person_lang(&config, Some(&r.agent)))
             });
             // the conversation it answers in, by its title
             if let Some(item) = item.as_mut().filter(|i| i["deliver"]["kind"] == "conversation") {

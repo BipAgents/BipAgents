@@ -624,7 +624,7 @@ fn tool_names(conn: &Connector) -> Vec<String> {
 }
 
 fn card_item(state: Option<&AppState>, config: &Config, agent: &str, conn: &Connector, card: &CardInfo) -> Dict {
-    let lang = crate::tool_asks::lang_of(config, agent);
+    let lang = crate::names::person_lang(config, Some(agent));
     let item = json!({
         "agent": agent,
         "run_id": format!("{RUN_PREFIX}{}", card.id),
@@ -640,7 +640,12 @@ fn card_item(state: Option<&AppState>, config: &Config, agent: &str, conn: &Conn
         "bip_connector_sites": conn.sites,
         "bip_connector_secrets": secrets_view(state, agent, conn),
         "bip_connector_schedule": when_line_in(lang, conn, crate::routines::zone(config)),
-        "bip_connector_watch": conn.watch.as_ref().map(|w| crate::watchers::watch_view_in(w, lang, crate::routines::zone(config))),
+        "bip_connector_watch": conn.watch.as_ref().map(|w| {
+            let zone = crate::routines::zone(config);
+            let mut view = crate::watchers::watch_view_in(w, crate::task_frame::lang_of_agent(config, agent), zone);
+            crate::watchers::said_in(&mut view, w, lang, zone);
+            view
+        }),
         // a purchase watcher: that it buys, shown on the card itself
         "bip_connector_purchase": conn.watch.as_ref().and_then(|w| w.purchase.as_ref()).map(|p| crate::watchers::purchase_text(lang, p)),
         "bip_connector_tools": tool_names(conn),
@@ -680,7 +685,7 @@ pub(crate) fn new_card(change: &str) -> CardInfo {
 
 pub(crate) async fn announce(state: &AppState, agent: &str, conn: &Connector, card: &CardInfo) {
     let config = state.config();
-    let line = sentence(crate::tool_asks::lang_of(&config, agent), &shown_name(&config, agent), conn, &card.change);
+    let line = sentence(&crate::names::agent_language(&config, agent), &shown_name(&config, agent), conn, &card.change);
     tracing::info!(target: "bipbridge::connectors", agent, connector = %conn.id, change = %card.change, card = %card.id, "connector card raised");
     waiters().insert(card.id.clone(), (Arc::new(Notify::new()), None));
     state.push.notify_bridge_card(agent, &line, "connector_request", &card.id).await;
@@ -723,7 +728,7 @@ fn record(config: &Config, agent: &str, conn: &Connector, card: &CardInfo, allow
     let fields = json!({
         "session_id": null, "run_id": format!("{RUN_PREFIX}{}", card.id), "request_id": card.id,
         "command": format!("{} · {}", conn.name, conn.sites.join(", ")),
-        "description": sentence(crate::tool_asks::lang_of(config, agent), &shown_name(config, agent), conn, &card.change),
+        "description": sentence(crate::names::person_lang(config, Some(agent)), &shown_name(config, agent), conn, &card.change),
         "topic": "connector", "choice": if allow { "once" } else { "deny" }, "via": via,
     });
     if let Some(map) = fields.as_object() {
@@ -1362,7 +1367,7 @@ fn listing_for_agent(state: &AppState, agent: &AgentConfig) -> Dict {
     if list.is_empty() {
         return text("You have no connector yet.");
     }
-    let lang = crate::tool_asks::lang_of(&config, &agent.name);
+    let lang = crate::names::person_lang(&config, Some(&agent.name));
     let rows: Vec<Value> = list
         .iter()
         .map(|c| {
@@ -1463,7 +1468,7 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
         origin,
         kind: kind.clone(),
         identifier_label: if identifier_label.is_empty() && kind == "password" {
-            identifier_word(crate::tool_asks::lang_of(&config, &agent.name)).into()
+            identifier_word(crate::names::person_lang(&config, Some(&agent.name))).into()
         } else {
             identifier_label
         },
@@ -1476,6 +1481,9 @@ async fn ask_secret_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict
     };
     let lang = crate::names::agent_language(&config, &agent.name);
     let line = secrets::sentence(&lang, &shown_name(&config, &agent.name), &request);
+    // the card's own, as card_place keeps it: the person's words
+    let line_card =
+        secrets::sentence(crate::names::person_lang(&config, Some(&agent.name)), &shown_name(&config, &agent.name), &request);
     let id = match secrets::open(&agent.name, request) {
         Ok(id) => id,
         // a card waits already, or enough were asked: nothing failed, the person has to answer first (never « Not
@@ -1528,7 +1536,7 @@ for them in the app, and go on with what you can do without it."
                 }
                 secrets::HandEnd::StillHeld => {
                     // kept for a later turn, even when answered before the card was placed in the conversation
-                    crate::card_place::answered_unplaced(state, agent, &run_id, ASK_SECRET, secrets::SELF, &line)
+                    crate::card_place::answered_unplaced(state, agent, &run_id, ASK_SECRET, secrets::SELF, &line_card)
                         .await;
                     text(secrets::NOT_BACK)
                 }
@@ -1739,7 +1747,7 @@ pub fn status_text(lang: &str, conn: &Connector) -> &'static str {
 
 /// A connector as the apps show it.
 pub fn view(state: &AppState, config: &Config, agent: &AgentConfig, conn: &Connector) -> Value {
-    let lang = crate::tool_asks::lang_of(config, &agent.name);
+    let lang = crate::names::person_lang(config, Some(&agent.name));
     let icon = icon_of(&conn.icon);
     let tools: Vec<Value> = if conn.tools.is_empty() {
         conn.declared_tools.iter().map(|t| json!({"name": t.name, "description": t.description})).collect()
@@ -1888,7 +1896,7 @@ async fn edit_secret_route(
         .and_then(|i| i.origin.clone())
         .or_else(|| conn.sites.iter().find(|s| !s.starts_with("*.")).map(|s| format!("https://{s}")))
         .unwrap_or_default();
-    let lang = crate::tool_asks::lang_of(&config, &agent.name);
+    let lang = crate::names::person_lang(&config, Some(&agent.name));
     let label =
         info.get("identifier_label").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(identifier_word(lang));
     let request = secrets::Request {

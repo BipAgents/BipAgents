@@ -440,7 +440,7 @@ fn card(config: &Config, world: &World, current: &Rules, id: &str, way: Way, pro
         .or_else(|| mine.first().cloned())
         .or_else(|| config.agents.keys().next().cloned())
         .unwrap_or_default();
-    let (sentence, line) = card_words(crate::tool_asks::lang_of(config, &agent), &name, way, all, &shown);
+    let (sentence, line) = card_words(crate::names::person_lang(config, Some(&agent)), &name, way, all, &shown);
     let request = format!("{}-{fingerprint}-{id}", way.as_str());
     let named: Vec<Value> = agents.iter().zip(&shown).map(|(a, n)| json!({"id": a, "name": n})).collect();
     json!({

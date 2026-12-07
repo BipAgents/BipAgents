@@ -3,12 +3,12 @@
   {
    "agent": "vie",
    "bip_detail": "Note ce que je dicte.",
-   "bip_summary": "Vie would like a routine “Raccourci” that starts when another service calls it through a link.",
+   "bip_summary": "Vie voudrait une routine « Raccourci » qui se lance quand un autre service l'appelle par un lien.",
    "bip_trigger": {
     "id": "<v>",
     "kind": "link",
     "name": "Raccourci",
-    "when_text": "From another service"
+    "when_text": "Depuis un autre service"
    },
    "choices": [
     "once",
@@ -16,7 +16,7 @@
    ],
    "command": "routine_trigger link · Raccourci",
    "created_at": "<v>",
-   "description": "Vie would like a routine “Raccourci” that starts when another service calls it through a link.",
+   "description": "Vie voudrait une routine « Raccourci » qui se lance quand un autre service l'appelle par un lien.",
    "request_id": "<v>",
    "run_id": "<v>",
    "session_id": null
@@ -66,7 +66,7 @@
     "hour": 19,
     "kind": "daily",
     "minute": 0,
-    "text": "Chaque jour à 19 h"
+    "text": "Chaque jour à 19\u00a0h"
    }
   },
   {
@@ -125,7 +125,7 @@
    "when": {
     "from": null,
     "kind": "link",
-    "text": "From another service",
+    "text": "Depuis un autre service",
     "words": null
    }
   },
@@ -196,7 +196,7 @@
    "when": {
     "from": null,
     "kind": "link",
-    "text": "From another service",
+    "text": "Depuis un autre service",
     "words": null
    }
   }
@@ -227,7 +227,7 @@
    "www.doctolib.example"
   ],
   "status": "approved",
-  "status_text": "Allowed",
+  "status_text": "Autorisé",
   "tools": [
    {
     "description": "Les créneaux libres du Dr Martin",
@@ -240,7 +240,7 @@
    "broken": false,
    "checks": 1,
    "every": "15m",
-   "every_text": "every 15 minutes",
+   "every_text": "toutes les 15 min",
    "failures": 0,
    "last_change": null,
    "last_check": "<v>",
@@ -262,7 +262,7 @@
    ],
    "session_id": null,
    "summary": "Prochain créneau : mardi 10:00",
-   "text": "Checks every 15 minutes, wakes the agent only when something changes",
+   "text": "Vérifie toutes les 15 min, ne réveille l'agent que si ça change",
    "wakes": 0
   }
  },
@@ -295,7 +295,7 @@
      "www.doctolib.example"
     ],
     "status": "approved",
-    "status_text": "Allowed",
+    "status_text": "Autorisé",
     "tools": [
      {
       "description": "Les créneaux libres du Dr Martin",
@@ -308,7 +308,7 @@
      "broken": false,
      "checks": 1,
      "every": "15m",
-     "every_text": "every 15 minutes",
+     "every_text": "toutes les 15 min",
      "failures": 0,
      "last_change": null,
      "last_check": "<v>",
@@ -330,7 +330,7 @@
      ],
      "session_id": null,
      "summary": "Prochain créneau : mardi 10:00",
-     "text": "Checks every 15 minutes, wakes the agent only when something changes",
+     "text": "Vérifie toutes les 15 min, ne réveille l'agent que si ça change",
      "wakes": 0
     }
    }
@@ -419,7 +419,7 @@
     "runs": [],
     "session_id": null,
     "state": "waiting",
-    "when_text": "From another service"
+    "when_text": "Depuis un autre service"
    },
    {
     "agent": "vie",
@@ -444,7 +444,7 @@
     "runs": [],
     "session_id": null,
     "state": "active",
-    "when_text": "From another service"
+    "when_text": "Depuis un autre service"
    }
   ]
  }

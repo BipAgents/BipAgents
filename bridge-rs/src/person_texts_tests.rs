@@ -210,7 +210,7 @@ fn place_texts(config: &Config) -> Vec<(&'static str, String)> {
     let sent = crate::storage_watch::Card { stage: "sent".into(), send_count: 3, send_bytes: 1_200_000_000, ..card };
     out.push(("space card", crate::storage_watch::sentence(config, &sent)));
     let job = json!({"id": "j1", "prompt": "Weather", "last_status": "error", "last_run_at": "2026-10-26T08:00:00+00:00"});
-    let lang = crate::tool_asks::lang_of(config, "sam");
+    let lang = crate::names::person_lang(config, Some("sam"));
     let row = crate::autonomous::routine_item("sam", job.as_object().unwrap(), lang).unwrap();
     out.push(("routine last run", row["last_run"]["error"].as_str().unwrap_or("").to_string()));
     out.push(("cards paused", crate::cards::remote_off_notice(config).into()));
@@ -278,4 +278,19 @@ fn the_french_of_before_is_caught() {
     }
     assert_eq!(french_in("Sam necesita tu acceso a Garmin", "es"), None);
     assert_eq!(french_in("Sam braucht deinen Zugang zu Garmin, du kannst", "de"), None);
+}
+
+#[test]
+fn a_place_nobody_knows_the_language_of_reads_french_as_before() {
+    // no Carnet, no personality, no browser language: French, as these words always were (not changed unvalidated)
+    let dir = tempfile::tempdir().unwrap();
+    let config = place(&dir, "");
+    assert_eq!(crate::names::person_lang(&config, Some("sam")), "fr");
+    assert_eq!(crate::names::person_lang(&config, None), "fr");
+    let texts = place_texts(&config);
+    let french = texts.iter().filter(|(_, t)| french_in(t, "en").is_some()).count();
+    assert_eq!(french, texts.len(), "{texts:?}");
+    // known: theirs
+    assert_eq!(crate::names::person_lang(&place(&dir, "de"), Some("sam")), "de");
+    assert_eq!(crate::names::person_lang(&place(&dir, "nl"), None), "en");
 }

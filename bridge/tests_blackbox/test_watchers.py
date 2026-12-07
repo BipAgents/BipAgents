@@ -138,8 +138,8 @@ def podman_runs(bridge):
 def test_a_change_wakes_the_agent_once_and_no_change_never(bridges, fakes):
     bridge, value, conn, card = setup(bridges, fakes)
     # the card says how often and when it wakes the agent
-    assert card["description"] == "Vie created the watcher Créneau médecin"  # an English place
-    assert card["bip_connector_schedule"] == "Checks every 15 minutes, wakes the agent only when something changes"
+    assert card["description"] == "Vie a créé le veilleur Créneau médecin"
+    assert card["bip_connector_schedule"] == "Vérifie toutes les 15 min, ne réveille l'agent que si ça change"
     assert card["bip_connector_watch"]["minutes"] == 15 and card["bip_connector_watch"]["notify"] == "on_change"
     assert conn["watch"]["every"] == "15m" and conn["watch"]["last_check"] is None and conn["schedule"] is None
 
@@ -322,7 +322,7 @@ def test_a_watcher_working_again_takes_back_its_note_to_the_agent(bridges, fakes
 
 def test_on_condition_wakes_when_it_holds(bridges, fakes):
     bridge, value, conn, card = setup(bridges, fakes, notify="on_condition")
-    assert card["bip_connector_schedule"] == "Checks every 15 minutes, wakes the agent only when its condition is met"
+    assert card["bip_connector_schedule"] == "Vérifie toutes les 15 min, ne réveille l'agent que si sa condition est remplie"
     assert check(bridge, conn)["step"] == "baseline"      # condition false
     value.write_text("low 80")
     assert check(bridge, conn)["step"] == "woke"

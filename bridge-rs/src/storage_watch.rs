@@ -625,7 +625,7 @@ fn shown(config: &Config, agent: &str) -> String {
 /// The sentence on a card (and in the answered row), in its agent's language (the apps also draw their own from
 /// `bip_space`).
 pub fn sentence(config: &Config, card: &Card) -> String {
-    let lang = crate::tool_asks::lang_of(config, &card.agent);
+    let lang = crate::names::person_lang(config, Some(&card.agent));
     let who = shown(config, &card.agent);
     if card.stage == "sent" {
         let (n, size) = (card.send_count, size_in(lang, card.send_bytes));
@@ -1646,8 +1646,8 @@ mod tests {
         assert!(take_note(&config, "vie").is_none());
         let item = &pending_items(&config, Some("vie"))[0];
         assert!(item["run_id"].as_str().unwrap().starts_with(RUN_PREFIX));
-        // the place has no language: English (a French person reads it in French: person_texts_tests.rs)
-        assert!(item["description"].as_str().unwrap().starts_with(working_space("en")), "{}", item["description"]);
+        // nobody knows the place's language: French, as always (an English person: person_texts_tests.rs)
+        assert!(item["description"].as_str().unwrap().starts_with(working_space("fr")), "{}", item["description"]);
         assert_eq!(item["choices"], json!(["keep_last", "archive", "delete", "deny"]));
     }
 

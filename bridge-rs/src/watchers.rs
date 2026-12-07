@@ -450,11 +450,18 @@ pub fn next_check(rt: &Runtime, watch: &Watch, settings: &Settings) -> f64 {
     }
 }
 
+/// A view's `text` and `every_text` in `lang`, the person's (its `ends` stay in the agent's).
+pub fn said_in(view: &mut Value, watch: &Watch, lang: &str, zone: chrono_tz::Tz) {
+    view["text"] = json!(card_text_in(lang, watch, zone));
+    view["every_text"] = json!(every_text(lang, minutes_of(watch)));
+}
+
 /// A connector's `watch` as the apps show it (its detail page and the autonomous list).
 pub fn detail_view(config: &Config, agent: &str, conn: &Connector, watch: &Watch) -> Value {
     let rt = load(config, agent, &conn.id);
     let lang = crate::task_frame::lang_of_agent(config, agent);
     let mut view = watch_view_in(watch, lang, crate::routines::zone(config));
+    said_in(&mut view, watch, crate::names::person_lang(config, Some(agent)), crate::routines::zone(config));
     let runs: Vec<Value> = rt
         .runs
         .iter()
@@ -1077,7 +1084,7 @@ pub async fn check(state: &AppState, agent: &AgentConfig, id: &str, via: &str) -
 
 async fn failed(state: &AppState, agent: &AgentConfig, conn: &Connector, err: RunError, now: f64, via: &str) -> Outcome {
     let config = state.config();
-    let message = err.person_text(crate::tool_asks::lang_of(&config, &agent.name));
+    let message = err.person_text(crate::names::person_lang(&config, Some(&agent.name)));
     let counted = !not_its_fault(&err);
     let failures_max = config.watchers.failures_max;
     let tell = change(&config, &agent.name, &conn.id, |rt| {
