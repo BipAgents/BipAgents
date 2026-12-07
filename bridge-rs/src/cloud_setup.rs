@@ -1107,7 +1107,10 @@ fn become_guide(config: &SharedConfig, id: &str, lang: &str) -> anyhow::Result<(
     // prepared agent's diet (an everyday agent's, propose_agent behind the tool search) stayed until the bridge's next
     // start (07/12, a beta tester's renewed place: asked for an agent, GLM-5.3 Flash's call ended on the in-view
     // propose_task until the brake, whose rescue started empty background tasks; no card)
-    crate::profile_files::reconcile(&snapshot, agent)?;
+    // never at the claim's cost: a diet not written now is written at the bridge's next start, as before
+    if let Err(exc) = crate::profile_files::reconcile(&snapshot, agent) {
+        tracing::warn!(agent = %id, error = %exc, "guide's tool diet not written at claim");
+    }
     Ok(())
 }
 
