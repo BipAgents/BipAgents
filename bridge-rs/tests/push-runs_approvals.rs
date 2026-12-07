@@ -347,6 +347,56 @@ async fn app_follows_run_through_bridge_and_replays_on_reattach() {
     c.close().await;
 }
 
+/// 07/12, Alex's iPhone (1.2): a small empty grey bubble under Vie's lines, « Je réfléchis… · 5 min » under it, filled
+/// minutes later with the reply. GLM writes a blank text (« \n\n ») before a call of its task list: the bridge holds it
+/// (`WholeWords`) and lets it out alone, just before that call, then holds the reply the model writes for minutes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blank_text_before_a_task_list_call_comes_out_alone() {
+    let c = client_with(|data| data["status"] = json!({"enabled": false})).await;
+    let run = "run_blank";
+    let todos = json!([{"id": "1", "content": "Écrire le podcast", "status": "in_progress"}]);
+    c.script(
+        run,
+        vec![
+            text(sse("message.delta", json!({"run_id": run, "delta": "Données reçues de Wellness. Je rédige et fabrique le podcast."}))),
+            text(sse("tool.started", json!({"run_id": run, "tool": "agent_ask", "tool_call_id": "c_ask"}))),
+            text(sse("tool.completed", json!({"run_id": run, "tool": "agent_ask", "tool_call_id": "c_ask", "duration": 1.0}))),
+            text(sse("message.delta", json!({"run_id": run, "delta": "\n\n"}))),
+            text(sse("tool.started", json!({"run_id": run, "tool": "todo", "tool_call_id": "c_todo"}))),
+            text(sse("todo.updated", json!({"run_id": run, "todos": todos}))),
+            text(sse("tool.completed", json!({"run_id": run, "tool": "todo", "tool_call_id": "c_todo", "duration": 0.1}))),
+            text(sse("message.delta", json!({"run_id": run, "delta": "Voici ton podcast "}))),
+            text(sse("message.delta", json!({"run_id": run, "delta": "de la semaine."}))),
+            text(sse("run.completed", json!({"run_id": run, "output": "Voici ton podcast de la semaine."}))),
+        ],
+    );
+    let events = read_sse(&c.get(&format!("/v1/runs/{run}/events?agent=wellness")).await.text());
+    for (name, data) in &events {
+        println!("{name} {data}");
+    }
+    let shown: Vec<(&str, Option<&str>)> = events
+        .iter()
+        .filter(|(n, _)| n != "turn.status" && n != "model.usage")
+        .map(|(n, d)| (n.as_str(), d.get("delta").or_else(|| d.get("tool")).and_then(Value::as_str)))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("message.delta", Some("Données reçues de Wellness. Je rédige et fabrique le podcast.")),
+            ("tool.started", Some("agent_ask")),
+            ("tool.completed", Some("agent_ask")),
+            // the blank text, alone, before the task list's call
+            ("message.delta", Some("\n\n")),
+            ("tool.started", Some("todo")),
+            ("steps.updated", None),
+            ("tool.completed", Some("todo")),
+            ("message.delta", Some("Voici ton podcast de la semaine.")),
+            ("run.completed", None),
+        ]
+    );
+    c.close().await;
+}
+
 #[tokio::test]
 async fn app_route_validates_agent_and_ids() {
     let c = client().await;
