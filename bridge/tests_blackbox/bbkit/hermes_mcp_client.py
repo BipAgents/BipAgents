@@ -1,4 +1,4 @@
-"""Hermes' own MCP code (tools/mcp_tool*: MCPServerTask, its message_handler and _refresh_tools) against the bridge:
+"""Hermes' own MCP code (tools/mcp/ since v0.23.6: MCPServerTask, its message_handler and _refresh_tools) against the bridge:
 prints LISTED once the bipagents tools are registered, then RELISTED with the calendar tools once Hermes' registry
 has them (after the bridge's tools/list_changed). Same output contract as bbkit/mcp_sdk_client.py. Run by
 test_tools_changed_sdk.py with MCP_SDK_CLIENT=<this file>, HERMES_SRC=<a Hermes checkout>, HERMES_HOME=<an empty
@@ -17,9 +17,9 @@ logging.basicConfig(level=logging.INFO, stream=sys.stdout, format="LOG %(name)s 
 from importlib.metadata import version  # noqa: E402
 
 print("SDK", version("mcp"), flush=True)
-from tools.mcp_tool_discovery import register_mcp_servers  # noqa: E402
+from tools.mcp.discovery import register_mcp_servers  # noqa: E402
 from tools.registry import registry  # noqa: E402
-from tools import mcp_tool as core  # noqa: E402
+from tools.mcp import client as core  # noqa: E402
 
 
 def names():

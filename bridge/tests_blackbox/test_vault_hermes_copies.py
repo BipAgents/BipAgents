@@ -280,7 +280,7 @@ print(json.dumps({"out": out, "scripts": scripts}))
 '''
 
 SCRUB = r'''
-import tools.mcp_tool_handlers as handlers
+import tools.mcp.handlers as handlers
 secret = sys.stdin.read()
 print(json.dumps(handlers._scrub_vault_values("the field holds " + secret + " now")))
 '''
