@@ -93,6 +93,12 @@ static COMMON: LazyLock<HashMap<&'static str, HashMap<&'static str, u32>>> = Laz
         .collect()
 });
 
+/// A language's frequent words of at most 5 letters with their rank (fr, de, es; none for another): the offers pass's
+/// grounding reads them as ordinary words (offer_ideas/grounded.rs `frequent`).
+pub fn common_words(lang: &str) -> Vec<(&'static str, u32)> {
+    COMMON.get(lang).map(|ranks| ranks.iter().map(|(w, r)| (*w, *r)).collect()).unwrap_or_default()
+}
+
 /// The longest word in capitals spelled as an acronym (« ANSSI »); a longer one is read as a word.
 const SPELLED_MAX: usize = 5;
 

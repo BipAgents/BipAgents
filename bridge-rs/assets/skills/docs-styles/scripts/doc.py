@@ -5,7 +5,7 @@
 {"style": "artisan",                  # see STYLES below; omit = rapport
  "kind": "devis",                     # devis | facture | lettre | cv | compte_rendu | rapport | newsletter | fiche | autre
  "title": "Devis", "subtitle": "...",
- "from": {"name": "Le Fournil de Léa", "lines": ["12 rue ...", "44000 Nantes"]},
+ "from": {"name": "<the sender>", "lines": ["<street>", "<postcode> <town>"]},
  "to":   {"name": "...", "lines": ["..."]},
  "meta": [["Devis n°", "2026-014"], ["Date", "2 novembre 2026"]],
  "blocks": [ ... ],
@@ -20,7 +20,7 @@ BLOCKS (one key each)
  {"items": [["Désignation", "Qté", "Prix unitaire"], ["Pain", 10, 4.2]], "vat": 5.5}   -> totals HT / TVA / TTC
  {"kv": [["Date", "..."], ...]}          {"actions": [["Action", "Qui", "Quand"], ...]}
  {"image": "photo.jpg", "caption": "...", "width": 0.6}   {"entry": {"title", "org", "dates", "text" | "bullets"}}
- {"toc": true}  {"page_break": true}  {"signature": ["Fait à Nantes, le ...", "Léa Martin"]}
+ {"toc": true}  {"page_break": true}  {"signature": ["Fait à <town>, le ...", "<First Last>"]}
 CV: "cv": {"name", "headline", "photo", "contact": [...], "sidebar": [{"heading", "items": [...]}]} + blocks.
 Relative image paths are read from the spec's folder.
 """

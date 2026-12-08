@@ -103,7 +103,7 @@ there is replaced, nothing is repeated. Close family and friends (close) get a p
 group's area page. fix corrects; forget shows what would be erased (they confirm in the app). ask (not clarify): one \
 question for a fact this page lacks, never health or money unless they raised it. Never passwords, codes or ID numbers.",
             "inputSchema": {"type": "object", "properties": {
-                "page": {"type": "string", "description": "« Léa Martin » (person), « Rénovation cuisine » (subject), « Maison » (area)"},
+                "page": {"type": "string", "description": "« <First Last> » (person), « Rénovation cuisine » (subject), « Maison » (area)"},
                 "kind": {"type": "string", "description": "always for a new page. person: a human only; area: a home, place, group or part of life; subject: a project; self: « Toi »; trip: one journey, « Kyoto, avr. 2026 »", "enum": kinds},
                 "section": {"type": "string", "description": sections_described(), "enum": super::template::all_ids()},
                 "facts": {"type": "array", "items": {"type": "string"}, "maxItems": 20},

@@ -305,8 +305,8 @@ pub(crate) fn every_tool(config: &Config) -> Vec<Value> {
 fn rename_yourself_tool() -> Value {
     json!({
         "name": RENAME_SELF,
-        "description": "When your person asks you to take another name (« appelle-toi Léon », « je préfère t'appeler \
-    Max »), take it: your own name changes at once in their app. Only your own name, only when they ask; not a new \
+        "description": "When your person asks you to take another name (« appelle-toi <nom> », « je préfère t'appeler \
+    <nom> »), take it: your own name changes at once in their app. Only your own name, only when they ask; not a new \
     agent. Keywords: rename, change your name, call you, renommer, changer de nom, t'appeler, umbenennen, Namen \
     ändern, cambiar de nombre, llamarte.",
         "inputSchema": {"type": "object", "properties": {

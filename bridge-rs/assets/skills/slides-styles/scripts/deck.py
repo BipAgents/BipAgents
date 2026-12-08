@@ -2,7 +2,7 @@
 """Content-only JSON -> designed, fully editable .pptx (native charts and tables). No positions, no colours.
 
 {"style": "editorial",            # see STYLES below; omit = suisse
- "title": "Le Fournil de Léa",    # deck name (footers)
+ "title": "<deck name>",           # deck name (footers)
  "brand": {"colors": ["#0A7D5A", "#F2C14E"], "logo": "logo.png"},   # optional: the person's colours / logo
  "template": "modele.pptx",       # optional: the person's own .pptx (its colours, fonts and master are kept)
  "slides": [ ... one object per slide, "layout" + its fields; every slide may add "notes" ... ]}
