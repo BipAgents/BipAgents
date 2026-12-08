@@ -1,6 +1,6 @@
 """The styled documents skills ship with the bridge (bridge-rs/src/style_skills.rs, assets/skills/slides-styles and
-docs-styles): at start, each agent it manages gets both skills in its profile, Hermes' `powerpoint` and `docx` turned
-off in its `skills.disabled`. On a place of the offer at every start; on an install of the person's own once, then
+docs-styles): at start, each agent it manages gets both skills in its profile, Hermes' `microsoft-office` (v0.23.1's
+Word, PowerPoint and Excel skill) turned off in its `skills.disabled`. On a place of the offer at every start; on an install of the person's own once, then
 their list is kept."""
 import json
 
@@ -45,7 +45,7 @@ def shipped(folder):
 
 def test_an_offer_place_gets_the_skills_in_place_of_hermes_ones_at_every_start(bridges, fakes):
     bridge, folder = install(bridges, fakes, offer=True)
-    assert wait_until(lambda: shipped(folder) and "docx" in disabled(folder), timeout=15), bridge.log_tail(2000)
+    assert wait_until(lambda: shipped(folder) and "microsoft-office" in disabled(folder), timeout=15), bridge.log_tail(2000)
     skills = folder / "skills"
     slides = (skills / "slides-styles" / "SKILL.md").read_text()
     assert "/root/.hermes/skills/slides-styles/scripts/" in slides
@@ -53,19 +53,19 @@ def test_an_offer_place_gets_the_skills_in_place_of_hermes_ones_at_every_start(b
     assert (skills / "slides-styles" / "scripts" / "metrics.json").is_file()
     assert (skills / "docs-styles" / "scripts" / "doc.py").is_file()
     assert not list(skills.rglob("__pycache__"))
-    assert disabled(folder) == ["arxiv", "powerpoint", "docx"]
+    assert disabled(folder) == ["arxiv", "microsoft-office"]
     assert yaml.safe_load((folder / "config.yaml").read_text())["model"]["default"] == "glm-5.3-flash"   # kept
     # the person (or Hermes) turned ours off and Hermes' on: the offer's choice is back at the next start
     (folder / "config.yaml").write_text(MODEL + "skills:\n  disabled: [docs-styles]\n")
     bridge.restart()
     wait_registered(bridge, ["coach"])
-    assert wait_until(lambda: disabled(folder) == ["powerpoint", "docx"], timeout=15), disabled(folder)
+    assert wait_until(lambda: disabled(folder) == ["microsoft-office"], timeout=15), disabled(folder)
 
 
 def test_an_install_of_the_person_s_own_switches_once_then_keeps_their_choice(bridges, fakes):
     bridge, folder = install(bridges, fakes, offer=False)
-    assert wait_until(lambda: shipped(folder) and "docx" in disabled(folder), timeout=15), bridge.log_tail(2000)
-    assert disabled(folder) == ["arxiv", "powerpoint", "docx"]
+    assert wait_until(lambda: shipped(folder) and "microsoft-office" in disabled(folder), timeout=15), bridge.log_tail(2000)
+    assert disabled(folder) == ["arxiv", "microsoft-office"]
     assert (folder / "skills" / ".bipagents-style-skills.json").is_file()
     # back to Hermes' skills by choice: left as they keep it, while the skills' files stay up to date
     (folder / "config.yaml").write_text(MODEL + "skills:\n  disabled: [slides-styles, docs-styles]\n")
