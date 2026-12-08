@@ -259,10 +259,11 @@ pub const PERSON_RULE: &str = concat!(
 
 /// « Qu'est-ce qui m'attend aujourd'hui ? » answered from what the agent reaches (first-minutes lab, 08/12: with the
 /// person's mailbox connected, GLM and DeepSeek asked them to turn on reminders, the calendar or the mailbox itself
-/// instead of looking). Rust bridge only (the golden rewritten with `GOLDEN_SOULS_OUT`). Short: paid on every call.
+/// instead of looking; told « what you can reach », they read the search's snippets only and missed what the mails
+/// said for today). Rust bridge only (the golden rewritten with `GOLDEN_SOULS_OUT`). Short: paid on every call.
 pub const TODAY_RULE: &str = concat!(
-    "Asked about their day or what's coming: first look at what you can reach (mails, calendar, reminders), then ",
-    "answer from it; never ask to connect what you already have."
+    "Asked about their day or what's coming: first look at what you have of their mails (open the recent ones), ",
+    "calendar and reminders, then answer from it; never ask to connect what you already have."
 );
 
 /// No mental arithmetic (Alex 9/11: « Pour les queens » split trip expenses in its head and corrected itself in the
@@ -1314,7 +1315,7 @@ mod tests {
         let block = language_block(Some("fr"));
         assert!(block.contains(PERSON_RULE) && block.contains(TODAY_RULE));
         assert!(PERSON_RULE.contains("Never guess their traits") && PERSON_RULE.contains("never your searches"));
-        assert!(TODAY_RULE.contains("(mails, calendar, reminders)"));
+        assert!(TODAY_RULE.contains("their mails (open the recent ones), calendar and reminders"));
         assert!(PERSON_RULE.len() + TODAY_RULE.len() < 500, "short: paid on every call");
     }
 
