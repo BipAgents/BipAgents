@@ -26,7 +26,7 @@ parcours (`docs/release-journeys.md`). Tout ce qui est listé tourne dans la bat
 | Créer une équipe | non | en partie | `GuideTeamTest` (lecture de la carte) ; P : `test_guide_team.py` |
 | Cartes accord / question | bout en bout | bout en bout | J11, J12 (P, i, A) ; J13 (P, i) |
 | Carte de proposition (plan, offre) | bout en bout | bout en bout | J67, J68, J71 |
-| Ajouter une boîte mail | connu-rouge | connu-rouge | `MailboxesLoopTests` / `MailboxesLoopTest` (branche `fix-mailbox-loop`) ; J60 : P seulement |
+| Ajouter une boîte mail | bout en bout | bout en bout | J75 (P, i, A) ; `MailboxesLoopTests` / `MailboxesLoopTest` ; J60 : P seulement |
 | Agenda, Drive, Outlook, Obsidian | en partie | en partie | `GoogleCalendarScreensTests`, `DrivesScreensTests`… / `GoogleCalendarTest`, `DrivesTest`… (écrans, faux pont) |
 | Connecteur (carte) | en partie | en partie | J15 (P) ; `CreatedToolsTests` / `CreatedToolsUiTest` |
 | Tâche de fond et son résultat | en partie | bout en bout | J39, J46 (P, i, A) ; **`TaskResultShownTest`** (nouveau) ; P : `test_long_work.py` (+ branche `fix-task-report-shown`) |
@@ -39,7 +39,7 @@ parcours (`docs/release-journeys.md`). Tout ce qui est listé tourne dans la bat
 | « Isoler » | en partie | en partie | `IsolerOneSwitchTests`, `IsolateAskTests` / `IsolerOneSwitchTest`, `IsolateAskTest` |
 | Notifications | bout en bout | bout en bout | J24 (`RealBridgeTimelineTests` / `NotificationOpenTest`), voie `routes` |
 | Réglages : chaque entrée ouvre son écran | bout en bout | bout en bout | **`MenuEntriesOpenTests`** / **`MenuEntriesOpenTest`** (nouveaux) |
-| Applis et outils : chaque entrée, sans boucle | bout en bout (Mails connu-rouge) | bout en bout (connu-rouge, voir plus bas) | **`MenuEntriesOpenTests`** / **`MenuEntriesOpenTest`** (nouveaux) |
+| Applis et outils : chaque entrée, sans boucle | bout en bout | bout en bout | **`MenuEntriesOpenTests`** / **`MenuEntriesOpenTest`** (nouveaux) |
 
 ## Les nouveaux tests (07/12, branche `regression-journeys`)
 
@@ -53,13 +53,6 @@ parcours (`docs/release-journeys.md`). Tout ce qui est listé tourne dans la bat
 
 Ils entrent seuls dans la batterie (toutes les classes iOS, tout `testDebugUnitTest`) : ≈ 4 min 30 de plus côté iPhone
 (réparties sur 4 simulateurs), ≈ 35 s côté Android (mesuré sur aibox, 07/12).
-
-### Connus-rouges (marqués, le test échoue le jour où ils sont corrigés)
-- **Mails**, les deux applis : « Ajouter ou gérer les boîtes mail » repousse la page Mails (iPhone) ; « Connecter »
-  ouvre ⊞+ en haut (Android). Correctif : branche `fix-mailbox-loop`. Marqué `knownRed` (iPhone, `XCTExpectFailure`
-  strict) et `KNOWN_RED` (Android).
-- **Agenda, Contacts, Santé, Android** (trouvé par `MenuEntriesOpenTest`) : dans la fenêtre d'un agent, « Connecter »
-  ouvre ⊞+ en haut, pas la page de l'outil. Même défaut que Mails. **Pas de branche de correctif.**
 
 ## À la main avant chaque sortie (≈ 35 min)
 
