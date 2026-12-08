@@ -2493,11 +2493,14 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
     let bytes = resp.bytes().await.map_err(|e| GatewayError(e.to_string()))?;
     let answer: Value = serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("JSONDecodeError: {e}"))?;
     let Value::Object(answer) = answer else { anyhow::bail!("AttributeError: 'list' object has no attribute 'get'") };
+    // Nous' hosted connectors are off in the profiles this bridge manages (no_nous.rs): never shown, never asked for
+    let nous_off = !crate::profile_files::hands_off(&profile_folder(config, agent));
     let toolsets: Vec<Value> = match answer.get("data") {
         Some(Value::Array(items)) => items
             .iter()
             .filter_map(Value::as_object)
             .filter(|t| t.get("name").is_some_and(crate::py::truthy))
+            .filter(|t| !(nous_off && t.get("name").and_then(Value::as_str) == Some(crate::no_nous::CONNECTIONS_TOOLSET)))
             .map(|t| {
                 let mut out = Dict::new();
                 for k in ["name", "label", "description", "enabled", "configured"] {
@@ -2571,6 +2574,10 @@ pub async fn write_settings(
     }
     // the « Routines » tile was the bridge's routines, never Hermes' cron (tool_diet.rs keeps it off): always on now
     toolsets.shift_remove(crate::tool_diet::CRON_TOOLSET);
+    // Nous' hosted connectors: off in the profiles this bridge manages, whatever an older app sends (no_nous.rs)
+    if !crate::profile_files::hands_off(&profile_folder(&config, agent)) {
+        toolsets.shift_remove(crate::no_nous::CONNECTIONS_TOOLSET);
+    }
     let skills = lax_map(&body.skills);
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty())
         && (!toolsets.is_empty()

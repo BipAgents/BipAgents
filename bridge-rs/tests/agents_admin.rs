@@ -604,7 +604,7 @@ fn glm_through_eurouter_thinks_low_and_never_none() {
     let data = load(&path);
     assert_eq!(
         data["agent"],
-        json!({"max_turns": 60, "instructions_as_note": true, "disabled_toolsets": ["cronjob"], "clarify_timeout": 3600,
+        json!({"max_turns": 60, "instructions_as_note": true, "disabled_toolsets": ["cronjob", "connections"], "clarify_timeout": 3600,
                "reasoning_effort": "low"})
     );
     assert_eq!(data["clarify"], json!({"timeout": 3600})); // a question waits an hour (tool_diet.rs `with_clarify`)

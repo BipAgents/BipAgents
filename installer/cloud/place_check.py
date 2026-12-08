@@ -555,6 +555,7 @@ def hermes_findings(home_fd, rel, home, out):
             terminal = cfg.get("terminal") if isinstance(cfg.get("terminal"), dict) else {}
             for found in terminal_findings(terminal):
                 out.append(f"{where}: {found}")
+    nous_findings(home_fd, rel, where, out)
     env = read(home_fd, f"{rel}/.env")
     if env is not None:
         odd = []
@@ -570,6 +571,34 @@ def hermes_findings(home_fd, rel, home, out):
                 odd.append(name)
         if odd:
             out.append(f"{where}: .env {','.join(sorted(set(odd)))}")
+
+
+# What Nous Research's hosted services leave in a Hermes home (8/12, bridge-rs/src/no_nous.rs keeps them off): the
+# identity Hermes makes by itself at the first use of its Connectors (`providers.nous` / `credential_pool.nous` in
+# auth.json, the shared store `shared/nous_auth.json`), and what its connectors fetched (their tool cache, downloads).
+NOUS_FOLDERS = ("cache/connectors", "downloads/connectors")
+
+
+def nous_findings(home_fd, rel, where, out):
+    """A Nous identity or connector trace in the Hermes home at `rel`: its presence only, never what it holds."""
+    data = read(home_fd, f"{rel}/auth.json")
+    if data is not None:
+        try:
+            store = json.loads(data.decode("utf-8", "replace"))
+        except ValueError:
+            store = None
+        if isinstance(store, dict):
+            providers = store.get("providers") if isinstance(store.get("providers"), dict) else {}
+            pool = store.get("credential_pool") if isinstance(store.get("credential_pool"), dict) else {}
+            nous = providers.get("nous")
+            if nous or pool.get("nous"):
+                guest = isinstance(nous, dict) and nous.get("auth_method") == "anonymous"
+                out.append(f"{where}: identité Nous{' (invité)' if guest else ''}")
+    if kind(home_fd, f"{rel}/shared/nous_auth.json") in ("file", "link", "other"):
+        out.append(f"{where}: identité Nous partagée")
+    for name in NOUS_FOLDERS:
+        if kind(home_fd, f"{rel}/{name}") == "dir" and listdir(home_fd, f"{rel}/{name}"):
+            out.append(f"{where}: connecteurs Nous ({name})")
 
 
 # Programs a transient scope of a place may hold (the bridge's registries' proxy: `systemd-run --user --scope` without a
