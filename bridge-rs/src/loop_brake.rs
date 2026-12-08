@@ -407,6 +407,9 @@ pub fn browser_steps(name: &str, signature: Option<&str>) -> Vec<String> {
         LazyLock::new(|| regex::Regex::new(r#""then_click"\s*:\s*"[^"]"#).expect("valid regex"));
     static FIELD: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r#""selector"\s*:"#).expect("valid regex"));
+    // click_element's then_click is a list of clicks (up to 6), each one more gesture (review 08/12)
+    static CLICKS: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#""then_click"\s*:\s*\[([^\]]*)"#).expect("valid regex"));
     let mut steps = vec![name.to_string()];
     let said = signature.unwrap_or("");
     if SHOT.is_match(said) {
@@ -419,6 +422,14 @@ pub fn browser_steps(name: &str, signature: Option<&str>) -> Vec<String> {
     }
     if CLICK.is_match(said) {
         steps.push("click_element".into());
+    }
+    if let Some(list) = CLICKS.captures(said).and_then(|c| c.get(1)) {
+        // its non-empty texts; a list cut short in a preview: one per pair of quotes
+        let clicks = match serde_json::from_str::<Vec<Value>>(&format!("[{}]", list.as_str())) {
+            Ok(items) => items.iter().filter(|i| i.as_str().is_some_and(|t| !t.trim().is_empty())).count(),
+            Err(_) => list.as_str().matches('"').count() / 2,
+        };
+        steps.extend((0..clicks).map(|_| "click_element".to_string()));
     }
     steps
 }
@@ -1889,6 +1900,9 @@ mod tests {
         assert_eq!(browser_steps("mcp__stealth__navigate", Some(none)), ["mcp__stealth__navigate"]);
         let form = r##"{"fields":[{"selector":"#a","text":"x"},{"selector":"#b","text":"y"},{"selector":"#c","select":"z"}],"then_click":"Continue"}"##;
         assert_eq!(browser_steps("mcp__stealth__type_text", Some(form)).len(), 4);
+        // review 08/12: click_element's list of clicks after the first, each one (empty ones not)
+        let chain = r#"{"text_match":"Blue","then_click":["M", "Add to Cart", ""]}"#;
+        assert_eq!(browser_steps("mcp__stealth__click_element", Some(chain)).len(), 3);
         let limits = Settings::default().conversation;
         let mut count = TurnCount::default();
         count.note("mcp__stealth__navigate", Some(nav), true, &limits);

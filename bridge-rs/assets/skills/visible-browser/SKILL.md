@@ -1,7 +1,7 @@
 ---
 name: visible-browser
-description: "Logins, pay, captchas only. Browse: navigate(url,screenshot,then_click)."
-version: 1.18.0
+description: "Rules for logins and sign-ups (vault), payments, orders or anything final (send, delete), captchas, blocked sites, browser warnings, downloads. Not needed just to open, read, click or capture pages: navigate(url, screenshot, then_click)."
+version: 1.18.1
 author: BipAgents
 license: MIT
 metadata:

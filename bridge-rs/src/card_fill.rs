@@ -376,8 +376,11 @@ impl Cdp {
     pub async fn connect_with(port: u16, secret: Option<String>, hold: Option<&str>) -> Result<Cdp, FillError> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
+            // no idle connection kept: one open to the DevTools port reads as the browser in use (browser_mcp.rs
+            // `devtools_connected`), and its idle stop would wait for the pool's 90 s (review 08/12)
             reqwest::Client::builder()
                 .no_proxy()
+                .pool_max_idle_per_host(0)
                 .timeout(Duration::from_secs(5))
                 .build()
                 .expect("loopback CDP HTTP client")

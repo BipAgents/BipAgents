@@ -94,8 +94,19 @@ const STOPPED_MID_CALL: &str = "Stopped by the person: the rest of this call was
 /// payment waits for these too (card_pay.rs `calls_done`, review of the combination 07/12, blocker 2).
 pub const CALLS_RUNNING_DIR: &str = "calls-running";
 
-/// This process's tool calls under way (`CALLS_RUNNING_DIR`).
-static CALLS_RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// This process's tool calls under way, per browser folder (`CALLS_RUNNING_DIR`): the agent's browser and each task's
+/// own (`task_proxy`, same process) apart, so one's call never leaves a count in the other's file (review 08/12: a
+/// process-wide count written to each folder left « 1 » in a browser with nothing running, and a card payment there
+/// waited for nothing until it gave up).
+static CALLS_RUNNING: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+
+/// One call more (`up`) or less in `folder`, its file written under the lock (never an older count after a newer).
+fn count_call(folder: &Path, up: bool) {
+    let mut counts = CALLS_RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    let count = counts.entry(folder.to_path_buf()).or_insert(0);
+    *count = if up { *count + 1 } else { count.saturating_sub(1) };
+    note_calls_running(folder, *count);
+}
 
 fn note_calls_running(folder: &Path, count: usize) {
     let dir = folder.join(CALLS_RUNNING_DIR);
@@ -1334,8 +1345,79 @@ pub const OWN_REQUEST_SECONDS: f64 = 20.0;
 /// once its server runs and is connected to a Chrome (`watch_preheat`), the time it was ready.
 pub const PREHEAT_FILE: &str = "preheated";
 pub const PREHEAT_STARTING: &str = "starting";
-/// How often `watch_preheat` looks at that file: a file's time read, nothing more.
-pub const PREHEAT_LOOK: Duration = Duration::from_millis(20);
+/// How often `watch_preheat` looks at that file where its folder can't be watched (`FolderWake`: not Linux, no
+/// inotify): a file's time read, nothing more.
+pub const PREHEAT_LOOK: Duration = Duration::from_millis(400);
+/// With the folder watched, a look all the same this often (an event missed: never expected).
+#[cfg(target_os = "linux")]
+const PREHEAT_SAFETY_LOOK: Duration = Duration::from_secs(5);
+
+/// Wakes `watch_preheat` as soon as a file of the browser's folder is written (the bridge's « starting », browsers.rs
+/// `preheat`), and not otherwise (review 08/12: the combination's 20 ms look was 50 wake-ups a second in every agent's
+/// proxy, day and night, for a marker written a few times a day); where the folder can't be watched, every
+/// `PREHEAT_LOOK` as before.
+struct FolderWake {
+    #[cfg(target_os = "linux")]
+    inotify: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
+}
+
+impl FolderWake {
+    fn new(folder: &Path) -> FolderWake {
+        #[cfg(target_os = "linux")]
+        {
+            FolderWake { inotify: inotify_on(folder) }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = folder;
+            FolderWake {}
+        }
+    }
+
+    /// Until a file of the folder was written or moved in (`PREHEAT_SAFETY_LOOK` at most); else `PREHEAT_LOOK`.
+    async fn next(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(fd) = &self.inotify {
+                let _ = tokio::time::timeout(PREHEAT_SAFETY_LOOK, drain_when_readable(fd)).await;
+                return;
+            }
+        }
+        tokio::time::sleep(PREHEAT_LOOK).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inotify_on(folder: &Path) -> Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(folder.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+    // a file closed after writing (or moved in): its whole text there. Not its creation: the bridge's `fs::write`
+    // makes it empty first, and its time then often stays the same through the write (a coarse clock)
+    let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO;
+    if unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) } < 0 {
+        return None;
+    }
+    // the OwnedFd keeps the descriptor open, as itself, for the AsyncFd's whole life
+    unsafe { tokio::io::unix::AsyncFd::register_with_interest(owned, tokio::io::Interest::READABLE) }.ok()
+}
+
+/// Until the watch has events, then all of them read (what they name doesn't matter: the caller looks at its file).
+#[cfg(target_os = "linux")]
+async fn drain_when_readable(fd: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>) {
+    use std::os::fd::AsRawFd;
+    let Ok(mut ready) = fd.readable().await else {
+        return std::future::pending().await; // the safety look only
+    };
+    let mut buf = [0u8; 4096];
+    while unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0 {}
+    ready.clear_ready();
+}
 
 /// A call running this long (or `own_limit` when shorter) starts asking whether its Chrome still answers, then every
 /// `SILENT_EVERY` (`Proxy::bounded`). A page load or a click answers well within it (lab of 2/12: 1.6-3.1 s).
@@ -2265,6 +2347,11 @@ instance the text around a word you look for, in place of `word`: {AROUND_A_WORD
 
 /// How much of a page's readable text one `get_page_content` gives (about 4,000 tokens): the rest by slices.
 pub const READABLE_CHARS: usize = 15_000;
+/// After a click, how long with no new document before it is taken as one that loads no page (the real server's way
+/// waited 400 ms). A click or a form sent starts a page that the old one still shows (`readyState` « complete ») until
+/// the site answers: under 0.18 s (the combination's), a checkout step answered in 300 ms came back as « the page stayed
+/// » with the old page's text (review 08/12).
+const AFTER_CLICK_QUIET: f64 = 0.4;
 /// Readable text budget for a single CDP `navigate` (about 2,200 tokens, with continuation hint for longer pages).
 pub const NAVIGATE_READABLE_CHARS: usize = 8_000;
 /// Readable text budget per page when `navigate` returns 2 pages in one call via `then_click` (~1,200 tokens/page).
@@ -3161,7 +3248,7 @@ impl Acting {
         // counted before any of the call's looks at the holds (`host_held`): a payment that sets its hold, then reads
         // the count, always sees either this call or its own hold seen by the call
         if let Some(folder) = path.parent() {
-            note_calls_running(folder, CALLS_RUNNING.fetch_add(1, Ordering::SeqCst) + 1);
+            count_call(folder, true);
         }
         touch_file(&path);
         let beat = path.clone();
@@ -3179,7 +3266,7 @@ impl Drop for Acting {
     fn drop(&mut self) {
         self.ticker.abort();
         if let Some(folder) = self.path.parent() {
-            note_calls_running(folder, CALLS_RUNNING.fetch_sub(1, Ordering::SeqCst).saturating_sub(1));
+            count_call(folder, false);
         }
         touch_file(&self.path);
     }
@@ -3741,7 +3828,7 @@ impl Proxy {
             if saw_nav && ready && (changed || elapsed >= 0.25) {
                 break;
             }
-            if after_click && !saw_nav && elapsed >= 0.18 {
+            if after_click && !saw_nav && elapsed >= AFTER_CLICK_QUIET {
                 break;
             }
             if elapsed >= SETTLE_SECONDS {
@@ -6181,7 +6268,8 @@ impl Proxy {
         let (value, text) = (given("value"), given("text"));
         let index = match args.get("index") {
             Some(Value::Number(n)) => n.as_i64(),
-            Some(Value::String(s)) => s.trim().parse().ok(),
+            // « "0" » quoted twice (GLM, lab of 07/12) read as 0 (speed-wiki-5s 2894ed707)
+            Some(Value::String(s)) => s.trim().trim_matches(|c| c == '"' || c == '\'').trim().parse().ok(),
             _ => None,
         };
         if value.is_none() && text.is_none() && index.is_none() {
@@ -7020,9 +7108,10 @@ impl Proxy {
             return;
         };
         let stamp = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let wake = FolderWake::new(marker.parent().unwrap_or(Path::new(".")));
         let mut seen = stamp(&marker);
         loop {
-            tokio::time::sleep(PREHEAT_LOOK).await;
+            wake.next().await;
             let now = stamp(&marker);
             if now.is_none() || now == seen {
                 seen = now;
@@ -7280,6 +7369,40 @@ mod tests {
             assert!(!calls_running(dir.path()));
             assert!(!gone.exists());
         }
+    }
+
+    /// Review 08/12: the bridge's preheat marker wakes its watcher at once, and nothing else does at rest (Linux:
+    /// inotify; the combination's 20 ms look was 50 wake-ups a second in every agent's proxy).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_preheat_marker_wakes_its_watcher_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let wake = FolderWake::new(dir.path());
+        assert!(wake.inotify.is_some());
+        assert!(tokio::time::timeout(Duration::from_millis(300), wake.next()).await.is_err(), "nothing written");
+        let marker = dir.path().join(PREHEAT_FILE);
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            std::fs::write(marker, PREHEAT_STARTING).unwrap();
+        });
+        let started = std::time::Instant::now();
+        wake.next().await;
+        assert!(started.elapsed() < Duration::from_secs(2), "woken by the write, not the safety look");
+        writer.await.unwrap();
+    }
+
+    /// Review 08/12: the agent's browser and a task's own (same process) counted apart. A call in each, the agent's
+    /// ending first: the agent's file says 0 (it said 1 with a process-wide count, a payment there waited for nothing).
+    #[test]
+    fn calls_running_counts_each_browser_apart() {
+        let (agent, task) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        count_call(agent.path(), true);
+        count_call(task.path(), true);
+        count_call(agent.path(), false);
+        assert!(!calls_running(agent.path()));
+        assert!(calls_running(task.path()));
+        count_call(task.path(), false);
+        assert!(!calls_running(task.path()));
     }
 
     /// One browser per running task (19/11): a task's tools/call (its Hermes session, patch 0028, in the agent's
@@ -7572,7 +7695,13 @@ out of your reach";
     fn the_skill_gives_the_same_script() {
         let skill = crate::browsers::skill();
         assert!(skill.contains(&format!("`{AROUND_A_WORD}`")), "visible-browser/SKILL.md § 2 and AROUND_A_WORD");
-        assert!(skill.contains("version: 1.18.0"));
+        assert!(skill.contains("version: 1.18.1"));
+        // optional (Hermes patch 0033), so its description names every case its rules are for (review 08/12: « Logins,
+        // pay, captchas only » left out orders and sendings, sign-ups, blocked sites, Chrome's warnings, downloads)
+        let head = skill.split("\n---\n").next().unwrap_or("");
+        for case in ["sign-ups", "payments", "orders or anything final", "captchas", "blocked sites", "warnings", "downloads"] {
+            assert!(head.contains(case), "{case}");
+        }
         // le coffre rassure (17/11): asked from the login page itself, where the person may sign in themselves
         assert!(skill.contains("from the site's login page itself") && skill.contains("sign in themselves"));
         // R1 (Alex, 16/11): another host of the site, nothing typed; the person saves the page or logs in
