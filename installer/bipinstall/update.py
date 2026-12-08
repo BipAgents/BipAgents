@@ -412,9 +412,9 @@ def main(argv: List[str]) -> int:
     parser.add_argument("--fixes-only", action="store_true",
                         help="only put on the BipAgents fixes the current Hermes doesn't have yet (no Hermes update)")
     parser.add_argument("--to-bipagents", action="store_true",
-                        help="move your own Hermes onto the version BipAgents is built and tested on, with every fix "
+                        help="update your own Hermes to the version BipAgents is built and tested on, with every fix "
                              "(backup first, your model and settings kept, rolled back by itself on any failure)")
-    parser.add_argument("--undo-move", action="store_true", help="undo the last --to-bipagents, from its backup")
+    parser.add_argument("--undo-move", action="store_true", help="undo the last update to BipAgents' version (--to-bipagents), from its backup")
     parser.add_argument("--from-update", action="store_true", help=argparse.SUPPRESS)   # bipagents update's call
     args = parser.parse_args(argv)
     if (hermes.hermes_home() / "shared").is_symlink():

@@ -256,6 +256,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     if argv and argv[0] == "hermes-update":
         from .update import main as update_main
         return update_main(argv[1:])
+    if argv and argv[0] == "hermes-auto-update":   # hermes_auto.py: whether updates move Hermes to BipAgents' version
+        from .hermes_auto import main as hermes_auto_main
+        return hermes_auto_main(argv[1:])
     if argv and argv[0] == "update":
         from .upgrade import main as upgrade_main
         return upgrade_main(argv[1:])
@@ -333,6 +336,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--voice-uses", help="what it speaks for, among live, replies, reading (default: asked)")
     parser.add_argument("--no-tailscale", action="store_true",
                         help="this machine only, nothing published on a tailnet (tests, or a setup done by hand)")
+    parser.add_argument("--no-hermes-auto-update", action="store_true",
+                        help="Hermes stays as it is at BipAgents' updates (default: it follows BipAgents' tested "
+                             "version; asked when there is someone to ask)")
     parser.add_argument("--cloud", metavar="FILE",
                         help="a server the app created (cloud-init writes FILE): no question, no Tailscale, the app "
                              "pairs itself")
@@ -396,6 +402,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         browser = yes(ask("Give your agents a visible browser? (y/n)",
                           "y"))
     chosen = pick_agents()
+    follow = hermes_follows(args)
     if not yes(ask("\nReady to go? (y/n)", "y")):
         return 1
 
@@ -411,10 +418,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if skipped:
         say(f"  Patches not applied to this Hermes version: {', '.join(skipped)} (the app works, without these features).")
     hub_key = hermes.setup_hub(runner, ports.hermes, model, sandbox=sandbox)
-    from . import migrations
+    from . import hermes_auto, migrations
     from .upgrade import install_command
     migrations.sandboxes_at_gateway_start(runner, Path.home())   # what that last migration sets, a fresh install too
     migrations.mark([mid for mid, _ in migrations.MIGRATIONS], runner)   # a fresh install has them all already
+    hermes_auto.choose(follow, runner)
     install_command(runner)   # `bipagents update` later
     if plan.browser != "none" and not browser:   # the visible browser brings its own desktop
         if hermes.desktop_ready() or sandbox:
@@ -565,6 +573,15 @@ def yes(answer: str) -> bool:
     return answer.strip().lower() in ("y", "yes")
 
 
+def hermes_follows(args) -> bool:
+    """Whether BipAgents' updates move Hermes to its tested version (hermes_auto.py): one question, yes by default;
+    yes with no one to ask (answers piped in, a script), no with --no-hermes-auto-update."""
+    from . import hermes_auto
+    if getattr(args, "no_hermes_auto_update", False):
+        return False
+    return hermes_auto.ask_at_install(ask, yes, sys.stdin.isatty())
+
+
 # What hermes/patches/ brings, in plain words (asked before applying them, or said when the person's Hermes isn't the
 # tested version). On v0.23.1 messages, approvals and the agent's questions need none (test of 12/11 on upstream main).
 FIXES = ("the time with each message, the cost of each message, cheaper repeated prompts, agents writing to each "
@@ -627,8 +644,9 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
                        f"({hermes.HERMES_COMMIT}): no BipAgents fixes. The app works (messages, approvals,\n"
                        f"    the agent's questions), without these: {FIXES}."))
         say(ui.note("Afterwards: bipagents hermes-update --fixes-only offers those that fit it, and "
-                    "bipagents hermes-update --to-bipagents moves it to the tested version with all of them."))
+                    "bipagents hermes-update --to-bipagents updates it to the tested version with all of them."))
 
+    follow = hermes_follows(args)
     changes = plan_changes(existing, [p.name for p in shown], hub_port)
     clarify = clarify_plan([p.name for p in shown])   # the agent's questions in the app (G1, test of 1/12)
     say("\nWhat I change in your Hermes:")
@@ -667,7 +685,9 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
             say(ui.note(f"Fixes not applied: {', '.join(skipped)} (the app works, without these features)."))
     apply_changes(runner, changes, inst.config_dir / RECORD, existing.gateway, patched, declined,
                   profiles=[p.name for p in shown], clarify=clarify)
+    from . import hermes_auto
     from .upgrade import install_command
+    hermes_auto.choose(follow, runner)
     install_command(runner)   # `bipagents update`, `uninstall`, `hermes-update` (G2, test of 1/12)
     for profile in shown:
         inst.agents.append(AgentEntry(profile.name, names[profile.name], key_of(existing, changes, profile.name) or "",

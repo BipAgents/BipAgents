@@ -272,7 +272,7 @@ def blockers(p: Plan) -> List[str]:
                      "isn't safe for its data. Nothing to do; a BipAgents update will catch up.")
     elif p.relation == "diverged":
         found.append(f"Your Hermes ({p.current[:9]}) isn't on the line of BipAgents' version ({p.target[:10]}) "
-                     "(a fork, or commits of your own): I won't move it.")
+                     "(a fork, or commits of your own): I won't update it.")
     elif p.relation == "unknown":
         found.append(f"I can't fetch BipAgents' Hermes version ({p.target[:10]}) from your Hermes' origin: check "
                      "the network, then run this again.")
@@ -295,16 +295,16 @@ def gb(n: int) -> str:
 def show(p: Plan, say: Callable[[str], None] = say) -> None:
     say(ui.note(f"Your Hermes: {p.current[:9]}. BipAgents' version: {p.target[:10]}"
                 + (f" ({p.behind:,} changes ahead of yours)." if p.behind else ".")))
-    say(ui.note(f"BipAgents fixes on now: {len(p.applied)} of {len(p.fixes)}; after the move: all {len(p.fixes)}."))
+    say(ui.note(f"BipAgents fixes on now: {len(p.applied)} of {len(p.fixes)}; after the update: all {len(p.fixes)}."))
     if p.older:
-        say(ui.note(f"Older BipAgents fixes are still in Hermes' code ({len(p.older)} files): the move takes them off "
+        say(ui.note(f"Older BipAgents fixes are still in Hermes' code ({len(p.older)} files): the update takes them off "
                     "(parked in `git stash`, and kept in the backup); today's versions go on instead."))
     say("\nWhat I'll do:")
     say(ui.note(f"back up first, in {p.backup}: your conversations, profiles, memory, skills and settings "
                 f"({', '.join(label for label, _ in p.homes)}), and Hermes' code as it is ({gb(p.code_bytes)})"))
     say(ui.note("wait for the turns going on to end, then stop " + (", ".join(name for _, name in p.units)
                                                                  or "your gateway")))
-    say(ui.note(f"move Hermes to {p.target[:10]} with Hermes' own installer (its dependencies, its migrations)"))
+    say(ui.note(f"update Hermes to {p.target[:10]} with Hermes' own installer (its dependencies, its migrations)"))
     say(ui.note(f"put on all {len(p.fixes)} BipAgents fixes, and remember them for later updates"))
     say(ui.note("check your model and settings are unchanged, restart, check every agent answers"))
     say(ui.note("anything wrong on the way: everything put back as it was, by itself"))
@@ -499,7 +499,7 @@ def move_code(p: Plan, runner: hermes.Runner) -> None:
     script = Path(p.backup) / "hermes-install.sh"
     shown = git(checkout, "show", f"{p.target}:scripts/install.sh")
     if shown.returncode != 0 or not shown.stdout.startswith("#!"):
-        raise MoveFailed(f"Hermes {p.target[:10]} has no installer (scripts/install.sh) to move with")
+        raise MoveFailed(f"Hermes {p.target[:10]} has no installer (scripts/install.sh) to update with")
     script.write_text(shown.stdout, encoding="utf-8")
     log = Path(p.backup) / "hermes-install.log"
     command = ["bash", str(script), *installer_flags(), "--commit", p.target,
@@ -534,7 +534,7 @@ def put_fixes_on(p: Plan, patches_dir: Path, runner: hermes.Runner) -> List[str]
     have = {Path(a).name for a in applied}
     missing = [f.name for f in hermes.set_patches(patches_dir) if f.name not in have]
     if missing:   # « already there »: only on a checkout our fixes were left on, which move_code refuses
-        raise MoveFailed(f"BipAgents fixes not put on by this move: {', '.join(missing)}")
+        raise MoveFailed(f"BipAgents fixes not put on by this update: {', '.join(missing)}")
     return applied
 
 
@@ -734,14 +734,16 @@ def last_move(home: Optional[Path] = None) -> Optional[Path]:
 # -- the command ------------------------------------------------------------------------------------------------------
 
 def run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: List[Path], patches_dir: Path,
-        check_agents: Callable, remember: Callable[[List[str]], None], drain_module=None) -> int:
+        check_agents: Callable, remember: Callable[[List[str]], None], drain_module=None,
+        plan_made: Optional[Plan] = None) -> int:
+    """The move. `plan_made`: the plan already made by the caller (hermes_auto.follow), not made again."""
     from .existing import gateway_state
     from .family import confirm
     if drain_module is None:
         from . import drain as drain_module
     record = Path.home() / ".config" / "bipagents" / RECORD
-    say(ui.bip("busy", "Let's look at moving your Hermes to BipAgents' version."))
-    p = plan(config, patches_dir, applied, gateway_state())
+    say(ui.bip("busy", "Let's look at updating your Hermes to BipAgents' version."))
+    p = plan_made or plan(config, patches_dir, applied, gateway_state())
     if p.relation == "same":
         say(ui.done(f"Your Hermes is already on BipAgents' version ({p.target[:10]})"
                     + (" with every fix." if len(applied) >= len(p.fixes) else
@@ -756,7 +758,7 @@ def run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: Lis
         return 1
     say(ui.note(f"Your agents stop for a few minutes (measured: about 3). Backup: {gb(p.code_bytes)} on disk "
                 f"({gb(p.free_bytes)} free)."))
-    if not args.yes and not confirm("Move your Hermes now?"):
+    if not args.yes and not confirm("Update your Hermes to BipAgents' version now?"):
         say("Nothing was changed.")
         return 1
     runner = hermes.Runner()
@@ -778,7 +780,7 @@ def run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: Lis
         stop_units(p.units, runner)
         journal["step"] = "stopped"
         write_journal(folder, journal)
-        say(ui.step(3, 5, f"Moving Hermes to {p.target[:10]}"))
+        say(ui.step(3, 5, f"Updating Hermes to {p.target[:10]}"))
         journal["step"] = "moving"
         write_journal(folder, journal)
         failing_at("install")
@@ -799,20 +801,20 @@ def run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: Lis
         failing_at("check")
         say(ui.step(5, 5, "Checks"))
         if not journal["running"]:
-            say(ui.note("No gateway was running before the move: none started, the agents not checked."))
+            say(ui.note("No gateway was running before the update: none started, the agents not checked."))
         elif not agents_answer():
-            raise MoveFailed("an agent doesn't answer after the move")
+            raise MoveFailed("an agent doesn't answer after the update")
         lost = conversation_problems(journal["messages"], conversations(homes))
         if lost:
             raise MoveFailed("; ".join(lost))
         say(ui.done("Your conversations are all there."))
         out_of_reach = vault_problems(config)
         if out_of_reach:
-            raise MoveFailed("the vault of " + ", ".join(out_of_reach) + " is out of reach after the move")
+            raise MoveFailed("the vault of " + ", ".join(out_of_reach) + " is out of reach after the update")
         say(ui.done("Your agents' vault answers."))
     except (MoveFailed, RuntimeError, OSError, KeyboardInterrupt) as exc:
         reason = "stopped by hand (Ctrl-C)" if isinstance(exc, KeyboardInterrupt) else str(exc)
-        say(ui.sad(f"The move didn't go through: {reason}"))
+        say(ui.sad(f"The update didn't go through: {reason}"))
         if not journal:
             say("Nothing was changed.")
             return 1
@@ -870,16 +872,16 @@ def undo(args, agents: List[Dict[str, str]], check_agents: Callable, drain_modul
     from .family import confirm
     folder = last_move()
     if folder is None:
-        say(ui.sad("No move of Hermes to undo here."))
+        say(ui.sad("No Hermes update to undo here."))
         return 1
     journal = read_journal(folder)
     if journal.get("step") != "done":
-        say(ui.sad(f"The last move ({folder.name}) is not one to undo ({journal.get('step')})."))
+        say(ui.sad(f"The last update ({folder.name}) is not one to undo ({journal.get('step')})."))
         return 1
     p = journal["plan"]
     say(ui.note(f"Back to Hermes {p['current'][:9]} as it was on {journal.get('started', '?')}, from {folder}."))
     say(ui.note("Conversations and memory written since then are lost (the backup is from that moment)."))
-    if not args.yes and not confirm("Undo the move?"):
+    if not args.yes and not confirm("Undo the update?"):
         say("Nothing was changed.")
         return 1
 
@@ -892,7 +894,7 @@ def undo(args, agents: List[Dict[str, str]], check_agents: Callable, drain_modul
     say(ui.note(drain_module.until_quiet(what="gateways")))
     ok = roll_back(folder, hermes.Runner(), agents_answer)
     drain_module.done()
-    say(ui.finale("Back as before the move.") if ok else ui.fail("Back at the old version, but an agent doesn't "
+    say(ui.finale("Back as before the update.") if ok else ui.fail("Back at the old version, but an agent doesn't "
                                                                    "answer: hermes doctor."))
     return 0 if ok else 1
 
@@ -914,7 +916,7 @@ def advice(applied: List[Path], patches_dir: Path, say: Callable[[str], None] = 
                 f"tested on ({target[:10]}): {len(applied)} of {total} BipAgents fixes are on it."))
     if rel in ("behind", "unknown"):
         gap = f"It is {behind:,} changes behind. " if rel == "behind" and behind else ""
-        say(ui.note(f"{gap}To move it there with all {total} fixes:"))
+        say(ui.note(f"{gap}To update it to that version with all {total} fixes:"))
         say("    bipagents hermes-update --to-bipagents")
         say(ui.note("It shows its plan and asks first. It backs up your Hermes (code, conversations, memory, "
                     "settings), keeps your model and every setting, and goes back as it was by itself if anything "
@@ -923,6 +925,6 @@ def advice(applied: List[Path], patches_dir: Path, say: Callable[[str], None] = 
     elif rel == "ahead":
         say(ui.note("It is newer than BipAgents' version: keep it, a BipAgents update will catch up."))
     else:
-        say(ui.note("It isn't on the line of BipAgents' version (a fork, or commits of your own): it can't be moved "
+        say(ui.note("It isn't on the line of BipAgents' version (a fork, or commits of your own): it can't be updated "
                     "there by itself."))
     return True

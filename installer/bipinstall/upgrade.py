@@ -8,7 +8,9 @@ restarted.
 3. The settings a fresh install now makes (migrations.py).
 4. The machine's other installs (the family's), each in its own account, after one sudo password (offered, or
    --all). What no account here can do comes as commands: Hermes' own update, Pocket run from another account.
-   New Hermes fixes (hermes/patches/) are put on a Hermes that came with BipAgents (`hermes-update --fixes-only`).
+   Hermes follows BipAgents (hermes_auto.py, on unless `bipagents hermes-auto-update off`): moved to the version
+   BipAgents pins, with every fix, backed up and put back by itself on any failure. Otherwise, new Hermes fixes
+   (hermes/patches/) are put on a Hermes that came with BipAgents (`hermes-update --fixes-only`).
 5. Once, the offer to do all this each night (a timer of this account, `--auto`: no questions).
 
 `--check` only says what is new.
@@ -201,7 +203,9 @@ COMMAND_HELP = """BipAgents, in this account:
   bipagents update --check   only say what is new
   bipagents qr [ACCOUNT]     show the code to scan in the app again (ACCOUNT: another install, with sudo)
   bipagents voice            connect your own voice model (a TTS server on the network)
-  bipagents hermes-update    update Hermes and keep BipAgents working (--to-bipagents: your own Hermes moved
+  bipagents hermes-auto-update on|off
+                             whether each update moves Hermes to BipAgents' tested version (on by default)
+  bipagents hermes-update    update Hermes and keep BipAgents working (--to-bipagents: your own Hermes updated
                              to the version BipAgents is tested on, with every patch; --undo-move: back)
   bipagents bridge [CMD …]   which bridge version runs; `bridge rust` fetches it again; `bridge check`, `bridge
                              browser add --all`…: the bridge's own commands
@@ -398,6 +402,19 @@ def main(argv: List[str]) -> int:
         moved = shared_hermes.follow(runner)
         if moved:
             say(ui.done(moved))
+    followed = None
+    if config and not shared and not migrations.is_place(Path.home()) and Path(hermes.hermes_bin()).exists() \
+            and not (platform.system() == "Linux" and not runs_bipagents(os.environ.get("USER", ""))):
+        # Hermes follows BipAgents (hermes_auto.py, on unless turned off): moved to the version BipAgents pins, with
+        # every fix, backed up first and put back by itself if anything fails; never a Hermes it can't move safely.
+        from . import hermes_auto
+        if hermes_auto.enabled():
+            followed = hermes_auto.follow(config, runner)
+        elif not args.auto and hermes_auto.behind_pin():
+            say(ui.note("Hermes isn't on BipAgents' tested version and isn't updated with it (bipagents "
+                        "hermes-auto-update on, or once: bipagents hermes-update --to-bipagents)."))
+    if shared or followed:
+        pass   # the move put every fix on
     elif (touched("hermes/patches/") or lost) and config:
         # New Hermes fixes: on a Hermes that came with BipAgents, put on now (Hermes itself isn't updated); on the
         # person's own Hermes, theirs to choose.
