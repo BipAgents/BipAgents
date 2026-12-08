@@ -1543,12 +1543,18 @@ fn carnet_turn(state: &AppState, agent: &str, turn: Option<&crate::loop_brake::T
                 && tk::str_or_empty(job.get("template")) == crate::notebook::fill::TEMPLATE
         });
     let cap = if fill { reads::PAGES_PER_FILL } else { reads::PAGES_PER_TURN };
-    let live = session.as_deref().is_some_and(|s| {
-        crate::live_calls::LiveCalls::of(&state.briefs).open_calls().iter().any(|c| c.agent == agent && c.live_session == s)
+    // a Live call: the conversation it continues (the Carnet's source check reads it too, grounded.rs)
+    let continues = session.as_deref().and_then(|s| {
+        crate::live_calls::LiveCalls::of(&state.briefs)
+            .open_calls()
+            .into_iter()
+            .find(|c| c.agent == agent && c.live_session == s)
+            .map(|c| c.session)
     });
+    let live = continues.is_some();
     let routine = session.as_deref().is_some_and(|s| s.starts_with("cron_"));
     let busy = turn.background || live || routine;
-    reads::Turn { run: Some(turn.run_id.clone()), session, cap, busy, phone }
+    reads::Turn { run: Some(turn.run_id.clone()), session, cap, busy, phone, continues }
 }
 
 /// What `calendar_delete` may do once its card is settled (`delete_card`).

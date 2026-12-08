@@ -1037,7 +1037,7 @@ mod tests {
     }
 
     fn turn(run_id: &str) -> Turn {
-        Turn { run: Some(run_id.into()), session: Some(format!("s-{run_id}")), cap: reads::PAGES_PER_TURN, busy: false, phone: None }
+        Turn { run: Some(run_id.into()), session: Some(format!("s-{run_id}")), cap: reads::PAGES_PER_TURN, busy: false, phone: None, continues: None }
     }
 
     fn pages(config: &Config) -> Vec<String> {

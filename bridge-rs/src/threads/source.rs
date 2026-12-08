@@ -510,27 +510,82 @@ fn db_content(path: &PathBuf, session: &str, row: i64) -> anyhow::Result<Option<
     Ok(content.map(|c| c.map_or(Value::Null, stored_content)))
 }
 
-/// The texts of a session's `user` and `tool` rows (compacted ones too), in order, with their role and tool: what the person
-/// said and what the agent's tools answered, never the agent's own words (notebook/grounded.rs, the Carnet's source
-/// check). Hermes writes the person's message and each tool result before the next tool runs (agent/turn_tool_round.py,
-/// its tool progress flush), so a tool call reads its turn so far.
-pub fn said_and_seen(path: &std::path::Path, session: &str) -> anyhow::Result<Vec<(String, String, String)>> {
+/// One `user` or `tool` row of a session, as the Carnet's source check reads it (notebook/grounded.rs).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Seen {
+    pub role: String,
+    /// Its words (its text parts joined).
+    pub text: String,
+    /// A tool row's tool.
+    pub tool: String,
+    /// It holds an image (a photo the person sent: read by the model, never by the bridge).
+    pub image: bool,
+}
+
+/// A session's `user` and `tool` rows (compacted ones too), the newest first, until their words reach `budget`
+/// characters: what the person said and what the agent's tools answered, never the agent's own words
+/// (notebook/grounded.rs, the Carnet's source check). Hermes writes the person's message and each tool result before
+/// the next tool runs (agent/turn_tool_round.py, its tool progress flush), so a tool call reads its turn so far.
+pub fn said_and_seen(path: &std::path::Path, session: &str, budget: usize) -> anyhow::Result<Vec<Seen>> {
     let conn = open(&path.to_path_buf())?;
     let cols = columns(&conn, "messages")?;
     let sql = format!(
-        "SELECT role, content, {} FROM messages WHERE session_id = ?1 AND role IN ('user', 'tool') ORDER BY id",
+        "SELECT role, content, {} FROM messages WHERE session_id = ?1 AND role IN ('user', 'tool') ORDER BY id DESC",
         pick(&cols, "tool_name", "NULL")
     );
     let mut statement = conn.prepare(&sql)?;
-    let rows = statement
-        .query_map([session], |r| {
-            let role: Option<String> = r.get(0)?;
-            let content: Option<String> = r.get(1)?;
-            let tool: Option<String> = r.get(2)?;
-            Ok((role.unwrap_or_default(), content.map_or(Value::Null, stored_content), tool.unwrap_or_default()))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows.into_iter().map(|(role, content, tool)| (role, content_text(&content), tool)).collect())
+    let mut rows = statement.query([session])?;
+    let (mut out, mut used) = (Vec::new(), 0usize);
+    while let Some(r) = rows.next()? {
+        let role: Option<String> = r.get(0)?;
+        let content: Option<String> = r.get(1)?;
+        let tool: Option<String> = r.get(2)?;
+        let content = content.map_or(Value::Null, stored_content);
+        let seen = Seen { role: role.unwrap_or_default(), text: content_text(&content), tool: tool.unwrap_or_default(),
+                          image: has_image(&content) };
+        used += seen.text.len();
+        out.push(seen);
+        if used >= budget {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// The texts the agent gave Hermes' memory tool in a session (its `content`, `new_text`, and those of its
+/// `operations`): what it wrote into USER.md / MEMORY.md itself, never a source (notebook/grounded.rs).
+pub fn memory_writes(path: &std::path::Path, session: &str) -> anyhow::Result<Vec<String>> {
+    let conn = open(&path.to_path_buf())?;
+    let cols = columns(&conn, "messages")?;
+    if !cols.iter().any(|c| c == "tool_calls") {
+        return Ok(Vec::new());
+    }
+    let sql = "SELECT tool_calls FROM messages WHERE session_id = ?1 AND role = 'assistant' AND tool_calls IS NOT NULL";
+    let mut statement = conn.prepare(sql)?;
+    let calls = statement.query_map([session], |r| r.get::<_, Option<String>>(0))?.collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::new();
+    for call in calls.into_iter().flatten().filter_map(|c| serde_json::from_str::<Value>(&c).ok()) {
+        for one in call.as_array().into_iter().flatten() {
+            let function = one.get("function").unwrap_or(one);
+            if function.get("name").and_then(Value::as_str) != Some("memory") {
+                continue;
+            }
+            let arguments = match function.get("arguments") {
+                Some(Value::String(text)) => serde_json::from_str::<Value>(text).unwrap_or(Value::Null),
+                Some(other) => other.clone(),
+                None => Value::Null,
+            };
+            let ops = arguments.get("operations").and_then(Value::as_array).cloned().unwrap_or_default();
+            for op in std::iter::once(&arguments).chain(ops.iter()) {
+                for key in ["content", "new_text"] {
+                    if let Some(text) = op.get(key).and_then(Value::as_str).filter(|t| !t.trim().is_empty()) {
+                        out.push(text.to_string());
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A row's words: its text, or its text parts joined (images left out).
@@ -544,6 +599,16 @@ fn content_text(content: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     }
+}
+
+/// Whether a row's parts hold an image (`image_url`, `input_image` or `image`).
+fn has_image(content: &Value) -> bool {
+    content.as_array().is_some_and(|parts| {
+        parts.iter().any(|p| {
+            p.get("type").and_then(Value::as_str).is_some_and(|t| t.contains("image"))
+                || p.get("image_url").is_some()
+        })
+    })
 }
 
 fn db_rows(path: &PathBuf, session: &str) -> anyhow::Result<Vec<Row>> {
