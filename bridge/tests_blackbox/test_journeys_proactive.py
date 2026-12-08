@@ -599,3 +599,27 @@ def test_j72_replies_watch_keep_card_garder_a_reminder_then_on_until_stopped_or_
     time.sleep(1.5)
     assert not [c for c in replies_cards(journey) if c["bip_offer"]["kind"] == "reply_watch"], "asked again after « L'arrêter le … »"
     assert not keep_cards(journey)
+
+
+def test_j75_a_mailbox_added_as_the_apps_form_does_is_read_by_vie(journey, fakes):
+    """J75 (the loop of 07/12): a mailbox added as « Ajouter une boîte mail » sends it (Proton, the address, the
+    password, its port, Vie ticked; no server: the preset's): the bridge logs in, lists it with Vie, lists it among
+    Vie's mailboxes, and Vie's own tools read it. A wrong password: refused in words the apps show."""
+    box = pj.mailbox(fakes)
+    form = {"provider": "proton", "username": box["username"], "password": box["password"], "port": box["port"],
+            "agents": [AGENT]}
+    wrong = journey.bridge.post("/v1/mail/accounts", headers=AUTH, json={**form, "password": "not-this-one"})
+    assert wrong.status_code == 400 and "login refused" in wrong.text, wrong.text
+    added = journey.bridge.post("/v1/mail/accounts", headers=AUTH, json=form)
+    assert added.status_code == 201, added.text
+    account = added.json()["id"]
+    assert "LOGIN" in fakes.imap.commands, fakes.imap.commands[-5:]
+    listed = journey.bridge.get("/v1/mail/accounts", headers=AUTH).json()["accounts"]
+    [mine] = [a for a in listed if a["id"] == account]
+    assert mine["username"] == pj.ME and [a.lower() for a in mine["agents"]] == [AGENT], mine
+    assert account in [m["account"] for m in replies(journey)], replies(journey)
+    assert "mail_search" in tool_names(journey)
+    body = {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "mail_search", "arguments": {"query": "x"}}}
+    found = journey.bridge.post("/v1/agent-tools/mcp", json=body, headers={"Authorization": f"Bearer {journey.token}"})
+    assert found.status_code == 200 and not found.json()["result"].get("isError"), found.text
+    assert journey.bridge.delete(f"/v1/mail/accounts/{account}", headers=AUTH).status_code == 200
