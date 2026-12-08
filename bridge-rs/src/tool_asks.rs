@@ -1141,7 +1141,13 @@ pub fn reading_kind(tool: &str) -> Option<&'static str> {
     match bare {
         "mail_read" | "mail_attachment" | "mail_search" | "mail_overview" => Some("mail"),
         "web_extract" | "web_search" | "x_search" => Some("web"),
-        b if b.starts_with("browser_") || ["navigate", "get_page_content"].contains(&b) => Some("web"),
+        // a click that opens a page, and a form or a choice sent with then_click, answer with its text too
+        // (speed-combined, 07/12)
+        b if b.starts_with("browser_")
+            || ["navigate", "get_page_content", "click_element", "type_text", "select_option"].contains(&b) =>
+        {
+            Some("web")
+        }
         "read_page" | "page_data" => Some("page"),
         "read_sent_file" | "archive_read" | "archive_search" | "read_file" | "search_files" => Some("file"),
         // a drive's documents and names, written by anyone (drives.rs)
@@ -1855,6 +1861,9 @@ mod tests {
         assert_eq!(reading_kind("mcp__bipagents__mail_read"), Some("mail"));
         assert_eq!(reading_kind("web_extract"), Some("web"));
         assert_eq!(reading_kind("mcp__stealth__get_page_content"), Some("web"));
+        assert_eq!(reading_kind("mcp__stealth__click_element"), Some("web"));
+        assert_eq!(reading_kind("mcp__stealth__type_text"), Some("web"));
+        assert_eq!(reading_kind("mcp__stealth__select_option"), Some("web"));
         assert_eq!(reading_kind("mcp_bipagents_page_data"), Some("page"));
         assert_eq!(reading_kind("mcp_bipagents_archive_read"), Some("file"));
         assert_eq!(reading_kind("mcp_bipagents_reminders_add"), None);

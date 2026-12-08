@@ -1,11 +1,12 @@
 ---
 name: visible-browser
-description: "Your visible browser's rules (its `stealth` tools, for every website): logins with the vault, sign-ups, payments, downloads, captchas, sites that refuse you. Just to open, read or capture pages you need not load it: `navigate` opens your browser and answers with the page's text, `take_screenshot` shows it."
-version: 1.16.0
+description: "Logins, pay, captchas only. Browse: navigate(url,screenshot,then_click)."
+version: 1.18.0
 author: BipAgents
 license: MIT
 metadata:
   hermes:
+    optional: true
     tags: [browser, web, desktop, vault]
 ---
 
@@ -33,7 +34,10 @@ many pages), start a background task (`start_task`) that browses instead, and te
 
 ## 2. Browse
 - `navigate` answers once the page has loaded, with the page's readable text: read it there, without a pause of your
-  own and without `get_page_content`. `click_element` answers once loaded too: then read with `get_page_content`.
+  own and without `get_page_content`. Pass `screenshot: true` if you also need a screenshot of that page, and
+  `then_click` (the visible text of a link or button on that page) when you already know what to click next — both
+  pages' readable text and the screenshot come back in one call. `click_element` also answers with the new page's
+  readable text when clicking opens a page, so no `get_page_content` is needed after it either.
   Only on a site that checks for robots, wait 5 to 10 seconds before reading it. To follow a link whose address the
   page's text gives you, `navigate` to that address: it is surer than a click.
 - Read pages as text (`get_page_content`) rather than with screenshots when you can. It gives the page's readable
