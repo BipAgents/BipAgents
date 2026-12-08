@@ -511,7 +511,7 @@ open in the app",
             tracing::info!(agent = %agent.name, target = %target.name, "message to an agent answered");
             tool_text(&format!("{shown} (bip/{}) answered:\n{}", target.name, reply.trim()), false)
         }
-        crate::agent_pairs::Answer::Empty => tool_text(&format!("{shown} got your message but answered nothing."), false),
+        crate::agent_pairs::Answer::Empty => answered_nothing(&shown),
         crate::agent_pairs::Answer::Waiting => tool_text(
             &format!(
                 "{shown} got your message and is still on it (busy, or waiting for your person's approval). Don't \
@@ -585,9 +585,7 @@ household's agents get no files): write what it needs in the message itself."),
         crate::household_asks::Outcome::Answered(crate::agent_pairs::Answer::Text(reply)) => {
             tool_text(&format!("{shown} (bip/{remote}) answered:\n{}", reply.trim()), false)
         }
-        crate::household_asks::Outcome::Answered(crate::agent_pairs::Answer::Empty) => {
-            tool_text(&format!("{shown} got your message but answered nothing."), false)
-        }
+        crate::household_asks::Outcome::Answered(crate::agent_pairs::Answer::Empty) => answered_nothing(&shown),
         crate::household_asks::Outcome::Answered(
             crate::agent_pairs::Answer::Waiting | crate::agent_pairs::Answer::Queued,
         ) => tool_text(
@@ -662,6 +660,18 @@ Don't retry now."
     )
 }
 
+/// The target's turn ended without an answer (its model gave nothing, even after one more try: agent_pairs.rs): said
+/// so plainly, never Hermes' own explanation, so the asker asks once more or tells its person.
+fn answered_nothing(shown: &str) -> Dict {
+    tool_text(
+        &format!(
+            "{shown} got your message but couldn't answer this time (no answer came back). You can ask it once more, or \
+tell your person that {shown} didn't answer."
+        ),
+        false,
+    )
+}
+
 fn unreachable(shown: &str) -> Dict {
     tool_failure(
         &format!("{shown} didn't answer (its server is busy or down). Don't retry now."),
@@ -672,6 +682,15 @@ fn unreachable(shown: &str) -> Dict {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 08/12: a target whose turn ended without an answer is told plainly to the asker, who may ask once more.
+    #[test]
+    fn a_target_without_an_answer_is_said_plainly() {
+        let told = serde_json::Value::Object(answered_nothing("Wellness")).to_string();
+        assert!(told.contains("Wellness got your message but couldn't answer this time"), "{told}");
+        assert!(told.contains("ask it once more"), "{told}");
+        assert!(!told.contains("/model") && !told.contains("No reply"), "{told}");
+    }
 
     #[test]
     fn the_message_is_signed_as_a_peers() {
