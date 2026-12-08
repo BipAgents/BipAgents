@@ -14,12 +14,14 @@
 //! relay (lan.rs) serves a run's events from the hub and follows the runs started through it, as does a peer's message
 //! (peers.rs), so the brake (loop_brake.rs) counts and stops every turn, not only those the app follows here.
 //!
-//! Long-work safety net (2026-10-22, `[jobs] handoff`): a conversation's run that goes past ~15 tool calls or ~3
-//! minutes is steered once to hand the rest over to a background task (`handoff`). Since 2026-10-24 (owner's report:
-//! a clothes search handed to a sub-agent stopped silently, twice): never while a sub-agent (`delegate_task`) works
-//! for the run, nor while the agent browses with its visible browser (the person watches it live; own thresholds,
-//! never by default), and the time spent in either does not count. A steered run that still ends without handing over
-//! has its task started by the bridge (`rescue`), the conversation told by a `bridge.notice` event before the end.
+//! Long-work safety net (2026-10-22, `[jobs] handoff`): a conversation's turn that has worked 90 seconds (browsing
+//! or not: Alex 08/12, it replaced the 15 tool calls / 15 browser actions, which cut fast checkouts short) is steered
+//! once, when it starts its next tool call, to hand the rest over to a background task (`handoff`). Since 2026-10-24
+//! (owner's report: a clothes search handed to a sub-agent stopped silently, twice): never while a sub-agent
+//! (`delegate_task`) works for the run, and the clock starts again once it is done; the time the person takes on an
+//! approval or a question does not count (review 08/12). A steered run that still ends
+//! without handing over has its task started by the bridge (`rescue`), the conversation told by a `bridge.notice`
+//! event before the end unless the agent's last words already said it goes on in the background.
 //!
 //!
 //! Concurrency (Python runs all this on one event loop): the hub's map of runs and its pending approvals sit
@@ -189,6 +191,13 @@ fn go_on_fits(st: &SubscriptionState) -> bool {
         && (st.watched || st.ever_followed)
 }
 
+/// The safety net's one rule (`RunHub::handoff`): the turn has worked `limit` seconds at `now`, counted from its start
+/// (`since`) or from the end of a sub-agent's work (`exempt_until`), whichever is later, without the time it `waited`
+/// for its person since then (an approval, a question).
+fn handoff_due(since: f64, exempt_until: f64, waited: f64, now: f64, limit: f64) -> bool {
+    now - since.max(exempt_until) - waited >= limit
+}
+
 fn handoff_tool(tool: &str) -> bool {
     HANDOFF_TOOLS.iter().any(|t| tool == *t || tool.ends_with(&format!("_{t}")))
 }
@@ -283,9 +292,6 @@ fn handoff_refused(event: &SSEEvent) -> bool {
         || preview.contains("Not started")
         || preview.contains("aren't available here")
 }
-
-/// A steered run whose final words are at least this long answered after all: no rescue.
-pub const RESCUE_REPLY_CHARS: usize = 600;
 
 /// The person's request in a conversation: its last message from them that is theirs (not the safety net's steer,
 /// another bridge marker or a sub-task's report), with the words they added during its turn after it.
@@ -661,15 +667,18 @@ pub struct SubscriptionState {
     pub tools_open: u32,
     pub handed_off: bool,
     pub steered: bool,
-    /// The tool calls that count for the safety net (neither browsing nor during a sub-agent's work; from 0 again
-    /// after a sub-agent), and the run's last tool names (to tell a browsing run).
-    pub counted_calls: u32,
+    /// The run's last tool names.
     pub recent_tools: VecDeque<String>,
     /// `delegate_task` calls not answered yet, sub-agents started and not done (no steer meanwhile).
     pub delegating: u32,
     pub subagents: u32,
-    /// The end of the last stretch that does not count (a sub-agent's work, browsing): the clock starts again there.
+    /// The end of a sub-agent's work for the run: the safety net's clock starts again there.
     pub exempt_until: f64,
+    /// The time spent waiting for the person since then (an approval, a question: `waited`, and the wait going on
+    /// since `waiting_since`, `prompts_open` prompts asked and not settled): it does not count either (review 08/12).
+    pub waited: f64,
+    pub waiting_since: Option<f64>,
+    pub prompts_open: u32,
     /// A handing-over tool answered it could not; the bridge's rescue was done (or tried).
     pub handoff_failed: bool,
     /// The run's calls of the bridge's tools going on, each with its MCP request once paired (`RunHub::claim_call`) and
@@ -798,11 +807,13 @@ impl Default for SubscriptionState {
             tools_open: 0,
             handed_off: false,
             steered: false,
-            counted_calls: 0,
             recent_tools: VecDeque::new(),
             delegating: 0,
             subagents: 0,
             exempt_until: 0.0,
+            waited: 0.0,
+            waiting_since: None,
+            prompts_open: 0,
             handoff_failed: false,
             bridge_calls: Vec::new(),
             rescued: false,
@@ -2078,7 +2089,9 @@ impl RunHub {
         // the event itself (a call's comes after the words of the message it ends: media.rs `cut`)
         let event = shown.remove(shown.iter().position(|e| e.r#type == kind).unwrap_or(0));
         let kind = event.r#type.as_str();
-        if kind == "tool.started" || kind == "tool.completed" || kind == SUBAGENT_START || kind == SUBAGENT_DONE {
+        if matches!(kind, "tool.started" | "tool.completed" | SUBAGENT_START | SUBAGENT_DONE | "approval.request"
+            | "clarify.request" | crate::hermes_prompts::APPROVAL_SETTLED | crate::hermes_prompts::CLARIFY_SETTLED)
+        {
             self.handoff(sub, &mut st, &event);
         }
         if kind == MODEL_USAGE {
@@ -3796,15 +3809,17 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         best.map(|(_, sub)| sub)
     }
 
-    /// The long-work safety net (decided 2026-10-22, independent of the model): a run in a person's conversation (not a
-    /// background task's own, whose watch has no end push) that passes `[jobs] handoff_tool_calls` tool calls or
-    /// `handoff_seconds` is steered once, at a tool boundary, to hand the rest over to a background task. Not when the
-    /// agent already did (start_task, notebook_fill); never while a sub-agent works for the run (the
-    /// steer reached the agent with the sub-agent's result and stopped it there, 2026-10-24); a browsing run (a
-    /// browser tool among its last `handoff_browser_window` calls) by `handoff_browser_*` only (never by default), and
-    /// neither the calls nor the time spent browsing or delegating count for the others. The apps hide the steered
-    /// words (HANDOFF_MARK).
-    fn handoff(&self, sub: &RunSubscription, st: &mut SubscriptionState, event: &SSEEvent) {
+    /// The long-work safety net (decided 2026-10-22, independent of the model; one rule since 08/12, Alex « OK après
+    /// 90 s »): a run in a person's conversation (not a background task's own, whose watch has no end push) that has
+    /// worked `[jobs] handoff_seconds` (90 s) is steered once to hand the rest over to a background task, browsing or
+    /// not (the 15 browser actions it replaced cut a fast checkout short; one measured 54–61 s, 07/12). The clock runs
+    /// from the turn's start (`followed_since`), from the end of a sub-agent's work after one. Only when the run starts
+    /// a tool call past it: the model chose to go on working, and Hermes reads the steer with that call's result. A
+    /// turn writing its answer (no tool call after) is never steered, however long it took: it is about to end. Not
+    /// when the agent already handed over (start_task, notebook_fill); never while a sub-agent works for the run (the
+    /// steer reached the agent with the sub-agent's result and stopped it there, 2026-10-24). The apps hide the
+    /// steered words (HANDOFF_MARK).
+    fn handoff(&self, sub: &Arc<RunSubscription>, st: &mut SubscriptionState, event: &SSEEvent) {
         let tool = event.data.get("tool").or_else(|| event.data.get("name")).and_then(Value::as_str).unwrap_or("");
         let now = crate::py::time_time();
         if matches!(event.r#type.as_str(), "tool.completed" | "tool.failed") {
@@ -3828,17 +3843,11 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                 }
                 if delegate_tool(tool) {
                     st.delegating += 1;
-                } else if !browser_tool(tool) && st.delegating == 0 && st.subagents == 0 {
-                    st.counted_calls += 1;
                 }
             }
             "tool.completed" => {
                 if delegate_tool(tool) {
                     st.delegating = st.delegating.saturating_sub(1);
-                    st.exempt_until = now;
-                    st.counted_calls = 0;
-                }
-                if browser_tool(tool) {
                     st.exempt_until = now;
                 }
                 if handoff_tool(tool) && handoff_refused(event) {
@@ -3851,7 +3860,23 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             SUBAGENT_DONE => {
                 st.subagents = st.subagents.saturating_sub(1);
                 st.exempt_until = now;
-                st.counted_calls = 0;
+                st.waited = 0.0;
+            }
+            // the person answers an approval (a payment's code…) or a question: their time is not the turn's work
+            "approval.request" | "clarify.request" => {
+                if st.prompts_open == 0 {
+                    st.waiting_since = Some(now);
+                }
+                st.prompts_open += 1;
+            }
+            crate::hermes_prompts::APPROVAL_SETTLED | crate::hermes_prompts::CLARIFY_SETTLED => {
+                st.prompts_open = st.prompts_open.saturating_sub(1);
+                if st.prompts_open == 0 {
+                    if let Some(since) = st.waiting_since.take() {
+                        // (a wait begun before the clock's restart counts from there)
+                        st.waited += now - since.max(st.exempt_until);
+                    }
+                }
             }
             _ => {}
         }
@@ -3862,7 +3887,8 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         if st.steered || st.braked || st.handed_off || !conversation || st.finished || held {
             return;
         }
-        if !matches!(event.r#type.as_str(), "tool.started" | "tool.completed") {
+        // a new tool call: the turn goes on working (a delegate_task call is held above)
+        if event.r#type != "tool.started" {
             return;
         }
         let Some(shared) = self.config.as_ref() else { return };
@@ -3870,38 +3896,35 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         if !jobs.handoff || !may_hand_off(&shared.get(), &sub.agent.name, &sub.run_id) {
             return;
         }
-        let window = jobs.handoff_browser_window.max(1) as usize;
-        let browsing = st.recent_tools.iter().rev().take(window).any(|t| browser_tool(t));
-        let over = if browsing {
-            let seconds = now - st.followed_since;
-            (jobs.handoff_browser_tool_calls > 0 && st.tool_calls >= jobs.handoff_browser_tool_calls)
-                || (jobs.handoff_browser_seconds > 0.0 && seconds >= jobs.handoff_browser_seconds)
-        } else {
-            let seconds = now - st.followed_since.max(st.exempt_until);
-            st.counted_calls >= jobs.handoff_tool_calls || seconds >= jobs.handoff_seconds
-        };
-        if !over {
+        let waited = st.waited + st.waiting_since.map_or(0.0, |since| now - since.max(st.exempt_until));
+        if !handoff_due(st.followed_since, st.exempt_until, waited, now, jobs.handoff_seconds) {
             return;
         }
         st.steered = true;
         let seconds = now - st.followed_since;
-        let (hermes, agent, run_id, calls) =
-            (self.hermes.clone(), sub.agent.clone(), sub.run_id.clone(), st.tool_calls);
+        let browsing = browser_tool(tool);
+        let (hermes, agent, run_id, calls, run) =
+            (self.hermes.clone(), sub.agent.clone(), sub.run_id.clone(), st.tool_calls, sub.clone());
         tracing::info!(agent = %agent.name, run_id = %run_id, tool_calls = calls, seconds = seconds.round() as i64,
-            browsing = browsing, "long run: handing over to a background task (steer)");
+            waited = waited.round() as i64, browsing = browsing, "long run: handing over to a background task (steer)");
         self.spawn(async move {
             if let Err(err) = hermes.steer_run(&agent, &run_id, &format!("{HANDOFF_MARK} {HANDOFF_TEXT}")).await {
                 tracing::warn!(agent = %agent.name, run_id = %run_id, error = %err, "long run: steer refused");
+                // never read: no rescue for it, and the next call may steer again
+                lock(&run.state).steered = false;
             }
         });
     }
 
-    /// The safety net's second half (2026-10-24: never end silently): a run it steered that ends (completed or failed)
-    /// without handing over (no start_task or notebook_fill that worked) and without a real answer (its final text
-    /// shorter than `RESCUE_REPLY_CHARS`: « je continue en arrière-plan » said but not done, or nothing) has its task
-    /// started by the bridge: the person's request (the conversation's last message from them) and what the run did so
-    /// far (its tool steps, its words), under the hidden limit (jobs.rs `limit_eur`). Refused (too many at once…): said,
-    /// with a push. The conversation is told by a `bridge.notice` event (before the run's end, so a follower shows it).
+    /// The safety net's second half (2026-10-24: never end silently): a run it steered, that read the steer (Hermes
+    /// hands an unread one back as `pending_steer`: the turn ended before another call, it finished), and that ends
+    /// (completed or failed) without handing over (no start_task or notebook_fill that worked) and with no answer:
+    /// its last words empty, or saying it goes on (go_on.rs `goes_on`: « je continue en arrière-plan » said but not
+    /// done). Any other last words are its answer, however short (« C'est réservé pour jeudi ✅ »: review 08/12). Its task
+    /// is started by the bridge: the person's request (the conversation's last message from them) and what the run did
+    /// so far (its tool steps, its words), under the hidden limit (jobs.rs `limit_eur`). Refused (too many at once…):
+    /// said, with a push. The conversation is told by a `bridge.notice` event (before the run's end, so a follower shows
+    /// it) when the agent said nothing; when its words said it goes on, they are the one message (08/12).
     async fn rescue(self: &Arc<Self>, sub: &Arc<RunSubscription>, terminal: &SSEEvent) {
         if !matches!(terminal.r#type.as_str(), "run.completed" | "run.failed") {
             return;
@@ -3911,8 +3934,12 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         if !config.jobs.handoff || !config.jobs.handoff_rescue || !may_hand_off(&config, &sub.agent.name, &sub.run_id) {
             return;
         }
+        // the steer never read: the turn ended before another call, on its own answer
+        if as_str(terminal.data.get("pending_steer")).is_some_and(|p| p.contains(HANDOFF_MARK)) {
+            return;
+        }
         let output = terminal.final_text();
-        let (session, steps, said) = {
+        let (session, steps, said, told) = {
             let mut st = lock(&sub.state);
             if !st.steered
                 || st.handed_off
@@ -3931,7 +3958,10 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                 .filter(|e| is_delta(&e.r#type))
                 .map(|e| e.text())
                 .collect();
-            if output.trim().chars().count().max(answer.trim().chars().count()) >= RESCUE_REPLY_CHARS {
+            let words = if answer.trim().is_empty() { output.as_str() } else { answer.as_str() };
+            // its last words: an answer, unless they say it goes on (then they are the one message: no notice)
+            let told = !words.trim().is_empty();
+            if told && !crate::go_on::goes_on(words) {
                 return;
             }
             st.rescued = true;
@@ -3949,7 +3979,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                     Some(if preview.is_empty() { format!("- {tool}") } else { format!("- {tool}: {preview}") })
                 })
                 .collect();
-            (st.session_id.clone(), steps, said)
+            (st.session_id.clone(), steps, said, told)
         };
         let Some(jobs) = self.jobs.get().and_then(std::sync::Weak::upgrade) else {
             tracing::warn!(agent = %sub.agent.name, run_id = %sub.run_id, "long run: no background tasks to hand over to");
@@ -3986,8 +4016,11 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         match started {
             Ok(job) => {
                 let job_id = crate::tools_knowledge::str_or_empty(job.get("id"));
-                tracing::info!(agent = %agent.name, run_id = %sub.run_id, job = %job_id,
+                tracing::info!(agent = %agent.name, run_id = %sub.run_id, job = %job_id, told = told,
                     "long run: the bridge started the background task");
+                if told {
+                    return;
+                }
                 // what the agent launched, said in its conversation (1.2: no task shown, its result comes back there)
                 notice.insert("code".into(), json!("handoff_started"));
                 notice.insert(
@@ -5920,6 +5953,42 @@ mod tests {
         hub.flush_media(&sub);
         let deltas: String = lock(&sub.state).backlog.iter().filter(|e| is_delta(&e.r#type)).map(|e| e.text()).collect();
         assert_eq!(deltas, "Merci\nME");
+    }
+
+    /// Alex 08/12 « OK après 90 s »: one rule, 90 s of work in the turn (from the end of a sub-agent's work after one,
+    /// without the time spent waiting for the person), never a count of calls.
+    #[test]
+    fn the_safety_net_hands_over_after_90_seconds_of_work() {
+        let limit = crate::config::JobsConfig::default().handoff_seconds;
+        assert_eq!(limit, 90.0);
+        assert!(!handoff_due(1000.0, 0.0, 0.0, 1089.9, limit), "a fast checkout, however many calls");
+        assert!(handoff_due(1000.0, 0.0, 0.0, 1090.0, limit));
+        assert!(!handoff_due(1000.0, 1060.0, 0.0, 1120.0, limit), "the clock starts again after a sub-agent's work");
+        assert!(handoff_due(1000.0, 1060.0, 0.0, 1150.0, limit));
+        // review 08/12: 50 s of checkout, 45 s for the person to type the card's code, the next call at 95 s
+        assert!(!handoff_due(1000.0, 0.0, 45.0, 1095.0, limit), "the person's time is not the turn's work");
+        assert!(handoff_due(1000.0, 0.0, 45.0, 1135.0, limit));
+    }
+
+    /// The hub's own bookkeeping of the person's waits (approval / question asked, then settled).
+    #[test]
+    fn the_time_waiting_for_the_person_is_not_counted() {
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 7200, None);
+        let sub = Arc::new(RunSubscription::new(AgentConfig { name: "vie".into(), ..Default::default() }, "run_w"));
+        let ev = |kind: &str| {
+            let data = json!({"run_id": "run_w", "request_id": "p1", "tool": "pay_with_card"});
+            SSEEvent::new(kind, data.as_object().cloned().unwrap(), "{}")
+        };
+        let mut st = lock(&sub.state);
+        hub.handoff(&sub, &mut st, &ev("approval.request"));
+        assert_eq!((st.prompts_open, st.waiting_since.is_some()), (1, true));
+        st.waiting_since = Some(crate::py::time_time() - 45.0);
+        hub.handoff(&sub, &mut st, &ev(crate::hermes_prompts::APPROVAL_SETTLED));
+        assert_eq!((st.prompts_open, st.waiting_since), (0, None));
+        assert!((st.waited - 45.0).abs() < 1.0, "{}", st.waited);
+        // a sub-agent's end starts the clock again: what was waited before it is behind
+        hub.handoff(&sub, &mut st, &ev(SUBAGENT_DONE));
+        assert_eq!(st.waited, 0.0);
     }
 
     #[test]

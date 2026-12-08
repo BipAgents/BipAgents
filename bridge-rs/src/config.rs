@@ -545,13 +545,11 @@ impl Default for NotebookConfig {
 
 /// `[jobs]`: long work handed to background tasks (jobs.rs, decided 2026-10-22), invisible since 1.2 (Alex 28/11). An
 /// agent starts a task for work its person asked for; each task stops at a hidden, hard money limit, `limit_eur`
-/// (counted at the `[notebook]` prices, the bridge's one price list). The bridge's safety net (runs.rs) steers once
-/// into a conversation's run that goes past `handoff_tool_calls` tool calls or `handoff_seconds`, asking the agent to
-/// hand the rest over, so the conversation is free again. Never while a sub-agent (`delegate_task`) works for the run;
-/// a run browsing with the agent's visible browser (a browser tool among its last `handoff_browser_window` calls) has
-/// its own thresholds, `handoff_browser_tool_calls` / `handoff_browser_seconds` (0: never steered), the same as the
-/// others by default since 1.2 (navigation included: Alex 28/11). A steered run that ends without handing over has its
-/// task started by the bridge (`handoff_rescue`, 2026-10-24).
+/// (counted at the `[notebook]` prices, the bridge's one price list). The bridge's safety net (runs.rs `handoff`)
+/// steers once into a conversation's turn that has worked `handoff_seconds` (90 s, browsing or not: Alex 08/12; it
+/// replaced the 15 tool calls / 15 browser actions), when it starts its next tool call, asking the agent to hand the
+/// rest over, so the conversation is free again. Never while a sub-agent (`delegate_task`) works for the run. A
+/// steered run that ends without handing over has its task started by the bridge (`handoff_rescue`, 2026-10-24).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct JobsConfig {
     /// Euros of tokens one task may take at most, never shown (1 €; five times that on a home install, jobs.rs
@@ -560,13 +558,8 @@ pub struct JobsConfig {
     pub limit_eur: f64,
     /// The safety net on or off.
     pub handoff: bool,
-    pub handoff_tool_calls: u32,
+    /// Seconds of work in a turn before it is handed to a background task.
     pub handoff_seconds: f64,
-    /// A browsing run's thresholds (0: none of that kind; both 0: a browsing run is never steered).
-    pub handoff_browser_tool_calls: u32,
-    pub handoff_browser_seconds: f64,
-    /// How many of the run's last tool calls are looked at to tell a browsing run.
-    pub handoff_browser_window: u32,
     /// A steered run that ended without handing over: the bridge starts the task itself.
     pub handoff_rescue: bool,
     /// The place's free memory (MemAvailable, MB) a task with a browser of its own needs to start: under it, it waits
@@ -595,11 +588,7 @@ impl Default for JobsConfig {
         JobsConfig {
             limit_eur: 1.0,
             handoff: true,
-            handoff_tool_calls: 15,
-            handoff_seconds: 180.0,
-            handoff_browser_tool_calls: 15,
-            handoff_browser_seconds: 180.0,
-            handoff_browser_window: 5,
+            handoff_seconds: 90.0,
             handoff_rescue: true,
             browser_free_mb: 1024,
             browser_floor_mb: 512,
@@ -1887,13 +1876,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
     let jobs = JobsConfig {
         limit_eur: limit_eur.clamp(0.001, 50.0),
         handoff: b(jobs_t, "handoff", jd.handoff),
-        handoff_tool_calls: i(jobs_t, "handoff_tool_calls", jd.handoff_tool_calls as i64)?.clamp(1, 10_000) as u32,
-        handoff_seconds: f(jobs_t, "handoff_seconds", jd.handoff_seconds)?.clamp(5.0, 86_400.0),
-        handoff_browser_tool_calls: i(jobs_t, "handoff_browser_tool_calls", jd.handoff_browser_tool_calls as i64)?
-            .clamp(0, 10_000) as u32,
-        handoff_browser_seconds: f(jobs_t, "handoff_browser_seconds", jd.handoff_browser_seconds)?.clamp(0.0, 86_400.0),
-        handoff_browser_window: i(jobs_t, "handoff_browser_window", jd.handoff_browser_window as i64)?.clamp(1, 100)
-            as u32,
+        handoff_seconds: f(jobs_t, "handoff_seconds", jd.handoff_seconds)?.clamp(1.0, 86_400.0),
         handoff_rescue: b(jobs_t, "handoff_rescue", jd.handoff_rescue),
         browser_free_mb: i(jobs_t, "browser_free_mb", jd.browser_free_mb as i64)?.clamp(0, 1 << 20) as u64,
         browser_floor_mb: i(jobs_t, "browser_floor_mb", jd.browser_floor_mb as i64)?.clamp(0, 1 << 20) as u64,

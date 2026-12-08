@@ -173,14 +173,14 @@ def test_stop_during_the_continuation_stops_the_continuation(bridges, fakes):
 
 def test_a_long_continuation_is_steered_to_hand_over_like_any_turn(bridges, fakes):
     bridge = bridges.new()
-    bridge.config["jobs"] = {"handoff_tool_calls": 3}
+    bridge.config["jobs"] = {"handoff_seconds": 1}
     bridge.start()
     fakes.hermes.runs["run_vie"] = turn("run_vie", PROMISE)
-    fakes.hermes.runs["r1"] = ([sse("tool.started", run_id="r1", tool="web_search", preview=f"idée {i}") for i in range(8)]
-                               + turn("r1", FOUND))
+    searches = [sse("tool.started", run_id="r1", tool="web_search", preview=f"idée {i}") for i in range(8)]
+    fakes.hermes.runs["r1"] = searches[:2] + [1.4] + searches[2:] + turn("r1", FOUND)
     assert follow(bridge, "run_vie")[-1][1]["output"] == FOUND
     wait_until(lambda: fakes.hermes.steers, timeout=3)
-    assert [s["run_id"] for s in fakes.hermes.steers] == ["r1"], "8 searches, never told to hand over"
+    assert [s["run_id"] for s in fakes.hermes.steers] == ["r1"], "past the limit, never told to hand over"
 
 
 def test_the_continuations_files_reach_the_app_once(bridges, fakes):

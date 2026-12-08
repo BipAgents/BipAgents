@@ -77,13 +77,16 @@ def test_the_agent_answers_while_its_task_works(bridges, fakes):
 
 def test_a_long_browsing_turn_goes_to_the_background(bridges, fakes):
     """Navigation included (Alex's 4th answer, 28/11): a turn that browses for long is steered, like any long turn,
-    to hand the rest to a background task; the conversation is free again for the person."""
-    bridge = bridges.new().start()
+    to hand the rest to a background task; the conversation is free again for the person. Since 08/12 after 90 s of
+    work (here 1 s), never after a count of actions (test_long_work.py)."""
+    bridge = bridges.new()
+    bridge.config["jobs"] = {"handoff_seconds": 1}
+    bridge.start()
     calls = []
     for n in range(20):
         calls += [sse("tool.started", run_id="run_b", tool="mcp_stealth_navigate", preview=f"page {n}"),
                   sse("tool.completed", run_id="run_b", tool="mcp_stealth_navigate", error=False)]
-    fakes.hermes.runs["run_b"] = calls + [sse("run.completed", run_id="run_b", output="ok")]
+    fakes.hermes.runs["run_b"] = calls[:6] + [1.4] + calls[6:] + [sse("run.completed", run_id="run_b", output="ok")]
     bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_b"})
     assert wait_until(lambda: fakes.hermes.steers, timeout=15)
     assert fakes.hermes.steers[0]["body"]["input"].startswith("[bipagents:handoff] This is long:")
