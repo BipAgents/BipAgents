@@ -11,6 +11,9 @@ from conftest import managed_install, profile, wait_registered
 
 STEALTH = ("mcp_servers:\n  stealth:\n    url: http://127.0.0.1:9601/mcp\n    enabled: true\n"
            "skills:\n  disabled:\n  - something-else\n")
+# Hermes' skills the bridge keeps off whatever the browser: its office skill (style_skills.rs, the styled decks and
+# Word skills replace it) and those that sign in to Google, Microsoft or a mailbox their own way (skills_off.rs)
+ALWAYS_OFF = ("microsoft-office", "google-workspace", "himalaya", "teams-meeting-pipeline")
 
 
 def with_browser(bridges, fakes):
@@ -33,15 +36,14 @@ def test_the_person_turns_the_agents_browser_off_and_on(bridges, fakes):
     assert off.status_code == 200 and off.json()["browser"] == {"on": False, "ready": True}
     data = yaml.safe_load((folder / "config.yaml").read_text())
     assert data["mcp_servers"]["stealth"]["enabled"] is False
-    # Hermes' own office skill (microsoft-office) stays off too (the styled decks and Word skills replace it)
-    assert [s for s in data["skills"]["disabled"] if s not in ("microsoft-office",)] == ["something-else", "visible-browser"]
+    assert [s for s in data["skills"]["disabled"] if s not in ALWAYS_OFF] == ["something-else", "visible-browser"]
     assert bridge.commands.of("hermes") == [["-p", "coach", "tools", "disable", "browser", "--platform", "api_server"]]
     assert bridge.commands.of("systemctl") == [["--user", "stop", "bipagents-browser-coach"]]
     bridge.commands.clear()
     on = bridge.patch("/v1/agents/coach/settings", headers=AUTH, json={"browser": True})
     assert on.json()["browser"] == {"on": True, "ready": True}
     data = yaml.safe_load((folder / "config.yaml").read_text())
-    assert data["mcp_servers"]["stealth"]["enabled"] is True and [s for s in data["skills"]["disabled"] if s not in ("microsoft-office",)] == ["something-else"]
+    assert data["mcp_servers"]["stealth"]["enabled"] is True and [s for s in data["skills"]["disabled"] if s not in ALWAYS_OFF] == ["something-else"]
     assert bridge.commands.of("hermes") == [["-p", "coach", "tools", "enable", "browser", "--platform", "api_server"]]
 
 
