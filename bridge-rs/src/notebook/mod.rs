@@ -47,6 +47,7 @@ pub mod fill;
 pub mod followups;
 pub mod forget;
 pub mod groups;
+pub mod grounded;
 pub mod known;
 pub mod id_numbers;
 pub mod lexicon;

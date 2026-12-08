@@ -14,7 +14,8 @@
 //!     notebook_record   precise records: purchases, subscriptions, contracts, papers, bookings; short list, `get`
 //!     notebook_fill     (fill.rs) « Remplir mon Carnet » in the background
 //!
-//! No approval asked: filing is the point, and every change can be undone from the page's history. An agent the
+//! No approval asked: filing is the point, and every change can be undone from the page's history. A write whose
+//! names and amounts come from nowhere in the conversation is refused (grounded.rs). An agent the
 //! person gave their health to also reads and writes the private health part (`private: true`); no other agent sees
 //! it, and a health fact written by anyone never lands in the shared part (lexicon::extracted_health since 01/12:
 //! filed apart, notebook::file_apart, never lost; a health task or record too, never proposed). The answers never ask
@@ -232,6 +233,10 @@ fn call_in(config: &Config, agent: &str, name: &str, arguments: &Dict, turn: &Tu
             None => Err(err),
         }
     };
+    // what it would write comes from the conversation, or it is refused (grounded.rs, 08/12)
+    if let Some(refused) = super::grounded::check(config, agent, name, arguments, turn) {
+        return Ok(refused);
+    }
     let result = match name {
         SEARCH => search(config, agent, arguments, turn, health),
         READ => read(config, agent, arguments, turn, health),
@@ -1032,7 +1037,7 @@ mod tests {
     }
 
     fn turn(run_id: &str) -> Turn {
-        Turn { run: Some(run_id.into()), session: Some(format!("s-{run_id}")), cap: reads::PAGES_PER_TURN, busy: false, phone: None }
+        Turn { run: Some(run_id.into()), session: Some(format!("s-{run_id}")), cap: reads::PAGES_PER_TURN, busy: false, phone: None, continues: None }
     }
 
     fn pages(config: &Config) -> Vec<String> {
