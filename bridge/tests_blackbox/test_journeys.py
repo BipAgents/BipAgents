@@ -433,6 +433,37 @@ def test_j18_a_deleted_conversation_forgets_its_messages_not_sent(journey):
     assert [i.get("client_id") for i in person_items(page)] == [cid(183)], person_items(page)
 
 
+def test_j74_a_message_not_sent_is_never_named_replaced_by_its_page(journey):
+    """06/12 (1.2 checks): a message « Pas envoyé » last in the conversation. A phone's catch-up after it (reopened, back
+    in front, a turn's end) brings it again joined to it; its page named it in `replaced` too, and the apps 1.1 and 1.2
+    dropped it before looking for the item the page joins: the page became their window, the message alone under
+    « Messages précédents ». Never named; a new message and its reply come before it, it stays « Pas envoyé »."""
+    started(journey.send(cid(741), "Raconte-moi tout #note #lent"))
+    time.sleep(1)   # its note made (the hub has seen the call) before the words come, as on a phone
+    steered = journey.send(cid(742), "Hello?").json()
+    assert steered["state"] == "steered" and not steered.get("restarted"), steered
+    journey.bridge.post(f"/v1/threads/{journey.thread}/stop", headers=AUTH, json={"agent": AGENT})
+    journey.idle()
+    time.sleep(11)
+
+    def caught_up_after_it():
+        latest = journey.page()
+        lost = latest["items"][-1]
+        assert lost.get("client_id") == cid(742) and lost.get("not_sent") is True, latest["items"][-1]
+        page = journey.page(after=lost["cursor"])
+        assert [i["id"] for i in page["items"]] == [lost["id"]] and page["joins"] == lost["cursor"], page
+        for named in (latest, page):
+            assert lost["id"] not in (named.get("replaced") or []), named.get("replaced")
+        return latest
+
+    caught_up_after_it()
+    started(journey.send(cid(743), "Et ensuite"))
+    reply_done(journey, "Bien reçu")
+    latest = caught_up_after_it()
+    said = [i.get("client_id") or i.get("text", "")[:9] for i in latest["items"] if i["kind"] == "message"]
+    assert said[-3:] == [cid(743), "Bien reçu", cid(742)], said
+
+
 def test_j19_the_queue_shows_each_kind_waiting(journey):
     """« En attente »: a photo, a document, words sent with « Après » while the agent answers: each row has
     something to show (a photo alone showed an empty row)."""
