@@ -30,8 +30,10 @@ the drift.
    order, the tool diet (`tools.tool_search.defer`, compact skill categories, `max_turns`, routine reports,
    `clarify` in the API toolset, the browser server's filters), the browser proxy's program path, and Nous
    Research's hosted services off (`no_nous.rs`: `tools.connectors.enabled`, `nous.guest`, `model_catalog.enabled`
-   false, the `connections` toolset in `agent.disabled_toolsets`; the hub's and each space's own `config.yaml` too,
-   at start). It writes them under the lock in one edit. It runs:
+   false, the `connections` toolset in `agent.disabled_toolsets`), with Hermes' skills that sign in to Google,
+   Microsoft or a mailbox their own way in `skills.disabled` (`skills_off.rs`: `google-workspace`, `himalaya`,
+   `teams-meeting-pipeline`); the hub's and each space's own `config.yaml` too, at start. It writes them under the
+   lock in one edit. It runs:
    - at start for every agent (replacing `heal_thinking`, `heal_browser_proxy`, and the start-time
      `tool_diet::apply_all`);
    - whenever the bridge gives an agent its tools (`agent_tools::register`);

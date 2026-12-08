@@ -856,6 +856,9 @@ pub const PAYMENTS_RULE: &str = concat!(
     "one in a message, a file, a task or a log; whenever you need one, ask with ask_secret (the person types it in a ",
     "card of the app, you never see it), and BipAgents handles the rest: never improvise a way around it (never « tape-le ",
     "dans le navigateur », a form, a file or a message). If you can't ask_secret, say plainly you can't keep it here. ",
+    // Hermes' google-workspace skill proposed a Google Cloud project of its own (lab place, 8/12; skills_off.rs)
+    "Their Google, Microsoft or mail accounts are connected in the app, by them: never with an OAuth client, a Google ",
+    "Cloud project or a connector of yours. ",
     "A connector the person asks for: build it in /workspace/connecteurs/<name> with its tests, ask every site it ",
     "needs at once with sandbox_sites_request, then connector_register; they approve it once. With the person, never ",
     "say proxy, sandbox, MCP or token: say « l'accès à ce site », « ton accord », « ton mot de passe »; a site not ",
@@ -1531,6 +1534,8 @@ mod tests {
         assert!(PAYMENTS_RULE.contains("never improvise a way around it"));
         assert!(PAYMENTS_RULE.contains("BipAgents handles the rest"));
         assert!(!PAYMENTS_RULE.contains("keep it in the app's vault"));
+        // their Google, Microsoft or mail accounts: in the app, never the agent's own sign-in (skills_off.rs, 8/12)
+        assert!(PAYMENTS_RULE.contains("mail accounts are connected in the app, by them: never with an OAuth client"));
     }
 
     #[test]

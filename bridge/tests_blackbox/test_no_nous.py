@@ -2,7 +2,8 @@
 Nous' tool gateway) and the free Nous identity their first use makes by itself. At start the bridge writes
 `tools.connectors.enabled: false`, `nous.guest: false`, `model_catalog.enabled: false` and the `connections` toolset
 disabled in every profile it manages (the existing ones: the migration at the update) and in the hub's own config,
-never shows or turns on that toolset from the apps; a Hermes the person brought keeps every byte."""
+never shows or turns on that toolset from the apps; a Hermes the person brought keeps every byte. Hermes' skills that
+sign in to Google or Microsoft their own way go off with them (bridge-rs/src/skills_off.rs)."""
 import json
 import re
 import time
@@ -26,6 +27,13 @@ def off(path):
             data.get("model_catalog", {}).get("enabled"), "connections" in (data.get("agent", {}).get("disabled_toolsets") or []))
 
 
+SKILLS_OFF = {"google-workspace", "himalaya", "teams-meeting-pipeline"}
+
+
+def skills_off(path):
+    return SKILLS_OFF <= set((yaml.safe_load(path.read_text()) or {}).get("skills", {}).get("disabled") or [])
+
+
 def start(bridges, fakes, existing):
     bridge = bridges.new()
     hub = managed_install(bridge, fakes, agents=("coach",))
@@ -44,6 +52,7 @@ def test_every_profile_it_manages_and_the_hub_get_nous_off_and_the_apps_never_of
     assert off(coach) == (False, False, False, True), coach.read_text()
     assert off(hub / "config.yaml") == (False, False, False, True), (hub / "config.yaml").read_text()
     assert yaml.safe_load(coach.read_text())["agent"]["max_turns"] == 60   # its own keys kept
+    assert skills_off(coach) and skills_off(hub / "config.yaml"), coach.read_text()
     # never shown in the agent's tools, never turned on from an app that still sends it
     settings = bridge.get("/v1/agents/coach/settings", headers=AUTH)
     assert settings.status_code == 200, settings.text
@@ -57,6 +66,7 @@ def test_every_profile_it_manages_and_the_hub_get_nous_off_and_the_apps_never_of
     assert made.status_code == 201, made.text
     budget = profile(hub, "budget") / "config.yaml"
     assert off(budget) == (False, False, False, True), budget.read_text()
+    assert skills_off(budget), budget.read_text()
 
 
 def test_a_hermes_the_person_brought_keeps_every_byte(bridges, fakes):

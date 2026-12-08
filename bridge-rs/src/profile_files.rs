@@ -8,8 +8,8 @@
 //!
 //! [`reconcile`] is the single pass that renders what the bridge decides in the profile: `SOUL.md` from the record
 //! (agents_admin::render_soul), and in `config.yaml` the thinking level, router order, tool diet, browser proxy
-//! path and Nous' hosted services off (no_nous.rs): at start for every agent, whenever an agent gets its tools, after
-//! a vault change. Idempotent: a second pass writes nothing.
+//! path, Nous' hosted services and Hermes' own sign-in skills off (no_nous.rs, skills_off.rs): at start for every
+//! agent, whenever an agent gets its tools, after a vault change. Idempotent: a second pass writes nothing.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -891,9 +891,10 @@ pub fn reconcile(config: &Config, agent: &AgentConfig) -> anyhow::Result<bool> {
                 *data = changed;
             }
         }
-        // Nous' hosted connectors and guest identity off, whatever its diet (no_nous.rs)
+        // Nous' hosted connectors and guest identity off, whatever its diet (no_nous.rs), and Hermes' skills that sign
+        // in to Google or Microsoft their own way (skills_off.rs)
         if managed {
-            crate::no_nous::with_nous_off(data);
+            crate::no_nous::with_managed_off(data);
         }
     })?;
     if floored {
