@@ -563,6 +563,13 @@ impl CronWatcher {
                 links.push(path);
             }
         }
+        // a file of its agent's own folders the report only cites (« c'est dans /partage/rapport.md »): attached too
+        // (07/12, cited_files.rs `of_work`; never another agent's it reads)
+        for path in crate::cited_files::of_work(&config, agent, report, &[], 0.0) {
+            if !links.contains(&path) && links.len() < hb::LINKS_MAX {
+                links.push(path);
+            }
+        }
         let lines: String = links.iter().map(|l| format!("MEDIA:{l}\n")).collect();
         let end = if lines.is_empty() { String::new() } else { format!("End your message with these lines:\n{lines}") };
         let finished = if count > 1 {

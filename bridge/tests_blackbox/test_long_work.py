@@ -439,7 +439,7 @@ def test_a_finished_task_is_handed_back_to_the_conversation_that_asked(bridges, 
     assert "bip:newer" not in turn["input"], "nothing came since it started: the note as always"
     # the message is the result itself (04/12, Alex: « que ça ne se mette pas dans un truc à ouvrir »): no page in it
     assert "This message is the result" in turn["input"] and "MEDIA:" not in turn["input"]
-    assert "- Arket : 129 €" in turn["input"] and turn["input"].endswith("in this conversation.\n-->")
+    assert "- Arket : 129 €" in turn["input"] and turn["input"].endswith("the result is your message itself.\n-->")
 
     # the agent's message is the conversation's own item (background_turn.rs: no Boîte copy of it), its journal row
     # points at it and is pushed; the report's page is not one of its attachments
@@ -706,3 +706,75 @@ def test_a_sub_agent_at_work_shows_its_agent_working_until_its_report_comes(brid
                                          "timestamp": now}], title="Devis")
     # (the tip's rows are read again within 30 s when nothing touches the conversation: threads/source.rs TIP_TTL)
     assert wait_until(lambda: background_of(bridge, "api_d") == ([], 0), timeout=45)
+
+
+@pytest.mark.slow
+def test_a_report_the_task_wrote_in_a_file_comes_in_the_message(bridges, fakes):
+    """Alex 07/12 (Wellness, 1.2): the task wrote its report in its shared folder and only said where (« le rapport est
+    là »); nothing was in the conversation. Now the file it wrote (named in its tool calls, changed since it started)
+    is attached to the message, its text is in the note (the message gives the result itself), and a file of another
+    agent's it only reads (/lecture) is never attached."""
+    bridge = bridges.new()
+    bridge.config["jobs"] = {}
+    bridge.config["agents"]["Wellness"]["shares"] = "external"
+    bridge.seed_db([("INSERT INTO devices (token, environment, agent_ids, created_at, updated_at) VALUES (?,?,?,?,?)",
+                     (TOKEN, "sandbox", "[]", NOW, NOW))])
+    bridge.start()
+    give_token(bridge)
+    shares = bridge.state_dir / "shares"
+    (shares / "vie").mkdir(parents=True, exist_ok=True)
+    (shares / "vie" / "notes.md").write_text("# Notes de Vie\n")
+    (bridge.state_dir / "shares.json").write_text(json.dumps({"reads": [["wellness", "vie"]]}) + "\n")
+    hermes = fakes.hermes
+    hermes.rounds = 1
+    hermes.add_session("api_c", [{"role": "user", "content": "Fais-moi un rapport sur mon sommeil"}], title="Sommeil")
+    gate = threading.Event()
+    hermes.runs["run_c"] = [sse("tool.started", run_id="run_c", tool="mcp_bipagents_start_task", preview="x"), gate,
+                            sse("run.completed", run_id="run_c", output="Je m'en occupe en arrière-plan.")]
+    bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_c", "session_id": "api_c"})
+    assert wait_until(lambda: hermes.seen("/v1/runs/run_c/events"))
+    time.sleep(0.3)
+    result = call(bridge, "start_task", {"title": "Rapport sommeil", "instructions": "Rapport sur mon sommeil"})
+    assert not result["isError"], text_of(result)
+    job = jobs(bridge)[0]
+    # what the task did in its own conversation: it wrote the report in /partage, then only said where
+    time.sleep(1.1)
+    (shares / "wellness").mkdir(parents=True, exist_ok=True)
+    (shares / "wellness" / "rapport-sommeil.md").write_text("# Sommeil\n\n- **7 h 10** en moyenne\n- Coucher 23 h 40\n")
+    # as GLM did it at the lab (07/12): the bridge's shared_files_write, its path in the shared folder, inside Hermes'
+    # batch of calls
+    args = json.dumps({"calls": [{"name": "mcp__bipagents_files__shared_files_write",
+                                  "arguments": {"path": "rapport-sommeil.md", "content": "# Sommeil\n..."}}]})
+    hermes.add_session(job["session_id"], [
+        {"role": "user", "content": "Rapport sur mon sommeil"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "tool_call", "arguments": args}}]},
+        {"role": "tool", "content": "ok", "tool_call_id": "c1"},
+        {"role": "assistant", "content": "Le rapport est écrit dans le dossier partagé. Voir aussi /lecture/vie/notes.md."},
+    ], title="🧩 Rapport sommeil")
+    told = "C'est fait ! Tu dors **7 h 10** en moyenne."
+    hermes.run_outputs = {"r1": "Le rapport est écrit dans le dossier partagé. Voir aussi /lecture/vie/notes.md.",
+                          "r2": told}
+    hermes.add_session("api_c", [{"role": "user", "content": "Fais-moi un rapport sur mon sommeil"},
+                                 {"role": "assistant", "content": told}], title="Sommeil")
+    gate.set()
+    assert wait_until(lambda: "r2" in hermes.started, timeout=40)
+    turn = hermes.started["r2"]
+    # the report's own words for the agent's message, the file to end it with; never « the result is in this
+    # conversation », never another agent's file
+    assert "- **7 h 10** en moyenne" in turn["input"], turn["input"]
+    assert "MEDIA:/partage/rapport-sommeil.md" in turn["input"] and "/lecture/vie/notes.md\n-->" not in turn["input"]
+    assert "MEDIA:/lecture" not in turn["input"] and "the result is in this conversation" not in turn["input"]
+
+    def handed():
+        rows = bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
+        return [r for r in rows if r["type"] == "reply" and r["session_id"] == "api_c" and r["m"]]
+
+    assert wait_until(handed, timeout=20)
+    row = handed()[0]
+    timeline = bridge.get(f"/v1/threads/{row['c']}/timeline", headers=AUTH, params={"agent": "wellness"}).json()
+    [said] = [i for i in timeline["items"] if i["id"] == row["m"]]
+    assert said["text"] == told
+    assert wait_until(lambda: [a["path"] for a in ([i for i in bridge.get(
+        f"/v1/threads/{row['c']}/timeline", headers=AUTH, params={"agent": "wellness"}).json()["items"]
+        if i["id"] == row["m"]][0].get("attachments") or [])] == ["/partage/rapport-sommeil.md"], timeout=10)
+    assert jobs(bridge)[0]["handed_back"]["links"] == ["/partage/rapport-sommeil.md"]
