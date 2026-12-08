@@ -5696,7 +5696,7 @@ impl Proxy {
         }
         let params = tamed.as_ref();
         let args = params.and_then(|p| p.get("arguments")).and_then(Value::as_object).cloned().unwrap_or_default();
-        let instance = args.get("instance_id").and_then(Value::as_str).unwrap_or("").to_string();
+        let mut instance = args.get("instance_id").and_then(Value::as_str).unwrap_or("").to_string();
 
         if let Some(refused) = refused_address(tool, &args) {
             log(&format!("{tool}: an address of the container, the browser or a script refused"));
@@ -5924,6 +5924,10 @@ impl Proxy {
                     if let Some(Value::Object(arguments)) = sent.as_mut().and_then(|p| p.get_mut("arguments")) {
                         arguments.insert("instance_id".into(), json!(real_id));
                     }
+                    // and for what follows here (the load's wait, the page's text, the checks after): « bip-cdp » is
+                    // no instance of the real server's (lab 08/12: a navigate whose DevTools try met a DNS failure
+                    // came back without its page's text, « Instance not found: bip-cdp »)
+                    instance = real_id;
                 }
             }
             self.request("tools/call", sent.as_ref()).await?
