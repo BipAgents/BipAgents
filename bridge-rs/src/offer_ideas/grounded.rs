@@ -431,9 +431,13 @@ fn data_part(input: &str) -> &str {
     &input[from..to]
 }
 
-/// A day of the month said alone in the data (« le 18 », « on the 18th », « am 18. », « el 18 »).
+/// A day of the month said alone in the data (« le 18 », « on the 18th », « am 18. », « el 18 »), or after its
+/// weekday (« vendredi 18 », « Freitag, 18. »: more than 7 days ahead, the weekday alone grounds nothing; merge into
+/// 1.2.1, bench 08/12: « le spectacle est vendredi 18 » said, « du vendredi 18 décembre » offered, dropped).
 static BARE_DAY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:le|du|au|the|am|el|op)\s+(\d{1,2})(?:er|e|eme|st|nd|rd|th|\.)?\b").expect("valid regex")
+    let weekdays: Vec<&str> = WEEKDAYS.iter().map(|(day, _)| *day).collect();
+    Regex::new(&format!(r"\b(?:le|du|au|the|am|el|op|{}),?\s+(\d{{1,2}})(?:er|e|eme|st|nd|rd|th|\.)?\b", weekdays.join("|")))
+        .expect("valid regex")
 });
 
 /// Words of the data that say days without a date: the weekend (its Saturday and Sunday), the day after tomorrow.
@@ -621,6 +625,14 @@ mod tests {
         assert!(kept("fr", &gift, &dentist).is_err());
         let en = pass_input("en", &["Dentist on the 18th"], &[], &[]);
         assert_eq!(kept("en", &idea("A reminder for your dentist on December 18?", "Add a reminder.", "dentist"), &en), Ok(()));
+        // after its weekday, more than 7 days ahead (bench 08/12: the 18th from the 6th)
+        let show = pass_input("fr", &["Le spectacle de Noël de l'école est vendredi 18 à 18 h"], &[], &[]);
+        let costumes = idea("Des idées de costumes ?", "Cherche des costumes pour le spectacle du vendredi 18 décembre.", "costumes");
+        assert_eq!(kept("fr", &costumes, &show), Ok(()));
+        let thursday = idea("Des idées de costumes ?", "Cherche des costumes pour le jeudi 17 décembre.", "costumes");
+        assert!(kept("fr", &thursday, &show).is_err(), "the 17th, never said");
+        let de = pass_input("de", &["Die Weihnachtsfeier ist am Freitag, 18. um 17 Uhr"], &[], &[]);
+        assert_eq!(kept("de", &idea("Ideen für die Feier am 18. Dezember?", "Suche drei Ideen.", "Feier"), &de), Ok(()));
         // a holiday named, its day
         let christmas = pass_input("fr", &["Je dois trouver les cadeaux de Noël"], &[], &[]);
         assert_eq!(kept("fr", &idea("Des idées de cadeaux pour Noël, le 25 décembre ?", "Cherche des idées.", "cadeaux"), &christmas), Ok(()));
