@@ -204,13 +204,9 @@ impl Mailboxes {
     }
 
     /// « Port de Proton » set, and every Proton mailbox moved to it; how many moved. The caller holds the store's
-    /// lock.
+    /// lock. The mailboxes move first: when they can't be read or written, the setting stays as it was, so the
+    /// port shown is the one they are on.
     pub fn set_proton_port(&self, port: u16) -> anyhow::Result<usize> {
-        py::makedirs(&self.folder.to_string_lossy(), 0o700)?;
-        let path = self.folder.join(SETTINGS_FILE);
-        let tmp = self.folder.join(format!(".{SETTINGS_FILE}.{}.tmp", std::process::id()));
-        py::write_with_mode(&tmp.to_string_lossy(), py::dumps(&json!({"proton_port": port})).as_bytes(), 0o600)?;
-        std::fs::rename(&tmp, &path)?;
         let mut accounts = self.read()?;
         let mut moved = 0;
         for account in accounts.iter_mut().filter(|a| field(a, "provider") == "proton") {
@@ -222,6 +218,11 @@ impl Mailboxes {
         if moved > 0 {
             self.write(&accounts)?;
         }
+        py::makedirs(&self.folder.to_string_lossy(), 0o700)?;
+        let path = self.folder.join(SETTINGS_FILE);
+        let tmp = self.folder.join(format!(".{SETTINGS_FILE}.{}.tmp", std::process::id()));
+        py::write_with_mode(&tmp.to_string_lossy(), py::dumps(&json!({"proton_port": port})).as_bytes(), 0o600)?;
+        std::fs::rename(&tmp, &path)?;
         Ok(moved)
     }
 
@@ -1662,13 +1663,20 @@ async fn add(
     login(opener.get(), account.clone()).await.map_err(refused)?;
     account.insert("last_ok".into(), json!(py::time_time()));
     let store = of(&config);
+    // a Proton mailbox on the preset's port takes « Port de Proton » as it is under the lock: changed while it was
+    // being tried, it would be left behind on the old one
+    let follows_proton_port = body.provider == "proton" && body.port.filter(|p| *p != 0).is_none();
     {
         let _guard = LOCK.lock().await;
-        let new = account.clone();
-        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+        let mut new = account.clone();
+        account = tokio::task::spawn_blocking(move || -> anyhow::Result<Dict> {
+            if follows_proton_port {
+                new.insert("port".into(), json!(store.proton_port()));
+            }
             let mut all = store.read()?;
-            all.push(new);
-            store.write(&all)
+            all.push(new.clone());
+            store.write(&all)?;
+            Ok(new)
         })
         .await
         .map_err(anyhow::Error::from)??;
@@ -1898,6 +1906,19 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         std::fs::write(dir.path().join("mail").join(SETTINGS_FILE), r#"{"proton_port": 70000}"#).unwrap();
         assert_eq!(store.proton_port(), PROTON_PORT, "a port that can't be: the default");
+    }
+
+    /// Review 8/12: mailboxes that can't be read leave « Port de Proton » as it was (the port shown is theirs).
+    #[test]
+    fn the_proton_port_stays_when_the_mailboxes_cant_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Mailboxes::new(&dir.path().join("mail"));
+        let proton = json!({"id": "p1", "provider": "proton", "host": "127.0.0.1", "port": 1143});
+        store.write(&[serde_json::from_value(proton).unwrap()]).unwrap();
+        std::fs::write(&store.path, "not a Fernet token").unwrap();
+        assert!(store.set_proton_port(1144).is_err());
+        assert_eq!(store.proton_port(), PROTON_PORT);
+        assert!(!dir.path().join("mail").join(SETTINGS_FILE).exists());
     }
 
     #[test]
