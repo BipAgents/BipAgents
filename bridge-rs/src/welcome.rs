@@ -78,10 +78,17 @@ struct Text {
     chips: [&'static str; 3],
 }
 
-/// The words around the template, per language: « Hello, I'm {name}! », « For instance, I can: », the guide's rename line.
+/// The guide's welcome line about another assistant, in English: its rule quotes it (guide.rs `guide_block`), since the
+/// model never sees the welcome (an app's bubble, not a turn).
+pub const FROM_ASSISTANT_EN: &str = "Coming from ChatGPT, Claude or Muse? I can pick up what they know about you.";
+
+/// The words around the template, per language: « Hello, I'm {name}! », « For instance, I can: », the guide's line
+/// about another assistant (08/12, first-minutes lab: « tu ne me connais pas » never heard of « Venir d'un autre
+/// assistant », 0/6, even with the guide's rule) and its rename line.
 struct Frame {
     hello: &'static str,
     can: &'static str,
+    from_assistant: &'static str,
     rename: &'static str,
 }
 
@@ -160,26 +167,31 @@ fn frame(lang: &str) -> Frame {
         "fr" => Frame {
             hello: "Bonjour, je suis {name} !",
             can: "Je peux par exemple :",
+            from_assistant: "Tu viens de ChatGPT, Claude ou Muse ? Je peux reprendre ce qu'ils savent de toi.",
             rename: "Tu préfères m'appeler autrement ? Dis-le-moi, je change de nom.",
         },
         "de" => Frame {
             hello: "Hallo, ich bin {name}!",
             can: "Ich kann zum Beispiel:",
+            from_assistant: "Du kommst von ChatGPT, Claude oder Muse? Ich kann übernehmen, was sie über dich wissen.",
             rename: "Lieber ein anderer Name für mich? Sag es mir, dann heiße ich so.",
         },
         "es" => Frame {
             hello: "¡Hola, soy {name}!",
             can: "Por ejemplo, puedo:",
+            from_assistant: "¿Vienes de ChatGPT, Claude o Muse? Puedo recuperar lo que saben de ti.",
             rename: "¿Prefieres llamarme de otra forma? Dímelo y me cambio el nombre.",
         },
         "nl" => Frame {
             hello: "Hallo, ik ben {name}!",
             can: "Ik kan bijvoorbeeld:",
+            from_assistant: "Kom je van ChatGPT, Claude of Muse? Ik kan overnemen wat ze over je weten.",
             rename: "Wil je me liever anders noemen? Zeg het maar, dan verander ik mijn naam.",
         },
         _ => Frame {
             hello: "Hello, I'm {name}!",
             can: "For instance, I can:",
+            from_assistant: FROM_ASSISTANT_EN,
             rename: "Would you rather call me something else? Just tell me and I'll change my name.",
         },
     }
@@ -881,8 +893,7 @@ pub fn message(name: &str, kind: &str, lang: &str, guide: bool, role: Option<&st
     }
     out.push('\n');
     if guide {
-        out.push_str(frame.rename);
-        out.push('\n');
+        out.push_str(&format!("{}\n{}\n", frame.from_assistant, frame.rename));
     }
     out.push_str(words.ask);
     (out, words.chips.iter().map(|c| c.to_string()).collect())
@@ -1181,6 +1192,7 @@ mod tests {
         for lang in LANGUAGES {
             let frame = frame(lang);
             assert!(frame.hello.contains("{name}") && !frame.can.is_empty() && !frame.rename.is_empty(), "{lang}");
+            assert!(frame.from_assistant.contains("ChatGPT, Claude"), "{lang}");
             for kind in KINDS {
                 let words = text(kind, lang);
                 assert!(!words.about.trim().is_empty() && !words.ask.trim().is_empty(), "{kind} {lang}");
@@ -1191,6 +1203,8 @@ mod tests {
                 assert_eq!(text.matches("• ").count(), 3, "{kind} {lang}");
                 assert_eq!(chips.len(), 3);
                 assert_eq!(text.contains(frame.rename), kind == "guide", "{kind} {lang}");
+                // the guide only, once, before its rename line and its question
+                assert_eq!(text.matches(frame.from_assistant).count(), usize::from(kind == "guide"), "{kind} {lang}");
             }
         }
         // the languages are really their own (not English everywhere)
@@ -1217,6 +1231,14 @@ mod tests {
         assert_eq!(chips[0], "Aide-moi à faire le point sur mes abonnements.");
         let (text, _) = message("Bip", "daily", "fr-FR", true, None);
         assert!(text.contains("Tu préfères m'appeler autrement ?"), "{text}");
+        // 08/12: the line Alex validated, between the examples and the rename line
+        assert!(
+            text.contains(
+                "\n\nTu viens de ChatGPT, Claude ou Muse ? Je peux reprendre ce qu'ils savent de toi.\nTu préfères"
+            ),
+            "{text}"
+        );
+        assert!(text.ends_with("qu'est-ce qui te prend du temps en ce moment ?"), "{text}");
     }
 
     /// Review 15/11 (fix-created-agent-description, finding 2): the role is said back in the agent's first bubble,

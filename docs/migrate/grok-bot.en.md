@@ -9,7 +9,7 @@ files, then put them in a zip you download.
 1. Copy the message and paste it into your Bot's conversation (one Bot at a time).
 2. Download the `bipagents-export.zip` file it attaches to its answer. Read it through if you like: you can remove
    what you don't want to bring.
-3. In BipAgents: **Add an agent › Coming from another assistant › Import the file**. The app shows you everything it
+3. In BipAgents: **+ › Create an agent › Coming from another assistant › Import the file**. The app shows you everything it
    will create before anything is saved.
 
 What the Bot writes is its own version of its memory: it may be incomplete. Skills arrive switched off and routines

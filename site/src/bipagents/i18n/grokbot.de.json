@@ -17,7 +17,7 @@
     "step2Title": "Füge sie in Grok Bot ein",
     "step2": "In die Unterhaltung mit deinem Bot (ein Bot nach dem anderen). Er schreibt seine Dateien und gibt dir bipagents-export.zip: Lade sie herunter.",
     "step3Title": "Öffne BipAgents",
-    "step3": "Agent hinzufügen › Von einem anderen Assistenten kommen › Datei importieren, und wähle die ZIP-Datei. Du siehst alles, was angelegt wird, bevor du bestätigst.",
+    "step3": "+ › Agent erstellen › Von einem anderen Assistenten kommen › Datei importieren, und wähle die ZIP-Datei. Du siehst alles, was angelegt wird, bevor du bestätigst.",
     "safeTitle": "Was beim Ankommen passiert",
     "safe1": "Nichts wird gespeichert, bevor du es gelesen und angehakt hast.",
     "safe2": "Seine Fähigkeiten kommen ausgeschaltet an, seine Routinen warten auf dein Ja.",

@@ -958,6 +958,7 @@ async fn the_apps_placeholder_claims_bip_the_guide_with_its_welcome() {
     let hello = view["welcome"]["agent"]["text"].as_str().unwrap();
     assert!(hello.starts_with("Bonjour, je suis Bip !"), "{hello}");
     assert!(hello.contains("Tu préfères m'appeler autrement ?"), "{hello}");
+    assert!(hello.contains("Tu viens de ChatGPT, Claude ou Muse ? Je peux reprendre ce qu'ils savent de toi."), "{hello}");
     assert!(hello.contains("qu'est-ce qui te prend du temps en ce moment ?"), "{hello}");
     // the guide may rename itself while it is still « Bip »
     let agent = shared.get().agents["agent"].clone();

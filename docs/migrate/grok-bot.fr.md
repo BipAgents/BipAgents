@@ -9,7 +9,7 @@ compétences dans des fichiers, puis les mettre dans un zip que tu télécharges
 1. Copie le message et colle-le dans la conversation de ton Bot (un Bot à la fois).
 2. Télécharge le fichier `bipagents-export.zip` qu'il joint à sa réponse. Relis-le si tu veux : tu peux retirer ce que
    tu ne veux pas emporter.
-3. Dans BipAgents : **Ajouter un agent › Venir d'un autre assistant › Importer le fichier**. L'app te montre tout ce
+3. Dans BipAgents : **+ › Créer un agent › Venir d'un autre assistant › Importer le fichier**. L'app te montre tout ce
    qui sera créé avant d'enregistrer quoi que ce soit.
 
 Ce que le Bot écrit est sa version de sa mémoire : elle peut être incomplète. Les compétences arrivent éteintes et
