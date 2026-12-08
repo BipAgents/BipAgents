@@ -31,7 +31,7 @@ charset=utf-8\r\n\r\n<html><head><style>p{}</style></head><body><p>Votre relev\x
     );
     out.insert(
         "102",
-        b"From: Sam <sam@example.com>\r\nTo: alex@example.com\r\nSubject: Repas dimanche\r\n\
+        b"From: Sam <sam@example.com>\r\nTo: alex@example.com\r\nCc: Alex <alex@gmail.com>\r\nSubject: Repas dimanche\r\n\
 Date: Tue, 20 Oct 2026 18:00:00 +0200\r\nMessage-ID: <s1@example.com>\r\nContent-Type: multipart/mixed; \
 boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nOn mange chez moi ?\r\n--b\r\n\
 Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=menu.pdf\r\n\r\nJVBERi0=\r\n--b--\r\n"
@@ -279,12 +279,17 @@ fn the_agent_searches_reads_and_drafts_in_its_mailboxes_only() {
     assert!(failed && nothing.contains("No mailbox"));
     let (_, found) =
         text(mailbox::call(&config, "coach", "mail_search", &args(json!({"query": "relevé", "days": 30})), &opener));
-    assert!(found.starts_with(mailbox::UNTRUSTED));
+    // whose mailbox it is, said by the bridge before the markers (first-minutes lab, 08/12)
+    let owner = format!("{}{}", mailbox::owner_line(&["alex@gmail.com".to_string()]), mailbox::UNTRUSTED);
+    assert!(found.starts_with(&owner), "{found}");
     assert!(
         found.contains("id a1|INBOX|102") && found.contains("Repas dimanche") && found.contains("Relevé d'octobre"),
         "{found}"
     );
     assert!(found.find("a1|INBOX|102").unwrap() < found.find("a1|INBOX|101").unwrap()); // newest first
+    // the person (alex@gmail.com) only in Cc of 102: said on its line, never on 101's (first-minutes lab, 08/12)
+    assert!(found.contains("from Sam <sam@example.com> (your person only in Cc) · Repas dimanche"), "{found}");
+    assert_eq!(found.matches("only in Cc").count(), 1, "{found}");
     let search = log.lock().unwrap().iter().find_map(|e| match e {
         Entry::Uid(c, a) if c == "SEARCH" => Some(a.clone()),
         _ => None,
@@ -295,7 +300,7 @@ fn the_agent_searches_reads_and_drafts_in_its_mailboxes_only() {
     }
     let (_, read) = text(mailbox::call(&config, "coach", "mail_read", &args(json!({"id": "a1|INBOX|101"})), &opener));
     assert!(read.contains("Votre relevé est prêt.") && !read.contains("steal()") && !read.contains("p{}"));
-    assert!(read.starts_with(mailbox::UNTRUSTED) && read.trim_end().ends_with(">>>")); // the injection stays inside
+    assert!(read.starts_with(&owner) && read.trim_end().ends_with(">>>")); // the injection stays inside
     let (_, attached) =
         text(mailbox::call(&config, "coach", "mail_read", &args(json!({"id": "a1|INBOX|102"})), &opener));
     assert!(attached.contains("On mange chez moi ?") && attached.contains("Attachments (not opened): menu.pdf"));
