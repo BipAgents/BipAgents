@@ -2066,6 +2066,7 @@ async fn tell(state: &AppState, plan: &Plan, text: String) {
         title: plan.title.clone(),
         text,
         as_written: false,
+        seen: false,
         run_id: None,
         notify: true,
         files: Vec::new(),

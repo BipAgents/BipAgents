@@ -455,6 +455,10 @@ pub struct Delivery {
     pub text: String,
     /// The agent's own reply, stored by Hermes in that thread (else the bridge's words: a Boîte message).
     pub as_written: bool,
+    /// A Boîte message whose words the agent already has in that conversation (its own turn there wrote them: a
+    /// watcher's; a template whose report waits as a recap). Else it is given to the agent with the person's next
+    /// message there (posted.rs).
+    pub seen: bool,
     /// The run it came from (a reply's journal reference).
     pub run_id: Option<String>,
     /// Pushed (the journal's rules and the screen still decide); false: kept for the Boîte only.
@@ -789,6 +793,7 @@ impl Pipeline {
             title: title.to_string(),
             text,
             as_written: false,
+            seen: false,
             run_id: None,
             notify: true,
             files: Vec::new(),
@@ -826,6 +831,29 @@ impl Pipeline {
     /// agent's own reply goes as `deliver`. No quiet hours of ours: the phone's Do Not Disturb and Focus decide.
     pub async fn deliver_urgent(&self, d: &Delivery) -> bool {
         self.deliver_as(d, true).await
+    }
+
+    /// A Boîte message posted in a conversation under the agent's name: kept for the person's next message there
+    /// (posted.rs), by its thread (whichever of its sessions the message names, compressed since or not).
+    async fn keep_posted(&self, d: &Delivery) {
+        if d.session.is_empty() {
+            return;
+        }
+        let conversation = match self.threads() {
+            Some(threads) => match Self::conversation(&threads, &d.agent, &d.session).await {
+                Some(thread) => thread.id,
+                None => d.session.clone(),
+            },
+            None => d.session.clone(),
+        };
+        let data = self.config.get().data_dir();
+        let said = if code_word_in(&d.text) { without_code_word(&d.text) } else { d.text.clone() };
+        if let Err(err) =
+            crate::posted::keep(&data, &d.agent.name, &conversation, &d.key, &d.title, &said, &d.files, py::time_time())
+        {
+            tracing::warn!(target: "bipbridge::background_turn", agent = %d.agent.name, key = %d.key, error = %err,
+                "a message posted in the conversation not kept for the agent");
+        }
     }
 
     async fn deliver_as(&self, d: &Delivery, urgent: bool) -> bool {
@@ -869,7 +897,12 @@ impl Pipeline {
             urgent: urgent && notify,
         };
         match outbox.ingest(agent, message, notify).await {
-            Ok(_) => true,
+            Ok(stored) => {
+                if stored.is_some() && !d.seen {
+                    self.keep_posted(d).await;
+                }
+                true
+            }
             Err(err) => {
                 tracing::warn!(target: "bipbridge::background_turn", agent = %agent.name, key = %d.key,
                     error = %format!("{err:#}"), "the Boîte refused the message");

@@ -69,6 +69,7 @@ pub mod fcm;
 pub mod media;
 pub mod spoken;
 pub mod outbox;
+pub mod posted;
 pub mod live_activities;
 pub mod phone_copy;
 pub mod push;

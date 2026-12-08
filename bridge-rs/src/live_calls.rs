@@ -771,6 +771,7 @@ fn after_call_delivery(
         title: after_call_title(lang).into(),
         text: if answered { ran.text.clone() } else { after_call_made_text(lang).into() },
         as_written: answered,
+        seen: false,
         run_id: Some(ran.run_id.clone()),
         notify: true,
         files,

@@ -2094,6 +2094,7 @@ pub async fn tell_line(state: &AppState, agent: &AgentConfig, id: &str, text: &s
         title: r.map(|r| r.name).unwrap_or_default(),
         text: text.to_string(),
         as_written: false,
+        seen: false,
         run_id: None,
         notify: false,
         files: Vec::new(),
@@ -2120,6 +2121,7 @@ async fn say(state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, r: &Rou
         title: r.name.clone(),
         text: words.to_string(),
         as_written: false,
+        seen: false,
         run_id: None,
         notify: !r.muted,
         files: Vec::new(),
@@ -2227,6 +2229,7 @@ async fn tell_ended(state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, 
         title: r.name.clone(),
         text: text.to_string(),
         as_written: false,
+        seen: false,
         run_id: None,
         notify: true,
         files: Vec::new(),
@@ -2260,9 +2263,9 @@ async fn report_home(
 }
 
 /// The report where the routine was made (that conversation still there), else under the main conversation; the
-/// agent finds what it said there with the person's next message.
+/// agent finds what it said there with the person's next message (posted.rs).
 async fn deliver(state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, r: &Routine, ran: &crate::background_turn::Ran) -> String {
-    let (home, origin) = report_home(state, pipeline, agent, r, &ran.session).await;
+    let (home, _) = report_home(state, pipeline, agent, r, &ran.session).await;
     let delivery = Delivery {
         agent: agent.clone(),
         session: home,
@@ -2270,6 +2273,7 @@ async fn deliver(state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, r: 
         title: r.name.clone(),
         text: ran.text.clone(),
         as_written: false,
+        seen: false,
         run_id: Some(ran.run_id.clone()),
         notify: true,
         files: crate::made_files::MADE.in_run(&agent.name, &ran.run_id),
@@ -2279,10 +2283,6 @@ async fn deliver(state: &AppState, pipeline: &Pipeline, agent: &AgentConfig, r: 
     }
     // a family agent's report lands in the family's conversation: every member told (family_thread.rs)
     crate::family_thread::routine_reported(state, agent, &r.name, &ran.text, &ran.run_id);
-    if let Some(origin) = origin {
-        let recap = crate::handback::routine_recap(&r.name, &ran.text);
-        let _ = state.briefs.keep_recap(&agent.name, &origin, &recap);
-    }
     "sent".into()
 }
 
@@ -2511,6 +2511,7 @@ pub async fn tell_done(state: &AppState, agent: &AgentConfig, r: &Routine, done:
         title: r.name.clone(),
         text,
         as_written: false,
+        seen: false,
         run_id: None,
         notify: false,
         files: Vec::new(),

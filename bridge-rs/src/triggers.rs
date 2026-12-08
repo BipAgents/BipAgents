@@ -1107,6 +1107,7 @@ pub async fn fire(state: &AppState, id: &str) {
             title: t.name.clone(),
             text: turn.text.clone(),
             as_written: true,
+            seen: false,
             run_id: Some(turn.run_id.clone()),
             notify: true,
             files: Vec::new(),

@@ -1040,6 +1040,11 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
     let config = state.config();
     // « crée un agent » (agent_create.rs): the family's names for Bip's « for whom », read only then
     let family = if crate::agent_create::asks_for_agent(text) { crate::agent_create::family_names(state) } else { Vec::new() };
+    // what the bridge posted in this conversation under the agent's name since (posted.rs): by its thread
+    let conversation = match crate::threads::threads_of(state).thread_of(agent, session).await {
+        Some(thread) => thread.id,
+        None => session.to_string(),
+    };
     let (agent, session, text, kinds) = (agent.clone(), session.to_string(), text.to_string(), kinds.to_vec());
     // a feature to discover, at a good moment (feature_tips.rs): the message's signals, the agent busy or not
     let moment = crate::feature_tips::Moment {
@@ -1070,6 +1075,8 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
             [
                 Some(crate::dates::now::line(&config, &agent)),
                 briefs.take_recap(&agent.name, &session),
+                // a routine's report, a reminder, a watcher's line posted here in its name (posted.rs)
+                crate::posted::take(&config.data_dir(), &agent.name, &conversation, crate::routines::zone(&config)),
                 // its last turn here was cut by the model's length limit (reply_cut.rs)
                 crate::reply_cut::take_note(&agent.name, &session, &lang),
                 // a watcher of its « en panne »: told here, never by a turn of its own (watchers.rs `failed`); not in a
