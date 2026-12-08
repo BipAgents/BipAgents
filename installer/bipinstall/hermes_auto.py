@@ -161,4 +161,25 @@ def follow(config: Path, runner: hermes.Runner, say: Callable[[str], None] = say
     say(ui.bip("busy", f"Updating Hermes with BipAgents: {p.current[:9]} → {p.target[:10]}."))
     code = to_bipagents.run(SimpleNamespace(yes=True), config, hermes_update.agents_of(config), mine, PATCHES,
                             hermes_update.check_agents, hermes_update.remember_patches, plan_made=p)
+    if code == 0:
+        freed = drop_older_backups()
+        if freed:
+            say(ui.note(f"Backups of earlier Hermes updates removed ({freed / 1024 ** 3:.1f} GB): the new one is kept."))
     return code == 0
+
+
+def drop_older_backups(home: Optional[Path] = None) -> int:
+    """Updates by themselves each night would pile up a copy of Hermes per version: only the last update's backup
+    stays (what `--undo-move` uses). Returns the bytes freed."""
+    import shutil
+    from . import to_bipagents
+    last = to_bipagents.last_move(home)
+    root = (home or Path.home()) / to_bipagents.MOVES
+    if last is None or not root.is_dir():
+        return 0
+    freed = 0
+    for folder in root.iterdir():
+        if folder != last and folder.is_dir() and (folder / to_bipagents.JOURNAL).exists():
+            freed += to_bipagents.size_of([folder])
+            shutil.rmtree(folder, ignore_errors=True)
+    return freed

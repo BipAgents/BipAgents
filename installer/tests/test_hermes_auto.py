@@ -154,6 +154,17 @@ def test_behind_the_pin_it_is_updated_through_to_bipagents(checkout, capsys):
     assert "Updating Hermes" in out and "move" not in out.lower()
 
 
+def test_after_an_update_only_its_backup_stays(home):
+    moves = home / tb.MOVES
+    for stamp in ("20261101-043000", "20261208-043000"):
+        (moves / stamp).mkdir(parents=True)
+        (moves / stamp / tb.JOURNAL).write_text("{}")
+        (moves / stamp / "hermes-data.tar.gz").write_bytes(b"x" * 1000)
+    (moves / "notes").mkdir()   # not a backup: left
+    assert hermes_auto.drop_older_backups() >= 1000
+    assert sorted(p.name for p in moves.iterdir()) == ["20261208-043000", "notes"]
+
+
 def test_a_failed_update_says_not_updated(checkout, monkeypatch):
     monkeypatch.setattr(tb, "run", lambda *a, **k: 1)   # rolled back by itself
     assert hermes_auto.follow(checkout.config, Runner()) is False
