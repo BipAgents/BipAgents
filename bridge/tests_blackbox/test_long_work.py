@@ -165,9 +165,10 @@ def browsed(run_id, count, tool="mcp_stealth_click_element"):
     return out
 
 
-# the tests' limit (`[jobs] handoff_seconds`, 90 by default: Alex 08/12 « OK après 90 s »), and a pause past it
-SECONDS = 1
-PAST = SECONDS + 0.4
+# the tests' limit (`[jobs] handoff_seconds`, 90 by default: Alex 08/12 « OK après 90 s »), and a pause past it; 3 s,
+# not 1: under the parallel suite's load a quick run's events reached the bridge more than 1 s after its watch (08/12)
+SECONDS = 3
+PAST = SECONDS + 0.5
 
 
 def slow(run_id, before, after, tool="web_search"):
