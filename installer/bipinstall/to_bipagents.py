@@ -87,8 +87,10 @@ NOT_DATA = {"hermes-agent", "installs", "tools", "pm-runtime", "cache", "caches"
 # Hermes files that BipAgents fixes of earlier sets changed and today's don't (0001, 0004, 0012, 0014, older variants;
 # on the move to v0.23.1: 0006, 0019, the routine parts of 0008 and 0015; on the move to v0.23.5: 0030, upstream since
 # v0.23.2; on the move to v0.23.6: the files of the patches upstream moved (model_tools.py, tools/mcp_tool*.py,
-# tools/tool_search.py, tools/environments/…: now tools/schemas.py, tools/mcp/, tools/deferral.py, terminal_backends/);
-# from the history of hermes/patches/): a Hermes patched with an older BipAgents may still carry them.
+# tools/tool_search.py, tools/environments/…: now tools/schemas.py, tools/mcp/, tools/deferral.py, terminal_backends/;
+# 0015's preview SQL, in hermes_state_common.py on v0.23.1: a shell since v0.23.5); from the history of hermes/patches/:
+# a Hermes patched with an older BipAgents may still carry them (one left out reads as the person's own change and
+# stops every `bipagents update --auto`: test_to_bipagents.py `test_a_hermes_with_the_1_2_fixes_moves_by_itself`).
 EARLIER_FIX_FILES = frozenset({
     "agent/image_store.py", "agent/session_persistence.py", "cli-config.yaml.example", "gateway/run.py",
     "gateway/run_state_db_housekeeping.py", "hermes_state_maintenance.py", "hermes_state_sessions.py",
@@ -105,6 +107,7 @@ EARLIER_FIX_FILES = frozenset({
     "tools/tool_search.py", "tests/tools/test_docker_environment.py", "tests/tools/test_mcp_call_context.py",
     "tests/tools/test_mcp_call_context_parallel.py", "tests/tools/test_mcp_reload_wakes_parked.py",
     "tests/tools/test_mcp_vault_scrub.py", "tests/tools/test_refresh_agent_mcp_tools.py",
+    "hermes_state_common.py",
 })
 
 

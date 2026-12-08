@@ -152,6 +152,30 @@ def test_only_the_persons_own_changes_stop_it(tmp_path):
     assert older == ["gateway/platforms/api_server.py", "agent/image_store.py"]   # an older BipAgents' fixes
 
 
+# hermes/patches as 1.2 shipped them (v0.23.1, 24 patches, 0032 included): the set a Hermes moved by 1.2.1 still carries
+SHIPPED_1_2 = "d13e5ced6"
+
+
+def test_a_hermes_with_the_1_2_fixes_moves_by_itself():
+    """1.2.1 moves Hermes v0.23.1 -> v0.23.6 (merge of 08/12). Every file the 1.2 fixes changed is a BipAgents fix,
+    today's or an earlier set's: none reads as the person's own change, which is a blocker (« changes that aren't
+    BipAgents' fixes ») and stopped `bipagents update --auto` on every install (0015 changed hermes_state_common.py on
+    v0.23.1; measured on a v0.23.1 checkout with the 1.2 fixes: the only one left out)."""
+    root = Path(__file__).resolve().parents[2]
+    def show(*args):
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    if show("cat-file", "-e", f"{SHIPPED_1_2}^{{commit}}").returncode != 0:
+        pytest.skip("no git history here")
+    names = [n for n in show("ls-tree", "--name-only", f"{SHIPPED_1_2}:hermes/patches/").stdout.split()
+             if n.endswith(".patch")]
+    assert len(names) == 24
+    touched = {line.split(" b/", 1)[-1] for name in names
+               for line in show("show", f"{SHIPPED_1_2}:hermes/patches/{name}").stdout.splitlines()
+               if line.startswith("diff --git a/")}
+    assert "hermes_state_common.py" in touched
+    assert sorted(touched - tb.fix_files(root / "hermes" / "patches")) == []
+
+
 def test_older_fixes_are_parked_before_hermes_installer_runs(tmp_path, monkeypatch):
     checkout = tmp_path / "hermes-agent"
     checkout.mkdir()
