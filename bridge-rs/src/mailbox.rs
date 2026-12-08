@@ -644,10 +644,11 @@ pub fn search(
         let keep = limit.clamp(i64::MIN, SEARCH_MAX as i64).max(1) as usize;
         let found = &found[found.len().saturating_sub(keep)..];
         let mut out = Vec::new();
+        let own = crate::mail_tidy::own_addresses(account);
         for uid in found.iter().rev() {
             let (status, data) = conn.uid(
                 "FETCH",
-                &[uid, "(BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)] BODY.PEEK[TEXT]<0.2000>)"],
+                &[uid, "(BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID)] BODY.PEEK[TEXT]<0.2000>)"],
             )?;
             if status != "OK" || data.is_empty() {
                 continue;
@@ -662,6 +663,12 @@ pub fn search(
             item.insert("date".into(), json!(header.get("Date").unwrap_or_default()));
             item.insert("snippet".into(), json!(tk::head(tk::strip(&snippet), SNIPPET_CHARS)));
             item.insert("message_id".into(), json!(message_id_of(parts.first().copied().unwrap_or(b""))));
+            // the person only in Cc: its asks are for the To (first-minutes lab, 08/12: a search alone, the mail not
+            // read, and the To's task was given to the person)
+            let theirs = |name: &str| header_addresses(&header.get(name).unwrap_or_default()).iter().any(|a| own.contains(a));
+            if !theirs("From") && !theirs("To") && theirs("Cc") {
+                item.insert("cc_only".into(), json!(true));
+            }
             out.push(item);
         }
         // where else it may be, when words or a sender found nothing (an empty folder needs no list: review note 5)
@@ -1275,8 +1282,9 @@ subject, then the sender; some mailboxes (Proton through hydroxide) cannot searc
                 .iter()
                 .map(|m| {
                     let g = |k: &str| py::py_str(m.get(k).unwrap_or(&Value::Null));
+                    let cc = if m.get("cc_only").map(py::truthy).unwrap_or(false) { " (your person only in Cc)" } else { "" };
                     format!(
-                        "- id {} · {} · from {} · {}\n  {}",
+                        "- id {} · {} · from {}{cc} · {}\n  {}",
                         g("id"),
                         g("date"),
                         g("from"),

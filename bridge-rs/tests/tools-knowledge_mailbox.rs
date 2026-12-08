@@ -31,7 +31,7 @@ charset=utf-8\r\n\r\n<html><head><style>p{}</style></head><body><p>Votre relev\x
     );
     out.insert(
         "102",
-        b"From: Sam <sam@example.com>\r\nTo: alex@example.com\r\nSubject: Repas dimanche\r\n\
+        b"From: Sam <sam@example.com>\r\nTo: alex@example.com\r\nCc: Alex <alex@gmail.com>\r\nSubject: Repas dimanche\r\n\
 Date: Tue, 20 Oct 2026 18:00:00 +0200\r\nMessage-ID: <s1@example.com>\r\nContent-Type: multipart/mixed; \
 boundary=b\r\n\r\n--b\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nOn mange chez moi ?\r\n--b\r\n\
 Content-Type: application/pdf\r\nContent-Disposition: attachment; filename=menu.pdf\r\n\r\nJVBERi0=\r\n--b--\r\n"
@@ -246,6 +246,9 @@ fn the_agent_searches_reads_and_drafts_in_its_mailboxes_only() {
         "{found}"
     );
     assert!(found.find("a1|INBOX|102").unwrap() < found.find("a1|INBOX|101").unwrap()); // newest first
+    // the person (alex@gmail.com) only in Cc of 102: said on its line, never on 101's (first-minutes lab, 08/12)
+    assert!(found.contains("from Sam <sam@example.com> (your person only in Cc) · Repas dimanche"), "{found}");
+    assert_eq!(found.matches("only in Cc").count(), 1, "{found}");
     let search = log.lock().unwrap().iter().find_map(|e| match e {
         Entry::Uid(c, a) if c == "SEARCH" => Some(a.clone()),
         _ => None,
