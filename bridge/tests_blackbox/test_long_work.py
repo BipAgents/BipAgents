@@ -204,7 +204,8 @@ def test_a_run_that_handed_over_or_a_short_one_is_left_alone(bridges, fakes):
     for run in ("run_h", "run_s"):
         bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": run})
     time.sleep(PAST + 1.0)
-    assert fakes.hermes.steers == []
+    # (25 searches in a row get the brake's own note: test_loop_brake.py)
+    assert not [s for s in fakes.hermes.steers if s["body"]["input"].startswith("[bipagents:handoff]")]
 
 
 def test_a_turn_writing_its_answer_past_the_limit_is_not_steered(bridges, fakes):
@@ -252,11 +253,12 @@ def test_by_default_a_turn_is_handed_over_after_90_seconds(bridges, fakes):
     bridge = bridges.new().start()
     fakes.hermes.runs["run_t"] = browsed("run_t", 2) + [60] + browsed("run_t", 1) + [31] + browsed("run_t", 3)
     bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_t"})
-    time.sleep(62)
-    assert fakes.hermes.steers == []
-    assert wait_until(lambda: fakes.hermes.steers, timeout=45)
+    handoffs = lambda: [s for s in fakes.hermes.steers if s["body"]["input"].startswith("[bipagents:handoff]")]
+    time.sleep(75)
+    assert handoffs() == [], "a call at 60 s: not yet"
+    assert wait_until(handoffs, timeout=60)
     time.sleep(0.5)
-    assert len(fakes.hermes.steers) == 1
+    assert len(handoffs()) == 1
     assert bridge.logged("long run: handing over to a background task (steer)")[0]["seconds"] >= 90
 
 
