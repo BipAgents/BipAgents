@@ -255,6 +255,32 @@ async fn the_proton_port_is_a_setting_of_ones_own_machine() {
     assert_eq!(status, 400);
 }
 
+/// Review 8/12: « Port de Proton » changed while a new Proton mailbox is being tried; it is kept on the new port,
+/// with the others, not left behind on the one it was tried on.
+#[tokio::test]
+async fn a_proton_mailbox_added_while_the_port_changes_takes_the_new_port() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = with_mail(dir.path(), false);
+    let home = TestApp::new(config.clone());
+    let tried: Arc<Mutex<Vec<Dict>>> = Default::default();
+    let opener: Connect = {
+        let (tried, config) = (tried.clone(), config.clone());
+        Arc::new(move |account: &Dict| -> Result<Connection, MailError> {
+            tried.lock().unwrap().push(account.clone());
+            mailbox::of(&config).set_proton_port(1145).unwrap(); // the PUT, in the middle of the login
+            Ok(Box::new(FakeImap { log: Default::default() }))
+        })
+    };
+    let proton = json!({"provider": "proton", "username": "alex@proton.me", "password": "bridge-pass", "agents": []});
+    assert_eq!(send(&home.app.state, &opener, "POST", "/v1/mail/accounts", Some(proton)).await.0, 201);
+    assert_eq!(tried.lock().unwrap()[0]["port"], json!(1143), "tried on the port it was then");
+    assert_eq!(mailbox::of(&config).read().unwrap()[0]["port"], json!(1145));
+    // a port typed in the form is the person's: kept as it is
+    let typed = json!({"provider": "proton", "username": "b@proton.me", "password": "x", "port": 1200, "agents": []});
+    assert_eq!(send(&home.app.state, &opener, "POST", "/v1/mail/accounts", Some(typed)).await.0, 201);
+    assert_eq!(mailbox::of(&config).read().unwrap()[1]["port"], json!(1200));
+}
+
 fn text(result: anyhow::Result<Dict>) -> (bool, String) {
     let result = Value::Object(result.unwrap());
     (result["isError"] == true, result["content"][0]["text"].as_str().unwrap().to_string())
