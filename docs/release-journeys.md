@@ -353,6 +353,12 @@ Premiers résultats (int-1.2.1 `7cbe04e3f`, 05/12) — le brief
   J67 et J71 sont réels : Vie reste « Basique » sur le pont 1.1, et l'appli 1.2 n'a plus le réglage. L'iPhone, arrêté
   après 8 tests, montre les mêmes J47, J39 et J46.
 
+## Carte de couverture (07/12)
+
+Quels parcours critiques sont couverts de bout en bout, en partie ou pas du tout, sur l'iPhone et Android ; les tests
+ajoutés le 07/12 et leur temps ; les connus-rouges ; ce qui reste à faire à la main avant chaque sortie (≈ 35 min) :
+[release-coverage.md](release-coverage.md).
+
 ## Lancer
 
 ```sh
