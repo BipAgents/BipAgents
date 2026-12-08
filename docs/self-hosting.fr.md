@@ -197,15 +197,14 @@ lancent entre eux pour une même demande (depuis leurs rapports, par exemple) se
 Un fichier de la 1.1 qui avait baissé `[jobs] direct_budget_eur` sous ses 0,20 garde cette limite plus basse. Les
 tâches sont comptées aux prix `[jobs] price_in` / `price_cached` / `price_out` s'ils sont donnés, sinon à ceux de
 `[notebook]` ; un jeton relu dans le cache du modèle compte pour un dixième d'un jeton neuf, sauf si `price_cached`
-dit autre chose. Un tour de conversation qui dépasse
-`handoff_tool_calls` (15 par défaut) appels d'outils ou `handoff_seconds` (180 par défaut) reçoit une fois la consigne
-de passer la suite en tâche de fond (`handoff = false` le coupe) ; le pont écrit
+dit autre chose. Un tour de conversation qui a travaillé
+`handoff_seconds` (90 par défaut, qu'il navigue ou non ; aucun compte d'appels d'outils ni d'actions de navigateur)
+reçoit une fois la consigne de passer la suite en tâche de fond (`handoff = false` le coupe), au moment où il lance son
+appel d'outil suivant : un tour qui écrit sa réponse ne la reçoit jamais, si long qu'il ait été. Le pont écrit
 `long run: handing over to a background task (steer)` dans le journal. Jamais pendant qu'un sous-agent
-(`delegate_task`) travaille pour ce tour, et ni ses appels ni son temps ne comptent. Un tour qui navigue avec le
-navigateur visible de l'agent (un outil de navigateur parmi ses `handoff_browser_window` derniers appels, 5 par défaut)
-se regarde en direct : seuls ses propres seuils comptent, `handoff_browser_tool_calls` et `handoff_browser_seconds`
-(par défaut les mêmes que les autres ; 0 : jamais). Un tour qui a reçu la consigne et se termine quand même sans
-passer la main (ni vraie réponse) voit sa tâche de fond lancée par le pont, avec la demande de la personne et ce qui a
+(`delegate_task`) travaille pour ce tour, et le compte repart quand il a fini. Un tour qui a reçu la consigne et se
+termine quand même sans passer la main (ni vraie réponse) voit sa tâche de fond lancée par le pont, avec la demande de
+la personne et ce qui a
 déjà été fait (`handoff_rescue = false` le coupe) ; si elle ne peut pas démarrer, la conversation comme une
 notification le disent.
 

@@ -14,12 +14,13 @@
 //! relay (lan.rs) serves a run's events from the hub and follows the runs started through it, as does a peer's message
 //! (peers.rs), so the brake (loop_brake.rs) counts and stops every turn, not only those the app follows here.
 //!
-//! Long-work safety net (2026-10-22, `[jobs] handoff`): a conversation's run that goes past ~15 tool calls or ~3
-//! minutes is steered once to hand the rest over to a background task (`handoff`). Since 2026-10-24 (owner's report:
-//! a clothes search handed to a sub-agent stopped silently, twice): never while a sub-agent (`delegate_task`) works
-//! for the run, nor while the agent browses with its visible browser (the person watches it live; own thresholds,
-//! never by default), and the time spent in either does not count. A steered run that still ends without handing over
-//! has its task started by the bridge (`rescue`), the conversation told by a `bridge.notice` event before the end.
+//! Long-work safety net (2026-10-22, `[jobs] handoff`): a conversation's turn that has worked 90 seconds (browsing
+//! or not: Alex 08/12, it replaced the 15 tool calls / 15 browser actions, which cut fast checkouts short) is steered
+//! once, when it starts its next tool call, to hand the rest over to a background task (`handoff`). Since 2026-10-24
+//! (owner's report: a clothes search handed to a sub-agent stopped silently, twice): never while a sub-agent
+//! (`delegate_task`) works for the run, and the clock starts again once it is done. A steered run that still ends
+//! without handing over has its task started by the bridge (`rescue`), the conversation told by a `bridge.notice`
+//! event before the end unless the agent's last words already said it goes on in the background.
 //!
 //!
 //! Concurrency (Python runs all this on one event loop): the hub's map of runs and its pending approvals sit
@@ -187,6 +188,28 @@ fn go_on_fits(st: &SubscriptionState) -> bool {
         && st.restarted_as.is_none()
         && st.restart_of.is_none()
         && (st.watched || st.ever_followed)
+}
+
+/// Words that tell the person the work goes on in the background, in the agents' five languages (« Je continue en
+/// arrière-plan », « je te préviens quand c'est prêt »…: also a promise of work or to tell, go_on.rs).
+static GOES_ON: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"(?i)arri[èe]re-plan|t[âa]che de fond|background|segundo plano|hintergrund|achtergrond",
+        r"|je (?:te |vous )?(?:pr[ée]viens|dis) (?:d[èe]s |quand|à la fin)|je continue\b",
+    ))
+    .expect("valid regex")
+});
+
+/// The agent's own last words say it goes on in the background (`rescue`: no bridge notice under them).
+fn says_it_goes_on(words: &str) -> bool {
+    !words.trim().is_empty()
+        && (GOES_ON.is_match(words) || crate::go_on::promises(words) || crate::go_on::promises_to_tell(words))
+}
+
+/// The safety net's one rule (`RunHub::handoff`): the turn has worked `limit` seconds at `now`, counted from its start
+/// (`since`) or from the end of a sub-agent's work (`exempt_until`), whichever is later.
+fn handoff_due(since: f64, exempt_until: f64, now: f64, limit: f64) -> bool {
+    now - since.max(exempt_until) >= limit
 }
 
 fn handoff_tool(tool: &str) -> bool {
@@ -661,14 +684,12 @@ pub struct SubscriptionState {
     pub tools_open: u32,
     pub handed_off: bool,
     pub steered: bool,
-    /// The tool calls that count for the safety net (neither browsing nor during a sub-agent's work; from 0 again
-    /// after a sub-agent), and the run's last tool names (to tell a browsing run).
-    pub counted_calls: u32,
+    /// The run's last tool names.
     pub recent_tools: VecDeque<String>,
     /// `delegate_task` calls not answered yet, sub-agents started and not done (no steer meanwhile).
     pub delegating: u32,
     pub subagents: u32,
-    /// The end of the last stretch that does not count (a sub-agent's work, browsing): the clock starts again there.
+    /// The end of a sub-agent's work for the run: the safety net's clock starts again there.
     pub exempt_until: f64,
     /// A handing-over tool answered it could not; the bridge's rescue was done (or tried).
     pub handoff_failed: bool,
@@ -798,7 +819,6 @@ impl Default for SubscriptionState {
             tools_open: 0,
             handed_off: false,
             steered: false,
-            counted_calls: 0,
             recent_tools: VecDeque::new(),
             delegating: 0,
             subagents: 0,
@@ -3796,14 +3816,16 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         best.map(|(_, sub)| sub)
     }
 
-    /// The long-work safety net (decided 2026-10-22, independent of the model): a run in a person's conversation (not a
-    /// background task's own, whose watch has no end push) that passes `[jobs] handoff_tool_calls` tool calls or
-    /// `handoff_seconds` is steered once, at a tool boundary, to hand the rest over to a background task. Not when the
-    /// agent already did (start_task, notebook_fill); never while a sub-agent works for the run (the
-    /// steer reached the agent with the sub-agent's result and stopped it there, 2026-10-24); a browsing run (a
-    /// browser tool among its last `handoff_browser_window` calls) by `handoff_browser_*` only (never by default), and
-    /// neither the calls nor the time spent browsing or delegating count for the others. The apps hide the steered
-    /// words (HANDOFF_MARK).
+    /// The long-work safety net (decided 2026-10-22, independent of the model; one rule since 08/12, Alex « OK après
+    /// 90 s »): a run in a person's conversation (not a background task's own, whose watch has no end push) that has
+    /// worked `[jobs] handoff_seconds` (90 s) is steered once to hand the rest over to a background task, browsing or
+    /// not (the 15 browser actions it replaced cut a fast checkout short; one measured 54–61 s, 07/12). The clock runs
+    /// from the turn's start (`followed_since`), from the end of a sub-agent's work after one. Only when the run starts
+    /// a tool call past it: the model chose to go on working, and Hermes reads the steer with that call's result. A
+    /// turn writing its answer (no tool call after) is never steered, however long it took: it is about to end. Not
+    /// when the agent already handed over (start_task, notebook_fill); never while a sub-agent works for the run (the
+    /// steer reached the agent with the sub-agent's result and stopped it there, 2026-10-24). The apps hide the
+    /// steered words (HANDOFF_MARK).
     fn handoff(&self, sub: &RunSubscription, st: &mut SubscriptionState, event: &SSEEvent) {
         let tool = event.data.get("tool").or_else(|| event.data.get("name")).and_then(Value::as_str).unwrap_or("");
         let now = crate::py::time_time();
@@ -3828,17 +3850,11 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                 }
                 if delegate_tool(tool) {
                     st.delegating += 1;
-                } else if !browser_tool(tool) && st.delegating == 0 && st.subagents == 0 {
-                    st.counted_calls += 1;
                 }
             }
             "tool.completed" => {
                 if delegate_tool(tool) {
                     st.delegating = st.delegating.saturating_sub(1);
-                    st.exempt_until = now;
-                    st.counted_calls = 0;
-                }
-                if browser_tool(tool) {
                     st.exempt_until = now;
                 }
                 if handoff_tool(tool) && handoff_refused(event) {
@@ -3851,7 +3867,6 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             SUBAGENT_DONE => {
                 st.subagents = st.subagents.saturating_sub(1);
                 st.exempt_until = now;
-                st.counted_calls = 0;
             }
             _ => {}
         }
@@ -3862,7 +3877,8 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         if st.steered || st.braked || st.handed_off || !conversation || st.finished || held {
             return;
         }
-        if !matches!(event.r#type.as_str(), "tool.started" | "tool.completed") {
+        // a new tool call: the turn goes on working (a delegate_task call is held above)
+        if event.r#type != "tool.started" {
             return;
         }
         let Some(shared) = self.config.as_ref() else { return };
@@ -3870,21 +3886,12 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         if !jobs.handoff || !may_hand_off(&shared.get(), &sub.agent.name, &sub.run_id) {
             return;
         }
-        let window = jobs.handoff_browser_window.max(1) as usize;
-        let browsing = st.recent_tools.iter().rev().take(window).any(|t| browser_tool(t));
-        let over = if browsing {
-            let seconds = now - st.followed_since;
-            (jobs.handoff_browser_tool_calls > 0 && st.tool_calls >= jobs.handoff_browser_tool_calls)
-                || (jobs.handoff_browser_seconds > 0.0 && seconds >= jobs.handoff_browser_seconds)
-        } else {
-            let seconds = now - st.followed_since.max(st.exempt_until);
-            st.counted_calls >= jobs.handoff_tool_calls || seconds >= jobs.handoff_seconds
-        };
-        if !over {
+        if !handoff_due(st.followed_since, st.exempt_until, now, jobs.handoff_seconds) {
             return;
         }
         st.steered = true;
         let seconds = now - st.followed_since;
+        let browsing = browser_tool(tool);
         let (hermes, agent, run_id, calls) =
             (self.hermes.clone(), sub.agent.clone(), sub.run_id.clone(), st.tool_calls);
         tracing::info!(agent = %agent.name, run_id = %run_id, tool_calls = calls, seconds = seconds.round() as i64,
@@ -3901,7 +3908,8 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
     /// shorter than `RESCUE_REPLY_CHARS`: « je continue en arrière-plan » said but not done, or nothing) has its task
     /// started by the bridge: the person's request (the conversation's last message from them) and what the run did so
     /// far (its tool steps, its words), under the hidden limit (jobs.rs `limit_eur`). Refused (too many at once…): said,
-    /// with a push. The conversation is told by a `bridge.notice` event (before the run's end, so a follower shows it).
+    /// with a push. The conversation is told by a `bridge.notice` event (before the run's end, so a follower shows it),
+    /// unless the agent's last words already say it goes on in the background (`says_it_goes_on`: said once, 08/12).
     async fn rescue(self: &Arc<Self>, sub: &Arc<RunSubscription>, terminal: &SSEEvent) {
         if !matches!(terminal.r#type.as_str(), "run.completed" | "run.failed") {
             return;
@@ -3912,7 +3920,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             return;
         }
         let output = terminal.final_text();
-        let (session, steps, said) = {
+        let (session, steps, said, told) = {
             let mut st = lock(&sub.state);
             if !st.steered
                 || st.handed_off
@@ -3934,6 +3942,8 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             if output.trim().chars().count().max(answer.trim().chars().count()) >= RESCUE_REPLY_CHARS {
                 return;
             }
+            // its last words already tell the person it goes on in the background: said once, no notice under them
+            let told = says_it_goes_on(&answer) || says_it_goes_on(&output);
             st.rescued = true;
             let steps: Vec<String> = st
                 .backlog
@@ -3949,7 +3959,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                     Some(if preview.is_empty() { format!("- {tool}") } else { format!("- {tool}: {preview}") })
                 })
                 .collect();
-            (st.session_id.clone(), steps, said)
+            (st.session_id.clone(), steps, said, told)
         };
         let Some(jobs) = self.jobs.get().and_then(std::sync::Weak::upgrade) else {
             tracing::warn!(agent = %sub.agent.name, run_id = %sub.run_id, "long run: no background tasks to hand over to");
@@ -3986,8 +3996,11 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         match started {
             Ok(job) => {
                 let job_id = crate::tools_knowledge::str_or_empty(job.get("id"));
-                tracing::info!(agent = %agent.name, run_id = %sub.run_id, job = %job_id,
+                tracing::info!(agent = %agent.name, run_id = %sub.run_id, job = %job_id, told = told,
                     "long run: the bridge started the background task");
+                if told {
+                    return;
+                }
                 // what the agent launched, said in its conversation (1.2: no task shown, its result comes back there)
                 notice.insert("code".into(), json!("handoff_started"));
                 notice.insert(
@@ -5920,6 +5933,30 @@ mod tests {
         hub.flush_media(&sub);
         let deltas: String = lock(&sub.state).backlog.iter().filter(|e| is_delta(&e.r#type)).map(|e| e.text()).collect();
         assert_eq!(deltas, "Merci\nME");
+    }
+
+    /// Alex 08/12 « OK après 90 s »: one rule, 90 s of work in the turn (from the end of a sub-agent's work after one),
+    /// never a count of calls.
+    #[test]
+    fn the_safety_net_hands_over_after_90_seconds_of_work() {
+        let limit = crate::config::JobsConfig::default().handoff_seconds;
+        assert_eq!(limit, 90.0);
+        assert!(!handoff_due(1000.0, 0.0, 1089.9, limit), "a fast checkout, however many calls");
+        assert!(handoff_due(1000.0, 0.0, 1090.0, limit));
+        assert!(!handoff_due(1000.0, 1060.0, 1120.0, limit), "the clock starts again after a sub-agent's work");
+        assert!(handoff_due(1000.0, 1060.0, 1150.0, limit));
+    }
+
+    #[test]
+    fn a_rescued_turn_that_said_it_goes_on_gets_no_notice() {
+        for said in ["Je continue en arrière-plan.", "Je continue en tâche de fond, je te préviens quand c'est prêt.",
+                     "I'll keep going in the background.", "Ich mache im Hintergrund weiter.",
+                     "Sigo en segundo plano.", "Ik ga op de achtergrond verder.", "Je te dis quand c'est prêt !"] {
+            assert!(says_it_goes_on(said), "{said}");
+        }
+        for said in ["", "  ", "Voici trois vestes : Uniqlo 79 €, Arket 129 €.", "Désolé, je n'ai rien trouvé."] {
+            assert!(!says_it_goes_on(said), "{said}");
+        }
     }
 
     #[test]

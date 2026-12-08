@@ -1,9 +1,10 @@
 """Long work handed to background tasks (decided 2026-10-22; invisible since 1.2, Alex 28/11): `start_task` under the
 hidden money limit (`[jobs] limit_eur`, 1 € at the `[notebook]` prices, five times that at home), never a budget said
 to the agent; `notebook_fill`; « Remplir mon Carnet » for every agent in turn (`/v1/notebook/fill`); and the bridge's
-safety net, which steers a long conversation run once to hand the rest over (`[jobs] handoff…`): never while a
-sub-agent works (2026-10-24), browsing included since 1.2 (its own thresholds, the same by default), and a steered run
-that stops without handing over gets its task from the bridge, said in the run (or why it couldn't)."""
+safety net, which steers a conversation turn once to hand the rest over after 90 s of work (`[jobs] handoff_seconds`,
+browsing or not: Alex 08/12, it replaced the 15 calls / 15 browser actions), at its next tool call: never while a
+sub-agent works (2026-10-24), never a turn writing its answer; a steered run that stops without handing over gets its
+task from the bridge, said in the run (or why it couldn't) unless the agent's words already said it."""
 import itertools
 import json
 import threading
@@ -155,11 +156,30 @@ def tools(run_id, count, tool="web_search"):
     return [sse("tool.started", run_id=run_id, tool=tool, preview=f"x {next(PREVIEWS)}") for _ in range(count)]
 
 
+def browsed(run_id, count, tool="mcp_stealth_click_element"):
+    """Quick browser actions, each answered at once."""
+    out = []
+    for _ in range(count):
+        out += [sse("tool.started", run_id=run_id, tool=tool, preview=f"x {next(PREVIEWS)}"),
+                sse("tool.completed", run_id=run_id, tool=tool, error=False)]
+    return out
+
+
+# the tests' limit (`[jobs] handoff_seconds`, 90 by default: Alex 08/12 « OK après 90 s »), and a pause past it
+SECONDS = 1
+PAST = SECONDS + 0.4
+
+
+def slow(run_id, before, after, tool="web_search"):
+    """A turn that works past the limit: `before` calls, a pause past it, then `after` calls."""
+    return tools(run_id, before, tool) + [PAST] + tools(run_id, after, tool)
+
+
 def test_a_long_conversation_run_is_steered_once_to_hand_over(bridges, fakes):
     bridge = bridges.new()
-    bridge.config["jobs"] = {"handoff_tool_calls": 3}
+    bridge.config["jobs"] = {"handoff_seconds": SECONDS}
     bridge.start()
-    fakes.hermes.runs["run_l"] = tools("run_l", 8) + [sse("run.completed", run_id="run_l", output="ok")]
+    fakes.hermes.runs["run_l"] = slow("run_l", 2, 6) + [sse("run.completed", run_id="run_l", output="ok")]
     assert bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_l"}).status_code == 200
     assert wait_until(lambda: fakes.hermes.steers)
     time.sleep(0.5)
@@ -168,55 +188,98 @@ def test_a_long_conversation_run_is_steered_once_to_hand_over(bridges, fakes):
     assert steer["run_id"] == "run_l" and steer["body"]["input"].startswith("[bipagents:handoff] This is long:")
     assert "start_task" in steer["body"]["input"]
     logged = bridge.logged("long run: handing over to a background task (steer)")
-    assert len(logged) == 1 and logged[0]["tool_calls"] == 3
+    # at the first call started past the limit, once
+    assert len(logged) == 1 and logged[0]["tool_calls"] == 3 and logged[0]["seconds"] >= SECONDS
 
 
 def test_a_run_that_handed_over_or_a_short_one_is_left_alone(bridges, fakes):
     bridge = bridges.new()
-    bridge.config["jobs"] = {"handoff_tool_calls": 3}
+    bridge.config["jobs"] = {"handoff_seconds": SECONDS}
     bridge.start()
-    fakes.hermes.runs["run_h"] = (tools("run_h", 1) + tools("run_h", 1, "mcp_bipagents_start_task") + tools("run_h", 5)
-                                  + [sse("run.completed", run_id="run_h", output="ok")])
-    fakes.hermes.runs["run_s"] = tools("run_s", 2) + [sse("run.completed", run_id="run_s", output="ok")]
+    fakes.hermes.runs["run_h"] = (tools("run_h", 1) + tools("run_h", 1, "mcp_bipagents_start_task") + [PAST]
+                                  + tools("run_h", 5) + [sse("run.completed", run_id="run_h", output="ok")])
+    # many calls, quick: never a count of calls (08/12)
+    fakes.hermes.runs["run_s"] = tools("run_s", 25) + [sse("run.completed", run_id="run_s", output="ok")]
     for run in ("run_h", "run_s"):
         bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": run})
-    time.sleep(1.5)
+    time.sleep(PAST + 1.0)
     assert fakes.hermes.steers == []
+
+
+def test_a_turn_writing_its_answer_past_the_limit_is_not_steered(bridges, fakes):
+    """A turn about to end (the model writes its answer, no tool call after) is never steered, however long it took:
+    the steer only comes when it starts another tool call past the limit."""
+    bridge = bridges.new()
+    bridge.config["jobs"] = {"handoff_seconds": SECONDS}
+    bridge.start()
+    fakes.hermes.runs["run_e"] = (tools("run_e", 3) + [sse("tool.completed", run_id="run_e", tool="web_search", error=False),
+                                                       PAST, sse("message.delta", run_id="run_e", delta="Voilà."),
+                                                       sse("run.completed", run_id="run_e", output="Voilà.")])
+    events = follow(bridge, "run_e")
+    time.sleep(0.5)
+    assert fakes.hermes.steers == [] and "bridge.notice" not in [n for n, _ in events]
+    assert jobs(bridge) == []
+
+
+def test_a_fast_checkout_is_never_handed_over(bridges, fakes):
+    """07/12 (speed work): the 15 browser actions cut a fast checkout short. With the default 90 s, twenty quick
+    browser actions stay in the conversation."""
+    bridge = bridges.new().start()
+    fakes.hermes.runs["run_c"] = (browsed("run_c", 4, "mcp_stealth_navigate") + browsed("run_c", 16)
+                                  + [sse("run.completed", run_id="run_c", output="Commande passée.")])
+    bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_c"})
+    time.sleep(2.0)
+    assert fakes.hermes.steers == []
+
+
+def test_a_slow_browsing_turn_is_handed_over_once(bridges, fakes):
+    bridge = bridges.new()
+    bridge.config["jobs"] = {"handoff_seconds": SECONDS}
+    bridge.start()
+    fakes.hermes.runs["run_b"] = browsed("run_b", 3) + [PAST] + browsed("run_b", 6) + [
+        sse("run.completed", run_id="run_b", output="ok")]
+    bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_b"})
+    assert wait_until(lambda: fakes.hermes.steers)
+    time.sleep(0.5)
+    assert [s["run_id"] for s in fakes.hermes.steers] == ["run_b"]
+    logged = bridge.logged("long run: handing over to a background task (steer)")
+    assert len(logged) == 1 and logged[0]["tool_calls"] == 4 and logged[0]["browsing"] is True
+
+
+@pytest.mark.slow
+def test_by_default_a_turn_is_handed_over_after_90_seconds(bridges, fakes):
+    bridge = bridges.new().start()
+    fakes.hermes.runs["run_t"] = browsed("run_t", 2) + [60] + browsed("run_t", 1) + [31] + browsed("run_t", 3)
+    bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_t"})
+    time.sleep(62)
+    assert fakes.hermes.steers == []
+    assert wait_until(lambda: fakes.hermes.steers, timeout=45)
+    time.sleep(0.5)
+    assert len(fakes.hermes.steers) == 1
+    assert bridge.logged("long run: handing over to a background task (steer)")[0]["seconds"] >= 90
 
 
 def test_the_safety_net_can_be_turned_off(bridges, fakes):
     bridge = bridges.new()
-    bridge.config["jobs"] = {"handoff": False, "handoff_tool_calls": 3}
+    bridge.config["jobs"] = {"handoff": False, "handoff_seconds": SECONDS}
     bridge.start()
-    fakes.hermes.runs["run_o"] = tools("run_o", 8) + [sse("run.completed", run_id="run_o", output="ok")]
+    fakes.hermes.runs["run_o"] = slow("run_o", 1, 6) + [sse("run.completed", run_id="run_o", output="ok")]
     bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_o"})
-    time.sleep(1.5)
+    time.sleep(PAST + 1.0)
     assert fakes.hermes.steers == []
 
 
 def test_a_background_tasks_own_run_is_never_steered(bridges, fakes):
     bridge = bridges.new()
-    bridge.config["jobs"] = {"handoff_tool_calls": 3}
+    bridge.config["jobs"] = {"handoff_seconds": SECONDS}
     bridge.start()
     fakes.hermes.rounds = 1000
-    fakes.hermes.runs["r1"] = tools("r1", 8)
+    fakes.hermes.runs["r1"] = slow("r1", 1, 6)
     give_token(bridge)
     assert not call(bridge, "start_task", {"title": "Long", "instructions": "Fais-le en entier."})["isError"]
     assert wait_until(lambda: len(fakes.hermes.seen("/v1/runs/r1/events")) >= 1)
-    time.sleep(1.5)
+    time.sleep(PAST + 1.0)
     assert fakes.hermes.steers == []
-
-
-@pytest.mark.slow
-def test_a_run_going_on_for_minutes_is_steered_too(bridges, fakes):
-    bridge = bridges.new()
-    bridge.config["jobs"] = {"handoff_seconds": 5}
-    bridge.start()
-    fakes.hermes.runs["run_t"] = tools("run_t", 1) + [6] + tools("run_t", 1)
-    bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_t"})
-    time.sleep(2)
-    assert fakes.hermes.steers == []
-    assert wait_until(lambda: fakes.hermes.steers, timeout=15)
 
 
 # -- 2026-10-24: never during a sub-agent's work or browsing, and never ending silently ---------------------------------
@@ -244,15 +307,17 @@ def follow(bridge, run_id, session="api_c"):
 @pytest.mark.slow
 def test_no_steer_while_a_sub_agent_works_for_the_run(bridges, fakes):
     bridge = bridges.new()
-    bridge.config["jobs"] = {"handoff_tool_calls": 3, "handoff_seconds": 5}
+    bridge.config["jobs"] = {"handoff_seconds": 5}
     bridge.start()
     gate = threading.Event()
     fakes.hermes.runs["run_d"] = (tools("run_d", 2) + tools("run_d", 1, "delegate_task")
                                   + [sse("subagent.start", run_id="run_d", goal="Chercher des vestes")]
                                   + tools("run_d", 3) + [gate, 6]
                                   + [sse("subagent.complete", run_id="run_d", status="completed"),
-                                     sse("tool.completed", run_id="run_d", tool="delegate_task", error=False),
-                                     sse("message.delta", run_id="run_d", delta="Voilà trois vestes."),
+                                     sse("tool.completed", run_id="run_d", tool="delegate_task", error=False)]
+                                  # the clock starts again once the sub-agent is done
+                                  + tools("run_d", 1)
+                                  + [sse("message.delta", run_id="run_d", delta="Voilà trois vestes."),
                                      sse("run.completed", run_id="run_d", output="Voilà trois vestes.")])
     bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_d"})
     time.sleep(1.0)
@@ -263,35 +328,17 @@ def test_no_steer_while_a_sub_agent_works_for_the_run(bridges, fakes):
     assert jobs(bridge) == []
 
 
-def test_a_browsing_run_follows_its_own_thresholds(bridges, fakes):
-    """Since 1.2 a browsing run goes to the background too (Alex 28/11), by its own thresholds (by default the same
-    as the others': test_subtasks_hidden.py); none set: left alone."""
-    bridge = bridges.new()
-    bridge.config["jobs"] = {"handoff_tool_calls": 3, "handoff_browser_tool_calls": 0, "handoff_browser_seconds": 0}
-    bridge.start()
-    fakes.hermes.runs["run_b"] = (tools("run_b", 1) + tools("run_b", 10, "mcp_stealth_navigate")
-                                  + [sse("run.completed", run_id="run_b", output="ok")])
-    bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_b"})
-    time.sleep(1.5)
-    assert fakes.hermes.steers == []
-    other = bridges.new()
-    other.config["jobs"] = {"handoff_tool_calls": 3, "handoff_browser_tool_calls": 6, "handoff_browser_seconds": 0}
-    other.start()
-    fakes.hermes.runs["run_b2"] = tools("run_b2", 10, "mcp_stealth_click_element")
-    other.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_b2"})
-    assert wait_until(lambda: fakes.hermes.steers)
-    time.sleep(0.5)
-    assert [s["run_id"] for s in fakes.hermes.steers] == ["run_b2"]
-    assert other.logged("long run: handing over to a background task (steer)")[0]["tool_calls"] == 6
+# words that don't say the work goes on (the agent stopped half-way): the bridge says it in a notice
+SAID = "Trois vestes vues pour l'instant."
 
 
 def test_a_steered_run_that_stops_without_handing_over_gets_its_task_started(bridges, fakes):
-    bridge = with_device(bridges, {"handoff_tool_calls": 3})
+    bridge = with_device(bridges, {"handoff_seconds": SECONDS})
     fakes.hermes.rounds = 1000
     fakes.hermes.add_session("api_c", [{"role": "user", "content": ASKED}])
-    fakes.hermes.runs["run_r"] = (tools("run_r", 4)
-                                  + [sse("message.delta", run_id="run_r", delta="Je continue en arrière-plan."),
-                                     sse("run.completed", run_id="run_r", output="Je continue en arrière-plan.")])
+    fakes.hermes.runs["run_r"] = (slow("run_r", 1, 3)
+                                  + [sse("message.delta", run_id="run_r", delta=SAID),
+                                     sse("run.completed", run_id="run_r", output=SAID)])
     events = follow(bridge, "run_r")
     assert wait_until(lambda: len(fakes.hermes.steers) == 1)
     assert [name for name, _ in events][-2:] == ["bridge.notice", "run.completed"]
@@ -303,7 +350,7 @@ def test_a_steered_run_that_stops_without_handing_over_gets_its_task_started(bri
     assert (job["state"], job["proposed_by"], job["budget_eur"], job["from_session"]) == (
         "running", "rescue", LIMIT_EUR, "api_c")
     assert ASKED in job["prompt"] and "- web_search: x" in job["prompt"]
-    assert "Je continue en arrière-plan." in job["prompt"]
+    assert SAID in job["prompt"]
     assert ASKED in fakes.hermes.started["r1"]["input"]
     # no task's push of its own (1.2): the notice is in the conversation, the result will come as its message
     time.sleep(1.0)
@@ -329,7 +376,7 @@ def test_a_rescued_task_takes_the_persons_words_never_hermes_wrapper(bridges, fa
     row of the instant line's note steered into the turn (20/11), an empty wrapper once the note was out (and before
     that, the time line on top of every message). The task's title and request, the notice and the push now say what
     the person asked, with what they added while it worked."""
-    bridge = with_device(bridges, {"handoff_tool_calls": 3})
+    bridge = with_device(bridges, {"handoff_seconds": SECONDS})
     fakes.hermes.rounds = 1000
     now = "<!--bip:now samedi 21 novembre 2026, 01:44, Europe/Paris (UTC+01:00)-->"
     line = ("<!--bip:answered The app already showed this at once, in your name, as the start of your reply: « Je "
@@ -342,9 +389,9 @@ def test_a_rescued_task_takes_the_persons_words_never_hermes_wrapper(bridges, fa
         steered("En noir plutôt\n\n<!--bip:answered The app already answered this message at once.-->"),
         steered("[bipagents:handoff] This is long: hand the rest over to a background task"),
     ])
-    fakes.hermes.runs["run_r"] = (tools("run_r", 4)
-                                  + [sse("message.delta", run_id="run_r", delta="Je continue en arrière-plan."),
-                                     sse("run.completed", run_id="run_r", output="Je continue en arrière-plan.")])
+    fakes.hermes.runs["run_r"] = (slow("run_r", 1, 3)
+                                  + [sse("message.delta", run_id="run_r", delta=SAID),
+                                     sse("run.completed", run_id="run_r", output=SAID)])
     events = follow(bridge, "run_r")
     assert [name for name, _ in events][-2:] == ["bridge.notice", "run.completed"]
     notice = events[-2][1]
@@ -363,7 +410,7 @@ def test_a_rescued_task_takes_the_persons_words_never_hermes_wrapper(bridges, fa
 def test_a_refused_start_task_is_said(bridges, fakes):
     """The agent's start_task refused (five tasks already): the bridge's own start refused too; said in the
     conversation, with a push, never a proposal (1.2: nobody could start it)."""
-    bridge = with_device(bridges, {"handoff_tool_calls": 3})
+    bridge = with_device(bridges, {"handoff_seconds": SECONDS})
     give_token(bridge)
     fakes.hermes.rounds = 1000
     fakes.hermes.add_session("api_c", [{"role": "user", "content": ASKED}])
@@ -372,7 +419,7 @@ def test_a_refused_start_task_is_said(bridges, fakes):
                     session="api_person")
         assert text_of(made).startswith("Started in the background"), made
     refused = "Not started: this agent already has five background tasks running. Do what you can here."
-    fakes.hermes.runs["run_f"] = (tools("run_f", 3)
+    fakes.hermes.runs["run_f"] = (slow("run_f", 1, 2)
                                   + [sse("tool.started", run_id="run_f", tool="mcp_bipagents_start_task", preview="x"),
                                      sse("tool.completed", run_id="run_f", tool="mcp_bipagents_start_task", error=True,
                                          preview=refused),
@@ -385,12 +432,27 @@ def test_a_refused_start_task_is_said(bridges, fakes):
     assert bridge.logged("long run: hand-over refused")
 
 
+def test_a_steered_run_that_said_it_goes_on_is_told_once(bridges, fakes):
+    """08/12: the agent's own last words say it goes on in the background (without start_task): the bridge starts the
+    task, and adds no notice under those words (said once)."""
+    bridge = with_device(bridges, {"handoff_seconds": SECONDS})
+    fakes.hermes.rounds = 1000
+    fakes.hermes.add_session("api_c", [{"role": "user", "content": ASKED}])
+    said = "Je continue en arrière-plan, je te préviens quand c'est prêt."
+    fakes.hermes.runs["run_g"] = (slow("run_g", 1, 3) + [sse("message.delta", run_id="run_g", delta=said),
+                                                         sse("run.completed", run_id="run_g", output=said)])
+    events = follow(bridge, "run_g")
+    assert "bridge.notice" not in [name for name, _ in events]
+    assert [j["proposed_by"] for j in jobs(bridge)] == ["rescue"]
+    assert bridge.logged("long run: the bridge started the background task")[0]["told"] is True
+
+
 def test_a_steered_run_that_answered_after_all_is_not_rescued(bridges, fakes):
     bridge = bridges.new()
-    bridge.config["jobs"] = {"handoff_tool_calls": 3}
+    bridge.config["jobs"] = {"handoff_seconds": SECONDS}
     bridge.start()
     answer = "Voici trois vestes en laine bleue. " * 30
-    fakes.hermes.runs["run_a"] = tools("run_a", 4) + [sse("message.delta", run_id="run_a", delta=answer),
+    fakes.hermes.runs["run_a"] = slow("run_a", 1, 3) + [sse("message.delta", run_id="run_a", delta=answer),
                                                       sse("run.completed", run_id="run_a", output=answer)]
     events = follow(bridge, "run_a")
     assert wait_until(lambda: len(fakes.hermes.steers) == 1) and "bridge.notice" not in [n for n, _ in events]
