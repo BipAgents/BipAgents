@@ -1292,3 +1292,63 @@ mod tests {
         assert_eq!(settings(&dir).thinking.as_deref(), Some("low"));
     }
 }
+
+#[cfg(test)]
+mod tool_search_kept {
+    use super::*;
+
+    /// Wellness's file after the 7/12 fix (outils/wellness-recherche-off.sh, PyYAML's safe_dump): `enabled: 'off'` for
+    /// a strict local server, beside the defer list a bridge wrote.
+    const THEIRS: &str = "model:\n  provider: custom\n  default: dgx-spark\ntools:\n  tool_search:\n    defer:\n    - '!bipagents'\n    - computer_use\n    enabled: 'off'\n    threshold_pct: 3\n  order_first:\n  - terminal\nmcp_servers:\n  bipagents:\n    url: http://127.0.0.1:9210/mcp\n";
+
+    fn search(path: &Path) -> Yaml {
+        load(path).unwrap().get("tools").and_then(|t| t.get("tool_search")).cloned().unwrap()
+    }
+
+    #[test]
+    fn the_tool_diet_writes_its_defer_and_keeps_the_persons_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, THEIRS).unwrap();
+        let diet = crate::tool_diet::diet("wellness", &[], false, false, false);
+        assert!(edit(&path, |data| {
+            if let Some(dieted) = crate::tool_diet::with_diet(data, &diet) {
+                *data = dieted;
+            }
+        })
+        .unwrap());
+        let s = search(&path);
+        assert_eq!(s.get("enabled"), Some(&Yaml::str("off")));
+        assert_eq!(s.get("threshold_pct"), Some(&Yaml::Int(3)));
+        assert!(matches!(s.get("defer"), Some(Yaml::Seq(items)) if items.len() == diet.defer.len()));
+    }
+
+    #[test]
+    fn a_hands_off_profile_keeps_its_tool_search_byte_for_byte() {
+        // the person's own Hermes: the diet's rewrite of `tools` is never written there, only the bridge tools' entry
+        let home = tempfile::tempdir().unwrap();
+        let profile = home.path().join("profiles").join("wellness");
+        std::fs::create_dir_all(&profile).unwrap();
+        let path = profile.join("config.yaml");
+        let text = THEIRS.replace("    enabled: 'off'\n", "    enabled: 'off'  # strict local server\n");
+        std::fs::write(&path, &text).unwrap();
+        set_hands_off(Some(home.path().to_path_buf()));
+        let diet = crate::tool_diet::diet("wellness", &[], false, false, false);
+        assert!(!edit(&path, |data| {
+            if let Some(dieted) = crate::tool_diet::with_diet(data, &diet) {
+                *data = dieted;
+            }
+        })
+        .unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // with the bridge tools' entry changed too: only its lines
+        edit(&path, |data| {
+            if let Some(dieted) = crate::tool_diet::with_diet(data, &diet) {
+                *data = dieted;
+            }
+            set_server(data, crate::agent_tools::SERVER_NAME, Some(&[("url", Yaml::str("http://127.0.0.1:9211/mcp"))]));
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text.replace(":9210/", ":9211/"));
+    }
+}
