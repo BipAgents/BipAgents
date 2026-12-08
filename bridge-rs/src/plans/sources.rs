@@ -2058,6 +2058,7 @@ async fn ended(state: &AppState, agent: &str, account: &str, name: &str, ends: f
         title: name.to_string(),
         text: line,
         as_written: false,
+        seen: false,
         run_id: None,
         notify: false,
         files: Vec::new(),

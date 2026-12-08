@@ -776,6 +776,7 @@ async fn alert(state: &AppState, agent: &AgentConfig, conn: &Connector, text: St
         title: conn.name.clone(),
         text,
         as_written: false,
+        seen: false,
         run_id: None,
         notify: false,
         files: Vec::new(),
@@ -828,6 +829,8 @@ async fn wake(state: &AppState, agent: &AgentConfig, conn: &Connector, note: Str
         title: conn.name.clone(),
         text,
         as_written: false,
+        // its own turn wrote them in that very conversation: Hermes has them (a template: it does not)
+        seen: by_agent,
         run_id: None,
         notify: urgent,
         files: Vec::new(),
@@ -1165,6 +1168,7 @@ pub async fn repair(state: &AppState, agent: &AgentConfig, id: &str) {
         title: conn.name.clone(),
         text,
         as_written: false,
+        seen: true, // its repair turn wrote them there
         run_id: None,
         notify: true,
         files: Vec::new(),

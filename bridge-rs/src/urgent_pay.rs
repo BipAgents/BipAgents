@@ -931,6 +931,7 @@ async fn tell(state: &AppState, agent: &AgentConfig, conn: &Connector, session: 
         title: conn.name.clone(),
         text,
         as_written: false,
+        seen: false,
         run_id: None,
         notify,
         files: Vec::new(),
