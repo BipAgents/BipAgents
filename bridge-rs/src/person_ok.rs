@@ -219,6 +219,27 @@ impl Drop for CardGone {
     }
 }
 
+/// The turn `run` waits for the person's answer to a card while this lives: not its work for the long-work safety net
+/// (runs.rs `person_waits`).
+struct PersonWaits(Arc<crate::runs::RunHub>, String, Option<String>);
+
+impl PersonWaits {
+    fn start(hub: &Arc<crate::runs::RunHub>, agent: &str, run: Option<&str>) -> PersonWaits {
+        if let Some(run) = run {
+            hub.person_waits(agent, run, true);
+        }
+        PersonWaits(hub.clone(), agent.to_string(), run.map(str::to_string))
+    }
+}
+
+impl Drop for PersonWaits {
+    fn drop(&mut self) {
+        if let Some(run) = &self.2 {
+            self.0.person_waits(&self.1, run, false);
+        }
+    }
+}
+
 /// The person's answer to `card`, for `agent`'s call (see the module's comment).
 pub async fn ask(state: &AppState, agent: &AgentConfig, card: Card) -> Answer {
     let config = state.config();
@@ -249,6 +270,7 @@ pub async fn ask(state: &AppState, agent: &AgentConfig, card: Card) -> Answer {
               notify: notify.clone() },
     );
     let _gone = CardGone(id.clone());
+    let _waits = PersonWaits::start(&state.hub, &agent.name, turn.as_deref());
     let run = format!("{RUN_PREFIX}{id}");
     crate::card_place::place_for(state, agent, &run, turn.as_deref()).await;
     state.push.notify_bridge_card(&agent.name, &line, "mail_request", &run).await;
