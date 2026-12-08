@@ -514,12 +514,11 @@ static GOES_ON: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// The reply's end says the work goes on in the background (a steered turn's last words, runs.rs `rescue`), or
-/// announces work (`promises`, `promises_to_tell`), and does not wait for the person (a question: « Tu veux que je
-/// continue en arrière-plan ? »).
+/// announces work (`promises`), and does not wait for the person (a question: « Tu veux que je continue en
+/// arrière-plan ? »). Not `promises_to_tell`: « Je te dis quand même : … » is no promise of work.
 pub fn goes_on(reply: &str) -> bool {
     let Some(tail) = tail_of(reply) else { return false };
-    let said = GOES_ON.find_iter(&tail).last().is_some_and(|m| stands(&tail, m.start()));
-    said || promises(reply) || promises_to_tell(reply)
+    GOES_ON.find_iter(&tail).last().is_some_and(|m| stands(&tail, m.start())) || promises(reply)
 }
 
 /// The reply's end promises to tell the person later about something it will have to notice, and does not wait for
