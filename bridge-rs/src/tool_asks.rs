@@ -493,7 +493,11 @@ pub fn askable(config: &Config, agent: &AgentConfig) -> Vec<Item> {
     if crate::agents_admin::managed(config, &agent.name).is_ok() {
         let seen = TOOLSETS.lock().unwrap_or_else(|e| e.into_inner()).get(&agent.name).cloned().unwrap_or_default();
         for (name, (label, on)) in seen {
-            if !on && !known.contains(&name.as_str()) && name != crate::tool_diet::CRON_TOOLSET {
+            if !on
+                && !known.contains(&name.as_str())
+                && name != crate::tool_diet::CRON_TOOLSET
+                && name != crate::no_nous::CONNECTIONS_TOOLSET
+            {
                 out.push(toolset_item(&name, &label));
             }
         }

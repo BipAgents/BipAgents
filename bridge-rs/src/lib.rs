@@ -139,6 +139,8 @@ pub mod files_kept;
 pub mod household_asks;
 pub mod households;
 pub mod own_skills;
+/// Nous Research's hosted services (Connectors, guest identity) off in the profiles the bridge manages.
+pub mod no_nous;
 pub mod profile_files;
 pub mod skill_library;
 /// Credentials and the shared hub: the person's agents keep theirs there, a project agent leaves it at once.

@@ -328,6 +328,11 @@ CLARIFY_WAIT = (("agent.clarify_timeout", "3600"), ("clarify.timeout", "3600"))
 # api_server.py `_resolve_max_concurrent_runs`). Five background tasks left five runs for the conversations, the Live
 # and the routines; a run without a browser costs a few MB (the model is remote), so 16.
 HUB_RUNS = ("gateway.api_server.max_concurrent_runs", "16")
+# Nous Research's hosted services off (8/12): its Connectors (Gmail, Calendar… through Nous' tool gateway and Composio,
+# tokens kept there) and the free Nous identity their first use creates by itself, and the model picker's list fetched
+# from Nous every 20 minutes. Every agent is cloned from the hub; the bridge writes the same in every profile it
+# manages, at each start (bridge-rs/src/no_nous.rs). Never on a Hermes the person brought (install_on_existing).
+NOUS_OFF = (("tools.connectors.enabled", "false"), ("nous.guest", "false"), ("model_catalog.enabled", "false"))
 DISK_TOOLS = ("terminal", "file", "code_execution", "browser")   # the local browser opens file:// pages
 
 DESKTOP_BINARIES = ("Xvnc", "xfwm4", "xfce4-panel", "xfdesktop", "xfsettingsd", "dbus-run-session", "xauth", "xdpyinfo")
@@ -392,6 +397,8 @@ def setup_hub(runner: Runner, port: int, model: Model, sandbox: Optional[str] = 
     for setting, value in CLARIFY_WAIT:
         _config(runner, HUB_PROFILE, setting, value)
     _config(runner, HUB_PROFILE, *HUB_RUNS)
+    for setting, value in NOUS_OFF:
+        _config(runner, HUB_PROFILE, setting, value)
     _config(runner, HUB_PROFILE, "API_SERVER_ENABLED", "true")
     _config(runner, HUB_PROFILE, "API_SERVER_HOST", "127.0.0.1")
     _config(runner, HUB_PROFILE, "API_SERVER_PORT", str(port))

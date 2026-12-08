@@ -128,6 +128,9 @@ def test_hermes_setup_commands(monkeypatch, tmp_path):
     assert "config set agent.clarify_timeout 3600" in log and "config set clarify.timeout 3600" in log
     # 16 runs at once on the hub, all its agents together (Hermes' default 10 left 5 to the conversations with 5 tasks)
     assert "config set gateway.api_server.max_concurrent_runs 16" in log
+    # Nous' hosted connectors, its free identity and its model list off on the hub every agent is cloned from (8/12)
+    assert "config set tools.connectors.enabled false" in log and "config set nous.guest false" in log
+    assert "config set model_catalog.enabled false" in log
     # the hub's sandbox, as the app's agents; its description in one argument (« -budget » is never an option)
     assert "profile create finance --clone-from default --no-alias --description=Budget" in log
     # the keys in the profiles' .env, never on a command line (/proc is world-readable; audit 11/11, BV-6)
@@ -463,6 +466,7 @@ def test_an_existing_hermes_keeps_its_settings(monkeypatch, tmp_path, capsys):
     assert "/profiles/cuisine/.env: API_SERVER_KEY" in out and "config set API_SERVER_KEY" not in out
     assert "model." not in out and "terminal.backend" not in out and "tools disable" not in out
     assert "profile create" not in out and "no vault" in out
+    assert "nous.guest" not in out and "tools.connectors" not in out   # Nous' services: their choice (8/12)
     assert '[agents.default]\ndisplay_name = "Marc"\nhermes_url = "http://127.0.0.1:8642"' in out
     assert 'hermes_url = "http://127.0.0.1:8642/p/cuisine"' in out and "isolated = true" not in out
 

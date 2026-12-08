@@ -7,9 +7,9 @@
 //! old one with its mode (a gateway never reads half a file).
 //!
 //! [`reconcile`] is the single pass that renders what the bridge decides in the profile: `SOUL.md` from the record
-//! (agents_admin::render_soul), and in `config.yaml` the thinking level, router order, tool diet and browser proxy
-//! path: at start for every agent, whenever an agent gets its tools, after a vault change. Idempotent: a second pass
-//! writes nothing.
+//! (agents_admin::render_soul), and in `config.yaml` the thinking level, router order, tool diet, browser proxy
+//! path and Nous' hosted services off (no_nous.rs): at start for every agent, whenever an agent gets its tools, after
+//! a vault change. Idempotent: a second pass writes nothing.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -873,6 +873,8 @@ pub fn reconcile(config: &Config, agent: &AgentConfig) -> anyhow::Result<bool> {
                 *data = changed;
             }
         }
+        // Nous' hosted connectors and guest identity off, whatever its diet (no_nous.rs)
+        crate::no_nous::with_nous_off(data);
     })?;
     if floored {
         crate::agents_admin::record_floored_none(&folder)?; // the person's « none » of an earlier bridge, kept
@@ -883,8 +885,10 @@ pub fn reconcile(config: &Config, agent: &AgentConfig) -> anyhow::Result<bool> {
     Ok(changed)
 }
 
-/// [`reconcile`] for every agent (at start, after a vault change).
+/// [`reconcile`] for every agent (at start, after a vault change), after the hub's and the spaces' own config (every
+/// new agent and spare is cloned from the hub's: no_nous.rs).
 pub fn reconcile_all(config: &Config) {
+    crate::no_nous::homes_off(config);
     for agent in config.agents.values() {
         if let Err(exc) = reconcile(config, agent) {
             tracing::warn!(target: "bipbridge::agents", agent = %agent.name, error = %format!("{exc:#}"), "profile settings not brought up to date");
