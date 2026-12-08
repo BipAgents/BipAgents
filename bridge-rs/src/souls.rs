@@ -227,6 +227,8 @@ pub const VISUAL_RULE: &str = concat!(
 /// Every name in a list too (Alex 10/11: Vie searched once for the Muséum, then listed from memory a zoo, a farm in the
 /// wrong town and an « Aquarium de Pauillac » that doesn't exist; « ideas » was in what is never checked): each place,
 /// business or event named must be in this turn's results (`realday_lists_*`, internal/notes/facts-every-place.md).
+/// A message it can't place is asked about, never answered with a guess (Alex 08/12, « Admin Kerfy »: to a
+/// context-less « C'est fait pour Yonos Cloud. » it opened with a client it made up, then filed it: notebook/grounded.rs).
 pub const FACTS_RULE: &str = concat!(
     "Facts: check with a source (web search, news, official page) before stating one your person will act on (a ",
     "place and where it is, address, hours, price, phone, link, event date, procedure, deadline), one that may have ",
@@ -236,7 +238,9 @@ pub const FACTS_RULE: &str = concat!(
     "read in this turn: one broad search can cover several, search again for any you're unsure of, never add one ",
     "from memory. Don't check stable general knowledge, chat, writing, opinions, or what your person said or their ",
     "Carnet holds. Never invent an address, link, phone number or quote. Give the source in a word or ",
-    "link when useful; say in one sentence what you couldn't check. Checking is quick: do it here."
+    "link when useful; say in one sentence what you couldn't check. Checking is quick: do it here. Never state or ",
+    "file in the Carnet a guess (a name, amount or date nobody gave you): a short message you can't place (« it's ",
+    "done for X » with nothing before it), ask what it refers to."
 );
 
 /// No mental arithmetic (Alex 9/11: « Pour les queens » split trip expenses in its head and corrected itself in the
@@ -684,7 +688,9 @@ pub const NOTEBOOK_END: &str = "<!-- /bipagents:notebook -->";
 /// For an agent with the Carnet's tools on (notebook/, decided 2026-10-22; on by default): file durable facts without
 /// being asked. Carnet v2 (internal/notes/carnet-v2/contract.md §2, text exact): the « what » and the « never »
 /// only, the « how » is in the tools; the line under the answer says what was read and filed (notebook/reads.rs).
-/// Rust bridge only, like FAMILY_RULE (tests/golden/souls.json: its case added by hand).
+/// Rust bridge only, like FAMILY_RULE (tests/golden/souls.json: its case added by hand). Never a guess: FACTS_RULE says
+/// it for every agent (the Carnet's share is at its ceiling, scripts/token-lab/carnet-baseline.json), and the bridge
+/// refuses a write that comes from nowhere (notebook/grounded.rs).
 pub const NOTEBOOK_RULE: &str = concat!(
     "You keep your person's Carnet, the notebook all their agents share. File at once, unasked, what will still ",
     "matter: dates, decisions, preferences, habits, commitments, money, people's details, a project's status and next ",
@@ -1269,6 +1275,17 @@ mod tests {
     }
 
     #[test]
+    fn a_guess_is_never_filed_nor_said() {
+        // 08/12, Admin Kerfy: « C'est fait pour Yonos Cloud. » with nothing before it, a client made up and filed
+        assert!(FACTS_RULE.contains("Never state or file in the Carnet a guess"));
+        assert!(FACTS_RULE.contains("a name, amount or date nobody gave you"));
+        assert!(FACTS_RULE.contains("can't place") && FACTS_RULE.contains("ask what it refers to"));
+        assert!(language_block(Some("fr")).contains("Never state or file in the Carnet a guess"));
+        // in English, the Notebook (names.rs)
+        assert!(crate::names::localize(FACTS_RULE, "en").contains("file in the Notebook a guess"));
+    }
+
+    #[test]
     fn a_change_in_the_person_s_life_goes_to_toi() {
         // the real-day bench (2026-10-29): « je déménage à Nantes » filed only on a subject page, the common memory
         // never saw it
@@ -1372,7 +1389,7 @@ mod tests {
         }
         // ideas are suggestions to check, not a thing never checked
         assert!(!FACTS_RULE.contains("writing, ideas"));
-        assert!(FACTS_RULE.len() < 1000, "short: paid on every call");
+        assert!(FACTS_RULE.len() < 1200, "short: paid on every call");
         for lang in LANGUAGES.iter().chain(["de", "es"].iter()) {
             for category in CATEGORIES {
                 // the Carnet by its name in the agent's language (names::localize: « Notebook »…)

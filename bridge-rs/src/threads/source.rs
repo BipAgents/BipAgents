@@ -510,6 +510,37 @@ fn db_content(path: &PathBuf, session: &str, row: i64) -> anyhow::Result<Option<
     Ok(content.map(|c| c.map_or(Value::Null, stored_content)))
 }
 
+/// The texts of a session's `user` and `tool` rows (compacted ones too), in order, with their role: what the person
+/// said and what the agent's tools answered, never the agent's own words (notebook/grounded.rs, the Carnet's source
+/// check). Hermes writes the person's message and each tool result before the next tool runs (agent/turn_tool_round.py,
+/// its tool progress flush), so a tool call reads its turn so far.
+pub fn said_and_seen(path: &std::path::Path, session: &str) -> anyhow::Result<Vec<(String, String)>> {
+    let conn = open(&path.to_path_buf())?;
+    let sql = "SELECT role, content FROM messages WHERE session_id = ?1 AND role IN ('user', 'tool') ORDER BY id";
+    let mut statement = conn.prepare(sql)?;
+    let rows = statement
+        .query_map([session], |r| {
+            let role: Option<String> = r.get(0)?;
+            let content: Option<String> = r.get(1)?;
+            Ok((role.unwrap_or_default(), content.map_or(Value::Null, stored_content)))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(rows.into_iter().map(|(role, content)| (role, content_text(&content))).collect())
+}
+
+/// A row's words: its text, or its text parts joined (images left out).
+fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|p| p.as_str().or_else(|| p.get("text").and_then(Value::as_str)))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 fn db_rows(path: &PathBuf, session: &str) -> anyhow::Result<Vec<Row>> {
     let conn = open(path)?;
     let cols = columns(&conn, "messages")?;
