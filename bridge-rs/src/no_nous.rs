@@ -84,16 +84,20 @@ fn spares(config: &Config) -> Vec<PathBuf> {
     ids.into_iter().map(|id| profiles.join(id)).collect()
 }
 
-/// [`with_nous_off`] in the hub's, the spaces' and the spare agents' `config.yaml` (only an existing one; a hands-off
-/// home is left as it is by profile_files.rs). Whether one changed.
+/// [`with_nous_off`] in the hub's, the spaces' and the spare agents' `config.yaml`: only an existing one, only on an
+/// install whose Hermes this bridge runs (no hub: `~/.hermes` is the person's), never in a Hermes the person brought
+/// (not even a lock file there). Whether one changed.
 pub fn homes_off(config: &Config) -> bool {
+    if !config.hermes.enabled() {
+        return false;
+    }
     let mut changed = false;
     for home in homes(config).into_iter().chain(spares(config)) {
         let path = home.join("config.yaml");
-        if !path.is_file() {
+        if crate::profile_files::hands_off(&path) {
             continue;
         }
-        match crate::profile_files::edit(&path, with_nous_off) {
+        match crate::profile_files::edit_existing(&path, with_nous_off) {
             Ok(true) => {
                 changed = true;
                 tracing::info!(target: "bipbridge::agents", home = %home.display(), "Nous' hosted services off");

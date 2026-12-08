@@ -409,6 +409,22 @@ pub fn try_edit(path: &Path, change: impl FnOnce(&mut Yaml) -> anyhow::Result<()
     edit_held(path, change)
 }
 
+/// [`edit`] of a file that exists: one gone by the time the lock is held (a spare taken away meanwhile) is not made
+/// again, nor its folder (no_nous.rs: a folder holding only a config.yaml otherwise). Whether it was written.
+pub fn edit_existing(path: &Path, change: impl FnOnce(&mut Yaml)) -> anyhow::Result<bool> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let _lock = lock(&folder_of(path))?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    edit_held(path, |data| {
+        change(data);
+        Ok(())
+    })
+}
+
 /// [`try_edit`], the profile's lock already held by the caller.
 fn edit_held(path: &Path, change: impl FnOnce(&mut Yaml) -> anyhow::Result<()>) -> anyhow::Result<bool> {
     let before = load(path)?;
@@ -827,8 +843,10 @@ pub fn migrate(folder: &Path) -> anyhow::Result<bool> {
 /// (Hermes reads the file again from the next conversation). An agent whose profile isn't on this machine: false.
 pub fn reconcile(config: &Config, agent: &AgentConfig) -> anyhow::Result<bool> {
     // a profile this bridge serves, or the one of an agent set up by hand (its thinking level is the bridge's)
-    let folder = crate::shares::profile_dir(config, agent)
-        .unwrap_or_else(|| crate::agents_admin::profile_folder(config, agent));
+    let served = crate::shares::profile_dir(config, agent);
+    // Nous' hosted services: only in a profile this bridge serves, never one set up by hand (its administrator's)
+    let managed = served.is_some();
+    let folder = served.unwrap_or_else(|| crate::agents_admin::profile_folder(config, agent));
     // SOUL.md rendered from the record first: the tool diet reads it (agents_admin::render_soul)
     if let Err(exc) = crate::agents_admin::render_soul(config, agent) {
         tracing::warn!(target: "bipbridge::agents", agent = %agent.name, error = %format!("{exc:#}"), "personality not rendered");
@@ -874,7 +892,9 @@ pub fn reconcile(config: &Config, agent: &AgentConfig) -> anyhow::Result<bool> {
             }
         }
         // Nous' hosted connectors and guest identity off, whatever its diet (no_nous.rs)
-        crate::no_nous::with_nous_off(data);
+        if managed {
+            crate::no_nous::with_nous_off(data);
+        }
     })?;
     if floored {
         crate::agents_admin::record_floored_none(&folder)?; // the person's « none » of an earlier bridge, kept
@@ -900,6 +920,20 @@ pub fn reconcile_all(config: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file gone by the time its lock is held (a spare taken away meanwhile, no_nous.rs) is not made again, nor its
+    /// folder; an existing one is edited (review of 8/12).
+    #[test]
+    fn edit_existing_never_brings_a_file_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("profiles/agent_0123abcd/config.yaml");
+        assert!(!edit_existing(&gone, |d| d.insert("x", Yaml::Bool(true))).unwrap());
+        assert!(!gone.parent().unwrap().exists());
+        let here = dir.path().join("config.yaml");
+        std::fs::write(&here, "model:\n  default: glm\n").unwrap();
+        assert!(edit_existing(&here, |d| d.insert("x", Yaml::Bool(true))).unwrap());
+        assert_eq!(std::fs::read_to_string(&here).unwrap(), "model:\n  default: glm\nx: true\n");
+    }
 
     /// The terminal settings written here as Hermes' `hermes -p vie config set terminal.<key> <value>` writes them
     /// (the `.env` below is what 0.23.5 and 0.23.1 wrote on 2/12, byte for byte, from the same file and the same five

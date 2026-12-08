@@ -492,11 +492,13 @@ pub fn askable(config: &Config, agent: &AgentConfig) -> Vec<Item> {
     let known: Vec<&str> = REGISTRY.iter().map(|e| e.id).chain(NOT_ASKABLE.iter().map(|n| n.0)).collect();
     if crate::agents_admin::managed(config, &agent.name).is_ok() {
         let seen = TOOLSETS.lock().unwrap_or_else(|e| e.into_inner()).get(&agent.name).cloned().unwrap_or_default();
+        // Nous' hosted connectors: off where the bridge manages the profile (no_nous.rs), the person's own Hermes aside
+        let nous_off = !crate::profile_files::hands_off(&crate::agents_admin::profile_folder(config, agent));
         for (name, (label, on)) in seen {
             if !on
                 && !known.contains(&name.as_str())
                 && name != crate::tool_diet::CRON_TOOLSET
-                && name != crate::no_nous::CONNECTIONS_TOOLSET
+                && !(nous_off && name == crate::no_nous::CONNECTIONS_TOOLSET)
             {
                 out.push(toolset_item(&name, &label));
             }
@@ -1560,6 +1562,28 @@ mod tests {
 
     fn reminders() -> Item {
         REGISTRY.iter().find(|e| e.id == "reminders").unwrap().item()
+    }
+
+    /// Nous' hosted connectors (no_nous.rs): never askable where the bridge manages the profile; in a Hermes the
+    /// person brought, their toolset like any other (review of 8/12).
+    #[test]
+    fn nous_connections_are_askable_only_in_the_person_s_own_hermes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_in(&dir, true);
+        config.hermes.bin = "/opt/hermes".into();
+        config.hermes.hub_url = "http://127.0.0.1:8642".into();
+        config.hermes.home = dir.path().join("hub").to_string_lossy().into_owned();
+        let theirs = dir.path().join("theirs");
+        for (name, space) in [("vie", None), ("paul", Some(theirs.to_string_lossy().into_owned()))] {
+            let agent = config.agents.get_mut(name).unwrap();
+            agent.hermes_url = format!("http://127.0.0.1:8642/p/{name}");
+            agent.space = space;
+            note_toolsets(name, &[json!({"name": "connections", "label": "🔗 Connections", "enabled": false})]);
+        }
+        crate::profile_files::set_hands_off(Some(theirs));
+        let ids = |name: &str| askable(&config, &agent(&config, name)).into_iter().map(|i| i.id).collect::<Vec<_>>();
+        assert!(!ids("vie").contains(&"connections".to_string()), "{:?}", ids("vie"));
+        assert!(ids("paul").contains(&"connections".to_string()), "{:?}", ids("paul"));
     }
 
     #[test]
