@@ -1,7 +1,8 @@
 //! The styled documents skills (owner-approved 2026-11-02): `slides-styles` (PowerPoint decks, 10 styles) and
 //! `docs-styles` (Word documents, 8 styles), from `assets/skills/`. The model writes only the content (JSON); the
 //! skill's scripts do the layout with fonts every office suite has, native charts and tables, and real Word styles.
-//! They replace Hermes' bundled `powerpoint` (whose 16:9 slides kept the 4:3 template's text boxes) and `docx`.
+//! They replace Hermes' bundled office skill: `microsoft-office` in the pinned Hermes (v0.23.1, which folded its
+//! `powerpoint`, whose 16:9 slides kept the 4:3 template's text boxes, `docx` and `xlsx` into it).
 //!
 //! What the bridge does, for every agent whose Hermes profile it reaches (`agent_tools::register`: at each start, so
 //! a new bridge version brings the skills' new version, and when an agent's tools change):
@@ -11,10 +12,12 @@
 //!   folder, so a kind's `skills.compact_categories` (tool_diet.rs) never hides them;
 //! - with `defaults.json` and one line of SKILL.md naming the agent's usual style, from its kind (`defaults`): the
 //!   agent still picks by subject and says which in one line, and `--style` changes it;
-//! - on a place of the all-included offer, Hermes' `powerpoint` and `docx` are listed in the profile's
-//!   `skills.disabled` and ours taken out of it, at every start;
+//! - on a place of the all-included offer, Hermes' `microsoft-office` is listed in the profile's `skills.disabled`
+//!   and ours taken out of it, at every start;
 //! - on a self-hosted install, the same once (the first time our skills land in that profile, `MARK`); after that the
 //!   person's `skills.disabled` is left as they keep it, so they can go back to Hermes' skills (or turn ours off).
+//!   A profile marked under Hermes v0.22.5's names (`powerpoint`, `docx`, which v0.23.1 no longer has) gets
+//!   `microsoft-office` off once too, when the person still keeps those off (`renamed_off`).
 //!
 //! The libraries (python-pptx, python-docx, lxml, Pillow) come with the agents' sandbox image (sandbox/Containerfile);
 //! in a sandbox without them the scripts install them once, pinned (`scripts/_deps.py`).
@@ -30,10 +33,14 @@ use crate::config::{AgentConfig, Config};
 
 /// Our skills, as folders of `assets/skills/`.
 pub const SKILLS: [&str; 2] = ["slides-styles", "docs-styles"];
-/// Hermes' bundled skills they replace.
-pub const REPLACED: [&str; 2] = ["powerpoint", "docx"];
+/// Hermes' bundled skill they replace, by its declared name in the pinned Hermes (v0.23.1
+/// `skills/productivity/microsoft-office`: Word, PowerPoint and Excel in one).
+pub const REPLACED: [&str; 1] = ["microsoft-office"];
+/// The skills it replaced in Hermes v0.22.5 (folded into `microsoft-office` since): what a self-hosted profile marked
+/// before keeps in its `skills.disabled`.
+pub const REPLACED_BEFORE: [&str; 2] = ["powerpoint", "docx"];
 /// In the profile's `skills/`: written once our skills were first set there (self-hosted: the person's choice from
-/// then on).
+/// then on); `replaced`: the names of [`REPLACED`] switched once.
 pub const MARK: &str = ".bipagents-style-skills.json";
 /// The line of each SKILL.md that names the agent's usual style.
 const PLACEHOLDER: &str = "{{DEFAULT_STYLE}}";
@@ -136,6 +143,45 @@ pub fn with_ours_on(data: &Yaml) -> Option<Yaml> {
     Some(data)
 }
 
+/// A self-hosted profile marked under Hermes v0.22.5's names: `data` with [`REPLACED`] off too when the person still
+/// keeps one of [`REPLACED_BEFORE`] off (back to Hermes' skills: left as it is); None when nothing changes.
+pub fn renamed_off(data: &Yaml) -> Option<Yaml> {
+    let before = disabled_of(data);
+    if !REPLACED_BEFORE.iter().any(|old| before.iter().any(|n| n == old)) {
+        return None;
+    }
+    let mut off = before.clone();
+    for name in REPLACED {
+        if !off.iter().any(|n| n == name) {
+            off.push(name.to_string());
+        }
+    }
+    if off == before {
+        return None;
+    }
+    let mut data = data.clone();
+    let mut section = data.get("skills").cloned().unwrap_or_else(Yaml::map);
+    section.insert("disabled", Yaml::Seq(off.into_iter().map(Yaml::str).collect()));
+    data.insert("skills", section);
+    Some(data)
+}
+
+/// The mark's record (empty when there is none, or an older one that can't be read).
+fn marked(mark: &Path) -> serde_json::Map<String, serde_json::Value> {
+    std::fs::read(mark)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+/// Whether the mark names every one of [`REPLACED`] (an older one only says when it was set).
+fn names_replaced(mark: &Path) -> bool {
+    let record = marked(mark);
+    let names = record.get("replaced").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    REPLACED.iter().all(|name| names.iter().any(|n| n == name))
+}
+
 /// What `apply` did to a profile.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Applied {
@@ -151,7 +197,10 @@ pub struct Applied {
 pub fn apply_to(folder: &Path, kind: &str, offer: bool) -> anyhow::Result<Applied> {
     let (slides, docs) = defaults(kind);
     let skills = folder.join("skills");
-    let first = !skills.join(MARK).exists();
+    let mark = skills.join(MARK);
+    let first = !mark.exists();
+    // marked before Hermes' office skill had its pinned name: that name switched once more, once
+    let renamed = !first && !names_replaced(&mark);
     let mut written = 0;
     for (skill, style) in [("slides-styles", slides), ("docs-styles", docs)] {
         for (relative, bytes) in files_of(skill, style) {
@@ -161,19 +210,20 @@ pub fn apply_to(folder: &Path, kind: &str, offer: bool) -> anyhow::Result<Applie
         }
     }
     let mut switched = false;
-    if offer || first {
+    if offer || first || renamed {
         // the profile's one writer (profile_files.rs): under its lock, nothing written when already so
         switched = crate::profile_files::edit(&folder.join("config.yaml"), |data| {
-            if let Some(changed) = with_ours_on(data) {
+            let changed = if offer || first { with_ours_on(data) } else { renamed_off(data) };
+            if let Some(changed) = changed {
                 *data = changed;
             }
         })?;
     }
-    if first {
-        write_if_changed(
-            &skills.join(MARK),
-            format!("{}\n", json!({"set": crate::py::time_time() as i64})).as_bytes(),
-        )?;
+    if first || renamed {
+        let mut record = marked(&mark);
+        record.entry("set").or_insert_with(|| json!(crate::py::time_time() as i64));
+        record.insert("replaced".into(), json!(REPLACED));
+        write_if_changed(&mark, format!("{}\n", serde_json::Value::Object(record)).as_bytes())?;
     }
     Ok(Applied { written, switched, slides, docs })
 }
@@ -204,8 +254,9 @@ mod tests {
 
     fn profile(dir: &Path, config: &str) -> std::path::PathBuf {
         let folder = dir.join("profiles").join("bip");
-        std::fs::create_dir_all(folder.join("skills/productivity/powerpoint")).unwrap();
-        std::fs::write(folder.join("skills/productivity/powerpoint/SKILL.md"), "---\nname: powerpoint\n---\n").unwrap();
+        let office = folder.join("skills/productivity/microsoft-office");
+        std::fs::create_dir_all(&office).unwrap();
+        std::fs::write(office.join("SKILL.md"), "---\nname: microsoft-office\n---\n").unwrap();
         std::fs::write(folder.join("config.yaml"), config).unwrap();
         folder
     }
@@ -254,7 +305,7 @@ mod tests {
         assert!(String::from_utf8(docs).unwrap().contains("**ecole**"));
     }
 
-    /// On a place of the offer: our skills written for every agent, Hermes' `powerpoint` and `docx` off, ours on,
+    /// On a place of the offer: our skills written for every agent, Hermes' `microsoft-office` off, ours on,
     /// at every start (whatever was changed in between), the rest of the config kept; nothing rewritten when nothing
     /// changed.
     #[test]
@@ -263,7 +314,7 @@ mod tests {
         let folder = profile(dir.path(), "model:\n  provider: custom\nskills:\n  disabled: [arxiv, slides-styles]\n");
         let done = apply_to(&folder, "tech", true).unwrap();
         assert!(done.written >= 10 && done.switched);
-        assert_eq!(disabled(&folder), ["arxiv", "powerpoint", "docx"]);
+        assert_eq!(disabled(&folder), ["arxiv", "microsoft-office"]);
         let skill = std::fs::read_to_string(folder.join("skills/slides-styles/SKILL.md")).unwrap();
         assert!(skill.contains("/root/.hermes/skills/slides-styles/scripts/") && skill.contains("**terminal**"));
         assert_eq!(
@@ -284,7 +335,7 @@ mod tests {
         // turned back by hand: put right again on the offer
         std::fs::write(folder.join("config.yaml"), "skills:\n  disabled: [docs-styles]\n").unwrap();
         assert!(apply_to(&folder, "tech", true).unwrap().switched);
-        assert_eq!(disabled(&folder), ["powerpoint", "docx"]);
+        assert_eq!(disabled(&folder), ["microsoft-office"]);
         // the kind changed: its usual styles follow
         let done = apply_to(&folder, "finance", true).unwrap();
         assert_eq!((done.slides, done.docs, done.written), ("rapport", "rapport", 4));
@@ -296,12 +347,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = profile(dir.path(), "skills:\n  disabled: []\n");
         assert!(apply_to(&folder, "daily", false).unwrap().switched);
-        assert_eq!(disabled(&folder), ["powerpoint", "docx"]);
-        assert!(folder.join("skills").join(MARK).exists());
+        assert_eq!(disabled(&folder), ["microsoft-office"]);
+        assert!(names_replaced(&folder.join("skills").join(MARK)));
         std::fs::write(folder.join("config.yaml"), "skills:\n  disabled: [slides-styles]\n").unwrap();
         let done = apply_to(&folder, "daily", false).unwrap();
         assert!(!done.switched);
         assert_eq!(disabled(&folder), ["slides-styles"]);
         assert!(folder.join("skills/slides-styles/scripts/deck.py").exists()); // kept up to date all the same
+    }
+
+    /// Self-hosted, marked under Hermes v0.22.5's names: `microsoft-office` off once too while the person still keeps
+    /// `powerpoint`/`docx` off, the rest of their list as it is; their choice from then on. Back to Hermes' skills
+    /// then: nothing added.
+    #[test]
+    fn a_profile_marked_under_the_old_names_switches_the_new_one_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = profile(dir.path(), "skills:\n  disabled: [arxiv, powerpoint, docx]\n");
+        std::fs::create_dir_all(folder.join("skills")).unwrap();
+        std::fs::write(folder.join("skills").join(MARK), "{\"set\":1762000000}\n").unwrap();
+        assert!(apply_to(&folder, "daily", false).unwrap().switched);
+        assert_eq!(disabled(&folder), ["arxiv", "powerpoint", "docx", "microsoft-office"]);
+        let record = marked(&folder.join("skills").join(MARK));
+        assert_eq!(record["set"], json!(1762000000), "when it was first set: kept");
+        assert_eq!(record["replaced"], json!(["microsoft-office"]));
+        // turned back on by the person: left so
+        std::fs::write(folder.join("config.yaml"), "skills:\n  disabled: [powerpoint, docx]\n").unwrap();
+        assert!(!apply_to(&folder, "daily", false).unwrap().switched);
+        assert_eq!(disabled(&folder), ["powerpoint", "docx"]);
+        // back to Hermes' skills before: nothing added, and never asked again
+        let other = tempfile::tempdir().unwrap();
+        let folder = profile(other.path(), "skills:\n  disabled: [slides-styles]\n");
+        std::fs::create_dir_all(folder.join("skills")).unwrap();
+        std::fs::write(folder.join("skills").join(MARK), "{\"set\":1762000000}\n").unwrap();
+        assert!(!apply_to(&folder, "daily", false).unwrap().switched);
+        assert_eq!(disabled(&folder), ["slides-styles"]);
+        assert!(names_replaced(&folder.join("skills").join(MARK)));
     }
 }
