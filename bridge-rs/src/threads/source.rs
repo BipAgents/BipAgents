@@ -541,8 +541,10 @@ pub fn said_and_seen(path: &std::path::Path, session: &str, budget: usize) -> an
         let content: Option<String> = r.get(1)?;
         let tool: Option<String> = r.get(2)?;
         let content = content.map_or(Value::Null, stored_content);
-        let seen = Seen { role: role.unwrap_or_default(), text: content_text(&content), tool: tool.unwrap_or_default(),
-                          image: has_image(&content) };
+        let text = content_text(&content);
+        // a photo kept as parts, or in a file of the profile the row names (Hermes' native inputs, patch 0004)
+        let image = has_image(&content) || crate::threads::timeline::IMAGE_AT.is_match(&text);
+        let seen = Seen { role: role.unwrap_or_default(), text, tool: tool.unwrap_or_default(), image };
         used += seen.text.len();
         out.push(seen);
         if used >= budget {

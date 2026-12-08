@@ -726,6 +726,11 @@ mod tests {
             "facts": ["Directrice, Atelier Lumière", "Téléphone : 06 41 22 87 90"], "contact": "s.garnier@example.org"}));
         let (config, turn) = with_store(dir.path(), &[("user", &photo), ("user", "Note ce contact.")]);
         assert!(check(&config, "admin", "notebook_write", &write, &turn).is_none());
+        // as a place keeps it (lab 08/12): the photo in a file the person's message names
+        let kept = "<!--bip:now mardi 8 décembre 2026, 12:14-->\nNote ce contact dans mon carnet.\n\n[Image attached at: \
+                    /home/bip/.hermes/profiles/agent/cache/documents/native-inputs/b8b7/api_b8b7.png]\n[screenshot]\n";
+        let (config, turn) = with_store(dir.path(), &[("user", kept)]);
+        assert!(check(&config, "admin", "notebook_write", &write, &turn).is_none());
         // a photo four messages back: checked again
         let (config, turn) = with_store(dir.path(), &[("user", &photo), ("user", "Merci."), ("user", "Et sinon ?"),
                                                       ("user", "Bon."), ("user", "Note ce contact.")]);
