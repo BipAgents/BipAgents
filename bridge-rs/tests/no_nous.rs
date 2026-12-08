@@ -122,8 +122,43 @@ fn a_hermes_the_person_brought_is_left_byte_for_byte() {
     let config = config(tmp, true);
     let home = tmp.join(".hermes");
     let before = tree(&home);
+    // not even the bridge's lock file in their Hermes' own folder (review of 8/12)
+    assert!(!bipbridge::no_nous::homes_off(&config));
+    assert!(!home.join(".bipagents-profile.lock").exists());
     bipbridge::profile_files::reconcile_all(&config);
     bipbridge::no_nous::homes_off(&config);
     assert!(tree(&home) == before, "their Hermes changed");
     assert_eq!(std::fs::read_to_string(home.join("profiles/vie/config.yaml")).unwrap(), VIE);
+}
+
+/// A bridge without a hub of its own (`[hermes]` without its command or address): `~/.hermes` is the person's, never
+/// written, not even a lock file (review of 8/12).
+#[test]
+fn without_a_hub_the_person_s_hermes_is_not_touched() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let mut config = config(tmp, false);
+    config.hermes.hub_url.clear();
+    let home = tmp.join(".hermes");
+    let before = tree(&home);
+    assert!(!bipbridge::no_nous::homes_off(&config));
+    assert!(tree(&home) == before && !home.join(".bipagents-profile.lock").exists());
+}
+
+/// An agent set up by hand (not served by this bridge's hub nor a space): its profile is its administrator's, no
+/// Nous key written there (review of 8/12).
+#[test]
+fn an_agent_set_up_by_hand_keeps_its_own_nous_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let mut config = config(tmp, false);
+    let (key, mut agent) =
+        config.agents.iter().find(|(_, a)| a.name.eq_ignore_ascii_case("vie")).map(|(k, a)| (k.clone(), a.clone())).unwrap();
+    agent.hermes_url = "http://192.168.1.20:8642".into();
+    config.agents.insert(key, agent.clone());
+    assert!(bipbridge::shares::profile_dir(&config, &agent).is_none());
+    bipbridge::profile_files::reconcile(&config, &agent).unwrap();
+    let vie = load(&tmp.join(".hermes/profiles/vie/config.yaml"));
+    assert_eq!(vie["tools"]["connectors"]["enabled"], json!(true), "{vie}");
+    assert!(vie.get("nous").is_none() && vie.get("model_catalog").is_none(), "{vie}");
 }
