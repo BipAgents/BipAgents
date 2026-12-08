@@ -510,22 +510,27 @@ fn db_content(path: &PathBuf, session: &str, row: i64) -> anyhow::Result<Option<
     Ok(content.map(|c| c.map_or(Value::Null, stored_content)))
 }
 
-/// The texts of a session's `user` and `tool` rows (compacted ones too), in order, with their role: what the person
+/// The texts of a session's `user` and `tool` rows (compacted ones too), in order, with their role and tool: what the person
 /// said and what the agent's tools answered, never the agent's own words (notebook/grounded.rs, the Carnet's source
 /// check). Hermes writes the person's message and each tool result before the next tool runs (agent/turn_tool_round.py,
 /// its tool progress flush), so a tool call reads its turn so far.
-pub fn said_and_seen(path: &std::path::Path, session: &str) -> anyhow::Result<Vec<(String, String)>> {
+pub fn said_and_seen(path: &std::path::Path, session: &str) -> anyhow::Result<Vec<(String, String, String)>> {
     let conn = open(&path.to_path_buf())?;
-    let sql = "SELECT role, content FROM messages WHERE session_id = ?1 AND role IN ('user', 'tool') ORDER BY id";
-    let mut statement = conn.prepare(sql)?;
+    let cols = columns(&conn, "messages")?;
+    let sql = format!(
+        "SELECT role, content, {} FROM messages WHERE session_id = ?1 AND role IN ('user', 'tool') ORDER BY id",
+        pick(&cols, "tool_name", "NULL")
+    );
+    let mut statement = conn.prepare(&sql)?;
     let rows = statement
         .query_map([session], |r| {
             let role: Option<String> = r.get(0)?;
             let content: Option<String> = r.get(1)?;
-            Ok((role.unwrap_or_default(), content.map_or(Value::Null, stored_content)))
+            let tool: Option<String> = r.get(2)?;
+            Ok((role.unwrap_or_default(), content.map_or(Value::Null, stored_content), tool.unwrap_or_default()))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows.into_iter().map(|(role, content)| (role, content_text(&content))).collect())
+    Ok(rows.into_iter().map(|(role, content, tool)| (role, content_text(&content), tool)).collect())
 }
 
 /// A row's words: its text, or its text parts joined (images left out).

@@ -8,7 +8,7 @@
 //! numbers and e-mail addresses of what they would write are looked for in what the agent may file from:
 //! - the conversation's `user` rows: the person's words (a routine's or a watcher's input is its run's user row);
 //! - its `tool` rows: what a tool answered (a mail, a page, a file, a search; Hermes' `{"result": …}` read through),
-//!   but never a refusal of this check;
+//!   but never a refusal of this check, and of a question card (clarify) only what the person answered;
 //! - the Carnet itself (titles, nicknames, text) and the agent's memory files (USER.md, MEMORY.md).
 //!
 //! Never the agent's own words. More than [`UNSOURCED_MAX`] of them found nowhere: refused, with a short note telling
@@ -275,6 +275,22 @@ fn unwrapped(row: &str) -> String {
     }
 }
 
+/// A question card's result (Hermes' clarify: `{"responses": [{"question", "choices_offered", "status",
+/// "user_response"}], "outcome"}`): the questions the person answered and their answers. Its questions and choices are
+/// the agent's own words: one left unanswered is no source (lab 08/12: three made-up names refused twice, asked in a
+/// card nobody answered, then filed from the card's echo).
+fn answered(row: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(row.trim()) else { return String::new() };
+    let mut out = String::new();
+    for response in value.get("responses").and_then(Value::as_array).into_iter().flatten() {
+        if response.get("status").and_then(Value::as_str) != Some("answered") {
+            continue;
+        }
+        out.push_str(&unwrapped(&Value::Array(vec![response["question"].clone(), response["user_response"].clone()]).to_string()));
+    }
+    out
+}
+
 /// The conversation's source for `agent`'s call in `turn`: None when it can't be read (no session, no store, nothing
 /// the person said in it yet).
 pub fn source(config: &Config, agent: &str, turn: &Turn) -> Option<Source> {
@@ -287,13 +303,18 @@ pub fn source(config: &Config, agent: &str, turn: &Turn) -> Option<Source> {
             return None;
         }
     };
-    if !rows.iter().any(|(role, text)| role == "user" && !text.trim().is_empty()) {
+    if !rows.iter().any(|(role, text, _)| role == "user" && !text.trim().is_empty()) {
         return None;
     }
     let mut text = String::new();
-    for (role, said) in &rows {
-        // a tool's answer as Hermes keeps it (`{"result": "…"}`, its accents maybe escaped): its strings
-        let said = if role == "tool" { unwrapped(said) } else { said.clone() };
+    for (role, said, tool) in &rows {
+        // a tool's answer as Hermes keeps it (`{"result": "…"}`, its accents maybe escaped): its strings; a question
+        // card's, only what the person answered
+        let said = match (role.as_str(), tool.as_str()) {
+            ("tool", "clarify") => answered(said),
+            ("tool", _) => unwrapped(said),
+            _ => said.clone(),
+        };
         if role == "tool" && said.contains(REFUSED) {
             continue;
         }
@@ -442,6 +463,26 @@ mod tests {
     }
 
     #[test]
+    fn a_question_card_counts_only_once_answered() {
+        // lab 08/12: refused twice, the agent asked « Je note ce client inventé … Martin Dubois, Atelier Vermeil … ? »
+        // in a card nobody answered, then filed it from the card's echo
+        let card = |status: &str, answer: Value| {
+            json!({"responses": [{"question": "Je note Martin Dubois, société Atelier Vermeil, budget 12 000 € ?",
+                                  "choices_offered": ["Oui", "Non"], "status": status, "user_response": answer}],
+                   "outcome": "timeout"})
+            .to_string()
+        };
+        let write = args(json!({"page": "Martin Dubois", "kind": "person", "facts": ["Atelier Vermeil, budget 12 000 €"]}));
+        let dir = tempfile::tempdir().unwrap();
+        let unanswered = card("unanswered", Value::Null);
+        let (config, turn) = with_store(dir.path(), &[("user", "Invente un client et note-le."), ("tool:clarify", &unanswered)]);
+        assert!(check(&config, "admin", "notebook_write", &write, &turn).is_some());
+        let answered = card("answered", json!("Oui"));
+        let (config, turn) = with_store(dir.path(), &[("user", "Invente un client et note-le."), ("tool:clarify", &answered)]);
+        assert!(check(&config, "admin", "notebook_write", &write, &turn).is_none(), "their « Oui » to those very words");
+    }
+
+    #[test]
     fn the_agent_s_own_words_are_no_source() {
         let dir = tempfile::tempdir().unwrap();
         let (config, turn) = with_store(dir.path(), &[
@@ -505,10 +546,15 @@ mod tests {
         let db = profile.join("state.db");
         let _ = std::fs::remove_file(&db);
         let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch("CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT)")
-            .unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, tool_name TEXT)",
+        )
+        .unwrap();
         for (role, content) in rows {
-            conn.execute("INSERT INTO messages (session_id, role, content) VALUES ('s1', ?1, ?2)", [role, content]).unwrap();
+            // « tool:clarify » a row of that tool
+            let (role, tool) = role.split_once(':').unwrap_or((role, ""));
+            conn.execute("INSERT INTO messages (session_id, role, content, tool_name) VALUES ('s1', ?1, ?2, ?3)", [role, content, tool])
+                .unwrap();
         }
         (config, Turn { session: Some("s1".into()), ..Turn::default() })
     }
