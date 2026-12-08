@@ -475,6 +475,28 @@ fn candidates_are_at_most_two_json_objects_and_mostly_none() {
     assert_eq!(candidates(&format!("[{one}, {one}, {one}]")).len(), 2);
 }
 
+/// glm-offers-truncation (07/12): an answer cut at `MAX_OUTPUT_TOKENS` keeps the ideas it finished, in every shape
+/// a model writes them (lines, a list on one line or pretty-printed, a fence), and never the one it was writing; braces
+/// and quotes inside the texts don't fool it.
+#[test]
+fn a_cut_answer_keeps_its_finished_ideas_and_never_the_cut_one() {
+    let one = r#"{"label": "Je cherche {vite} ?", "topic": "Cadeau", "prompt": "Cherche 3 idées \"pas chères\" }.", "uses": [{"tool": "web_search"}], "later": []}"#;
+    let cut = &one[..one.len() - 30];
+    let first: Value = serde_json::from_str(one).unwrap();
+    for answer in [
+        format!("{one}\n{cut}"),
+        format!("[{one}, {cut}"),
+        format!("```json\n[\n  {one},\n  {cut}"),
+        format!("Voici :\n{one}\n\n{cut}"),
+    ] {
+        assert_eq!(candidates(&answer), vec![first.clone()], "{answer}");
+    }
+    assert!(candidates(cut).is_empty(), "only the cut one: nothing");
+    assert!(candidates(&format!("{{\"label\": \"x\", \"uses\": [{cut}")).is_empty(), "nested and cut: nothing");
+    // the pass's room: GLM's « low » thinking (up to ~370 tokens measured) and two ideas (~100 each)
+    const { assert!(MAX_OUTPUT_TOKENS >= 800) };
+}
+
 /// Bench 1.1 (24/11, `briefs/bench-1-1.md`): the person's own model reached over their Tailscale network (Alex's
 /// Spark at 100.87.65.57:8888, or a `*.ts.net` name) is « Own » for `outside_model::place`, yet `pass_target_ok`
 /// refuses it: every look of the lab's Spark agent said « no model to call », so a smart agent on the person's own

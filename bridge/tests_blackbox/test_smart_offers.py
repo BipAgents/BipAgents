@@ -298,6 +298,30 @@ def test_never_a_pass_while_the_conversation_goes_on_and_never_more_than_the_day
     assert run["reason"] == "too soon" and len(passes(fakes)) == 1, run
 
 
+def test_an_answer_cut_at_its_token_limit_keeps_its_finished_idea_and_never_a_broken_one(bridges, fakes):
+    """glm-offers-truncation (07/12): a pass's answer cut at its `max_tokens` (`finish_reason: length`) — the idea it
+    was writing is half a JSON object. Its finished idea is placed, the cut one never; a cut answer with no finished
+    idea places nothing and says « cut » in its record."""
+    bridge = smart_place(bridges, fakes, gap_hours=0)
+    look(bridge)
+    add(fakes, "s1", talk(4, words="C'est l'anniversaire de Léa dimanche"))
+    half = json.dumps(dict(IDEA, label="Je réserve un restaurant pour Léa ?"), ensure_ascii=False)[:70]
+    fakes.model.idea_lines, fakes.model.idea_cut = [IDEA], half
+    [run] = look(bridge)
+    assert (run["reason"], run["candidates"], run["refused"], run["cut"]) == ("placed", 1, 0, True), run
+    [card] = offer_cards(bridge)
+    assert card["bip_offer"]["label"] == IDEA["label"]
+    assert passes(fakes)[-1]["body"]["max_tokens"] >= 800, "room for GLM's « low » thinking and two ideas"
+    # nothing finished: nothing placed, the record says why
+    assert answer(bridge, card, "deny").status_code == 200
+    add(fakes, "s1", talk(4, words="C'est l'anniversaire de Léa dimanche") + talk(3, words="Et samedi ?"))
+    fakes.model.idea_lines = []
+    [run] = look(bridge)
+    assert (run["reason"], run["candidates"], run["cut"]) == ("cut", 0, True), run
+    assert not [c for c in offer_cards(bridge) if "restaurant" in c["bip_offer"]["label"]], "the cut idea, never"
+    fakes.model.idea_cut = None
+
+
 def test_at_the_places_cap_passes_stop_silently_and_end_of_turn_offers_go_on(bridges, fakes):
     bridge = smart_place(bridges, fakes, passes_cap=0.00001)
     look(bridge)
