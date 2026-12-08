@@ -501,6 +501,27 @@ fn said_now(verb: &str, after: &str) -> bool {
     (warns && NOW_SAID.is_match(after)) || (verb.ends_with("rappelle") && REMINDS_NOW.is_match(after))
 }
 
+/// Words that say the work goes on in the background, in the agents' five languages: « en arrière-plan », « in the
+/// background »… (never a bare « arrière-plan »: « ton logo sans arrière-plan », « Quick background: »), « je te
+/// préviens dès que / quand c'est prêt » (never « je te dis quand même »).
+static GOES_ON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)\ben arri[èe]re-plan\b|\ben t[âa]che de fond\b|\bin the background\b|\bim hintergrund\b",
+        r"|\ben segundo plano\b|\bop de achtergrond\b",
+        r"|\bje (?:te |vous )?(?:pr[ée]viens|dis|tiens au courant)(?: d[èe]s que| quand (?:c'est|ce sera|j'ai|ça|tout|elle|il))",
+    ))
+    .expect("valid regex")
+});
+
+/// The reply's end says the work goes on in the background (a steered turn's last words, runs.rs `rescue`), or
+/// announces work (`promises`, `promises_to_tell`), and does not wait for the person (a question: « Tu veux que je
+/// continue en arrière-plan ? »).
+pub fn goes_on(reply: &str) -> bool {
+    let Some(tail) = tail_of(reply) else { return false };
+    let said = GOES_ON.find_iter(&tail).last().is_some_and(|m| stands(&tail, m.start()));
+    said || promises(reply) || promises_to_tell(reply)
+}
+
 /// The reply's end promises to tell the person later about something it will have to notice, and does not wait for
 /// them (a question, a request, an offer: `stands`).
 pub fn promises_to_tell(reply: &str) -> bool {
@@ -697,6 +718,24 @@ start_task. Don't apologise and don't mention this note. Never send, order, book
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A steered turn's last words (runs.rs `rescue`): saying it goes on (no notice under them), or not (an answer, a
+    /// question: review 08/12, each of these was read as « it goes on » and the task started in silence).
+    #[test]
+    fn the_last_words_say_it_goes_on_in_the_background() {
+        for said in ["Je continue en arrière-plan.", "Je continue en tâche de fond, je te préviens quand c'est prêt.",
+                     "I'll keep going in the background.", "Ich mache im Hintergrund weiter.",
+                     "Sigo en segundo plano.", "Ik ga op de achtergrond verder.", "Je te dis quand c'est prêt !",
+                     "Le panier est prêt ; j'ai lancé le checkout en arrière-plan, je te dis le total dès que j'atteins le paiement."] {
+            assert!(goes_on(said), "{said}");
+        }
+        for said in ["", "  ", "Tu veux que je continue ?", "Je continue avec la taille M ou tu préfères la L ?",
+                     "Je te dis quand même : la M taille petit.", "Voici ton logo sans arrière-plan.",
+                     "Quick background: the shop ships from Lyon.", "Tu veux que je continue en arrière-plan ?",
+                     "C'est réservé pour jeudi ✅", "Voici trois vestes : Uniqlo 79 €, Arket 129 €."] {
+            assert!(!goes_on(said), "{said}");
+        }
+    }
 
     #[test]
     fn alex_s_two_replies_promise() {

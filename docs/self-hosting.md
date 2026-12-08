@@ -192,9 +192,10 @@ a token read again from the model's cache counts a tenth of a fresh one unless `
 conversation's turn that has worked `handoff_seconds` (default 90, browsing or not; there is no count of tool calls or
 browser actions) is told once to hand the rest over (`handoff = false` turns this off), when it starts its next tool
 call: a turn writing its answer is never told, however long it took. The bridge logs
-`long run: handing over to a background task (steer)`. Never while a sub-agent (`delegate_task`) works for that run,
-and the clock starts again once it is done. A run told to hand over that still ends without doing it (and without a
-real answer) gets its background task started by the bridge, with the person's request and the steps done so far
+`long run: handing over to a background task (steer)`. The time the person takes to answer an approval or a question
+does not count. Never while a sub-agent (`delegate_task`) works for that run, and the clock starts again once it is
+done. A run that read the order and still ends without handing over, its last words empty or saying it goes on in
+the background, gets its background task started by the bridge, with the person's request and the steps done so far
 (`handoff_rescue = false` turns this off); if the task cannot start, the conversation and a notification say so.
 
 In a group discussion between the person's agents (« Discussion entre agents »), each agent answers in its own Hermes,

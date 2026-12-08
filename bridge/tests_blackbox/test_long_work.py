@@ -331,8 +331,8 @@ def test_no_steer_while_a_sub_agent_works_for_the_run(bridges, fakes):
     assert jobs(bridge) == []
 
 
-# words that don't say the work goes on (the agent stopped half-way): the bridge says it in a notice
-SAID = "Trois vestes vues pour l'instant."
+# the agent stopped without a word: the bridge says it goes on, in a notice
+SAID = ""
 
 
 def test_a_steered_run_that_stops_without_handing_over_gets_its_task_started(bridges, fakes):
@@ -353,7 +353,6 @@ def test_a_steered_run_that_stops_without_handing_over_gets_its_task_started(bri
     assert (job["state"], job["proposed_by"], job["budget_eur"], job["from_session"]) == (
         "running", "rescue", LIMIT_EUR, "api_c")
     assert ASKED in job["prompt"] and "- web_search: x" in job["prompt"]
-    assert SAID in job["prompt"]
     assert ASKED in fakes.hermes.started["r1"]["input"]
     # no task's push of its own (1.2): the notice is in the conversation, the result will come as its message
     time.sleep(1.0)
@@ -454,12 +453,61 @@ def test_a_steered_run_that_answered_after_all_is_not_rescued(bridges, fakes):
     bridge = bridges.new()
     bridge.config["jobs"] = {"handoff_seconds": SECONDS}
     bridge.start()
-    answer = "Voici trois vestes en laine bleue. " * 30
+    # short and complete: an answer all the same (review 08/12: not « under 600 characters, so unfinished »)
+    answer = "C'est réservé pour jeudi ✅"
     fakes.hermes.runs["run_a"] = slow("run_a", 1, 3) + [sse("message.delta", run_id="run_a", delta=answer),
                                                       sse("run.completed", run_id="run_a", output=answer)]
     events = follow(bridge, "run_a")
     assert wait_until(lambda: len(fakes.hermes.steers) == 1) and "bridge.notice" not in [n for n, _ in events]
     assert jobs(bridge) == []
+
+
+def test_a_steer_never_read_is_no_rescue(bridges, fakes):
+    """Review 08/12: the last call ended before the steer came, the turn answered and ended; Hermes hands the unread
+    steer back (`pending_steer`). The turn finished: no task, no notice."""
+    bridge = with_device(bridges, {"handoff_seconds": SECONDS})
+    fakes.hermes.rounds = 1000
+    fakes.hermes.add_session("api_c", [{"role": "user", "content": ASKED}])
+    unread = "[bipagents:handoff] This is long: hand the rest over to a background task now (start_task)"
+    fakes.hermes.runs["run_u"] = slow("run_u", 1, 1) + [sse("run.completed", run_id="run_u", output="",
+                                                            pending_steer=unread)]
+    events = follow(bridge, "run_u")
+    assert wait_until(lambda: len(fakes.hermes.steers) == 1)
+    assert "bridge.notice" not in [name for name, _ in events] and jobs(bridge) == []
+
+
+def test_a_refused_steer_is_tried_again_and_never_rescued(bridges, fakes):
+    """Review 08/12: Hermes refused the steer (the run takes no more words): never read, so no rescue for it, and the
+    next call past the limit asks again."""
+    bridge = with_device(bridges, {"handoff_seconds": SECONDS})
+    fakes.hermes.rounds = 1000
+    fakes.hermes.steer_status = 409
+    fakes.hermes.add_session("api_c", [{"role": "user", "content": ASKED}])
+    fakes.hermes.runs["run_x"] = slow("run_x", 1, 1) + [0.5] + tools("run_x", 1) + [
+        0.5, sse("run.completed", run_id="run_x", output="")]
+    events = follow(bridge, "run_x")
+    assert wait_until(lambda: len(fakes.hermes.steers) == 2), fakes.hermes.steers
+    assert "bridge.notice" not in [name for name, _ in events] and jobs(bridge) == []
+
+
+def test_the_persons_time_on_an_approval_does_not_count(bridges, fakes):
+    """Review 08/12: a fast checkout, then the payment's approval; the person takes a while to type the code and say
+    yes. Their time is not the turn's work: the next calls stay in the conversation."""
+    bridge = bridges.new()
+    bridge.config["jobs"] = {"handoff_seconds": SECONDS}
+    bridge.start()
+    fakes.hermes.runs["run_p"] = (browsed("run_p", 3)
+                                  + [sse("approval.request", run_id="run_p", kind="approval", prompt_id="p1",
+                                         command="pay_with_card", choices=["once", "deny"]), PAST,
+                                     sse("approval.settled", run_id="run_p", prompt_id="p1"),
+                                     sse("clarify.request", run_id="run_p", kind="clarify", prompt_id="c1",
+                                         question="Quelle taille ?", choices=["M", "L"]), PAST,
+                                     sse("clarify.settled", run_id="run_p", prompt_id="c1")]
+                                  + browsed("run_p", 4) + [sse("run.completed", run_id="run_p", output="Payé.")])
+    bridge.post("/v1/watch", headers=AUTH, json={"agent": "wellness", "run_id": "run_p"})
+    assert wait_until(lambda: fakes.hermes.seen("/v1/runs/run_p/events"))
+    time.sleep(2 * PAST + 1.5)
+    assert not [s for s in fakes.hermes.steers if s["body"]["input"].startswith("[bipagents:handoff]")]
 
 
 # -- 2026-10-25: the task's result handed back to the conversation that asked ------------------------------------------

@@ -201,9 +201,10 @@ dit autre chose. Un tour de conversation qui a travaillé
 `handoff_seconds` (90 par défaut, qu'il navigue ou non ; aucun compte d'appels d'outils ni d'actions de navigateur)
 reçoit une fois la consigne de passer la suite en tâche de fond (`handoff = false` le coupe), au moment où il lance son
 appel d'outil suivant : un tour qui écrit sa réponse ne la reçoit jamais, si long qu'il ait été. Le pont écrit
-`long run: handing over to a background task (steer)` dans le journal. Jamais pendant qu'un sous-agent
-(`delegate_task`) travaille pour ce tour, et le compte repart quand il a fini. Un tour qui a reçu la consigne et se
-termine quand même sans passer la main (ni vraie réponse) voit sa tâche de fond lancée par le pont, avec la demande de
+`long run: handing over to a background task (steer)` dans le journal. Le temps que la personne met à répondre à une
+validation ou à une question ne compte pas. Jamais pendant qu'un sous-agent (`delegate_task`) travaille pour ce tour,
+et le compte repart quand il a fini. Un tour qui a lu la consigne et se termine quand même sans passer la main, ses
+derniers mots vides ou disant qu'il continue en arrière-plan, voit sa tâche de fond lancée par le pont, avec la demande de
 la personne et ce qui a
 déjà été fait (`handoff_rescue = false` le coupe) ; si elle ne peut pas démarrer, la conversation comme une
 notification le disent.
