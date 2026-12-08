@@ -161,6 +161,23 @@ async fn the_waiting_call_gets_the_answer_and_the_agent_goes_on_in_the_same_turn
 }
 
 #[tokio::test]
+async fn a_new_agents_first_turn_started_by_its_creator_raises_no_card() {
+    // Alex 07/12: an agent Bip made opened on « Puis-je utiliser … ? »; its launch turn asks the person nothing
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeBackend::start().await;
+    let app = app(dir.path(), &backend, true, 0.3);
+    let _turn = followed(&app, &backend).await;
+    let launching = bipbridge::launch::Launching::mark(&app.app.state.config(), "wellness");
+    let text = ask(&app, "reminders", "Pour te rappeler le pain").await;
+    assert!(text.contains("no card now") && text.contains("ask for it later"), "{text}");
+    assert!(cards(&app).await.is_empty(), "no card in its launch turn");
+    // its launch over, a turn the person follows asks as before
+    drop(launching);
+    ask(&app, "reminders", "Pour te rappeler le pain").await;
+    assert_eq!(cards(&app).await.len(), 1);
+}
+
+#[tokio::test]
 async fn non_holds_for_the_conversation_and_one_card_waits_at_a_time() {
     let dir = tempfile::tempdir().unwrap();
     let backend = FakeBackend::start().await;

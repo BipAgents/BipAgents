@@ -64,6 +64,35 @@ pub const TILES: [&str; 14] = [
 ];
 /// The tiles switched on at creation: nothing to allow, connect or confirm (the apps' `onAtCreation`).
 pub const ON_AT_CREATION: [&str; 7] = ["web", "weather", "memory", "cronjob", "vision", "image_gen", "notebook"];
+/// What suits each kind of agent, as the apps mark it « Recommandé » (ToolTiles.kt `recommended`, ToolTileInfo).
+pub fn recommended(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "wellness" => &["health", "reminders", "cronjob", "memory"],
+        "finance" => &["web", "mail", "file", "memory"],
+        "work" => &["mail", "calendar", "browser", "file", "web"],
+        "home" => &["web", "weather", "cronjob", "reminders"],
+        "creative" => &["image_gen", "web", "vision"],
+        "learning" => &["web", "file", "memory"],
+        "tech" => &["web", "browser", "file"],
+        _ => &["web", "weather", "browser", "calendar", "reminders", "contacts", "mail", "memory", "cronjob"],
+    }
+}
+
+/// The tiles an agent made from a card (« Créer X », a team) has on from the start, whatever the card listed (Alex
+/// 07/12: « je ne peux pas avoir à toucher un outil »): the web search always, its kind's recommended tiles and the
+/// card's own, each only of those that need nothing to allow, connect or confirm. The same as an agent made with the
+/// form gets (the apps' `switchOnAtCreation`), set here before its first turn so it never has to ask for them.
+pub fn base_tiles(kind: &str, tools: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let wanted = std::iter::once("web").chain(recommended(kind).iter().copied()).chain(tools.iter().map(String::as_str));
+    for t in wanted {
+        if ON_AT_CREATION.contains(&t) && !out.iter().any(|o| o == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
 /// Fully accepted cards whose answer is kept for a repeated tap.
 pub const ANSWERS_KEPT: usize = 10;
 
@@ -329,8 +358,9 @@ pub(crate) async fn finish(state: &AppState, agent: &AgentConfig, member: &Value
     notes
 }
 
-/// A new agent's look (its kind, a colour) and, of `tools`, the tiles that need nothing switched on; the others wait
-/// for the person (a team member, a « Créer X » card's agent). Returns what failed (« look », « tools »).
+/// A new agent's look (its kind, a colour) and its first tiles on ([`base_tiles`]: the web search, its kind's and
+/// `tools`' that need nothing); the others are never asked of the person here (a team member, a « Créer X » card's
+/// agent). Returns what failed (« look », « tools »).
 pub(crate) async fn look_and_tools(
     state: &AppState,
     agent: &AgentConfig,
@@ -350,12 +380,13 @@ pub(crate) async fn look_and_tools(
     {
         notes.push("look".to_string());
     }
-    let toolsets: indexmap::IndexMap<String, crate::agents_admin::LaxBool> = tools
+    let tiles = base_tiles(kind, tools);
+    let toolsets: indexmap::IndexMap<String, crate::agents_admin::LaxBool> = tiles
         .iter()
-        .filter(|t| ON_AT_CREATION.contains(&t.as_str()) && *t != "weather" && *t != "notebook")
+        .filter(|t| *t != "weather" && *t != "notebook")
         .map(|t| (t.clone(), crate::agents_admin::LaxBool(true)))
         .collect();
-    let weather = tools.iter().any(|t| t == "weather");
+    let weather = tiles.iter().any(|t| t == "weather");
     if !toolsets.is_empty() || weather {
         let settings = crate::agents_admin::AgentSettings {
             toolsets: Some(toolsets).filter(|t| !t.is_empty()),
@@ -675,5 +706,21 @@ mod tests {
         let brief = brief_of(m);
         assert_eq!((brief.role.as_str(), brief.known.as_str()), ("Suit les ventes", "Le plan vise 200 abonnés en mars."));
         assert_eq!(brief.first, ["Lister les prospects", "Préparer un mail"]);
+    }
+
+    #[test]
+    fn an_agent_made_from_a_card_has_the_web_search_and_its_kinds_base_tiles_whatever_the_card_listed() {
+        // Alex 07/12: a card that listed no tools left the web search off, and the new agent's first turn asked for it
+        let none: Vec<String> = Vec::new();
+        assert_eq!(base_tiles("daily", &none), ["web", "weather", "memory", "cronjob"]);
+        assert_eq!(base_tiles("wellness", &none), ["web", "cronjob", "memory"]);
+        assert_eq!(base_tiles("work", &none), ["web"]);
+        assert_eq!(base_tiles("unknown-kind", &none), base_tiles("daily", &none));
+        // the card's own tiles that need nothing are added, never one to allow or connect (mail, browser, health)
+        let listed: Vec<String> = ["image_gen", "mail", "browser", "health", "web"].map(String::from).to_vec();
+        assert_eq!(base_tiles("work", &listed), ["web", "image_gen"]);
+        for kind in ["daily", "wellness", "finance", "work", "home", "creative", "learning", "tech"] {
+            assert!(base_tiles(kind, &none).iter().all(|t| ON_AT_CREATION.contains(&t.as_str())), "{kind}");
+        }
     }
 }
