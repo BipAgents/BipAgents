@@ -2272,12 +2272,24 @@ selector only (text_match is not used there): give the button's or the link's se
 query_elements lists them). Nothing was clicked.";
 
 /// Every selector a call carries (`selector`, and any argument named so, click_element's `text_match` too: the real
-/// server's search takes it as a selector), for `selector_tests_value`.
+/// server's search takes it as a selector), for `selector_tests_value`. The composed calls' too (review 08/12): each of
+/// `fields`' selectors and `then_click` (a text or a selector, one or a list), whose « not found » would answer the same
+/// question a character at a time, up to twenty in one call.
 pub fn call_selectors(args: &Dict) -> Vec<String> {
-    args.iter()
+    let mut out: Vec<String> = args
+        .iter()
         .filter(|(k, _)| k.as_str() == "selector" || k.ends_with("_selector") || k.as_str() == "xpath" || k.as_str() == "text_match")
         .filter_map(|(_, v)| v.as_str().map(str::to_string))
-        .collect()
+        .collect();
+    if let Some(Value::Array(fields)) = args.get("fields") {
+        out.extend(fields.iter().filter_map(|f| f.get("selector").and_then(Value::as_str)).map(str::to_string));
+    }
+    match args.get("then_click") {
+        Some(Value::String(click)) => out.push(click.clone()),
+        Some(Value::Array(clicks)) => out.extend(clicks.iter().filter_map(Value::as_str).map(str::to_string)),
+        _ => {}
+    }
+    out
 }
 
 /// The `structuredContent` of an answer given under another tool's name (`script_meant`): Hermes' MCP client checks it
