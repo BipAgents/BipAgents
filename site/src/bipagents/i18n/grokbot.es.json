@@ -17,7 +17,7 @@
     "step2Title": "Pégalo en Grok Bot",
     "step2": "En la conversación con tu Bot (un Bot cada vez). Escribe sus archivos y te da bipagents-export.zip: descárgalo.",
     "step3Title": "Abre BipAgents",
-    "step3": "Añadir un agente › Venir de otro asistente › Importar el archivo, y elige el zip. Ves todo lo que se va a crear antes de confirmar.",
+    "step3": "+ › Crear un agente › Venir de otro asistente › Importar el archivo, y elige el zip. Ves todo lo que se va a crear antes de confirmar.",
     "safeTitle": "Qué pasa al llegar",
     "safe1": "No se guarda nada antes de que lo hayas revisado y marcado.",
     "safe2": "Sus habilidades llegan apagadas, sus rutinas esperan tu sí.",

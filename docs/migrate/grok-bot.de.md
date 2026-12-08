@@ -9,7 +9,7 @@ Dateien schreiben und sie dann in eine ZIP-Datei packen, die du herunterlädst.
 1. Kopiere die Nachricht und füge sie in die Unterhaltung mit deinem Bot ein (ein Bot nach dem anderen).
 2. Lade die Datei `bipagents-export.zip` herunter, die er seiner Antwort anhängt. Lies sie durch, wenn du magst: Du
    kannst entfernen, was du nicht mitnehmen willst.
-3. In BipAgents: **Agent hinzufügen › Von einem anderen Assistenten kommen › Datei importieren**. Die App zeigt dir alles, was
+3. In BipAgents: **+ › Agent erstellen › Von einem anderen Assistenten kommen › Datei importieren**. Die App zeigt dir alles, was
    sie anlegen wird, bevor etwas gespeichert wird.
 
 Was der Bot schreibt, ist seine eigene Fassung seines Gedächtnisses: Sie kann unvollständig sein. Fähigkeiten kommen

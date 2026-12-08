@@ -9,7 +9,7 @@ archivos, y luego meterlos en un zip que descargas.
 1. Copia el mensaje y pégalo en la conversación con tu Bot (un Bot cada vez).
 2. Descarga el archivo `bipagents-export.zip` que adjunta a su respuesta. Revísalo si quieres: puedes quitar lo que
    no quieras llevarte.
-3. En BipAgents: **Añadir un agente › Venir de otro asistente › Importar el archivo**. La app te enseña todo lo que
+3. En BipAgents: **+ › Crear un agente › Venir de otro asistente › Importar el archivo**. La app te enseña todo lo que
    va a crear antes de guardar nada.
 
 Lo que escribe el Bot es su propia versión de su memoria: puede estar incompleta. Las habilidades llegan apagadas y

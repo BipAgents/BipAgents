@@ -17,7 +17,7 @@
     "step2Title": "Paste it into Grok Bot",
     "step2": "In your Bot’s conversation (one Bot at a time). It writes its files, then gives you bipagents-export.zip: download it.",
     "step3Title": "Open BipAgents",
-    "step3": "Add an agent › Coming from another assistant › Import the file, and pick the zip. You see everything that will be created before you confirm.",
+    "step3": "+ › Create an agent › Coming from another assistant › Import the file, and pick the zip. You see everything that will be created before you confirm.",
     "safeTitle": "What happens on arrival",
     "safe1": "Nothing is saved before you have read it and ticked it.",
     "safe2": "Its skills arrive switched off, its routines wait for your yes.",
