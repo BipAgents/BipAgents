@@ -35,8 +35,14 @@
 //! `calendar`: « Utiliser aussi son agenda », the mailbox's calendars by CalDAV for its agents (caldav.rs; found and
 //! tried when switched on; Rust only). An account with it on lists `calendar: {calendars: [titles]}`.
 //!     DELETE /v1/mail/accounts/{id}
+//!     GET    /v1/mail/settings                  {proton_port}  (null where Proton isn't offered: the offer)
+//!     PUT    /v1/mail/settings                  {proton_port}
 //!
-//!     data_dir/mail/accounts.json.enc, mail.key   (chmod 600)
+//! `proton_port`: « Port de Proton » (Réglages › Avancé, Alex 8/12), Proton Mail Bridge's (or hydroxide's) IMAP port
+//! on this machine, [`PROTON_PORT`] until set: the Proton preset's port, and every Proton mailbox moves to it (one
+//! Proton Mail Bridge per machine). No SMTP: nothing is ever sent from these mailboxes.
+//!
+//!     data_dir/mail/accounts.json.enc, mail.key, settings.json   (chmod 600)
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -90,6 +96,11 @@ pub const DRAFT_NAMES: [&str; 9] = [
     "Entwürfe",
     "Borradores",
 ];
+
+/// Proton Mail Bridge's IMAP port on this machine by default (hydroxide's too).
+pub const PROTON_PORT: u16 = 1143;
+/// The mailboxes' settings (`proton_port`), next to them.
+const SETTINGS_FILE: &str = "settings.json";
 
 /// The presets, in Python's order.
 pub fn providers() -> Vec<(&'static str, Dict)> {
@@ -179,6 +190,39 @@ impl Mailboxes {
         py::write_with_mode(&tmp.to_string_lossy(), blob.as_bytes(), 0o600)?;
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
+    }
+
+    /// « Port de Proton »: [`PROTON_PORT`] until the person sets another.
+    pub fn proton_port(&self) -> u16 {
+        std::fs::read(self.folder.join(SETTINGS_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|settings| settings.get("proton_port").and_then(Value::as_u64))
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+            .unwrap_or(PROTON_PORT)
+    }
+
+    /// « Port de Proton » set, and every Proton mailbox moved to it; how many moved. The caller holds the store's
+    /// lock.
+    pub fn set_proton_port(&self, port: u16) -> anyhow::Result<usize> {
+        py::makedirs(&self.folder.to_string_lossy(), 0o700)?;
+        let path = self.folder.join(SETTINGS_FILE);
+        let tmp = self.folder.join(format!(".{SETTINGS_FILE}.{}.tmp", std::process::id()));
+        py::write_with_mode(&tmp.to_string_lossy(), py::dumps(&json!({"proton_port": port})).as_bytes(), 0o600)?;
+        std::fs::rename(&tmp, &path)?;
+        let mut accounts = self.read()?;
+        let mut moved = 0;
+        for account in accounts.iter_mut().filter(|a| field(a, "provider") == "proton") {
+            if account.get("port") != Some(&json!(port)) {
+                account.insert("port".into(), json!(port));
+                moved += 1;
+            }
+        }
+        if moved > 0 {
+            self.write(&accounts)?;
+        }
+        Ok(moved)
     }
 
     pub fn of_agent(&self, agent: &str) -> anyhow::Result<Vec<Dict>> {
@@ -1485,12 +1529,57 @@ fn refused(exc: anyhow::Error) -> HttpError {
     }
 }
 
-/// Proton Mail Bridge runs on the person's own machine: never on a server of the offer.
+/// Proton Mail Bridge runs on the person's own machine: never on a server of the offer; its port the person's
+/// « Port de Proton ».
 fn offered(config: &Config) -> Vec<(&'static str, Dict)> {
-    providers()
+    let mut presets: Vec<(&'static str, Dict)> = providers()
         .into_iter()
         .filter(|(_, v)| !(v.get("self_hosted").map(py::truthy).unwrap_or(false) && config.cloud))
-        .collect()
+        .collect();
+    if let Some((_, proton)) = presets.iter_mut().find(|(id, _)| *id == "proton") {
+        proton.insert("port".into(), json!(of(config).proton_port()));
+    }
+    presets
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MailSettings {
+    #[serde(default, deserialize_with = "web::lax::opt_int")]
+    pub proton_port: Option<i64>,
+}
+
+impl Validate for MailSettings {
+    fn validate(&self, errors: &mut Vec<FieldError>) {
+        if let Some(port) = self.proton_port {
+            check_range(errors, web::body_loc("proton_port"), port as f64, Some(1.0), Some(65535.0), json!(port));
+        }
+    }
+}
+
+/// The settings as the apps show them: no Proton port where Proton isn't offered.
+fn settings_view(config: &Config) -> Value {
+    let proton = offered(config).into_iter().find(|(id, _)| *id == "proton");
+    json!({"proton_port": proton.and_then(|(_, preset)| preset.get("port").cloned())})
+}
+
+async fn get_settings(State(state): State<AppState>) -> ApiResult<Response> {
+    Ok(web::ok(settings_view(&state.config())))
+}
+
+async fn put_settings(State(state): State<AppState>, Json(body): Json<MailSettings>) -> ApiResult<Response> {
+    let config = state.config();
+    if let Some(port) = body.proton_port {
+        if settings_view(&config)["proton_port"].is_null() {
+            return Err(HttpError::new(400, "Proton Mail Bridge runs on the person's own machine"));
+        }
+        let store = of(&config);
+        let _guard = LOCK.lock().await;
+        let moved = tokio::task::spawn_blocking(move || store.set_proton_port(port as u16))
+            .await
+            .map_err(anyhow::Error::from)??;
+        tracing::info!(port, moved, "Proton port set");
+    }
+    Ok(web::ok(settings_view(&config)))
 }
 
 async fn list_providers(State(state): State<AppState>) -> ApiResult<Response> {
@@ -1780,12 +1869,36 @@ pub fn router_with(opener: Option<Connect>) -> Router<AppState> {
         .route("/mail/providers", get(list_providers))
         .route("/mail/accounts", get(list_accounts).post(add))
         .route("/mail/accounts/{account_id}", patch(change).delete(remove))
+        .route("/mail/settings", get(get_settings).put(put_settings))
         .layer(Extension(Opener(opener)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// « Port de Proton » (Alex 8/12): 1143 until set; set, every Proton mailbox moves to it, the others stay.
+    #[test]
+    fn the_proton_port_is_one_for_every_proton_mailbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Mailboxes::new(&dir.path().join("mail"));
+        assert_eq!(store.proton_port(), PROTON_PORT);
+        let account = |id: &str, provider: &str, port: u16| -> Dict {
+            serde_json::from_value(json!({"id": id, "provider": provider, "host": "127.0.0.1", "port": port})).unwrap()
+        };
+        let accounts = [account("p1", "proton", 1143), account("g1", "gmail", 993), account("p2", "proton", 1143)];
+        store.write(&accounts).unwrap();
+        assert_eq!(store.set_proton_port(1144).unwrap(), 2);
+        assert_eq!(store.proton_port(), 1144);
+        let ports: Vec<Value> = store.read().unwrap().iter().map(|a| a["port"].clone()).collect();
+        assert_eq!(ports, [json!(1144), json!(993), json!(1144)]);
+        assert_eq!(store.set_proton_port(1144).unwrap(), 0, "nothing to move twice");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(dir.path().join("mail").join(SETTINGS_FILE)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::write(dir.path().join("mail").join(SETTINGS_FILE), r#"{"proton_port": 70000}"#).unwrap();
+        assert_eq!(store.proton_port(), PROTON_PORT, "a port that can't be: the default");
+    }
 
     #[test]
     fn a_mail_id_has_its_shape() {

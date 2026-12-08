@@ -2,7 +2,7 @@
 //! (every new agent and spare is cloned from it) and each space's get `tools.connectors.enabled: false`,
 //! `nous.guest: false`, `model_catalog.enabled: false` and the `connections` toolset disabled, the existing profiles
 //! and the spares made before included (the migration at the next update); a Hermes the person brought is left byte
-//! for byte.
+//! for byte. Hermes' skills that sign in to Google or Microsoft their own way go off with them (skills_off.rs).
 
 mod common;
 
@@ -13,8 +13,9 @@ use bipbridge::agents_admin::pyyaml;
 use bipbridge::config::{parse_config, Config};
 use serde_json::{json, Value};
 
-/// A profile as an earlier bridge left it: the diet, the person's own keys, Hermes' connectors on.
-const VIE: &str = "# Hermes Agent configuration\nmodel:\n  default: glm-5.3-flash  # the offer's\n  provider: custom\nagent:\n  max_turns: 60\n  disabled_toolsets:\n  - cronjob\ntools:\n  connectors:\n    enabled: true\n  tool_search:\n    defer:\n    - '!bipagents'\n";
+/// A profile as an earlier bridge left it: the diet, the person's own keys, Hermes' connectors on, a skill of the
+/// agent's own turned off.
+const VIE: &str = "# Hermes Agent configuration\nmodel:\n  default: glm-5.3-flash  # the offer's\n  provider: custom\nagent:\n  max_turns: 60\n  disabled_toolsets:\n  - cronjob\ntools:\n  connectors:\n    enabled: true\n  tool_search:\n    defer:\n    - '!bipagents'\nskills:\n  disabled:\n  - plant-care\n";
 const CUISINE: &str = "model:\n  default: glm-5.3-flash\n";
 const HUB: &str = "model:\n  provider: custom\ngateway:\n  multiplex_profiles: true\n";
 
@@ -61,6 +62,8 @@ fn assert_off(path: &Path) {
     assert_eq!(data["model_catalog"]["enabled"], json!(false), "{path:?}");
     let off = data["agent"]["disabled_toolsets"].as_array().cloned().unwrap_or_default();
     assert!(off.contains(&json!("connections")), "{path:?}: {off:?}");
+    let skills = data["skills"]["disabled"].as_array().cloned().unwrap_or_default();
+    assert!(bipbridge::skills_off::OFF.iter().all(|s| skills.contains(&json!(s))), "{path:?}: {skills:?}");
 }
 
 /// Every file under `root`, by its path (the bridge's empty lock files left out).
@@ -106,6 +109,7 @@ fn every_profile_the_bridge_manages_and_its_hubs_get_nous_off_once() {
     assert_eq!(vie["model"]["default"], json!("glm-5.3-flash"));
     assert_eq!(vie["agent"]["disabled_toolsets"], json!(["cronjob", "connections"]));
     assert!(!vie["tools"]["order_first"].as_array().is_some_and(|o| o.contains(&json!("manage_connections"))));
+    assert_eq!(vie["skills"]["disabled"][0], json!("plant-care")); // the agent's own skill still off
     // the hub: only these keys added, its own settings kept
     let hub = load(&home.join("config.yaml"));
     assert_eq!(hub["gateway"], json!({"multiplex_profiles": true}));
@@ -146,7 +150,7 @@ fn without_a_hub_the_person_s_hermes_is_not_touched() {
 }
 
 /// An agent set up by hand (not served by this bridge's hub nor a space): its profile is its administrator's, no
-/// Nous key written there (review of 8/12).
+/// Nous key nor skill turned off there (review of 8/12).
 #[test]
 fn an_agent_set_up_by_hand_keeps_its_own_nous_settings() {
     let dir = tempfile::tempdir().unwrap();
@@ -161,4 +165,5 @@ fn an_agent_set_up_by_hand_keeps_its_own_nous_settings() {
     let vie = load(&tmp.join(".hermes/profiles/vie/config.yaml"));
     assert_eq!(vie["tools"]["connectors"]["enabled"], json!(true), "{vie}");
     assert!(vie.get("nous").is_none() && vie.get("model_catalog").is_none(), "{vie}");
+    assert_eq!(vie["skills"]["disabled"], json!(["plant-care"]), "{vie}");
 }

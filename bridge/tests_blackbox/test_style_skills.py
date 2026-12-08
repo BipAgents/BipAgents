@@ -26,8 +26,15 @@ def install(bridges, fakes, offer):
     return bridge, folder
 
 
+# Hermes' skills that sign in to Google, Microsoft or a mailbox their own way: off at every reconcile on a profile the
+# bridge manages (bridge-rs/src/skills_off.rs), another switch than this one
+SKILLS_OFF = ("google-workspace", "himalaya", "teams-meeting-pipeline")
+
+
 def disabled(folder):
-    return (yaml.safe_load((folder / "config.yaml").read_text()).get("skills") or {}).get("disabled") or []
+    """The profile's `skills.disabled`, the names of skills_off.rs aside (checked there: always off)."""
+    names = (yaml.safe_load((folder / "config.yaml").read_text()).get("skills") or {}).get("disabled") or []
+    return [n for n in names if n not in SKILLS_OFF]
 
 
 def shipped(folder):

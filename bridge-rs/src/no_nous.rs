@@ -22,6 +22,8 @@
 //! Every other Nous endpoint of Hermes needs a Nous provider, login or key a place never has (inference, the tool
 //! gateway's managed tools, audio), or is off by default (telemetry: `telemetry.shared_metrics`).
 //!
+//! Hermes' bundled skills that sign in to Google or Microsoft their own way go off with them (skills_off.rs).
+//!
 //! In every agent's profile at each reconcile (profile_files.rs: at start for every agent, the migration of the
 //! existing ones, and whenever an agent gets its tools), and in the hub's own config (every agent and spare is cloned
 //! from it), each space's and the spare agents' made before. Never in the Hermes a person brought (« mains propres »): profile_files.rs drops every
@@ -62,6 +64,13 @@ pub fn with_nous_off(data: &mut Yaml) {
     }
 }
 
+/// What every Hermes config this bridge manages gets ([`homes_off`], profile_files.rs `reconcile`): Nous' hosted
+/// services off, and Hermes' skills that connect Google, Microsoft or a mailbox their own way (skills_off.rs).
+pub fn with_managed_off(data: &mut Yaml) {
+    with_nous_off(data);
+    crate::skills_off::with_skills_off(data);
+}
+
 /// The Hermes homes whose own `config.yaml` this bridge keeps Nous off in: the hub's, and each space's.
 fn homes(config: &Config) -> Vec<PathBuf> {
     let mut homes = vec![PathBuf::from(crate::agents_admin::install_home(config))];
@@ -84,7 +93,7 @@ fn spares(config: &Config) -> Vec<PathBuf> {
     ids.into_iter().map(|id| profiles.join(id)).collect()
 }
 
-/// [`with_nous_off`] in the hub's, the spaces' and the spare agents' `config.yaml`: only an existing one, only on an
+/// [`with_managed_off`] in the hub's, the spaces' and the spare agents' `config.yaml`: only an existing one, only on an
 /// install whose Hermes this bridge runs (no hub: `~/.hermes` is the person's), never in a Hermes the person brought
 /// (not even a lock file there). Whether one changed.
 pub fn homes_off(config: &Config) -> bool {
@@ -97,14 +106,14 @@ pub fn homes_off(config: &Config) -> bool {
         if crate::profile_files::hands_off(&path) {
             continue;
         }
-        match crate::profile_files::edit_existing(&path, with_nous_off) {
+        match crate::profile_files::edit_existing(&path, with_managed_off) {
             Ok(true) => {
                 changed = true;
-                tracing::info!(target: "bipbridge::agents", home = %home.display(), "Nous' hosted services off");
+                tracing::info!(target: "bipbridge::agents", home = %home.display(), "Nous' services and own sign-in skills off");
             }
             Ok(false) => {}
             Err(exc) => {
-                tracing::warn!(target: "bipbridge::agents", home = %home.display(), error = %format!("{exc:#}"), "Nous' hosted services not turned off");
+                tracing::warn!(target: "bipbridge::agents", home = %home.display(), error = %format!("{exc:#}"), "Nous' services and own sign-in skills not off");
             }
         }
     }
