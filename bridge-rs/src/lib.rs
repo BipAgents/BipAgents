@@ -155,6 +155,7 @@ pub mod sandbox_sites;
 pub mod send_guard;
 pub mod sent_files;
 pub mod service_files;
+pub mod service_titles;
 pub mod services;
 pub mod shares;
 pub mod names; // the app's things by their names in the person's language

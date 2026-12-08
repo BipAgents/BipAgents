@@ -41,7 +41,7 @@ pub const FOLDER: &str = "BipAgents";
 pub const DRIVE_MAX_BYTES: u64 = 100 * 1024 * 1024;
 const TITLE_MAX: usize = 80;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(180);
-const PROTOCOL_VERSION: &str = "2025-06-18";
+pub(crate) const PROTOCOL_VERSION: &str = "2025-06-18";
 
 pub fn tool() -> Value {
     json!({
@@ -397,17 +397,41 @@ pub fn link_of(result: &Value, link: &str) -> Option<String> {
     })
 }
 
+/// The most an MCP server's answer may weigh, as read (after decompression): a JSON-RPC answer of these calls (a link,
+/// a tool list) is a few kilobytes; past it the answer is refused (review 07/12, B2: an untrusted service's 65 KB of
+/// gzip read whole became 64 MB in the bridge).
+pub(crate) const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+
+/// A response's body as text, refused once it passes `max` bytes: its announced length first (compressed or not),
+/// then each decompressed chunk as it comes, never the whole of a larger body in memory.
+pub(crate) async fn capped_text(mut response: reqwest::Response, max: usize) -> Result<String, String> {
+    if response.content_length().is_some_and(|n| n > max as u64) {
+        return Err("answer too large".into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > max {
+            return Err("answer too large".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8(body).map_err(|_| "answer not UTF-8".to_string())
+}
+
 /// One JSON-RPC message to the server: the session it gave (on `initialize`) and the answer (None for a notification).
-async fn post(
+/// `token` empty: no `Authorization` header (service_titles.rs asks a service that needs none).
+pub(crate) async fn post(
     http: &reqwest::Client,
     url: &str,
     token: &str,
     session: Option<&str>,
     body: &Value,
 ) -> Result<(Option<String>, Option<Value>), String> {
-    let mut request = http
-        .post(url)
-        .bearer_auth(token)
+    let mut request = http.post(url);
+    if !token.is_empty() {
+        request = request.bearer_auth(token);
+    }
+    let mut request = request
         .header("accept", "application/json, text/event-stream")
         .header("mcp-protocol-version", PROTOCOL_VERSION)
         .json(body);
@@ -422,7 +446,7 @@ async fn post(
     let session = response.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).map(str::to_string);
     let kind = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let Some(id) = body.get("id").and_then(Value::as_u64) else { return Ok((session, None)) };
-    let text = response.text().await.map_err(|e| e.to_string())?;
+    let text = capped_text(response, MAX_ANSWER_BYTES).await?;
     let answer = answer_of(&kind, &text, id).ok_or("no answer")?;
     if let Some(error) = answer.get("error") {
         return Err(error.get("message").and_then(Value::as_str).unwrap_or("error").to_string());

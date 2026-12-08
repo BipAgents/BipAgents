@@ -1,6 +1,7 @@
 //! Bridge configuration (TOML).
 //!
-//! Default path: `~/.config/hermes-ios/bridge.toml`, overridable with `BRIDGE_CONFIG`.
+//! Default path: `~/.config/bipagents/bridge.toml` (the installer's), or the old `~/.config/hermes-ios/bridge.toml` when
+//! only that one exists; overridable with `BRIDGE_CONFIG`.
 //! Secrets may be given inline (`bridge_key`, `hermes_key`) or through a file (`bridge_key_file`,
 //! `hermes_key_file`), e.g. a systemd credential. Keys it no longer reads (an old `ntfy_topic`, `[ntfy]`) are ignored.
 //!
@@ -20,7 +21,9 @@ use serde_json::{Map, Value};
 
 use crate::py;
 
-pub const DEFAULT_CONFIG_PATH: &str = "~/.config/hermes-ios/bridge.toml";
+pub const DEFAULT_CONFIG_PATH: &str = "~/.config/bipagents/bridge.toml";
+/// Where the config was before the installer (an install set up by hand long ago may still have it only there).
+pub const OLD_CONFIG_PATH: &str = "~/.config/hermes-ios/bridge.toml";
 pub const DEFAULT_DATA_DIR: &str = "~/.local/share/hermes-bridge";
 pub const PLACEHOLDER_PREFIXES: [&str; 3] = ["CHANGE-ME", "CHANGEME", "<"];
 
@@ -2116,11 +2119,21 @@ pub fn capitalize(text: &str) -> String {
     }
 }
 
-/// `BRIDGE_CONFIG`, else the default path, expanded.
+/// `BRIDGE_CONFIG`, else the default path, expanded (07/12: `bipbridge approvals` without `--config` read the old path
+/// and found nothing on an installed place).
 pub fn config_path() -> String {
     match std::env::var("BRIDGE_CONFIG") {
         Ok(p) if !p.is_empty() => expand(&p),
-        _ => expand(DEFAULT_CONFIG_PATH),
+        _ => default_path(&expand(DEFAULT_CONFIG_PATH), &expand(OLD_CONFIG_PATH)),
+    }
+}
+
+/// `new` (the installer's path), unless only `old` exists.
+fn default_path(new: &str, old: &str) -> String {
+    if !Path::new(new).exists() && Path::new(old).exists() {
+        old.to_string()
+    } else {
+        new.to_string()
     }
 }
 
@@ -2167,6 +2180,24 @@ fn read_config(path: &str) -> Result<(String, Config)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 07/12: the CLI's default config is the installer's path; the old one only when it alone exists.
+    #[test]
+    fn the_default_config_is_the_installer_s_unless_only_the_old_one_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("bipagents/bridge.toml");
+        let old = dir.path().join("hermes-ios/bridge.toml");
+        let (n, o) = (new.to_string_lossy().into_owned(), old.to_string_lossy().into_owned());
+        assert_eq!(default_path(&n, &o), n, "neither: the installer's path (its error names it)");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, "").unwrap();
+        assert_eq!(default_path(&n, &o), o, "only the old one");
+        std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+        std::fs::write(&new, "").unwrap();
+        assert_eq!(default_path(&n, &o), n, "both: the installer's");
+        assert!(DEFAULT_CONFIG_PATH.ends_with("/.config/bipagents/bridge.toml"));
+        assert!(crate::main_cli::HELP.contains("~/.config/bipagents/bridge.toml"));
+    }
     use serde_json::json;
 
     fn base() -> Value {
