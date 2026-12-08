@@ -69,6 +69,28 @@ fn tool_search_entry() -> Yaml {
     pyyaml::from_json(&json!({"defer": names}))
 }
 
+/// The setting's `defer` written in `tools.tool_search`, every other key there kept as the person or Hermes wrote it
+/// (8/12: their `enabled: off`, set for a strict local model, was lost when an « on » again wrote the whole entry).
+fn with_defer(tools: &mut Yaml) {
+    let defer = tool_search_entry().get("defer").cloned().unwrap_or(Yaml::Null);
+    match tools.get_mut("tool_search").filter(|s| s.is_map()) {
+        Some(search) => search.insert("defer", defer),
+        None => tools.insert("tool_search", tool_search_entry()),
+    }
+}
+
+/// The setting's `defer` taken out of `tools.tool_search`; the entry itself only when nothing else is left in it.
+fn without_defer(tools: &mut Yaml) {
+    let Some(search) = tools.get_mut("tool_search") else { return };
+    if search.is_map() {
+        search.remove("defer");
+        if matches!(search, Yaml::Map(pairs) if !pairs.is_empty()) {
+            return;
+        }
+    }
+    tools.remove("tool_search");
+}
+
 /// One change at a time (the app's switch, the start's follow-up).
 static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -253,7 +275,7 @@ pub fn add(folder: &Path, entry: &Yaml, skill: &str, before: Option<&Added>) -> 
         }
         if let Some(tools) = data.get_mut("tools").filter(|t| t.is_map()) {
             if tools.get("tool_search").is_none() || tool_search {
-                tools.insert("tool_search", tool_search_entry());
+                with_defer(tools);
                 tool_search = true;
             } else {
                 tool_search_theirs = true;
@@ -352,7 +374,7 @@ pub fn remove(added: &Added) -> anyhow::Result<()> {
                         browser.remove("vault_only");
                     }
                     if let Some(tools) = data.get_mut("tools").filter(|t| t.is_map() && added.tool_search) {
-                        tools.remove("tool_search");
+                        without_defer(tools);
                     }
                     Ok(())
                 })?;
@@ -749,6 +771,37 @@ mod tests {
         assert!(std::fs::read_to_string(folder.join("config.yaml")).unwrap().contains("  tool_search:\n    defer: [web_search]\n"));
         remove(&added).unwrap();
         assert_eq!(std::fs::read_to_string(folder.join("config.yaml")).unwrap(), text);
+    }
+
+    #[test]
+    fn their_own_keys_in_the_tool_search_it_wrote_are_kept_on_again_and_off() {
+        // 8/12, Alex's Wellness on a strict local server: `tools.tool_search.enabled: off` added by hand to the entry the
+        // setting wrote; an « on » again (or « off ») wrote or took the whole entry, and their key went with it
+        let dir = tempfile::tempdir().unwrap();
+        let folder = profile(dir.path(), THEIRS);
+        let added = add(&folder, &entry(), "s\n", None).unwrap();
+        assert!(added.tool_search);
+        let path = folder.join("config.yaml");
+        let on = std::fs::read_to_string(&path).unwrap();
+        let theirs = on.replace("  tool_search:\n", "  tool_search:\n    enabled: 'off'  # strict server\n    threshold_pct: 3\n");
+        std::fs::write(&path, &theirs).unwrap();
+        let again = add(&folder, &entry(), "s\n", Some(&added)).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), theirs, "nothing of theirs rewritten");
+        let search = |text: &str| pyyaml::load(text).unwrap().get("tools").and_then(|t| t.get("tool_search")).cloned();
+        // their defer list changed back to ours by hand elsewhere: written again, their keys kept
+        let edited = theirs.replace("    - '!mcp__stealth__spawn_browser'\n", "");
+        std::fs::write(&path, &edited).unwrap();
+        add(&folder, &entry(), "s\n", Some(&again)).unwrap();
+        let s = search(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(s.get("enabled"), Some(&Yaml::str("off")));
+        assert_eq!(s.get("threshold_pct"), Some(&Yaml::Int(3)));
+        assert_eq!(s.get("defer"), tool_search_entry().get("defer"));
+        // off: only the defer goes, their keys stay
+        remove(&again).unwrap();
+        let s = search(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(s.get("enabled"), Some(&Yaml::str("off")));
+        assert_eq!(s.get("threshold_pct"), Some(&Yaml::Int(3)));
+        assert!(s.get("defer").is_none());
     }
 
     #[test]
