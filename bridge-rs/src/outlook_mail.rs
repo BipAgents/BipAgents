@@ -359,7 +359,8 @@ async fn search(config: &Config, account: AccountId, api: &Api, arguments: &Dict
             )
         })
         .collect();
-    tool_text(&format!("{}\n<<<\n{label} › {}:\n{}\n>>>", crate::mailbox::UNTRUSTED, folder.name, lines.join("\n")), false)
+    let owner = crate::mailbox::owner_line(&own(config, account));
+    tool_text(&format!("{owner}{}\n<<<\n{label} › {}:\n{}\n>>>", crate::mailbox::UNTRUSTED, folder.name, lines.join("\n")), false)
 }
 
 /// One mail as mail_read gives it (`from`, `reply_to`, `to`, `cc`, … as header lines), for `reply_address` too.
@@ -442,7 +443,8 @@ async fn read(config: &Config, account: AccountId, api: &Api, id: &str) -> Dict 
     let cut = tk::chars(&body) > crate::mailbox::READ_CHARS;
     let body = crate::archives::defused(tk::head(&body, crate::mailbox::READ_CHARS));
     let cut = if cut { "\n[… the rest is cut]" } else { "" };
-    tool_text(&format!("{}\n<<<\n{head}\n{body}{cut}\n>>>", crate::mailbox::UNTRUSTED), false)
+    let owner = crate::mailbox::owner_line(&own(config, account));
+    tool_text(&format!("{owner}{}\n<<<\n{head}\n{body}{cut}\n>>>", crate::mailbox::UNTRUSTED), false)
 }
 
 async fn save_attachment(config: &Config, account: AccountId, agent: &AgentConfig, api: &Api, arguments: &Dict) -> Dict {

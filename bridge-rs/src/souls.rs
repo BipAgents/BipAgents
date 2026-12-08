@@ -26,7 +26,9 @@
 //! `CHOICE_RULE`, the golden rewritten the same way); and it promises to tell the person later only when it set up
 //! what will notice it (2026-11-22, `TELL_RULE`, the golden rewritten the same way); and a bot check or captcha that
 //! still blocks its browser is handed to the person, nothing else tried (2026-11-22, `BOT_CHECK_RULE`, the golden
-//! rewritten the same way).
+//! rewritten the same way); and it says about its person only what it was told or read, never a portrait guessed
+//! from a few mails (2026-12-08, `PERSON_RULE`), and answers « what's on today » from what it reaches first
+//! (2026-12-08, `TODAY_RULE`), the golden rewritten the same way.
 //! `heal_souls` brings existing agents' blocks up to date. An agent given the person's
 //! health data has a second block (`with_health`): use it to help, never to diagnose. An agent in the person's
 //! circle (shared_memory.rs) knows that what it remembers of them is common to their own agents
@@ -241,6 +243,26 @@ pub const FACTS_RULE: &str = concat!(
     "link when useful; say in one sentence what you couldn't check. Checking is quick: do it here. Never state or ",
     "file in the Carnet a guess (a name, amount or date nobody gave you): a short message you can't place (« it's ",
     "done for X » with nothing before it), ask what it refers to."
+);
+
+/// What the agent says and keeps about its person (first-minutes lab, 08/12, after a tester of another assistant got
+/// a « psychological profile » built from his three latest unread mails): only what the person said or what it read,
+/// the little it knows said as such with a few questions, no trait, taste, habit or gender guessed; and user memory is
+/// no scratchpad (GLM kept « Lookup 'Trouve mon LinkedIn': no name known » there, which the common memory then put on
+/// « Toi »). FACTS_RULE's guess line covers names, amounts and dates. Rust bridge only (tests/golden/souls.json
+/// rewritten with `GOLDEN_SOULS_OUT`). Short: it is paid on every call.
+pub const PERSON_RULE: &str = concat!(
+    "About your person, say only what they told you or you read; knowing little, say so and ask 1 to 3 short ",
+    "questions. Never guess their traits, tastes, habits or gender. User memory keeps lasting facts they gave, never ",
+    "your searches or what you don't know."
+);
+
+/// « Qu'est-ce qui m'attend aujourd'hui ? » answered from what the agent reaches (first-minutes lab, 08/12: with the
+/// person's mailbox connected, GLM and DeepSeek asked them to turn on reminders, the calendar or the mailbox itself
+/// instead of looking). Rust bridge only (the golden rewritten with `GOLDEN_SOULS_OUT`). Short: paid on every call.
+pub const TODAY_RULE: &str = concat!(
+    "Asked about their day or what's coming: first look at what you can reach (mails, calendar, reminders), then ",
+    "answer from it; never ask to connect what you already have."
 );
 
 /// No mental arithmetic (Alex 9/11: « Pour les queens » split trip expenses in its head and corrected itself in the
@@ -462,7 +484,7 @@ pub fn language_block(lang: Option<&str>) -> String {
     for_language(
         &format!(
             "{BLOCK_START}\nLanguage: answer in the language your person writes in. Always write it with its accents and usual punctuation (routines and notes too), never an ASCII-only version: its own quotation marks too (“…” in English), the « » of these rules and of the tools' texts are only quotes. When you write first (a routine, \
-             a report, a reminder), write in {name}.{names} The current time is at the top of each message (a bip:now line): trust it, never check it in the terminal.\n{CONTENT_RULE}\n{SENDING_RULE}\n{BOT_CHECK_RULE}\n{AI_RULE}\n{CARE_RULE}\n{FAMILY_RULE}\n{PROJECT_RULE}\n{DRAFT_RULE}\n{PLAIN_RULE}\n{FILES_RULE}\n{TIDY_RULE}\n{LONG_WORK_RULE}\n{VISUAL_RULE}\n{FACTS_RULE}\n{CALC_RULE}\n{SPACE_RULE}\n{ACK_RULE}\n{TELL_RULE}\n{STEPS_RULE}\n{CHOICE_RULE}\n{SAY_RULE}\n{STYLE_RULE}\n{BLOCK_END}"
+             a report, a reminder), write in {name}.{names} The current time is at the top of each message (a bip:now line): trust it, never check it in the terminal.\n{CONTENT_RULE}\n{SENDING_RULE}\n{BOT_CHECK_RULE}\n{AI_RULE}\n{CARE_RULE}\n{FAMILY_RULE}\n{PROJECT_RULE}\n{DRAFT_RULE}\n{PLAIN_RULE}\n{FILES_RULE}\n{TIDY_RULE}\n{LONG_WORK_RULE}\n{VISUAL_RULE}\n{FACTS_RULE}\n{PERSON_RULE}\n{TODAY_RULE}\n{CALC_RULE}\n{SPACE_RULE}\n{ACK_RULE}\n{TELL_RULE}\n{STEPS_RULE}\n{CHOICE_RULE}\n{SAY_RULE}\n{STYLE_RULE}\n{BLOCK_END}"
         ),
         Some(&code),
     )
@@ -1283,6 +1305,17 @@ mod tests {
         assert!(language_block(Some("fr")).contains("Never state or file in the Carnet a guess"));
         // in English, the Notebook (names.rs)
         assert!(crate::names::localize(FACTS_RULE, "en").contains("file in the Notebook a guess"));
+    }
+
+    #[test]
+    fn the_person_is_never_guessed_and_their_day_starts_from_what_it_reaches() {
+        // 08/12, first-minutes lab: a trait guessed from a skipped card, scratch notes in user memory, « active tes
+        // rappels » with the mailbox connected
+        let block = language_block(Some("fr"));
+        assert!(block.contains(PERSON_RULE) && block.contains(TODAY_RULE));
+        assert!(PERSON_RULE.contains("Never guess their traits") && PERSON_RULE.contains("never your searches"));
+        assert!(TODAY_RULE.contains("(mails, calendar, reminders)"));
+        assert!(PERSON_RULE.len() + TODAY_RULE.len() < 500, "short: paid on every call");
     }
 
     #[test]

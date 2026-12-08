@@ -238,7 +238,9 @@ fn the_agent_searches_reads_and_drafts_in_its_mailboxes_only() {
     assert!(failed && nothing.contains("No mailbox"));
     let (_, found) =
         text(mailbox::call(&config, "coach", "mail_search", &args(json!({"query": "relevé", "days": 30})), &opener));
-    assert!(found.starts_with(mailbox::UNTRUSTED));
+    // whose mailbox it is, said by the bridge before the markers (first-minutes lab, 08/12)
+    let owner = format!("{}{}", mailbox::owner_line(&["alex@gmail.com".to_string()]), mailbox::UNTRUSTED);
+    assert!(found.starts_with(&owner), "{found}");
     assert!(
         found.contains("id a1|INBOX|102") && found.contains("Repas dimanche") && found.contains("Relevé d'octobre"),
         "{found}"
@@ -254,7 +256,7 @@ fn the_agent_searches_reads_and_drafts_in_its_mailboxes_only() {
     }
     let (_, read) = text(mailbox::call(&config, "coach", "mail_read", &args(json!({"id": "a1|INBOX|101"})), &opener));
     assert!(read.contains("Votre relevé est prêt.") && !read.contains("steal()") && !read.contains("p{}"));
-    assert!(read.starts_with(mailbox::UNTRUSTED) && read.trim_end().ends_with(">>>")); // the injection stays inside
+    assert!(read.starts_with(&owner) && read.trim_end().ends_with(">>>")); // the injection stays inside
     let (_, attached) =
         text(mailbox::call(&config, "coach", "mail_read", &args(json!({"id": "a1|INBOX|102"})), &opener));
     assert!(attached.contains("On mange chez moi ?") && attached.contains("Attachments (not opened): menu.pdf"));
