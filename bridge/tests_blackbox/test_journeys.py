@@ -7,6 +7,7 @@ Alex, 6/11: « Il faudra éviter à tout prix des régressions de ce type-là qu
 the model's input only. These tests check what the person would SEE, before and after Hermes stores the message.
 
 Each test is one journey `Jnn` of the list (the same numbers in the doc and in the apps' journeys)."""
+import base64
 import json
 import socket
 import time
@@ -134,6 +135,70 @@ def test_j03_photos_alone_after_a_conversation_emptied_while_its_turn_was_ending
     atts = the_message(page, cid(33))["attachments"]
     assert [displayable._download(journey.bridge, a["url"])[1] for a in atts] == pictures
     displayable.check(journey.bridge, page, AGENT)
+
+
+def test_j03_photos_alone_take_their_own_row_never_an_older_one_with_files(journey):
+    """06/12 follow-up 1: a message of photos alone took the first person's row with files of the last 2 minutes, its
+    own or not. A stored photo row no send of the bridge holds (its conversation's sends gone with a deletion, another
+    app's) came first: the three photos took it (one photo), their own row stayed without its app id, and the iPhone
+    drew three file chips « m_….a0 ». A message of files alone takes the row with exactly its files."""
+    started(journey.send(cid(34), "Bonjour Vie, tu es là ?"))
+    reply_done(journey, "Bien reçu")
+    tip = journey.page()["thread"]["tip"]
+    older = [{"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(photo(1)).decode()}}]
+    journey.model.store(AGENT, tip, {"role": "user", "content": journey.model.durable(older), "timestamp": time.time()})
+    pictures = [photo(n) for n in (3, 4, 5)]
+    started(journey.send(cid(35), "", photos=pictures))
+    page = reply_done(journey, "3 photos")
+    mine = the_message(page, cid(35))
+    assert [displayable._download(journey.bridge, a["url"])[1] for a in mine["attachments"]] == pictures
+    held = [i for i in person_items(page) if len(i.get("attachments") or []) == 1]
+    assert len(held) == 1 and "client_id" not in held[0], [(i["id"], i.get("client_id")) for i in person_items(page)]
+    # (the older row has no file the bridge kept: only this message's are checked)
+    displayable.check(journey.bridge, page, AGENT, only=[mine["id"]])
+
+
+def test_j03_a_conversation_deleted_while_its_reply_is_written_stays_deleted(bridges, fakes):
+    """06/12 follow-up 2, measured on the real Hermes v0.23.1 on 07/12: a session a turn still holds is not deleted
+    (409 `session_active_turn`; « stop » then delete at once too: the stopped turn holds it until its cut reply is
+    written). The bridge answered 502, deleted nothing: the conversation stayed, its cut reply in it, while the app
+    took it for deleted. The deletion stops the turn, waits for its end, and deletes; nothing comes back."""
+    journey = journey_bridge(bridges, fakes, word_gap=0.2)   # a reply written in about 5 s
+    started(journey.send(cid(36), "Bonjour Vie, tu es là ?"))
+    reply_done(journey, "Bien reçu")
+    started(journey.send(cid(37), "Envoyé d’ailleurs"))
+    tip = journey.page()["thread"]["tip"]
+    time.sleep(1.2)
+    resp = journey.bridge.delete(f"/v1/threads/{journey.thread}", headers=AUTH, params={"agent": AGENT})
+    assert resp.status_code in (200, 204), resp.text
+    assert tip not in fakes.hermes.sessions.get(AGENT, {}), "Hermes still has the conversation"
+    time.sleep(2)   # the stopped turn's end, its listeners told
+    page = journey.idle()
+    assert person_items(page) == [] and agent_items(page) == [], [i.get("text") for i in page["items"]]
+    # nor as another conversation (the app reopening by the session it held, the list)
+    found = journey.bridge.get("/v1/threads/resolve", headers=AUTH, params={"agent": AGENT, "session_id": tip})
+    assert found.status_code == 404 or found.json()["thread"]["id"] == journey.thread, found.text
+    listed = journey.bridge.get("/v1/threads", headers=AUTH, params={"agent": AGENT, "include_hidden": "1"}).json()
+    assert all(tip not in [s.get("session_id") for s in t.get("segments", [])] for t in listed["threads"]), listed
+    assert person_items(journey.page()) == []
+
+
+def test_j03_photos_sent_right_after_stop_start_once_the_turn_ends(bridges, fakes):
+    """06/12 follow-up 3: photos sent right after « stop », while the stopped turn was still ending, waited behind it
+    (« Noted, I'll get to it right after ») and its end, a Stop, paused the queue: nothing started for minutes. A
+    Stop holds what waited when it was tapped, never what is sent after it."""
+    journey = journey_bridge(bridges, fakes, word_gap=0.5)   # a stopped turn ends within half a second
+    started(journey.send(cid(38), "Bonjour Vie, tu es là ?"))
+    time.sleep(1.2)
+    stopped = journey.bridge.post(f"/v1/threads/{journey.thread}/stop", headers=AUTH, json={"agent": AGENT})
+    assert stopped.status_code == 200 and stopped.json().get("stopped"), stopped.text
+    pictures = [photo(n) for n in (3, 4, 5)]
+    sent = started(journey.send(cid(39), "", photos=pictures))
+    assert sent["state"] == "queued", sent   # the stopped turn still ending: it waits for it
+    page = reply_done(journey, "3 photos")
+    atts = the_message(page, cid(39))["attachments"]
+    assert [displayable._download(journey.bridge, a["url"])[1] for a in atts] == pictures
+    assert not (page["pending"].get("queue") or {}).get("paused"), page["pending"]
 
 
 def test_j04_a_document_shows_with_its_size_and_opens(journey):

@@ -160,7 +160,14 @@ class ScriptedModel:
 
     def install(self) -> "ScriptedModel":
         self.hermes.override = self.route
+        # a turn holds its session until it ended, its stopped reply written (Hermes v0.23.1's turn lease: no delete)
+        self.hermes.turn_holds = lambda agent, session: any(
+            r.agent == agent and r.session == session and not r.done for r in list(self.runs.values()))
         return self
+
+    def retired(self, agent: str, session: str) -> bool:
+        """A session deleted (and not written back since): Hermes starts no run in it and writes nothing there."""
+        return (agent, session) in self.hermes.retired and session not in self.hermes.sessions.get(agent, {})
 
     # -- Hermes' run routes ----------------------------------------------------------------------------------------
     async def route(self, seen):
@@ -208,6 +215,8 @@ class ScriptedModel:
 
     def start(self, agent: str, body: Dict[str, Any]):
         session = str(body.get("session_id") or "")
+        if self.retired(agent, session):
+            return JSONResponse({"error": {"message": "not_found", "code": "not_found"}}, status_code=409)
         raw = body.get("input")
         self.inputs.append({"agent": agent, "session": session, "input": raw})
         if isinstance(raw, list):   # [{role: user, content: parts}]
@@ -280,6 +289,8 @@ class ScriptedModel:
         return "\n".join(lines)
 
     def store(self, agent: str, session: str, row: Dict[str, Any]) -> None:
+        if self.retired(agent, session):
+            return
         rows = self.hermes.messages.setdefault((agent, session), [])
         rows.append(row)
         meta = self.hermes.sessions.setdefault(agent, {}).setdefault(session, {"id": session, "title": "Discussion"})

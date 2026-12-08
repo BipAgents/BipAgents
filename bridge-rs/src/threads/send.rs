@@ -355,14 +355,16 @@ impl Threads {
             let words = words.trim();
             let sought = sought(words);
             let holds = |i: &Item| squeezed(i.text()).contains(&sought);
+            let sent_files = Files::sent(&s(row, "attachments"));
             let found = items.iter().enumerate().skip(from).find(|(_, i)| {
                 i.kind() == "message"
                     && i.body.get("role") == Some(&json!("person"))
                     && !claimed.contains_key(&i.id)
                     && (i.at == 0.0 || i.at >= at - CLOCK_SLACK) // a row without its time (an older store): order only
-                    // files alone: a row with files (every person's row has the key, most an empty list: a photo
-                    // sent alone took the row of the words sent just before it, 6/11)
-                    && (if words.is_empty() { has_files(i) } else { holds(i) })
+                    // files alone: a row with exactly these files (every person's row has the key, most an empty
+                    // list: a photo sent alone took the row of the words sent just before it, 6/11; three photos took
+                    // an older row of one photo whose send was gone with its deleted conversation, 6/12)
+                    && (if words.is_empty() { Files::stored(i).is_some_and(|f| f == sent_files) } else { holds(i) })
             });
             if let Some((n, item)) = found {
                 from = n + 1;
@@ -468,8 +470,39 @@ fn squeezed(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn has_files(item: &Item) -> bool {
-    item.body.get("attachments").and_then(Value::as_array).is_some_and(|a| !a.is_empty())
+/// The files a message carries, as a send and its stored row both tell them: how many photos, and its documents' files
+/// (their reference lines name them: `input_of`). A message of files alone is matched to its row by them, never to any
+/// row with files (06/12, J03: three photos took an older row of one photo, the iPhone drew three file chips).
+#[derive(Debug, PartialEq)]
+struct Files {
+    photos: usize,
+    documents: Vec<String>,
+}
+
+impl Files {
+    fn of<'a>(atts: impl Iterator<Item = &'a Value>) -> Files {
+        let mut files = Files { photos: 0, documents: Vec::new() };
+        for a in atts {
+            match a["kind"].as_str() {
+                Some("image") => files.photos += 1,
+                Some("document") => files.documents.push(a["path"].as_str().unwrap_or("").to_string()),
+                _ => {}
+            }
+        }
+        files.documents.sort();
+        files
+    }
+
+    /// A send's (`thread_sends.attachments`, as `keep` wrote them).
+    fn sent(attachments: &str) -> Files {
+        Files::of(serde_json::from_str::<Vec<Value>>(attachments).unwrap_or_default().iter())
+    }
+
+    /// A stored person's row's (None: it has none).
+    fn stored(item: &Item) -> Option<Files> {
+        let atts = item.body.get("attachments").and_then(Value::as_array).filter(|a| !a.is_empty())?;
+        Some(Files::of(atts.iter()))
+    }
 }
 
 /// A stored row's photos (Hermes' image parts, without a name, size or file) given the files the bridge kept for them

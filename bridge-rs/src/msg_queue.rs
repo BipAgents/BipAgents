@@ -32,7 +32,8 @@
 //! - the next item starts when nothing runs in its conversation (the hub's runs, else Hermes asked about the last run
 //!   the queue knows there) and the queue isn't paused; one item at a time per agent;
 //! - a turn the person stopped, or that failed, pauses the queue when items wait in its conversation (nothing goes on
-//!   behind a stop, nor into a model that just failed); « Reprendre » goes on;
+//!   behind a stop, nor into a model that just failed); « Reprendre » goes on. A stop holds only what waited when it
+//!   was tapped: a message sent after it (the stopped turn still ending) starts at its end;
 //! - « reply ready » is pushed once, at the end of the last turn (the hub skips it while more follows), under the
 //!   agent's « Me prévenir » switch as before (push.rs);
 //! - words steered through the bridge that the turn did not take come back first in the queue (the apps leave them
@@ -216,13 +217,14 @@ impl AgentQueue {
     }
 
     /// A run of the agent ended: what changes in the queue, and whether more work follows in its conversation (no
-    /// « reply ready » then).
+    /// « reply ready » then). `stopped_at`: when the person tapped Stop on it (Unix seconds), if they did.
     pub fn run_ended(
         &mut self,
         run_id: &str,
         session_id: Option<&str>,
         kind: &str,
         pending_steer: Option<&str>,
+        stopped_at: Option<f64>,
     ) -> (bool, bool) {
         let mut changed = false;
         if self.running.as_ref().is_some_and(|r| r.run_id == run_id) {
@@ -258,7 +260,17 @@ impl AgentQueue {
             }
             return (changed, false);
         };
-        if self.waits_in(&s)
+        // what the person's Stop holds: what waited in the conversation when they tapped it; a message sent after it
+        // (photos chosen right after « stop », 06/12: « Noted, I'll get to it right after », then nothing) is their
+        // next one and starts. Failed, or stopped otherwise: everything waiting there.
+        let held = |i: &Item| {
+            i.session_id == s
+                && stopped_at.is_none_or(|at| {
+                    let sent = crate::store::parse_since(&i.created_at).ok();
+                    sent.is_none_or(|c| c.timestamp_micros() as f64 / 1e6 <= at)
+                })
+        };
+        if self.items.iter().any(held)
             && matches!(kind, "run.cancelled" | "run.canceled" | "run.interrupted" | "run.failed")
             && !self.paused
             && !self.items.iter().any(|i| i.session_id == s && i.pushed)
@@ -463,6 +475,7 @@ impl Queues {
         session_id: Option<&str>,
         kind: &str,
         pending_steer: Option<&str>,
+        stopped_at: Option<f64>,
     ) -> bool {
         let known = {
             let state = lock(&self.state);
@@ -473,7 +486,7 @@ impl Queues {
             return false;
         }
         let (queue, changed, (_, follows)) = self.update_quiet(agent, |q| {
-            let (changed, follows) = q.run_ended(run_id, session_id, kind, pending_steer);
+            let (changed, follows) = q.run_ended(run_id, session_id, kind, pending_steer, stopped_at);
             (changed, (changed, follows))
         });
         if follows {
@@ -567,6 +580,21 @@ impl Queues {
         tracing::info!(agent = %agent.name, "queue: words of a stopped turn first in line");
         self.kick(&agent.name);
         Ok(queue)
+    }
+
+    /// A conversation deleted (threads/mod.rs `delete_thread`): what waited in its sessions goes with it (started, it
+    /// would go to a session Hermes no longer has, refused at every look).
+    pub fn forget_sessions(&self, agent: &str, sessions: &[String]) {
+        self.update(agent, |q| {
+            let before = q.items.len();
+            q.items.retain(|i| !sessions.contains(&i.session_id));
+            let gone = q.items.len() != before;
+            if gone {
+                q.changed();
+            }
+            let known = sessions.iter().filter(|s| q.runs.remove(s.as_str()).is_some()).count() > 0;
+            (gone || known, ())
+        });
     }
 
     pub fn remove(&self, agent: &str, item_id: &str) -> Option<AgentQueue> {
@@ -1093,13 +1121,13 @@ mod tests {
         assert!(!q.push_first("b"), "pushed twice: nothing changes");
         assert!(!q.push_first("nope"));
         // the turn stopped (by the bridge, or the person) or failed: no pause, the pushed one follows
-        let (_, follows) = q.run_ended("r1", Some("s1"), "run.cancelled", None);
+        let (_, follows) = q.run_ended("r1", Some("s1"), "run.cancelled", None, None);
         assert!(follows && !q.paused);
         // the person's pause holds the rest, not a pushed message
         q.paused = true;
-        assert!(q.run_ended("r2", Some("s1"), "run.completed", None).1);
+        assert!(q.run_ended("r2", Some("s1"), "run.completed", None, None).1);
         q.items.remove(0);
-        assert!(!q.run_ended("r3", Some("s1"), "run.completed", None).1);
+        assert!(!q.run_ended("r3", Some("s1"), "run.completed", None, None).1);
         let shown = q.snapshot("maison");
         assert!(shown["items"][0].get("pushed").is_none());
         q.push_first("a");
@@ -1156,32 +1184,53 @@ mod tests {
     fn a_completed_turn_lets_the_next_one_follow() {
         let mut q = queue_of(&[("a", "s1")]);
         q.runs.insert("s1".into(), "r1".into());
-        let (changed, follows) = q.run_ended("r1", Some("s1"), "run.completed", None);
+        let (changed, follows) = q.run_ended("r1", Some("s1"), "run.completed", None, None);
         assert!(!changed && follows && !q.paused);
         assert!(q.runs.is_empty());
         // another conversation's end: nothing follows there
-        assert_eq!(q.run_ended("r9", Some("s2"), "run.completed", None), (false, false));
+        assert_eq!(q.run_ended("r9", Some("s2"), "run.completed", None, None), (false, false));
     }
 
     #[test]
     fn a_stopped_or_failed_turn_pauses_what_waits_in_its_conversation() {
         for kind in ["run.cancelled", "run.failed", "run.interrupted"] {
             let mut q = queue_of(&[("a", "s1")]);
-            let (changed, follows) = q.run_ended("r1", Some("s1"), kind, None);
+            let (changed, follows) = q.run_ended("r1", Some("s1"), kind, None, None);
             assert!(changed && !follows && q.paused, "{kind}");
             assert_eq!(q.version, 1);
         }
         // nothing waiting there: no pause
         let mut q = queue_of(&[("a", "s2")]);
-        assert_eq!(q.run_ended("r1", Some("s1"), "run.cancelled", None), (false, false));
+        assert_eq!(q.run_ended("r1", Some("s1"), "run.cancelled", None, None), (false, false));
         assert!(!q.paused);
+    }
+
+    #[test]
+    fn a_stop_holds_only_what_waited_before_it() {
+        // 06/12 (J03 follow-up): photos sent right after « stop », while the stopped turn was still ending, waited
+        // behind it and its end paused the queue: « Noted, I'll get to it right after », then nothing for minutes
+        let at = |s: f64| crate::store::iso(chrono::DateTime::from_timestamp_micros((s * 1e6) as i64).unwrap());
+        let mut q = queue_of(&[("photos", "s1")]);
+        q.items[0].created_at = at(1_000.5);
+        let (_, follows) = q.run_ended("r1", Some("s1"), "run.cancelled", None, Some(1_000.0));
+        assert!(follows && !q.paused, "sent after the stop: it starts");
+        // what waited before the stop stays held (« Reprendre »), the later one behind it
+        let mut q = queue_of(&[("before", "s1"), ("after", "s1")]);
+        q.items[0].created_at = at(999.0);
+        q.items[1].created_at = at(1_000.5);
+        let (_, follows) = q.run_ended("r1", Some("s1"), "run.cancelled", None, Some(1_000.0));
+        assert!(!follows && q.paused);
+        // a failed turn pauses what waits, whenever sent
+        let mut q = queue_of(&[("photos", "s1")]);
+        q.items[0].created_at = at(1_000.5);
+        assert!(!q.run_ended("r1", Some("s1"), "run.failed", None, None).1 && q.paused);
     }
 
     #[test]
     fn words_the_turn_did_not_take_come_back_first() {
         let mut q = queue_of(&[("a", "s1")]);
         q.steers.push(Steer { run_id: "r1".into(), text: "et en bio".into(), client_id: Some("c-steer-1".into()) });
-        let (changed, follows) = q.run_ended("r1", Some("s1"), "run.completed", Some("et en bio"));
+        let (changed, follows) = q.run_ended("r1", Some("s1"), "run.completed", Some("et en bio"), None);
         assert!(changed && follows);
         assert_eq!(q.items.len(), 2);
         assert!(q.items[0].late && q.items[0].text == "et en bio" && q.items[0].session_id == "s1");
@@ -1189,13 +1238,13 @@ mod tests {
         assert!(q.steers.is_empty());
         // words steered straight at Hermes (not through the bridge) are the app's own to send
         let mut q = AgentQueue::default();
-        assert_eq!(q.run_ended("r2", Some("s1"), "run.completed", Some("autre chose")), (false, false));
+        assert_eq!(q.run_ended("r2", Some("s1"), "run.completed", Some("autre chose"), None), (false, false));
         assert!(q.items.is_empty());
         // words answered at once (instant_reply.rs): shown without the bridge's note, which still goes with them
         let steer = crate::instant_reply::with_note("sans gluten", crate::instant_reply::Mode::Steered);
         let mut q = queue_of(&[]);
         q.steers.push(Steer { run_id: "r3".into(), text: steer.clone(), client_id: Some("c-steer-2".into()) });
-        q.run_ended("r3", Some("s1"), "run.completed", Some(&steer));
+        q.run_ended("r3", Some("s1"), "run.completed", Some(&steer), None);
         assert_eq!(q.items[0].text, "sans gluten");
         assert_eq!(q.items[0].input, Some(Value::String(steer)));
     }
@@ -1211,7 +1260,7 @@ mod tests {
             started_at: "t".into(),
         });
         q.runs.insert("s1".into(), "r3".into());
-        let (changed, follows) = q.run_ended("r3", None, "run.completed", None);
+        let (changed, follows) = q.run_ended("r3", None, "run.completed", None, None);
         assert!(changed && !follows && q.running.is_none() && q.runs.is_empty());
     }
 
@@ -1311,7 +1360,7 @@ mod review_fix_brake_network {
         });
         // runs.rs `loop_rescue`: carried after the rescue turn, then the end (the rescue's, with the pending words)
         assert!(queues.carry(&agent, "s1", "r1", Some(never)));
-        queues.run_ended("maison", "r1", Some("s1"), "run.completed", Some(never));
+        queues.run_ended("maison", "r1", Some("s1"), "run.completed", Some(never), None);
         let texts: Vec<String> = queues.get("maison").items.iter().map(|i| i.text.clone()).collect();
         assert_eq!(texts, [taken, never], "the words in the order the person wrote them");
     }

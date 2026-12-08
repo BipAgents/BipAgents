@@ -183,7 +183,9 @@ POST /v1/threads/{thread}/segments  {session_id, agent?}  (migrations, tests)
 PATCH  /v1/threads/{thread}  {title, agent?}   renamed (the bridge's title; a side thread's Hermes session too, never
                                                 the main one's: Bot Mode reads it) → Thread
 DELETE /v1/threads/{thread}[?agent=]           its Hermes sessions and journal rows deleted → 204; the main thread
-                                                keeps its id and starts again empty
+                                                keeps its id and starts again empty. A turn going on in it is stopped
+                                                and its end waited for (Hermes deletes no session a turn holds), what
+                                                waits in its queue goes; still held after 20 s: 409, nothing deleted
 ```
 
 A shared agent (`agent=<agent>__<household>`): `GET /v1/threads` and `GET /v1/threads/{cid}/timeline` are relayed to
