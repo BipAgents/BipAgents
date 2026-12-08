@@ -47,15 +47,18 @@ class Runner:
     log: List[str] = field(default_factory=list)
 
     def run(self, args: Sequence[str], *, input_text: Optional[str] = None, shell: bool = False, check: bool = True,
-            cwd: Optional[Path] = None) -> str:
+            cwd: Optional[Path] = None, timeout: Optional[float] = None) -> str:
         shown = args if isinstance(args, str) else " ".join(shlex.quote(a) for a in args)
         if cwd:
             shown = f"cd {shlex.quote(str(cwd))} && {shown}"
         self.log.append(shown)
         if self.dry:
             return ""
-        result = subprocess.run(args, input=input_text, text=True, capture_output=True, shell=shell,
-                                env={**os.environ, **self.env}, check=False, cwd=cwd)
+        try:
+            result = subprocess.run(args, input=input_text, text=True, capture_output=True, shell=shell,
+                                    env={**os.environ, **self.env}, check=False, cwd=cwd, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError(f"{shown} took more than {timeout:.0f} s: stopped")
         if result.returncode != 0 and check:
             said = result.stderr.strip() or result.stdout.strip()   # Hermes prints its errors on stdout
             raise RuntimeError(f"{shown} failed ({result.returncode}): {said[-600:]}")

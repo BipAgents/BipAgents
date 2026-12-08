@@ -140,6 +140,8 @@ def checkout(home, tmp_path, monkeypatch):
     (units / "bipagents-hermes.service").write_text("[Service]\nExecStart=hermes gateway run\n")
     runs = []
     monkeypatch.setattr(tb, "run", lambda *a, **k: runs.append((a, k)) or 0)
+    monkeypatch.setattr(tb, "gateway_services", lambda *a: [("systemd", "bipagents-hermes")])
+    monkeypatch.setattr(tb, "active_units", lambda units, runner: list(units))   # the gateway's service runs
     (home / "bridge.toml").write_text('[agents.vie]\ndisplay_name = "Vie"\nhermes_url = "http://127.0.0.1:8642"\n')
     return SimpleNamespace(folder=folder, old=old, target=target, runs=runs, config=home / "bridge.toml")
 
@@ -147,27 +149,65 @@ def checkout(home, tmp_path, monkeypatch):
 def test_behind_the_pin_it_is_updated_through_to_bipagents(checkout, capsys):
     assert hermes_auto.follow(checkout.config, Runner()) is True
     (args, kwargs), = checkout.runs
-    assert args[0].yes is True and args[1] == checkout.config and [a["id"] for a in args[2]] == ["vie"]
+    assert args[0].yes is True and args[0].auto is True and args[1] == checkout.config and [a["id"] for a in args[2]] == ["vie"]
     assert kwargs["plan_made"].target == checkout.target and kwargs["plan_made"].relation == "behind"
     assert kwargs["plan_made"].gateway == "service"   # the installer's bipagents-hermes, not a gateway run by hand
     out = capsys.readouterr().out
     assert "Updating Hermes" in out and "move" not in out.lower()
 
 
-def test_after_an_update_only_its_backup_stays(home):
-    moves = home / tb.MOVES
-    for stamp in ("20261101-043000", "20261208-043000"):
-        (moves / stamp).mkdir(parents=True)
-        (moves / stamp / tb.JOURNAL).write_text("{}")
-        (moves / stamp / "hermes-data.tar.gz").write_bytes(b"x" * 1000)
-    (moves / "notes").mkdir()   # not a backup: left
-    assert hermes_auto.drop_older_backups() >= 1000
-    assert sorted(p.name for p in moves.iterdir()) == ["20261208-043000", "notes"]
+def backup_folder(home, stamp, step, **more):
+    folder = home / tb.MOVES / stamp
+    folder.mkdir(parents=True)
+    (folder / tb.JOURNAL).write_text(json.dumps({"step": step, **more}))
+    (folder / "hermes-data.tar.gz").write_bytes(b"x" * 1000)
+    return folder
 
 
-def test_a_failed_update_says_not_updated(checkout, monkeypatch):
+def test_only_the_last_finished_update_s_backup_stays(home):
+    """Review 08/12 (3): rolled-back updates and backups cut before anything changed don't pile up either; an update
+    cut half-way, or a roll back that couldn't put everything back, keeps its way back."""
+    backup_folder(home, "20261101-043000", "done")
+    backup_folder(home, "20261102-043000", "rolled-back")
+    backup_folder(home, "20261103-043000", "backup")
+    backup_folder(home, "20261104-043000", "rolled-back", rollback_failed=["/h/.hermes/hermes-agent"])
+    backup_folder(home, "20261105-043000", "moving")
+    backup_folder(home, "20261208-043000", "done")
+    backup_folder(home, "20261209-043000", "rolled-back")
+    (home / tb.MOVES / "notes").mkdir()   # not a backup: left
+    assert hermes_auto.drop_older_backups() >= 4000
+    assert sorted(p.name for p in (home / tb.MOVES).iterdir()) == [
+        "20261104-043000", "20261105-043000", "20261208-043000", "notes"]
+
+
+def test_a_failed_update_is_not_tried_again_each_night(checkout, monkeypatch, capsys):
+    """Review 08/12 (3): a target that rolled back is remembered and skipped until BASE changes or the person runs
+    the update by hand."""
     monkeypatch.setattr(tb, "run", lambda *a, **k: 1)   # rolled back by itself
     assert hermes_auto.follow(checkout.config, Runner()) is False
+    assert hermes_auto.failed_target() == checkout.target
+    tries = []
+    monkeypatch.setattr(tb, "run", lambda *a, **k: tries.append(a) or 0)
+    capsys.readouterr()
+    assert hermes_auto.follow(checkout.config, Runner()) is False and not tries
+    assert "bipagents hermes-update --to-bipagents" in capsys.readouterr().out
+    hermes_auto.forget_failed()   # what a run by hand does (to_bipagents.run without auto)
+    assert hermes_auto.follow(checkout.config, Runner()) is True and tries
+
+
+def test_a_run_by_hand_forgets_the_failed_target(home, monkeypatch):
+    hermes_auto.remember_failed("a" * 40)
+    monkeypatch.setattr(tb, "_run", lambda *a, **k: 0)
+    assert tb.run(SimpleNamespace(yes=True), None, [], [], Path("/r"), None, None) == 0
+    assert hermes_auto.failed_target() == ""
+    hermes_auto.remember_failed("a" * 40)
+    assert tb.run(SimpleNamespace(yes=True, auto=True), None, [], [], Path("/r"), None, None) == 0
+    assert hermes_auto.failed_target() == "a" * 40
+
+
+def test_a_new_pin_is_tried_even_after_a_failed_one(checkout):
+    hermes_auto.remember_failed("b" * 40)
+    assert hermes_auto.follow(checkout.config, Runner()) is True
 
 
 def test_on_the_pin_nothing_happens(checkout):
@@ -211,11 +251,204 @@ def test_a_hermes_it_cannot_update_safely_is_left_with_one_note(checkout, capsys
 
 
 def test_a_gateway_run_by_hand_is_left_with_one_note(checkout, monkeypatch, capsys):
-    (Path.home() / ".config" / "systemd" / "user" / "bipagents-hermes.service").unlink()
-    from bipinstall import existing
-    monkeypatch.setattr(existing, "gateway_state", lambda run=None: "manual")
+    """Review 08/12 (7): its unit file is there but stopped, the gateway started by hand: not a service."""
+    monkeypatch.setattr(tb, "active_units", lambda units, runner: [])
+    pgrep = lambda args, **kw: subprocess.CompletedProcess(args, 0, "4242\n", "")
+    assert hermes_auto.gateway(run=pgrep) == "manual"
+    monkeypatch.setattr(hermes_auto, "gateway", lambda: "manual")
     assert hermes_auto.follow(checkout.config, Runner()) is False and not checkout.runs
     assert "runs by hand" in capsys.readouterr().out
+
+
+def test_the_gateway_is_a_service_only_when_its_unit_runs(home, monkeypatch):
+    nothing = lambda args, **kw: subprocess.CompletedProcess(args, 1, "", "")
+    monkeypatch.setattr(tb, "active_units", lambda units, runner: [])
+    assert hermes_auto.gateway(run=nothing) == "stopped"
+    monkeypatch.setattr(tb, "active_units", lambda units, runner: [("systemd", "bipagents-hermes")])
+    assert hermes_auto.gateway(run=nothing) == "service"
+
+
+# -- review 08/12 --------------------------------------------------------------------------------------------------
+
+def own_record(home, **more):
+    (home / ".config" / "bipagents" / "existing-hermes.json").write_text(
+        json.dumps({"preexisting": True, "patched": [], **more}))
+
+
+def test_a_persons_edit_in_a_file_a_fix_touches_is_never_stashed_at_night(checkout, monkeypatch, capsys):
+    """(1, blocker) A tweak of the person's own to gateway/run.py, a file a BipAgents fix touches: the plan counts
+    it as an older fix (« older »), which a manual --to-bipagents shows and asks about, then parks. Unattended, it is
+    left with one note."""
+    own_record(Path.home())
+    (checkout.folder / "gateway").mkdir()
+    commit(checkout.folder, "gateway/run.py", "x = 1\n")
+    git(checkout.folder, "checkout", "-q", "-B", "line")   # the pin stays ahead of it
+    target = commit(checkout.folder, "pinned.py", "pinned\n")
+    git(checkout.folder, "checkout", "-q", "HEAD~1")
+    (hermes_auto.PATCHES / "BASE").write_text(f"{target} v0.23.1\n")
+    monkeypatch.setattr(hermes, "HERMES_COMMIT", target[:10])
+    (checkout.folder / "gateway" / "run.py").write_text("x = 2  # my tweak\n")
+    monkeypatch.setattr(tb, "EARLIER_FIX_FILES", frozenset({"gateway/run.py"}))
+    assert hermes_auto.follow(checkout.config, Runner()) is False and not checkout.runs
+    notes = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert len(notes) == 1 and "gateway/run.py" in notes[0]
+    assert "my tweak" in (checkout.folder / "gateway" / "run.py").read_text()
+    assert git(checkout.folder, "stash", "list") == ""
+
+
+def test_an_update_going_on_is_never_raced(checkout, capsys):
+    """(2) One update of Hermes at a time: the nightly one leaves Hermes when another holds the lock (and doesn't
+    prune its backup)."""
+    import fcntl
+    import os
+    folder = backup_folder(Path.home(), "20261208-043000", "moving")
+    lock = Path.home() / tb.MOVES / tb.LOCK
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT)
+    other = subprocess.Popen(["python3", "-c", f"import fcntl,os,time; fd=os.open({str(lock)!r}, os.O_RDWR); "
+                              "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); time.sleep(30)"],
+                             stdout=subprocess.PIPE, text=True)
+    try:
+        assert other.stdout.readline().strip() == "held"
+        assert hermes_auto.follow(checkout.config, Runner()) is False and not checkout.runs
+        assert "Another update of Hermes is going on" in capsys.readouterr().out
+        assert folder.exists()
+        with pytest.raises(tb.Busy):
+            with tb.move_lock():
+                pass
+    finally:
+        other.kill()
+        other.wait()
+        os.close(fd)
+    with tb.move_lock():
+        with tb.move_lock():   # the same process again: no wait
+            pass
+
+
+def test_a_manual_update_and_an_undo_say_so_when_another_runs(home, monkeypatch, capsys):
+    monkeypatch.setattr(tb, "move_lock", lambda home=None: (_ for _ in ()).throw(tb.Busy("x")))
+    assert tb.run(SimpleNamespace(yes=True), None, [], [], Path("/r"), None, None) == 1
+    assert tb.undo(SimpleNamespace(yes=True), [], None) == 1
+    assert capsys.readouterr().out.count("Another update of Hermes is going on") == 2
+
+
+def test_undo_turns_these_updates_off(home, monkeypatch, capsys):
+    """(4) Undone by hand, Hermes would be updated again the next night: the setting goes off, with how to resume."""
+    folder = backup_folder(home, "20261208-043000", "done", plan={"current": "a" * 40})
+    monkeypatch.setattr(tb, "roll_back", lambda folder, runner, check: True)
+
+    class Drain:
+        def until_quiet(self, what):
+            return "quiet"
+
+        def done(self):
+            pass
+    assert tb.undo(SimpleNamespace(yes=True), [], None, drain_module=Drain()) == 0
+    assert not hermes_auto.enabled()
+    assert "bipagents hermes-auto-update on" in capsys.readouterr().out
+    assert folder.exists()
+
+
+def test_refused_fixes_are_respected(checkout, capsys):
+    """(5) The person said no to BipAgents' fixes: the migration writes the setting off, the update leaves Hermes
+    with one note; turned on by hand, it goes (all fixes, said so)."""
+    own_record(Path.home(), declined=["0005-x.patch"])
+    said = hermes_auto.migrate(Runner(), Path.home())
+    assert not hermes_auto.enabled() and "said no" in said
+    hermes_auto.choose(True)
+    assert hermes_auto.follow(checkout.config, Runner()) is False and not checkout.runs
+    assert "said no to BipAgents' fixes" in capsys.readouterr().out
+    hermes_auto.main(["on"])
+    assert "including those you said no to" in capsys.readouterr().out
+    assert hermes_auto.follow(checkout.config, Runner()) is True and checkout.runs
+
+
+def test_the_installer_does_not_ask_after_fixes_were_refused():
+    import inspect
+    from bipinstall import __main__ as cli
+    assert "follow = False if declined else hermes_follows(args)" in inspect.getsource(cli.install_on_existing)
+
+
+def test_an_update_cut_half_way_is_put_back_first(checkout, monkeypatch, capsys):
+    """(6) The machine shut down mid-update (journal at « moving »): the next update puts it back first, remembers
+    the target as failed, and doesn't try it again by itself."""
+    backup_folder(Path.home(), "20261208-043000", "moving", plan={"target": checkout.target})
+    put_back = []
+    monkeypatch.setattr(tb, "roll_back", lambda folder, runner, check: put_back.append(folder.name) or True)
+    assert hermes_auto.follow(checkout.config, Runner()) is False
+    assert put_back == ["20261208-043000"] and not checkout.runs
+    assert hermes_auto.failed_target() == checkout.target
+    assert "cut half-way" in capsys.readouterr().out
+
+
+def test_an_update_cut_even_when_head_reached_the_target_is_put_back(checkout, monkeypatch):
+    git(checkout.folder, "checkout", "-q", checkout.target)   # the installer had already moved the code
+    backup_folder(Path.home(), "20261208-043000", "started", plan={"target": checkout.target})
+    put_back = []
+    monkeypatch.setattr(tb, "roll_back", lambda folder, runner, check: put_back.append(folder.name) or True)
+    hermes_auto.follow(checkout.config, Runner())
+    assert put_back == ["20261208-043000"]
+
+
+def test_sigterm_rolls_the_update_back(tmp_path, monkeypatch):
+    """(6) systemd stopping the nightly update sends SIGTERM: handled as Ctrl-C (the roll back runs)."""
+    import os
+    import signal
+    with pytest.raises(tb.Stopped):
+        with tb.terminate_rolls_back():
+            os.kill(os.getpid(), signal.SIGTERM)
+    assert signal.getsignal(signal.SIGTERM) in (signal.SIG_DFL, signal.default_int_handler) or callable(
+        signal.getsignal(signal.SIGTERM))
+
+
+def test_a_stopped_update_rolls_back(home, monkeypatch):
+    import os
+    import signal
+    import test_to_bipagents as ttb
+    def stopped(p, runner):
+        os.kill(os.getpid(), signal.SIGTERM)
+    code, p, remembered, drain, hh, checkout, old = ttb.run_move(home, monkeypatch, move=stopped)
+    assert code == 1 and tb.read_journal(Path(p.backup))["step"] == "rolled-back"
+
+
+def test_hermes_installer_has_a_time_limit(tmp_path, monkeypatch):
+    checkout = tmp_path / "c"
+    checkout.mkdir()
+    git(checkout, "init", "-q")
+    commit(checkout, "a", "a\n")
+    (tmp_path / "b").mkdir()
+    p = SimpleNamespace(checkout=str(checkout), applied=[], older=[], target="t" * 40, backup=str(tmp_path / "b"),
+                        hermes_home=str(tmp_path))
+    monkeypatch.setattr(tb, "git", lambda c, *a: subprocess.CompletedProcess(a, 0, "#!/bin/sh\nsleep 5\n", ""))
+    monkeypatch.setattr(tb, "changed_files", lambda checkout: [])
+    monkeypatch.setattr(tb, "INSTALL_TIMEOUT", 1)
+    import time
+    started = time.monotonic()
+    monkeypatch.setattr(tb, "git", lambda c, *a: subprocess.CompletedProcess(
+        a, 0, f"#!/bin/sh\n(sleep 3; touch {tmp_path}/late) &\nsleep 5\n", ""))
+    with pytest.raises(tb.MoveFailed, match="more than"):
+        tb.move_code(p, Runner())
+    assert time.monotonic() - started < 3
+    time.sleep(3.5)
+    assert not (tmp_path / "late").exists()   # what it started stopped with it
+
+
+def test_a_cut_backup_leaves_no_folder(home, monkeypatch):
+    import test_to_bipagents as ttb
+    def no_space(*a, **k):
+        Path(a[0].backup).mkdir(parents=True)
+        (Path(a[0].backup) / "partial").write_text("x")
+        raise OSError("No space left on device")
+    monkeypatch.setattr(tb, "back_up", no_space)
+    code, p, *_ = ttb.run_move(home, monkeypatch)
+    assert code == 1 and not Path(p.backup).exists()
+
+
+def test_the_disk_check_counts_the_data_backup(tmp_path):
+    hh = tmp_path / ".hermes"
+    (hh / "hermes-agent").mkdir(parents=True)
+    (hh / "hermes-agent" / "code.py").write_bytes(b"c" * 5000)
+    (hh / "state.db").write_bytes(b"d" * 3000)
+    assert tb.data_size([hh]) == 3000
 
 
 def test_to_bipagents_takes_the_plan_made_instead_of_making_it_again(monkeypatch):

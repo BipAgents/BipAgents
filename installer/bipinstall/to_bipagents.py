@@ -30,12 +30,15 @@ platforms, skills, profiles, memory and conversations stay as they are: only Her
 """
 from __future__ import annotations
 
+import contextlib
 import datetime
+import fcntl
 import json
 import os
 import platform
 import re
 import shutil
+import signal
 import sqlite3
 import subprocess
 import tarfile
@@ -72,6 +75,12 @@ HERMES_REWRITTEN = {"agent.clarify_timeout": (3600, 90)}
 # Per home, the person's own files that must not change (beside config.yaml and .env).
 KEPT_FILES = ("SOUL.md", "profile.yaml", "memories")
 SPARE_GB = 1.5   # beyond the copies: the target's own new tools (a Python, a Node: ~0.6 GB measured)
+INSTALL_TIMEOUT = 45 * 60   # Hermes' installer (its dependencies, a build): ~1 min measured; past this, rolled back
+FETCH_TIMEOUT = 10 * 60
+LOCK = ".lock"   # in MOVES: one update of Hermes at a time (the nightly one, a manual one, an undo)
+UNFINISHED = ("stopped", "moving", "started")   # a journal left there: the update was cut (rolled back next time)
+# Folders of a Hermes home that are code or caches, not the person's data (left out of the data backup's estimate).
+NOT_DATA = {"hermes-agent", "installs", "tools", "pm-runtime", "cache", "caches", "node_modules", ".cache"}
 # Hermes files that BipAgents fixes of earlier sets changed and today's don't (0001, 0004, 0012, 0014, older variants;
 # on the move to v0.23.1: 0006, 0019, the routine parts of 0008 and 0015; from the history of hermes/patches/): a
 # Hermes patched with an older BipAgents may still carry them.
@@ -141,13 +150,14 @@ class Plan:
     code_bytes: int
     free_bytes: int
     backup: str                      # the folder the backup goes to
+    data_bytes: int = 0              # the person's data in the homes (its backup, compressed: at most that)
     foreign: List[str] = field(default_factory=list)   # changed files of the checkout that aren't our fixes'
     older: List[str] = field(default_factory=list)     # changed files of BipAgents fixes no longer on as they are
     blockers: List[str] = field(default_factory=list)
 
     @property
     def needed_bytes(self) -> int:
-        return int(self.code_bytes * 1.1 + SPARE_GB * 1024 ** 3)
+        return int(self.code_bytes * 1.1 + self.data_bytes + SPARE_GB * 1024 ** 3)
 
 
 def gateway_services(home: Optional[Path] = None, system: Optional[str] = None) -> List[Tuple[str, str]]:
@@ -196,6 +206,20 @@ def size_of(paths: Sequence[Path]) -> int:
             total += path.lstat().st_size
             continue
         for folder, _, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.lstat(os.path.join(folder, name)).st_size
+                except OSError:
+                    pass
+    return total
+
+
+def data_size(homes: Sequence[Path]) -> int:
+    """The person's data in the Hermes homes: everything but code and caches (an estimate of the data backup)."""
+    total = 0
+    for home in homes:
+        for folder, dirs, files in os.walk(home):
+            dirs[:] = [d for d in dirs if d not in NOT_DATA]
             for name in files:
                 try:
                     total += os.lstat(os.path.join(folder, name)).st_size
@@ -259,6 +283,7 @@ def plan(config: Optional[Path], patches_dir: Path, applied: List[Path], gateway
              behind=behind, applied=[str(a) for a in applied], fixes=[f.name for f in hermes.set_patches(patches_dir)],
              homes=[(h.label, str(h.path)) for h in hermes_homes(config, home)], units=gateway_services(),
              gateway=gateway, code_bytes=size_of(paths), free_bytes=shutil.disk_usage(Path.home()).free,
+             data_bytes=data_size([h.path for h in hermes_homes(config, home)]),
              backup=str(Path.home() / MOVES / stamp))
     p.foreign, p.older = sort_changes(changed_files(checkout), applied, fix_files(patches_dir))
     p.blockers = blockers(p)
@@ -283,8 +308,8 @@ def blockers(p: Plan) -> List[str]:
     if p.gateway == "manual":
         found.append("Your gateway runs by hand (not as a service): stop it, run this again, then start it.")
     if p.free_bytes < p.needed_bytes:
-        found.append(f"Not enough free disk: {gb(p.needed_bytes)} needed (a copy of Hermes' code for the way back, "
-                     f"and its new tools), {gb(p.free_bytes)} free.")
+        found.append(f"Not enough free disk: {gb(p.needed_bytes)} needed (a copy of Hermes' code and of your data "
+                     f"for the way back, and its new tools), {gb(p.free_bytes)} free.")
     return found
 
 
@@ -495,7 +520,7 @@ def move_code(p: Plan, runner: hermes.Runner) -> None:
         # Older BipAgents fixes (or ours that no longer reverse cleanly): parked, never carried onto the new version.
         runner.run(["git", "-C", str(checkout), "stash", "push", "--include-untracked", "--quiet", "-m",
                     f"bipagents-move-{Path(p.backup).name}: older BipAgents fixes"])
-    runner.run(["git", "-C", str(checkout), "fetch", "--quiet", "origin", p.target])
+    runner.run(["git", "-C", str(checkout), "fetch", "--quiet", "origin", p.target], timeout=FETCH_TIMEOUT)
     script = Path(p.backup) / "hermes-install.sh"
     shown = git(checkout, "show", f"{p.target}:scripts/install.sh")
     if shown.returncode != 0 or not shown.stdout.startswith("#!"):
@@ -506,10 +531,22 @@ def move_code(p: Plan, runner: hermes.Runner) -> None:
                "--dir", str(checkout), "--hermes-home", p.hermes_home]
     runner.log.append(" ".join(command))
     with open(log, "w", encoding="utf-8") as out:
-        done = subprocess.run(command, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                              env={**os.environ, **runner.env, "HERMES_HOME": p.hermes_home})
-    if done.returncode != 0:
-        raise MoveFailed(f"Hermes' installer stopped ({done.returncode}): {tail(log)}")
+        # its own process group: stopped (a time limit, SIGTERM, Ctrl-C), everything it started stops with it before
+        # the roll back puts the code back
+        installer = subprocess.Popen(command, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                     env={**os.environ, **runner.env, "HERMES_HOME": p.hermes_home},
+                                     start_new_session=True)
+        try:
+            code = installer.wait(timeout=INSTALL_TIMEOUT)
+        except BaseException as exc:
+            with contextlib.suppress(OSError):
+                os.killpg(installer.pid, signal.SIGKILL)
+            installer.wait()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise MoveFailed(f"Hermes' installer took more than {INSTALL_TIMEOUT // 60} minutes: {tail(log)}")
+            raise
+    if code != 0:
+        raise MoveFailed(f"Hermes' installer stopped ({code}): {tail(log)}")
     now = git(checkout, "rev-parse", "HEAD").stdout.strip()
     if now != p.target:
         raise MoveFailed(f"Hermes' installer left the code at {now[:9]}, not {p.target[:10]}")
@@ -720,6 +757,8 @@ def roll_back(folder: Path, runner: hermes.Runner, check: Callable[[], bool]) ->
     say(ui.done(f"Hermes back at {p['current'][:9]}, {restored} files of your data put back from the backup."))
     start_units(running, runner)
     journal["step"] = "rolled-back"
+    if failed:
+        journal["rollback_failed"] = failed   # its backup is kept (hermes_auto.drop_older_backups)
     journal["rolled_back"] = datetime.datetime.now().isoformat(timespec="seconds")
     write_journal(folder, journal)
     return check() and not failed
@@ -731,12 +770,108 @@ def last_move(home: Optional[Path] = None) -> Optional[Path]:
     return found[0] if found else None
 
 
+# -- one at a time, and never cut half-way ----------------------------------------------------------------------------
+
+class Busy(RuntimeError):
+    """Another update of Hermes holds the lock."""
+
+
+_HELD: List[int] = []   # this process holds the lock (taken again inside it: no wait)
+
+
+@contextlib.contextmanager
+def move_lock(home: Optional[Path] = None):
+    """One update of Hermes at a time in this account (the nightly one, a manual one, an undo): Busy when another
+    process holds it. Taken again by the same process, it is a no-op."""
+    if _HELD:
+        yield
+        return
+    root = (home or Path.home()) / MOVES
+    root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(root / LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Busy("another update of Hermes is going on")
+        _HELD.append(fd)
+        try:
+            yield
+        finally:
+            _HELD.remove(fd)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+class Stopped(BaseException):
+    """SIGTERM (systemd stopping the nightly update, a shutdown): handled as Ctrl-C, the update rolled back."""
+
+
+@contextlib.contextmanager
+def terminate_rolls_back():
+    def stop(signum, frame):
+        raise Stopped()
+    try:
+        before = signal.signal(signal.SIGTERM, stop)
+    except ValueError:   # not the main thread: nothing to route
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
+def unfinished(home: Optional[Path] = None) -> Optional[Path]:
+    """The last update's folder when it was cut half-way (gateways stopped, code moving, not checked yet)."""
+    folder = last_move(home)
+    if folder is None:
+        return None
+    try:
+        return folder if read_journal(folder).get("step") in UNFINISHED else None
+    except (OSError, ValueError):
+        return None
+
+
+def finish_cut(agents: List[Dict[str, str]], check_agents: Callable, say: Callable[[str], None] = say) -> Optional[str]:
+    """An update cut half-way (the machine shut down, the nightly run stopped) put back now: the target it was going
+    to (None: nothing was left half-way)."""
+    folder = unfinished()
+    if folder is None:
+        return None
+    target = read_journal(folder)["plan"]["target"]
+    say(ui.note(f"The update of Hermes of {folder.name} was cut half-way: putting it back as it was before."))
+
+    def agents_answer() -> bool:
+        from .update import report
+        return report(agents, check_agents(agents, expect_clarify=False)) if agents else True
+    back = roll_back(folder, hermes.Runner(), agents_answer)
+    say(ui.done("Put back as before.") if back else ui.fail("Put back, but an agent doesn't answer: hermes doctor."))
+    return target
+
+
 # -- the command ------------------------------------------------------------------------------------------------------
 
 def run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: List[Path], patches_dir: Path,
         check_agents: Callable, remember: Callable[[List[str]], None], drain_module=None,
         plan_made: Optional[Plan] = None) -> int:
-    """The move. `plan_made`: the plan already made by the caller (hermes_auto.follow), not made again."""
+    """The update, one at a time (move_lock), SIGTERM rolling it back like Ctrl-C. `plan_made`: the plan already
+    made by the caller (hermes_auto.follow), not made again."""
+    try:
+        with move_lock(), terminate_rolls_back():
+            if not getattr(args, "auto", False):   # by hand: a target that failed by itself is tried again at night
+                from . import hermes_auto
+                hermes_auto.forget_failed()
+            return _run(args, config, agents, applied, patches_dir, check_agents, remember, drain_module, plan_made)
+    except Busy:
+        say(ui.note("Another update of Hermes is going on: nothing was changed. Try again in a few minutes."))
+        return 1
+
+
+def _run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: List[Path], patches_dir: Path,
+         check_agents: Callable, remember: Callable[[List[str]], None], drain_module=None,
+         plan_made: Optional[Plan] = None) -> int:
     from .existing import gateway_state
     from .family import confirm
     if drain_module is None:
@@ -812,10 +947,14 @@ def run(args, config: Optional[Path], agents: List[Dict[str, str]], applied: Lis
         if out_of_reach:
             raise MoveFailed("the vault of " + ", ".join(out_of_reach) + " is out of reach after the update")
         say(ui.done("Your agents' vault answers."))
-    except (MoveFailed, RuntimeError, OSError, KeyboardInterrupt) as exc:
-        reason = "stopped by hand (Ctrl-C)" if isinstance(exc, KeyboardInterrupt) else str(exc)
+    except (MoveFailed, RuntimeError, OSError, subprocess.SubprocessError, KeyboardInterrupt, Stopped) as exc:
+        reason = ("stopped by hand (Ctrl-C)" if isinstance(exc, KeyboardInterrupt)
+                  else "stopped (the machine or the update was stopped)" if isinstance(exc, Stopped) else str(exc))
+        with contextlib.suppress(ValueError):
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)   # the way back isn't cut in turn (a cut one: next time)
         say(ui.sad(f"The update didn't go through: {reason}"))
         if not journal:
+            shutil.rmtree(folder, ignore_errors=True)   # a backup cut half-way: nothing of it is used
             say("Nothing was changed.")
             return 1
         back = roll_back(folder, runner, agents_answer)
@@ -868,7 +1007,17 @@ def report_done(p: Plan, folder: Path) -> None:
 
 
 def undo(args, agents: List[Dict[str, str]], check_agents: Callable, drain_module=None) -> int:
-    """The last move undone by hand: code, environment and data back as they were before it."""
+    """The last update undone by hand: code, environment and data back as they were before it; then Hermes is no
+    longer updated by itself (it would be updated again the next night)."""
+    try:
+        with move_lock(), terminate_rolls_back():
+            return _undo(args, agents, check_agents, drain_module)
+    except Busy:
+        say(ui.note("Another update of Hermes is going on: nothing was changed. Try again in a few minutes."))
+        return 1
+
+
+def _undo(args, agents: List[Dict[str, str]], check_agents: Callable, drain_module=None) -> int:
     from .family import confirm
     folder = last_move()
     if folder is None:
@@ -894,6 +1043,10 @@ def undo(args, agents: List[Dict[str, str]], check_agents: Callable, drain_modul
     say(ui.note(drain_module.until_quiet(what="gateways")))
     ok = roll_back(folder, hermes.Runner(), agents_answer)
     drain_module.done()
+    from . import hermes_auto
+    if hermes_auto.enabled():
+        hermes_auto.choose(False)
+        say(ui.note(f"Hermes is no longer updated by itself with BipAgents. To have it again: {hermes_auto.ON_HINT}"))
     say(ui.finale("Back as before the update.") if ok else ui.fail("Back at the old version, but an agent doesn't "
                                                                    "answer: hermes doctor."))
     return 0 if ok else 1

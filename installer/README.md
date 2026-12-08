@@ -189,7 +189,10 @@ What may need you afterwards:
 included, updates Hermes to the version BipAgents is built and tested on (never to Hermes' latest), the same way as
 `--to-bipagents` below: backup first, every patch, checks, everything put back by itself on any failure. A Hermes it
 can't update safely (a fork, commits or code changes of your own, a gateway run by hand) is left as it is, with one
-note saying why. `bipagents hermes-auto-update off` turns it off, `on` back on; at install, `--no-hermes-auto-update`.
+note saying why; so is your own Hermes when its code has changes in files BipAgents' fixes touch, or when you said no
+to BipAgents' fixes (updating puts them all on). An update that didn't go through isn't tried again by itself until
+BipAgents' next Hermes version; one cut half-way (a shutdown) is put back at the next update. `--undo-move` also turns
+it off. `bipagents hermes-auto-update off` turns it off, `on` back on; at install, `--no-hermes-auto-update`.
 
 By hand, whenever you want: `bipagents hermes-update`. Before changing anything, it says which BipAgents
 patches still apply on the new version (checked on a copy). Then it takes our patches off, runs `hermes update`

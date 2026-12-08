@@ -198,7 +198,11 @@ celui de la nuit compris, met Hermes à jour vers la version sur laquelle BipAge
 dernière de Hermes), comme `--to-bipagents` plus bas : sauvegarde d'abord, tous les correctifs, vérifications, tout
 remis comme avant tout seul au moindre échec. Un Hermes qu'il ne peut pas mettre à jour sans risque (un fork, des
 commits ou des changements de code à toi, une gateway lancée à la main) est laissé tel quel, avec une seule note qui
-dit pourquoi. `bipagents hermes-auto-update off` le désactive, `on` le réactive ; à l'installation,
+dit pourquoi ; de même pour ton propre Hermes quand son code a des changements dans des fichiers que les correctifs de
+BipAgents touchent, ou quand tu as refusé les correctifs de BipAgents (la mise à jour les pose tous). Une mise à jour
+qui n'est pas passée n'est pas retentée toute seule avant la prochaine version de Hermes de BipAgents ; une mise à jour
+coupée en cours (un arrêt de la machine) est remise comme avant à la mise à jour suivante. `--undo-move` le désactive
+aussi. `bipagents hermes-auto-update off` le désactive, `on` le réactive ; à l'installation,
 `--no-hermes-auto-update`.
 
 À la main, quand tu veux : `bipagents hermes-update`. Avant de toucher à quoi que ce soit, il dit quels

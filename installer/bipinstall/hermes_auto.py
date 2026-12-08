@@ -81,6 +81,10 @@ def migrate(runner: hermes.Runner, home: Path) -> str:
     """Installs made before 08/12: on (Alex's choice), unless someone already chose."""
     if is_set(home):
         return f"Hermes updated with BipAgents: {'on' if enabled(home) else 'off'}, as chosen"
+    if refused_fixes():
+        choose(False, runner, home)
+        return ("Hermes isn't updated by itself with BipAgents: you said no to BipAgents' fixes on it (to have it "
+                f"anyway: {ON_HINT})")
     choose(True, runner, home)
     return f"Hermes is now updated with BipAgents, to its tested version (to turn it off: {OFF_HINT})"
 
@@ -95,6 +99,11 @@ def main(argv: List[str]) -> int:
     args = parser.parse_args(argv)
     if args.state:
         choose(args.state == "on")
+        if args.state == "on" and _record().get("declined"):
+            data = _read(Path.home())
+            data["fixes_accepted"] = True   # updating puts every BipAgents fix on: chosen now
+            (Path.home() / SETTINGS).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+            say(ui.note("Updating your Hermes puts all of BipAgents' fixes on it, including those you said no to."))
     if enabled():
         say(ui.done("Hermes is updated with BipAgents, to its tested version (backed up "
                     f"first, put back by itself if anything fails). To stop it: {OFF_HINT}"))
@@ -125,61 +134,145 @@ def behind_pin() -> Optional[str]:
     return None if current == target else target
 
 
-def gateway(home: Optional[Path] = None) -> str:
-    """How the hub's gateway runs: a service (Hermes' own, or the installer's bipagents-hermes), by hand, or not."""
-    from .existing import gateway_state
-    home = home or Path.home()
-    ours = [home / ".config" / "systemd" / "user" / "bipagents-hermes.service",
-            home / "Library" / "LaunchAgents" / "io.github.bipagents.hermes.plist"]
-    return "service" if any(p.exists() for p in ours) else gateway_state()
+def gateway(run=subprocess.run) -> str:
+    """How the hub's gateway runs now: a service that is active (Hermes' own, or the installer's), by hand (a
+    process with no active service: its unit may be there, stopped), or not at all."""
+    import os
+    from .to_bipagents import active_units, gateway_services
+    if active_units(gateway_services(), hermes.Runner()):
+        return "service"
+    found = run(["pgrep", "-u", str(os.getuid()), "-f", "hermes.*gateway run"], capture_output=True, text=True)
+    return "manual" if (found.stdout or "").strip() else "stopped"
+
+
+def _record() -> dict:
+    from .existing import RECORD
+    try:
+        data = json.loads((Path.home() / ".config" / "bipagents" / RECORD).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) and data.get("preexisting") else {}
+
+
+def own_hermes_of_the_person() -> bool:
+    """A Hermes the person had before BipAgents (existing-hermes.json)."""
+    return bool(_record())
+
+
+def refused_fixes() -> bool:
+    """The person said no to BipAgents' fixes on their own Hermes (and didn't turn these updates on since)."""
+    return bool(_record().get("declined")) and not _read(Path.home()).get("fixes_accepted")
+
+
+def failed_target() -> str:
+    return str(_read(Path.home()).get("failed_target") or "")
+
+
+def remember_failed(target: str) -> None:
+    path = Path.home() / SETTINGS
+    data = _read(Path.home())
+    data["failed_target"] = target
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def forget_failed() -> None:
+    data = _read(Path.home())
+    if data.pop("failed_target", None) is not None:
+        (Path.home() / SETTINGS).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def skip(reason: str, say: Callable[[str], None]) -> bool:
+    say(ui.note(reason))
+    return False
 
 
 def follow(config: Path, runner: hermes.Runner, say: Callable[[str], None] = say) -> Optional[bool]:
-    """Hermes moved to BipAgents' pinned version when the setting is on and it isn't there. True: moved; False: not
-    moved (one note said why, or the move rolled back by itself); None: nothing to do."""
+    """Hermes updated to BipAgents' pinned version when the setting is on and it isn't there. True: updated; False:
+    not updated (one note said why, or the update rolled back by itself); None: nothing to do. One update at a time
+    (to_bipagents.move_lock); an update cut half-way before (a shutdown) is put back first."""
     if not enabled():
         return None
+    from . import to_bipagents
+    try:
+        with to_bipagents.move_lock():
+            return _follow(config, runner, say)
+    except to_bipagents.Busy:
+        return skip("Another update of Hermes is going on: this one leaves Hermes as it is.", say)
+
+
+def _follow(config: Path, runner: hermes.Runner, say: Callable[[str], None]) -> Optional[bool]:
+    from . import to_bipagents
+    from . import update as hermes_update
+    if not runner.dry:
+        cut = to_bipagents.finish_cut(hermes_update.agents_of(config), hermes_update.check_agents, say)
+        if cut:
+            remember_failed(cut)
+        drop_older_backups()
     target = behind_pin()
     if target is None:
         return None
-    from . import to_bipagents
-    from . import update as hermes_update
+    try_now = "To try now: bipagents hermes-update --to-bipagents."
+    if refused_fixes():
+        return skip("Hermes isn't updated by itself: you said no to BipAgents' fixes on it (updating puts them all "
+                    f"on). To have it anyway: {ON_HINT}", say)
+    if failed_target() == target:
+        return skip(f"The last update of Hermes to {target[:10]} didn't go through (put back by itself): not tried "
+                    f"again by itself until BipAgents' next Hermes version. {try_now}", say)
     mine = hermes_update.applied_now()
     p = to_bipagents.plan(config, PATCHES, mine, gateway())
     if p.relation == "same":
         return None
     if p.relation == "ahead":
-        say(ui.note(f"Your Hermes ({p.current[:9]}) is newer than BipAgents' version ({p.target[:10]}): kept."))
-        return False
+        return skip(f"Your Hermes ({p.current[:9]}) is newer than BipAgents' version ({p.target[:10]}): kept.", say)
     if p.blockers:
-        say(ui.note(f"Hermes not updated to BipAgents' version ({p.target[:10]}): " + " ".join(p.blockers)
-                    + f" (Or stop these updates: {OFF_HINT}.)"))
-        return False
+        return skip(f"Hermes not updated to BipAgents' version ({p.target[:10]}): " + " ".join(p.blockers)
+                    + f" (Or stop these updates: {OFF_HINT}.)", say)
+    if p.older and own_hermes_of_the_person():
+        shown = ", ".join(p.older[:5]) + (" …" if len(p.older) > 5 else "")
+        return skip(f"Hermes not updated to BipAgents' version ({p.target[:10]}): its code has changes in files "
+                    f"BipAgents' fixes touch ({shown}), maybe your own. {try_now} It shows them and asks.", say)
     if runner.dry:
         say(ui.note(f"Would update Hermes {p.current[:9]} → {p.target[:10]} (bipagents hermes-update --to-bipagents)."))
         return None
     say(ui.bip("busy", f"Updating Hermes with BipAgents: {p.current[:9]} → {p.target[:10]}."))
-    code = to_bipagents.run(SimpleNamespace(yes=True), config, hermes_update.agents_of(config), mine, PATCHES,
-                            hermes_update.check_agents, hermes_update.remember_patches, plan_made=p)
-    if code == 0:
-        freed = drop_older_backups()
-        if freed:
-            say(ui.note(f"Backups of earlier Hermes updates removed ({freed / 1024 ** 3:.1f} GB): the new one is kept."))
-    return code == 0
+    code = to_bipagents.run(SimpleNamespace(yes=True, auto=True), config, hermes_update.agents_of(config), mine,
+                            PATCHES, hermes_update.check_agents, hermes_update.remember_patches, plan_made=p)
+    if code != 0:
+        remember_failed(p.target)
+        return False
+    freed = drop_older_backups()
+    if freed:
+        say(ui.note(f"Backups of earlier Hermes updates removed ({freed / 1024 ** 3:.1f} GB): the new one is kept."))
+    return True
 
 
 def drop_older_backups(home: Optional[Path] = None) -> int:
-    """Updates by themselves each night would pile up a copy of Hermes per version: only the last update's backup
-    stays (what `--undo-move` uses). Returns the bytes freed."""
+    """Updates by themselves each night would pile up a copy of Hermes per version: only the last finished update's
+    backup stays (what `--undo-move` uses), with those of updates rolled back or backups cut before anything changed
+    removed. Kept: an update cut half-way (its way back), and one whose roll back couldn't put everything back. Call
+    it holding move_lock. Returns the bytes freed."""
     import shutil
     from . import to_bipagents
-    last = to_bipagents.last_move(home)
     root = (home or Path.home()) / to_bipagents.MOVES
-    if last is None or not root.is_dir():
+    if not root.is_dir():
         return 0
+    journals = {}
+    for folder in sorted(root.iterdir()):
+        if folder.is_dir() and (folder / to_bipagents.JOURNAL).exists():
+            try:
+                journals[folder] = to_bipagents.read_journal(folder)
+            except (OSError, ValueError):
+                journals[folder] = {}
+    done = [f for f, j in journals.items() if j.get("step") == "done"]
+    keep = done[-1] if done else None
     freed = 0
-    for folder in root.iterdir():
-        if folder != last and folder.is_dir() and (folder / to_bipagents.JOURNAL).exists():
-            freed += to_bipagents.size_of([folder])
-            shutil.rmtree(folder, ignore_errors=True)
+    for folder, journal in journals.items():
+        step = journal.get("step")
+        if folder == keep or step in to_bipagents.UNFINISHED or journal.get("rollback_failed"):
+            continue
+        if step not in ("done", "rolled-back", "backup", "backed-up"):
+            continue
+        freed += to_bipagents.size_of([folder])
+        shutil.rmtree(folder, ignore_errors=True)
     return freed

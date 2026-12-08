@@ -646,7 +646,7 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
         say(ui.note("Afterwards: bipagents hermes-update --fixes-only offers those that fit it, and "
                     "bipagents hermes-update --to-bipagents updates it to the tested version with all of them."))
 
-    follow = hermes_follows(args)
+    follow = False if declined else hermes_follows(args)   # refused fixes: updating would put them all on
     changes = plan_changes(existing, [p.name for p in shown], hub_port)
     clarify = clarify_plan([p.name for p in shown])   # the agent's questions in the app (G1, test of 1/12)
     say("\nWhat I change in your Hermes:")
