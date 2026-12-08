@@ -136,7 +136,7 @@ see docs/self-hosting.md.
 
 `bipagents update` (or `curl -fsSL https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh | bash -s --
 update`, the same as `bash ~/BipAgents/install.sh update`) brings this account's install up to date. `bipagents` alone
-lists its commands (update, qr, voice, hermes-update, bridge, family add, export, resume, send, backup,
+lists its commands (update, qr, voice, hermes-auto-update, hermes-update, bridge, family add, export, resume, send, backup,
 browser-refresh, encrypt, uninstall); the installer puts it in `~/.local/bin`. It shows what is new, restarts only
 what changed (the bridge, the Bips' voices when this account runs them, the agents' browsers when their image changed:
 rebuilt, their profiles kept), and applies the settings a fresh install now makes (`installer/bipinstall/migrations.py`:
@@ -185,7 +185,16 @@ What may need you afterwards:
 
 ## Updating Hermes
 
-Whenever you want: `bipagents hermes-update`. Before changing anything, it says which BipAgents
+**By itself, with BipAgents** (on by default; the installer asks once): each `bipagents update`, the nightly one
+included, updates Hermes to the version BipAgents is built and tested on (never to Hermes' latest), the same way as
+`--to-bipagents` below: backup first, every patch, checks, everything put back by itself on any failure. A Hermes it
+can't update safely (a fork, commits or code changes of your own, a gateway run by hand) is left as it is, with one
+note saying why; so is your own Hermes when its code has changes in files BipAgents' fixes touch, or when you said no
+to BipAgents' fixes (updating puts them all on). An update that didn't go through isn't tried again by itself until
+BipAgents' next Hermes version; one cut half-way (a shutdown) is put back at the next update. `--undo-move` also turns
+it off. `bipagents hermes-auto-update off` turns it off, `on` back on; at install, `--no-hermes-auto-update`.
+
+By hand, whenever you want: `bipagents hermes-update`. Before changing anything, it says which BipAgents
 patches still apply on the new version (checked on a copy). Then it takes our patches off, runs `hermes update`
 (its backup, its dependencies), puts back the patches that apply, restarts the agents (the hub and their spaces) and
 checks that each one answers. When an agent no longer answers, it offers to go back to the previous version.
@@ -195,12 +204,12 @@ the Hermes you have, without updating Hermes, then restarts and checks the agent
 **Your own Hermes** (installed before BipAgents): only the patches you chose are put back; the ones BipAgents added
 since are offered, with a question, when they fit your version (`--fixes-only`, and `bipagents update` when the
 patches change; a refusal is remembered). When your Hermes isn't the version BipAgents is built and tested on,
-`--check` says so, and `bipagents hermes-update --to-bipagents` moves it there with every patch: it shows the plan
+`--check` says so, and `bipagents hermes-update --to-bipagents` updates it to that version with every patch: it shows the plan
 and asks, backs up first (`~/.local/state/bipagents/hermes-move/<time>/`: your conversations, profiles, memory,
 skills and settings, Hermes' code and environment as they are), waits for the turns going on, stops the gateways
 (the hub and your agents' spaces), runs that version's own Hermes installer (`--commit`: its dependencies and
 migrations, as a fresh install), puts every patch on, checks your model and settings are unchanged, restarts and
-checks every agent. Any failure puts everything back by itself. `--undo-move` takes a finished move back.
+checks every agent. Any failure puts everything back by itself. `--undo-move` takes a finished update back.
 
 ## Uninstall
 

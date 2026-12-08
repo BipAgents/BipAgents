@@ -138,7 +138,7 @@ ce que les agents ont manqué, seulement quand il y a quelque chose à ranger et
 
 `bipagents update` (ou `curl -fsSL https://raw.githubusercontent.com/BipAgents/BipAgents/stable/install.sh | bash -s --
 update`, comme `bash ~/BipAgents/install.sh update`) met à jour l'installation de ce compte. `bipagents` seul liste ses
-commandes (update, qr, voice, hermes-update, bridge, family add, export, resume, send, backup,
+commandes (update, qr, voice, hermes-auto-update, hermes-update, bridge, family add, export, resume, send, backup,
 browser-refresh, encrypt, uninstall) ; l'installateur le met dans `~/.local/bin`. Il montre ce qui est nouveau, relance
 seulement ce qui a changé (le bridge, les voix des Bips quand c'est ce compte qui les fait tourner, les navigateurs des
 agents quand leur image a changé : reconstruits, profils gardés), et applique les réglages qu'une nouvelle
@@ -193,7 +193,19 @@ Ce qui peut te demander quelque chose après :
 
 ## Mettre Hermes à jour
 
-Quand tu veux : `bipagents hermes-update`. Avant de toucher à quoi que ce soit, il dit quels
+**Tout seul, avec BipAgents** (activé par défaut ; l'installeur le demande une fois) : chaque `bipagents update`,
+celui de la nuit compris, met Hermes à jour vers la version sur laquelle BipAgents est construit et testé (jamais la
+dernière de Hermes), comme `--to-bipagents` plus bas : sauvegarde d'abord, tous les correctifs, vérifications, tout
+remis comme avant tout seul au moindre échec. Un Hermes qu'il ne peut pas mettre à jour sans risque (un fork, des
+commits ou des changements de code à toi, une gateway lancée à la main) est laissé tel quel, avec une seule note qui
+dit pourquoi ; de même pour ton propre Hermes quand son code a des changements dans des fichiers que les correctifs de
+BipAgents touchent, ou quand tu as refusé les correctifs de BipAgents (la mise à jour les pose tous). Une mise à jour
+qui n'est pas passée n'est pas retentée toute seule avant la prochaine version de Hermes de BipAgents ; une mise à jour
+coupée en cours (un arrêt de la machine) est remise comme avant à la mise à jour suivante. `--undo-move` le désactive
+aussi. `bipagents hermes-auto-update off` le désactive, `on` le réactive ; à l'installation,
+`--no-hermes-auto-update`.
+
+À la main, quand tu veux : `bipagents hermes-update`. Avant de toucher à quoi que ce soit, il dit quels
 correctifs BipAgents s'appliquent encore sur la nouvelle version (vérifié sur une copie). Puis il retire nos
 correctifs, lance `hermes update` (sa sauvegarde, ses dépendances), remet les correctifs qui s'appliquent,
 redémarre les agents (le hub et leurs espaces) et vérifie que chacun répond. Si un agent ne répond plus, il propose
@@ -204,14 +216,14 @@ redémarre et vérifie les agents.
 **Ton propre Hermes** (installé avant BipAgents) : seuls les correctifs que tu as choisis sont remis ; ceux que
 BipAgents a ajoutés depuis te sont proposés, avec une question, quand ils vont sur ta version (`--fixes-only`, et
 `bipagents update` quand les correctifs changent ; un refus est retenu). Quand ton Hermes n'est pas la version sur
-laquelle BipAgents est construit et testé, `--check` le dit, et `bipagents hermes-update --to-bipagents` l'y amène
-avec tous les correctifs : il montre le plan et demande, sauvegarde d'abord
+laquelle BipAgents est construit et testé, `--check` le dit, et `bipagents hermes-update --to-bipagents` le met à
+jour vers cette version avec tous les correctifs : il montre le plan et demande, sauvegarde d'abord
 (`~/.local/state/bipagents/hermes-move/<heure>/` : conversations, profils, mémoire, compétences et réglages, le code
 de Hermes et son environnement tels quels), attend les tours en cours, arrête les gateways (le hub et les espaces de
 tes agents), lance l'installeur de Hermes de cette version (`--commit` : ses dépendances et ses migrations, comme une
 installation neuve), pose tous les correctifs, vérifie que ton modèle et tes réglages n'ont pas bougé, redémarre et
-vérifie chaque agent. Au moindre échec, tout est remis comme avant tout seul. `--undo-move` défait un déplacement
-terminé.
+vérifie chaque agent. Au moindre échec, tout est remis comme avant tout seul. `--undo-move` défait une mise à jour
+terminée.
 
 ## Désinstaller
 
