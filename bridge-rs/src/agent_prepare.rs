@@ -47,6 +47,29 @@ pub struct Entry {
     /// What its creator left to do once it is made (`then_kept`), done again at the next start after a stop.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after: Vec<After>,
+    /// Runs of the bridge in which its profile could not be made (`made_failed`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failed: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Its profile could not be made in this many runs of the bridge: the creation is undone, as before the instant
+/// creation (review n2: it stayed listed without a profile, tried again at every start).
+const FAILED_RUNS_MAX: u32 = 2;
+
+/// `id`'s profile not made in this run (tried twice): one more failed run noted; the count.
+fn made_failed(config: &Config, id: &str) -> u32 {
+    let mut count = 0;
+    change(config, |entries| {
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            entry.failed += 1;
+            count = entry.failed;
+        }
+    });
+    count
 }
 
 /// What a Bip card or a team leaves to do with a new agent once it is made (files of its profile, its first turn).
@@ -70,6 +93,10 @@ fn run_after(state: crate::app::AppState, id: String, after: After) -> Hook {
     Box::pin(async move {
         let config = state.config();
         let Some(agent) = config.agents.get(&id).cloned() else { return };
+        // out of its entry once done: a bridge stopped while the hooks run does again only the one under way and those
+        // not begun (review f1: all of them again, a 2nd brief and first turn, a handover kept twice). Never before it
+        // runs: a team member's mission can take a while, and a stop then lost it (test_creation_instant, team stopped)
+        let (kept, shared, kept_id) = (after.clone(), state.config.clone(), id.clone());
         match after {
             After::Card { kind, tools, handover, by, lang } => {
                 crate::guide_team::look_and_tools(&state, &agent, &kind, None, &tools).await;
@@ -104,7 +131,19 @@ fn run_after(state: crate::app::AppState, id: String, after: After) -> Hook {
                 });
             }
         }
+        done(&shared.get(), &kept_id, &kept);
     })
+}
+
+/// `after` done for `id`: out of its entry (the first one equal to it).
+fn done(config: &Config, id: &str, after: &After) {
+    change(config, |entries| {
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            if let Some(at) = entry.after.iter().position(|a| a == after) {
+                entry.after.remove(at);
+            }
+        }
+    });
 }
 
 /// [`then`] for what a card or a team leaves to do (`after`), kept in the agent's entry so that a bridge stopped
@@ -485,6 +524,7 @@ async fn prepare_made(shared: &SharedConfig, http: &reqwest::Client, run: &Run, 
                 // kept for the next start; its requests go meanwhile, and fail as they would; what its creator left
                 // for it is dropped (nothing written into a profile that isn't there)
                 tracing::warn!(target: "bipbridge::agents", agent = %id, error = %crate::agents_admin::tail(&format!("{exc:#}"), 300), "agent not made after its creation: tried again at the next start");
+                let failed_runs = made_failed(&shared.get(), &id);
                 FAILED.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), exc);
                 {
                     let mut hooks = HOOKS.lock().unwrap_or_else(|e| e.into_inner());
@@ -492,6 +532,12 @@ async fn prepare_made(shared: &SharedConfig, http: &reqwest::Client, run: &Run, 
                     SESSIONS.release_preparing(&id);
                 }
                 crate::cloud_setup::READINESS.release(&id);
+                if failed_runs >= FAILED_RUNS_MAX {
+                    tracing::warn!(target: "bipbridge::agents", agent = %id, runs = failed_runs, "agent never made: its creation undone");
+                    if let Err(exc) = crate::agents_admin::undo_creation(shared, &id, run).await {
+                        tracing::warn!(target: "bipbridge::agents", agent = %id, error = %exc, "agent never made: not undone");
+                    }
+                }
             }
         }
     }
@@ -527,7 +573,7 @@ mod tests {
         let mut config = Config::with_key("k".repeat(32));
         config.source_path = Some(dir.path().join("bridge.toml").to_string_lossy().into_owned());
         let planned = PlannedAgent { profile: "cuisine".into(), name: "Cuisine".into(), soul: "s".into(), description: "d".into() };
-        let entry = Entry { id: "cuisine".into(), make: Some(planned), before: vec![("bip".into(), true)], after: vec![] };
+        let entry = Entry { id: "cuisine".into(), make: Some(planned), before: vec![("bip".into(), true)], after: vec![], failed: 0 };
         hold(&config, &entry);
         assert!(SESSIONS.preparing("cuisine"));
         assert_eq!(read(&config), vec![entry.clone()]);
@@ -547,5 +593,43 @@ mod tests {
         let seen = done.clone();
         then("cuisine", async move { seen.store(true, Ordering::SeqCst) }).await;
         assert!(done.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn what_a_creator_left_leaves_the_entry_once_done() {
+        // review f1: a bridge stopped while the hooks ran did them all again at its next start
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(32));
+        config.source_path = Some(dir.path().join("bridge.toml").to_string_lossy().into_owned());
+        let card = After::Card { kind: "daily".into(), tools: vec![], handover: "h".into(), by: "bip".into(), lang: "fr".into() };
+        let entry = Entry { id: "menu".into(), make: None, before: vec![], after: vec![card.clone(), After::Queued, card.clone()], failed: 0 };
+        hold(&config, &entry);
+        done(&config, "menu", &card);
+        assert_eq!(read(&config)[0].after, vec![After::Queued, card.clone()], "only the one done");
+        done(&config, "menu", &After::Queued);
+        done(&config, "other", &card); // no entry: nothing
+        assert_eq!(read(&config)[0].after, vec![card]);
+        forget(&config, "menu");
+        SESSIONS.release_preparing("menu");
+    }
+
+    #[test]
+    fn the_runs_an_agent_could_not_be_made_in_are_counted_across_starts() {
+        // review n2: undone after FAILED_RUNS_MAX runs instead of tried at every start for good
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(32));
+        config.source_path = Some(dir.path().join("bridge.toml").to_string_lossy().into_owned());
+        let planned = PlannedAgent { profile: "potager".into(), name: "Potager".into(), soul: "s".into(), description: "d".into() };
+        let entry = Entry { id: "potager".into(), make: Some(planned), before: vec![], after: vec![], failed: 0 };
+        hold(&config, &entry);
+        assert_eq!(made_failed(&config, "potager"), 1);
+        let kept = read(&config);
+        assert_eq!(kept[0].failed, 1);
+        hold(&config, &kept[0]); // the next start holds it again as it was read
+        assert_eq!(made_failed(&config, "potager"), FAILED_RUNS_MAX);
+        assert_eq!(made_failed(&config, "elsewhere"), 0);
+        forget(&config, "potager");
+        SESSIONS.release_preparing("potager");
+        crate::cloud_setup::READINESS.release("potager");
     }
 }

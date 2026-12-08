@@ -221,7 +221,7 @@ static TRUST_GATE_WHY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^Server '([^']+)' is configured 'trust: untrusted'\. Approve to run '([^']+)' ").expect("valid regex")
 });
 
-/// What Hermes' MCP trust gate says, word for word (tools/mcp_tool_handlers.py `_ask_for_call`, at the pinned commit;
+/// What Hermes' MCP trust gate says, word for word (tools/mcp/handlers.py `_ask_for_call`, at the pinned commit;
 /// tests/golden/hermes_texts.json): the `command` begins with `gate_head`, the `description` is `gate_why` with one of
 /// `GATE_SCOPES` (« once » alone past the chat's spend limit).
 fn gate_head(tool: &str, server: &str) -> String {
@@ -234,7 +234,7 @@ fn gate_why(tool: &str, server: &str, scope: &str) -> String {
 
 const GATE_SCOPES: [&str; 2] = ["once, for this session, or always", "once"];
 
-/// Hermes' MCP trust gate (tools/mcp_tool_handlers.py `_ask_for_call`, at the commit the installer pins): (its tool,
+/// Hermes' MCP trust gate (tools/mcp/handlers.py `_ask_for_call`, at the commit the installer pins): (its tool,
 /// its server). Only from the gate itself: `command` « MCP tool 'T' on UNTRUSTED server 'S' wants to run… » and
 /// `description` « Server 'S' is configured 'trust: untrusted'. Approve to run 'T' … », the same tool and server in
 /// both, with the elicitation's `pattern_key` « mcp_elicitation »; or with no key at all (in a conversation's run Hermes
@@ -264,7 +264,7 @@ pub fn trust_gate(data: &Map<String, Value>) -> Option<(String, String)> {
     words_match.then_some((tool, server))
 }
 
-/// What Hermes says of the question of an MCP server that asks no field (tools/mcp_tool_sampling.py
+/// What Hermes says of the question of an MCP server that asks no field (tools/mcp/sampling.py
 /// `_format_elicitation_schema_summary`, at the pinned commit): `server` is the name the server has in Hermes' own
 /// config, written by Hermes, never by the server nor the agent.
 fn asked_by_server(server: &str) -> String {
@@ -1262,7 +1262,7 @@ pub fn router() -> Router<AppState> {
         .route("/approvals/auto/{id}/undo", post(post_undo))
 }
 
-/// Hermes' MCP trust gate as it asks (tools/mcp_tool_handlers.py `_ask_for_call`, at the pinned commit), for the tests.
+/// Hermes' MCP trust gate as it asks (tools/mcp/handlers.py `_ask_for_call`, at the pinned commit), for the tests.
 #[cfg(test)]
 pub(crate) fn hermes_gate(tool: &str, server: &str) -> Map<String, Value> {
     json!({
@@ -1509,9 +1509,15 @@ mod tests {
         }
         let patches = std::fs::read_dir(root.join("../hermes/patches")).unwrap();
         for path in patches.map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "patch")) {
+            // (a patch's own tests may quote the gate as Hermes asks it: 0036's fixture)
+            let mut in_test = false;
             for line in std::fs::read_to_string(&path).unwrap().lines() {
-                let changed = (line.starts_with('+') && !line.starts_with("+++"))
-                    || (line.starts_with('-') && !line.starts_with("---"));
+                if let Some(file) = line.strip_prefix("diff --git a/") {
+                    in_test = file.starts_with("tests/");
+                }
+                let changed = !in_test
+                    && ((line.starts_with('+') && !line.starts_with("+++"))
+                        || (line.starts_with('-') && !line.starts_with("---")));
                 for said in ["on UNTRUSTED server", "is configured 'trust: untrusted'", "once, for this session, or always"] {
                     assert!(!(changed && line.contains(said)), "{} changes Hermes' gate words: {line}", path.display());
                 }
@@ -1586,6 +1592,51 @@ mod tests {
         // the question's words not at the start; a malformed id (no payment to mark urgent)
         not_paid(&asked(&format!("echo {LAB}"), HERMES), "not at the start");
         assert_eq!(crate::card_pay::payment_of(&asked("Card payment pay_1c3d482f3fc: 45.00 EUR on 127.0.0.1", HERMES)), None);
+    }
+
+    /// A Notion write in a conversation (cards inventory D1, 30/11): Hermes' MCP gate for a service of `trust:
+    /// untrusted`, its event as the session authority publishes it. Without its `pattern_key` (Hermes 0.23.1 to 0.23.6
+    /// as published: `register` kept only the command, the description and the choices) the gate is told by Hermes'
+    /// own words only (`trust_gate`, 07/12) and still asked each time, never answered by the level. Hermes patch
+    /// 0036 (0032 on hermes-0.23.5, 01/12) sends the key: a write in the person's own service, which a « Toujours » for that
+    /// service or « Seulement le critique » answers at once.
+    #[test]
+    fn a_notion_write_in_a_conversation_is_told_by_the_key_hermes_patch_0036_sends() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let patch = std::fs::read_to_string(root.join("../hermes/patches/0036-approval-request-pattern-key.patch"))
+            .unwrap_or_default();
+        assert!(
+            patch.contains("+++ b/gateway/session_pending_controls.py")
+                && patch.contains("+                prompt['pattern_key'] = data['pattern_key']"),
+            "Hermes patch 0036 (a conversation's approval.request with its pattern_key) is gone from hermes/patches"
+        );
+        // as the session authority publishes it (gateway/session_pending_controls.py `register`), then named
+        let gate = hermes_gate("API-patch-page", "notion");
+        let published = |key: bool| {
+            let mut event = json!({"kind": "approval", "prompt_id": "a1", "execution_generation": 3,
+                                   "command": gate["command"], "description": gate["description"],
+                                   "choices": ["once", "deny", "session", "always"]});
+            if key {
+                event["pattern_key"] = json!("mcp_elicitation");
+            }
+            let raw = event.to_string();
+            crate::hermes_prompts::named(crate::hermes::SSEEvent::new("approval.request", data(event), raw)).data
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_in(&dir);
+        config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), display_name: "Vie".into(), ..Default::default() });
+        // before 0036: the service's card by Hermes' own gate words (`trust_gate`, 07/12), yet asked each time
+        let unkeyed = published(false);
+        assert_eq!(classify_hermes(&unkeyed), "service_write");
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &unkeyed), None);
+        // with it: a write in the person's Notion, « Toujours » per service, then answered at once
+        let keyed = published(true);
+        assert_eq!(classify_hermes(&keyed), "service_write");
+        assert_eq!(hermes_always_key(&keyed).as_deref(), Some("service_write:notion"));
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &keyed), None, "asked until the person says « Toujours »");
+        grant_always(&config, "vie", "service_write:notion").unwrap();
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &keyed), Some(("service_write", true)));
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &unkeyed), None);
     }
 
     /// Review of fix-card-pay-elicitation (28/11, M2): the card payment's question is told by Hermes' own words, word

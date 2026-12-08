@@ -62,6 +62,20 @@ def test_settings_hermes_own_migrations_retire_are_no_problem():
         ".hermes: setting agent.clarify_timeout changed"]
 
 
+def test_the_v54_migration_dropping_the_template_cache_ttl_is_no_problem():
+    """Hermes v0.23.5's config v54 removes a `prompt_caching.cache_ttl: "5m"` its config template wrote (the default
+    became "auto"): a move from a Hermes installed with that template is not rolled back for it, as on 11/11 for
+    clarify_timeout. Another value lost, or "5m" changed into something else, is still a problem."""
+    before = CONFIG + 'prompt_caching:\n  cache_ttl: "5m"  # use "1h" for long sessions with pauses between turns\n'
+    after = CONFIG + "prompt_caching: {}\n"
+    assert tb.settings_problems(snap(config=before), snap(config=after)) == []
+    pinned = CONFIG + 'prompt_caching:\n  cache_ttl: "1h"\n'
+    assert tb.settings_problems(snap(config=pinned), snap(config=after)) == [
+        ".hermes: setting prompt_caching.cache_ttl is gone"]
+    assert tb.settings_problems(snap(config=before), snap(config=pinned)) == [
+        ".hermes: setting prompt_caching.cache_ttl changed"]
+
+
 def test_a_changed_model_or_key_or_memory_is_a_problem():
     moved = CONFIG.replace("192.168.50.10:8080", "localhost:9999")
     assert any("model" in p for p in tb.settings_problems(snap(), snap(config=moved)))

@@ -183,7 +183,7 @@ async fn a_preparation_cut_by_a_stop_is_finished_at_the_next_start() {
     let lea = agents_admin::create_agent(&p.shared, &new("Léa"), &http, &p.run).await.unwrap();
     until("first preparation over", Duration::from_secs(10), || !SESSIONS.preparing(&lea.name)).await;
     // as a stop would leave it: still noted, nothing held in this new process
-    let entry = agent_prepare::Entry { id: lea.name.clone(), make: None, before: vec![], after: vec![] };
+    let entry = agent_prepare::Entry { id: lea.name.clone(), make: None, before: vec![], after: vec![], failed: 0 };
     std::fs::write(p.root.join(agent_prepare::FILE), serde_json::to_vec(&vec![entry]).unwrap()).unwrap();
     p.reloads.lock().unwrap().clear();
     agent_prepare::resume(&p.shared, &http, &p.run);
@@ -195,7 +195,7 @@ async fn a_preparation_cut_by_a_stop_is_finished_at_the_next_start() {
     assert!(p.chats.lock().unwrap().iter().any(|(w, at)| w == &lea.name && *at >= reloaded));
     until("prepared again", Duration::from_secs(10), || agent_prepare::read(&p.shared.get()).is_empty()).await;
     // an entry whose agent is gone is dropped
-    let gone = agent_prepare::Entry { id: "agent_deadbeef".into(), make: None, before: vec![], after: vec![] };
+    let gone = agent_prepare::Entry { id: "agent_deadbeef".into(), make: None, before: vec![], after: vec![], failed: 0 };
     std::fs::write(p.root.join(agent_prepare::FILE), serde_json::to_vec(&vec![gone]).unwrap()).unwrap();
     agent_prepare::resume(&p.shared, &http, &p.run);
     assert!(!SESSIONS.preparing("agent_deadbeef") && agent_prepare::read(&p.shared.get()).is_empty());

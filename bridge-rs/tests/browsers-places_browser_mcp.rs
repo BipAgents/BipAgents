@@ -1697,6 +1697,25 @@ fn review3_an_own_hermes_without_patch_0028_gives_no_task_browsers() {
     );
 }
 
+/// Hermes v0.23.6 moved the MCP handlers to `tools/mcp/handlers.py`: read there, the old file's absence must not read
+/// as « no code found here » (yes for any Hermes), nor the new file's text be missed (move to 0.23.6, 07/12).
+#[test]
+fn hermes_0236_handlers_file_is_where_patch_0028_is_read() {
+    for (says, text) in [(true, "meta = {\"hermes-agent/session_id\": session}\n"), (false, "def _make_tool_handler():\n    pass\n")] {
+        let dir = tempfile::tempdir().unwrap();
+        let code = dir.path().join("hermes-agent").join("tools").join("mcp");
+        std::fs::create_dir_all(&code).unwrap();
+        std::fs::write(code.join("handlers.py"), text).unwrap();
+        let mut config = bipbridge::config::parse_config(
+            &json!({"bridge_key": "k".repeat(32), "data_dir": dir.path().join("data").to_string_lossy()}),
+            None,
+        )
+        .unwrap();
+        config.hermes.home = dir.path().to_string_lossy().into_owned();
+        assert_eq!(bipbridge::browsers::hermes_says_call_session(&config), says, "{text}");
+    }
+}
+
 /// A stealth server answering its calls side by side (each in a thread, 0.4 s each), writing when each call ran
 /// (`calls.log`: `<name> <start> <end>`) to the file named by its first argument.
 const CONCURRENT_SERVER: &str = r#"

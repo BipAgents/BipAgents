@@ -237,7 +237,7 @@ def test_hermes_is_pinned_and_patched(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))   # no Hermes installed there
     runner = hermes.Runner(dry=True)
     hermes.install(runner, browser=False)
-    assert "--commit 3b42157858" in runner.log[0] and "--skip-browser" in runner.log[0]   # v0.23.1
+    assert "--commit a6d60eda2a" in runner.log[0] and "--skip-browser" in runner.log[0]   # v0.23.6
     hermes.apply_patches(runner, ROOT / "hermes" / "patches")
     applied = [line for line in runner.log if " apply " in line and "--check" not in line]
     assert [line.rsplit("/", 1)[-1].strip("'") for line in applied] == [
@@ -253,8 +253,9 @@ def test_hermes_is_pinned_and_patched(tmp_path, monkeypatch):
         "0025-stream-colon-mid-sentence.patch",
         "0026-runs-todo-updated.patch", "0027-refused-api-turn-unlocks.patch",
         "0028-mcp-call-context-session.patch", "0029-mcp-call-context-per-session.patch",
-        "0030-bot-desktop-sandbox-env-allowlist.patch", "0031-memory-stopped-says-so.patch",
-        "0032-served-delegation-comes-back.patch"]
+        "0031-memory-stopped-says-so.patch", "0032-served-delegation-comes-back.patch",
+        "0033-reload-plugins-wakes-parked-servers.patch", "0034-plugin-catalog-parsed-once.patch",
+        "0035-tool-search-keeps-called-tools.patch", "0036-approval-request-pattern-key.patch"]   # 0030: upstream since v0.23.2
 
 
 def bridge_check(tmp_path: Path, text: str) -> str:

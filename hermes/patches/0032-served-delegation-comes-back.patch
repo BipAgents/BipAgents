@@ -25,15 +25,15 @@ chat (runtime profile '<agent>') is not connected »), though the listener was u
 Bip-Patch: 0032-served-delegation-comes-back
 ---
  gateway/run_notifications.py                  |  25 ++++
- .../test_async_delegation_served_apiserver.py | 118 ++++++++++++++++++
- 2 files changed, 143 insertions(+)
+ .../test_async_delegation_served_apiserver.py | 135 ++++++++++++++++++
+ 2 files changed, 160 insertions(+)
  create mode 100644 tests/gateway/test_async_delegation_served_apiserver.py
 
 diff --git a/gateway/run_notifications.py b/gateway/run_notifications.py
-index 4cbd26022dbf69b186aed3641e38eaf658c9d89f..29a787c3bafe880340a119ad141df60f42d6809d 100644
+index eb2beddebbb952684a7ede0240a1ae5f23de8c1d..4e7052df806d22d1f511282a99d8de7e02e466e5 100644
 --- a/gateway/run_notifications.py
 +++ b/gateway/run_notifications.py
-@@ -846,6 +846,29 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+@@ -812,6 +812,29 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
              logger.warning(fail, raw_sid, e)
              return False
  
@@ -63,7 +63,7 @@ index 4cbd26022dbf69b186aed3641e38eaf658c9d89f..29a787c3bafe880340a119ad141df60f
      def _served_api_server_wake_profile(self, evt: dict, raw_sid: str) -> Optional[str]:
          """The served (non-primary) profile whose own session store holds *raw_sid*, else ``None``
          (the default profile's HTTP self-post). Blocking: reads served ``state.db`` files.
-@@ -1158,6 +1181,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
+@@ -1125,6 +1148,8 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
          if source is not None:
              platform = source.platform.value if hasattr(source.platform, "value") else str(source.platform)
              adapter = self._resolve_injection_adapter(platform, source)
@@ -74,10 +74,10 @@ index 4cbd26022dbf69b186aed3641e38eaf658c9d89f..29a787c3bafe880340a119ad141df60f
              adapter = self.adapters.get(Platform.API_SERVER) if raw_sid else None
 diff --git a/tests/gateway/test_async_delegation_served_apiserver.py b/tests/gateway/test_async_delegation_served_apiserver.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..9459087598964ba36e0c4c5f6c2b5e10cf845038
+index 0000000000000000000000000000000000000000..39403adbdc7bb0a0d753aa448b2bb94a0a554a32
 --- /dev/null
 +++ b/tests/gateway/test_async_delegation_served_apiserver.py
-@@ -0,0 +1,118 @@
+@@ -0,0 +1,135 @@
 +"""BipAgents: a served profile's async delegation comes back to its own ``api_server`` session.
 +
 +Under ``gateway.multiplex_profiles`` several agents (served profiles) share the default profile's one
@@ -104,17 +104,33 @@ index 0000000000000000000000000000000000000000..9459087598964ba36e0c4c5f6c2b5e10
 +from gateway.session import SessionSource
 +from gateway.session_identity import restore_identity
 +from hermes_constants import get_hermes_home
-+from hermes_state import SessionDB
++from persistence_assembly import open_persistence, profile_scope
++from tests.fixtures.storage_read import transcript_rows
 +from tests.gateway.test_kanban_notifier_served_apiserver_wake import (
 +    RecordingApiServerAdapter, _own_session, served,  # noqa: F401  (pytest fixture)
 +)
 +
 +
 +class _ApiServer(RecordingApiServerAdapter):
-+    """The shared listener: its session DB is the one of the profile scope it runs in, as the real one."""
++    """The shared listener: its store is the one of the profile scope it runs in, as the real one (``_ensure_store``
++    reads ``get_hermes_home()``, which the completion's scope redirects; ``_store_beside`` gives its handle)."""
 +
-+    def _ensure_session_db(self):
-+        return SessionDB(get_hermes_home() / "state.db")
++    def __init__(self):
++        super().__init__()
++        self.stores = {}
++
++    def _ensure_store(self):
++        home = get_hermes_home()
++        if home not in self.stores:
++            self.stores[home] = open_persistence(profile_scope(home=home))
++        return self.stores[home]
++
++    def _store_beside(self, db):
++        return db
++
++    def close(self):
++        for store in self.stores.values():
++            store.close()
 +
 +
 +def _runner(adapter):
@@ -143,11 +159,8 @@ index 0000000000000000000000000000000000000000..9459087598964ba36e0c4c5f6c2b5e10
 +
 +
 +def _delivered(home, sid):
-+    db = SessionDB(home / "state.db")
-+    try:
-+        return [m["content"] for m in db.get_messages(sid) if "result of" in str(m.get("content"))]
-+    finally:
-+        db.close()
++    with open_persistence(profile_scope(home=home)) as store:
++        return [m["content"] for m in transcript_rows(store, sid) if "result of" in str(m.get("content"))]
 +
 +
 +async def _deliver(runner, evt, text):
@@ -159,12 +172,16 @@ index 0000000000000000000000000000000000000000..9459087598964ba36e0c4c5f6c2b5e10
 +def test_each_agent_s_delegation_result_comes_back_only_to_its_own_session(served):
 +    _own_session(served.builder, "b-sess", "builder")
 +    _own_session(served.atlas, "a-sess", "atlas")
-+    runner = _runner(_ApiServer())
++    listener = _ApiServer()
++    runner = _runner(listener)
 +
 +    async def both():   # two agents of the same listener, their results due at once
 +        await asyncio.gather(_deliver(runner, _evt("builder", "b-sess", "d-b"), "the result of builder's task"),
 +                             _deliver(runner, _evt("atlas", "a-sess", "d-a"), "the result of atlas's task"))
-+    asyncio.run(both())
++    try:
++        asyncio.run(both())
++    finally:
++        listener.close()
 +
 +    assert [c for c in _delivered(served.builder, "b-sess")] == ["the result of builder's task"]
 +    assert [c for c in _delivered(served.atlas, "a-sess")] == ["the result of atlas's task"]

@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BipAgents <noreply@bipagents.com>
+Date: Tue, 1 Dec 2026 17:09:29 +0100
+Subject: A session's approval.request carries the gate's pattern_key
+
+Under session authority a conversation's approvals reach its client through PendingControls.register, which kept
+only the command, the description and the choices. The gate's key (mcp_elicitation for an MCP server's trust gate or
+question, a dangerous pattern's name for a terminal command, plugin_rule:...) is what tells a client which gate asks:
+without it an MCP write on an untrusted server (Notion...) read as a terminal command, asked each time and never
+grouped. The key goes with the prompt, as the Runs API already sends it; a prompt without one sends none.
+
+BipAgents patch, documented in hermes/patches/README.md of the BipAgents repository.
+
+Bip-Patch: 0036-approval-request-pattern-key
+---
+ gateway/session_pending_controls.py           |  4 ++
+ .../test_approval_request_pattern_key.py      | 49 +++++++++++++++++++
+ 2 files changed, 53 insertions(+)
+ create mode 100644 tests/gateway/test_approval_request_pattern_key.py
+
+diff --git a/gateway/session_pending_controls.py b/gateway/session_pending_controls.py
+index 7f0b2dd2d9442947ae97fb5ef32fa318e3beda1f..a848c7a3db775bd98b0f7e374a6f6ce46e3a9c8d 100644
+--- a/gateway/session_pending_controls.py
++++ b/gateway/session_pending_controls.py
+@@ -30,6 +30,10 @@ class PendingControls:
+                       'command': _redact_approval_command(data.get('command', '')),
+                       'description': _redact_approval_command(data.get('description', '')),
+                       'choices': choices}
++            if isinstance(data.get('pattern_key'), str) and data['pattern_key']:
++                # The gate that asks (BipAgents 0032): « mcp_elicitation », a dangerous pattern's name, « plugin_rule:… »,
++                # as the Runs API sends it; a client tells an MCP write from a terminal command by it.
++                prompt['pattern_key'] = data['pattern_key']
+             if 'edit' in data:
+                 prompt['edit'] = deepcopy(data['edit'])
+                 prompt['choices'] = ['once', 'deny']
+diff --git a/tests/gateway/test_approval_request_pattern_key.py b/tests/gateway/test_approval_request_pattern_key.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e76ffa74d250e7448e49dc4900190d8924b8c54b
+--- /dev/null
++++ b/tests/gateway/test_approval_request_pattern_key.py
+@@ -0,0 +1,49 @@
++"""BipAgents patch 0032: a session's ``approval.request`` carries the gate's ``pattern_key``.
++
++Under session authority a conversation's approvals reach its client through ``PendingControls.register``, which
++kept only the command, the description and the choices. The gate's key (« mcp_elicitation » for an MCP server's
++trust gate or question, a dangerous pattern's name for a terminal command, « plugin_rule:… ») is what tells a
++client which gate asks: without it an MCP write on an untrusted server (Notion…) read as a terminal command, asked
++each time and never grouped. A prompt without a key sends none, as before.
++"""
++import threading
++
++from gateway.session_pending_controls import PendingControls
++
++
++class Events:
++    def __init__(self):
++        self.lock = threading.RLock()
++        self.published = []
++
++    def publish(self, session_id, payload, event_type=None):
++        self.published.append((event_type, payload))
++
++
++def _published(data):
++    events = Events()
++    PendingControls(events).register("s1", object(), 7, {"request_id": "r1", **data})
++    ((kind, prompt),) = events.published
++    assert kind == "approval.request" and prompt["prompt_id"] == "r1" and prompt["execution_generation"] == 7
++    return prompt
++
++
++def test_the_gate_s_key_reaches_the_client():
++    prompt = _published({
++        "command": "MCP tool 'API-post-page' on UNTRUSTED server 'notion' wants to run",
++        "description": "Server 'notion' is configured 'trust: untrusted'. Approve to run 'API-post-page' ",
++        "pattern_key": "mcp_elicitation", "pattern_keys": ["mcp_elicitation"],
++    })
++    assert prompt["pattern_key"] == "mcp_elicitation"
++    assert "pattern_keys" not in prompt   # the one key, as the Runs API sends it
++
++
++def test_a_terminal_command_keeps_its_pattern_s_key():
++    assert _published({"command": "rm -rf /tmp/x", "description": "recursive delete",
++                       "pattern_key": "recursive delete"})["pattern_key"] == "recursive delete"
++
++
++def test_no_key_sends_none():
++    for data in ({"command": "x", "description": "y"}, {"command": "x", "pattern_key": None},
++                 {"command": "x", "pattern_key": ""}, {"command": "x", "pattern_key": 3}):
++        assert "pattern_key" not in _published(data)

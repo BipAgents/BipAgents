@@ -240,16 +240,18 @@ async fn signing_in_from_the_app_sets_up_the_vault_and_syncs_both_ways() {
     assert_eq!(done.json()["step"], "connected");
     assert_eq!(done.json()["obsidian"]["vault"], json!({"id": "v2", "name": "Secret"}));
 
-    // the first sync brings the notes
+    // the first sync brings the notes (its state says « ok » once it ended: the note can be there a moment before,
+    // seen once on a loaded build server, 03/12)
     let vault = dir.path().join("data/obsidian/vault");
+    let mut shown = Value::Null;
     for _ in 0..100 {
-        if vault.join("Journal/Lundi.md").is_file() {
+        shown = app.get("/v1/obsidian", &h).await.json();
+        if vault.join("Journal/Lundi.md").is_file() && shown["sync"] == "ok" {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert!(vault.join("Journal/Lundi.md").is_file(), "first sync");
-    let shown = app.get("/v1/obsidian", &h).await.json();
     assert_eq!(shown["sync"], "ok", "{shown}");
     let (_, found) = tool(&app, "obsidian_search", json!({"words": "notaire"})).await;
     assert!(found.contains("Journal/Lundi.md"), "{found}");

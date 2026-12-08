@@ -1234,7 +1234,7 @@ fn also_written(lang: &str, files: &[&String]) -> String {
 }
 
 /// « … veut écrire dans 2 fichiers »: writing files is all the bridge recognised.
-fn writes_files(name: &str, lang: &str, place: Place, files: &[&String]) -> String {
+pub(crate) fn writes_files(name: &str, lang: &str, place: Place, files: &[&String]) -> String {
     match files {
         [one] => sentence(name, lang, place, &Effect::Write((*one).clone())),
         many => pick(lang, "{n} veut écrire dans {k} fichiers", "{n} wants to write to {k} files",

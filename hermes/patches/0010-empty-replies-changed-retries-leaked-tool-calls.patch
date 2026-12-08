@@ -8,25 +8,25 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0010-empty-replies-changed-retries-leaked-tool-calls
 ---
- agent/chat_completion_helpers.py              |  19 ++
- agent/leaked_tool_calls.py                    | 199 +++++++++++++
+ agent/chat_completion_helpers.py              |  19 +
+ agent/leaked_tool_calls.py                    | 199 ++++++++++
  agent/turn_api_call.py                        |   5 +
- agent/turn_api_request.py                     |  43 +++
+ agent/turn_api_request.py                     |  90 +++++
  agent/turn_context.py                         |   3 +-
- agent/turn_empty_response.py                  | 152 +++++++++-
+ agent/turn_empty_response.py                  | 168 ++++++++-
  agent/turn_final_response.py                  |   9 +
  agent/turn_response_intake.py                 |   6 +
- ...empty_response_answers_without_thinking.py | 266 ++++++++++++++++++
+ ...empty_response_answers_without_thinking.py | 349 ++++++++++++++++++
  tests/agent/test_run_agent.py                 |  19 +-
- 10 files changed, 704 insertions(+), 17 deletions(-)
+ 10 files changed, 850 insertions(+), 17 deletions(-)
  create mode 100644 agent/leaked_tool_calls.py
  create mode 100644 tests/agent/test_empty_response_answers_without_thinking.py
 
 diff --git a/agent/chat_completion_helpers.py b/agent/chat_completion_helpers.py
-index 5f2cf34698a75a8733e25959ea780337e8aa54c0..c7afdabcc94c387ad71476395cc36aa77aa49af6 100644
+index aa4aa2890d7146a2d400404ea625c54880eeed2e..c8246ebb9745919a30c4733bca1c4117b7c4b0ed 100644
 --- a/agent/chat_completion_helpers.py
 +++ b/agent/chat_completion_helpers.py
-@@ -1273,6 +1273,20 @@ def interruptible_api_call(agent, api_kwargs: dict):
+@@ -1263,6 +1263,20 @@ def interruptible_api_call(agent, api_kwargs: dict):
      return _NonStreamRequest(agent, api_kwargs).run()
  
  
@@ -47,7 +47,7 @@ index 5f2cf34698a75a8733e25959ea780337e8aa54c0..c7afdabcc94c387ad71476395cc36aa7
  def _consume_ephemeral_reasoning_off(agent) -> bool:
      """Consume the one-shot "answer without thinking" continuation flag.
  
-@@ -3035,6 +3049,10 @@ class _StreamingCall(StreamingWaitMonitor):
+@@ -2972,6 +2986,10 @@ class _StreamingCall(StreamingWaitMonitor):
          # field is persisted either way and need not mirror the details.
          detail_watch = RunawayStreamWatch()
          runaway = None
@@ -58,7 +58,7 @@ index 5f2cf34698a75a8733e25959ea780337e8aa54c0..c7afdabcc94c387ad71476395cc36aa7
  
          llamacpp = _streams_llamacpp(self.agent)
  
-@@ -3091,6 +3109,7 @@ class _StreamingCall(StreamingWaitMonitor):
+@@ -3028,6 +3046,7 @@ class _StreamingCall(StreamingWaitMonitor):
  
              choice = chunk.choices[0]
              delta = choice.delta
@@ -272,7 +272,7 @@ index 0000000000000000000000000000000000000000..7a21722cf1ded99ce2d5b2639378e02c
 +    )
 +    return True
 diff --git a/agent/turn_api_call.py b/agent/turn_api_call.py
-index 9761fd9175e136bfd7c2fde3a799f561d8218658..cf2d7348df94941374b073ceb1c07e19a980e947 100644
+index 706c0d5fa07b6d822103111323972a4ea651ce4f..b481fa1c7c62c3885a8892be089985f37dd2cc44 100644
 --- a/agent/turn_api_call.py
 +++ b/agent/turn_api_call.py
 @@ -48,6 +48,11 @@ def _should_stream(agent: Any) -> bool:
@@ -288,10 +288,10 @@ index 9761fd9175e136bfd7c2fde3a799f561d8218658..cf2d7348df94941374b073ceb1c07e19
      if _base.startswith(("acp://", "acp+tcp://")):
          return False
 diff --git a/agent/turn_api_request.py b/agent/turn_api_request.py
-index f7ae756e7e26dcb9d2cbf22f29fac5b3296cca74..2821c3ae5b4195dc4f28164eee76657f73bf7e52 100644
+index f1b1a743ae8a6c142caada554fb6810d52b0681d..6b83e9469e90d388bfb2159cf16e0e056278f25f 100644
 --- a/agent/turn_api_request.py
 +++ b/agent/turn_api_request.py
-@@ -57,6 +57,46 @@ def _apply_user_turn_request_headers(agent: Any, api_kwargs: Any) -> None:
+@@ -59,6 +59,92 @@ def _apply_user_turn_request_headers(agent: Any, api_kwargs: Any) -> None:
          _set_extra_header(api_kwargs, _key, _value)
  
  
@@ -318,6 +318,52 @@ index f7ae756e7e26dcb9d2cbf22f29fac5b3296cca74..2821c3ae5b4195dc4f28164eee76657f
 +    api_kwargs["extra_body"] = extra_body
 +
 +
++def deferred_tool_defs(agent: Any, tools_for_api: Any, wanted: Any = None) -> list:
++    """The raw definitions of the tools the tool search defers in this session (the ones
++    ``tool_call`` may run), minus those already in ``tools_for_api``; only the names in ``wanted``
++    when given. Empty without the tool search or on any error: the request then goes as built."""
++    try:
++        from tools import deferral
++        from tools import schemas as tool_schemas
++        from agent.tool_executor import _tool_search_scoped_names
++
++        sent = {(t.get("function") or {}).get("name") for t in tools_for_api or () if isinstance(t, dict)}
++        if deferral.TOOL_CALL_NAME not in sent:
++            return []
++        scoped = _tool_search_scoped_names(agent)
++        names = {n for n in scoped if n not in sent and (wanted is None or n in wanted)}
++        if not names:
++            return []
++        raw = tool_schemas.get_tool_definitions(
++            enabled_toolsets=getattr(agent, "enabled_toolsets", None),
++            disabled_toolsets=getattr(agent, "disabled_toolsets", None),
++            quiet_mode=True, skip_tool_search_assembly=True,
++        ) or []
++        return [t for t in raw if isinstance(t, dict) and (t.get("function") or {}).get("name") in names]
++    except Exception:
++        logger.debug("deferred tool definitions unavailable", exc_info=True)
++        return []
++
++
++def one_shot_request_tools(agent: Any, tools_for_api: Any) -> Any:
++    """The empty-response ladder's one-shot tool change: after a reply that was only tool-call
++    markup (a call the server did not turn into a tool call, likely to a tool the tool search
++    deferred), this request offers every tool, the deferred ones too, so the server can read the
++    call in the model's own format. At the tail: what was already sent keeps its bytes."""
++    if getattr(agent, "_ephemeral_all_tools", False) is not True:
++        return tools_for_api
++    agent._ephemeral_all_tools = False
++    current = list(tools_for_api if tools_for_api is not None else (getattr(agent, "tools", None) or []))
++    extra = deferred_tool_defs(agent, current)
++    if extra:
++        logger.warning(
++            "Empty reply was tool-call markup only — this try offers all %d tools (%d deferred added) "
++            "(model=%s provider=%s)", len(current) + len(extra), len(extra), agent.model, agent.provider,
++        )
++        return current + extra
++    return tools_for_api
++
++
 +def apply_one_shot_changes(agent: Any, api_kwargs: Any, thinking_off_once: bool) -> None:
 +    """The empty-response ladder's one-shot changes to this request: thinking off (the
 +    reasoning config was overridden while building; the chat template follows) and, on its
@@ -338,9 +384,11 @@ index f7ae756e7e26dcb9d2cbf22f29fac5b3296cca74..2821c3ae5b4195dc4f28164eee76657f
  def _fire_pre_api_request_hook(
      agent: Any, api_kwargs: Any, api_messages: Any, _llm_middleware_trace: Any, *, messages: Any,
      original_user_message: Any, approx_tokens: Any, total_chars: Any, retry_count: Any,
-@@ -133,10 +173,13 @@ def build_request_payload(
+@@ -139,11 +225,15 @@ def build_request_payload(
+     )
      # A model that rejected image content gets text only; history keeps the images.
      strip_images_for_rejecting_model(agent, api_messages)
++    tools_for_api = one_shot_request_tools(agent, tools_for_api)
      observe_request_tools(agent, tools_for_api)
 +    _thinking_off_once = bool(getattr(agent, "_ephemeral_reasoning_off", False))
 +    agent._last_stream_delta_fields = None   # set again by a streamed attempt (empty-reply diagnostics)
@@ -353,25 +401,25 @@ index f7ae756e7e26dcb9d2cbf22f29fac5b3296cca74..2821c3ae5b4195dc4f28164eee76657f
      # extra_body, kwargs strings) — see sanitize_outbound_kwargs for the #50959 rationale.
      sanitize_outbound_kwargs(agent, api_kwargs)
 diff --git a/agent/turn_context.py b/agent/turn_context.py
-index f6399b820602425108fcee22330329d6e9ed0bdf..ac081abfb117c34aa083f23cf1868196bee0bb58 100644
+index aadf4b0f7449a191f2d2fffdcc508c7e275e267c..a5ec1d5a27ebf95eb36698d7d06f55cca1c63d29 100644
 --- a/agent/turn_context.py
 +++ b/agent/turn_context.py
-@@ -664,7 +664,8 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
-     # Consecutive Codex reasoning-only (no answer, no tool call) responses, kept apart from
+@@ -663,7 +663,8 @@ _PER_TURN_RESET_STATE: tuple[tuple[str, Any], ...] = (
      # the aggregate incomplete count so a visible partial resets it (#67321).
      ("_codex_reasoning_only_streak", 0),
--    ("_thinking_prefill_retries", 0), ("_post_tool_empty_retried", False),
-+    ("_thinking_prefill_retries", 0), ("_post_tool_empty_retried", False), ("_thinking_off_recovery", False),
-+    ("_ephemeral_tools_off", False), ("_ephemeral_no_stream", False),
+     ("_thinking_prefill_retries", 0), ("_post_tool_empty_retried", False), ("_handoff_echo_retried", False),
+-    ("_empty_response_retry_hint", None),
++    ("_empty_response_retry_hint", None), ("_thinking_off_recovery", False),
++    ("_ephemeral_tools_off", False), ("_ephemeral_no_stream", False), ("_ephemeral_all_tools", False),
      ("_last_content_with_tools", None), ("_last_content_tools_all_housekeeping", False),
      ("_reused_response_text", None),
      ("_mute_post_response", False), ("_unicode_sanitization_passes", 0),
 diff --git a/agent/turn_empty_response.py b/agent/turn_empty_response.py
-index 48842383f491db51fb18807be37280a57b49e1c2..8dd94f8f528c581db872662f6eef16e283d2d598 100644
+index b231264137a2af4736da0f6974c71b9bda7920bd..5e3f921e8bf142efe5c181da694578dbeff57305 100644
 --- a/agent/turn_empty_response.py
 +++ b/agent/turn_empty_response.py
-@@ -44,13 +44,144 @@ class EmptyResponseVerdict:
-     api_call_count: int
+@@ -102,13 +102,160 @@ def add_empty_response_retry_hint(agent: Any, api_messages: list[dict[str, Any]]
+     return suffix
  
  
 +def _next_call_without_thinking(agent: Any, step: str) -> None:
@@ -393,34 +441,37 @@ index 48842383f491db51fb18807be37280a57b49e1c2..8dd94f8f528c581db872662f6eef16e2
 +_ANSWER_NOW_NO_TOOLS = "Answer the person now, in plain text, with what you already have."
 +
 +
-+def _change_the_request(agent: Any, messages: list, *, without_tools: bool) -> None:
++def _change_the_request(agent: Any, *, without_tools: bool) -> None:
 +    """An empty retry never resends the request that came back empty: a deterministic
 +    server (or a model whose output the server could not parse into content or tool calls)
-+    returns the same thing to the token. Drop the trailing recovery rows (a thinking prefill
-+    leaves the request ending on an assistant row), ask for the answer in plain text and,
-+    on the last try, send it without tools."""
-+    while messages and isinstance(messages[-1], dict) and (
-+        messages[-1].get("_thinking_prefill") or messages[-1].get("_empty_recovery_synthetic")
-+    ):
-+        messages.pop()
-+    last_role = messages[-1].get("role") if messages and isinstance(messages[-1], dict) else None
-+    if last_role in ("tool", "user"):
-+        # tool/user → assistant → user keeps the sequence valid (APIs reject tool → user and user → user);
-+        # after the person's own message too, or the retry would be the request that came back empty.
-+        append_message(messages, {"role": "assistant", "content": "(empty)", "_empty_recovery_synthetic": True})
-+        last_role = "assistant"
-+    if last_role == "assistant":
-+        append_message(messages, {
-+            "role": "user", "content": _ANSWER_NOW_NO_TOOLS if without_tools else _ANSWER_NOW,
-+            "_empty_recovery_synthetic": True,
-+        })
-+    agent._session_messages = messages
++    returns the same thing to the token. The retry asks for the answer in plain text, as a
++    request-only hint on the outgoing tail (stored history unchanged, like the nudges), and
++    the last try also goes without tools — unless the reply was only tool-call markup: then
++    every try offers all the tools (``_ephemeral_all_tools``, set when the reply was read)."""
++    if getattr(agent, "_ephemeral_all_tools", False) is True:
++        without_tools = False
++    agent._empty_response_retry_hint = _ANSWER_NOW_NO_TOOLS if without_tools else _ANSWER_NOW
 +    agent._ephemeral_tools_off = without_tools
 +
 +
 +def _markup_names(text: str) -> list:
 +    """The tag names in a text (``<function_calls>``, ``<invoke``…), never what they hold."""
 +    return sorted(set(re.findall(r"</?([A-Za-z_｜][\w:.|｜-]{0,40})", text or "")))[:8]
++
++
++# Tags of reasoning, not of a call: a reply of only these is thinking, not a call the server missed.
++_REASONING_TAGS = frozenset({"think", "thinking", "thought", "reasoning", "reflection", "reasoning_scratchpad"})
++
++
++def call_markup_only(content: str, visible: str) -> bool:
++    """Whether a reply is only tool-call markup, whatever the model's format: tags other than
++    reasoning ones, and nothing visible once the agent's own filter removed them. A model that
++    calls a tool absent from the request (one the tool search deferred, which it called by name
++    earlier in the conversation) gets its call back as text: the server only turns into calls
++    the tools of the request."""
++    if not (content or "").strip() or (visible or "").strip():
++        return False
++    return any(name.lower() not in _REASONING_TAGS for name in _markup_names(content))
 +
 +
 +def _sizes(obj: Any) -> dict:
@@ -437,6 +488,16 @@ index 48842383f491db51fb18807be37280a57b49e1c2..8dd94f8f528c581db872662f6eef16e2
 +            continue
 +        fields[str(key)] = len(value) if isinstance(value, (str, list, tuple, dict)) else 1
 +    return fields
++
++
++def _defers_tools(agent: Any) -> bool:
++    """Whether the tool search holds tools back in this session (its ``tool_call`` is offered)."""
++    try:
++        from tools.tool_search_catalog import TOOL_CALL_NAME
++        return any(isinstance(t, dict) and (t.get("function") or {}).get("name") == TOOL_CALL_NAME
++                   for t in getattr(agent, "tools", None) or ())
++    except Exception:
++        return False
 +
 +
 +def log_empty_response_shape(agent: Any, response: Any, finish_reason: str, messages: list) -> None:
@@ -484,6 +545,9 @@ index 48842383f491db51fb18807be37280a57b49e1c2..8dd94f8f528c581db872662f6eef16e2
 +            getattr(agent, "_empty_content_retries", 0), getattr(agent, "_thinking_prefill_retries", 0),
 +            agent.model, agent.provider,
 +        )
++        if call_markup_only(content, visible) and not getattr(message, "tool_calls", None) and _defers_tools(agent):
++            # The next try offers all the tools, the deferred ones too (agent/turn_api_request.py).
++            agent._ephemeral_all_tools = True
 +        reasoning = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
 +        if isinstance(completion, int) and completion > 0 and not visible and not reasoning \
 +                and not getattr(message, "tool_calls", None):
@@ -518,7 +582,7 @@ index 48842383f491db51fb18807be37280a57b49e1c2..8dd94f8f528c581db872662f6eef16e2
      ``(action_or_None, interrupt_result, deterministic_empty)``."""
      from agent.retry_utils import jittered_backoff
  
-@@ -58,12 +189,12 @@ def _retry_empty(
+@@ -116,12 +263,12 @@ def _retry_empty(
          _empty_guard.record_empty_attempt(
              agent, finish_reason=finish_reason, response=response, observed_generation=observed_generation,
          )
@@ -530,11 +594,11 @@ index 48842383f491db51fb18807be37280a57b49e1c2..8dd94f8f528c581db872662f6eef16e2
 +    ))
      deterministic = empty_candidate and _empty_guard.deterministic_empty(agent)
 -    if not (empty_candidate and agent._empty_content_retries < budget and not deterministic):
-+    if not (empty_candidate and isinstance(messages, list) and agent._empty_content_retries < budget):
++    if not (empty_candidate and agent._empty_content_retries < budget):
          return None, None, deterministic
      agent._empty_content_retries += 1
      n = agent._empty_content_retries
-@@ -74,7 +205,7 @@ def _retry_empty(
+@@ -133,7 +280,7 @@ def _retry_empty(
      )
      _budget_note = (
          " — high-cost request, reduced retry budget"
@@ -543,17 +607,17 @@ index 48842383f491db51fb18807be37280a57b49e1c2..8dd94f8f528c581db872662f6eef16e2
      )
      agent._buffer_diagnostic_status(
          f"⚠️ Empty response from model — retrying ({n}/{budget}) in {wait_time:.0f}s{_budget_note}"
-@@ -92,6 +223,9 @@ def _retry_empty(
+@@ -151,6 +298,9 @@ def _retry_empty(
      )
      if _interrupted is not None:
          return "return", _interrupted, deterministic
 +    without_tools = n >= budget
 +    _next_call_without_thinking(agent, f"retry {n}/{budget}" + (", without tools," if without_tools else ""))
-+    _change_the_request(agent, messages, without_tools=without_tools)
++    _change_the_request(agent, without_tools=without_tools)
      return "continue", None, deterministic
  
  
-@@ -215,6 +349,8 @@ def recover_empty_response(
+@@ -313,6 +463,8 @@ def recover_empty_response(
          final_response = final
          return _verdict("break")
  
@@ -562,27 +626,27 @@ index 48842383f491db51fb18807be37280a57b49e1c2..8dd94f8f528c581db872662f6eef16e2
      # Post-tool-call empty (no prior content, or only mid-task narration): nudge once.
      _prior_was_tool = any(m.get("role") == "tool" for m in messages[-5:])
      # Ollama puts <think> in content, not reasoning_content, so _has_structured misses
-@@ -239,6 +375,7 @@ def recover_empty_response(
-         append_message(messages, {
-             "role": "user", "content": _EMPTY_TOOL_RESPONSE_NUDGE, "_empty_recovery_synthetic": True
-         })
+@@ -331,6 +483,7 @@ def recover_empty_response(
+         agent._buffer_diagnostic_status("⚠️ Model returned empty after tool calls — " "nudging to continue")
+         agent._empty_response_retry_hint = _EMPTY_TOOL_RESPONSE_NUDGE
+         final_response = None
 +        _next_call_without_thinking(agent, "nudge after tool calls")
          return _verdict("continue")
  
-     # Thinking-only prefill: append the reasoning as-is and continue so the model sees
-@@ -262,6 +399,7 @@ def recover_empty_response(
-         interim_msg["_thinking_prefill"] = True
-         append_message(messages, interim_msg)
-         agent._session_messages = messages
-+        _next_call_without_thinking(agent, f"prefill {agent._thinking_prefill_retries}/2")
+     # A thinking-only assistant prefill is stripped by the send-time sanitizer, making
+@@ -352,6 +505,7 @@ def recover_empty_response(
+         )
+         agent._empty_response_retry_hint = _CODEX_INCOMPLETE_NUDGE
+         final_response = None
++        _next_call_without_thinking(agent, f"completion reminder {agent._thinking_prefill_retries}/2")
          return _verdict("continue")
  
      # Empty-response retries: truly empty replies AND reasoning-only replies after
 diff --git a/agent/turn_final_response.py b/agent/turn_final_response.py
-index 39d1e735ad2a7c9adee57debc74c27d6d73a11ba..5587dc9b1c4fe5704417cdf8a4f8fc390497dc2b 100644
+index e7dc097c64591e8466c2727ce36045746cdc9dfa..ab2e1cc204a85b3a6a355451692413bd849fe8b5 100644
 --- a/agent/turn_final_response.py
 +++ b/agent/turn_final_response.py
-@@ -194,6 +194,15 @@ def finish_text_response(
+@@ -236,6 +236,15 @@ def finish_text_response(
  
      agent._empty_content_retries = 0
      agent._thinking_prefill_retries = 0
@@ -595,14 +659,14 @@ index 39d1e735ad2a7c9adee57debc74c27d6d73a11ba..5587dc9b1c4fe5704417cdf8a4f8fc39
 +            "Answered without thinking after an empty or thinking-only response (model=%s provider=%s)",
 +            agent.model, agent.provider,
 +        )
-     # Surface the one-shot fallback switch notice before dropping the retry buffer so a
-     # provider/model switch stays visible on success.
-     agent._emit_pending_fallback_notice()
+     agent._clear_status_buffer()
+ 
+     if marker_verdict := _recover_marker_reply(
 diff --git a/agent/turn_response_intake.py b/agent/turn_response_intake.py
-index 4d49fb7ffa20a5e85b5a718d1bc850c7cffc2bea..2b4acf83e0ef9176e60773bf06b3b3fe17c1e8ed 100644
+index cd002d8fe43ae2e941fe8ac49df8a3a7148dc60b..e3e9feaa950dc18842d2eb9d675380feadcfa8e1 100644
 --- a/agent/turn_response_intake.py
 +++ b/agent/turn_response_intake.py
-@@ -180,6 +180,12 @@ def normalize_model_response(
+@@ -188,6 +188,12 @@ def normalize_model_response(
  
      if assistant_message.content is not None and not isinstance(assistant_message.content, str):
          assistant_message.content = _coerce_content_text(assistant_message.content)
@@ -617,10 +681,10 @@ index 4d49fb7ffa20a5e85b5a718d1bc850c7cffc2bea..2b4acf83e0ef9176e60773bf06b3b3fe
      # call/result rows before this turn's assistant message; no-op for ordinary providers.
 diff --git a/tests/agent/test_empty_response_answers_without_thinking.py b/tests/agent/test_empty_response_answers_without_thinking.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..1a59c488b789070428d827dd9c971b6c05933819
+index 0000000000000000000000000000000000000000..9aafbe6a44bcdeb72a2e390cc5490d20bf9396a5
 --- /dev/null
 +++ b/tests/agent/test_empty_response_answers_without_thinking.py
-@@ -0,0 +1,266 @@
+@@ -0,0 +1,349 @@
 +"""An empty or thinking-only response is retried WITHOUT thinking, and never identically;
 +a tool call the model wrote as text (and nothing else, on a custom server or a DeepSeek
 +model) becomes a real call.
@@ -692,20 +756,24 @@ index 0000000000000000000000000000000000000000..1a59c488b789070428d827dd9c971b6c
 +
 +
 +def test_empty_retries_change_the_request_then_stop():
-+    """Same empty twice (deterministic) still gets the two changed tries, then no more."""
++    """Same empty twice (deterministic) still gets the two changed tries, then no more. The
++    change is request-only: a hint on the outgoing tail, stored history untouched."""
 +    agent = _agent()
++    agent._empty_response_retry_hint = None
 +    messages = [{"role": "user", "content": "météo ?"},
 +                {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "weather"}}]},
 +                {"role": "tool", "content": "{}"}]
++    stored = [dict(m) for m in messages]
 +    assert _retry(agent, messages)[0] == "continue"
 +    assert agent._ephemeral_reasoning_off is True and agent._ephemeral_tools_off is False
-+    assert [m["role"] for m in messages[-2:]] == ["assistant", "user"]
-+    assert messages[-1]["content"] == ter._ANSWER_NOW and len(messages) == 5
++    assert agent._empty_response_retry_hint == ter._ANSWER_NOW
++    assert messages == stored
 +
 +    agent._ephemeral_reasoning_off = False
 +    assert _retry(agent, messages)[0] == "continue"
 +    assert agent._ephemeral_reasoning_off is True and agent._ephemeral_tools_off is True
-+    assert messages[-1]["content"] == ter._ANSWER_NOW_NO_TOOLS and len(messages) == 5   # replaced, not stacked
++    assert agent._empty_response_retry_hint == ter._ANSWER_NOW_NO_TOOLS   # replaced, not stacked
++    assert messages == stored
 +
 +    assert _retry(agent, messages)[0] is None   # no identical third try
 +    assert agent._empty_content_retries == 2
@@ -713,20 +781,26 @@ index 0000000000000000000000000000000000000000..1a59c488b789070428d827dd9c971b6c
 +
 +def test_reduced_budget_makes_the_one_retry_the_last():
 +    agent = _agent()
++    agent._empty_response_retry_hint = None
 +    messages = [{"role": "user", "content": "hi"}]
 +    assert _retry(agent, messages, budget=1)[0] == "continue"
 +    assert agent._ephemeral_tools_off is True
-+    # after the person's own message too: user → assistant → user, never user → user nor the same request
-+    assert [m["role"] for m in messages] == ["user", "assistant", "user"]
-+    assert messages[-1]["content"] == ter._ANSWER_NOW_NO_TOOLS
++    assert agent._empty_response_retry_hint == ter._ANSWER_NOW_NO_TOOLS
++    assert messages == [{"role": "user", "content": "hi"}]
 +
 +
-+def test_prefill_row_is_dropped_before_the_retry():
++def test_retry_hint_goes_on_the_outgoing_tail_only():
++    """After the person's own message too, the retry is never the request that came back
++    empty: the outgoing copy of the last row carries the hint, never a user → user pair."""
 +    agent = _agent()
-+    messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "", "_thinking_prefill": True}]
-+    _retry(agent, messages)
-+    assert [m["role"] for m in messages] == ["user", "assistant", "user"]
-+    assert not any(m.get("_thinking_prefill") for m in messages)
++    agent._empty_response_retry_hint = None
++    messages = [{"role": "user", "content": "hi"}]
++    _retry(agent, messages, budget=1)
++    api_messages = [dict(m) for m in messages]
++    suffix = ter.add_empty_response_retry_hint(agent, api_messages)
++    assert suffix and api_messages[-1]["content"] == "hi" + suffix
++    assert [m["role"] for m in api_messages] == ["user"]
++    assert messages[-1]["content"] == "hi"
 +
 +
 +def test_last_try_request_has_no_tools():
@@ -887,8 +961,81 @@ index 0000000000000000000000000000000000000000..1a59c488b789070428d827dd9c971b6c
 +                               usage=SimpleNamespace(prompt_tokens=7517, completion_tokens=51))
 +    ter.log_empty_response_shape(agent, response, "stop", [{"role": "user", "content": "nuit ?"}])
 +    assert agent._ephemeral_no_stream is True
++
++
++# ---------------------------------------------------------------------------
++# A reply that is only tool-call markup: the next try offers every tool, never none
++# ---------------------------------------------------------------------------
++# GLM-5.3-Flash on a custom server, a long conversation with direct calls to a tool the tool search
++# deferred after a restart: each reply was « <tool_call>name</tool_call> » (or GLM's arg_key/arg_value
++# form) as text, the server turning into calls only the request's tools; the ladder's last try went
++# without tools, the same markup came back, the turn ended on empty_response_exhausted.
++
++_BRIDGE_TOOLS = [{"type": "function", "function": {"name": n, "parameters": {"type": "object"}}}
++                 for n in ("tool_search", "tool_describe", "tool_call")]
++
++
++def _markup_reply(agent, content):
++    agent._strip_think_blocks.side_effect = lambda t: ""   # the agent's filter removes call blocks
++    message = SimpleNamespace(role="assistant", content=content, tool_calls=None, reasoning_content=None)
++    response = SimpleNamespace(choices=[SimpleNamespace(message=message)],
++                               usage=SimpleNamespace(prompt_tokens=81000, completion_tokens=14))
++    ter.log_empty_response_shape(agent, response, "stop", [{"role": "user", "content": "continue"}])
++
++
++def test_markup_only_reply_then_the_last_try_keeps_every_tool():
++    for content in ("<tool_call>health_read</tool_call>",
++                    "<tool_call>health_read<arg_key>days</arg_key><arg_value>7</arg_value></tool_call>",
++                    '<function_calls><invoke name="health_read"></invoke></function_calls>'):
++        agent = _agent()
++        agent.tools = list(_BRIDGE_TOOLS)
++        agent._ephemeral_all_tools = False
++        agent._empty_response_retry_hint = None
++        _markup_reply(agent, content)
++        assert agent._ephemeral_all_tools is True, content
++        assert _retry(agent, [{"role": "user", "content": "continue"}], budget=1)[0] == "continue"
++        assert agent._ephemeral_tools_off is False, content         # the last try: tools, all of them
++        assert agent._empty_response_retry_hint == ter._ANSWER_NOW
++
++
++def test_thinking_only_or_visible_or_undeferred_replies_keep_the_ladder():
++    agent = _agent()
++    agent.tools = list(_BRIDGE_TOOLS)
++    agent._ephemeral_all_tools = False
++    _markup_reply(agent, "<think>hmm</think>")
++    assert agent._ephemeral_all_tools is False                    # thinking, not a call
++    assert ter.call_markup_only("<tool_call>x</tool_call>", "x") is False   # something visible
++    agent = _agent()
++    agent.tools = [{"type": "function", "function": {"name": "terminal"}}]   # no tool search
++    agent._ephemeral_all_tools = False
++    _markup_reply(agent, "<tool_call>health_read</tool_call>")
++    assert agent._ephemeral_all_tools is False
++    agent._empty_response_retry_hint = None
++    _retry(agent, [{"role": "user", "content": "hi"}], budget=1)
++    assert agent._ephemeral_tools_off is True                     # as before: last try without tools
++
++
++def _deferred_world(monkeypatch, raw_names, scoped):
++    from agent import tool_executor
++    from tools import schemas as tool_schemas
++    raw = [{"type": "function", "function": {"name": n, "parameters": {"type": "object"}}} for n in raw_names]
++    monkeypatch.setattr(tool_schemas, "get_tool_definitions", lambda **kw: [dict(t) for t in raw])
++    monkeypatch.setattr(tool_executor, "_tool_search_scoped_names", lambda agent: frozenset(scoped))
++
++
++def test_the_all_tools_try_adds_the_deferred_ones_at_the_tail_once(monkeypatch):
++    from agent.turn_api_request import one_shot_request_tools
++    _deferred_world(monkeypatch, ["health_read", "terminal", "web_search"], {"health_read", "web_search"})
++    visible = [{"type": "function", "function": {"name": "terminal"}}] + list(_BRIDGE_TOOLS)
++    agent = SimpleNamespace(tools=visible, _ephemeral_all_tools=True, model="glm", provider="custom",
++                            enabled_toolsets=None, disabled_toolsets=None)
++    sent = one_shot_request_tools(agent, visible)
++    assert [t["function"]["name"] for t in sent] == [
++        "terminal", "tool_search", "tool_describe", "tool_call", "health_read", "web_search"]
++    assert sent[:4] == visible and agent._ephemeral_all_tools is False   # prefix kept, one shot
++    assert one_shot_request_tools(agent, visible) is visible             # the next try: as built
 diff --git a/tests/agent/test_run_agent.py b/tests/agent/test_run_agent.py
-index 551492a9f75d272f103ca018ff136915a6c5fd9f..34b1bdfecd33d316bd57c8c2602905f9c92666df 100644
+index 2dc85ebd21eb91c17bf0e6c58ef49bcc6dec6e65..8d834e99383297cf3d8dc8e7ab3ea973b8c8901e 100644
 --- a/tests/agent/test_run_agent.py
 +++ b/tests/agent/test_run_agent.py
 @@ -3461,7 +3461,8 @@ class TestRunConversation:
