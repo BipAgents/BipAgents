@@ -196,6 +196,8 @@ def test_a_frozen_browser_is_restarted_once_and_said_in_one_line(bridges, fakes,
     assert wait_until(lambda: restarts(bridge), timeout=90), bridge.log_tail()
     # after three looks with no answer, not before
     assert time.monotonic() - frozen > 3
+    # the line comes once `systemctl` returned, a moment after the fake noted the call (8/12: red once on the CI)
+    assert wait_until(lambda: lines(bridge, RESTARTED), timeout=10), bridge.log_tail()
     said = lines(bridge, RESTARTED)
     assert len(said) == 1, said
     assert said[0]["agent"] == "vie" and "stopped answering" in said[0]["reason"] and said[0]["ok"] is True, said
@@ -260,6 +262,7 @@ def test_a_page_burning_cpu_is_restarted_only_after_its_minutes(bridges, fakes, 
     assert restarts(bridge) == [], bridge.log_tail()   # it answers, and its ten minutes (seconds here) are not over
     assert wait_until(lambda: restarts(bridge), timeout=30), bridge.log_tail()
     assert time.monotonic() - burning >= 10
+    assert wait_until(lambda: lines(bridge, RESTARTED), timeout=10), bridge.log_tail()
     said = lines(bridge, RESTARTED)
     assert len(said) == 1 and "% CPU for 10 minutes with nothing going on" in said[0]["reason"], said
     assert "stopped answering" not in said[0]["reason"]
