@@ -24,7 +24,7 @@
 //!
 //! In every agent's profile at each reconcile (profile_files.rs: at start for every agent, the migration of the
 //! existing ones, and whenever an agent gets its tools), and in the hub's own config (every agent and spare is cloned
-//! from it) and each space's. Never in the Hermes a person brought (« mains propres »): profile_files.rs drops every
+//! from it), each space's and the spare agents' made before. Never in the Hermes a person brought (« mains propres »): profile_files.rs drops every
 //! write under it.
 
 use std::path::PathBuf;
@@ -75,11 +75,20 @@ fn homes(config: &Config) -> Vec<PathBuf> {
     homes
 }
 
-/// [`with_nous_off`] in the hub's and the spaces' `config.yaml` (only an existing one; a hands-off home is left as it
-/// is by profile_files.rs). Whether one changed.
+/// The spare agents' profiles (agent_pool.rs): cloned from the hub before this bridge, not agents yet (no reconcile
+/// until claimed), as browsers.rs `spares_follow` finds them.
+fn spares(config: &Config) -> Vec<PathBuf> {
+    let mut ids: Vec<String> = crate::agent_pool::spares(config).into_iter().map(|s| s.id).collect();
+    ids.extend(crate::agent_pool::abandoned(config));
+    let profiles = PathBuf::from(crate::agents_admin::install_home(config)).join("profiles");
+    ids.into_iter().map(|id| profiles.join(id)).collect()
+}
+
+/// [`with_nous_off`] in the hub's, the spaces' and the spare agents' `config.yaml` (only an existing one; a hands-off
+/// home is left as it is by profile_files.rs). Whether one changed.
 pub fn homes_off(config: &Config) -> bool {
     let mut changed = false;
-    for home in homes(config) {
+    for home in homes(config).into_iter().chain(spares(config)) {
         let path = home.join("config.yaml");
         if !path.is_file() {
             continue;

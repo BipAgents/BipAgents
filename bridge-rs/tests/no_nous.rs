@@ -1,7 +1,8 @@
 //! Nous' hosted services off (no_nous.rs, 8/12): at the bridge's start every profile it manages, the hub's own config
 //! (every new agent and spare is cloned from it) and each space's get `tools.connectors.enabled: false`,
 //! `nous.guest: false`, `model_catalog.enabled: false` and the `connections` toolset disabled, the existing profiles
-//! included (the migration at the next update); a Hermes the person brought is left byte for byte.
+//! and the spares made before included (the migration at the next update); a Hermes the person brought is left byte
+//! for byte.
 
 mod common;
 
@@ -19,7 +20,8 @@ const HUB: &str = "model:\n  provider: custom\ngateway:\n  multiplex_profiles: t
 
 fn config(tmp: &Path, existing: bool) -> Config {
     let home = tmp.join(".hermes");
-    for (name, text) in [("vie", VIE), ("cuisine", CUISINE)] {
+    // `agent_0123abcd`: a spare an earlier bridge made (agent_pool.rs), no agent yet
+    for (name, text) in [("vie", VIE), ("cuisine", CUISINE), ("agent_0123abcd", CUISINE)] {
         std::fs::create_dir_all(home.join("profiles").join(name)).unwrap();
         std::fs::write(home.join("profiles").join(name).join("config.yaml"), text).unwrap();
     }
@@ -92,6 +94,7 @@ fn every_profile_the_bridge_manages_and_its_hubs_get_nous_off_once() {
     for path in [
         home.join("profiles/vie/config.yaml"),
         home.join("profiles/cuisine/config.yaml"),
+        home.join("profiles/agent_0123abcd/config.yaml"),
         home.join("config.yaml"),
         tmp.join("spaces/lea/config.yaml"),
         tmp.join("spaces/lea/profiles/lea/config.yaml"),
