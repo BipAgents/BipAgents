@@ -132,6 +132,29 @@ def test_proton_bridge_is_offered_on_ones_own_machine_only(bridges, fakes):
     assert refused.status_code == 400 and refused.json() == {"detail": "unknown provider"}
 
 
+def test_the_proton_port_is_a_setting_of_ones_own_machine(bridges, fakes):
+    """« Port de Proton » (Réglages › Avancé, 8/12): 1143 until set; set, a Proton mailbox is added on it and the
+    ones there move with it; none on the offer."""
+    bridge, _ = mail_bridge(bridges, fakes)
+    assert bridge.get("/v1/mail/settings", headers=AUTH).json() == {"proton_port": 1143}
+    assert bridge.put("/v1/mail/settings", json={"proton_port": 0}, headers=AUTH).status_code == 422
+    set_ = bridge.put("/v1/mail/settings", json={"proton_port": fakes.imap.port}, headers=AUTH)
+    assert set_.status_code == 200 and set_.json() == {"proton_port": fakes.imap.port}, set_.text
+    proton = [p for p in bridge.get("/v1/mail/providers", headers=AUTH).json()["providers"] if p["id"] == "proton"]
+    assert proton[0]["port"] == fakes.imap.port
+    added = bridge.post("/v1/mail/accounts", json={"provider": "proton", "username": "alex@proton.me",
+                                                   "password": PASSWORD, "agents": ["Coach"]}, headers=AUTH)
+    assert added.status_code == 201, added.text
+    other = free_port()
+    assert bridge.put("/v1/mail/settings", json={"proton_port": other}, headers=AUTH).json() == {"proton_port": other}
+    folder = bridge.state_dir / "mail"
+    stored = json.loads(Fernet((folder / "mail.key").read_bytes().strip()).decrypt((folder / "accounts.json.enc").read_bytes()))
+    assert stored[0]["port"] == other
+    cloud = bridges.new("cloud", change=lambda c: c.update(cloud=True)).start()
+    assert cloud.get("/v1/mail/settings", headers=AUTH).json() == {"proton_port": None}
+    assert cloud.put("/v1/mail/settings", json={"proton_port": 1144}, headers=AUTH).status_code == 400
+
+
 def test_the_agent_searches_reads_and_drafts_in_its_mailboxes_only(bridges, fakes):
     bridge, _ = mail_bridge(bridges, fakes)
     give_token(bridge)                                                    # wellness: no mailbox

@@ -214,6 +214,47 @@ async fn proton_bridge_is_offered_on_ones_own_machine_only() {
     assert_eq!(status, 400);
 }
 
+/// « Port de Proton » (Réglages › Avancé, Alex 8/12): 1143 until set; set, the Proton preset and the Proton
+/// mailboxes follow; none on the offer.
+#[tokio::test]
+async fn the_proton_port_is_a_setting_of_ones_own_machine() {
+    let tried: Arc<Mutex<Vec<Dict>>> = Default::default();
+    let opener: Connect = {
+        let tried = tried.clone();
+        Arc::new(move |account: &Dict| -> Result<Connection, MailError> {
+            tried.lock().unwrap().push(account.clone());
+            Ok(Box::new(FakeImap { log: Default::default() }))
+        })
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let home = TestApp::new(with_mail(dir.path(), false));
+    let state = &home.app.state;
+    assert_eq!(send(state, &opener, "GET", "/v1/mail/settings", None).await.1, json!({"proton_port": 1143}));
+    let proton = json!({"provider": "proton", "username": "alex@proton.me", "password": "bridge-pass", "agents": []});
+    assert_eq!(send(state, &opener, "POST", "/v1/mail/accounts", Some(proton.clone())).await.0, 201);
+    assert_eq!(tried.lock().unwrap().last().unwrap()["port"], json!(1143));
+    for wrong in [json!(0), json!(70000), json!("x")] {
+        let (status, _) = send(state, &opener, "PUT", "/v1/mail/settings", Some(json!({"proton_port": wrong}))).await;
+        assert_eq!(status, 422, "{wrong}");
+    }
+    let (status, set) = send(state, &opener, "PUT", "/v1/mail/settings", Some(json!({"proton_port": 1144}))).await;
+    assert_eq!((status, set), (200, json!({"proton_port": 1144})));
+    let config = home.app.state.config();
+    assert_eq!(mailbox::of(&config).read().unwrap()[0]["port"], json!(1144), "the mailbox moved with it");
+    let (_, providers) = send(state, &opener, "GET", "/v1/mail/providers", None).await;
+    let preset = providers["providers"].as_array().unwrap().iter().find(|p| p["id"] == "proton").unwrap().clone();
+    assert_eq!(preset["port"], json!(1144));
+    send(state, &opener, "POST", "/v1/mail/accounts", Some(proton)).await;
+    assert_eq!(tried.lock().unwrap().last().unwrap()["port"], json!(1144), "a new one on that port");
+    // the offer: no Proton, no port
+    let dir2 = tempfile::tempdir().unwrap();
+    let cloud = TestApp::new(with_mail(dir2.path(), true));
+    assert_eq!(send(&cloud.app.state, &opener, "GET", "/v1/mail/settings", None).await.1, json!({"proton_port": null}));
+    let (status, _) =
+        send(&cloud.app.state, &opener, "PUT", "/v1/mail/settings", Some(json!({"proton_port": 1144}))).await;
+    assert_eq!(status, 400);
+}
+
 fn text(result: anyhow::Result<Dict>) -> (bool, String) {
     let result = Value::Object(result.unwrap());
     (result["isError"] == true, result["content"][0]["text"].as_str().unwrap().to_string())
