@@ -1865,16 +1865,23 @@ def swap_sizes(swaps=SWAPS):
     return zram_mb, disk_mb
 
 
-def limits(memory_mb, count, settings, swap=(0, 0)):
+def limits(memory_mb, count, settings, swap=(0, 0), people=0, reserves=0):
     """A place's slice settings on a server with `memory_mb` of memory, `swap` (zram MB, other swap MB) and `count`
     places: MemoryHigh, MemoryMax and MemorySwapMax in MB, CPUWeight, TasksMax. Each place's whole part is an equal
     share of the memory and swap less MEMORY_RESERVE_MB (the zram counted for half), at least PART_FLOOR_MB (then the
-    parts together may pass the server: see above), at most half of it with neighbours."""
+    parts together may pass the server: see above), at most half of it with neighbours. With `people` (the places
+    that are someone's) the soft share is theirs: 80 % of the memory less the `reserves`' RESERVE_HIGH_MB, divided
+    among them, not among the most places the server may hold (09/12: server 1, max_places 3, carried 2 people and a
+    reserve; each person had 1018 MB where 1338 MB were free for them). A person arriving on the reserve: the next
+    beat cuts every person's share for one more, live (their memory over it goes to zram little by little, nothing
+    restarted)."""
     count = max(1, count)
     zram_mb, disk_mb = swap
     share = settings.get("memory_high_share")
     if good_share(share):
         high = int(memory_mb * share)
+    elif people > 0:
+        high = max(PLACE_FLOOR_MB, int((memory_mb * MEMORY_FOR_PLACES - reserves * RESERVE_HIGH_MB) / people))
     else:
         high = max(PLACE_FLOOR_MB, int(memory_mb * MEMORY_FOR_PLACES / count))
     room = memory_mb + disk_mb + zram_mb // 2 - MEMORY_RESERVE_MB
@@ -1920,7 +1927,7 @@ def occupied(number, settings):
 
 def reserve_limits(memory_mb, count, settings, swap=(0, 0)):
     """An empty reserve place's slice settings: a small part (RESERVE_HIGH_MB, MAX_ABOVE_HIGH_MB over it, then
-    RESERVE_SWAP_MB of swap on a server with swap), never more than a person's whole part (`limits`)."""
+    RESERVE_SWAP_MB of swap on a server with swap), never more than a person's whole part (`limits` cut for `count`)."""
     person = limits(memory_mb, count, settings, swap)
     high = min(RESERVE_HIGH_MB, person["MemoryHigh"])
     most = min(high + MAX_ABOVE_HIGH_MB, person["MemoryMax"])
@@ -1989,8 +1996,9 @@ def slice_now(uid, root=CGROUP_USERS):
 def ceiling(memory_mb, settings, root=CGROUP_USERS, setter=None, swaps=SWAPS, user_setter=None):
     """Each running place's slice gets its limits when one of them differs (a place started or left, the share
     changed, a swap device came, a place became someone's): a person's place (or the one running the shared Pocket)
-    its share of the server cut for at most its max_places, at least its people (`place_count`, `limits`), an empty
-    reserve place a small part (`reserve_limits`). systemctl
+    its soft share cut for the places that are someone's, the reserves' small parts taken out first, and its hard
+    part cut for at most its max_places, at least its people (`place_count`, `limits`), an empty reserve place a
+    small part (`reserve_limits`). systemctl
     set-property sets them at once on the running slice, nothing restarted, and keeps them for the next boots (a
     drop-in in /etc/systemd/system.control)."""
     if not memory_mb:
@@ -1998,7 +2006,8 @@ def ceiling(memory_mb, settings, root=CGROUP_USERS, setter=None, swaps=SWAPS, us
     found = places()
     people = {number for number, uid in found.items() if occupied(number, settings) or runs_pocket(uid, root)}
     count, swap = place_count(len(found), settings, len(people)), swap_sizes(swaps)
-    person, reserve = limits(memory_mb, count, settings, swap), reserve_limits(memory_mb, count, settings, swap)
+    person = limits(memory_mb, count, settings, swap, len(people), len(found) - len(people))
+    reserve = reserve_limits(memory_mb, count, settings, swap)
     for number, uid in found.items():
         if not os.path.isdir(os.path.join(root, "user-%d.slice" % uid)):
             continue

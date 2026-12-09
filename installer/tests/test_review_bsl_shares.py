@@ -105,3 +105,30 @@ def test_review_m5_a_beat_between_long_orders_applies_the_memory_settings_too(mo
     monkeypatch.setattr(agent, "ceiling", lambda memory_mb, settings: applied.append((memory_mb, settings)))
     agent.Beating({}, {})._beat()
     assert kept == [answer] and applied == [(3826, {"occupied": [1, 2, 3]})]
+
+
+def test_the_soft_share_is_cut_for_the_people_not_for_max_places(tmp_path, monkeypatch):
+    """09/12, server 1 (3826 MB, max_places 3): two people and an empty reserve each had 1018 MB, the share of three
+    people; the two places sat at it all day. The soft share is now the people's: 80 % of the memory less the
+    reserve's RESERVE_HIGH_MB, for two. Their hard part stays cut for max_places (never more than half the server)."""
+    agent = _seat_agent()
+    _, _, set_by_uid = _server(agent, tmp_path, monkeypatch, 3)
+    got = set_by_uid({"max_places": 3, "occupied": [1, 2]})
+    expected = int((3826 * agent.MEMORY_FOR_PLACES - agent.RESERVE_HIGH_MB) / 2)
+    assert expected == 1338
+    assert got[1000][0] == got[1001][0] == "MemoryHigh=%dM" % expected
+    assert got[1002][0] == "MemoryHigh=%dM" % agent.RESERVE_HIGH_MB
+    # the people's and the reserve's MemoryHigh together stay within the 80 %
+    assert sum(int(v[0].split("=")[1][:-1]) for v in got.values()) <= 3826 * agent.MEMORY_FOR_PLACES
+    hard = agent.limits(3826, 3, {}, agent.swap_sizes(str(tmp_path / "swaps")))
+    assert got[1000][1:] == ("MemoryMax=%dM" % (expected + agent.MAX_ABOVE_HIGH_MB), "MemorySwapMax=%dM" % (
+        hard["MemoryMax"] + hard["MemorySwapMax"] - expected - agent.MAX_ABOVE_HIGH_MB))
+    # a person arrives on the reserve: three people's shares at the next beat
+    got = set_by_uid({"max_places": 3, "occupied": [1, 2, 3]})
+    assert {v[0] for v in got.values()} == {"MemoryHigh=%dM" % int(3826 * agent.MEMORY_FOR_PLACES / 3)}
+    # one person alone with two reserves: never more than the server's half-rule part allows
+    got = set_by_uid({"max_places": 3, "occupied": [1]})
+    one = int(got[1000][0].split("=")[1][:-1])
+    assert one == min(int(3826 * agent.MEMORY_FOR_PLACES - 2 * agent.RESERVE_HIGH_MB),
+                      hard["MemoryMax"] + hard["MemorySwapMax"], 3826 - agent.SYSTEM_MB)
+    assert int(got[1000][1].split("=")[1][:-1]) <= 3826 - agent.SYSTEM_MB

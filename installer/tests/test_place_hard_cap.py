@@ -169,14 +169,15 @@ def test_the_server_s_share_counts_its_max_places_and_only_its_occupied_places_g
 
     settings = {"max_places": 3, "occupied": [1, 2]}
     got = set_by_uid()
-    person = ("MemoryHigh=1020M", "MemoryMax=1148M", "MemorySwapMax=900M")
+    # (09/12) the soft share is the two people's, the reserves' small parts taken out first (test_review_bsl_shares)
+    person = ("MemoryHigh=1146M", "MemoryMax=1274M", "MemorySwapMax=774M")
     reserve = ("MemoryHigh=%dM" % agent.RESERVE_HIGH_MB,
                "MemoryMax=%dM" % (agent.RESERVE_HIGH_MB + agent.MAX_ABOVE_HIGH_MB),
                "MemorySwapMax=%dM" % agent.RESERVE_SWAP_MB)
     assert got == {1000: person, 1001: person, 1002: reserve, 1003: reserve}
     assert agent.limits(3826, 4, {}, (1909, 2047))["MemoryHigh"] == 768   # what each got before
     # what the parts hold together stays under the server: the people's at the max places, the reserve's small
-    assert 2 * (1148 + 900) + 2 * (agent.RESERVE_HIGH_MB + agent.MAX_ABOVE_HIGH_MB + agent.RESERVE_SWAP_MB) <= \
+    assert 2 * (1274 + 774) + 2 * (agent.RESERVE_HIGH_MB + agent.MAX_ABOVE_HIGH_MB + agent.RESERVE_SWAP_MB) <= \
         3826 + 2047 + 1909
     # an older guichet (no `occupied`): the places their app paired (no pairing secret left) are the people's
     for name in ("bip3", "bip4"):
@@ -186,10 +187,11 @@ def test_the_server_s_share_counts_its_max_places_and_only_its_occupied_places_g
     # nor a max_places (a server of one's own): its accounts, as before
     settings = {}
     got = set_by_uid()
-    assert got[1000] == ("MemoryHigh=768M", "MemoryMax=896M", "MemorySwapMax=1152M") and got[1002] == reserve
-    # a reserve place given to someone: its real part at the next beat
+    assert got[1000] == person and got[1002] == reserve
+    # a reserve place given to someone: its real part at the next beat, every person's share cut for three
     settings = {"max_places": 3, "occupied": [1, 2, 3]}
-    assert set_by_uid()[1002] == person
+    got = set_by_uid()
+    assert got[1000] == got[1002] == ("MemoryHigh=892M", "MemoryMax=1020M", "MemorySwapMax=1028M")
 
 
 def test_the_guichet_s_max_places_and_occupied_places_are_kept_within_reason(tmp_path):
