@@ -19,6 +19,10 @@ SCHEMA = [
      "updated_at TEXT NOT NULL)", ()),
     ("CREATE TABLE IF NOT EXISTS thread_segments (agent TEXT NOT NULL, session_id TEXT NOT NULL, thread_id TEXT NOT "
      "NULL, position INTEGER NOT NULL, linked TEXT NOT NULL, added_at TEXT NOT NULL, PRIMARY KEY (agent, session_id))", ()),
+    ("CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, agent TEXT NOT NULL, type TEXT NOT NULL, thread_id "
+     "TEXT, message_id TEXT, ref_id TEXT, session_id TEXT, title TEXT, body_key TEXT, preview TEXT, args TEXT, state TEXT "
+     "NOT NULL, created_at TEXT NOT NULL, read_at TEXT, hidden INTEGER NOT NULL DEFAULT 0, push TEXT, dedupe_key TEXT "
+     "UNIQUE)", ()),
 ]
 OLD_TASK = "t_oldtask000000000000000000"
 
