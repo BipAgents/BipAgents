@@ -244,6 +244,8 @@ fn no_ask_in_a_conversation_grants_a_google_tool() {
 async fn an_agent_on_a_provider_that_may_train_never_leaves_isolation() {
     let dir = tempfile::tempdir().unwrap();
     let config = place(dir.path());
+    // (the lock holds while Google's data is on the place: Alex 09/12)
+    connect(&config, &["vie"], &["vie"]);
     let app = TestApp::new(config.clone());
     let (k, v) = auth();
     let h = [(k, v.as_str())];
@@ -345,4 +347,75 @@ async fn an_eurouter_offer_place_keeps_working_as_before() {
     assert!(bipbridge::agent_shared_memory::read(&config).fresh.is_empty());
     let listing = bipbridge::tool_access::listing(&config);
     assert_eq!(listing["google_limited_use"], json!([]), "{listing}");
+}
+
+/// Alex 09/12: the « Isoler » lock holds only while Google's data is on the place (Google Calendar or a Google Drive
+/// connection). Without it, an agent on a provider off the list is not locked (the person's yes works), though Google's
+/// doors still refuse it. Google connected later: locked at once, isolated again by the look, its conversations in a
+/// new session. Google disconnected: the lock stays (facts drawn from Google may remain in the Carnet and the shared
+/// memory), as does its isolation.
+#[tokio::test]
+async fn the_lock_holds_only_once_google_is_on_the_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = place(dir.path());
+    let app = TestApp::new(config.clone());
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    set_model(&config, "gpt", "nous", "hermes-5");
+    let gpt = config.agent(Some("gpt")).unwrap().clone();
+    // no Google: not locked, the person's yes works
+    assert!(!bipbridge::limited_use::google_on(&config));
+    assert!(!bipbridge::agent_shared_memory::locked(&config, &gpt));
+    assert_eq!(bipbridge::agent_shared_memory::view(&config, &gpt).unwrap()["locked"].as_bool(), Some(false));
+    let r = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(!bipbridge::agent_shared_memory::isolated_now(&config, &gpt));
+    // … but Google's doors refuse it all the same
+    assert!(bipbridge::limited_use::kept(&config, "gpt"));
+    let listing = bipbridge::tool_access::listing(&config);
+    assert!(listing["google_limited_use"].as_array().unwrap().iter().any(|g| g["agent"] == "gpt"), "{listing}");
+    // (out of isolation, its conversations went on in a new session once already: a later one is a new mark)
+    let before = bipbridge::agent_shared_memory::read(&config).fresh.get("gpt").cloned();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    // Google connected: locked at once (every gate), isolated again by the look, a new session
+    connect(&config, &["vie"], &["vie"]);
+    assert!(bipbridge::limited_use::google_on(&config));
+    assert!(bipbridge::agent_shared_memory::locked(&config, &gpt));
+    assert!(bipbridge::agent_shared_memory::isolated_now(&config, &gpt), "Google connected left it out of isolation");
+    bipbridge::agent_shared_memory::guard_full_at(&config, &gpt, 5.0);
+    let stored = bipbridge::agent_shared_memory::read(&config);
+    assert!(!stored.private_tools.contains_key("gpt"), "the old yes kept");
+    assert!(stored.fresh.get("gpt").is_some_and(|t| Some(t) != before.as_ref()), "no new session: {:?}", stored.fresh);
+    let r = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "gpt", "on": false})).await;
+    assert_eq!((r.status.as_u16(), r.json()["detail"]["code"].as_str()), (409, Some("may_train")), "{}", r.text());
+    // an agent on the list: never locked
+    let vie = config.agent(Some("vie")).unwrap().clone();
+    assert!(!bipbridge::agent_shared_memory::locked(&config, &vie));
+    // Google disconnected: the lock stays (what was drawn from Google may remain in the Carnet, the shared memory)
+    let store = bipbridge::connections::store_of(&config);
+    let mut stored = store.read().unwrap();
+    stored.google_calendar = None;
+    stored.drives.remove("google_drive");
+    store.write(&stored).unwrap();
+    assert!(bipbridge::limited_use::google_on(&config), "the place had Google's data");
+    assert!(bipbridge::agent_shared_memory::locked(&config, &gpt));
+    assert!(bipbridge::agent_shared_memory::isolated_now(&config, &gpt));
+}
+
+/// A place that never had Google: nothing locked, whatever the models (an offer place without Google included).
+#[test]
+fn a_place_that_never_had_google_locks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = place(dir.path());
+    // Dropbox only: not Google's
+    let store = bipbridge::connections::store_of(&config);
+    let mut stored = store.read().unwrap();
+    stored.drives.insert("dropbox".into(), link(&[], vec![folder("dbox", &["ds"])]));
+    store.write(&stored).unwrap();
+    for agent in ["vie", "gpt", "ds"] {
+        let found = config.agent(Some(agent)).unwrap().clone();
+        assert!(!bipbridge::agent_shared_memory::locked(&config, &found), "{agent}");
+    }
+    assert!(bipbridge::limited_use::kept(&config, "ds"), "the doors still refuse DeepSeek");
+    assert!(bipbridge::agent_shared_memory::read(&config).google_seen.is_none());
 }

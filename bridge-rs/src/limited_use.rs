@@ -21,7 +21,11 @@
 //!   **Everything else is kept from it**: DeepSeek's API, OpenRouter (`custom` without an address included: Hermes
 //!   goes there), every other router or provider (Nous, Groq, Together, Bedrock, Vertex, Azure…), a custom server at a
 //!   public address, Hermes' `openai` without OpenAI's address (its old name for OpenRouter), anything the bridge
-//!   cannot tell. Such an agent also never leaves « Isoler » (agent_shared_memory::locked).
+//!   cannot tell. Such an agent also never leaves « Isoler » once Google's data is on the place ([`google_on`]:
+//!   Google Calendar or a Google Drive connection, now or before; Alex 09/12: without any, nothing to protect):
+//!   agent_shared_memory::locked. Google connected later, the look locks it and isolates it again within 15 s, its
+//!   conversations in a new session; disconnected, the lock stays (what was drawn from Google may remain in the Carnet
+//!   and the shared memory).
 //! - **Every door asks [`kept`]**, read from the profile at each call (a model changed by SSH counts at once):
 //!   `google_calendar::offered` (the tools' list, `calendar_list`, its writes, plans' and offers' sources, routines),
 //!   `drives::folders_for` (the drive tools), the routes choosing agents (409 [`CODE`]), tool_access.rs (« pour tous »,
@@ -63,6 +67,30 @@ pub fn kept(config: &Config, agent: &str) -> bool {
 /// tool_access::sync) and what locks « Isoler » (agent_shared_memory::locked) ask.
 pub fn kept_for_good(config: &Config, agent: &str) -> bool {
     config.agent(Some(agent)).and_then(|found| trainer(config, found)).is_some_and(|t| t.0 != crate::outside_model::UNKNOWN)
+}
+
+/// Whether a Google service is connected on this place now: Google Calendar or a Google Drive connection, in any
+/// state (an expired one still holds what was read). Err: the store can't be read.
+pub fn google_connected(config: &Config) -> anyhow::Result<bool> {
+    let stored = crate::connections::store_of(config).read()?;
+    Ok(stored.google_calendar.is_some()
+        || stored.drives.keys().any(|id| crate::drives::Provider::of(id) == Some(crate::drives::Provider::Google)))
+}
+
+/// Whether Google's data is, or was, on this place (Alex 09/12): what locks « Isoler » for an agent [`kept_for_good`]
+/// (agent_shared_memory::locked). Connected now, noted once (agent_shared_memory `google_seen`); disconnected later,
+/// it stays so: facts drawn from Google may remain in the Carnet and the shared memory. A store that can't be read
+/// counts as connected, without noting it (in doubt, it protects). Google's doors refuse such an agent whatever this
+/// says.
+pub fn google_on(config: &Config) -> bool {
+    match google_connected(config) {
+        Err(_) => true,
+        Ok(true) => {
+            crate::agent_shared_memory::note_google_seen(config);
+            true
+        }
+        Ok(false) => crate::agent_shared_memory::read(config).google_seen.is_some(),
+    }
 }
 
 /// What the refusal says (for the apps' log; the apps show their own line): only what is true, no provider named.
