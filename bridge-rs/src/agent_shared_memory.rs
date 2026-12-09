@@ -201,6 +201,11 @@ pub struct Stored {
     /// thread_segments' `added_at`); taken by [`fresh_sessions`]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub fresh: BTreeMap<String, String>,
+    /// When Google's data was first seen on this place (Google Calendar or a Google Drive connection;
+    /// limited_use::google_on): from then on « Isoler » stays locked for a model off Google's allow list, even once
+    /// Google is disconnected (facts drawn from it may remain in the Carnet and the shared memory). Never cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google_seen: Option<String>,
     /// the profiles whose `memory.user_profile_enabled: false` the bridge wrote (review R7: one the person wrote
     /// stays)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -408,12 +413,15 @@ pub fn isolated_now(config: &Config, agent: &AgentConfig) -> bool {
 /// What a 409 says: one of the agent's models may train on what it receives, so it never leaves isolation.
 pub const MAY_TRAIN: &str = "may_train";
 
-/// Whether `agent` never leaves isolation (Alex 30/11, Google's « Limited Use »): it has « Isoler » and one of its
-/// models goes to DeepSeek's own API or OpenRouter (outside_model::trainer, read now: a model changed by SSH counts
-/// at once). Its `PUT /v1/agent-rules/isolated {on: false}` is refused (409 [`MAY_TRAIN`]); taken out
+/// Whether `agent` never leaves isolation (Alex 30/11, Google's « Limited Use »): it has « Isoler », one of its
+/// models is not on Google's allow list (limited_use::kept_for_good, read now: a model changed by SSH counts
+/// at once), and Google's data is on the place (limited_use::google_on, Alex 09/12: without any Google connection
+/// there is nothing to protect; once connected, it stays so). Its `PUT /v1/agent-rules/isolated {on: false}` is refused (409 [`MAY_TRAIN`]); taken out
 /// before, the guard isolates it again (at the start, every 15 s, at each model change).
 pub fn locked(config: &Config, agent: &AgentConfig) -> bool {
-    can_isolate(config, &agent.name) && crate::outside_model::trainer(config, agent).is_some()
+    can_isolate(config, &agent.name)
+        && crate::limited_use::kept_for_good(config, &agent.name)
+        && crate::limited_use::google_on(config)
 }
 
 /// What a refusal says when [`isolated_now`] keeps a private tool from `agent`.
@@ -500,6 +508,18 @@ pub fn off_for(config: &Config, agent: &AgentConfig, stored: &Stored) -> bool {
 /// The time thread_segments use (`added_at`).
 fn iso_now() -> String {
     crate::store::iso(crate::store::utcnow())
+}
+
+/// Notes the first time Google's data is seen on this place ([`Stored::google_seen`]); once.
+pub fn note_google_seen(config: &Config) {
+    if read(config).google_seen.is_some() {
+        return;
+    }
+    if let Err(err) = update(config, |s| {
+        s.google_seen.get_or_insert_with(iso_now);
+    }) {
+        tracing::warn!(error = %err, "Google's data on the place not noted (next look)");
+    }
 }
 
 /// `agent`'s conversations go on in a new session each from their next turn ([`fresh_sessions`]): what they were
@@ -1031,7 +1051,12 @@ pub fn view(config: &Config, agent: &AgentConfig) -> Option<Value> {
         json!({"provider": provider, "label": label, "since": since})
     });
     let on = isolated_now(config, agent);
-    let mut view = json!({"on": on, "outside": outside, "locked": locked(config, agent)});
+    let is_locked = locked(config, agent);
+    let mut view = json!({"on": on, "outside": outside, "locked": is_locked});
+    // why it can't be turned off (Alex 09/12), ready to show under the switch
+    if is_locked {
+        view["locked_line"] = json!(crate::limited_use::locked_line(config));
+    }
     // « Isoler cet agent ? » still to ask, once (`ask_after_update`)
     if !on && stored.ask_isolate.contains(&agent.name) {
         view["ask"] = json!(true);

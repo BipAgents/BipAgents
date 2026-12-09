@@ -183,6 +183,8 @@ pub fn view(config: &Config, link: Option<&Link>) -> Value {
         "connected_at": link.map(|l| l.connected_at),
         "agents": link.map(|l| l.agents.clone()).unwrap_or_default(),
         "android": drives::android_way(config),
+        // before it is connected: the agents that will stay isolated (limited_use.rs, Alex 09/12)
+        "stays_isolated": link.is_none().then(|| crate::limited_use::stays_isolated(config)).flatten(),
     })
 }
 

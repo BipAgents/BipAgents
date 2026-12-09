@@ -2506,6 +2506,10 @@ pub fn listing(config: &Config) -> anyhow::Result<Value> {
             let mut v = view(p, endpoints(config, p).is_some(), stored.drives.get(p.id()));
             if p == Provider::Google {
                 v["android"] = json!(android_way(config));
+                // before it is connected: the agents that will stay isolated (limited_use.rs, Alex 09/12)
+                if !stored.drives.contains_key(p.id()) {
+                    v["stays_isolated"] = json!(crate::limited_use::stays_isolated(config));
+                }
             }
             v
         })
