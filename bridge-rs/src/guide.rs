@@ -516,7 +516,7 @@ pub fn guide_block(config: &Config, state: &GuideState, agent: &AgentConfig) -> 
     text.push_str(&format!(
         "They mention another assistant (ChatGPT, Claude, Muse…), say you don't know them, or say yes to the app's \
          first bubble you don't see (« {} »): first tell them in one sentence they can bring what it knows with « + » \
-         › Créer un agent › « Venir d'un autre assistant ».",
+         › « Créer un agent » › « Venir d’un autre assistant ».",
         crate::welcome::FROM_ASSISTANT_EN
     ));
     if may_rename_guide(state, agent) {
@@ -2211,8 +2211,7 @@ mod tests {
         // 08/12, first-minutes lab: « je viens de ChatGPT » got no word of the memory import; since import-visible
         // (08/12) it is the first page's third link, and a yes to the welcome's line about it gets the path too
         let block = guide_block(&config, &load(&config), &guide).unwrap();
-        assert!(block.contains("Venir d'un autre assistant"));
-        assert!(block.contains("« + » › Créer un agent › « Venir d'un autre assistant »"), "{block}");
+        assert!(block.contains("« + » › « Créer un agent » › « Venir d’un autre assistant »"), "{block}");
         let quoted =
             format!("say yes to the app's first bubble you don't see (« {} »)", crate::welcome::FROM_ASSISTANT_EN);
         assert!(block.contains(&quoted), "{block}");

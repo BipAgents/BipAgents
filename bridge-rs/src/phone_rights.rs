@@ -228,8 +228,8 @@ impl Validate for Rights {
 /// What a tool answers when the person took the right back: `what`, in the agent's words (« read their reminders »).
 pub fn refused(what: &str) -> String {
     format!(
-        "The person doesn't let you {what}: tell them if it's needed, they choose it in your page of the BipAgents app \
-(the small arrow beside the tool)."
+        "The person doesn't let you {what}: tell them if it's needed, they choose it in the BipAgents app \
+(Applis et outils, on that tool's page)."
     )
 }
 

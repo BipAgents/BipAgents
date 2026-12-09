@@ -1722,14 +1722,14 @@ pub async fn call_tool(
     }
     if name == crate::archives::records_fill::TOOL {
         if !crate::archives::enabled(&config, &agent.name) {
-            return Ok(tool_text("No archive is connected to you: the person adds one in your page of the app.", true));
+            return Ok(tool_text("No archive is connected to you: the person adds one in the app (Applis et outils › « Archives »).", true));
         }
         return crate::archives::records_fill::tool_call(config, agent, arguments).await;
     }
     if name == crate::weather::TOOL_NAME {
         if !crate::weather::enabled(&config, &agent.name) {
             return Ok(tool_text(
-                "The weather is off for you: the person switches « Météo » on in your page of the app.",
+                "The weather is off for you: the person turns it on for you in the app (Applis et outils › « Météo »).",
                 true,
             ));
         }
@@ -1774,8 +1774,8 @@ pub async fn call_tool(
         return blocking(move || {
             if !crate::health::enabled(&config, &agent_c.name) {
                 return Ok(tool_text(
-                    "The person hasn't shared their health data with you: they switch « Santé » on in your page of \
-the BipAgents app.",
+                    "The person hasn't shared their health data with you: they turn it on for you in the \
+BipAgents app (Applis et outils › « Santé »).",
                     true,
                 ));
             }
@@ -1804,7 +1804,7 @@ the BipAgents app.",
         return blocking(move || {
             if !crate::archives::enabled(&config, &agent_c.name) {
                 return Ok(tool_text(
-                    "No archive is connected to you: the person adds one in your page of the app.",
+                    "No archive is connected to you: the person adds one in the app (Applis et outils › « Archives »).",
                     true,
                 ));
             }
@@ -2507,7 +2507,7 @@ async fn mcp_call(
     }
     if name == crate::routines::TOOL_NAME {
         if !crate::routines::enabled(&state.config(), &agent.name) {
-            return Ok(answer(tool_text("Routines are off for you: the person switches « Routines » on in your page of the app.", true)));
+            return Ok(answer(tool_text("Routines are off for you: the person turns them on for you in the app (Applis et outils › « Routines »).", true)));
         }
         // made in this conversation: its report goes back there
         let origin = state.hub.asking_session(&agent.name);

@@ -1233,14 +1233,29 @@ border:1px solid #999\">✓</span> Payé</p>";
 <span class=\"chip warn\">Délai 3 mois</span> <span class=\"chip good\">Optique</span> <span class=\"chip bad\">Cher</span>\
 <p class=\"muted\">Alan, MGEN</p><p class=\"note\">Alan : le moins cher.</p><p class=\"warn\">À renouveler</p></div>\
 <div class=\"kpi\"><span class=\"l\">Par mois</span><span class=\"v\">42<small>€</small></span><span class=\"d up\">+12 %</span></div>";
+        // Its time set against a plain page run just before on the same machine, with far more than DEADLINE (as
+        // `a_dialog_at_open_never_stops_the_check`, 8ee906455): a fixed « under 2 s » through `check` measured the build
+        // server's load (2.8-4 s there for the browser alone), not the dark-mode pass. A real slowness (the pass taking
+        // twice a plain page's time, or more) or no report still fails.
+        let runner = runner(&config).expect("a browser");
+        let timed = |locked: &str| {
+            let (dir, name) = private_folder().unwrap();
+            let started = Instant::now();
+            let result = run_within(&runner, &dir, &name, locked, DEADLINE * 6);
+            let took = started.elapsed();
+            let _ = std::fs::remove_dir_all(&dir);
+            (result.ok(), took)
+        };
+        let (plain, _) = crate::pages::lock_with("<html lang=\"fr\"><h1>Budget</h1><p>Bonjour</p>", "Budget", Some("finance"));
         for (html, unreadable) in [(light_only, true), (both, false), (kit, false)] {
             let (locked, _) = crate::pages::lock_with(html, "Budget", Some("finance"));
-            let started = Instant::now();
-            let found = check(&config, &locked).expect("checked");
-            let took = started.elapsed();
+            let (base, without) = timed(&plain);
+            assert!(base.is_some(), "no report for a plain page either ({without:?})");
+            let (found, took) = timed(&locked);
+            let found = found.unwrap_or_else(|| panic!("no report ({took:?}, a plain page {without:?})"));
             let lines = problems(&found);
-            eprintln!("{took:?} {lines:#?}");
-            assert!(took < Duration::from_secs(2), "{took:?}");
+            eprintln!("{took:?} (a plain page {without:?}) {lines:#?}");
+            assert!(took < without * 2 + Duration::from_secs(1), "{took:?}, a plain page {without:?}");
             let all = lines.join("\n");
             if unreadable {
                 assert!(all.contains("unreadable at 390 px in dark mode: <h1> « Budget de décembre »"), "{all}");

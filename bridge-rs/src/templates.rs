@@ -1177,7 +1177,7 @@ pub fn catalogue_text(items: &[Value]) -> String {
     let lines: Vec<String> =
         items.iter().take(5).map(|t| format!("- {} — {}", head(&s(t, "name"), 40), head(&s(t, "pitch"), 160))).collect();
     format!(
-        "Ready-made agents (they adopt one themselves in « + Créer un agent » › « Adopter un agent »; nothing is \
+        "Ready-made agents (they adopt one themselves in « + » › « Créer un agent » › « Adopter un agent »; nothing is \
          added otherwise):\n{}",
         lines.join("\n")
     )

@@ -697,7 +697,7 @@ fn check_account(config: &Config, agent: &str, account: &str) -> Result<(), Stri
         return Err("no such mailbox".into());
     };
     if !tk::py_in(agent, found.get("agents").unwrap_or(&json!([]))) {
-        return Err("this agent can't read that mailbox (give it the mailbox in Réglages › Boîtes mail first)".into());
+        return Err("this agent can't read that mailbox (give it the mailbox in Applis et outils › « Mails » first)".into());
     }
     Ok(())
 }
@@ -1377,7 +1377,7 @@ fn account_named(config: &Config, agent: &str, name: &str) -> Result<String, Str
         }
     }
     if accounts.is_empty() {
-        return Err("You have no mailbox: the person connects one for you in Réglages › Boîtes mail.".into());
+        return Err("You have no mailbox: the person connects one for you in Applis et outils › « Mails ».".into());
     }
     let wanted = name.to_lowercase();
     let pick = accounts.iter().find(|a| {

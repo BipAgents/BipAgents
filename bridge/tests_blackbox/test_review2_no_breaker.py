@@ -6,8 +6,8 @@ BRAKE = "you asked for exactly this"
 
 
 def test_the_person_shares_her_reminders_and_the_same_call_goes_through(bridge):
-    """reminders_add refused twice (« hasn't shared their reminders… turn on the « Rappels » tool on your page in the
-    BipAgents app »), the person turns it on, the agent asks again with the same words: the call reaches the tool, not
+    """reminders_add refused twice (« hasn't shared their reminders… turn on « Rappels » for you in the BipAgents app
+    (Applis et outils) »), the person turns it on, the agent asks again with the same words: the call reaches the tool, not
     the brake's « you asked for exactly this 2 times »."""
     give_token(bridge)
     note = {"title": "Appeler Paul", "due": "2026-11-20T14:00"}

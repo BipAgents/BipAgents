@@ -231,8 +231,8 @@ pub fn call_from(
             }
             return Ok(crate::tool_answers::lifted_in_the_app(tool_text(
                 &format!(
-                    "The person hasn't shared their reminders with you, so nothing was done. {}They can turn on the \
-                     « Rappels » tool on your page in the BipAgents app: tell them so in one sentence, without steps for \
+                    "The person hasn't shared their reminders with you, so nothing was done. {}They can turn on \
+                     « Rappels » for you in the BipAgents app (Applis et outils): tell them so in one sentence, without steps for \
                      a particular phone.",
                     if task { "Keep it now as a Carnet task (notebook_task add, its due date, important if they insisted). " } else { "" }
                 ),

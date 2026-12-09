@@ -98,7 +98,6 @@ fn the_contract_s_kinds_and_texts_are_the_bridge_s() {
             ("expired", t.expired),
             ("notification", t.notification),
             ("summary", t.summary),
-            ("first_card", t.first_card),
             ("calendar_failed", t.calendar_failed),
             ("not_started", t.not_started),
             ("detail_reminder", t.detail_reminder),
@@ -120,8 +119,7 @@ fn the_contract_s_kinds_and_texts_are_the_bridge_s() {
             assert_eq!(c[key].as_str().unwrap(), ours, "{} {key}", t.lang);
         }
         assert_eq!(c["buttons"], json!(t.buttons), "{}", t.lang);
-        // the first card's line is the plans' (one wording); the 1.1 route's modes are gone with it (review R-J)
-        assert_eq!(t.first_card, crate::plans::texts(t.lang).first_card);
+        // the 1.1 route's modes are gone (review R-J)
         assert!(c.get("modes").is_none(), "{}", t.lang);
     }
     // the luggage example, as validated
@@ -479,14 +477,13 @@ fn the_card_is_a_generic_yes_no_card_with_its_prompt_under_i() {
     assert_eq!(item["request_id"], json!(o.id));
     assert_eq!(item["choices"], json!(["once", "deny"]));
     let lang = crate::plans::texts(lang_of(&config, "vie")).lang;
-    let t = texts(lang);
     let label = bagages["arguments"]["label"].as_str().unwrap();
     assert_eq!(item["bip_summary"], json!(summary(lang, "Vie", label)));
     assert_eq!(item["description"], item["bip_summary"]);
     assert_eq!(item["command"], json!(format!("{TOOL_NAME} · {label}")));
-    // under « i »: exactly what the agent will be asked, then where its suggestions are set (its first card)
+    // under « i »: exactly what the agent will be asked, nothing else (no place to set its suggestions since 1.2)
     let prompt = bagages["arguments"]["prompt"].as_str().unwrap();
-    assert_eq!(item["bip_detail"], json!(format!("{prompt}\n{}", t.first_card)));
+    assert_eq!(item["bip_detail"], json!(prompt));
     let shown = &item["bip_offer"];
     assert_eq!(shown["kind"], json!("page"));
     assert_eq!(shown["about"], json!("Lisbonne"));

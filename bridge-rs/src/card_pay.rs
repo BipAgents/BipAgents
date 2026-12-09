@@ -1190,10 +1190,10 @@ pub fn usable(config: &Config, meta: &Value) -> bool {
 /// A second `pay_with_card` while one goes on (`Paying`).
 const ANOTHER_PAYMENT: &str = "Another payment of yours already waits for the person or is being made: don't pay this \
 one; tell them what you found in one sentence.";
-const NO_CARD: &str = "No card is allowed for you. The person adds one in the app (Réglages › Coffre des agents).";
+const NO_CARD: &str = "No card is allowed for you. The person adds one in the app (Réglages › Coffre).";
 const OFF: &str =
     "Payments by the agents are off: the person turns « Paiements par tes agents » on in the app (Réglages \
-› Coffre des agents).";
+› Coffre).";
 
 /// Kerfy Studio cut the agents' card payments on its service (cards.rs `remote_off`): what the agent is told, before
 /// or after the person's approval, whatever step the payment was at.

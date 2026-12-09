@@ -144,7 +144,7 @@ def test_a_trip_is_one_card_with_its_moments_and_nothing_runs_before_yes(bridges
     detail = card["bip_detail"]
     for m in plan["moments"]:
         assert m["say"] in detail and m["when_text"] in detail
-    assert texts["under_i"] in detail and texts["first_card"] in detail
+    assert detail.endswith(texts["under_i"])
     # nothing runs before « Prévoir »
     assert bridge.get("/v1/agents/coach/routines", headers=AUTH).json()["jobs"] == []
     time.sleep(0.5)
@@ -158,7 +158,7 @@ def test_a_trip_is_one_card_with_its_moments_and_nothing_runs_before_yes(bridges
     assert answer(bridge, card, "deny").status_code == 200
     propose(bridge, trip(title="Porto", days=5))
     porto = next(c for c in plan_cards(bridge) if c["bip_plan"]["title"] == "Porto")
-    assert texts["first_card"] not in porto["bip_detail"] and texts["under_i"] in porto["bip_detail"]
+    assert porto["bip_detail"].endswith(texts["under_i"])
 
 
 def test_yes_makes_one_time_routines_that_say_their_words_without_the_model(bridges, fakes):
@@ -386,7 +386,7 @@ def test_off_proposes_nothing_and_an_agent_others_talk_to_never_does(bridges, fa
     set_level("off")
     assert not listed()
     refused = call(bridge, "plan_propose", trip(), token=own)
-    assert not_done(refused) and "turned your suggestions off" in text_of(refused)
+    assert not_done(refused) and "your suggestions are off" in text_of(refused)
     assert plan_cards(bridge, "budget") == []
     set_level("smart")
     assert listed() and done(call(bridge, "plan_propose", trip(), token=own))

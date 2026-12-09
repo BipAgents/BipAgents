@@ -235,6 +235,35 @@ async fn standing_rules_on_outlook_as_on_the_imap_boxes() {
     assert_eq!(graph.lock().unwrap().messages["m5"]["isRead"], false, "its run put back");
 }
 
+/// « Annuler » on a rule's line while its first run is still going on (09/12: this file's test above red twice under
+/// load, the undo between Microsoft's answer and the run kept): the undo waits for the run, then puts back what it did,
+/// never « nothing to undo » with the mails left filed. Microsoft made slow, so the window is always there.
+#[tokio::test]
+async fn an_undo_while_the_rule_runs_waits_for_it_and_puts_it_back() {
+    let (url, graph) = fake_graph().await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = common::TestApp::new(config_for(dir.path(), &url, true));
+    let (k, v) = auth();
+    let h = [(k, v.as_str())];
+    assert_eq!(connect(&app, &h, "good").await.0, 200);
+    level(&app, &h, "critical").await;
+    graph.lock().unwrap().slow_patch = Some(std::time::Duration::from_millis(400));
+    let (failed, said) = tool(&app, "mail_bulk", json!({"action": "mark_read", "rule": true, "from": "help@service.example", "mailbox": "Outlook"}), "h1").await;
+    assert!(!failed && said.contains("Approved at once"), "{said}");
+    let line = approved_lines(&app, &h).await.into_iter().find(|l| l["kind"] == "mail_rule").expect("its line");
+    for _ in 0..200 {
+        if graph.lock().unwrap().messages["m5"]["isRead"] == true {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(graph.lock().unwrap().messages["m5"]["isRead"], true, "marked read by the run, its answer not back yet");
+    let undone = app.send_json("POST", &format!("/v1/approvals/auto/{}/undo", line["id"].as_str().unwrap()), &h, &json!({})).await;
+    assert_eq!(undone.status, 200, "{}", undone.text());
+    assert_eq!(graph.lock().unwrap().messages["m5"]["isRead"], false, "the run put back once it was done");
+    assert_eq!(app.get("/v1/mail/rules?agent=coach", &h).await.json()["items"], json!([]), "stopped");
+}
+
 // -- 3. several Microsoft accounts ------------------------------------------------------------------------------------
 
 /// Two Microsoft accounts on one place: the second added (never replacing the first), each its own tokens (never in an

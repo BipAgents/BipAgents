@@ -1254,7 +1254,6 @@ pub struct Texts {
     pub expired: &'static str,
     pub notification: &'static str,
     pub summary: &'static str,
-    pub first_card: &'static str,
     pub calendar_failed: &'static str,
     pub not_started: &'static str,
     pub detail_reminder: &'static str,
@@ -1288,7 +1287,6 @@ pub static TEXTS: [Texts; 4] = [
         expired: "Passée · {question}",
         notification: "{question}",
         summary: "{agent} propose : {question}",
-        first_card: "Tu règles ses propositions en bas de sa page.",
         calendar_failed: "Je n’ai pas pu ajouter « {title} » à ton agenda.",
         not_started: "Je n’ai pas pu m’y mettre pour l’instant. Redemande-le-moi quand tu veux.",
         detail_reminder: "Un rappel {when} : « {say} »",
@@ -1315,7 +1313,6 @@ pub static TEXTS: [Texts; 4] = [
         expired: "Expired · {question}",
         notification: "{question}",
         summary: "{agent} suggests: {question}",
-        first_card: "You can set its suggestions at the bottom of its page.",
         calendar_failed: "I couldn’t add “{title}” to your calendar.",
         not_started: "I couldn’t get to it just now. Ask me again whenever you like.",
         detail_reminder: "A reminder {when}: “{say}”",
@@ -1342,7 +1339,6 @@ pub static TEXTS: [Texts; 4] = [
         expired: "Abgelaufen · {question}",
         notification: "{question}",
         summary: "{agent} schlägt vor: {question}",
-        first_card: "Seine Vorschläge stellst du unten auf seiner Seite ein.",
         calendar_failed: "Ich konnte „{title}“ nicht in deinen Kalender eintragen.",
         not_started: "Ich konnte mich gerade nicht darum kümmern. Frag mich einfach noch einmal.",
         detail_reminder: "Eine Erinnerung {when}: „{say}“",
@@ -1369,7 +1365,6 @@ pub static TEXTS: [Texts; 4] = [
         expired: "Caducada · {question}",
         notification: "{question}",
         summary: "{agent} propone: {question}",
-        first_card: "Puedes ajustar sus propuestas al final de su página.",
         calendar_failed: "No pude añadir «{title}» a tu agenda.",
         not_started: "No he podido ponerme con ello ahora. Pídemelo de nuevo cuando quieras.",
         detail_reminder: "Un recordatorio {when}: «{say}»",
@@ -1981,10 +1976,6 @@ pub fn card_item(config: &Config, offer: &Offer) -> Dict {
         if offer.outside {
             out = format!("{}\n{out}", texts(lang).outside);
         }
-        if offer.first {
-            out.push('\n');
-            out.push_str(texts(lang).first_card);
-        }
         out
     };
     let mut item = json!({
@@ -2178,8 +2169,7 @@ pub async fn call(
     let config = state.config();
     if !crate::agent_proactive::proposes(&config, &agent.name) {
         return refusal(
-            "Not done: your person turned your suggestions off (« Initiative », at the bottom of your page), or other \
-             people talk to you: offer nothing on your own. Do what they ask.",
+            "Not done: your suggestions are off (or other people talk to you): offer nothing on your own. Do what they ask.",
         );
     }
     if crate::offer_ideas::free_form(&config, &agent.name, arguments) {

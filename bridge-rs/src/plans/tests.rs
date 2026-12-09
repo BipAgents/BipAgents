@@ -53,7 +53,6 @@ fn the_contract_s_texts_are_the_bridge_s() {
             ("route", t.route),
             ("watch", t.watch),
             ("under_i", t.under_i),
-            ("first_card", t.first_card),
             ("moved", t.moved),
             ("cancelled", t.cancelled),
             ("route_pending", t.route_pending),
@@ -248,8 +247,8 @@ fn a_plan_is_one_card_and_nothing_runs_before_yes() {
     assert_eq!(card["bip_plan"]["offers"], json!([]));
     assert_eq!(card["bip_plan"]["moments"].as_array().unwrap().len(), 3);
     let detail = card["bip_detail"].as_str().unwrap();
-    assert!(detail.contains(t.under_i) && detail.contains(t.first_card), "{detail}");
-    assert!(!items[1]["bip_detail"].as_str().unwrap().contains(t.first_card));
+    // under « i », last: what it does; no line about a place to set its suggestions (gone with 1.2)
+    assert!(detail.ends_with(t.under_i), "{detail}");
     // nothing scheduled
     assert!(crate::routines::all(&config, None).is_empty());
     assert!(pending_items(&config, Some("budget")).is_empty());

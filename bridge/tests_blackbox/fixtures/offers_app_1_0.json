@@ -1,7 +1,7 @@
 {
  "plan_card": {
   "agent": "coach",
-  "bip_detail": "<when> — Enregistrement en ligne : L’enregistrement en ligne du TP 433 est ouvert https://www.flytap.com/checkin\n<when> · Lisbonne time — Arrivée : métro rouge vers le centre : Bienvenue à Lisbonne : le métro rouge va au centre en 20 min.\n<when> · Lisbonne time — Ta chambre est prête : Ta chambre est prête à partir de 15:00.\nNothing is sent or booked: just reminders at the right time.\nYou can set its suggestions at the bottom of its page.",
+  "bip_detail": "<when> — Enregistrement en ligne : L’enregistrement en ligne du TP 433 est ouvert https://www.flytap.com/checkin\n<when> · Lisbonne time — Arrivée : métro rouge vers le centre : Bienvenue à Lisbonne : le métro rouge va au centre en 20 min.\n<when> · Lisbonne time — Ta chambre est prête : Ta chambre est prête à partir de 15:00.\nNothing is sent or booked: just reminders at the right time.",
   "bip_plan": {
    "agent": "Coach",
    "id": "<v>",

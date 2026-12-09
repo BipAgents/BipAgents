@@ -15,6 +15,9 @@
 //!
 //! Not a Python module.
 
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+
 use serde_json::Value;
 
 use crate::config::Config;
@@ -25,6 +28,14 @@ use crate::outlook::{self, AccountId};
 use crate::outlook_mail;
 use crate::tools_knowledge::{self as tk, tool_text};
 use crate::{py, Dict};
+
+/// One run of a rule at a time, and its undo after it (mail_rules.rs `RUNS`: « Annuler » while its first run was still
+/// filing put nothing back, and the run filed on).
+static RUNS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = LazyLock::new(Default::default);
+
+fn run_lock(id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    RUNS.lock().unwrap_or_else(|e| e.into_inner()).entry(id.to_string()).or_default().clone()
+}
 
 /// The account of a rule's (or a rule card's) mailbox. None: an IMAP box's, or no such rule.
 pub fn account_of(rule: &Rule) -> Option<AccountId> {
@@ -253,6 +264,8 @@ async fn signed_in_for(config: &Config, rule: &Rule) -> Result<(AccountId, Api),
 }
 
 async fn run_existing(config: &Config, id: &str) -> Result<(), String> {
+    let lock = run_lock(id);
+    let _running = lock.lock().await;
     let Some(rule) = mail_rules::rules_of(config, None).into_iter().find(|r| r.id == id) else { return Ok(()) };
     if rule.existing_done {
         return Ok(());
@@ -296,6 +309,11 @@ pub async fn sort_new(config: &Config, account: AccountId, api: &Api, inbox: &st
         if mine.is_empty() {
             continue;
         }
+        let lock = run_lock(&rule.id);
+        let _running = lock.lock().await;
+        if !mail_rules::exists(config, &rule.id) {
+            continue; // stopped meanwhile
+        }
         taken.extend(mine.iter().map(|r| r.message_id.clone()));
         match apply_rows(api, &rule, inbox, &mine).await {
             Ok(run) => {
@@ -319,6 +337,8 @@ pub async fn sort_new(config: &Config, account: AccountId, api: &Api, inbox: &st
 /// The undo of an Outlook rule's last run: the mails still where it put them back in the inbox, those it marked read
 /// unread again. The number put back.
 pub async fn undo_last(config: &Config, agent: Option<&str>, id: &str) -> Result<usize, String> {
+    let lock = run_lock(id);
+    let _after_its_run = lock.lock().await;
     let Some(rule) = mail_rules::rules_of(config, None).into_iter().find(|r| r.id == id && agent.is_none_or(|a| a == r.agent))
     else {
         return Err("no such rule (mail_bulk action rules lists them)".into());

@@ -1961,17 +1961,17 @@ mod tests {
     fn a_refusal_the_person_lifts_in_the_app_is_never_counted() {
         let lifted_in_the_app = [
             // reminders.rs (reminders_add, the person hasn't shared their reminders)
-            ("reminders_add", "The person hasn't shared their reminders with you, so nothing was done. They can turn on the \
-    « Rappels » tool on your page in the BipAgents app: tell them so in one sentence, without steps for a particular phone."),
+            ("reminders_add", "The person hasn't shared their reminders with you, so nothing was done. They can turn on \
+    « Rappels » for you in the BipAgents app (Applis et outils): tell them so in one sentence, without steps for a particular phone."),
             // calendar.rs (calendar_add, the phone's calendar not shared)
-            ("calendar_add", "The person hasn't shared their phone calendar with you: they switch « Calendrier » on in your \
-    page of the BipAgents app."),
+            ("calendar_add", "The person hasn't shared their phone calendar with you: they turn it on for you in the \
+    BipAgents app (Applis et outils › « Calendrier »)."),
             // contacts.rs (contacts_add, the address book not shared)
-            ("contacts_add", "The person hasn't shared their address book with you: they switch « Contacts » on in your page \
-    of the BipAgents app."),
+            ("contacts_add", "The person hasn't shared their address book with you: they turn it on for you in the \
+    BipAgents app (Applis et outils › « Contacts »)."),
             // mailbox.rs (mail_draft, no mailbox connected)
-            ("mail_draft", "No mailbox is connected for you: the person connects one in the BipAgents app (your settings › \
-    Boîtes mail)."),
+            ("mail_draft", "No mailbox is connected for you: the person connects one in the BipAgents app (Applis et outils › \
+    « Mails »)."),
         ];
         let turns = Turns::default();
         let settings = Settings::default();

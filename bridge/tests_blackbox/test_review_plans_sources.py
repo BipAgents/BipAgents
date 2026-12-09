@@ -18,7 +18,7 @@ def test_review_c1_a_removed_mailbox_forgets_its_headers_and_its_watch(bridges, 
     def kept():
         return [m for m in sources_kept(bridge).get("mails", []) if m["account"] == account]
     assert wait_until(kept, timeout=30), sources_kept(bridge)
-    # the person removes the mailbox (Réglages › Boîtes mail): its watch stops, its headers should go with it
+    # the person removes the mailbox (Applis et outils › « Mails »): its watch stops, its headers should go with it
     assert bridge.delete(f"/v1/mail/accounts/{account}", headers=AUTH).status_code == 200
     time.sleep(3)
     left = sources_kept(bridge)

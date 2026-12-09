@@ -1175,7 +1175,7 @@ pub async fn undo_line(config: &Config, agent: &str, id: &str) -> Result<(), Str
 // -- the tools ---------------------------------------------------------------------------------------------------------
 
 fn no_mailbox() -> Dict {
-    tool_text(&format!("{LABEL}'s mail isn't yours: your person switches « Mails » on for you in Outlook's page of the app."), true)
+    tool_text(&format!("{LABEL}'s mail isn't yours: your person turns « Mails » on for you in the app (Applis et outils › Outlook)."), true)
 }
 
 /// The account a mail tool's call is for: the one of the id it names (a mail's, a job's, a rule's), else the one its

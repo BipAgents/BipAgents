@@ -42,6 +42,8 @@ pub struct Graph {
     pub account: String,
     /// A second Microsoft account, behind its own tokens (`bt-…`): signed in with the code `second`.
     pub second: Option<Shared>,
+    /// A slow Microsoft: each PATCH done at once, its answer only after this wait (a run still going on).
+    pub slow_patch: Option<std::time::Duration>,
 }
 
 pub type Shared = Arc<Mutex<Graph>>;
@@ -119,6 +121,15 @@ pub fn matches(m: &Value, search: &str) -> bool {
 }
 
 pub async fn serve(State(graph): State<Shared>, method: Method, uri: Uri, headers: HeaderMap, body: String) -> Response {
+    let slow = if method == Method::PATCH { graph.lock().unwrap().slow_patch } else { None };
+    let response = graph_answer(graph, method, uri, headers, body).await;
+    if let Some(wait) = slow {
+        tokio::time::sleep(wait).await;
+    }
+    response
+}
+
+async fn graph_answer(graph: Shared, method: Method, uri: Uri, headers: HeaderMap, body: String) -> Response {
     let path = percent_encoding::percent_decode_str(uri.path()).decode_utf8().unwrap().into_owned();
     let query = uri.query().unwrap_or("").to_string();
     let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();

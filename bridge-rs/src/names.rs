@@ -36,14 +36,14 @@ pub struct Names {
     pub reminders: &'static str,
     /// « Réglages ».
     pub settings: &'static str,
-    /// « Boîtes mail ».
-    pub mailboxes: &'static str,
-    /// « Coffre-fort ».
+    /// « Applis et outils » (the ⊞+ button: every tool and connection).
+    pub apps_tools: &'static str,
+    /// « Coffre » (in « Réglages »).
     pub vault: &'static str,
     /// « Coordonnées » (the vault's contact details).
     pub contact_details: &'static str,
-    /// « Coffre des agents ».
-    pub agents_vault: &'static str,
+    /// « Documents en ligne » (in « Applis et outils »: Google Drive, OneDrive, Dropbox).
+    pub online_documents: &'static str,
     /// « Paiements par tes agents ».
     pub agent_payments: &'static str,
     /// « Archives » (the documents kept for the person: archives/).
@@ -74,10 +74,10 @@ pub const NAMES: [Names; 4] = [
         task_waiting: "Je n'ai pas encore pu commencer « {title} » : trop de choses tournent en ce moment. Ça partira tout seul dès qu'il y aura de la place.",
         reminders: "Rappels",
         settings: "Réglages",
-        mailboxes: "Boîtes mail",
-        vault: "Coffre-fort",
+        apps_tools: "Applis et outils",
+        vault: "Coffre",
         contact_details: "Coordonnées",
-        agents_vault: "Coffre des agents",
+        online_documents: "Documents en ligne",
         agent_payments: "Paiements par tes agents",
         archives: "Archives",
         records: "Fiches",
@@ -98,10 +98,10 @@ pub const NAMES: [Names; 4] = [
         task_waiting: "I couldn't start « {title} » yet: too much is running right now. It will start by itself as soon as there's room.",
         reminders: "Reminders",
         settings: "Settings",
-        mailboxes: "Mailboxes",
+        apps_tools: "Apps and tools",
         vault: "Vault",
         contact_details: "Contact details",
-        agents_vault: "Agents’ vault",
+        online_documents: "Online documents",
         agent_payments: "Payments by your agents",
         archives: "Archives",
         records: "Records",
@@ -122,10 +122,10 @@ pub const NAMES: [Names; 4] = [
         task_waiting: "Ich konnte „{title}“ noch nicht anfangen: Gerade läuft zu viel. Es startet von selbst, sobald wieder Platz ist.",
         reminders: "Erinnerungen",
         settings: "Einstellungen",
-        mailboxes: "Postfächer",
+        apps_tools: "Apps und Werkzeuge",
         vault: "Tresor",
         contact_details: "Kontaktdaten",
-        agents_vault: "Tresor der Agenten",
+        online_documents: "Online-Dokumente",
         agent_payments: "Zahlungen durch deine Agenten",
         archives: "Archive",
         records: "Unterlagen",
@@ -146,10 +146,10 @@ pub const NAMES: [Names; 4] = [
         task_waiting: "Todavía no he podido empezar «{title}»: ahora mismo hay demasiado en marcha. Empezará sola en cuanto haya sitio.",
         reminders: "Recordatorios",
         settings: "Ajustes",
-        mailboxes: "Buzones",
+        apps_tools: "Apps y herramientas",
         vault: "Caja fuerte",
         contact_details: "Datos de contacto",
-        agents_vault: "Caja fuerte de los agentes",
+        online_documents: "Documentos en línea",
         agent_payments: "Pagos por tus agentes",
         archives: "Archivos",
         records: "Registros",
@@ -194,11 +194,11 @@ fn table(n: &'static Names) -> [(&'static str, &'static str); 13] {
         ("Remplir le Carnet", n.fill_notebook),
         ("|voir le document]]", n.see_document),
         ("Paiements par tes agents", n.agent_payments),
-        ("Coffre des agents", n.agents_vault),
+        ("Documents en ligne", n.online_documents),
+        ("Applis et outils", n.apps_tools),
         ("Tâches de fond", n.background_tasks),
         ("Google Agenda", n.google_calendar),
-        ("Boîtes mail", n.mailboxes),
-        ("Coffre-fort", n.vault),
+        ("Coffre", n.vault),
         ("Coordonnées", n.contact_details),
         ("« Archives »", n.archives),
         ("Réglages", n.settings),
@@ -226,7 +226,7 @@ static FRENCH: LazyLock<Regex> = LazyLock::new(|| {
 /// shows them (Localizable.xcstrings, values*/strings.xml), in `NAMES`' order: fr, en, de, es (Alex, 2026-11-01: an
 /// English agent told of the card « Essayer / Plus tard / Pas pour moi » said it so). Only a whole quote changes:
 /// « Santé » the switch, not « Domaines/Santé » a Carnet page.
-pub const LABELS: [[&str; 4]; 11] = [
+pub const LABELS: [[&str; 4]; 17] = [
     ["Essayer / Plus tard / Pas pour moi", "Try it / Later / Not for me", "Ausprobieren / Später / Nichts für mich",
         "Probar / Más tarde / No es para mí"],
     ["Essayer", "Try it", "Ausprobieren", "Probar"],
@@ -241,6 +241,13 @@ pub const LABELS: [[&str; 4]; 11] = [
     ["Modifier le mot de passe", "Change the password", "Passwort ändern", "Cambiar la contraseña"],
     ["Payer dans le navigateur de l'agent", "Pay in the agent’s browser", "Im Browser des Agenten bezahlen",
         "Pagar en el navegador del agente"],
+    // the tiles and rows the tools' refusals point to (Applis et outils › « Mails »…; Réglages › Coffre › « Paiements »)
+    ["Mails", "Mail", "Mails", "Correo"],
+    ["Calendrier", "Calendar", "Kalender", "Calendario"],
+    ["Contacts", "Contacts", "Kontakte", "Contactos"],
+    ["Routines", "Routines", "Routinen", "Rutinas"],
+    ["Paiements", "Payments", "Zahlungen", "Pagos"],
+    ["Ajouter des fichiers", "Add files", "Dateien hinzufügen", "Añadir archivos"],
 ];
 
 /// A quoted label of `LABELS` (its spaces kept).
@@ -384,19 +391,21 @@ mod tests {
         assert_eq!(names("Español").notebook, "Cuaderno");
         assert_eq!(names("fr").notebook, "Carnet");
         assert_eq!(names("nl").notebook, "Notebook", "another language: English");
-        let text = "Filed in the Carnet. The person turns it on in the app (Réglages › Coffre des agents); \
-                    they follow it in « Tâches de fond », in their Boîte, or « Archives ». See your settings › Boîtes \
-                    mail and « Coffre-fort » → « Coordonnées ». Their Rappels. \
+        let text = "Filed in the Carnet. The person turns it on in the app (Réglages › Coffre › « Paiements »); \
+                    they follow it in « Tâches de fond », in their Boîte, or « Archives ». See Applis et outils › \
+                    « Mails », Documents en ligne and Réglages › Coffre › « Coordonnées ». Their Rappels. \
                     [[archive:r1|voir le document]] Google Agenda";
         assert_eq!(
             localize(text, "en"),
-            "Filed in the Notebook. The person turns it on in the app (Settings › Agents’ vault); they follow it in \
-             « Background tasks », in their Inbox, or « Archives ». See your settings › Mailboxes and « Vault » → \
-             « Contact details ». Their Reminders. [[archive:r1|see the \
+            "Filed in the Notebook. The person turns it on in the app (Settings › Vault › « Payments »); they follow it \
+             in « Background tasks », in their Inbox, or « Archives ». See Apps and tools › « Mail », Online documents \
+             and Settings › Vault › « Contact details ». Their Reminders. [[archive:r1|see the \
              document]] Google Calendar"
         );
         assert!(localize(text, "de").contains("in the Notizbuch") && localize(text, "de").contains("« Archive »"));
         assert!(localize(text, "es").contains("« Tareas en segundo plano »"));
+        assert!(localize(text, "de").contains("Apps und Werkzeuge › « Mails », Online-Dokumente and Einstellungen › Tresor"));
+        assert_eq!(localize("ton coffre Obsidian, un Coffret", "en"), "ton coffre Obsidian, un Coffret", "whole words, case kept");
         assert_eq!(localize(text, "fr"), text);
         for lang in ["en", "de", "es"] {
             assert_eq!(french_in(&localize(text, lang)), Vec::<&str>::new(), "{lang}");

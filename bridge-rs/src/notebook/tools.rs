@@ -216,7 +216,7 @@ pub fn call(config: &Config, agent: &str, name: &str, arguments: &Dict, turn: &T
 fn call_in(config: &Config, agent: &str, name: &str, arguments: &Dict, turn: &Turn) -> anyhow::Result<Dict> {
     if !super::enabled(config, agent) {
         return Ok(crate::tool_answers::lifted_in_the_app(tool_text(
-            "The Carnet is off for you: the person switches « Carnet » on in your page of the app.",
+            "The Carnet is off for you: the person turns it on for you in the app (Applis et outils › « Carnet »).",
             true,
         )));
     }

@@ -109,8 +109,8 @@ def test_an_offer_is_one_card_and_nothing_runs_before_yes(bridges, fakes):
     assert card["choices"] == ["once", "deny"] and card["request_id"] == offer["id"]
     assert card["bip_summary"] == texts["summary"].format(agent="Coach", question=LABEL)
     assert card["description"] == card["bip_summary"] and card["command"] == f"offer_act · {LABEL}"
-    # under « i »: exactly what the agent will be asked, then where its suggestions are set (its first card)
-    assert card["bip_detail"] == f"{PROMPT}\n{texts['first_card']}"
+    # under « i »: exactly what the agent will be asked, nothing else (no place to set its suggestions since 1.2)
+    assert card["bip_detail"] == PROMPT
     assert (offer["kind"], offer["about"], offer["label"], offer["agent"], offer["plan"], offer["pill"],
             offer["mode"]) == ("page", "Lisbonne", LABEL, "Coach", None, False, "basic")
     assert abs(offer["expires_at"] - (time.time() + 86400)) < 60
@@ -342,7 +342,7 @@ def test_only_the_person_answers_an_offer(bridges, fakes):
     assert wait_until(lambda: offer_cards(bridge) == [], timeout=20)
     assert offer_tool(bridge) is None
     refused = call(bridge, "offer_act", luggage(about="Porto"), token=TOKEN)
-    assert not_done(refused) and "turned your suggestions off" in text_of(refused)
+    assert not_done(refused) and "your suggestions are off" in text_of(refused)
     # an agent other people talk to (a project agent): never listed, never made
     made = bridge.post("/v1/project-agents", headers=AUTH, json={"name": "Voyage à Lisbonne", "lang": "fr",
                                                                   "ends": time.time() + 86400 * 10, "category": "creative"})

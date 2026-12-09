@@ -713,7 +713,7 @@ fn search_tool(config: &Config, agent: &str, arguments: &Dict, opener: &Connect)
     }
     if archives.is_empty() {
         return Ok(tool_text(
-            "No archive is connected to you: the person adds one in your page of the app (« Archives »).",
+            "No archive is connected to you: the person adds one in the app (Applis et outils › « Archives »).",
             true,
         ));
     }

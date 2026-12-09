@@ -240,8 +240,8 @@ def test_a_reminder_at_two_goes_to_the_phone_that_does_it_and_the_agent_says_whe
     assert all("Settings" not in json.dumps(tools[n]) for n in ("reminders_list", "reminders_add", "reminders_complete"))
     not_shared = text_of(call(bridge, "reminders_add", {"title": "Appeler Paul", "due": "2026-11-07T14:00"}, token=token))
     # where it is turned on: the agent asks for it on a card (tool_asks.rs, on by default since 16/11), or, a place
-    # that turned asking off, « the « Rappels » tool on your page »
-    assert ("ask_for_tool" in not_shared or "tool on your page" in not_shared), not_shared
+    # that turned asking off, « Rappels » in « Applis et outils » (the agent's page has no tool switches since 1.2)
+    assert ("ask_for_tool" in not_shared or "Applis et outils" in not_shared or "Apps and tools" in not_shared), not_shared
     assert "Settings" not in not_shared and "iPhone" not in not_shared
     assert bridge.put("/v1/reminders/agents", json={"agents": ["coach"]}, headers=AUTH).status_code == 200
     queue = lambda phone=None: bridge.get("/v1/reminders/queue" + (f"?phone={phone}" if phone else ""),
