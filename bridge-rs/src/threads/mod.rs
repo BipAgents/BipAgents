@@ -748,6 +748,8 @@ impl Threads {
         crate::steps::fold(&mut items, &lang);
         // Hermes' own halt stored as the reply (« I stopped retrying… »): its plain line (hermes_halts.rs)
         crate::hermes_halts::fold(&mut items, &lang);
+        // a turn that read the app's help: the button opening its screen, right under the reply (open_screen.rs)
+        crate::open_screen::with_open_screens(&mut items);
         self.with_vault_lines(agent, &mut items);
         with_pay_lines(&self.config.get(), agent, &mut items);
         with_carnet_lines(&self.config.get(), agent, &mut items);
