@@ -397,6 +397,43 @@ const FAILURE_TOLERANT_TOOLS: [&str; 5] = ["terminal", "execute_code", "process"
 
 /// The visible browser's tools that read the page (`mcp__stealth__get_page_content`, a screenshot, Hermes'
 /// `browser_snapshot`…): the bench's loop read the same page 141 and 145 times.
+/// The browser gestures one call makes (speed-combined, 07/12): the call itself, then a screenshot it asks for
+/// (`"screenshot": true`), each field it fills (`fields`) and the click after (`then_click`), read from its arguments
+/// (the event's preview too); a call whose arguments can't be read counts once.
+pub fn browser_steps(name: &str, signature: Option<&str>) -> Vec<String> {
+    static SHOT: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#""screenshot"\s*:\s*true"#).expect("valid regex"));
+    static CLICK: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#""then_click"\s*:\s*"[^"]"#).expect("valid regex"));
+    static FIELD: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#""selector"\s*:"#).expect("valid regex"));
+    // click_element's then_click is a list of clicks (up to 6), each one more gesture (review 08/12)
+    static CLICKS: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r#""then_click"\s*:\s*\[([^\]]*)"#).expect("valid regex"));
+    let mut steps = vec![name.to_string()];
+    let said = signature.unwrap_or("");
+    if SHOT.is_match(said) {
+        steps.push("take_screenshot".into());
+    }
+    if said.contains("\"fields\"") {
+        // the call's own selector, if any, is its first field
+        let fields = FIELD.find_iter(said).count();
+        steps.extend((1..fields).map(|_| "type_text".to_string()));
+    }
+    if CLICK.is_match(said) {
+        steps.push("click_element".into());
+    }
+    if let Some(list) = CLICKS.captures(said).and_then(|c| c.get(1)) {
+        // its non-empty texts; a list cut short in a preview: one per pair of quotes
+        let clicks = match serde_json::from_str::<Vec<Value>>(&format!("[{}]", list.as_str())) {
+            Ok(items) => items.iter().filter(|i| i.as_str().is_some_and(|t| !t.trim().is_empty())).count(),
+            Err(_) => list.as_str().matches('"').count() / 2,
+        };
+        steps.extend((0..clicks).map(|_| "click_element".to_string()));
+    }
+    steps
+}
+
 pub fn page_read_tool(tool: &str) -> bool {
     let tool = tool.to_ascii_lowercase();
     ["page_content", "get_page", "page_text", "read_page", "screenshot", "snapshot", "browser_vision", "get_content"]
@@ -839,18 +876,22 @@ impl TurnCount {
             }
         };
         if browser {
-            self.browser += 1;
-            if page_read_tool(&name) {
-                self.page_reads += 1;
-                if self.page_reads > limits.page_reads {
-                    return Some(Over::PageReads);
+            // a composed call (navigate's screenshot and then_click, type_text's fields: speed-combined) counts each of
+            // its gestures, never one for all
+            for step in browser_steps(&name, signature) {
+                self.browser += 1;
+                if page_read_tool(&step) {
+                    self.page_reads += 1;
+                    if self.page_reads > limits.page_reads {
+                        return Some(Over::PageReads);
+                    }
+                    near(self.page_reads, limits.page_reads, false, &|| Warning::PageReads(self.page_reads, limits.page_reads));
                 }
-                near(self.page_reads, limits.page_reads, false, &|| Warning::PageReads(self.page_reads, limits.page_reads));
+                if self.browser > limits.browser_calls {
+                    return Some(Over::Browser);
+                }
+                near(self.browser, limits.browser_calls, false, &|| Warning::Browser(self.browser, limits.browser_calls));
             }
-            if self.browser > limits.browser_calls {
-                return Some(Over::Browser);
-            }
-            near(self.browser, limits.browser_calls, false, &|| Warning::Browser(self.browser, limits.browser_calls));
         }
         if discovery_tool(&name) {
             self.discovery += 1;
@@ -1848,6 +1889,25 @@ pub fn notice(over: &Over, lang: &str, rescue: bool) -> serde_json::Map<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_composed_call_counts_each_of_its_gestures() {
+        // speed-combined (07/12): navigate with its screenshot and its click is three browser gestures, a form's fields
+        // one each
+        let nav = r#"{"url":"https://fr.wikipedia.org/wiki/Tour_Eiffel","screenshot":true,"then_click":"Gustave Eiffel"}"#;
+        assert_eq!(browser_steps("mcp__stealth__navigate", Some(nav)), ["mcp__stealth__navigate", "take_screenshot", "click_element"]);
+        let none = r#"{"url":"https://a.test/","screenshot":false,"then_click":null}"#;
+        assert_eq!(browser_steps("mcp__stealth__navigate", Some(none)), ["mcp__stealth__navigate"]);
+        let form = r##"{"fields":[{"selector":"#a","text":"x"},{"selector":"#b","text":"y"},{"selector":"#c","select":"z"}],"then_click":"Continue"}"##;
+        assert_eq!(browser_steps("mcp__stealth__type_text", Some(form)).len(), 4);
+        // review 08/12: click_element's list of clicks after the first, each one (empty ones not)
+        let chain = r#"{"text_match":"Blue","then_click":["M", "Add to Cart", ""]}"#;
+        assert_eq!(browser_steps("mcp__stealth__click_element", Some(chain)).len(), 3);
+        let limits = Settings::default().conversation;
+        let mut count = TurnCount::default();
+        count.note("mcp__stealth__navigate", Some(nav), true, &limits);
+        assert_eq!((count.browser, count.page_reads), (3, 1));
+    }
 
     fn args(pairs: &[(&str, &str)]) -> Dict {
         pairs.iter().map(|(k, v)| (k.to_string(), json!(v))).collect()

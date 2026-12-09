@@ -1541,8 +1541,26 @@ pub fn call(
         return (lines.join("\n"), false, None);
     }
     let text = |key: &str| arguments.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    // a site the person was asked for already and hasn't answered yet: asked again, it is a refusal the brake counts
+    // (`same_failure`), never the same « still waiting » again and again (07/12 lab: GLM asked for example.com and
+    // example.org 34 times in one task, each time with other words, under the tasks' 40 calls of one tool)
+    let waiting = clean_host(&text("host"), false).ok().filter(|host| {
+        let now = py::time_time();
+        load(config).pending.iter().any(|p| p.agent == agent.name && now - p.at < PENDING_TTL && p.all_hosts().contains(host))
+    });
     match ask(config, &agent.name, &text("host"), &text("reason"), "agent", 0, turn) {
         Asked::Already => ("You may send to it already.".into(), false, None),
+        Asked::Card(card, false) if waiting.is_some() => (
+            format!(
+                "You asked already: your person has not answered the card for {} yet, and asking again changes \
+                 nothing. Don't call sandbox_sites_request for it again; do the rest without sending there, or end \
+                 your turn telling them in one sentence what waits for their answer (you are told here once they \
+                 answer).",
+                card.all_hosts().join(", ")
+            ),
+            true,
+            None,
+        ),
         Asked::Card(card, made) => (
             format!(
                 "Your person sees a card asking to let you send data to {}{}. Tell them in one plain sentence why; \
@@ -1766,6 +1784,29 @@ mod tests {
         assert_eq!(sentence("nl", "Dev", &one, 0), "Dev wants to send data to a.com");
         let two = ["a.com".to_string(), "b.com".to_string()];
         assert_eq!(sentence("en", "Dev", &two, 2 * 1024 * 1024), "Dev wants to send data to 2 sites (about 2 MB): a.com, b.com");
+    }
+
+    /// 07/12 lab (34 asks for example.com and example.org in one task): a site asked again while its card waits is a
+    /// refusal (the brake's `same_failure` stops the loop), whatever the words; a new site joining the card is not.
+    #[test]
+    fn a_site_asked_again_while_its_card_waits_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = with_agents(&dir, json!({"vie": {"hermes_url": "http://127.0.0.1:9300", "display_name": "Vie"}}));
+        ensure_agent(&config, "vie").unwrap();
+        let agent = config.agent(Some("vie")).unwrap().clone();
+        let asked = |host: &str, reason: &str| {
+            let args: Dict = json!({"host": host, "reason": reason}).as_object().cloned().unwrap();
+            crate::sandbox_sites::call(&config, &agent, REQUEST, &args, Some("t1"))
+        };
+        let (_, error, made) = asked("example.com", "un rapport");
+        assert!(!error && made.is_some());
+        let (_, error, made) = asked("example.org", "le même rapport");
+        assert!(!error && made.is_none(), "a new site joins the card waiting");
+        for reason in ["encore", "pour le rapport détaillé"] {
+            let (text, error, made) = asked("https://example.com/x", reason);
+            assert!(error && made.is_none() && text.contains("You asked already"), "{text}");
+        }
+        assert_eq!(load(&config).pending.len(), 1);
     }
 
     /// Owner, 12/11: « Refuser » refuses that request only: within the turn that asked, the same host is answered

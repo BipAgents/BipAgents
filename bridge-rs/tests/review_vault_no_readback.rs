@@ -31,6 +31,24 @@ fn click_elements_text_match_is_checked_as_a_selector() {
 }
 
 #[test]
+fn the_composed_calls_selectors_are_checked_too() {
+    // review 08/12 (speed-combined): type_text / select_option `fields`, and `then_click` as a text, a selector or a
+    // list: each « not found » answered the same question, up to twenty in one call
+    let probe = r#"input[value^="WnE3"]"#;
+    for args in [
+        json!({"fields": [{"selector": "#email", "text": "x"}, {"selector": probe, "text": "y"}]}),
+        json!({"fields": [{"selector": probe, "select": "France"}], "then_click": "Continue"}),
+        json!({"selector": "#q", "text": "x", "then_click": probe}),
+        json!({"text_match": "Blue", "then_click": ["M", probe]}),
+        json!({"url": "https://shop.example/", "screenshot": false, "then_click": probe}),
+    ] {
+        assert!(call_selectors(args.as_object().unwrap()).iter().any(|s| selector_tests_value(s)), "not checked: {args}");
+    }
+    let plain = json!({"fields": [{"selector": "#email", "text": "x"}], "then_click": ["Add to Cart"]});
+    assert!(!call_selectors(plain.as_object().unwrap()).iter().any(|s| selector_tests_value(s)));
+}
+
+#[test]
 fn get_instance_state_is_never_relayed() {
     // confirmation (16/11): it gives the site's whole localStorage and sessionStorage (a site's own copy of a
     // password) and its cookies, as the `/state` and `/cookies` resources the proxy never relays (fix review 11/11, R5);

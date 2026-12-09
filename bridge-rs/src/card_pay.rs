@@ -2048,6 +2048,9 @@ async fn calls_done(config: &Config, agent: &str, own: Option<&str>) -> Calls {
         command.extend(["sh".to_string(), token.to_string()]);
     }
     match (host.exec)(command).await {
+        // the proxy's direct DevTools calls too, which the container's gate never sees (review of the combination
+        // 07/12, blocker 2)
+        0 if crate::browser_mcp::calls_running(&crate::browsers::folder(config, agent)) => Calls::Running,
         0 => Calls::Done,
         6 if own.is_some() => Calls::NotHeld,
         5 => {

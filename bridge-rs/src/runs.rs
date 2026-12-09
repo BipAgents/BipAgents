@@ -191,6 +191,25 @@ fn go_on_fits(st: &SubscriptionState) -> bool {
         && (st.watched || st.ever_followed)
 }
 
+/// The turn waits for its person from `now` (an approval, a question, a bridge card: `handoff`, `RunHub::person_waits`).
+fn person_asked(st: &mut SubscriptionState, now: f64) {
+    if st.prompts_open == 0 {
+        st.waiting_since = Some(now);
+    }
+    st.prompts_open += 1;
+}
+
+/// One of the person's answers at `now`: once none waits, the time waited is kept apart from the turn's work.
+fn person_answered(st: &mut SubscriptionState, now: f64) {
+    st.prompts_open = st.prompts_open.saturating_sub(1);
+    if st.prompts_open == 0 {
+        if let Some(since) = st.waiting_since.take() {
+            // (a wait begun before the clock's restart counts from there)
+            st.waited += now - since.max(st.exempt_until);
+        }
+    }
+}
+
 /// The safety net's one rule (`RunHub::handoff`): the turn has worked `limit` seconds at `now`, counted from its start
 /// (`since`) or from the end of a sub-agent's work (`exempt_until`), whichever is later, without the time it `waited`
 /// for its person since then (an approval, a question).
@@ -1508,6 +1527,21 @@ impl RunHub {
 
     pub fn subscription(&self, agent: &str, run_id: &str) -> Option<Arc<RunSubscription>> {
         lock(&self.inner).subs.get(&(agent.to_string(), run_id.to_string())).cloned()
+    }
+
+    /// A card of the bridge's own (person_ok.rs: « Envoyer sur ce site ? »…) waits for the person while the turn `run_id`
+    /// waits for its answer (`waiting`), or is answered: for the safety net, that time is not the turn's work, as
+    /// Hermes' approvals and questions (review 08/12: a 1-minute checkout and 40 s to tap « Oui » on the phone were
+    /// handed to a background task).
+    pub fn person_waits(&self, agent: &str, run_id: &str, waiting: bool) {
+        let Some(sub) = self.subscription(agent, run_id) else { return };
+        let mut st = lock(&sub.state);
+        let now = crate::py::time_time();
+        if waiting {
+            person_asked(&mut st, now);
+        } else {
+            person_answered(&mut st, now);
+        }
     }
 
     /// The phone the person's latest words in this run came from (a message that started it, or words steered into
@@ -3916,21 +3950,8 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                 st.waited = 0.0;
             }
             // the person answers an approval (a payment's code…) or a question: their time is not the turn's work
-            "approval.request" | "clarify.request" => {
-                if st.prompts_open == 0 {
-                    st.waiting_since = Some(now);
-                }
-                st.prompts_open += 1;
-            }
-            crate::hermes_prompts::APPROVAL_SETTLED | crate::hermes_prompts::CLARIFY_SETTLED => {
-                st.prompts_open = st.prompts_open.saturating_sub(1);
-                if st.prompts_open == 0 {
-                    if let Some(since) = st.waiting_since.take() {
-                        // (a wait begun before the clock's restart counts from there)
-                        st.waited += now - since.max(st.exempt_until);
-                    }
-                }
-            }
+            "approval.request" | "clarify.request" => person_asked(st, now),
+            crate::hermes_prompts::APPROVAL_SETTLED | crate::hermes_prompts::CLARIFY_SETTLED => person_answered(st, now),
             _ => {}
         }
         // a run kept for the brake only (a peer's message nobody looks at): no steer, no rescue, as before
@@ -6028,6 +6049,21 @@ mod tests {
         hub.flush_media(&sub);
         let deltas: String = lock(&sub.state).backlog.iter().filter(|e| is_delta(&e.r#type)).map(|e| e.text()).collect();
         assert_eq!(deltas, "Merci\nME");
+    }
+
+    /// Review 08/12: the bridge's own cards (person_ok.rs, « Envoyer sur ce site ? ») pause the clock as Hermes'
+    /// approvals do: a 1-minute checkout with 40 s to answer on the phone stays in the conversation.
+    #[test]
+    fn a_bridge_card_s_wait_is_not_the_turn_s_work() {
+        let mut st = SubscriptionState::default();
+        person_asked(&mut st, 1050.0);
+        person_asked(&mut st, 1060.0); // two cards at once
+        person_answered(&mut st, 1070.0);
+        assert_eq!(st.waited, 0.0, "one still waits");
+        person_answered(&mut st, 1090.0);
+        assert_eq!(st.waited, 40.0);
+        assert!(!handoff_due(1000.0, 0.0, st.waited, 1120.0, 90.0));
+        assert!(handoff_due(1000.0, 0.0, st.waited, 1130.0, 90.0));
     }
 
     /// Alex 08/12 « OK après 90 s »: one rule, 90 s of work in the turn (from the end of a sub-agent's work after one,
