@@ -46,7 +46,6 @@ upstream PRs: 0027, 0025, 0020, 0026, 0011, 0017, 0009's `!name`, 0013.
 | 0031 a program the sandbox's memory ceiling stopped says so | `terminal_backends/docker.py`, `tools/code_kernel_remote.py` |
 | 0032 a hub agent's background sub-agent reports back (shared `api_server` listener) | `gateway/run_notifications.py` |
 | 0033 an explicit `reload-plugins` wakes the profile's parked MCP servers | `tools/mcp/discovery.py`, `gateway/run_plugin_rewire.py` |
-| 0034 the in-tree plugin catalog parsed once per process | `hermes_cli/plugin_catalog.py` |
 | 0035 a deferred tool the conversation called by name stays in the request | `agent/called_tools_kept.py` (new), `agent/turn_api_request.py` |
 | 0036 a conversation's approval request carries the gate's `pattern_key` | `gateway/session_pending_controls.py` |
 | 0037 optional reference-manual skills exempted from mandatory `skill_view` (`metadata.hermes.optional`) | `agent/prompt_builder.py` |
@@ -1134,7 +1133,15 @@ left alone. Only on that explicit verb: discovery's own ticks keep upstream's ru
 **Files.** `tools/mcp_tool_discovery.py`, `gateway/run_plugin_rewire.py`; new
 `tests/tools/test_mcp_reload_wakes_parked.py` (2 tests, both fail without it).
 
-## 0034 — the in-tree plugin catalog parsed once per process
+## 0034 — the in-tree plugin catalog parsed once per process (retired on v0.23.6)
+
+Retired on the move to v0.23.6 (09/12): upstream parses each catalog file once per process itself (08a4df96e2, then
+d65ce2b785 and 82bd558cb1: keyed on `utils.file_cache_version`, so a same-size edit inside one timestamp tick is read
+again; every caller gets its own deep copy; concurrent readers parse once). On top of it, 0034's cache (path, mtime,
+size; one shared entry object) broke two of upstream's tests in `tests/hermes_cli/test_plugin_catalog_parse_once.py`:
+a caller's change to an entry leaked into the next read, and a same-tick same-size edit was not seen. Measured on the
+Mac (in-tree catalog, 2,787 files): v0.23.6 alone 2,116 ms the first read, ~100 ms the next ones (0034 on top: ~25-45 ms).
+0034 never shipped (v0.23.5 only), so no install carries its file changed. The section below is history.
 
 **Problem.** v0.23.5's catalog-platform recovery (`hermes_cli/catalog_platforms.py`, new since v0.23.1) runs for a
 served profile at every gateway start and at every rescan after its `.env` or `config.yaml` changed (its settings
@@ -1187,7 +1194,7 @@ import: inside a `try` that is silent, so every import the series adds was check
 
 | Patch | On v0.23.6 |
 |---|---|
-| 0011, 0017, 0018, 0020, 0021, 0024, 0025, 0026, 0027, 0028, 0034, 0036 | apply as is (0018: `guest_turn.py` reads `tools.schemas`; tests patch `tools.calls` / `tools.schemas`) |
+| 0011, 0017, 0018, 0020, 0021, 0024, 0025, 0026, 0027, 0028, 0036 | apply as is (0018: `guest_turn.py` reads `tools.schemas`; tests patch `tools.calls` / `tools.schemas`) |
 | 0005 | its supervisor and sessions from `browser.supervisor`, `browser.session`, `browser.session_cdp`; tests follow |
 | 0007 | moved to `tools/toolsets.py` (`_select_tool_names`) |
 | 0008 | moved to `terminal_backends/environment.py` |
@@ -1201,6 +1208,7 @@ import: inside a `try` that is silent, so every import the series adds was check
 | 0031 | on `terminal_backends/docker.py` |
 | 0033 | v0.23.6 parks a server whose credentials were refused (`_header_auth_park`) and skips its self-probe while they are unchanged; an explicit wake still reconnects it, so 0033 is unchanged |
 | 0035 | **new** (above) |
+| 0034 catalog parsed once | **retired** (09/12): upstream's own parse cache (above, in 0034's section) |
 | 0024 | the turn's own refusal notes (`closed_tools_notes`, 1.2.1: `delegate_task` while a new agent is set up) taken from 1.2.1 as is |
 | 0032 served delegation | from 1.2.1 (made on v0.23.1 on 04/12, after this branch left): `git am --3way`; its test's listener reads v0.23.6's store (above) |
 | 0036 | the approval request's `pattern_key`, 0032 on the v0.23.5 branch: renumbered at the merge into 1.2.1, where 0032 is the served delegation (shipped in 1.2) |

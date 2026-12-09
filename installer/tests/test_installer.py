@@ -254,9 +254,9 @@ def test_hermes_is_pinned_and_patched(tmp_path, monkeypatch):
         "0026-runs-todo-updated.patch", "0027-refused-api-turn-unlocks.patch",
         "0028-mcp-call-context-session.patch", "0029-mcp-call-context-per-session.patch",
         "0031-memory-stopped-says-so.patch", "0032-served-delegation-comes-back.patch",
-        "0033-reload-plugins-wakes-parked-servers.patch", "0034-plugin-catalog-parsed-once.patch",
+        "0033-reload-plugins-wakes-parked-servers.patch",
         "0035-tool-search-keeps-called-tools.patch", "0036-approval-request-pattern-key.patch",
-        "0037-optional-skills-no-must-load.patch"]   # 0030: upstream since v0.23.2
+        "0037-optional-skills-no-must-load.patch"]   # 0030: upstream since v0.23.2; 0034: since v0.23.6
 
 
 def bridge_check(tmp_path: Path, text: str) -> str:
