@@ -604,15 +604,20 @@ pub fn agent_for(config: &Config, token: &str) -> Option<AgentConfig> {
     let wanted = digest(token);
     for (name, known) in load_tokens(config) {
         if crate::auth::constant_time_eq(known.as_bytes(), wanted.as_bytes()) {
-            // a spare (agent_pool.rs) lists its tools before it is taken, from its making on
-            return config
-                .agent(Some(&name))
-                .cloned()
-                .or_else(|| crate::agent_pool::agent(config, &name))
-                .or_else(|| crate::agent_pool::being_made(config, &name));
+            return agent_named(config, &name);
         }
     }
     None
+}
+
+/// The agent a token of the bridge's tools is for, by its name: one of `[agents]`, or a spare (agent_pool.rs), which
+/// lists its tools and keeps its stream open before it is taken, from its making on.
+pub fn agent_named(config: &Config, name: &str) -> Option<AgentConfig> {
+    config
+        .agent(Some(name))
+        .cloned()
+        .or_else(|| crate::agent_pool::agent(config, name))
+        .or_else(|| crate::agent_pool::being_made(config, name))
 }
 
 /// The agent's Hermes knows the bridge's tools: an MCP entry with its own token in its profile. Agents set up by
@@ -2793,8 +2798,8 @@ async fn mcp_call(
                     if let Some(id) = session.as_deref() {
                         let (state, name) = &tools_of;
                         let config = state.config();
-                        if let Some(agent) = config.agent(Some(name)) {
-                            if crate::mcp_sessions::SESSIONS.due(id, &crate::mcp_sessions::fingerprint(&config, agent)) {
+                        if let Some(agent) = agent_named(&config, name) {
+                            if crate::mcp_sessions::SESSIONS.due(id, &crate::mcp_sessions::fingerprint(&config, &agent)) {
                                 tracing::info!(agent = %name, "tools changed: told with a call's result");
                                 yield Ok(Bytes::from(format!("event: message\ndata: {}\n\n", crate::mcp_sessions::LIST_CHANGED)));
                             }
@@ -2845,7 +2850,9 @@ async fn server_stream(State(state): State<AppState>, uri: axum::http::Uri, head
                 break; // ended (DELETE), or a newer stream of the session took over
             }
             let config = state.config();
-            let Some(agent) = config.agent(Some(&name)).cloned() else { break };
+            // a spare (agent_pool.rs) too: its stream stays open (lab 09/12: closed at once, its Hermes opened it
+            // again about once a second, forever)
+            let Some(agent) = agent_named(&config, &name) else { break };
             if sessions.due(&id, &crate::mcp_sessions::fingerprint(&config, &agent)) {
                 tracing::info!(agent = %name, "tools changed: told on its MCP stream");
                 yield Ok::<Bytes, Infallible>(Bytes::from(format!("event: message\ndata: {}\n\n", crate::mcp_sessions::LIST_CHANGED)));
