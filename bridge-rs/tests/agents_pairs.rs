@@ -511,3 +511,72 @@ async fn hermes_no_reply_is_never_the_other_agents_answer() {
         }
     }
 }
+
+/// 09/12: a message in a pair tells the main conversation of each of this install's agents of the pair (`pair`), where
+/// its line is, so that the apps read the pairs again (they read them every minute before); an ask, an answer, a
+/// notice, a new exchange or one going on alike. Another household's agent, or an agent with no main conversation
+/// yet, is told nothing; another agent's conversation neither.
+#[tokio::test]
+async fn a_pair_message_tells_both_agents_main_conversations() {
+    use rusqlite::types::Value as P;
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = config_dict(dir.path(), &Urls::default());
+    d["agents"] = json!({
+        "Gardien": {"hermes_url": "http://127.0.0.1:9/p/gardien", "hermes_key": "g".repeat(32)},
+        "Traqueur": {"hermes_url": "http://127.0.0.1:9/p/traqueur", "hermes_key": "t".repeat(32)},
+        "Budget": {"hermes_url": "http://127.0.0.1:9/p/budget", "hermes_key": "b".repeat(32)},
+    });
+    let config = parse_config(&d, None).unwrap();
+    // (agents of their own: the other tests of this file record pairs too, and the bridge told is the process's)
+    let app = TestApp::new(config.clone());
+    let state = app.app.state.clone();
+    let threads = bipbridge::threads::threads_of(&state);
+    for (id, agent) in [("t_main_g", "gardien"), ("t_main_t", "traqueur"), ("t_main_b", "budget")] {
+        state
+            .store
+            .run(
+                "INSERT INTO threads (id, agent, kind, title, origin, hidden, version, created_at, updated_at) \
+                 VALUES (?, ?, 'main', NULL, NULL, 0, 0, '2026-12-09T10:00:00Z', '2026-12-09T10:00:00Z')",
+                vec![P::Text(id.into()), P::Text(agent.into())],
+            )
+            .await
+            .unwrap();
+    }
+    let mut events = threads.subscribe();
+    agent_pairs::init(&state);
+    let told = |events: &mut tokio::sync::broadcast::Receiver<(String, String, Value)>| {
+        let mut seen = Vec::new();
+        while let Ok((_, kind, data)) = events.try_recv() {
+            if kind == "thread" && data["reason"] == json!("pair") {
+                seen.push(data["thread"].as_str().unwrap().to_string());
+            }
+        }
+        seen.sort();
+        seen
+    };
+    async fn settle() {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
+    // a new exchange, Gardien asking: both told
+    agent_pairs::record(&config, "gardien", "traqueur", "ask", "Combien ?", 1000.0).unwrap();
+    settle().await;
+    assert_eq!(told(&mut events), ["t_main_g", "t_main_t"]);
+    // the answer, in the same exchange; then a notice; then Traqueur asking much later (a new exchange): each time
+    agent_pairs::record(&config, "traqueur", "gardien", "answer", "Sept.", 1010.0).unwrap();
+    settle().await;
+    assert_eq!(told(&mut events), ["t_main_g", "t_main_t"]);
+    agent_pairs::record_notice(&config, "traqueur", "gardien", "couldn't answer", Some("busy"), 1020.0).unwrap();
+    settle().await;
+    assert_eq!(told(&mut events), ["t_main_g", "t_main_t"]);
+    agent_pairs::record(&config, "traqueur", "gardien", "ask", "Et demain ?", 9000.0).unwrap();
+    settle().await;
+    assert_eq!(told(&mut events), ["t_main_g", "t_main_t"]);
+    // the version grew: the apps' hint
+    let version = state.store.run("SELECT version FROM threads WHERE id = 't_main_t'", vec![]).await.unwrap();
+    assert_eq!(version[0]["version"], json!(4));
+    // another household's agent: only ours told
+    agent_pairs::record(&config, "vie__alex", "traqueur", "ask", "On mange quoi ?", 9100.0).unwrap();
+    settle().await;
+    assert_eq!(told(&mut events), ["t_main_t"]);
+}

@@ -309,6 +309,7 @@ impl AppState {
         // the family agents' one common conversation (family_thread.rs): the queue's turns reach it; the conversations
         // of before (one per member) cleared once
         crate::family_thread::init(self);
+        crate::agent_pairs::init(self); // a pair's new message: its agents' main conversations told (agent_pairs.rs `told`)
         crate::space_heal::init(&self.config); // a space's Hermes whose epoch went stale: restarted once (space_heal.rs)
         let me = self.clone();
         self.spawn(async move { crate::family_thread::migrate(&me).await });
