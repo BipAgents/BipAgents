@@ -116,13 +116,14 @@ fn every_notify_method_has_a_contract() {
 #[test]
 fn the_audit_rows_are_all_there() {
     let files = type_files();
-    assert_eq!(files.len(), 17, "one contract file per row 1-17 of the audit");
+    // row 13 (`site`: the agent's programs wanted to send data to a site) went on 09/12/2026: no site card any more
+    assert_eq!(files.len(), 16, "one contract file per row 1-17 of the audit but 13");
     let mut rows = BTreeSet::new();
     for (path, doc) in &files {
         assert_eq!(doc["type"].as_str().unwrap(), path.file_stem().unwrap().to_str().unwrap());
         assert!(rows.insert(doc["audit_row"].as_i64().unwrap()), "{}: audit_row twice", path.display());
     }
-    assert_eq!(rows, (1..=17).collect());
+    assert_eq!(rows, (1..=17).filter(|r| *r != 13).collect());
 }
 
 #[test]
