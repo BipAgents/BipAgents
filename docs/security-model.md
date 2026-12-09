@@ -136,15 +136,12 @@ budget. No site needs the person's OK (since 09/12/2026: see [prompt injection](
   tes agents font tout seuls » (kinds `terms_consent`, `vault_account`), never in the conversation; an approval the
   bridge let through by itself is never a line in the conversation either (`threads/mod.rs` `answered_line_shown`).
   The payment card stays, one per payment, never asked twice (the agents' rule: what a card asks is never asked in
-  words too). Commands and scripts in the agent's sandbox never ask: Hermes skips its prompts for a container without
-  host folders (`sandbox.rs`), and the bridge answers the others itself (`approval_level.rs` `auto_hermes`), with a
-  line. On this machine without a sandbox they stay the person's. What still asks the person on the way: a password the vault doesn't
+  words too). Commands and scripts in an agent's isolated sandbox already never ask (Hermes skips its prompts for a
+  container without host folders, `sandbox.rs`). What still asks the person on the way: a password the vault doesn't
   have (`ask_secret`: the person types it, it is input, not an approval), a captcha (theirs to solve).
   **What we give up:** a steered agent can accept a site's terms or open an account there in the person's name
   (with a strong vault password, their e-mail or details from « Coordonnées ») without the person seeing it before;
-  they see it afterwards in « Ce que tes agents font tout seuls ». Where the sandbox mounts folders of this machine
-  (macOS, docker, isolation off), a steered agent can also change or delete files in those folders with a command,
-  without a card. The cards that protect irreversible acts on the
+  they see it afterwards in « Ce que tes agents font tout seuls ». The cards that protect irreversible acts on the
   person's own data keep their behaviour outside a purchase: an event deleted from their calendar
   (`calendar_delete`), mail to the trash (`mail_trash`, `mail_rule_trash`), changes to their notes (`notes_change`),
   a file of their online documents replaced (`drive_replace`), a deletion in a shared folder (`files_delete`), mail
@@ -204,17 +201,27 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   with its tracker and its ordering platform asked three cards and more, and people approved hosts they couldn't
   judge. Now nothing asks, and in microseconds, with no model call, the bridge refuses:
   - a host, or a parent of it, on the public **phishing, scam and ransomware lists** (The Block List Project, fetched
-    weekly, kept as sorted 8-byte digests; the browser's forms and addresses, and the proxy for programs and the
-    browser alike);
-  - what the agent **typed into a form's visible fields** or put **in an address** it opens, when it holds a **card
-    number** (Luhn), an **API key or access token** of a known shape (OpenAI/Anthropic `sk-`, GitHub, GitLab, AWS,
-    Google, Slack, Stripe live keys, JWTs), a **private key**, or a **long encoded blob** (200+ characters of random
-    base64 or hex) going to another site than the page's;
+    weekly, kept as sorted 8-byte digests; the browser's forms and addresses everywhere, and, in an isolated podman
+    sandbox only, the egress proxy for its programs and the browser's other requests). The file is replaced only when
+    every list came whole with enough names (1 000 at least, and not under half of the last file's), else the last
+    one stays; with none, nothing is refused. Payment providers (the card providers' hosts) and big shop platforms
+    (Stripe, PayPal, Adyen, Mollie, Shopify, Lightspeed…) are never refused by these lists; a shop below a shared
+    platform (`*.myshopify.com`) still can be;
+  - what the agent **typed into a form's visible fields** or put **in an address's query** it opens, when it holds a
+    **card number** (Luhn), an **API key** of a known shape (OpenAI/Anthropic `sk-`, GitHub, GitLab, AWS, Google,
+    Slack, Stripe live keys), a **private key**, or, going to another site than the page's, an **access token** (JWT)
+    or a **long encoded blob** (200+ characters of random base64 or hex). Never an address's fragment (it never leaves
+    the browser), and never a link of the page the agent is on or of a mail it read in the last 30 minutes (click
+    tracking, a site's magic link: the bridge keeps digests of a read mail's links beside the browser); an identifier
+    the vault typed and a field labelled as another number (a SIRET, a client code) are not read as a card's number;
+  - an **API key, token or private key typed** anywhere in a page (`type_text`, `paste_text`: a form's field, an
+    editable area, a shadow root's, a field a script sends), as a card's number is;
   - a **host name carrying data** (a random 40+ character label: DNS exfiltration's shape), in the proxy.
 
-  A hit stops that one request; the agent reads « Not sent to … » and tells the person in one plain sentence what it
-  didn't send, where and why. Hidden fields (the page's own tokens) and password fields (the vault's) are never looked
-  at. Payments, the vault's passwords and logins, card fields and secure fields keep their own cards and guards.
+  A hit stops that one request; the agent reads « Not sent to … » (or « Not typed: … ») and tells the person in one
+  plain sentence what it didn't send, where and why. Hidden fields (the page's own tokens) and password fields (the
+  vault's) are never looked at. Payments, the vault's passwords and logins, card fields and secure fields keep their
+  own cards and guards.
 - **Agents talk only along links.** An agent writes to another agent of the same person only with the bridge's
   `message_agent`, only along a link from it to that agent turned on in « Qui peut écrire à qui » (`agent_messages.rs`),
   and only into the two agents' own conversation « A ⇄ B », never into the person's conversations with the target
@@ -468,12 +475,14 @@ sees the site and can watch the live browser; the per-payment cap and the virtua
 - **No keys in the sandbox.** The agent's Hermes key, the bridge key, mailbox passwords and the vault stay outside.
   Mailboxes are reached through the bridge's tools, not from the sandbox (`mailbox.rs`).
 - **Inside an isolated sandbox, the sandbox is the wall, not a prompt.** Hermes treats a sandbox with no folder of the
-  machine as contained and asks less before commands, and the bridge lets the agent run its own code (scripts,
+  machine as contained and asks nothing before commands, and the bridge lets the agent run its own code (scripts,
   `python -c`) without asking. The person's own `approvals.deny` rules still apply. What the code reads can be sent to
   a site (see [prompt injection](#%EF%B8%8F-prompt-injection)); everything that leaves the space by another way (mail,
   payments, messages to other agents, a connector, deleting a shared file) still asks.
-- On macOS, with docker, or with `isolate = "off"`, there is no such network and folder isolation: Hermes asks before
-  commands as upstream, and the sandbox mounts folders as before. Wherever agents could read the bridge's files, the
+- On macOS, with docker, or with `isolate = "off"`, there is no such network and folder isolation and no egress proxy
+  (no check of what programs send): Hermes asks before risky commands as upstream, one card each, wherever folders of
+  the machine are mounted, and the bridge never answers those cards for the person (`approval_level.rs`
+  `auto_hermes`). Wherever agents could read the bridge's files, the
   bridge keeps no credentials at all (no vault, no cards).
 
 **Connectors** (programs an agent writes to reach a service) run in a short-lived container per call: all capabilities

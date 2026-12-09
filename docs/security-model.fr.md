@@ -195,19 +195,30 @@ comptent sont donc celles du code.
   microsecondes, sans appel au modèle, le bridge refuse :
   - un site, ou un domaine parent, présent sur les **listes publiques d'hameçonnage, d'arnaques et de rançongiciels**
     (The Block List Project, rechargées chaque semaine, gardées en empreintes triées de 8 octets ; pour les formulaires
-    et les adresses du navigateur, et dans le proxy pour les programmes comme pour le navigateur) ;
-  - ce que l'agent a **tapé dans les champs visibles d'un formulaire** ou mis **dans une adresse** qu'il ouvre, quand
-    cela contient un **numéro de carte** (Luhn), une **clé d'API ou un jeton d'accès** de forme connue (`sk-`
-    d'OpenAI/Anthropic, GitHub, GitLab, AWS, Google, Slack, clés live de Stripe, JWT), une **clé privée**, ou un
-    **long bloc codé** (200 caractères et plus de base64 ou d'hexadécimal aléatoire) qui part vers un autre site que
-    celui de la page ;
+    et les adresses du navigateur partout, et, seulement dans un bac à sable podman isolé, dans le proxy de sortie pour
+    ses programmes et les autres requêtes du navigateur). Le fichier n'est remplacé que si toutes les listes sont
+    arrivées entières avec assez de noms (1 000 au moins, et pas moins de la moitié du dernier fichier), sinon le
+    dernier reste ; sans aucun, rien n'est refusé. Les prestataires de paiement (ceux des cartes) et les grandes
+    plateformes de boutiques (Stripe, PayPal, Adyen, Mollie, Shopify, Lightspeed…) ne sont jamais refusés par ces
+    listes ; une boutique sous une plateforme partagée (`*.myshopify.com`) peut l'être ;
+  - ce que l'agent a **tapé dans les champs visibles d'un formulaire** ou mis **dans la requête d'une adresse** qu'il
+    ouvre, quand cela contient un **numéro de carte** (Luhn), une **clé d'API** de forme connue (`sk-`
+    d'OpenAI/Anthropic, GitHub, GitLab, AWS, Google, Slack, clés live de Stripe), une **clé privée**, ou, vers un autre
+    site que celui de la page, un **jeton d'accès** (JWT) ou un **long bloc codé** (200 caractères et plus de base64 ou
+    d'hexadécimal aléatoire). Jamais le fragment d'une adresse (il ne quitte pas le navigateur), ni un lien de la page
+    où est l'agent ou d'un mail qu'il a lu dans les 30 dernières minutes (suivi des clics, lien magique d'un site : le
+    bridge garde les empreintes des liens d'un mail lu à côté du navigateur) ; un identifiant tapé par le coffre et un
+    champ qui dit être un autre numéro (un SIRET, un code client) ne sont pas lus comme un numéro de carte ;
+  - une **clé d'API, un jeton ou une clé privée tapés** n'importe où dans une page (`type_text`, `paste_text` : un
+    champ de formulaire, une zone modifiable, un champ dans un shadow root, un champ qu'un script envoie), comme un
+    numéro de carte ;
   - dans le proxy, un **nom de site qui transporte des données** (une étiquette aléatoire de 40 caractères et plus :
     la forme d'une fuite par DNS).
 
-  Un refus arrête cette seule demande ; l'agent lit « Not sent to … » et te dit en une phrase simple ce qu'il n'a pas
-  envoyé, où et pourquoi. Les champs cachés (les jetons de la page elle-même) et les champs de mot de passe (ceux du
-  coffre) ne sont jamais regardés. Les paiements, les mots de passe et identifiants du coffre, les champs de carte et
-  les champs sécurisés gardent leurs propres cartes et leurs propres gardes.
+  Un refus arrête cette seule demande ; l'agent lit « Not sent to … » (ou « Not typed: … ») et te dit en une phrase
+  simple ce qu'il n'a pas envoyé, où et pourquoi. Les champs cachés (les jetons de la page elle-même) et les champs de
+  mot de passe (ceux du coffre) ne sont jamais regardés. Les paiements, les mots de passe et identifiants du coffre,
+  les champs de carte et les champs sécurisés gardent leurs propres cartes et leurs propres gardes.
 - **Les agents ne se parlent que le long des liens.** Un agent n'écrit à un autre de tes agents qu'avec le
   `message_agent` du bridge, seulement le long d'un lien de lui vers cet agent activé dans « Qui peut écrire à qui »
   (`agent_messages.rs`), et seulement dans la conversation propre aux deux agents, « A ⇄ B », jamais dans tes
@@ -486,14 +497,16 @@ carte virtuelle bornent une erreur.
   le coffre restent dehors. Les boîtes mail sont atteintes par les outils du bridge, pas depuis le bac à sable
   (`mailbox.rs`).
 - **Dans un bac à sable isolé, c'est le bac à sable qui fait mur, pas une question.** Hermes considère qu'un bac à
-  sable sans dossier de la machine est confiné et demande moins avant les commandes, et le bridge laisse l'agent
+  sable sans dossier de la machine est confiné et ne demande rien avant les commandes, et le bridge laisse l'agent
   exécuter son propre code (scripts, `python -c`) sans demander. Tes règles `approvals.deny` s'appliquent toujours. Ce
   que le code lit peut partir vers un site (voir [injection de consignes](#%EF%B8%8F-injection-de-consignes)) ;
   tout ce qui sort de l'espace par un autre chemin
   (mail, paiements, messages à d'autres agents, un connecteur, la suppression d'un fichier partagé)
   demande toujours.
-- Sur macOS, avec docker, ou avec `isolate = "off"`, cet isolement du réseau et des dossiers n'existe pas : Hermes
-  demande avant les commandes comme d'origine, et le bac à sable monte les dossiers comme avant. Partout où les agents
+- Sur macOS, avec docker, ou avec `isolate = "off"`, cet isolement du réseau et des dossiers n'existe pas, ni le
+  proxy de sortie (rien ne vérifie ce que les programmes envoient) : Hermes demande avant les commandes risquées comme
+  d'origine, une carte chacune, partout où des dossiers de la machine sont montés, et le bridge ne répond jamais à ces
+  cartes à la place de la personne (`approval_level.rs` `auto_hermes`). Partout où les agents
   pourraient lire les fichiers du bridge, celui-ci ne garde aucun identifiant (ni coffre, ni cartes).
 
 **Les connecteurs** (des programmes qu'un agent écrit pour joindre un service) tournent dans un conteneur éphémère à
