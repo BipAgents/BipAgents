@@ -276,7 +276,10 @@ with `glm`: its thinking-off aux calls (the title, and any other aux lane that d
 `_build_call_kwargs`) go out at `reasoning: low`. Other models are untouched; an enabled config (the agent's own
 level) is never changed. Hermes-side because the bridge doesn't make titles (it only reads them).
 
-**Files.** `agent/auxiliary_reasoning_floor.py`, `tests/agent/test_auxiliary_reasoning_floor.py` (1 new test).
+**Files.** `agent/auxiliary_reasoning_floor.py`, `tests/agent/test_auxiliary_reasoning_floor.py` (1 new test). Since
+v0.23.6, also `tests/plugins/model_providers/test_fireworks_profile.py`: upstream's Fireworks wire-shape cases used a GLM
+model (`glm-5p2`), which this patch floors; they now use a non-GLM model (they still check Fireworks' own thinking-off
+encoding, `reasoning_effort: none`), and a new case says a GLM title call goes out at `low` there too (red without it).
 
 **Tests.** `tests/agent/test_auxiliary_reasoning_floor.py` and `tests/agent/test_title_generator.py`: 98 passed, 1
 failed with and without the patch (`test_marker_prefix_matches_gateway_constant`, Python 3.12 typing in the test
@@ -1208,6 +1211,7 @@ import: inside a `try` that is silent, so every import the series adds was check
 | 0031 | on `terminal_backends/docker.py` |
 | 0033 | v0.23.6 parks a server whose credentials were refused (`_header_auth_park`) and skips its self-probe while they are unchanged; an explicit wake still reconnects it, so 0033 is unchanged |
 | 0035 | **new** (above) |
+| 0011 | upstream's new `test_fireworks_profile.py` used a GLM model for Fireworks' thinking-off wire shape: its cases moved to a non-GLM model, one case added for GLM's floor (0011's section) |
 | 0034 catalog parsed once | **retired** (09/12): upstream's own parse cache (above, in 0034's section) |
 | 0024 | the turn's own refusal notes (`closed_tools_notes`, 1.2.1: `delegate_task` while a new agent is set up) taken from 1.2.1 as is |
 | 0032 served delegation | from 1.2.1 (made on v0.23.1 on 04/12, after this branch left): `git am --3way`; its test's listener reads v0.23.6's store (above) |
@@ -1215,6 +1219,15 @@ import: inside a `try` that is silent, so every import the series adds was check
 
 Sandbox containers: names and labels unchanged (`hermes-<8 hex>`, `hermes-handback-<12 hex>-<8 hex>`, now in
 `terminal_backends/docker.py` and `docker_ownership.py`): `OUR_CONTAINERS` (installer/cloud/place_check.py) still fits.
+**Hermes suites (09/12, Mac, Python 3.14.10, `run_tests_parallel.py` default discovery, temp HOME, keyring `fail`
+backend).** v0.23.1 + its series: 7,448 files, 74,024 passed, 70 files failing; v0.23.6 bare: 8,857 files, 97,287
+passed, 78 failing; v0.23.6 + this series: 8,880 files, 97,437 passed, 81 failing. The 3 files failing only with the
+series, each run alone twice with and without it: `test_clarify_lock_owner.py` (passes alone: load), `pm/test_worker.py`
+(fails without the series too), `test_fireworks_profile.py` (0011, above). The 13 files left open on 08/12 (aibox under
+load): 12 pass alone with and without the series; `test_plugin_catalog_parse_once.py` was 0034 (retired). On Linux,
+`test_journey_compress_restart_fifo.py` still fails with the series (0015's fixture shift, its section) and
+`test_docker_environment.py` fails 3 tests without it too.
+
 Config stamp: v0.23.6 writes 56 (55: Labs platforms leaving core, 56: a retired MoA Codex model); a wave going back stamps
 down as for v0.23.5.
 

@@ -11,10 +11,11 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0011-titles-reasoning-floor-glm
 ---
- agent/auxiliary_reasoning_floor.py                | 13 +++++++++++--
- tests/agent/test_auxiliary_reasoning_floor.py     | 15 +++++++++++++++
- .../fixtures/provider_wire_snapshot_variants.json |  3 ++-
- 3 files changed, 28 insertions(+), 3 deletions(-)
+ agent/auxiliary_reasoning_floor.py             | 13 +++++++++++--
+ tests/agent/test_auxiliary_reasoning_floor.py  | 15 +++++++++++++++
+ .../provider_wire_snapshot_variants.json       |  3 ++-
+ .../model_providers/test_fireworks_profile.py  | 18 +++++++++++++++++-
+ 4 files changed, 45 insertions(+), 4 deletions(-)
 
 diff --git a/agent/auxiliary_reasoning_floor.py b/agent/auxiliary_reasoning_floor.py
 index 748003e17989cbbde7fcb54a36fd401820bc92cc..3e5759c75d912fdc141b207981a0b7c60c11ac8d 100644
@@ -84,3 +85,36 @@ index dd0e83f0b727073283d33d76537ca00e35e10c79..3a30782f459f83e253d41ec98433c549
      }
     },
     "messages": [
+diff --git a/tests/plugins/model_providers/test_fireworks_profile.py b/tests/plugins/model_providers/test_fireworks_profile.py
+index 6d918f9a5aaa4a9772e3e5e5dd5b4eb18b266544..2acae4bc37d9b5c5bcd0d3a8dd43c901c341b35b 100644
+--- a/tests/plugins/model_providers/test_fireworks_profile.py
++++ b/tests/plugins/model_providers/test_fireworks_profile.py
+@@ -87,7 +87,7 @@ class TestFireworksReasoning:
+         from agent.auxiliary_client import _build_call_kwargs
+ 
+         kwargs = _build_call_kwargs(
+-            provider, "accounts/fireworks/models/glm-5p2",
++            provider, "accounts/fireworks/models/kimi-k2p6",
+             [{"role": "user", "content": "Generate a title"}],
+             reasoning_config=reasoning_config, base_url="https://api.fireworks.ai/inference/v1",
+             task="title_generation",
+@@ -95,3 +95,19 @@ class TestFireworksReasoning:
+ 
+         assert {k: v for k, v in kwargs.items() if k == "reasoning_effort"} == expect_top_level
+         assert ("reasoning" in kwargs.get("extra_body", {})) is expect_generic
++
++    def test_a_glm_title_call_is_floored_on_fireworks_too(self, fireworks_profile):
++        """BipAgents patch 0011: a GLM model's thinking-off aux call goes out at the floor on every route (GLM answers
++        empty with thinking off behind relays, without a 400 to learn from), Fireworks' top-level encoding included.
++        The wire-shape cases above use a non-GLM model so they still check Fireworks' own thinking-off encoding."""
++        from agent.auxiliary_client import _build_call_kwargs
++
++        kwargs = _build_call_kwargs(
++            "fireworks", "accounts/fireworks/models/glm-5p2",
++            [{"role": "user", "content": "Generate a title"}],
++            reasoning_config={"enabled": False}, base_url="https://api.fireworks.ai/inference/v1",
++            task="title_generation",
++        )
++
++        assert kwargs.get("reasoning_effort") == "low"
++        assert "reasoning" not in kwargs.get("extra_body", {})
