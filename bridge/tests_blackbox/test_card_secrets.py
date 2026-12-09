@@ -63,3 +63,26 @@ def test_a_secure_field_card_never_asks_for_a_cards_details(bridges, fakes):
         assert kept.status_code == 200, kept.text
         result = call.result(timeout=60)
     assert not result["isError"] and "4242" not in json.dumps(result), result
+
+
+def test_a_secure_field_card_called_a_card_in_the_apps_sense_is_asked(bridges, fakes):
+    """09/12: « Envoie moi une carte de test pour ajouter quelque chose au coffre » — « carte » is one of the app's
+    cards here, and the agent's reason saying « une carte » was refused. A card word in the reason alone, with no sign
+    of a payment card, no longer refuses; in the name or the label it still does."""
+    bridge, _, _ = setup(bridges, fakes)
+    for arguments in ({"name": "test_coffre", "kind": "password", "identifier_label": "Test",
+                       "reason": "Une carte de test pour ajouter quelque chose au coffre"},
+                      {"name": "test_vault", "kind": "password", "reason": "A test card to add something to the vault"}):
+        seen = {c["request_id"] for c in cards(bridge, "bip-secret-")}
+        with ThreadPoolExecutor(1) as pool:
+            call = pool.submit(tool, bridge, "ask_secret", arguments)
+            card = wait_card(bridge, "bip-secret-", seen)
+            sent = bridge.post(f"/v1/vault/secrets/requests/{card['request_id']}", headers=AUTH, json={"allow": False})
+            assert sent.status_code == 200, sent.text
+            call.result(timeout=60)
+    for arguments in ({"name": "carte", "kind": "password", "reason": "Une carte de test pour le coffre"},
+                      {"name": "test_coffre", "kind": "password", "identifier_label": "Ma carte", "reason": "Pour le coffre"},
+                      {"name": "test_coffre", "kind": "password", "reason": "Le numéro de ta carte, pour le coffre"}):
+        said = text(tool(bridge, "ask_secret", arguments))
+        assert said.startswith("Not done: Refused: a card in the app never asks"), (arguments, said)
+        assert "one short plain sentence" in said, said

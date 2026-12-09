@@ -265,10 +265,10 @@ pub fn card_field(text: &str, card_context: bool) -> Option<&'static str> {
 
 /// What the agent reads when a secure-field card asks for a card's details (`asks_for_card`: `ask_secret`).
 pub const SECRET_REFUSED: &str = "Refused: a card in the app never asks your person for a payment card's number, \
-expiry, holder or security code, and you never type them yourself. Payments go only through pay_with_card: your \
-person confirms in the app with « Oui, payer » (the security code is given there, and nowhere else). If pay_with_card \
-can't fill the payment form, stop and hand the payment over with hand_over_payment (« Panier prêt »): your person pays \
-themselves, on their phone or by taking over your browser in the app. Nothing was asked.";
+expiry, holder or security code, and you never type them yourself. Nothing was asked. Tell your person so in one short \
+plain sentence (e.g. « Je ne peux pas te demander les infos d'une carte bancaire. »): no tool names, no rules. To pay, \
+use pay_with_card (your person confirms with « Oui, payer »); if it can't fill the form, use hand_over_payment \
+(« Panier prêt »).";
 
 /// What the person's app is told when the value or identifier given in a secure-field card is a card's number.
 pub const GIVEN_REFUSED: &str = "a payment card's number is never kept here: payments go only through « Oui, payer »";
@@ -351,11 +351,25 @@ static TRAVEL_VISA: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
-/// A secure-field card asked for a payment card's details (`ask_secret`): its kind (« card », « cvc »…); its name,
-/// identifier label, identifier or reason, each alone or all together (a meaning split over two fields), naming a
-/// card at all, unless only a card that is no payment card (loyalty, gift, identity…: `OTHER_CARD`), or naming a
-/// card's number, expiry, security code or holder, or a payment card; or holding a card's number. Never asked: the
-/// person gives only the security code, and only in the payment's own flow (« Oui, payer »).
+/// A sign, in a request's words (`folded`), that its card is a payment card: a number or digits, an expiry or a
+/// validity, a security code or the card's back, a holder or the name on it, a bank, credit or debit, a network, a
+/// payment or an order, in French, English, Spanish, German, Italian, Portuguese and Dutch.
+static PAYMENT_SIGN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"\d|\b(numeros?|numbers?|nummer|nr|num|no|n ?°|chiffres?|digits?|ziffern?|cifras?|cifre|digitos|cijfers?)\b|nummer|expir|valab|valid|gultig|geldig|scad|caduc|vencim|validade|jusqu|\b(until|bis|hasta|fino|ate|tot|date|datum|fecha|data|mm|aa|yy)\b|\b(codes?|codigo|codice|pin|cvc2?|cvv2?|csc|crypto\w*)\b|securit|security|sicherheit|seguridad|sicurezza|seguranca|beveiliging|\b(dos|back|derriere|verso|retro|ruckseite|dorso|achterkant|achterzijde)\b|\b(nom|name|nombre|nome|naam|imprime|printed|gedruckt|impreso|stampato|impresso|gedrukt)\b|titulaire|titular|titolare|holder|inhaber|houder|porteur|banc|bank|bancaire|credit|debit|kredit|\b(visa|mastercard|amex|maestro|cb|cc|girocard|bankpas|pinpas|betaalpas)\b|american express|carte bleue|pay|paie|paye|pagar|pagare|pagamento|pago|bezahl|zahlung|betaal|betalen|commande|order|achat|purchase|bestell|pedido|ordine|compra|kauf|checkout|caisse|kasse",
+    )
+    .expect("valid regex")
+});
+
+/// A secure-field card asked for a payment card's details (`ask_secret`; `texts`: its name, identifier label,
+/// identifier, reason). By its kind (« card », « cvc »…); by a card's number in any text; by a card's number, expiry,
+/// security code or holder, or a payment card, named in any text alone or in all together (a meaning split over two
+/// fields). Then a bare card word (« carte », « card », « Karte »…) unless only a card that is no payment card
+/// (loyalty, gift, identity…: `OTHER_CARD`) or a travel visa: in the name, the identifier label or the identifier
+/// alone, refused (what is asked: « carte », « ma carte »); in the reason (the agent's words to the person) only with a
+/// payment sign in the request (`PAYMENT_SIGN`), since French says « carte » for the app's own cards too (09/12: « une
+/// carte de test pour ajouter au coffre » was refused). Never asked: the person gives only the security code, and only
+/// in the payment's own flow (« Oui, payer »).
 pub fn asks_for_card(kind: &str, texts: &[&str]) -> bool {
     let kind_folded = folded(kind);
     if !matches!(kind_folded.trim(), "password" | "token" | "code" | "") && CARD_KINDS.is_match(&kind_folded) {
@@ -368,10 +382,16 @@ pub fn asks_for_card(kind: &str, texts: &[&str]) -> bool {
     if PAYMENT_CARD.is_match(&all) {
         return true;
     }
-    let other = OTHER_CARD.is_match(&all);
-    let cards: Vec<&str> = ANY_CARD.find_iter(&all).map(|m| m.as_str()).collect();
-    let visa_only = !cards.is_empty() && cards.iter().all(|c| *c == "visa");
-    !cards.is_empty() && !other && !(visa_only && TRAVEL_VISA.is_match(&all))
+    if OTHER_CARD.is_match(&all) {
+        return false;
+    }
+    let names_a_card = |text: &str| {
+        let cards: Vec<&str> = ANY_CARD.find_iter(text).map(|m| m.as_str()).collect();
+        let visa_only = !cards.is_empty() && cards.iter().all(|c| *c == "visa");
+        !cards.is_empty() && !(visa_only && TRAVEL_VISA.is_match(&all))
+    };
+    let (asked, reason) = texts.split_at(texts.len().min(3));
+    names_a_card(&folded(&asked.join(" \n "))) || (names_a_card(&folded(&reason.join(" \n "))) && PAYMENT_SIGN.is_match(&all))
 }
 
 #[cfg(test)]
@@ -574,6 +594,52 @@ mod tests {
             ("password", ["cb", "", "", "pour la commande"]),
         ] {
             assert!(asks_for_card(kind, &texts), "{texts:?}");
+        }
+        // a card word in the name, the label or the identifier alone: still refused (09/12)
+        for (kind, texts) in [
+            ("password", ["carte", "", "", "Pour le coffre"]),
+            ("password", ["card", "", "", ""]),
+            ("code", ["test", "Ma carte", "", "Pour le coffre"]),
+            ("password", ["test", "card", "", ""]),
+            ("password", ["test", "", "ma carte", ""]),
+            ("token", ["ma_carte", "", "", "test"]),
+            ("password", ["test", "Karte", "", ""]),
+            ("password", ["test", "tarjeta", "", ""]),
+        ] {
+            assert!(asks_for_card(kind, &texts), "{texts:?}");
+        }
+        // a card word in the reason with a payment sign, in seven languages: still refused (09/12)
+        for reason in [
+            "Les 16 chiffres de ta carte", "Le numéro de ta Visa", "numéro de carte", "date d'expiration de ta carte",
+            "le cryptogramme de ta carte", "titulaire de la carte", "ta carte bancaire", "ta CB", "ta carte, pour payer",
+            "Ta carte pour la commande", "le code de ta carte", "ta carte Visa", "Jusqu'à quand ta carte est valable ?",
+            "Le nom imprimé sur ta carte", "Les 3 chiffres derrière ta carte", "the 16 digits of your card",
+            "your card's expiry", "the name on your card", "your card, to pay", "the code on the back of your card",
+            "die Nummer deiner Karte", "deine Karte zum Bezahlen", "Gültig bis auf deiner Karte",
+            "el número de tu tarjeta", "tu tarjeta para pagar", "la fecha de tu tarjeta",
+            "Numero della carta di credito", "il codice della tua carta", "la tua carta per pagare",
+            "Número do cartão de crédito", "o código do teu cartão", "o teu cartão para pagar",
+            "Kaartnummer van je bankpas", "de cijfers van je kaart", "je kaart om te betalen",
+            "your credit card", "ta carte de débit", "4242 4242 4242 4242",
+        ] {
+            for kind in ["password", "code", "token"] {
+                assert!(asks_for_card(kind, &["test_coffre", "Test", "", reason]), "{reason}");
+            }
+        }
+        // the split meaning: a card word in the reason, the sign in the label
+        assert!(asks_for_card("password", &["pharmacie", "Numéro", "", "pour ta carte"]));
+        assert!(asks_for_card("code", &["pharmacie", "Date", "", "celle de ta carte"]));
+        // the app's own cards (« une carte » in the UI): asked (09/12, Vie refused « une carte de test pour le coffre »)
+        for (kind, texts) in [
+            ("password", ["test_coffre", "Test", "", "carte de test pour le coffre"]),
+            ("password", ["test_coffre", "", "", "Envoie moi une carte de test pour ajouter quelque chose au coffre."]),
+            ("password", ["test", "Test", "", "une carte pour ajouter au coffre"]),
+            ("token", ["garmin", "Identifiant", "", "Je t'envoie une carte pour ton mot de passe Garmin"]),
+            ("password", ["test", "", "", "a test card to add something to the vault"]),
+            ("password", ["test", "", "", "eine Testkarte für den Tresor"]),
+            ("password", ["test", "", "", "una tarjeta de prueba para la caja fuerte"]),
+        ] {
+            assert!(!asks_for_card(kind, &texts), "{texts:?}");
         }
         // a password, a token, a code for other things
         for words in ["E-mail de ton compte Garmin", "garmin", "Accès au portail France-Visas", "Code reçu par SMS",
