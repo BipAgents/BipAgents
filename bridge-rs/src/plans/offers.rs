@@ -119,6 +119,9 @@ pub const PLACE_MAX: usize = 200;
 pub const YES: &str = "yes";
 pub const NO: &str = "no";
 pub const EXPIRED: &str = "expired";
+/// The `detail.code` of a « Oui » or « Non merci » to an offer gone without an answer (410): the apps say nothing was
+/// done (HermesKit PlainErrorKind `offerPassed`, Android `OfferPassed`).
+pub const PASSED_CODE: &str = "offer_passed";
 /// The yes turn's budget (card_place.rs' resumed turn's) and how long it may run (a search, a browsing).
 const TURN_BUDGET: i64 = crate::card_place::RESUME_BUDGET;
 const TURN_SECONDS: f64 = 900.0;
@@ -480,6 +483,13 @@ pub struct Print {
     pub what: Vec<String>,
 }
 
+/// An offer answered: its id and when (`Store::answered`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Taken {
+    pub id: String,
+    pub at: f64,
+}
+
 /// A kind quiet for an agent until then.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Quiet {
@@ -504,6 +514,10 @@ pub struct Store {
     pub quiet: Vec<Quiet>,
     #[serde(default)]
     pub doing: Vec<Doing>,
+    /// The offers answered lately (their ids, 2 days): a second answer is « answered already », never « passed »
+    /// (`not_waiting`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub answered: Vec<Taken>,
     /// When what the day's limits count was lost (a file put aside, an entry of `made` left out): nothing nobody asked
     /// for more that day, on the person's clock (review R-A bis: a file put aside gave the day's 2 back).
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -779,6 +793,7 @@ fn parse(text: &str, now: f64) -> Option<Store> {
         topics: each(&kept, "topics").0,
         quiet: each(&kept, "quiet").0,
         doing: each(&kept, "doing").0,
+        answered: each(&kept, "answered").0,
         lost: if made_lost || same_lost { now } else { lost },
         doubt: Doubt::None,
         key: WordKey::default(),
@@ -864,6 +879,7 @@ fn mutate<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> (T, std::io::R
     store.answers.retain(|a| now - a.at < QUIET_DAYS * DAY);
     store.quiet.retain(|q| q.until > now);
     store.doing.retain(|d| d.tries < MAX_TRIES || now - d.at < DAY);
+    store.answered.retain(|t| now - t.at < 2.0 * DAY);
     let body = match serde_json::to_string_pretty(&store) {
         Ok(body) => body,
         Err(e) => {
@@ -2267,6 +2283,7 @@ pub fn answer(config: &Config, agent: &str, id: &str, yes: bool, now: f64) -> Op
     try_change(config, |s| {
         let at = s.offers.iter().position(|o| o.agent == agent && o.id == id && o.expires > now)?;
         let offer = s.offers.remove(at);
+        s.answered.push(Taken { id: offer.id.clone(), at: now });
         let outcome = if yes { YES } else { NO };
         record(s, agent, &learn_key(&offer), subject_of(&offer), outcome, now);
         if let Some(theme) = theme_of(&offer) {
@@ -2276,6 +2293,34 @@ pub fn answer(config: &Config, agent: &str, id: &str, yes: bool, now: f64) -> Op
     })
     .ok()
     .flatten()
+}
+
+/// Why a card's answer found no offer of `agent` waiting (`approve`, 09/12: « ✓ Oui » shown, nothing done: the 404
+/// « answered already » the apps fold quietly as answered on another device came for an offer that had gone).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NotWaiting {
+    /// Answered already (« Oui » or « Non merci », `Store::answered`): on another device, or twice.
+    Answered,
+    /// Gone without an answer (past its time, withdrawn, lost): nothing was done.
+    Gone,
+    /// Still waiting, but its answer could not be kept (offers.json not read or not saved): nothing was done.
+    NotKept,
+}
+
+pub fn not_waiting(config: &Config, agent: &str, id: &str, now: f64) -> NotWaiting {
+    let store = load(config);
+    if store.doubt == Doubt::Unread {
+        return NotWaiting::NotKept;
+    }
+    if let Some(o) = store.offers.iter().find(|o| o.agent == agent && o.id == id) {
+        // still there: past its time (the next look takes it as expired), or its answer not saved
+        return if o.expires <= now { NotWaiting::Gone } else { NotWaiting::NotKept };
+    }
+    if store.answered.iter().any(|t| t.id == id) {
+        NotWaiting::Answered
+    } else {
+        NotWaiting::Gone
+    }
 }
 
 /// An offer past its time, or of a 1.1 kind that only informed (`INFORMED`: a route, a search) still waiting at the
@@ -2607,7 +2652,15 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
     .await
     .map_err(anyhow::Error::from)?;
     let Some(offer) = taken else {
-        return Err(HttpError::new(404, "no such request (answered already?)"));
+        // never the « answered already » an app folds as done elsewhere for an offer nothing was done for (09/12)
+        let why = not_waiting(&config, &agent.name, id, py::time_time());
+        tracing::info!(target: "bipbridge::offers", agent = %agent.name, offer = %id, yes, why = ?why,
+                       "offer answered but not waiting: nothing done");
+        return Err(match why {
+            NotWaiting::Answered => HttpError::new(404, "no such request (answered already?)"),
+            NotWaiting::Gone => HttpError::json(410, json!({"code": PASSED_CODE, "why": "this offer has passed: nothing was done"})),
+            NotWaiting::NotKept => HttpError::new(503, "the answer could not be kept: nothing was done, try again"),
+        });
     };
     tracing::info!(target: "bipbridge::offers", agent = %agent.name, offer = %offer.id, kind = %offer.kind, yes,
                    "offer answered");

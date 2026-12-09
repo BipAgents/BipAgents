@@ -269,7 +269,9 @@ def test_an_offer_expires_quietly_and_folds_into_passee(bridges, fakes):
     assert wait_until(lambda: offer_cards(bridge) == [], timeout=20)
     time.sleep(1)
     assert len(fakes.apns.payloads()) == pushed
-    assert answer(bridge, card, "once").status_code == 404
+    # its « Oui » now: passed, nothing done (410), never the « answered already » apps fold quietly (09/12)
+    late = answer(bridge, card, "once")
+    assert late.status_code == 410 and late.json()["detail"]["code"] == "offer_passed", late.text
     # kept for the conversation as « expired » (an app 1.1 folds it into « Passée »), counted, nothing run
     kept = bridge.state_dir / "approvals" / "coach.jsonl"
 
