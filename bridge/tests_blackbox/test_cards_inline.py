@@ -186,7 +186,8 @@ def test_a_site_asked_again_on_another_day_shows_in_the_turn_that_asks_it(bridge
     gate = watched(bridge, fakes, "run_g", "api_g", "vie", tool="mcp_bipagents_files_sandbox_sites_request")
     thread = thread_of(bridge, "api_g", agent="vie")
     text, error = sandbox_call(bridge, "vie", "sandbox_sites_request", host="connect.garmin.example", reason="Garmin")
-    assert not error and "still waiting" in text, text
+    # asked again while its card waits: a refusal the brake counts (sandbox_sites.rs, 08/12), the card still brought here
+    assert error and "You asked already" in text, text
     assert wait_until(lambda: waiting_in(bridge, thread, "vie", "bip-site-"), timeout=10), page(bridge, thread, "vie")
     [inline] = waiting_in(bridge, thread, "vie", "bip-site-")
     assert inline["run_id"] == card["run_id"] and inline["created_at"] > time.time() - 60   # asked now
