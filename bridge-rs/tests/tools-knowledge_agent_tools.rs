@@ -440,7 +440,8 @@ fn the_tools_version_is_the_pythons() {
     // three broad rules and its check in dark mode (fix-perso-pages-design, 2026-11-30), then innerHTML fine on pages
     // that remember, cleaned by the kit's guard (fix-page-raw-html, 2026-12-03), then no first name in the examples
     // (create_page's, tell_family's, rename_self's, the Carnet's page; fix-offers-grounded, 2026-12-06), then app_help,
-    // the app's help (its topics in its schema: a topic added or renamed changes it too; app-help, 2026-12-07).
+    // the app's help (its topics in its schema: a topic added or renamed changes it too; app-help, 2026-12-07), then
+    // app_help's optional `screen` (the button under the reply, agent-opens-screen, 2026-12-09).
     let expected = include_str!("golden/agent_tools_version.txt").trim();
     assert_eq!(agent_tools::tools_version(), expected);
 }
