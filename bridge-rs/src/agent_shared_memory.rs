@@ -1051,7 +1051,12 @@ pub fn view(config: &Config, agent: &AgentConfig) -> Option<Value> {
         json!({"provider": provider, "label": label, "since": since})
     });
     let on = isolated_now(config, agent);
-    let mut view = json!({"on": on, "outside": outside, "locked": locked(config, agent)});
+    let is_locked = locked(config, agent);
+    let mut view = json!({"on": on, "outside": outside, "locked": is_locked});
+    // why it can't be turned off (Alex 09/12), ready to show under the switch
+    if is_locked {
+        view["locked_line"] = json!(crate::limited_use::locked_line(config));
+    }
     // « Isoler cet agent ? » still to ask, once (`ask_after_update`)
     if !on && stored.ask_isolate.contains(&agent.name) {
         view["ask"] = json!(true);

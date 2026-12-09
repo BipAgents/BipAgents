@@ -419,3 +419,59 @@ fn a_place_that_never_had_google_locks_nothing() {
     assert!(bipbridge::limited_use::kept(&config, "ds"), "the doors still refuse DeepSeek");
     assert!(bipbridge::agent_shared_memory::read(&config).google_seen.is_none());
 }
+
+/// Alex 09/12: the person is told at a clear step. Before connecting Google Calendar or Google Drive, their screens
+/// name the agents on a model off the list, which will stay isolated even after a later disconnect (the bridge's
+/// ready-made line, `stays_isolated`); connected, the line is gone. A locked « Isoler » says why (`locked_line`).
+#[test]
+fn the_person_is_told_which_agents_will_stay_isolated() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = place(dir.path());
+    config.browser.language = "fr".into();
+    for (name, shown) in [("vie", "Vie"), ("gpt", "GPT"), ("ds", "Wellness")] {
+        config.agents.get_mut(name).unwrap().display_name = shown.into();
+    }
+    set_model(&config, "gpt", "nous", "hermes-5");
+    // before connecting: both screens name them (the agents on the list never)
+    let calendar = bipbridge::google_calendar::view(&config, None);
+    assert_eq!(
+        calendar["stays_isolated"].as_str(),
+        Some("Ces agents resteront isolés, même si tu déconnectes Google : GPT, Wellness."),
+        "{calendar}"
+    );
+    let drives = bipbridge::drives::listing(&config).unwrap();
+    let google = drives["drives"].as_array().unwrap().iter().find(|d| d["service"] == "google_drive").unwrap().clone();
+    assert_eq!(google["stays_isolated"], calendar["stays_isolated"], "{google}");
+    // the other drives are not Google's: no line
+    let dropbox = drives["drives"].as_array().unwrap().iter().find(|d| d["service"] == "dropbox").unwrap().clone();
+    assert!(dropbox.get("stays_isolated").is_none_or(|v| v.is_null()), "{dropbox}");
+    // one agent: said for one
+    set_model(&config, "gpt", "anthropic", "claude");
+    assert_eq!(
+        bipbridge::google_calendar::view(&config, None)["stays_isolated"].as_str(),
+        Some("Cet agent restera isolé, même si tu déconnectes Google : Wellness.")
+    );
+    // none: no line
+    set_model(&config, "ds", "mistral", "mistral-large");
+    assert!(bipbridge::google_calendar::view(&config, None)["stays_isolated"].is_null());
+    set_model(&config, "ds", "deepseek", "deepseek-chat");
+    // no lock line before Google: « Isoler » can be turned off
+    let ds = config.agent(Some("ds")).unwrap().clone();
+    assert!(bipbridge::agent_shared_memory::view(&config, &ds).unwrap().get("locked_line").is_none());
+    // connected: the screens say nothing more, the locked switch says why
+    connect(&config, &["vie"], &["vie"]);
+    let stored = bipbridge::connections::store_of(&config).read().unwrap();
+    assert!(bipbridge::google_calendar::view(&config, stored.google_calendar.as_ref())["stays_isolated"].is_null());
+    let drives = bipbridge::drives::listing(&config).unwrap();
+    let google = drives["drives"].as_array().unwrap().iter().find(|d| d["service"] == "google_drive").unwrap().clone();
+    assert!(google.get("stays_isolated").is_none_or(|v| v.is_null()), "{google}");
+    let shown = bipbridge::agent_shared_memory::view(&config, &ds).unwrap();
+    assert_eq!(shown["locked"], json!(true));
+    assert_eq!(
+        shown["locked_line"].as_str(),
+        Some("Son modèle peut garder ce qu’il reçoit, et Google a été connecté ici : il reste isolé."),
+        "{shown}"
+    );
+    let vie = config.agent(Some("vie")).unwrap().clone();
+    assert!(bipbridge::agent_shared_memory::view(&config, &vie).unwrap().get("locked_line").is_none());
+}

@@ -194,3 +194,31 @@ fn googles_tools_by_their_keys() {
     assert!(!super::is_google_key("drive:dropbox:abc") && !super::is_google_key("calendar"));
     assert!(!super::is_google_key("mail:0123") && !super::is_google_key("contacts"));
 }
+
+/// The person's lines in every language of the apps (Alex 09/12: very short, plain words).
+#[test]
+fn the_lines_in_every_language() {
+    let two = vec!["Vie".to_string(), "Wellness".to_string()];
+    let one = vec!["Vie".to_string()];
+    for (lang, many, single, locked) in [
+        ("fr", "Ces agents resteront isolés, même si tu déconnectes Google : Vie, Wellness.",
+         "Cet agent restera isolé, même si tu déconnectes Google : Vie.",
+         "Son modèle peut garder ce qu’il reçoit, et Google a été connecté ici : il reste isolé."),
+        ("en", "These agents will stay isolated, even if you disconnect Google: Vie, Wellness.",
+         "This agent will stay isolated, even if you disconnect Google: Vie.",
+         "Its model may keep what it receives, and Google was connected here: it stays isolated."),
+        ("de", "Diese Agenten bleiben isoliert, auch wenn du Google trennst: Vie, Wellness.",
+         "Dieser Agent bleibt isoliert, auch wenn du Google trennst: Vie.",
+         "Sein Modell kann behalten, was es erhält, und Google war hier verbunden: Er bleibt isoliert."),
+        ("es", "Estos agentes seguirán aislados, aunque desconectes Google: Vie, Wellness.",
+         "Este agente seguirá aislado, aunque desconectes Google: Vie.",
+         "Su modelo puede guardar lo que recibe y Google se conectó aquí: sigue aislado."),
+        ("nl", "Deze agents blijven geïsoleerd, ook als je Google loskoppelt: Vie, Wellness.",
+         "Deze agent blijft geïsoleerd, ook als je Google loskoppelt: Vie.",
+         "Zijn model kan bewaren wat het ontvangt en Google was hier verbonden: hij blijft geïsoleerd."),
+    ] {
+        assert_eq!(super::stays_isolated_text(lang, &two), many, "{lang}");
+        assert_eq!(super::stays_isolated_text(lang, &one), single, "{lang}");
+        assert_eq!(super::locked_text(lang), locked, "{lang}");
+    }
+}

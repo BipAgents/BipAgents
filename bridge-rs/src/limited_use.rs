@@ -93,6 +93,55 @@ pub fn google_on(config: &Config) -> bool {
     }
 }
 
+/// The line said before Google is connected (Alex 09/12: the person is told at a clear step), in `lang`, naming the
+/// agents that will stay isolated: very short, plain words.
+pub fn stays_isolated_text(lang: &str, names: &[String]) -> String {
+    let list = names.join(", ");
+    let one = names.len() == 1;
+    match (crate::schedule_words::lang(lang), one) {
+        ("fr", false) => format!("Ces agents resteront isolés, même si tu déconnectes Google : {list}."),
+        ("fr", true) => format!("Cet agent restera isolé, même si tu déconnectes Google : {list}."),
+        ("de", false) => format!("Diese Agenten bleiben isoliert, auch wenn du Google trennst: {list}."),
+        ("de", true) => format!("Dieser Agent bleibt isoliert, auch wenn du Google trennst: {list}."),
+        ("es", false) => format!("Estos agentes seguirán aislados, aunque desconectes Google: {list}."),
+        ("es", true) => format!("Este agente seguirá aislado, aunque desconectes Google: {list}."),
+        ("nl", false) => format!("Deze agents blijven geïsoleerd, ook als je Google loskoppelt: {list}."),
+        ("nl", true) => format!("Deze agent blijft geïsoleerd, ook als je Google loskoppelt: {list}."),
+        (_, false) => format!("These agents will stay isolated, even if you disconnect Google: {list}."),
+        (_, true) => format!("This agent will stay isolated, even if you disconnect Google: {list}."),
+    }
+}
+
+/// The line under a locked « Isoler » (agent_shared_memory `view`'s `locked_line`), in `lang`.
+pub fn locked_text(lang: &str) -> &'static str {
+    match crate::schedule_words::lang(lang) {
+        "fr" => "Son modèle peut garder ce qu’il reçoit, et Google a été connecté ici : il reste isolé.",
+        "de" => "Sein Modell kann behalten, was es erhält, und Google war hier verbunden: Er bleibt isoliert.",
+        "es" => "Su modelo puede guardar lo que recibe y Google se conectó aquí: sigue aislado.",
+        "nl" => "Zijn model kan bewaren wat het ontvangt en Google was hier verbonden: hij blijft geïsoleerd.",
+        _ => "Its model may keep what it receives, and Google was connected here: it stays isolated.",
+    }
+}
+
+/// What a Google service's screen says before it is connected (google_calendar `view`, drives `listing`): the agents
+/// that will stay isolated once it is (they have « Isoler » and are [`kept_for_good`]), by their shown names, sorted;
+/// None when there are none.
+pub fn stays_isolated(config: &Config) -> Option<String> {
+    let mut names: Vec<String> = config
+        .agents
+        .values()
+        .filter(|a| crate::agent_shared_memory::can_isolate(config, &a.name) && kept_for_good(config, &a.name))
+        .map(|a| if a.display_name.trim().is_empty() { a.name.clone() } else { a.display_name.clone() })
+        .collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    (!names.is_empty()).then(|| stays_isolated_text(&crate::notebook::language(config), &names))
+}
+
+/// The line under a locked « Isoler », in the person's language.
+pub fn locked_line(config: &Config) -> String {
+    locked_text(&crate::notebook::language(config)).to_string()
+}
+
 /// What the refusal says (for the apps' log; the apps show their own line): only what is true, no provider named.
 pub fn message(_config: &Config, agent: &str) -> String {
     format!("{agent}: this model may keep what it receives, so no Google data")
