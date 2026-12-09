@@ -153,3 +153,152 @@ def test_a_started_task_is_a_hidden_thread_from_its_start_and_the_line_says_no_t
     page = get(bridge, "/v1/threads/main/timeline", agent="wellness")
     background = page["pending"]["background"]
     assert background and all(b["line"] is None for b in background), background
+
+
+# -- key comments (step 3: key_comments.rs) and the task's context (step 4) ------------------------------------------
+
+FOUND = "La carte à 130 € n'existe plus chez Terra Moka, il y a 2 × 65 €."
+
+
+def task_running(bridges, fakes, hold=0.3, rounds=10_000):
+    fakes.hermes.v0225 = True
+    fakes.hermes.rounds = rounds
+    fakes.hermes.add_session("api_main", [user("Achète la carte cadeau Terra Moka à 130 €"), agent("Je m'en occupe.")],
+                             title="Bot Chat", last_active=time.time() - 30, started_at=1)
+    bridge = with_device(bridges)
+    bridge.config["jobs"] = {"key_comment_hold_seconds": hold}
+    bridge.start()
+    give_token(bridge)
+    made = call(bridge, "start_task", {"title": "Carte cadeau Terra Moka", "instructions":
+                                       "Acheter la carte cadeau Terra Moka de 130 € sur leur site."}, session="api_main")
+    assert not made["isError"], text_of(made)
+    [job] = tasks(bridge)
+    return bridge, job
+
+
+def agent_texts(bridge):
+    page = get(bridge, "/v1/threads/main/timeline", agent="wellness")
+    return [i.get("text") for i in page["items"] if i.get("role") == "agent"]
+
+
+def test_a_tasks_key_comment_shows_as_the_agents_own_message_in_the_main_conversation(bridges, fakes):
+    """`tell_person` from the task's run: after its hold, an ordinary message of the agent where the task was asked
+    (no task title, no label), pushed like its messages."""
+    bridge, job = task_running(bridges, fakes)
+    told = call(bridge, "tell_person", {"text": FOUND}, session=job["session_id"])
+    assert not told["isError"] and text_of(told).startswith("Told to your person"), told
+    assert wait_until(lambda: FOUND in agent_texts(bridge), timeout=10), agent_texts(bridge)
+    assert not any("Carte cadeau Terra Moka" in (t or "") for t in agent_texts(bridge))
+    rows = [r for r in get(bridge, "/v1/notifications")["notifications"] if r.get("preview") == FOUND or r.get("text") == FOUND]
+    main = get(bridge, "/v1/threads/main", agent="wellness")
+    assert all(r["c"] == main["id"] for r in rows), rows
+
+
+def test_the_bridge_caps_the_key_comments(bridges, fakes):
+    """Hard limits whatever the model does: only from a task's run, 200 characters, plain words, one per ten minutes
+    in a conversation (two per task), never twice the same thing; a refusal is a plain answer, not an error."""
+    bridge, job = task_running(bridges, fakes)
+    session = job["session_id"]
+    # (a refusal goes out as a plain answer, never `isError`: tool_answers.rs)
+    outside = call(bridge, "tell_person", {"text": FOUND}, session="api_main")
+    assert "background task's run only" in text_of(outside), outside
+    long = call(bridge, "tell_person", {"text": "Je compare encore les offres " * 12}, session=session)
+    assert text_of(long).startswith("Not sent: too long"), long
+    technical = call(bridge, "tell_person", {"text": "/home/build/run_8a7f.json HTTP 500"}, session=session)
+    assert text_of(technical).startswith("Not sent"), technical
+    assert text_of(call(bridge, "tell_person", {"text": FOUND}, session=session)).startswith("Told")
+    again = call(bridge, "tell_person", {"text": "Le site demande un compte, j'en crée un pour toi."}, session=session)
+    assert text_of(again) == "Not now: keep it for your report.", again
+    assert wait_until(lambda: FOUND in agent_texts(bridge), timeout=10)
+    time.sleep(1.0)
+    assert agent_texts(bridge).count(FOUND) == 1 and not any("compte" in (t or "") for t in agent_texts(bridge))
+
+
+def test_a_key_comment_held_while_the_task_ends_is_left_to_its_result(bridges, fakes):
+    """Nothing just before the result: a key comment still held when its task ends is dropped (the result says it)."""
+    bridge, job = task_running(bridges, fakes, hold=25, rounds=1)
+    assert text_of(call(bridge, "tell_person", {"text": FOUND}, session=job["session_id"])).startswith("Told")
+    assert wait_until(lambda: tasks(bridge)[0]["state"] == "done", timeout=30)
+    time.sleep(27)
+    assert FOUND not in agent_texts(bridge)
+
+
+def test_a_task_starts_with_the_last_messages_of_its_conversation(bridges, fakes):
+    """Step 4: the task's first message carries the last exchanges of the conversation it was asked from (the person's
+    « 130 € » there, whatever the agent wrote in its instructions), as a note, never the hidden notes."""
+    fakes.hermes.v0225 = True
+    fakes.hermes.rounds = 10_000
+    fakes.hermes.add_session("api_main", [
+        user("Trouve-moi une carte cadeau Terra Moka"), agent("Il y a 65 € et 130 €, laquelle ?"),
+        user("La 130 € s'il te plaît\n\n<!--bip:now jeudi 9 décembre -->"), agent("Je m'en occupe.")],
+        title="Bot Chat", last_active=time.time() - 30, started_at=1)
+    bridge = with_device(bridges).start()
+    give_token(bridge)
+    made = call(bridge, "start_task", {"title": "Carte Terra Moka", "instructions": "Acheter la carte cadeau Terra Moka."},
+                session="api_main")
+    assert not made["isError"], text_of(made)
+    assert wait_until(lambda: fakes.hermes.started, timeout=10)
+    said = next(iter(fakes.hermes.started.values()))["input"]
+    head, note = said.split("\n\n<!--bip:task-context\n", 1)
+    assert head.startswith("Carte Terra Moka\n\nAcheter la carte cadeau Terra Moka."), said
+    assert "- The person: La 130 € s'il te plaît" in note and "- You: Il y a 65 € et 130 €, laquelle ?" in note, note
+    assert "bip:now" not in note
+
+
+# -- the person's words to the right task (step 5: tell_task, stop_task, the « Under way » note) ----------------------
+
+def two_tasks(bridges, fakes, rounds=10_000):
+    fakes.hermes.v0225 = True
+    fakes.hermes.rounds = rounds
+    fakes.hermes.add_session("api_main", [user("Achète la carte cadeau et réserve le restaurant"), agent("C'est parti.")],
+                             title="Bot Chat", last_active=time.time() - 30, started_at=1)
+    bridge = with_device(bridges).start()
+    give_token(bridge)
+    for title, words in [("Carte cadeau Terra Moka", "Acheter la carte cadeau Terra Moka de 65 €."),
+                         ("Restaurant samedi", "Réserver une table pour quatre samedi soir près de la maison.")]:
+        made = call(bridge, "start_task", {"title": title, "instructions": words}, session="api_main")
+        assert not made["isError"], text_of(made)
+    card, restaurant = tasks(bridge)
+    return bridge, card, restaurant
+
+
+def test_tell_task_reaches_the_right_task_and_stop_task_stops_only_it(bridges, fakes):
+    bridge, card, restaurant = two_tasks(bridges, fakes)
+    told = call(bridge, "tell_task", {"id": card["id"], "text": "Prends plutôt la carte à 130 €."}, session="api_main")
+    assert not told["isError"] and "Passed on" in text_of(told), told
+    [steer] = fakes.hermes.steers
+    assert steer["run_id"] == card["run_id"] and steer["run_id"] != restaurant["run_id"], steer
+    assert "Prends plutôt la carte à 130 €." in steer["body"]["input"]
+    stopped = call(bridge, "stop_task", {"id": restaurant["id"]}, session="api_main")
+    assert not stopped["isError"] and "stopped" in text_of(stopped), stopped
+    assert wait_until(lambda: {t["id"]: t["state"] for t in tasks(bridge)}[restaurant["id"]] in ("stopping", "done"))
+    assert {t["id"]: t["state"] for t in tasks(bridge)}[card["id"]] == "running"
+    # a task's own run passes nothing on, an id of nobody's task is refused
+    inside = call(bridge, "tell_task", {"id": restaurant["id"], "text": "x"}, session=card["session_id"])
+    assert "background task" in text_of(inside), inside
+    assert "No such task" in text_of(call(bridge, "tell_task", {"id": "t000000000000", "text": "x"}, session="api_main"))
+    assert len(fakes.hermes.steers) == 1
+
+
+def test_a_finished_task_told_more_is_started_again_with_the_words(bridges, fakes):
+    bridge, card, _ = two_tasks(bridges, fakes, rounds=1)
+    assert wait_until(lambda: all(t["state"] == "done" for t in tasks(bridge)), timeout=40)
+    runs = len(fakes.hermes.started)
+    told = call(bridge, "tell_task", {"id": card["id"], "text": "Ajoute un petit mot pour l'anniversaire."},
+                session="api_main")
+    assert not told["isError"] and "started again" in text_of(told), told
+    again = [r for r in list(fakes.hermes.started.values())[runs:] if r["session_id"] == card["session_id"]]
+    assert again and "Ajoute un petit mot pour l'anniversaire." in again[0]["input"], fakes.hermes.started
+
+
+def test_the_persons_message_carries_the_tasks_under_way_for_the_agent_to_route(bridges, fakes):
+    """The hidden « Under way » note on each message of the conversation the tasks were started from: their ids and
+    titles, and the routing rule; none once they are over."""
+    bridge, card, restaurant = two_tasks(bridges, fakes)
+    sent = bridge.post("/v1/threads/main/messages", headers=AUTH,
+                       json={"agent": "wellness", "client_id": "c" * 32, "text": "En fait prends la carte à 130 €"})
+    assert sent.status_code == 200 and sent.json()["state"] == "started", sent.text
+    said = fakes.hermes.started[sent.json()["run_id"]]["input"]
+    assert "<!--bip:tasks\nUnder way in the background, started from here:" in said, said
+    assert f"- {card['id']} « Carte cadeau Terra Moka »" in said and f"- {restaurant['id']} « Restaurant samedi »" in said
+    assert "tell_task(id, text)" in said and said.rstrip().endswith("En fait prends la carte à 130 €"), said

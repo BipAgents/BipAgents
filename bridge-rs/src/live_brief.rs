@@ -1041,9 +1041,13 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
     // « crée un agent » (agent_create.rs): the family's names for Bip's « for whom », read only then
     let family = if crate::agent_create::asks_for_agent(text) { crate::agent_create::family_names(state) } else { Vec::new() };
     // what the bridge posted in this conversation under the agent's name since (posted.rs): by its thread
-    let conversation = match crate::threads::threads_of(state).thread_of(agent, session).await {
-        Some(thread) => thread.id,
-        None => session.to_string(),
+    let threads = crate::threads::threads_of(state);
+    let shown = threads.thread_of(agent, session).await;
+    let conversation = shown.as_ref().map_or_else(|| session.to_string(), |t| t.id.clone());
+    // its sessions, for the agent's tasks under way started from here (jobs.rs `under_way_note`)
+    let (sessions, main) = match &shown {
+        Some(t) => (threads.segments(&t.id).await.unwrap_or_default().into_iter().map(|s| s.session_id).collect(), t.kind == "main"),
+        None => (vec![session.to_string()], false),
     };
     let (agent, session, text, kinds) = (agent.clone(), session.to_string(), text.to_string(), kinds.to_vec());
     // the name the person gave their relatives: a first name already known (first_name.rs)
@@ -1096,6 +1100,8 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
                 // what is coming with no plan: an appointment, a trip (plans/sources.rs), told once
                 crate::plans::sources::take_note(&config, &agent.name, &session),
                 crate::feature_tips::on_message(&config, &agent.name, &session, &text, &kinds, &moment, crate::py::time_time()),
+                // its background tasks under way from here: it routes the person's words (tell_task / stop_task)
+                crate::jobs::under_way_note(&config, &agent.name, &sessions, main, now),
                 // a voice message: its reply will be listened to (spoken.rs, the radio rules)
                 kinds.iter().any(|k| k == "voice").then(|| crate::spoken::voice_note(&lang)),
                 // a new agent asked for: Bip's questions, or the card to Bip (agent_create.rs)

@@ -87,6 +87,16 @@ impossible).
 | `live` | A Live call's throwaway session (live_brief.rs) | no | the Live call |
 | `room` | A group discussion: rooms.rs keeps its store (`data_dir/rooms/<id>.json`), served as the thread `room:<id>` (§6.6) | `GET /v1/threads?kind=room` | rooms.rs |
 
+A background task shows in the conversation it was asked from only (09/12): the agent's usual working line
+(`pending.background`, no title), at most `PER_TASK` (2) key comments the task's run writes with `tell_person`
+(key_comments.rs: ordinary messages of the agent, 200 characters, plain words, one per 10 min per conversation, never
+twice the same, held 60 s and dropped when the result comes first; the conversation's agent gets them as a note with
+the person's next message), its cards and questions, and its result (handback.rs). Its first message carries the
+conversation's last exchanges (jobs.rs `context_note`: 6 messages, ~2,000 tokens, no hidden notes). Each message of
+the person there carries a hidden « Under way » note (jobs.rs `under_way_note`: the agent's tasks from there, id,
+title, age); the agent routes the words itself with `tell_task(id, text)` (steered into the run, kept for a waiting
+task, a task over started again with them) or `stop_task(id)` — the person never picks a task.
+
 `hidden` threads are returned with `include_hidden=1` only. A sub-agent's run (`delegate_task`), a branch or a reset
 child is never a segment of anything: it is ignored.
 

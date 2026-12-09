@@ -249,6 +249,8 @@ static TOOL_LIST: LazyLock<Vec<Value>> = LazyLock::new(|| {
     tools.extend(reminders::reminder_tools());
     tools.push(crate::live_calls::after_call_tool()); // what to make once a voice call ends (live_calls.rs)
     tools.push(crate::jobs::start_task_tool());
+    tools.push(crate::key_comments::tool()); // a task's few key comments (key_comments.rs), refused elsewhere
+    tools.extend([crate::jobs::tell_task_tool(), crate::jobs::stop_task_tool()]); // the person's words to the right task
     tools.push(crate::routes::route_tool());
     tools.push(crate::maps::tool());
     tools.push(crate::dates::tool());
@@ -1632,6 +1634,15 @@ pub async fn call_tool(
 ) -> anyhow::Result<Dict> {
     if name == crate::jobs::START_TASK {
         return crate::jobs::start_tool(jobs.as_ref(), agent, arguments).await;
+    }
+    if name == crate::key_comments::TOOL_NAME {
+        return Ok(crate::jobs::tell_person_call(jobs.as_ref(), agent, arguments).await);
+    }
+    if name == crate::jobs::TELL_TASK {
+        return Ok(crate::jobs::tell_task_call(jobs.as_ref(), agent, arguments).await);
+    }
+    if name == crate::jobs::STOP_TASK {
+        return Ok(crate::jobs::stop_task_call(jobs.as_ref(), agent, arguments).await);
     }
     if name == crate::notebook::fill::TOOL_NAME {
         return crate::notebook::fill::tool_call(jobs.as_ref(), agent).await;

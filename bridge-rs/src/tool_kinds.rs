@@ -58,6 +58,7 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "afterCall", names: &["after_call"], prefixes: &[], step: None },
     Kind { id: "appHelp", names: &["app_help"], prefixes: &[], step: None },
     Kind { id: "startTask", names: &["start_task", "notebook_fill"], prefixes: &[], step: Some("startTask") },
+    Kind { id: "taskWord", names: &["tell_task", "stop_task", "tell_person"], prefixes: &[], step: None },
     Kind { id: "proposeAgent", names: &["propose_agent"], prefixes: &[], step: Some("proposeAgent") },
     Kind { id: "payment", names: &["list_cards", "pay_with_card", "pay_with_link", "confirm_payment", "cancel_payment"], prefixes: &[], step: Some("payment") },
     Kind { id: "image", names: &["image_generate"], prefixes: &[], step: Some("image") },
@@ -121,7 +122,7 @@ pub const KINDS: &[Kind] = &[
 ];
 
 /// The agent's bookkeeping (its memory, its to-do list, finding a tool…): never the call a turn « starts with ».
-pub const BOOKKEEPING: &[&str] = &["memory", "knowledge", "todo", "skills", "findTool", "voices", "pages", "clarify", "tool", "heavyWorkDone", "appHelp"];
+pub const BOOKKEEPING: &[&str] = &["memory", "knowledge", "todo", "skills", "findTool", "voices", "pages", "clarify", "tool", "heavyWorkDone", "appHelp", "taskWord"];
 
 /// A step's words in fr, en, de, es: one call, several (« {n} » the count); `backstage`: the agent's own workings
 /// (calculations, files, its notes…), never counted in an automatic « Étapes » list.

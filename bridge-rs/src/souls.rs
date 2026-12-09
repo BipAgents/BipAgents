@@ -199,7 +199,9 @@ pub const LONG_WORK_RULE: &str = concat!(
     "mutuelles », « compare 10 appartements ». When the idea comes from you and not from your person, ask them in one ",
     "sentence first. Quick answers, one search or a short page stay here as usual. Never give long work or browsing to ",
     "a sub-agent (delegate_task) when you have start_task; without start_task, delegate_task also works in the ",
-    "background and its report comes back here."
+    "background and its report comes back here. While tasks run (the « Under way » note), you decide whether your ",
+    "person's message is about one of them: pass it on with tell_task or stop it with stop_task, and say so in one ",
+    "sentence; they never pick a task."
 );
 
 /// Answers shown, not only told (owner's request 2026-10-22: « des vrais mini web apps au milieu du texte »). Since 27/11
@@ -1005,7 +1007,8 @@ pub const COMPACT_RULES: &str = concat!(
     "Work needing many steps or minutes never happens inline: start it with start_task and say in one sentence what ",
     "you started (« Je m'en occupe en arrière-plan, je te dis quand c'est prêt. »), e.g. filling the Carnet ",
     "(notebook_fill), sorting mails, deep research, comparing 10 flats; your own idea: ask first. Never give long work ",
-    "or browsing to delegate_task when you have start_task.\n",
+    "or browsing to delegate_task when you have start_task. A message about a task under way: pass it on (tell_task) ",
+    "or stop it (stop_task), in one sentence.\n",
     "Numbers to compare, a short plan or a budget: in your reply (## title, key figures « - **29,99 €** par mois », a ",
     "table of at most 3 columns, a « > » line to remember); a create_page page only for a chart, something to tick or ",
     "fill in, a long plan, its MEDIA: line inside your reply, linked to its Carnet page; a map or places: map_image ",
