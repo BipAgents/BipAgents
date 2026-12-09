@@ -328,8 +328,6 @@ pub fn setup_task(config: &Config, agent: &str, job: &str, session: &str) -> any
     // a background task WHY found no reason, ASK made no card (« not the person's own ») and STATE never saw the
     // « Oui » (Alex's Vinted job, 04/12)
     settings["agent"] = json!(agent);
-    // what it may send forms to: the agent's own file, read live (the person's « Oui » to the task lands there)
-    settings["send_sites"] = json!(parent.join(crate::browser_mcp::SEND_SITES_FILE).to_string_lossy());
     let path = place.join("mcp.json");
     {
         let _one = SETTINGS_WRITING.lock().unwrap_or_else(|e| e.into_inner());
@@ -1695,7 +1693,7 @@ pub fn mcp_server(engine: &str, agent: &str, proxy: Option<&Path>) -> Value {
         // bip-browser-mcp bounds each call itself (its `call_limit`, `ready_seconds`); a bot check that still blocks
         // waits for the person's hand (browser_mcp.rs `hand_over`, `hand_wait_seconds` in its settings)
         server["timeout"] = json!(crate::browser_mcp::PROXIED_TIMEOUT);
-        // each call says its Hermes session (patch 0028): a task's « Oui » to « Envoyer sur ce site ? » is its own
+        // each call says its Hermes session (patch 0028): a task's calls reach its own browser
         server["call_context"] = json!(true);
     }
     server
@@ -1723,6 +1721,8 @@ pub fn proxy_config(config: &Config, agent: &str, engine: &str, ports: &IndexMap
         "idle": config.browser.idle_minutes as u64 * 60,
         "ended": place.join("ended").to_string_lossy(), "after_run": crate::browser_mcp::AFTER_RUN_SECONDS,
         "rescue": place.join("rescue").to_string_lossy(),
+        // the public phishing and scam lists' digests: the quick check of what a form sends (send_check.rs)
+        "danger": crate::send_guard::danger_path(config).to_string_lossy(),
         // a bot check that still blocks: how long the call waits for the person's hand, under Hermes' timeout for
         // this proxy (`mcp_server`, `PROXIED_TIMEOUT`)
         "hand_wait_seconds": crate::browser_mcp::HAND_WAIT_SECONDS,
@@ -1807,9 +1807,6 @@ pub async fn prepare_with(host: &Host, config: &Config, agent: &AgentConfig, run
     crate::py::chmod(&password.to_string_lossy(), 0o600)?;
     let secret = ensure_cdp_secret(&place)?;
     write_ports(&place, &ports)?;
-    // what its browser may send forms to (form_send.rs, audit 1.2)
-    crate::form_send::refresh(config, name);
-
     // through the agents' proxy where the sandboxes are isolated (send_guard.rs): its network and the proxy up first,
     // else straight out as before
     let cdp_port = ports.get("cdp").copied().unwrap_or(0);

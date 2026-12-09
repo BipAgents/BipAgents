@@ -468,6 +468,9 @@ pub fn proxy_command(config: &Config, podman: &str) -> Vec<String> {
         // the offer's piracy/tracker list (send_guard.rs), when the bridge keeps one
         "-e",
         &format!("BIP_BLOCKLIST=/bip/policy/{}", crate::send_guard::BLOCKLIST_FILE),
+        // the public phishing and scam lists' digests (send_check.rs), on every install
+        "-e",
+        &format!("BIP_DANGER=/bip/policy/{}", crate::send_check::DANGER_FILE),
     ]);
     // the agents' visible browsers (send_guard.rs): known by their address on their own network
     if let (true, Some(browsers)) =
@@ -1392,7 +1395,6 @@ pub fn tools() -> Vec<Value> {
         }),
     ]
     .into_iter()
-    .chain(crate::sandbox_sites::tools())
     // a file of the agent's to one of its services (service_files.rs): asked of the person until allowed for good
     .chain([crate::service_files::tool()])
     .collect()
@@ -1729,8 +1731,8 @@ save it in /envoi and give it with give_file; a page goes through create_page. T
 downloaded: /telechargements) to one of your services, use send_file_to_service, never its content in a tool. Your \
 drafts, test scripts and other working files go in /workspace/brouillons: what stays a week unchanged there is \
 removed by itself, so never keep there what your person needs. Your sandbox reaches the package registries (pip, \
-npm…) and the sites your person allowed (sandbox_sites lists them); another site your programs need: sandbox_sites_request asks your person (a site refused to your programs is asked \
-about by itself). Read web pages with your web tools or your browser, never curl or a script; programs only for an \
+npm…) and any public site, with no card; a site on the phishing and scam lists is refused (« Site refused »): tell \
+your person in one plain sentence. Read web pages with your web tools or your browser, never curl or a script; programs only for an \
 API or data your person asked for.";
 
 /// The file tools' MCP endpoint (same token as the bridge's other tools).
@@ -1788,31 +1790,6 @@ async fn mcp(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> 
             };
             if name == crate::service_files::TOOL_NAME {
                 return Ok(reply(crate::service_files::call(&config, &agent, &arguments).await));
-            }
-            if [crate::sandbox_sites::LIST, crate::sandbox_sites::REQUEST].contains(&name.as_str()) {
-                let (c, a) = (config.clone(), agent.clone());
-                // the turn calling it: a « Refuser » in that turn answers a second request at once
-                let turn = state.hub.turn_of(&agent.name, crate::sandbox_sites::REQUEST).map(|t| t.run_id);
-                let tool = name.clone();
-                let (mut text, is_error, card) = match tokio::task::spawn_blocking(move || {
-                    crate::sandbox_sites::call(&c, &a, &name, &arguments, turn.as_deref())
-                })
-                .await
-                {
-                    Ok(done) => done,
-                    Err(err) => return Ok(reply(failed(&tool, err))),
-                };
-                if let Some(card) = card {
-                    // in its turn's conversation before anyone can answer it (card_place.rs)
-                    let run = format!("{}{}", crate::sandbox_sites::RUN_PREFIX, card.id);
-                    crate::card_place::place_made(&state, &agent, &run, crate::sandbox_sites::REQUEST).await;
-                    if crate::sandbox_sites::notified(&state, &agent, &card).await {
-                        // validated at once (« Seulement le critique », approval_level.rs): the agent may send now
-                        text = format!("{text}\n\nApproved at once (your person validates only what is critical): you may \
-send to {} now.", card.host);
-                    }
-                }
-                return Ok(reply(tool_text(&text, is_error)));
             }
             let tool = name.clone();
             let result = match tokio::task::spawn_blocking(move || call(&config, &agent, &name, &arguments)).await {

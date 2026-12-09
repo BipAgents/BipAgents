@@ -1221,8 +1221,6 @@ fn line_beside(state: &AppState, agent: &AgentConfig, thread: &Thread, run: &str
 /// `POST /v1/threads/{thread}/stop`: the turn going on in the conversation stopped (Hermes then ends it cancelled), and
 /// the background tasks launched from it (`tasks`: how many, when any).
 pub async fn stop(state: &AppState, agent: &AgentConfig, thread: &Thread) -> ApiResult<Value> {
-    // the person stopped it: their « Oui » for sending forms ends with it (form_send.rs, review of 18/11, F3)
-    crate::form_send::end_windows(&state.config(), &agent.name);
     let threads = threads_of(state);
     let segments = threads.line(agent, thread).await.map_err(unavailable)?;
     let tip = segments.last().map(|s| s.session_id.clone());

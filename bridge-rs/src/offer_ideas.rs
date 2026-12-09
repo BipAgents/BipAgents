@@ -420,8 +420,6 @@ pub struct Have {
     /// A mailbox's calendar (CalDAV): read.
     pub caldav: bool,
     pub browser: bool,
-    /// The sites its browser may send to already (« Sites autorisés »).
-    pub sites: Vec<String>,
     pub routines: bool,
     /// It may write connectors (a watcher is one).
     pub watchers: bool,
@@ -505,7 +503,6 @@ pub fn have(config: &Config, agent: &AgentConfig, bridge_tools: &BTreeSet<String
                 .collect::<Vec<String>>()
         })
         .collect();
-    let sites = crate::sandbox_sites::send_hosts(config, name);
     Have {
         tools,
         connectors,
@@ -515,7 +512,6 @@ pub fn have(config: &Config, agent: &AgentConfig, bridge_tools: &BTreeSet<String
         google_calendar: crate::google_calendar::offered(config, name),
         caldav: crate::caldav::shared_with(config, name),
         browser,
-        sites,
         routines: crate::routines::enabled(config, name),
         watchers: crate::connectors::offered(config, agent),
         tasks: bridge_tools.contains("start_task"),
@@ -633,7 +629,7 @@ pub struct Checked {
     /// « Avec : … », whole.
     pub uses_text: String,
     pub later_text: Option<String>,
-    /// A site its browser never sent to.
+    /// A site its browser never sent to (none since 09/12/2026: no site asks the person any more, send_check.rs).
     pub site: Option<String>,
     pub site_text: Option<String>,
     pub routine: Option<RoutineAsk>,
@@ -721,7 +717,7 @@ a skill, a mailbox, a calendar, your browser, a routine, a watcher or a task)"))
             pieces.push(piece);
         }
     };
-    let mut site = None;
+    let site: Option<String> = None;
     let mut routine = None;
     let mut kept = Vec::new();
     for u in &uses {
@@ -833,13 +829,6 @@ a skill, a mailbox, a calendar, your browser, a routine, a watcher or a task)"))
                 };
                 if let Some(never) = crate::bot_hosts::never(&host) {
                     return Err(not_done(crate::bot_hosts::refusal(&host, never)));
-                }
-                let allowed = |s: &String| {
-                    let s = s.trim_start_matches("*.").trim_end_matches('.').to_lowercase();
-                    !s.is_empty() && (host == s || host.ends_with(&format!(".{s}")))
-                };
-                if !have.sites.iter().any(allowed) {
-                    site = Some(host.clone());
                 }
                 item["site"] = json!(host);
                 add(format!("{} ({host})", t.browser));

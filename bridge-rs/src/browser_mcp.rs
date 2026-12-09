@@ -1244,15 +1244,15 @@ pub fn own_refusal(response: &Dict) -> bool {
         .contains(&text)
         // the credit used (the month's, or the week's with its day back)
         || crate::credit::is_browser_refused(text)
-        // the first form to a site (audit 1.2): the person's OK to ask, no failure of the page
-        || text.starts_with(SEND_ASK_START)
+        // a sending the quick check stopped (send_check.rs): said to the person by the agent, no failure of the page
+        || text.starts_with(SEND_CHECK_START)
         // a site whose bot check was handed over (antibot-guard), a form whose captcha is the person's
         || text.starts_with(CHECK_REFUSED_START)
         || text.starts_with(CHECK_FORM_START)
 }
 
-/// How `send_ask_text` starts.
-const SEND_ASK_START: &str = "Not done: this sends a form to ";
+/// How a refusal of the quick check starts (send_check.rs `refusal`).
+const SEND_CHECK_START: &str = "Not sent to ";
 
 /// A new isolated world of `frame` in an attached tab (`read_only`): its execution context, None when it can't be had.
 async fn isolated_world(cdp: &mut crate::card_fill::Cdp, session: &str, frame: &str, name: &str) -> Option<i64> {
@@ -1790,95 +1790,53 @@ pub const VAULT_TYPED_FILE: &str = "vault-typed.json";
 /// How long such an identifier is left alone by the card checks (a login form is sent within minutes).
 pub const VAULT_TYPED_SECONDS: f64 = 1800.0;
 
-// --- the first form sent to a site (security audit 1.2, 17/11) -----------------------------------------------------
+// --- what a form sends, checked (owner 09/12/2026: no card for any site) ------------------------------------------
 //
-// Hermes' `stealth` server has no `trust: untrusted` (every click would be a card), and the egress proxy lets the
-// browser send a few MB an hour to any site: a message, a contact form or a setting changed on a site the person is
-// logged into went through with no card, on the model's word alone (a page that asks it to). Alex, 17/11: « Oui, 1re
-// fois par site ». Reading stays free everywhere; the first time the agent's browser would SEND a form to a site
-// (`target_script`'s `send`: a click on a form's send button; its `enter`: Enter in one of its fields) to a host not
-// allowed for this agent (the form's `action`, its button's `formaction`), the call is refused with `send_ask_text`; a
-// script sends nothing (it only runs once V8 proves it only reads, `read_only`). The agent calls `ask_to_send`
-// (form_send.rs), a card asks the person « Envoyer sur
-// ce site ? » (« Oui »: this one sending; « Toujours autoriser »: kept in « Sites autorisés »), then it does the
-// same step again. A search form (role=search, a search field, or a `get` form with one text field) is reading. The
-// bridge writes what is allowed beside `busy` (`SEND_SITES_FILE`: the sites validated for sending, and each « Oui »'s
-// grant for its ten minutes, `window`; a vault fill's one-use grant, used once by this proxy, `first_refused`). The vault's fills (vault_login,
-// vault_create_login) grant their site's next sending, and a card payment never passes here (the bridge presses the
-// pay button itself, card_pay.rs).
+// Until 09/12 the first form the agent's browser sent to a host asked the person « Envoyer sur ce site ? » (audit
+// 1.2, 17/11): one card per exact host, its « Oui » for ten minutes and one conversation, so one shop with its
+// tracker and its ordering platform asked three cards and more (Terra Moka, 09/12). Now a form sent by a click on its
+// send button, Enter or Space in it is checked in microseconds (send_check.rs `check_form`): its host against the
+// public phishing and scam lists (`danger`: the bridge's digests file, browsers.rs), and what the agent typed into its
+// visible fields (never hidden fields nor passwords) for a card's number, a secret or an encoded blob to another
+// site. A hit: that one sending is not made and the agent tells its person in one sentence (`send_check::refusal`).
+// A script still sends nothing (it only runs once V8 proves it only reads, `read_only`).
 
-/// What the bridge allows this agent's browser to send forms to, beside `busy` (form_send.rs writes it):
-/// `{"always": [host or *.domain…], "once": [{"id", "host", "until"}]}`.
-pub const SEND_SITES_FILE: &str = "send-sites.json";
+/// A send target as the page's script gives it (`SEND_JS` `sendHost`): the host the form goes to, the page's host and
+/// what the agent typed, separated by U+001F (`SEP`); a bare host from an older script.
+const SEP: char = '\u{1f}';
 
-/// What the agent reads instead of a form sent to `host`, not allowed yet (`guard`).
-pub fn send_ask_text(host: &str) -> String {
-    format!(
-        "Not done: this sends a form to {host}, and your browser never sends anything to a site for the first time \
-         without your person's OK (reading stays free). Call ask_to_send with site \"{host}\" and, in a few plain \
-         words, what you send: a card asks your person « Envoyer sur ce site ? », and ask_to_send answers once they \
-         did. Put the same step again in the same reply, right after ask_to_send: it goes through if they said yes, and \
-         is refused again if not. If you have no ask_to_send, tell them they can allow {host} in your « Sites \
-         autorisés ». Nothing was sent."
-    )
-}
-
-/// `host` covered by `sites` (a host, or `*.domain`: that domain and its subdomains).
-pub fn send_covered(sites: &[String], host: &str) -> bool {
-    let host = host.trim().trim_end_matches('.').to_lowercase();
-    !host.is_empty()
-        && sites.iter().any(|s| {
-            let s = s.trim().to_lowercase();
-            match s.strip_prefix("*.") {
-                Some(base) => host == base || host.ends_with(&format!(".{base}")),
-                None => s == host,
-            }
-        })
-}
-
-/// What `SEND_SITES_FILE` allows for `host` now: `Some(None)` always or for now (a person's « Oui », `window`, for its
-/// ten minutes), `Some(Some(id))` a one-use grant not used yet (`used`: a vault fill's), None nothing.
-/// `session`: the call's Hermes session (patch 0028); a « Oui » given to another session's question doesn't count.
-pub fn send_allowed(
-    path: &Path,
-    host: &str,
-    used: &std::collections::HashSet<String>,
-    now: f64,
-    session: Option<&str>,
-) -> Option<Option<String>> {
-    let file = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())?;
-    let list = |v: Option<&Value>| -> Vec<String> {
-        v.and_then(Value::as_array).map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_string)).collect()).unwrap_or_default()
-    };
-    if send_covered(&list(file.get("always")), host) {
-        return Some(None);
-    }
-    file.get("once").and_then(Value::as_array)?.iter().find_map(|grant| {
-        let id = grant.get("id").and_then(Value::as_str)?;
-        let until = grant.get("until").and_then(Value::as_f64).unwrap_or(0.0);
-        let site = grant.get("host").and_then(Value::as_str)?.to_string();
-        let window = grant.get("window").and_then(Value::as_bool) == Some(true);
-        let other = match (grant.get("session").and_then(Value::as_str), session) {
-            (Some(granted), Some(calling)) => granted != calling,
-            _ => false,
-        };
-        (until > now && !other && (window || !used.contains(id)) && send_covered(&[site], host))
-            .then(|| (!window).then(|| id.to_string()))
+/// The quick check of the send targets `values` (`sendHost`'s), `danger` the digests file: the refusal the agent
+/// reads for the first that fails it, None when all pass.
+pub fn send_refusal(values: &[String], danger: Option<&Path>) -> Option<String> {
+    values.iter().find_map(|value| {
+        let mut parts = value.splitn(3, SEP);
+        let host = parts.next().unwrap_or("").trim().to_lowercase();
+        let page = parts.next().unwrap_or("").trim().to_lowercase();
+        let typed = parts.next().unwrap_or("");
+        if host.is_empty() {
+            return None;
+        }
+        crate::send_check::check_form(&host, &page, typed, danger).map(|why| crate::send_check::refusal(&why, &host))
     })
 }
 
-/// The page's side, in `target_script`: whether a form is a search (`searchForm`), and the host a form sends to
-/// (`sendHost`: its button's `formaction`, else its `action`, else the page; '' for a search). A search is a `get` form
+/// The page's side, in `target_script`: whether a form is a search (`searchForm`), and where a form sends (`sendHost`:
+/// the host of its button's `formaction`, else its `action`, else the page's; '' for a search; with the page's host
+/// and what was typed in its visible fields, `SEP` between them, for the quick check). A search is a `get` form
 /// only (review R4, 18/11: a POST message form whose recipient picker is a search field sends).
 const SEND_JS: &str = "const searchForm = (f) => { const get = ['', 'get'].includes((f.getAttribute('method') || '').toLowerCase()); \
 if (get && ((f.getAttribute('role') || '').toLowerCase() === 'search' || f.querySelector('input[type=search]'))) return true; \
 const texts = [...f.querySelectorAll('input, textarea')].filter((i) => i.tagName === 'TEXTAREA' || !['hidden', 'submit', 'button', 'image', 'reset', 'checkbox', 'radio'].includes((i.getAttribute('type') || 'text').toLowerCase())); \
 return get && texts.length <= 1 \
 && !f.querySelector('textarea, input[type=password], input[type=email], input[type=tel], input[type=file]'); }; \
-const sendHost = (f, b) => { if (!f || searchForm(f)) return ''; const d = f.ownerDocument; \
+const sendTo = (f, b) => { if (!f || searchForm(f)) return ''; const d = f.ownerDocument; \
 const a = (b && b.getAttribute && b.getAttribute('formaction')) || f.getAttribute('action') || ''; \
 try { const u = new URL(a || d.location.href, d.baseURI); return (u.protocol === 'http:' || u.protocol === 'https:') ? u.hostname : (d.location.hostname || ''); } \
-catch (x) { return d.location.hostname || ''; } }; ";
+catch (x) { return d.location.hostname || ''; } }; \
+const typedIn = (f) => [...f.querySelectorAll('input, textarea')].filter((i) => i.tagName === 'TEXTAREA' \
+|| !['hidden', 'password', 'submit', 'button', 'image', 'reset', 'checkbox', 'radio', 'file'].includes((i.getAttribute('type') || 'text').toLowerCase())) \
+.map((i) => String(i.value || '')).filter((v) => v).join('\\n').slice(0, 16000); \
+const sendHost = (f, b) => { const h = sendTo(f, b); return h ? h + '\\u001f' + (f.ownerDocument.location.hostname || '') + '\\u001f' + typedIn(f) : ''; }; ";
 
 /// The guard's hash of a value (`GUARD_JS` `h`: FNV-1a over its UTF-16 code units), as the page computes it.
 pub fn guard_hash(value: &str) -> String {
@@ -3348,10 +3306,8 @@ pub struct Proxy {
     stuck: AtomicBool,
     /// What the guard saw of the pages' password fields (vault-no-readback, 16/11).
     secrets: Mutex<Secrets>,
-    /// Where the bridge says which sites this browser may send forms to (`SEND_SITES_FILE`, beside `busy`).
-    pub send_sites_path: PathBuf,
-    /// The one-use grants of that file this proxy used already.
-    sent_once: Mutex<std::collections::HashSet<String>>,
+    /// The public phishing and scam lists' digests (send_check.rs, written by the bridge; browsers.rs names it).
+    pub danger_path: PathBuf,
     /// Held for each tools/call: one Chrome takes one call at a time. The stealth server (nodriver) is not safe with
     /// calls overlapping on one Chrome (lab of 20/11: its handler table broken, a navigate answered with the other
     /// call's page), and Hermes patch 0029 sends several sessions' calls side by side. Each task's own browser has its
@@ -3407,11 +3363,7 @@ impl Proxy {
         };
         let beside = |name: &str| busy.parent().map(|p| p.join(name)).unwrap_or_else(|| PathBuf::from(name));
         let (acted_path, restarted_path) = (beside(ACTED_FILE), beside(RESTARTED_FILE));
-        // a task's own browser reads its agent's (browsers.rs `setup_task`): the person's « Oui » is written there
-        let send_sites_path = match config.get("send_sites").map(crate::py::py_str).filter(|p| !p.is_empty()) {
-            Some(path) => PathBuf::from(path),
-            None => busy.parent().map(|p| p.join(SEND_SITES_FILE)).unwrap_or_else(|| PathBuf::from(SEND_SITES_FILE)),
-        };
+        let danger_path = PathBuf::from(config.get("danger").map(crate::py::py_str).unwrap_or_default());
         let sessions_path = busy.parent().map(|p| p.join(crate::browsers::SESSIONS_FILE)).unwrap_or_default();
         let cache_path = PathBuf::from(config.get("cache").map(crate::py::py_str).unwrap_or_default());
         let mut cache = read_cache(&cache_path);
@@ -3445,8 +3397,7 @@ impl Proxy {
             blind: AtomicBool::new(false),
             stuck: AtomicBool::new(false),
             secrets: Mutex::new(Secrets::default()),
-            send_sites_path,
-            sent_once: Mutex::new(std::collections::HashSet::new()),
+            danger_path,
             one_call: tokio::sync::Mutex::new(()),
             tab_seen: Mutex::new(None),
             cancelled: Mutex::new(Default::default()),
@@ -3503,27 +3454,24 @@ impl Proxy {
         Some(proxy)
     }
 
-    /// Whether this browser may send a form to `host` now (`SEND_SITES_FILE`): a site allowed for good, or a one-use
-    /// grant of the person's « Oui », used up here.
-    /// The first host of `hosts` this browser may not send a form to yet (`SEND_SITES_FILE`: a site allowed for good,
-    /// or a one-use grant of the person's « Oui »). None: all of them allowed, their grants used up here.
-    fn first_refused(&self, hosts: &[String]) -> Option<String> {
-        let mut used = self.sent_once.lock().unwrap_or_else(|e| e.into_inner());
-        let now = crate::py::time_time();
-        let mut grants = Vec::new();
-        for host in hosts {
-            let session = crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten();
-            match send_allowed(&self.send_sites_path, host, &used, now, session.as_deref()) {
-                Some(None) => {}
-                Some(Some(id)) => grants.push((host.clone(), id)),
-                None => return Some(host.clone()),
-            }
+    /// The quick check of an address the agent opens, from the page it is on (`last_url`): the refusal, or None.
+    fn url_refused(&self, url: &str) -> Option<String> {
+        let danger = (!self.danger_path.as_os_str().is_empty()).then_some(self.danger_path.as_path());
+        let from = self.last_url.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let from = url::Url::parse(&from).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
+        let (host, why) = crate::send_check::check_url(url, &from, danger)?;
+        log(&format!("navigate: stopped by the quick check ({host})"));
+        Some(crate::send_check::refusal(&why, &host))
+    }
+
+    /// The quick check of the send targets `values` (`send_refusal`): the refusal the agent reads, or None.
+    fn first_refused(&self, values: &[String]) -> Option<String> {
+        let danger = (!self.danger_path.as_os_str().is_empty()).then_some(self.danger_path.as_path());
+        let refusal = send_refusal(values, danger);
+        if let Some(text) = &refusal {
+            log(&format!("a form's sending stopped by the quick check: {}", text.split(':').next().unwrap_or("")));
         }
-        for (host, id) in grants {
-            log(&format!("a form sent to {host} with the person's « Oui »"));
-            used.insert(id);
-        }
-        None
+        refusal
     }
 
     /// What the guard remembers of the pages' password fields, for its scripts (`Secrets::all`).
@@ -4020,11 +3968,10 @@ impl Proxy {
             log("cdp click: refused (site terms checkbox)");
             return Err(TERMS_REFUSED.to_string());
         }
-        let send_host = info.get("send").and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+        let send_host = info.get("send").and_then(Value::as_str).unwrap_or("").to_string();
         if !send_host.is_empty() {
-            if let Some(host) = self.first_refused(&[send_host]) {
-                log(&format!("cdp click: would send a form to {host}, not allowed yet: the person's OK asked"));
-                return Err(send_ask_text(&host));
+            if let Some(text) = self.first_refused(&[send_host]) {
+                return Err(text);
             }
         }
         let Some(x) = info.get("x").and_then(Value::as_f64) else { return Ok(false) };
@@ -4118,11 +4065,8 @@ impl Proxy {
                 if target.get("password").and_then(Value::as_bool) == Some(true) {
                     return Some(refused(PASSWORD_REFUSED));
                 }
-                last_enter_host = target
-                    .get("enter")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_lowercase())
-                    .filter(|s| !s.is_empty());
+                last_enter_host =
+                    target.get("enter").and_then(Value::as_str).map(str::to_string).filter(|s| !s.trim().is_empty());
                 let sel_json = serde_json::to_string(sel).unwrap_or_else(|_| "\"\"".into());
                 let focus_js = format!(
                     "(() => {{ \
@@ -4304,15 +4248,14 @@ impl Proxy {
                             other => Some(other),
                         })
                         .and_then(|r| r.get("hosts").and_then(Value::as_array).cloned())
-                        .map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_lowercase)).collect())
+                        .map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_string)).collect())
                         .unwrap_or_default()
                 } else {
                     Vec::new()
                 };
-                if let Some(host) = self.first_refused(&hosts) {
-                    log(&format!("type_text then_click: form send to {host} requires approval"));
+                if let Some(text) = self.first_refused(&hosts) {
                     msg.push_str("\n\n");
-                    msg.push_str(&send_ask_text(&host));
+                    msg.push_str(&text);
                 } else {
                     match self.cdp_find_and_click(&mut cdp, &session, sel_opt, txt_opt).await {
                         Err(refusal_msg) => {
@@ -4336,10 +4279,9 @@ impl Proxy {
                 return Some(refused(STOPPED_MID_CALL));
             }
             let enter_hosts: Vec<String> = last_enter_host.into_iter().collect();
-            if let Some(host) = self.first_refused(&enter_hosts) {
-                log(&format!("type_text press_enter: form send to {host} requires approval"));
+            if let Some(text) = self.first_refused(&enter_hosts) {
                 msg.push_str("\n\n");
-                msg.push_str(&send_ask_text(&host));
+                msg.push_str(&text);
             } else {
                 let _ = cdp
                     .call(
@@ -4673,7 +4615,7 @@ impl Proxy {
             }
         }
         if let Some(click_txt) = then_click {
-            // Form-send guard (ask_to_send) on the already-open isolated world
+            // the quick check of the form it sends (send_check.rs), on the already-open isolated world
             let text_hosts: Vec<String> = cdp
                 .evaluate(&session, ctx, &text_target_script(&click_txt))
                 .await
@@ -4683,12 +4625,11 @@ impl Proxy {
                     other => Some(other),
                 })
                 .and_then(|r| r.get("hosts").and_then(Value::as_array).cloned())
-                .map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_lowercase)).collect())
+                .map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
-            if let Some(host) = self.first_refused(&text_hosts) {
-                log(&format!("navigate then_click: form send to {host} requires approval"));
+            if let Some(text) = self.first_refused(&text_hosts) {
                 if let Some(Value::Array(c)) = response.get_mut("result").and_then(|r| r.get_mut("content")) {
-                    c.push(json!({"type": "text", "text": send_ask_text(&host)}));
+                    c.push(json!({"type": "text", "text": text}));
                 }
                 return Some(response);
             }
@@ -5508,11 +5449,10 @@ impl Proxy {
                 .as_ref()
                 .and_then(|r| r.get("hosts"))
                 .and_then(Value::as_array)
-                .map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_lowercase)).collect())
+                .map(|a| a.iter().filter_map(|h| h.as_str().map(str::to_string)).collect())
                 .unwrap_or_default();
-            if let Some(host) = self.first_refused(&hosts) {
-                log(&format!("click_element: a click by text would send a form to {host}, not allowed yet: the person's OK asked"));
-                return Some(refused(&send_ask_text(&host)));
+            if let Some(text) = self.first_refused(&hosts) {
+                return Some(refused(&text));
             }
         }
         if !(typing || ticking || choosing || entering || spacing) || instance.is_empty() {
@@ -5549,21 +5489,18 @@ impl Proxy {
         if ticking && terms_box(label) {
             return Some(refused(TERMS_REFUSED));
         }
-        // a form's send button clicked, or Enter in it: the host it sends to, allowed for this agent or not (1.2)
-        let host = |k: &str| target.get(k).and_then(Value::as_str).unwrap_or("").trim().to_lowercase();
+        // a form's send button clicked, or Enter in it: where it sends and what was typed, checked (send_check.rs)
+        let host = |k: &str| target.get(k).and_then(Value::as_str).unwrap_or("").to_string();
         let sends = match (ticking, entering) {
             (true, _) => host("send"),
             (_, true) => Some(host("send")).filter(|h| !h.is_empty()).unwrap_or_else(|| host("enter")),
             _ if spacing => host("send"),
             _ => String::new(),
         };
-        if sends.is_empty() {
+        if sends.trim().is_empty() {
             return None;
         }
-        self.first_refused(&[sends]).map(|host| {
-            log(&format!("{tool}: would send a form to {host}, not allowed yet: the person's OK asked"));
-            refused(&send_ask_text(&host))
-        })
+        self.first_refused(&[sends]).map(|text| refused(&text))
     }
 
     /// After a guarded call: what it wrote into a password field erased, a terms box it ticked unticked
@@ -5731,6 +5668,14 @@ impl Proxy {
         if let Some(refusal) = self.guard(tool, &args, &instance, early.as_ref()).await {
             log(&format!("{tool}: refused (a password field, the site's terms, or a card's details)"));
             return Ok(refusal);
+        }
+        // an address the agent opens: the quick check (send_check.rs: a known-bad site, a secret or an encoded blob in
+        // it to another site than the page's), no card
+        if tool == "navigate" {
+            let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+            if let Some(text) = self.url_refused(url) {
+                return Ok(refused(&text));
+            }
         }
         if tool == "select_option" && !instance.is_empty() {
             let batch_select = args.get("fields").and_then(Value::as_array).is_some_and(|f| !f.is_empty())

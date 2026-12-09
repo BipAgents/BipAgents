@@ -10,8 +10,8 @@
 mod common;
 
 use bipbridge::{
-    agent_files, agent_tools, archives, calendar, card_pay, contacts, family_news, health, notebook, sandbox,
-    sandbox_sites, souls, vault_logins, weather,
+    agent_files, agent_tools, archives, calendar, card_pay, contacts, family_news, health, notebook, sandbox, souls,
+    vault_logins, weather,
 };
 use common::{config, Urls};
 use serde_json::{json, Value};
@@ -62,7 +62,6 @@ fn dump_the_bridge_share_of_a_prompt() {
         "bipagents_pay": card_pay::tools(),
         "bipagents_vault": vault_logins::tools(),
         "bipagents_files": sandbox::tools(),
-        "bipagents_files/sites": sandbox_sites::tools(),
     });
 
     // the Carnet's share by kind of agent (Carnet v2, contract.md §1-2): its tools in view (tool_diet.rs), the

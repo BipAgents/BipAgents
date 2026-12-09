@@ -284,9 +284,6 @@ pub fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> std::io::R
     if let Err(exc) = crate::sandbox_sites::ensure_policy(config) {
         tracing::warn!(target: "bipbridge::connectors", error = %exc, "proxy policy not written");
     }
-    // what the agents' browsers may send forms to: their connectors' sites, their purchase watchers' shops
-    // (form_send.rs)
-    crate::form_send::refresh_all(config, &crate::sandbox_sites::load(config));
     Ok(out)
 }
 
@@ -908,9 +905,9 @@ registries. It reads its secrets from environment variables (secret « garmin »
 GARMIN_PASSWORD; token: GARMIN_TOKEN; code: GARMIN_CODE) and never prints them, never reads a local config file for \
 them. Session tokens and caches a library keeps go in its private state folder, $BIP_STATE (also its HOME and XDG \
 folders; GARMINTOKENS points there): kept between its runs, never in your space, never in its own folder. Technical \
-details go in a README.md in its folder; to the person, say what it does in plain words. Before testing a service, list EVERY host its library needs (Garmin: sso.garmin.com, \
-connect.garmin.com, connectapi.garmin.com…) and ask for them together with sandbox_sites_request, one call right \
-after the other, so the person gets ONE card; the connector's sites must be exactly those. Heavy work may go to a \
+details go in a README.md in its folder; to the person, say what it does in plain words. List EVERY host its library \
+needs (Garmin: sso.garmin.com, connect.garmin.com, connectapi.garmin.com…): the connector's sites must be exactly \
+those (your sandbox reaches any site, no card; the connector, its sites only). Heavy work may go to a \
 background task, but a secret never goes in a task's prompt or the conversation: only ask_secret.";
 
 const WATCH: &str = "A watcher (with watch): a script (no MCP) run in its folder with no arguments that does ONE light \
@@ -2089,7 +2086,7 @@ mod tests {
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, [ASK_SECRET, REGISTER, UPDATE, REMOVE, LIST]);
         assert!(tools[0]["description"].as_str().unwrap().contains("Never ask for a password"));
-        assert!(tools[1]["description"].as_str().unwrap().contains("sandbox_sites_request"));
+        assert!(tools[1]["description"].as_str().unwrap().contains("List EVERY host its library needs"));
         assert!(tools[1]["description"].as_str().unwrap().contains("never goes in a task's prompt"));
     }
 

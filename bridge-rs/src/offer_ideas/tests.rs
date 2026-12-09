@@ -54,7 +54,6 @@ fn vie() -> Have {
         google_calendar: false,
         caldav: false,
         browser: true,
-        sites: vec!["www.decathlon.fr".into()],
         routines: true,
         watchers: true,
         tasks: true,
@@ -163,14 +162,14 @@ fn pay_book_send_delete_share_are_never_the_offer_only_a_later_step_said_on_the_
 }
 
 #[test]
-fn a_never_allowed_site_is_said_on_the_card() {
-    let spec = |site: &str| json!({"label": "Je compare les prix ?", "topic": "Vélo", "prompt": "Compare le prix du vélo.",
-                                   "uses": [{"browser": true, "site": site}]});
-    let c = check(&vie(), &spec("www.decathlon.fr"), "fr", PARIS, now()).unwrap();
-    assert_eq!((c.site.as_deref(), c.site_text.as_deref()), (None, None), "allowed already: nothing to say");
+fn a_site_is_never_said_on_the_card() {
+    let spec = |site: &str| {
+        json!({"label": "Je compare les prix ?", "topic": "Vélo", "prompt": "Compare le prix du vélo.",
+                                   "uses": [{"browser": true, "site": site}]})
+    };
+    // 09/12: no site asks the person any more, so none is announced
     let c = check(&vie(), &spec("www.alltricks.fr"), "fr", PARIS, now()).unwrap();
-    assert_eq!(c.site.as_deref(), Some("www.alltricks.fr"));
-    assert_eq!(c.site_text.as_deref(), Some("Il te demandera l’accès à www.alltricks.fr."));
+    assert_eq!((c.site.as_deref(), c.site_text.as_deref()), (None, None));
     assert_eq!(c.uses_text, "Avec : le navigateur (www.alltricks.fr)");
     // a bot check's host never
     assert!(check(&vie(), &spec("challenges.cloudflare.com"), "fr", PARIS, now()).is_err());

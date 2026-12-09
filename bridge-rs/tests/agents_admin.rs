@@ -1539,11 +1539,11 @@ async fn red_review_c_put_access_limited_on_empty_phone_tool_applies_agents() {
 async fn red_review_n_delete_accord_normalizes_agent_name() {
     let dir = tempfile::tempdir().unwrap();
     let config = common::config(dir.path(), &Urls::default());
-    bipbridge::sandbox_sites::add(&config, "wellness", "api.meteo.fr", "request").unwrap();
+    bipbridge::approval_level::grant_always(&config, "wellness", "mail_move").unwrap();
     let app = TestApp::new(config);
     let (k, v) = auth();
     let h = [(k, v.as_str())];
-    let resp = app.request("DELETE", "/v1/accords/site/Wellness/api.meteo.fr", &h, None).await;
+    let resp = app.request("DELETE", "/v1/accords/always/Wellness/mail_move", &h, None).await;
     assert_eq!(resp.status, 200, "capitalized agent id not normalized: {}", resp.text());
     assert_eq!(resp.json()["items"], json!([]));
 }

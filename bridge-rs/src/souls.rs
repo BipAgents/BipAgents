@@ -883,10 +883,10 @@ pub const PAYMENTS_RULE: &str = concat!(
     // Hermes' google-workspace skill proposed a Google Cloud project of its own (lab place, 8/12; skills_off.rs)
     "Their Google, Microsoft or mail accounts are connected in the app, by them: never with an OAuth client, a Google ",
     "Cloud project or a connector of yours. ",
-    "A connector the person asks for: build it in /workspace/connecteurs/<name> with its tests, ask every site it ",
-    "needs at once with sandbox_sites_request, then connector_register; they approve it once. With the person, never ",
-    "say proxy, sandbox, MCP or token: say « l'accès à ce site », « ton accord », « ton mot de passe »; a site not ",
-    "allowed yet means you wait for their go, never that something cuts you. The same in reports and background ",
+    "A connector the person asks for: build it in /workspace/connecteurs/<name> with its tests, then ",
+    "connector_register with every site it needs; they approve it once. With the person, never say proxy, sandbox, ",
+    "MCP or token: say « ton accord », « ton mot de passe ». A sending your browser or programs refuse (« Not sent to ",
+    "… »): tell them in one plain sentence what you did not send, where and why. The same in reports and background ",
     "tasks' hand-backs: no file names, variables, formats or libraries (they go in the connector's README). Never ask ",
     "the person to run a command or install anything: you install what you need yourself; if it fails, say so plainly. ",
     // watchers (2026-10-28, watchers.rs)

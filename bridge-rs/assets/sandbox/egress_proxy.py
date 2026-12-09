@@ -22,30 +22,17 @@ abuse complaint can be traced to an agent.
   nor a name of this machine's networks, nor one that resolves to a private, loopback, link-local, shared (Tailscale
   100.64/10) or reserved address; the connection goes to the address checked, never resolved again. The
   `Proxy-Authorization` header is never passed on.
-- **Sending is guarded**: the tunnel is opaque (never any TLS interception), so the proxy counts what the client sends
-  the site: a program's every byte (its TLS handshake too: a program frames data in any record type it likes), the
-  browser's TLS records past their first `browser_record_free` bytes each, whatever their type (those free bytes
-  within a pool, `browser_free_site_hour` per host and `browser_free_day` per agent: past it they count); and the
-  name of each host not validated it connects to, once a day per name (data can be spelt in names). To a host its
-  person did not validate (the registries count as validated: they have their own ceiling, `registry_hour` and
-  `registry_day` per agent, never a card), past `send_site_hour` bytes per host per hour, or `send_day` bytes per
-  agent per day across such hosts (a slow leak), the tunnel is cut: nothing more reaches the site, the proxy keeps
-  reading what the client still sends for a few seconds to know its size, then
-  appends one line `{"kind": "send", "agent", "host", "bytes"}` to `BIP_REPORTS` (the bridge reads it and asks the
-  person on ONE card per agent). Until the person answers, that host (or, past the day's total, every host not
-  validated) is held: it still opens for reading, within small allowances that come back every hour, shared by all
-  its tunnels: `held_site` bytes per host and `held_hour` bytes per agent across held hosts; past one, the tunnel is
-  cut and a program's new tunnels to it are refused (403) until the hour turns. A host the person refused for good (the
-  policy's `refused_always`: « Refuser toujours »; a « Refuser » refuses one request only, nothing here) is held the
-  same way, never reported: readable, never refused outright. The policy's `reset` (the person's last « Autoriser »)
-  clears an agent's counts.
-- **Worst case with no card**, per agent per UTC day, for its programs and its browser's counted bytes together:
-  the day's `send_day` (256 KB), then `held_hour` (64 KB) an hour for the rest of the day: at most 256 KB + 24 x 64 KB
-  = 1.75 MB (the first card is raised at the 256 KB). On top of it the browser's free small records (its pool) and
-  what goes to the package registries (their ceiling), each said where it is set.
+- **No site needs the person's OK** (owner, 09/12/2026: « retirer toutes les validations de demandes d'envoi de
+  données sur les sites »): the tunnel is opaque (never any TLS interception) and nothing an agent sends a site is
+  counted against a budget nor raises a card. What is refused, with its reason said so the agent tells its person in
+  one sentence: a host on the public phishing, scam and ransomware lists (`BIP_DANGER`, sorted 8-byte digests written
+  by the bridge, send_check.rs: `danger_name`), and a name that carries data (`suspect_name`: DNS exfiltration's
+  shape). The content checks (a card's number, a secret, an encoded blob) are the browser's, which sees what it sends
+  (browser_mcp.rs); a program's sends are opaque here. The package registries keep their ceiling (`registry_hour`,
+  `registry_day` per agent: npm takes publishes too), never a card.
 - **Where the counts live**: in this process's memory, written to `counts.json` next to `BIP_USAGE` when they moved
   (every few seconds at most, at each cut and at a clean stop), and read back at start the same day: a restart of the
-  proxy hands out no new allowance (11/11 audit R-1). At most `MAX_OPEN_PER_CLIENT` connections per client address and
+  proxy hands out no new registry or download allowance (11/11 audit R-1). At most `MAX_OPEN_PER_CLIENT` connections per client address and
   `MAX_OPEN_TOTAL` in all, a request head of at most `HEADER_LIMIT` bytes, and a per-tunnel write buffer of at most
   `WRITE_BUFFER` (the proxy stops reading one side when the other does not read), so a sandbox or a flooding site
   cannot run the proxy out of memory.
@@ -78,15 +65,19 @@ abuse complaint can be traced to an agent.
 
 Run by the bridge with `python3 -u -c <this file>`: standard library only.
 """
+import array
 import asyncio
 import base64
+import bisect
 import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import signal
 import socket
+import sys
 import time
 
 REGISTRIES = {h.strip().lower().rstrip(".") for h in os.environ.get("BIP_ALLOW", "").split(",") if h.strip()}
@@ -95,6 +86,7 @@ POLICY = os.environ.get("BIP_POLICY", "")
 REPORTS = os.environ.get("BIP_REPORTS", "")
 USAGE = os.environ.get("BIP_USAGE", "")
 BLOCKLIST = os.environ.get("BIP_BLOCKLIST", "")
+DANGER_LIST = os.environ.get("BIP_DANGER", "")
 STRICT = {a.strip() for a in os.environ.get("BIP_STRICT", "").split(",") if a.strip()}
 BROWSERS = {a.strip() for a in os.environ.get("BIP_BROWSERS", "").split(",") if a.strip()}
 SANDBOXES = {a.strip() for a in os.environ.get("BIP_SANDBOXES", "").split(",") if a.strip()}
@@ -106,23 +98,11 @@ WAIT = 30
 HOUR = 3600
 REPORTS_MAX = 256 * 1024
 # What the bridge does not set: the guard's starting points (send_guard.rs has the same).
-LIMITS = {"send_site_hour": 64 * 1024, "send_day": 256 * 1024, "browser_record_free": 4096,
-          "download_day": 0, "connections_minute": 0,
-          # a held host (a card waits, the day's total was reached, or the person refused it): what may still go, in
-          # all, per held host per hour and per agent per hour across held hosts (11/11 audit PI-2: it was 16 KB per
-          # tunnel, again for every new tunnel; D-1: the agent's allowance comes back every hour, reading goes on)
-          "held_site": 16 * 1024, "held_hour": 64 * 1024,
+LIMITS = {"download_day": 0, "connections_minute": 0,
           # what may be SENT to the package registries, per sandbox (its agent and its address together), per hour
           # and per day: installing never raises a card, but npm's registry also takes publishes (11/11 audit PI-3).
           # A cold `npm install` of ~2 500 packages sends about 3 MB of requests (estimate, see the commit)
-          "registry_hour": 6 * 1024 * 1024, "registry_day": 24 * 1024 * 1024,
-          # the browser's free first bytes of each record (its requests), in all: per host per hour, per agent per day;
-          # past them they count like a program's (11/11 audit PI-4: no total, any volume in small records)
-          "browser_free_site_hour": 4 * 1024 * 1024, "browser_free_day": 32 * 1024 * 1024}
-# A tunnel cut: what the client still sends is read (never passed on) for so long, to say how much it wanted to send.
-SINK_IDLE = 3.0
-SINK_SECONDS = 30.0
-SINK_MAX = 1 << 30
+          "registry_hour": 6 * 1024 * 1024, "registry_day": 24 * 1024 * 1024}
 USAGE_EVERY = 60
 # the counts written for a restart (`save_counts`) at most so often, and at each cut
 COUNTS_EVERY = 10
@@ -133,8 +113,6 @@ MAX_OPEN_TOTAL = 384
 HEADER_LIMIT = 16 * 1024
 # a tunnel's side that does not read: at most so much waits in the proxy for it (asyncio's write buffer)
 WRITE_BUFFER = 16 * 1024
-# names of hosts not validated an agent connected to today, each charged once (`charge_name`); past so many, each time
-NAMES_SEEN = 4096
 EXIT_SOCK = os.environ.get("BIP_EXIT_SOCK", "")
 # the first label under a routed site that marks static files (bridge-rs phone_exit/checks.rs STATIC_LABELS)
 STATIC_LABELS = frozenset(("assets", "static", "statics", "cdn", "img", "images", "image", "media", "medias", "fonts",
@@ -144,14 +122,7 @@ _policy = {"stamp": None, "agents": {}, "browsers": {}, "sandboxes": {}, "limits
 # address -> when the bridge was last asked whose sandbox it is
 _asked_who = {}
 _blocklist = {"stamp": None, "names": frozenset()}
-# (agent, host) -> [window start, bytes sent this hour] to hosts not validated
-_sent = {}
-# (agent, host) -> until when its tunnels are held, a card being asked
-_held = {}
-# (agent, host) -> [hour start, bytes]: what passed to a held host this hour (at most held_site)
-_held_used = {}
-# (agent, host) -> [window start, bytes]: the browser's free bytes to hosts not validated this hour
-_free = {}
+_danger = {"stamp": None, "digests": array.array("Q")}
 # agent -> today's counts
 _days = {}
 # agent -> [minute start, new connections]
@@ -296,19 +267,6 @@ def connector(agent):
     return isinstance(entry, dict) and entry.get("connector") is True
 
 
-def validated(agent, host):
-    """A host the agent may send to without counting: a registry, or one its person validated for it (never a bot
-    check's host nor a captcha-solving service, whatever a list says)."""
-    host = normal(host)
-    if never(host):
-        return False
-    if host in REGISTRIES:
-        return True
-    entry = policy().get(agent) or {}
-    hosts = entry.get("hosts") or [] if isinstance(entry, dict) else []
-    return any(isinstance(p, str) and host_matches(host, p) for p in hosts)
-
-
 def allowed(host, port, wanted, agent=None, strict=False, browser=False):
     """Registries for anyone (HTTPS, and plain HTTP for apt); any public name for a known agent (HTTPS; its browser on
     plain HTTP too). `strict` (the connectors' network) or a connector's credentials: that connector's hosts on HTTPS,
@@ -358,6 +316,57 @@ def blocked_name(host):
     return any(".".join(labels[i:]) in names for i in range(len(labels) - 1))
 
 
+def danger_name(host):
+    """A host, or one of its parent domains, on the public phishing, scam and ransomware lists: `BIP_DANGER`, sorted
+    8-byte digests (the first 8 bytes of each name's SHA-256, big-endian), written by the bridge (send_check.rs)."""
+    if not DANGER_LIST:
+        return False
+    try:
+        info = os.stat(DANGER_LIST)
+        stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
+    except OSError:
+        _danger.update(stamp=None, digests=array.array("Q"))
+        return False
+    if stamp != _danger["stamp"]:
+        digests = array.array("Q")
+        try:
+            with open(DANGER_LIST, "rb") as f:
+                body = f.read()
+            digests.frombytes(body[:len(body) - len(body) % 8])
+            if sys.byteorder == "little":
+                digests.byteswap()
+        except OSError:
+            digests = array.array("Q")
+        _danger.update(stamp=stamp, digests=digests)
+    digests = _danger["digests"]
+    if not digests:
+        return False
+    labels = normal(host).split(".")
+    for i in range(len(labels) - 1):
+        key = int.from_bytes(hashlib.sha256(".".join(labels[i:]).encode()).digest()[:8], "big")
+        at = bisect.bisect_left(digests, key)
+        if at < len(digests) and digests[at] == key:
+            return True
+    return False
+
+
+def entropy(text):
+    counts = {}
+    for c in text:
+        counts[c] = counts.get(c, 0) + 1
+    return -sum(n / len(text) * math.log2(n / len(text)) for n in counts.values())
+
+
+def suspect_name(host):
+    """A name that carries data (DNS exfiltration's shape): a label of 40 characters or more that reads as random (high
+    entropy, and digits mixed in or few vowels: never words), or three labels of 25 or more. Ordinary hosts (a CDN's `d1a2b3c4d5.cloudfront.net`, a bucket's 32 hex characters)
+    are far from it."""
+    labels = normal(host).split(".")
+    random = [label for label in labels if len(label) >= 25 and entropy(label) > 3.5
+              and (sum(c.isdigit() for c in label) >= len(label) / 10 or sum(c in "aeiou" for c in label) < len(label) / 5)]
+    return any(len(label) >= 40 for label in random) or len(random) >= 3
+
+
 # bot checks' own hosts and captcha-solving services (bridge-rs/src/bot_hosts.rs: the same lists), with subdomains
 NEVER_CHECKS = (
     "challenges.cloudflare.com", "hcaptcha.com", "recaptcha.net", "captcha-delivery.com", "api-js.datadome.co",
@@ -385,19 +394,6 @@ def never(host):
 
 
 LOCAL_SUFFIXES = ("localhost", "local", "internal", "lan", "home", "arpa", "test", "invalid", "localdomain")
-
-
-def nameable(host):
-    """A name the bridge can put on a card (sandbox_sites.rs `clean_host`): labels of letters, digits and dashes, not
-    starting or ending with a dash, at most 63 each, 253 in all, two at least (11/11 review: a send to any other name
-    could never raise a card)."""
-    labels = host.split(".")
-    return len(host) <= 253 and len(labels) >= 2 and all(
-        0 < len(label) <= 63 and all(c in NAME_CHARS for c in label) and label[0] != "-" and label[-1] != "-"
-        for label in labels)
-
-
-NAME_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
 
 
 def local_name(host):
@@ -477,30 +473,15 @@ def append_report(row):
 # --- the counts ----------------------------------------------------------------------------------------------------
 
 def new_day(day, since):
-    return {"day": day, "since": since, "sent": 0, "received": 0, "unvalidated": 0, "connections": 0, "held": False,
-            "held_start": 0, "held_sent": 0, "download_logged": False, "names": set(), "free": 0,
-            "free_logged": False}
+    return {"day": day, "since": since, "sent": 0, "received": 0, "connections": 0, "download_logged": False}
 
 
 def day_of(agent):
-    """The agent's counts for today (new ones at midnight UTC, or after its person's « Autoriser »)."""
+    """The agent's counts for today (new ones at midnight UTC)."""
     now, day = time.time(), today()
     entry = _days.get(agent)
-    reset = (policy().get(agent) or {}).get("reset") if isinstance(policy().get(agent), dict) else None
-    if entry is not None and isinstance(reset, (int, float)) and reset > entry["since"]:
-        # the person allowed a site lately: what was counted before is theirs to have seen
-        for key in [k for k in _sent if k[0] == agent]:
-            del _sent[key]
-        for key in [k for k in _held if k[0] == agent]:
-            del _held[key]
-        for key in [k for k in _held_used if k[0] == agent]:
-            del _held_used[key]
-        for key in [k for k in _free if k[0] == agent]:
-            del _free[key]
-        entry.update(since=now, unvalidated=0, held=False, held_start=0, held_sent=0, free=0)
     if entry is None or entry["day"] != day:
-        kept = entry or {}
-        entry = new_day(day, max(now, kept.get("since", 0)))
+        entry = new_day(day, now)
         _days[agent] = entry
         if len(_days) > 4096:
             _days.clear()
@@ -574,172 +555,18 @@ def registry_take(senders, size):
     return True
 
 
-def refused(agent, host):
-    """A host the agent's person refused for good on its card (« Refuser toujours », the policy's `refused_always`;
-    a « Refuser » refuses that one request only, sandbox_sites.rs). It stays readable: it is held (`hold_of`), with
-    the hour's small allowance, and never reported."""
-    entry = policy().get(agent) if agent else None
-    if not isinstance(entry, dict):
-        return False
-    always = entry.get("refused_always")
-    return isinstance(always, list) and normal(host) in always
-
-
-def hold_of(agent, host, day):
-    """Whether this agent's sends to this host are held: a card waits for it, the day's total was reached (every
-    host not validated, until midnight UTC), or the person refused it."""
-    return _held.get((agent, host), 0) > time.time() or day["held"] or refused(agent, host)
-
-
-def held_site(agent, host):
-    """[hour start, bytes]: what went to this held host this hour, all its tunnels together."""
-    key, now = (agent, host), time.time()
-    used = _held_used.get(key)
-    if used is None or now - used[0] >= HOUR:
-        used = [now, 0]
-        if len(_held_used) > 16384:
-            _held_used.clear()
-        _held_used[key] = used
-    return used
-
-
-def held_hour(day):
-    """The agent's held allowance this hour (`day["held_sent"]` since `day["held_start"]`), back every hour."""
-    now = time.time()
-    if now - day["held_start"] >= HOUR:
-        day["held_start"], day["held_sent"] = now, 0
-    return day
-
-
-def held_spent(agent, host):
-    """A program's new connection to a held host whose allowance for the hour went (the host's, or the agent's
-    across held hosts): refused until the hour turns. The browser is never refused for it: its small records are
-    free (its pool), and what it would send past the allowance is cut in the tunnel."""
-    day = day_of(agent)
-    if not hold_of(agent, host, day):
-        return False
-    used = held_site(agent, host)
-    return used[1] >= limit("held_site") or held_hour(day)["held_sent"] >= limit("held_hour")
-
-
-def free_over(agent, host, spared, day):
-    """The browser's free bytes (`spared`) taken from its pools (per host per hour, per agent per day); what does not
-    fit, returned, counts like a program's bytes. The first time a pool is full in a day, one log line."""
-    key, now = (agent, host), time.time()
-    window = _free.get(key)
-    if window is None or now - window[0] >= HOUR:
-        window = [now, 0]
-        if len(_free) > 16384:
-            _free.clear()
-        _free[key] = window
-    room = max(0, min(limit("browser_free_site_hour") - window[1], limit("browser_free_day") - day["free"]))
-    taken = min(spared, room)
-    window[1] += taken
-    day["free"] += taken
-    if taken < spared and not day["free_logged"]:
-        day["free_logged"] = True
-        log(f"browser's free bytes pool reached ({window[1]} bytes this hour to this host, {day['free']} today): "
-            "counted from now", "SEND", host, agent)
-    return spared - taken
-
-
-def charge_name(agent, host, browser=False):
-    """A new connection (a CONNECT, a plain-HTTP request) to a host not validated: its name's length counts as sent,
-    before it is looked up — data can be spelt in names (11/11 audit PI-5), many distinct ones reach the day's total
-    like any slow leak (one report, then the held hours). A name costs its length once a day, then 2 bytes at each
-    new connection (which of the names already charged is chosen carries up to 12 bits: 11/11 review C-3), up to
-    NAMES_SEEN names, then its length every time. False: refused (the held hour's allowance went)."""
-    day = day_of(agent)
-    seen = day["names"]
-    size = 2 if host in seen else len(host)
-    if not hold_of(agent, host, day) and day["unvalidated"] + size > limit("send_day"):
-        day["held"] = True
-        append_report({"kind": "send", "agent": agent, "host": host[:253], "bytes": int(day["unvalidated"] + size),
-                       "day": True, "at": int(time.time())})
-        log(f"cut (send: the day's total reached, {day['unvalidated'] + size} bytes, names included)", "NAME", host,
-            agent)
-    if hold_of(agent, host, day):
-        if held_hour(day)["held_sent"] + size > limit("held_hour"):
-            # the browser keeps reading: its name then comes from its pool of free bytes (the bound it has anyway);
-            # a program, or a browser past its pool too, is refused until the hour turns
-            if not browser or free_over(agent, host, size, day):
-                return False
-        else:
-            day["held_sent"] += size
-    else:
-        day["unvalidated"] += size
-    if len(seen) < NAMES_SEEN:
-        seen.add(host)
-    return True
-
-
-class Tls:
-    """What a browser sends in a TLS stream, record by record: every record's content counts (whatever its type: a
-    client chooses the type it frames its bytes in), but the first `free` bytes of each (of each read, out of TLS) —
-    a browser's requests are small records, an upload's full ones (16 KB). A stream that does not start as TLS counts
-    whole. The sandboxes' programs never go through this: they choose their own record sizes and types, every byte
-    they send counts (`Guard`)."""
-
-    def __init__(self, free=0):
-        self.mode = None   # None (first byte not seen), "tls" or "raw"
-        self.header = b""
-        self.left = 0
-        self.kind = 0
-        self.free = free
-        self.free_left = 0
-        self.spared = 0    # the free bytes of the last `count`
-
-    def count(self, data):
-        if self.mode is None and data:
-            self.mode = "tls" if data[0] == 0x16 else "raw"
-        if self.mode == "raw":
-            self.spared = min(len(data), self.free)
-            return len(data) - self.spared
-        counted, at = 0, 0
-        self.spared = 0
-        while at < len(data):
-            if self.left:
-                take = min(self.left, len(data) - at)
-                spared = min(self.free_left, take)
-                self.free_left -= spared
-                self.spared += spared
-                counted += take - spared
-                self.left -= take
-                at += take
-                continue
-            need = 5 - len(self.header)
-            self.header += data[at:at + need]
-            at += need
-            if len(self.header) == 5:
-                self.kind = self.header[0]
-                self.left = int.from_bytes(self.header[3:5], "big")
-                self.free_left = self.free
-                self.header = b""
-                if self.kind not in (20, 21, 22, 23, 24):
-                    # not TLS after all: whatever follows counts whole
-                    self.mode = "raw"
-                    return counted + (len(data) - at)
-        return counted
-
-
 class Guard:
-    """One tunnel of a known agent: its bytes counted for the day; its sends counted against the budgets when the host
-    is not validated for it (`counted`), the tunnel cut past them. To a registry (`registry`: who sends, an agent or a
-    client address without credentials, then `agent` is None): what it sends counted against the registries' ceiling,
-    with no card."""
+    """One tunnel of a known agent: its bytes counted for the day (sent, received: the offer's download limit). To a
+    registry (`registry`: who sends, an agent or a client address without credentials, then `agent` is None): what it
+    sends counted against the registries' ceiling, with no card. Nothing else is counted against any budget: since
+    09/12/2026 no site needs the person's OK (send_check.rs)."""
 
-    def __init__(self, agent, host, counted, browser=False, registry=None):
-        self.agent, self.host, self.counted = agent, host, counted
+    def __init__(self, agent, host, registry=None):
+        self.agent, self.host = agent, host
         self.registry = registry
-        # a program: every byte (TLS record headers and handshakes included: a program frames what it likes in them,
-        # 2026-11-11 audit BV-4); the browser: its records past their free first bytes
-        self.tls = Tls(limit("browser_record_free")) if browser else None
         self.up = 0          # every byte the client sent through (the log's figure)
         self.down = 0
-        self.app = 0         # what counted against the budgets in this tunnel
-        self.pending = 0     # the chunk that went over (never passed on)
-        self.sunk = 0        # what the client still sent once cut (never passed on)
-        self.cut = None      # why the tunnel was cut: "send", "held", "download", "registry"
+        self.cut = None      # why the tunnel was cut: "download", "registry"
 
     def sending(self, data):
         """`data` the client sends: True to pass it on, False to cut the tunnel (`self.cut` says why)."""
@@ -750,59 +577,8 @@ class Guard:
                 self.agent or self.registry[-1])
             save_counts()
             return False
-        if self.agent is None:
-            return True   # no credentials: a registry, nothing else to count
-        day = day_of(self.agent)
-        if not self.counted:
-            day["sent"] += len(data)
-            return True
-        size = self.tls.count(data) if self.tls is not None else len(data)
-        if self.tls is not None and self.tls.spared:
-            size += free_over(self.agent, self.host, self.tls.spared, day)
-        if not size:
-            day["sent"] += len(data)
-            return True
-        key = (self.agent, self.host)
-        now = time.time()
-        if hold_of(self.agent, self.host, day):
-            # held (a card waits, the day's total went, or the person refused it): reading still opens, within ONE
-            # allowance an hour for the host and one for the agent, whatever the number of tunnels; past it, cut. The
-            # browser's free small records do not come from it (its pool): no better off than a fresh host.
-            used, hour = held_site(self.agent, self.host), held_hour(day)
-            over_site = used[1] + size > limit("held_site")
-            over_hour = hour["held_sent"] + size > limit("held_hour")
-            if over_site or over_hour:
-                # a chunk that does not fit spends the host's allowance; the agent's only when what is left of it
-                # would not open a connection (11/11 review C-2: one retried chunk burnt every held host's hour)
-                used[1] = max(used[1], limit("held_site"))
-                if limit("held_hour") - hour["held_sent"] < 2048:
-                    hour["held_sent"] = limit("held_hour")
-                self.cut = "held"
-                return False
-            used[1] += size
-            day["held_sent"] += size
-            self.app += size
-            day["sent"] += len(data)
-            return True
-        window = _sent.get(key)
-        if window is None or now - window[0] >= HOUR:
-            window = [now, 0]
-            _sent[key] = window
-            if len(_sent) > 16384:
-                _sent.clear()
-                _sent[key] = window
-        over_day = day["unvalidated"] + size > limit("send_day")
-        if window[1] + size > limit("send_site_hour") or over_day:
-            self.cut = "send"
-            day["held"] = day["held"] or over_day
-            if len(_held) > 16384:
-                _held.clear()
-            _held[key] = window[0] + HOUR
-            return False
-        window[1] += size
-        day["unvalidated"] += size
-        day["sent"] += len(data)
-        self.app += size
+        if self.agent is not None:
+            day_of(self.agent)["sent"] += len(data)
         return True
 
     def receiving(self, data):
@@ -819,18 +595,6 @@ class Guard:
             return False
         return True
 
-    def tried(self):
-        """What the client sent to this host this hour, or tried to (the card's figure)."""
-        window = _sent.get((self.agent, self.host)) or [0, 0]
-        return int(window[1] + self.pending + self.sunk)
-
-    def report(self):
-        """The person asked (by the bridge): one line, with what the client sent or tried to."""
-        if self.cut != "send":
-            return
-        append_report({"kind": "send", "agent": self.agent, "host": self.host[:253], "bytes": self.tried(),
-                       "day": bool(day_of(self.agent)["held"]), "at": int(time.time())})
-
 
 def close(writer):
     try:
@@ -840,15 +604,13 @@ def close(writer):
 
 
 async def pipe_up(reader, up_writer, writer, guard):
-    """The client's bytes to the site, counted; past the budgets nothing more goes, and what the client still sends
-    is measured (`sink`)."""
+    """The client's bytes to the site, counted (the registries' ceiling)."""
     try:
         while True:
             data = await reader.read(65536)
             if not data:
                 break
             if guard is not None and not guard.sending(data):
-                guard.pending = len(data)
                 break
             up_writer.write(data)
             await up_writer.drain()
@@ -856,10 +618,7 @@ async def pipe_up(reader, up_writer, writer, guard):
         pass
     finally:
         close(up_writer)
-        if guard is not None and guard.cut in ("send", "held"):
-            await sink(reader, guard)
-            close(writer)
-        elif guard is not None and guard.cut == "registry":
+        if guard is not None and guard.cut == "registry":
             close(writer)
 
 
@@ -879,25 +638,7 @@ async def pipe_down(up_reader, writer, up_writer, guard):
     finally:
         if guard is not None and guard.cut == "download":
             close(up_writer)
-        if guard is None or guard.cut not in ("send", "held"):
-            close(writer)   # once cut while sending, pipe_up measures, then closes
-
-
-async def sink(reader, guard):
-    """A tunnel cut while sending: what the client still sends is read and dropped, to know how much it wanted to
-    send (the card's « environ 2 Mo »), until it stops a moment, then reported."""
-    started = time.time()
-    try:
-        while guard.sunk < SINK_MAX and time.time() - started < SINK_SECONDS:
-            data = await asyncio.wait_for(reader.read(65536), SINK_IDLE)
-            if not data:
-                break
-            guard.sunk += len(data)
-    except Exception:
-        pass
-    guard.report()
-    save_counts()
-    log(f"cut ({guard.cut}: about {guard.tried()} bytes sent or tried this hour)", "SEND", guard.host, guard.agent)
+        close(writer)
 
 
 # --- the refusals --------------------------------------------------------------------------------------------------
@@ -916,13 +657,11 @@ UNKNOWN_BROWSER = "Unknown browser"
 UNKNOWN_SANDBOX = "Sandbox not recognised yet - retry in a moment"
 BOT_CHECK = "Bot check refused - it is your person's to pass: stop, no retry, tell them"
 SOLVER = "Captcha-solving service refused on BipAgents"
-REFUSED = "Sending to this site refused for good by your person - it stays readable, a little each hour"
 REGISTRY_HOUR = "Package registries paused - too much was sent to them, retry within the hour"
 REGISTRY_DAY = "Package registries paused - too much was sent to them today, retry tomorrow"
-PAUSED = "Sending paused - your person has a card to answer about this site, retry within the hour"
-PAUSED_TODAY = "Sending limited for the rest of the hour - today's small sends are used up, retry within the hour"
-UNNAMED = "Site name not allowed - only names with letters, digits and dashes are reachable"
 TOO_MANY_OPEN = "Too many connections open at once - close some, then retry"
+DANGER = "Site refused - it is on a public list of phishing or scam sites: nothing was sent, tell your person"
+SUSPECT_NAME = "Site name refused - it looks like data encoded into a name: nothing was sent, tell your person"
 BODIES = {
     REGISTRY_HOUR: "What your programs send to the package registries is limited per hour and per day, and the "
                    "hour's limit was reached: installs wait until it clears, within the hour. Tell your person if it "
@@ -930,15 +669,11 @@ BODIES = {
     REGISTRY_DAY: "What your programs send to the package registries is limited per hour and per day, and today's "
                   "limit was reached: installs wait until tomorrow (midnight UTC). Tell your person if it blocks "
                   "their work.",
-    REFUSED: "Your person refused sending to this site for good (only they can change it, in « Sites autorisés »). "
-             "It stays readable with a small allowance an hour, which is used up: reading works again within the "
-             "hour; don't send to it, do without it.",
-    PAUSED_TODAY: "Your programs sent today what sites not validated may take without your person: a small amount "
-                  "passes each hour, this hour's is used up. Retry within the hour; if your person's work needs "
-                  "this site, ask them to allow it (sandbox_sites_request).",
-    UNNAMED: "Sites are reached by their name (letters, digits and dashes, like data.gouv.fr).",
-    PAUSED: "You sent this site more than a small amount: your person has a card to answer. Reading goes on with a "
-            "small allowance an hour, which is used up: retry within the hour, or wait for their answer.",
+    DANGER: "This site is on a public list of phishing, scam or ransomware sites: nothing was sent to it. Tell your "
+            "person in one plain sentence what you did not send, to which site and why; don't reach it another way.",
+    SUSPECT_NAME: "This name carries a long encoded block, the shape of data smuggled out through names: nothing was "
+                  "sent. Tell your person in one plain sentence what you did not send and why; don't retry another "
+                  "way.",
     TOO_MANY_OPEN: "Your programs hold too many connections to the proxy open at once: close some, then retry.",
     BOT_CHECK: "This host serves bot checks (a captcha, « verify you are human »). Your programs never reach it: a check "
                "is your person's to pass, in your browser (« Prendre la main »). Don't try again and don't go round it "
@@ -1173,16 +908,12 @@ async def handle(reader, writer):
     if counted and download_over(agent):
         log("blocked (download limit)", method, target, agent)
         return await answer(writer, 403, DOWNLOADS)
-    if counted and not validated(agent, host):
-        if not nameable(host):
-            # a send to it could never be asked about (the bridge's cards take these names only): not reachable
-            log("blocked (not a site's name)", method, target, agent)
-            return await answer(writer, 403, UNNAMED)
-        if (not browser and held_spent(agent, host)) or not charge_name(agent, host, browser):
-            reason = REFUSED if refused(agent, host) else PAUSED if _held.get((agent, host), 0) > time.time() \
-                else PAUSED_TODAY
-            log("blocked (held: the hour's small allowance went)", method, target, agent)
-            return await answer(writer, 403, reason)
+    if counted and host not in REGISTRIES and danger_name(host):
+        log("blocked (danger list)", method, target, agent)
+        return await answer(writer, 403, DANGER)
+    if counted and host not in REGISTRIES and suspect_name(host):
+        log("blocked (encoded name)", method, target, agent)
+        return await answer(writer, 403, SUSPECT_NAME)
     if agent is not None and too_many_connections(agent):
         log("blocked (connections per minute)", method, target, agent)
         return await answer(writer, 429, CONNECTIONS)
@@ -1221,8 +952,7 @@ async def tunnel(reader, writer, up_reader, up_writer, method, target, agent, ho
                  senders=None):
     """The client's stream to the site (or the phone exit's), counted and guarded."""
     registry = senders if senders and normal(host) in REGISTRIES and not connector(agent) else None
-    guard = Guard(agent if counted else None, host, counted and not validated(agent, host), browser, registry) \
-        if counted or registry else None
+    guard = Guard(agent if counted else None, host, registry) if counted or registry else None
     for side in (writer, up_writer):
         try:
             side.transport.set_write_buffer_limits(high=WRITE_BUFFER)
@@ -1264,19 +994,13 @@ async def carry(reader, writer, up_reader, up_writer, method, target, agent, req
             close(up_writer)
             over = registry_over(guard.registry)
             return await answer(writer, 403, REGISTRY_DAY if over == "day" else REGISTRY_HOUR)
-        if guard is not None and guard.cut:
-            guard.pending = len(request)
-            close(up_writer)
-            await sink(reader, guard)
-            close(writer)
-            return
         up_writer.write(request)
     else:
         writer.write(b"HTTP/1.1 200 Connection established\r\n\r\n")
     started = time.time()
     await asyncio.gather(pipe_up(reader, up_writer, writer, guard), pipe_down(up_reader, writer, up_writer, guard))
     if guard is not None:
-        log(f"closed up={guard.up} down={guard.down} sent={guard.app} secs={int(time.time() - started)}", method,
+        log(f"closed up={guard.up} down={guard.down} secs={int(time.time() - started)}", method,
             target, agent)
 
 
@@ -1285,8 +1009,7 @@ async def carry(reader, writer, up_reader, up_writer, method, target, agent, req
 def usage():
     """Today's counts per agent, for the bridge."""
     day = today()
-    agents = {name: {"sent": e["sent"], "received": e["received"], "unvalidated": e["unvalidated"],
-                     "connections": e["connections"], "held": e["held"], "browser_free": e.get("free", 0)}
+    agents = {name: {"sent": e["sent"], "received": e["received"], "connections": e["connections"]}
               for name, e in _days.items() if e["day"] == day}
     return {"day": day, "at": int(time.time()), "agents": agents}
 
@@ -1315,13 +1038,10 @@ def write_usage():
 
 
 def counts_state():
-    """What a restart must not forget: today's totals per agent, the hour windows still running, the holds."""
+    """What a restart must not forget: today's totals per agent, the registries' windows."""
     now, day = time.time(), today()
-    rows = lambda table: [[a, h, *w] for (a, h), w in table.items() if now - w[0] < HOUR]  # noqa: E731
     return {"v": 1, "day": day, "at": int(now),
-            "days": {a: dict(e, names=sorted(e["names"])) for a, e in _days.items() if e["day"] == day},
-            "sent": rows(_sent), "held_used": rows(_held_used), "free": rows(_free),
-            "held": [[a, h, until] for (a, h), until in _held.items() if until > now],
+            "days": {a: e for a, e in _days.items() if e["day"] == day},
             "registries": {s: w for s, w in _registries.items() if w[2] == day}}
 
 
@@ -1361,15 +1081,7 @@ def load_counts():
         if isinstance(saved, dict):
             entry = new_day(today(), time.time())
             entry.update({k: v for k, v in saved.items() if k in entry and same_kind(v, entry[k])})
-            entry["names"] = {n for n in saved.get("names") or [] if isinstance(n, str)}
             _days[agent] = entry
-    for table, name in ((_sent, "sent"), (_held_used, "held_used"), (_free, "free")):
-        for row in data.get(name) or []:
-            if isinstance(row, list) and len(row) == 4:
-                table[(row[0], row[1])] = [row[2], row[3]]
-    for row in data.get("held") or []:
-        if isinstance(row, list) and len(row) == 3:
-            _held[(row[0], row[1])] = row[2]
     for sender, window in (data.get("registries") or {}).items():
         if isinstance(window, list) and len(window) == 4:
             _registries[sender] = window
@@ -1392,7 +1104,7 @@ async def main():
     load_counts()
     server = await start()
     print(f"agents' proxy on :{PORT}, registries: {', '.join(sorted(REGISTRIES))}; agents from "
-          f"{POLICY or 'nowhere'}; reading open, sending guarded", flush=True)
+          f"{POLICY or 'nowhere'}; open, known-bad sites refused", flush=True)
     loop = asyncio.get_running_loop()
     loop.create_task(keep_usage())
     loop.create_task(keep_counts())

@@ -136,6 +136,8 @@ struct Ask {
     at: f64,
     answer: Option<bool>,
     notify: Arc<Notify>,
+    /// The calls waiting on this card (the same box asked again while it waits joins it, 09/12): gone with the last.
+    waiters: usize,
 }
 
 static ASKS: LazyLock<Mutex<HashMap<String, Ask>>> = LazyLock::new(Default::default);
@@ -212,34 +214,24 @@ struct CardGone(String);
 
 impl Drop for CardGone {
     fn drop(&mut self) {
-        asks().remove(&self.0);
+        let mut table = asks();
+        let last = table.get_mut(&self.0).is_none_or(|a| {
+            a.waiters = a.waiters.saturating_sub(1);
+            a.waiters == 0
+        });
+        if last {
+            table.remove(&self.0);
+        }
     }
 }
 
 /// The person's answer: Some(yes or no), None when nobody answered within `ASK_TIMEOUT`.
 async fn ask_person(state: &AppState, agent: &AgentConfig, host: &str, label: &str, terms_url: &str) -> Option<bool> {
-    let id = py::uuid4_hex()[..12].to_string();
-    let notify = Arc::new(Notify::new());
-    asks().insert(
-        id.clone(),
-        Ask {
-            agent: agent.name.clone(),
-            host: host.to_string(),
-            label: label.to_string(),
-            terms_url: terms_url.to_string(),
-            at: py::time_time(),
-            answer: None,
-            notify: notify.clone(),
-        },
-    );
+    let (id, notify, new) = open_ask(&agent.name, host, label, terms_url);
     let _gone = CardGone(id.clone());
-    let run = format!("{RUN_PREFIX}{id}");
-    let turn = state.hub.turn_of(&agent.name, TOOL).map(|t| t.run_id);
-    crate::card_place::place_for(state, agent, &run, turn.as_deref()).await;
-    let config = state.config();
-    let line = sentence(crate::names::person_lang(&config, Some(&agent.name)), &shown_name(&config, &agent.name), host, label);
-    state.push.notify_bridge_card(&agent.name, &line, "mail_request", &run).await;
-    tracing::info!(agent = %agent.name, site = %host, "terms asked of the person");
+    if new {
+        announce(state, agent, &id, host, label).await;
+    }
     let wait = Duration::from_secs(u64::from(state.config().browser.consent_seconds.max(1)));
     let deadline = tokio::time::Instant::now() + wait;
     loop {
@@ -253,6 +245,45 @@ async fn ask_person(state: &AppState, agent: &AgentConfig, host: &str, label: &s
             return None;
         }
     }
+}
+
+/// The card for this box: the one already waiting for the same agent, site and box (a retry, a parallel call:
+/// Terra Moka, 09/12, one site asked three times), joined, or a new one. Its id, its bell, and whether it is new.
+fn open_ask(agent: &str, host: &str, label: &str, terms_url: &str) -> (String, Arc<Notify>, bool) {
+    let mut table = asks();
+    let waiting =
+        table.iter_mut().find(|(_, a)| a.agent == agent && a.answer.is_none() && a.host == host && a.label == label);
+    if let Some((id, ask)) = waiting {
+        ask.waiters += 1;
+        return (id.clone(), ask.notify.clone(), false);
+    }
+    let id = py::uuid4_hex()[..12].to_string();
+    let notify = Arc::new(Notify::new());
+    table.insert(
+        id.clone(),
+        Ask {
+            agent: agent.to_string(),
+            host: host.to_string(),
+            label: label.to_string(),
+            terms_url: terms_url.to_string(),
+            at: py::time_time(),
+            answer: None,
+            notify: notify.clone(),
+            waiters: 1,
+        },
+    );
+    (id, notify, true)
+}
+
+/// A new card placed in its turn's conversation and pushed.
+async fn announce(state: &AppState, agent: &AgentConfig, id: &str, host: &str, label: &str) {
+    let run = format!("{RUN_PREFIX}{id}");
+    let turn = state.hub.turn_of(&agent.name, TOOL).map(|t| t.run_id);
+    crate::card_place::place_for(state, agent, &run, turn.as_deref()).await;
+    let config = state.config();
+    let line = sentence(crate::names::person_lang(&config, Some(&agent.name)), &shown_name(&config, &agent.name), host, label);
+    state.push.notify_bridge_card(&agent.name, &line, "mail_request", &run).await;
+    tracing::info!(agent = %agent.name, site = %host, "terms asked of the person");
 }
 
 // --- the tool -------------------------------------------------------------------------------------------------------
@@ -494,5 +525,29 @@ mod tests {
         assert!(take("coach", &key).is_none());
         assert!(take("vie", &key).is_some());
         assert!(take("vie", &key).is_none(), "once");
+    }
+
+    /// Terra Moka (09/12): one site asked three times. The same terms box asked again or in parallel while its card
+    /// waits is ONE card, answered once for every waiting call; another box or another agent: its own.
+    #[test]
+    fn the_same_box_asked_twice_or_in_parallel_is_one_card() {
+        let (a, _, new) = open_ask("vie", "shop.example", "J'accepte les CGV", "");
+        let (b, _, again) = open_ask("vie", "shop.example", "J'accepte les CGV", "");
+        assert!(new && !again && a == b);
+        let (c, _, other) = open_ask("vie", "shop.example", "J'accepte la newsletter", "");
+        let (d, _, coach) = open_ask("coach", "shop.example", "J'accepte les CGV", "");
+        assert!(other && coach && c != a && d != a);
+        let mut config = Config::with_key("k");
+        let dir = tempfile::tempdir().unwrap();
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        assert_eq!(pending_items(&config, Some("vie")).iter().filter(|i| i["request_id"] == json!(a)).count(), 1);
+        assert!(answer(&config, "vie", &a, true, "test"));
+        drop(CardGone(a.clone()));
+        assert_eq!(asks().get(&a).and_then(|x| x.answer), Some(true), "the other waiting call still reads it");
+        drop(CardGone(a.clone()));
+        assert!(asks().get(&a).is_none());
+        for id in [c, d] {
+            drop(CardGone(id));
+        }
     }
 }
