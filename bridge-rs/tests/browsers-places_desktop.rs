@@ -73,6 +73,31 @@ async fn a_view_holds_the_browser_its_ticket_shows_and_a_card_the_agents_own() {
     let give = serde_json::json!({"take": false, "ticket": t});
     assert_eq!(app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &give).await.json()["you_hold"], false);
     assert!(!held(&app, task) && !held(&app, "wellness"));
+    // Final review of 09/12: handed back more than ten minutes after the view opened (its page's TICKET_SECONDS past,
+    // the stream never refreshing it): still the browser that view shows, never the agent's in its place
+    app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &serde_json::json!({"take": true, "ticket": t})).await;
+    assert!(held(&app, task));
+    {
+        let mut items = app.app.state.desktop_tickets.items.lock().unwrap();
+        let entry = items.get_mut(&t).unwrap();
+        entry.1 -= 3600.0; // its page's time long past
+        entry.2 -= 3600.0;
+    }
+    assert!(app.app.state.desktop_tickets.agent(&t).is_none(), "no page opens with it any more");
+    let late = app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &give).await;
+    assert_eq!(late.json()["you_hold"], false, "{}", late.text());
+    assert!(!held(&app, task) && !held(&app, "wellness"));
+    // past the view's whole life (or unknown): refused in plain terms, nothing released in its place
+    app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &serde_json::json!({"take": true})).await;
+    assert!(held(&app, "wellness"));
+    app.app.state.desktop_tickets.items.lock().unwrap().get_mut(&t).unwrap().2 -=
+        bipbridge::desktop::TICKET_MAX_SECONDS;
+    let gone = app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &give).await;
+    assert_eq!((gone.status.as_u16(), gone.json()["detail"]["code"].clone()), (409, serde_json::json!("view_expired")));
+    let unknown = serde_json::json!({"take": false, "ticket": "nope"});
+    assert_eq!(app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &unknown).await.status, 409);
+    assert!(held(&app, "wellness"), "the agent's own never released in its place");
+    app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &serde_json::json!({"take": false})).await;
     // a card's take-over (no ticket, or the plain view's): the agent's own
     let card = serde_json::json!({"take": true, "ticket": ticket_of(&own)});
     app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &card).await;
@@ -82,6 +107,11 @@ async fn a_view_holds_the_browser_its_ticket_shows_and_a_card_the_agents_own() {
     // another agent's ticket is never this agent's browser
     assert!(bipbridge::desktop::ticket_browser(&app.app.state, &t, "wellnes").is_none());
     // the task ends while held: its hold forgotten, nothing left to take
+    std::fs::write(root.join(task).join("busy"), "").unwrap();
+    std::fs::remove_file(root.join("wellness").join("busy")).unwrap();
+    let again = app.send_json("POST", "/v1/agents/wellness/desktop", &h, &serde_json::json!({"follow": true})).await.json();
+    assert_eq!(again["task"], true, "{again}");
+    let take = serde_json::json!({"take": true, "ticket": ticket_of(&again)});
     app.send_json("POST", "/v1/agents/wellness/desktop/control", &h, &take).await;
     assert!(held(&app, task));
     std::fs::remove_dir_all(root.join(task)).unwrap();

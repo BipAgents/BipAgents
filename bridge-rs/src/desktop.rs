@@ -632,6 +632,15 @@ impl Tickets {
         items.get(ticket).filter(|v| v.1 > now && now < v.2 + TICKET_MAX_SECONDS).map(|v| v.0.clone())
     }
 
+    /// The browser of a view's ticket for taking it over or handing it back: valid up to `TICKET_MAX_SECONDS` after its
+    /// issue, past the `TICKET_SECONDS` its page has to open (review of 09/12: a live view never refreshes its ticket,
+    /// and a bot check's wait alone lasts up to ten minutes — the hand given back later released another browser).
+    pub fn holder(&self, ticket: &str) -> Option<String> {
+        let items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let now = crate::py::time_time();
+        items.get(ticket).filter(|v| now < v.2 + TICKET_MAX_SECONDS).map(|v| v.0.clone())
+    }
+
     /// The ticket of a page view whose stream just ended (hidden, or cut): valid `TICKET_SECONDS` more, for that page
     /// to come back (review R5, 16/11: the page view closes its stream while hidden, D7), never past
     /// `TICKET_MAX_SECONDS` after its issue; a ticket unknown here, or another agent's, is not made again.
@@ -699,9 +708,10 @@ pub fn viewed_browser(config: &Config, agent: &str, follow: bool) -> String {
     }
 }
 
-/// The browser a view's ticket shows, when it is `agent`'s (its own, or one of its tasks').
+/// The browser a view's ticket shows, when it is `agent`'s (its own, or one of its tasks'), for its hold
+/// (`Tickets::holder`: the whole life of the view).
 pub fn ticket_browser(state: &AppState, ticket: &str, agent: &str) -> Option<String> {
-    let name = state.desktop_tickets.agent(ticket)?;
+    let name = state.desktop_tickets.holder(ticket)?;
     (crate::browsers::browser_owner(&name) == agent).then_some(name)
 }
 
@@ -972,7 +982,17 @@ async fn control(
         let take = take_of(&body)?;
         forget_gone(&state, &config);
         let asked = body.get("ticket").and_then(Value::as_str).filter(|t| !t.is_empty());
-        let shown = asked.and_then(|t| ticket_browser(&state, t, &agent.name)).unwrap_or_else(|| agent.name.clone());
+        let shown = match asked {
+            None => agent.name.clone(),
+            Some(ticket) => match ticket_browser(&state, ticket, &agent.name) {
+                Some(browser) => browser,
+                // a ticket sent that names no browser of this agent any more: never another browser in its place
+                None => {
+                    tracing::info!(agent = %agent.name, take, "desktop control refused: the view's ticket is no longer known");
+                    return Err(HttpError::json(409, json!({"code": "view_expired"})));
+                }
+            },
+        };
         let own = shown == agent.name;
         if take && !own && !crate::browsers::folder(&config, &shown).is_dir() {
             // its task ended meanwhile: nothing to take
