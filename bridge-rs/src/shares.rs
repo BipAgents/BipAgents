@@ -35,7 +35,7 @@
 //! The `shared_files_*` tools (sandbox.rs) and the files an agent hands out (sent_files.rs, agent_files.rs) reach the
 //! same folders through `share_dir`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -876,12 +876,22 @@ fn remember_volume(config: &Config, agent: &str, folder: &Path) -> std::io::Resu
     })
 }
 
-/// When `agent`'s volume and folder were last put in step (`follow`'s `since`), kept in `<data>/sandbox.json`.
-fn mirrored_at(config: &Config, agent: &str) -> Option<i64> {
-    crate::sandbox::load_state(config).get("shares")?.get(agent)?.get("mirrored")?.as_i64()
+/// When `agent`'s volume and folder were last put in step (`follow`'s `since`), kept in `<data>/sandbox.json`; the
+/// time this bridge kept in memory when it is later (`sandbox.json` could not be written: a round's time lost lets
+/// the next one carry that round's own copies back over the agent's newer edits, review 08/12).
+fn mirrored_at(config: &Config, agent: &str, folder: &Path) -> Option<i64> {
+    let state = crate::sandbox::load_state(config);
+    let saved = state.get("shares").and_then(|s| s.get(agent)?.get("mirrored")?.as_i64());
+    let key = (config.data_dir(), folder.to_path_buf());
+    let held = ROUNDS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|r| r.get(&key).copied());
+    saved.max(held)
 }
 
-/// `follow` for a source of this place, its time kept for the next round.
+/// The last round's time of each kept folder, (data dir, volume folder) → time, as `sandbox.json` should hold it.
+static ROUNDS: Mutex<Option<HashMap<(String, PathBuf), i64>>> = Mutex::new(None);
+
+/// `follow` for a source of this place, its time kept for the next round: also when the copy into the folder failed
+/// after the carry was done (review 08/12).
 fn follow_source(
     config: &Config,
     source: &str,
@@ -889,12 +899,18 @@ fn follow_source(
     host: &Path,
     podman: Option<&str>,
 ) -> std::io::Result<()> {
-    let at = follow(folder, host, mirrored_at(config, source), podman)?;
-    crate::sandbox::save_state(config, |state| {
-        if let Some(entry) = state.get_mut("shares").and_then(|s| s.get_mut(source)).filter(|e| e.is_object()) {
-            entry["mirrored"] = json!(at);
-        }
-    })
+    let (at, done) = follow(folder, host, mirrored_at(config, source, folder), podman);
+    if let Some(at) = at {
+        let mut rounds = ROUNDS.lock().unwrap_or_else(|e| e.into_inner());
+        rounds.get_or_insert_with(HashMap::new).insert((config.data_dir(), folder.to_path_buf()), at);
+        drop(rounds);
+        crate::sandbox::save_state(config, |state| {
+            if let Some(entry) = state.get_mut("shares").and_then(|s| s.get_mut(source)).filter(|e| e.is_object()) {
+                entry["mirrored"] = json!(at);
+            }
+        })?;
+    }
+    done
 }
 
 fn forget_volume(config: &Config, agent: &str) {
@@ -1041,8 +1057,16 @@ pub fn mirror_all(config: &Config) {
 /// files back over it, in silence (Alex 07/12: Vie read Wellness's data of 23/10). Whether a file came from outside is
 /// told by its ctime, which only the system sets: the mirror's own copies are all older than the round that made
 /// them. `since` None (the first round known): nothing carried. When the carry fails, the folder is left as it is
-/// (Err): never a write of this machine thrown away. Returns the round's time, the next `since`.
-pub fn follow(volume: &Path, host: &Path, since: Option<i64>, podman: Option<&str>) -> std::io::Result<i64> {
+/// (Err): never a write of this machine thrown away. Returns the round's time, the next `since`, once the carry is
+/// done, even when the copy into the folder then fails half-way: the copies it made are the volume's, never to be
+/// carried back over a newer edit of the agent (review 08/12); None when the carry failed (it is done again from the
+/// same `since`); and how the round went.
+pub fn follow(
+    volume: &Path,
+    host: &Path,
+    since: Option<i64>,
+    podman: Option<&str>,
+) -> (Option<i64>, std::io::Result<()>) {
     let _held = MIRRORING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(since) = since {
         let carried = match (carry_tree(host, volume, since), podman) {
@@ -1050,7 +1074,11 @@ pub fn follow(volume: &Path, host: &Path, since: Option<i64>, podman: Option<&st
                 carry_as_root(podman, host, volume, since)
             }
             (other, _) => other,
-        }?;
+        };
+        let carried = match carried {
+            Ok(carried) => carried,
+            Err(exc) => return (None, Err(exc)),
+        };
         if carried > 0 {
             tracing::info!(target: "bipbridge::sandbox", folder = %host.display(), files = carried, "files written on this machine into a shared folder: carried into its volume");
         }
@@ -1061,7 +1089,8 @@ pub fn follow(volume: &Path, host: &Path, since: Option<i64>, podman: Option<&st
         }
         (other, _) => other.map(|_| ()),
     };
-    done.map(|()| now_secs())
+    // after the copy: what it wrote is older than the round
+    (Some(now_secs()), done)
 }
 
 /// `carry_tree` run as the sandboxes' « root » (files of a sandbox's user in the volume).
@@ -1436,7 +1465,8 @@ mod tests {
         std::fs::write(volume.join("export/sommeil.db"), "23/10").unwrap();
         std::fs::write(volume.join("note.md"), "agent").unwrap();
         // the first round: nothing known of earlier ones, the folder follows the volume
-        let since = follow(&volume, &host, None, None).unwrap();
+        let (since, done) = follow(&volume, &host, None, None);
+        let since = done.and(since.ok_or(std::io::Error::other("no round"))).unwrap();
         assert_eq!(std::fs::read_to_string(host.join("export/sommeil.db")).unwrap(), "23/10");
         // the system's clock moves on (ctime has whole seconds)
         std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -1446,7 +1476,8 @@ mod tests {
         std::fs::write(host.join("garmin/pas.db"), "07/12").unwrap();
         // the agent removed a file from its volume meanwhile
         std::fs::remove_file(volume.join("note.md")).unwrap();
-        let next = follow(&volume, &host, Some(since), None).unwrap();
+        let (next, done) = follow(&volume, &host, Some(since), None);
+        let next = done.and(next.ok_or(std::io::Error::other("no round"))).unwrap();
         assert!(next >= since);
         for root in [&volume, &host] {
             assert_eq!(std::fs::read_to_string(root.join("export/sommeil.db")).unwrap(), "07/12 data");
@@ -1454,9 +1485,52 @@ mod tests {
             assert!(!root.join("note.md").exists(), "a file the agent removed comes back");
         }
         // nothing new: nothing carried, nothing changed
-        let again = follow(&volume, &host, Some(next), None).unwrap();
+        let (again, done) = follow(&volume, &host, Some(next), None);
+        let again = done.and(again.ok_or(std::io::Error::other("no round"))).unwrap();
         assert!(again >= next);
         assert_eq!(std::fs::read_to_string(volume.join("export/sommeil.db")).unwrap(), "07/12 data");
+    }
+
+    /// Review 08/12: a round whose copy into the folder fails half-way still keeps its time. Else the next round
+    /// carries from the old time, takes the half-done copies of that round for writes of this machine, and puts them
+    /// back over the agent's newer edit in its volume.
+    #[test]
+    fn a_failed_copy_keeps_its_round_so_the_agents_later_edit_stays() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            // root reads a file of mode 000: no copy fails
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(32));
+        config.outbox.db_path = dir.path().join("data/bridge.db").to_string_lossy().into_owned();
+        let (volume, host) = (dir.path().join("volume"), dir.path().join("host"));
+        std::fs::create_dir_all(&volume).unwrap();
+        std::fs::write(volume.join("a.md"), "first").unwrap();
+        std::fs::write(volume.join("z.bin"), "kept").unwrap();
+        remember_volume(&config, "vie", &volume).unwrap();
+        follow_source(&config, "vie", &volume, &host, None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // the agent writes; one of its files cannot be read: the copy stops after a.md (names in order)
+        std::fs::write(volume.join("a.md"), "agent, first edit").unwrap();
+        std::fs::write(volume.join("z.bin"), "changed").unwrap();
+        std::fs::set_permissions(volume.join("z.bin"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(follow_source(&config, "vie", &volume, &host, None).is_err());
+        assert_eq!(std::fs::read_to_string(host.join("a.md")).unwrap(), "agent, first edit");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // the agent edits again, the file is readable again
+        std::fs::write(volume.join("a.md"), "agent, second edit, newer").unwrap();
+        std::fs::set_permissions(volume.join("z.bin"), std::fs::Permissions::from_mode(0o644)).unwrap();
+        follow_source(&config, "vie", &volume, &host, None).unwrap();
+        for root in [&volume, &host] {
+            assert_eq!(
+                std::fs::read_to_string(root.join("a.md")).unwrap(),
+                "agent, second edit, newer",
+                "the half-done copy of the failed round went back over the agent's edit ({})",
+                root.display()
+            );
+            assert_eq!(std::fs::read_to_string(root.join("z.bin")).unwrap(), "changed");
+        }
     }
 
     #[test]
