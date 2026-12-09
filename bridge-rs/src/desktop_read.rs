@@ -454,15 +454,17 @@ async fn front_tab(state: &AppState, agent: &str) -> ApiResult<(Cdp, Tab)> {
     Ok((cdp, tab))
 }
 
-fn own_browser(state: &AppState, agent_id: &str) -> ApiResult<String> {
+/// `name`: an agent, or one of its tasks' own browsers (`<agent>--<task>`, a page view's ticket): that browser.
+fn own_browser(state: &AppState, name: &str) -> ApiResult<String> {
     let config = state.config();
-    let Some(agent) = config.agent(Some(agent_id)) else {
+    let Some(agent) = config.agent(Some(crate::browsers::browser_owner(name))) else {
         return Err(HttpError::new(404, "unknown agent"));
     };
-    if !agent.desktop_vnc.as_deref().is_some_and(|v| !v.is_empty()) || cdp_port(&config, &agent.name).is_none() {
+    let browser = if crate::browsers::task_browser_agent(name).is_some() { name.to_string() } else { agent.name.clone() };
+    if !agent.desktop_vnc.as_deref().is_some_and(|v| !v.is_empty()) || cdp_port(&config, &browser).is_none() {
         return Err(HttpError::json(409, json!({"code": "no_page_view"})));
     }
-    Ok(agent.name.clone())
+    Ok(browser)
 }
 
 async fn reader_of(state: &AppState, agent: &str) -> ApiResult<Response> {

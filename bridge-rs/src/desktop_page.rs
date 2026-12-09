@@ -240,15 +240,18 @@ pub async fn state_route(State(state): State<AppState>, UrlPath(agent_id): UrlPa
     let Some(agent) = config.agent(Some(&agent_id)).cloned() else {
         return Err(HttpError::new(404, "unknown agent"));
     };
-    if let Some(port) = cdp_port(&config, &agent.name).filter(|_| has_vnc(&agent)) {
-        let (now, browser, tab) = browser_state(&config, &agent.name, port).await;
+    // a background task browsing in a browser of its own: that one (Alex 09/12, browsers.rs `shown_browser`)
+    let shown = crate::browsers::shown_browser(&config, &agent.name);
+    if let Some(port) = cdp_port(&config, &shown).filter(|_| has_vnc(&agent)) {
+        let (now, browser, tab) = browser_state(&config, &shown, port).await;
         // Chrome answers through its relay, which does not know this page view: an image to rebuild.
         let update = browser && crate::desktop_read::relay_outdated(port).await;
         return Ok(web::ok(json!({
             "state": now, "browser": browser, "page": true, "can_open": true,
             "site": tab.as_ref().and_then(|t| site(&t.url)), "title": tab.as_ref().map(|t| t.title.clone()),
-            "you_hold": holds(&state, &agent.name),
-            "working": now == "active" && working_recently(&config, &agent.name), "update_browser": update,
+            "you_hold": holds(&state, &shown),
+            "working": now == "active" && working_recently(&config, &shown), "update_browser": update,
+            "task": shown != agent.name,
         })));
     }
     // A desktop set up by hand, a viewer page, Hermes' Bot Desktop: shown whole, as it is.
@@ -685,17 +688,18 @@ pub async fn stream(
 ) -> Response {
     let Ok(ws) = ws else { return HttpError::new(404, "Not Found").into_response() };
     let config = state.config();
-    let name = state.desktop_tickets.agent(&ticket);
-    let Some(agent) = name.as_deref().and_then(|n| config.agent(Some(n))).cloned() else {
+    // the ticket names the browser shown: the agent's own, or one of its tasks' (`<agent>--<task>`)
+    let Some(name) = state.desktop_tickets.agent(&ticket) else { return StatusCode::FORBIDDEN.into_response() };
+    let Some(agent) = config.agent(Some(crate::browsers::browser_owner(&name))).cloned() else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    if cdp_port(&config, &agent.name).is_none() || !has_vnc(&agent) {
+    if cdp_port(&config, &name).is_none() || !has_vnc(&agent) {
         return StatusCode::FORBIDDEN.into_response();
     }
     ws.max_message_size(1 << 20).on_upgrade(move |socket| async move {
-        session(state.clone(), agent.name.clone(), phone, socket).await;
+        session(state.clone(), name.clone(), phone, socket).await;
         // hidden (D7) or cut: the same page may open its stream again with this ticket (review R5)
-        state.desktop_tickets.keep(&ticket, &agent.name);
+        state.desktop_tickets.keep(&ticket, &name);
     })
 }
 

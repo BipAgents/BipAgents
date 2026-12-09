@@ -850,19 +850,23 @@ async fn open_desktop(State(state): State<AppState>, UrlPath(agent_id): UrlPath<
     };
     if has_vnc(&agent) {
         let ticket = state.desktop_tickets.issue(&agent.name);
+        // The browser shown: a background task's own while it browses (Alex 09/12, browsers.rs `shown_browser`), in
+        // the page view of the conversation the person is in; the whole desktop (novnc) stays the agent's own.
+        let shown = crate::browsers::shown_browser(&config, &agent.name);
+        let page_ticket = if shown == agent.name { ticket.clone() } else { state.desktop_tickets.issue(&shown) };
         // Its browser stopped while unused: started now, while the app opens the viewer.
-        let (c, n) = (config.clone(), agent.name.clone());
+        let (c, n) = (config.clone(), shown.clone());
         tokio::spawn(async move {
             crate::browsers::wake(&c, &n, 60.0).await;
         });
         // Its own browser container (browsers.py): taking over makes its tools wait. Set up by hand: it does not.
-        let control = control_of(&state, &agent.name);
+        let control = control_of(&state, &shown);
         // Its own container: on a phone, its page alone (desktop_page.rs).
-        let page = crate::desktop_page::cdp_port(&config, &agent.name).map(|_| format!("desktop/{ticket}/page/"));
+        let page = crate::desktop_page::cdp_port(&config, &shown).map(|_| format!("desktop/{page_ticket}/page/"));
         return Ok(web::ok(json!({
             "kind": "novnc", "path": format!("desktop/{ticket}/"), "you_hold": control.unwrap_or(false),
             "holder": if control.unwrap_or(false) { "human" } else { "agent" }, "reason": null,
-            "pauses_agent": crate::browsers::ports_of(&config, &agent.name).is_some(), "page_path": page,
+            "pauses_agent": crate::browsers::ports_of(&config, &shown).is_some(), "page_path": page,
         })));
     }
     if let Some(url) = agent.desktop_url.as_deref().filter(|u| !u.is_empty()) {
@@ -898,15 +902,23 @@ async fn control(
     };
     if let Some(agent) = agent.as_ref().filter(|a| has_vnc(a)) {
         // No Hermes lease there: taking over lets the person's input through, and in the agent's own browser
-        // container makes its tools wait (browsers.hold) until the person hands it back.
+        // container makes its tools wait (browsers.hold) until the person hands it back. The browser is the one shown
+        // (a background task's own while it browses, Alex 09/12; the one held when handed back): its hold, its view.
         let take = take_of(&body)?;
+        let shown = crate::browsers::shown_browser(&config, &agent.name);
+        let set_control = |on: bool| -> bool {
+            let mut control = state.desktop_control.lock().unwrap_or_else(|e| e.into_inner());
+            if shown != agent.name {
+                control.insert(shown.clone(), on);
+            }
+            control.insert(agent.name.clone(), on) == Some(true)
+        };
         // Told to the payments first: a payment's release then leaves the hold to the person (card_pay.rs).
         let paying = crate::card_pay::person_holds(&agent.name, take);
-        let held_before =
-            state.desktop_control.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.name.clone(), take) == Some(true);
+        let held_before = set_control(take);
         if !take {
             // a tab shown as on the person's phone: back to its desktop rendering before the agent's tools resume
-            crate::desktop_page::give_back(&agent.name).await;
+            crate::desktop_page::give_back(&shown).await;
             if held_before {
                 crate::secrets::hand_given_back(&agent.name); // « Je le taperai moi-même » waits for it
             }
@@ -914,11 +926,11 @@ async fn control(
         // During a card payment (the bank asks the person in the page): their input goes through, the payment's hold
         // stays as it is for the agent (security check 11/11, N1); its release ends it, then hands the hold over to
         // them if they still hold the browser. Handing back never lifts it either (the command leaves a « card »).
-        let held = if take && paying { crate::browsers::Hold::Done } else { crate::browsers::hold(&config, &agent.name, take).await };
+        let held = if take && paying { crate::browsers::Hold::Done } else { crate::browsers::hold(&config, &shown, take).await };
         if held == crate::browsers::Hold::NotFresh {
             // the page a script of the agent's ran on couldn't be reloaded before the person's hand (hotfix of 15/11)
             crate::card_pay::person_holds(&agent.name, false);
-            state.desktop_control.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.name.clone(), false);
+            set_control(false);
             tracing::info!(agent = %agent.name, "desktop control refused: the page could not be reloaded first");
             return Err(HttpError::json(
                 409,
@@ -928,8 +940,8 @@ async fn control(
         if held == crate::browsers::Hold::Payment {
             // The bridge holds it for a payment or a vault fill that is starting or ending: not taken.
             crate::card_pay::person_holds(&agent.name, false);
-            state.desktop_control.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.name.clone(), false);
-            crate::browsers::hold(&config, &agent.name, false).await;
+            set_control(false);
+            crate::browsers::hold(&config, &shown, false).await;
             tracing::info!(agent = %agent.name, "desktop control refused: a payment holds the browser");
             return Err(HttpError::json(
                 409,
@@ -937,7 +949,7 @@ async fn control(
             ));
         }
         let holder = if take { "human" } else { "agent" };
-        tracing::info!(agent = %agent.name, holder = holder, "desktop control");
+        tracing::info!(agent = %agent.name, browser = %shown, holder = holder, "desktop control");
         return Ok(web::ok(json!({"holder": holder, "you_hold": take})));
     }
     let folder = agent.as_ref().and_then(|a| desktop_dir(&config, a));

@@ -155,6 +155,50 @@ pub fn task_browser_agent(name: &str) -> Option<&str> {
     name.split_once("--").map(|(agent, _)| agent).filter(|a| !a.is_empty())
 }
 
+/// The agent a browser's name belongs to: a task's browser's agent, else the name itself.
+pub fn browser_owner(name: &str) -> &str {
+    task_browser_agent(name).unwrap_or(name)
+}
+
+/// A task's browser counts as browsing for the person's view while its tools were used this long ago at most (each
+/// call touches `busy`, and every 30 s of a long one: desktop_page.rs `WORKING_SECONDS`).
+pub const TASK_SHOWN_SECONDS: u64 = 60;
+
+/// How long ago `name`'s browser tools were last used (its `busy` file), None: never.
+fn busy_age(config: &Config, name: &str) -> Option<Duration> {
+    std::fs::metadata(folder(config, name).join("busy")).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok())
+}
+
+/// The browser the person sees and takes over for `agent` from its conversation (Alex 09/12: « Prendre la main » on a
+/// background task's browsing led into the task's own thread; one conversation, one browser in their view): one of
+/// its browsers they hold now (its `HOLD_TOKEN`: the same one handed back), else the agent's own while it browses,
+/// else the task's own browser whose tools were used last, within `TASK_SHOWN_SECONDS`, else the agent's own.
+pub fn shown_browser(config: &Config, agent: &str) -> String {
+    let tasks: Vec<String> = std::fs::read_dir(&config.browser.root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| task_browser_agent(name) == Some(agent))
+        .collect();
+    if tasks.is_empty() || hold_token(config, agent).is_some() {
+        return agent.to_string();
+    }
+    if let Some(held) = tasks.iter().find(|name| hold_token(config, name).is_some()) {
+        return held.clone();
+    }
+    let window = Duration::from_secs(TASK_SHOWN_SECONDS);
+    if busy_age(config, agent).is_some_and(|age| age < window) {
+        return agent.to_string();
+    }
+    tasks
+        .into_iter()
+        .filter_map(|name| busy_age(config, &name).filter(|age| *age < window).map(|age| (age, name)))
+        .min()
+        .map(|(_, name)| name)
+        .unwrap_or_else(|| agent.to_string())
+}
+
 /// Beside the agent's `busy`: which Hermes session (a task's run, patch 0028) uses which task browser's settings
 /// (`{session: <its mcp.json>}`); bip-browser-mcp routes that session's calls there, the others to the agent's own.
 pub const SESSIONS_FILE: &str = "sessions.json";
@@ -2250,6 +2294,42 @@ mod tests {
         std::fs::write(&marker, format!("{:.0}", up - 30.0)).unwrap();
         touch(&place.join(crate::browser_mcp::ACTED_FILE)).unwrap();
         assert!(!preheat_unused(&config, "preheat-test", false), "a call in it since it was up");
+    }
+
+    /// Alex 09/12: a background task browsing in a browser of its own is what the agent's conversation shows and takes
+    /// over (never its own thread); the one held stays shown until handed back; the agent's own browsing comes first.
+    #[test]
+    fn the_shown_browser_is_the_task_s_while_it_browses_and_the_held_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.browser.root = dir.path().to_string_lossy().into_owned();
+        let make = |name: &str| std::fs::create_dir_all(folder(&config, name)).unwrap();
+        let used = |name: &str, ago: u64| {
+            let busy = folder(&config, name).join("busy");
+            std::fs::write(&busy, "").unwrap();
+            let at = std::time::SystemTime::now() - Duration::from_secs(ago);
+            std::fs::File::options().write(true).open(&busy).unwrap().set_modified(at).unwrap();
+        };
+        make("vie");
+        assert_eq!(shown_browser(&config, "vie"), "vie", "no task: its own");
+        make("vie--job1");
+        make("vie--job2");
+        make("viette--job3");
+        used("viette--job3", 1);
+        assert_eq!(shown_browser(&config, "vie"), "vie", "its tasks idle, another agent's task not its");
+        used("vie--job1", 20);
+        used("vie--job2", 5);
+        assert_eq!(shown_browser(&config, "vie"), "vie--job2", "the task that browsed last");
+        used("vie--job2", TASK_SHOWN_SECONDS + 5);
+        assert_eq!(shown_browser(&config, "vie"), "vie--job1");
+        used("vie", 2);
+        assert_eq!(shown_browser(&config, "vie"), "vie", "the agent browsing itself first");
+        std::fs::write(folder(&config, "vie--job2").join(HOLD_TOKEN), "abc123").unwrap();
+        assert_eq!(shown_browser(&config, "vie"), "vie--job2", "held: the same one given back");
+        std::fs::write(folder(&config, "vie").join(HOLD_TOKEN), "abc123").unwrap();
+        assert_eq!(shown_browser(&config, "vie"), "vie");
+        assert_eq!(browser_owner("vie--job2"), "vie");
+        assert_eq!(browser_owner("vie"), "vie");
     }
 
     /// Review 19/11: every take-over cleared the workers and caches of every site in the whole record (~200 lines,
