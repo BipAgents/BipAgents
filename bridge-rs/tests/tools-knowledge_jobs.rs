@@ -1129,7 +1129,7 @@ async fn a_task_waiting_long_for_room_is_told_to_the_person_once() {
     assert_eq!((who.as_str(), session.as_deref()), ("coach", None));
     assert_eq!(
         line,
-        "Je n'ai pas encore pu commencer « Comparer » : trop de choses tournent en ce moment. Ça partira tout seul dès qu'il y aura de la place."
+        "Je n'ai pas encore pu m'y mettre : trop de choses tournent en ce moment. Je m'y mets tout seul dès qu'il y aura de la place."
     );
     for word in ["mémoire", "RAM", "Mo", "navigateur", "serveur"] {
         assert!(!line.contains(word), "plain words only: {line}");

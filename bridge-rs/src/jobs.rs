@@ -1161,7 +1161,7 @@ impl Jobs {
             tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), reason = %reason, minutes = ((now - since) / 60.0) as u64,
                 "a task waiting long for room: the person told");
             let words = crate::names::names(&crate::handback::language_of(&config, &agent)).task_waiting;
-            let text = words.replace("{title}", &tk::str_or_empty(job.get("title")));
+            let text = words.to_string();
             let from = job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
             self.say(&agent, from, format!("task-wait-{id}"), text).await;
             told += 1;
@@ -1294,6 +1294,12 @@ impl Jobs {
         let title = format!("{TITLE_MARK}{}", tk::str_or_empty(job.get("title")));
         let session_id = if kept.is_empty() { pipeline.work_session(&agent, &title, "").await.map_err(refused)? } else { kept };
         job.insert("session_id".into(), json!(session_id));
+        // a hidden thread of its own at once, before its first run (design « Tâches sans sous-conversation » 09/12):
+        // never listed, never opened; what it says to the person shows in the conversation it was asked from
+        if let Some(threads) = self.hub.as_ref().and_then(|h| crate::threads::upgrade(&h.threads)) {
+            let origin = json!({"kind": "task", "job": tk::str_or_empty(job.get("id"))});
+            threads.adopt(&agent, &session_id, &title, "task", origin).await;
+        }
         // a browser of its own when the agent has one (browsers.rs `setup_task`): its calls go there (patch 0028)
         let (c, a, j, sess) = (self.config.get(), agent.name.clone(), tk::str_or_empty(job.get("id")), session_id.clone());
         // removed again when the task doesn't start after all (a refusal below): no copy of the logins left behind
@@ -1757,10 +1763,10 @@ tell them in one plain sentence that {} finished it and has its result for them;
         let lang = hb::language_of(&config, &asker);
         let mut request = hb::Request::new(&asker, &session, format!("back-{id}"), &title, note);
         request.fallback = match lang.as_str() {
-            "fr" => format!("{shown} a fini « {title} »."),
-            "de" => format!("{shown} hat „{title}“ fertig."),
-            "es" => format!("{shown} terminó «{title}»."),
-            _ => format!("{shown} finished “{title}”."),
+            "fr" => format!("{shown} a fini ce que je lui avais demandé."),
+            "de" => format!("{shown} hat erledigt, worum ich gebeten hatte."),
+            "es" => format!("{shown} terminó lo que le pedí."),
+            _ => format!("{shown} finished what I asked."),
         };
         request.since = job.get("created").and_then(Value::as_f64);
         request.chain = chain_of(job);
@@ -1867,14 +1873,14 @@ tell them in one plain sentence that {} finished it and has its result for them;
         let mut request = match why {
             None => {
                 let mut request = hb::Request::new(agent, from, id.clone(), &title, hb::note("task", &title, report, &links));
-                request.fallback = hb::template(&lang, &title, &hb::report_body(report, &title, &lang, today), &links);
+                request.fallback = hb::template(&lang, &hb::report_body(report, &title, &lang, today), &links);
                 request.recap = Some(hb::recap(&title, report));
                 request
             }
             Some(why) => {
                 let mut request =
                     hb::Request::new(agent, from, id.clone(), &title, hb::stopped_note(&title, why, report, &links));
-                request.fallback = hb::stopped_template(&lang, &title, points.first().map(String::as_str), &links);
+                request.fallback = hb::stopped_template(&lang, points.first().map(String::as_str), &links);
                 request
             }
         };
@@ -1882,7 +1888,8 @@ tell them in one plain sentence that {} finished it and has its result for them;
         // what is left of its limit, in tokens at its prices without the cache (handback.rs counts tokens)
         let (prices, left) = (prices_of(&config, job), task_budget(&config, job) - eur_spent(&config, job));
         request.budget = Some(if left >= 0.0 { prices.tokens_for(left) } else { -prices.tokens_for(-left) });
-        request.fallback_session = job.get("session_id").and_then(Value::as_str).map(str::to_string);
+        // the asking conversation gone: the template in the agent's main one, never the task's own (hidden since 09/12)
+        request.fallback_session = self.main_session(agent).await.filter(|s| s != from);
         // the person's messages there after it started are ones it never saw (handback.rs `newer_rule`)
         request.since = job.get("created").and_then(Value::as_f64);
         // the turn carries the task's chain on: a task started again from it counts there (agent_hops.rs)
@@ -2515,15 +2522,18 @@ usual approval (their go, the payment's or the login's card), never without it.\
     )
 }
 
-/// The message when the agent can't write it (the template, in the person's language).
-fn handover_fallback(lang: &str, title: &str, ask: &Ask) -> String {
-    let mut what = ask.what.clone();
+/// The message when the agent can't write it (the template, in the person's language): the agent's normal sentence,
+/// never « la tâche » nor its title (design « Tâches sans sous-conversation » 09/12).
+fn handover_fallback(lang: &str, ask: &Ask) -> String {
+    let mut what = ask.what.trim().trim_end_matches('.').to_string();
     if !ask.site.trim().is_empty() {
-        what = format!("{what} ({})", ask.site);
+        what = format!("{what} ({})", ask.site.trim());
     }
-    match lang {
-        "fr" => format!("La tâche « {title} » a besoin de toi : {what}. Dis-le-moi ici et je m'en occupe avec ton accord."),
-        _ => format!("The task « {title} » needs you: {what}. Tell me here and I'll do it with your OK."),
+    match (lang, ask.kind) {
+        ("fr", AskKind::Pay) => format!("Il me faut ton accord pour payer : {what}."),
+        ("fr", AskKind::Login) => format!("Il me faut ton accord pour me connecter : {what}."),
+        (_, AskKind::Pay) => format!("I need your OK to pay: {what}."),
+        (_, AskKind::Login) => format!("I need your OK to log in: {what}."),
     }
 }
 
@@ -2538,7 +2548,7 @@ impl Jobs {
         let lang = crate::handback::language_of(&config, agent);
         let mut request =
             crate::handback::Request::new(agent, main, format!("handover-{job_id}-{}", py::token_hex(4)), &title, handover_note(&title, ask));
-        request.fallback = handover_fallback(&lang, &title, ask);
+        request.fallback = handover_fallback(&lang, ask);
         request.chain = job.as_ref().and_then(chain_of);
         tracing::info!(agent = %agent.name, job = %job_id, site = %ask.site, "a task's request handed over to the main conversation");
         Some(crate::handback::deliver(&handback, &request).await)

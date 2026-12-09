@@ -400,6 +400,22 @@ impl PushService {
                 }
             }
         }
+        // a background task's, a routine's or another hidden work conversation: the conversation the person sees for
+        // it instead (design « Tâches sans sous-conversation » 09/12: every push opens it, never the hidden one, and
+        // a message of the hidden one is not pointed at); a family agent's stay as they were (its common conversation
+        // is every member's)
+        if let (Some(threads), Some(agent), Some(session), Some(id)) = (&threads, &agent, &event.session, &resolved) {
+            if !is_common_family && event.room.is_none() {
+                if let Ok(Some(t)) = threads.get(id).await {
+                    if t.hidden && t.kind != "main" {
+                        if let Ok(shown) = threads.shown_thread(agent, session).await {
+                            resolved = Some(shown.id);
+                            found = None;
+                        }
+                    }
+                }
+            }
+        }
         // A family note, mail scan or threadless task report lands in the agent's main thread so the person can read
         // it without the Boîte (1.2). Never write to a family agent's common thread: `family_thread::member_timeline`
         // serves `boite` rows to every member of the family (family_thread.rs:349).

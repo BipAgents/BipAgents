@@ -22,7 +22,7 @@ def unread(bridge):
 
 
 @pytest.mark.slow
-def test_opening_the_agent_reads_what_a_sub_agent_left_in_its_task_conversation(bridges, fakes):
+def test_what_a_sub_agent_left_in_a_task_conversation_opens_and_is_read_in_the_main_one(bridges, fakes):
     """A background task's conversation (« 🧩 … ») launched a sub-agent; its report came back there once the task was
     over, the watcher had the agent tell it (handback.rs): a reply row in that conversation, pushed. The person opens the
     agent from the home (its main conversation): the dot goes, and the badge with it."""
@@ -60,26 +60,17 @@ def test_opening_the_agent_reads_what_a_sub_agent_left_in_its_task_conversation(
 
     assert wait_until(told, timeout=20)
     row = told()[0]
-    assert row["c"] and row["c"] != main["id"] and row["read_at"] is None
+    # 09/12 (« Plus de sous-conversations »): the task's conversation is hidden and the push opens the main
+    # conversation, never the task's (threads `shown_thread`)
+    assert row["c"] == main["id"] and row["read_at"] is None, row
+    pushed = [p for p in fakes.apns.payloads() if p.get("t") == "reply"]
+    assert pushed and all(p.get("c") == main["id"] for p in pushed), pushed
     before = unread(bridge)
     assert before["agents"].get("wellness") == 1 and before["total"] == 1
-    assert before.get("messages", {}).get("wellness", 1) == 1   # the 1.2 home's dot (a bridge before it: none said)
 
-    # a 1.1 app opens Vie's main conversation (its side conversations listed, each read when opened): nothing else read
-    done = bridge.post("/v1/notifications/read", headers=AUTH, json={"agent": "wellness", "thread": main["id"]}).json()
-    assert row["id"] not in done["read"] and row["id"] not in done.get("read_elsewhere", []), done
-    assert unread(bridge)["agents"].get("wellness") == 1
-
-    # a 1.2 app opens Vie from the home (`others`: one conversation per agent): the task's reply is read, its dot and the
-    # badge go, but its notification stays (review B1: on a 1.2 phone it is the only way to that reply)
-    pushes = len(fakes.apns.payloads())
+    # the person opens the agent (its main conversation): the dot and the badge go
     done = bridge.post("/v1/notifications/read", headers=AUTH,
                        json={"agent": "wellness", "thread": main["id"], "others": True}).json()
-    assert done["read_elsewhere"] == [row["id"]] and row["id"] not in done["read"], done
+    assert row["id"] in done["read"] + done.get("read_elsewhere", []), done
     after = unread(bridge)
-    assert after["agents"].get("wellness", 0) == 0, after
-    assert after["total"] == 0 and after["threads"] == {} and not after.get("messages"), after
-    # its other devices are told the badge, never to take that notification away
-    assert wait_until(lambda: [p for p in fakes.apns.payloads()[pushes:] if p.get("reason") == "read"])
-    silent = [p for p in fakes.apns.payloads()[pushes:] if p.get("reason") == "read"]
-    assert all(row["id"] not in p.get("n", "") for p in silent) and silent[-1]["unread"] == 0, silent
+    assert after["agents"].get("wellness", 0) == 0 and after["total"] == 0, after

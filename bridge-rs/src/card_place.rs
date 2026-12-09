@@ -8,8 +8,8 @@
 //!   background task was asked from (jobs.rs `from_session`), none (the main one) for a task asked from nowhere, a
 //!   routine's run or another hidden conversation. A card made with no turn (a routine run by Hermes' cron) has
 //!   neither: the main conversation shows it. A card never placed shows in no conversation.
-//! - Hermes' own approvals of a background task follow the same rule (`report_of`): in the task's conversation, and in
-//!   the one it reports to.
+//! - Hermes' own approvals of a background task follow the same rule (`report_of`, threads `shown_session`): only in
+//!   the conversation it reports to (09/12: a task has no conversation of its own in the person's view).
 //! - Answered (app.rs `approve`): the conversations it showed in are touched (their `pending` refreshed on every
 //!   device), the decision kept in the conversation it showed in, its notification read everywhere.
 //!
@@ -114,9 +114,13 @@ pub struct Decision {
 
 impl Place {
     /// Shown in a conversation made of `sessions` (`main`: the agent's main conversation).
+    /// Once (design « Tâches sans sous-conversation », 09/12): only where it reports — a background task's, a
+    /// routine's or another hidden conversation's card never in that conversation too.
     pub fn shows_in(&self, sessions: &HashSet<&str>, main: bool) -> bool {
-        let within = |s: &Option<String>| s.as_deref().is_some_and(|s| sessions.contains(s));
-        within(&self.session) || within(&self.report) || (self.report.is_none() && main)
+        match self.report.as_deref() {
+            Some(report) => sessions.contains(report),
+            None => main,
+        }
     }
 }
 
@@ -314,27 +318,7 @@ pub fn waiting(state: &AppState, agent: &str) -> HashSet<String> {
 /// main one), None for a routine's run, a pair's conversation (agent_pairs.rs: hidden in Hermes, no thread of the
 /// bridge) or another hidden conversation.
 pub async fn report_of(state: &AppState, agent: &AgentConfig, session: &str) -> Option<String> {
-    if crate::agent_pairs::is_pair_session(&state.config(), &agent.name, session) {
-        return None;
-    }
-    let (config, name, wanted) = (state.config(), agent.name.clone(), session.to_string());
-    let task = tokio::task::spawn_blocking(move || {
-        crate::jobs::tasks(&config).into_iter().find(|j| {
-            j.get("agent").and_then(Value::as_str) == Some(name.as_str())
-                && j.get("session_id").and_then(Value::as_str) == Some(wanted.as_str())
-        })
-    })
-    .await
-    .ok()
-    .flatten();
-    if let Some(task) = task {
-        return task.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-    }
-    let threads = crate::threads::threads_of(state);
-    match threads.thread_of(agent, session).await {
-        Some(thread) if thread.hidden => None,
-        _ => Some(session.to_string()),
-    }
+    crate::threads::threads_of(state).shown_session(agent, session).await
 }
 
 /// After a tool call of `agent` in the turn `run_id`: the cards it made (not in `before`) placed in that turn's
@@ -1338,12 +1322,13 @@ mod tests {
         };
         // asked in the main conversation
         assert!(place(Some("s_main"), Some("s_main")).shows_in(&sessions, true));
-        // a task asked from nowhere, a routine: the main conversation (and its own)
+        // a task asked from nowhere, a routine: the main conversation only, never its own too (one card, 09/12)
         assert!(place(Some("s_task"), None).shows_in(&sessions, true));
-        assert!(place(Some("s_task"), None).shows_in(&["s_task"].into_iter().collect(), false));
-        // a task asked from a side conversation: there, not in the main one
+        assert!(!place(Some("s_task"), None).shows_in(&["s_task"].into_iter().collect(), false));
+        // a task asked from a side conversation: there, not in the main one nor its own
         assert!(!place(Some("s_task"), Some("s_side")).shows_in(&sessions, true));
         assert!(place(Some("s_task"), Some("s_side")).shows_in(&["s_side"].into_iter().collect(), false));
+        assert!(!place(Some("s_task"), Some("s_side")).shows_in(&["s_task"].into_iter().collect(), false));
         // a side conversation's card is not the main one's
         assert!(!place(Some("s_side"), Some("s_side")).shows_in(&sessions, true));
     }

@@ -583,8 +583,8 @@ def test_a_finished_task_is_handed_back_to_the_conversation_that_asked(bridges, 
 
 @pytest.mark.slow
 def test_a_task_whose_conversation_is_gone_is_told_by_the_template(bridges, fakes):
-    """The agent's turn refused (the conversation deleted meanwhile): the templated message goes to the Boîte, opening
-    the task's own conversation (where the full report is), with its key points."""
+    """The agent's turn refused (the conversation deleted meanwhile): the templated message goes to the agent's main
+    conversation (09/12: never the task's own, hidden), with its key points."""
     bridge = with_device(bridges, {})
     give_token(bridge)
     hermes = fakes.hermes
@@ -613,9 +613,12 @@ def test_a_task_whose_conversation_is_gone_is_told_by_the_template(bridges, fake
 
     assert wait_until(told, timeout=40)
     item = told()[0]
-    assert item["session_id"] == "api_s1"
-    # its words in the agent's language (English here), then the report itself (04/12: no report page to open)
-    assert item["text"].startswith("Done: “Veste”.") or item["text"].startswith("C'est fait : « Veste ».")
+    # 09/12: in the agent's main conversation, never the task's own (hidden, « Plus de sous-conversations »)
+    main = bridge.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()
+    assert item["session_id"] != "api_s1" and item["session_id"] == main["segments"][-1]["session_id"], (item, main)
+    # its words in the agent's language (English here), no title in quotes, then the report itself (04/12: no report
+    # page to open)
+    assert item["text"].startswith("Done.") or item["text"].startswith("C'est fait.")
     assert "Uniqlo" in item["text"]
     assert "MEDIA:" not in item["text"] and not item.get("attachments")
     assert bridge.logged("handback delivered")[0]["by_agent"] is False
@@ -781,9 +784,9 @@ def test_a_task_at_work_shows_its_agent_working_until_its_message_lands(bridges,
     assert wait_until(lambda: background_of(bridge, "api_c")[0], timeout=10)
     works, counted = background_of(bridge, "api_c")
     assert [(w["kind"], w["agent"]) for w in works] == [("task", "wellness")]
-    assert "title" not in works[0]   # no raw title on the wire, only its plain line
+    assert "title" not in works[0]   # no raw title on the wire
     assert isinstance(works[0]["started"], (int, float)) and counted == 1
-    assert works[0]["line"] == "Veste en laine…"   # its subject on the working line
+    assert works[0]["line"] is None   # 09/12: the agent's usual working words, never the task's title
     # its end, then the agent's message: no more
     hermes.add_session("api_c", [{"role": "user", "content": ASKED}, {"role": "assistant", "content": MESSAGE}], title="Veste")
     hermes.run_outputs = {"r1": REPORT, "r2": MESSAGE}
@@ -813,7 +816,7 @@ def test_a_sub_agent_at_work_shows_its_agent_working_until_its_report_comes(brid
     assert wait_until(lambda: background_of(bridge, "api_d")[0], timeout=45)
     works, counted = background_of(bridge, "api_d")
     assert [(w["kind"], w["id"]) for w in works] == [("subagent", "deleg_ab12")]
-    assert works[0]["line"] == "Compare les trois devis de toiture…"
+    assert works[0]["line"] is None   # 09/12: the agent's usual working words
     assert counted == 1
     hermes.add_session("api_d", rows + [{"role": "user", "content": "[ASYNC DELEGATION COMPLETE — deleg_ab12]\n\nTrois devis.",
                                          "timestamp": now}], title="Devis")

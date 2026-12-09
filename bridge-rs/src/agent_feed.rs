@@ -67,7 +67,7 @@ fn reader(state: &AppState, headers: &HeaderMap, agent: &str) -> ApiResult<(Stri
 
 /// One of the owner's conversations as his own list shows it (`main`: his main one), else 404.
 async fn shown_thread(state: &AppState, agent: &AgentConfig, id: &str) -> ApiResult<Thread> {
-    let (_, thread) = crate::threads::threads_of(state).named(Some(agent), id).await?;
+    let (_, thread) = crate::threads::threads_of(state).named_exact(Some(agent), id).await?;
     if thread.hidden || thread.agent != agent.name {
         return Err(HttpError::not_found());
     }
