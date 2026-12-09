@@ -262,7 +262,7 @@ mod tests {
         assert_eq!(open.body["kind"], KIND);
         assert_eq!(open.body["screen"], "settings.vault.contact");
         assert_eq!(open.body["text"], "Ouvrir : Coordonnées");
-        assert!(open.pos > items[2].pos && open.pos < items[4].pos);
+        assert_eq!(open.pos, (items[2].pos.0, items[2].pos.1, items[2].pos.2 + 1)); // just after the turn's last item
     }
 
     #[test]
