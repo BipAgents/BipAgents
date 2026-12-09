@@ -136,12 +136,15 @@ budget. No site needs the person's OK (since 09/12/2026: see [prompt injection](
   tes agents font tout seuls » (kinds `terms_consent`, `vault_account`), never in the conversation; an approval the
   bridge let through by itself is never a line in the conversation either (`threads/mod.rs` `answered_line_shown`).
   The payment card stays, one per payment, never asked twice (the agents' rule: what a card asks is never asked in
-  words too). Commands and scripts in an agent's isolated sandbox already never ask (Hermes skips its prompts for a
-  container without host folders, `sandbox.rs`). What still asks the person on the way: a password the vault doesn't
+  words too). Commands and scripts in the agent's sandbox never ask: Hermes skips its prompts for a container without
+  host folders (`sandbox.rs`), and the bridge answers the others itself (`approval_level.rs` `auto_hermes`), with a
+  line. On this machine without a sandbox they stay the person's. What still asks the person on the way: a password the vault doesn't
   have (`ask_secret`: the person types it, it is input, not an approval), a captcha (theirs to solve).
   **What we give up:** a steered agent can accept a site's terms or open an account there in the person's name
   (with a strong vault password, their e-mail or details from « Coordonnées ») without the person seeing it before;
-  they see it afterwards in « Ce que tes agents font tout seuls ». The cards that protect irreversible acts on the
+  they see it afterwards in « Ce que tes agents font tout seuls ». Where the sandbox mounts folders of this machine
+  (macOS, docker, isolation off), a steered agent can also change or delete files in those folders with a command,
+  without a card. The cards that protect irreversible acts on the
   person's own data keep their behaviour outside a purchase: an event deleted from their calendar
   (`calendar_delete`), mail to the trash (`mail_trash`, `mail_rule_trash`), changes to their notes (`notes_change`),
   a file of their online documents replaced (`drive_replace`), a deletion in a shared folder (`files_delete`), mail
