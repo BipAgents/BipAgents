@@ -74,7 +74,7 @@
  },
  "answers": [
   {"name": "no_toujours", "body": {"choice": "always"}, "status": 422, "about": "`always` and `session` are refused (review R2): an offer is answered each time, and its card never carries `bip_always` (approval_level.rs `with_always` skips `bip-offer-`), a calendar one neither."},
-  {"name": "once", "body": {"choice": "once"}, "status": 200, "answer": {"ok": true, "choice": "once", "kind": "<kind>", "by": "bridge | agent"}, "about": "« Oui »: the bridge does it (reminder, calendar) or starts the agent's one turn (draft, page, cart). A reminder's answer also carries `routine` (its id)."},
+  {"name": "once", "body": {"choice": "once"}, "status": 200, "answer": {"ok": true, "choice": "once", "kind": "<kind>", "by": "bridge | agent", "done": "<reminder, calendar: the answered card's line>"}, "about": "« Oui »: the bridge does it (reminder, calendar) or starts the agent's one turn (draft, page, cart). A reminder's answer also carries `routine` (its id). A reminder's or an event's answer carries `done` (09/12): the answered card's line, ready to show instead of after_once (texts.<lang>.done_reminder / done_calendar / calendar_waits, or reminder_not_set / calendar_not_added with a why_*), the same line kept with its decision (the approvals log's `result`); an app that doesn't know it keeps after_once. An event's « Oui » waits up to 20 s for it (the phone's write up to 6 s, then calendar_waits); not known by then: no `done`, and a failure later is one Boîte line (calendar_failed)."},
   {"name": "deny", "body": {"choice": "deny"}, "status": 200, "answer": {"ok": true, "choice": "deny"}, "about": "« Non merci »: forgotten, counted for its kind (`learning`)."},
   {"name": "unknown_word", "body": {"choice": "maybe"}, "status": 422, "about": "Anything else changes nothing: the card keeps asking."},
   {"name": "answered_twice", "body": {"choice": "once"}, "status": 404},
@@ -149,6 +149,7 @@
    "validated": "top, buttons, after_once, after_deny, expired, notification, summary (§7.3) and first_card (§7.1): validated by Alex on 22/11.",
    "notification": "The question alone, no « Propose : » before it (Alex 26/11): the notification's title already names the agent (« Vie · IA »).",
    "new": "route_done, route_failed, calendar_failed, not_started, detail_route, detail_reminder, detail_calendar, home, phone_calendar, outside: new, for Alex's OK (passation-pro briefs/status-offers.md, « Textes à valider »).",
+   "done": "done_reminder, done_calendar, calendar_waits, reminder_not_set, calendar_not_added, why_passed, why_mine, why_no_access, why_calendar, why_phone: new 09/12, for Alex's OK. The answered card's line of a reminder or an event the bridge did, instead of after_once (« ✓ Oui · <question> » said nothing of what was done); {when} as in detail_reminder / detail_calendar (without the place).",
    "label": "The offer's question is the agent's words, in the person's language; an accepted pill keeps its words, with ✓ and without « ? » (the bridge writes it: `bip_plan.pills[].text`, contracts/plans `offers`)."
   },
   "fr": {
@@ -165,7 +166,17 @@
    "detail_reminder": "Un rappel {when} : « {say} »",
    "detail_calendar": "Dans {calendar} : « {title} », {when}",
    "phone_calendar": "l’agenda de ton téléphone",
-   "outside": "Proposé en lisant un message reçu de l’extérieur."
+   "outside": "Proposé en lisant un message reçu de l’extérieur.",
+   "done_reminder": "✓ Rappel mis · {when}",
+   "done_calendar": "✓ Ajouté à ton agenda · {when}",
+   "calendar_waits": "Ton téléphone l’ajoute bientôt à ton agenda · {when}",
+   "reminder_not_set": "Rappel pas mis : {why}",
+   "calendar_not_added": "Pas ajouté à ton agenda : {why}",
+   "why_passed": "l’heure est déjà passée.",
+   "why_mine": "un souci de mon côté, redemande-le-moi.",
+   "why_no_access": "je n’ai plus accès à ton agenda.",
+   "why_calendar": "ton agenda n’a pas répondu, réessaie plus tard.",
+   "why_phone": "ton téléphone n’a pas pu l’ajouter."
   },
   "en": {
    "top": "{agent} suggests · {about}",
@@ -181,7 +192,17 @@
    "detail_reminder": "A reminder {when}: “{say}”",
    "detail_calendar": "In {calendar}: “{title}”, {when}",
    "phone_calendar": "your phone’s calendar",
-   "outside": "Suggested while reading a message from outside."
+   "outside": "Suggested while reading a message from outside.",
+   "done_reminder": "✓ Reminder set · {when}",
+   "done_calendar": "✓ Added to your calendar · {when}",
+   "calendar_waits": "Your phone will add it to your calendar soon · {when}",
+   "reminder_not_set": "Reminder not set: {why}",
+   "calendar_not_added": "Not added to your calendar: {why}",
+   "why_passed": "that time has already passed.",
+   "why_mine": "something went wrong on my side, ask me again.",
+   "why_no_access": "I no longer have access to your calendar.",
+   "why_calendar": "your calendar didn’t answer, try again later.",
+   "why_phone": "your phone couldn’t add it."
   },
   "de": {
    "top": "{agent} schlägt vor · {about}",
@@ -197,7 +218,17 @@
    "detail_reminder": "Eine Erinnerung {when}: „{say}“",
    "detail_calendar": "In {calendar}: „{title}“, {when}",
    "phone_calendar": "dem Kalender deines Telefons",
-   "outside": "Vorgeschlagen beim Lesen einer Nachricht von außen."
+   "outside": "Vorgeschlagen beim Lesen einer Nachricht von außen.",
+   "done_reminder": "✓ Erinnerung gestellt · {when}",
+   "done_calendar": "✓ In deinen Kalender eingetragen · {when}",
+   "calendar_waits": "Dein Telefon trägt ihn bald in deinen Kalender ein · {when}",
+   "reminder_not_set": "Erinnerung nicht gestellt: {why}",
+   "calendar_not_added": "Nicht in deinen Kalender eingetragen: {why}",
+   "why_passed": "die Uhrzeit ist schon vorbei.",
+   "why_mine": "bei mir ist etwas schiefgelaufen, frag mich noch einmal.",
+   "why_no_access": "ich habe keinen Zugriff mehr auf deinen Kalender.",
+   "why_calendar": "dein Kalender hat nicht geantwortet, versuch es später noch einmal.",
+   "why_phone": "dein Telefon konnte ihn nicht eintragen."
   },
   "es": {
    "top": "{agent} propone · {about}",
@@ -213,7 +244,17 @@
    "detail_reminder": "Un recordatorio {when}: «{say}»",
    "detail_calendar": "En {calendar}: «{title}», {when}",
    "phone_calendar": "la agenda de tu teléfono",
-   "outside": "Propuesto al leer un mensaje recibido de fuera."
+   "outside": "Propuesto al leer un mensaje recibido de fuera.",
+   "done_reminder": "✓ Recordatorio puesto · {when}",
+   "done_calendar": "✓ Añadido a tu agenda · {when}",
+   "calendar_waits": "Tu teléfono lo añadirá pronto a tu agenda · {when}",
+   "reminder_not_set": "Recordatorio no puesto: {why}",
+   "calendar_not_added": "No añadido a tu agenda: {why}",
+   "why_passed": "esa hora ya ha pasado.",
+   "why_mine": "algo falló por mi parte, pídemelo de nuevo.",
+   "why_no_access": "ya no tengo acceso a tu agenda.",
+   "why_calendar": "tu agenda no respondió, inténtalo más tarde.",
+   "why_phone": "tu teléfono no pudo añadirlo."
   }
  }
 }

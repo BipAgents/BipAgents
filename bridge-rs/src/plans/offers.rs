@@ -108,6 +108,9 @@ pub const QUIET_DAYS: f64 = 30.0;
 pub const LOW_RATE: f64 = 0.2;
 pub const LOW_RATE_MIN: usize = 5;
 pub const LABEL_MAX: usize = 80;
+/// None of its tools holds the agent's call until the person answers (turn_status.rs `HOLDING`): an offer's card is
+/// answered later; the only wait here is the bridge's own, for an event's write at « Oui » (`approve`).
+pub const HOLDS_THE_CALL: &[&str] = &[];
 /// A plan's offer, a pill on its card (§3.4).
 pub const PILL_MAX: usize = 60;
 pub const ABOUT_MAX: usize = 40;
@@ -1257,6 +1260,20 @@ pub struct Texts {
     pub detail_reminder: &'static str,
     pub detail_calendar: &'static str,
     pub phone_calendar: &'static str,
+    /// The answered card's line once the bridge did it (reminder, calendar: 09/12, « je pensais que rien n’était
+    /// fait »), with its moment, or why not.
+    pub done_reminder: &'static str,
+    pub done_calendar: &'static str,
+    pub reminder_not_set: &'static str,
+    pub calendar_not_added: &'static str,
+    /// Why not (`NotDone`): its time passed, a fault here, the calendar no longer given, the calendar not answering.
+    pub why_passed: &'static str,
+    pub why_mine: &'static str,
+    pub why_no_access: &'static str,
+    pub why_calendar: &'static str,
+    pub why_phone: &'static str,
+    /// The phone has not written the event yet (`Done::WaitsForPhone`).
+    pub calendar_waits: &'static str,
     /// Under « i », first, when it was made while reading a message from outside (review, remark).
     pub outside: &'static str,
 }
@@ -1277,6 +1294,16 @@ pub static TEXTS: [Texts; 4] = [
         detail_reminder: "Un rappel {when} : « {say} »",
         detail_calendar: "Dans {calendar} : « {title} », {when}",
         phone_calendar: "l’agenda de ton téléphone",
+        done_reminder: "✓ Rappel mis · {when}",
+        done_calendar: "✓ Ajouté à ton agenda · {when}",
+        reminder_not_set: "Rappel pas mis : {why}",
+        calendar_not_added: "Pas ajouté à ton agenda : {why}",
+        why_passed: "l’heure est déjà passée.",
+        why_mine: "un souci de mon côté, redemande-le-moi.",
+        why_no_access: "je n’ai plus accès à ton agenda.",
+        why_calendar: "ton agenda n’a pas répondu, réessaie plus tard.",
+        why_phone: "ton téléphone n’a pas pu l’ajouter.",
+        calendar_waits: "Ton téléphone l’ajoute bientôt à ton agenda · {when}",
         outside: "Proposé en lisant un message reçu de l’extérieur.",
     },
     Texts {
@@ -1294,6 +1321,16 @@ pub static TEXTS: [Texts; 4] = [
         detail_reminder: "A reminder {when}: “{say}”",
         detail_calendar: "In {calendar}: “{title}”, {when}",
         phone_calendar: "your phone’s calendar",
+        done_reminder: "✓ Reminder set · {when}",
+        done_calendar: "✓ Added to your calendar · {when}",
+        reminder_not_set: "Reminder not set: {why}",
+        calendar_not_added: "Not added to your calendar: {why}",
+        why_passed: "that time has already passed.",
+        why_mine: "something went wrong on my side, ask me again.",
+        why_no_access: "I no longer have access to your calendar.",
+        why_calendar: "your calendar didn’t answer, try again later.",
+        why_phone: "your phone couldn’t add it.",
+        calendar_waits: "Your phone will add it to your calendar soon · {when}",
         outside: "Suggested while reading a message from outside.",
     },
     Texts {
@@ -1311,6 +1348,16 @@ pub static TEXTS: [Texts; 4] = [
         detail_reminder: "Eine Erinnerung {when}: „{say}“",
         detail_calendar: "In {calendar}: „{title}“, {when}",
         phone_calendar: "dem Kalender deines Telefons",
+        done_reminder: "✓ Erinnerung gestellt · {when}",
+        done_calendar: "✓ In deinen Kalender eingetragen · {when}",
+        reminder_not_set: "Erinnerung nicht gestellt: {why}",
+        calendar_not_added: "Nicht in deinen Kalender eingetragen: {why}",
+        why_passed: "die Uhrzeit ist schon vorbei.",
+        why_mine: "bei mir ist etwas schiefgelaufen, frag mich noch einmal.",
+        why_no_access: "ich habe keinen Zugriff mehr auf deinen Kalender.",
+        why_calendar: "dein Kalender hat nicht geantwortet, versuch es später noch einmal.",
+        why_phone: "dein Telefon konnte ihn nicht eintragen.",
+        calendar_waits: "Dein Telefon trägt ihn bald in deinen Kalender ein · {when}",
         outside: "Vorgeschlagen beim Lesen einer Nachricht von außen.",
     },
     Texts {
@@ -1328,6 +1375,16 @@ pub static TEXTS: [Texts; 4] = [
         detail_reminder: "Un recordatorio {when}: «{say}»",
         detail_calendar: "En {calendar}: «{title}», {when}",
         phone_calendar: "la agenda de tu teléfono",
+        done_reminder: "✓ Recordatorio puesto · {when}",
+        done_calendar: "✓ Añadido a tu agenda · {when}",
+        reminder_not_set: "Recordatorio no puesto: {why}",
+        calendar_not_added: "No añadido a tu agenda: {why}",
+        why_passed: "esa hora ya ha pasado.",
+        why_mine: "algo falló por mi parte, pídemelo de nuevo.",
+        why_no_access: "ya no tengo acceso a tu agenda.",
+        why_calendar: "tu agenda no respondió, inténtalo más tarde.",
+        why_phone: "tu teléfono no pudo añadirlo.",
+        calendar_waits: "Tu teléfono lo añadirá pronto a tu agenda · {when}",
         outside: "Propuesto al leer un mensaje recibido de fuera.",
     },
 ];
@@ -1366,6 +1423,89 @@ fn param_at(offer: &Offer) -> f64 {
     offer.params.as_ref().and_then(|p| p.get("at")).and_then(Value::as_f64).unwrap_or(0.0)
 }
 
+fn event_of(offer: &Offer) -> Value {
+    offer.params.as_ref().and_then(|p| p.get("event")).cloned().unwrap_or(Value::Null)
+}
+
+/// A calendar offer's moment as its card says it: « mer. 17 · 15 h–16 h », its day alone for a whole day.
+fn event_when(lang: &str, offer: &Offer, person: Tz) -> String {
+    let event = event_of(offer);
+    let at = param_at(offer);
+    let start = super::when_text(lang, at, person, person, "");
+    if event.get("all_day").and_then(Value::as_bool).unwrap_or(false) {
+        return start.split(" · ").next().unwrap_or("").to_string();
+    }
+    // its end on the same clock as its start, the person's (review R6)
+    let day = |t: f64| person.timestamp_opt(t as i64, 0).single();
+    let end = event.get("end").and_then(Value::as_str).unwrap_or("");
+    match super::parse_at(end, person).and_then(day) {
+        Some(end) if Some(end.date_naive()) == day(at).map(|d| d.date_naive()) => {
+            // « 15 h–16 h » in French (Alex 25/11)
+            let end = match texts(lang).lang {
+                "fr" => crate::schedule_words::fr_clock(end.hour(), end.minute()),
+                _ => end.format("%H:%M").to_string(),
+            };
+            format!("{start}–{end}")
+        }
+        _ => start,
+    }
+}
+
+/// Why the bridge could not do what « Oui » asked of a reminder or an event (`done_line`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NotDone {
+    /// Its time has passed.
+    Passed,
+    /// A fault here (the reminder not saved, the phone's queue not written).
+    Mine,
+    /// Its calendar is not given to the agent in writing any more.
+    NoAccess,
+    /// The calendar did not take it (Google Calendar refused or did not answer).
+    Calendar,
+    /// The phone answered that it could not write it.
+    Phone,
+}
+
+/// What the bridge did at « Oui » to a reminder or an event (`done_line`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Done {
+    Done,
+    /// Asked to the phone, which has not written it yet (it does at its next sync).
+    WaitsForPhone,
+}
+
+/// The answered card's line of a reminder or an event the bridge did, in `lang` (09/12: « ✓ Oui · Je te mets un
+/// rappel… » said nothing of what was done): « ✓ Rappel mis · mer. 17 · 9 h », « ✓ Ajouté à ton agenda · … », or why
+/// not, « Rappel pas mis : l’heure est déjà passée. ». None: another kind (the agent's turn says what it did).
+pub fn done_line(lang: &str, offer: &Offer, person: Tz, outcome: Result<Done, NotDone>) -> Option<String> {
+    let t = texts(lang);
+    let (done, not) = match offer.kind.as_str() {
+        "reminder" => (t.done_reminder, t.reminder_not_set),
+        "calendar" => (t.done_calendar, t.calendar_not_added),
+        _ => return None,
+    };
+    Some(match outcome {
+        Ok(how) => {
+            let when = if offer.kind == "reminder" {
+                super::when_text(lang, param_at(offer), person, person, "")
+            } else {
+                event_when(lang, offer, person)
+            };
+            fill(if how == Done::WaitsForPhone { t.calendar_waits } else { done }, &[("when", &when)])
+        }
+        Err(why) => {
+            let why = match why {
+                NotDone::Passed => t.why_passed,
+                NotDone::Mine => t.why_mine,
+                NotDone::NoAccess => t.why_no_access,
+                NotDone::Calendar => t.why_calendar,
+                NotDone::Phone => t.why_phone,
+            };
+            fill(not, &[("why", why)])
+        }
+    })
+}
+
 /// What the card says under « i »: the prompt, whole (the agent's turn), or what the bridge will do, exactly.
 pub fn detail(lang: &str, offer: &Offer, person: Tz) -> String {
     let t = texts(lang);
@@ -1375,27 +1515,9 @@ pub fn detail(lang: &str, offer: &Offer, person: Tz) -> String {
             fill(t.detail_reminder, &[("when", &when), ("say", param(offer, "say"))])
         }
         "calendar" => {
-            let event = offer.params.as_ref().and_then(|p| p.get("event")).cloned().unwrap_or(Value::Null);
+            let event = event_of(offer);
             let field = |k: &str| event.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-            let at = param_at(offer);
-            let start = super::when_text(lang, at, person, person, "");
-            let when = if event.get("all_day").and_then(Value::as_bool).unwrap_or(false) {
-                start.split(" · ").next().unwrap_or("").to_string()
-            } else {
-                // its end on the same clock as its start, the person's (review R6)
-                let day = |t: f64| person.timestamp_opt(t as i64, 0).single();
-                match super::parse_at(&field("end"), person).and_then(day) {
-                    Some(end) if Some(end.date_naive()) == day(at).map(|d| d.date_naive()) => {
-                        // « 15 h–16 h » in French (Alex 25/11)
-                        let end = match texts(lang).lang {
-                            "fr" => crate::schedule_words::fr_clock(end.hour(), end.minute()),
-                            _ => end.format("%H:%M").to_string(),
-                        };
-                        format!("{start}–{end}")
-                    }
-                    _ => start,
-                }
-            };
+            let when = event_when(lang, offer, person);
             let when = match field("location") {
                 place if place.is_empty() => when,
                 place => format!("{when} · {place}"),
@@ -2581,7 +2703,7 @@ pub async fn start_direct(state: &AppState, agent: &AgentConfig, offer: Offer) {
     let doing = Doing { session: offer.session.clone(), report, offer, at: py::time_time(), tries: 1 };
     change(&state.config(), |s| s.doing.push(doing.clone()));
     let (state, agent) = (state.clone(), agent.clone());
-    tokio::spawn(async move { work(&state, &agent, doing).await });
+    tokio::spawn(async move { work(&state, &agent, doing, None).await });
 }
 
 /// An offer's card answered (`/v1/approve`): « Oui » (`once`) or « Non merci »; 422 for any other word, `session` and
@@ -2636,7 +2758,24 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
         "reminder" => {
             // where the card showed for the person: its line lands there (never a hidden conversation)
             let origin = if offer.asked { place.report.clone().or(place.session.clone()) } else { None };
-            body["routine"] = json!(reminder(&config, &offer, origin.as_deref()));
+            let made = reminder(&config, &offer, origin.as_deref());
+            if let Ok(id) = &made {
+                body["routine"] = json!(id);
+            }
+            said_done(&config, &offer, made.map(|_| Done::Done), &mut body);
+        }
+        "calendar" => {
+            // kept until done: a restart meanwhile does it then; its outcome waited for a while, for the card's line
+            // (the phone's queue at once, Google Calendar one call); later, a failure is one Boîte line instead
+            let doing = Doing { offer: offer.clone(), session: place.session.clone(), report: place.report.clone(), at: py::time_time(), tries: 1 };
+            change(&config, |s| s.doing.push(doing.clone()));
+            let (told, outcome) = tokio::sync::oneshot::channel();
+            let (state, agent) = (state.clone(), agent.clone());
+            tokio::spawn(async move { work(&state, &agent, doing, Some(told)).await });
+            match tokio::time::timeout(std::time::Duration::from_secs(CARD_WAIT_SECONDS), outcome).await {
+                Ok(Ok(outcome)) => said_done(&config, &offer, outcome, &mut body),
+                _ => tracing::info!(target: "bipbridge::offers", offer = %offer.id, "event still being written: no line on its card"),
+            }
         }
         _ => {
             // a free-form offer's routine: the « Oui » is its start, in its turn (offer_ideas.rs)
@@ -2645,10 +2784,28 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
             let doing = Doing { offer, session: place.session.clone(), report: place.report.clone(), at: py::time_time(), tries: 1 };
             change(&config, |s| s.doing.push(doing.clone()));
             let (state, agent) = (state.clone(), agent.clone());
-            tokio::spawn(async move { work(&state, &agent, doing).await });
+            tokio::spawn(async move { work(&state, &agent, doing, None).await });
         }
     }
     Ok(web::ok(body))
+}
+
+/// How long « Oui » to an event waits for it to be written, for its card's line.
+const CARD_WAIT_SECONDS: u64 = 20;
+
+/// What the bridge did at « Oui » (a reminder, an event), as the answered card's line: in the answer (`done`) and kept
+/// with its decision (approvals_log.rs `result`: card_place.rs `answered_via` copies it into the conversation's), so
+/// an app draws it instead of « ✓ Oui · <question> ».
+fn said_done(config: &Config, offer: &Offer, outcome: Result<Done, NotDone>, body: &mut Value) {
+    let Some(line) = done_line(lang_of(config, &offer.agent), offer, person_zone(config), outcome) else { return };
+    body["done"] = json!(line);
+    let fields = json!({"session_id": null, "run_id": format!("{RUN_PREFIX}{}", offer.id), "request_id": offer.id,
+                        "choice": "once", "result": line});
+    if let Some(map) = fields.as_object() {
+        if let Err(err) = crate::approvals_log::record(config, &offer.agent, map) {
+            tracing::warn!(target: "bipbridge::offers", offer = %offer.id, error = %err, "offer's line not kept");
+        }
+    }
 }
 
 /// The « Oui »'s works this bridge runs now.
@@ -2662,8 +2819,9 @@ fn running(id: &str, on: bool) {
     }
 }
 
-/// A « Oui »'s work (an event, the agent's turn, what only informs said: `start_direct`), then forgotten.
-async fn work(state: &AppState, agent: &AgentConfig, doing: Doing) {
+/// A « Oui »'s work (an event, the agent's turn, what only informs said: `start_direct`), then forgotten. `told`: an
+/// event's outcome, for its card's line (`approve`); none, or no longer waited for: a failure is one Boîte line.
+async fn work(state: &AppState, agent: &AgentConfig, doing: Doing, told: Option<tokio::sync::oneshot::Sender<Result<Done, NotDone>>>) {
     let id = doing.offer.id.clone();
     running(&id, true);
     let place = crate::card_place::Place {
@@ -2682,7 +2840,19 @@ async fn work(state: &AppState, agent: &AgentConfig, doing: Doing) {
             let lang = lang_of(&state.config(), &agent.name);
             tell(state, agent, &place, &doing.offer, texts(lang).not_started.to_string(), Vec::new()).await;
         }
-        "calendar" => calendar(state, agent, &doing.offer, &place).await,
+        "calendar" => {
+            let outcome = calendar(state, agent, &doing.offer).await;
+            let unsaid = match told {
+                Some(told) => told.send(outcome).err(),
+                None => Some(outcome),
+            };
+            if let Some(Err(_)) = unsaid {
+                let config = state.config();
+                let lang = lang_of(&config, &agent.name);
+                let title = event_of(&doing.offer).get("title").and_then(Value::as_str).unwrap_or("").to_string();
+                tell(state, agent, &place, &doing.offer, fill(texts(lang).calendar_failed, &[("title", &title)]), Vec::new()).await;
+            }
+        }
         super::sources::APPOINTMENT => super::sources::appointment_yes(state, agent, &doing.offer).await,
         _ => turn(state, agent, &doing.offer, &place).await,
     }
@@ -2716,29 +2886,35 @@ pub fn stale(store: &Store, running: &std::collections::HashSet<String>, now: f6
         .collect()
 }
 
-/// A reminder's « Oui »: a one-time routine whose words are the offer's (said as written, no model). Its id.
-fn reminder(config: &Config, offer: &Offer, origin: Option<&str>) -> String {
+/// A reminder's « Oui »: a one-time routine whose words are the offer's (said as written, no model). Its id, or why
+/// it was not set: its time passed, or it could not be saved (never told as set: 09/12).
+fn reminder(config: &Config, offer: &Offer, origin: Option<&str>) -> Result<String, NotDone> {
     let name: String = offer.about.chars().take(crate::routines::NAME_MAX).collect();
-    let made = crate::routines::create_said(
+    let made = crate::routines::said(
         config,
         &offer.agent,
         &name,
         crate::routines::Schedule::Once { at: param_at(offer) },
         param(offer, "say"),
         false,
-        offer.plan.as_deref().unwrap_or(""),
+        offer.plan.as_deref(),
         origin,
         Some(1),
         py::time_time(),
     );
-    if offer.plan.is_none() {
-        let _ = crate::routines::update(config, &made.id, |r| {
-            r.plan = None;
-            Ok(())
-        });
+    match crate::routines::add_said(config, &made) {
+        Ok(()) => {
+            tracing::info!(target: "bipbridge::offers", agent = %offer.agent, offer = %offer.id, routine = %made.id, "reminder set");
+            Ok(made.id)
+        }
+        Err(why) => {
+            tracing::warn!(target: "bipbridge::offers", agent = %offer.agent, offer = %offer.id, why = ?why, "reminder not set");
+            Err(match why {
+                crate::routines::NotAdded::Passed => NotDone::Passed,
+                crate::routines::NotAdded::NotSaved(_) => NotDone::Mine,
+            })
+        }
     }
-    tracing::info!(target: "bipbridge::offers", agent = %offer.agent, offer = %offer.id, routine = %made.id, "reminder set");
-    made.id
 }
 
 /// One Boîte line where the card showed for the person (the main conversation for a card nobody asked for), pushed:
@@ -2766,29 +2942,54 @@ async fn tell(state: &AppState, agent: &AgentConfig, place: &crate::card_place::
 }
 
 /// A calendar offer's « Oui »: the event on its card written, no other card (this one was the write's): the phone's
-/// calendar through its queue (the phone woken), or Google Calendar's primary one. Not written: one line.
-async fn calendar(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crate::card_place::Place) {
+/// calendar through its queue (the phone woken; its answer waited for a while: `PHONE_WAIT_SECONDS`), or Google
+/// Calendar's primary one. Not written: why (`work` says it).
+async fn calendar(state: &AppState, agent: &AgentConfig, offer: &Offer) -> Result<Done, NotDone> {
     let config = state.config();
-    let event = offer.params.as_ref().and_then(|p| p.get("event")).cloned().unwrap_or(Value::Null);
+    let event = event_of(offer);
     let done = if !still_writes(&config, &agent.name, offer) {
         // the right taken back since the card (review R7)
-        Err("its calendar is not given to it in writing any more".to_string())
+        Err((NotDone::NoAccess, "its calendar is not given to it in writing any more".to_string()))
     } else if param(offer, "calendar") == "google" {
-        crate::google_calendar::add_accepted(&config, event.as_object().unwrap_or(&Dict::new())).await
+        crate::google_calendar::add_accepted(&config, event.as_object().unwrap_or(&Dict::new()))
+            .await
+            .map(|()| Done::Done)
+            .map_err(|why| (NotDone::Calendar, why))
     } else {
         match crate::calendar::queue_event(&config, &agent.name, &event) {
-            Ok(_) => {
+            Ok(id) => {
+                // asked: a restart while its answer is waited for never asks it twice
+                change(&config, |s| s.doing.retain(|d| d.offer.id != offer.id));
                 state.push.notify_silent(&agent.name, "calendar", Dict::new()).await;
-                Ok(())
+                phone_answer(&config, &id).await
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err((NotDone::Mine, e.to_string())),
         }
     };
-    if let Err(why) = done {
+    done.map_err(|(not, why)| {
         tracing::info!(target: "bipbridge::offers", offer = %offer.id, why = %why, "event not written");
-        let lang = lang_of(&config, &agent.name);
-        let title = event.get("title").and_then(Value::as_str).unwrap_or("").to_string();
-        tell(state, agent, place, offer, fill(texts(lang).calendar_failed, &[("title", &title)]), Vec::new()).await;
+        not
+    })
+}
+
+/// How long an event's « Oui » waits for the phone to write it (the person usually has the app open: it just
+/// answered), polled every half second.
+const PHONE_WAIT_SECONDS: f64 = 6.0;
+
+/// The phone's answer to the event queued as `id`: written, refused, or not yet (`Done::WaitsForPhone`).
+async fn phone_answer(config: &Config, id: &str) -> Result<Done, (NotDone, String)> {
+    let until = py::time_time() + PHONE_WAIT_SECONDS;
+    loop {
+        let (c, i) = (config.clone(), id.to_string());
+        let state = tokio::task::spawn_blocking(move || crate::calendar::queued_state(&c, &i)).await.ok().flatten();
+        match state.as_deref() {
+            Some("done") => return Ok(Done::Done),
+            Some("failed") | Some("cancelled") | None => {
+                return Err((NotDone::Phone, format!("the phone answered {}", state.as_deref().unwrap_or("nothing kept"))))
+            }
+            _ if py::time_time() >= until => return Ok(Done::WaitsForPhone),
+            _ => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
+        }
     }
 }
 
@@ -3057,7 +3258,7 @@ pub async fn tick(state: &AppState) {
                        "a yes left undone by a restart: done now");
         running(&id, true);
         let state = state.clone();
-        tokio::spawn(async move { work(&state, &agent, doing).await });
+        tokio::spawn(async move { work(&state, &agent, doing, None).await });
     }
     let before = load(&config);
     for offer in expire(&config, now) {

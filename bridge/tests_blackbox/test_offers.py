@@ -149,6 +149,9 @@ def test_reminder_and_calendar_offers_run_without_the_model(bridges, fakes):
     jobs = bridge.get("/v1/agents/coach/routines", headers=AUTH).json()["jobs"]
     [job] = [j for j in jobs if j["id"] == body["routine"]]
     assert job["say"] == "Dentiste demain à 15:00." and job["schedule"]["kind"] == "once", job
+    # what was done, said once on its answered card (09/12): « ✓ Rappel mis · <its moment> », kept with its decision
+    assert body["done"].startswith(texts["done_reminder"].split("{when}")[0]) and body["done"].endswith(" 19 h" if
+                                                                                                         lang_of(card) == "fr" else "19:00"), body
     # an event of its phone calendar: exactly the one on the card, through the phone's queue
     assert bridge.put("/v1/calendar/agents", headers=AUTH, json={"agents": ["vie"]}).status_code == 200
     give_token(bridge, "vie", VIE)
@@ -160,14 +163,54 @@ def test_reminder_and_calendar_offers_run_without_the_model(bridges, fakes):
     texts = TEXTS[lang_of(card)]
     assert texts["phone_calendar"] in card["bip_detail"] and "Dentiste" in card["bip_detail"], card["bip_detail"]
     assert bridge.get("/v1/calendar/queue", headers=AUTH).json()["queue"] == []
-    assert answer(bridge, card, "once", agent="vie").json()["by"] == "bridge"
-    assert wait_until(lambda: bridge.get("/v1/calendar/queue", headers=AUTH).json()["queue"], timeout=20)
-    [queued] = bridge.get("/v1/calendar/queue", headers=AUTH).json()["queue"]
+    # the phone writes it while « Oui » waits: « ✓ Ajouté à ton agenda · <its moment> »
+    seen = []
+
+    def phone():
+        if wait_until(lambda: bridge.get("/v1/calendar/queue", headers=AUTH).json()["queue"], timeout=20):
+            [op] = bridge.get("/v1/calendar/queue", headers=AUTH).json()["queue"]
+            seen.append(op)
+            bridge.post(f"/v1/calendar/queue/{op['id']}", headers=AUTH, json={"done": True})
+
+    writer = threading.Thread(target=phone)
+    writer.start()
+    yes = answer(bridge, card, "once", agent="vie").json()
+    writer.join()
+    assert yes["by"] == "bridge", yes
+    [queued] = seen
     assert queued["op"] == "add" and queued["args"]["title"] == "Dentiste", queued
     assert queued["args"]["start"].startswith(start), queued
+    assert yes["done"].startswith(texts["done_calendar"].split("{when}")[0]), yes
+    assert "Cabinet" not in yes["done"], yes
     # none of them called the model
     time.sleep(0.5)
     assert fakes.hermes.started == {}
+
+
+def test_an_event_the_phone_has_not_written_or_refused_says_so_on_its_card(bridges, fakes):
+    """09/12: the phone not answering within the wait is said as such, never « Ajouté »; its calendar taken back since
+    the card: « Pas ajouté à ton agenda : … », in plain words, and no other line in the Boîte for it."""
+    bridge = three(bridges, fakes)
+    assert bridge.put("/v1/calendar/agents", headers=AUTH, json={"agents": ["vie", "budget"]}).status_code == 200
+    give_token(bridge, "vie", VIE)
+    give_token(bridge, "budget", BUDGET)
+    make(bridge, {"kind": "calendar", "label": "Je l’ajoute à ton agenda ?", "about": "Dentiste",
+                  "params": {"title": "Dentiste", "start": local(4, 15, 0), "duration_minutes": 45}}, token=VIE)
+    [card] = offer_cards(bridge, "vie")
+    texts = TEXTS[lang_of(card)]
+    yes = answer(bridge, card, "once", agent="vie").json()
+    assert yes["done"].startswith(texts["calendar_waits"].split("{when}")[0]), yes
+    make(bridge, {"kind": "calendar", "label": "J’ajoute le kiné ?", "about": "Kiné",
+                  "params": {"title": "Kiné", "start": local(5, 10, 0), "duration_minutes": 30}}, token=BUDGET)
+    [card] = offer_cards(bridge, "budget")
+    texts = TEXTS[lang_of(card)]
+    # its calendar taken back before « Oui »
+    assert bridge.put("/v1/calendar/agents", headers=AUTH, json={"agents": ["vie"]}).status_code == 200
+    yes = answer(bridge, card, "once", agent="budget").json()
+    assert yes["done"] == texts["calendar_not_added"].replace("{why}", texts["why_no_access"]), yes
+    time.sleep(0.5)
+    failed = texts["calendar_failed"].replace("{title}", "Kiné")
+    assert not [i for i in boite_items(bridge, "budget") if failed in json.dumps(i, ensure_ascii=False)]
 
 
 def test_a_page_offer_starts_one_turn_with_its_prompt_and_drafts_only(bridges, fakes):

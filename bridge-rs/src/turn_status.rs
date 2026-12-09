@@ -287,6 +287,7 @@ pub const HOLDING: &[(&str, &[&str])] = &[
     ("person_ok", crate::person_ok::HOLDS_THE_CALL),
     ("connectors", crate::connectors::HOLDS_THE_CALL),
     ("card_pay", crate::card_pay::HOLDS_THE_CALL),
+    ("plans::offers", crate::plans::offers::HOLDS_THE_CALL),
 ];
 
 /// A call that waits on a card for the person: the person's wait, never a slow tool (the line steps aside for the

@@ -105,6 +105,16 @@ fn the_contract_s_kinds_and_texts_are_the_bridge_s() {
             ("detail_calendar", t.detail_calendar),
             ("phone_calendar", t.phone_calendar),
             ("outside", t.outside),
+            ("done_reminder", t.done_reminder),
+            ("done_calendar", t.done_calendar),
+            ("calendar_waits", t.calendar_waits),
+            ("reminder_not_set", t.reminder_not_set),
+            ("calendar_not_added", t.calendar_not_added),
+            ("why_passed", t.why_passed),
+            ("why_mine", t.why_mine),
+            ("why_no_access", t.why_no_access),
+            ("why_calendar", t.why_calendar),
+            ("why_phone", t.why_phone),
         ];
         for (key, ours) in pairs {
             assert_eq!(c[key].as_str().unwrap(), ours, "{} {key}", t.lang);
@@ -1822,3 +1832,88 @@ fn review_perso_a_by_hand_agent_s_own_mcp_servers_are_closed_in_the_turn_of_what
     assert!(hermes_closes(&closed, "mcp__bluesky__post_status"), "a by-hand agent's own server left open: {closed:?}");
 }
 
+
+/// 09/12: « ✓ Oui · Je te mets un rappel… » said nothing of what « Oui » did. A reminder's and an event's answered
+/// card says it once, with its moment as the card says it (« mer. 17 · 9 h »), or why not, in plain words.
+#[test]
+fn a_reminder_s_or_an_event_s_answered_card_says_what_was_done_and_when() {
+    let reminder = read("reminder", "Dentiste");
+    let when = crate::plans::when_text("fr", param_at(&reminder), PARIS, PARIS, "");
+    assert!(when.contains(" · 19") && when.ends_with('h'), "{when}");
+    assert_eq!(done_line("fr", &reminder, PARIS, Ok(Done::Done)).unwrap(), format!("✓ Rappel mis · {when}"));
+    let when_en = crate::plans::when_text("en", param_at(&reminder), PARIS, PARIS, "");
+    assert_eq!(done_line("en", &reminder, PARIS, Ok(Done::Done)).unwrap(), format!("✓ Reminder set · {when_en}"));
+    assert_eq!(done_line("fr", &reminder, PARIS, Err(NotDone::Passed)).unwrap(), "Rappel pas mis : l’heure est déjà passée.");
+    assert_eq!(done_line("de", &reminder, PARIS, Err(NotDone::Mine)).unwrap(),
+               "Erinnerung nicht gestellt: bei mir ist etwas schiefgelaufen, frag mich noch einmal.");
+    // an event: its start and end as under « i » (« 15 h–15 h 45 »), without its place
+    let event = read("calendar", "Dentiste");
+    let start = crate::plans::when_text("fr", param_at(&event), PARIS, PARIS, "");
+    let end = crate::schedule_words::fr_clock(15, 45);
+    assert_eq!(done_line("fr", &event, PARIS, Ok(Done::Done)).unwrap(), format!("✓ Ajouté à ton agenda · {start}–{end}"));
+    assert_eq!(done_line("fr", &event, PARIS, Ok(Done::WaitsForPhone)).unwrap(),
+               format!("Ton téléphone l’ajoute bientôt à ton agenda · {start}–{end}"));
+    assert_eq!(done_line("es", &event, PARIS, Err(NotDone::NoAccess)).unwrap(), "No añadido a tu agenda: ya no tengo acceso a tu agenda.");
+    assert_eq!(done_line("fr", &event, PARIS, Err(NotDone::Phone)).unwrap(), "Pas ajouté à ton agenda : ton téléphone n’a pas pu l’ajouter.");
+    assert_eq!(done_line("it", &event, PARIS, Err(NotDone::Calendar)).unwrap(),
+               "Not added to your calendar: your calendar didn’t answer, try again later.");
+    // the agent's own turn says what it did: no line of the bridge's
+    assert_eq!(done_line("fr", &read("page", "Lisbonne"), PARIS, Ok(Done::Done)), None);
+    // short, plain words, never the place's insides
+    for t in TEXTS.iter() {
+        for text in [t.done_reminder, t.done_calendar, t.calendar_waits, t.reminder_not_set, t.calendar_not_added, t.why_passed,
+                     t.why_mine, t.why_no_access, t.why_calendar, t.why_phone] {
+            assert!(text.chars().count() <= 70, "{} {text}", t.lang);
+            let low = text.to_lowercase();
+            for jargon in ["place", "pont", "bridge", "serveur", "server", "hermes", "routine", "session", "brücke", "puente"] {
+                assert!(!low.contains(jargon), "{} {text}: {jargon}", t.lang);
+            }
+        }
+    }
+}
+
+/// A reminder « Oui » set is in the routines, its id given; one whose time has passed, or that could not be saved, is
+/// never told as set (it was silent before 09/12: `create_said` logged a failed write and gave the id all the same).
+#[test]
+fn a_reminder_not_set_says_why_and_is_never_told_as_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let offer = read("reminder", "Dentiste");
+    let id = reminder(&config, &offer, None).unwrap();
+    let r = crate::routines::load(&config).routines.into_iter().find(|r| r.id == id).unwrap();
+    assert_eq!((r.say.as_deref(), r.plan.as_deref(), r.repeat), (Some("Dentiste demain à 15:00."), None, Some(1)));
+    assert_eq!(r.next_run, Some(param_at(&offer)));
+    // its time passed meanwhile: nothing added that would never run
+    let mut passed = offer.clone();
+    passed.params = Some(json!({"at": now() - 60.0, "say": "Trop tard."}));
+    assert_eq!(reminder(&config, &passed, None), Err(NotDone::Passed));
+    assert_eq!(crate::routines::load(&config).routines.len(), 1);
+    // the routines can't be written (a folder where the file goes): not set, said so
+    let other = tempfile::tempdir().unwrap();
+    let broken = config_in(other.path());
+    std::fs::create_dir_all(other.path().join("routines.json")).unwrap();
+    assert_eq!(reminder(&broken, &offer, None), Err(NotDone::Mine));
+}
+
+/// The line is in the « Oui » answer and kept with the decision (the approvals log's `result`), which the
+/// conversation's decision takes (card_place.rs `answered_via`): one line, the app draws it instead of « ✓ Oui · … ».
+#[test]
+fn the_done_line_is_in_the_answer_and_kept_with_the_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config_in(dir.path());
+    let offer = read("reminder", "Dentiste");
+    let mut body = json!({"ok": true});
+    said_done(&config, &offer, Ok(Done::Done), &mut body);
+    let line = body["done"].as_str().unwrap().to_string();
+    let lang = crate::plans::lang_of(&config, "vie");
+    assert_eq!(Some(line.clone()), done_line(lang, &offer, PARIS, Ok(Done::Done)));
+    assert!(line.starts_with('✓'), "{line}");
+    let run = format!("{RUN_PREFIX}{}", offer.id);
+    assert_eq!(crate::approvals_log::result_of(&config, "vie", &run, &offer.id).as_deref(), Some(line.as_str()));
+    // another kind: nothing said, nothing kept
+    let page = read("page", "Lisbonne");
+    let mut body = json!({"ok": true});
+    said_done(&config, &page, Ok(Done::Done), &mut body);
+    assert!(body.get("done").is_none());
+    assert_eq!(crate::approvals_log::result_of(&config, "vie", &format!("{RUN_PREFIX}{}", page.id), &page.id), None);
+}
