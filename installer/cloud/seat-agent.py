@@ -1477,6 +1477,18 @@ PART_FLOOR_MB = 2048         # a place's whole part never less: a person's bridg
 # rest (measured 02/12: the 7 ready places of a VPS-2 hold 3.1 GB with the system and the shared voices), room over
 # it for its install and updates, the rest of its part swap.
 RESERVE_HIGH_MB = 384
+# The place's door: its bridge, in its own user slice (stack.py DOOR_SLICE, 09/12). A place held at its MemoryHigh
+# slowed everything in its slice, the bridge with it: its TLS door stalled and the apps said "offline" (server 1,
+# 09/12; the lab: /health hung 3 times out of 3). The slice keeps its MemoryHigh (what the bridge and the seat agent
+# read), its hard part and its weight; the agents' side (the user manager's app.slice, where Hermes, its browsers and
+# Pocket run, and user.slice, where podman puts the containers) gets its own MemoryHigh, DOOR_MB less (a quarter of a
+# small reserve's), so the agents slow themselves before the slice does. The door is kept from the slice's reclaim
+# too (MemoryMin/MemoryLow on it and on every parent: the lab's 11 answers out of 11).
+DOOR_SLICE = "bipagents-door.slice"
+DOOR_MB = 192                # the bridge: 47 to 173 MB measured (09/12), most of it files the kernel keeps
+DOOR_MIN_MB = 128
+DOOR_LOW_MB = 192
+AGENT_SLICES = ("app.slice", "user.slice")
 RESERVE_SWAP_MB = 1024
 SWAPS = "/proc/swaps"
 CPU_WEIGHT = 100
@@ -1917,6 +1929,47 @@ def reserve_limits(memory_mb, count, settings, swap=(0, 0)):
     return dict(person, MemoryHigh=high, MemoryMax=most, MemorySwapMax=max(0, swap_part))
 
 
+def door_mb(high):
+    """What the slice keeps over its agents' MemoryHigh for its door: DOOR_MB, at most a quarter of its MemoryHigh."""
+    return min(DOOR_MB, high // 4)
+
+
+def has_door(uid, root=CGROUP_USERS):
+    """The place's bridge runs in its own slice (an install or update from 09/12 on, once the bridge restarted)."""
+    return os.path.isdir(os.path.join(root, "user-%d.slice" % uid, "user@%d.service" % uid, DOOR_SLICE))
+
+
+def user_cgroup_mb(uid, path, name, root=CGROUP_USERS):
+    """A number of a cgroup under the place's user manager (app.slice/memory.high), in MB; None: "max" or none."""
+    try:
+        with open(os.path.join(root, "user-%d.slice" % uid, "user@%d.service" % uid, path, name)) as fh:
+            value = fh.read().split()[0]
+        return None if value == "max" else int(value) // MB
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def door_settings(number, uid, high, root=CGROUP_USERS, setter=None, user_setter=None):
+    """A place whose bridge runs in its own slice: the agents' side gets MemoryHigh `high` less `door_mb`, the door
+    kept from reclaim along its parents (the slice and its user manager). Set again only when one differs."""
+    agents = high - door_mb(high)
+    if any(user_cgroup_mb(uid, where, "memory.high", root) != agents for where in AGENT_SLICES):
+        log("place %s: agents' memory %d MB, %d MB kept for its door" % (number, agents, high - agents))
+        for where in AGENT_SLICES:
+            (user_setter or user_systemctl)(number, uid, "set-property", where, "MemoryHigh=%dM" % agents)
+    protect = ("MemoryMin=%dM" % DOOR_MIN_MB, "MemoryLow=%dM" % DOOR_LOW_MB)
+    if slice_file(uid, "memory.low", root) != DOOR_LOW_MB * MB:
+        (setter or run)("systemctl", "set-property", "user-%d.slice" % uid, *protect)
+    if user_cgroup_mb(uid, "", "memory.low", root) != DOOR_LOW_MB:
+        (setter or run)("systemctl", "set-property", "user@%d.service" % uid, *protect)
+
+
+def user_systemctl(number, uid, *args):
+    """`systemctl --user <args>` in the place's user manager (as its account)."""
+    run("sudo", "-u", account(int(number)), "env", "XDG_RUNTIME_DIR=/run/user/%d" % uid,
+        "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus" % uid, "systemctl", "--user", *args)
+
+
 def ceiling_mb(memory_mb, settings, count=1):
     return limits(memory_mb, count, settings)["MemoryHigh"]
 
@@ -1933,7 +1986,7 @@ def slice_now(uid, root=CGROUP_USERS):
     return now
 
 
-def ceiling(memory_mb, settings, root=CGROUP_USERS, setter=None, swaps=SWAPS):
+def ceiling(memory_mb, settings, root=CGROUP_USERS, setter=None, swaps=SWAPS, user_setter=None):
     """Each running place's slice gets its limits when one of them differs (a place started or left, the share
     changed, a swap device came, a place became someone's): a person's place (or the one running the shared Pocket)
     its share of the server cut for at most its max_places, at least its people (`place_count`, `limits`), an empty
@@ -1950,6 +2003,8 @@ def ceiling(memory_mb, settings, root=CGROUP_USERS, setter=None, swaps=SWAPS):
         if not os.path.isdir(os.path.join(root, "user-%d.slice" % uid)):
             continue
         wanted = person if number in people else reserve
+        if has_door(uid, root):
+            door_settings(number, uid, wanted["MemoryHigh"], root, setter, user_setter)
         now = slice_now(uid, root)
         if now == {key: wanted[key] for key in now}:
             continue
@@ -2020,6 +2075,8 @@ def held_full(uid, root=CGROUP_USERS):
     if None in numbers:
         return None
     current, high, swap, swap_max = numbers
+    if has_door(uid, root):   # the agents are held DOOR_MB under the slice's MemoryHigh (`door_settings`)
+        high -= door_mb(high // MB) * MB
     anon, stall = keyed(uid, "memory.stat", "anon", root), pressure(uid, root)
     if not swap_max or current < high or swap < swap_max - SWAP_FULL_MB * MB or anon is None or \
             anon < high * HELD_ANON or stall is None or stall < PSI_STUCK:

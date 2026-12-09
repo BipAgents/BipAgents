@@ -415,6 +415,35 @@ def backup_start_timeout(runner: hermes.Runner, home: Path) -> str:
     return "backups: stopped after 3 hours if anything ever holds them up"
 
 
+def bridge_door(runner: hermes.Runner, home: Path) -> str:
+    """The bridge runs in its own slice, out of the MemoryHigh its agents get (09/12: a place full of agents slowed its
+    bridge with it and the apps said « offline »; stack.DOOR_SLICE, seat-agent.py `door_settings`). From the bridge's
+    next start (an update restarts it). A Linux install without our bridge's service: nothing."""
+    from .stack import DOOR_MEMORY, DOOR_SLICE, DOOR_SLICE_UNIT
+    units = home / ".config" / "systemd" / "user"
+    path = units / "bipagents-bridge.service"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return "no bridge service here"
+    new = text
+    if not re.search(r"^Slice=", new, flags=re.M):
+        new = re.sub(r"^(?=ExecStart=)", lambda _: f"Slice={DOOR_SLICE}\n{DOOR_MEMORY}", new, count=1, flags=re.M)
+    slice_path = units / DOOR_SLICE
+    try:
+        slice_ok = slice_path.read_text(encoding="utf-8") == DOOR_SLICE_UNIT
+    except OSError:
+        slice_ok = False
+    if new == text and slice_ok:
+        return "the bridge already has its own slice"
+    for where, content in ((slice_path, DOOR_SLICE_UNIT), (path, new)):
+        runner.log.append(f"write {where}")
+        if not runner.dry:
+            where.write_text(content, encoding="utf-8")
+    runner.run(["systemctl", "--user", "daemon-reload"], check=False)
+    return "the bridge gets its own slice at its next start"
+
+
 def hermes_auto_update(runner: hermes.Runner, home: Path) -> str:
     """Hermes follows BipAgents (Alex 08/12, hermes_auto.py): on for the installs made before, unless chosen."""
     from . import hermes_auto
@@ -423,6 +452,7 @@ def hermes_auto_update(runner: hermes.Runner, home: Path) -> str:
 
 OFFER_CARDS_ON = "2026-11-18-offer-cards-on"
 HERMES_AUTO_UPDATE = "2026-12-08-hermes-auto-update"
+BRIDGE_DOOR = "2026-12-09-bridge-door"
 BACKUP_START_TIMEOUT = "2026-12-01-backup-start-timeout"
 
 # In order; an id never changes once released. The ones from 2026-10-15 to 2026-11-02 left on 2026-11-04 (every
@@ -437,12 +467,13 @@ MIGRATIONS: List[Tuple[str, Callable[[hermes.Runner, Path], str]]] = [
     (BACKUP_START_TIMEOUT, backup_start_timeout),
     ("2026-12-01-podman-units", podman_units),
     (HERMES_AUTO_UPDATE, hermes_auto_update),
+    (BRIDGE_DOOR, bridge_door),
 ]
 
 # BipAgents' own settings (bridge.toml, its backup units, its service), never the person's Hermes: applied on an
 # install over their own Hermes too.
 BRIDGE_ONLY = {"2026-11-04-push-relay-service", "2026-11-12-push-service-everywhere", "2026-11-18-offer-cards-on",
-               BACKUP_START_TIMEOUT, "2026-12-01-podman-units", HERMES_AUTO_UPDATE}
+               BACKUP_START_TIMEOUT, "2026-12-01-podman-units", HERMES_AUTO_UPDATE, BRIDGE_DOOR}
 
 
 def done() -> List[str]:

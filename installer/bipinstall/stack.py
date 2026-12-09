@@ -182,14 +182,31 @@ def launchd_plist(label: str, program: List[str], workdir: Path, env: Dict[str, 
 PODMAN_NAMESPACE = "ExecStartPre=+/bin/sh -c 'command -v podman >/dev/null && podman unshare true; exit 0'"
 
 
+# The place's door (09/12): the bridge runs in its own user slice, out of the MemoryHigh its agents get (seat-agent.py
+# `door_settings`), and kept from reclaim. A place full of agents used to slow its own bridge with it: the TLS door
+# stalled and the apps said « offline » (server 1, 09/12). Elsewhere (an install of one's own) nothing sets those
+# limits and the slice changes nothing.
+DOOR_SLICE = "bipagents-door.slice"
+DOOR_MEMORY = "MemoryMin=128M\nMemoryLow=192M\n"
+DOOR_SLICE_UNIT = f"""[Unit]
+Description=BipAgents: the place's door (its bridge), out of its agents' memory share
+
+[Slice]
+{DOOR_MEMORY}"""
+
+
 def systemd_unit(description: str, program: List[str], workdir: Path, env: Dict[str, str],
-                 stop_seconds: Optional[int] = None, pre: Optional[str] = None, privileges: bool = True) -> str:
+                 stop_seconds: Optional[int] = None, pre: Optional[str] = None, privileges: bool = True,
+                 door: bool = False) -> str:
     """A user unit; `pre`: a line before ExecStart (PODMAN_NAMESPACE); `privileges` False: without NoNewPrivileges
-    (our own service of Hermes' gateway, whose sandboxes are podman's, as Hermes' own service)."""
+    (our own service of Hermes' gateway, whose sandboxes are podman's, as Hermes' own service); `door`: in the door's
+    slice (DOOR_SLICE, the bridge)."""
     environment = "".join(f"Environment={k}={v}\n" for k, v in env.items())
     stop = f"TimeoutStopSec={stop_seconds}\n" if stop_seconds else ""
     before = f"{pre}\n" if pre else ""
     no_new = "NoNewPrivileges=true\n" if privileges else ""
+    if door:
+        no_new += f"Slice={DOOR_SLICE}\n{DOOR_MEMORY}"
     return f"""[Unit]
 Description={description}
 After=network-online.target
@@ -234,7 +251,12 @@ def bridge_service(inst: Install, system: str) -> tuple[str, Path, str]:
     # browsers and of `place import`/restores run from this checkout) and this checkout itself. The share and volume
     # file work is done through folder descriptors instead (bridge-rs/src/beneath.rs).
     return "bipagents-bridge", path, systemd_unit("BipAgents bridge", program, inst.repo / "bridge", env,
-                                                  stop_seconds=BRIDGE_STOP_SECONDS, pre=PODMAN_NAMESPACE)
+                                                  stop_seconds=BRIDGE_STOP_SECONDS, pre=PODMAN_NAMESPACE, door=True)
+
+
+def door_slice(inst: Install) -> tuple[Path, str]:
+    """(path, content) of the door's slice (DOOR_SLICE), written before the bridge's service (Linux)."""
+    return inst.home / ".config" / "systemd" / "user" / DOOR_SLICE, DOOR_SLICE_UNIT
 
 
 def zram_commands(package_manager: str) -> List[str]:

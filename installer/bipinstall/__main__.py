@@ -23,7 +23,7 @@ from . import bridgeconf, browser_refresh, checkout, hermes, models, rustbridge,
 from .detect import Machine, detect
 from .plan import make_plan
 from .ports import pick_block
-from .stack import PUSH_SERVICE_URL, AgentEntry, Install, bip_languages, zram_commands, bridge_service, bridge_toml, hermes_service, pocket_service, tailscale_commands
+from .stack import PUSH_SERVICE_URL, AgentEntry, Install, bip_languages, zram_commands, bridge_service, bridge_toml, door_slice, hermes_service, pocket_service, tailscale_commands
 
 REPO = Path(__file__).resolve().parents[2]
 # The installer's own environment (installer/requirements.txt): what its timers and the bridge run it with.
@@ -766,6 +766,8 @@ def finish(inst: Install, machine: Machine, runner: hermes.Runner, args, steps, 
     if not runner.dry:   # under the bridge's lock, written whole and checked (bridgeconf)
         bridgeconf.write(inst.bridge_config, bridge_toml(inst), removing=bridgeconf.ANY)
     label, path, content = bridge_service(inst, machine.system)
+    if machine.system == "linux":
+        write(*door_slice(inst), runner)   # the bridge's own slice, out of its agents' memory share
     write(path, content, runner)
     start_service(machine.system, label, path, runner)
 
