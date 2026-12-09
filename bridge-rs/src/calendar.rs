@@ -913,6 +913,14 @@ pub fn queue_event(config: &Config, agent: &str, event: &Value) -> anyhow::Resul
     Ok(id)
 }
 
+/// A queued request's state: « pending », « done », « failed » or « cancelled » (None: no such request).
+pub fn queued_state(config: &Config, id: &str) -> Option<String> {
+    list_of(&read(config), "queue")
+        .iter()
+        .find(|op| op.get("id").and_then(Value::as_str) == Some(id))
+        .map(|op| op.get("state").and_then(Value::as_str).unwrap_or("").to_string())
+}
+
 /// What a request queued for the phone answers, at its start (the phone is woken when it starts so).
 pub const ASKED: &str =
     "Asked: the person's phone does it at its next sync (usually within minutes, or when the app opens).";

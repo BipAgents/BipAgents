@@ -279,21 +279,33 @@ pub fn forget_switches(config: &Config) -> bool {
 /// Read, change, write (0600), under one lock. An agent that gets its first routine, or loses its last one, gets
 /// `routine_schedule` in view or back behind the search (`in_view`, tool_diet.rs).
 pub fn change<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> T {
-    let (out, flipped) = {
+    let (out, saved) = change_saved(config, f);
+    if let Err(e) = saved {
+        tracing::warn!(file = %path(config).display(), error = %e, "routines not saved");
+    }
+    out
+}
+
+/// `change`, with whether the book was saved: what the person is told is done must be (plans/offers.rs: « ✓ Rappel
+/// mis »).
+pub fn try_change<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> std::io::Result<T> {
+    let (out, saved) = change_saved(config, f);
+    saved.map(|()| out)
+}
+
+fn change_saved<T>(config: &Config, f: impl FnOnce(&mut Book) -> T) -> (T, std::io::Result<()>) {
+    let (out, saved, flipped) = {
         let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut book = load(config);
         let before = with_routines(&book);
         let out = f(&mut book);
-        let file = path(config);
         let body = serde_json::to_string_pretty(&book).unwrap_or_default();
-        if let Err(e) = crate::profile_files::write_atomic_with(&file, body.as_bytes(), 0o600) {
-            tracing::warn!(file = %file.display(), error = %e, "routines not saved");
-        }
+        let saved = crate::profile_files::write_atomic_with(&path(config), body.as_bytes(), 0o600);
         let after = with_routines(&book);
-        (out, before.symmetric_difference(&after).cloned().collect::<Vec<_>>())
+        (out, saved, before.symmetric_difference(&after).cloned().collect::<Vec<_>>())
     };
     follow_diet(config, flipped);
-    out
+    (out, saved)
 }
 
 /// The agents with a routine of their own (not a plan's moment): `routine_schedule` in their view
@@ -802,8 +814,36 @@ pub fn create_said(
     repeat: Option<u32>,
     after: f64,
 ) -> Routine {
+    let routine = said(config, agent, name, schedule, say, urgent, Some(plan), origin, repeat, after);
+    change(config, |b| b.routines.push(routine.clone()));
+    routine
+}
+
+/// Why a said routine was not added (`add_said`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum NotAdded {
+    /// Its one time has passed: it would never run.
+    Passed,
+    /// The routines' file could not be written.
+    NotSaved(String),
+}
+
+/// A routine said as written (`create_said`'s), not added yet; `plan` None: none (a reminder of its own).
+#[allow(clippy::too_many_arguments)]
+pub fn said(
+    config: &Config,
+    agent: &str,
+    name: &str,
+    schedule: Schedule,
+    say: &str,
+    urgent: bool,
+    plan: Option<&str>,
+    origin: Option<&str>,
+    repeat: Option<u32>,
+    after: f64,
+) -> Routine {
     let now = py::time_time();
-    let routine = Routine {
+    Routine {
         id: py::uuid4_hex()[..12].to_string(),
         agent: agent.to_string(),
         name: name.to_string(),
@@ -828,12 +868,19 @@ pub fn create_said(
         asker: None,
         say: Some(say.to_string()),
         urgent,
-        plan: Some(plan.to_string()),
+        plan: plan.map(str::to_string),
         approx: false,
         frame: Default::default(),
-    };
-    change(config, |b| b.routines.push(routine.clone()));
-    routine
+    }
+}
+
+/// A routine made by `said` added, or why not: one that would never run (its time passed) or was not saved is never
+/// told as set (plans/offers.rs, 09/12: the card said nothing of what « Oui » did).
+pub fn add_said(config: &Config, routine: &Routine) -> Result<(), NotAdded> {
+    if routine.enabled && routine.next_run.is_none() {
+        return Err(NotAdded::Passed);
+    }
+    try_change(config, |b| b.routines.push(routine.clone())).map_err(|e| NotAdded::NotSaved(e.to_string()))
 }
 
 /// A schedule as a card says it in `lang` (« Le dimanche vers 19 h »), « vers » when `approx`: a smart offer's
