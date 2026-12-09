@@ -201,8 +201,6 @@ pub struct Offer {
     pub uses_text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub later_text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub site_text: Option<String>,
     /// The routine its card shows (its rhythm, its end): the « Oui » starts it (offer_ideas.rs `grant`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routine: Option<crate::offer_ideas::RoutineAsk>,
@@ -1980,7 +1978,7 @@ pub fn card_item(config: &Config, offer: &Offer) -> Dict {
     // after the prompt under « i » for an app 1.0 (its generic card has no other place for them)
     let smart = offer.mode == crate::offer_ideas::MODE;
     let lines: Vec<&str> =
-        [Some(offer.uses_text.as_str()).filter(|t| !t.is_empty()), offer.later_text.as_deref(), offer.site_text.as_deref()]
+        [Some(offer.uses_text.as_str()).filter(|t| !t.is_empty()), offer.later_text.as_deref()]
             .into_iter()
             .flatten()
             .collect();
@@ -2022,7 +2020,6 @@ pub fn card_item(config: &Config, offer: &Offer) -> Dict {
         o["uses_text"] = json!(offer.uses_text);
         o["later_text"] = json!(offer.later_text);
         o["site"] = json!(offer.site);
-        o["site_text"] = json!(offer.site_text);
         // what an app 1.1 shows under « i » (its card draws the lines above itself)
         o["detail"] = json!(under(false));
         o["idea"] = json!(offer.idea);

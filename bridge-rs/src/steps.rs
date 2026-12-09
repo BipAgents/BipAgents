@@ -670,7 +670,7 @@ mod tests {
             ]
         );
         // every backstage step is one of the table's, and the web, a connector, a page made never are
-        for id in ["compute", "readFile", "prepareFile", "knowledge", "spaceEstimate", "sitesList", "voices", "notebookSearch",
+        for id in ["compute", "readFile", "prepareFile", "knowledge", "spaceEstimate", "voices", "notebookSearch",
             "notebookNote", "notebookTask", "notebookRecord"]
         {
             assert!(backstage(id), "{id}");

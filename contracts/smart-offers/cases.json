@@ -111,12 +111,10 @@
    "family": "one of families",
    "uses_text": "« Avec : Garmin · une page · une routine chaque dimanche vers 19 h, jusqu'au 12/4 »",
    "later_text": "the amber line or null",
-   "site": "a site never allowed or null",
-   "site_text": "« Il te demandera l'accès à {site}. » or null",
    "detail": "what an app 1.1 shows under « i » (the prompt, the outside line first, the first card's hint last)",
    "idea": "true: a day's pass's idea"
   },
-  "bip_detail": "an app 1.0's « i »: the prompt, then uses_text, later_text, site_text, one a line (the outside line first, the first card's hint last)",
+  "bip_detail": "an app 1.0's « i »: the prompt, then uses_text, later_text, one a line (the outside line first, the first card's hint last)",
   "notification": "contracts/notifications card/offer: the question alone (« {question} »), never urgent"
  },
  "answers": {
@@ -230,8 +228,7 @@
      "pay"
     ]
    },
-   "later_text_fr": "Il te demandera ton accord avant de payer.",
-   "site_text_fr": "Il te demandera l’accès à www.example-semi.fr."
+   "later_text_fr": "Il te demandera ton accord avant de payer."
   }
  ],
  "texts": {
@@ -241,7 +238,6 @@
    "watcher": "un veilleur {when}, {end}",
    "draft": "{mailbox} (brouillon)",
    "later": "Il te demandera ton accord avant de {verbs}.",
-   "site": "Il te demandera l’accès à {site}.",
    "verbs": [
     "payer",
     "envoyer",
@@ -256,7 +252,6 @@
    "watcher": "a watcher {when}, {end}",
    "draft": "{mailbox} (draft)",
    "later": "It will ask you before it {verbs}.",
-   "site": "It will ask you for access to {site}.",
    "verbs": [
     "pays",
     "sends",
@@ -271,7 +266,6 @@
    "watcher": "ein Wächter {when}, {end}",
    "draft": "{mailbox} (Entwurf)",
    "later": "Es fragt dich, bevor es {verbs}.",
-   "site": "Es fragt dich nach dem Zugang zu {site}.",
    "verbs": [
     "bezahlt",
     "sendet",
@@ -286,7 +280,6 @@
    "watcher": "un vigilante {when}, {end}",
    "draft": "{mailbox} (borrador)",
    "later": "Te pedirá permiso antes de {verbs}.",
-   "site": "Te pedirá acceso a {site}.",
    "verbs": [
     "pagar",
     "enviar",

@@ -105,8 +105,6 @@ pub const KINDS: &[Kind] = &[
     Kind { id: "contactDetailsRead", names: &["vault_contact_details"], prefixes: &[], step: Some("contactDetailsRead") },
     Kind { id: "contactDetailsSave", names: &["vault_save_contact_details"], prefixes: &[], step: Some("contactDetailsSave") },
     Kind { id: "phoneExit", names: &["ask_phone_exit"], prefixes: &[], step: Some("phoneExit") },
-    Kind { id: "sitesList", names: &["sandbox_sites"], prefixes: &[], step: Some("sitesList") },
-    Kind { id: "sitesRequest", names: &["sandbox_sites_request", "ask_to_send"], prefixes: &[], step: Some("sitesRequest") },
     Kind { id: "sendToService", names: &["send_file_to_service"], prefixes: &[], step: Some("sendToService") },
     Kind { id: "spaceEstimate", names: &["space_estimate"], prefixes: &[], step: Some("spaceEstimate") },
     Kind { id: "heavyWork", names: &["heavy_work"], prefixes: &[], step: Some("heavyWork") },
@@ -619,18 +617,6 @@ pub const STEPS: &[Step] = &[
         one: ["Passer par ton téléphone", "Go through your phone", "Über dein Handy gehen", "Pasar por tu teléfono"],
         many: ["Passer par ton téléphone", "Go through your phone", "Über dein Handy gehen", "Pasar por tu teléfono"],
         backstage: true,
-    },
-    Step {
-        id: "sitesList",
-        one: ["Vérifier les sites autorisés", "Check the allowed sites", "Die erlaubten Websites prüfen", "Revisar los sitios permitidos"],
-        many: ["Vérifier les sites autorisés", "Check the allowed sites", "Die erlaubten Websites prüfen", "Revisar los sitios permitidos"],
-        backstage: true,
-    },
-    Step {
-        id: "sitesRequest",
-        one: ["Demander l’accès à un site", "Ask access to a site", "Zugang zu einer Website erbitten", "Pedir acceso a un sitio"],
-        many: ["Demander l’accès à un site", "Ask access to a site", "Zugang zu einer Website erbitten", "Pedir acceso a un sitio"],
-        backstage: false,
     },
     Step {
         id: "sendToService",

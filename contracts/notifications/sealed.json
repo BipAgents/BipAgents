@@ -1059,36 +1059,6 @@
       }
     },
     {
-      "variant": "site/default",
-      "agent": "vie",
-      "payload": {
-        "aps": {
-          "alert": {
-            "loc-key": "notif.site",
-            "body": "notif.site"
-          },
-          "thread-id": "vie/t_contract",
-          "mutable-content": 1,
-          "category": "BRIDGE_CARD",
-          "sound": "default",
-          "badge": 1
-        },
-        "v": 2,
-        "n": "n_contract",
-        "t": "site",
-        "agent": "vie",
-        "c": "t_contract",
-        "r": "site_1",
-        "enc": "BCekUim5R5xyl0gTTuRd6u/jMh06dUfoO8acXTc+4pcYpdSt8rcRDv75XfQnNkVUoQ/jTmC9wNa5VbB7Z53hJddPLhGoON4gWJdCo6opXQrC71l1Fq9nB2a0rIx/wBC2+SkckdoutJ6WLDsA0IJSOmTmEhWPkAXILYudswy+rHVPOYW1UCbYx+/GPTFcKYTDWPmqMmKPbcdsPF6Gw6Y+4TetFZR9qhNeJpQkrpJBlB4xtpLEwik+O3u5vLRNUw=="
-      },
-      "shown": {
-        "v": 1,
-        "t": "site",
-        "title": "Vie",
-        "body": "Veut envoyer des données à exemple.com (environ 2 Mo)"
-      }
-    },
-    {
       "variant": "subtask/with_line",
       "agent": "vie",
       "payload": {

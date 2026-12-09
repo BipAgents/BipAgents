@@ -89,7 +89,7 @@ fn object(value: Value) -> Dict {
 pub fn category(kind: Kind) -> &'static str {
     match kind {
         Kind::Approval => "APPROVAL",
-        Kind::Site | Kind::Login | Kind::Connector | Kind::Secret | Kind::MailCard => BRIDGE_CARD,
+        Kind::Login | Kind::Connector | Kind::Secret | Kind::MailCard => BRIDGE_CARD,
         _ => "MESSAGE",
     }
 }
@@ -729,11 +729,6 @@ impl PushService {
         self.notify(agent, Notice::EmailHeld { to: to.into(), held_id: held_id.into() }).await
     }
 
-    /// The agent wants to send data to a site (sandbox_sites.rs): tapping opens the Boîte, where the card is.
-    pub async fn notify_site_request(&self, agent: &str, line: &str, id: &str) -> usize {
-        self.notify(agent, Notice::Site { line: line.into(), id: id.into() }).await
-    }
-
     /// An agent wants to create an account on a website with a password of the vault (vault_logins.rs).
     pub async fn notify_login_request(&self, agent: &str, host: &str, id: &str) -> usize {
         self.notify(agent, Notice::Login { host: host.into(), id: id.into() }).await
@@ -837,7 +832,7 @@ mod tests {
         assert_eq!((p["aps"]["category"].as_str(), p["aps"]["thread-id"].as_str()), (Some("BRIDGE_CARD"), Some("vie")));
         assert_eq!(p["aps"]["alert"], json!({"loc-key": "notif.connector", "body": "notif.connector"}));
         // the bridge's own cards: a category no released app gives a button (a tap opens the card)
-        for kind in [Kind::Site, Kind::Login, Kind::Connector, Kind::Secret, Kind::MailCard] {
+        for kind in [Kind::Login, Kind::Connector, Kind::Secret, Kind::MailCard] {
             assert_eq!(category(kind), "BRIDGE_CARD", "{kind:?}");
         }
         assert_eq!(category(Kind::Approval), "APPROVAL"); // Hermes' own: its buttons stay
