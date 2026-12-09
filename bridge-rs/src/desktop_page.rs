@@ -234,21 +234,40 @@ async fn browser_state(config: &Config, agent: &str, port: u16) -> (&'static str
     }
 }
 
+/// `?follow=1` on `desktop/state`: the conversation following its work in the background (desktop.rs
+/// `viewed_browser`).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct Follow {
+    #[serde(default)]
+    pub follow: Option<u8>,
+}
+
 /// `GET /v1/agents/{id}/desktop/state`.
-pub async fn state_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath<String>) -> ApiResult<Response> {
+pub async fn state_route(
+    State(state): State<AppState>,
+    UrlPath(agent_id): UrlPath<String>,
+    Query(follow): Query<Follow>,
+) -> ApiResult<Response> {
     let config = state.config();
     let Some(agent) = config.agent(Some(&agent_id)).cloned() else {
         return Err(HttpError::new(404, "unknown agent"));
     };
-    if let Some(port) = cdp_port(&config, &agent.name).filter(|_| has_vnc(&agent)) {
-        let (now, browser, tab) = browser_state(&config, &agent.name, port).await;
+    crate::desktop::forget_gone(&state, &config);
+    // the agent's own browser; asked with `follow`, a background task's own while it browses (Alex 09/12)
+    let shown = crate::desktop::viewed_browser(&config, &agent.name, follow.follow == Some(1));
+    if let Some(port) = cdp_port(&config, &shown).filter(|_| has_vnc(&agent)) {
+        let (now, browser, tab) = browser_state(&config, &shown, port).await;
         // Chrome answers through its relay, which does not know this page view: an image to rebuild.
         let update = browser && crate::desktop_read::relay_outdated(port).await;
         return Ok(web::ok(json!({
             "state": now, "browser": browser, "page": true, "can_open": true,
             "site": tab.as_ref().and_then(|t| site(&t.url)), "title": tab.as_ref().map(|t| t.title.clone()),
-            "you_hold": holds(&state, &agent.name),
-            "working": now == "active" && working_recently(&config, &agent.name), "update_browser": update,
+            "you_hold": holds(&state, &shown),
+            "working": now == "active" && working_recently(&config, &shown), "update_browser": update,
+            "task": shown != agent.name,
+            // a bot check waits for their hand in that browser (a background task's too, Alex 09/12): the apps'
+            // « Prendre la main » in the agent's main conversation
+            "asks_hand": crate::browsers::waits_for_hand(&config, &shown),
         })));
     }
     // A desktop set up by hand, a viewer page, Hermes' Bot Desktop: shown whole, as it is.
@@ -685,17 +704,18 @@ pub async fn stream(
 ) -> Response {
     let Ok(ws) = ws else { return HttpError::new(404, "Not Found").into_response() };
     let config = state.config();
-    let name = state.desktop_tickets.agent(&ticket);
-    let Some(agent) = name.as_deref().and_then(|n| config.agent(Some(n))).cloned() else {
+    // the ticket names the browser shown: the agent's own, or one of its tasks' (`<agent>--<task>`)
+    let Some(name) = state.desktop_tickets.agent(&ticket) else { return StatusCode::FORBIDDEN.into_response() };
+    let Some(agent) = config.agent(Some(crate::browsers::browser_owner(&name))).cloned() else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    if cdp_port(&config, &agent.name).is_none() || !has_vnc(&agent) {
+    if cdp_port(&config, &name).is_none() || !has_vnc(&agent) {
         return StatusCode::FORBIDDEN.into_response();
     }
     ws.max_message_size(1 << 20).on_upgrade(move |socket| async move {
-        session(state.clone(), agent.name.clone(), phone, socket).await;
+        session(state.clone(), name.clone(), phone, socket).await;
         // hidden (D7) or cut: the same page may open its stream again with this ticket (review R5)
-        state.desktop_tickets.keep(&ticket, &agent.name);
+        state.desktop_tickets.keep(&ticket, &name);
     })
 }
 
@@ -731,7 +751,15 @@ async fn session(state: AppState, agent: String, phone: Phone, socket: WebSocket
     let mut follow = false;
     'outer: loop {
         let config = state.config();
-        let Some(port) = cdp_port(&config, &agent) else { break };
+        let Some(port) = cdp_port(&config, &agent) else {
+            // its browser gone (a background task's, ended while shown or held): its hold forgotten, the view told
+            if crate::browsers::task_browser_agent(&agent).is_some() {
+                state.desktop_control.lock().unwrap_or_else(|e| e.into_inner()).remove(&agent);
+            }
+            let _ = send_json(&mut app_tx, json!({"type": "state", "state": "stopped", "mobile": false, "holding": false}))
+                .await;
+            break;
+        };
         let holding = holds(&state, &agent);
         let token = if holding { view_token(&config, &agent) } else { None };
         // Taken over during a card payment: the page as it is (rendering it as a phone reloads it, which would lose

@@ -131,11 +131,26 @@ pub fn take_lines(config: &Config, seen: &mut HashMap<(String, String), f64>, no
     seen.retain(|_, at| now - *at < KEEP_SECONDS);
     let mut out = Vec::new();
     // the first note of each agent's browser, then the one saying it stopped waiting (a file of its own: review 2)
+    // each agent's own browser, then its background tasks' own (`<agent>--<task>`, Alex 09/12: a task's check is
+    // the person's to pass too, told where the task was asked — its agent's main conversation when from there —, never
+    // in the task's own: the conversation whose working line has the task browser's « Voir »)
+    let tasks: Vec<String> = std::fs::read_dir(&config.browser.root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| crate::browsers::task_browser_agent(name).is_some())
+        .collect();
     let notes = config.agents.values().flat_map(|agent| {
-        [crate::browser_mcp::CHECK_FILE, crate::browser_mcp::CHECK_STOPPED_FILE]
-            .map(|name| (agent, crate::browsers::folder(config, &agent.name).join(name)))
+        let browsers = std::iter::once(agent.name.clone())
+            .chain(tasks.iter().filter(|t| crate::browsers::task_browser_agent(t) == Some(&agent.name)).cloned())
+            .collect::<Vec<_>>();
+        browsers.into_iter().flat_map(move |browser| {
+            [crate::browser_mcp::CHECK_FILE, crate::browser_mcp::CHECK_STOPPED_FILE]
+                .map(|name| (agent, browser.clone(), crate::browsers::folder(config, &browser).join(name)))
+        })
     });
-    for (agent, path) in notes {
+    for (agent, browser, path) in notes {
         let Ok(meta) = path.symlink_metadata() else { continue };
         let note = if meta.is_file() && meta.len() <= NOTE_MAX { std::fs::read_to_string(&path).ok() } else { None };
         let _ = std::fs::remove_file(&path);
@@ -158,9 +173,14 @@ pub fn take_lines(config: &Config, seen: &mut HashMap<(String, String), f64>, no
         };
         let kind = note.get("kind").and_then(Value::as_str).unwrap_or("");
         tracing::info!(agent = %agent.name, site = %site, kind = %kind, stopped, phone, "a bot check handed to the person: Boîte line");
+        // a task's browser: the conversation the task was asked from (None: the main one)
+        let session_id = browser
+            .split_once("--")
+            .and_then(|(_, job)| crate::jobs::load(config, job))
+            .and_then(|job| job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
         out.push(Told {
             agent: agent.name.clone(),
-            message: BoiteMessage { title: Some(title.to_string()), ..BoiteMessage::new(text) },
+            message: BoiteMessage { title: Some(title.to_string()), session_id, ..BoiteMessage::new(text) },
             push: !stopped,
         });
     }
@@ -245,6 +265,46 @@ mod tests {
         assert!(take(&config, &mut seen, 5000.0).is_empty());
         note(dir.path(), "x; rm -rf /");
         assert!(take(&config, &mut seen, 5001.0).is_empty());
+    }
+
+    /// Alex 09/12: a background task's own browser (`daily--<task>`) waiting for the hand is told like the agent's:
+    /// one line for the agent (its main conversation, session none), never the task's.
+    #[test]
+    fn a_tasks_own_browser_is_told_as_its_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), "fr");
+        let folder = dir.path().join("browsers").join("daily--t0000000000a1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let body = json!({"agent": "daily", "site": "vinted.fr", "kind": "Cloudflare challenge", "at": 1.0});
+        std::fs::write(folder.join(crate::browser_mcp::CHECK_FILE), body.to_string()).unwrap();
+        // another agent's task: not daily's
+        let other = dir.path().join("browsers").join("dailyx--t1");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(crate::browser_mcp::CHECK_FILE), body.to_string()).unwrap();
+        let lines = take(&config, &mut HashMap::new(), 1000.0);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].0, "daily");
+        assert!(lines[0].1.text.contains("vinted.fr") && lines[0].1.session_id.is_none());
+        assert!(!folder.join(crate::browser_mcp::CHECK_FILE).exists(), "taken once");
+    }
+
+    /// Design 09/12 (one conversation per agent): a task asked from a conversation of the person's has its check told
+    /// there, where its working line and the « Voir » into its browser are, never in the main one.
+    #[test]
+    fn a_tasks_check_is_told_where_the_task_was_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path(), "fr");
+        let jobs = std::path::PathBuf::from(config.data_dir()).join("jobs");
+        std::fs::create_dir_all(&jobs).unwrap();
+        let job = json!({"id": "t0000000000a2", "agent": "daily", "session_id": "task_s", "from_session": "side_s"});
+        std::fs::write(jobs.join("t0000000000a2.json"), job.to_string()).unwrap();
+        let folder = dir.path().join("browsers").join("daily--t0000000000a2");
+        std::fs::create_dir_all(&folder).unwrap();
+        let body = json!({"agent": "daily", "site": "vinted.fr", "kind": "Cloudflare challenge", "at": 1.0});
+        std::fs::write(folder.join(crate::browser_mcp::CHECK_FILE), body.to_string()).unwrap();
+        let lines = take(&config, &mut HashMap::new(), 1000.0);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].1.session_id.as_deref(), Some("side_s"));
     }
 
     #[test]

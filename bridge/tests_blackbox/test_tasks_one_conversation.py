@@ -178,7 +178,8 @@ def task_running(bridges, fakes, hold=0.3, rounds=10_000):
 
 def agent_texts(bridge):
     page = get(bridge, "/v1/threads/main/timeline", agent="wellness")
-    return [i.get("text") for i in page["items"] if i.get("role") == "agent"]
+    # the agent's turns, and its messages the bridge writes in its name (`boite` items, drawn as its own)
+    return [i.get("text") for i in page["items"] if i.get("role") == "agent" or i.get("kind") == "boite"]
 
 
 def test_a_tasks_key_comment_shows_as_the_agents_own_message_in_the_main_conversation(bridges, fakes):

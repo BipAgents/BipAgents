@@ -346,6 +346,11 @@ pub const CHECK_FILE: &str = "challenge.json";
 /// Beside it: the agent stopped waiting for the person's hand (its own file: never in place of a first note the bridge
 /// hasn't read yet, review 2).
 pub const CHECK_STOPPED_FILE: &str = "challenge-stopped.json";
+/// Beside them while a call waits for the person's hand on a bot check (its site): the apps' « Prendre la main » in
+/// the agent's main conversation, a background task's browser included (desktop_page.rs `asks_hand`, Alex 09/12).
+pub const HAND_WAIT_FILE: &str = "hand.wait";
+/// The marker is believed so long at most (a proxy gone mid-wait leaves it): the longest wait and a margin.
+pub const HAND_WAIT_TRUSTED_SECONDS: u64 = HAND_WAIT_SECONDS + 60;
 /// How long the call waits for the person's hand: `hand_wait_seconds` of the settings (`proxy_config` writes it with
 /// Hermes' `PROXIED_TIMEOUT`), else `HAND_WAIT_UNSET`, under the 120 s Hermes gave the browser before.
 pub const HAND_WAIT_SECONDS: u64 = 600;
@@ -451,6 +456,22 @@ pub fn check_task_text(site: &str, kind: &str) -> String {
     format!(
         "{CHECK_STOP_START} ({kind}) on {site} blocks this browser, and nobody can take it over now. {GO_ROUND} Say so \
          in your report and go on without this site."
+    )
+}
+
+/// A task's own browser waited for its person's hand on a bot check (Alex 09/12: « si elle est bloquée il faut la
+/// débloquer, mais … dans la même conversation »), nobody came within the wait: its report says it, it goes on.
+pub fn check_task_gone_text(site: &str, kind: &str) -> String {
+    format!(
+        "{CHECK_STOP_START} ({kind}) on {site} still blocks this browser: your person was told and could take it over,          but didn't within the wait. {GO_ROUND} Say so in your report and go on without this site."
+    )
+}
+
+/// A task's own browser: the person holds it at the wait's end (passing the check); its next call waits for them.
+pub fn check_task_held_text(site: &str) -> String {
+    format!(
+        "Your person has taken over this browser to pass the bot check on {site} and hasn't handed it back yet. Your \
+         next browser call waits until they do: then read the page again and go on."
     )
 }
 
@@ -6689,20 +6710,24 @@ impl Proxy {
         let mut phone = phone;
         let now = crate::py::time_time();
         self.checked.lock().unwrap_or_else(|e| e.into_inner()).insert(site.to_string(), (now, kind.to_string()));
-        if self.config.contains_key("task") {
-            // nobody takes a task's browser over; its person's phone, when offered (their card), is waited for
-            if let Some((sock, agent)) = phone.as_ref() {
-                return self.task_waits_for_phone(sock, agent, host, site, Some(kind)).await;
-            }
-            log(&format!("a bot check on {site} ({kind}) still blocks a task's browser: the agent stops there"));
-            return vec![check_task_text(site, kind)];
-        }
+        // a task's own browser waits for the person's hand too (Alex 09/12: « si elle est bloquée il faut la débloquer,
+        // mais il faut que tout se fasse dans la même conversation »): the agent's main conversation says it and its
+        // « Prendre la main » opens this browser (browsers.rs `shown_browser`, `HAND_WAIT_FILE`); nobody in time: its
+        // report says so and it goes on without the site
+        let task = self.config.contains_key("task");
         let offered = phone.is_some();
         // the phone still offered (not refused meanwhile) or not
-        let stop = |phone: bool| if phone { check_stop_phone_text(site, kind) } else { check_stop_text(site, kind) };
+        let stop = |phone: bool| match (task, phone) {
+            (true, _) => check_task_gone_text(site, kind),
+            (false, true) => check_stop_phone_text(site, kind),
+            (false, false) => check_stop_text(site, kind),
+        };
         let busy = self.config.get("busy").and_then(Value::as_str).filter(|p| !p.is_empty()).map(PathBuf::from);
         let Some(folder) = busy.as_ref().and_then(|b| b.parent()).map(Path::to_path_buf) else {
-            return vec![stop(offered)];
+            if let (true, Some((sock, agent))) = (task, phone.as_ref()) {
+                return self.task_waits_for_phone(sock, agent, host, site, Some(kind)).await;
+            }
+            return vec![if task { check_task_text(site, kind) } else { stop(offered) }];
         };
         let agent = self.config.get("agent").and_then(Value::as_str).unwrap_or("");
         let note = |stopped: bool| {
@@ -6716,6 +6741,11 @@ impl Proxy {
         };
         note(false);
         log(&format!("a bot check on {site} ({kind}) still blocks: handed to the person, waiting for their hand"));
+        // while it waits: the apps' « Prendre la main » (desktop/state `asks_hand`), gone with the wait
+        let waiting = folder.join(HAND_WAIT_FILE);
+        if std::fs::write(&waiting, format!("{site}\n")).is_err() {
+            log("the hand's wait marker could not be written");
+        }
         let hold = folder.join(crate::browsers::HOLD_TOKEN);
         let deadline = crate::py::monotonic() + self.hand_wait_left();
         let mut held = false;
@@ -6759,7 +6789,7 @@ impl Proxy {
             }
             if crate::py::monotonic() >= deadline {
                 if held {
-                    break vec![check_held_text(site)];
+                    break vec![if task { check_task_held_text(site) } else { check_held_text(site) }];
                 }
                 // nobody came in time: the Boîte says the agent stopped waiting (« reprendra » no longer true)
                 note(true);
@@ -6771,6 +6801,7 @@ impl Proxy {
             tokio::time::sleep(Duration::from_millis(500)).await;
         };
         self.handing.store(false, Ordering::SeqCst);
+        let _ = std::fs::remove_file(&waiting);
         ended
     }
 

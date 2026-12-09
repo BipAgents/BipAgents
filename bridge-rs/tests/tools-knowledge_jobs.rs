@@ -217,7 +217,9 @@ async fn a_task_runs_in_its_own_conversation_and_ends_with_its_report() {
     assert!(posted[1].get("instructions").is_none(), "{}", posted[1]);
     let input = common::without_now(posted[1]["input"].as_str().unwrap());
     assert!(input.starts_with("Écoles du quartier\n\nCompare"));
-    assert!(input.ends_with(&format!("<!--bip:task-rules\n{}\n-->", jobs::INSTRUCTIONS)), "{input}");
+    // its few key comments' rule after its own (key_comments.rs)
+    let rules = format!("{}\n{}", jobs::INSTRUCTIONS, bipbridge::key_comments::RULE);
+    assert!(input.ends_with(&format!("<!--bip:task-rules\n{rules}\n-->")), "{input}");
     // no push of a task's own (1.2): its result is the agent's message in its conversation (handback.rs), and this
     // board has none to hand it back to
     assert!(told.lock().unwrap().is_empty(), "{:?}", told.lock().unwrap());

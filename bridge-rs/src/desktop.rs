@@ -632,6 +632,15 @@ impl Tickets {
         items.get(ticket).filter(|v| v.1 > now && now < v.2 + TICKET_MAX_SECONDS).map(|v| v.0.clone())
     }
 
+    /// The browser of a view's ticket for taking it over or handing it back: valid up to `TICKET_MAX_SECONDS` after its
+    /// issue, past the `TICKET_SECONDS` its page has to open (review of 09/12: a live view never refreshes its ticket,
+    /// and a bot check's wait alone lasts up to ten minutes — the hand given back later released another browser).
+    pub fn holder(&self, ticket: &str) -> Option<String> {
+        let items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let now = crate::py::time_time();
+        items.get(ticket).filter(|v| now < v.2 + TICKET_MAX_SECONDS).map(|v| v.0.clone())
+    }
+
     /// The ticket of a page view whose stream just ended (hidden, or cut): valid `TICKET_SECONDS` more, for that page
     /// to come back (review R5, 16/11: the page view closes its stream while hidden, D7), never past
     /// `TICKET_MAX_SECONDS` after its issue; a ticket unknown here, or another agent's, is not made again.
@@ -686,13 +695,60 @@ fn has_vnc(agent: &AgentConfig) -> bool {
     agent.desktop_vnc.as_deref().map(|v| !v.is_empty()).unwrap_or(false)
 }
 
+/// The browser a view of `agent`'s desktop shows, one for its picture and its hold alike (review of 09/12): the
+/// agent's own; only the conversation's « Voir » / « Prendre la main » for work in the background (`follow`) shows the
+/// browser browsers.rs `shown_browser` picks (a background task's own while it browses or waits for the hand). A
+/// card's take-over (« Je le taperai moi-même », « Payer dans le navigateur de l'agent ») never follows: it is the
+/// agent's own, as is everything else (20/11: a task's browser never logs in nor pays).
+pub fn viewed_browser(config: &Config, agent: &str, follow: bool) -> String {
+    if follow {
+        crate::browsers::shown_browser(config, agent)
+    } else {
+        agent.to_string()
+    }
+}
+
+/// The browser a view's ticket shows, when it is `agent`'s (its own, or one of its tasks'), for its hold
+/// (`Tickets::holder`: the whole life of the view).
+pub fn ticket_browser(state: &AppState, ticket: &str, agent: &str) -> Option<String> {
+    let name = state.desktop_tickets.holder(ticket)?;
+    (crate::browsers::browser_owner(&name) == agent).then_some(name)
+}
+
+/// The settings that reach `browser`'s screen: the agent's own, or a task's own browser (its VNC port and password,
+/// browsers.rs `setup_task`).
+pub fn screen_of(config: &Config, agent: &AgentConfig, browser: &str) -> AgentConfig {
+    let mut screen = agent.clone();
+    if browser != agent.name {
+        let vnc = crate::browsers::ports_of(config, browser).and_then(|p| p.get("vnc").copied()).unwrap_or(0);
+        screen.desktop_vnc = Some(format!("tcp://127.0.0.1:{vnc}"));
+        let password = crate::browsers::folder(config, browser).join("vnc.pass");
+        screen.desktop_vnc_password_file = Some(password.to_string_lossy().into_owned());
+    }
+    screen
+}
+
+/// The hold of a task's browser gone with its task (browsers.rs `remove_task`) is forgotten.
+pub fn forget_gone(state: &AppState, config: &Config) {
+    state.desktop_control.lock().unwrap_or_else(|e| e.into_inner()).retain(|name, _| {
+        crate::browsers::task_browser_agent(name).is_none() || crate::browsers::folder(config, name).is_dir()
+    });
+}
+
+#[derive(serde::Deserialize, Default)]
+struct OpenAsk {
+    #[serde(default)]
+    follow: bool,
+}
+
 async fn page(State(state): State<AppState>, UrlPath(ticket): UrlPath<String>) -> ApiResult<Response> {
     let Some(name) = state.desktop_tickets.agent(&ticket) else {
         return Err(HttpError::new(404, "expired"));
     };
     let config = state.config();
-    let agent = config.agent(Some(&name));
-    let folder = agent.and_then(|a| desktop_dir(&config, a));
+    // the ticket names the browser shown: the agent's own, or one of its tasks' (`<agent>--<task>`)
+    let agent = config.agent(Some(crate::browsers::browser_owner(&name)));
+    let folder = agent.filter(|a| a.name == name).and_then(|a| desktop_dir(&config, a));
     let holds = match agent {
         Some(a) if has_vnc(a) => control_of(&state, &name).unwrap_or(false),
         _ => folder.as_deref().map(app_holds).unwrap_or(false),
@@ -720,15 +776,24 @@ async fn stream(
     let Ok(ws) = ws else { return HttpError::new(404, "Not Found").into_response() };
     let config = state.config();
     let name = state.desktop_tickets.agent(&ticket);
-    let Some(agent) = name.as_deref().and_then(|n| config.agent(Some(n))).cloned() else { return refused() };
+    let Some(agent) =
+        name.as_deref().and_then(|n| config.agent(Some(crate::browsers::browser_owner(n)))).cloned()
+    else {
+        return refused();
+    };
+    // the browser the ticket shows: its screen, its hold (one browser for both, review of 09/12)
+    let browser = name.clone().unwrap_or_else(|| agent.name.clone());
     let vnc = has_vnc(&agent);
+    if browser != agent.name && (!vnc || crate::browsers::ports_of(&config, &browser).is_none()) {
+        return refused();
+    }
     let folder = if vnc { None } else { desktop_dir(&config, &agent) };
     if folder.is_none() && !vnc {
         return refused();
     }
-    let own_browser = vnc && crate::browsers::wake(&config, &agent.name, 60.0).await;
+    let own_browser = vnc && crate::browsers::wake(&config, &browser, 60.0).await;
     let opened = if vnc {
-        open_vnc_retrying(&agent, if own_browser { 10.0 } else { 0.0 }).await
+        open_vnc_retrying(&screen_of(&config, &agent, &browser), if own_browser { 10.0 } else { 0.0 }).await
     } else {
         open_rfb(folder.as_deref().unwrap_or(Path::new(""))).await
     };
@@ -743,13 +808,13 @@ async fn stream(
     ws.protocols(["binary"])
         .max_message_size(16 * 1024 * 1024)
         .max_frame_size(16 * 1024 * 1024)
-        .on_upgrade(move |socket| session(state, agent, name, folder, own_browser, up, socket))
+        .on_upgrade(move |socket| session(state, agent, browser, folder, own_browser, up, socket))
 }
 
 async fn session(
     state: AppState,
     agent: AgentConfig,
-    name: Option<String>,
+    browser: String,
     folder: Option<PathBuf>,
     own_browser: bool,
     mut up: Upstream,
@@ -762,7 +827,8 @@ async fn session(
             up.close().await;
             return;
         }
-        let (s, n) = (state.clone(), agent.name.clone());
+        // the person's input reaches this screen only while they hold this very browser
+        let (s, n) = (state.clone(), browser.clone());
         let mut gate = InputGate::new(move || control_of(&s, &n).unwrap_or(false));
         gate.handshake = 0;
         gate
@@ -770,7 +836,7 @@ async fn session(
         let f = folder.clone().unwrap_or_default();
         InputGate::new(move || app_holds(&f))
     };
-    tracing::info!(agent = ?crate::logs::J(&name), "desktop viewer connected");
+    tracing::info!(agent = %agent.name, browser = %browser, "desktop viewer connected");
     let Upstream { reader, mut writer, buffer, mut child } = up;
     let mut reader = reader;
     let config = state.config();
@@ -800,7 +866,7 @@ async fn session(
                         .open(folder.join("activity"))
                         .and_then(|f| f.set_modified(std::time::SystemTime::now()));
                 } else if own_browser {
-                    crate::browsers::watched(&config, &agent.name);
+                    crate::browsers::watched(&config, &browser);
                 }
             }
         }
@@ -843,26 +909,37 @@ pub fn desktop_router() -> Router<AppState> {
         .route("/desktop/{ticket}/page/reader", get(crate::desktop_read::ticket_reader))
 }
 
-async fn open_desktop(State(state): State<AppState>, UrlPath(agent_id): UrlPath<String>) -> ApiResult<Response> {
+async fn open_desktop(
+    State(state): State<AppState>,
+    UrlPath(agent_id): UrlPath<String>,
+    body: Bytes,
+) -> ApiResult<Response> {
     let config = state.config();
     let Some(agent) = config.agent(Some(&agent_id)).cloned() else {
         return Err(HttpError::new(404, "unknown agent"));
     };
+    // `{"follow": true}`: the conversation's « Voir » / « Prendre la main » for work in the background (Alex 09/12)
+    let ask: OpenAsk = serde_json::from_slice(&body).unwrap_or_default();
     if has_vnc(&agent) {
-        let ticket = state.desktop_tickets.issue(&agent.name);
+        // One browser for the whole view (its desktop, its page, its hold: review of 09/12), named by its ticket
+        // (`control` holds the ticket's browser): the agent's own, or with `follow` a background task's own.
+        let shown = viewed_browser(&config, &agent.name, ask.follow);
+        let ticket = state.desktop_tickets.issue(&shown);
+        let page_ticket = ticket.clone();
         // Its browser stopped while unused: started now, while the app opens the viewer.
-        let (c, n) = (config.clone(), agent.name.clone());
+        let (c, n) = (config.clone(), shown.clone());
         tokio::spawn(async move {
             crate::browsers::wake(&c, &n, 60.0).await;
         });
         // Its own browser container (browsers.py): taking over makes its tools wait. Set up by hand: it does not.
-        let control = control_of(&state, &agent.name);
+        let control = control_of(&state, &shown);
         // Its own container: on a phone, its page alone (desktop_page.rs).
-        let page = crate::desktop_page::cdp_port(&config, &agent.name).map(|_| format!("desktop/{ticket}/page/"));
+        let page = crate::desktop_page::cdp_port(&config, &shown).map(|_| format!("desktop/{page_ticket}/page/"));
         return Ok(web::ok(json!({
             "kind": "novnc", "path": format!("desktop/{ticket}/"), "you_hold": control.unwrap_or(false),
             "holder": if control.unwrap_or(false) { "human" } else { "agent" }, "reason": null,
-            "pauses_agent": crate::browsers::ports_of(&config, &agent.name).is_some(), "page_path": page,
+            "pauses_agent": crate::browsers::ports_of(&config, &shown).is_some(), "page_path": page,
+            "task": shown != agent.name,
         })));
     }
     if let Some(url) = agent.desktop_url.as_deref().filter(|u| !u.is_empty()) {
@@ -898,27 +975,58 @@ async fn control(
     };
     if let Some(agent) = agent.as_ref().filter(|a| has_vnc(a)) {
         // No Hermes lease there: taking over lets the person's input through, and in the agent's own browser
-        // container makes its tools wait (browsers.hold) until the person hands it back.
+        // container makes its tools wait (browsers.hold) until the person hands it back. The browser is the one the
+        // view's ticket shows (`ticket`, review of 09/12: never worked out again here), else the agent's own: a
+        // background task's own browser is held only by a view of it, and its hold is its own — never the agent's
+        // (the secrets' and payments' waits read the agent's), never a payment's.
         let take = take_of(&body)?;
-        // Told to the payments first: a payment's release then leaves the hold to the person (card_pay.rs).
-        let paying = crate::card_pay::person_holds(&agent.name, take);
-        let held_before =
-            state.desktop_control.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.name.clone(), take) == Some(true);
+        forget_gone(&state, &config);
+        let asked = body.get("ticket").and_then(Value::as_str).filter(|t| !t.is_empty());
+        let shown = match asked {
+            None => agent.name.clone(),
+            Some(ticket) => match ticket_browser(&state, ticket, &agent.name) {
+                Some(browser) => browser,
+                // a ticket sent that names no browser of this agent any more: never another browser in its place
+                None => {
+                    tracing::info!(agent = %agent.name, take, "desktop control refused: the view's ticket is no longer known");
+                    return Err(HttpError::json(409, json!({"code": "view_expired"})));
+                }
+            },
+        };
+        let own = shown == agent.name;
+        if take && !own && !crate::browsers::folder(&config, &shown).is_dir() {
+            // its task ended meanwhile: nothing to take
+            return Err(HttpError::json(409, json!({"code": "browser_gone"})));
+        }
+        let set_control = |on: bool| -> bool {
+            let mut control = state.desktop_control.lock().unwrap_or_else(|e| e.into_inner());
+            if on || own {
+                control.insert(shown.clone(), on) == Some(true)
+            } else {
+                control.remove(&shown) == Some(true)
+            }
+        };
+        // Told to the payments first: a payment's release then leaves the hold to the person (card_pay.rs). Only the
+        // agent's own browser pays.
+        let paying = own && crate::card_pay::person_holds(&agent.name, take);
+        let held_before = set_control(take);
         if !take {
             // a tab shown as on the person's phone: back to its desktop rendering before the agent's tools resume
-            crate::desktop_page::give_back(&agent.name).await;
-            if held_before {
+            crate::desktop_page::give_back(&shown).await;
+            if held_before && own {
                 crate::secrets::hand_given_back(&agent.name); // « Je le taperai moi-même » waits for it
             }
         }
         // During a card payment (the bank asks the person in the page): their input goes through, the payment's hold
         // stays as it is for the agent (security check 11/11, N1); its release ends it, then hands the hold over to
         // them if they still hold the browser. Handing back never lifts it either (the command leaves a « card »).
-        let held = if take && paying { crate::browsers::Hold::Done } else { crate::browsers::hold(&config, &agent.name, take).await };
+        let held = if take && paying { crate::browsers::Hold::Done } else { crate::browsers::hold(&config, &shown, take).await };
         if held == crate::browsers::Hold::NotFresh {
             // the page a script of the agent's ran on couldn't be reloaded before the person's hand (hotfix of 15/11)
-            crate::card_pay::person_holds(&agent.name, false);
-            state.desktop_control.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.name.clone(), false);
+            if own {
+                crate::card_pay::person_holds(&agent.name, false);
+            }
+            set_control(false);
             tracing::info!(agent = %agent.name, "desktop control refused: the page could not be reloaded first");
             return Err(HttpError::json(
                 409,
@@ -927,9 +1035,11 @@ async fn control(
         }
         if held == crate::browsers::Hold::Payment {
             // The bridge holds it for a payment or a vault fill that is starting or ending: not taken.
-            crate::card_pay::person_holds(&agent.name, false);
-            state.desktop_control.lock().unwrap_or_else(|e| e.into_inner()).insert(agent.name.clone(), false);
-            crate::browsers::hold(&config, &agent.name, false).await;
+            if own {
+                crate::card_pay::person_holds(&agent.name, false);
+            }
+            set_control(false);
+            crate::browsers::hold(&config, &shown, false).await;
             tracing::info!(agent = %agent.name, "desktop control refused: a payment holds the browser");
             return Err(HttpError::json(
                 409,
@@ -937,7 +1047,7 @@ async fn control(
             ));
         }
         let holder = if take { "human" } else { "agent" };
-        tracing::info!(agent = %agent.name, holder = holder, "desktop control");
+        tracing::info!(agent = %agent.name, browser = %shown, holder = holder, "desktop control");
         return Ok(web::ok(json!({"holder": holder, "you_hold": take})));
     }
     let folder = agent.as_ref().and_then(|a| desktop_dir(&config, a));
