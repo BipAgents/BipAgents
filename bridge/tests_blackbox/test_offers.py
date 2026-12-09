@@ -299,7 +299,7 @@ def test_only_the_person_answers_an_offer(bridges, fakes):
     assert wait_until(lambda: offer_cards(bridge) == [], timeout=20)
     assert offer_tool(bridge) is None
     refused = call(bridge, "offer_act", luggage(about="Porto"), token=TOKEN)
-    assert not_done(refused) and "turned your suggestions off" in text_of(refused)
+    assert not_done(refused) and "your suggestions are off" in text_of(refused)
     # an agent other people talk to (a project agent): never listed, never made
     made = bridge.post("/v1/project-agents", headers=AUTH, json={"name": "Voyage à Lisbonne", "lang": "fr",
                                                                   "ends": time.time() + 86400 * 10, "category": "creative"})

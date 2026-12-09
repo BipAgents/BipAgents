@@ -1602,7 +1602,7 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, asked
     let config = state.config();
     if !crate::agent_proactive::proposes(&config, &agent.name) {
         return refusal(
-            "Not done: other people talk to you: propose nothing on your own. Do what they ask.",
+            "Not done: your suggestions are off (or other people talk to you): propose nothing on your own. Do what they ask.",
         );
     }
     if !crate::routines::enabled(&config, &agent.name) {

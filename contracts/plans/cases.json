@@ -25,7 +25,7 @@
    "refused": "Every refusal starts with « Not done: » and says why in one sentence; nothing is kept, no card."
   },
   "refusals": [
-   {"name": "off", "about": "« Initiative » off (contracts/proactive), or an agent other people talk to", "says": "Not done: your person turned your suggestions off"},
+   {"name": "off", "about": "« Initiative » off (contracts/proactive), or an agent other people talk to", "says": "Not done: your suggestions are off"},
    {"name": "routines_off", "about": "its « Routines » tile off", "says": "Not done: your routines are off"},
    {"name": "past", "about": "a moment not in the future (or a route's arrival)", "says": "Not done: moment"},
    {"name": "zone", "about": "a zone that is not IANA", "says": "Not done: zone"},

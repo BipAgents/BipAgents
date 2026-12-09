@@ -386,7 +386,7 @@ def test_off_proposes_nothing_and_an_agent_others_talk_to_never_does(bridges, fa
     set_level("off")
     assert not listed()
     refused = call(bridge, "plan_propose", trip(), token=own)
-    assert not_done(refused) and "turned your suggestions off" in text_of(refused)
+    assert not_done(refused) and "your suggestions are off" in text_of(refused)
     assert plan_cards(bridge, "budget") == []
     set_level("smart")
     assert listed() and done(call(bridge, "plan_propose", trip(), token=own))

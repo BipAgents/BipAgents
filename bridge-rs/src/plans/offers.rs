@@ -2047,7 +2047,7 @@ pub async fn call(
     let config = state.config();
     if !crate::agent_proactive::proposes(&config, &agent.name) {
         return refusal(
-            "Not done: other people talk to you: offer nothing on your own. Do what they ask.",
+            "Not done: your suggestions are off (or other people talk to you): offer nothing on your own. Do what they ask.",
         );
     }
     if crate::offer_ideas::free_form(&config, &agent.name, arguments) {

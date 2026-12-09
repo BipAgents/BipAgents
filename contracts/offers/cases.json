@@ -26,7 +26,7 @@
    "refused": "Every refusal starts with « Not done: » and says why in one sentence; nothing is kept, no card."
   },
   "refusals": [
-   {"name": "off", "about": "« Initiative » off, or an agent other people talk to", "says": "Not done: your person turned your suggestions off"},
+   {"name": "off", "about": "« Initiative » off, or an agent other people talk to", "says": "Not done: your suggestions are off"},
    {"name": "kind", "about": "a kind not of the five", "says": "Not done: kind:"},
    {"name": "can_not", "about": "one of the five it can't do here now", "says": "Not done: you can't"},
    {"name": "plain", "about": "markup, a line break or an http:// link in label, about, prompt or say", "says": "Not done:"},
