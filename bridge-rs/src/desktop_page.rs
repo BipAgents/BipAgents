@@ -234,14 +234,27 @@ async fn browser_state(config: &Config, agent: &str, port: u16) -> (&'static str
     }
 }
 
+/// `?follow=1` on `desktop/state`: the conversation following its work in the background (desktop.rs
+/// `viewed_browser`).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct Follow {
+    #[serde(default)]
+    pub follow: Option<u8>,
+}
+
 /// `GET /v1/agents/{id}/desktop/state`.
-pub async fn state_route(State(state): State<AppState>, UrlPath(agent_id): UrlPath<String>) -> ApiResult<Response> {
+pub async fn state_route(
+    State(state): State<AppState>,
+    UrlPath(agent_id): UrlPath<String>,
+    Query(follow): Query<Follow>,
+) -> ApiResult<Response> {
     let config = state.config();
     let Some(agent) = config.agent(Some(&agent_id)).cloned() else {
         return Err(HttpError::new(404, "unknown agent"));
     };
-    // a background task browsing in a browser of its own: that one (Alex 09/12, browsers.rs `shown_browser`)
-    let shown = crate::browsers::shown_browser(&config, &agent.name);
+    crate::desktop::forget_gone(&state, &config);
+    // the agent's own browser; asked with `follow`, a background task's own while it browses (Alex 09/12)
+    let shown = crate::desktop::viewed_browser(&config, &agent.name, follow.follow == Some(1));
     if let Some(port) = cdp_port(&config, &shown).filter(|_| has_vnc(&agent)) {
         let (now, browser, tab) = browser_state(&config, &shown, port).await;
         // Chrome answers through its relay, which does not know this page view: an image to rebuild.
@@ -738,7 +751,15 @@ async fn session(state: AppState, agent: String, phone: Phone, socket: WebSocket
     let mut follow = false;
     'outer: loop {
         let config = state.config();
-        let Some(port) = cdp_port(&config, &agent) else { break };
+        let Some(port) = cdp_port(&config, &agent) else {
+            // its browser gone (a background task's, ended while shown or held): its hold forgotten, the view told
+            if crate::browsers::task_browser_agent(&agent).is_some() {
+                state.desktop_control.lock().unwrap_or_else(|e| e.into_inner()).remove(&agent);
+            }
+            let _ = send_json(&mut app_tx, json!({"type": "state", "state": "stopped", "mobile": false, "holding": false}))
+                .await;
+            break;
+        };
         let holding = holds(&state, &agent);
         let token = if holding { view_token(&config, &agent) } else { None };
         // Taken over during a card payment: the page as it is (rendering it as a phone reloads it, which would lose

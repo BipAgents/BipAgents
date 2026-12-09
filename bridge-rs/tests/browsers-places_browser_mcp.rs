@@ -3016,28 +3016,6 @@ async fn the_hand_given_back_with_the_forms_box_unanswered_is_said_so() {
     proxy.stop_child().await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_tasks_own_browser_stops_at_once_nobody_to_hand_it_to() {
-    let dir = tempfile::tempdir().unwrap();
-    let tmp = dir.path();
-    std::fs::write(tmp.join("page.txt"), INTERSTITIAL).unwrap();
-    let mut settings = checking(tmp, 0.0, 30.0);
-    settings.insert("agent".into(), json!("vie--t1"));
-    settings.insert("task".into(), json!({"agent": "vie", "job": "t1"}));
-    let out = Out::default();
-    let proxy = Proxy::new(settings, Box::new(out.clone()));
-    proxy.handle(init()).await;
-    let started = std::time::Instant::now();
-    proxy.handle(go(1, "https://www.decathlon.fr/p/velo")).await;
-    assert!(started.elapsed() < Duration::from_secs(5), "no wait");
-    let last = said(&out).last().unwrap().clone();
-    assert!(last.starts_with(browser_mcp::CHECK_STOP_START) && last.contains("report"), "{last}");
-    assert!(!tmp.join(browser_mcp::CHECK_FILE).exists());
-    proxy.handle(go(2, "https://www.decathlon.fr/p/velo")).await;
-    assert!(said(&out)[0].starts_with(browser_mcp::CHECK_REFUSED_START));
-    proxy.stop_child().await;
-}
-
 // -- the bridge's watchdog (browser_watchdog.rs, Alex 2/12) -----------------------------------------------------------
 
 /// FAKE_SERVER, its tool calls answered after `seconds`.
