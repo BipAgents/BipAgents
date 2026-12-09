@@ -620,14 +620,20 @@ pub fn as_root(podman: &str, args: &[&OsStr]) -> io::Result<std::process::Output
 /// The hidden subcommand.
 pub const CLI: &str = "fs-as-root";
 
-/// `bipbridge fs-as-root mirror <src> <dst>` | `open-modes <root>` | `read <root> <relative> <limit>` (as the
-/// sandboxes' « root », from `as_root`).
+/// `bipbridge fs-as-root mirror <src> <dst>` | `carry <host> <volume> <since>` | `open-modes <root>` |
+/// `read <root> <relative> <limit>` (as the sandboxes' « root », from `as_root`).
 pub fn cli(argv: &[String]) -> i32 {
     let arg = |i: usize| argv.get(i).map(PathBuf::from);
     let result: io::Result<()> = match argv.first().map(String::as_str) {
         Some("mirror") => match (arg(1), arg(2)) {
             (Some(src), Some(dst)) => crate::shares::sync_tree(&src, &dst).map(|(c, r)| println!("{c} {r}")),
             _ => Err(io::Error::other("usage: fs-as-root mirror SRC DST")),
+        },
+        Some("carry") => match (arg(1), arg(2), argv.get(3).and_then(|s| s.parse::<i64>().ok())) {
+            (Some(host), Some(volume), Some(since)) => {
+                crate::shares::carry_tree(&host, &volume, since).map(|copied| println!("{copied}"))
+            }
+            _ => Err(io::Error::other("usage: fs-as-root carry HOST VOLUME SINCE")),
         },
         Some("open-modes") => match arg(1) {
             Some(root) => {
@@ -645,7 +651,7 @@ pub fn cli(argv: &[String]) -> i32 {
             }),
             _ => Err(io::Error::other("usage: fs-as-root read ROOT RELATIVE LIMIT")),
         },
-        _ => Err(io::Error::other("usage: fs-as-root mirror|open-modes|read …")),
+        _ => Err(io::Error::other("usage: fs-as-root mirror|carry|open-modes|read …")),
     };
     match result {
         Ok(()) => 0,

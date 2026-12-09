@@ -148,7 +148,7 @@ def favicon(category: str = "daily") -> str:
 def app_icons(assets: Path) -> None:
     """The app's icon G1-A as pictures, from the apps' iOS icon (the G1-A pack's master, internal/icons/g1a/):
     apple-touch-icon (180, opaque: iOS rounds it), and 192/512 for browsers that want a PNG."""
-    big = REPO / "App" / "Assets.xcassets" / "AppIcon.appiconset" / "icon-1024.png"
+    big = REPO / "App" / "Assets.xcassets" / "AppIconG1A.appiconset" / "icon-1024.png"
     if not big.exists():
         return
     for name, size in (("apple-touch-icon.png", 180), ("icon-192.png", 192), ("icon-512.png", 512)):
