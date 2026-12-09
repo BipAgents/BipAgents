@@ -81,7 +81,7 @@ def allow_card(bridge, card):
     assert answered.status_code == 200, answered.text
 
 
-def refuse_from_the_boite(bridge, card, agent="coach"):
+def refuse_from_the_boite(bridge, card, agent="vie"):
     """« Refuser »: `/v1/approve`."""
     answered = bridge.post("/v1/approve", headers=AUTH, json={"agent": agent, "run_id": card["run_id"],
                                                               "request_id": card["request_id"], "choice": "deny"})
@@ -112,7 +112,7 @@ def test_a_card_refused_while_other_tools_run_resumes_once(bridges, fakes):
         sse("tool.started", run_id="run_tools", tool="terminal", preview="ls"), gate,
         sse("tool.completed", run_id="run_tools", tool="terminal"),
         sse("run.completed", run_id="run_tools", output="Fait.")])
-    refuse_from_the_boite(bridge, card)
+    refuse_from_the_boite(bridge, card, "coach")
     time.sleep(2)
     assert resumed(fakes, "api_tools") == []
     gate.set()
@@ -160,7 +160,7 @@ def test_a_card_answered_while_the_turn_runs_resumes_once_after_it_ended_with_th
     gate = threading.Event()
     bridge, card = card_in_a_turn(bridges, fakes, "api_off", "run_off",
                                   [gate, sse("run.completed", run_id="run_off", output="Valide la carte.")])
-    refuse_from_the_boite(bridge, card)
+    refuse_from_the_boite(bridge, card, "coach")
     time.sleep(2)
     bridge.stop()
     gate.set()   # ended while the bridge was off: Hermes says so
