@@ -87,9 +87,6 @@ pub enum Notice {
     /// An e-mail to an address not allowed yet waits for the person.
     #[serde(rename = "notify_email_held")]
     EmailHeld { to: String, held_id: String },
-    /// The agent's programs want to send data to a site.
-    #[serde(rename = "notify_site_request")]
-    Site { line: String, id: String },
     /// An account to create with a password of the vault.
     #[serde(rename = "notify_login_request")]
     Login { host: String, id: String },
@@ -124,7 +121,7 @@ pub enum Notice {
 }
 
 /// The `notify_*` names `Notice` stands for, one per variant: each must have a contract file.
-pub const BUILDERS: [&str; 16] = [
+pub const BUILDERS: [&str; 15] = [
     "notify_message",
     "notify_approval_values",
     "notify_reply",
@@ -135,7 +132,6 @@ pub const BUILDERS: [&str; 16] = [
     "notify_question",
     "notify_family",
     "notify_email_held",
-    "notify_site_request",
     "notify_login_request",
     "notify_bridge_card",
     "notify_meet",
@@ -168,7 +164,6 @@ impl Notice {
             Notice::Question { .. } => "notify_question",
             Notice::Family { .. } => "notify_family",
             Notice::EmailHeld { .. } => "notify_email_held",
-            Notice::Site { .. } => "notify_site_request",
             Notice::Login { .. } => "notify_login_request",
             Notice::Card { .. } => "notify_bridge_card",
             Notice::Meet { .. } => "notify_meet",
@@ -274,7 +269,6 @@ impl Notice {
             Notice::EmailHeld { to, held_id } => {
                 card(agent, Kind::EmailHeld, &email_held_line(&context.lang, to), held_id)
             }
-            Notice::Site { line, id } => card(agent, Kind::Site, line, id),
             Notice::Login { host, id } => card(agent, Kind::Login, &login_line(&context.lang, host), id),
             Notice::Card { line, key, id } => card(agent, Kind::of_card(key), line, id),
             Notice::Meet { line, id } => card(agent, Kind::Meet, line, id),

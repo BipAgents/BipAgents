@@ -140,20 +140,18 @@ root), le bridge le garde isolé : Hermes y fait alors le travail sans risque (`
   le volume et le dossier gardé sous le nom `<agent>.before-volume`. Les outils `shared_files_*` atteignent les mêmes
   dossiers (tu approuves les suppressions depuis l'app).
 - **Internet seulement par le proxy du bridge** : le bac à sable est sur `bipagents-sandbox`, un réseau podman sans
-  route vers l'extérieur. Lire n'importe quel site public en HTTPS est libre ; envoyer plus qu'un peu de données
-  (64 Ko par heure vers un site, 256 Ko par jour) à un site que tu n'as pas autorisé est coupé et te demande d'abord ;
-  les dépôts de paquets (PyPI, npm, crates Rust, Go, Debian) ont leur propre allocation. Tout passe par un petit
-  conteneur proxy
-  (`bipagents-egress` ; `podman logs bipagents-egress` montre ce qu'il a laissé passer ou bloqué). Quand le bridge
-  tourne en service systemd utilisateur, ce proxy tourne dans son propre scope (`systemd-run --user --scope`) :
-  redémarrer ou mettre à jour le bridge le laisse en marche. La recherche web et
-  le navigateur visible de l'agent sont d'autres outils et marchent toujours. Chaque agent peut aussi avoir **ses
-  propres sites** (HTTPS seulement) : chaque bac à sable a ses propres identifiants sur le proxy, qui sait donc quel
-  agent demande. Quand le proxy refuse un site aux programmes d'un agent, ou quand l'agent le demande d'avance
-  (`sandbox_sites_request`), tu reçois une seule carte dans l'app, « Autoriser toujours / Refuser » ; la liste est
-  dans les réglages de l'agent, « Sites autorisés », où tu retires un site ou en ajoutes un à la main
-  (`*.example.org` pour ses sous-domaines). Un nom de ton propre réseau (`localhost`, `.local`, une adresse privée ou
-  Tailscale) n'est jamais laissé passer.
+  route vers l'extérieur. Tout site public en HTTPS est ouvert, sans carte à valider ; un site des listes publiques
+  d'hameçonnage, d'arnaques et de rançongiciels (The Block List Project, rechargées chaque semaine par le bridge) et un
+  nom de site qui transporte des données codées sont refusés, et l'agent te le dit en une phrase. Les dépôts de paquets
+  (PyPI, npm, crates Rust, Go, Debian) gardent leur propre plafond pour ce qu'on leur envoie. Tout passe par un petit
+  conteneur proxy (`bipagents-egress` ; `podman logs bipagents-egress` montre ce qu'il a laissé passer ou bloqué). Quand
+  le bridge tourne en service systemd utilisateur, ce proxy tourne dans son propre scope
+  (`systemd-run --user --scope`) : redémarrer ou mettre à jour le bridge le laisse en marche. La recherche web et le navigateur visible de l'agent sont
+  d'autres outils et marchent toujours. Le proxy sait quel agent demande par l'adresse de son bac à sable sur ce réseau
+  (le bridge la lit dans podman), jamais par des identifiants que les programmes d'un agent pourraient lire ou copier.
+  Il n'y a plus de liste de sites autorisés à tenir : ce que la vérification rapide refuse, et ce qu'elle n'attrape pas,
+  est dans [le modèle de sécurité](security-model.fr.md#%EF%B8%8F-injection-de-consignes). Un nom de ton propre réseau
+  (`localhost`, `.local`, une adresse privée ou Tailscale) n'est jamais laissé passer.
 
 Les agents existants passent à ce mode au prochain démarrage du bridge (`bipbridge sandbox` le fait tout de suite et
 dit ce que chacun a reçu). La section `[sandbox]` de `bridge.example.toml` liste les réglages. Sur macOS, ou avec
@@ -166,8 +164,8 @@ Un bac à sable qui monte encore un dossier de cette machine ajouté à la main 
 demanderait avant chaque script. Là où le bridge isole le réseau, il met aussi les accords de Hermes pour « le code que
 l'agent écrit » (`execute_code`, `python -c`, les heredocs, `bash -c`) dans la `command_allowlist` de l'agent : il lit
 et calcule dans son espace sans demander, tandis que les commandes risquées (supprimer, fichiers d'identifiants, un
-téléchargement envoyé dans un shell…), les paiements, la suppression de fichiers partagés, les outils d'écriture des
-services que tu as ajoutés et les nouveaux sites demandent toujours (`approvals.mode` reste `manual`).
+téléchargement envoyé dans un shell…), les paiements, la suppression de fichiers partagés et les outils d'écriture des
+services que tu as ajoutés demandent toujours (`approvals.mode` reste `manual`).
 `bipagents sandbox adopt <agent>` déplace ces dossiers faits à la main dans des volumes. `bipagents approvals [agent]
 [--last N]` liste ce que les agents ont demandé, avec ta réponse (depuis les journaux du bridge, en lecture seule).
 Sur une carte qui n'est pas critique (trier le courrier, écrire dans un service que tu as connecté, des fichiers dans

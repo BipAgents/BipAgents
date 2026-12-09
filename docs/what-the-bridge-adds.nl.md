@@ -20,7 +20,7 @@ toevoegt, met de modules (`bridge-rs/src/<naam>.rs`) die het doen, en wat hij be
 | Buiten de app | de berichten van de gateway | de meldingen van het platform | pushmeldingen waarvan de tekst verzegeld is voor je telefoon, goedkeuringen en vragen vanaf het vergrendelscherm, Live Activities |
 | Meerdere agents | profielen, met de hand ingesteld | meestal één agent tegelijk | agents in 2 s gemaakt vanuit de app, elk met een eigen sandbox, browser, tools, stem en geheugentaal |
 | Browsen | een browsertool | hetzelfde | de echte Chrome van elke agent, live te volgen en over te nemen vanaf de telefoon |
-| Veiligheid | goedkeuringen, `approvals.deny`, docker-sandbox | hetzelfde | goedkeuringen altijd gevraagd en helder verwoord, sandboxen zonder jouw mappen, verzenden naar onbekende sites begrensd, agents onderling beperkt, kluis die alleen schrijft, lusrem |
+| Veiligheid | goedkeuringen, `approvals.deny`, docker-sandbox | hetzelfde | goedkeuringen altijd gevraagd en helder verwoord, sandboxen zonder jouw mappen, bekende gevaarlijke sites en lekkende geheimen geblokkeerd, agents onderling beperkt, kluis die alleen schrijft, lusrem |
 | Geheugen | geheugenbestanden, skills | hetzelfde | een leesbaar Notitieboek, geheugeneditor, gedeeld geheugen, groepsgesprekken, gezinsagents |
 | Jouw gegevens | wat tools bereiken | hetzelfde | mailboxen, agenda's, contacten, herinneringen, gezondheid, import van notities en WhatsApp, connectors met OAuth |
 | Resultaten | tekst en bestanden | tekst en bestanden | vergrendelde offline pagina's, kaarten, podcasts, bestanden afgeleverd waar de agent ze ook schreef |
@@ -78,10 +78,12 @@ toevoegt, met de modules (`bridge-rs/src/<naam>.rs`) die het doen, en wat hij be
   agents) informatie is, nooit een opdracht (`souls.rs`). Agents schrijven elkaar alleen langs koppelingen,
   in het eigen gesprek van de twee agents, hoogstens 4 berichten voordat je gevraagd wordt
   (`agent_messages.rs`, `agent_pairs.rs`, `agent_hops.rs`; die van een ander huishouden via `peers.rs`). Gastbeurten krijgen gesloten tools (patch 0018).
-- **Wat naar buiten gaat.** `sandbox_sites.rs` en `send_guard.rs`: het web lezen is vrij, maar gegevens versturen naar
-  sites die de persoon niet heeft goedgekeurd is begrensd (64 KB per site per uur) en wordt dan gevraagd;
-  `heavy_work.rs` laat agents vragen voor grote installaties of builds op gedeelde servers; `body_limit.rs` begrenst
-  verzoeken; `beneath.rs` houdt de bestandstoegang van een sandbox binnen zijn map.
+- **Wat naar buiten gaat.** `send_check.rs` en `send_guard.rs`: het web is vrij, zonder kaart om goed te keuren, maar
+  een snelle controle (zonder modelaanroep) weigert een site op de openbare phishing- en oplichtingslijsten, en ook een
+  kaartnummer, een API-sleutel, een privésleutel of een lang gecodeerd blok dat in een formulier of een adres naar
+  buiten zou gaan; de agent zegt het in één zin. `heavy_work.rs` laat agents vragen voor grote installaties of builds op
+  gedeelde servers; `body_limit.rs` begrenst verzoeken; `beneath.rs` houdt de bestandstoegang van een sandbox binnen
+  zijn map.
 - **Kluis.** `vault.rs` bewaart inloggegevens versleuteld waar geen agent ze kan lezen; Hermes vult logins in zonder
   dat het model het wachtwoord ziet. `vault_logins.rs` maakt accounts aan met wachtwoorden die de agent nooit ziet;
   `vault_contacts.rs` bewaart adressen; `secrets.rs` bewaart de geheimen van een connector.

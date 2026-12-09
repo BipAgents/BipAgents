@@ -220,11 +220,7 @@ def card_problems(card: Dict[str, Any], where: str) -> List[str]:
         if not isinstance(card.get(name), str) or not card[name]:
             out.append(f"{where}: `{name}` missing: the card cannot be answered or replaced")
     run = str(card.get("run_id") or "")
-    if run.startswith("bip-site-"):
-        hosts = card.get("bip_sites")
-        if not (isinstance(hosts, list) and hosts and all(isinstance(h, str) and h for h in hosts)):
-            out.append(f"{where}: a sites card without its hosts ({hosts!r})")
-    elif run.startswith("bip-secret-"):
+    if run.startswith("bip-secret-"):
         if not (card.get("description") or card.get("command") or card.get("bip_secret")):
             out.append(f"{where}: a secret card that says nothing of what it asks")
     elif run.startswith("bip-tool-"):

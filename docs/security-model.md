@@ -466,9 +466,9 @@ sees the site and can watch the live browser; the per-payment cap and the virtua
   Mailboxes are reached through the bridge's tools, not from the sandbox (`mailbox.rs`).
 - **Inside an isolated sandbox, the sandbox is the wall, not a prompt.** Hermes treats a sandbox with no folder of the
   machine as contained and asks less before commands, and the bridge lets the agent run its own code (scripts,
-  `python -c`) without asking. The person's own `approvals.deny` rules still apply. What the code reads can't be sent
-  away beyond the proxy's limits, and everything that leaves the space by another way (mail, payments, messages to
-  other agents, a connector, deleting a shared file, a new site) still asks.
+  `python -c`) without asking. The person's own `approvals.deny` rules still apply. What the code reads can be sent to
+  a site (see [prompt injection](#%EF%B8%8F-prompt-injection)); everything that leaves the space by another way (mail,
+  payments, messages to other agents, a connector, deleting a shared file) still asks.
 - On macOS, with docker, or with `isolate = "off"`, there is no such network and folder isolation: Hermes asks before
   commands as upstream, and the sandbox mounts folders as before. Wherever agents could read the bridge's files, the
   bridge keeps no credentials at all (no vault, no cards).
@@ -553,7 +553,8 @@ share files, keys or agents. The voices' TTS server is shared (it receives text 
 > 6. **One of the person's agents reading another's secrets** in the shared hub (accepted, see [isolation](#-isolation)).
 > 7. **A compromised website.** It receives what the vault types into it, as with any password manager. The vault
 >    protects against the wrong site, not a good site gone bad.
-> 8. **Leaks below the proxy's limits**, and data spelt into hostnames beyond what the proxy counts.
+> 8. **Plain-text leaks to a site not on the lists** (no volume limit since 09/12/2026), what a page's own scripts
+>    send, and data spelt into hostnames in pieces too short for the check.
 > 9. **Installs without isolation** (macOS, docker, `isolate = "off"`): agents' commands run without the sandbox's
 >    network and folder limits.
 > 10. **The apps' and the guichet's code** can't be checked publicly; [what the apps send](app-data.md) lists the

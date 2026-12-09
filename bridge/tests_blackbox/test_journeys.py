@@ -362,19 +362,6 @@ def test_j13_a_secret_card_shows_in_the_conversation_and_goes_once_typed(journey
     displayable.check(journey.bridge, page, AGENT)
 
 
-def test_j14_a_sites_card_shows_its_hosts(journey):
-    started(journey.send(cid(14), "Installe Garmin #sites"))
-    card = waiting(journey, "approvals", "bip-site-")
-    assert card["bip_sites"] == ["connect.garmin.example"], card
-    displayable.check(journey.bridge, journey.page(), AGENT)
-    done = journey.bridge.post(f"/v1/agents/{AGENT}/sandbox/sites/requests/{card['request_id']}", headers=AUTH,
-                               json={"allow": True, "hosts": card["bip_sites"]})
-    assert done.status_code == 200, done.text
-    assert wait_until(lambda: not [c for c in journey.page()["pending"].get("approvals") or []
-                                   if c["run_id"].startswith("bip-site-")], timeout=15)
-    displayable.check(journey.bridge, journey.idle(), AGENT)
-
-
 def test_j15_a_connector_card_shows_and_is_answered(journey):
     started(journey.send(cid(15), "Ajoute le connecteur #connecteur"))
     card = waiting(journey, "approvals", "bip-conn-")

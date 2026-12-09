@@ -60,7 +60,6 @@ pub enum Kind {
     Scan,
     Family,
     EmailHeld,
-    Site,
     Login,
     Connector,
     Secret,
@@ -80,7 +79,7 @@ pub enum BoiteFrom {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 16] = [
+    pub const ALL: [Kind; 15] = [
         Kind::Reply,
         Kind::Question,
         Kind::Approval,
@@ -91,7 +90,6 @@ impl Kind {
         Kind::Scan,
         Kind::Family,
         Kind::EmailHeld,
-        Kind::Site,
         Kind::Login,
         Kind::Connector,
         Kind::Secret,
@@ -111,7 +109,6 @@ impl Kind {
             Kind::Scan => "scan",
             Kind::Family => "family",
             Kind::EmailHeld => "email_held",
-            Kind::Site => "site",
             Kind::Login => "login",
             Kind::Connector => "connector",
             Kind::Secret => "secret",
@@ -229,7 +226,7 @@ pub async fn set_push(store: &Store, id: &str, push: &str) -> anyhow::Result<()>
 /// held e-mail (the agent's e-mail screen), a date to find (its own card). The place's own cards (space, tips) have no
 /// row: never counted.
 pub const BOITE_MESSAGES: [&str; 7] = ["boite", "reply", "subtask", "task", "scan", "family", "question"];
-pub const BOITE_CARDS: [&str; 6] = ["approval", "site", "login", "connector", "secret", "mail_card"];
+pub const BOITE_CARDS: [&str; 5] = ["approval", "login", "connector", "secret", "mail_card"];
 /// Threadless notes whose home is now their agent's main conversation (1.2: no Boîte left to mark them read). A reply
 /// or a sub-task's line too: left without a conversation when Hermes was unreachable at `threads.resolve` or the run
 /// had no session yet (push.rs `notify_reply`), it counts in the badge and the agent's dot, and nothing else reads it
@@ -645,7 +642,6 @@ mod tests {
             Kind::Approval,
             Kind::Question,
             Kind::EmailHeld,
-            Kind::Site,
             Kind::Login,
             Kind::Connector,
             Kind::Secret,

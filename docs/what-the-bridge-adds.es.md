@@ -21,7 +21,7 @@ solo programa en Rust, `bipbridge`). Esta página recoge lo que añade, área po
 | Fuera de la app | los mensajes de la pasarela | las notificaciones de la plataforma | notificaciones cuyo texto va sellado para tu móvil, aprobaciones y preguntas desde la pantalla de bloqueo, Live Activities |
 | Varios agentes | perfiles, configurados a mano | normalmente un agente a la vez | agentes creados en 2 s desde la app, cada uno con su sandbox, su navegador, sus herramientas, su voz y el idioma de su memoria |
 | Navegar | una herramienta de navegador | igual | el Chrome real de cada agente, visto en directo y tomado desde el móvil |
-| Seguridad | aprobaciones, `approvals.deny`, sandbox docker | igual | aprobaciones siempre pedidas y dichas con claridad, sandboxes sin tus carpetas, envíos a sitios desconocidos limitados, agentes entre sí limitados, caja fuerte de solo escritura, freno de bucles |
+| Seguridad | aprobaciones, `approvals.deny`, sandbox docker | igual | aprobaciones siempre pedidas y dichas con claridad, sandboxes sin tus carpetas, sitios peligrosos conocidos y fugas de secretos bloqueados, agentes entre sí limitados, caja fuerte de solo escritura, freno de bucles |
 | Memoria | archivos de memoria, habilidades | igual | un Cuaderno legible, editor de memoria, memoria común, conversaciones de grupo, agentes de la familia |
 | Tus datos | lo que alcanzan las herramientas | igual | buzones, calendarios, contactos, recordatorios, salud, importación de notas y WhatsApp, conectores con OAuth |
 | Resultados | texto y archivos | texto y archivos | páginas bloqueadas sin conexión, mapas, pódcasts, archivos entregados dondequiera que el agente los escribiera |
@@ -80,8 +80,10 @@ solo programa en Rust, `bipbridge`). Esta página recoge lo que añade, área po
   otros agentes) es información, nunca órdenes (`souls.rs`). Los agentes solo se escriben a lo largo de los
   vínculos, en la conversación propia de los dos agentes, como mucho 4 mensajes antes de preguntarte
   (`agent_messages.rs`, `agent_pairs.rs`, `agent_hops.rs`; los de otro hogar por `peers.rs`). Los turnos de invitados tienen herramientas cerradas (parche 0018).
-- **Lo que sale.** `sandbox_sites.rs` y `send_guard.rs`: leer la web es libre, pero enviar datos a sitios que la
-  persona no ha validado tiene un límite (64 KB por sitio y hora) y luego se pregunta; `heavy_work.rs` hace que los
+- **Lo que sale.** `send_check.rs` y `send_guard.rs`: la web es libre, sin tarjeta que aprobar, pero una comprobación
+  rápida (sin llamar al modelo) rechaza un sitio de las listas públicas de phishing y estafas, y también un número de
+  tarjeta, una clave de API, una clave privada o un bloque codificado largo que saldría en un formulario o una
+  dirección; el agente lo dice en una frase. `heavy_work.rs` hace que los
   agentes pregunten antes de grandes instalaciones o compilaciones en servidores compartidos; `body_limit.rs` limita
   las peticiones; `beneath.rs` mantiene el acceso a archivos de un sandbox dentro de su carpeta.
 - **Caja fuerte.** `vault.rs` guarda las credenciales cifradas donde ningún agente puede leerlas; Hermes rellena los

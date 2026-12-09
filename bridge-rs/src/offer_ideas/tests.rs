@@ -76,7 +76,6 @@ fn a_smart_offer_shows_only_if_every_use_is_present_and_allowed() {
     assert!(c.uses_text.starts_with("Avec : Garmin · une page · une routine "), "{}", c.uses_text);
     assert!(c.uses_text.contains("vers 19 h") && c.uses_text.contains("jusqu'au "), "{}", c.uses_text);
     assert_eq!(c.later_text, None);
-    assert_eq!(c.site_text, None);
     let r = c.routine.expect("the routine it shows");
     assert!(matches!(r.schedule, crate::routines::Schedule::Cron { ref expr } if expr == "0 19 * * 0"), "{:?}", r.schedule);
     assert!(r.until.is_some() && r.count.is_none());
@@ -162,14 +161,10 @@ fn pay_book_send_delete_share_are_never_the_offer_only_a_later_step_said_on_the_
 }
 
 #[test]
-fn a_site_is_never_said_on_the_card() {
-    let spec = |site: &str| {
-        json!({"label": "Je compare les prix ?", "topic": "Vélo", "prompt": "Compare le prix du vélo.",
-                                   "uses": [{"browser": true, "site": site}]})
-    };
-    // 09/12: no site asks the person any more, so none is announced
+fn a_browser_site_is_checked_and_named() {
+    let spec = |site: &str| json!({"label": "Je compare les prix ?", "topic": "Vélo", "prompt": "Compare le prix du vélo.",
+                                   "uses": [{"browser": true, "site": site}]});
     let c = check(&vie(), &spec("www.alltricks.fr"), "fr", PARIS, now()).unwrap();
-    assert_eq!((c.site.as_deref(), c.site_text.as_deref()), (None, None));
     assert_eq!(c.uses_text, "Avec : le navigateur (www.alltricks.fr)");
     // a bot check's host never
     assert!(check(&vie(), &spec("challenges.cloudflare.com"), "fr", PARIS, now()).is_err());
@@ -576,7 +571,7 @@ fn the_contract_s_texts_and_shapes_are_the_bridge_s() {
     for t in &TEXTS {
         let words = &c["texts"][t.lang];
         for (key, value) in [("with", t.with), ("routine", t.routine), ("watcher", t.watcher), ("draft", t.draft),
-                             ("later", t.later), ("site", t.site)] {
+                             ("later", t.later)] {
             assert_eq!(words[key].as_str(), Some(value), "{} {key}", t.lang);
         }
         let verbs: Vec<&str> = words["verbs"].as_array().unwrap().iter().filter_map(Value::as_str).collect();

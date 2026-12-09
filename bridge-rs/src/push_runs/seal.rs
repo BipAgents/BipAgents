@@ -46,7 +46,7 @@ pub const OVERHEAD: usize = 65 + 12 + 16;
 
 /// The journal's types (docs/conversations.md §9.1): each has its neutral line `notif.<type>`, in
 /// contracts/notifications/loc-keys.json with its translations.
-pub const TYPES: [&str; 16] = [
+pub const TYPES: [&str; 15] = [
     "reply",
     "question",
     "approval",
@@ -57,7 +57,6 @@ pub const TYPES: [&str; 16] = [
     "scan",
     "family",
     "email_held",
-    "site",
     "login",
     "connector",
     "secret",
