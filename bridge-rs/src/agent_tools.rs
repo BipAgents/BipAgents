@@ -254,6 +254,7 @@ static TOOL_LIST: LazyLock<Vec<Value>> = LazyLock::new(|| {
     tools.push(crate::dates::tool());
     tools.push(crate::storage_watch::tool()); // the space a recurring production takes, and what to keep
     tools.push(crate::give_file::tool()); // a file it made, to the person's drive or the conversation (give_file.rs)
+    tools.push(crate::app_help::tool()); // the app's help: where a setting is, what it does (app_help.rs)
     tools.push(crate::rooms_memory::tool()); // its group discussions, read from a one-to-one turn
     tools.push(crate::triggers::tool()); // routines started by an e-mail or a link (triggers.rs)
     tools.push(crate::routines::tool()); // routines on a clock (routines.rs; Hermes' cronjob tool is off), the tile's
@@ -1646,6 +1647,9 @@ pub async fn call_tool(
     }
     if name == crate::give_file::TOOL_NAME {
         return Ok(crate::give_file::call(&config, agent, arguments).await);
+    }
+    if name == crate::app_help::TOOL_NAME {
+        return Ok(crate::app_help::call(&config, agent, arguments));
     }
     if name == crate::storage_watch::TOOL_NAME {
         let (c, agent_name, arguments) = (config.clone(), agent.name.clone(), arguments.clone());
