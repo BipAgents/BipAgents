@@ -1482,10 +1482,11 @@ RESERVE_HIGH_MB = 384
 # 09/12; the lab: /health hung 3 times out of 3). The slice keeps its MemoryHigh (what the bridge and the seat agent
 # read), its hard part and its weight; the agents' side (the user manager's app.slice, where Hermes, its browsers and
 # Pocket run, and user.slice, where podman puts the containers) gets its own MemoryHigh, DOOR_MB less (a quarter of a
-# small reserve's), so the agents slow themselves before the slice does. The door is kept from the slice's reclaim
+# small reserve's: room for the door and the backups' own slice), so the agents slow themselves before the slice does. The door is kept from the slice's reclaim
 # too (MemoryMin/MemoryLow on it and on every parent: the lab's 11 answers out of 11).
 DOOR_SLICE = "bipagents-door.slice"
-DOOR_MB = 192                # the bridge: 47 to 173 MB measured (09/12), most of it files the kernel keeps
+DOOR_MB = 256                # the bridge (47 to 173 MB measured 09/12, most of it files the kernel keeps) and the
+                             # backups' slice (held to 192 MB by its own MemoryHigh: backup.py BACKUP_SLICE)
 DOOR_MIN_MB = 128
 DOOR_LOW_MB = 192
 AGENT_SLICES = ("app.slice", "user.slice")

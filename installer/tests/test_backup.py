@@ -85,7 +85,7 @@ def test_the_guichet_s_address_carries_the_token_and_the_units_run_at_low_priori
     assert backup.repository(data) == "rest:https://place:tok@guichet.test/v1/backup/"
     env = backup.environment(data, tmp_path)
     assert env["RESTIC_PASSWORD"] == "pw" and "tok" in env["RESTIC_REPOSITORY"]
-    (service, unit), (looking, look), (timer, text) = backup.units(tmp_path / "repo", tmp_path / "python")
+    (_, own), (service, unit), (looking, look), (timer, text) = backup.units(tmp_path / "repo", tmp_path / "python")
     assert "Nice=19" in unit and "IOSchedulingClass=idle" in unit and "-m bipinstall backup --quiet" in unit
     for made in (unit, look, text):
         assert "pw" not in made and "tok" not in made                                 # no secret in the units
@@ -328,3 +328,42 @@ def test_the_setup_s_backup_must_be_https_with_a_token(tmp_path):
         path.write_text(json.dumps({**base, "backup": bad}))
         with pytest.raises(cloud.CloudError):
             cloud.read(path)
+
+
+def test_backups_run_in_their_own_slice_beside_the_agents_share(tmp_path):
+    """09/12 lab: a first backup pushed the place (935 of 1018 MB) over its MemoryHigh and left ~440 MB of Hermes in
+    zram. The backup and its look run in their own slice, held to BACKUP_HIGH_MB there (never a MemoryMax: restic
+    killed mid-way leaves a lock), and restic's GOMEMLIMIT is cut from that share."""
+    made = dict(backup.units(tmp_path / "repo", tmp_path / "python"))
+    assert made[backup.BACKUP_SLICE] == backup.BACKUP_SLICE_UNIT
+    assert "[Slice]\nMemoryHigh=192M\n" in backup.BACKUP_SLICE_UNIT and "MemoryMax" not in backup.BACKUP_SLICE_UNIT
+    for name in ("bipagents-backup.service", "bipagents-backup-check.service"):
+        assert "\nSlice=bipagents-backup.slice\n" in made[name]
+    assert "Slice=" not in made["bipagents-backup.timer"]
+    cgroup, root = tmp_path / "cgroup", tmp_path / "fs"
+    own = root / "user.slice" / "user-1002.slice" / "user@1002.service" / "bipagents-backup.slice"
+    own.mkdir(parents=True)
+    (own / "memory.high").write_text("%d\n" % (192 * backup.MIB))
+    place = own.parent.parent
+    (place / "memory.high").write_text("%d\n" % (768 * backup.MIB))
+    (place / "memory.max").write_text("%d\n" % (896 * backup.MIB))
+    cgroup.write_text("0::/user.slice/user-1002.slice/user@1002.service/bipagents-backup.slice/"
+                      "bipagents-backup-check.service\n")
+    assert backup.memory_env(cgroup, root) == {"GOGC": backup.RESTIC_GOGC, "GOMEMLIMIT": "144MiB"}
+    # its slice without a share (an install of one's own): the place's room, as before
+    (own / "memory.high").write_text("max\n")
+    assert backup.memory_env(cgroup, root)["GOMEMLIMIT"] == "%dMiB" % int(128 * backup.GO_LIMIT_SHARE)
+
+
+def test_installed_backups_move_to_their_slice_at_the_update(tmp_path, monkeypatch):
+    from bipinstall import hermes, migrations
+    units = tmp_path / ".config" / "systemd" / "user"
+    units.mkdir(parents=True)
+    (units / "bipagents-backup.service").write_text("[Service]\nType=oneshot\n")
+    runner = hermes.Runner()
+    monkeypatch.setattr(runner, "run", lambda args, **kw: None)
+    assert "own slice" in migrations.backup_slice(runner, tmp_path)
+    assert (units / backup.BACKUP_SLICE).read_text() == backup.BACKUP_SLICE_UNIT
+    assert "Slice=bipagents-backup.slice" in (units / "bipagents-backup-check.service").read_text()
+    assert migrations.BACKUP_SLICE in migrations.BRIDGE_ONLY
+    assert migrations.backup_slice(runner, tmp_path / "none") == "no backups here"

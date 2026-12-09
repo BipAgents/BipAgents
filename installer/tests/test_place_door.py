@@ -100,16 +100,16 @@ def test_a_place_with_its_door_gets_the_agents_share_under_its_own(tmp_path, mon
     calls, user = [], []
     agent.ceiling(3800, {}, str(root), lambda *a: calls.append(a), swaps=str(swaps),
                   user_setter=lambda *a: user.append(a))
-    # the agents' side of place 1: 1520 less 192 MB for its door, on both of the user manager's slices
-    assert user == [("1", 1000, "set-property", "app.slice", "MemoryHigh=1328M"),
-                    ("1", 1000, "set-property", "user.slice", "MemoryHigh=1328M")]
+    # the agents' side of place 1: 1520 less 256 MB for its door and backups, on both of the user manager's slices
+    assert user == [("1", 1000, "set-property", "app.slice", "MemoryHigh=1264M"),
+                    ("1", 1000, "set-property", "user.slice", "MemoryHigh=1264M")]
     # its door kept from reclaim along its parents; the slice's own settings unchanged (already as wanted)
     assert calls == [("systemctl", "set-property", "user-1000.slice", "MemoryMin=128M", "MemoryLow=192M"),
                      ("systemctl", "set-property", "user@1000.service", "MemoryMin=128M", "MemoryLow=192M")]
     # set as wanted: nothing again
     for uid in (1000,):
         for where in ("app.slice", "user.slice"):
-            (root / ("user-%d.slice" % uid) / ("user@%d.service" % uid) / where / "memory.high").write_text("%d\n" % (1328 * MB))
+            (root / ("user-%d.slice" % uid) / ("user@%d.service" % uid) / where / "memory.high").write_text("%d\n" % (1264 * MB))
         for at in (root / ("user-%d.slice" % uid), root / ("user-%d.slice" % uid) / ("user@%d.service" % uid)):
             (at / "memory.low").write_text("%d\n" % (192 * MB))
     calls.clear(), user.clear()
@@ -120,7 +120,7 @@ def test_a_place_with_its_door_gets_the_agents_share_under_its_own(tmp_path, mon
 
 def test_a_small_reserve_keeps_a_quarter_for_its_door():
     agent = _seat_agent()
-    assert agent.door_mb(1520) == agent.DOOR_MB == 192
+    assert agent.door_mb(1520) == agent.DOOR_MB == 256
     assert agent.door_mb(384) == 96   # an empty reserve place: its spares and hub keep 288 MB
     assert agent.door_mb(agent.RESERVE_HIGH_MB) < agent.RESERVE_HIGH_MB // 2
 
@@ -129,10 +129,10 @@ def test_the_user_manager_is_reached_as_the_place(monkeypatch):
     agent = _seat_agent()
     ran = []
     monkeypatch.setattr(agent, "run", lambda *a: ran.append(a))
-    agent.user_systemctl("2", 1001, "set-property", "app.slice", "MemoryHigh=1328M")
+    agent.user_systemctl("2", 1001, "set-property", "app.slice", "MemoryHigh=1264M")
     assert ran == [("sudo", "-u", "bip2", "env", "XDG_RUNTIME_DIR=/run/user/1001",
                     "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus", "systemctl", "--user",
-                    "set-property", "app.slice", "MemoryHigh=1328M")]
+                    "set-property", "app.slice", "MemoryHigh=1264M")]
 
 
 def test_a_place_stuck_is_judged_on_its_agents_share(tmp_path):
@@ -142,7 +142,7 @@ def test_a_place_stuck_is_judged_on_its_agents_share(tmp_path):
     root = tmp_path / "user.slice"
     _slice(root, 1000, door=True)
     place = root / "user-1000.slice"
-    (place / "memory.current").write_text("%d\n" % (1340 * MB))   # agents at 1328, the bridge's 12 MB
+    (place / "memory.current").write_text("%d\n" % (1276 * MB))   # agents at 1264, the bridge's 12 MB
     (place / "memory.swap.current").write_text("%d\n" % (1239 * MB))
     (place / "memory.stat").write_text("anon %d\nfile 0\n" % (1250 * MB))
     (place / "memory.pressure").write_text("some avg10=80.00 avg60=1 avg300=1 total=1\nfull avg10=60.00 avg60=1 avg300=1 total=1\n")

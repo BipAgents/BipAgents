@@ -415,6 +415,17 @@ def backup_start_timeout(runner: hermes.Runner, home: Path) -> str:
     return "backups: stopped after 3 hours if anything ever holds them up"
 
 
+def backup_slice(runner: hermes.Runner, home: Path) -> str:
+    """The backup and its look run in their own slice (backup.BACKUP_SLICE, 09/12): units written again. A place
+    without backups: nothing."""
+    if not (home / ".config" / "systemd" / "user" / "bipagents-backup.service").is_file():
+        return "no backups here"
+    from . import backup
+    from .__main__ import INSTALLER_PYTHON
+    backup.install_timer(runner, REPO, INSTALLER_PYTHON, home)
+    return "backups: in their own slice, beside the agents' memory"
+
+
 def bridge_door(runner: hermes.Runner, home: Path) -> str:
     """The bridge runs in its own slice, out of the MemoryHigh its agents get (09/12: a place full of agents slowed its
     bridge with it and the apps said « offline »; stack.DOOR_SLICE, seat-agent.py `door_settings`). From the bridge's
@@ -453,6 +464,7 @@ def hermes_auto_update(runner: hermes.Runner, home: Path) -> str:
 OFFER_CARDS_ON = "2026-11-18-offer-cards-on"
 HERMES_AUTO_UPDATE = "2026-12-08-hermes-auto-update"
 BRIDGE_DOOR = "2026-12-09-bridge-door"
+BACKUP_SLICE = "2026-12-09-backup-slice"
 BACKUP_START_TIMEOUT = "2026-12-01-backup-start-timeout"
 
 # In order; an id never changes once released. The ones from 2026-10-15 to 2026-11-02 left on 2026-11-04 (every
@@ -468,12 +480,13 @@ MIGRATIONS: List[Tuple[str, Callable[[hermes.Runner, Path], str]]] = [
     ("2026-12-01-podman-units", podman_units),
     (HERMES_AUTO_UPDATE, hermes_auto_update),
     (BRIDGE_DOOR, bridge_door),
+    (BACKUP_SLICE, backup_slice),
 ]
 
 # BipAgents' own settings (bridge.toml, its backup units, its service), never the person's Hermes: applied on an
 # install over their own Hermes too.
 BRIDGE_ONLY = {"2026-11-04-push-relay-service", "2026-11-12-push-service-everywhere", "2026-11-18-offer-cards-on",
-               BACKUP_START_TIMEOUT, "2026-12-01-podman-units", HERMES_AUTO_UPDATE, BRIDGE_DOOR}
+               BACKUP_START_TIMEOUT, "2026-12-01-podman-units", HERMES_AUTO_UPDATE, BRIDGE_DOOR, BACKUP_SLICE}
 
 
 def done() -> List[str]:

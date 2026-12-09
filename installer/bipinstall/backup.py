@@ -156,6 +156,15 @@ def repository(data: Dict) -> str:
 # and backup stayed held at MemoryHigh, the place's programs waiting on memory (4 minutes, stopped), where bounded
 # ones passed (87 s, 25 s); hence THIN_ROOM_MB before a prune.
 RESTIC_GOGC = "25"
+# Since 09/12 the backup and its look run in their own user slice, beside the agents' (seat-agent.py
+# `door_settings`): what restic and the files it reads take is held to BACKUP_HIGH_MB there (the files it read are
+# the first given back), never by pushing the place's Hermes into swap (the lab of 09/12: a first backup left
+# ~440 MB of the gateway in zram). Never a MemoryMax: restic killed mid-way leaves a lock (02/12); over its share it
+# only slows down. GOMEMLIMIT is then cut from that share.
+BACKUP_SLICE = "bipagents-backup.slice"
+BACKUP_HIGH_MB = 192
+BACKUP_SLICE_UNIT = ("[Unit]\nDescription=BipAgents: this place's backups, beside its agents' memory share\n\n"
+                     f"[Slice]\nMemoryHigh={BACKUP_HIGH_MB}M\n")
 GO_LIMIT_SHARE = 0.75
 GO_LIMIT_MIN_MB, GO_LIMIT_MAX_MB = 64, 512
 MIB = 1024 * 1024
@@ -173,6 +182,16 @@ def _place_slice(cgroup_file: Path, root: Path) -> Optional[Path]:
         if part.startswith("user-") and part.endswith(".slice") and part[5:-6].isdigit():
             return root.joinpath(*parts[:at + 1])
     return None
+
+
+def _backup_slice(cgroup_file: Path, root: Path) -> Optional[Path]:
+    """The cgroup folder of the backups' own slice (BACKUP_SLICE) when this process runs in it, else None."""
+    try:
+        line = cgroup_file.read_text(encoding="utf-8").strip().splitlines()[-1]
+    except (OSError, IndexError):
+        return None
+    parts = line.split("::", 1)[-1].strip("/").split("/")
+    return root.joinpath(*parts[:parts.index(BACKUP_SLICE) + 1]) if BACKUP_SLICE in parts else None
 
 
 def _limit_bytes(path: Path) -> Optional[int]:
@@ -204,6 +223,11 @@ def memory_env(cgroup_file: Path = Path("/proc/self/cgroup"), root: Path = Path(
     its MemoryHigh and its MemoryMax (GO_LIMIT_SHARE of it, within GO_LIMIT_MIN_MB and GO_LIMIT_MAX_MB) when both
     are set."""
     env = {"GOGC": RESTIC_GOGC}
+    own = _backup_slice(cgroup_file, root)
+    high = _limit_bytes(own / "memory.high") if own is not None else None
+    if high:
+        env["GOMEMLIMIT"] = "%dMiB" % max(GO_LIMIT_MIN_MB, min(GO_LIMIT_MAX_MB, int(high / MIB * GO_LIMIT_SHARE)))
+        return env
     folder = _place_slice(cgroup_file, root)
     if folder is not None:
         high, most = _limit_bytes(folder / "memory.high"), _limit_bytes(folder / "memory.max")
@@ -799,7 +823,7 @@ def units(repo: Path, python: Path) -> List[Tuple[str, str]]:
     timer's look (`check`, without the installer's command line: lighter every 5 minutes), and its timer, each place
     of a server at its own minute of the five (FixedRandomDelay: the same delay every time for this account)."""
     head = ("[Unit]\nDescription=BipAgents: {what}\nAfter=network-online.target\n\n"
-            "[Service]\nType=oneshot\nNice=19\nIOSchedulingClass=idle\nTimeoutStartSec=3h\n"
+            f"[Service]\nSlice={BACKUP_SLICE}\nType=oneshot\nNice=19\nIOSchedulingClass=idle\nTimeoutStartSec=3h\n"
             f"Environment=PYTHONPATH={repo / 'installer'}\nWorkingDirectory={repo}\n")
     service = head.format(what="this place's backup to the guichet, now") + \
         f"ExecStart={python} -m bipinstall backup --quiet\n"
@@ -808,7 +832,8 @@ def units(repo: Path, python: Path) -> List[Tuple[str, str]]:
     timer = ("[Unit]\nDescription=BipAgents: look every 5 minutes whether this place has something to back up\n\n"
              f"[Timer]\nOnCalendar=*:0/5\nRandomizedDelaySec=4min\nFixedRandomDelay=true\nAccuracySec=10s\n"
              f"Unit={CHECK_UNIT}.service\n\n[Install]\nWantedBy=timers.target\n")
-    return [(f"{UNIT}.service", service), (f"{CHECK_UNIT}.service", looking), (f"{UNIT}.timer", timer)]
+    return [(BACKUP_SLICE, BACKUP_SLICE_UNIT), (f"{UNIT}.service", service), (f"{CHECK_UNIT}.service", looking),
+            (f"{UNIT}.timer", timer)]
 
 
 def install_timer(runner, repo: Path, python: Path, base: Optional[Path] = None) -> None:
