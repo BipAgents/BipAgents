@@ -348,7 +348,7 @@ def test_a_steered_run_that_stops_without_handing_over_gets_its_task_started(bri
     notice = events[-2][1]
     assert notice["code"] == "handoff_started" and "job_id" not in notice
     assert notice["title"] == "Cherche-moi une veste en laine bleue, taille M, moins de 150…"
-    assert notice["text"].startswith("Je m'en occupe : « Cherche-moi"), notice
+    assert notice["text"].startswith("Je continue en arrière-plan : « Cherche-moi"), notice
     job = jobs(bridge)[0]
     assert (job["state"], job["proposed_by"], job["budget_eur"], job["from_session"]) == (
         "running", "rescue", LIMIT_EUR, "api_c")

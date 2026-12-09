@@ -1106,8 +1106,8 @@ async fn an_english_claim_makes_the_whole_place_english_in_the_persons_zone() {
         let soul = std::fs::read_to_string(home.join("profiles").join(id).join("SOUL.md")).unwrap();
         let soul = bipbridge::souls::with_notebook(&soul, true);
         let soul = bipbridge::souls::with_archives(&bipbridge::souls::with_health(&soul, true), true);
-        // (the long work's example since 1.2: what it started; never « in the background » since 09/12)
-        let started = "health insurers, I'll tell you when it's ready.";
+        // (the long work's example since 1.2: what it started, in the background)
+        let started = "in the background, I'll tell you when it's ready.";
         assert!(soul.contains("write in English.") && soul.contains(started), "{soul}");
         assert!(soul.contains("your person's Notebook") && soul.contains("goes to « You »"), "{soul}");
         // the app's parts by their English names (names.rs, 2026-11-01: « in your Carnet (Notebook) »)

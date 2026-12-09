@@ -374,10 +374,10 @@ pub fn rescue_title(lang: &str, request: &str) -> String {
 pub fn handoff_words(lang: &str, title: &str, failed: Option<&str>) -> String {
     let title = crate::approval_text::quoted(lang, title);
     match (lang, failed) {
-        ("fr", None) => format!("Je m'en occupe : {title}. Je te dis quand c'est prêt."),
-        ("de", None) => format!("Ich kümmere mich darum: {title}. Ich sage dir Bescheid, wenn es fertig ist."),
-        ("es", None) => format!("Me encargo: {title}. Te aviso cuando esté listo."),
-        (_, None) => format!("I'm on it: {title}. I'll tell you when it's ready."),
+        ("fr", None) => format!("Je continue en arrière-plan : {title}. Je te dis quand c'est prêt."),
+        ("de", None) => format!("Ich mache im Hintergrund weiter: {title}. Ich sage dir Bescheid, wenn es fertig ist."),
+        ("es", None) => format!("Sigo en segundo plano: {title}. Te aviso cuando esté listo."),
+        (_, None) => format!("I'm carrying on in the background: {title}. I'll tell you when it's ready."),
         ("fr", Some(why)) => format!(
             "Je me suis arrêté avant la fin et je n'ai pas pu continuer en arrière-plan ({why}). Écris « Reprends » pour \
 que je continue."

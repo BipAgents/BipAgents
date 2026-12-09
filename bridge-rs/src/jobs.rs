@@ -2634,7 +2634,7 @@ pub fn started(outcome: anyhow::Result<Dict>, agent: &AgentConfig) -> anyhow::Re
             Ok(tool_text(
                 "Queued in the background: this space is busy right now, so it starts by itself as soon as there is \
 room, and your report comes back here when it ends. Tell your person in one plain sentence that it will be done a bit \
-later, and stop here: don't do the work in this turn.",
+later in the background, and stop here: don't do the work in this turn.",
                 false,
             ))
         }
@@ -2642,8 +2642,8 @@ later, and stop here: don't do the work in this turn.",
             tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "job started by the agent");
             Ok(tool_text(
                 "Started in the background: it works on its own while you go on with your person here, and your \
-report comes back here when it ends. Tell them in one plain sentence what you started (e.g. « Je m'en occupe, je te \
-dis quand c'est prêt. »), and stop here: don't do any of that work in this conversation, and don't say it again.",
+report comes back here when it ends. Tell them in one plain sentence what you started (e.g. « Je m'en occupe en \
+arrière-plan, je te dis quand c'est prêt. »), and stop here.",
                 false,
             ))
         }
