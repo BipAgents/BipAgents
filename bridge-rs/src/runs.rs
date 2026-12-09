@@ -492,6 +492,12 @@ impl WholeWords {
         if says_how_it_goes(&event.r#type) {
             return vec![event];
         }
+        // a text with nothing to see (GLM's « \n\n » before a call, 07/12) never comes out alone: it waits for the next
+        // words and goes out with them (an app drew it as an empty bubble while the reply was written, for minutes);
+        // at the turn's end, it goes as it is
+        if self.holds_a_blank_text() && !crate::hermes::is_terminal(&event.r#type) {
+            return vec![event];
+        }
         let mut out: Vec<SSEEvent> = self.held.drain(..).collect();
         // a text that is the background turns' code word and nothing to tell (« [SILENT] » as a second message, 27/11):
         // never drawn, as the conversation never keeps it (threads/timeline.rs `quiet`); a turn of the person's: as
@@ -506,6 +512,13 @@ impl WholeWords {
         }
         out.push(event);
         out
+    }
+
+    /// What is held is a text without a file and without a visible character.
+    fn holds_a_blank_text(&self) -> bool {
+        !self.held.is_empty()
+            && self.held.iter().all(|e| is_delta(&e.r#type))
+            && self.held.iter().all(|e| e.text().trim().is_empty())
     }
 
     /// The words still held, at the stream's end.
@@ -4600,6 +4613,20 @@ mod tests {
         assert!(whole.pass(delta("message.delta", "Cou")).is_empty());
         assert_eq!(whole.rest().iter().map(|e| e.text()).collect::<String>(), "Cou");
         assert!(whole.rest().is_empty());
+        // 07/12: a blank text never alone (an empty bubble while the reply was written): held across what follows it,
+        // out with the next words; at the turn's end as it is
+        assert!(whole.pass(delta("message.delta", "\n\n")).is_empty());
+        for kind in ["tool.started", crate::steps::EVENT, "tool.completed", "message.interim", "subagent.start"] {
+            assert_eq!(whole.pass(other(kind)).iter().map(|e| e.r#type.as_str()).collect::<Vec<_>>(), [kind]);
+        }
+        assert!(whole.pass(delta("message.delta", "Voici.")).is_empty());
+        let out = whole.pass(other("tool.started"));
+        assert_eq!((out.len(), out[0].data["delta"].as_str()), (2, Some("\n\nVoici.")));
+        assert!(whole.pass(delta("message.delta", " \n")).is_empty());
+        assert_eq!(whole.pass(other("run.completed")).len(), 2);
+        // a file is something to see: it goes as before
+        assert!(whole.pass(delta("message.delta", "\n")).is_empty() && whole.pass(other(crate::media::FILE)).is_empty());
+        assert_eq!(whole.pass(other("tool.started")).len(), 3);
     }
 
     /// The quick talk shows its answer's texts once written (threads/follow.rs), the instant reply knows its first words.

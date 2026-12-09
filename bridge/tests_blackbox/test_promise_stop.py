@@ -44,7 +44,7 @@ def test_a_turn_that_ends_on_a_promise_goes_on_once_and_ends_on_the_work(bridges
     assert names[-1] == "run.completed" and events[-1][1]["output"] == FOUND
     assert names.count("run.completed") == 1, "one end: the continuation's"
     deltas = [data.get("delta") for name, data in events if name == "message.delta"]
-    assert deltas[0] == PROMISE and deltas[-1] == FOUND and "\n\n" in deltas
+    assert deltas[0] == PROMISE and deltas[-1] == "\n\n" + FOUND, "the blank text goes with the next words"
     # one continuation, in the same conversation, its instruction out of the person's sight
     assert list(fakes.hermes.started) == ["r1"]
     started = fakes.hermes.started["r1"]
