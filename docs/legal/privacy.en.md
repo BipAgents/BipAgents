@@ -849,7 +849,7 @@ then responsible for what it does with it.
   opens a link an agent wrote by itself: only a Google Maps link becomes a small map, made from the link itself, like
   the maps in replies (above).
 
-## 7 bis. Google data (Gmail, Google Calendar, Google Drive)
+## 7 bis. Google data (Google Calendar, Google Drive)
 
 If you connect your Google account, your server receives from Google only what you allow: your calendars and their events; the files your agents create for you and those you choose for them. This data stays on your server, encrypted, and goes only to the AI model that answers the agent: with the offer, through EUrouter and its hosts in the European Union, with the instruction to keep nothing and train nothing; on your own server, or if you connect an agent to another model, to the model you chose only if its provider commits not to use it to train a model (the APIs of OpenAI, Anthropic and xAI, which keep it for at most 30 days for safety) or if it runs on your own machine or network; any other model, including a personal ChatGPT or Claude account, receives no Google data. Kerfy Studio does not read it, does not sell it and does not use it for advertising or to train an AI model. You can disconnect Google at any time in the app: your server then erases its tokens and revokes the access at Google. BipAgents' use and transfer to any other app of information received from Google APIs will adhere to the [Google API Services User Data Policy](https://developers.google.com/terms/api-services-user-data-policy), including the Limited Use requirements.
 
