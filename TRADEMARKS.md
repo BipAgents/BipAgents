@@ -10,7 +10,7 @@ the project's marks: its name and its icon.
 
 - The name **BipAgents** (also written **Bip Agents**).
 - The app's icon, « G1-A »: the coral Goutte looking up at three Live waves on a graphite ground
-  (`App/Assets.xcassets/AppIcon.appiconset/`, `android/app/src/main/res/mipmap-*/`,
+  (`App/Assets.xcassets/AppIconG1A.appiconset/`, `android/app/src/main/res/mipmap-*/`,
   `android/app/src/main/res/values/ic_launcher_background.xml`, the websites' icon), and the app's earlier icons
   (what `scripts/pixel/icon.py` draws).
 
