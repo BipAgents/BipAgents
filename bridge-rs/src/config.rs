@@ -389,7 +389,7 @@ pub struct BrowserConfig {
     pub timezone: String,
     /// Started when the agent uses it, stopped after this long unused; 0: always on.
     pub idle_minutes: u32,
-    /// How long an agent's turn waits for the person's « Oui / Non » to a site's terms (terms_consent.rs), seconds.
+    /// How long an agent's turn waits for the person's « Oui / Non » on a card while its call waits (person_ok.rs), seconds.
     pub consent_seconds: u32,
 }
 

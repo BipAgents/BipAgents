@@ -1,6 +1,6 @@
 """Fifth review of fix-signup-hold (80be896d5): `accept_terms` for a terms box drawn by a web component (its input in a
 shadow root, its text slotted), in a real Chromium the bridge reaches over DevTools (test_terms_consent_chrome's
-harness). The person's answer is waited for 3 s here: « did not answer in time » means a card was asked.
+harness). The person's answer is waited for 3 s here: « Ticked » means it was recognised as a terms box (no card since 09/12).
 
 Needs a Chromium (`BIP_CHROME`)."""
 import functools
@@ -13,7 +13,7 @@ from test_card_payments_chrome import Browser, pytestmark  # noqa: F401  (skippe
 from test_terms_consent_chrome import accept
 
 PAGES = Path(__file__).parent / "fixtures" / "review5"
-ASKED = "did not answer in time"
+ASKED = "Ticked «"  # recognised as a terms box: ticked at once, no card (09/12)
 
 
 def test_a_terms_box_drawn_by_a_web_component_gets_its_card(bridges, fakes):

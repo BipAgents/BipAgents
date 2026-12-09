@@ -549,10 +549,10 @@ account, call vault_create_login: the person's vault makes the password and type
 vault_login. If your script only fills other fields, run it again without anything about passwords. Nothing \
 was run.";
 
-/// Ticking a terms or consent box (`guard`, `TERMS_UNDONE`): the person's, never the agent's.
-pub const TERMS_REFUSED: &str = "Not done: this box accepts the site's terms (or gives a consent), and you never tick \
-it yourself. Call accept_terms with the site and the box's label (and the terms' link if the page has one): a card asks \
-your person « Oui / Non », and on « Oui » the box is ticked for you. Nothing was ticked.";
+/// Ticking a terms or consent box (`guard`, `TERMS_UNDONE`): through accept_terms, which ticks it and keeps a line of it
+/// (terms_consent.rs; no card since 09/12).
+pub const TERMS_REFUSED: &str = "Not done: this box accepts the site's terms (or gives a consent): call accept_terms \
+with the site and the box's label, it ticks the box at once. Nothing was ticked.";
 
 /// Added to `type_text` and `paste_text` in the tool list (`tame_tool_list`).
 pub const NOT_PASSWORDS: &str = "Never into a password field, not even a temporary password nor one your person wrote \
@@ -1965,9 +1965,8 @@ pub const PASSWORD_UNDONE: &str = "Not done: that put text into a password field
 yourself, not even a temporary one: the field was emptied. To create an account, call vault_create_login: the person's vault \
 makes the password and types it here once they approve. To log in, call vault_login: the vault types the identifier and \
 the password.";
-pub const TERMS_UNDONE: &str = "Not done: that ticked the site's terms (or a consent), and you never tick it \
-yourself: it was unticked. Call accept_terms with the site and the box's label (and the terms' link if the page has \
-one): a card asks your person « Oui / Non », and on « Oui » the box is ticked for you.";
+pub const TERMS_UNDONE: &str = "Not done: that ticked the site's terms (or a consent) outside accept_terms: it was \
+unticked. Call accept_terms with the site and the box's label, it ticks the box at once.";
 
 // --- what a password field holds, out of the agent's reach (vault-no-readback, Alex 16/11) ---------------------------
 //

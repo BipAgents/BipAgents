@@ -127,6 +127,26 @@ person's name; deleting for good; running a connector (new code with secrets); s
 on the person's machine; using their home connection (the phone exit); starting an agent-made routine; going past a
 budget. No site needs the person's OK (since 09/12/2026: see [prompt injection](#%EF%B8%8F-prompt-injection)).
 
+- **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
+  on a café's site showed seven « Accordé » lines, three site cards and two asks in words: « 1 carte au maximum et
+  seulement au paiement. Je veux qu'on arrête de bloquer autant »). On the way to the payment nothing asks: no site
+  card (above), a site's **terms or consent box** ticked by the bridge itself through `accept_terms`
+  (`terms_consent.rs`, the one box with that label on that site, checked as before), an **account made with a vault
+  password** (`vault_create_login`, `vault_logins.rs`) typed and kept without a card. Each leaves a line in « Ce que
+  tes agents font tout seuls » (kinds `terms_consent`, `vault_account`), never in the conversation; an approval the
+  bridge let through by itself is never a line in the conversation either (`threads/mod.rs` `answered_line_shown`).
+  The payment card stays, one per payment, never asked twice (the agents' rule: what a card asks is never asked in
+  words too). Commands and scripts in an agent's isolated sandbox already never ask (Hermes skips its prompts for a
+  container without host folders, `sandbox.rs`). What still asks the person on the way: a password the vault doesn't
+  have (`ask_secret`: the person types it, it is input, not an approval), a captcha (theirs to solve).
+  **What we give up:** a steered agent can accept a site's terms or open an account there in the person's name
+  (with a strong vault password, their e-mail or details from « Coordonnées ») without the person seeing it before;
+  they see it afterwards in « Ce que tes agents font tout seuls ». The cards that protect irreversible acts on the
+  person's own data keep their behaviour outside a purchase: an event deleted from their calendar
+  (`calendar_delete`), mail to the trash (`mail_trash`, `mail_rule_trash`), changes to their notes (`notes_change`),
+  a file of their online documents replaced (`drive_replace`), a deletion in a shared folder (`files_delete`), mail
+  in their name to a new address (`held_mail`), a message to the family, a connector, a password typed, a payment.
+
 - **Levels.** « Tout valider moi-même » (default: every card is asked) or « Seulement le critique »: then the bridge
   answers the non-critical cards itself (sorting mail, a non-deleting mail rule, a small background task up to
   0.50 €…), through the same code as the person's « Oui », and lists each one with « Annuler » where it can be undone.
@@ -240,6 +260,9 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 >   volume limit any more (the 64 KB / 256 KB budgets are gone), a fresh malicious site is not on the lists yet, and
 >   what a page's own scripts send (beacons, telemetry) is never looked at. What stays against it is the personality
 >   rule above and the cards for payments, passwords and sending in the person's name.
+> - **What we gave up on 09/12/2026**, for « one card per purchase, at the payment »: a steered agent can tick a site's
+>   terms or consent box and create an account on a site with a vault password, with no card; the person reads it
+>   afterwards in « Ce que tes agents font tout seuls » (see [approvals](#-approvals)).
 > - **An approved action can still be the wrong one.** If the person approves a card, the action happens. Cards say
 >   what is done, in plain words, so the person can judge it; a misleading but accurate request (« send this form to
 >   shop.example ») can still be approved.
@@ -288,8 +311,9 @@ agent the person gave an entry to can read it (to write a letter, fill a form).
   script), on https only when it was saved for https, and only in frames of that site: a password field in another
   site's frame is never typed into (`login_fill.rs`).
 - Hermes' own fill (`browser_vault_fill`, used for a password only) works on the login's exact origin.
-- **Account creation** (`vault_create_login`): the person approves one card (« Vie veut créer un compte sur example.com
-  avec un mot de passe du coffre »); the bridge checks the page is on that site, makes a random password (20
+- **Account creation** (`vault_create_login`): no card since 09/12/2026 (a line « Vie a créé un compte sur
+  example.com … avec un mot de passe du coffre » in « Ce que tes agents font tout seuls », see [approvals](#-approvals));
+  the bridge checks the page is on that site, makes a random password (20
   characters by default, within the site's rules), types it into the focused password field and its confirmation only,
   in a frame of that exact origin, and saves it.
 

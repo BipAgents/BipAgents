@@ -116,10 +116,11 @@ pub const TABLE: &[Rule] = &[
     rule("files_write", false, false, "Hermes: bipagents_files (not delete)", "files in the agent's own space"),
     rule("contacts_write", false, false, "bip-ok- contacts_write (outlook_contacts.rs)", "Alex 24/11: adds a contact to the person's Outlook contacts or changes one (only the fields given, phones and e-mails added, never removed); never deletes; as a write in their own service"),
     rule("drive_write", false, true, "bip-ok- drive_write (drives_write.rs)", "Alex 23/11: a NEW file in a folder of the person's online documents they let this agent write in; nothing replaced, nothing deleted; undone by putting that new file in the service's bin"),
+    rule("terms_consent", false, false, "accept_terms (terms_consent.rs)", "owner 09/12 (Terra Moka, « 1 carte au maximum et seulement au paiement »): a site's terms or consent box in a form the agent fills, ticked by the bridge with no card; was a card since 13/11"),
+    rule("vault_account", false, false, "vault_create_login (vault_logins.rs)", "owner 09/12: an account made on a site with a password of the vault (never seen by the agent), no card; was the `vault_login` card since 23/10"),
     // -- critical: always asked
     rule("payment", true, false, "Hermes: card_pay, Link, hand-over elicitations", "spends money or uses a payment card"),
     rule("secret", true, false, "bip-secret-", "a password, key or code typed for the agent"),
-    rule("vault_login", true, false, "bip-login-", "uses one of the person's logins and passwords"),
     rule("connector", true, false, "bip-conn-", "runs new code with the person's secrets"),
     rule("mail_trash", true, false, "bip-mail- trash", "deletes (to the trash, then gone)"),
     rule("notes_change", true, false, "bip-ok- notes_change", "Alex 20/11: changes text already in one of the person's Obsidian notes, synced to all their devices (a copy is kept first)"),
@@ -194,11 +195,10 @@ pub fn classify_card(item: &Dict) -> &'static str {
     if run.starts_with(crate::routines::RUN_PREFIX) && item.get("bip_routine").is_none() {
         return "routine_change"; // an agent's proposal for a routine (routines.rs): asked at every level
     }
-    const PREFIXES: [(&str, &str); 13] = [
+    const PREFIXES: [(&str, &str); 12] = [
         (crate::routines::RUN_PREFIX, "routine_way"),
         (crate::plans::RUN_PREFIX, "plan"),
         (crate::task_frame::RUN_PREFIX, crate::task_frame::KIND),
-        (crate::vault_logins::RUN_PREFIX, "vault_login"),
         (crate::secrets::RUN_PREFIX, "secret"),
         (crate::connectors::RUN_PREFIX, "connector"),
         (crate::storage_watch::RUN_PREFIX, "space"),
@@ -1284,7 +1284,7 @@ mod tests {
         kinds.dedup();
         assert_eq!(kinds.len(), n, "a kind twice");
         // what Alex named critical
-        for kind in ["payment", "secret", "vault_login", "held_mail", "family_send", "mail_trash", "files_delete",
+        for kind in ["payment", "secret", "held_mail", "family_send", "mail_trash", "files_delete",
                      "connector", "meet", "command", "phone_exit", "agent_hops", "guide_proposal",
                      "routine_change", "routine_way", "plan"] {
             assert!(rule_of(kind).critical, "{kind}");
@@ -1310,7 +1310,6 @@ mod tests {
         let routine = item(json!({"run_id": "bip-rout-x", "bip_routine": {"id": "r1"}}));
         assert_eq!((classify_card(&routine), kind("bip-rout-x")), ("routine_way", "routine_change"));
         assert_eq!(kind("bip-secret-x"), "secret");
-        assert_eq!(kind("bip-login-x"), "vault_login");
         assert_eq!(kind("bip-conn-x"), "connector");
         assert_eq!(kind("bip-trig-x"), "trigger");
         assert_eq!(kind("bip-plan-x"), "plan");

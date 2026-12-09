@@ -43,20 +43,3 @@ fn a_held_deletion_is_never_folded_with_other_held_requests() {
     assert_eq!(cards.len(), 3, "folded into one card (held kinds {kinds:?}): {:?}",
                cards.iter().map(|c| c["bip_summary"].clone()).collect::<Vec<_>>());
 }
-
-/// ask_to_send held (nobody follows the turn), the person says « Oui »; the agent, told to « call ask_to_send again
-/// for the same site », says what it sends in other words: the grant is for that site (the card's command), yet its
-/// hash covers the agent's own free words (`what` in the detail), so the retry finds nothing and asks again.
-#[test]
-fn a_held_yes_for_a_site_serves_the_retry_whatever_words_the_agent_uses() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = config_in(&dir);
-    let now = bipbridge::py::time_time();
-    let summary = "Envoyer sur ce site ? Vie veut envoyer un formulaire à forum.example";
-    let first = card("ask_to_send forum.example", summary, "Ce que l’agent dit envoyer : « un message au forum »");
-    let retry = card("ask_to_send forum.example", summary, "Ce que l’agent dit envoyer : « le message pour le forum »");
-    let (held, _) = held_approvals::hold(&config, "vie", "run_1", None, &first, None, now + 3600.0);
-    held_approvals::answer(&config, "vie", &held.id, true).unwrap();
-    let grant = held_approvals::take_grant(&config, "vie", "ask_to_send forum.example", &held_approvals::args_sha(&retry));
-    assert!(grant.is_some(), "the person's « Oui » for forum.example not found by the retry");
-}

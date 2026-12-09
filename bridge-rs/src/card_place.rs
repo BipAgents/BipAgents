@@ -172,8 +172,6 @@ fn save(config: &Config, all: &BTreeMap<String, Place>) -> std::io::Result<()> {
 /// Every card of the bridge's own waiting for `agent` (None: every agent), in Hermes' approvals' shape.
 pub fn bridge_cards(state: &AppState, config: &Config, agent: Option<&str>) -> Vec<Dict> {
     let mut items = Vec::new();
-    items.extend(crate::vault_logins::pending_items(config, agent));
-    items.extend(crate::terms_consent::pending_items(config, agent));
     items.extend(crate::person_ok::pending_items(config, agent));
     items.extend(crate::secrets::pending_items(config, agent));
     items.extend(crate::connectors::pending_items(state, config, agent));

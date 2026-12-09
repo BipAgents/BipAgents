@@ -2756,7 +2756,7 @@ async fn serve_call(
             Ok(web::json_response(200, &rpc(&id, busy)))
         }
         // the vault's keys sealed and not reopened yet (sealed_keys.rs): cards, connectors, logins and contact details
-        // wait, in plain words; a site's terms (asked of the person) don't need it
+        // wait, in plain words; a site's terms (ticked by the bridge) don't need it
         "tools/call"
             if params.get("name").and_then(Value::as_str) != Some(crate::terms_consent::TOOL)
                 && crate::sealed_keys::closed(&config) =>

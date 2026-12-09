@@ -1334,24 +1334,6 @@ async fn bridge_card(
     run_id: &str,
     body: &ApproveRequest,
 ) -> ApiResult<Option<Response>> {
-    // a card of the vault's (an account to create with a vault password, vault_logins.rs), answered here
-    if let Some(id) = run_id.strip_prefix(crate::vault_logins::RUN_PREFIX) {
-        let allow = crate::card_place::allowed(&body.choice); // an unknown word: refused
-        return Ok(Some(if crate::vault_logins::answer(&state.config(), &agent.name, id, allow, "notification") {
-            Ok(web::ok(json!({"ok": true, "choice": if allow { "once" } else { "deny" }})))
-        } else {
-            Err(HttpError::new(404, "no such request (answered already?)"))
-        }?));
-    }
-    // a site's terms or consent box (terms_consent.rs): « Oui » ticks that one box, « Non » stops that sign-up
-    if let Some(id) = run_id.strip_prefix(crate::terms_consent::RUN_PREFIX) {
-        let allow = crate::card_place::allowed(&body.choice); // an unknown word: refused
-        return Ok(Some(if crate::terms_consent::answer(&state.config(), &agent.name, id, allow, "notification") {
-            Ok(web::ok(json!({"ok": true, "choice": if allow { "once" } else { "deny" }})))
-        } else {
-            Err(HttpError::new(404, "no such request (answered already?)"))
-        }?));
-    }
     // a form to a site not allowed yet, an event deleted or a Google Calendar write (person_ok.rs): « Oui »,
     // « Toujours autoriser » where offered, « Non »
     if let Some(id) = run_id.strip_prefix(crate::person_ok::RUN_PREFIX) {
@@ -2023,7 +2005,6 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::vault::router())
         .merge(crate::card_pay::app_router())
         .merge(crate::urgent_pay::app_router())
-        .merge(crate::vault_logins::app_router())
         .merge(crate::secrets::app_router())
         .merge(crate::connectors::app_router())
         .merge(crate::tool_asks::app_router())

@@ -1,7 +1,7 @@
 """Second review of fix-signup-hold (9415fdb13): `accept_terms` against terms boxes worded or built as many real sign-up
 forms are, in a real Chromium the bridge reaches over DevTools (test_terms_consent_chrome's harness). The agent's
-browser refuses to tick these boxes itself (test_review2_guard_chrome), so the card is the only way. The person's answer
-is waited for 3 s here: « did not answer in time » means a card was asked.
+browser refuses to tick these boxes itself (test_review2_guard_chrome), so accept_terms is the only way. The person's answer
+is waited for 3 s here: « Ticked » means it was recognised as a terms box (no card since 09/12).
 
 Needs a Chromium (`BIP_CHROME`)."""
 import functools
@@ -14,7 +14,7 @@ from test_card_payments_chrome import Browser, pytestmark  # noqa: F401  (skippe
 from test_terms_consent_chrome import accept
 
 PAGES = Path(__file__).parent / "fixtures" / "review2"
-ASKED = "did not answer in time"
+ASKED = "Ticked «"  # recognised as a terms box: ticked at once, no card (09/12)
 
 
 def pages():
