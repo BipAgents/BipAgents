@@ -277,5 +277,278 @@
     "es": "The family's agent\nWhere — iPhone and Android: your avatar (the round initial at the top left of the home screen) › « Familia » › « El agente de la familia »\n« El agente de la familia » in « Familia »: one agent the whole household talks to, in one common conversation, with its own files and family Carnet; « Quién lo ve » chooses who. « Habla con tus agentes » on its page lets it write to the person's agents."
    }
   }
+ },
+ "screens": {
+  "settings": {
+   "topics": [
+    "sign_out",
+    "notifications"
+   ],
+   "label": {
+    "fr": "Réglages",
+    "en": "Settings",
+    "de": "Einstellungen",
+    "es": "Ajustes"
+   }
+  },
+  "settings.account": {
+   "topics": [
+    "account",
+    "delete_account",
+    "start_over"
+   ],
+   "label": {
+    "fr": "Compte",
+    "en": "Account",
+    "de": "Konto",
+    "es": "Cuenta"
+   }
+  },
+  "settings.subscription": {
+   "topics": [
+    "subscription",
+    "share_plan"
+   ],
+   "label": {
+    "fr": "Abonnement et crédit",
+    "en": "Subscription and credit",
+    "de": "Abo und Guthaben",
+    "es": "Suscripción y crédito"
+   }
+  },
+  "settings.vault": {
+   "topics": [
+    "vault"
+   ],
+   "label": {
+    "fr": "Coffre",
+    "en": "Vault",
+    "de": "Tresor",
+    "es": "Caja fuerte"
+   }
+  },
+  "settings.vault.contact": {
+   "topics": [
+    "vault"
+   ],
+   "label": {
+    "fr": "Coordonnées",
+    "en": "Contact details",
+    "de": "Kontaktdaten",
+    "es": "Datos de contacto"
+   }
+  },
+  "settings.family": {
+   "topics": [
+    "invite_family",
+    "family_agent"
+   ],
+   "label": {
+    "fr": "Famille",
+    "en": "Family",
+    "de": "Familie",
+    "es": "Familia"
+   }
+  },
+  "settings.language_voice": {
+   "topics": [
+    "language_voice"
+   ],
+   "label": {
+    "fr": "Langue et voix",
+    "en": "Language and voice",
+    "de": "Sprache und Stimme",
+    "es": "Idioma y voz"
+   }
+  },
+  "settings.time": {
+   "topics": [
+    "time"
+   ],
+   "label": {
+    "fr": "Heure et dates",
+    "en": "Time and dates",
+    "de": "Uhrzeit und Daten",
+    "es": "Hora y fechas"
+   }
+  },
+  "settings.approvals": {
+   "topics": [
+    "approvals"
+   ],
+   "label": {
+    "fr": "Validations",
+    "en": "Approvals",
+    "de": "Bestätigungen",
+    "es": "Validaciones"
+   }
+  },
+  "settings.storage": {
+   "topics": [
+    "storage"
+   ],
+   "label": {
+    "fr": "Stockage",
+    "en": "Storage",
+    "de": "Speicher",
+    "es": "Almacenamiento"
+   }
+  },
+  "settings.privacy": {
+   "topics": [
+    "privacy"
+   ],
+   "label": {
+    "fr": "Confidentialité",
+    "en": "Privacy",
+    "de": "Datenschutz",
+    "es": "Privacidad"
+   }
+  },
+  "settings.appearance": {
+   "topics": [
+    "appearance"
+   ],
+   "label": {
+    "fr": "Apparence",
+    "en": "Appearance",
+    "de": "Darstellung",
+    "es": "Apariencia"
+   }
+  },
+  "settings.contact": {
+   "topics": [
+    "contact"
+   ],
+   "label": {
+    "fr": "Contacte-nous",
+    "en": "Contact us",
+    "de": "Kontaktiere uns",
+    "es": "Contáctanos"
+   }
+  },
+  "settings.advanced": {
+   "topics": [
+    "advanced"
+   ],
+   "label": {
+    "fr": "Avancé",
+    "en": "Advanced",
+    "de": "Erweitert",
+    "es": "Avanzado"
+   }
+  },
+  "tools": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Applis et outils",
+    "en": "Apps and tools",
+    "de": "Apps und Werkzeuge",
+    "es": "Apps y herramientas"
+   }
+  },
+  "tools.mail": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Mails",
+    "en": "Mail",
+    "de": "Mails",
+    "es": "Correo"
+   }
+  },
+  "tools.calendar": {
+   "topics": [
+    "apps_tools"
+   ],
+   "label": {
+    "fr": "Calendrier",
+    "en": "Calendar",
+    "de": "Kalender",
+    "es": "Calendario"
+   }
+  },
+  "agent.edit": {
+   "topics": [
+    "agent_voice"
+   ],
+   "label": {
+    "fr": "Modifier",
+    "en": "Edit",
+    "de": "Bearbeiten",
+    "es": "Editar"
+   }
+  },
+  "agent.memory": {
+   "topics": [
+    "memory",
+    "start_over"
+   ],
+   "label": {
+    "fr": "Sa mémoire",
+    "en": "Its memory",
+    "de": "Sein Gedächtnis",
+    "es": "Su memoria"
+   }
+  },
+  "agent.isolate": {
+   "topics": [
+    "isolate"
+   ],
+   "label": {
+    "fr": "Isoler",
+    "en": "Isolate",
+    "de": "Isolieren",
+    "es": "Aislar"
+   }
+  },
+  "agent.routines": {
+   "topics": [
+    "routines"
+   ],
+   "label": {
+    "fr": "Routines et veilleurs",
+    "en": "Routines and watchers",
+    "de": "Routinen und Wächter",
+    "es": "Rutinas y vigilantes"
+   }
+  },
+  "agent.share": {
+   "topics": [
+    "share_agent"
+   ],
+   "label": {
+    "fr": "Partager",
+    "en": "Share",
+    "de": "Teilen",
+    "es": "Compartir"
+   }
+  },
+  "create_agent": {
+   "topics": [
+    "create_agent",
+    "start_over"
+   ],
+   "label": {
+    "fr": "Créer un agent",
+    "en": "Create an agent",
+    "de": "Agent erstellen",
+    "es": "Crear un agente"
+   }
+  },
+  "carnet": {
+   "topics": [
+    "carnet"
+   ],
+   "label": {
+    "fr": "Carnet",
+    "en": "Notebook",
+    "de": "Notizbuch",
+    "es": "Cuaderno"
+   }
+  }
  }
 }

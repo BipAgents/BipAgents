@@ -209,7 +209,7 @@ fn is_vault_tool(name: &str, tool: &str) -> bool {
 
 /// A call made through the tool search (`tool_call` wrapping one call, threads/mod.rs `with_services`): the call it
 /// wraps, its arguments as text.
-fn wrapped_call(name: &str, arguments: &str) -> (String, String) {
+pub(crate) fn wrapped_call(name: &str, arguments: &str) -> (String, String) {
     let unchanged = || (name.to_string(), arguments.to_string());
     if name != "tool_call" {
         return unchanged();

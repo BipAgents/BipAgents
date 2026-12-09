@@ -257,6 +257,7 @@ pub mod schedule_words;
 pub mod plans;
 /// « Initiative » smart: any action the agent can really do, checked; the day's passes (proactive agents 3b).
 pub mod offer_ideas;
+pub mod open_screen;
 // what the agents do on their own: its owner, its end, where it answers, a repair or a stop (proactive agents, part 4)
 pub mod task_frame;
 pub mod rooms_handoff;

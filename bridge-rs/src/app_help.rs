@@ -28,6 +28,11 @@ pub const HELP_JSON: &str = include_str!("../assets/app_help.json");
 
 static HELP: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(HELP_JSON).unwrap_or(Value::Null));
 
+/// The whole help (its `screens` are open_screen.rs's).
+pub fn help() -> &'static Value {
+    &HELP
+}
+
 /// The topics' ids, in the help's order.
 pub fn topics() -> Vec<String> {
     HELP.get("topics").and_then(Value::as_object).map(|t| t.keys().cloned().collect()).unwrap_or_default()
@@ -42,6 +47,8 @@ pub fn tool() -> Value {
         "inputSchema": {"type": "object", "properties": {
             "topic": {"type": "string", "enum": topics()},
             "lang": {"type": "string", "enum": ["fr", "en", "de", "es"], "description": "the language your person wrote in"},
+            "screen": {"type": "string", "enum": crate::open_screen::ids(),
+                       "description": "optional: the exact screen your answer points to (a button under your reply opens it)"},
         }, "required": ["topic", "lang"]},
         "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false},
     })
@@ -79,7 +86,14 @@ pub fn call(config: &Config, agent: &AgentConfig, arguments: &crate::Dict) -> cr
         _ => crate::names::agent_language(config, &agent.name),
     };
     match text(topic, &lang) {
-        Some(found) => tool_text(&found, false),
+        Some(found) => {
+            // the screen the button under the reply opens (open_screen.rs), when the topic has one
+            let asked = arguments.get("screen").and_then(Value::as_str);
+            match crate::open_screen::target(topic, asked) {
+                Some(screen) => tool_text(&format!("{found}\n{}", crate::open_screen::note(screen)), false),
+                None => tool_text(&found, false),
+            }
+        }
         None => tool_text(&index(), true),
     }
 }
@@ -211,5 +225,8 @@ mod tests {
         let tool = tool();
         let listed = tool["inputSchema"]["properties"]["topic"]["enum"].as_array().unwrap().len();
         assert_eq!(listed, topics().len());
+        let screens = tool["inputSchema"]["properties"]["screen"]["enum"].as_array().unwrap().len();
+        assert_eq!(screens, crate::open_screen::ids().len());
+        assert!(!tool["inputSchema"]["required"].as_array().unwrap().contains(&json!("screen")));
     }
 }
