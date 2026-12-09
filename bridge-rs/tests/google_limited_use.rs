@@ -146,17 +146,23 @@ async fn an_agent_on_a_provider_that_may_train_never_gets_googles_tools() {
         "model:\n  provider: groq\n  default: x\n",
         "model:\n  provider: somethingnew\n  default: x\n",
         "model:\n  provider: custom\n  base_url: http://192.168.1.9:8000/v1\n  default: x\nauxiliary:\n  vision:\n    provider: together\n    model: y\n",
-    ] {
-        std::fs::write(folder.join("config.yaml"), yaml).unwrap();
-        assert!(!bipbridge::google_calendar::offered(&config, "gpt"), "{yaml}");
-    }
-    // the allow list: official APIs, the person's own sign-ins, their own network
-    for yaml in [
+        // Alex 09/12 after the terms' check: personal accounts' sign-ins, Gemini, Mistral
         "model:\n  provider: gemini\n  default: gemini-3\n",
         "model:\n  provider: mistral\n  default: mistral-large\n",
         "model:\n  provider: openai-codex\n  default: gpt-6.1\n",
         "model:\n  provider: claude-oauth\n  default: claude\n",
         "model:\n  provider: solstice\n  default: gemini-4\n",
+        // `anthropic` without an API key in the profile: Claude's sign-in
+        "model:\n  provider: anthropic\n  default: claude\n",
+    ] {
+        std::fs::write(folder.join("config.yaml"), yaml).unwrap();
+        assert!(!bipbridge::google_calendar::offered(&config, "gpt"), "{yaml}");
+    }
+    // the allow list: OpenAI's, Anthropic's (with its API key) and xAI's APIs, the person's own network
+    std::fs::write(folder.join(".env"), "ANTHROPIC_API_KEY=sk-ant-api-test\n").unwrap();
+    for yaml in [
+        "model:\n  provider: anthropic\n  default: claude\n",
+        "model:\n  provider: openai-api\n  default: gpt-6.1\n",
         "model:\n  provider: xai\n  default: grok\n",
         "model:\n  provider: custom\n  base_url: https://api.openai.com/v1\n  default: gpt\n",
         "model:\n  provider: custom\n  base_url: http://192.168.1.9:8000/v1\n  default: deepseek-v4\n",
@@ -278,8 +284,13 @@ async fn an_agent_on_a_provider_that_may_train_never_leaves_isolation() {
     // a provider off the allow list (Alex 09/12): locked too
     set_model(&config, "vie", "nous", "hermes-5");
     assert_eq!(bipbridge::agent_shared_memory::view(&config, &vie).unwrap()["locked"].as_bool(), Some(true), "Nous");
-    // ChatGPT's sign-in, Gemini, Mistral, Claude's sign-in: never locked, the person's yes works
-    for (agent, provider) in [("budget", "openai-codex"), ("coach", "gemini"), ("mistral", "mistral"), ("claude", "claude-oauth")] {
+    // ChatGPT's sign-in, Gemini, Mistral: locked as well (Alex 09/12)
+    for provider in ["openai-codex", "gemini", "mistral", "claude-oauth"] {
+        set_model(&config, "vie", provider, "m");
+        assert_eq!(bipbridge::agent_shared_memory::view(&config, &vie).unwrap()["locked"].as_bool(), Some(true), "{provider}");
+    }
+    // OpenAI's and xAI's APIs, a model at home: never locked, the person's yes works
+    for (agent, provider) in [("budget", "openai-api"), ("coach", "xai"), ("lan", "ollama")] {
         let mut c = config.clone();
         c.agents.insert(agent.into(), AgentConfig { name: agent.into(), hermes_url: format!("http://127.0.0.1:9/p/{agent}"), ..Default::default() });
         set_model(&c, agent, provider, "m");
@@ -446,13 +457,13 @@ fn the_person_is_told_which_agents_will_stay_isolated() {
     let dropbox = drives["drives"].as_array().unwrap().iter().find(|d| d["service"] == "dropbox").unwrap().clone();
     assert!(dropbox.get("stays_isolated").is_none_or(|v| v.is_null()), "{dropbox}");
     // one agent: said for one
-    set_model(&config, "gpt", "anthropic", "claude");
+    set_model(&config, "gpt", "openai-api", "gpt-6.1");
     assert_eq!(
         bipbridge::google_calendar::view(&config, None)["stays_isolated"].as_str(),
         Some("Cet agent restera isolé, même si tu déconnectes Google : Wellness.")
     );
     // none: no line
-    set_model(&config, "ds", "mistral", "mistral-large");
+    set_model(&config, "ds", "xai", "grok");
     assert!(bipbridge::google_calendar::view(&config, None)["stays_isolated"].is_null());
     set_model(&config, "ds", "deepseek", "deepseek-chat");
     // no lock line before Google: « Isoler » can be turned off

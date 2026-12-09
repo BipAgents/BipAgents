@@ -323,46 +323,31 @@ pub fn place(config: &Config, agent: &AgentConfig) -> Place {
     Place::Unknown
 }
 
-/// Hermes' names (v0.23, aliases included) of the providers Google's data may go to (limited_use.rs; Alex 09/12: an
-/// allow list): the official APIs of OpenAI, Anthropic, Google Gemini, Mistral and xAI, EUrouter, and the sign-ins the
-/// person makes on their own Hermes to OpenAI (ChatGPT/Codex), Anthropic (Claude) and Google (Gemini: « solstice »).
-/// Not `openai`: Hermes' old name for OpenRouter (providers.py `ALIASES`), judged by its address.
-pub const GOOGLE_SAFE_PROVIDERS: [&str; 22] = [
-    "openai-api",
-    "openai-codex",
-    "codex",
-    "openai_codex",
-    "chatgpt",
-    "chatgpt-codex",
-    "anthropic",
-    "claude",
-    "claude-oauth",
-    "claude-code",
-    "gemini",
-    "google",
-    "google-gemini",
-    "google-ai-studio",
-    "solstice",
-    "solstice-oauth",
-    "xai",
-    "x-ai",
-    "x.ai",
-    "grok",
-    "mistral",
-    "eurouter",
-];
+/// Hermes' names (v0.23, aliases included) of the providers Google's data may go to (limited_use.rs; Alex 09/12, after
+/// a check of their terms: an API whose provider commits not to train on what it receives): OpenAI's API
+/// (`openai-api`), Anthropic's (`anthropic`, only with an API key: [`anthropic_sign_in`]), xAI's (`xai`), EUrouter.
+/// Never a sign-in to a personal account (ChatGPT/Codex, Claude, Gemini's « solstice », xAI's or Qwen's), Gemini
+/// (its free tier trains outside the EEA/CH/UK, and nothing here tells free from paid) nor Mistral (its default
+/// unclear). Not `openai` either: Hermes' old name for OpenRouter (providers.py `ALIASES`), judged by its address.
+pub const GOOGLE_SAFE_PROVIDERS: [&str; 7] = ["openai-api", "anthropic", "xai", "x-ai", "x.ai", "grok", "eurouter"];
 
-/// The addresses (hosts and their subdomains) of those official APIs; EUrouter's and Mistral's are [`EU_HOSTS`].
-/// Never all of googleapis.com (Vertex is not the Gemini API).
-pub const GOOGLE_SAFE_HOSTS: [&str; 5] =
-    ["api.openai.com", "chatgpt.com", "api.anthropic.com", "generativelanguage.googleapis.com", "api.x.ai"];
+/// The addresses (hosts and their subdomains) of those APIs; EUrouter's is `eurouter.ai`.
+pub const GOOGLE_SAFE_HOSTS: [&str; 4] = ["api.openai.com", "api.anthropic.com", "api.x.ai", "eurouter.ai"];
 
-/// Whether an address is one Google's data may go to: the person's own machine or network ([`own_address`]),
-/// EUrouter or Mistral ([`european_address`]), one of [`GOOGLE_SAFE_HOSTS`].
+/// Whether an address is one Google's data may go to: the person's own machine or network ([`own_address`]), one
+/// of [`GOOGLE_SAFE_HOSTS`].
 fn google_safe_address(base_url: &str) -> bool {
-    own_address(base_url)
-        || european_address(base_url)
-        || host_of(base_url).is_some_and(|h| GOOGLE_SAFE_HOSTS.iter().any(|d| within(&h, d)))
+    own_address(base_url) || host_of(base_url).is_some_and(|h| GOOGLE_SAFE_HOSTS.iter().any(|d| within(&h, d)))
+}
+
+/// Whether Hermes' `anthropic` provider may sign in with a Claude account rather than an API key (Hermes v0.23.1
+/// `resolve_anthropic_token`: `ANTHROPIC_TOKEN` / `CLAUDE_CODE_OAUTH_TOKEN` first, then `ANTHROPIC_API_KEY`, then
+/// its own OAuth grants and Claude Code's): not an API key in the profile's `.env` (the one model_choice writes), or
+/// an OAuth token beside it. Only the variables' presence and a token's `sk-ant-oat` prefix are read, never kept.
+fn anthropic_sign_in(folder: &Path) -> bool {
+    let oauth_token = env_value(folder, "CLAUDE_CODE_OAUTH_TOKEN").is_some()
+        || env_value(folder, "ANTHROPIC_TOKEN").is_some_and(|t| t.starts_with("sk-ant-oat"));
+    oauth_token || env_value(folder, "ANTHROPIC_API_KEY").is_none()
 }
 
 /// `custom` without its address: where Hermes goes, the profile's CUSTOM_BASE_URL, else OPENROUTER_BASE_URL (as
@@ -378,11 +363,12 @@ fn followed(endpoint: &Endpoint, folder: &Path) -> Endpoint {
     endpoint.clone()
 }
 
-/// Whether one model is kept from Google's data (limited_use.rs; Alex 09/12: Google's data goes only to models known
-/// not to keep or train on what they receive): `Some((provider, label))` unless it is
+/// Whether one model is kept from Google's data (limited_use.rs; Alex 09/12: Google's data goes only to an API whose
+/// provider commits not to train on it, or to the person's own): `Some((provider, label))` unless it is
 /// - one of [`GOOGLE_SAFE_PROVIDERS`] by name, without an address or with an address Google's data may go to
 ///   ([`google_safe_address`]: the same provider's, a proxy at home, EUrouter); `openai` only at OpenAI's address;
-/// - the person's own machine or network, EUrouter or Mistral ([`model_place`]: an Ollama cloud model is not);
+///   `anthropic` only with an API key ([`anthropic_sign_in`]);
+/// - the person's own machine or network ([`model_place`]: an Ollama cloud model is not), EUrouter;
 /// - a server at one of [`GOOGLE_SAFE_HOSTS`].
 ///
 /// Everything else is kept: DeepSeek's API, OpenRouter (`custom` without an address included, as Hermes goes there),
@@ -392,6 +378,9 @@ pub fn endpoint_trainer(endpoint: &Endpoint, folder: &Path) -> Option<(String, S
     let endpoint = followed(endpoint, folder);
     let provider = endpoint.provider.trim().to_ascii_lowercase();
     let base_url = endpoint.base_url.trim();
+    if provider == "anthropic" && !own_address(base_url) && anthropic_sign_in(folder) {
+        return Some(("claude-sign-in".into(), "Claude".into()));
+    }
     if GOOGLE_SAFE_PROVIDERS.contains(&provider.as_str()) || provider == "openai" {
         if base_url.is_empty() {
             return (provider == "openai").then(|| ("openai".to_string(), "OpenRouter".to_string()));
@@ -403,7 +392,10 @@ pub fn endpoint_trainer(endpoint: &Endpoint, folder: &Path) -> Option<(String, S
         return Some((format!("custom:{host}"), host));
     }
     match model_place(&endpoint, folder) {
-        Place::Own | Place::Europe => None,
+        Place::Own => None,
+        // EUrouter, never Mistral (Alex 09/12: its default unclear)
+        Place::Europe if google_safe_address(base_url) => None,
+        Place::Europe => Some(("mistral".into(), "Mistral".into())),
         // a server at an official API's address (an address of the person's own beside a provider kept by name is
         // not enough: Hermes goes to that provider, review R3)
         Place::Outside { .. } if host_of(base_url).is_some_and(|h| GOOGLE_SAFE_HOSTS.iter().any(|d| within(&h, d))) => None,

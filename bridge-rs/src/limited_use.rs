@@ -1,7 +1,8 @@
 //! Google's « Limited Use » (Google API Services User Data Policy; OAuth verification refused 30/11 because DeepSeek's
-//! API terms let it train on what it receives): **what comes from Google's APIs goes only to models known not to keep
-//! or train on what they receive** (Alex 09/12: an allow list, was a deny list of DeepSeek and OpenRouter since 30/11),
-//! whatever « Isoler » says (taken out of isolation included).
+//! API terms let it train on what it receives): **what comes from Google's APIs goes only to an API whose provider
+//! commits not to train on it, or to the person's own model** (Alex 09/12: an allow list, was a deny list of DeepSeek
+//! and OpenRouter since 30/11; narrowed the same day after a check of the providers' terms), whatever « Isoler » says
+//! (taken out of isolation included).
 //!
 //! - **Google's data**: Google Calendar (google_calendar.rs) and Google Drive (drives.rs, `Provider::Google`), the only
 //!   services signed in with our Google OAuth client. The phone's calendar and contacts (the OS's copy) and Health
@@ -9,17 +10,18 @@
 //! - **The models it goes to** (outside_model::endpoint_trainer, every model of the profile: the main one, fallbacks,
 //!   helpers, delegation; one outside the list is enough):
 //!   - EUrouter (every call says `data_collection: deny`, `max_retention_days: 0`: model_route::privacy);
-//!   - the official APIs of OpenAI, Anthropic, Google Gemini, Mistral and xAI (outside_model::GOOGLE_SAFE_PROVIDERS by
-//!     Hermes' name, GOOGLE_SAFE_HOSTS by address);
-//!   - the sign-ins the person makes on their own Hermes to OpenAI (ChatGPT/Codex: `openai-codex`), Anthropic
-//!     (`claude-oauth`, `claude-code`) and Google (Gemini: `solstice`): Alex 09/12, « si l'utilisateur le fait lui-même
-//!     sur son ordinateur sur son Hermes, c'est son problème »;
+//!   - the APIs of OpenAI (`openai-api`, api.openai.com), Anthropic (`anthropic` with an API key in the profile,
+//!     api.anthropic.com) and xAI (`xai`, api.x.ai), which keep what they receive 30 days at most, for safety
+//!     (outside_model::GOOGLE_SAFE_PROVIDERS by Hermes' name, GOOGLE_SAFE_HOSTS by address);
 //!   - the person's own machine or network: loopback, private ranges, link-local, Tailscale (100.64.0.0/10,
-//!     `*.ts.net`), `*.local`, a host name without a dot, Ollama / LM Studio / llama.cpp / vLLM without an address
-//!     (not an Ollama cloud model).
+//!     `*.ts.net`), `*.local`, `*.internal`, a host name without a dot, Ollama / LM Studio / llama.cpp / vLLM without
+//!     an address (not an Ollama cloud model).
 //!
-//!   **Everything else is kept from it**: DeepSeek's API, OpenRouter (`custom` without an address included: Hermes
-//!   goes there), every other router or provider (Nous, Groq, Together, Bedrock, Vertex, Azure…), a custom server at a
+//!   **Everything else is kept from it**: a personal account's sign-in (ChatGPT/Codex, Claude, Gemini's « solstice »,
+//!   xAI's, Qwen's, MiniMax's: they train by default), Gemini (its free tier trains outside the EEA/CH/UK, and free
+//!   and paid can't be told apart), Mistral (its default unclear), DeepSeek's API, OpenRouter (`custom` without an
+//!   address included: Hermes goes there), every other router or provider (Nous, Groq, Together, Bedrock, Vertex,
+//!   Azure…), a custom server at a
 //!   public address, Hermes' `openai` without OpenAI's address (its old name for OpenRouter), anything the bridge
 //!   cannot tell. Such an agent also never leaves « Isoler » once Google's data is on the place ([`google_on`]:
 //!   Google Calendar or a Google Drive connection, now or before; Alex 09/12: without any, nothing to protect):

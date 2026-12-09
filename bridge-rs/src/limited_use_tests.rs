@@ -20,10 +20,23 @@ fn yaml(text: &str) -> serde_json::Map<String, serde_json::Value> {
     }
 }
 
-/// The allow list: EUrouter, the official APIs of OpenAI, Anthropic, Google Gemini, Mistral and xAI, by Hermes' name
-/// or by their address.
+/// A folder whose `.env` holds `text` (an API key's variable, never a real key).
+fn env_folder(text: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".env"), text).unwrap();
+    dir
+}
+
+fn kept_in(provider: &str, base_url: &str, folder: &Path) -> bool {
+    let e = Endpoint { provider: provider.into(), base_url: base_url.into(), model: "m".into() };
+    endpoint_trainer(&e, folder).is_some()
+}
+
+/// The allow list (Alex 09/12, after a check of the providers' terms): OpenAI's, Anthropic's and xAI's APIs, EUrouter,
+/// by Hermes' name or by their address.
 #[test]
-fn the_providers_known_to_keep_nothing_get_googles_data() {
+fn the_apis_that_commit_not_to_train_get_googles_data() {
+    let key = env_folder("ANTHROPIC_API_KEY=sk-ant-api-test\n");
     for (provider, url) in [
         ("custom", "https://api.eurouter.ai/api/v1"),
         ("eurouter", ""),
@@ -32,31 +45,38 @@ fn the_providers_known_to_keep_nothing_get_googles_data() {
         ("openai", "https://api.openai.com/v1"),
         ("anthropic", ""),
         ("custom", "https://api.anthropic.com/v1"),
-        ("gemini", ""),
-        ("google", ""),
-        ("google-ai-studio", ""),
-        ("custom", "https://generativelanguage.googleapis.com/v1beta/openai"),
-        ("mistral", ""),
-        ("custom", "https://api.mistral.ai/v1"),
+        ("anthropic", "https://api.anthropic.com"),
         ("xai", ""),
         ("grok", ""),
         ("custom", "https://api.x.ai/v1"),
-        // a provider of the list with its own address written beside it
-        ("anthropic", "https://api.anthropic.com"),
         ("xai", "https://api.x.ai/v1"),
     ] {
-        assert!(!kept(provider, url), "{provider} {url}: kept");
+        assert!(!kept_in(provider, url, key.path()), "{provider} {url}: kept");
     }
 }
 
-/// Alex 09/12: the sign-ins the person makes on their own Hermes are their choice (ChatGPT/Codex, Claude, Google's
-/// Gemini sign-in, which Hermes v0.23 calls « solstice »).
+/// Alex 09/12: a personal account's sign-in trains by default (ChatGPT/Codex, Claude, Gemini's « solstice »), Gemini's
+/// free tier trains outside the EEA/CH/UK (free and paid can't be told apart), Mistral's default is unclear: all kept.
 #[test]
-fn the_openai_claude_and_gemini_sign_ins_get_googles_data() {
-    for provider in ["openai-codex", "codex", "chatgpt", "claude", "claude-oauth", "claude-code", "solstice", "solstice-oauth"] {
-        assert!(!kept(provider, ""), "{provider}: kept");
+fn sign_ins_gemini_and_mistral_are_kept_from_googles_data() {
+    for provider in [
+        "openai-codex", "codex", "chatgpt", "claude", "claude-oauth", "claude-code", "solstice", "solstice-oauth",
+        "gemini", "google", "google-ai-studio", "mistral", "xai-oauth",
+    ] {
+        assert!(kept(provider, ""), "{provider}: not kept");
     }
-    assert!(!kept("openai-codex", "https://chatgpt.com/backend-api/codex"));
+    for url in [
+        "https://chatgpt.com/backend-api/codex",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        "https://api.mistral.ai/v1",
+    ] {
+        assert!(kept("custom", url), "{url}: not kept");
+    }
+    // Hermes' `anthropic` signs in with a Claude account unless the profile holds an API key (and no OAuth token)
+    assert!(kept("anthropic", ""), "no API key: Claude's sign-in");
+    assert!(kept_in("anthropic", "", env_folder("CLAUDE_CODE_OAUTH_TOKEN=x\nANTHROPIC_API_KEY=y\n").path()));
+    assert!(kept_in("anthropic", "", env_folder("ANTHROPIC_TOKEN=sk-ant-oat01-x\nANTHROPIC_API_KEY=y\n").path()));
+    assert!(!kept_in("anthropic", "", env_folder("ANTHROPIC_TOKEN=sk-ant-api-x\nANTHROPIC_API_KEY=y\n").path()));
 }
 
 /// The person's own machine or network: loopback, private ranges, link-local, Tailscale, *.local, *.ts.net (the
@@ -183,7 +203,7 @@ fn fallbacks_and_helpers_count() {
         assert!(profile_trainer(&yaml(&format!("{eurouter}{extra}")), dir.path()).is_some(), "{extra}");
     }
     // helpers of the list leave it allowed
-    let fine = format!("{eurouter}fallback_model:\n  provider: anthropic\n  model: claude\nauxiliary:\n  vision:\n    provider: gemini\n    model: g\n");
+    let fine = format!("{eurouter}fallback_model:\n  provider: openai-api\n  model: gpt\nauxiliary:\n  vision:\n    provider: xai\n    model: g\n");
     assert!(profile_trainer(&yaml(&fine), dir.path()).is_none());
 }
 
