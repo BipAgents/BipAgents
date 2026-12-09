@@ -317,7 +317,6 @@ pub struct Texts {
     pub modes: [&'static str; 3],
     pub watch: &'static str,
     pub under_i: &'static str,
-    pub first_card: &'static str,
     pub moved: &'static str,
     pub cancelled: &'static str,
     pub route_pending: &'static str,
@@ -350,7 +349,6 @@ pub static TEXTS: [Texts; 4] = [
         modes: ["à pied", "en voiture", "en transports"],
         watch: "Je surveille les e-mails de {name} : un changement, je te le dis.",
         under_i: "Rien n’est envoyé ni réservé : des rappels, au bon moment.",
-        first_card: "Tu règles ses propositions en bas de sa page.",
         moved: "Ton rendez-vous « {title} » a bougé : {day} à {time}. J’ai décalé les rappels.",
         cancelled: "Ton rendez-vous « {title} » est annulé : j’ai retiré ses rappels.",
         route_pending: "Pars pour {place} · {mode}",
@@ -379,7 +377,6 @@ pub static TEXTS: [Texts; 4] = [
         modes: ["on foot", "by car", "by transit"],
         watch: "I’m watching e-mails from {name}: if anything changes, I’ll tell you.",
         under_i: "Nothing is sent or booked: just reminders at the right time.",
-        first_card: "You can set its suggestions at the bottom of its page.",
         moved: "Your appointment “{title}” moved: {day} at {time}. I’ve moved the reminders.",
         cancelled: "Your appointment “{title}” was cancelled: I’ve removed its reminders.",
         route_pending: "Leave for {place} · {mode}",
@@ -408,7 +405,6 @@ pub static TEXTS: [Texts; 4] = [
         modes: ["zu Fuß", "mit dem Auto", "mit Bus und Bahn"],
         watch: "Ich behalte E-Mails von {name} im Blick: Ändert sich etwas, sage ich es dir.",
         under_i: "Nichts wird gesendet oder gebucht: nur Erinnerungen zur richtigen Zeit.",
-        first_card: "Seine Vorschläge stellst du unten auf seiner Seite ein.",
         moved: "Dein Termin „{title}“ hat sich verschoben: {day} um {time}. Ich habe die Erinnerungen verschoben.",
         cancelled: "Dein Termin „{title}“ wurde abgesagt: Ich habe seine Erinnerungen entfernt.",
         route_pending: "Brich nach {place} auf · {mode}",
@@ -437,7 +433,6 @@ pub static TEXTS: [Texts; 4] = [
         modes: ["a pie", "en coche", "en transporte público"],
         watch: "Vigilo los correos de {name}: si algo cambia, te lo digo.",
         under_i: "No se envía ni se reserva nada: solo recordatorios en el momento justo.",
-        first_card: "Puedes ajustar sus propuestas al final de su página.",
         moved: "Tu cita «{title}» ha cambiado: {day} a las {time}. He movido los recordatorios.",
         cancelled: "Tu cita «{title}» se ha cancelado: he quitado sus recordatorios.",
         route_pending: "Sal hacia {place} · {mode}",
@@ -1301,9 +1296,6 @@ pub fn card_item(config: &Config, plan: &Plan) -> Dict {
     // its offers shown on its card, each whole (design §3.1; review, remark)
     detail.extend(offers::pill_lines(config, &plan.id, lang));
     detail.push(t.under_i.to_string());
-    if plan.first {
-        detail.push(t.first_card.to_string());
-    }
     let item = json!({
         "agent": plan.agent, "run_id": format!("{RUN_PREFIX}{}", plan.id), "request_id": plan.id,
         "command": format!("{TOOL_NAME} · {}", plan.title), "description": sentence, "choices": ["once", "deny"],
@@ -1610,8 +1602,7 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, asked
     let config = state.config();
     if !crate::agent_proactive::proposes(&config, &agent.name) {
         return refusal(
-            "Not done: your person turned your suggestions off (« Initiative », at the bottom of your page), or other \
-             people talk to you: propose nothing on your own. Do what they ask.",
+            "Not done: other people talk to you: propose nothing on your own. Do what they ask.",
         );
     }
     if !crate::routines::enabled(&config, &agent.name) {

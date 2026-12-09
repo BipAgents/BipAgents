@@ -505,7 +505,7 @@ pub async fn call(state: &crate::app::AppState, agent: &AgentConfig, name: &str,
             if entries.is_empty() {
                 return tool_text(
                     "The person keeps no contact details for you in their vault. Ask them, or tell them they can add \
-                     some in « Coffre-fort » → « Coordonnées » and give you access.",
+                     some in Réglages › Coffre › « Coordonnées » and give you access.",
                     false,
                 );
             }
@@ -560,7 +560,7 @@ pub async fn call(state: &crate::app::AppState, agent: &AgentConfig, name: &str,
                 Some(VaultError::Invalid(text)) => tool_text(&format!("Not saved: {text}."), true),
                 Some(VaultError::Unprotected) | Some(VaultError::CannotHold(_)) => tool_text(
                     "Contact details can't be kept for you on this server. Tell the person they can add them in \
-                     « Coffre-fort » → « Coordonnées ».",
+                     Réglages › Coffre › « Coordonnées ».",
                     true,
                 ),
                 _ => {

@@ -123,6 +123,89 @@ mod tests {
         assert!(index().contains("- start_over: "));
     }
 
+    /// The labels the help gives, in French (« Créer un agent », « Coffre »…), the way the bridge's texts quote them.
+    fn known_labels() -> std::collections::BTreeSet<String> {
+        let quoted = regex::Regex::new(r"«[\s\u{a0}\u{202f}]*([^«»]+?)[\s\u{a0}\u{202f}]*»").unwrap();
+        let mut known = std::collections::BTreeSet::new();
+        for topic in HELP["topics"].as_object().unwrap().values() {
+            for c in quoted.captures_iter(topic["text"]["fr"].as_str().unwrap()) {
+                known.insert(c[1].to_string());
+            }
+        }
+        known
+    }
+
+    /// Every way into the app a bridge text gives (« Réglages › Coffre », « Applis et outils › « Mails » »…) names
+    /// screens the help knows (fix-bridge-screen-paths, 09/12: the 1.2 apps moved and renamed screens, and error texts
+    /// still sent people to « Réglages › Coffre des agents », « your page of the app », « Réglages › Boîtes mail »).
+    /// A path starts at a root below; each step after it is a label of the help, a service's own name or a `{…}`
+    /// filled in by the code. The old names are refused anywhere in a text.
+    #[test]
+    fn bridge_texts_name_screens_the_help_knows() {
+        const ROOTS: [&str; 5] = ["Réglages", "Applis et outils", "Documents en ligne", "Coffre", "« + »"];
+        const SERVICES: [&str; 7] = ["Outlook", "Link", "Google Calendar", "Google Drive", "OneDrive", "Dropbox", "Obsidian"];
+        // (built in two pieces, so that this test's own file passes it too)
+        let retired: Vec<String> = [
+            ("Coffre ", "des agents"), ("Boîtes ", "mail"), ("Coffre", "-fort"), ("page of the ", "app"),
+            ("page of the ", "BipAgents app"), ("page in the ", "BipAgents app"), ("your settings ", "›"),
+            ("your tools, ", "«"), ("« Initiative », ", "at the bottom"), ("bas de sa ", "page"),
+        ]
+        .iter()
+        .map(|(a, b)| format!("{a}{b}"))
+        .collect();
+        let mut known = known_labels();
+        known.extend(SERVICES.iter().map(|s| s.to_string()));
+        known.extend(ROOTS.iter().map(|s| s.trim_matches(|c| c == '«' || c == '»' || c == ' ').to_string()));
+        let joined = regex::Regex::new(r"\\\n\s*").unwrap(); // a string's `\` line continuation
+        let root = regex::Regex::new(&format!(
+            r"(?:«\s*)?(?:{})(?:\s*»)?\s›\s",
+            ROOTS.iter().map(|r| regex::escape(r)).collect::<Vec<_>>().join("|")
+        ))
+        .unwrap();
+        let mut problems = Vec::new();
+        let mut files = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        let mut seen = 0;
+        while let Some(path) = files.pop() {
+            if path.is_dir() {
+                files.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") || path.ends_with("app_help.rs") {
+                continue;
+            }
+            seen += 1;
+            let source = joined.replace_all(&std::fs::read_to_string(&path).unwrap(), "").into_owned();
+            let name = path.strip_prefix(env!("CARGO_MANIFEST_DIR")).unwrap().display().to_string();
+            for line in source.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                problems.extend(retired.iter().filter(|r| line.contains(r.as_str())).map(|r| format!("{name}: « {r} » in {line}")));
+                for m in root.find_iter(line) {
+                    let mut rest = &line[m.end()..];
+                    loop {
+                        let step = if let Some(quoted) = rest.strip_prefix('«') {
+                            quoted.find('»').map(|end| (quoted[..end].trim(), &quoted[end + '»'.len_utf8()..]))
+                        } else if rest.starts_with('{') {
+                            rest.find('}').map(|end| ("{}", &rest[end + 1..]))
+                        } else {
+                            known.iter().filter(|k| rest.starts_with(k.as_str())).max_by_key(|k| k.len()).map(|k| (k.as_str(), &rest[k.len()..]))
+                        };
+                        match step {
+                            Some((label, after)) if label == "{}" || known.contains(label) => match after.strip_prefix(" › ") {
+                                Some(next) => rest = next,
+                                None => break,
+                            },
+                            _ => {
+                                problems.push(format!("{name}: a step not in the help: « {} » in {line}", rest.chars().take(40).collect::<String>()));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen > 100, "read {seen} files");
+        assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
     #[test]
     fn the_schema_lists_every_topic() {
         let tool = tool();

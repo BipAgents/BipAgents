@@ -2202,7 +2202,7 @@ pub async fn tool_call(config: Arc<Config>, agent: &AgentConfig, arguments: &Dic
         Err(why) => return Ok(tool_text(&why, true)),
     };
     if !crate::notebook::enabled(&config, &agent.name) {
-        return Ok(tool_text("Your Carnet is off: the person turns it on in your page of the app.", true));
+        return Ok(tool_text("Your Carnet is off: the person turns it on for you in the app (Applis et outils › « Carnet »).", true));
     }
     let (c, a, ag) = (config.clone(), archive.clone(), agent.clone());
     let view = tokio::task::spawn_blocking(move || state_view(&c, &ag, &a)).await?;

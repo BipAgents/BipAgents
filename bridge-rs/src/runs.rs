@@ -5005,7 +5005,7 @@ mod tests {
     fn a_refused_hand_over_said_plainly_is_still_refused() {
         for (tool, text) in [
             ("mcp_bipagents_start_task", crate::jobs::NOT_A_TASK),
-            ("mcp_bipagents_notebook_fill", "Your Carnet tools are off: the person turns them on in your page of the app."),
+            ("mcp_bipagents_notebook_fill", "Your Carnet tools are off: the person turns them on for you in the app (Applis et outils › « Carnet »)."),
         ] {
             let mut wire = crate::tools_knowledge::tool_text(text, true);
             crate::tool_answers::settle(crate::agent_tools::SERVER_NAME, "a-handoff", &mut wire);

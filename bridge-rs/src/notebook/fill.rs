@@ -73,7 +73,7 @@ pub async fn tool_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig) -> anyhow:
     };
     let config = jobs.config.get();
     if !super::enabled(&config, &agent.name) {
-        return Ok(crate::tool_answers::lifted_in_the_app(tool_text("Your Carnet tools are off: the person turns them on in your page of the app.", true)));
+        return Ok(crate::tool_answers::lifted_in_the_app(tool_text("Your Carnet tools are off: the person turns them on for you in the app (Applis et outils › « Carnet »).", true)));
     }
     let prompt = crate::names::localize(PROMPT, &crate::names::agent_language(&config, &agent.name));
     jobs::start_agent_task(jobs, agent, TOOL_NAME, title(&config, &agent.name), &prompt, Some(TEMPLATE)).await

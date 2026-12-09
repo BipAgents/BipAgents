@@ -969,8 +969,8 @@ pub fn call(config: &Config, agent: &str, arguments: &Dict) -> Dict {
     let allowed = categories(config, agent);
     if allowed.is_empty() {
         return tool_text(
-            "The person shares no health category with you for now: they choose them in « Santé » on your page of the \
-BipAgents app.",
+            "The person shares no health category with you for now: they choose them in the \
+BipAgents app (Applis et outils › « Santé »).",
             false,
         );
     }

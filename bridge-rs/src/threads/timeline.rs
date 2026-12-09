@@ -1805,7 +1805,7 @@ mod tests {
         let mut rows = vec![
             row(1, "user", json!("Prépare un brouillon pour Paul")),
             row(2, "assistant", json!("")),
-            row(3, "tool", json!("{\"result\": \"Not done: No mailbox is connected for you: the person connects one in the BipAgents app (your settings › Boîtes mail).\"}")),
+            row(3, "tool", json!("{\"result\": \"Not done: No mailbox is connected for you: the person connects one in the BipAgents app (Applis et outils › « Mails »).\"}")),
             row(4, "tool", json!("{\"result\": \"Not done: The person turned this connector off in the app.\"}")),
             row(5, "assistant", json!("Je ne peux pas.")),
         ];

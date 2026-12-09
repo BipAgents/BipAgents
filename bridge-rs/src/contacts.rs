@@ -431,8 +431,8 @@ pub fn call(config: &Config, agent: &str, name: &str, arguments: &Dict, now: Opt
             return Ok(crate::tool_answers::lifted_in_the_app(tool_text(&format!("The person hasn't shared their address book with you. {ask}"), true)));
         }
         return Ok(crate::tool_answers::lifted_in_the_app(tool_text(
-            "The person hasn't shared their address book with you: they switch « Contacts » on in your page of the \
-BipAgents app.",
+            "The person hasn't shared their address book with you: they turn it on for you in the \
+BipAgents app (Applis et outils › « Contacts »).",
             true,
         )));
     }
