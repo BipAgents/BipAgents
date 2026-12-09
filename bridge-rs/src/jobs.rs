@@ -524,6 +524,20 @@ pub fn save(config: &crate::config::Config, job: &Dict) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where the person is sent for a turn of `agent` in `session` (a notification's tap, Alex 09/12: « il faut que tout
+/// se fasse dans la même conversation. Pas dans une autre conversation »): a background task's own conversation is
+/// never one of theirs, so the conversation the task was asked from (None: the agent's main one); any other, itself.
+pub fn person_session(config: &crate::config::Config, agent: &str, session: Option<&str>) -> Option<String> {
+    let session = session.filter(|s| !s.is_empty())?;
+    let task = tasks(config).into_iter().find(|j| {
+        j.get("agent").and_then(Value::as_str) == Some(agent) && j.get("session_id").and_then(Value::as_str) == Some(session)
+    });
+    match task {
+        Some(task) => task.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string),
+        None => Some(session.to_string()),
+    }
+}
+
 /// Every task kept on this install, in the order of their files.
 pub fn tasks(config: &crate::config::Config) -> Vec<Dict> {
     let mut names: Vec<String> = std::fs::read_dir(folder(config))
@@ -3020,6 +3034,27 @@ pub fn repair_reports(config: &crate::config::Config) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Alex 09/12: a card of a background task's turn notifies into the conversation the task was asked from (its
+    /// agent's main one when none), never the task's own; any other conversation stays itself.
+    #[test]
+    fn a_tasks_own_conversation_is_never_where_the_person_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        std::fs::create_dir_all(folder(&config)).unwrap();
+        let job = |id: &str, session: &str, from: Option<&str>| {
+            let body = json!({"id": id, "agent": "vie", "session_id": session, "from_session": from});
+            std::fs::write(folder(&config).join(format!("{id}.json")), body.to_string()).unwrap();
+        };
+        job("t00000000000a", "task_sess_a", Some("person_thread"));
+        job("t00000000000b", "task_sess_b", None);
+        assert_eq!(person_session(&config, "vie", Some("task_sess_a")).as_deref(), Some("person_thread"));
+        assert_eq!(person_session(&config, "vie", Some("task_sess_b")), None, "its agent's main conversation");
+        assert_eq!(person_session(&config, "vie", Some("other")).as_deref(), Some("other"));
+        assert_eq!(person_session(&config, "lea", Some("task_sess_a")).as_deref(), Some("task_sess_a"), "not lea's task");
+        assert_eq!(person_session(&config, "vie", None), None);
+    }
 
     /// Review 3 of subtasks-redesign (20/11, head 357a87a0c): a task's two DIFFERENT payments (two shops, two amounts)
     /// are one « same request » for the dedupe (`handed_over_before` keys a payment by its kind and its site, and a

@@ -2912,6 +2912,80 @@ async fn a_tasks_browser_waits_for_the_card_of_a_site_its_phone_stopped_carrying
     proxy.stop_child().await;
 }
 
+/// A background task's own browser, no phone exit: its task and agent as `setup_task` writes them.
+fn task_checking(tmp: &Path, wait: f64) -> Dict {
+    let mut settings = checking(tmp, 0.0, wait);
+    settings.insert("task".into(), json!({"agent": "vie", "job": "t0000000000a1"}));
+    settings
+}
+
+/// Alex 09/12: « si elle est bloquée il faut la débloquer, mais il faut que tout se fasse dans la même conversation ».
+/// A task's own browser on a bot check no longer stops at once: the bridge is told (its line in the agent's main
+/// conversation), the call waits for the person's hand (`hand.wait` beside `busy` meanwhile: the apps' « Prendre la
+/// main »), and once they hand it back the task goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tasks_browser_waits_for_the_persons_hand_and_goes_on_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().to_path_buf();
+    std::fs::write(tmp.join("page.txt"), INTERSTITIAL).unwrap();
+    let out = Out::default();
+    let proxy = Proxy::new(task_checking(&tmp, 20.0), Box::new(out.clone()));
+    proxy.handle(init()).await;
+    let person = {
+        let tmp = tmp.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let waiting = std::fs::read_to_string(tmp.join(browser_mcp::HAND_WAIT_FILE)).unwrap_or_default();
+            std::fs::write(tmp.join("hold.token"), "t").unwrap();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            std::fs::remove_file(tmp.join("page.txt")).unwrap();
+            std::fs::remove_file(tmp.join("hold.token")).unwrap();
+            waiting
+        })
+    };
+    let started = std::time::Instant::now();
+    proxy.handle(go_in(1, "https://www.decathlon.fr/p/velo-st-100", "api_task_t1")).await;
+    let waiting = person.await.unwrap();
+    assert_eq!(waiting.trim(), "decathlon.fr", "the apps' « Prendre la main » while it waits");
+    assert!(started.elapsed() < Duration::from_secs(15), "waited for the hand, not for the whole wait");
+    assert_eq!(said(&out).last().unwrap(), browser_mcp::CHECK_PASSED);
+    assert!(!tmp.join(browser_mcp::HAND_WAIT_FILE).exists(), "gone with the wait");
+    let note: Value =
+        serde_json::from_str(&std::fs::read_to_string(tmp.join(browser_mcp::CHECK_FILE)).unwrap()).unwrap();
+    assert_eq!((note["agent"].as_str(), note["site"].as_str()), (Some("vie"), Some("decathlon.fr")));
+    proxy.stop_child().await;
+}
+
+/// The same, nobody in time: the task reads it, says so in its report and goes on; the wait's marker is gone and the
+/// bridge told it stopped waiting.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tasks_browser_nobody_comes_for_ends_its_wait_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path().to_path_buf();
+    std::fs::write(tmp.join("page.txt"), INTERSTITIAL).unwrap();
+    let out = Out::default();
+    let proxy = Proxy::new(task_checking(&tmp, 2.0), Box::new(out.clone()));
+    proxy.handle(init()).await;
+    let started = std::time::Instant::now();
+    proxy.handle(go_in(1, "https://www.decathlon.fr/p/velo-st-100", "api_task_t1")).await;
+    assert!(started.elapsed() >= Duration::from_millis(1500), "it waited");
+    let last = said(&out).last().unwrap().clone();
+    assert_eq!(last, browser_mcp::check_task_gone_text("decathlon.fr", "Cloudflare challenge"));
+    assert!(last.contains("report") && last.contains("go on without"), "{last}");
+    assert!(!tmp.join(browser_mcp::HAND_WAIT_FILE).exists());
+    assert!(tmp.join(browser_mcp::CHECK_STOPPED_FILE).exists(), "the bridge told it stopped waiting");
+    // held at the wait's end: its next call waits for the person
+    std::fs::write(tmp.join("hold.token"), "t").unwrap();
+    std::fs::write(tmp.join("ended"), "").unwrap();
+    let out = Out::default();
+    let proxy2 = Proxy::new(task_checking(&tmp, 2.0), Box::new(out.clone()));
+    proxy2.handle(init()).await;
+    proxy2.handle(go_in(2, "https://www.decathlon.fr/a", "api_task_t1")).await;
+    assert_eq!(said(&out).last().unwrap(), &browser_mcp::check_task_held_text("decathlon.fr"));
+    proxy.stop_child().await;
+    proxy2.stop_child().await;
+}
+
 /// Review 2 (R11): the hand given back on a form whose box is still not answered: the agent reads so, never « passed ».
 #[tokio::test(flavor = "multi_thread")]
 async fn the_hand_given_back_with_the_forms_box_unanswered_is_said_so() {

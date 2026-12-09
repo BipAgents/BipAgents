@@ -1759,7 +1759,9 @@ impl RunHub {
                     Some(Value::Array(c)) => Some(c.clone()),
                     _ => None,
                 };
+                let config = self.config.as_ref().map(|c| c.get());
                 self.spawn(async move {
+                    let session = person_session(config, &agent, session).await;
                     push.notify_approval_values(
                         &agent,
                         &run_id,
@@ -4439,7 +4441,9 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
         tracing::info!(agent = %sub.agent.name, run_id = %sub.run_id, "approval push");
         let (agent, run_id, session, room) =
             (sub.agent.name.clone(), sub.run_id.clone(), st.session_id.clone(), st.room_id.clone());
+        let config = self.config.as_ref().map(|c| c.get());
         self.spawn(async move {
+            let session = person_session(config, &agent, session).await;
             push.notify_approval_values(
                 &agent,
                 &run_id,
@@ -4503,6 +4507,20 @@ pub fn offered_choices(given: &[Value]) -> Vec<Value> {
     } else {
         kept
     }
+}
+
+/// A card's notification opens the person's conversation, never a background task's own (jobs.rs `person_session`).
+async fn person_session(
+    config: Option<std::sync::Arc<crate::config::Config>>,
+    agent: &str,
+    session: Option<String>,
+) -> Option<String> {
+    let Some(config) = config else { return session };
+    let agent = agent.to_string();
+    let asked = session.clone();
+    tokio::task::spawn_blocking(move || crate::jobs::person_session(&config, &agent, asked.as_deref()))
+        .await
+        .unwrap_or(session)
 }
 
 #[cfg(test)]

@@ -252,6 +252,9 @@ pub async fn state_route(State(state): State<AppState>, UrlPath(agent_id): UrlPa
             "you_hold": holds(&state, &shown),
             "working": now == "active" && working_recently(&config, &shown), "update_browser": update,
             "task": shown != agent.name,
+            // a bot check waits for their hand in that browser (a background task's too, Alex 09/12): the apps'
+            // « Prendre la main » in the agent's main conversation
+            "asks_hand": crate::browsers::waits_for_hand(&config, &shown),
         })));
     }
     // A desktop set up by hand, a viewer page, Hermes' Bot Desktop: shown whole, as it is.

@@ -169,6 +169,16 @@ fn busy_age(config: &Config, name: &str) -> Option<Duration> {
     std::fs::metadata(folder(config, name).join("busy")).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok())
 }
 
+/// A call of `name`'s browser waits for the person's hand on a bot check now (browser_mcp.rs `HAND_WAIT_FILE`, believed
+/// `HAND_WAIT_TRUSTED_SECONDS` at most).
+pub fn waits_for_hand(config: &Config, name: &str) -> bool {
+    std::fs::metadata(folder(config, name).join(crate::browser_mcp::HAND_WAIT_FILE))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(crate::browser_mcp::HAND_WAIT_TRUSTED_SECONDS))
+}
+
 /// The browser the person sees and takes over for `agent` from its conversation (Alex 09/12: « Prendre la main » on a
 /// background task's browsing led into the task's own thread; one conversation, one browser in their view): one of
 /// its browsers they hold now (its `HOLD_TOKEN`: the same one handed back), else the agent's own while it browses,
@@ -186,6 +196,12 @@ pub fn shown_browser(config: &Config, agent: &str) -> String {
     }
     if let Some(held) = tasks.iter().find(|name| hold_token(config, name).is_some()) {
         return held.clone();
+    }
+    // a bot check waiting for their hand (the agent's own first): the browser « Prendre la main » is for
+    if !waits_for_hand(config, agent) {
+        if let Some(waiting) = tasks.iter().find(|name| waits_for_hand(config, name)) {
+            return waiting.clone();
+        }
     }
     let window = Duration::from_secs(TASK_SHOWN_SECONDS);
     if busy_age(config, agent).is_some_and(|age| age < window) {
@@ -2324,6 +2340,11 @@ mod tests {
         assert_eq!(shown_browser(&config, "vie"), "vie--job1");
         used("vie", 2);
         assert_eq!(shown_browser(&config, "vie"), "vie", "the agent browsing itself first");
+        // a task's bot check waiting for the hand: that browser, whatever browsed last
+        std::fs::write(folder(&config, "vie--job1").join(crate::browser_mcp::HAND_WAIT_FILE), "x.fr").unwrap();
+        assert!(waits_for_hand(&config, "vie--job1") && !waits_for_hand(&config, "vie"));
+        assert_eq!(shown_browser(&config, "vie"), "vie--job1", "the one « Prendre la main » is for");
+        std::fs::remove_file(folder(&config, "vie--job1").join(crate::browser_mcp::HAND_WAIT_FILE)).unwrap();
         std::fs::write(folder(&config, "vie--job2").join(HOLD_TOKEN), "abc123").unwrap();
         assert_eq!(shown_browser(&config, "vie"), "vie--job2", "held: the same one given back");
         std::fs::write(folder(&config, "vie").join(HOLD_TOKEN), "abc123").unwrap();
