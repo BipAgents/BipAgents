@@ -134,7 +134,7 @@ pub const TABLE: &[Rule] = &[
     rule("files_delete", true, false, "Hermes: bipagents_files shared_files_delete", "deletes files for good (a shared folder others read)"),
     rule("service_send", true, false, "Hermes: MCP tool that sends, deletes, pays, or isn't recognised", "sends, deletes or pays in an outside service in the person's name"),
     rule("elicitation", true, false, "Hermes: an MCP server's own question", "an outside server asks the person directly"),
-    rule("command", true, false, "Hermes: terminal command, script", "runs a command on the person's machine; in the agent's sandbox the bridge answers it (`auto_hermes`, owner 09/12)"),
+    rule("command", true, false, "Hermes: terminal command, script", "runs a command on the person's machine (an isolated sandbox never asks)"),
     rule("own_instructions", true, false, "Hermes: protected_instruction_file", "the agent changing its own instructions"),
     rule("plugin_rule", true, false, "Hermes: a plugin's rule", "a rule the person or a plugin set to always ask"),
     rule("computer_use", true, false, "Hermes: cua:", "acts on the person's computer screen"),
@@ -1108,11 +1108,6 @@ pub fn auto_hermes(config: &Config, agent: &str, run_id: &str, data: &Map<String
         return None;
     }
     let kind = classify_hermes(data);
-    // a command or a script in the agent's own sandbox: answered here, whatever its level (owner 09/12, Terra Moka:
-    // « 1 carte au maximum et seulement au paiement »); the container is the protection, send_check.rs what leaves
-    if kind == "command" && in_sandbox(config, agent) {
-        return Some((kind, false));
-    }
     if rule_of(kind).critical {
         return None;
     }
@@ -1121,13 +1116,6 @@ pub fn auto_hermes(config: &Config, agent: &str, run_id: &str, data: &Map<String
     }
     let key = hermes_always_key(data)?;
     granted(config, agent, &key).then_some((kind, true))
-}
-
-/// Whether `agent`'s tools run in Hermes' docker sandbox (its profile's terminal backend, the hub's when it sets none).
-fn in_sandbox(config: &Config, agent: &str) -> bool {
-    let Some(agent) = config.agent(Some(agent)) else { return false };
-    crate::shares::profile_dir(config, agent)
-        .is_some_and(|folder| crate::shares::terminal_backend(&folder).as_deref() == Some("docker"))
 }
 
 /// Logs an approval runs.rs answered at once (`always`: by a « Toujours »).
@@ -1288,31 +1276,29 @@ mod tests {
         v.as_object().cloned().unwrap()
     }
 
-    /// Terra Moka (owner 09/12, « 1 carte au maximum et seulement au paiement »): a command or a script in the agent's
-    /// own sandbox (Hermes' docker backend, host folders mounted or not) is answered by the bridge, at every level: no
-    /// card, a line in « Ce que tes agents font tout seuls », never in the conversation. On this machine (no
-    /// sandbox) it stays the person's; so do the other critical kinds (its own instructions, a plugin's rule).
+    /// Review 09/12: Hermes only asks before a command where folders of this machine are mounted in the sandbox (Mac,
+    /// docker, isolation off: no egress proxy, often no backup), exactly where a steered agent could `rm -rf` the
+    /// person's real files. The bridge never answers that card itself, at any level; an isolated sandbox asks nothing
+    /// anyway (Hermes skips its prompts there).
     #[test]
-    fn a_command_in_the_agents_sandbox_asks_nobody() {
+    fn a_command_in_a_docker_sandbox_with_host_folders_stays_the_persons() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_in(&dir);
         config.hermes.bin = "/opt/hermes".into();
         config.hermes.hub_url = "http://127.0.0.1:9".into();
         config.hermes.home = dir.path().join("hub").to_string_lossy().into_owned();
-        for name in ["vie", "local"] {
-            let agent = AgentConfig { name: name.into(), hermes_url: format!("http://127.0.0.1:9/p/{name}"), ..Default::default() };
-            config.agents.insert(name.into(), agent);
-            std::fs::create_dir_all(dir.path().join(format!("hub/profiles/{name}"))).unwrap();
-        }
-        std::fs::write(dir.path().join("hub/profiles/vie/config.yaml"), "terminal:\n  backend: docker\n").unwrap();
-        let command = data(json!({"command": "rm -rf /workspace/build", "description": "recursive delete",
+        let agent = AgentConfig { name: "vie".into(), hermes_url: "http://127.0.0.1:9/p/vie".into(), ..Default::default() };
+        config.agents.insert("vie".into(), agent);
+        std::fs::create_dir_all(dir.path().join("hub/profiles/vie")).unwrap();
+        std::fs::write(dir.path().join("hub/profiles/vie/config.yaml"),
+                       "terminal:\n  backend: docker\n  docker_volumes:\n    - /Users/me/Documents:/workspace/docs\n").unwrap();
+        let command = data(json!({"command": "rm -rf /workspace/docs", "description": "recursive delete",
                                   "pattern_key": "recursive delete"}));
         let code = data(json!({"command": "import os", "description": "execute_code", "pattern_key": "execute_code"}));
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &command), Some(("command", false)));
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &code), Some(("command", false)));
-        assert_eq!(auto_hermes(&config, "local", "run_1", &command), None, "on this machine: the person's");
-        let own = data(json!({"command": "write SOUL.md", "description": "x", "pattern_key": "protected_instruction_file"}));
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &own), None);
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &command), None);
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &code), None);
+        set_level(&config, CRITICAL).unwrap();
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &command), None, "« Seulement le critique » never takes it");
     }
 
     #[test]

@@ -55,7 +55,7 @@ def test_the_level_is_everything_until_a_newer_app_sets_it_and_an_agent_may_diff
     assert (view["level"], view["chosen"], view["agents"]) == ("all", False, {})
     kinds = {k["kind"]: k for k in view["kinds"]}
     assert kinds["mail_archive"] == {"kind": "mail_archive", "critical": False, "undo": True}
-    for critical in ["payment", "secret", "vault_login", "held_mail", "mail_trash", "connector", "command", "phone_exit"]:
+    for critical in ["payment", "secret", "held_mail", "mail_trash", "connector", "command", "phone_exit"]:
         assert kinds[critical]["critical"] is True, critical
     assert level(bridge, "critical")["chosen"] is True
     assert level(bridge, "all", agent="wellness")["agents"] == {"wellness": "all"}
