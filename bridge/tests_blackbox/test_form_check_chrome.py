@@ -5,10 +5,15 @@ API key the agent typed is not sent, and the agent reads the sentence it tells i
 
 Needs a Chromium (`BIP_CHROME`) and the proxy (`BIP_BROWSER_MCP`): skipped without (test_signup_guard_chrome.py)."""
 import time
+from pathlib import Path
 
 import pytest
 
+import test_signup_guard_chrome as guard
 from test_signup_guard_chrome import Session, pytestmark  # noqa: F401  (the same skip)
+
+# the stand-in whose keys are the real server's (dom_handler's descriptors: Enter sends « \\r », so it submits)
+STAND_IN = Path(__file__).parent / "fixtures" / "form_check"
 
 FORM = """<!doctype html><meta charset="utf-8"><title>Terra Moka</title>
 <h1>Carte cadeau</h1>
@@ -21,7 +26,8 @@ FORM = """<!doctype html><meta charset="utf-8"><title>Terra Moka</title>
 
 
 @pytest.fixture()
-def browser():
+def browser(monkeypatch):
+    monkeypatch.setattr(guard, "FIXTURES", STAND_IN)
     session = Session()
     site = session.dir / "site"
     port = session.site.server_address[1]
