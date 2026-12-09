@@ -74,7 +74,7 @@ pub fn line(lang: &str, name: &str) -> String {
 /// the first person (« je m'appelle Alex », « my name is Alex »); « Nombre d'enfants : 2 » is not one.
 static NAMED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r#"(?i)(?:^|[\s«"“'(\-•*])(?:pr[ée]nom|first[ -]?name|given[ -]name|vorname|rufname|nombre|voornaam|"#,
+        r#"(?i)(?:^|[«"“'(\-•*·|;])\s*(?:pr[ée]nom|first[ -]?name|given[ -]name|vorname|rufname|nombre|voornaam|"#,
         r#"roepnaam|name|nom|naam)\s*:\s*[«"“]?\s*(?-i:\p{Lu})"#,
         r#"|(?i)\b(?:je m['’]appelle|je me nomme|je suis|my name is|i['’]m called|call me|appelle-moi|ich hei(?:ß|ss)e|"#,
         r#"mein name ist|me llamo|mi nombre es|ik heet|mijn naam is|(?:user|person|their|his|her)['’]?s? name is|"#,
@@ -86,9 +86,12 @@ static NAMED: LazyLock<Regex> = LazyLock::new(|| {
 /// A fact that starts with the person's name (« Alex, 41 ans, vit à Lyon », « Sam lives in Leeds »: how an import
 /// or the guide writes who they are; notebook::self_names reads the same).
 static STARTS_NAMED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"^[«"“\-•*\s]*\p{Lu}[\p{Ll}'’-]+(?: \p{Lu}[\p{Ll}'’-]+)?(?:, | est | is | ist | es | vit | lives | wohnt | vive | woont )"#,
-    )
+    Regex::new(concat!(
+        r#"^[«"“\-•*\s]*\p{Lu}[\p{Ll}'’-]+(?: \p{Lu}[\p{Ll}'’-]+, |(?: \p{Lu}[\p{Ll}'’-]+)?"#,
+        // one word then a comma is a name only before an age (« Alex, 41 ans »; « Marié, deux enfants » is none)
+        r#"(?:, \d{1,3}(?: ?(?:ans|years?|y/?o|Jahre|años|jaar)\b|,)"#,
+        r#"| est | is | ist | es | vit | lives | wohnt | vive | woont ))"#,
+    ))
     .expect("a valid pattern")
 });
 
@@ -227,6 +230,8 @@ mod tests {
             "Je suis Alex",
             "« Alex, 41 ans, vit à Lyon, deux enfants » (importé depuis ChatGPT)",
             "Sam lives in Leeds",
+            "Alex Martin, développeur à Lyon",
+            "Prénom : Alex · 41 ans",
         ] {
             assert!(names_person(entry), "{entry}");
         }
@@ -241,6 +246,15 @@ mod tests {
             "Vit à Lyon",
             "Aime cuisiner en semaine",
             "Centres d'intérêt : cuisine et sport",
+            // a capitalised word then a comma is no name (review 09/12: these stopped the question for good)
+            "Marié, deux enfants",
+            "Végétarien, aime courir",
+            "Vegetarian, loves running",
+            "Retraité, 2 petits-enfants",
+            // another thing's name, not theirs
+            "Company name: Kerfy Studio",
+            "Dog's name: Rex",
+            "Travaille chez Acme, nom du projet : Hermes",
         ] {
             assert!(!names_person(entry), "{entry}");
         }
