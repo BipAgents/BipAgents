@@ -1802,22 +1802,46 @@ pub fn build_router() -> Router<AppState> {
         .route("/approvals", get(approvals))
 }
 
+/// What `/health` last learnt of the voice servers (None: never asked yet).
+static VOICES_SEEN: std::sync::Mutex<Option<(Option<bool>, Option<bool>)>> = std::sync::Mutex::new(None);
+/// How long `/health` waits for the voice servers once it has an answer of before (lab 09/12: a place held at its
+/// MemoryHigh slowed the shared Pocket, and every `/health` took its 2 s timeout; the door itself answered at once).
+pub const HEALTH_VOICES_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+
 async fn health(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    let probe = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let tts = &state.tts;
+            let seen = tokio::join!(
+                async {
+                    match tts.pocket.as_ref() {
+                        Some(engine) => tts.reachable(Some(engine)).await,
+                        None => None,
+                    }
+                },
+                async {
+                    match tts.server.as_ref() {
+                        Some(engine) => tts.reachable(Some(engine)).await,
+                        None => None,
+                    }
+                },
+            );
+            *VOICES_SEEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(seen);
+            seen
+        })
+    };
+    let before = *VOICES_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    // the first time, the answer waits for them (at most their 2 s); then never more than HEALTH_VOICES_WAIT: the
+    // last answer stands in, the probe going on to update it
+    let (pocket_ok, server_ok) = match before {
+        None => probe.await.unwrap_or((None, None)),
+        Some(seen) => match tokio::time::timeout(HEALTH_VOICES_WAIT, probe).await {
+            Ok(Ok(now)) => now,
+            _ => seen,
+        },
+    };
     let tts = &state.tts;
-    let (pocket_ok, server_ok) = tokio::join!(
-        async {
-            match tts.pocket.as_ref() {
-                Some(engine) => tts.reachable(Some(engine)).await,
-                None => None,
-            }
-        },
-        async {
-            match tts.server.as_ref() {
-                Some(engine) => tts.reachable(Some(engine)).await,
-                None => None,
-            }
-        },
-    );
     // « voice_server »: the person's own voice model (null: none; false: set up, down for now).
     let mut body = json!({
         "ok": true, "version": VERSION, "pocket": pocket_ok,

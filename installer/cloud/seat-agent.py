@@ -1484,7 +1484,7 @@ RESERVE_HIGH_MB = 384
 # Pocket run, and user.slice, where podman puts the containers) gets its own MemoryHigh, DOOR_MB less (a quarter of a
 # small reserve's: room for the door and the backups' own slice), so the agents slow themselves before the slice does. The door is kept from the slice's reclaim
 # too (MemoryMin/MemoryLow on it and on every parent: the lab's 11 answers out of 11).
-DOOR_SLICE = "bipagents-door.slice"
+DOOR_SLICE = "bipagents_door.slice"
 DOOR_MB = 256                # the bridge (47 to 173 MB measured 09/12, most of it files the kernel keeps) and the
                              # backups' slice (held to 192 MB by its own MemoryHigh: backup.py BACKUP_SLICE)
 DOOR_MIN_MB = 128

@@ -186,7 +186,7 @@ PODMAN_NAMESPACE = "ExecStartPre=+/bin/sh -c 'command -v podman >/dev/null && po
 # `door_settings`), and kept from reclaim. A place full of agents used to slow its own bridge with it: the TLS door
 # stalled and the apps said « offline » (server 1, 09/12). Elsewhere (an install of one's own) nothing sets those
 # limits and the slice changes nothing.
-DOOR_SLICE = "bipagents-door.slice"
+DOOR_SLICE = "bipagents_door.slice"   # no dash: systemd nests « a-b.slice » under « a.slice » (seen on the lab)
 DOOR_MEMORY = "MemoryMin=128M\nMemoryLow=192M\n"
 DOOR_SLICE_UNIT = f"""[Unit]
 Description=BipAgents: the place's door (its bridge), out of its agents' memory share

@@ -161,7 +161,7 @@ RESTIC_GOGC = "25"
 # the first given back), never by pushing the place's Hermes into swap (the lab of 09/12: a first backup left
 # ~440 MB of the gateway in zram). Never a MemoryMax: restic killed mid-way leaves a lock (02/12); over its share it
 # only slows down. GOMEMLIMIT is then cut from that share.
-BACKUP_SLICE = "bipagents-backup.slice"
+BACKUP_SLICE = "bipagents_backup.slice"
 BACKUP_HIGH_MB = 192
 BACKUP_SLICE_UNIT = ("[Unit]\nDescription=BipAgents: this place's backups, beside its agents' memory share\n\n"
                      f"[Slice]\nMemoryHigh={BACKUP_HIGH_MB}M\n")

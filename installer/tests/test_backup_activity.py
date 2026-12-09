@@ -442,7 +442,7 @@ def test_the_thinning_keeps_everything_of_the_last_two_hours(tmp_path):
 
 def test_the_units_look_every_5_minutes_at_their_own_minute_and_the_button_still_backs_up_now(tmp_path):
     made = dict(backup.units(tmp_path / "repo", tmp_path / "python"))
-    assert set(made) == {"bipagents-backup.slice", "bipagents-backup.service", "bipagents-backup-check.service",
+    assert set(made) == {"bipagents_backup.slice", "bipagents-backup.service", "bipagents-backup-check.service",
                          "bipagents-backup.timer"}
     now, look, timer = (made["bipagents-backup.service"], made["bipagents-backup-check.service"],
                         made["bipagents-backup.timer"])

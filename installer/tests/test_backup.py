@@ -338,16 +338,16 @@ def test_backups_run_in_their_own_slice_beside_the_agents_share(tmp_path):
     assert made[backup.BACKUP_SLICE] == backup.BACKUP_SLICE_UNIT
     assert "[Slice]\nMemoryHigh=192M\n" in backup.BACKUP_SLICE_UNIT and "MemoryMax" not in backup.BACKUP_SLICE_UNIT
     for name in ("bipagents-backup.service", "bipagents-backup-check.service"):
-        assert "\nSlice=bipagents-backup.slice\n" in made[name]
+        assert "\nSlice=bipagents_backup.slice\n" in made[name]
     assert "Slice=" not in made["bipagents-backup.timer"]
     cgroup, root = tmp_path / "cgroup", tmp_path / "fs"
-    own = root / "user.slice" / "user-1002.slice" / "user@1002.service" / "bipagents-backup.slice"
+    own = root / "user.slice" / "user-1002.slice" / "user@1002.service" / "bipagents_backup.slice"
     own.mkdir(parents=True)
     (own / "memory.high").write_text("%d\n" % (192 * backup.MIB))
     place = own.parent.parent
     (place / "memory.high").write_text("%d\n" % (768 * backup.MIB))
     (place / "memory.max").write_text("%d\n" % (896 * backup.MIB))
-    cgroup.write_text("0::/user.slice/user-1002.slice/user@1002.service/bipagents-backup.slice/"
+    cgroup.write_text("0::/user.slice/user-1002.slice/user@1002.service/bipagents_backup.slice/"
                       "bipagents-backup-check.service\n")
     assert backup.memory_env(cgroup, root) == {"GOGC": backup.RESTIC_GOGC, "GOMEMLIMIT": "144MiB"}
     # its slice without a share (an install of one's own): the place's room, as before
@@ -364,6 +364,6 @@ def test_installed_backups_move_to_their_slice_at_the_update(tmp_path, monkeypat
     monkeypatch.setattr(runner, "run", lambda args, **kw: None)
     assert "own slice" in migrations.backup_slice(runner, tmp_path)
     assert (units / backup.BACKUP_SLICE).read_text() == backup.BACKUP_SLICE_UNIT
-    assert "Slice=bipagents-backup.slice" in (units / "bipagents-backup-check.service").read_text()
+    assert "Slice=bipagents_backup.slice" in (units / "bipagents-backup-check.service").read_text()
     assert migrations.BACKUP_SLICE in migrations.BRIDGE_ONLY
     assert migrations.backup_slice(runner, tmp_path / "none") == "no backups here"

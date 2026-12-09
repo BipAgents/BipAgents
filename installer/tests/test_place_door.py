@@ -36,7 +36,7 @@ def test_the_bridge_service_runs_in_the_door_slice_kept_from_reclaim(tmp_path):
     assert f"Slice={DOOR_SLICE}\n" in bridge and "MemoryMin=128M\n" in bridge and "MemoryLow=192M\n" in bridge
     assert bridge.index("Slice=") < bridge.index("[Install]")
     path, content = door_slice(inst)
-    assert path == tmp_path / ".config" / "systemd" / "user" / "bipagents-door.slice"
+    assert path == tmp_path / ".config" / "systemd" / "user" / "bipagents_door.slice"
     assert "[Slice]\nMemoryMin=128M\nMemoryLow=192M\n" in content
     # nothing else in the door: Hermes and Pocket stay on the agents' side
     for other in (hermes_service(inst, "linux", "/h/hermes", tmp_path / ".hermes")[2], pocket_service(inst, "linux", "fr")[2]):
@@ -55,8 +55,8 @@ def test_an_installed_bridge_moves_to_the_door_at_the_update(tmp_path):
     runner.run = lambda args, **kw: ran.append(args) or ""
     said = migrations.bridge_door(runner, tmp_path)
     text = (units / "bipagents-bridge.service").read_text()
-    assert text == old.replace("ExecStart=", "Slice=bipagents-door.slice\nMemoryMin=128M\nMemoryLow=192M\nExecStart=")
-    assert (units / "bipagents-door.slice").read_text() == DOOR_SLICE_UNIT
+    assert text == old.replace("ExecStart=", "Slice=bipagents_door.slice\nMemoryMin=128M\nMemoryLow=192M\nExecStart=")
+    assert (units / "bipagents_door.slice").read_text() == DOOR_SLICE_UNIT
     assert "next start" in said and ["systemctl", "--user", "daemon-reload"] in ran
     assert "already" in migrations.bridge_door(runner, tmp_path)
     assert (units / "bipagents-bridge.service").read_text() == text   # once
@@ -81,7 +81,7 @@ def _slice(root, uid, door, high=1520, agents=None, low=None):
         (manager / where).mkdir(parents=True, exist_ok=True)
         (manager / where / "memory.high").write_text("max\n" if agents is None else "%d\n" % (agents * MB))
     if door:
-        (manager / "bipagents-door.slice").mkdir()
+        (manager / "bipagents_door.slice").mkdir()
     for name, value in {"memory.high": high * MB, "memory.max": (high + 128) * MB, "memory.swap.max": 1240 * MB,
                         "cpu.weight": 100, "pids.max": 8192}.items():
         (place / name).write_text("%d\n" % value)
@@ -148,5 +148,5 @@ def test_a_place_stuck_is_judged_on_its_agents_share(tmp_path):
     (place / "memory.pressure").write_text("some avg10=80.00 avg60=1 avg300=1 total=1\nfull avg10=60.00 avg60=1 avg300=1 total=1\n")
     (place / "memory.events").write_text("low 0\nhigh 42\nmax 0\noom 0\n")
     assert agent.held_full(1000, str(root)) == 42
-    (root / "user-1000.slice" / "user@1000.service" / "bipagents-door.slice").rmdir()
+    (root / "user-1000.slice" / "user@1000.service" / "bipagents_door.slice").rmdir()
     assert agent.held_full(1000, str(root)) is None   # without a door: under its MemoryHigh, not held
