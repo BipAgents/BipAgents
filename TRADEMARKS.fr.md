@@ -10,7 +10,7 @@ que ce sont les marques du projet : son nom et son icône.
 
 - Le nom **BipAgents** (écrit aussi **Bip Agents**).
 - L'icône de l'app, « G1-A » : la Goutte corail qui regarde trois ondes Live sur un fond graphite
-  (`App/Assets.xcassets/AppIcon.appiconset/`, `android/app/src/main/res/mipmap-*/`,
+  (`App/Assets.xcassets/AppIconG1A.appiconset/`, `android/app/src/main/res/mipmap-*/`,
   `android/app/src/main/res/values/ic_launcher_background.xml`, l'icône des sites), et les anciennes icônes de l'app
   (ce que dessine `scripts/pixel/icon.py`).
 
