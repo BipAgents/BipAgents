@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::extract::{Path as UrlPath, State};
@@ -205,6 +205,22 @@ struct Store {
 
 static LOCK: Mutex<()> = Mutex::new(());
 static ACTIVE: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// One run of a rule at a time, and its undo after it (fix-bridge-screen-paths, 09/12: the Outlook rules test red twice
+/// under load). « Annuler » on a rule's line while its first run was still filing found nothing to put back, stopped
+/// the rule, then the run filed on and its mails stayed filed. A run and an undo of the same rule now hold its lock:
+/// the undo waits for the run, then puts back what it did; a run after a stop finds no rule and files nothing. These
+/// locks for the IMAP boxes (blocking threads); outlook_rules.rs has async ones.
+static RUNS: LazyLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn run_lock(id: &str) -> Arc<Mutex<()>> {
+    RUNS.lock().unwrap_or_else(|e| e.into_inner()).entry(id.to_string()).or_default().clone()
+}
+
+/// Whether rule `id` is still on (not stopped).
+pub fn exists(config: &Config, id: &str) -> bool {
+    load(config).rules.iter().any(|r| r.id == id)
+}
 
 fn store_path(config: &Config) -> PathBuf {
     PathBuf::from(config.data_dir()).join("mail").join("rules.json")
@@ -738,6 +754,8 @@ fn account_of(config: &Config, rule: &Rule) -> Option<Dict> {
 
 /// Files the mails already there for a rule just turned on (its folder read again, headers only).
 pub fn run_existing(config: &Config, id: &str, opener: &Connect) -> anyhow::Result<()> {
+    let lock = run_lock(id);
+    let _running = lock.lock().unwrap_or_else(|e| e.into_inner());
     let Some(rule) = load(config).rules.into_iter().find(|r| r.id == id) else { return Ok(()) };
     if rule.existing_done {
         return Ok(());
@@ -837,6 +855,11 @@ pub fn sort_new(config: &Config, account_id: &str, rows: &[Row], opener: &Connec
     };
     let mut filed = 0;
     for (rule, mine) in work {
+        let lock = run_lock(&rule.id);
+        let _running = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !exists(config, &rule.id) {
+            continue; // stopped meanwhile
+        }
         match apply_rows(&mut conn, &rule, &mine) {
             Ok(run) => {
                 filed += run.count;
@@ -858,6 +881,8 @@ pub fn sort_new(config: &Config, account_id: &str, rows: &[Row], opener: &Connec
 
 /// The undo of a rule's last run: moved mails back in its folder, marked ones unread again. The number put back.
 pub fn undo_last(config: &Config, agent: Option<&str>, id: &str, opener: &Connect) -> Result<usize, String> {
+    let lock = run_lock(id);
+    let _after_its_run = lock.lock().unwrap_or_else(|e| e.into_inner());
     let Some(rule) = load(config).rules.into_iter().find(|r| r.id == id && agent.is_none_or(|a| a == r.agent)) else {
         return Err("no such rule (mail_bulk action rules lists them)".into());
     };
