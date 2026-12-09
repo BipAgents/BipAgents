@@ -2790,8 +2790,9 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
     Ok(web::ok(body))
 }
 
-/// How long « Oui » to an event waits for it to be written, for its card's line.
-const CARD_WAIT_SECONDS: u64 = 20;
+/// How long « Oui » to an event waits for it to be written, for its card's line: under the iPhone app's 15 s request
+/// timeout with room to spare (past it, the card's buttons came back with an error while the event was written).
+const CARD_WAIT_SECONDS: u64 = 10;
 
 /// What the bridge did at « Oui » (a reminder, an event), as the answered card's line: in the answer (`done`) and kept
 /// with its decision (approvals_log.rs `result`: card_place.rs `answered_via` copies it into the conversation's), so

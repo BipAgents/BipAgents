@@ -1917,3 +1917,9 @@ fn the_done_line_is_in_the_answer_and_kept_with_the_decision() {
     assert!(body.get("done").is_none());
     assert_eq!(crate::approvals_log::result_of(&config, "vie", &format!("{RUN_PREFIX}{}", page.id), &page.id), None);
 }
+
+/// An event's « Oui » holds `/v1/approve` while it waits for its outcome: the iPhone app gives up on a request after
+/// 15 s (BridgeClient.swift `request`, `timeoutInterval: 15`) and puts the card's buttons back with an error, while the
+/// bridge writes the event anyway. The wait, the phone's included, ends well before, with room for a slow network
+/// (checked when the tests build).
+const _: () = assert!(CARD_WAIT_SECONDS + 5 <= 15 && (PHONE_WAIT_SECONDS as u64) < CARD_WAIT_SECONDS);
