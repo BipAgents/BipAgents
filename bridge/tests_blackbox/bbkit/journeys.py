@@ -1,7 +1,7 @@
 """The release journeys' bridge (docs/release-journeys.md): ONE real bridge (the release build, `BRIDGE_CMD`) over the
 fake Hermes, whose runs are answered by the scripted model (`bbkit/model.py`), with what a person's install has: agent
-« Vie » (`vie`) served by the hub, its tools isolated in Hermes' sandbox (so its sites and connectors cards exist), its
-own files served (`[media] roots`), its tools to the bridge open (pages, maps, secrets, sites, connectors).
+« Vie » (`vie`) served by the hub, its tools isolated in Hermes' sandbox (so its connectors cards exist), its
+own files served (`[media] roots`), its tools to the bridge open (pages, maps, secrets, connectors).
 
 Used by the black-box journeys (`test_journeys.py`, the apps' HTTP calls) and by `serve_journeys.py` (the same bridge
 for the iPhone's and Android's journeys, which drive the real apps against it).
@@ -262,10 +262,6 @@ def journey_bridge(bridges, fakes, word_gap: float = 0.06, name: str = "journeys
             kept["id"] = made.json()["id"]
         return journey.mcp("/v1/agent-tools/vault", "vault_login", {})
 
-    def sites(words: str) -> str:
-        return journey.mcp("/v1/agent-tools/files", "sandbox_sites_request",
-                           {"host": "connect.garmin.example", "reason": "le connecteur Garmin"})
-
     def connector(words: str) -> str:
         from test_connectors import REGISTER
         return journey.mcp("/v1/agent-tools/connectors", "connector_register", REGISTER)
@@ -275,7 +271,7 @@ def journey_bridge(bridges, fakes, word_gap: float = 0.06, name: str = "journeys
     # row instead (an older Hermes), to compare.
     inline = os.environ.get("JOURNEYS_PHOTOS") == "inline"
     journey.model = ScriptedModel(fakes.hermes, files, FILES_ROOT, word_gap=word_gap,
-                                  calls={"page": page, "map": map_, "secret": secret, "sites": sites,
+                                  calls={"page": page, "map": map_, "secret": secret,
                                          "connector": connector, "page_with": page_with, "memory_page": memory_page,
                                          "login_secret": login_secret, "vault_login": vault_login},
                                   profile=None if inline else profile(hub, AGENT),

@@ -80,12 +80,12 @@ def test_adopt_plans_then_moves_each_mount_and_undoes(bridges, fakes):
     assert f"move  {folder}/data -> volume bipagents-wellness-data at {agent_path}/data (copied once, 2 files" in out
     assert f"drop  {alex}/.hermes/media (Hermes' media folder" in out
     assert f"drop  {alex}/.garmin-mcp (a connector's credentials, used by the MCP server « garmin »" in out
-    # The credentials its own scripts use (kept before, the agent not isolated): linked, and the sites they need.
+    # The credentials its own scripts use (kept before, the agent not isolated): linked (no site to allow since 09/12).
     assert (f"link  {alex}/.oura-mcp -> volume bipagents-wellness-oura-mcp at /home/hermes/.oura-mcp (programs outside "
             "the sandbox keep writing it: a connector's credentials that the agent's own files use (scripts/oura.py)"
             in out)
     assert f"the folder renamed {alex}/.oura-mcp.before-adopt as a backup" in out
-    assert "it will need these sites allowed: api.ouraring.com, cloud.ouraring.com (--allow-sites" in out
+    assert "sites allowed" not in out and "--allow-sites" not in out
     assert "then: isolated, no folder of this machine in its sandbox" in out
     assert "dry run: nothing changed" in out
     assert "token" not in out.replace(".oura-mcp/token", "")      # never a file's content
@@ -228,7 +228,7 @@ def test_an_agent_in_its_space_keeps_its_folder_of_notes_in_a_volume(bridges, fa
 def test_a_folder_the_connectors_write_is_linked_not_copied(bridges, fakes):
     """The owner's case: the health connectors (MCP servers on Hermes' side) write SQLite databases in the agent's
     data/ every few hours, its sandbox's scripts read them; a copy made once would go stale. Linked: the volume at the
-    folder's path; the credentials its scripts use too, and their sites allowed in the same run (--allow-sites)."""
+    folder's path; the credentials its scripts use too (no site to allow since 09/12)."""
     bridge, hub, folder, alex, mounts, places = setup(bridges, fakes)
     data = config_yaml(folder)
     data["mcp_servers"]["garmin"]["env"]["GARMIN_DB"] = f"{folder}/data/garmin.db"
@@ -244,7 +244,7 @@ def test_a_folder_the_connectors_write_is_linked_not_copied(bridges, fakes):
     assert f"link  {folder}/bin -> volume bipagents-wellness-bin at /home/hermes/.hermes/profiles/wellness/bin (read-only)" in out
     assert "you asked for it (--link)" in out
     assert not (folder / "data").is_symlink()                                    # a dry run
-    done = bridge.cli("sandbox", "adopt", "--agent", "wellness", "--link", f"{folder}/bin", "--allow-sites")
+    done = bridge.cli("sandbox", "adopt", "--agent", "wellness", "--link", f"{folder}/bin")
     assert done.returncode == 0, done.stderr
     agent_path = "/home/hermes/.hermes/profiles/wellness"
     assert f"bipagents-wellness-data:{agent_path}/data" in volumes_of(folder)
@@ -255,9 +255,7 @@ def test_a_folder_the_connectors_write_is_linked_not_copied(bridges, fakes):
     (folder / "data" / "garmin.db").write_bytes(b"SQLite format 3")
     assert (places["data"] / "garmin.db").read_bytes() == b"SQLite format 3"
     assert oct((places["data"] / "steps.csv").stat().st_mode & 0o777) == "0o666"
-    sites = json.loads((bridge.state_dir / "sandbox-sites.json").read_text())["agents"]["wellness"]["sites"]
-    assert [(s["host"], s["by"]) for s in sites] == [("api.ouraring.com", "adopt"), ("cloud.ouraring.com", "adopt")]
-    assert "sites allowed for its programs" in done.stdout
+    assert "sites allowed" not in done.stdout
     state = json.loads((bridge.state_dir / "sandbox.json").read_text())["adopted"]["wellness"]
     kinds = {v["name"]: v["kind"] for v in state["volumes"]}
     assert kinds["bipagents-wellness-data"] == "link" and kinds["bipagents-wellness-skills"] == "code"
