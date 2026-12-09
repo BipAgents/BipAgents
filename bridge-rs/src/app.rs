@@ -2164,6 +2164,8 @@ fn assemble(state: &AppState) -> Router {
         .layer(middleware::from_fn(method_not_allowed_detail))
         // a person's action that succeeded: the place is used (used.rs, freed beta places)
         .layer(middleware::from_fn(crate::used::note))
+        // a request that may have changed an agent's tools: its open MCP streams look now (mcp_sessions.rs)
+        .layer(middleware::from_fn(crate::mcp_sessions::poke_after_change))
         .layer(middleware::from_fn_with_state(state.clone(), crate::place_move::guard))
         .layer(middleware::from_fn_with_state(state.clone(), crate::files::upload_size_limit))
         .layer(middleware::from_fn(crate::body_limit::body_limit))

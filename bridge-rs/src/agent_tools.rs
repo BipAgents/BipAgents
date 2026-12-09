@@ -518,11 +518,16 @@ fn own_tools(config: &Config, agent: &AgentConfig, offer: bool) -> Vec<Value> {
 
 /// The agents whose tools now differ from what their latest MCP session listed, each with since when (Unix time):
 /// their Hermes hasn't fetched the new list yet (mcp_sessions.rs). An agent with no session isn't stale.
+/// A difference seen for the first time here (a change nothing poked for) pokes the streams, so the agent is told on
+/// its stream now rather than restarted for it.
 pub fn stale_agents(config: &Config) -> Vec<(String, f64)> {
-    crate::mcp_sessions::SESSIONS.stale(
-        |name| config.agent(Some(name)).map(|agent| version_of(&tools_for(config, agent))),
-        py::time_time(),
-    )
+    let now = py::time_time();
+    let stale = crate::mcp_sessions::SESSIONS
+        .stale(|name| config.agent(Some(name)).map(|agent| crate::mcp_sessions::fingerprint(config, agent)), now);
+    if stale.iter().any(|(_, since)| *since == now) {
+        crate::mcp_sessions::poke();
+    }
+    stale
 }
 
 /// Whether `agent` reads a calendar: the phone's, one of its mailboxes' (caldav.rs), the person's Google Calendar
@@ -2252,6 +2257,9 @@ async fn mcp_call(
         crate::tool_answers::settle(SERVER_NAME, &agent.name, &mut result);
         return Ok(crate::web::json_response(200, &rpc_result(&request_id, Value::Object(result))));
     }
+    // a tool call may change its tools (a role given, a card asked, « arrête de me proposer »): the streams look
+    // when it is answered (the work's own poke below, for a call answered as a stream)
+    let _poke = crate::mcp_sessions::PokeOnDrop;
     let name = tk::str_or_empty(params.get("name"));
     let arguments = match params.get("arguments") {
         Some(Value::Object(map)) => map.clone(),
@@ -2775,6 +2783,7 @@ async fn mcp_call(
                 }
             }
         }
+        crate::mcp_sessions::poke(); // done: its tools may have changed
         result
     });
     let accept = headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("");
@@ -2849,6 +2858,7 @@ async fn server_stream(State(state): State<AppState>, uri: axum::http::Uri, head
             if !sessions.serves(&id, number) {
                 break; // ended (DELETE), or a newer stream of the session took over
             }
+            let seen = sessions.generation();
             let config = state.config();
             // a spare (agent_pool.rs) too: its stream stays open (lab 09/12: closed at once, its Hermes opened it
             // again about once a second, forever)
@@ -2862,7 +2872,9 @@ async fn server_stream(State(state): State<AppState>, uri: axum::http::Uri, head
                 quiet_since = Instant::now();
             }
             drop(config);
-            sessions.wait(crate::mcp_sessions::CHECK_SECONDS).await;
+            // asleep until a poke, its end or its keepalive (lab 09/12: a look every 5 s on every stream)
+            let left = crate::mcp_sessions::KEEPALIVE_SECONDS - quiet_since.elapsed().as_secs_f64();
+            sessions.wait_stream(&id, number, seen, left.max(0.05)).await;
         }
     };
     let mut response = Response::new(Body::from_stream(events));
@@ -2949,6 +2961,40 @@ mod tests {
         assert_eq!(agent_for(&config, token).map(|a| a.name), Some(id.clone()), "known while it is made");
         crate::agent_pool::release(std::slice::from_ref(&id));
         assert!(agent_for(&config, token).is_none(), "neither made nor in the pool: unknown");
+    }
+
+    /// Lab 09/12: each open stream worked its agent's tool set out every 5 s (`mcp_sessions::fingerprint`): ~87 at
+    /// rest. Now once per agent per poke (or per `SAFETY_SECONDS`), shared by all its streams and the restarter.
+    #[test]
+    fn the_tool_set_is_worked_out_once_per_poke_for_all_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(40));
+        config.hermes.home = dir.path().join("hermes").to_string_lossy().into_owned();
+        config.outbox.db_path = dir.path().join("data/outbox.db").to_string_lossy().into_owned();
+        let agent = AgentConfig { name: format!("once-{}", py::token_hex(4)), display_name: "Once".into(), ..Default::default() };
+        config.agents.insert(agent.name.clone(), agent.clone());
+        let sessions = &crate::mcp_sessions::SESSIONS;
+        // (the other tests of the process poke too: each poke may cost one more, never more)
+        let (before, poked) = (crate::mcp_sessions::worked_out(&agent.name), sessions.generation());
+        let first = crate::mcp_sessions::fingerprint(&config, &agent);
+        for _ in 0..20 {
+            assert_eq!(crate::mcp_sessions::fingerprint(&config, &agent), first, "20 streams: the same set");
+        }
+        let pokes = sessions.generation() - poked;
+        assert!(crate::mcp_sessions::worked_out(&agent.name) - before <= 1 + pokes, "once, not 21 times");
+        assert_eq!(first, version_of(&tools_for(&config, &agent)));
+        // a poke: worked out again
+        let (before, poked) = (crate::mcp_sessions::worked_out(&agent.name), sessions.generation());
+        crate::mcp_sessions::poke();
+        crate::mcp_sessions::fingerprint(&config, &agent);
+        crate::mcp_sessions::fingerprint(&config, &agent);
+        let pokes = sessions.generation() - poked;
+        let done = crate::mcp_sessions::worked_out(&agent.name) - before;
+        assert!(done >= 1 && done <= pokes, "{done} for {pokes} pokes");
+        // another configuration (a new Arc): never another's set
+        let mut other = config.clone();
+        other.agents.insert("someone-else".into(), AgentConfig { name: "someone-else".into(), ..Default::default() });
+        assert_eq!(crate::mcp_sessions::fingerprint(&other, &agent), version_of(&tools_for(&other, &agent)));
     }
 
     #[test]
