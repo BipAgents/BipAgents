@@ -76,7 +76,64 @@ fn sign_ins_gemini_and_mistral_are_kept_from_googles_data() {
     assert!(kept("anthropic", ""), "no API key: Claude's sign-in");
     assert!(kept_in("anthropic", "", env_folder("CLAUDE_CODE_OAUTH_TOKEN=x\nANTHROPIC_API_KEY=y\n").path()));
     assert!(kept_in("anthropic", "", env_folder("ANTHROPIC_TOKEN=sk-ant-oat01-x\nANTHROPIC_API_KEY=y\n").path()));
-    assert!(!kept_in("anthropic", "", env_folder("ANTHROPIC_TOKEN=sk-ant-api-x\nANTHROPIC_API_KEY=y\n").path()));
+    // any ANTHROPIC_TOKEN: Hermes then seeds its OAuth grants into the pool beside the key
+    assert!(kept_in("anthropic", "", env_folder("ANTHROPIC_TOKEN=sk-ant-api-x\nANTHROPIC_API_KEY=y\n").path()));
+    assert!(kept_in("anthropic", "", env_folder("ANTHROPIC_API_KEY=sk-ant-oat01-x\n").path()), "an OAuth token as the key");
+}
+
+/// A provider kept by name keeps its credentials at an allowed address: xAI's and Claude's sign-ins at their APIs' hosts,
+/// any other named provider; `custom` at Anthropic's address only with an API key.
+#[test]
+fn an_allowed_address_beside_a_kept_provider_is_kept() {
+    let key = env_folder("ANTHROPIC_API_KEY=sk-ant-api-test\n");
+    for (provider, url) in [
+        ("xai-oauth", "https://api.x.ai/v1"),
+        ("grok-oauth", "https://api.x.ai/v1"),
+        ("claude", "https://api.anthropic.com"),
+        ("claude-code", "https://api.anthropic.com"),
+        ("openai-codex", "https://api.openai.com/v1"),
+        ("gemini", "https://api.openai.com/v1"),
+        ("deepseek", "https://api.openai.com/v1"),
+        ("openrouter", "https://api.x.ai/v1"),
+        ("anthropic", "http://api.anthropic.com.evil.com/v1"),
+        ("openai-api", "https://api.openai.com.evil.com/v1"),
+        ("xai", "https://x.ai.example.com/v1"),
+        ("custom", "https://api.openai.com@evil.com/v1"),
+        ("custom", "https://openai.example.com/v1"),
+        ("custom", "https://evil-local.example.com/v1"),
+        ("custom", "https://example.local.evil.com/v1"),
+        ("custom", "http://[2001:db8::1]:8080/v1"),
+        ("custom", "http://[::ffff:8.8.8.8]:8080/v1"),
+        ("custom", "http://100.63.255.255:8080/v1"),
+        ("custom", "http://100.128.0.1:8080/v1"),
+    ] {
+        assert!(kept_in(provider, url, key.path()), "{provider} {url}: not kept");
+    }
+    assert!(kept("custom", "https://api.anthropic.com/v1"), "Anthropic's address without an API key");
+    assert!(!kept("", "https://api.openai.com/v1"), "no provider named, OpenAI's address");
+    assert!(!kept("custom", "http://[fd12:3456::1]:8080/v1"), "IPv6 unique local");
+}
+
+/// Hermes' credential pool: an Anthropic OAuth row in the profile's `auth.json`, or in the install's that a profile
+/// borrows, may be used beside the API key.
+#[test]
+fn an_anthropic_oauth_row_in_the_pool_is_a_sign_in() {
+    let root = tempfile::tempdir().unwrap();
+    let profile = root.path().join("profiles").join("a");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join(".env"), "ANTHROPIC_API_KEY=sk-ant-api-test\n").unwrap();
+    let api_rows = r#"{"credential_pool": {"anthropic": [{"auth_type": "api_key", "source": "env:ANTHROPIC_API_KEY"}]}}"#;
+    let oauth_rows = r#"{"credential_pool": {"anthropic": [{"auth_type": "oauth", "source": "manual:x"}]}}"#;
+    assert!(!kept_in("anthropic", "", &profile), "an API key alone");
+    std::fs::write(profile.join("auth.json"), api_rows).unwrap();
+    assert!(!kept_in("anthropic", "", &profile), "API key rows");
+    std::fs::write(root.path().join("auth.json"), oauth_rows).unwrap();
+    assert!(kept_in("anthropic", "", &profile), "the install's OAuth row");
+    std::fs::remove_file(root.path().join("auth.json")).unwrap();
+    std::fs::write(profile.join("auth.json"), oauth_rows).unwrap();
+    assert!(kept_in("anthropic", "", &profile), "the profile's OAuth row");
+    std::fs::write(profile.join("auth.json"), "not json").unwrap();
+    assert!(kept_in("anthropic", "", &profile), "an auth.json it can't read");
 }
 
 /// The person's own machine or network: loopback, private ranges, link-local, Tailscale, *.local, *.ts.net (the

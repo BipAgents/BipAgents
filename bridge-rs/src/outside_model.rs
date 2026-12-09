@@ -340,14 +340,39 @@ fn google_safe_address(base_url: &str) -> bool {
     own_address(base_url) || host_of(base_url).is_some_and(|h| GOOGLE_SAFE_HOSTS.iter().any(|d| within(&h, d)))
 }
 
-/// Whether Hermes' `anthropic` provider may sign in with a Claude account rather than an API key (Hermes v0.23.1
+/// Whether Hermes' `anthropic` provider may sign in with a Claude account rather than an API key (Hermes v0.23.6
 /// `resolve_anthropic_token`: `ANTHROPIC_TOKEN` / `CLAUDE_CODE_OAUTH_TOKEN` first, then `ANTHROPIC_API_KEY`, then
-/// its own OAuth grants and Claude Code's): not an API key in the profile's `.env` (the one model_choice writes), or
-/// an OAuth token beside it. Only the variables' presence and a token's `sk-ant-oat` prefix are read, never kept.
+/// its own OAuth grants and Claude Code's; the credential pool seeds those OAuth grants unless `ANTHROPIC_API_KEY` is
+/// set and neither OAuth variable is, `_seed_anthropic_singletons`): true unless the profile's `.env` (the one
+/// model_choice writes) has an API key that is not an OAuth token, no `ANTHROPIC_TOKEN` nor `CLAUDE_CODE_OAUTH_TOKEN`
+/// (whatever their value), and no Anthropic pool row other than an API key in the profile's `auth.json` or the
+/// install's (a profile without rows of its own borrows the install's). In doubt, a sign-in. Only the variables'
+/// presence, a key's `sk-ant-oat` prefix and the rows' `auth_type` are read, never kept.
 fn anthropic_sign_in(folder: &Path) -> bool {
-    let oauth_token = env_value(folder, "CLAUDE_CODE_OAUTH_TOKEN").is_some()
-        || env_value(folder, "ANTHROPIC_TOKEN").is_some_and(|t| t.starts_with("sk-ant-oat"));
-    oauth_token || env_value(folder, "ANTHROPIC_API_KEY").is_none()
+    if env_value(folder, "CLAUDE_CODE_OAUTH_TOKEN").is_some() || env_value(folder, "ANTHROPIC_TOKEN").is_some() {
+        return true;
+    }
+    if env_value(folder, "ANTHROPIC_API_KEY").is_none_or(|k| k.starts_with("sk-ant-oat")) {
+        return true;
+    }
+    let root = folder.parent().filter(|p| p.file_name().is_some_and(|n| n == "profiles")).and_then(Path::parent);
+    std::iter::once(folder).chain(root).any(anthropic_oauth_rows)
+}
+
+/// Whether a Hermes home's `auth.json` holds an Anthropic credential-pool row that is not an API key (an OAuth grant,
+/// Claude Code's, one it can't tell); an `auth.json` there but unreadable counts as one.
+fn anthropic_oauth_rows(home: &Path) -> bool {
+    let path = home.join("auth.json");
+    let Ok(text) = std::fs::read_to_string(&path) else { return path.exists() };
+    let Ok(data) = serde_json::from_str::<Value>(&text) else { return true };
+    let rows = data.get("credential_pool").and_then(|p| p.get("anthropic")).and_then(Value::as_array);
+    rows.is_some_and(|rows| {
+        rows.iter().any(|row| {
+            let auth = row.get("auth_type").and_then(Value::as_str).unwrap_or("");
+            let source = row.get("source").and_then(Value::as_str).unwrap_or("");
+            !auth.eq_ignore_ascii_case("api_key") || source == "claude_code" || source == "hermes_pkce"
+        })
+    })
 }
 
 /// `custom` without its address: where Hermes goes, the profile's CUSTOM_BASE_URL, else OPENROUTER_BASE_URL (as
@@ -369,7 +394,7 @@ fn followed(endpoint: &Endpoint, folder: &Path) -> Endpoint {
 ///   ([`google_safe_address`]: the same provider's, a proxy at home, EUrouter); `openai` only at OpenAI's address;
 ///   `anthropic` only with an API key ([`anthropic_sign_in`]);
 /// - the person's own machine or network ([`model_place`]: an Ollama cloud model is not), EUrouter;
-/// - a server at one of [`GOOGLE_SAFE_HOSTS`].
+/// - a server at one of [`GOOGLE_SAFE_HOSTS`], as `custom` or with no provider named (at Anthropic's, with an API key).
 ///
 /// Everything else is kept: DeepSeek's API, OpenRouter (`custom` without an address included, as Hermes goes there),
 /// any other router or provider, a custom server at a public address, a provider kept by name whatever address is
@@ -396,9 +421,19 @@ pub fn endpoint_trainer(endpoint: &Endpoint, folder: &Path) -> Option<(String, S
         // EUrouter, never Mistral (Alex 09/12: its default unclear)
         Place::Europe if google_safe_address(base_url) => None,
         Place::Europe => Some(("mistral".into(), "Mistral".into())),
-        // a server at an official API's address (an address of the person's own beside a provider kept by name is
-        // not enough: Hermes goes to that provider, review R3)
-        Place::Outside { .. } if host_of(base_url).is_some_and(|h| GOOGLE_SAFE_HOSTS.iter().any(|d| within(&h, d))) => None,
+        // a server at an official API's address, only as `custom` or with no provider named: a provider kept by name
+        // keeps its own credentials whatever address is beside it (review R3; `xai-oauth` at api.x.ai is xAI's
+        // sign-in, `claude` at api.anthropic.com Claude's); at Anthropic's, only with an API key
+        Place::Outside { .. }
+            if (provider.is_empty() || provider == "custom")
+                && host_of(base_url).is_some_and(|h| GOOGLE_SAFE_HOSTS.iter().any(|d| within(&h, d))) =>
+        {
+            if host_of(base_url).is_some_and(|h| within(&h, "api.anthropic.com")) && anthropic_sign_in(folder) {
+                Some(("claude-sign-in".into(), "Claude".into()))
+            } else {
+                None
+            }
+        }
         Place::Outside { provider, .. } if provider == "custom" => Some(("openrouter".into(), "OpenRouter".into())),
         Place::Outside { provider, label } => Some((provider, label)),
         Place::Unknown => Some((UNKNOWN.into(), UNKNOWN.into())),
