@@ -493,7 +493,7 @@ pub async fn sync(config: &Config, run: &Run) -> Vec<String> {
         // shared one), here or another household's, nor an isolated agent (« Isoler », by default on an outside model),
         // nor, for Google's tools, an agent whose model may train on what it receives (limited_use.rs)
         let google = crate::limited_use::is_google_key(&tool.key);
-        let kept_from_google = |a: &str| google && crate::limited_use::kept(config, a);
+        let kept_from_google = |a: &str| google && crate::limited_use::kept_for_good(config, a);
         for a in tool.agents.iter().filter(|a| kept_from_google(a)) {
             // what it was told of Google's data stays out of its next turns (Hermes replays a conversation's history)
             crate::agent_shared_memory::fresh_later(config, a);
@@ -601,8 +601,9 @@ pub fn listing(config: &Config) -> Value {
         .values()
         .filter_map(|a| never_why(config, a).map(|why| json!({"id": a.name, "why": why})))
         .collect();
-    // the agents Google's tools never reach (limited_use.rs: their model may train on what it receives), sorted,
-    // with the provider's name the apps show (« {agent} utilise {provider} : pas de données Google. »)
+    // the agents Google's tools never reach (limited_use.rs: a model off the allow list), sorted, with the provider's
+    // name (the apps show their own line, no provider named: « Ce modèle peut garder ce qu’il reçoit : pas de données
+    // Google. »)
     let mut names: Vec<&String> = config.agents.keys().collect();
     names.sort();
     let google: Vec<Value> = names

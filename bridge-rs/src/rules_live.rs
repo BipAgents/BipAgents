@@ -678,11 +678,10 @@ pub async fn isolate(state: &AppState, agent: &str, on: bool) -> ApiResult<()> {
     let found = config.agent(Some(agent)).cloned().ok_or_else(|| HttpError::new(400, format!("unknown agent {agent}")))?;
     // a model that may train on what it receives never leaves isolation (Alex 30/11, Google's « Limited Use »)
     if !on && crate::agent_shared_memory::locked(&config, &found) {
-        let label = crate::outside_model::trainer(&config, &found).map(|t| t.1).unwrap_or_default();
         return Err(HttpError::json(
             409,
             json!({"code": crate::agent_shared_memory::MAY_TRAIN,
-                   "detail": format!("{agent} uses {label}, which may train on what it receives: it stays isolated")}),
+                   "detail": format!("{agent}: this model may keep what it receives, so it stays isolated")}),
         ));
     }
     // the outside model's defaults first: a model changed a moment ago never makes the person's choice undone later

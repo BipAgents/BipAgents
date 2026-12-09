@@ -1,18 +1,98 @@
-//! Which models Google's data never goes to (outside_model::endpoint_trainer), model by model.
+//! Which models Google's data goes to (outside_model::endpoint_trainer), model by model: an allow list (Alex 09/12).
 
 use std::path::Path;
 
-use crate::outside_model::{endpoint_trainer, Endpoint};
+use crate::outside_model::{endpoint_trainer, profile_trainer, Endpoint};
 
-fn trains(provider: &str, base_url: &str) -> Option<String> {
+fn kept_id(provider: &str, base_url: &str) -> Option<String> {
     let e = Endpoint { provider: provider.into(), base_url: base_url.into(), model: "m".into() };
     endpoint_trainer(&e, Path::new("/nonexistent")).map(|t| t.0)
 }
 
-/// Google's refusal of 30/11 (DeepSeek's terms let it train), reduced by Alex the same evening (« le problème est
-/// DeepSeek »): DeepSeek's own API and OpenRouter only, by name or by address.
+fn kept(provider: &str, base_url: &str) -> bool {
+    kept_id(provider, base_url).is_some()
+}
+
+fn yaml(text: &str) -> serde_json::Map<String, serde_json::Value> {
+    match crate::agents_admin::pyyaml::to_json(&crate::agents_admin::pyyaml::load(text).unwrap()) {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    }
+}
+
+/// The allow list: EUrouter, the official APIs of OpenAI, Anthropic, Google Gemini, Mistral and xAI, by Hermes' name
+/// or by their address.
 #[test]
-fn only_deepseek_direct_and_openrouter_are_kept_from_googles_data() {
+fn the_providers_known_to_keep_nothing_get_googles_data() {
+    for (provider, url) in [
+        ("custom", "https://api.eurouter.ai/api/v1"),
+        ("eurouter", ""),
+        ("openai-api", ""),
+        ("custom", "https://api.openai.com/v1"),
+        ("openai", "https://api.openai.com/v1"),
+        ("anthropic", ""),
+        ("custom", "https://api.anthropic.com/v1"),
+        ("gemini", ""),
+        ("google", ""),
+        ("google-ai-studio", ""),
+        ("custom", "https://generativelanguage.googleapis.com/v1beta/openai"),
+        ("mistral", ""),
+        ("custom", "https://api.mistral.ai/v1"),
+        ("xai", ""),
+        ("grok", ""),
+        ("custom", "https://api.x.ai/v1"),
+        // a provider of the list with its own address written beside it
+        ("anthropic", "https://api.anthropic.com"),
+        ("xai", "https://api.x.ai/v1"),
+    ] {
+        assert!(!kept(provider, url), "{provider} {url}: kept");
+    }
+}
+
+/// Alex 09/12: the sign-ins the person makes on their own Hermes are their choice (ChatGPT/Codex, Claude, Google's
+/// Gemini sign-in, which Hermes v0.23 calls « solstice »).
+#[test]
+fn the_openai_claude_and_gemini_sign_ins_get_googles_data() {
+    for provider in ["openai-codex", "codex", "chatgpt", "claude", "claude-oauth", "claude-code", "solstice", "solstice-oauth"] {
+        assert!(!kept(provider, ""), "{provider}: kept");
+    }
+    assert!(!kept("openai-codex", "https://chatgpt.com/backend-api/codex"));
+}
+
+/// The person's own machine or network: loopback, private ranges, link-local, Tailscale, *.local, *.ts.net (the
+/// owner's own DeepSeek on his network included).
+#[test]
+fn the_person_s_own_machine_and_network_get_googles_data() {
+    for url in [
+        "http://127.0.0.1:8080/v1",
+        "http://localhost:11434/v1",
+        "http://[::1]:8080/v1",
+        "http://[fe80::1]:8080/v1",
+        "http://10.0.0.5:8000/v1",
+        "http://172.16.4.2:8000/v1",
+        "http://172.31.255.1:8000/v1",
+        "http://192.168.1.123:8888/v1",
+        "http://169.254.10.10:8000/v1",
+        "http://100.64.0.1:8888/v1",
+        "http://100.91.112.69:8888/v1",
+        "http://100.127.255.254:8888/v1",
+        "http://gx10-0430.local:8888/v1",
+        "http://spark.tail1234.ts.net:8888/v1",
+    ] {
+        assert!(!kept("custom", url), "{url}: kept");
+    }
+    for provider in ["ollama", "lmstudio", "lm-studio", "llamacpp", "vllm"] {
+        assert!(!kept(provider, ""), "{provider}: kept");
+    }
+    assert!(!kept("lmstudio", "http://127.0.0.1:1234/v1"), "LM Studio at its default address");
+    // a provider of the list through a proxy at home
+    assert!(!kept("anthropic", "http://127.0.0.1:4000/v1"));
+    assert!(!kept("openrouter", "http://127.0.0.1:4000/v1"), "openrouter's name with a proxy at home");
+}
+
+/// Everything else: DeepSeek's API, OpenRouter, any other router, a public custom server, anything unknown.
+#[test]
+fn everything_else_is_kept_from_googles_data() {
     for (provider, url, id) in [
         ("deepseek", "", "deepseek"),
         ("custom", "https://api.deepseek.com/v1", "deepseek"),
@@ -21,32 +101,90 @@ fn only_deepseek_direct_and_openrouter_are_kept_from_googles_data() {
         // `custom` without its address: Hermes goes to OpenRouter
         ("custom", "", "openrouter"),
     ] {
-        assert_eq!(trains(provider, url).as_deref(), Some(id), "{provider} {url}");
+        assert_eq!(kept_id(provider, url).as_deref(), Some(id), "{provider} {url}");
     }
     for (provider, url) in [
-        ("openai", ""),
-        ("custom", "https://api.openai.com/v1"),
-        ("anthropic", ""),
-        ("xai", ""),
-        ("gemini", ""),
-        ("custom", "https://generativelanguage.googleapis.com/v1beta/openai"),
-        ("mistral", ""),
-        ("custom", "https://api.mistral.ai/v1"),
-        ("openai-codex", ""),
-        ("zai", ""),
-        ("auto", ""),
+        // a public address nobody here can identify
         ("custom", "https://llm.example.org/v1"),
+        ("custom", "http://100.200.1.1:8888/v1"),
+        ("custom", "http://172.32.0.1:8000/v1"),
+        ("custom", "https://proxy.example.com/api.openai.com/v1"),
+        ("custom", "https://api.openai.com.example.net/v1"),
+        // Vertex, Bedrock, Azure: not the official APIs of the list
+        ("custom", "https://europe-west4-aiplatform.googleapis.com/v1"),
+        ("vertex", ""),
+        ("bedrock", ""),
+        ("azure-foundry", ""),
+        // other routers, aggregators and providers
+        ("nous", ""),
+        ("copilot", ""),
+        ("groq", ""),
+        ("together", ""),
+        ("fireworks", ""),
+        ("huggingface", ""),
+        ("ai-gateway", ""),
+        ("kilocode", ""),
+        ("opencode-zen", ""),
+        ("novita", ""),
+        ("deepinfra", ""),
+        ("zai", ""),
+        ("kimi-coding", ""),
+        ("minimax", ""),
+        ("qwen-oauth", ""),
+        ("xai-oauth", ""),
+        ("ollama-cloud", ""),
+        // Hermes' `openai` without OpenAI's address is its old name for OpenRouter, not OpenAI's API
+        ("openai", ""),
+        // anything unknown
+        ("auto", ""),
+        ("somethingnew", ""),
         ("", ""),
-        ("custom", "https://api.eurouter.ai/api/v1"),
-        ("eurouter", ""),
-        ("ollama", ""),
-        ("custom", "http://192.168.1.10:8888/v1"),
-        ("openrouter", "http://127.0.0.1:4000/v1"),
+        // a provider of the list sent to a public address nobody here knows
+        ("anthropic", "https://claude-proxy.example.com/v1"),
+        // a provider kept by name whatever address is beside it
+        ("deepseek", "http://192.168.1.5:8000/v1"),
     ] {
-        assert_eq!(trains(provider, url), None, "{provider} {url}");
+        assert!(kept(provider, url), "{provider} {url}: not kept");
     }
     let cloud = Endpoint { provider: "ollama".into(), base_url: String::new(), model: "deepseek-v3.1:671b-cloud".into() };
-    assert!(endpoint_trainer(&cloud, Path::new("/nonexistent")).is_none(), "Ollama's cloud is not DeepSeek's API");
+    assert!(endpoint_trainer(&cloud, Path::new("/nonexistent")).is_some(), "Ollama's cloud runs at Ollama's");
+}
+
+/// `custom` without its address follows where Hermes goes: the profile's CUSTOM_BASE_URL, then OPENROUTER_BASE_URL.
+#[test]
+fn a_custom_server_without_its_address_follows_the_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Endpoint { provider: "custom".into(), base_url: String::new(), model: "m".into() };
+    assert!(endpoint_trainer(&e, dir.path()).is_some(), "OpenRouter");
+    std::fs::write(dir.path().join(".env"), "CUSTOM_BASE_URL=http://192.168.1.20:11434/v1\n").unwrap();
+    assert!(endpoint_trainer(&e, dir.path()).is_none(), "the person's own");
+    std::fs::write(dir.path().join(".env"), "OPENROUTER_BASE_URL=https://api.eurouter.ai/api/v1\n").unwrap();
+    assert!(endpoint_trainer(&e, dir.path()).is_none(), "EUrouter");
+    std::fs::write(dir.path().join(".env"), "CUSTOM_BASE_URL=https://llm.example.org/v1\n").unwrap();
+    assert!(endpoint_trainer(&e, dir.path()).is_some(), "a public server");
+}
+
+/// Every model the prompt may go to counts, one is enough: fallbacks, the tasks' helpers, delegation, the cheap model.
+#[test]
+fn fallbacks_and_helpers_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let eurouter = "model:\n  provider: custom\n  base_url: https://api.eurouter.ai/api/v1\n  default: glm-5.3\n";
+    assert!(profile_trainer(&yaml(eurouter), dir.path()).is_none(), "an offer place's agent");
+    // the helpers on the main model (Hermes' defaults, an offer place's) change nothing
+    let defaults = format!("{eurouter}auxiliary:\n  vision:\n    provider: auto\n    model: ''\n  compression:\n    provider: main\ndelegation:\n  provider: ''\n  model: ''\n");
+    assert!(profile_trainer(&yaml(&defaults), dir.path()).is_none());
+    for extra in [
+        "fallback_providers:\n  - provider: groq\n    model: x\n",
+        "fallback_model:\n  provider: deepseek\n  model: deepseek-chat\n",
+        "auxiliary:\n  compression:\n    provider: custom\n    base_url: https://llm.example.org/v1\n",
+        "delegation:\n  provider: nous\n  model: hermes-5\n",
+        "smart_model_routing:\n  enabled: true\n  cheap_model:\n    provider: openrouter\n    model: x\n",
+    ] {
+        assert!(profile_trainer(&yaml(&format!("{eurouter}{extra}")), dir.path()).is_some(), "{extra}");
+    }
+    // helpers of the list leave it allowed
+    let fine = format!("{eurouter}fallback_model:\n  provider: anthropic\n  model: claude\nauxiliary:\n  vision:\n    provider: gemini\n    model: g\n");
+    assert!(profile_trainer(&yaml(&fine), dir.path()).is_none());
 }
 
 #[test]

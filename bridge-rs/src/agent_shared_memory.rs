@@ -409,11 +409,11 @@ pub fn isolated_now(config: &Config, agent: &AgentConfig) -> bool {
 pub const MAY_TRAIN: &str = "may_train";
 
 /// Whether `agent` never leaves isolation (Alex 30/11, Google's « Limited Use »): it has « Isoler » and one of its
-/// models goes to DeepSeek's own API or OpenRouter (outside_model::trainer, read now: a model changed by SSH counts
+/// models is not on Google's allow list (limited_use::kept_for_good, read now: a model changed by SSH counts
 /// at once). Its `PUT /v1/agent-rules/isolated {on: false}` is refused (409 [`MAY_TRAIN`]); taken out
 /// before, the guard isolates it again (at the start, every 15 s, at each model change).
 pub fn locked(config: &Config, agent: &AgentConfig) -> bool {
-    can_isolate(config, &agent.name) && crate::outside_model::trainer(config, agent).is_some()
+    can_isolate(config, &agent.name) && crate::limited_use::kept_for_good(config, &agent.name)
 }
 
 /// What a refusal says when [`isolated_now`] keeps a private tool from `agent`.

@@ -1,6 +1,7 @@
-//! Google's « Limited Use » (OAuth verification refused 30/11, Alex: option 2): an agent whose model may train on what
-//! it receives (DeepSeek direct, OpenRouter: Alex 30/11) never gets Google's data, by any door,
-//! even taken out of « Isoler » (limited_use.rs). Black box: the bridge's own functions and its routes.
+//! Google's « Limited Use » (OAuth verification refused 30/11, Alex: option 2; an allow list since 09/12): an agent
+//! with a model not known to keep nothing of what it receives (DeepSeek direct, OpenRouter, any other router, a public
+//! custom server, anything unknown) never gets Google's data, by any door, even taken out of « Isoler »
+//! (limited_use.rs). Black box: the bridge's own functions and its routes.
 
 mod common;
 
@@ -35,7 +36,7 @@ fn place(dir: &std::path::Path) -> Config {
             AgentConfig { name: name.into(), hermes_url: format!("http://127.0.0.1:9/p/{name}"), ..Default::default() };
         config.agents.insert(name.into(), agent);
     }
-    set_model(&config, "gpt", "openai", "gpt-6.1");
+    set_model(&config, "gpt", "openai-api", "gpt-6.1");
     set_model(&config, "ds", "deepseek", "deepseek-chat");
     config
 }
@@ -130,7 +131,7 @@ async fn an_agent_on_a_provider_that_may_train_never_gets_googles_tools() {
     let folder = std::path::PathBuf::from(&config.hermes.home).join("profiles/gpt");
     std::fs::write(
         folder.join("config.yaml"),
-        "model:\n  provider: openai\n  default: gpt-6.1\nfallback_providers:\n- provider: deepseek\n  model: deepseek-chat\n",
+        "model:\n  provider: openai-api\n  default: gpt-6.1\nfallback_providers:\n- provider: deepseek\n  model: deepseek-chat\n",
     )
     .unwrap();
     assert!(!bipbridge::google_calendar::offered(&config, "gpt"), "a DeepSeek fallback keeps Google Calendar");
@@ -139,16 +140,27 @@ async fn an_agent_on_a_provider_that_may_train_never_gets_googles_tools() {
         "model:\n  provider: openrouter\n  default: x\n",
         "model:\n  provider: custom\n  base_url: https://openrouter.ai/api/v1\n  default: x\n",
         "model:\n  provider: custom\n  base_url: https://api.deepseek.com/v1\n  default: x\n",
+        // the allow list (Alex 09/12): any other router, a public custom server, anything unknown
+        "model:\n  provider: custom\n  base_url: https://llm.example.org/v1\n  default: x\n",
+        "model:\n  provider: nous\n  default: hermes-5\n",
+        "model:\n  provider: groq\n  default: x\n",
+        "model:\n  provider: somethingnew\n  default: x\n",
+        "model:\n  provider: custom\n  base_url: http://192.168.1.9:8000/v1\n  default: x\nauxiliary:\n  vision:\n    provider: together\n    model: y\n",
     ] {
         std::fs::write(folder.join("config.yaml"), yaml).unwrap();
         assert!(!bipbridge::google_calendar::offered(&config, "gpt"), "{yaml}");
     }
-    // everything else as before (Alex 30/11: « le problème est DeepSeek »)
+    // the allow list: official APIs, the person's own sign-ins, their own network
     for yaml in [
         "model:\n  provider: gemini\n  default: gemini-3\n",
         "model:\n  provider: mistral\n  default: mistral-large\n",
         "model:\n  provider: openai-codex\n  default: gpt-6.1\n",
-        "model:\n  provider: custom\n  base_url: https://llm.example.org/v1\n  default: x\n",
+        "model:\n  provider: claude-oauth\n  default: claude\n",
+        "model:\n  provider: solstice\n  default: gemini-4\n",
+        "model:\n  provider: xai\n  default: grok\n",
+        "model:\n  provider: custom\n  base_url: https://api.openai.com/v1\n  default: gpt\n",
+        "model:\n  provider: custom\n  base_url: http://192.168.1.9:8000/v1\n  default: deepseek-v4\n",
+        "model:\n  provider: custom\n  base_url: http://100.91.112.69:8888/v1\n  default: x\n",
     ] {
         std::fs::write(folder.join("config.yaml"), yaml).unwrap();
         assert!(!bipbridge::limited_use::kept(&config, "gpt"), "{yaml}");
@@ -261,8 +273,11 @@ async fn an_agent_on_a_provider_that_may_train_never_leaves_isolation() {
     assert!(bipbridge::agent_shared_memory::isolated_now(&config, &vie), "OpenRouter out of isolation");
     let r = app.send_json("PUT", "/v1/agent-rules/isolated", &h, &json!({"agent": "vie", "on": false})).await;
     assert_eq!(r.status.as_u16(), 409, "{}", r.text());
-    // ChatGPT's sign-in, Gemini, Mistral: never locked (Alex 30/11), the person's yes works
-    for (agent, provider) in [("budget", "openai-codex"), ("coach", "gemini"), ("mistral", "mistral")] {
+    // a provider off the allow list (Alex 09/12): locked too
+    set_model(&config, "vie", "nous", "hermes-5");
+    assert_eq!(bipbridge::agent_shared_memory::view(&config, &vie).unwrap()["locked"].as_bool(), Some(true), "Nous");
+    // ChatGPT's sign-in, Gemini, Mistral, Claude's sign-in: never locked, the person's yes works
+    for (agent, provider) in [("budget", "openai-codex"), ("coach", "gemini"), ("mistral", "mistral"), ("claude", "claude-oauth")] {
         let mut c = config.clone();
         c.agents.insert(agent.into(), AgentConfig { name: agent.into(), hermes_url: format!("http://127.0.0.1:9/p/{agent}"), ..Default::default() });
         set_model(&c, agent, provider, "m");
@@ -272,4 +287,62 @@ async fn an_agent_on_a_provider_that_may_train_never_leaves_isolation() {
         bipbridge::agent_shared_memory::apply_isolation(&c, &found, false, 7.0).unwrap();
         assert!(!bipbridge::agent_shared_memory::isolated_now(&c, &found), "{provider} kept isolated");
     }
+}
+
+/// On update to the allow list (Alex 09/12): an agent that loses Google's data (a model allowed before: Nous, a public
+/// custom server) gets the handling of a model change: out of Google's lists for good, its conversations in a new
+/// session; the agents on the list keep theirs.
+#[tokio::test]
+async fn on_update_an_agent_off_the_allow_list_is_cut_like_a_model_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = place(dir.path());
+    config.agents.insert("web".into(), AgentConfig { name: "web".into(), hermes_url: "http://127.0.0.1:9/p/web".into(), ..Default::default() });
+    let folder = std::path::PathBuf::from(&config.hermes.home).join("profiles/web");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("config.yaml"), "model:\n  provider: custom\n  base_url: https://llm.example.org/v1\n  default: x\n").unwrap();
+    set_model(&config, "gpt", "nous", "hermes-5");
+    // the lists an earlier version left (it gave Google's data to Nous and to a public server)
+    connect(&config, &["vie", "gpt", "web"], &["vie", "gpt", "web"]);
+    assert!(bipbridge::limited_use::needs_cut(&config));
+    bipbridge::tool_access::sync(&config, &quiet_run()).await;
+    assert_eq!(calendar_agents(&config), ["vie"]);
+    assert_eq!(folder_agents(&config, "google_drive"), ["vie"]);
+    // (Dropbox: they leave it as isolated agents, « Isoler » now locked for them: an_agent_on_a_provider_that_may_train…)
+    for agent in ["gpt", "web"] {
+        let found = config.agent(Some(agent)).unwrap().clone();
+        assert!(bipbridge::agent_shared_memory::locked(&config, &found), "{agent} not locked");
+    }
+    let fresh = bipbridge::agent_shared_memory::read(&config).fresh;
+    assert!(fresh.contains_key("gpt") && fresh.contains_key("web") && !fresh.contains_key("vie"), "{fresh:?}");
+    assert!(!bipbridge::limited_use::needs_cut(&config));
+}
+
+/// An offer place (EUrouter for every agent, the hub's model; helpers on the main model): nothing changes, nothing
+/// is cut, every agent keeps Google's tools.
+#[tokio::test]
+async fn an_eurouter_offer_place_keeps_working_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = place(dir.path());
+    config.cloud = true;
+    std::fs::write(
+        std::path::PathBuf::from(&config.hermes.home).join("config.yaml"),
+        "model:\n  provider: custom\n  base_url: https://api.eurouter.ai/api/v1\n  default: glm-5.3\nauxiliary:\n  vision:\n    provider: auto\n    model: ''\n  compression:\n    provider: auto\n    model: ''\n",
+    )
+    .unwrap();
+    for name in ["gpt", "ds"] {
+        let _ = std::fs::remove_file(std::path::PathBuf::from(&config.hermes.home).join("profiles").join(name).join("config.yaml"));
+    }
+    connect(&config, &["vie", "gpt", "ds"], &["vie", "gpt", "ds"]);
+    for agent in ["vie", "gpt", "ds"] {
+        assert!(!bipbridge::limited_use::kept(&config, agent), "{agent}");
+        let found = config.agent(Some(agent)).unwrap().clone();
+        assert!(!bipbridge::agent_shared_memory::locked(&config, &found), "{agent} locked");
+    }
+    assert!(!bipbridge::limited_use::needs_cut(&config));
+    bipbridge::tool_access::sync(&config, &quiet_run()).await;
+    assert_eq!(calendar_agents(&config), ["ds", "gpt", "vie"]);
+    assert_eq!(folder_agents(&config, "google_drive"), ["ds", "gpt", "vie"]);
+    assert!(bipbridge::agent_shared_memory::read(&config).fresh.is_empty());
+    let listing = bipbridge::tool_access::listing(&config);
+    assert_eq!(listing["google_limited_use"], json!([]), "{listing}");
 }

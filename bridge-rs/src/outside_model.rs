@@ -38,7 +38,8 @@ use serde_json::Value;
 use crate::config::{AgentConfig, Config};
 
 /// Hermes' providers that run on the person's machine when no address is given.
-pub const LOCAL_PROVIDERS: [&str; 7] = ["ollama", "lmstudio", "llamacpp", "llama-cpp", "llama.cpp", "vllm", "local"];
+pub const LOCAL_PROVIDERS: [&str; 9] =
+    ["ollama", "lmstudio", "lm-studio", "lm_studio", "llamacpp", "llama-cpp", "llama.cpp", "vllm", "local"];
 /// Hosts (and their subdomains) of our European providers: exactly these, never a label of another name.
 pub const EU_HOSTS: [&str; 2] = ["eurouter.ai", "mistral.ai"];
 /// Providers named without an address that are ours.
@@ -103,6 +104,10 @@ pub fn own_address(base_url: &str) -> bool {
     }
     if within(&host, "ts.net") {
         return true;
+    }
+    // IPv6 link-local: fe80::/10
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        return (ip.segments()[0] & 0xffc0) == 0xfe80;
     }
     // Tailscale's addresses: 100.64.0.0/10
     match host.parse::<std::net::Ipv4Addr>() {
@@ -200,15 +205,8 @@ fn env_value(folder: &Path, key: &str) -> Option<String> {
 /// Where one model runs (module doc): its provider and address, an Ollama cloud model, `custom` without its address
 /// followed where Hermes goes (`folder`'s `.env`).
 pub fn model_place(endpoint: &Endpoint, folder: &Path) -> Place {
-    let provider = endpoint.provider.trim().to_ascii_lowercase();
-    if provider == "custom" && endpoint.base_url.trim().is_empty() {
-        for key in ["CUSTOM_BASE_URL", "OPENROUTER_BASE_URL"] {
-            if let Some(url) = env_value(folder, key) {
-                return model_place(&Endpoint { base_url: url, ..endpoint.clone() }, folder);
-            }
-        }
-    }
-    match place_of(&provider, &endpoint.base_url) {
+    let endpoint = followed(endpoint, folder);
+    match place_of(&endpoint.provider, &endpoint.base_url) {
         Place::Own if cloud_model(&endpoint.model) => {
             Place::Outside { provider: "ollama-cloud".into(), label: "Ollama Cloud".into() }
         }
@@ -325,25 +323,105 @@ pub fn place(config: &Config, agent: &AgentConfig) -> Place {
     Place::Unknown
 }
 
-/// The providers Google's data never goes to, and whose agents never leave isolation (limited_use.rs; Alex 30/11,
-/// « le problème est DeepSeek »): DeepSeek's own API and OpenRouter (it routes to providers that train unless the
-/// account says no).
-pub const TRAINERS: [&str; 2] = ["deepseek", "openrouter"];
+/// Hermes' names (v0.23, aliases included) of the providers Google's data may go to (limited_use.rs; Alex 09/12: an
+/// allow list): the official APIs of OpenAI, Anthropic, Google Gemini, Mistral and xAI, EUrouter, and the sign-ins the
+/// person makes on their own Hermes to OpenAI (ChatGPT/Codex), Anthropic (Claude) and Google (Gemini: « solstice »).
+/// Not `openai`: Hermes' old name for OpenRouter (providers.py `ALIASES`), judged by its address.
+pub const GOOGLE_SAFE_PROVIDERS: [&str; 22] = [
+    "openai-api",
+    "openai-codex",
+    "codex",
+    "openai_codex",
+    "chatgpt",
+    "chatgpt-codex",
+    "anthropic",
+    "claude",
+    "claude-oauth",
+    "claude-code",
+    "gemini",
+    "google",
+    "google-gemini",
+    "google-ai-studio",
+    "solstice",
+    "solstice-oauth",
+    "xai",
+    "x-ai",
+    "x.ai",
+    "grok",
+    "mistral",
+    "eurouter",
+];
 
-/// Whether one model goes to one of [`TRAINERS`]: by its provider's name, by its address (api.deepseek.com,
-/// openrouter.ai), or `custom` without an address, which Hermes sends to OpenRouter (the profile's CUSTOM_BASE_URL /
-/// OPENROUTER_BASE_URL followed first, as [`model_place`]). Every other model is not (Gemini, Mistral, ChatGPT's
-/// sign-in, a custom server, the person's own, EUrouter, a model it cannot tell…).
+/// The addresses (hosts and their subdomains) of those official APIs; EUrouter's and Mistral's are [`EU_HOSTS`].
+/// Never all of googleapis.com (Vertex is not the Gemini API).
+pub const GOOGLE_SAFE_HOSTS: [&str; 5] =
+    ["api.openai.com", "chatgpt.com", "api.anthropic.com", "generativelanguage.googleapis.com", "api.x.ai"];
+
+/// Whether an address is one Google's data may go to: the person's own machine or network ([`own_address`]),
+/// EUrouter or Mistral ([`european_address`]), one of [`GOOGLE_SAFE_HOSTS`].
+fn google_safe_address(base_url: &str) -> bool {
+    own_address(base_url)
+        || european_address(base_url)
+        || host_of(base_url).is_some_and(|h| GOOGLE_SAFE_HOSTS.iter().any(|d| within(&h, d)))
+}
+
+/// `custom` without its address: where Hermes goes, the profile's CUSTOM_BASE_URL, else OPENROUTER_BASE_URL (as
+/// [`model_place`]); any other model as it is.
+fn followed(endpoint: &Endpoint, folder: &Path) -> Endpoint {
+    if endpoint.provider.trim().eq_ignore_ascii_case("custom") && endpoint.base_url.trim().is_empty() {
+        for key in ["CUSTOM_BASE_URL", "OPENROUTER_BASE_URL"] {
+            if let Some(url) = env_value(folder, key) {
+                return Endpoint { base_url: url, ..endpoint.clone() };
+            }
+        }
+    }
+    endpoint.clone()
+}
+
+/// Whether one model is kept from Google's data (limited_use.rs; Alex 09/12: Google's data goes only to models known
+/// not to keep or train on what they receive): `Some((provider, label))` unless it is
+/// - one of [`GOOGLE_SAFE_PROVIDERS`] by name, without an address or with an address Google's data may go to
+///   ([`google_safe_address`]: the same provider's, a proxy at home, EUrouter); `openai` only at OpenAI's address;
+/// - the person's own machine or network, EUrouter or Mistral ([`model_place`]: an Ollama cloud model is not);
+/// - a server at one of [`GOOGLE_SAFE_HOSTS`].
+///
+/// Everything else is kept: DeepSeek's API, OpenRouter (`custom` without an address included, as Hermes goes there),
+/// any other router or provider, a custom server at a public address, a provider kept by name whatever address is
+/// beside it (review R3), anything it cannot tell.
 pub fn endpoint_trainer(endpoint: &Endpoint, folder: &Path) -> Option<(String, String)> {
-    match model_place(endpoint, folder) {
-        Place::Outside { provider, label } if TRAINERS.contains(&provider.as_str()) => Some((provider, label)),
+    let endpoint = followed(endpoint, folder);
+    let provider = endpoint.provider.trim().to_ascii_lowercase();
+    let base_url = endpoint.base_url.trim();
+    if GOOGLE_SAFE_PROVIDERS.contains(&provider.as_str()) || provider == "openai" {
+        if base_url.is_empty() {
+            return (provider == "openai").then(|| ("openai".to_string(), "OpenRouter".to_string()));
+        }
+        if google_safe_address(base_url) {
+            return None;
+        }
+        let host = host_of(base_url).unwrap_or_else(|| provider.clone());
+        return Some((format!("custom:{host}"), host));
+    }
+    match model_place(&endpoint, folder) {
+        Place::Own | Place::Europe => None,
+        // a server at an official API's address (an address of the person's own beside a provider kept by name is
+        // not enough: Hermes goes to that provider, review R3)
+        Place::Outside { .. } if host_of(base_url).is_some_and(|h| GOOGLE_SAFE_HOSTS.iter().any(|d| within(&h, d))) => None,
         Place::Outside { provider, .. } if provider == "custom" => Some(("openrouter".into(), "OpenRouter".into())),
-        _ => None,
+        Place::Outside { provider, label } => Some((provider, label)),
+        Place::Unknown => Some((UNKNOWN.into(), UNKNOWN.into())),
     }
 }
 
-/// The first of `agent`'s models (its profile's, else the install's, as [`place`]) that goes to one of
-/// [`TRAINERS`] ([`endpoint_trainer`]). None: none of them (a model it cannot tell included).
+/// The first of a profile's models ([`endpoints`]: the main one, fallbacks, helpers, delegation, the cheap model) kept
+/// from Google's data ([`endpoint_trainer`]).
+pub fn profile_trainer(data: &serde_json::Map<String, Value>, folder: &Path) -> Option<(String, String)> {
+    endpoints(data).iter().find_map(|e| endpoint_trainer(e, folder))
+}
+
+/// The first of `agent`'s models (its profile's, else the install's, as [`place`]) kept from Google's data
+/// ([`endpoint_trainer`]); a profile and an install that name no model at all are kept too (in doubt, it protects).
+/// None: every one of them may get it.
 pub fn trainer(config: &Config, agent: &AgentConfig) -> Option<(String, String)> {
     let home_given = |s: &Option<String>| s.as_deref().is_some_and(|s| !s.is_empty());
     let own_home = !config.hermes.home.is_empty() || home_given(&agent.space) || home_given(&agent.host_home);
@@ -360,11 +438,11 @@ pub fn trainer(config: &Config, agent: &AgentConfig) -> Option<(String, String)>
         }
         let hub = crate::shares::profile_config(Path::new(&crate::agents_admin::install_home(config)));
         if !names_a_model(&hub) {
-            return None;
+            return Some((UNKNOWN.into(), unknown_label(config)));
         }
         hub
     };
-    endpoints(&data).iter().find_map(|e| endpoint_trainer(e, &folder))
+    profile_trainer(&data, &folder)
 }
 
 /// Where `agent`'s model will run once `change` is written into its profile's `model` section (review R2: the
