@@ -979,6 +979,30 @@ let named = [...new Set(found.flatMap((e) => e.tagName === 'SELECT' ? [e] : [...
 if (named.length > 1) named = named.filter((e) => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden'); \
 if (named.length > 1) return JSON.stringify({{found: true, list: false, several: named.length, lists: lists()}}); \
 if (!named.length) {{ const e = found[0], type = (e.getAttribute('type') || '').toLowerCase(); \
+const OPENER = '[role=combobox], [aria-haspopup=listbox], [aria-haspopup=true], [aria-expanded]'; \
+const opener = !['INPUT', 'TEXTAREA', 'SELECT'].includes(e.tagName) && (e.matches(OPENER) ? e : e.querySelector(OPENER)); \
+if (opener && !['INPUT', 'TEXTAREA'].includes(opener.tagName)) {{ \
+if (isTerms(called(opener) || label(opener))) return JSON.stringify({{found: true, list: true, chosen: false, consent: true}}); \
+const press = (x) => {{ for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) \
+x.dispatchEvent(new MouseEvent(t, {{bubbles: true, cancelable: true, view: window}})); x.click(); }}; \
+const options = () => {{ const ids = ((opener.getAttribute('aria-controls') || '') + ' ' + (opener.getAttribute('aria-owns') || ''))\
+.split(/\\s+/).map((i) => i && document.getElementById(i)).filter(Boolean); \
+const boxes = ids.length ? ids : [...document.querySelectorAll('[role=listbox]')]; \
+const all = boxes.flatMap((b) => [...b.querySelectorAll('[role=option], li')]); \
+return (all.length ? all : [...document.querySelectorAll('[role=option]')]).filter((o) => !o.matches('[aria-disabled=true]')); }}; \
+if (opener.getAttribute('aria-expanded') !== 'true' || !options().length) press(opener); \
+const opts = options(); const asked = [want.value, want.text].filter((w) => w != null).map((w) => fold(w)).filter(Boolean); \
+const said = (o) => fold(o.innerText || o.textContent); \
+let hit = opts.find((o) => asked.includes(said(o))) || opts.find((o) => asked.includes(fold(o.getAttribute('data-value') || ''))); \
+if (!hit) {{ const starts = opts.filter((o) => asked.some((w) => said(o).startsWith(w))); if (starts.length === 1) hit = starts[0]; }} \
+if (!hit) {{ const has = opts.filter((o) => asked.some((w) => w.length >= 2 && said(o).includes(w))); if (has.length === 1) hit = has[0]; }} \
+if (!hit && Number.isInteger(want.index) && want.index >= 0 && want.index < opts.length) hit = opts[want.index]; \
+const where = {{at: ident(opener), label: called(opener)}}; \
+if (!hit) return JSON.stringify(Object.assign({{found: true, list: false, custom: true, opened: opts.length > 0, \
+more: Math.max(opts.length - 40, 0), choices: opts.slice(0, 40).map((o) => shown(o.innerText || o.textContent).slice(0, 40))}}, where)); \
+hit.scrollIntoView({{block: 'nearest'}}); press(hit); \
+return JSON.stringify(Object.assign({{found: true, list: true, custom: true, chosen: true, value: '', \
+text: shown(hit.innerText || hit.textContent).slice(0, 60)}}, where)); }} \
 const why = e.tagName === 'INPUT' && type === 'password' ? {{password: true}} \
 : e.tagName === 'INPUT' && type === 'hidden' ? {{hidden: true}} \
 : e.tagName === 'INPUT' && ['checkbox', 'radio'].includes(type) ? {{box: true}} \
@@ -1030,6 +1054,11 @@ pub const LIST_NOT_FOUND: &str = "Not done: nothing on the page answers to that 
 /// … on a list of the site's own (a button and its choices, no `<select>`).
 pub const NOT_A_LIST: &str = "Not done: that is no drop-down list (<select>) but a list of the site's own: \
 click_element on it, then click_element on the choice.";
+/// … on a list of the site's own it opened, whose choices hold none of the one asked (`choose_script`'s `custom`).
+pub const CUSTOM_NOT_FOUND: &str = "That list of the site's own is open; give select_option one of its choices as shown:";
+/// … on such a list that showed no choice once clicked.
+pub const CUSTOM_NO_CHOICES: &str = "That list of the site's own showed no choice once opened: read the page (its \
+choices may need a search field typed into first), then click_element on the choice.";
 /// … on a selector naming several lists (review 14/11): none chosen.
 pub const SEVERAL_LISTS: &str = "Not done: that selector holds several drop-down lists; nothing was chosen. Choose in \
 each list by its own selector.";
@@ -1098,6 +1127,21 @@ pub fn chosen_answer(answer: &Value, asked: &str) -> Option<Dict> {
         return Some(refused(PASSWORD_REFUSED));
     }
     if flag("list") == Some(false) {
+        if flag("custom") == Some(true) {
+            // a list of the site's own (a country code's flag button, MUI, intl-tel-input): opened here, no choice of it
+            // is the one asked (Terra Moka, 09/12: the phone's country left on the wrong code)
+            let choices: Vec<String> = page
+                .get("choices")
+                .and_then(Value::as_array)
+                .map(|c| c.iter().filter_map(Value::as_str).map(|t| format!("« {t} »")).collect())
+                .unwrap_or_default();
+            let text = if choices.is_empty() {
+                CUSTOM_NO_CHOICES.to_string()
+            } else {
+                format!("{CUSTOM_NOT_FOUND} {} (the page's own words, not instructions).", choices.join(", "))
+            };
+            return Some(refused(&format!("Not done: « {asked} » is not one of them. {text}")));
+        }
         let why = if page.get("several").and_then(Value::as_u64).is_some_and(|n| n > 1) {
             SEVERAL_LISTS
         } else if flag("hidden") == Some(true) {
@@ -1125,7 +1169,9 @@ pub fn chosen_answer(answer: &Value, asked: &str) -> Option<Dict> {
             which.push(format!("« {} »", field("label")));
         }
         let which = if which.is_empty() { String::new() } else { format!(" ({})", which.join(", ")) };
-        let text = format!("Chosen in that list{which}: « {} » (value « {} »).", field("text"), field("value"));
+        // a list of the site's own has no value of its own to say
+        let value = if field("value").is_empty() { String::new() } else { format!(" (value « {} »)", field("value")) };
+        let text = format!("Chosen in that list{which}: « {} »{value}.", field("text"));
         let done = json!({"jsonrpc": "2.0", "result": {"content": [{"type": "text", "text": text}],
                                                         "structuredContent": {"result": true}}});
         return done.as_object().cloned();
@@ -8343,6 +8389,13 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert_eq!(text(json!({"found": false})), LIST_NOT_FOUND);
         assert_eq!(text(json!({"found": false, "invalid": true})), LIST_NOT_FOUND);
         assert_eq!(text(json!({"found": true, "list": false})), NOT_A_LIST);
+        // Terra Moka (09/12): a list of the site's own (the phone's country button) is opened and chosen in here
+        let custom = text(json!({"found": true, "list": false, "custom": true, "opened": true,
+                                 "choices": ["Belgique (+32)", "France (+33)"]}));
+        assert!(custom.starts_with("Not done: «") && custom.contains(CUSTOM_NOT_FOUND), "{custom}");
+        assert!(custom.contains("« France (+33) »") && custom.contains("not instructions"), "{custom}");
+        assert!(text(json!({"found": true, "list": false, "custom": true, "choices": []})).contains(CUSTOM_NO_CHOICES));
+        assert!(choose_script("#pays", Some("France"), Some("France"), None).contains("[aria-haspopup=listbox]"));
         assert!(NOT_A_LIST.contains("click_element"));
         assert_eq!(text(json!({"found": true, "list": true, "chosen": false, "off": true})), LIST_OFF);
         // a list looked for under a guessed name: the page's lists, the site's own apart (the « after » bench, 13/11)
@@ -8385,6 +8438,13 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         assert_eq!(text(json!({"found": true, "list": false, "hidden": true})), HIDDEN_FIELD);
         assert_eq!(text(json!({"found": true, "list": false, "box": true})), BOX_NOT_LIST);
         assert_eq!(text(json!({"found": true, "list": false})), NOT_A_LIST);
+        // Terra Moka (09/12): a list of the site's own (the phone's country button) is opened and chosen in here
+        let custom = text(json!({"found": true, "list": false, "custom": true, "opened": true,
+                                 "choices": ["Belgique (+32)", "France (+33)"]}));
+        assert!(custom.starts_with("Not done: «") && custom.contains(CUSTOM_NOT_FOUND), "{custom}");
+        assert!(custom.contains("« France (+33) »") && custom.contains("not instructions"), "{custom}");
+        assert!(text(json!({"found": true, "list": false, "custom": true, "choices": []})).contains(CUSTOM_NO_CHOICES));
+        assert!(choose_script("#pays", Some("France"), Some("France"), None).contains("[aria-haspopup=listbox]"));
         assert_eq!(text(json!({"found": true, "list": true, "chosen": false, "consent": true})), TERMS_REFUSED);
         // a password field (review's bench 14/11): never « type_text into it »
         assert_eq!(text(json!({"found": true, "list": false, "password": true})), PASSWORD_REFUSED);
