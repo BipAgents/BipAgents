@@ -1620,6 +1620,20 @@ async fn delete_card(state: &AppState, agent: &AgentConfig, arguments: &Dict) ->
 
 /// One tool call. Err: what Python lets through (a store that cannot be read or written): a 500.
 #[allow(clippy::too_many_arguments)]
+/// A mail the agent read (`mail_read`): its links written down for its browser's quick check (browsers.rs
+/// `seen_links`, review 09/12), so opening one is not refused as an address it made up.
+fn mail_links_seen(config: &Config, agent: &str, name: &str, result: &Dict) {
+    if name != "mail_read" {
+        return;
+    }
+    let text: String = result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|i| i.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default();
+    crate::browsers::seen_links(config, agent, &text);
+}
+
 pub async fn call_tool(
     maker: &AudioMaker,
     agent: &AgentConfig,
@@ -1816,10 +1830,12 @@ BipAgents app (Applis et outils › « Santé »).",
         let also = (name == "mail_search" && crate::outlook::mail_for(&config, &agent.name))
             .then(|| crate::outlook_mail::also_line(&config, &agent.name, None))
             .filter(|line| !line.is_empty());
+        let config_c = config.clone();
         let mut result = blocking(move || {
             mailbox::call(&config, &agent_c.name, &name_c, &arguments_c, &mailbox::default_connect())
         })
         .await?;
+        mail_links_seen(&config_c, &agent.name, name, &result);
         if let Some(also) = also {
             // the person's Outlook mailboxes too (outlook_mail.rs): named, or the agent would not know they are there
             if let Some(Value::String(said)) = result.get_mut("content").and_then(|c| c.get_mut(0)).and_then(|c| c.get_mut("text")) {
@@ -2626,6 +2642,7 @@ async fn mcp_call(
             if crate::outlook_mail::takes(&state.config(), &agent.name, &name, &arguments, boxes) {
                 let cards_before = crate::card_place::waiting(&state, &agent.name);
                 let mut result = crate::outlook_mail::call(&state, &agent, &name, &arguments).await;
+                mail_links_seen(&state.config(), &agent.name, &name, &result);
                 // a standing rule's card it made (outlook_rules.rs: the IMAP boxes' `bip-mailrule-`), as theirs: in this
                 // turn's conversation, let through by the person's level (`settle_new`), else pushed
                 crate::card_place::place_new(&state, &agent, &cards_before, turn_run.as_deref()).await;

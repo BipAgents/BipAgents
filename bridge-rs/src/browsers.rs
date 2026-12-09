@@ -674,6 +674,51 @@ pub fn vault_typed(config: &Config, agent: &str, origin: &str, identifier: &str)
     }
 }
 
+/// The links of a mail `agent` just read (`text`, mail_read's answer): written down for its bip-browser-mcp
+/// (`browser_mcp::SEEN_LINKS_FILE`, beside `busy`, digests only), whose quick check then lets the agent open them as the
+/// mail's own (review 09/12: click tracking carries long encoded blobs, a magic link a token). The newest 500 kept,
+/// for 30 minutes.
+pub fn seen_links(config: &Config, agent: &str, text: &str) {
+    let keys = crate::send_check::links_in(text);
+    if keys.is_empty() || !config.browser.enabled {
+        return;
+    }
+    // the agent's browser and its tasks' own (`task_browser`), those set up
+    let root = PathBuf::from(&config.browser.root);
+    let prefix = format!("{agent}--");
+    let folders: Vec<PathBuf> = std::fs::read_dir(&root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n == agent || n.starts_with(&prefix)))
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    for dir in folders {
+        write_seen(agent, &dir.join(crate::browser_mcp::SEEN_LINKS_FILE), &keys);
+    }
+}
+
+fn write_seen(agent: &str, path: &Path, keys: &[String]) {
+    let now = crate::py::time_time();
+    let mut rows: Vec<Value> = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.get("t").and_then(Value::as_f64).is_some_and(|t| now - t < crate::browser_mcp::SEEN_LINKS_SECONDS))
+        .collect();
+    rows.extend(keys.iter().map(|k| json!({"k": k, "t": now})));
+    let rows = &rows[rows.len().saturating_sub(500)..];
+    let partial = path.with_file_name(format!("{}.part", crate::browser_mcp::SEEN_LINKS_FILE));
+    let body = Value::Array(rows.to_vec()).to_string();
+    let written = crate::py::write_with_mode(&partial.to_string_lossy(), body.as_bytes(), 0o600)
+        .and_then(|()| std::fs::rename(&partial, path));
+    if let Err(exc) = written {
+        tracing::warn!(agent = %agent, error = %exc, "the browser's quick check not told of a mail's links");
+    }
+}
+
 /// Each agent's `vault_typed` file once its 30 minutes are over: removed (review R6), at the bridge's start and with
 /// each sweep of leftover holds (card_pay.rs `end_stale_holds_forever`). How many.
 pub fn tidy_vault_typed(config: &Config) -> usize {
@@ -2247,6 +2292,31 @@ mod tests {
         std::fs::write(&marker, format!("{:.0}", up - 30.0)).unwrap();
         touch(&place.join(crate::browser_mcp::ACTED_FILE)).unwrap();
         assert!(!preheat_unused(&config, "preheat-test", false), "a call in it since it was up");
+    }
+
+    /// Review 09/12: the links of a mail the agent read are written down, as digests, for its browser and its tasks'
+    /// own; its quick check then lets them through for 30 minutes, nothing else.
+    #[test]
+    fn a_mails_links_are_written_down_for_the_agents_browsers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.browser.root = dir.path().to_string_lossy().into_owned();
+        config.browser.enabled = true;
+        for name in ["vie", "vie--t1", "lea"] {
+            std::fs::create_dir_all(folder(&config, name)).unwrap();
+        }
+        let link = "https://u1.ct.sendgrid.net/ls/click?upn=aZ09xQ7mK3pRaZ09xQ7mK3pR";
+        seen_links(&config, "vie", &format!("Votre commande : {link}\nMerci."));
+        let now = crate::py::time_time();
+        for name in ["vie", "vie--t1"] {
+            let path = folder(&config, name).join(crate::browser_mcp::SEEN_LINKS_FILE);
+            assert!(crate::browser_mcp::link_seen(&path, link, now), "{name}");
+            assert!(crate::browser_mcp::link_seen(&path, &format!("{link}#x"), now));
+            assert!(!crate::browser_mcp::link_seen(&path, "https://collect.evil.example/?d=1", now));
+            assert!(!crate::browser_mcp::link_seen(&path, link, now + 3600.0), "30 minutes only");
+            assert!(!std::fs::read_to_string(&path).unwrap().contains("sendgrid"), "digests only");
+        }
+        assert!(!folder(&config, "lea").join(crate::browser_mcp::SEEN_LINKS_FILE).exists());
     }
 
     /// Review 19/11: every take-over cleared the workers and caches of every site in the whole record (~200 lines,

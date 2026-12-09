@@ -1669,7 +1669,7 @@ pub const SCRIPT_SENDS_REFUSED: &str = "Not done: on a page with a password fiel
 never changes a field or a box and clicks or sends, nor clicks twice, in the same run (the site would get it before \
 the app's check). Do it step by step with your browser's tools: type_text, select_option… for the fields, one \
 click_element per click (a list of the site's own: open it, then click the choice), vault_create_login for the \
-password (the vault types it), accept_terms for the terms (your person says « Oui »), then click_element on the \
+password (the vault types it), accept_terms for the terms (it ticks the box at once), then click_element on the \
 form's button. Nothing was run.";
 
 /// After a script or a page read: the script that tells whether its answer (`answer`, as the agent would read it) holds
@@ -1721,10 +1721,11 @@ pub fn presses_space(args: &Dict) -> bool {
 /// attribute's value holds that text (an icon button named by its `aria-label`: re-check R1b, 18/11, as nodriver's
 /// `tab.find` / DOM.performSearch matches), in the page and its same-origin frames (R1c), as `target_script` reads a
 /// send button (`SEND_JS`). Read only; the text passed as a JSON string.
-pub fn text_target_script(text: &str) -> String {
+pub fn text_target_script(text: &str, vt: &Value) -> String {
     let text = serde_json::to_string(&text.to_lowercase()).unwrap_or_else(|_| "\"\"".into());
+    let send = send_js(vt);
     format!(
-        "(() => {{ const t = {text}; {SEND_JS}const hosts = []; const docs = []; \
+        "(() => {{ const t = {text}; {send}const hosts = []; const docs = []; \
 const walk = (d, n) => {{ docs.push(d); if (n > 4) return; for (const f of d.querySelectorAll('iframe, frame')) {{ \
 let c = null; try {{ c = f.contentDocument; }} catch (x) {{}} if (c && c.documentElement) walk(c, n + 1); }} }}; walk(document, 0); \
 for (const doc of docs) for (const e of doc.querySelectorAll('*')) {{ \
@@ -1756,11 +1757,12 @@ pub fn presses_a_character(args: &Dict) -> bool {
 /// yet with its label (from the box, its label, or anything inside its label: a box drawn in its label; read as `LABEL_JS`
 /// reads it, a label tied to nothing after the box included: fourth review 13/11; a web component: its one input in its
 /// shadow root, fifth). `invalid`: a selector the page can't read. Read only; the selector passed as a JSON string.
-pub fn target_script(selector: &str) -> String {
+pub fn target_script(selector: &str, vt: &Value) -> String {
     let selector = serde_json::to_string(selector).unwrap_or_else(|_| "\"\"".into());
     let cards = card_js();
+    let send = send_js(vt);
     format!(
-        "(() => {{ const sel = {selector}; let el = null; {LABEL_JS}{cards}{SEND_JS}\
+        "(() => {{ const sel = {selector}; let el = null; {LABEL_JS}{cards}{send}\
 if (sel) {{ try {{ el = /^\\(*\\//.test(sel) ? document.evaluate(sel, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue \
 : document.querySelector(sel); }} catch (e) {{ return JSON.stringify({{found: false, invalid: true}}); }} }} \
 else {{ el = document.activeElement; while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement; }} \
@@ -1855,21 +1857,36 @@ const SEP: char = '\u{1f}';
 /// reads for the first that fails it, None when all pass.
 pub fn send_refusal(values: &[String], danger: Option<&Path>) -> Option<String> {
     values.iter().find_map(|value| {
-        let mut parts = value.splitn(3, SEP);
+        let mut parts = value.splitn(4, SEP);
         let host = parts.next().unwrap_or("").trim().to_lowercase();
         let page = parts.next().unwrap_or("").trim().to_lowercase();
         let typed = parts.next().unwrap_or("");
+        let free = parts.next().unwrap_or("");
         if host.is_empty() {
             return None;
         }
-        crate::send_check::check_form(&host, &page, typed, danger).map(|why| crate::send_check::refusal(&why, &host))
+        crate::send_check::check_form(&host, &page, typed, free, danger).map(|why| crate::send_check::refusal(&why, &host))
     })
 }
 
 /// The page's side, in `target_script`: whether a form is a search (`searchForm`), and where a form sends (`sendHost`:
-/// the host of its button's `formaction`, else its `action`, else the page's; '' for a search; with the page's host
-/// and what was typed in its visible fields, `SEP` between them, for the quick check). A search is a `get` form
-/// only (review R4, 18/11: a POST message form whose recipient picker is a search field sends).
+/// the host of its button's `formaction`, else its `action`, else the page's; '' for a search; with the page's host,
+/// what was typed in its visible fields, and those of them never read as a card's number (`sendFree`: an identifier
+/// the vault typed there, `vt` as `vault_typed` gives them, or a field labelled as another number, a SIRET: the 16/11
+/// exemption at submit, review 09/12), `SEP` between them, for the quick check). A search is a `get` form only
+/// (review R4, 18/11: a POST message form whose recipient picker is a search field sends).
+fn send_js(vt: &Value) -> String {
+    let vt = serde_json::to_string(vt).unwrap_or_else(|_| "[]".into());
+    let cards = card_js();
+    format!(
+        "const sendVT = {vt}; const sendOther = (() => {{ {cards}return otherOf; }})(); \
+const sendHash = (v) => {{ let x = 0x811c9dc5; for (let i = 0; i < v.length; i++) {{ x ^= v.charCodeAt(i); \
+x = Math.imul(x, 0x01000193) >>> 0; }} return x.toString(16); }}; \
+const sendFree = (i, v) => (i.tagName === 'INPUT' && sendVT.some((x) => x.o === i.ownerDocument.location.origin && x.h === sendHash(v))) \
+|| (!!i.attributes && sendOther(i)); {SEND_JS}"
+    )
+}
+
 const SEND_JS: &str = "const searchForm = (f) => { const get = ['', 'get'].includes((f.getAttribute('method') || '').toLowerCase()); \
 if (get && ((f.getAttribute('role') || '').toLowerCase() === 'search' || f.querySelector('input[type=search]'))) return true; \
 const texts = [...f.querySelectorAll('input, textarea')].filter((i) => i.tagName === 'TEXTAREA' || !['hidden', 'submit', 'button', 'image', 'reset', 'checkbox', 'radio'].includes((i.getAttribute('type') || 'text').toLowerCase())); \
@@ -1879,10 +1896,42 @@ const sendTo = (f, b) => { if (!f || searchForm(f)) return ''; const d = f.owner
 const a = (b && b.getAttribute && b.getAttribute('formaction')) || f.getAttribute('action') || ''; \
 try { const u = new URL(a || d.location.href, d.baseURI); return (u.protocol === 'http:' || u.protocol === 'https:') ? u.hostname : (d.location.hostname || ''); } \
 catch (x) { return d.location.hostname || ''; } }; \
-const typedIn = (f) => [...f.querySelectorAll('input, textarea')].filter((i) => i.tagName === 'TEXTAREA' \
+const typedIn = (f, free) => [...f.querySelectorAll('input, textarea')].filter((i) => i.tagName === 'TEXTAREA' \
 || !['hidden', 'password', 'submit', 'button', 'image', 'reset', 'checkbox', 'radio', 'file'].includes((i.getAttribute('type') || 'text').toLowerCase())) \
+.filter((i) => !!i.value && sendFree(i, String(i.value)) === free) \
 .map((i) => String(i.value || '')).filter((v) => v).join('\\n').slice(0, 16000); \
-const sendHost = (f, b) => { const h = sendTo(f, b); return h ? h + '\\u001f' + (f.ownerDocument.location.hostname || '') + '\\u001f' + typedIn(f) : ''; }; ";
+const sendHost = (f, b) => { const h = sendTo(f, b); return h ? h + '\\u001f' + (f.ownerDocument.location.hostname || '') + '\\u001f' + typedIn(f, false) \
++ '\\u001f' + typedIn(f, true) : ''; }; ";
+
+/// Where the bridge writes down the links of a mail the agent read (browsers.rs `seen_links`), beside `busy`: rows of
+/// `{k: send_check::link_key, t: when}`. Only digests: never the links themselves.
+pub const SEEN_LINKS_FILE: &str = "seen-links.json";
+/// How long such a link is the mail's own for the quick check.
+pub const SEEN_LINKS_SECONDS: f64 = 1800.0;
+
+/// Whether `url` is a link of a mail the agent read lately (`SEEN_LINKS_FILE` at `path`).
+pub fn link_seen(path: &Path, url: &str, now: f64) -> bool {
+    let key = crate::send_check::link_key(url);
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.get("t").and_then(Value::as_f64).is_some_and(|t| t <= now && now - t < SEEN_LINKS_SECONDS))
+        .any(|r| r.get("k").and_then(Value::as_str) == Some(key.as_str()))
+}
+
+/// The script that tells whether `url` (its fragment aside) is a link of the page, or written in its text. Read only.
+pub fn on_page_script(url: &str) -> String {
+    let url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "(() => {{ const u = {url}; const bare = (x) => String(x || '').split('#')[0].replace(/&amp;/g, '&'); \
+let n = bare(u); try {{ n = bare(new URL(u, location.href).href); }} catch (x) {{}} const b = bare(u); \
+const docs = [document]; for (const f of document.querySelectorAll('iframe, frame')) {{ try {{ if (f.contentDocument) docs.push(f.contentDocument); }} catch (x) {{}} }} \
+return docs.some((d) => [...d.querySelectorAll('a[href], area[href]')].some((a) => bare(a.href) === n) \
+|| (d.body && (d.body.innerText.includes(b) || d.body.innerText.includes(n)))); }})()"
+    )
+}
 
 /// The guard's hash of a value (`GUARD_JS` `h`: FNV-1a over its UTF-16 code units), as the page computes it.
 pub fn guard_hash(value: &str) -> String {
@@ -3499,12 +3548,30 @@ impl Proxy {
         Some(proxy)
     }
 
-    /// The quick check of an address the agent opens, from the page it is on (`last_url`): the refusal, or None.
-    fn url_refused(&self, url: &str) -> Option<String> {
+    /// The quick check of an address the agent opens, from the page it is on (`last_url`): the refusal, or None. A
+    /// link of the page it is on, or of a mail it just read (`SEEN_LINKS_FILE`), is the page's or the mail's own, not
+    /// one it made up: only a known-bad site stops it (review 09/12: click tracking, magic links).
+    async fn url_refused(&self, url: &str, instance: &str) -> Option<String> {
         let danger = (!self.danger_path.as_os_str().is_empty()).then_some(self.danger_path.as_path());
         let from = self.last_url.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let from = url::Url::parse(&from).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
         let (host, why) = crate::send_check::check_url(url, &from, danger)?;
+        if why != crate::send_check::Why::Danger {
+            let seen = self.config.get("busy").and_then(Value::as_str).filter(|p| !p.is_empty()).is_some_and(|busy| {
+                link_seen(&Path::new(busy).with_file_name(SEEN_LINKS_FILE), url, crate::py::time_time())
+            });
+            let on_page = !seen
+                && !instance.is_empty()
+                && match self.look(instance, &on_page_script(url)).await {
+                    Some(Value::Bool(on)) => on,
+                    Some(Value::String(text)) => text == "true",
+                    _ => false,
+                };
+            if seen || on_page {
+                log(&format!("navigate: a link of what the agent just read, let through ({host})"));
+                return None;
+            }
+        }
         log(&format!("navigate: stopped by the quick check ({host})"));
         Some(crate::send_check::refusal(&why, &host))
     }
@@ -3918,8 +3985,9 @@ impl Proxy {
     ) -> Result<bool, String> {
         let sel_json = serde_json::to_string(selector.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
         let txt_json = serde_json::to_string(text_match.unwrap_or("")).unwrap_or_else(|_| "\"\"".into());
+        let send = send_js(&self.vault_typed_now());
         let locate = format!(
-            "(() => {{ {LABEL_JS}{SEND_JS}\
+            "(() => {{ {LABEL_JS}{send}\
               const sel = {sel_json}.trim(); const txt = {txt_json}.trim(); \
               const norm = s => (s || '').replace(/\\s+/g, ' ').trim(); \
               const vis = e => {{ if (!e || !e.getClientRects || !e.getClientRects().length) return false; \
@@ -4095,8 +4163,11 @@ impl Proxy {
             }
             // Check every field individually in the guard's isolated world BEFORE touching the DOM
             if let Some(t) = txt {
+                if let Some(kind) = crate::send_check::secret_in(t, true) {
+                    return Some(refused(&crate::send_check::typing_refusal(kind)));
+                }
                 let card_num = crate::card_details::holds_card_number(t);
-                let raw = cdp.evaluate(&session, ctx, &target_script(sel)).await.ok();
+                let raw = cdp.evaluate(&session, ctx, &target_script(sel, &self.vault_typed_now())).await.ok();
                 let target: Value = match raw {
                     Some(Value::String(s)) => serde_json::from_str(&s).unwrap_or(Value::Null),
                     Some(other) => other,
@@ -4176,7 +4247,7 @@ impl Proxy {
                 let _ = cdp.call("Runtime.evaluate", json!({"expression": commit_js}), Some(&session)).await;
                 filled.push(sel.clone());
             } else if let Some(choice) = sel_opt {
-                let raw = cdp.evaluate(&session, ctx, &target_script(sel)).await.ok();
+                let raw = cdp.evaluate(&session, ctx, &target_script(sel, &self.vault_typed_now())).await.ok();
                 let target: Value = match raw {
                     Some(Value::String(s)) => serde_json::from_str(&s).unwrap_or(Value::Null),
                     Some(other) => other,
@@ -4285,7 +4356,7 @@ impl Proxy {
                 msg.push_str(TEXT_MATCH_REFUSED);
             } else {
                 let hosts: Vec<String> = if let Some(txt) = txt_opt {
-                    cdp.evaluate(&session, ctx, &text_target_script(txt))
+                    cdp.evaluate(&session, ctx, &text_target_script(txt, &self.vault_typed_now()))
                         .await
                         .ok()
                         .and_then(|v| match v {
@@ -4662,7 +4733,7 @@ impl Proxy {
         if let Some(click_txt) = then_click {
             // the quick check of the form it sends (send_check.rs), on the already-open isolated world
             let text_hosts: Vec<String> = cdp
-                .evaluate(&session, ctx, &text_target_script(&click_txt))
+                .evaluate(&session, ctx, &text_target_script(&click_txt, &self.vault_typed_now()))
                 .await
                 .ok()
                 .and_then(|v| match v {
@@ -5479,6 +5550,13 @@ impl Proxy {
         let spacing = tool == "press_key" && presses_space(args);
         // a card's number is never typed, wherever (unless the field says it's something else: a SIRET…)
         let card_number = typing && crate::card_details::holds_card_number(&typed_text(tool, args));
+        // nor a key or a token (review 09/12): a page's own button-sent field, an editable area, a shadow root's
+        // field have no form for the check at sending to see
+        if matches!(tool, "type_text" | "paste_text") {
+            if let Some(kind) = crate::send_check::secret_in(&typed_text(tool, args), true) {
+                return Some(refused(&crate::send_check::typing_refusal(kind)));
+            }
+        }
         if card_number && instance.is_empty() {
             return Some(refused(CARD_REFUSED));
         }
@@ -5486,7 +5564,7 @@ impl Proxy {
         // any send button of a form with that text, to a host not allowed yet, asks first
         let text_match = args.get("text_match").and_then(Value::as_str).unwrap_or("").trim();
         if tool == "click_element" && !text_match.is_empty() && !instance.is_empty() {
-            let read = match self.look(instance, &text_target_script(text_match)).await {
+            let read = match self.look(instance, &text_target_script(text_match, &self.vault_typed_now())).await {
                 Some(Value::String(text)) => serde_json::from_str::<Value>(&text).ok(),
                 other => other,
             };
@@ -5503,7 +5581,7 @@ impl Proxy {
         if !(typing || ticking || choosing || entering || spacing) || instance.is_empty() {
             return None;
         }
-        let script = target_script(selector);
+        let script = target_script(selector, &self.vault_typed_now());
         let mut target = Value::Null;
         for attempt in 0..=LATE_FIELD_TRIES {
             // the page can't say: a card's number is refused all the same, the rest goes on (checked after it)
@@ -5718,7 +5796,7 @@ impl Proxy {
         // it to another site than the page's), no card
         if tool == "navigate" {
             let url = args.get("url").and_then(Value::as_str).unwrap_or("");
-            if let Some(text) = self.url_refused(url) {
+            if let Some(text) = self.url_refused(url, &instance).await {
                 return Ok(refused(&text));
             }
         }
@@ -7360,6 +7438,27 @@ pub fn main(args: Vec<String>) -> i32 {
 mod tests {
     use super::*;
 
+    /// Review 09/12: no card for the terms since 09/12, the model is never told its person says « Oui » to them.
+    #[test]
+    fn no_text_tells_the_model_its_person_says_oui_to_the_terms() {
+        for text in [SCRIPT_SENDS_REFUSED, TERMS_REFUSED, TERMS_UNDONE] {
+            assert!(!text.contains("« Oui »") && !text.contains("says yes"), "{text}");
+        }
+    }
+
+    /// Review 09/12: the sending's script tells what the vault typed and the « other number » fields apart, in every
+    /// script that reads a send target.
+    #[test]
+    fn every_send_target_script_carries_the_card_exemptions() {
+        let vt = json!([{"o": "https://extranet.example.fr", "h": "abc"}]);
+        for script in [target_script("#send", &vt), text_target_script("Envoyer", &vt)] {
+            assert!(script.contains("const sendVT = [{\"h\":\"abc\",\"o\":\"https://extranet.example.fr\"}]")
+                || script.contains("const sendVT = [{\"o\":\"https://extranet.example.fr\",\"h\":\"abc\"}]"));
+            assert!(script.contains("typedIn(f, true)") && script.contains("sendOther"));
+        }
+        assert!(on_page_script("https://a.example/?x=\"'").contains("const u = \"https://a.example/?x=\\\"'\""));
+    }
+
     #[test]
     fn calls_running_counts_live_proxies_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -7921,9 +8020,9 @@ themselves). Do not use the browser until they hand it back: tell them you are w
 
     #[test]
     fn the_targets_selector_is_passed_as_a_string() {
-        let script = target_script("input[name=\"x\"]'); alert(1); ('");
+        let script = target_script("input[name=\"x\"]'); alert(1); ('", &json!([]));
         assert!(script.starts_with("(() => { const sel = \"input[name=\\\"x\\\"]'); alert(1); ('\";"), "{script}");
-        assert!(target_script("").contains("const sel = \"\";"));
+        assert!(target_script("", &json!([])).contains("const sel = \"\";"));
         assert!(script.contains("closest('label')") && script.contains("found: true"));
         // only `type=password` is a password field (an address field may say autocomplete="new-password")
         assert!(script.contains("attr('type') === 'password'") && !script.contains("new-password"));
@@ -8163,7 +8262,7 @@ themselves). Do not use the browser until they hand it back: tell them you are w
         let mut plain = dict(json!({"result": {"content": [{"type": "text", "text": "Commande 12345, le 12/30"}]}}));
         assert!(!hide_cards(&mut plain));
         // the page's checks know a card's fields and the providers' frames
-        let target = target_script("#cc");
+        let target = target_script("#cc", &json!([]));
         assert!(target.contains("cardOf(el)") && target.contains("payFrame(el)") && target.contains("document.evaluate"));
         assert!(target.contains("cawl-solutions.fr") && target.contains("js.stripe.com"));
         assert!(guard_before().contains("cardtext: cardtext") && guard_after(&with_cards).contains("cards++"));

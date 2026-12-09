@@ -162,8 +162,35 @@ pub fn danger_path(config: &Config) -> PathBuf {
     crate::sandbox_sites::policy_dir(config).join(crate::send_check::DANGER_FILE)
 }
 
+/// Fewer names than this in the lists together: something is wrong upstream (a list emptied, cut short, an error
+/// page), the last file kept (the three default lists held about 200 000 names in December 2026).
+pub const DANGER_MIN_NAMES: usize = 1000;
+
+/// The digests file's body from the lists as fetched (`lists`, one per address, None: not fetched), or why it is not
+/// written and the last one kept (review 09/12): a list missing (a partial file would forget names the last one had),
+/// too few names in all, or under half the names of the last file (`previous`). Payment providers' and shop
+/// platforms' names left out (`send_check::never_blocked`).
+pub fn danger_body(lists: &[Option<String>], previous: Option<usize>) -> Result<Vec<u8>, String> {
+    if lists.is_empty() || lists.iter().any(Option::is_none) {
+        return Err("a list not fetched".into());
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for list in lists.iter().flatten() {
+        parse_list(list, &mut names);
+    }
+    names.retain(|n| !crate::send_check::never_blocked(n));
+    if names.len() < DANGER_MIN_NAMES {
+        return Err(format!("only {} names", names.len()));
+    }
+    if previous.is_some_and(|before| names.len() < before / 2) {
+        return Err(format!("{} names, the last file had {}", names.len(), previous.unwrap_or(0)));
+    }
+    Ok(crate::send_check::danger_bin_of(names.iter().map(String::as_str)))
+}
+
 /// The public phishing, scam and ransomware lists kept up to date on every install (a week old: fetched again), as
-/// sorted digests (send_check.rs). Never fails: a list that can't be fetched leaves the one kept; none set: removed.
+/// sorted digests (send_check.rs). Never fails: unless every list came whole (`danger_body`), the one kept stays;
+/// none kept, nothing is refused (fail open); none set: removed.
 pub async fn refresh_danger(config: &Config) {
     let path = danger_path(config);
     if config.sandbox.danger_urls.is_empty() {
@@ -176,8 +203,7 @@ pub async fn refresh_danger(config: &Config) {
         return;
     }
     let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(60)).build() else { return };
-    let mut names = std::collections::BTreeSet::new();
-    let mut fetched = 0;
+    let mut lists = Vec::new();
     for url in &config.sandbox.danger_urls {
         let body = async {
             let response = client.get(url).send().await.ok()?.error_for_status().ok()?;
@@ -185,26 +211,26 @@ pub async fn refresh_danger(config: &Config) {
             (bytes.len() <= BLOCKLIST_MAX).then(|| String::from_utf8_lossy(&bytes).into_owned())
         }
         .await;
-        match body {
-            Some(text) => {
-                parse_list(&text, &mut names);
-                fetched += 1;
-            }
-            None => {
-                tracing::warn!(target: "bipbridge::sandbox", url = %url, "danger list not fetched (the last one kept)")
-            }
+        if body.is_none() {
+            tracing::warn!(target: "bipbridge::sandbox", url = %url, "danger list not fetched (the last file kept)");
         }
+        lists.push(body);
     }
-    if fetched == 0 || names.is_empty() {
-        return;
-    }
-    let body = crate::send_check::danger_bin_of(names.iter().map(String::as_str));
+    let previous = std::fs::metadata(&path).ok().map(|m| m.len() as usize / 8);
+    let body = match danger_body(&lists, previous) {
+        Ok(body) => body,
+        Err(why) => {
+            tracing::warn!(target: "bipbridge::sandbox", why = %why, "danger lists not written (the last file kept)");
+            return;
+        }
+    };
+    let names = body.len() / 8;
     let tmp = path.with_extension("part");
     let written = std::fs::create_dir_all(crate::sandbox_sites::policy_dir(config))
         .and_then(|_| std::fs::write(&tmp, body))
         .and_then(|_| std::fs::rename(&tmp, &path));
     match written {
-        Ok(()) => tracing::info!(target: "bipbridge::sandbox", names = names.len(), "danger lists updated"),
+        Ok(()) => tracing::info!(target: "bipbridge::sandbox", names = names, "danger lists updated"),
         Err(exc) => tracing::warn!(target: "bipbridge::sandbox", error = %exc, "danger lists not written"),
     }
 }
@@ -373,6 +399,32 @@ mod tests {
         );
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         assert_eq!(names, vec!["1337x.to", "rarbg.example", "thepiratebay.org", "tracker.opentrackr.org"]);
+    }
+
+    /// Review 09/12: the danger file is written only from whole lists with enough names, never naming a payment
+    /// provider or a shop platform; otherwise the last one stays (and with none, nothing is refused).
+    #[test]
+    fn the_danger_file_only_from_whole_lists_without_payment_providers() {
+        let many: String = (0..1500).map(|i| format!("0.0.0.0 phish-{i}.example\n")).collect();
+        let extra = "stripe.com\ncheckout.stripe.com\nmyshopify.com\nscam.myshopify.com\npaypal.com\nlightspeedhq.com\n";
+        let body = danger_body(&[Some(many.clone()), Some(extra.into())], None).unwrap();
+        assert_eq!(body.len() / 8, 1501, "the 1500 names and the scam shop, no provider nor platform");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("danger.bin");
+        std::fs::write(&path, &body).unwrap();
+        assert!(crate::send_check::danger_listed(&path, "phish-7.example"));
+        assert!(crate::send_check::danger_listed(&path, "scam.myshopify.com"));
+        assert!(!crate::send_check::danger_listed(&path, "checkout.stripe.com"));
+        // one list missing: not written
+        assert!(danger_body(&[Some(many.clone()), None], None).is_err());
+        assert!(danger_body(&[], None).is_err());
+        // too few names (an error page, a list emptied)
+        assert!(danger_body(&[Some("<html>Rate limited</html>\nphish.example\n".into())], None).is_err());
+        // under half of the last file's
+        assert!(danger_body(&[Some(many.clone())], Some(4000)).is_err());
+        assert!(danger_body(&[Some(many)], Some(2000)).is_ok());
+        // no list at all: fail open
+        assert!(!crate::send_check::danger_listed(&dir.path().join("none.bin"), "phish-7.example"));
     }
 
     #[test]

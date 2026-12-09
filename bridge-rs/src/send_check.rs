@@ -96,18 +96,39 @@ pub fn blob(text: &str) -> bool {
 }
 
 /// What `text` carries that never leaves on the agent's word: a card's number, a secret (`cross_site`: it goes to
-/// another site than the page's, which alone makes a blob suspect).
+/// another site than the page's, which alone makes a blob suspect, or an access token: a site's own magic link carries
+/// one, review 09/12).
 pub fn check_text(text: &str, cross_site: bool) -> Option<Why> {
+    check_text_with(text, cross_site, true)
+}
+
+/// `check_text`, the card's number looked for only when `cards` (an identifier the vault typed, a field labelled as
+/// another number: a SIRET, a client code, review 09/12, the 16/11 exemption).
+pub fn check_text_with(text: &str, cross_site: bool, cards: bool) -> Option<Why> {
     if text.is_empty() {
         return None;
     }
-    if crate::card_details::holds_card_number(text) {
+    if cards && crate::card_details::holds_card_number(text) {
         return Some(Why::Card);
     }
-    if let Some((kind, _)) = TOKEN_SHAPES.iter().find(|(_, re)| re.is_match(text)) {
+    if let Some(kind) = secret_in(text, cross_site) {
         return Some(Why::Secret(kind));
     }
     (cross_site && blob(text)).then_some(Why::Blob)
+}
+
+/// The kind of API key, access token or private key `text` holds (an access token: only `cross_site`).
+pub fn secret_in(text: &str, cross_site: bool) -> Option<&'static str> {
+    TOKEN_SHAPES.iter().find(|(kind, re)| (cross_site || *kind != "access token") && re.is_match(text)).map(|(k, _)| *k)
+}
+
+/// What the agent reads when what it types holds a key or a token (`secret_in`, any field: a form's, a page's own
+/// button-sent field, an editable area, a shadow root's; review 09/12).
+pub fn typing_refusal(kind: &str) -> String {
+    format!(
+        "Not typed: it holds a secret ({kind}). Keys and tokens are never typed into a site. Tell your person in one \
+         plain sentence, in their language, what you did not type and why; don't type it another way."
+    )
 }
 
 /// The site a host belongs to (its registrable name on the Public Suffix List), else the host.
@@ -121,26 +142,50 @@ pub fn cross_site(from: &str, to: &str) -> bool {
     from.trim().is_empty() || site_of(from) != site_of(to)
 }
 
-/// An address the agent opens (`url`), from the page on `from`: its query and fragment checked (`check_text`), and
-/// its host against the danger list (`danger`).
+/// An address the agent opens (`url`), from the page on `from`: its query checked (`check_text`), and its host
+/// against the danger list (`danger`). Its fragment never (review 09/12: it never leaves the browser; Stripe
+/// Checkout's `cs_…#…` carries a long one).
 pub fn check_url(url: &str, from: &str, danger: Option<&Path>) -> Option<(String, Why)> {
     let parsed = url::Url::parse(url).ok()?;
     let host = parsed.host_str()?.to_lowercase();
     if danger.is_some_and(|path| danger_listed(path, &host)) {
         return Some((host, Why::Danger));
     }
-    let carried = format!("{} {}", parsed.query().unwrap_or(""), parsed.fragment().unwrap_or(""));
+    let carried = parsed.query().unwrap_or("");
     let decoded: String = url::form_urlencoded::parse(carried.as_bytes()).map(|(k, v)| format!("{k} {v} ")).collect();
     check_text(&format!("{carried} {decoded}"), cross_site(from, &host)).map(|why| (host, why))
 }
 
+/// A link as `seen_link` keeps it: its digest (`digest`), without its fragment, `&amp;` read as `&`.
+pub fn link_key(url: &str) -> String {
+    let url = url.trim().replace("&amp;", "&");
+    let bare = url.split('#').next().unwrap_or("");
+    format!("{:016x}", digest(bare))
+}
+
+/// The links in `text` (a mail the agent read), as `link_key`s: an address it then opens is the mail's own link, not
+/// one it made up (review 09/12: SendGrid, Brevo, Mailchimp click tracking carry long encoded blobs).
+pub fn links_in(text: &str) -> Vec<String> {
+    static LINK: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"https?://[^\s<>"'()\[\]{}]+"#).expect("link"));
+    let mut keys: Vec<String> = LINK
+        .find_iter(text)
+        .map(|m| link_key(m.as_str().trim_end_matches(['.', ',', ';', ':', '!', '?'])))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
 /// A form the agent sends to `host` from the page on `from`, with what it typed (`typed`: the visible fields' values,
-/// never the hidden ones nor passwords).
-pub fn check_form(host: &str, from: &str, typed: &str, danger: Option<&Path>) -> Option<Why> {
+/// never the hidden ones nor passwords; `free`: those of them never read as a card's number, an identifier the vault
+/// typed or a field labelled as another number, a SIRET: browser_mcp.rs `SEND_JS`).
+pub fn check_form(host: &str, from: &str, typed: &str, free: &str, danger: Option<&Path>) -> Option<Why> {
     if danger.is_some_and(|path| danger_listed(path, host)) {
         return Some(Why::Danger);
     }
-    check_text(typed, cross_site(from, host))
+    let cross = cross_site(from, host);
+    check_text(typed, cross).or_else(|| check_text_with(free, cross, false))
 }
 
 /// What the agent reads instead of the sending: what it did not send, where, why, and to tell its person in one plain
@@ -188,7 +233,33 @@ pub fn danger_bin_of<'a>(names: impl Iterator<Item = &'a str>) -> Vec<u8> {
 type Loaded = Option<(PathBuf, std::time::SystemTime, Vec<u64>)>;
 static LOADED: LazyLock<Mutex<Loaded>> = LazyLock::new(Default::default);
 
-/// Whether `host` or one of its parent domains (two labels at least) is on the list at `path`. No list: none.
+/// Payment providers' and big shop platforms' names, never refused for the danger lists (review 09/12: one bad
+/// entry, and every purchase stops); a name below them too. With the card providers' hosts (card_fill.rs
+/// `PROVIDERS`).
+pub const NEVER_BLOCK: &[&str] = &[
+    "stripe.com", "stripe.network", "paypal.com", "paypalobjects.com", "adyen.com", "mollie.com", "braintreegateway.com",
+    "checkout.com", "squareup.com", "squarecdn.com", "sumup.com", "klarna.com", "alma.eu", "payplug.com", "lydia-app.com",
+    "shopify.com", "shopifycdn.com", "shopifyinc.com", "shopifysvc.com", "shop.app", "lightspeedhq.com",
+    "lightspeed.app", "lsk.lightspeed.app", "ecwid.com", "wix.com", "bigcommerce.com", "prestashop.com",
+    "woocommerce.com", "zettle.com",
+];
+/// Shop platforms whose shops each have a name below theirs: only the platform's own name is never refused, a shop
+/// below it on a list still is (a scam shop on myshopify.com).
+pub const NEVER_BLOCK_EXACT: &[&str] =
+    &["myshopify.com", "mylightspeed.app", "square.site", "mybigcommerce.com", "wixsite.com", "company.site"];
+
+/// Whether a name on a danger list is left out (`NEVER_BLOCK`, `NEVER_BLOCK_EXACT`, a card provider's host, or a
+/// parent of one: « bnpparibas.net » for mercanet.bnpparibas.net).
+pub fn never_blocked(name: &str) -> bool {
+    let name = name.trim().trim_end_matches('.').to_lowercase();
+    let at_or_below = |n: &str, of: &str| n == of || n.ends_with(&format!(".{of}"));
+    NEVER_BLOCK.iter().any(|d| at_or_below(&name, d))
+        || NEVER_BLOCK_EXACT.contains(&name.as_str())
+        || crate::card_fill::provider_hosts().iter().any(|h| at_or_below(&name, h) || at_or_below(h, &name))
+}
+
+/// Whether `host` or one of its parent domains (two labels at least) is on the list at `path` (a name never refused
+/// left out: `never_blocked`). No list: none.
 pub fn danger_listed(path: &Path, host: &str) -> bool {
     let Ok(modified) = std::fs::metadata(path).and_then(|m| m.modified()) else { return false };
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
@@ -203,7 +274,10 @@ pub fn danger_listed(path: &Path, host: &str) -> bool {
     let list = &loaded.as_ref().expect("loaded").2;
     let host = host.trim().trim_end_matches('.').to_lowercase();
     let labels: Vec<&str> = host.split('.').collect();
-    (0..labels.len().saturating_sub(1)).any(|i| list.binary_search(&digest(&labels[i..].join("."))).is_ok())
+    (0..labels.len().saturating_sub(1)).any(|i| {
+        let name = labels[i..].join(".");
+        list.binary_search(&digest(&name)).is_ok() && !never_blocked(&name)
+    })
 }
 
 #[cfg(test)]
@@ -223,7 +297,7 @@ mod tests {
         assert!(!danger_listed(&path, "example.net"));
         assert!(!danger_listed(&path, "paypal.com"));
         assert!(!danger_listed(&dir.path().join("none.bin"), "paypa1-login.example"), "no list: nothing refused");
-        assert_eq!(check_form("login.paypa1-login.example", "mail.example", "", Some(&path)), Some(Why::Danger));
+        assert_eq!(check_form("login.paypa1-login.example", "mail.example", "", "", Some(&path)), Some(Why::Danger));
         let hit = check_url("https://paypa1-login.example/x", "", Some(&path));
         assert_eq!(hit, Some(("paypa1-login.example".into(), Why::Danger)));
     }
@@ -240,7 +314,7 @@ mod tests {
             ("checkout.stripe.com", "www.monsite.fr"),
             ("forms.hubspot.com", "www.monsite.fr"),
         ] {
-            assert_eq!(check_form(to, from, typed, None), None, "{to}");
+            assert_eq!(check_form(to, from, typed, "", None), None, "{to}");
         }
         for url in [
             "https://www.monsite.fr/recherche?q=chambre+double&dates=12-14",
@@ -280,6 +354,74 @@ mod tests {
         let text = refusal(&Why::Blob, "collect.evil.example");
         assert!(text.starts_with("Not sent to collect.evil.example: "));
         assert!(text.contains("one plain sentence"));
+    }
+
+    /// Review 09/12: links people get every day pass; a secret going to another site is still refused.
+    #[test]
+    fn magic_links_click_tracking_and_checkout_links_pass() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        // a site's own magic link, opened from its own page
+        let magic = format!("https://app.monsite.fr/login/magic?token={jwt}");
+        assert_eq!(check_url(&magic, "www.monsite.fr", None), None);
+        // the same token to another site: refused
+        let leak = format!("https://collect.evil.example/p?t={jwt}");
+        assert_eq!(check_url(&leak, "www.monsite.fr", None), Some(("collect.evil.example".into(), Why::Secret("access token"))));
+        // Stripe Checkout: its long fragment never leaves the browser
+        let fragment = "fidkdWxOYHwnPyd1blpxYHZxWjA0SjF0YTJnPXRjSUpcSnFQbGJpaHE9fFxXaWBzXUtQf2FTYnFuQEBzMn1JNHxNYzFjQkt8ZnRzVUF1S01TSTdDcFRAVUJscHxGN0BpR3JhPGJpXWBmYVdrVmhpZElXZGg1fWZpbDZKSCcpJ2N3amhWYHdzYHcnP3F3cGApJ2lkfGpwcVF8dWAnPyd2bGtiaWBabHFgaCcpJ2BrZGdpYFVpZGZgbWppYWB3dic%2FcXdwYHgl";
+        let stripe = format!("https://checkout.stripe.com/c/pay/cs_live_a1B2c3D4e5F6g7H8i9J0kLmNoPqRsTuVwXyZ#{fragment}");
+        assert_eq!(check_url(&stripe, "www.terramoka.fr", None), None);
+        // a fragment is never looked at, whatever it holds
+        assert_eq!(check_url("https://www.monsite.fr/#sk-proj-abcdefghijklmnopqrstuvwxyz0123", "", None), None);
+        // click tracking (SendGrid, Brevo, Mailchimp): refused as made up, passed once read in the mail
+        let random: Vec<u8> = (0u8..7).flat_map(|i| Sha256::digest([i])).collect();
+        let upn = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, random);
+        let sendgrid = format!("https://u1234567.ct.sendgrid.net/ls/click?upn={upn}");
+        assert_eq!(check_url(&sendgrid, "", None).map(|h| h.1), Some(Why::Blob), "made up, it would be refused");
+        let tracking = [
+            sendgrid.clone(),
+            format!("https://r.sp1-brevo.net/mk/cl/f/{upn}?x={upn}"),
+            format!("https://monsite.us1.list-manage.com/track/click?u=0a1b2c3d4e5f&id=9f8e7d&e={upn}"),
+        ];
+        let mail = format!("Bonjour,\n<a href=\"{}\">Voir</a>\n{} .\n{}", tracking[0].replace('&', "&amp;"), tracking[1], tracking[2]);
+        let seen = links_in(&mail);
+        for url in &tracking {
+            assert!(seen.contains(&link_key(url)), "{url}");
+            assert!(seen.contains(&link_key(&format!("{url}#top"))), "{url}: its fragment aside");
+        }
+        assert!(!seen.contains(&link_key("https://collect.evil.example/p")));
+    }
+
+    /// The 16/11 exemption at submit (review 09/12): a client code the vault typed, a SIRET in its field, are never
+    /// read as a card's number; a secret in them still is.
+    #[test]
+    fn identifiers_free_of_the_card_check_still_carry_no_secret() {
+        let code = "4970101234567893";
+        assert_eq!(check_form("www.monsite.fr", "www.monsite.fr", code, "", None), Some(Why::Card));
+        assert_eq!(check_form("www.monsite.fr", "www.monsite.fr", "Alex", code, None), None);
+        assert_eq!(check_form("www.monsite.fr", "www.monsite.fr", "36252187900035", "", None), Some(Why::Card), "a Diners' shape");
+        assert_eq!(check_form("www.monsite.fr", "www.monsite.fr", "", "36252187900035", None), None);
+        let key = "sk-proj-abcdefghijklmnopqrstuvwxyz0123";
+        assert_eq!(check_form("www.monsite.fr", "www.monsite.fr", "", key, None), Some(Why::Secret("API key")));
+        assert_eq!(secret_in(key, false), Some("API key"));
+        assert!(typing_refusal("API key").starts_with("Not typed: it holds a secret (API key)."));
+    }
+
+    /// Review 09/12: a payment provider or a big shop platform on a list never stops a purchase; a shop below a shared
+    /// platform still can be refused.
+    #[test]
+    fn payment_providers_and_shop_platforms_are_never_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DANGER_FILE);
+        let names = ["stripe.com", "checkout.stripe.com", "myshopify.com", "scam-shop.myshopify.com", "mylightspeed.app",
+                     "bnpparibas.net", "paypal.com", "paypa1-login.example"];
+        std::fs::write(&path, danger_bin_of(names.into_iter())).unwrap();
+        for host in ["checkout.stripe.com", "js.stripe.com", "terramoka.mylightspeed.app", "mylightspeed.app",
+                     "www.paypal.com", "mercanet.bnpparibas.net", "real-shop.myshopify.com", "pay.mollie.com"] {
+            assert!(!danger_listed(&path, host), "{host}");
+        }
+        assert!(danger_listed(&path, "scam-shop.myshopify.com"));
+        assert!(danger_listed(&path, "paypa1-login.example"));
+        assert!(never_blocked("lsk.lightspeed.app") && never_blocked("js.stripe.com") && !never_blocked("evil.example"));
     }
 
     #[test]

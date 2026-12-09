@@ -1571,6 +1571,40 @@ fn the_send_targets_are_checked_by_their_parts() {
     assert!(browser_mcp::send_refusal(&[card], None)
         .unwrap()
         .starts_with("Not sent to pay.example: it carries a card number"));
+    // review 09/12: what the page says is never a card's number (a client code the vault typed, a SIRET in its field)
+    // comes as a fourth part, still checked for secrets
+    let code = "extranet.example.fr\u{1f}extranet.example.fr\u{1f}Alex\u{1f}4970101234567893".to_string();
+    let siret = "www.infogreffe.fr\u{1f}www.infogreffe.fr\u{1f}\u{1f}36252187900035".to_string();
+    assert_eq!(browser_mcp::send_refusal(&[code, siret], None), None);
+    let key = "extranet.example.fr\u{1f}extranet.example.fr\u{1f}\u{1f}sk-proj-abcdefghijklmnopqrstuvwxyz0123".to_string();
+    assert!(browser_mcp::send_refusal(&[key], None).unwrap().contains("it carries a secret (API key)"));
+}
+
+/// Review 09/12: a key or a token is refused when typed, wherever (a page's own button-sent field, an editable area,
+/// a shadow root's: no form for the check at sending to see), as a card's number is; the real server never gets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_or_a_token_is_refused_when_typed_wherever() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let (proxy, out) = guarded(tmp).await;
+    let calls = || std::fs::read_to_string(tmp.join("calls.jsonl")).unwrap_or_default();
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    for (n, (tool_name, text)) in [
+        ("type_text", "ma clé sk-proj-abcdefghijklmnopqrstuvwxyz0123"),
+        ("paste_text", "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB"),
+        ("type_text", jwt),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        proxy.handle(tool(n as i64 + 1, tool_name, json!({"instance_id": "i", "selector": "#message", "text": text}))).await;
+        let said = text_of(&last(&out));
+        assert!(said.starts_with("Not typed: it holds a secret ("), "{tool_name}: {said}");
+    }
+    assert!(!calls().contains("type_text") && !calls().contains("paste_text"), "never reached the browser: {}", calls());
+    proxy.handle(tool(9, "type_text", json!({"instance_id": "i", "selector": "#message", "text": "Bonjour"}))).await;
+    assert_eq!(text_of(&last(&out)), "did type_text");
+    proxy.stop_child().await;
 }
 
 /// One browser per running task (19/11): through the one proxy Hermes keeps, a task's calls (its Hermes session in
