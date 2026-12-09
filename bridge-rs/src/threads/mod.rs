@@ -377,6 +377,22 @@ impl Threads {
         Ok(version)
     }
 
+    /// A message joined one of the agent's exchanges with another agent (agent_pairs.rs `told`): its main thread, where
+    /// the exchanges' lines are, is told (`pair`), so that the apps read the pairs again. None yet (no app ever opened
+    /// it): nothing to tell, and none made here.
+    pub async fn pair_changed(&self, agent: &str) {
+        let sql = "SELECT * FROM threads WHERE agent = ? AND kind = 'main'";
+        let main = match self.store.run(sql, vec![text(agent)]).await {
+            Ok(rows) => rows.first().map(Thread::of),
+            Err(_) => None,
+        };
+        if let Some(thread) = main {
+            if let Err(exc) = self.bump(&thread, "pair").await {
+                tracing::warn!(agent = %agent, error = %format!("{exc:#}"), "thread not bumped");
+            }
+        }
+    }
+
     /// The session's whole line: parents up to the root, continuations down to the tip.
     async fn line_of(&self, source: &Source, session: Session) -> anyhow::Result<Vec<Session>> {
         let mut line = vec![session];

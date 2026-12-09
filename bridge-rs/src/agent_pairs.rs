@@ -325,23 +325,45 @@ pub fn is_pair_session(config: &Config, agent: &str, session: &str) -> bool {
     of_agent(config, agent).iter().any(|p| p.sessions.get(agent).is_some_and(|s| s == session))
 }
 
+/// The bridge, to tell the apps a pair changed (`told`): set at the start.
+static STATE: std::sync::OnceLock<AppState> = std::sync::OnceLock::new();
+
+pub fn init(state: &AppState) {
+    let _ = STATE.set(state.clone());
+}
+
+/// A message joined the pair of `from` and `to` (an ask, an answer, a notice; a new exchange or one going on): the main
+/// conversation of each of this install's two agents is told (`pair`), where its line is, so that the apps read the
+/// pairs again (09/12: until then they read them every minute; the line stayed where it was meanwhile). Another
+/// household's agent has no conversation here.
+fn told(config: &Config, from: &str, to: &str) {
+    let (Some(state), Ok(runtime)) = (STATE.get(), tokio::runtime::Handle::try_current()) else { return };
+    for name in [from, to] {
+        let Some(agent) = config.agent(Some(name)) else { continue };
+        let (threads, agent) = (crate::threads::threads_of(state), agent.name.clone());
+        runtime.spawn(async move { threads.pair_changed(&agent).await });
+    }
+}
+
 /// Adds a message to the pair of `from` and `to` (made the first time) at `at`: its id and its exchange's.
 pub fn record(config: &Config, from: &str, to: &str, kind: &str, text: &str, at: f64) -> anyhow::Result<(u64, u64)> {
     let id = pair_id(from, to);
-    change(config, |book| {
+    let ids = change(config, |book| {
         let pair = book.pairs.entry(id.clone()).or_insert_with(|| {
             let mut agents = vec![from.to_string(), to.to_string()];
             agents.sort();
             Pair { id: id.clone(), agents, created: at, ..Default::default() }
         });
         add(pair, from, to, kind, text, at)
-    })
+    })?;
+    told(config, from, to);
+    Ok(ids)
 }
 
 /// A « couldn't answer » notice from `from` to `to`, with its cause (`CAUSES`).
 pub fn record_notice(config: &Config, from: &str, to: &str, text: &str, cause: Option<&str>, at: f64) -> anyhow::Result<(u64, u64)> {
     let id = pair_id(from, to);
-    change(config, |book| {
+    let ids = change(config, |book| {
         let pair = book.pairs.entry(id.clone()).or_insert_with(|| {
             let mut agents = vec![from.to_string(), to.to_string()];
             agents.sort();
@@ -352,7 +374,9 @@ pub fn record_notice(config: &Config, from: &str, to: &str, text: &str, cause: O
             last.cause = cause.map(str::to_string);
         }
         ids
-    })
+    })?;
+    told(config, from, to);
+    Ok(ids)
 }
 
 /// `record` on a loaded pair.
