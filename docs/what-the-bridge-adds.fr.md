@@ -21,7 +21,7 @@ domaine, avec les modules (`bridge-rs/src/<nom>.rs`) qui le font, et ce qu'il la
 | Hors de l'app | les messages de la passerelle | les notifications de la plateforme | notifications dont le texte est scellé pour ton téléphone, approbations et questions depuis l'écran verrouillé, Live Activities |
 | Plusieurs agents | profils, réglés à la main | souvent un agent à la fois | agents créés en 2 s depuis l'app, chacun avec son bac à sable, son navigateur, ses outils, sa voix et la langue de sa mémoire |
 | Navigation | un outil navigateur | idem | le vrai Chrome de chaque agent, regardé en direct et repris en main depuis le téléphone |
-| Sécurité | approbations, `approvals.deny`, bac à sable docker | idem | approbations toujours demandées et dites simplement, bacs à sable sans tes dossiers, envois vers des sites inconnus plafonnés, échanges entre agents limités, coffre en écriture seule, frein anti-boucle |
+| Sécurité | approbations, `approvals.deny`, bac à sable docker | idem | approbations toujours demandées et dites simplement, bacs à sable sans tes dossiers, sites dangereux connus et fuites de secrets bloqués, échanges entre agents limités, coffre en écriture seule, frein anti-boucle |
 | Mémoire | fichiers de mémoire, compétences | idem | un Carnet lisible, éditeur de mémoire, mémoire commune, discussions de groupe, agents de la famille |
 | Tes données | ce que les outils atteignent | idem | boîtes mail, agendas, contacts, rappels, santé, imports de notes et WhatsApp, connecteurs avec OAuth |
 | Résultats | texte et fichiers | texte et fichiers | pages verrouillées hors ligne, cartes, podcasts, fichiers remis où que l'agent les ait écrits |
@@ -80,8 +80,10 @@ domaine, avec les modules (`bridge-rs/src/<nom>.rs`) qui le font, et ce qu'il la
   agents) est une information, jamais un ordre (`souls.rs`). Les agents ne s'écrivent que le long des liens,
   dans la conversation propre aux deux agents, 4 messages au plus avant qu'on te demande (`agent_messages.rs`,
   `agent_pairs.rs`, `agent_hops.rs` ; ceux d'un autre foyer par `peers.rs`). Les tours d'invités ont des outils fermés (patch 0018).
-- **Ce qui sort.** `sandbox_sites.rs` et `send_guard.rs` : lire le web est libre, mais envoyer des données à des sites
-  que la personne n'a pas validés est plafonné (64 Ko par site et par heure), puis demandé ; `heavy_work.rs` fait
+- **Ce qui sort.** `send_check.rs` et `send_guard.rs` : le web est libre, sans carte à valider, mais une vérification
+  rapide (sans appel au modèle) refuse un site des listes publiques d'hameçonnage et d'arnaques, ainsi qu'un numéro de
+  carte, une clé d'API, une clé privée ou un long bloc codé qui partirait dans un formulaire ou une adresse ; l'agent
+  le dit en une phrase. `heavy_work.rs` fait
   demander les agents avant une grosse installation ou compilation sur un serveur partagé ; `body_limit.rs` limite la
   taille des requêtes ; `beneath.rs` garde l'accès aux fichiers d'un bac à sable sous son dossier.
 - **Coffre.** `vault.rs` garde les identifiants chiffrés là où aucun agent ne peut les lire ; Hermes remplit les

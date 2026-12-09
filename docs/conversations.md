@@ -424,7 +424,7 @@ whole turn, in the order of its first call, its calls counted together (« Cherc
 « Ouvrir le site sncf-connect.com »), a line with a call running `in_progress`, the others `done`. Only useful steps
 count (7/11, Alex: « Faire un calcul / Faire un calcul / Noter dans ton Carnet », « pas très utile »): never the agent's
 workings — calculations and code, files, the terminal, re-reading its notes, pages or group talks, its task board,
-choosing a voice, estimating space, checking the allowed sites, going through the phone (`BACKSTAGE` in
+choosing a voice, estimating space, going through the phone (`BACKSTAGE` in
 scripts/tool-labels.py, `backstage` in tool_kinds.rs). Shown only from 3 distinct useful steps, live and stored alike
 (stored cards are made at each read, old conversations too): live, the card comes when the 3rd useful step starts and
 stays (steps only grow in a turn). At most 6 lines, the oldest done steps folded into a first « +N étapes » line (`folded`:
