@@ -1852,11 +1852,11 @@ fn a_reminder_s_or_an_event_s_answered_card_says_what_was_done_and_when() {
     let end = crate::schedule_words::fr_clock(15, 45);
     assert_eq!(done_line("fr", &event, PARIS, Ok(Done::Done)).unwrap(), format!("✓ Ajouté à ton agenda · {start}–{end}"));
     assert_eq!(done_line("fr", &event, PARIS, Ok(Done::WaitsForPhone)).unwrap(),
-               format!("Ton téléphone l’ajoute bientôt à ton agenda · {start}–{end}"));
+               format!("✓ Bientôt dans ton agenda · {start}–{end}"));
     assert_eq!(done_line("es", &event, PARIS, Err(NotDone::NoAccess)).unwrap(), "No añadido a tu agenda: ya no tengo acceso a tu agenda.");
     assert_eq!(done_line("fr", &event, PARIS, Err(NotDone::Phone)).unwrap(), "Pas ajouté à ton agenda : ton téléphone n’a pas pu l’ajouter.");
     assert_eq!(done_line("it", &event, PARIS, Err(NotDone::Calendar)).unwrap(),
-               "Not added to your calendar: your calendar didn’t answer, try again later.");
+               "Not added to your calendar: your calendar didn’t answer.");
     // the agent's own turn says what it did: no line of the bridge's
     assert_eq!(done_line("fr", &read("page", "Lisbonne"), PARIS, Ok(Done::Done)), None);
     // short, plain words, never the place's insides
