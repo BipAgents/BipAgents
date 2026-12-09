@@ -110,7 +110,7 @@ def test_adopt_plans_then_moves_each_mount_and_undoes(bridges, fakes):
     assert (alex / ".oura-mcp.before-adopt").is_dir()
     (alex / ".oura-mcp" / "token.json").write_text("refreshed")
     assert (places["oura-mcp"] / "token.json").read_text() == "refreshed"
-    assert "sites its programs will need, not allowed: api.ouraring.com, cloud.ouraring.com" in done.stdout
+    assert "sites its programs will need" not in done.stdout   # no site to allow since 09/12
     assert (places["data"] / "2026" / "sleep.json").read_text() == "{}"
     assert (places["skills"] / "garmin" / "SKILL.md").exists()
     assert (places["bin"] / "sync").stat().st_mode & 0o111
