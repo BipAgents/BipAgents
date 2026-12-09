@@ -257,8 +257,24 @@ static QUOTED: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid regex")
 });
 
-/// `text`, written for a model, with the app's names and quoted labels in `lang` (French: as it is).
+/// Marks a quote of the person's own name for something (an archive « Mails », a routine « Météo »): `localize` never
+/// turns it into an app label (09/12 battery: an archive named « Mails » was told to an English agent as « Mail », which
+/// then named no archive). Taken out of every text `localize`, `localize_tools` and `localize_result` give back.
+const OWN: char = '\u{2063}';
+
+/// The person's own `name` quoted « … » for a text to the model, kept as it is in every language.
+pub fn own(name: &str) -> String {
+    format!("«{OWN} {name} »")
+}
+
+/// `text`, written for a model, with the app's names and quoted labels in `lang` (French: as it is). A quote made by
+/// `own` stays as the person wrote it.
 pub fn localize(text: &str, lang: &str) -> String {
+    let text = translated(text, lang);
+    if text.contains(OWN) { text.replace(OWN, "") } else { text }
+}
+
+fn translated(text: &str, lang: &str) -> String {
     let n = names(lang);
     if n.lang == "fr" || !(FRENCH.is_match(text) || QUOTED.is_match(text)) {
         return text.to_string();
@@ -303,16 +319,11 @@ pub fn localize_tools(tools: &mut [serde_json::Value], lang: &str) {
             _ => {}
         }
     }
-    if names(lang).lang != "fr" {
-        tools.iter_mut().for_each(|t| walk(t, lang));
-    }
+    tools.iter_mut().for_each(|t| walk(t, lang));   // (French too: `own`'s marks come out)
 }
 
 /// A tool's result (`{"content": [{"type": "text", "text"}…]}`): its texts through `localize`.
 pub fn localize_result(result: &mut crate::Dict, lang: &str) {
-    if names(lang).lang == "fr" {
-        return;
-    }
     if let Some(serde_json::Value::Array(items)) = result.get_mut("content") {
         for item in items {
             if let Some(serde_json::Value::String(text)) = item.get_mut("text") {
@@ -383,6 +394,23 @@ pub fn french_in(text: &str) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_persons_own_name_stays_as_written() {
+        // 09/12 battery: an archive named « Mails » became « Mail » for an English agent (the tile's label)
+        let text = format!("From one of their archives ({}, {}). See Applis et outils › « Mails ».", own("Mails"), own("Météo"));
+        let en = localize(&text, "en");
+        assert!(en.contains("(« Mails », « Météo »)") && en.contains("› « Mail »"), "{en}");
+        assert!(!en.contains(OWN) && !localize(&text, "fr").contains(OWN));
+        assert_eq!(localize(&text, "fr"), "From one of their archives (« Mails », « Météo »). See Applis et outils › « Mails ».");
+        let mut tools = vec![serde_json::json!({"name": "t", "description": text})];
+        localize_tools(&mut tools, "fr");
+        assert!(!tools[0]["description"].as_str().unwrap().contains(OWN));
+        let mut result = crate::Dict::new();
+        result.insert("content".into(), serde_json::json!([{"type": "text", "text": format!("Nothing found in {}.", own("Mails"))}]));
+        localize_result(&mut result, "en");
+        assert_eq!(result["content"][0]["text"], "Nothing found in « Mails ».");
+    }
 
     #[test]
     fn the_names_in_each_language() {
