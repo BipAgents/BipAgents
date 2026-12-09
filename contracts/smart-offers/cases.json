@@ -82,7 +82,6 @@
   "mail_send",
   "mail_reply",
   "send_message",
-  "ask_to_send",
   "send_file_to_service",
   "tell_family",
   "give_file",
