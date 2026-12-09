@@ -162,6 +162,10 @@ pub struct GuideState {
     /// at once, in that order, instead of offering « Ajouter » (`requested` in GET /v1/agents).
     #[serde(default)]
     pub requested: BTreeMap<String, f64>,
+    /// The person's first name, asked once by the guide (first_name.rs): pending from the first choice, then asked.
+    /// None: a guide from before (never asked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_name: Option<crate::first_name::Ask>,
 }
 
 /// How many requested agents are remembered (the newest kept).
@@ -1422,6 +1426,10 @@ pub(crate) fn make_guide(config: &Config, agent: &str, intro: bool) -> anyhow::R
         s.named.retain(|a| a != agent);
         if intro && !s.intro.iter().any(|a| a == agent) {
             s.intro.push(agent.to_string());
+        }
+        // the first choice's guide asks the person's first name once (first_name.rs); never again once asked
+        if intro && s.first_name.is_none() {
+            s.first_name = Some(crate::first_name::Ask::Pending);
         }
         before.filter(|b| b != agent)
     })

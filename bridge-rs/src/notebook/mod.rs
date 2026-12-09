@@ -2535,6 +2535,10 @@ static INTRODUCED: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
+/// Words before a colon that are labels, not the person's name (« Prénom : Alex », first_name.rs).
+const NOT_NAMES: [&str; 10] =
+    ["name", "nom", "user", "utilisateur", "the user", "name ist", "nombre", "prenom", "vorname", "voornaam"];
+
 /// The person's names as their agents know them: the « Toi » page's aliases, and the name their memory of the person
 /// (USER.md) starts with (« Alex, vit à Lyon »).
 fn self_names(config: &Config) -> Vec<String> {
@@ -2548,9 +2552,8 @@ fn self_names(config: &Config) -> Vec<String> {
             let first = entry.trim().to_lowercase();
             let Some(c) = INTRODUCED.captures(entry.trim()) else { continue };
             let name = c[1].to_string();
-            let generic = ["name", "nom", "user", "utilisateur", "the user", "name ist", "nombre"];
             if (first.starts_with(&name.to_lowercase()) || c.get(0).map(|m| m.start()) == Some(0))
-                && !generic.contains(&fold(&name).as_str())
+                && !NOT_NAMES.contains(&fold(&name).as_str())
                 && !names.iter().any(|n| fold(n) == fold(&name))
             {
                 names.push(name);

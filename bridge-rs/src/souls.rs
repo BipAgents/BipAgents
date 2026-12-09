@@ -250,11 +250,12 @@ pub const FACTS_RULE: &str = concat!(
 /// the little it knows said as such with a few questions, no trait, taste, habit or gender guessed; and user memory is
 /// no scratchpad (GLM kept « Lookup 'Trouve mon LinkedIn': no name known » there, which the common memory then put on
 /// « Toi »). FACTS_RULE's guess line covers names, amounts and dates. Rust bridge only (tests/golden/souls.json
-/// rewritten with `GOLDEN_SOULS_OUT`). Short: it is paid on every call.
+/// rewritten with `GOLDEN_SOULS_OUT`). Short: it is paid on every call. Their first name (asked once by the guide,
+/// first_name.rs, 09/12) is used rarely.
 pub const PERSON_RULE: &str = concat!(
     "About your person, say only what they told you or you read; knowing little, say so and ask 1 to 3 short ",
     "questions. Never guess their traits, tastes, habits or gender. User memory keeps lasting facts they gave, never ",
-    "your searches or what you don't know."
+    "your searches or what you don't know. Use their first name rarely, not in every reply."
 );
 
 /// « Qu'est-ce qui m'attend aujourd'hui ? » answered from what the agent reaches (first-minutes lab, 08/12: with the
@@ -1318,6 +1319,7 @@ mod tests {
         let block = language_block(Some("fr"));
         assert!(block.contains(PERSON_RULE) && block.contains(TODAY_RULE));
         assert!(PERSON_RULE.contains("Never guess their traits") && PERSON_RULE.contains("never your searches"));
+        assert!(PERSON_RULE.contains("first name rarely, not in every reply"));
         assert!(TODAY_RULE.contains("their mails (open the recent ones), calendar and reminders"));
         assert!(PERSON_RULE.len() + TODAY_RULE.len() < 500, "short: paid on every call");
     }

@@ -1046,6 +1046,8 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
         None => session.to_string(),
     };
     let (agent, session, text, kinds) = (agent.clone(), session.to_string(), text.to_string(), kinds.to_vec());
+    // the name the person gave their relatives: a first name already known (first_name.rs)
+    let household_name = state.households.name();
     // a feature to discover, at a good moment (feature_tips.rs): the message's signals, the agent busy or not
     let moment = crate::feature_tips::Moment {
         busy: crate::feature_tips::busy(state, &agent.name, &session),
@@ -1098,6 +1100,8 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
                 kinds.iter().any(|k| k == "voice").then(|| crate::spoken::voice_note(&lang)),
                 // a new agent asked for: Bip's questions, or the card to Bip (agent_create.rs)
                 (!session.starts_with("cron_")).then(|| crate::agent_create::on_message(&config, &agent, &text, &family)).flatten(),
+                // the guide's first exchange: their first name, asked once (first_name.rs)
+                crate::first_name::take_note(&config, &agent, &session, &household_name),
             ]
                 .into_iter()
                 .flatten()
