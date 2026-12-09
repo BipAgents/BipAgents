@@ -263,6 +263,21 @@ fn an_offer_expires_after_24h_or_when_its_moment_has_passed() {
     assert_eq!(store.answers.iter().filter(|a| a.outcome == EXPIRED).count(), 1);
     // an expired one can't be answered
     assert!(answer(&config, "vie", &soon.id, true, soon.expires + 2.0).is_none());
+    // and its « Oui » says it passed, never « answered already » (09/12: the apps took it as done elsewhere)
+    assert_eq!(not_waiting(&config, "vie", &soon.id, soon.expires + 2.0), NotWaiting::Gone);
+    // past its time before the look took it out: passed too
+    assert!(answer(&config, "vie", &search.id, true, search.expires + 1.0).is_none());
+    assert_eq!(not_waiting(&config, "vie", &search.id, search.expires + 1.0), NotWaiting::Gone);
+    // answered: « answered already », on another device or twice
+    let mut card = draft(&offer("page", "Porto"), "vie", &all(), PARIS, n).unwrap();
+    card.id = "porto1".into();
+    change(&config, |s| s.offers.push(card.clone()));
+    assert!(answer(&config, "vie", &card.id, false, n).is_some());
+    assert_eq!(not_waiting(&config, "vie", &card.id, n + 1.0), NotWaiting::Answered);
+    // its id forgotten after 2 days (written again by any change)
+    change(&config, |_| ());
+    assert_eq!(load(&config).answered.len(), 1);
+    assert_eq!(not_waiting(&config, "vie", "nothing", n), NotWaiting::Gone, "never known here: nothing was done");
     assert!(pending_items(&config, Some("vie")).iter().all(|i| i["request_id"] != json!(soon.id)));
 }
 
@@ -1716,6 +1731,7 @@ fn fix2_write_failure_fails_closed_across_mutations_and_remembers_lost() {
     assert!(why_asked.contains("can't keep offers"), "{why_asked}");
     assert!(keep_pills(&config, &[read("page", "Hôtel")], "p1", false, None, n).is_empty());
     assert!(answer(&config, "vie", &active.id, true, n).is_none(), "never consume a card it can't save");
+    assert_eq!(not_waiting(&config, "vie", &active.id, n), NotWaiting::NotKept, "nothing done: never « answered already »");
     assert!(expire(&config, n).is_empty(), "never claim expiry it can't save");
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(std::fs::read_to_string(path(&config)).unwrap(), before, "offers.json untouched");
