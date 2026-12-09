@@ -152,3 +152,43 @@ def test_an_agent_starts_another_on_a_task_in_its_own_conversation(bridges, fake
     assert refused, short
     assert json.loads((bridge.state_dir / "jobs" / f"{task['id']}.json").read_text())["state"] == "running"
 
+
+
+NO_REPLY_EN = ("⚠️ No reply: dgx-spark didn't produce a reply this time, even after retries. Send `continue` to try "
+               "again, or switch models with /model.")
+NO_REPLY_FR = ("⚠️ Pas de réponse : dgx-spark n'a pas produit de réponse cette fois, même après plusieurs essais. "
+               "Envoie `continue` pour réessayer, ou change de modèle avec /model.")
+LEAKS = ("dgx-spark", "/model", "No reply", "Pas de réponse", "`continue`")
+
+
+def test_hermes_no_reply_is_never_the_other_agents_answer(bridges, fakes):
+    """08/12, Alex's place: Vie asked Wellness for last night's sleep; Wellness' turn ended on Hermes' « ⚠️ No reply:
+    dgx-spark… /model », which Vie got as Wellness' answer and the person read in their exchange. Now it is no answer:
+    the target is asked once more (« continue », in the same conversation); still nothing, the asker is told plainly
+    and the thread shows « answered nothing » (worded by the apps)."""
+    bridge = bridges.new()
+    bridge.config["agents"].pop("Wellness", None)
+    linked(bridge, fakes, [{"from": "quotidien", "to": "coach"}])
+
+    # English, then an answer on « continue »: the answer
+    first = len(fakes.hermes.started) + 1
+    fakes.hermes.run_output = NO_REPLY_EN
+    fakes.hermes.run_outputs[f"r{first + 1}"] = "Nuit du 7 au 8 : 7 h 12."
+    text, failed = ask(bridge, "quotidien", target="bip/coach", message="Les chiffres de la nuit ?")
+    assert not failed and "Coach (bip/coach) answered:\nNuit du 7 au 8 : 7 h 12." in text, text
+    runs = [r for r in fakes.hermes.started.values() if r["agent"] == "coach"]
+    assert len(runs) == 2 and runs[1]["input"] == "continue" and runs[1]["session_id"] == runs[0]["session_id"], runs
+
+    # French every time: told plainly, asked once more only
+    fakes.hermes.run_output = NO_REPLY_FR
+    text, failed = ask(bridge, "quotidien", target="bip/coach", message="Et la nuit d'avant ?")
+    assert not failed and "Coach got your message but couldn't answer this time" in text, text
+    assert not any(leak in text for leak in LEAKS), text
+    assert len([r for r in fakes.hermes.started.values() if r["agent"] == "coach"]) == 4
+
+    pair = bridge.get("/v1/agent-pairs", params={"agent": "coach"}, headers=AUTH).json()["pairs"][0]
+    thread = bridge.get(f"/v1/agent-pairs/{pair['id']}", headers=AUTH).json()["thread"]
+    assert [(m["from"], m["kind"], m["text"]) for m in thread] == [
+        ("quotidien", "ask", "Les chiffres de la nuit ?"), ("coach", "answer", "Nuit du 7 au 8 : 7 h 12."),
+        ("quotidien", "ask", "Et la nuit d'avant ?"), ("coach", "notice", "answered nothing")], thread
+    assert not any(leak in str(thread) for leak in LEAKS), thread

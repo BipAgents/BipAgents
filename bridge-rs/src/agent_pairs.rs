@@ -782,17 +782,57 @@ async fn turn_in(
     let Some((run_id, session)) = started else {
         return (refused.as_ref().map(answer_to).unwrap_or(Answer::Unreachable), false, refused.as_ref().map(cause_of));
     };
-    // what the target writes to an agent in this turn counts in the asker's chain (agent_hops.rs)
-    if let Some(chain) = chain {
-        crate::agent_hops::follow(&run_id, chain);
-    }
-    let _origin_guard = origin.map(|orig| OriginGuard::register(&target.name, &run_id, &session, orig.clone()));
     let since = py::time_time();
-    let (answer, cause) = follow_turn(&hermes, hub, target, &run_id, &session, wait, guest.is_some()).await;
-    drop(_origin_guard);
-    crate::agent_hops::forget_run(&run_id);
+    let (mut answer, mut cause) = followed(&hermes, hub.clone(), target, &run_id, &session, wait, guest, chain, origin).await;
+    if cause == Some(NO_REPLY) {
+        // its turn ended on Hermes' « no reply » (its model gave nothing, even after Hermes' retries): once more, as
+        // Hermes says, `GO_ON` in the same conversation, whose history holds the ask and what the turn did (nothing
+        // done twice); still nothing: `Empty`, the asker told it couldn't answer this time
+        tracing::info!(pair = %id, target = %target.name, "agent pair: no answer from the target, asked once more");
+        let again = match guest {
+            Some(tools) => hermes.start_guest_run(target, Value::String(GO_ON.into()), &session, None, tools).await,
+            None => hermes.start_run(target, GO_ON, &session, None).await,
+        };
+        (answer, cause) = match again {
+            Ok(again) => followed(&hermes, hub, target, &again, &session, wait, guest, chain, origin).await,
+            Err(exc) => {
+                tracing::warn!(pair = %id, target = %target.name, error = %exc, "agent pair: no second turn");
+                (Answer::Empty, None)
+            }
+        };
+        if cause == Some(NO_REPLY) {
+            cause = None;
+        }
+    }
     let at_once = answer == Answer::Unreachable && py::time_time() - since < FAILED_AT_ONCE;
     (answer, at_once, cause)
+}
+
+/// What the target reads to go on after a turn without an answer: Hermes' own advice (« Send `continue` »).
+const GO_ON: &str = "continue";
+
+/// The target's run `run_id` followed (`follow_turn`), counted in the asker's chain and tied to its origin meanwhile.
+#[allow(clippy::too_many_arguments)]
+async fn followed(
+    hermes: &HermesClient,
+    hub: Option<Arc<RunHub>>,
+    target: &AgentConfig,
+    run_id: &str,
+    session: &str,
+    wait: f64,
+    guest: Option<&[String]>,
+    chain: Option<&str>,
+    origin: Option<&Origin>,
+) -> (Answer, Option<&'static str>) {
+    // what the target writes to an agent in this turn counts in the asker's chain (agent_hops.rs)
+    if let Some(chain) = chain {
+        crate::agent_hops::follow(run_id, chain);
+    }
+    let _origin_guard = origin.map(|orig| OriginGuard::register(&target.name, run_id, session, orig.clone()));
+    let followed = follow_turn(hermes, hub, target, run_id, session, wait, guest.is_some()).await;
+    drop(_origin_guard);
+    crate::agent_hops::forget_run(run_id);
+    followed
 }
 
 /// The target's run `run_id` followed until it ends, `APPROVAL_WAIT` at most (working or waiting for the person): the
@@ -832,13 +872,16 @@ async fn follow_turn(
                             error = %tk::head(error.as_deref().unwrap_or(""), 300), reason = %reason, words = tk::chars(output),
                             "agent pair: the target's turn ended without completing");
                         // its words, when it wrote some before it ended (never Hermes' own « no reply » line)
-                        if !output.trim().is_empty() && !crate::no_reply::is_hermes_no_reply(output) {
-                            return (answer_of(crate::no_reply::words_before(output).unwrap_or(output)), None);
+                        let words = crate::no_reply::words_of(output);
+                        if !words.trim().is_empty() {
+                            return (answer_of(words), None);
                         }
                         let cause = if status == "failed" { "failed" } else { "stopped" };
                         return (Answer::Unreachable, Some(cause));
                     }
-                    return (answer_of(output), None);
+                    // Hermes' explanation of a turn without an answer is no answer (08/12: « ⚠️ No reply: dgx-spark…
+                    // /model » went to Vie as Wellness' answer and showed in their exchange): told so (`NO_REPLY`)
+                    return ended(output);
                 }
             }
             Err(HermesError::Http { status: 404 | 410, .. }) => {
@@ -849,7 +892,7 @@ async fn follow_turn(
                 };
                 tracing::info!(agent = %target.name, run_id = %run_id, words = tk::chars(&output),
                     "agent pair: the target's run forgotten by Hermes, its last reply read");
-                return (answer_of(&output), None);
+                return ended(&output);
             }
             Err(exc) => {
                 // Hermes restarting, or a look refused: asked again next round, said once
@@ -916,6 +959,21 @@ fn answer_to(exc: &HermesError) -> Answer {
         }
         _ => Answer::Unreachable,
     }
+}
+
+/// Why a completed turn has no answer: it ended on Hermes' explanation of a turn without one (no_reply.rs). Only
+/// between `follow_turn` and `turn_in`, which asks once more (`go_on`); never a notice's cause.
+const NO_REPLY: &str = "no reply";
+
+/// A completed turn's answer: its words without Hermes' explanation of a turn without an answer; that alone is
+/// `Empty`, marked `NO_REPLY`.
+fn ended(output: &str) -> (Answer, Option<&'static str>) {
+    let words = crate::no_reply::words_of(output);
+    if words.trim().is_empty() && crate::no_reply::is_hermes_no_reply(output) {
+        tracing::warn!("agent pair: the target's turn ended without an answer (Hermes' « no reply »)");
+        return (Answer::Empty, Some(NO_REPLY));
+    }
+    (answer_of(words), None)
 }
 
 fn answer_of(output: &str) -> Answer {

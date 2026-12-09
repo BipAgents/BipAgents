@@ -1773,7 +1773,7 @@ impl Rooms {
         tracing::info!(room = %id, agent = %agent.name, status = %status, tool_steps = calls, braked = braked, capped = capped,
             steered = steered, tokens = tokens.input + tokens.output, real = real.is_some(), per_call = per_call,
             "rooms: run ended");
-        let mut text = hand_over_files(&config, &agent, &run_id, tk::strip(&crate::spoken::strip(&output))).await; // never its spoken version (spoken.rs)
+        let mut text = hand_over_files(&config, &agent, &run_id, tk::strip(&crate::spoken::strip(crate::no_reply::words_of(&output)))).await; // never its spoken version (spoken.rs), nor Hermes' « no reply » (no_reply.rs: a turn without words, wrapped up)
         let mut status = status;
         let answered = (status == "completed" || status == "gone") && !text.is_empty();
         if !answered && status != "stopped" && config.rooms.handoff && self.still(id, turn) {
@@ -1895,7 +1895,7 @@ impl Rooms {
                 Tokens { input: (after.input - base.input).max(0), output: (after.output - base.output).max(0) }
             }
         };
-        (tk::strip(&output).to_string(), tokens)
+        (tk::strip(crate::no_reply::words_of(&output)).to_string(), tokens)
     }
 
     /// A relative's agent's turn, run by its own bridge (rooms_remote.rs) and followed from here. Its tokens are on

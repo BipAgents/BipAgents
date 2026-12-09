@@ -49,6 +49,16 @@ pub fn words_before(output: &str) -> Option<&str> {
     (!words.is_empty() && (fragment || output[at..].contains('`'))).then(|| output[..at].trim_end())
 }
 
+/// The agent's own words in `output`: without Hermes' explanation of a turn without an answer, which, alone, leaves
+/// nothing. What an agent reads as another agent's answer, or a room as an agent's turn: never Hermes' line (08/12,
+/// Alex's place: « ⚠️ No reply: dgx-spark… /model » reached Vie as Wellness' answer and showed in their exchange).
+pub fn words_of(output: &str) -> &str {
+    if is_hermes_no_reply(output) {
+        return "";
+    }
+    words_before(output).unwrap_or(output)
+}
+
 /// What the person reads of an output that ends on Hermes' explanation: the plain line alone, or after the words that
 /// came before it. None: an answer, kept as it is.
 pub fn in_plain_words(output: &str, name: &str, lang: &str) -> Option<String> {
@@ -107,6 +117,19 @@ mod tests {
         assert_eq!(words_before(report), None);
         // a fragment ended like a sentence is an answer too
         assert_eq!(words_before("C'est fait.\n\n⚠️ No reply: the model provider didn't answer."), None);
+    }
+
+    #[test]
+    fn words_of_leaves_out_hermes_explanation() {
+        assert_eq!(words_of("⚠️ No reply: dgx-spark didn't produce a reply this time. Send `continue`, or /model."), "");
+        assert_eq!(words_of("  ⚠️ Pas de réponse : le modèle n'a rien produit."), "");
+        assert_eq!(
+            words_of("Je regarde ta nuit et\n\n⚠️ No reply: streaming stopped early. Send `continue` to resume."),
+            "Je regarde ta nuit et"
+        );
+        for said in ["Tu as dormi 7 h 12.", "⚠️ Attention : il pleut.", ""] {
+            assert_eq!(words_of(said), said);
+        }
     }
 
     #[test]

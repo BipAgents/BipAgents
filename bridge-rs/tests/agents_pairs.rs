@@ -404,3 +404,110 @@ async fn a_couldnt_answer_notice_says_why() {
     assert_eq!(pair.messages.last().unwrap().cause.as_deref(), Some("restarting"));
     assert!(agent_pairs::CAUSES.contains(&"restarting") && agent_pairs::CAUSES.contains(&"failed"));
 }
+
+/// A fake Hermes whose turns end on its explanation of a turn without an answer (« ⚠️ No reply: … »): `/p/wellness`
+/// in English the first time and answers on « continue »; `/p/mute` in French every time.
+#[derive(Clone, Default)]
+struct NoReply {
+    calls: Calls,
+    /// run id -> (profile path, input)
+    runs: Arc<Mutex<std::collections::HashMap<String, (String, String)>>>,
+}
+
+async fn no_reply_hermes(State(fake): State<NoReply>, request: Request) -> Response {
+    let method = request.method().as_str().to_string();
+    let path = request.uri().path().to_string();
+    let bytes = axum::body::to_bytes(request.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let n = {
+        let mut calls = fake.calls.lock().unwrap();
+        calls.push((method.clone(), path.clone(), body.clone()));
+        calls.len()
+    };
+    match (method.as_str(), path.as_str()) {
+        ("POST", p) if p.ends_with("/api/sessions") => {
+            (axum::http::StatusCode::CREATED, axum::Json(json!({"session": {"id": format!("s{n}")}}))).into_response()
+        }
+        ("PATCH", _) => axum::Json(json!({})).into_response(),
+        ("POST", p) if p.ends_with("/v1/runs") => {
+            let run = format!("r{n}");
+            let input = body["input"].as_str().unwrap_or("").to_string();
+            fake.runs.lock().unwrap().insert(run.clone(), (p.to_string(), input));
+            (axum::http::StatusCode::ACCEPTED, axum::Json(json!({"run_id": run}))).into_response()
+        }
+        ("GET", p) if p.contains("/v1/runs/") => {
+            let run = p.rsplit('/').next().unwrap_or("").to_string();
+            let (profile, input) = fake.runs.lock().unwrap().get(&run).cloned().unwrap_or_default();
+            let output = if profile.starts_with("/p/wellness") && input == "continue" {
+                "Nuit du 7 au 8 : 7 h 12, dont 1 h 40 de sommeil profond."
+            } else if profile.starts_with("/p/wellness") {
+                "⚠️ No reply: dgx-spark didn't produce a reply this time, even after retries. Send `continue` to try \
+again, or switch models with /model."
+            } else {
+                "⚠️ Pas de réponse : dgx-spark n'a pas produit de réponse cette fois, même après plusieurs essais. \
+Envoie `continue` pour réessayer, ou change de modèle avec /model."
+            };
+            axum::Json(json!({"status": "completed", "output": output})).into_response()
+        }
+        _ => (axum::http::StatusCode::NOT_FOUND, "no").into_response(),
+    }
+}
+
+/// 08/12, Alex's place: Vie asked Wellness for last night's sleep; Wellness' turn ended on Hermes' « ⚠️ No reply:
+/// dgx-spark… /model », which Vie got as Wellness' answer and the person read in their exchange. Now that is no
+/// answer: asked once more (« continue », as Hermes says, in the same conversation); still nothing: « answered
+/// nothing », worded by the apps, and Hermes' line nowhere in the thread.
+#[tokio::test]
+async fn hermes_no_reply_is_never_the_other_agents_answer() {
+    let fake = NoReply::default();
+    let url = spawn_fake(Router::new().fallback(no_reply_hermes).with_state(fake.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = config_dict(dir.path(), &Urls::default());
+    d["agents"] = json!({
+        "Vie": {"hermes_url": format!("{url}/p/vie"), "hermes_key": "v".repeat(32)},
+        "Wellness": {"hermes_url": format!("{url}/p/wellness"), "hermes_key": "w".repeat(32)},
+        "Mute": {"hermes_url": format!("{url}/p/mute"), "hermes_key": "m".repeat(32)},
+    });
+    let config = parse_config(&d, None).unwrap();
+    let vie = config.agent(Some("vie")).unwrap().clone();
+    let http = reqwest::Client::new();
+
+    // English explanation, then an answer on « continue »: Vie gets the answer
+    let wellness = config.agent(Some("wellness")).unwrap().clone();
+    let answer = agent_pairs::ask(&http, None, &config, &vie, &wellness, "Les chiffres de la nuit ?", 30.0).await;
+    assert_eq!(answer, Answer::Text("Nuit du 7 au 8 : 7 h 12, dont 1 h 40 de sommeil profond.".into()));
+    let runs: Vec<_> = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p == "/p/wellness/v1/runs")
+        .map(|(_, _, b)| (b["input"].as_str().unwrap_or("").to_string(), b["session_id"].clone()))
+        .collect();
+    assert_eq!(runs.len(), 2, "asked once more, once");
+    assert_eq!(runs[1].0, "continue");
+    assert_eq!(runs[0].1, runs[1].1, "in the same conversation");
+    let pair = agent_pairs::get(&config, &agent_pairs::pair_id("vie", "wellness")).unwrap();
+    let kinds: Vec<_> = pair.messages.iter().map(|m| (m.from.as_str(), m.kind.as_str())).collect();
+    assert_eq!(kinds, [("vie", "ask"), ("wellness", "answer")]);
+
+    // French explanation every time: no answer, a plain notice
+    let mute = config.agent(Some("mute")).unwrap().clone();
+    let answer = agent_pairs::ask(&http, None, &config, &vie, &mute, "Tu es là ?", 30.0).await;
+    assert_eq!(answer, Answer::Empty);
+    let started = fake.calls.lock().unwrap().iter().filter(|(m, p, _)| m == "POST" && p == "/p/mute/v1/runs").count();
+    assert_eq!(started, 2, "asked once more, never again and again");
+    let pair = agent_pairs::get(&config, &agent_pairs::pair_id("vie", "mute")).unwrap();
+    let notice = pair.messages.last().unwrap();
+    assert_eq!((notice.kind.as_str(), notice.text.as_str(), notice.cause.as_deref()), ("notice", "answered nothing", None));
+
+    // what the app reads: never Hermes' words
+    let app = TestApp::new(config.clone());
+    let (name, value) = auth();
+    for id in [agent_pairs::pair_id("vie", "wellness"), agent_pairs::pair_id("vie", "mute")] {
+        let thread = app.get(&format!("/v1/agent-pairs/{id}"), &[(name, value.as_str())]).await.json().to_string();
+        for leak in ["dgx-spark", "/model", "No reply", "Pas de réponse", "`continue`"] {
+            assert!(!thread.contains(leak), "{leak} in {thread}");
+        }
+    }
+}
