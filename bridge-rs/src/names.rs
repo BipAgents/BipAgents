@@ -162,6 +162,26 @@ pub const NAMES: [Names; 4] = [
     },
 ];
 
+/// The bridge's four languages for what a person reads: « fr », « en », « de » or « es » from any code (« fr-FR »,
+/// « Deutsch »…); another language (« nl »…) reads English, as the apps do.
+pub fn lang(code: &str) -> &'static str {
+    names(code).lang
+}
+
+/// The language a person reads the bridge's own words in (cards, states, notices): `agent`'s (its personality's),
+/// else the place's (`notebook::known_language`), in `lang`'s four; nobody knows it (no Carnet, no personality, no
+/// browser language): French, as these words always were (not validated otherwise, 07/12).
+pub fn person_lang(config: &crate::config::Config, agent: Option<&str>) -> &'static str {
+    let own = agent
+        .and_then(|a| config.agent(Some(a)))
+        .and_then(|a| crate::agents_admin::read_soul(config, a).ok())
+        .and_then(|soul| crate::souls::split_language(&soul).1);
+    match own.or_else(|| crate::notebook::known_language(config)) {
+        Some(code) => lang(&code),
+        None => "fr",
+    }
+}
+
 /// The names in `lang` (« fr-FR », « Deutsch »… as `souls::agent_language` reads them); English for another language.
 pub fn names(lang: &str) -> &'static Names {
     let code = crate::souls::agent_language(Some(lang));

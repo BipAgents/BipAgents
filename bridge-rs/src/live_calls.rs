@@ -728,8 +728,8 @@ a few words in the person's language with what you made (each file's MEDIA: line
 }
 
 /// The delivered message's title, in the person's language.
-fn after_call_title(lang: &str) -> &'static str {
-    match lang.get(..2).unwrap_or("") {
+pub(crate) fn after_call_title(lang: &str) -> &'static str {
+    match crate::schedule_words::lang(lang) {
         "en" => "After the call",
         "de" => "Nach dem Anruf",
         "es" => "Después de la llamada",
@@ -740,8 +740,8 @@ fn after_call_title(lang: &str) -> &'static str {
 
 /// What the person gets when the after-call turn made files but ended without a reply (stopped by the brake or its
 /// budget: release bench of 4/11, GLM made the page then called it 9 times more until its token limit).
-fn after_call_made_text(lang: &str) -> &'static str {
-    match lang.get(..2).unwrap_or("") {
+pub(crate) fn after_call_made_text(lang: &str) -> &'static str {
+    match crate::schedule_words::lang(lang) {
         "en" => "Here is what I prepared after our call.",
         "de" => "Hier ist, was ich nach unserem Anruf vorbereitet habe.",
         "es" => "Esto es lo que preparé después de nuestra llamada.",

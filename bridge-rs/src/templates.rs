@@ -797,9 +797,11 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
     if !config.hermes.enabled() {
         return Err(HttpError::new(409, "this install does not manage its agents (set up by hand)"));
     }
+    // the person's words: the asking app's language, else the place's
+    let said = person_lang(&config, body);
     let bundle = body.get("template").cloned().unwrap_or(Value::Null);
     if bundle.to_string().len() > MAX_BYTES {
-        return Err(HttpError::new(413, "ce modèle est trop lourd"));
+        return Err(HttpError::new(413, crate::templates_words::words(said).too_big));
     }
     check_bundle(&bundle).map_err(bad)?;
     let name = body
@@ -820,7 +822,15 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
         .filter(|l| (2..=20).contains(&l.len()) && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     let intro = s(&bundle, "intro");
     let role = if intro.trim().is_empty() {
-        format!("Agent créé à partir du modèle « {} »", s(&bundle, "name"))
+        let model = s(&bundle, "name");
+        let lang = lang.as_deref().map(crate::task_frame::lang_of).unwrap_or(said);
+        let model = crate::approval_text::quoted(lang, &model);
+        match lang {
+            "fr" => format!("Agent créé à partir du modèle {model}"),
+            "de" => format!("Agent aus der Vorlage {model} erstellt"),
+            "es" => format!("Agente creado a partir de la plantilla {model}"),
+            _ => format!("Agent made from the template {model}"),
+        }
     } else {
         head(intro.trim(), 600)
     };
@@ -883,12 +893,12 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
         };
         if let Err(exc) = agents_admin::write_settings(&state.config, &agent, &settings, &run).await {
             tracing::warn!(target: "bipbridge::templates", agent = %agent.name, error = %head(&exc.to_string(), 200), "model's settings not all applied");
-            left_out.push("une partie de ses outils n'a pas pu être réglée".into());
+            left_out.push(left_out_words(said, LeftOut::Tools, ""));
         }
         if tools.get("browser").and_then(Value::as_bool) == Some(true) {
             let browser = AgentSettings { browser: Some(true), ..AgentSettings::default() };
             if agents_admin::write_settings(&state.config, &agent, &browser, &run).await.is_err() {
-                left_out.push("son propre navigateur (à allumer dans ses outils)".into());
+                left_out.push(left_out_words(said, LeftOut::Browser, ""));
             }
         }
         agent
@@ -912,7 +922,7 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
         let skill_name = s(&skill, "name");
         let folder = profile.join("skills").join(&skill_name);
         if folder.exists() {
-            left_out.push(format!("le savoir-faire « {skill_name} » (un autre du même nom existe déjà)"));
+            left_out.push(left_out_words(said, LeftOut::Skill, &skill_name));
             continue;
         }
         let Ok(files) = decode_files(skill.get("files"), MAX_SKILL_FILES) else { continue };
@@ -933,10 +943,7 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
     for routine in bundle.get("routines").and_then(Value::as_array).cloned().unwrap_or_default() {
         match template_routine(&agent.name, &routine, &skills_done) {
             Some(r) => made.push(r),
-            None => left_out.push(format!(
-                "la routine « {} » (son horaire n'est pas pris en charge)",
-                head(&s(&routine, "name"), 60)
-            )),
+            None => left_out.push(left_out_words(said, LeftOut::Routine, &head(&s(&routine, "name"), 60))),
         }
     }
     if !made.is_empty() {
@@ -960,7 +967,14 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
     if !items.is_empty() && !connectors::offered(&config, &agent) {
         // they wait, unapproved, like any: they run once the agent has its own space (its settings in the app)
         notes.push(
-            "Ses connecteurs tourneront une fois l'agent installé dans son propre espace (dans ses réglages).".into(),
+            crate::approval_text::pick(
+                said,
+                "Ses connecteurs tourneront une fois l'agent installé dans son propre espace (dans ses réglages).",
+                "Its connectors will run once the agent has its own space (in its settings).",
+                "Seine Connectors laufen, sobald der Agent seinen eigenen Bereich hat (in seinen Einstellungen).",
+                "Sus conectores funcionarán cuando el agente tenga su propio espacio (en sus ajustes).",
+            )
+            .into(),
         );
     }
     {
@@ -971,7 +985,7 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
             let pinned = write_files(&code, &files).map_err(|e| e.to_string()).and_then(|_| runner::pinned_fingerprint(&code));
             let Ok(fingerprint) = pinned else {
                 let _ = std::fs::remove_dir_all(code.parent().unwrap_or(&code));
-                left_out.push(format!("le connecteur « {} »", conn.name));
+                left_out.push(left_out_words(said, LeftOut::Connector, &conn.name));
                 continue;
             };
             conn.status = connectors::PENDING.into();
@@ -984,7 +998,7 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
             let saved = conn.clone();
             let name = agent.name.clone();
             if connectors::change(&config, move |store| store.agents.entry(name).or_default().push(saved)).is_err() {
-                left_out.push(format!("le connecteur « {} »", conn.name));
+                left_out.push(left_out_words(said, LeftOut::Connector, &conn.name));
                 continue;
             }
             connectors::announce(state, &agent.name, &conn, &card).await;
@@ -1003,9 +1017,55 @@ pub async fn import(state: &AppState, body: &Value) -> ApiResult<Value> {
               "skills": skills_done.into_iter().collect::<Vec<_>>(), "left_out": left_out, "notes": notes}))
 }
 
+/// The person's language for what an import says: the asking app's (`lang`), else the place's.
+fn person_lang(config: &crate::config::Config, body: &Value) -> &'static str {
+    let asked = body.get("lang").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty());
+    match asked {
+        Some(lang) => crate::templates_words::words(lang).lang,
+        None => crate::names::person_lang(config, None),
+    }
+}
+
+/// What an import left out.
+pub(crate) enum LeftOut {
+    Tools,
+    Browser,
+    Skill,
+    Routine,
+    Connector,
+}
+
+/// What an import left out, in `lang` (`name`: the skill's, routine's or connector's).
+pub(crate) fn left_out_words(lang: &str, what: LeftOut, name: &str) -> String {
+    let name = crate::approval_text::quoted(lang, name);
+    match (lang, what) {
+        ("fr", LeftOut::Tools) => "une partie de ses outils n'a pas pu être réglée".into(),
+        ("fr", LeftOut::Browser) => "son propre navigateur (à allumer dans ses outils)".into(),
+        ("fr", LeftOut::Skill) => format!("le savoir-faire {name} (un autre du même nom existe déjà)"),
+        ("fr", LeftOut::Routine) => format!("la routine {name} (son horaire n'est pas pris en charge)"),
+        ("fr", LeftOut::Connector) => format!("le connecteur {name}"),
+        ("de", LeftOut::Tools) => "ein Teil seiner Werkzeuge konnte nicht eingestellt werden".into(),
+        ("de", LeftOut::Browser) => "sein eigener Browser (in seinen Werkzeugen einschalten)".into(),
+        ("de", LeftOut::Skill) => format!("die Fähigkeit {name} (eine andere mit demselben Namen gibt es schon)"),
+        ("de", LeftOut::Routine) => format!("die Routine {name} (ihr Zeitplan wird nicht unterstützt)"),
+        ("de", LeftOut::Connector) => format!("der Connector {name}"),
+        ("es", LeftOut::Tools) => "una parte de sus herramientas no se pudo ajustar".into(),
+        ("es", LeftOut::Browser) => "su propio navegador (actívalo en sus herramientas)".into(),
+        ("es", LeftOut::Skill) => format!("la habilidad {name} (ya existe otra con el mismo nombre)"),
+        ("es", LeftOut::Routine) => format!("la rutina {name} (su horario no es compatible)"),
+        ("es", LeftOut::Connector) => format!("el conector {name}"),
+        (_, LeftOut::Tools) => "some of its tools could not be set".into(),
+        (_, LeftOut::Browser) => "its own browser (turn it on in its tools)".into(),
+        (_, LeftOut::Skill) => format!("the skill {name} (another one has the same name)"),
+        (_, LeftOut::Routine) => format!("the routine {name} (its schedule isn't supported)"),
+        (_, LeftOut::Connector) => format!("the connector {name}"),
+    }
+}
+
 async fn import_route(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
     if body.len() > MAX_BYTES + 64 * 1024 {
-        return Err(HttpError::new(413, "ce modèle est trop lourd"));
+        let lang = crate::names::person_lang(&state.config(), None);
+        return Err(HttpError::new(413, crate::templates_words::words(lang).too_big));
     }
     let body: Value = serde_json::from_slice(&body).map_err(|_| bad("a JSON body"))?;
     if body.get("catalogue").is_some() {

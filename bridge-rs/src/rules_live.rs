@@ -345,12 +345,62 @@ fn capitalized(id: &str) -> String {
     chars.next().map(|f| f.to_uppercase().collect::<String>() + chars.as_str()).unwrap_or_default()
 }
 
-fn joined(names: &[String]) -> String {
+fn joined(lang: &str, names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
-        [rest @ .., last] => format!("{} et {last}", rest.join(", ")),
+        [rest @ .., last] => {
+            format!("{} {} {last}", rest.join(", "), crate::approval_text::pick(lang, "et", "and", "und", "y"))
+        }
     }
+}
+
+/// The card's sentence and its line, in `lang`: « Alex propose que ses agents écrivent à ton agent Vie ».
+pub(crate) fn card_words(lang: &str, name: &str, way: Way, all: bool, shown: &[String]) -> (String, String) {
+    let one = shown.len() == 1;
+    let list = joined(lang, shown);
+    let them = match (lang, way, all, one) {
+        ("fr", Way::In, true, _) => format!("{name} propose que ses agents écrivent à tous tes agents"),
+        ("fr", Way::In, false, true) => format!("{name} propose que ses agents écrivent à ton agent {list}"),
+        ("fr", Way::In, false, false) => format!("{name} propose que ses agents écrivent à tes agents {list}"),
+        ("fr", Way::Out, true, _) => format!("{name} ouvre tous ses agents à tes agents"),
+        ("fr", Way::Out, false, true) => format!("{name} ouvre son agent {list} à tes agents"),
+        ("fr", Way::Out, false, false) => format!("{name} ouvre ses agents {list} à tes agents"),
+        ("de", Way::In, true, _) => format!("{name} schlägt vor, dass seine Agenten allen deinen Agenten schreiben"),
+        ("de", Way::In, false, true) => format!("{name} schlägt vor, dass seine Agenten deinem Agenten {list} schreiben"),
+        ("de", Way::In, false, false) => format!("{name} schlägt vor, dass seine Agenten deinen Agenten {list} schreiben"),
+        ("de", Way::Out, true, _) => format!("{name} öffnet alle seine Agenten für deine Agenten"),
+        ("de", Way::Out, false, true) => format!("{name} öffnet seinen Agenten {list} für deine Agenten"),
+        ("de", Way::Out, false, false) => format!("{name} öffnet seine Agenten {list} für deine Agenten"),
+        ("es", Way::In, true, _) => format!("{name} propone que sus agentes escriban a todos tus agentes"),
+        ("es", Way::In, false, true) => format!("{name} propone que sus agentes escriban a tu agente {list}"),
+        ("es", Way::In, false, false) => format!("{name} propone que sus agentes escriban a tus agentes {list}"),
+        ("es", Way::Out, true, _) => format!("{name} abre todos sus agentes a tus agentes"),
+        ("es", Way::Out, false, true) => format!("{name} abre su agente {list} a tus agentes"),
+        ("es", Way::Out, false, false) => format!("{name} abre sus agentes {list} a tus agentes"),
+        (_, Way::In, true, _) => format!("{name} suggests their agents write to all your agents"),
+        (_, Way::In, false, true) => format!("{name} suggests their agents write to your agent {list}"),
+        (_, Way::In, false, false) => format!("{name} suggests their agents write to your agents {list}"),
+        (_, Way::Out, true, _) => format!("{name} opens all their agents to your agents"),
+        (_, Way::Out, false, true) => format!("{name} opens their agent {list} to your agents"),
+        (_, Way::Out, false, false) => format!("{name} opens their agents {list} to your agents"),
+    };
+    let several = all || !one;
+    let line = match (way, several) {
+        (Way::In, true) => crate::approval_text::pick(lang, "Ses agents pourront leur écrire.",
+            "Their agents will be able to write to them.", "Seine Agenten können ihnen dann schreiben.",
+            "Sus agentes podrán escribirles."),
+        (Way::In, false) => crate::approval_text::pick(lang, "Ses agents pourront lui écrire.",
+            "Their agents will be able to write to it.", "Seine Agenten können ihm dann schreiben.",
+            "Sus agentes podrán escribirle."),
+        (Way::Out, true) => crate::approval_text::pick(lang, "Tes agents pourront leur écrire.",
+            "Your agents will be able to write to them.", "Deine Agenten können ihnen dann schreiben.",
+            "Tus agentes podrán escribirles."),
+        (Way::Out, false) => crate::approval_text::pick(lang, "Tes agents pourront lui écrire.",
+            "Your agents will be able to write to it.", "Deine Agenten können ihm dann schreiben.",
+            "Tus agentes podrán escribirle."),
+    };
+    (them, line.to_string())
 }
 
 /// The card of household `id`'s proposal that way, in the Boîte (Hermes' approvals' shape, as the others).
@@ -382,14 +432,6 @@ fn card(config: &Config, world: &World, current: &Rules, id: &str, way: Way, pro
         }
     };
     let all = proposal.mode == Scope::All;
-    let (sentence, line) = match (way, all, shown.len()) {
-        (Way::In, true, _) => (format!("{name} propose que ses agents écrivent à tous tes agents"), "Ses agents pourront leur écrire.".to_string()),
-        (Way::In, false, 1) => (format!("{name} propose que ses agents écrivent à ton agent {}", shown[0]), "Ses agents pourront lui écrire.".to_string()),
-        (Way::In, false, _) => (format!("{name} propose que ses agents écrivent à tes agents {}", joined(&shown)), "Ses agents pourront leur écrire.".to_string()),
-        (Way::Out, true, _) => (format!("{name} ouvre tous ses agents à tes agents"), "Tes agents pourront leur écrire.".to_string()),
-        (Way::Out, false, 1) => (format!("{name} ouvre son agent {} à tes agents", shown[0]), "Tes agents pourront lui écrire.".to_string()),
-        (Way::Out, false, _) => (format!("{name} ouvre ses agents {} à tes agents", joined(&shown)), "Tes agents pourront leur écrire.".to_string()),
-    };
     // whose card: your first agent it names, else your first agent
     let agent = agents
         .iter()
@@ -398,6 +440,7 @@ fn card(config: &Config, world: &World, current: &Rules, id: &str, way: Way, pro
         .or_else(|| mine.first().cloned())
         .or_else(|| config.agents.keys().next().cloned())
         .unwrap_or_default();
+    let (sentence, line) = card_words(crate::names::person_lang(config, Some(&agent)), &name, way, all, &shown);
     let request = format!("{}-{fingerprint}-{id}", way.as_str());
     let named: Vec<Value> = agents.iter().zip(&shown).map(|(a, n)| json!({"id": a, "name": n})).collect();
     json!({
@@ -806,9 +849,10 @@ mod tests {
 
     #[test]
     fn names_are_joined_in_french() {
-        assert_eq!(joined(&["Vie".into()]), "Vie");
-        assert_eq!(joined(&["Vie".into(), "Wellness".into()]), "Vie et Wellness");
-        assert_eq!(joined(&["A".into(), "B".into(), "C".into()]), "A, B et C");
+        assert_eq!(joined("fr", &["Vie".into()]), "Vie");
+        assert_eq!(joined("fr", &["Vie".into(), "Wellness".into()]), "Vie et Wellness");
+        assert_eq!(joined("fr", &["A".into(), "B".into(), "C".into()]), "A, B et C");
+        assert_eq!(joined("en", &["A".into(), "B".into(), "C".into()]), "A, B and C");
     }
 
     #[test]

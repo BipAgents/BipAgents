@@ -156,13 +156,13 @@ fn every_agent_made_routine_watcher_and_trigger_has_an_owner_an_end_and_a_place(
                                     ..Default::default() };
     let shown = crate::watchers::watch_view_in(&watch, "fr", PARIS);
     assert_eq!(shown["ends"], json!({"kind": "date", "at": epoch(d), "text": format!("jusqu'au {dm}")}));
-    assert_eq!(crate::watchers::card_text_in(&watch, PARIS),
+    assert_eq!(crate::watchers::card_text_in("fr", &watch, PARIS),
                format!("Vérifie toutes les heures, ne réveille l'agent que si ça change, jusqu'au {dm}"));
     let once = connectors::Watch { every: "1h".into(), notify: "on_change".into(), once: true, ..Default::default() };
-    assert_eq!(crate::watchers::card_text(&once),
+    assert_eq!(crate::watchers::card_text("fr", &once),
                "Vérifie toutes les heures, ne réveille l'agent que si ça change, une seule fois, puis il s'arrête");
     let plain = connectors::Watch { every: "1h".into(), notify: "on_change".into(), ..Default::default() };
-    assert_eq!(crate::watchers::card_text(&plain), "Vérifie toutes les heures, ne réveille l'agent que si ça change");
+    assert_eq!(crate::watchers::card_text("fr", &plain), "Vérifie toutes les heures, ne réveille l'agent que si ça change");
     // a trigger
     let f = crate::triggers::Fields { name: Some("Raccourci".into()), prompt: Some("Note".into()),
                                       kind: Some(crate::triggers::LINK.into()), ..Default::default() };

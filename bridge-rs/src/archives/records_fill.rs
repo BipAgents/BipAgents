@@ -1750,8 +1750,10 @@ pub async fn work(config: Arc<Config>, job_id: String, tell: Tell) {
     let Some(job) = crate::jobs::load(&config, &job_id) else { return };
     if let Some(tell) = tell {
         if state == "done" || job.get("reason") == Some(&json!("budget")) {
-            let body = if state == "done" { crate::jobs::DONE_BODY } else { crate::jobs::PAUSED_BODY };
-            let line = format!("{body} : {}", tk::str_or_empty(job.get("title")));
+            let n = crate::names::names(crate::names::person_lang(&config, Some(&archive.agent)));
+            let body = if state == "done" { n.task_done } else { n.task_paused };
+            let colon = crate::approval_text::colon(n.lang);
+            let line = format!("{body}{colon}{}", tk::str_or_empty(job.get("title")));
             tell(archive.agent.clone(), None, line, job_id.clone(), body.into()).await;
         }
     }

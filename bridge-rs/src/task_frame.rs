@@ -317,7 +317,7 @@ pub fn resumed(frame: &mut Frame) -> Option<String> {
 // -- words --------------------------------------------------------------------------------------------------------------
 
 /// fr, en, de, es; another: English.
-fn lang_of(lang: &str) -> &'static str {
+pub fn lang_of(lang: &str) -> &'static str {
     match lang {
         "fr" => "fr",
         "de" => "de",

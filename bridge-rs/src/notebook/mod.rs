@@ -449,6 +449,24 @@ pub fn place_language(config: &Config) -> Option<String> {
     read_state(config).get("language").and_then(Value::as_str).filter(|l| WORDS.iter().any(|w| w.lang == *l)).map(str::to_string)
 }
 
+/// `language` when something says it (the Carnet, an agent's personality, the place's browser); None: nobody knows.
+pub fn known_language(config: &Config) -> Option<String> {
+    let state = read_state(config);
+    if let Some(lang) = state.get("language").and_then(Value::as_str).filter(|l| WORDS.iter().any(|w| w.lang == *l)) {
+        return Some(lang.to_string());
+    }
+    for agent in config.agents.values() {
+        if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) {
+            continue;
+        }
+        let Ok(soul) = crate::agents_admin::read_soul(config, agent) else { continue };
+        if let (_, Some(lang)) = crate::souls::split_language(&soul) {
+            return Some(lang);
+        }
+    }
+    (!config.browser.language.is_empty()).then(|| crate::souls::agent_language(Some(&config.browser.language)))
+}
+
 pub fn language(config: &Config) -> String {
     let state = read_state(config);
     if let Some(lang) = state.get("language").and_then(Value::as_str).filter(|l| WORDS.iter().any(|w| w.lang == *l)) {

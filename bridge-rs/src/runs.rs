@@ -320,15 +320,47 @@ pub fn person_request(messages: &[Dict]) -> String {
 }
 
 /// The rescued task's title: the request's beginning (the person's words, so their language).
-pub fn rescue_title(request: &str) -> String {
+pub fn rescue_title(lang: &str, request: &str) -> String {
     let squeezed = crate::tools_knowledge::squeeze(request);
     let head = crate::tools_knowledge::head(&squeezed, 60).trim().to_string();
     if head.is_empty() {
-        "Suite de la conversation".into()
+        crate::approval_text::pick(
+            lang,
+            "Suite de la conversation",
+            "The conversation, continued",
+            "Fortsetzung des Gesprächs",
+            "Continuación de la conversación",
+        )
+        .into()
     } else if head.chars().count() < squeezed.chars().count() {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+/// What the person reads when a long turn moves to a background task (`failed`: None), or could not (its reason).
+pub fn handoff_words(lang: &str, title: &str, failed: Option<&str>) -> String {
+    let title = crate::approval_text::quoted(lang, title);
+    match (lang, failed) {
+        ("fr", None) => format!("Je continue en arrière-plan : {title}. Je te dis quand c'est prêt."),
+        ("de", None) => format!("Ich mache im Hintergrund weiter: {title}. Ich sage dir Bescheid, wenn es fertig ist."),
+        ("es", None) => format!("Sigo en segundo plano: {title}. Te aviso cuando esté listo."),
+        (_, None) => format!("I'm carrying on in the background: {title}. I'll tell you when it's ready."),
+        ("fr", Some(why)) => format!(
+            "Je me suis arrêté avant la fin et je n'ai pas pu continuer en arrière-plan ({why}). Écris « Reprends » pour \
+que je continue."
+        ),
+        ("de", Some(why)) => format!(
+            "Ich habe vor dem Ende aufgehört und konnte nicht im Hintergrund weitermachen ({why}). Schreib „Weiter“, \
+damit ich weitermache."
+        ),
+        ("es", Some(why)) => format!(
+            "Me detuve antes de terminar y no pude seguir en segundo plano ({why}). Escribe «Sigue» para que continúe."
+        ),
+        (_, Some(why)) => format!(
+            "I stopped before the end and couldn't carry on in the background ({why}). Write “Go on” so I continue."
+        ),
     }
 }
 
@@ -4004,7 +4036,8 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
             }
             None => String::new(),
         };
-        let title = rescue_title(&request);
+        let lang = crate::names::person_lang(&config, Some(&sub.agent.name));
+        let title = rescue_title(lang, &request);
         let prompt = rescue_prompt(&request, &steps, &said);
         // the turn's chain carried on (agent_hops.rs): a report's turn moved to a task still counts in its chain
         let launch = crate::jobs::Launch {
@@ -4033,7 +4066,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                 notice.insert("code".into(), json!("handoff_started"));
                 notice.insert(
                     "text".into(),
-                    json!(format!("Je continue en arrière-plan : « {title} ». Je te dis quand c'est prêt.")),
+                    json!(handoff_words(lang, &title, None)),
                 );
             }
             Err(err) => {
@@ -4042,10 +4075,7 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
                     "long run: the background task could not start");
                 notice.insert("code".into(), json!("handoff_failed"));
                 notice.insert("reason".into(), json!(reason));
-                let text = format!(
-                    "Je me suis arrêté avant la fin et je n'ai pas pu continuer en arrière-plan ({reason}). Écris \
-« Reprends » pour que je continue."
-                );
+                let text = handoff_words(lang, &title, Some(&reason));
                 notice.insert("text".into(), json!(text));
                 if let Some(push) = self.push.clone() {
                     let (name, run_id, session) = (agent.name.clone(), sub.run_id.clone(), session.clone());
@@ -6038,9 +6068,10 @@ mod tests {
         .unwrap();
         let request = person_request(&messages);
         assert_eq!(request, "Cherche-moi une veste en laine bleue, taille M, moins de 150 €");
-        assert_eq!(rescue_title(&request), "Cherche-moi une veste en laine bleue, taille M, moins de 150…");
-        assert_eq!(rescue_title("Trie mes mails"), "Trie mes mails");
-        assert_eq!(rescue_title(""), "Suite de la conversation");
+        assert_eq!(rescue_title("fr", &request), "Cherche-moi une veste en laine bleue, taille M, moins de 150…");
+        assert_eq!(rescue_title("fr", "Trie mes mails"), "Trie mes mails");
+        assert_eq!(rescue_title("fr", ""), "Suite de la conversation");
+        assert_eq!(rescue_title("en", ""), "The conversation, continued");
         let prompt = rescue_prompt(&request, &["- mcp_stealth_navigate: zalando.fr".into()], "Je regarde.");
         assert!(prompt.contains("« Cherche-moi une veste") && prompt.contains("- mcp_stealth_navigate: zalando.fr"));
         assert!(prompt.contains("What you had written there so far:\nJe regarde.") && prompt.ends_with("your report."));
@@ -6150,14 +6181,14 @@ tool output and not a new delivery when replayed from conversation history]";
         .unwrap();
         let request = person_request(&messages);
         assert_eq!(request, "Cherche-moi une veste en laine bleue");
-        assert_eq!(rescue_title(&request), "Cherche-moi une veste en laine bleue");
+        assert_eq!(rescue_title("fr", &request), "Cherche-moi une veste en laine bleue");
         // words the person added while it worked go with their request (its title still says what they asked)
         let mut more = messages.clone();
         let added = crate::instant_reply::with_note("en noir plutôt", crate::instant_reply::Mode::Steered);
         more.insert(5, serde_json::from_value(json!({"role": "user", "content": steer(&added)})).unwrap());
         let request = person_request(&more);
         assert_eq!(request, "Cherche-moi une veste en laine bleue\nen noir plutôt");
-        assert_eq!(rescue_title(&request), "Cherche-moi une veste en laine bleue en noir plutôt");
+        assert_eq!(rescue_title("fr", &request), "Cherche-moi une veste en laine bleue en noir plutôt");
         for said in [&request, &rescue_prompt(&request, &[], "")] {
             assert!(!said.contains("OUT-OF-BAND") && !said.contains("<!--"), "{said}");
         }

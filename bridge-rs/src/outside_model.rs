@@ -414,7 +414,7 @@ pub fn outside(config: &Config, agent: &AgentConfig) -> Option<(String, String)>
 
 /// What the apps say for a model it cannot tell, in the person's language.
 pub fn unknown_label(config: &Config) -> String {
-    match crate::notebook::language(config).as_str() {
+    match crate::schedule_words::lang(&crate::notebook::language(config)) {
         "en" => "a model BipAgents can't identify",
         "de" => "ein Modell, das BipAgents nicht erkennt",
         "es" => "un modelo que BipAgents no reconoce",

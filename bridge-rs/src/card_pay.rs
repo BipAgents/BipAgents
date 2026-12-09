@@ -2864,7 +2864,7 @@ fn overview(config: &Config) -> Value {
     // Kerfy Studio's cut (cards.rs `remote_off`): `enabled` false meanwhile, the person's own switch kept as it is
     if cards::remote_off() {
         out["suspended"] = json!(true);
-        out["notice"] = json!(cards::REMOTE_OFF_NOTICE);
+        out["notice"] = json!(cards::remote_off_notice(config));
     }
     out
 }
@@ -2885,7 +2885,7 @@ async fn switch(State(state): State<AppState>, body: Bytes) -> ApiResult<Respons
     }
     if on && cards::remote_off() {
         // the person's switch left as it is: once Kerfy Studio lifts its cut, their payments are as they set them
-        return Err(HttpError::json(409, json!({"code": "cards_suspended", "message": cards::REMOTE_OFF_NOTICE})));
+        return Err(HttpError::json(409, json!({"code": "cards_suspended", "message": cards::remote_off_notice(&config)})));
     }
     cards::set_enabled(&config, on).map_err(anyhow::Error::from)?;
     cards::journal(&config, json!({"outcome": if on { "payments_on" } else { "payments_suspended" }}));
@@ -2902,9 +2902,15 @@ async fn switch(State(state): State<AppState>, body: Bytes) -> ApiResult<Respons
 /// card's number, expiry, name and postcode with it (`device_id`, `number`, `exp_month`, `exp_year`, `name`,
 /// `postal_code`): checked against the card, held in memory for this fill only, never logged nor written. The
 /// request's buffers are wiped once read.
-async fn approve(State(_state): State<AppState>, Path(id): Path<String>, body: Bytes) -> ApiResult<Response> {
+async fn approve(State(state): State<AppState>, Path(id): Path<String>, body: Bytes) -> ApiResult<Response> {
     let body = Zeroized(read_wiped(body).ok_or_else(|| HttpError::new(400, "invalid JSON"))?);
-    accept(&id, body)?;
+    accept(&id, body).map_err(|mut err| {
+        // the suspension's notice in the place's language
+        if err.detail["code"] == "cards_suspended" {
+            err.detail["message"] = json!(cards::remote_off_notice(&state.config()));
+        }
+        err
+    })?;
     Ok(web::no_content())
 }
 
@@ -2923,7 +2929,7 @@ fn accept(id: &str, body: Zeroized) -> Result<(), HttpError> {
         // Kerfy Studio's cut: never approved now, the payment told so (`SUSPENDED`), the numbers sent dropped
         entry.denied = true;
         entry.notify.notify_waiters();
-        return Err(HttpError::json(409, json!({"code": "cards_suspended", "message": cards::REMOTE_OFF_NOTICE})));
+        return Err(HttpError::json(409, json!({"code": "cards_suspended", "message": null})));
     }
     let sent_numbers = body.0.get("number").is_some_and(|v| !v.is_null());
     match &entry.phone {

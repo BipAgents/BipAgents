@@ -187,6 +187,8 @@ pub fn now_at(path: Option<&Path>) -> Credit {
 /// guichet), else the week's (texts approved by Alex 04/12), with `day` the day its credit comes back
 /// ([`comes_back_on`]: « lundi », the free week's end), else « at the next top-up ».
 pub fn routines_note(lang: &str, weekly: bool, day: Option<&str>) -> String {
+    // fr, en, de, es, nl; another: English, as the apps
+    let lang = crate::schedule_words::lang(lang);
     if !weekly {
         return routines_note_month(lang).into();
     }
@@ -231,7 +233,7 @@ reprennent à la prochaine recharge, ou dès que tu ajoutes du crédit dans l’
 
 /// The month's note (an older guichet's), as before 02/12.
 fn routines_note_month(lang: &str) -> &'static str {
-    match lang {
+    match crate::schedule_words::lang(lang) {
         "en" => {
             "This month's AI credit is used up: your routines are paused. Our conversations go on. They start \
 again next month, or as soon as you add credit in the app."
@@ -336,7 +338,7 @@ mod tests {
         for weekly in [false, true] {
             assert!(routines_note("fr", weekly, None).contains("routines sont en pause"));
             assert!(routines_note("nl", weekly, None).contains("pauze"));
-            assert!(routines_note("xx", weekly, None).starts_with("Le crédit"));
+            assert!(routines_note("xx", weekly, None).starts_with("Th"), "another language: English, as the apps");
         }
     }
 

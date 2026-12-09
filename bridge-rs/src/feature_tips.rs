@@ -904,10 +904,17 @@ waits for them in the app: don't explain it, don't insist.",
     )
 }
 
-fn sentence(f: &Feature, service: Option<&str>) -> String {
-    match (f.id, service.and_then(service_name)) {
-        ("connectors", Some(name)) => format!("{} : je peux relier {name}, pour m'en occuper directement.", f.title),
-        _ => format!("{} : {}", f.title, f.line),
+/// The card's line in `lang` (the apps draw their own from `tip`): French, else its English title.
+pub(crate) fn sentence(lang: &str, f: &Feature, service: Option<&str>) -> String {
+    let lang = crate::names::lang(lang);
+    let title = title_for(f, lang);
+    match (lang, f.id, service.and_then(service_name)) {
+        ("fr", "connectors", Some(name)) => format!("{title} : je peux relier {name}, pour m'en occuper directement."),
+        ("de", "connectors", Some(name)) => format!("{title}: Ich kann {name} verbinden und mich direkt darum kümmern."),
+        ("es", "connectors", Some(name)) => format!("{title}: puedo conectar {name} para ocuparme directamente."),
+        (_, "connectors", Some(name)) => format!("{title}: I can connect {name} to take care of it directly."),
+        ("fr", _, _) => format!("{title} : {}", f.line),
+        _ => title.to_string(),
     }
 }
 
@@ -986,7 +993,7 @@ pub fn on_message(
 
 // --- the cards -------------------------------------------------------------------------------------------------------------
 
-fn item_of(card: &Card) -> Option<Dict> {
+fn item_of(config: &Config, card: &Card) -> Option<Dict> {
     let f = feature(&card.feature)?;
     let mut tip = json!({"feature": f.id, "title": f.title, "line": f.line, "action": action(f), "costume": f.costume});
     if let Some(service) = &card.service {
@@ -998,7 +1005,7 @@ fn item_of(card: &Card) -> Option<Dict> {
         "run_id": format!("{RUN_PREFIX}{}", card.id),
         "request_id": card.id,
         "command": format!("tip · {}", f.id),
-        "description": sentence(f, card.service.as_deref()),
+        "description": sentence(crate::names::person_lang(config, Some(&card.agent)), f, card.service.as_deref()),
         "choices": CHOICES,
         "created_at": card.at,
         "session_id": null,
@@ -1019,7 +1026,7 @@ pub fn pending_items(config: &Config, agent: Option<&str>) -> Vec<Dict> {
         .cards
         .iter()
         .filter(|c| agent.is_none_or(|a| a == c.agent) && now - c.at < CARD_TTL)
-        .filter_map(item_of)
+        .filter_map(|c| item_of(config, c))
         .collect()
 }
 
@@ -1102,7 +1109,7 @@ pub fn answer(config: &Config, agent: &str, id: &str, choice: &str, via: &str) -
     if let Some(f) = feature(&card.feature) {
         let fields = json!({
             "session_id": null, "run_id": format!("{RUN_PREFIX}{id}"), "request_id": id,
-            "command": format!("tip · {}", f.id), "description": sentence(f, card.service.as_deref()),
+            "command": format!("tip · {}", f.id), "description": sentence(crate::names::person_lang(config, Some(agent)), f, card.service.as_deref()),
             "topic": "tip", "choice": choice, "via": via,
         });
         if let Some(map) = fields.as_object() {

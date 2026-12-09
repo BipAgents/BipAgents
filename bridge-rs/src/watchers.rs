@@ -159,14 +159,26 @@ pub fn every_label(minutes: u32) -> String {
     }
 }
 
-/// « toutes les 15 min », « toutes les heures », « toutes les 2 h », « tous les jours », « tous les 2 jours ».
-pub fn every_text(minutes: u32) -> String {
-    match minutes {
-        60 => "toutes les heures".into(),
-        1440 => "tous les jours".into(),
-        m if m % 1440 == 0 => format!("tous les {} jours", m / 1440),
-        m if m % 60 == 0 => format!("toutes les {} h", m / 60),
-        m => format!("toutes les {m} min"),
+/// « toutes les 15 min », « every hour », « alle 2 Std. », « cada día »: how often it looks, in `lang`.
+pub fn every_text(lang: &str, minutes: u32) -> String {
+    let (h, d) = (minutes / 60, minutes / 1440);
+    match (crate::task_frame::lang_of(lang), minutes) {
+        ("fr", 60) => "toutes les heures".into(),
+        ("fr", 1440) => "tous les jours".into(),
+        ("fr", m) if m % 1440 == 0 => format!("tous les {d} jours"),
+        ("fr", m) if m % 60 == 0 => format!("toutes les {h} h"),
+        ("fr", m) => format!("toutes les {m} min"),
+        ("de", 60) => "stündlich".into(),
+        ("de", 1440) => "täglich".into(),
+        ("de", m) if m % 1440 == 0 => format!("alle {d} Tage"),
+        ("de", m) if m % 60 == 0 => format!("alle {h} Std."),
+        ("de", m) => format!("alle {m} Min."),
+        ("es", 60) => "cada hora".into(),
+        ("es", 1440) => "cada día".into(),
+        ("es", m) if m % 1440 == 0 => format!("cada {d} días"),
+        ("es", m) if m % 60 == 0 => format!("cada {h} h"),
+        ("es", m) => format!("cada {m} min"),
+        (_, m) => every_english(m),
     }
 }
 
@@ -184,21 +196,32 @@ pub fn minutes_of(watch: &Watch) -> u32 {
     parse_every(&watch.every).unwrap_or(60)
 }
 
-/// The connector card's line: « Vérifie toutes les 15 min, ne réveille l'agent que si ça change », and its end
-/// (task_frame.rs: « , jusqu'au 30/11 », « , une seule fois, puis il s'arrête »; none: as before). Days in UTC: the
-/// cards use `card_text_in`.
-pub fn card_text(watch: &Watch) -> String {
-    card_text_in(watch, chrono_tz::Tz::UTC)
+/// The connector card's line in `lang`: « Vérifie toutes les 15 min, ne réveille l'agent que si ça change », and
+/// its end (task_frame.rs: « , jusqu'au 30/11 », « , une seule fois, puis il s'arrête »; none: as before). Days in
+/// UTC: the cards use `card_text_in`.
+pub fn card_text(lang: &str, watch: &Watch) -> String {
+    card_text_in(lang, watch, chrono_tz::Tz::UTC)
 }
 
 /// `card_text`, its end's day on the routines' clock `zone`.
-pub fn card_text_in(watch: &Watch, zone: chrono_tz::Tz) -> String {
-    let when = if watch.notify == ON_CONDITION { "que si sa condition est remplie" } else { "que si ça change" };
-    let line = format!("Vérifie {}, ne réveille l'agent {when}", every_text(minutes_of(watch)));
-    match crate::task_frame::card_end("fr", crate::task_frame::Task::Watcher, &end_of(Some(watch)), zone) {
+pub fn card_text_in(lang: &str, watch: &Watch, zone: chrono_tz::Tz) -> String {
+    use crate::task_frame::{card_end, end_words, End, Task};
+    let lang = crate::task_frame::lang_of(lang);
+    let every = every_text(lang, minutes_of(watch));
+    let condition = watch.notify == ON_CONDITION;
+    let line = match (lang, condition) {
+        ("fr", true) => format!("Vérifie {every}, ne réveille l'agent que si sa condition est remplie"),
+        ("fr", false) => format!("Vérifie {every}, ne réveille l'agent que si ça change"),
+        ("de", true) => format!("Prüft {every}, weckt den Agenten nur, wenn seine Bedingung erfüllt ist"),
+        ("de", false) => format!("Prüft {every}, weckt den Agenten nur bei einer Änderung"),
+        ("es", true) => format!("Revisa {every}, solo avisa al agente si se cumple su condición"),
+        ("es", false) => format!("Revisa {every}, solo avisa al agente si algo cambia"),
+        (_, true) => format!("Checks {every}, wakes the agent only when its condition is met"),
+        (_, false) => format!("Checks {every}, wakes the agent only when something changes"),
+    };
+    match card_end(lang, Task::Watcher, &end_of(Some(watch)), zone) {
         Some(end) => format!("{line}, {end}"),
-        None if watch.once => format!("{line}, {}", crate::task_frame::end_words("fr", crate::task_frame::Task::Watcher,
-                                                                                 &crate::task_frame::End::Once, zone)),
+        None if watch.once => format!("{line}, {}", end_words(lang, Task::Watcher, &End::Once, zone)),
         None => line,
     }
 }
@@ -215,14 +238,22 @@ pub fn end_of(watch: Option<&Watch>) -> crate::task_frame::End {
 }
 
 /// A purchase watcher's own line on the card the person approves, shown with it (not under the « i »): that it buys,
-/// what, where (the agent wrote it; reviews 2 and 3, 13/11).
-pub fn purchase_text(p: &connectors::Purchase) -> String {
+/// what, where (the agent wrote it; reviews 2 and 3, 13/11), in `lang`.
+pub fn purchase_text(lang: &str, p: &connectors::Purchase) -> String {
+    let lang = crate::task_frame::lang_of(lang);
     let price = if p.cents > 0 {
-        format!(" (≈ {})", crate::urgent_pay::money("fr", p.cents, &p.currency))
+        format!(" (≈ {})", crate::urgent_pay::money(lang, p.cents, &p.currency))
     } else {
         String::new()
     };
-    format!("Il achètera « {} » sur {}{price} dès que possible : tu valideras le paiement", p.what, p.site)
+    let what = crate::approval_text::quoted(lang, &p.what);
+    let site = &p.site;
+    match lang {
+        "fr" => format!("Il achètera {what} sur {site}{price} dès que possible : tu valideras le paiement"),
+        "de" => format!("Er kauft {what} auf {site}{price}, sobald es geht: Du bestätigst die Zahlung"),
+        "es" => format!("Comprará {what} en {site}{price} en cuanto pueda: tú confirmarás el pago"),
+        _ => format!("It will buy {what} on {site}{price} as soon as it can: you'll approve the payment"),
+    }
 }
 
 /// The agent's `watch` checked: Err is the refusal's text. Its end's day (`until`) in UTC: the agent's tools use
@@ -295,8 +326,8 @@ pub fn watch_view(watch: &Watch, lang: &str) -> Value {
 pub fn watch_view_in(watch: &Watch, lang: &str, zone: chrono_tz::Tz) -> Value {
     let minutes = minutes_of(watch);
     let ends = crate::task_frame::ends_view(lang, crate::task_frame::Task::Watcher, &end_of(Some(watch)), zone);
-    json!({"every": watch.every, "minutes": minutes, "notify": watch.notify, "text": card_text_in(watch, zone),
-           "every_text": every_text(minutes), "until": watch.until, "once": watch.once, "ends": ends})
+    json!({"every": watch.every, "minutes": minutes, "notify": watch.notify, "text": card_text_in(lang, watch, zone),
+           "every_text": every_text(lang, minutes), "until": watch.until, "once": watch.once, "ends": ends})
 }
 
 // --- the runtime ---------------------------------------------------------------------------------------------------------
@@ -419,11 +450,18 @@ pub fn next_check(rt: &Runtime, watch: &Watch, settings: &Settings) -> f64 {
     }
 }
 
+/// A view's `text` and `every_text` in `lang`, the person's (its `ends` stay in the agent's).
+pub fn said_in(view: &mut Value, watch: &Watch, lang: &str, zone: chrono_tz::Tz) {
+    view["text"] = json!(card_text_in(lang, watch, zone));
+    view["every_text"] = json!(every_text(lang, minutes_of(watch)));
+}
+
 /// A connector's `watch` as the apps show it (its detail page and the autonomous list).
 pub fn detail_view(config: &Config, agent: &str, conn: &Connector, watch: &Watch) -> Value {
     let rt = load(config, agent, &conn.id);
     let lang = crate::task_frame::lang_of_agent(config, agent);
     let mut view = watch_view_in(watch, lang, crate::routines::zone(config));
+    said_in(&mut view, watch, crate::names::person_lang(config, Some(agent)), crate::routines::zone(config));
     let runs: Vec<Value> = rt
         .runs
         .iter()
@@ -709,6 +747,7 @@ pub fn read_reply(text: &str) -> Option<(bool, String)> {
 
 /// The message when the agent could not write (four languages).
 pub fn template(lang: &str, name: &str, summary: &str, broken: bool) -> String {
+    let lang = crate::schedule_words::lang(lang);
     if broken {
         return match lang {
             "de" => format!("Der Wächter „{name}“ funktioniert im Moment nicht mehr."),
@@ -1048,7 +1087,7 @@ pub async fn check(state: &AppState, agent: &AgentConfig, id: &str, via: &str) -
 
 async fn failed(state: &AppState, agent: &AgentConfig, conn: &Connector, err: RunError, now: f64, via: &str) -> Outcome {
     let config = state.config();
-    let message = err.person_text();
+    let message = err.person_text(crate::names::person_lang(&config, Some(&agent.name)));
     let counted = !not_its_fault(&err);
     let failures_max = config.watchers.failures_max;
     let tell = change(&config, &agent.name, &conn.id, |rt| {
@@ -1325,12 +1364,15 @@ mod tests {
         assert_eq!(every_label(120), "2h");
         assert_eq!(every_label(1440), "1d");
         assert_eq!(every_label(90), "90m");
-        assert_eq!(every_text(15), "toutes les 15 min");
-        assert_eq!(every_text(60), "toutes les heures");
-        assert_eq!(every_text(360), "toutes les 6 h");
-        assert_eq!(every_text(1440), "tous les jours");
+        assert_eq!(every_text("fr", 15), "toutes les 15 min");
+        assert_eq!(every_text("fr", 60), "toutes les heures");
+        assert_eq!(every_text("fr", 360), "toutes les 6 h");
+        assert_eq!(every_text("fr", 1440), "tous les jours");
+        assert_eq!(every_text("en", 360), "every 6 hours");
+        assert_eq!(every_text("de", 60), "stündlich");
         let watch = Watch { every: "15m".into(), notify: ON_CHANGE.into(), purchase: None, ..Default::default() };
-        assert_eq!(card_text(&watch), "Vérifie toutes les 15 min, ne réveille l'agent que si ça change");
+        assert_eq!(card_text("fr", &watch), "Vérifie toutes les 15 min, ne réveille l'agent que si ça change");
+        assert_eq!(card_text("en", &watch), "Checks every 15 minutes, wakes the agent only when something changes");
         let map = json!({"every": "2 h", "notify": "on_condition"}).as_object().cloned().unwrap();
         assert_eq!(parse_watch(&map), Ok(Watch { every: "2h".into(), notify: ON_CONDITION.into(), purchase: None, ..Watch::default() }));
         let bad = json!({"every": "1h", "notify": "always"}).as_object().cloned().unwrap();

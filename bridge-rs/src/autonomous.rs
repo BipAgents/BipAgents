@@ -273,8 +273,8 @@ fn item(
 
 // --- the kinds -------------------------------------------------------------------------------------------------------
 
-/// One of an agent's routines (routines.rs, in Hermes' job shape).
-pub fn routine_item(agent: &str, job: &Dict) -> Option<Value> {
+/// One of an agent's routines (routines.rs, in Hermes' job shape), its words in `lang`.
+pub fn routine_item(agent: &str, job: &Dict, lang: &str) -> Option<Value> {
     let job_id = text_of(job.get("id")).chars().take(80).collect::<String>();
     if job_id.is_empty() {
         return None;
@@ -305,7 +305,18 @@ pub fn routine_item(agent: &str, job: &Dict) -> Option<Value> {
                 Value::Null
             } else {
                 let why = text_of(job.get("last_error"));
-                json!(if why.is_empty() { "Le dernier passage n'a pas abouti.".to_string() } else { head(&why, 200) })
+                json!(if why.is_empty() {
+                    crate::approval_text::pick(
+                        lang,
+                        "Le dernier passage n'a pas abouti.",
+                        "The last run didn't go through.",
+                        "Der letzte Durchlauf hat nicht geklappt.",
+                        "La última ejecución no salió bien.",
+                    )
+                    .to_string()
+                } else {
+                    head(&why, 200)
+                })
             };
             json!({"at": at, "ok": ok, "error": error})
         }
@@ -476,7 +487,9 @@ pub async fn listing(state: &AppState, only: Option<&str>) -> Vec<Value> {
     let zone = crate::routines::zone(&config);
     for r in crate::routines::list(&config, None) {
         if let Some(agent) = agents.iter().find(|a| a.name == r.agent) {
-            let mut item = crate::routines::view_of(&config, &r).as_object().and_then(|job| routine_item(&r.agent, job));
+            let mut item = crate::routines::view_of(&config, &r).as_object().and_then(|job| {
+                routine_item(&r.agent, job, crate::names::person_lang(&config, Some(&r.agent)))
+            });
             // the conversation it answers in, by its title
             if let Some(item) = item.as_mut().filter(|i| i["deliver"]["kind"] == "conversation") {
                 let thread = crate::threads::threads_of(state).thread_of(agent, &r.origin).await;
@@ -636,7 +649,7 @@ mod tests {
                               "enabled": true, "schedule": {"kind": "cron", "expr": "0 8 * * 1"},
                               "next_run_at": "2026-11-02T08:00:00+00:00", "last_run_at": "2026-10-26T08:00:00+00:00",
                               "last_status": "error", "last_error": "model timeout"}));
-        let row = routine_item("lea", &job).unwrap();
+        let row = routine_item("lea", &job, "fr").unwrap();
         assert_eq!(row["id"], "routine:lea:j1");
         assert_eq!((row["group"].as_str(), row["state"].as_str()), (Some("schedule"), Some("active")));
         assert_eq!(row["main_action"], "pause");
@@ -644,7 +657,7 @@ mod tests {
         assert_eq!(row["last_run"]["error"], "model timeout");
         assert!(row["next_run"].as_f64().is_some());
         let paused =
-            routine_item("lea", &dict(json!({"id": "j2", "prompt": "Rappelle-moi l'eau\nsuite", "enabled": false})))
+            routine_item("lea", &dict(json!({"id": "j2", "prompt": "Rappelle-moi l'eau\nsuite", "enabled": false})), "fr")
                 .unwrap();
         assert_eq!((paused["state"].as_str(), paused["main_action"].as_str()), (Some("paused"), Some("resume")));
         assert_eq!(paused["title"], "Rappelle-moi l'eau");
@@ -652,7 +665,7 @@ mod tests {
         assert_eq!((paused["detail"]["muted"].as_bool(), paused["detail"]["session_id"].is_null()), (Some(false), true));
         // muted: a run that kept its report in its own conversation went fine; its page opens that conversation
         let muted = routine_item("lea", &dict(json!({"id": "j3", "prompt": "Météo", "muted": true, "last_status": "muted",
-                                                       "last_run_at": "2026-10-26T08:00:00+00:00", "last_session_id": "s9"})))
+                                                       "last_run_at": "2026-10-26T08:00:00+00:00", "last_session_id": "s9"})), "fr")
             .unwrap();
         assert_eq!((muted["detail"]["muted"].as_bool(), muted["detail"]["session_id"].as_str()), (Some(true), Some("s9")));
         assert_eq!(muted["last_run"]["ok"], true);

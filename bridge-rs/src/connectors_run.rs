@@ -234,14 +234,14 @@ pub enum When {
     Weekly(chrono::Weekday, u32, u32),
 }
 
-const DAYS: [(&str, chrono::Weekday, &str); 7] = [
-    ("mon", chrono::Weekday::Mon, "lundis"),
-    ("tue", chrono::Weekday::Tue, "mardis"),
-    ("wed", chrono::Weekday::Wed, "mercredis"),
-    ("thu", chrono::Weekday::Thu, "jeudis"),
-    ("fri", chrono::Weekday::Fri, "vendredis"),
-    ("sat", chrono::Weekday::Sat, "samedis"),
-    ("sun", chrono::Weekday::Sun, "dimanches"),
+const DAYS: [(&str, chrono::Weekday); 7] = [
+    ("mon", chrono::Weekday::Mon),
+    ("tue", chrono::Weekday::Tue),
+    ("wed", chrono::Weekday::Wed),
+    ("thu", chrono::Weekday::Thu),
+    ("fri", chrono::Weekday::Fri),
+    ("sat", chrono::Weekday::Sat),
+    ("sun", chrono::Weekday::Sun),
 ];
 
 fn clock(text: &str) -> Result<(u32, u32), String> {
@@ -261,7 +261,7 @@ pub fn parse_when(text: &str) -> Result<When, String> {
         ["hourly"] => Ok(When::Hourly),
         ["daily", at] => clock(at).map(|(h, m)| When::Daily(h, m)),
         ["weekly", day, at] => {
-            let day = DAYS.iter().find(|(k, _, _)| day.starts_with(k)).ok_or("a day is mon, tue, wed… sun")?.1;
+            let day = DAYS.iter().find(|(k, _)| day.starts_with(k)).ok_or("a day is mon, tue, wed… sun")?.1;
             clock(at).map(|(h, m)| When::Weekly(day, h, m))
         }
         ["every", n, unit] if unit.starts_with("min") => match n.parse::<u32>() {
@@ -272,19 +272,19 @@ pub fn parse_when(text: &str) -> Result<When, String> {
     }
 }
 
-/// What the person reads.
-pub fn when_text(when: &When) -> String {
-    // « 7 h », « 18 h 05 » (Alex 25/11)
-    let at = crate::schedule_words::fr_clock;
-    match when {
-        When::Hourly => "Toutes les heures".into(),
-        When::Every(n) => format!("Toutes les {n} minutes"),
-        When::Daily(h, m) => format!("Tous les jours à {}", at(*h, *m)),
+/// What the person reads, in `lang` (the routines' words: schedule_words.rs, « Chaque jour à 7 h »).
+pub fn when_text(lang: &str, when: &When) -> String {
+    use crate::schedule_words::{Days, Plain};
+    let plain = match when {
+        When::Hourly => Plain::EveryHours(1),
+        When::Every(n) if *n >= 60 && n.is_multiple_of(60) => Plain::EveryHours(n / 60),
+        When::Every(n) => Plain::EveryMinutes(*n),
+        When::Daily(h, m) => Plain::At { days: Days::All, times: vec![(*h, *m)] },
         When::Weekly(day, h, m) => {
-            let name = DAYS.iter().find(|(_, d, _)| d == day).map(|(_, _, n)| *n).unwrap_or("");
-            format!("Tous les {name} à {}", at(*h, *m))
+            Plain::At { days: Days::Some(vec![day.number_from_monday()]), times: vec![(*h, *m)] }
         }
-    }
+    };
+    crate::schedule_words::say(lang, &plain, false, chrono_tz::Tz::UTC)
 }
 
 fn local(zone: Tz, date: chrono::NaiveDate, h: u32, m: u32) -> Option<chrono::DateTime<Tz>> {
@@ -362,20 +362,45 @@ impl RunError {
         matches!(self, RunError::Timeout | RunError::Failed(_))
     }
 
-    /// For the person (the connector's last run).
-    pub fn person_text(&self) -> String {
+    /// For the person (the connector's last run), in `lang`.
+    pub fn person_text(&self, lang: &str) -> String {
+        let p = |fr, en, de, es| crate::approval_text::pick(lang, fr, en, de, es).to_string();
         match self {
-            RunError::Unknown => "Connecteur introuvable.".into(),
-            RunError::NotApproved => "En attente de ton accord.".into(),
-            RunError::Off => "Coupé.".into(),
-            RunError::Changed => "Modifié depuis ton accord : à réapprouver.".into(),
-            RunError::NoSandbox(_) => "Son espace isolé n'est pas disponible pour le moment.".into(),
-            RunError::MissingSecret(name) => format!("Le secret « {name} » n'est pas dans le coffre."),
-            RunError::Timeout => "Le service n'a pas répondu à temps.".into(),
-            RunError::Failed(why) => format!("Erreur : {}", crate::browsers::pyx::head(why, 200)),
-            RunError::VaultClosed(_) => "Le coffre est fermé pour le moment.".into(),
+            RunError::Unknown => p("Connecteur introuvable.", "Connector not found.", "Connector nicht gefunden.",
+                                   "Conector no encontrado."),
+            RunError::NotApproved => p("En attente de ton accord.", "Waiting for your OK.", "Wartet auf dein OK.",
+                                       "Espera tu permiso."),
+            RunError::Off => p("Coupé.", "Off.", "Aus.", "Apagado."),
+            RunError::Changed => p("Modifié depuis ton accord : à réapprouver.", "Changed since your OK: approve it again.",
+                                   "Seit deinem OK geändert: bitte erneut bestätigen.",
+                                   "Cambiado desde tu permiso: apruébalo de nuevo."),
+            RunError::NoSandbox(_) => p("Son espace isolé n'est pas disponible pour le moment.",
+                                        "Its own space isn't available right now.",
+                                        "Sein eigener Bereich ist gerade nicht verfügbar.",
+                                        "Su espacio propio no está disponible ahora."),
+            RunError::MissingSecret(name) => {
+                let quoted = crate::approval_text::quoted(lang, name);
+                match lang {
+                    "fr" => format!("Le secret {quoted} n'est pas dans le coffre."),
+                    "de" => format!("Das Geheimnis {quoted} ist nicht im Tresor."),
+                    "es" => format!("El secreto {quoted} no está en la caja fuerte."),
+                    _ => format!("The secret {quoted} isn't in the vault."),
+                }
+            }
+            RunError::Timeout => p("Le service n'a pas répondu à temps.", "The service didn't answer in time.",
+                                   "Der Dienst hat nicht rechtzeitig geantwortet.", "El servicio no respondió a tiempo."),
+            RunError::Failed(why) => error_text(lang, why),
+            RunError::VaultClosed(_) => p("Le coffre est fermé pour le moment.", "The vault is closed for now.",
+                                          "Der Tresor ist gerade geschlossen.", "La caja fuerte está cerrada por ahora."),
         }
     }
+}
+
+/// « Erreur : … » in `lang`, what failed cut short.
+pub fn error_text(lang: &str, why: &str) -> String {
+    let why = crate::browsers::pyx::head(why, 200);
+    let word = crate::approval_text::pick(lang, "Erreur", "Error", "Fehler", "Error");
+    format!("{word}{}{why}", crate::approval_text::colon(lang))
 }
 
 /// The image the connector runs in: the agent's sandbox image, else the sandboxes' default.
@@ -693,6 +718,7 @@ pub async fn call_tool(
 ) -> Result<Value, RunError> {
     let outcome = run(state, agent, id, tool, arguments).await;
     let config = state.config();
+    let lang = crate::names::person_lang(&config, Some(&agent.name));
     let (ok, message) = match &outcome {
         Ok(result) => {
             let failed = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
@@ -704,12 +730,12 @@ pub async fn call_tool(
                 .trim()
                 .to_string();
             if failed {
-                (false, format!("Erreur : {}", crate::browsers::pyx::head(&first, 200)))
+                (false, error_text(lang, &first))
             } else {
                 (true, "OK".to_string())
             }
         }
-        Err(err) => (false, err.person_text()),
+        Err(err) => (false, err.person_text(lang)),
     };
     if !matches!(outcome, Err(RunError::Unknown)) {
         connectors::set_last_run(&config, &agent.name, id, ok, &message, via);
@@ -1069,8 +1095,11 @@ mod tests {
         assert_eq!(next_after(&parse_when("hourly").unwrap(), at), zone.with_ymd_and_hms(2026, 10, 28, 9, 0, 0).unwrap());
         assert_eq!(next_after(&parse_when("every 30 minutes").unwrap(), at), zone.with_ymd_and_hms(2026, 10, 28, 8, 30, 0).unwrap());
         assert!(parse_when("every 5 minutes").is_err() && parse_when("daily 25:00").is_err() && parse_when("tomorrow").is_err());
-        assert_eq!(when_text(&parse_when("daily 07:00").unwrap()), "Tous les jours à 7\u{a0}h");
-        assert_eq!(when_text(&parse_when("weekly mon 18:05").unwrap()), "Tous les lundis à 18\u{a0}h\u{a0}05");
+        assert_eq!(when_text("fr", &parse_when("daily 07:00").unwrap()), "Chaque jour à 7\u{a0}h");
+        assert_eq!(when_text("fr", &parse_when("weekly mon 18:05").unwrap()), "Le lundi à 18\u{a0}h\u{a0}05");
+        assert_eq!(when_text("en", &parse_when("weekly mon 18:05").unwrap()), "Every Monday at 6:05 PM");
+        assert_eq!(when_text("de", &parse_when("hourly").unwrap()), "Jede Stunde");
+        assert_eq!(when_text("es", &parse_when("every 120 minutes").unwrap()), "Cada 2 horas");
     }
 
     #[test]
@@ -1089,7 +1118,7 @@ mod tests {
 
     #[test]
     fn plain_words_for_both() {
-        assert!(RunError::Changed.person_text().contains("réapprouver"));
+        assert!(RunError::Changed.person_text("fr").contains("réapprouver"));
         assert!(RunError::MissingSecret("garmin".into()).agent_text().contains("ask_secret"));
     }
 }
