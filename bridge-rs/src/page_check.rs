@@ -1091,19 +1091,35 @@ textContent=\"<div class='row'>Sam doit 12 €</div>\";Bip.store.add(\"depenses\
     }
 
     /// Relecture 3 f1: a dialog when the page opens (not on a button) stopped the headless page: no report.
+    /// What the dialog may cost is the page held for good (a dialog no one answers), not a fraction of a second: so the
+    /// page is given far more than [`DEADLINE`] here, and its time is set against the same page without the dialog,
+    /// run just before on the same machine. The product's own limit (past [`DEADLINE`], no report) is `check`'s, met
+    /// by the other real-browser tests. (09/12: a fixed « under 2 s » through `check` failed 1 run in 26 on the build
+    /// server at load 330–600, where the page without a dialog took as long: up to 2.9 s with CPU-bound neighbours.)
     #[test]
     fn a_dialog_at_open_never_stops_the_check() {
         let Some(config) = real_config() else { return };
         let _one = fresh();
+        let runner = runner(&config).expect("a browser");
+        let timed = |html: &str| {
+            let (locked, _) = crate::pages::lock_with(html, "Accueil", None);
+            let (dir, name) = private_folder().unwrap();
+            let started = Instant::now();
+            let result = run_within(&runner, &dir, &name, &locked, DEADLINE * 6);
+            let took = started.elapsed();
+            let _ = std::fs::remove_dir_all(&dir);
+            (result.is_ok(), took)
+        };
         for open in
             ["alert('Bienvenue')", "if(!confirm('Continuer ?'))document.title='non'", "prompt('Ton nom ?')", "print()"]
         {
-            let html = format!("<html lang=\"fr\"><h1>Accueil</h1><script>{open}</script><p>Bonjour</p>");
-            let (locked, _) = crate::pages::lock_with(&html, "Accueil", None);
-            let started = Instant::now();
-            let found = check(&config, &locked);
-            assert!(found.is_some(), "{open}: no report ({:?})", started.elapsed());
-            assert!(started.elapsed() < Duration::from_secs(2), "{open}: {:?}", started.elapsed());
+            let (plain, without) = timed("<html lang=\"fr\"><h1>Accueil</h1><script>1</script><p>Bonjour</p>");
+            assert!(plain, "no report without a dialog either ({without:?})");
+            let (found, with) =
+                timed(&format!("<html lang=\"fr\"><h1>Accueil</h1><script>{open}</script><p>Bonjour</p>"));
+            eprintln!("{open}: {with:?} (without it {without:?})");
+            assert!(found, "{open}: no report ({with:?}, without it {without:?})");
+            assert!(with < without * 2 + Duration::from_secs(1), "{open}: {with:?}, without it {without:?}");
         }
     }
 
