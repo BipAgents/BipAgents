@@ -7712,7 +7712,7 @@ out of your reach";
         let skill = crate::browsers::skill();
         assert!(skill.contains(&format!("`{AROUND_A_WORD}`")), "visible-browser/SKILL.md § 2 and AROUND_A_WORD");
         assert!(skill.contains("version: 1.18.1"));
-        // optional (Hermes patch 0033), so its description names every case its rules are for (review 08/12: « Logins,
+        // optional (Hermes patch 0037), so its description names every case its rules are for (review 08/12: « Logins,
         // pay, captchas only » left out orders and sendings, sign-ups, blocked sites, Chrome's warnings, downloads)
         let head = skill.split("\n---\n").next().unwrap_or("");
         for case in ["sign-ups", "payments", "orders or anything final", "captchas", "blocked sites", "warnings", "downloads"] {

@@ -12,7 +12,7 @@ with a short note exempting them from mandatory loading on basic tasks.
 
 BipAgents patch, documented in hermes/patches/README.md of the BipAgents repository.
 
-Bip-Patch: 0033-optional-skills-no-must-load
+Bip-Patch: 0037-optional-skills-no-must-load
 ---
  agent/prompt_builder.py | 12 ++++++++++++
  1 file changed, 12 insertions(+)

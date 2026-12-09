@@ -229,11 +229,16 @@ pub fn take_first(config: &Config, agent: &str, target: &str) -> bool {
     })
 }
 
-/// A deleted agent: no first message kept for it.
+/// A deleted agent: no first message kept for it, nor any it was given as a creator (an agent made later under its
+/// name never inherits one, review f3).
 pub fn forget_first(config: &Config, target: &str) {
-    firsts_change(config, |f| {
-        f.remove(target);
-    });
+    firsts_change(config, |f| f.retain(|new, creator| new != target && creator != target));
+}
+
+/// At start: the first messages of agents no longer there, or whose creator is gone, dropped (an agent that went
+/// without a deletion: a profile never made, review f3).
+pub fn prune_firsts(config: &Config) {
+    firsts_change(config, |f| f.retain(|new, creator| config.agents.contains_key(new) && config.agents.contains_key(creator)));
 }
 
 /// The chain of `agent`'s turn `run` for a message that is not counted (its creator's first): its agents noted, its
@@ -601,6 +606,28 @@ mod tests {
         forget_first(&config, "gone");
         assert!(!take_first(&config, &bip, "gone"));
         assert_eq!(std::fs::metadata(firsts_path(&config)).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// Review f3: a first message kept for an agent that went without a deletion, or given by a creator that is gone,
+    /// never outlives them (an agent later made under the creator's name inherited it).
+    #[test]
+    fn first_messages_never_outlive_their_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k".repeat(32));
+        config.outbox.db_path = dir.path().join("data/outbox.db").to_string_lossy().into_owned();
+        for name in ["bip", "menu", "jardin"] {
+            config.agents.insert(name.into(), crate::config::AgentConfig { name: name.into(), ..Default::default() });
+        }
+        grant_first(&config, "menu", "bip");
+        grant_first(&config, "jardin", "bip");
+        grant_first(&config, "never-made", "bip");
+        grant_first(&config, "jardin2", "old-creator");
+        prune_firsts(&config);
+        assert!(!take_first(&config, "bip", "never-made") && !take_first(&config, "old-creator", "jardin2"));
+        assert!(take_first(&config, "bip", "menu"), "both still there: kept");
+        // its creator deleted: none of the firsts it gave stays
+        forget_first(&config, "bip");
+        assert!(!take_first(&config, "bip", "jardin"));
     }
 
     #[test]

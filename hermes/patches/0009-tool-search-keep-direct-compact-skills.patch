@@ -11,16 +11,16 @@ Bip-Patch: 0009-tool-search-keep-direct-compact-skills
  agent/prompt_builder.py                       | 14 ++++
  ..._tool_search_keep_direct_compact_skills.py | 68 +++++++++++++++++++
  .../tools/test_tool_search_listing_layout.py  |  2 +-
- tools/tool_search.py                          |  9 ++-
+ tools/deferral.py                             |  9 ++-
  tools/tool_search_catalog.py                  |  3 +-
  5 files changed, 92 insertions(+), 4 deletions(-)
  create mode 100644 tests/agent/test_tool_search_keep_direct_compact_skills.py
 
 diff --git a/agent/prompt_builder.py b/agent/prompt_builder.py
-index eb8de4439c20cd1a0016a3bc778bfdf096c0317b..e25b5281d4135534635835db48c02f8ca91c0ce1 100644
+index 991109b0c60d18f051c9a7e0fbe4aa74a07b085a..a73642f4542064460b5c1e6a3c7b1da88bb46456 100644
 --- a/agent/prompt_builder.py
 +++ b/agent/prompt_builder.py
-@@ -1364,10 +1364,24 @@ def _oneshot_prompt_variant() -> bool:
+@@ -1374,10 +1374,24 @@ def _oneshot_prompt_variant() -> bool:
      return is_single_query_session()
  
  
@@ -47,7 +47,7 @@ index eb8de4439c20cd1a0016a3bc778bfdf096c0317b..e25b5281d4135534635835db48c02f8c
      disabled = get_disabled_skill_names(_platform_hint or None)
 diff --git a/tests/agent/test_tool_search_keep_direct_compact_skills.py b/tests/agent/test_tool_search_keep_direct_compact_skills.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..485b79d10533cf0a02baffbd5f672985bf01bf03
+index 0000000000000000000000000000000000000000..bd525000cd88a4316a49b72759b1cdb62c650000
 --- /dev/null
 +++ b/tests/agent/test_tool_search_keep_direct_compact_skills.py
 @@ -0,0 +1,68 @@
@@ -58,8 +58,8 @@ index 0000000000000000000000000000000000000000..485b79d10533cf0a02baffbd5f672985
 +
 +from agent import prompt_builder
 +from agent.prompt_builder import build_skills_system_prompt
-+from tools import tool_search
-+from tools.tool_search import is_deferrable_tool_name
++from tools import deferral as tool_search
++from tools.deferral import is_deferrable_tool_name
 +
 +
 +@pytest.fixture
@@ -132,11 +132,11 @@ index ef679edbb38b644575dc1f310efb7f8c8556196c..b7c74552e36f9ddb7f5f4f2491acf3a8
          "- layoutpair_a: First paired tool.",
          "- layoutpair_b: Second paired tool.",
      ]
-diff --git a/tools/tool_search.py b/tools/tool_search.py
-index 4657a8e44a9c3530597d3de803374fbde0163418..9ae8abf3d160a3540c7debcbe1f555c6bc61a70c 100644
---- a/tools/tool_search.py
-+++ b/tools/tool_search.py
-@@ -150,9 +150,12 @@ _DEFAULT_DEFERRED_TOOLS = frozenset(DEFAULT_CONFIG["tools"]["tool_search"]["defe
+diff --git a/tools/deferral.py b/tools/deferral.py
+index 1c8bb5091bffdb861dce1a69c85ed7f0275a8b77..253c9be1f504f1e71f8205548e2d0801699a2819 100644
+--- a/tools/deferral.py
++++ b/tools/deferral.py
+@@ -453,9 +453,12 @@ _DEFAULT_DEFERRED_TOOLS = frozenset(DEFAULT_CONFIG["tools"]["tool_search"]["defe
  def is_deferrable_tool_name(name: str, defer_tools: Optional[frozenset] = None) -> bool:
      """True if a tool is *eligible* for deferral: named in ``defer_tools`` (curated set or
      user override), OR an MCP tool, OR neither core nor a session-gated GUI surface (i.e. a
@@ -150,7 +150,7 @@ index 4657a8e44a9c3530597d3de803374fbde0163418..9ae8abf3d160a3540c7debcbe1f555c6
      if defer_tools is not None and name in defer_tools:
          return True
      if name in _core_tool_names():
-@@ -242,7 +245,9 @@ def _search_description(deferred_count: int, listing: Optional[str], listing_for
+@@ -545,7 +548,9 @@ def _search_description(deferred_count: int, listing: Optional[str], listing_for
      ``manage_connections``; without that tool in the session the sentence would name a tool
      the model cannot call."""
      desc = (
@@ -162,7 +162,7 @@ index 4657a8e44a9c3530597d3de803374fbde0163418..9ae8abf3d160a3540c7debcbe1f555c6
          + "Send one keyword query per capability you need; returns matching tool names "
          f"and descriptions. Then `{TOOL_DESCRIBE_NAME}` loads schemas and `{TOOL_CALL_NAME}` "
 diff --git a/tools/tool_search_catalog.py b/tools/tool_search_catalog.py
-index 15d3b39301252a64fa7a5f13adb08d099050c989..a46a82f80529081da0a7018ca8845ff0175eb438 100644
+index efc30047240ee95165fe50d2b2a15a8a6d404962..a2a8a5df2e8efb8ead6ef42726720b79f6eeb9ee 100644
 --- a/tools/tool_search_catalog.py
 +++ b/tools/tool_search_catalog.py
 @@ -293,7 +293,8 @@ def build_catalog_listing_with_form(

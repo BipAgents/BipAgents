@@ -7,16 +7,16 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0015-time-anchor
 ---
- agent/prompt_builder.py           |  4 ----
- agent/system_prompt.py            | 14 +++++++++++---
- hermes_state_common.py            |  5 ++++-
- tests/agent/test_now_line.py      | 30 ++++++++++++++++++++++++++++++
- tests/agent/test_system_prompt.py |  9 +++++----
- 5 files changed, 50 insertions(+), 12 deletions(-)
+ agent/prompt_builder.py                       |  4 ---
+ agent/system_prompt.py                        | 14 +++++++--
+ .../sqlite/conversation/_store/sql_common.py  |  5 ++-
+ tests/agent/test_now_line.py                  | 31 +++++++++++++++++++
+ tests/agent/test_system_prompt.py             |  9 +++---
+ 5 files changed, 51 insertions(+), 12 deletions(-)
  create mode 100644 tests/agent/test_now_line.py
 
 diff --git a/agent/prompt_builder.py b/agent/prompt_builder.py
-index e25b5281d4135534635835db48c02f8ca91c0ce1..5f47000e6d4855c6aeea8a4c98815f9eadcbc8b0 100644
+index a73642f4542064460b5c1e6a3c7b1da88bb46456..8c179bcb91aee64172b05f1796db684572c415eb 100644
 --- a/agent/prompt_builder.py
 +++ b/agent/prompt_builder.py
 @@ -443,7 +443,6 @@ OPENAI_MODEL_EXECUTION_GUIDANCE = (
@@ -52,10 +52,10 @@ index e25b5281d4135534635835db48c02f8ca91c0ce1..5f47000e6d4855c6aeea8a4c98815f9e
  
  
 diff --git a/agent/system_prompt.py b/agent/system_prompt.py
-index 3b946fad6ef1ba1f156fe280ecf32786e8ac1d47..21c96673478dc6d160fa7b5ad0bf889854024d6c 100644
+index 581824d7fb8c42a3b98434149688dcf86412fded..8d5d4cd0e15c42dfd60b8ff218d552e22187b2aa 100644
 --- a/agent/system_prompt.py
 +++ b/agent/system_prompt.py
-@@ -505,6 +505,14 @@ def _zone_bits(now: Any, tz: Any) -> list[str]:
+@@ -518,6 +518,14 @@ def _zone_bits(now: Any, tz: Any) -> list[str]:
      return bits
  
  
@@ -70,7 +70,7 @@ index 3b946fad6ef1ba1f156fe280ecf32786e8ac1d47..21c96673478dc6d160fa7b5ad0bf8898
  def _timestamp_line(agent: Any) -> str:
      """Date-only so the prompt is byte-stable for the day; zone + offset so
      tools needn't guess EST vs EDT. Long-lived sessions get an "as of" line on
-@@ -522,9 +530,9 @@ def _timestamp_line(agent: Any) -> str:
+@@ -535,9 +543,9 @@ def _timestamp_line(agent: Any) -> str:
      # of' refreshes exactly when the cache prefix is already being invalidated (compaction), so the added
      # line costs no extra cache churn. Same-day sessions skip the second line entirely — nothing to correct,
      # and the single-line shape stays byte-identical for the day (prefix-cache safe).
@@ -83,11 +83,11 @@ index 3b946fad6ef1ba1f156fe280ecf32786e8ac1d47..21c96673478dc6d160fa7b5ad0bf8898
      if getattr(agent, "_bot_chat_timeless_prompt", False):
          timestamp_line = f"Timezone: {', '.join(_bits)}" if _bits else ""
      trailer = (("Session ID", agent.session_id if agent.pass_session_id else None), ("Model", agent.model),
-diff --git a/hermes_state_common.py b/hermes_state_common.py
-index 47642b7fb7e888ff7812f0ac630c52ef7848c62f..8d925651a0a67725186646e762137437c0f1879f 100644
---- a/hermes_state_common.py
-+++ b/hermes_state_common.py
-@@ -58,7 +58,10 @@ def escape_like(text: str) -> str:
+diff --git a/persistence/sqlite/conversation/_store/sql_common.py b/persistence/sqlite/conversation/_store/sql_common.py
+index 8d5c09da380c28fc3d853ca680019fc06107e744..278f5ace853d59b79c74c489955d0c3efd372838 100644
+--- a/persistence/sqlite/conversation/_store/sql_common.py
++++ b/persistence/sqlite/conversation/_store/sql_common.py
+@@ -31,7 +31,10 @@ def escape_like(text: str) -> str:
      return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
  
  
@@ -96,15 +96,15 @@ index 47642b7fb7e888ff7812f0ac630c52ef7848c62f..8d925651a0a67725186646e762137437
 +_PREVIEW_CONTENT_SQL = ("REPLACE(REPLACE(CASE WHEN m.content LIKE '<!--bip:now %' AND INSTR(m.content, '-->') > 0"
 +                        " THEN LTRIM(SUBSTR(m.content, INSTR(m.content, '-->') + 3), CHAR(10) || CHAR(13) || ' ')"
 +                        " ELSE m.content END, X'0A', ' '), X'0D', ' ')")
+ 
+ 
  # User-invoked and gateway auto-load scaffolds both get the head+tail excerpt window:
- # the typed request sits at the tail (auto-load) or behind the instruction marker.
- # No LIKE wildcards in either prefix, so no ESCAPE clause is needed.
 diff --git a/tests/agent/test_now_line.py b/tests/agent/test_now_line.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..b75e5a11112be75eb99364846648243476439727
+index 0000000000000000000000000000000000000000..49ab8228f6e6ac06dd66d2cccdf458b6e0795c41
 --- /dev/null
 +++ b/tests/agent/test_now_line.py
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,31 @@
 +"""The current time comes with each message, never from the terminal: the prompt no longer sends the model to
 +``date`` and says how to read a ``bip:now`` line; a session's preview skips the line."""
 +
@@ -126,7 +126,8 @@ index 0000000000000000000000000000000000000000..b75e5a11112be75eb993648466482434
 +def test_a_session_preview_skips_the_now_line():
 +    import sqlite3
 +
-+    from hermes_state_common import _PREVIEW_RAW_SELECT, _shape_preview
++    from persistence.sqlite._state.common import _shape_preview
++    from persistence.sqlite.conversation._store.sql_common import _PREVIEW_RAW_SELECT
 +
 +    db = sqlite3.connect(":memory:")
 +    db.execute("CREATE TABLE messages (content TEXT)")
@@ -136,7 +137,7 @@ index 0000000000000000000000000000000000000000..b75e5a11112be75eb993648466482434
 +    previews = [_shape_preview(raw) for (raw,) in db.execute(f"SELECT {_PREVIEW_RAW_SELECT} FROM messages m")]
 +    assert previews == ["On part à Lisbonne quand ?", "Sans heure", "<!--bip:now cut"]
 diff --git a/tests/agent/test_system_prompt.py b/tests/agent/test_system_prompt.py
-index 38f3d739bb70ebfe0388d84ce00d57e7f1b5fda6..a2118ffd93db84268f5f89e54284c8ec6dd9d97c 100644
+index 392ea3b91aee52c3a287cf8ba32b49218b44c1cf..18d5d3a24324f190e21830c13dabbd32ecfcef05 100644
 --- a/tests/agent/test_system_prompt.py
 +++ b/tests/agent/test_system_prompt.py
 @@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
@@ -148,7 +149,7 @@ index 38f3d739bb70ebfe0388d84ce00d57e7f1b5fda6..a2118ffd93db84268f5f89e54284c8ec
  
  
  def _make_agent(**overrides):
-@@ -523,7 +523,7 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
+@@ -543,7 +543,7 @@ def test_coding_prompt_orders_shared_context_before_workspace(monkeypatch):
          "WORKSPACE",
          "Operator instructions (from config):\nOPERATOR",
          expected_profile,
@@ -157,7 +158,7 @@ index 38f3d739bb70ebfe0388d84ce00d57e7f1b5fda6..a2118ffd93db84268f5f89e54284c8ec
      ))
  
      with (
-@@ -927,10 +927,11 @@ class TestConversationStartedTwoLine:
+@@ -949,10 +949,11 @@ class TestConversationStartedTwoLine:
          parts = sp.build_system_prompt_parts(agent)
          return parts["volatile"]
  

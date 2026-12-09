@@ -71,7 +71,10 @@ MANAGED_KEYS = {"_config_version"}
 # `agent.clarify_timeout` still at 3600 to 90 (the legacy `clarify.timeout`, read first, keeps the hour: hermes.py
 # CLARIFY_WAIT, the bridge's tool_diet.rs).
 HERMES_RETIRED = ("browser.backend", "browser.extension_control")
-HERMES_REWRITTEN = {"agent.clarify_timeout": (3600, 90)}
+HERMES_REWRITTEN = {"agent.clarify_timeout": (3600, 90),
+                    # v54 (Hermes 0.23.5): a `prompt_caching.cache_ttl: "5m"` its config template wrote is removed
+                    # (the default became "auto"); None: the key is gone
+                    "prompt_caching.cache_ttl": ("5m", None)}
 # Per home, the person's own files that must not change (beside config.yaml and .env).
 KEPT_FILES = ("SOUL.md", "profile.yaml", "memories")
 SPARE_GB = 1.5   # beyond the copies: the target's own new tools (a Python, a Node: ~0.6 GB measured)
@@ -82,8 +85,12 @@ UNFINISHED = ("stopped", "moving", "started")   # a journal left there: the upda
 # Folders of a Hermes home that are code or caches, not the person's data (left out of the data backup's estimate).
 NOT_DATA = {"hermes-agent", "installs", "tools", "pm-runtime", "cache", "caches", "node_modules", ".cache"}
 # Hermes files that BipAgents fixes of earlier sets changed and today's don't (0001, 0004, 0012, 0014, older variants;
-# on the move to v0.23.1: 0006, 0019, the routine parts of 0008 and 0015; from the history of hermes/patches/): a
-# Hermes patched with an older BipAgents may still carry them.
+# on the move to v0.23.1: 0006, 0019, the routine parts of 0008 and 0015; on the move to v0.23.5: 0030, upstream since
+# v0.23.2; on the move to v0.23.6: the files of the patches upstream moved (model_tools.py, tools/mcp_tool*.py,
+# tools/tool_search.py, tools/environments/…: now tools/schemas.py, tools/mcp/, tools/deferral.py, terminal_backends/;
+# 0015's preview SQL, in hermes_state_common.py on v0.23.1: a shell since v0.23.5); from the history of hermes/patches/:
+# a Hermes patched with an older BipAgents may still carry them (one left out reads as the person's own change and
+# stops every `bipagents update --auto`: test_to_bipagents.py `test_a_hermes_with_the_1_2_fixes_moves_by_itself`).
 EARLIER_FIX_FILES = frozenset({
     "agent/image_store.py", "agent/session_persistence.py", "cli-config.yaml.example", "gateway/run.py",
     "gateway/run_state_db_housekeeping.py", "hermes_state_maintenance.py", "hermes_state_sessions.py",
@@ -92,6 +99,15 @@ EARLIER_FIX_FILES = frozenset({
     "tools/cronjob_tools.py", "tools/tool_labels.py", "tests/cron/test_cron_wall_clock_once_and_zone.py",
     "tests/gateway/test_api_server_jobs.py", "tests/tools/test_bot_mode_dm_sync_peer.py",
     "tests/tools/test_cronjob_session_reports.py",
+    "tests/tools/test_bot_desktop_published_env.py", "tools/bot_desktop/runtime.py", "tools/bot_desktop/sandbox_host.py",
+    "tools/computer_use/cua_backend.py", "tools/environments/local.py",
+    "model_tools.py", "tools/bot_mode_dm.py", "tools/environments/base.py", "tools/environments/docker.py",
+    "tools/mcp_tool.py", "tools/mcp_tool_agent.py", "tools/mcp_tool_discovery.py", "tools/mcp_tool_handlers.py",
+    "tools/mcp_tool_registration.py", "tools/mcp_tool_sampling.py", "tools/mcp_tool_server_run.py",
+    "tools/tool_search.py", "tests/tools/test_docker_environment.py", "tests/tools/test_mcp_call_context.py",
+    "tests/tools/test_mcp_call_context_parallel.py", "tests/tools/test_mcp_reload_wakes_parked.py",
+    "tests/tools/test_mcp_vault_scrub.py", "tests/tools/test_refresh_agent_mcp_tools.py",
+    "hermes_state_common.py",
 })
 
 

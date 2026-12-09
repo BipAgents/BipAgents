@@ -11,16 +11,16 @@ one by the alternation repair and refused again, for good. The projection now ca
 
 Bip-Patch: 0027-refused-api-turn-unlocks
 ---
- gateway/run_turn_runner.py                    |  6 +++
- .../gateway/test_refused_api_turn_unlocks.py  | 52 +++++++++++++++++++
- 2 files changed, 58 insertions(+)
+ gateway/run_turn_runner.py                    |  6 ++
+ .../gateway/test_refused_api_turn_unlocks.py  | 55 +++++++++++++++++++
+ 2 files changed, 61 insertions(+)
  create mode 100644 tests/gateway/test_refused_api_turn_unlocks.py
 
 diff --git a/gateway/run_turn_runner.py b/gateway/run_turn_runner.py
-index d4b7c4a4aee79a13d39ca6bc59ed3478dc493e4c..4a8e0627dd806e7693886219b3efa6cf73c4794a 100644
+index 68151034fdea60d39c24f7d86f99d402b578ecee..95b746e13691f14a851477a3eba9ac107ee07424 100644
 --- a/gateway/run_turn_runner.py
 +++ b/gateway/run_turn_runner.py
-@@ -1474,6 +1474,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
+@@ -1573,6 +1573,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
              # The loop's proven current-turn row (``export_current_turn_boundary``) for the same `messages`: the
              # stored receipt cuts there instead of re-guessing from text (multimodal or rewritten input + a nudge).
              **({"current_turn_user_idx": result["current_turn_user_idx"]} if "current_turn_user_idx" in result else {}),
@@ -35,10 +35,10 @@ index d4b7c4a4aee79a13d39ca6bc59ed3478dc493e4c..4a8e0627dd806e7693886219b3efa6cf
          }
 diff --git a/tests/gateway/test_refused_api_turn_unlocks.py b/tests/gateway/test_refused_api_turn_unlocks.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..22fab0d81a7146655741662df69c0ec6dd9f6ec8
+index 0000000000000000000000000000000000000000..0e4b88ca6537d2ef650dce45cfe1d04f37489d91
 --- /dev/null
 +++ b/tests/gateway/test_refused_api_turn_unlocks.py
-@@ -0,0 +1,52 @@
+@@ -0,0 +1,55 @@
 +"""BipAgents 0027: a safety-refused API (or internal) turn no longer locks its conversation.
 +
 +The agent hands the refused run's durable boundary row (``refused_turn_boundary_row_id``) with its result; the
@@ -75,19 +75,22 @@ index 0000000000000000000000000000000000000000..22fab0d81a7146655741662df69c0ec6
 +    from agent.turn_failure_copy import CONTENT_REFUSED_DISPLAY_KIND, CONTENT_REFUSED_NOTICE
 +    from gateway.config import GatewayConfig
 +    from gateway.session import SessionStore
++    from persistence.conversation.messages import TranscriptRead, TranscriptView
++    from tests.fixtures.storage_read import conversation, transcript_rows
++    from tests.fixtures.storage_seed import seed_messages
 +
 +    store = SessionStore(tmp_path / "sessions", GatewayConfig())
 +    source = SessionSource(platform=Platform.API_SERVER, chat_id="api-refused", user_id="u")
 +    sid = store.get_or_create_session(source).session_id
-+    db = store._db_for_session_id(sid)
-+    db.append_message(sid, "user", "hello", display_kind="internal_notification")
-+    db.append_message(sid, "assistant", "ok")
-+    refused = db.append_message(sid, "user", "the request the filter blocked", display_kind="internal_notification")
++    db = store.persistence
++    *_, refused = seed_messages(db, sid, {"role": "user", "content": "hello", "display_kind": "internal_notification"},
++                                {"role": "assistant", "content": "ok"},
++                                {"role": "user", "content": "the request the filter blocked",
++                                 "display_kind": "internal_notification"})
 +    # The newest-user-turn guess skips an internal row: this is what locked API conversations.
-+    assert not db.retain_refused_turn_for_display(sid, notice=CONTENT_REFUSED_NOTICE)
-+    assert db.retain_refused_turn_for_display(sid, notice=CONTENT_REFUSED_NOTICE, boundary_row_id=refused)
-+    assert [m["content"] for m in db.get_messages(sid) if m["role"] == "user"] == ["hello"]
-+    shown = [m for m in db.get_messages(sid, include_compacted=True) if m["role"] == "user"]
++    assert not db.messages.retain_refused_turn_for_display(sid, notice=CONTENT_REFUSED_NOTICE)
++    assert db.messages.retain_refused_turn_for_display(sid, notice=CONTENT_REFUSED_NOTICE, boundary_row_id=refused)
++    assert [m["content"] for m in conversation(db, sid) if m["role"] == "user"] == ["hello"]
++    shown = [m for m in transcript_rows(db, sid, TranscriptRead(view=TranscriptView.DISPLAY)) if m["role"] == "user"]
 +    assert shown[-1]["content"] == "the request the filter blocked"
 +    assert shown[-1]["display_kind"] == CONTENT_REFUSED_DISPLAY_KIND
-+    db.close()

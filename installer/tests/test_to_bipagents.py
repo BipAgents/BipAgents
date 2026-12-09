@@ -62,6 +62,20 @@ def test_settings_hermes_own_migrations_retire_are_no_problem():
         ".hermes: setting agent.clarify_timeout changed"]
 
 
+def test_the_v54_migration_dropping_the_template_cache_ttl_is_no_problem():
+    """Hermes v0.23.5's config v54 removes a `prompt_caching.cache_ttl: "5m"` its config template wrote (the default
+    became "auto"): a move from a Hermes installed with that template is not rolled back for it, as on 11/11 for
+    clarify_timeout. Another value lost, or "5m" changed into something else, is still a problem."""
+    before = CONFIG + 'prompt_caching:\n  cache_ttl: "5m"  # use "1h" for long sessions with pauses between turns\n'
+    after = CONFIG + "prompt_caching: {}\n"
+    assert tb.settings_problems(snap(config=before), snap(config=after)) == []
+    pinned = CONFIG + 'prompt_caching:\n  cache_ttl: "1h"\n'
+    assert tb.settings_problems(snap(config=pinned), snap(config=after)) == [
+        ".hermes: setting prompt_caching.cache_ttl is gone"]
+    assert tb.settings_problems(snap(config=before), snap(config=pinned)) == [
+        ".hermes: setting prompt_caching.cache_ttl changed"]
+
+
 def test_a_changed_model_or_key_or_memory_is_a_problem():
     moved = CONFIG.replace("192.168.50.10:8080", "localhost:9999")
     assert any("model" in p for p in tb.settings_problems(snap(), snap(config=moved)))
@@ -136,6 +150,30 @@ def test_only_the_persons_own_changes_stop_it(tmp_path):
     theirs, older = tb.sort_changes(changed, [patch], ours)
     assert theirs == ["notes.txt"]   # a blocker: never parked without asking
     assert older == ["gateway/platforms/api_server.py", "agent/image_store.py"]   # an older BipAgents' fixes
+
+
+# hermes/patches as 1.2 shipped them (v0.23.1, 24 patches, 0032 included): the set a Hermes moved by 1.2.1 still carries
+SHIPPED_1_2 = "d13e5ced6"
+
+
+def test_a_hermes_with_the_1_2_fixes_moves_by_itself():
+    """1.2.1 moves Hermes v0.23.1 -> v0.23.6 (merge of 08/12). Every file the 1.2 fixes changed is a BipAgents fix,
+    today's or an earlier set's: none reads as the person's own change, which is a blocker (« changes that aren't
+    BipAgents' fixes ») and stopped `bipagents update --auto` on every install (0015 changed hermes_state_common.py on
+    v0.23.1; measured on a v0.23.1 checkout with the 1.2 fixes: the only one left out)."""
+    root = Path(__file__).resolve().parents[2]
+    def show(*args):
+        return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    if show("cat-file", "-e", f"{SHIPPED_1_2}^{{commit}}").returncode != 0:
+        pytest.skip("no git history here")
+    names = [n for n in show("ls-tree", "--name-only", f"{SHIPPED_1_2}:hermes/patches/").stdout.split()
+             if n.endswith(".patch")]
+    assert len(names) == 24
+    touched = {line.split(" b/", 1)[-1] for name in names
+               for line in show("show", f"{SHIPPED_1_2}:hermes/patches/{name}").stdout.splitlines()
+               if line.startswith("diff --git a/")}
+    assert "hermes_state_common.py" in touched
+    assert sorted(touched - tb.fix_files(root / "hermes" / "patches")) == []
 
 
 def test_older_fixes_are_parked_before_hermes_installer_runs(tmp_path, monkeypatch):

@@ -1,4 +1,4 @@
-"""Hermes' own MCP code (tools/mcp_tool*: its registry, handlers and circuit breaker) calling one of the bridge's MCP
+"""Hermes' own MCP code (tools/mcp/ since v0.23.6: its registry, handlers and circuit breaker) calling one of the bridge's MCP
 servers, as an agent's Hermes does, and what Hermes then reports for each call: what the model gets, `failed` (the
 `error` of its run event `tool.completed`, agent/display.py `_detect_tool_failure`) and its breaker's count for that
 server.
@@ -20,9 +20,9 @@ server = sys.argv[3] if len(sys.argv) > 3 else "bipagents"
 logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
 
 from agent.display import _detect_tool_failure  # noqa: E402
-from tools.mcp_tool_common import _core as core  # noqa: E402
-from tools.mcp_tool_discovery import register_mcp_servers  # noqa: E402
-from tools.mcp_tool_scope import _resolve_server_key  # noqa: E402
+from tools.mcp.common import _core as core  # noqa: E402
+from tools.mcp.discovery import register_mcp_servers  # noqa: E402
+from tools.mcp.scope import _resolve_server_key  # noqa: E402
 from tools.registry import registry  # noqa: E402
 
 register_mcp_servers({server: {"url": url, "headers": {"Authorization": f"Bearer {token}"},

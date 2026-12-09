@@ -12,18 +12,39 @@ BipAgents patch, documented in hermes/patches/README.md of the BipAgents reposit
 
 Bip-Patch: 0016-message-agent-the-bridges-everywhere
 ---
- .../test_bot_mode_dm_one_message_agent.py     | 138 ++++++++++++++++++
- tools/bot_mode_dm.py                          |  53 +++++++
- tools/mcp_tool_agent.py                       |   7 +-
- 3 files changed, 196 insertions(+), 2 deletions(-)
+ agent/tool_snapshot.py                        |   7 +-
+ .../test_bot_mode_dm_one_message_agent.py     | 139 ++++++++++++++++++
+ tools/message_agent_tool.py                   |  59 +++++++-
+ 3 files changed, 201 insertions(+), 4 deletions(-)
  create mode 100644 tests/tools/test_bot_mode_dm_one_message_agent.py
 
+diff --git a/agent/tool_snapshot.py b/agent/tool_snapshot.py
+index 0b7754880544b80325490d8df338cc9f644a3c14..78a9bbd81e67b3b7154f12a1dc1320d72caf3045 100644
+--- a/agent/tool_snapshot.py
++++ b/agent/tool_snapshot.py
+@@ -439,11 +439,14 @@ def _reinject_authorized_dynamic_tools(agent, tools_list: list, name_set: set) -
+     """``message_agent`` is injected by an auth gate, never registered, so a registry-derived
+     rebuild drops it. Scrub any stale copy from the STAGED pair and re-add it only when the live
+     gate re-authorizes, so the publisher exposes a coherent ``(tools, valid_tool_names)``."""
+-    from tools.message_agent_tool import MESSAGE_AGENT_TOOL_NAME, message_agent_authorized, message_agent_tool_schema
++    from tools.message_agent_tool import (
++        MESSAGE_AGENT_TOOL_NAME, mcp_message_agent_offered, message_agent_authorized, message_agent_tool_schema,
++    )
+ 
+     tools_list[:] = [entry for entry in tools_list if _def_name(entry) != MESSAGE_AGENT_TOOL_NAME]
+     name_set.discard(MESSAGE_AGENT_TOOL_NAME)
+-    if message_agent_authorized(agent):
++    # BipAgents 0016: an MCP server's own message_agent (the bridge's) replaces the built-in.
++    if message_agent_authorized(agent) and not mcp_message_agent_offered(agent, tools_list):
+         tools_list.append(message_agent_tool_schema())
+         name_set.add(MESSAGE_AGENT_TOOL_NAME)
+ 
 diff --git a/tests/tools/test_bot_mode_dm_one_message_agent.py b/tests/tools/test_bot_mode_dm_one_message_agent.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..92fae92bff66dd45b7e05b7461c8abd0135fe3d1
+index 0000000000000000000000000000000000000000..a32078d973fbdfee45a636ef2856cc43115a1462
 --- /dev/null
 +++ b/tests/tools/test_bot_mode_dm_one_message_agent.py
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,139 @@
 +"""BipAgents 0012 + 0016: where an MCP server offers its own ``message_agent`` (``mcp__bipagents__message_agent``,
 +BipAgents' bridge, in every conversation: it answers in the two agents' own conversation, not in the
 +target's Bot Chat), the built-in is not injected, even in a Bot Chat, so the model sees one way to write to
@@ -31,11 +52,13 @@ index 0000000000000000000000000000000000000000..92fae92bff66dd45b7e05b7461c8abd0
 +
 +import textwrap
 +from pathlib import Path
++from types import SimpleNamespace
 +
 +import pytest
 +
-+from tools import bot_mode_dm, bot_mode_probe
-+from tools.mcp_tool_agent import _reinject_authorized_dynamic_tools
++from bots import roster_probe as bot_mode_probe
++from tools import message_agent_tool as bot_mode_dm
++from agent.tool_snapshot import _reinject_authorized_dynamic_tools
 +
 +BRIDGE = "mcp__bipagents__message_agent"
 +BUILTIN = bot_mode_dm.MESSAGE_AGENT_TOOL_NAME
@@ -66,18 +89,17 @@ index 0000000000000000000000000000000000000000..92fae92bff66dd45b7e05b7461c8abd0
 +    return home
 +
 +
-+class _FakeDB:
-+    def __init__(self, home: Path, title: str):
-+        self.db_path = str(home / "state.db")
-+        self._title = title
++class _FakePersistence:
++    """The agent's storage handle as Bot Mode reads it (v0.23.5): its profile's home, the session's title."""
 +
-+    def get_session_title(self, _sid):
-+        return self._title
++    def __init__(self, home: Path, title: str):
++        self.scope = SimpleNamespace(profile_dir=home)
++        self.sessions = SimpleNamespace(get_title=lambda _sid: title)
 +
 +
 +class _FakeAgent:
 +    def __init__(self, home: Path, title: str, names=(BRIDGE, "mcp__bipagents__health")):
-+        self._session_db = _FakeDB(home, title)
++        self.persistence = _FakePersistence(home, title)
 +        self.session_id = "sess-1"
 +        self._session_title_hint = None
 +        self._bot_mode_protocol = True
@@ -162,11 +184,11 @@ index 0000000000000000000000000000000000000000..92fae92bff66dd45b7e05b7461c8abd0
 +    monkeypatch.setattr(tool_executor, "_tool_search_scoped_names", lambda agent: frozenset())
 +    agent = _FakeAgent(home, "Bot Chat", names=("mcp__bipagents__health", "tool_call"))
 +    assert bot_mode_dm.ensure_message_agent_tool(agent) is True
-diff --git a/tools/bot_mode_dm.py b/tools/bot_mode_dm.py
-index 4faabf7517c418903d0ff26b49425eb242a6a2b0..b0a4830a97f98524d6df53282c4c0d30db76b8aa 100644
---- a/tools/bot_mode_dm.py
-+++ b/tools/bot_mode_dm.py
-@@ -141,6 +141,55 @@ def message_agent_authorized(agent: Any) -> bool:
+diff --git a/tools/message_agent_tool.py b/tools/message_agent_tool.py
+index 234f8823b78891825235d6bd37e0efea3652fed9..c40d7d222656ae1de912b0b92a90579005b659b3 100644
+--- a/tools/message_agent_tool.py
++++ b/tools/message_agent_tool.py
+@@ -103,6 +103,55 @@ def message_agent_authorized(agent: Any) -> bool:
          return False
  
  
@@ -222,35 +244,21 @@ index 4faabf7517c418903d0ff26b49425eb242a6a2b0..b0a4830a97f98524d6df53282c4c0d30
  def ensure_message_agent_tool(agent: Any) -> bool:
      """Inject the ``message_agent`` schema into a Bot Chat agent's tool list (once per turn).
      Idempotent and deterministic for the session's life (the gate is stable from the
-@@ -149,6 +198,10 @@ def ensure_message_agent_tool(agent: Any) -> bool:
-         if not getattr(agent, "_bot_mode_protocol", True):
-             return False
-         tools = getattr(agent, "tools", None)
-+        if mcp_message_agent_offered(agent, tools):
-+            # BipAgents 0016: the bridge's own message_agent stays, the built-in goes (stale copies too).
-+            drop_builtin_message_agent(tools, getattr(agent, "valid_tool_names", None))
-+            return False
-         present = bool(tools) and any(
+@@ -115,9 +164,15 @@ def ensure_message_agent_tool(agent: Any) -> bool:
              isinstance(t, dict) and t.get("function", {}).get("name") == MESSAGE_AGENT_TOOL_NAME
              for t in tools
-diff --git a/tools/mcp_tool_agent.py b/tools/mcp_tool_agent.py
-index 99565558abf482209a1e7cb6577ed365087973d4..16d95ff21d336282c5818b3a66874e1a4a44a24e 100644
---- a/tools/mcp_tool_agent.py
-+++ b/tools/mcp_tool_agent.py
-@@ -405,11 +405,14 @@ def _reinject_authorized_dynamic_tools(agent, tools_list: list, name_set: set) -
-     """``message_agent`` is injected by an auth gate, never registered, so a registry-derived
-     rebuild drops it. Scrub any stale copy from the STAGED pair and re-add it only when the live
-     gate re-authorizes, so the publisher exposes a coherent ``(tools, valid_tool_names)``."""
--    from tools.bot_mode_dm import MESSAGE_AGENT_TOOL_NAME, message_agent_authorized, message_agent_tool_schema
-+    from tools.bot_mode_dm import (
-+        MESSAGE_AGENT_TOOL_NAME, mcp_message_agent_offered, message_agent_authorized, message_agent_tool_schema,
-+    )
- 
-     tools_list[:] = [entry for entry in tools_list if _def_name(entry) != MESSAGE_AGENT_TOOL_NAME]
-     name_set.discard(MESSAGE_AGENT_TOOL_NAME)
--    if message_agent_authorized(agent):
-+    # BipAgents 0016: an MCP server's own message_agent (the bridge's) replaces the built-in.
-+    if message_agent_authorized(agent) and not mcp_message_agent_offered(agent, tools_list):
-         tools_list.append(message_agent_tool_schema())
-         name_set.add(MESSAGE_AGENT_TOOL_NAME)
- 
+         )
++        if not present and not message_agent_authorized(agent):
++            return False
++        # BipAgents 0016: the bridge's own message_agent stays, the built-in goes (stale copies too). Asked only
++        # where the built-in would be offered or is there: the deferred names it reads build every tool's
++        # definition, which a safe-mode turn must never do (plugin code would run in its worker).
++        if mcp_message_agent_offered(agent, tools):
++            drop_builtin_message_agent(tools, getattr(agent, "valid_tool_names", None))
++            return False
+         if not present:
+-            if not message_agent_authorized(agent):
+-                return False
+             if agent.tools is None:
+                 agent.tools = []
+             agent.tools.append(message_agent_tool_schema())

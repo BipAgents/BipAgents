@@ -1,26 +1,26 @@
 {
   "doc": "Hermes' own words the bridge tells its questions by, read at `base` (hermes/patches/BASE) by scripts/hermes-texts-check.py; checked by approval_level.rs's unit test. Never edited by hand.",
-  "base": "3b421578588243f920886e6fe79a6faa87ea026e",
+  "base": "a6d60eda2aa6d0bf59189a79647ca8e35600a141",
   "texts": {
     "elicitation_no_fields": {
-      "file": "tools/mcp_tool_sampling.py",
+      "file": "tools/mcp/sampling.py",
       "function": "_format_elicitation_schema_summary",
       "text": "Approval requested by MCP server '{server_name}'."
     },
     "trust_gate_head": {
-      "file": "tools/mcp_tool_handlers.py",
+      "file": "tools/mcp/handlers.py",
       "function": "_ask_for_call",
       "text": "MCP tool '{tool_name}' on UNTRUSTED server '{server_name}' wants to run.",
       "variable": "head"
     },
     "trust_gate_scope": {
-      "file": "tools/mcp_tool_handlers.py",
+      "file": "tools/mcp/handlers.py",
       "function": "_ask_for_call",
       "text": "once | once, for this session, or always",
       "variable": "scope"
     },
     "trust_gate_description": {
-      "file": "tools/mcp_tool_handlers.py",
+      "file": "tools/mcp/handlers.py",
       "function": "_ask_for_call",
       "text": "Server '{server_name}' is configured 'trust: untrusted'. Approve to run '{tool_name}' {scope}, or deny to block it.",
       "variable": "description"
