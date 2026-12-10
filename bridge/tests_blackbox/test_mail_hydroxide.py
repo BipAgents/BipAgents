@@ -7,8 +7,9 @@ plain words with the folders it can use; one it shows is used under its listed n
 answer for the agent (mail_bulk status) and the rule's error. Since the one rule (owner 10/12) a move or a filing
 rule needs no card: done at once."""
 from bbkit.common import AUTH
-from bbkit.mcp import call, not_done, text_of
+from bbkit.mcp import call, give_token, not_done, text_of
 from bbkit.servers import wait_until
+from conftest import wait_registered
 from test_mail_cards import answer, mail_cards
 from test_mailbox import TOKEN, add_mailbox, mail_bridge
 from test_triggers import mail
@@ -78,6 +79,8 @@ def test_a_refused_move_tells_the_agent_the_servers_answer(bridges, fakes):
     kept["cards"][0]["action"] = {"move": "Copro St Ex"}   # a move card of before 10/12
     store.write_text(json.dumps(kept))
     bridge.start(write=False)
+    wait_registered(bridge, ["coach"])
+    give_token(bridge, "coach", TOKEN)
     [card] = mail_cards(bridge)
     # hydroxide restarted meanwhile and no longer sees the folder (the Proton side changed)
     fakes.imap.hydroxide_own = []
