@@ -178,9 +178,13 @@ pub fn is_tool_call(body: &[u8]) -> bool {
 /// The tool set the session just listed (`tools/list`, agent_tools.rs) kept as `agent`'s fingerprint for this poke:
 /// the streams and the restarter then compare with what it was given, never with an older one kept up to
 /// `SAFETY_SECONDS` (review 10/12: a spurious list_changed after each list).
-pub fn listed_now(config: &Config, agent: &AgentConfig, print: &str) {
-    let generation = SESSIONS.generation();
+/// `generation`: read before the list was worked out (re-check 10/12: a poke in between would keep the old list
+/// under the new poke, its change told up to two minutes late).
+pub fn listed_now(config: &Config, agent: &AgentConfig, print: &str, generation: u64) {
     let mut prints = lock(&PRINTS);
+    if generation != SESSIONS.generation() {
+        return; // a poke came meanwhile: the next look works the set out again
+    }
     prints.retain(|_, p| p.generation == generation);
     prints.insert((config as *const Config as usize, agent.name.clone()),
                   Print { generation, at: Instant::now(), print: print.to_string() });

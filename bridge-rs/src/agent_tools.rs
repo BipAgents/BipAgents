@@ -2234,10 +2234,11 @@ async fn mcp_call(
         return Ok(crate::web::json_response(200, &rpc_result(&request_id, json!({}))));
     }
     if method_name == "tools/list" {
+        let generation = crate::mcp_sessions::SESSIONS.generation(); // before the list: a poke meanwhile wins
         let config = state.config();
         let tools = tools_for(&config, &agent);
         let print = version_of(&tools);
-        crate::mcp_sessions::listed_now(&config, &agent, &print); // what it was given is the agent's print now
+        crate::mcp_sessions::listed_now(&config, &agent, &print, generation); // what it was given is the agent's print now
         if let Some(id) = session.as_deref() {
             crate::mcp_sessions::SESSIONS.listed(id, &print);
         }

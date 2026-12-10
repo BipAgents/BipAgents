@@ -670,7 +670,13 @@ async fn a_list_is_the_agents_print_from_then_on() {
     let config = app.app.state.config();
     let wellness = config.agent(Some("wellness")).cloned().unwrap();
     let kept = fingerprint(&config, &wellness);
-    listed_now(&config, &wellness, "what-it-was-just-given");
+    let generation = bipbridge::mcp_sessions::SESSIONS.generation();
+    listed_now(&config, &wellness, "what-it-was-just-given", generation);
     assert_eq!(fingerprint(&config, &wellness), "what-it-was-just-given");
     assert_ne!(kept, "what-it-was-just-given");
+    // re-check 10/12: a poke between reading the generation and the list: the list is not kept as the new print
+    let before = bipbridge::mcp_sessions::SESSIONS.generation();
+    bipbridge::mcp_sessions::poke();
+    listed_now(&config, &wellness, "listed-before-the-poke", before);
+    assert_ne!(fingerprint(&config, &wellness), "listed-before-the-poke");
 }
