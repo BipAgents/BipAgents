@@ -578,6 +578,7 @@ def missing_packages(tree: Path, hermes_home: Path, spaces: Iterable[Path] = ())
     probe = r"""
 import json, sys
 from pathlib import Path
+sys.path.insert(0, sys.argv[2])
 import hermes_yaml as yaml
 from hermes_cli.plugins_discovery import collect_directory_manifests, gate_manifest, resolve_manifest_winners
 from hermes_cli.plugins_loader import missing_python_dependencies
@@ -599,9 +600,9 @@ for home in json.loads(sys.argv[1]):
             out[f"{Path(home).name}/{manifest_key(manifest)}"] = missing
 print(json.dumps(out))
 """
-    done = subprocess.run([str(venv / "bin" / "python"), "-I", "-c", probe, json.dumps(homes)], capture_output=True,
-                          text=True, cwd=str(tree / "hermes-agent"),
-                          env={**os.environ, "PYTHONPATH": str(tree / "hermes-agent"), "HERMES_DISABLE_LAZY_INSTALLS": "1"})
+    done = subprocess.run([str(venv / "bin" / "python"), "-I", "-c", probe, json.dumps(homes), str(tree / "hermes-agent")],
+                          capture_output=True, text=True, cwd=str(tree / "hermes-agent"),
+                          env={**os.environ, "HERMES_DISABLE_LAZY_INSTALLS": "1"})
     if done.returncode != 0:
         raise RuntimeError(f"Hermes {tree.name} could not say what its plugins need: "
                            f"{(done.stderr.strip().splitlines() or ['?'])[-1]}")
