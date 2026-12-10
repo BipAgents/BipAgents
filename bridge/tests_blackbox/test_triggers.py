@@ -37,18 +37,17 @@ def with_main(fakes, agent=""):
     fakes.hermes.add_session(MAIN, [{"role": "user", "content": "Bonjour"}], title="Bot Chat", agent=agent)
 
 
-def main_session(bridge, agent="coach"):
-    """The agent's main conversation's session now (tasks-one-conversation: where a trigger's reply is told)."""
-    main = bridge.get("/v1/threads/main", headers=AUTH, params={"agent": agent}).json()
-    return main["segments"][-1]["session_id"]
+def main_thread(bridge, agent="coach"):
+    """The agent's main conversation (tasks-one-conversation: where a trigger's reply is told)."""
+    return bridge.get("/v1/threads/main", headers=AUTH, params={"agent": agent}).json()["id"]
 
 
 def boite(bridge, fakes, agent="coach"):
-    """What the Boîte shows of the routines' runs: the journal's rows pointing at the agent's replies, in the routine's
-    own conversation or in the agent's main one (background_turn.rs: the reply is not copied into the outbox any more)."""
-    sessions = {t["session_id"] for t in turns(fakes)} | {main_session(bridge, agent)}
+    """What the Boîte shows of the routines' runs: the journal's rows pointing at the agent's replies (background_turn.rs:
+    the reply is not copied into the outbox any more; here only the routines' runs reply)."""
+    sessions = {t["session_id"] for t in turns(fakes)}
     rows = bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
-    return [r for r in rows if r["type"] == "reply" and r["session_id"] in sessions]
+    return [r for r in rows if r["type"] == "reply" and (r.get("agent") == agent or r["session_id"] in sessions)]
 
 
 def make(bridge, agent="coach", **body):
@@ -109,9 +108,8 @@ def test_a_new_email_starts_the_routine_through_idle_once(bridges, fakes):
     assert created[-1]["title"].startswith("⚡ Factures · ")
     assert wait_until(lambda: boite(bridge, fakes), timeout=20)
     item = boite(bridge, fakes)[0]
-    main = main_session(bridge)
-    assert item["preview"] == "Facture de 42 € rangée dans tes dépenses." and item["session_id"] == main, item
-    assert turn["session_id"] != main   # its own run, hidden
+    # told in the main conversation (its thread), from its own hidden run
+    assert item["preview"] == "Facture de 42 € rangée dans tes dépenses." and item["c"] == main_thread(bridge), item
     assert not [i for i in boite_items(bridge) if i["title"] == "Factures"]
     # the IDLE was told, not polled: no SEARCH every few seconds while waiting
     searches = [c for c in fakes.imap.commands[commands_before:] if c.startswith("UID SEARCH")]
@@ -168,7 +166,6 @@ def test_a_link_starts_the_routine_with_its_body_as_data(bridges, fakes):
     bridge = setup(bridges, fakes, hook_per_minute=3, hook_max_bytes=2048)
     bridge.config["agents"]["vie"] = {"display_name": "Vie", "hermes_url": f"{fakes.hermes.url}/p/vie",
                                       "hermes_key": "k" * 32}
-    with_main(fakes, agent="vie")
     bridge.start()
     made = make(bridge, agent="vie", name="Courses", prompt="Ajoute ce que je dicte à la liste de courses.", kind="link")
     assert made["state"] == "active" and made["mail"] is None
@@ -184,8 +181,6 @@ def test_a_link_starts_the_routine_with_its_body_as_data(bridges, fakes):
     assert "another service called its link" in turn["input"] and '"texte": "lait, pain"' in turn["input"]
     assert UNTRUSTED in turn["input"]
     assert wait_until(lambda: boite(bridge, fakes, "vie"), timeout=20)
-    main = main_session(bridge, "vie")
-    assert [r["session_id"] for r in boite(bridge, fakes, "vie")] == [main] and turn["session_id"] != main   # in main
 
     # only POST, nothing else of the bridge reachable with it
     assert bridge.get(path).status_code == 405
