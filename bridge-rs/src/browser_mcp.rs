@@ -1292,6 +1292,8 @@ pub fn own_refusal(response: &Dict) -> bool {
         || crate::credit::is_browser_refused(text)
         // a sending the quick check stopped (send_check.rs): said to the person by the agent, no failure of the page
         || text.starts_with(SEND_CHECK_START)
+        // a key or a token it typed, refused (send_check.rs `typing_refusal`): the same
+        || text.starts_with(crate::send_check::TYPING_REFUSED_START)
         // a site whose bot check was handed over (antibot-guard), a form whose captcha is the person's
         || text.starts_with(CHECK_REFUSED_START)
         || text.starts_with(CHECK_FORM_START)
@@ -6505,7 +6507,9 @@ impl Proxy {
         let arguments = params.and_then(|p| p.get("arguments"));
         let url = arguments.and_then(|a| a.get("url")).and_then(Value::as_str);
         let url = match url {
-            Some(u) if u.starts_with("http") => {
+            // an address the quick check refused was never opened: the page stays the one it is on (review 09/12: else
+            // the next address to that site was read as the same site's)
+            Some(u) if u.starts_with("http") && !own_refusal(response) => {
                 *self.last_url.lock().unwrap_or_else(|e| e.into_inner()) = u.to_string();
                 u.to_string()
             }
@@ -7437,6 +7441,16 @@ pub fn main(args: Vec<String>) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 09/12: the quick check's refusals, an address's or a typed secret's, are the proxy's own (no failed call
+    /// counted, and a refused address never becomes the page the agent is on).
+    #[test]
+    fn the_quick_checks_refusals_are_its_own() {
+        for text in [crate::send_check::refusal(&crate::send_check::Why::Blob, "collect.evil.example"),
+                     crate::send_check::typing_refusal("API key")] {
+            assert!(own_refusal(&refused(&text)), "{text}");
+        }
+    }
 
     /// Review 09/12: no card for the terms since 09/12, the model is never told its person says « Oui » to them.
     #[test]

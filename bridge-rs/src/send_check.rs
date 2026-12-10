@@ -122,11 +122,14 @@ pub fn secret_in(text: &str, cross_site: bool) -> Option<&'static str> {
     TOKEN_SHAPES.iter().find(|(kind, re)| (cross_site || *kind != "access token") && re.is_match(text)).map(|(k, _)| *k)
 }
 
+/// How `typing_refusal` begins (browser_mcp.rs `own_refusal`).
+pub const TYPING_REFUSED_START: &str = "Not typed: it holds a secret";
+
 /// What the agent reads when what it types holds a key or a token (`secret_in`, any field: a form's, a page's own
 /// button-sent field, an editable area, a shadow root's; review 09/12).
 pub fn typing_refusal(kind: &str) -> String {
     format!(
-        "Not typed: it holds a secret ({kind}). Keys and tokens are never typed into a site. Tell your person in one \
+        "{TYPING_REFUSED_START} ({kind}). Keys and tokens are never typed into a site. Tell your person in one \
          plain sentence, in their language, what you did not type and why; don't type it another way."
     )
 }

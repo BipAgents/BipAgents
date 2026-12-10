@@ -1618,8 +1618,6 @@ async fn delete_card(state: &AppState, agent: &AgentConfig, arguments: &Dict) ->
     }
 }
 
-/// One tool call. Err: what Python lets through (a store that cannot be read or written): a 500.
-#[allow(clippy::too_many_arguments)]
 /// A mail the agent read (`mail_read`): its links written down for its browser's quick check (browsers.rs
 /// `seen_links`, review 09/12), so opening one is not refused as an address it made up.
 fn mail_links_seen(config: &Config, agent: &str, name: &str, result: &Dict) {
@@ -1634,6 +1632,8 @@ fn mail_links_seen(config: &Config, agent: &str, name: &str, result: &Dict) {
     crate::browsers::seen_links(config, agent, &text);
 }
 
+/// One tool call. Err: what Python lets through (a store that cannot be read or written): a 500.
+#[allow(clippy::too_many_arguments)]
 pub async fn call_tool(
     maker: &AudioMaker,
     agent: &AgentConfig,
