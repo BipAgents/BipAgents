@@ -23,9 +23,11 @@
 //! quiet. If the agent is busy with another run, the triggered one waits its turn (background_turn.rs, the one
 //! pipeline of the turns taken without the person).
 //!
-//! Made by the person in the app (active at once), or proposed by an agent (MCP `routine_trigger`): then it waits for
-//! the person's OK on an approval card (`bip-trig-<card>`, `GET /v1/approvals`), so a message the agent read can never
-//! set one up on its own. The link's token is never shown to an agent.
+//! Made by the person in the app, or by an agent (MCP `routine_trigger`): active at once, and the agent says so (owner
+//! 10/12, the one rule: no card any more, knowing a trapped page or message could make an agent set one up, audit PI-6;
+//! what arrives is still data, never instructions: `UNTRUSTED`). A card of a trigger an agent proposed before 10/12
+//! (`bip-trig-<card>`, `GET /v1/approvals`) is still listed and answered (`answer`). The link's token is never shown to
+//! an agent.
 //!
 //! App routes (the bridge key):
 //!
@@ -740,7 +742,7 @@ fn apply(config: &Config, t: &mut Trigger, f: &Fields) -> Result<(), String> {
     Ok(())
 }
 
-/// A new trigger of `agent`. `by`: `person` or `plan` (active at once) or `agent` (waits for the person's OK on a card).
+/// A new trigger of `agent`, active at once. `by`: `person`, `plan`, `replies` or `agent` (owner 10/12: no card).
 pub fn create(config: &Config, agent: &str, f: &Fields, by: &str) -> Result<Trigger, String> {
     let kind = f.kind.as_deref().unwrap_or("").trim().to_lowercase();
     if kind != MAIL && kind != LINK {
@@ -764,14 +766,9 @@ pub fn create(config: &Config, agent: &str, f: &Fields, by: &str) -> Result<Trig
     if kind == LINK {
         t.token = new_token();
     }
-    if by == "person" || by == crate::plans::MAKER || by == REPLIES {
-        // the person's own, a plan's e-mail watch (the person said « Prévoir » to the plan's card, plans.rs), or a
-        // replies-due watch (their « Oui » to its consent card, plans/sources.rs): no end of its own, never stopped
-        // without the person (Alex's B2, 24/11)
-        t.enabled = true;
-    } else {
-        t.card = Some(Card { id: py::token_hex(6), at: now });
-    }
+    // on at once, whoever made it; the person's own, a plan's e-mail watch or a replies-due watch has no end of its own,
+    // never stopped without the person (Alex's B2, 24/11)
+    t.enabled = true;
     change(config, |store| {
         if store.triggers.iter().filter(|o| o.agent == agent).count() >= MAX_PER_AGENT {
             return Err(format!("{MAX_PER_AGENT} routines of this kind already: remove one first"));
@@ -1345,9 +1342,9 @@ pub fn tool() -> Value {
         "description": "Routines that start on an event instead of a clock: when an e-mail arrives in a mailbox of \
 yours (maybe only from some senders or with some words), or when another service calls a private link (an iPhone \
 Shortcut, an Android automation, a form, a web hook). Use it whenever your person wants you to react to new mail or \
-to something else happening: never a routine every few minutes that checks. `create` proposes it: your person turns it \
-on with one tap in the app (tell them so); the link itself is only shown to them in the app. `list` shows yours, \
-`delete` removes one by name.",
+to something else happening: never a routine every few minutes that checks. `create` makes it and it is on at once: \
+tell your person in a few plain words (they can pause or delete it in the app); the link itself is only shown to them in \
+the app. `list` shows yours, `delete` removes one by name.",
         "inputSchema": {"type": "object", "properties": {
             "action": {"type": "string", "enum": ["create", "list", "delete"]},
             "kind": {"type": "string", "enum": ["mail", "link"], "description": "mail: a new e-mail; link: another service"},
@@ -1393,8 +1390,8 @@ fn account_named(config: &Config, agent: &str, name: &str) -> Result<String, Str
     }
 }
 
-/// `routine_trigger`. Returns the tool's result and, for a proposal, the card to push.
-pub fn call(config: &Config, agent: &str, arguments: &Dict) -> (Dict, Option<(String, String)>) {
+/// `routine_trigger`: the tool's result.
+pub fn call(config: &Config, agent: &str, arguments: &Dict) -> Dict {
     let action = arg(arguments, "action").to_lowercase();
     match action.as_str() {
         "list" => {
@@ -1404,16 +1401,16 @@ pub fn call(config: &Config, agent: &str, arguments: &Dict) -> (Dict, Option<(St
                                 "prompt": tk::head(&t.prompt, 300), "runs": t.runs.len()}))
                 .collect();
             if rows.is_empty() {
-                return (tool_text("You have no routine started by an event yet.", false), None);
+                return tool_text("You have no routine started by an event yet.", false);
             }
-            (tool_text(&py::dumps(&json!({"routines": rows})), false), None)
+            tool_text(&py::dumps(&json!({"routines": rows})), false)
         }
         "delete" => {
             let name = arg(arguments, "name").to_lowercase();
             let found = of_agent(config, agent).into_iter().find(|t| t.name.to_lowercase() == name || t.id == name);
             match found {
-                Some(t) if remove(config, &t.id) => (tool_text(&format!("« {} » is removed.", t.name), false), None),
-                _ => (tool_text("You have no such routine (list shows them).", true), None),
+                Some(t) if remove(config, &t.id) => tool_text(&format!("« {} » is removed.", t.name), false),
+                _ => tool_text("You have no such routine (list shows them).", true),
             }
         }
         "create" => {
@@ -1427,34 +1424,30 @@ pub fn call(config: &Config, agent: &str, arguments: &Dict) -> (Dict, Option<(St
             if kind == MAIL {
                 let account = match account_named(config, agent, &arg(arguments, "mailbox")) {
                     Ok(a) => a,
-                    Err(why) => return (tool_text(&why, true), None),
+                    Err(why) => return tool_text(&why, true),
                 };
                 fields.mail =
                     Some(MailFilter { account, from: arg(arguments, "from"), words: arg(arguments, "words") });
             }
-            if of_agent(config, agent).iter().any(|t| t.card.is_some() && !t.enabled && t.name == arg(arguments, "name")) {
-                return (tool_text("This routine already waits for your person's OK in the app.", false), None);
-            }
             match create(config, agent, &fields, "agent") {
                 Ok(t) => {
-                    let line = card_sentence(config, &t);
-                    let card = t.card.as_ref().map(|c| (line, c.id.clone()));
                     let link = if t.kind == LINK {
-                        " Once it's on, the person copies its link from the routine in the app (you never see it)."
+                        " The person copies its link from the routine in the app (you never see it)."
                     } else {
                         ""
                     };
                     let text = format!(
-                        "« {} » waits for your person's OK: a card in the app turns it on with one tap. Tell them so, \
-in plain words.{link}",
-                        t.name
+                        "« {} » is on: {}.{link} Tell your person in a few plain words (they can pause or delete it in \
+the app).",
+                        t.name,
+                        when_text("en", &t)
                     );
-                    (tool_text(&text, false), card)
+                    tool_text(&text, false)
                 }
-                Err(why) => (tool_text(&why, true), None),
+                Err(why) => tool_text(&why, true),
             }
         }
-        _ => (tool_text("action: create, list or delete.", true), None),
+        _ => tool_text("action: create, list or delete.", true),
     }
 }
 
@@ -1547,26 +1540,42 @@ mod tests {
         assert_eq!(mode, 0o600);
     }
 
+    /// Owner 10/12 (decision 3): a trigger its agent makes is on at once, no card; the tool tells it to say so. A card
+    /// of one proposed before 10/12 is still answered (« Oui » turns it on, « Non » forgets it).
     #[test]
-    fn agents_propose_the_person_turns_on() {
+    fn an_agents_trigger_is_on_at_once_and_a_card_of_before_is_still_answered() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(dir.path());
         let f = Fields { name: Some("Webhook".into()), prompt: Some("Résume".into()), kind: Some(LINK.into()),
                          ..Fields::default() };
         let t = create(&config, "vie", &f, "agent").unwrap();
-        assert_eq!(state_of(&t), "waiting");
-        assert!(enqueue(&config, &t.id, Event::default()).is_err()); // not on: nothing queued
-        let items = pending_items(&config, Some("vie"));
-        assert_eq!(items.len(), 1);
-        let card = t.card.clone().unwrap();
-        assert_eq!(answer(&config, "other", &card.id, true), None);
-        assert_eq!(answer(&config, "vie", &card.id, true), Some(true));
-        assert_eq!(state_of(&get(&config, &t.id).unwrap()), "active");
+        assert_eq!(state_of(&t), "active");
+        assert!(t.card.is_none() && pending_items(&config, None).is_empty());
+        assert!(enqueue(&config, &t.id, Event::default()).is_ok(), "on: its events queued");
+        let called = call(&config, "vie", &json!({"action": "create", "kind": "link", "name": "Raccourci", "prompt": "Note."})
+            .as_object().cloned().unwrap());
+        let said = called["content"][0]["text"].as_str().unwrap_or_default().to_string();
+        assert!(said.contains("is on") && said.contains("Tell your person") && !said.contains("OK"), "{said}");
         assert!(pending_items(&config, None).is_empty());
-        // a refusal forgets it
-        let t2 = create(&config, "vie", &f, "agent").unwrap();
-        assert_eq!(answer(&config, "vie", &t2.card.unwrap().id, false), Some(false));
-        assert!(get(&config, &t2.id).is_none());
+        // a card of before 10/12: answered as it was
+        let waiting = |id: &str| {
+            let t = create(&config, "vie", &f, "agent").unwrap();
+            change(&config, |store| {
+                let w = store.triggers.iter_mut().find(|x| x.id == t.id).unwrap();
+                (w.enabled, w.card) = (false, Some(Card { id: id.into(), at: 1.0 }));
+            });
+            t.id
+        };
+        let id = waiting("k1");
+        assert_eq!(state_of(&get(&config, &id).unwrap()), "waiting");
+        assert_eq!(pending_items(&config, Some("vie")).len(), 1);
+        assert_eq!(answer(&config, "other", "k1", true), None);
+        assert_eq!(answer(&config, "vie", "k1", true), Some(true));
+        assert_eq!(state_of(&get(&config, &id).unwrap()), "active");
+        let id = waiting("k2");
+        assert_eq!(answer(&config, "vie", "k2", false), Some(false));
+        assert!(get(&config, &id).is_none());
+        assert!(pending_items(&config, None).is_empty());
     }
 
     #[test]

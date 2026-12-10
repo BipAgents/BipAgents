@@ -763,7 +763,6 @@ fn place_settings(config: &Config, plan: &Plan, lang: &str) -> Value {
         "language": lang,
         "time": crate::dates::view(config, &person, lang),
         "files_kept_days": crate::files_kept::kept_days(config),
-        "approvals": crate::approval_level::person_level(config),
         "agents": plan.agents.iter().map(|a| json!({"id": a.agent, "name": a.name, "folder": a.folder})).collect::<Vec<_>>(),
     });
     render::scrub(&mut v);
@@ -787,7 +786,6 @@ async fn agent_settings(state: &AppState, config: &Config, agent: &AgentConfig) 
     json!({
         "id": agent.name, "name": plan::shown_name(agent), "category": agent.category, "color": agent.color,
         "outfit": agent.outfit, "voice": agent.voice, "group": crate::agent_groups::group_of(config, &agent.name),
-        "approvals": crate::approval_level::level_for(config, &agent.name),
         "answer_style": crate::answer_style::view(agent),
         "settings": read,
     })

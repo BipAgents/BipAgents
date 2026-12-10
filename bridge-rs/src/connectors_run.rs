@@ -680,25 +680,33 @@ fn secrets_env(state: &AppState, agent: &str, conn: &Connector) -> Result<RunSec
 /// sandbox. The connector and podman's path.
 async fn ready(state: &AppState, agent: &AgentConfig, id: &str, need_on: bool) -> Result<(Connector, String), RunError> {
     let config = state.config();
-    let conn = connectors::get(&config, &agent.name, id).ok_or(RunError::Unknown)?;
-    if conn.status != connectors::APPROVED {
-        return Err(RunError::NotApproved);
-    }
-    if need_on && !conn.enabled {
-        return Err(RunError::Off);
-    }
-    if let Some(Ok(now)) = workspace_fingerprint(&config, agent, &conn.folder).await {
-        if now != conn.fingerprint {
-            connectors::mark_changed(state, agent, id, &now).await;
-            return Err(RunError::Changed);
+    let mut again = true;
+    let conn = loop {
+        let conn = connectors::get(&config, &agent.name, id).ok_or(RunError::Unknown)?;
+        if conn.status != connectors::APPROVED {
+            return Err(RunError::NotApproved);
         }
-    }
-    let code = connectors::code_dir(&config, &agent.name, id);
-    let pinned = tokio::task::spawn_blocking(move || pinned_fingerprint(&code)).await.ok().and_then(Result::ok);
-    if pinned.as_deref() != Some(conn.fingerprint.as_str()) {
-        connectors::mark_changed(state, agent, id, &conn.fingerprint).await;
-        return Err(RunError::Changed);
-    }
+        if need_on && !conn.enabled {
+            return Err(RunError::Off);
+        }
+        // changed since approved: a card, or pinned again at once when it needs none (then checked once more)
+        let changed = match workspace_fingerprint(&config, agent, &conn.folder).await {
+            Some(Ok(now)) if now != conn.fingerprint => Some(now),
+            _ => {
+                let code = connectors::code_dir(&config, &agent.name, id);
+                let pinned = tokio::task::spawn_blocking(move || pinned_fingerprint(&code)).await.ok().and_then(Result::ok);
+                (pinned.as_deref() != Some(conn.fingerprint.as_str())).then(|| conn.fingerprint.clone())
+            }
+        };
+        match changed {
+            None => break conn,
+            Some(now) => {
+                if !connectors::mark_changed(state, agent, id, &now).await || !std::mem::take(&mut again) {
+                    return Err(RunError::Changed);
+                }
+            }
+        }
+    };
     if !crate::sandbox::isolates(&config, agent) {
         return Err(RunError::NoSandbox("the sandbox isn't isolated on this server".into()));
     }

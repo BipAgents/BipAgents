@@ -16,12 +16,14 @@
 //! people (Google `shared`, OneDrive's `shared` facet, Dropbox `sharing_info`: the file would show to them, a way out
 //! for what the agent read); more than [`WRITE_MAX_BYTES`].
 //!
-//! The person's say (person_ok.rs, a `bip-ok-` card « Oui / Non »): « Enregistrer « {file} » dans {service} ›
-//! {folder} ? ». A new file is `drive_write`, not critical (approval_level.rs): under « Seulement le critique » it is
-//! made at once and logged as a « Validé pour toi » line whose « Annuler » puts that new file in the service's bin
-//! (only while it is unchanged: [`undo_file`]). A new version is `drive_replace`, critical: always asked. After the
-//! « Oui » everything is checked again before writing: a folder taken back (or its switch turned off) while the card
-//! waited, a file changed meanwhile: nothing written.
+//! The one rule (owner 10/12, approval_level.rs): a document or a picture ([`AT_ONCE`]) is written at once, a new
+//! file (`drive_write`) or a new version (`drive_replace`, the old one kept in the service's history), no card, no
+//! « Annuler » shown; a line in « Ce que tes agents font tout seuls » (a new file's line keeps what would put it in the
+//! service's bin, [`undo_file`], for the undo route no app shows). Any other type (an RTF, an HTML page, an SVG, an
+//! archive: it may fetch something when opened, review B1) still asks the person on a `bip-ok-` card « Oui / Non »
+//! (person_ok.rs): « Enregistrer « {file} » dans {service} › {folder} ? ». After the « Oui » everything is checked
+//! again before writing: a folder taken back (or its switch turned off) while the card waited, a file changed
+//! meanwhile: nothing written.
 //!
 //! Google stays on `drive.file`: it lets the app create files in a folder picked in Google's window (before 04/12) or
 //! in the folder it made itself, « BipAgents » (drives.rs [`drives::GOOGLE_APP_FOLDER`], since 04/12: the window offers
@@ -44,7 +46,7 @@ use crate::{py, Dict};
 pub const TOOL: &str = drives::WRITE_TOOL;
 /// A new file (approval_level.rs: not critical, undone by putting it in the bin).
 pub const KIND_CREATE: &str = "drive_write";
-/// A new version of a file (critical: always asked).
+/// A new version of a file (not critical since 10/12: a document or a picture at once, as a new one).
 pub const KIND_REPLACE: &str = "drive_replace";
 /// The largest file written (as the largest one read).
 pub const WRITE_MAX_BYTES: u64 = drives::FILE_MAX_BYTES;
@@ -280,9 +282,8 @@ const RESERVED: &[&str] = &[
     "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
 ];
 
-/// What may be made at once, without a card, under « Seulement le critique » (review B1): documents and pictures that
-/// fetch nothing when opened. Anything else (not one of [`RUNS`]: an RTF, an HTML page, an SVG, an archive…) asks the
-/// person on a card first, whatever their level.
+/// What may be written at once, without a card (review B1): documents and pictures that fetch nothing when opened.
+/// Anything else (not one of [`RUNS`]: an RTF, an HTML page, an SVG, an archive…) asks the person on a card first.
 pub const AT_ONCE: &[&str] = &[
     "txt", "md", "markdown", "csv", "tsv", "json", "pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "jpg", "jpeg",
     "png", "gif", "webp", "heic", "heif", "bmp", "tif", "tiff",
@@ -1292,11 +1293,9 @@ pub async fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict) -> Di
         ));
     }
     let kind = if replacing { KIND_REPLACE } else { KIND_CREATE };
-    // without a card only a document or a picture, and only a new file (review B1); anything else asks, whatever the
-    // level; a new version always asks
-    let at_once = !replacing
-        && at_once_kind(&first.name, content.from_page)
-        && crate::approval_level::auto_for(&config, &agent.name, KIND_CREATE);
+    // without a card only a document or a picture (review B1), a new file or a new version (owner 10/12); anything
+    // else asks
+    let at_once = at_once_kind(&first.name, content.from_page) && crate::approval_level::auto_for(&config, &agent.name, kind);
     if !at_once {
         // a new version's card holds the revision it shows (review C4): a « Oui » given to a card held overnight
         // never lets a later call write over a change made since
@@ -1386,9 +1385,19 @@ another name, or add a new version of that file (`replace`) if your person wants
     // names from the service (the folders, the file versioned) go between the markers that say they are data
     let place_line = format!("« {shown_name} » in {}", drives::defused(&planned.place));
     if replacing {
+        if at_once {
+            crate::approval_level::record(&config, crate::approval_level::Line {
+                agent: agent.name.clone(),
+                kind: KIND_REPLACE.into(),
+                summary: line_sentence(&lang, &shown_name, &planned.place),
+                session_id: call_session(),
+                ..Default::default()
+            });
+        }
         return tool_text(
             &format!(
-                "A new version is saved (the old one stays in {label}'s history for at least 30 days): {reference}.\n{}",
+                "A new version is saved (the old one stays in {label}'s history for at least 30 days): {reference}.\n{}\n\
+Tell your person in a few words what you saved.",
                 drives::marked("Where:", &[place_line])
             ),
             false,
@@ -1416,10 +1425,7 @@ another name, or add a new version of that file (`replace`) if your person wants
                 at: py::time_time(),
             },
         );
-        said.push_str(
-            "\nDone at once (your person lets new documents through without asking): tell them in a few words; the \
-app shows it with « Annuler ».",
-        );
+        said.push_str("\nDone at once (no card for a document in their own space): tell your person in a few words.");
     }
     tool_text(&said, false)
 }

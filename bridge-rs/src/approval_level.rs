@@ -1,57 +1,45 @@
-//! How much the person validates (Alex, 6/11: « J'aimerai quand même éviter un trop grand nombre de validations par
-//! l'utilisateur s'il est OK pour valider la plupart automatiquement. Il faut un bouton "me faire valider la plupart" /
-//! "que les critiques". » — and « Quand je parle des validations, je parle de manière générale dans toute l'app. »).
+//! What an agent asks before it acts: ONE rule for everyone (owner 10/12/2026, « Seulement le critique » becomes the
+//! rule; the levels « Tout valider moi-même » / « Seulement le critique » of 6/11 and each agent's own are gone, on the
+//! bridge and in both apps).
 //!
-//! Two levels, for the person (every agent of this place), and per agent if they want:
+//! A card only to pay; to write to someone in the person's name (a mail, a message, a post); to publish; to delete; and
+//! (their choice of 10/12) on a home install without a sandbox, Hermes' own card before a risky command or code; plus
+//! the phone exit (each time), the calendars' cards (as they were), a password or a secret (a vault entry), a captcha
+//! to take over, the person's choices (an agent, an offer, a plan) and the agents' questions. Everything else the
+//! agent just does: no card, no « Annuler », never a line in the conversation; at most a line in « Ce que tes agents
+//! font tout seuls » (the auto log, `record`, `KEEP_DAYS`; its routes kept, no app reads them since 1.2). Writing in
+//! the person's own services (Notion, any MCP service, a note, a file in their space), filing or labelling mail, a
+//! routine, a watcher or a trigger its agent makes (owner 10/12, knowing a trapped page could make it install one:
+//! audit PI-6; the content rules stay, souls.rs `CONTENT_RULE`) are among them.
 //!
-//! - **« Tout valider moi-même »** (`all`, the default, what every place did before): every card is asked.
-//! - **« Seulement le critique »** (`critical`): what is not critical is approved by the bridge at once, as the person's
-//!   « Oui » would be (the same code: the same caps, brakes and sandbox), not pushed, its answer kept in the
-//!   conversation that asked (card_place.rs: « Validé pour toi » is gone since 1.2, Alex 28/11: « déjà dans la
-//!   conversation »), and logged as an « auto » line (`record`, `KEEP_DAYS`; its routes kept for the levels' and
-//!   « Toujours »' own work: no app reads them since 1.2). The agents are told, in their
-//!   personality (`RULE`), to go ahead without asking « shall I…? » for what is not critical: the confirmation questions
-//!   that are really validations go too.
+//! ONE table says what is critical (`TABLE`): what is critical is asked, the rest is answered by the bridge at once,
+//! as the person's « Oui » would be (the same code: the same caps, brakes and sandbox). Everything the bridge asks is
+//! classified with it: its own cards (`classify_card`), Hermes' approvals (`classify_hermes`: the MCP gate is told by
+//! Hermes' exact words, with or without its `pattern_key`, as the card payment is), and the steps that are not cards
+//! (`guide_proposal`…). The agents read the rule in their personality (`RULE`): they don't ask « shall I…? » first.
 //!
-//! ONE table says what is critical (`TABLE`): anything that spends money or uses a card, a password, a secret or a
-//! login, sends anything in the person's name, deletes for good, runs new code with secrets (a connector), shares with
-//! other people or lets them in, runs a command on the person's machine, uses their home connection (the phone exit),
-//! or goes past a budget. Everything the bridge asks is classified with it: its own cards (`classify_card`), Hermes'
-//! approvals (`classify_hermes`), and the steps that are not cards (`guide_proposal`…).
+//! An older app still reads and sets a level: it reads « critical », chosen, and whatever it sets is ignored.
 //!
-//! An older app knows nothing of this: the level stays « Tout valider » until a newer app sets it (`chosen`).
-//!
-//!     GET  /v1/approval-level                  {level, chosen, agents: {agent: level}, kinds: [{kind, critical, undo}]}
-//!     PUT  /v1/approval-level                  {level}                                  → the same
-//!     PUT  /v1/agents/{agent}/approval-level   {level | null (follows the person's)}    → the same
+//!     GET  /v1/approval-level                  {level: critical, chosen: true, agents: {}, kinds: [{kind, critical,
+//!                                               undo}], always}   (old apps)
+//!     PUT  /v1/approval-level                  {level}  ignored                         → the same
+//!     PUT  /v1/agents/{agent}/approval-level   {level | null}  ignored                  → the same
 //!     GET  /v1/approvals/auto?agent=&limit=    {items: [{id, agent, kind, summary, at, run_id, session_id, undo,
 //!                                                        undone}]}   newest first (no app reads it since 1.2)
 //!     POST /v1/approvals/auto/{id}/undo        {ok, item} | 409 {code: not_undoable | undone, detail} | 404
 //!
 //!     DELETE /v1/agents/{agent}/approval-always/{key}                    → the same (that « Toujours » gone)
 //!
-//!     data_dir/approval-level.json (0600)      the levels, the « Toujours », the auto lines (`KEEP_DAYS`)
+//!     data_dir/approval-level.json (0600)      the « Toujours », the auto lines (`KEEP_DAYS`); a level kept there
+//!                                              by an older bridge is never read
 //!
 //! **1.2 (Alex 29/11, « On le retire »)**: « Toujours autoriser » is no longer offered on any card (`with_always` takes
 //! it off), nor Hermes' « Oui, pour cette conversation » (runs.rs `offered_choices`); an older app's `always` or
-//! `session` is a plain « Oui ». The « Toujours » given before are kept and still apply as below; they are listed with
-//! the sites allowed and refused in ONE list (accords.rs, the offer's places included) and taken back there.
-//!
-//! **« Toujours »** (Alex 12/11: a night routine's mail moves never ran, nobody approves at 3 a.m.): on a card of a kind
-//! that is not critical (`ALWAYS_KINDS`: sorting mail, a sort rule, writing in one service the person connected —
-//! per service —, files in the agent's own space), one more answer « Toujours autoriser » (Alex 23/11: just that, on
-//! every card, `always_button`; `bip_always` on the card, the app sends `always`). Kept per agent and kind
-//! (`grant_always`), applied as « Seulement le critique » would (answered at once, in routines too, an « auto » line
-//! marked « toujours autorisé », with « Annuler » when it can be undone), listed in the agent's settings in what it
-//! allows (« Déplacer tes e-mails », `always_short`) and taken back there (`revoke_always`). Only the person's own
-//! answer grants it (app.rs `approve`): never the bridge's own answers, a relative, nor any agent tool; never a family
-//! agent's card; never a critical kind, but the one its rule names (`Rule::own_always`).
-//!
-//! Alex 23/11: an event added to or changed in the person's Google Calendar (`calendar_write`, critical) has
-//! « Toujours autoriser » in place of « Oui, pour cette conversation » (gone): their level never lets it through
-//! (Alex 20/11: never silently), only their own « Toujours » for that agent, which google_calendar.rs applies itself
-//! (its primary calendar only; a deletion is asked each time); the cards' generic answers (`auto_for`, `settle_new`)
-//! never take a critical kind.
+//! `session` is a plain « Oui ». Since the one rule, a « Toujours » given before for a kind that is not critical
+//! changes nothing (that kind goes through anyway): only the one a critical kind's rule names still counts
+//! (`Rule::own_always`: a Google or Outlook calendar's add or change, Alex 23/11), listed in accords.rs and taken back
+//! there; google_calendar.rs and outlook_calendar.rs apply it themselves (their primary calendar only; a deletion is
+//! asked each time); the cards' generic answers (`auto_for`, `settle_new`) never take a critical kind.
 //!
 //! No Python counterpart.
 
@@ -107,7 +95,7 @@ const fn critical_unless_always(kind: &'static str, from: &'static str, why: &'s
 
 /// THE table: every validation the bridge asks, critical or not. Anything not in it is critical (`rule_of`).
 pub const TABLE: &[Rule] = &[
-    // -- not critical: approved at once under « Seulement le critique »
+    // -- not critical: approved by the bridge at once (the one rule)
     rule("mail_archive", false, true, "bip-mail- archive", "filed in the archive, nothing deleted; undone by putting them back"),
     rule("mail_mark_read", false, true, "bip-mail- mark_read", "only a flag; undone by marking them unread"),
     rule("mail_move", false, true, "bip-mail- move", "moved to a folder, nothing deleted; undone by moving them back"),
@@ -118,14 +106,18 @@ pub const TABLE: &[Rule] = &[
     rule("drive_write", false, true, "bip-ok- drive_write (drives_write.rs)", "Alex 23/11: a NEW file in a folder of the person's online documents they let this agent write in; nothing replaced, nothing deleted; undone by putting that new file in the service's bin"),
     rule("terms_consent", false, false, "accept_terms (terms_consent.rs)", "owner 09/12 (Terra Moka, « 1 carte au maximum et seulement au paiement »): a site's terms or consent box in a form the agent fills, ticked by the bridge with no card; was a card since 13/11"),
     rule("vault_account", false, false, "vault_create_login (vault_logins.rs)", "owner 09/12: an account made on a site with a password of the vault (never seen by the agent), no card; was the `vault_login` card since 23/10"),
+    // owner 10/12 (one rule): no card any more, the agent does it and says so
+    rule("notes_change", false, false, "bip-ok- notes_change (obsidian.rs)", "owner 10/12: changes text already in one of the person's Obsidian notes (a copy is kept first); was critical since 20/11"),
+    rule("drive_replace", false, false, "bip-ok- drive_replace (drives_write.rs)", "owner 10/12: a new version of a file of the person's online documents (the old one stays in the service's history); was critical since 23/11"),
+    rule("trigger", false, false, "bip-trig- (routine_trigger)", "owner 10/12: an e-mail or a link that starts its agent, made by it: on at once, no card (audit PI-6 known); was critical"),
+    rule("routine_way", false, false, "bip-rout- (with bip_routine)", "owner 10/12: a routine its agent made runs at once, no « La démarrer ? » (audit PI-6 known); a card made before 10/12 is still answered"),
+    rule("routine_change", false, false, "bip-rout- (no bip_routine)", "owner 10/12: its agent's new words, time or end for a routine, or turning it back on, applied at once; a card made before 10/12 is still answered"),
     // -- critical: always asked
     rule("payment", true, false, "Hermes: card_pay, Link, hand-over elicitations", "spends money or uses a payment card"),
     rule("secret", true, false, "bip-secret-", "a password, key or code typed for the agent"),
-    rule("connector", true, false, "bip-conn-", "runs new code with the person's secrets"),
+    rule("connector", true, false, "bip-conn- (with secrets, or from a template)", "runs new code with the person's secrets (owner 10/12: a connector or watcher its agent made that uses none goes through at once, connectors.rs)"),
     rule("mail_trash", true, false, "bip-mail- trash", "deletes (to the trash, then gone)"),
-    rule("notes_change", true, false, "bip-ok- notes_change", "Alex 20/11: changes text already in one of the person's Obsidian notes, synced to all their devices (a copy is kept first)"),
     rule("calendar_delete", true, false, "bip-ok- calendar_delete", "audit 1.3, Alex 17/11: deletes an event of the person's calendar (a mailbox's at once, no trash), like mail_trash"),
-    rule("drive_replace", true, false, "bip-ok- drive_replace (drives_write.rs)", "Alex 23/11: a new version of a file of the person's online documents (the old one stays in the service's history): always asked"),
     critical_unless_always("calendar_write", "bip-ok- calendar_write (google_calendar.rs)", "Alex 20/11: adds or changes an event of the person's Google Calendar, never silently; Alex 23/11: only the person's « Toujours autoriser » for that agent lets it through (its primary calendar), never the level"),
     rule("mail_rule_trash", true, false, "bip-mailrule- trash", "deletes every new matching mail"),
     rule("held_mail", true, false, "agent_email held", "sends an e-mail in the person's name to a new address"),
@@ -138,12 +130,9 @@ pub const TABLE: &[Rule] = &[
     rule("own_instructions", true, false, "Hermes: protected_instruction_file", "the agent changing its own instructions"),
     rule("plugin_rule", true, false, "Hermes: a plugin's rule", "a rule the person or a plugin set to always ask"),
     rule("computer_use", true, false, "Hermes: cua:", "acts on the person's computer screen"),
-    rule("trigger", true, false, "bip-trig-", "lets an e-mail or a link from outside start the agent"),
-    rule("routine_way", true, false, "bip-rout- (with bip_routine)", "Alex 11/11 (audit PI-6, was not critical since 6/11): a routine its agent made starts only with this answer, then runs unattended with all its tools"),
     rule("plan", true, false, "bip-plan-", "Alex 22/11 (§3.4): a plan the agent proposed on its own; « Prévoir » sets its moments (routines that run unattended) and what it watches (an e-mail trigger)"),
-    rule("offer", true, false, "bip-offer- (not calendar)", "Alex 22/11 (§3.4): an offer to act the agent made on its own; « Oui » starts a paid turn (a search, drafts, a page, a basket) or the bridge's own work; else « Seulement le critique » would accept them all"),
+    rule("offer", true, false, "bip-offer- (not calendar)", "Alex 22/11 (§3.4): an offer to act the agent made on its own; « Oui » starts a paid turn (a search, drafts, a page, a basket) or the bridge's own work; else the rule would accept them all"),
     rule("task_fix", true, false, "bip-fix-", "Alex 22/11 (§4, Q8 A): « Réparer » a routine or a watcher that keeps failing starts a paid turn of its agent; « Garder » keeps one running 3 months more"),
-    rule("routine_change", true, false, "bip-rout- (no bip_routine)", "the agent proposes new words or a new time for a routine, or wants it back on: it then runs unattended with all its tools (PI-6, 11/11)"),
     rule("phone_exit", true, false, "bip-exit-", "uses the person's phone and home connection"),
     rule("agent_hops", true, false, "bip-hops-", "agents went on writing to each other past the cap (« Continuer l'échange ? »): more model calls, no person in the loop"),
     rule("guide_proposal", true, false, "propose_agent, propose_team, propose_room, suggest_switch, propose_profile", "creates new agents or rooms (new voices that cost credit, named by the person) or rewrites an agent's role"),
@@ -356,18 +345,10 @@ pub fn classify_hermes(data: &Map<String, Value>) -> &'static str {
     }
 }
 
-// -- the levels --------------------------------------------------------------------------------------------------------
+// -- the one rule (the levels of 6/11, gone 10/12) -------------------------------------------------------------------
 
-pub const ALL: &str = "all";
+/// What an older app reads as the level: « Seulement le critique », for every agent.
 pub const CRITICAL: &str = "critical";
-
-fn level_word(text: &str) -> Option<&'static str> {
-    match text.trim().to_lowercase().as_str() {
-        ALL | "everything" | "tout" => Some(ALL),
-        CRITICAL | "critical_only" | "critique" => Some(CRITICAL),
-        _ => None,
-    }
-}
 
 /// An approved-by-itself line (the auto log, `record`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -417,13 +398,10 @@ pub enum Undo {
     OutlookJob { job: String },
 }
 
+/// What approval-level.json keeps (the levels an older bridge wrote there, `level` and `agents`, are not read and go
+/// at the next write).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Book {
-    /// None: never chosen (« Tout valider »).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    level: Option<String>,
-    #[serde(default)]
-    agents: BTreeMap<String, String>,
     #[serde(default)]
     lines: Vec<Line>,
     /// agent → its « Toujours » (`always_key` → when the person granted it).
@@ -476,26 +454,11 @@ pub fn forget_task_lines(config: &Config) -> usize {
     })
 }
 
-/// The person's level (« all » until a newer app set it).
-pub fn person_level(config: &Config) -> &'static str {
-    load(config).level.as_deref().and_then(level_word).unwrap_or(ALL)
-}
-
-/// `agent`'s level: its own when the person set one, else the person's.
-pub fn level_for(config: &Config, agent: &str) -> &'static str {
-    let book = load(config);
-    book.agents
-        .get(agent)
-        .and_then(|l| level_word(l))
-        .or_else(|| book.level.as_deref().and_then(level_word))
-        .unwrap_or(ALL)
-}
-
-/// Approved by the bridge at once: the kind is not critical, and `agent` is « Seulement le critique » or the person
-/// said « Toujours » for that kind. Never a critical kind, not even one a « Toujours » covers (`calendar_write`: its
-/// module checks `granted` itself, for what that « Toujours » covers only).
-pub fn auto_for(config: &Config, agent: &str, kind: &str) -> bool {
-    !rule_of(kind).critical && (level_for(config, agent) == CRITICAL || granted(config, agent, kind))
+/// Approved by the bridge at once: the kind is not critical (the one rule, for every agent). Never a critical kind,
+/// not even one a « Toujours » covers (`calendar_write`: its module checks `granted` itself, for what that « Toujours »
+/// covers only).
+pub fn auto_for(_config: &Config, _agent: &str, kind: &str) -> bool {
+    !rule_of(kind).critical
 }
 
 // -- « Toujours » ------------------------------------------------------------------------------------------------------
@@ -539,14 +502,21 @@ pub fn hermes_always_key(data: &Map<String, Value>) -> Option<String> {
     offers_always(&key).then_some(key)
 }
 
+/// A « Toujours » that still changes something since the one rule (10/12): one for a critical kind its rule names
+/// (`own_always`: a calendar's add or change). One for a kind that is not critical changes nothing: that kind goes
+/// through anyway, so it is neither listed (accords.rs) nor told to the agent.
+pub fn counts(key: &str) -> bool {
+    offers_always(key) && rule_of(key.split_once(':').map_or(key, |(kind, _)| kind)).critical
+}
+
 /// The person said « Toujours » for `key` to `agent`.
 pub fn granted(config: &Config, agent: &str, key: &str) -> bool {
     offers_always(key) && load(config).always.get(agent).is_some_and(|k| k.contains_key(key))
 }
 
-/// `agent` has at least one « Toujours ».
+/// `agent` has at least one « Toujours » that still counts.
 pub fn has_grants(config: &Config, agent: &str) -> bool {
-    load(config).always.get(agent).is_some_and(|k| k.keys().any(|key| offers_always(key)))
+    load(config).always.get(agent).is_some_and(|k| k.keys().any(|key| counts(key)))
 }
 
 /// The person's « Toujours » for `key` to `agent` (only from their own answer: app.rs `approve`). Err: not offered.
@@ -706,36 +676,10 @@ pub fn with_always(_config: &Config, mut item: Dict) -> Dict {
     item
 }
 
-pub fn set_level(config: &Config, level: &str) -> Result<(), String> {
-    let level = level_word(level).ok_or("level: « all » or « critical »")?;
-    change(config, |b| b.level = Some(level.to_string()));
-    Ok(())
-}
-
-pub fn set_agent_level(config: &Config, agent: &str, level: Option<&str>) -> Result<(), String> {
-    let level = match level {
-        Some(l) => Some(level_word(l).ok_or("level: « all », « critical » or null")?),
-        None => None,
-    };
-    change(config, |b| match level {
-        Some(l) => {
-            b.agents.insert(agent.to_string(), l.to_string());
-        }
-        None => {
-            b.agents.remove(agent);
-        }
-    });
-    Ok(())
-}
-
+/// What an older app reads (`GET /v1/approval-level`): « Seulement le critique », chosen, no agent of its own; the
+/// kinds; each agent's « Toujours » that still counts (`counts`).
 pub fn view(config: &Config) -> Value {
     let book = load(config);
-    let agents: Map<String, Value> = book
-        .agents
-        .iter()
-        .filter(|(a, _)| config.agents.contains_key(a.as_str()))
-        .filter_map(|(a, l)| level_word(l).map(|l| (a.clone(), json!(l))))
-        .collect();
     let kinds: Vec<Value> =
         TABLE.iter().map(|r| json!({"kind": r.kind, "critical": r.critical, "undo": r.undo})).collect();
     // each agent's « Toujours », in its language, oldest first
@@ -749,6 +693,7 @@ pub fn view(config: &Config) -> Value {
             keys.sort_by(|x, y| x.1.total_cmp(y.1));
             let list: Vec<Value> = keys
                 .into_iter()
+                .filter(|(key, _)| counts(key))
                 .filter_map(|(key, at)| {
                     let label = always_short(&lang, key)?;
                     // an Outlook calendar's, with several accounts: which one (outlook.rs)
@@ -763,19 +708,12 @@ pub fn view(config: &Config) -> Value {
         })
         .filter(|(_, list)| list.as_array().is_some_and(|l| !l.is_empty()))
         .collect();
-    json!({
-        "level": book.level.as_deref().and_then(level_word).unwrap_or(ALL),
-        "chosen": book.level.is_some(),
-        "agents": agents,
-        "kinds": kinds,
-        "always": always,
-    })
+    json!({"level": CRITICAL, "chosen": true, "agents": {}, "kinds": kinds, "always": always})
 }
 
-/// A deleted agent: its level and lines go.
+/// A deleted agent: its lines and « Toujours » go.
 pub fn forget(config: &Config, agent: &str) {
     change(config, |b| {
-        b.agents.remove(agent);
         b.lines.retain(|l| l.agent != agent);
         b.always.remove(agent);
     });
@@ -786,12 +724,12 @@ pub fn forget(config: &Config, agent: &str) {
 pub const RULE_START: &str = "<!-- bipagents:approval-level -->";
 pub const RULE_END: &str = "<!-- /bipagents:approval-level -->";
 pub const RULE: &str = concat!(
-    "Your person chose to validate only what is critical. Don't ask them « shall I…? » or « do you want me to…? » ",
-    "before what is not critical (reading, sorting, archiving or moving mail, a sort rule, a draft, a page, files in your ",
-    "own space, a background task within its budget, a note in a service they connected): do it, then say what you ",
-    "did; the app shows it to them, with a way to undo it when it can be undone. Ask first, always, before what is ",
-    "critical: paying or using a card, a password, a secret or a login, sending anything in their name, sending data to ",
-    "a site, deleting for good, sharing with other people. A routine you make starts only once they say yes on its card."
+    "Your person validates only what is critical. Don't ask them « shall I…? » or « do you want me to…? » before the ",
+    "rest (reading, sorting, filing or labelling mail, a sort rule, a draft, a page, a note or a file in their own space ",
+    "or in a service they connected, a routine, a watcher or a trigger, a background task within its budget): do it, ",
+    "then tell them in a few words what you did. Before what is critical (paying, a password or a secret, writing to ",
+    "someone in their name, publishing, deleting, sharing with other people) their app shows them a card when you use ",
+    "the tool: that card is the question, don't ask it twice."
 );
 
 /// The personality without the rule's block.
@@ -807,8 +745,13 @@ pub fn split_block(soul: &str) -> (String, bool) {
 
 /// What the agent reads of its « Toujours » (in English, the same words each time: the prompt cache).
 pub fn always_rule(config: &Config, agent: &str) -> Option<String> {
-    let keys: Vec<String> =
-        load(config).always.get(agent)?.keys().filter_map(|k| always_words(k).map(|w| w[1].clone())).collect();
+    let keys: Vec<String> = load(config)
+        .always
+        .get(agent)?
+        .keys()
+        .filter(|k| counts(k))
+        .filter_map(|k| always_words(k).map(|w| w[1].clone()))
+        .collect();
     if keys.is_empty() {
         return None;
     }
@@ -819,17 +762,19 @@ pub fn always_rule(config: &Config, agent: &str) -> Option<String> {
     ))
 }
 
-/// The personality with the rule's block when `agent` is « Seulement le critique », or has a « Toujours »
-/// (agents_admin.rs `soul_text`).
+/// The personality with the rule's block (every agent, the one rule), and what its « Toujours » that still counts
+/// allows (agents_admin.rs `soul_text`).
 pub fn with_block(config: &Config, agent: &str, soul: &str) -> String {
     let (body, _) = split_block(soul);
-    let rule = if level_for(config, agent) == CRITICAL { Some(RULE.to_string()) } else { always_rule(config, agent) };
-    let Some(rule) = rule else { return body };
+    let rule = match always_rule(config, agent) {
+        Some(always) => format!("{RULE}\n{always}"),
+        None => RULE.to_string(),
+    };
     format!("{}\n\n{RULE_START}\n{rule}\n{RULE_END}\n", body.trim_end())
 }
 
-/// The personalities rendered again after a level changed or a « Toujours » was given or taken back (the block in or
-/// out): the person's change, so an agent's ongoing conversations take the new rule from their next turn
+/// The personalities rendered again after a « Toujours » was given or taken back (the block changed): the person's
+/// change, so an agent's ongoing conversations take the new rule from their next turn
 /// (agents_admin::refresh_prompts, second review 15/11), not only its new ones.
 fn render_souls(config: &std::sync::Arc<Config>, agents: &[String]) {
     let mut changed = Vec::new();
@@ -844,7 +789,7 @@ fn render_souls(config: &std::sync::Arc<Config>, agents: &[String]) {
             }
         }
     }
-    // one after the other: a level set for every agent never starts all their `hermes` commands at once
+    // one after the other: never all their `hermes` commands at once
     crate::agents_admin::refresh_prompts_soon_each(config.clone(), changed, crate::agents_admin::default_run());
 }
 
@@ -985,11 +930,11 @@ fn undo_of(item: &Dict, kind: &str) -> Option<Undo> {
 }
 
 /// What holds its own call and so makes its card itself (outlook_mail.rs, outlook_contacts.rs, drives_write.rs,
-/// obsidian.rs): whether the person's level, or one of their « Toujours » for this kind, lets it through BEFORE any
-/// card, exactly as `settle_new` would let an IMAP box's card through (`auto_for`). Some(always): through, by a
-/// « Toujours » (true) or by « Seulement le critique » (false); None: its card is asked.
+/// obsidian.rs): whether the rule lets it through BEFORE any card, exactly as `settle_new` would let an IMAP box's card
+/// through (`auto_for`). Some(false): through (never by a « Toujours » any more: the `bool` stays for the line's
+/// mark); None: its card is asked.
 pub fn at_once(config: &Config, agent: &str, kind: &str) -> Option<bool> {
-    auto_for(config, agent, kind).then(|| level_for(config, agent) != CRITICAL)
+    auto_for(config, agent, kind).then_some(false)
 }
 
 /// The line of what `at_once` let through (the auto log, marked when a « Toujours » did), in the call's
@@ -1006,8 +951,8 @@ pub fn auto_card(config: &Config, agent: &str, item: &Dict) -> bool {
     auto_for(config, agent, classify_card(item))
 }
 
-/// After a tool call of `agent`: the cards it made (not in `before`) that are not critical, under « Seulement le
-/// critique », answered as the person's « Oui » would, logged in the history, told to the agent by the call's result
+/// After a tool call of `agent`: the cards it made (not in `before`) that are not critical, answered as the person's
+/// « Oui » would (the one rule), logged in the history, told to the agent by the call's result
 /// (`taken`: no turn resumed for them). Their sentences.
 pub async fn settle_new(
     state: &AppState,
@@ -1016,9 +961,6 @@ pub async fn settle_new(
     session: Option<&str>,
 ) -> Vec<String> {
     let config = state.config();
-    if level_for(&config, &agent.name) != CRITICAL && !has_grants(&config, &agent.name) {
-        return Vec::new();
-    }
     let cards = crate::card_place::bridge_cards(state, &config, Some(&agent.name));
     let mut done = Vec::new();
     for item in cards {
@@ -1063,9 +1005,6 @@ async fn approve_item(state: &AppState, agent: &AgentConfig, item: &Dict, sessio
         .find_map(|k| item.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
         .unwrap_or("")
         .to_string();
-    // not the level: one of the person's « Toujours » (each line says so)
-    let always = level_for(&config, &agent.name) != CRITICAL;
-    let summary = if always { marked(&config, &agent.name, &summary) } else { summary };
     let place = crate::card_place::of(&config, &run_id);
     let session = place.and_then(|p| p.report.or(p.session)).or(session.map(str::to_string));
     record(
@@ -1078,7 +1017,6 @@ async fn approve_item(state: &AppState, agent: &AgentConfig, item: &Dict, sessio
             session_id: session,
             undo: undo_of(item, kind),
             count: item.get("bip_mail").and_then(|m| m.get("count")).and_then(Value::as_u64),
-            always,
             ..Line::default()
         },
     );
@@ -1094,28 +1032,18 @@ pub fn told(summaries: &[String]) -> String {
     )
 }
 
-/// A Hermes approval (runs.rs `on_approval`) the person's level approves at once: true when it does (the caller
-/// answers Hermes « once » and pushes nothing). A relative's turn never.
-/// (Also a « Toujours » of the person: the kind's, and whether a « Toujours » approved it.)
-pub fn auto_hermes(config: &Config, agent: &str, run_id: &str, data: &Map<String, Value>) -> Option<(&'static str, bool)> {
+/// A Hermes approval (runs.rs `on_approval`) the rule approves at once: its kind when it does (the caller answers
+/// Hermes « once », pushes nothing and logs the line; `false`: never by a « Toujours » any more). A relative's turn
+/// never. The MCP trust gate as a conversation's run sends it (no `pattern_key`, Hermes 0.23) is told by Hermes'
+/// exact words (`trust_gate`), as the card payment is: a write in the person's own service goes through (owner 10/12,
+/// cards inventory D1: it read « veut lancer une commande » and was asked each time); one that sends, deletes, pays or
+/// isn't recognised is still asked (`service_send`, `files_delete`).
+pub fn auto_hermes(config: &Config, _agent: &str, run_id: &str, data: &Map<String, Value>) -> Option<(&'static str, bool)> {
     if crate::agent_shares::relative_run(config, run_id) {
         return None;
     }
-    // The MCP trust gate as a conversation's run sends it (no pattern_key, 07/12): its card names the service now
-    // (`trust_gate`), but it is still asked, at every level and whatever « Toujours » was given, as it was while it
-    // read as a command: the bridge answers no more than before until Alex decides (« Moins de réglages », liste 1.2).
-    if trust_gate(data).is_some() && !data.get("pattern_key").and_then(Value::as_str).is_some_and(|k| !k.is_empty()) {
-        return None;
-    }
     let kind = classify_hermes(data);
-    if rule_of(kind).critical {
-        return None;
-    }
-    if level_for(config, agent) == CRITICAL {
-        return Some((kind, false));
-    }
-    let key = hermes_always_key(data)?;
-    granted(config, agent, &key).then_some((kind, true))
+    (!rule_of(kind).critical).then_some((kind, false))
 }
 
 /// Logs an approval runs.rs answered at once (`always`: by a « Toujours »).
@@ -1154,43 +1082,20 @@ pub fn record_always(config: &Config, agent: &str, kind: &str, summary: &str, se
 
 // -- routes --------------------------------------------------------------------------------------------------------------
 
-fn level_of_body(body: &Bytes) -> Result<Option<String>, HttpError> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| HttpError::new(422, "a JSON body: {level}"))?;
-    match value.get("level") {
-        Some(Value::String(s)) => Ok(Some(s.clone())),
-        Some(Value::Null) | None => Ok(None),
-        Some(_) => Err(HttpError::new(422, "level: « all », « critical » or null")),
-    }
-}
-
 async fn get_level(State(state): State<AppState>) -> ApiResult<Response> {
     Ok(web::ok(view(&state.config())))
 }
 
-/// The souls whose block follows the person's level.
-fn following(config: &Config) -> Vec<String> {
-    let book = load(config);
-    config.agents.keys().filter(|a| !book.agents.contains_key(a.as_str())).cloned().collect()
+/// An older app's level for every agent: ignored (the one rule), the view as it is.
+async fn put_level(State(state): State<AppState>, _body: Bytes) -> ApiResult<Response> {
+    tracing::info!(target: "bipbridge::approval_level", "a level sent by an older app: ignored (one rule)");
+    Ok(web::ok(view(&state.config())))
 }
 
-async fn put_level(State(state): State<AppState>, body: Bytes) -> ApiResult<Response> {
+/// An older app's level for one agent: ignored too (its agent still checked).
+async fn put_agent_level(State(state): State<AppState>, UrlPath(agent): UrlPath<String>, _body: Bytes) -> ApiResult<Response> {
     let config = state.config();
-    let level = level_of_body(&body)?.ok_or_else(|| HttpError::new(422, "level: « all » or « critical »"))?;
-    set_level(&config, &level).map_err(|e| HttpError::new(422, e))?;
-    tracing::info!(target: "bipbridge::approval_level", level = %level, "approval level set");
-    let c = config.clone();
-    let _ = tokio::task::spawn_blocking(move || render_souls(&c, &following(&c))).await;
-    Ok(web::ok(view(&config)))
-}
-
-async fn put_agent_level(State(state): State<AppState>, UrlPath(agent): UrlPath<String>, body: Bytes) -> ApiResult<Response> {
-    let config = state.config();
-    let agent = crate::app::agent_or_404(&config, Some(&agent))?;
-    let level = level_of_body(&body)?;
-    set_agent_level(&config, &agent.name, level.as_deref()).map_err(|e| HttpError::new(422, e))?;
-    tracing::info!(target: "bipbridge::approval_level", agent = %agent.name, level = ?level, "agent's approval level set");
-    let c = config.clone();
-    let _ = tokio::task::spawn_blocking(move || render_souls(&c, &[agent.name])).await;
+    crate::app::agent_or_404(&config, Some(&agent))?;
     Ok(web::ok(view(&config)))
 }
 
@@ -1295,10 +1200,8 @@ mod tests {
         let command = data(json!({"command": "rm -rf /workspace/docs", "description": "recursive delete",
                                   "pattern_key": "recursive delete"}));
         let code = data(json!({"command": "import os", "description": "execute_code", "pattern_key": "execute_code"}));
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &command), None);
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &command), None, "the one rule never takes it");
         assert_eq!(auto_hermes(&config, "vie", "run_1", &code), None);
-        set_level(&config, CRITICAL).unwrap();
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &command), None, "« Seulement le critique » never takes it");
     }
 
     #[test]
@@ -1308,13 +1211,18 @@ mod tests {
         let n = kinds.len();
         kinds.dedup();
         assert_eq!(kinds.len(), n, "a kind twice");
-        // what Alex named critical
-        for kind in ["payment", "secret", "held_mail", "family_send", "mail_trash", "files_delete",
-                     "connector", "meet", "command", "phone_exit", "agent_hops", "guide_proposal",
-                     "routine_change", "routine_way", "plan"] {
+        // the owner's rule of 10/12: a card to pay, write in his name, publish, delete; the phone exit; the calendars;
+        // a secret; Hermes' card before a command; his choices and questions
+        for kind in ["payment", "secret", "held_mail", "family_send", "mail_trash", "mail_rule_trash", "files_delete",
+                     "calendar_delete", "calendar_write", "service_send", "connector", "meet", "command", "phone_exit",
+                     "agent_hops", "guide_proposal", "plan", "offer", "task_fix", "question", "elicitation"] {
             assert!(rule_of(kind).critical, "{kind}");
         }
-        for kind in ["mail_archive", "mail_move", "mail_mark_read", "mail_rule", "files_write"] {
+        // everything else the agent just does: its own services, mail filed, notes and files in its space, and the
+        // routines, triggers and watchers it makes
+        for kind in ["mail_archive", "mail_move", "mail_mark_read", "mail_rule", "files_write", "service_write",
+                     "contacts_write", "drive_write", "drive_replace", "notes_change", "terms_consent", "vault_account",
+                     "trigger", "routine_way", "routine_change"] {
             assert!(!rule_of(kind).critical, "{kind}");
         }
         assert!(rule_of("never heard of").critical);
@@ -1432,12 +1340,12 @@ mod tests {
                            hermes_gate("create_page", "notion")["description"].as_str().unwrap());
         assert_eq!(classify_hermes(&notion), "service_write");
         assert_eq!(hermes_always_key(&notion).as_deref(), Some("service_write:notion"));
-        // still asked as before (it read as a command): never answered by the level nor a « Toujours » without its key
+        // owner 10/12 (D1): told by Hermes' exact words as the payment is, a write in the person's Notion goes through
+        // without its key too; what sends stays asked
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(&dir);
-        set_level(&config, "critical").unwrap();
-        grant_always(&config, "vie", "service_write:notion").unwrap();
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &notion), None);
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &notion), Some(("service_write", false)));
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &live), None, "ask_alex: not recognised, asked");
         let mut keyed = notion.clone();
         keyed.insert("pattern_key".into(), json!("mcp_elicitation"));
         assert_eq!(auto_hermes(&config, "vie", "run_1", &keyed), Some(("service_write", false)));
@@ -1600,11 +1508,11 @@ mod tests {
     /// A Notion write in a conversation (cards inventory D1, 30/11): Hermes' MCP gate for a service of `trust:
     /// untrusted`, its event as the session authority publishes it. Without its `pattern_key` (Hermes 0.23.1 to 0.23.6
     /// as published: `register` kept only the command, the description and the choices) the gate is told by Hermes'
-    /// own words only (`trust_gate`, 07/12) and still asked each time, never answered by the level. Hermes patch
-    /// 0036 (0032 on hermes-0.23.5, 01/12) sends the key: a write in the person's own service, which a « Toujours » for that
-    /// service or « Seulement le critique » answers at once.
+    /// own words (`trust_gate`, 07/12); with it (Hermes patch 0036, 0032 on hermes-0.23.5, 01/12) the same. Owner 10/12
+    /// (decision 6): either way a write in the person's own service, answered at once by the one rule, no card; a
+    /// delete in it stays a card.
     #[test]
-    fn a_notion_write_in_a_conversation_is_told_by_the_key_hermes_patch_0036_sends() {
+    fn a_notion_write_in_a_conversation_goes_through_with_or_without_its_key() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let patch = std::fs::read_to_string(root.join("../hermes/patches/0036-approval-request-pattern-key.patch"))
             .unwrap_or_default();
@@ -1628,18 +1536,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_in(&dir);
         config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), display_name: "Vie".into(), ..Default::default() });
-        // before 0036: the service's card by Hermes' own gate words (`trust_gate`, 07/12), yet asked each time
-        let unkeyed = published(false);
-        assert_eq!(classify_hermes(&unkeyed), "service_write");
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &unkeyed), None);
-        // with it: a write in the person's Notion, « Toujours » per service, then answered at once
-        let keyed = published(true);
-        assert_eq!(classify_hermes(&keyed), "service_write");
-        assert_eq!(hermes_always_key(&keyed).as_deref(), Some("service_write:notion"));
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &keyed), None, "asked until the person says « Toujours »");
-        grant_always(&config, "vie", "service_write:notion").unwrap();
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &keyed), Some(("service_write", true)));
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &unkeyed), None);
+        // before 0036: the service by Hermes' own gate words (`trust_gate`, 07/12); with it: the same
+        for key in [false, true] {
+            let asked = published(key);
+            assert_eq!(classify_hermes(&asked), "service_write", "{key}");
+            assert_eq!(auto_hermes(&config, "vie", "run_1", &asked), Some(("service_write", false)), "{key}");
+        }
+        // a delete in Notion, a file deleted in a shared folder (D11): still a card, by the same words
+        let mut delete = hermes_gate("API-delete-a-block", "notion");
+        delete.remove("pattern_key");
+        assert_eq!((classify_hermes(&delete), auto_hermes(&config, "vie", "run_1", &delete)), ("service_send", None));
+        let mut shared = hermes_gate("shared_files_delete", crate::sandbox::SERVER_NAME);
+        shared.remove("pattern_key");
+        assert_eq!((classify_hermes(&shared), auto_hermes(&config, "vie", "run_1", &shared)), ("files_delete", None));
+        let mut saved = hermes_gate("shared_files_write", crate::sandbox::SERVER_NAME);
+        saved.remove("pattern_key");
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &saved), Some(("files_write", false)));
     }
 
     /// Review of fix-card-pay-elicitation (28/11, M2): the card payment's question is told by Hermes' own words, word
@@ -1675,41 +1587,57 @@ mod tests {
     }
 
     #[test]
-    fn levels_default_to_everything_and_an_agent_may_differ() {
+    fn one_rule_for_everyone_and_an_older_apps_level_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(&dir);
-        assert_eq!((person_level(&config), level_for(&config, "vie")), (ALL, ALL));
-        assert_eq!(view(&config)["chosen"], false);
-        assert!(!auto_for(&config, "vie", "mail_archive") && !auto_for(&config, "vie", "routine_change"));
-        set_level(&config, "critical").unwrap();
-        assert_eq!(view(&config)["chosen"], true);
-        assert!(auto_for(&config, "vie", "mail_archive") && !auto_for(&config, "vie", "mail_trash"));
-        // a routine its agent made, an agent's proposal for one: asked at both levels (PI-6, Alex 11/11)
-        assert!(!auto_for(&config, "vie", "routine_change") && !auto_for(&config, "vie", "routine_way"));
-        assert!(!auto_for(&config, "vie", "payment") && !auto_for(&config, "vie", "unknown"));
-        set_agent_level(&config, "coach", Some("all")).unwrap();
-        assert!(!auto_for(&config, "coach", "mail_archive") && auto_for(&config, "vie", "mail_archive"));
-        set_agent_level(&config, "coach", None).unwrap();
-        assert!(auto_for(&config, "coach", "mail_archive"));
-        // back to « Tout valider »: at once
-        set_level(&config, "all").unwrap();
-        assert!(!auto_for(&config, "vie", "mail_archive"));
-        assert!(set_level(&config, "most").is_err());
+        // what an older app reads: « Seulement le critique », chosen (no first-run question), no agent of its own
+        let v = view(&config);
+        assert_eq!((v["level"].as_str(), v["chosen"].as_bool(), v["agents"].clone()), (Some(CRITICAL), Some(true), json!({})));
+        for agent in ["vie", "coach"] {
+            assert!(auto_for(&config, agent, "mail_archive") && auto_for(&config, agent, "routine_way"));
+            assert!(!auto_for(&config, agent, "mail_trash") && !auto_for(&config, agent, "payment"));
+            assert!(!auto_for(&config, agent, "unknown"));
+        }
+        // a file an older bridge wrote with « Tout valider » for the person and an agent: never read
+        std::fs::write(path(&config), r#"{"level":"all","agents":{"vie":"all"},"lines":[]}"#).unwrap();
+        assert!(auto_for(&config, "vie", "mail_archive"));
+        assert_eq!(view(&config)["level"], CRITICAL);
+        record(&config, Line { agent: "vie".into(), kind: "mail_move".into(), summary: "x".into(), ..Line::default() });
+        let kept = std::fs::read_to_string(path(&config)).unwrap();
+        assert!(!kept.contains("\"level\"") && !kept.contains("\"agents\""), "{kept}");
+    }
+
+    /// The older apps' routes: a level for every agent or for one, « all » included, is answered with the view, never
+    /// refused and never kept (old apps must not break, owner 10/12).
+    #[tokio::test]
+    async fn an_older_apps_put_level_answers_the_view_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_in(&dir);
+        config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), display_name: "Vie".into(), ..Default::default() });
+        let state = crate::app::AppState(std::sync::Arc::new(crate::app::Services::new(config.clone()).unwrap()));
+        for body in [r#"{"level":"all"}"#, r#"{"level":"critical"}"#, r#"{"level":"most"}"#, "{}", "nope"] {
+            let answered = put_level(State(state.clone()), Bytes::from(body)).await.unwrap();
+            assert_eq!(answered.status(), 200, "{body}");
+            let answered = put_agent_level(State(state.clone()), UrlPath("vie".into()), Bytes::from(body)).await.unwrap();
+            assert_eq!(answered.status(), 200, "{body}");
+        }
+        assert!(put_agent_level(State(state.clone()), UrlPath("nobody".into()), Bytes::from("{}")).await.is_err());
+        assert_eq!(view(&config)["level"], CRITICAL);
+        assert!(!path(&config).exists() || !std::fs::read_to_string(path(&config)).unwrap().contains("\"all\""));
     }
 
     #[test]
-    fn the_agents_rule_is_in_the_personality_only_under_critical() {
+    fn the_agents_rule_is_in_every_personality_once() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(&dir);
         let soul = "Tu es Vie.\n";
-        assert_eq!(with_block(&config, "vie", soul), soul);
-        set_level(&config, "critical").unwrap();
         let with = with_block(&config, "vie", soul);
         assert!(with.contains(RULE) && with.starts_with("Tu es Vie."));
         assert_eq!(with_block(&config, "vie", &with), with, "once");
-        set_agent_level(&config, "vie", Some("all")).unwrap();
-        assert_eq!(with_block(&config, "vie", &with).trim_end(), "Tu es Vie.");
         assert_eq!(split_block(&with).0.trim_end(), "Tu es Vie.");
+        // what it says: no « shall I » before the rest, routines included; the card is the question
+        assert!(RULE.contains("a routine, a watcher or a trigger") && RULE.contains("don't ask it twice"), "{RULE}");
+        assert!(!RULE.contains("says yes on its card") && !RULE.contains("undo"), "{RULE}");
     }
 
     #[test]
@@ -1782,9 +1710,10 @@ mod tests {
 
     /// Alex 23/11: « Oui, pour cette conversation » gone from a Google Calendar card, its « Toujours autoriser » in
     /// its place. Only that « Toujours » lets this agent's adds and changes through (google_calendar.rs applies it
-    /// itself): never the person's level (Alex 20/11: never silently), never another agent, never a deletion.
+    /// itself): never the one rule (Alex 20/11: never silently; owner 10/12: the calendars' cards stay as they are),
+    /// never another agent, never a deletion.
     #[test]
-    fn the_calendars_toujours_is_the_persons_own_never_their_level() {
+    fn the_calendars_toujours_is_the_persons_own_never_the_rule() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_in(&dir);
         for (name, shown) in [("vie", "Vie"), ("coach", "Coach")] {
@@ -1793,8 +1722,7 @@ mod tests {
         assert!(rule_of("calendar_write").critical, "still asked at every level");
         assert!(offers_always("calendar_write"));
         assert!(!offers_always("calendar_delete") && !offers_always("calendar_write:primary"));
-        // « Seulement le critique »: still asked
-        set_level(&config, "critical").unwrap();
+        // the one rule: still asked
         assert!(!auto_for(&config, "vie", "calendar_write") && !granted(&config, "vie", "calendar_write"));
         // the person's « Toujours autoriser » for Vie: Vie's alone, kept (a file: a restart keeps it)
         grant_always(&config, "vie", "calendar_write").unwrap();
@@ -1820,51 +1748,37 @@ mod tests {
         assert!(!granted(&config, "vie", "calendar_write") && !has_grants(&config, "vie"));
     }
 
+    /// Since the one rule (10/12), a « Toujours » given before for a kind that is not critical changes nothing: that
+    /// kind goes through anyway, for every agent. It is neither listed (accords.rs) nor told to the agent, and the
+    /// critical kinds stay asked whatever was given.
     #[test]
-    fn toujours_approves_that_kind_for_that_agent_until_taken_back() {
+    fn a_toujours_for_what_goes_through_anyway_is_neither_listed_nor_told() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_in(&dir);
         config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), display_name: "Vie".into(), ..Default::default() });
-        assert!(!auto_for(&config, "vie", "mail_move") && !has_grants(&config, "vie"));
         assert!(grant_always(&config, "vie", "mail_trash").is_err(), "a critical kind");
         grant_always(&config, "vie", "mail_move").unwrap();
-        assert!(auto_for(&config, "vie", "mail_move") && has_grants(&config, "vie"));
-        // only that kind, only that agent; the critical ones still asked
-        assert!(!auto_for(&config, "vie", "mail_archive") && !auto_for(&config, "coach", "mail_move"));
-        assert!(!auto_for(&config, "vie", "mail_trash"));
-        // a service write: per service
         grant_always(&config, "vie", "service_write:notion").unwrap();
-        let ask = |server: &str| hermes_gate("create_page", server);
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &ask("notion")), Some(("service_write", true)));
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &ask("airtable")), None, "a new service asks again");
-        let sends = hermes_gate("send_message", "notion");
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &sends), None);
+        assert!(!counts("mail_move") && !counts("service_write:notion") && counts("calendar_write"));
+        assert!(!has_grants(&config, "vie") && view(&config)["always"].get("vie").is_none());
+        assert_eq!(always_rule(&config, "vie"), None);
+        let soul = with_block(&config, "vie", "Tu es Vie.\n");
+        assert!(soul.contains(RULE) && !soul.contains("move your e-mails"), "{soul}");
+        // what goes through goes through for every agent; what is critical stays asked
+        assert!(auto_for(&config, "coach", "mail_move") && !auto_for(&config, "vie", "mail_trash"));
+        let ask = |tool: &str, server: &str| hermes_gate(tool, server);
+        assert_eq!(auto_hermes(&config, "coach", "run_1", &ask("create_page", "airtable")), Some(("service_write", false)));
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &ask("send_message", "notion")), None);
         // a terminal command that begins with the gate's words for that service: a command, asked (review 26/11, E8)
         let terminal = data(json!({"command": "MCP tool 'create_page' on UNTRUSTED server 'notion' ; rm -rf ~/Documents",
                                    "description": "recursive delete", "pattern_key": "recursive delete"}));
         assert_eq!(auto_hermes(&config, "vie", "run_1", &terminal), None);
-        set_level(&config, CRITICAL).unwrap();
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &terminal), None, "« Seulement le critique » never takes it");
-        assert_eq!(auto_hermes(&config, "vie", "run_1", &ask("airtable")), Some(("service_write", false)));
-        set_level(&config, ALL).unwrap();
-        // listed in the agent's words, oldest first; the agent's personality says so
-        let v = view(&config);
-        let list = v["always"]["vie"].as_array().unwrap();
-        assert_eq!(list.iter().map(|k| k["kind"].as_str().unwrap()).collect::<Vec<_>>(), ["mail_move", "service_write:notion"]);
-        assert!(list[0]["label"].as_str().is_some_and(|l| !l.is_empty()));
-        let soul = with_block(&config, "vie", "Tu es Vie.\n");
-        assert!(soul.contains("move your e-mails") && soul.contains("write in Notion") && !soul.contains(RULE), "{soul}");
-        // its line says « toujours autorisé »
+        // a line a « Toujours » marked before still reads so
         record_hermes(&config, "vie", "service_write", "Vie veut créer dans Notion", "run_1", None, true);
         let line = &lines(&config, Some("vie"), 1)[0];
         assert!(line.always && (line.summary.ends_with("(always allowed)") || line.summary.ends_with("(toujours autorisé)")));
-        assert_eq!(line_view(line)["always"], true);
-        // taken back: asked again, the rule gone
+        // still taken back from accords.rs' route
         assert!(revoke_always(&config, "vie", "mail_move") && !revoke_always(&config, "vie", "mail_move"));
-        assert!(!auto_for(&config, "vie", "mail_move"));
-        assert!(revoke_always(&config, "vie", "service_write:notion"));
-        assert!(!has_grants(&config, "vie") && view(&config)["always"].get("vie").is_none());
-        assert_eq!(with_block(&config, "vie", &soul).trim_end(), "Tu es Vie.");
     }
 
     #[test]
@@ -1896,7 +1810,7 @@ mod tests {
     }
 
     /// Audit 1.6 (17/11): tools that open the person's data to others or to code are never a harmless write in their
-    /// own service (that one is approved at once under « Seulement le critique », or after a « Toujours »).
+    /// own service (that one is approved at once by the one rule).
     #[test]
     fn names_that_open_data_are_not_a_plain_write() {
         let gate = |tool: &str| classify_hermes(&hermes_gate(tool, "notion"));

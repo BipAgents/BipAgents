@@ -516,11 +516,12 @@ fn the_words_of_the_card_and_of_the_line() {
     assert!(!same_origin("http://127.0.0.1:8/x", "http://127.0.0.1:9/g"));
 }
 
+/// Owner 10/12 (one rule): a new file and a new version of a document in the person's own space are no card any more.
 #[test]
-fn the_kinds_of_the_card_new_file_not_critical_with_undo_new_version_critical() {
+fn the_kinds_new_file_with_undo_and_new_version_both_not_critical() {
     let create = crate::approval_level::rule_of(KIND_CREATE);
     assert!(!create.critical && create.undo);
-    assert!(crate::approval_level::rule_of(KIND_REPLACE).critical);
+    assert!(!crate::approval_level::rule_of(KIND_REPLACE).critical);
     let item = |kind: &str| json!({"run_id": "bip-ok-x", "bip_ok": {"kind": kind}}).as_object().cloned().unwrap();
     assert_eq!(crate::approval_level::classify_card(&item(KIND_CREATE)), KIND_CREATE);
     assert_eq!(crate::approval_level::classify_card(&item(KIND_REPLACE)), KIND_REPLACE);
@@ -1016,10 +1017,10 @@ async fn review_onedrive_never_writes_inside_a_folder_shared_above_the_one_given
 }
 
 /// Review R3: a bridge put back to the version before (a rollback) still reads approval-level.json after a new file
-/// was made at once: today its `Undo` has no `drive_file`, the whole file fails to parse, and the person's level,
-/// her agents' levels and her « Toujours » are read as the defaults, then written over at the next change.
+/// was made at once: today its `Undo` has no `drive_file`, the whole file fails to parse, and the person's
+/// « Toujours » are read as the defaults, then written over at the next change.
 #[test]
-fn review_an_older_bridge_still_reads_the_levels_after_a_new_file_made_at_once() {
+fn review_an_older_bridge_still_reads_the_file_after_a_new_file_made_at_once() {
     #[derive(serde::Deserialize)]
     #[serde(tag = "what", rename_all = "snake_case")]
     #[allow(dead_code)]
@@ -1043,7 +1044,6 @@ fn review_an_older_bridge_still_reads_the_levels_after_a_new_file_made_at_once()
         lines: Vec<OldLine>,
     }
     let (_dir, config) = setup("http://127.0.0.1:9");
-    crate::approval_level::set_level(&config, "critical").unwrap();
     // (adapted to the fix: what undoes the new file is kept apart, drive-undo.json; the line, its « Annuler » shown)
     let line = record_made(
         &config,
@@ -1061,7 +1061,7 @@ fn review_an_older_bridge_still_reads_the_levels_after_a_new_file_made_at_once()
     let text = std::fs::read_to_string(std::path::Path::new(&config.data_dir()).join("approval-level.json")).unwrap();
     let old = serde_json::from_str::<OldBook>(&text);
     assert!(old.is_ok(), "the bridge before drive-write can't read it: {:?}", old.err());
-    assert_eq!(old.unwrap().level.as_deref(), Some("critical"));
+    assert_eq!(old.unwrap().lines.len(), 1);
 }
 
 /// Review B1 with the fix: the types made at once without a card are documents and pictures only (an HTML file only
@@ -1265,10 +1265,10 @@ async fn onedrive_a_parent_that_cant_be_read_now_is_said_as_such() {
 }
 
 /// Review 2, C3 the other way: a bridge on cc88657ce (before the fix) may have written a line whose `undo` is
-/// `{"what": "drive_file", …}`. This bridge still reads the person's level and her lines from that file (the line
-/// without « Annuler »), never the defaults; written again, the file is one every bridge reads.
+/// `{"what": "drive_file", …}`. This bridge still reads her lines from that file (the line without « Annuler »),
+/// never the defaults; written again, the file is one every bridge reads.
 #[test]
-fn a_line_written_by_the_first_drive_write_bridge_never_hides_the_levels() {
+fn a_line_written_by_the_first_drive_write_bridge_never_hides_the_others() {
     let (_dir, config) = setup("http://127.0.0.1:9");
     let file = std::path::Path::new(&config.data_dir()).join("approval-level.json");
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -1280,15 +1280,14 @@ fn a_line_written_by_the_first_drive_write_bridge_never_hides_the_levels() {
          "undo": {"what": "mail_job", "job": "j1"}},
     ]});
     std::fs::write(&file, old.to_string()).unwrap();
-    assert_eq!(crate::approval_level::person_level(&config), "critical", "the person's level, not the default");
-    assert_eq!(crate::approval_level::level_for(&config, "vie"), "all", "her agent's own level");
     let lines = crate::approval_level::lines(&config, Some("vie"), 10);
     assert_eq!(lines.len(), 2);
     let by = |id: &str| lines.iter().find(|l| l.id == id).unwrap().clone();
     assert!(by("l1").undo.is_none(), "the unknown undo dropped, the line kept");
     assert!(by("l2").undo.is_some(), "the others' undo kept");
     // a change writes it back: readable by every bridge (no `drive_file` left)
-    crate::approval_level::set_level(&config, "critical").unwrap();
+    crate::approval_level::record(&config, crate::approval_level::Line { agent: "coach".into(), kind: "mail_move".into(),
+                                                                         summary: "rangé".into(), ..Default::default() });
     assert!(!std::fs::read_to_string(&file).unwrap().contains("drive_file"));
     assert_eq!(crate::approval_level::lines(&config, Some("vie"), 10).len(), 2);
 }

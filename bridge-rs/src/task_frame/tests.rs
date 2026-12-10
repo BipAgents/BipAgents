@@ -56,11 +56,9 @@ fn epoch(d: chrono::DateTime<Tz>) -> f64 {
     d.timestamp() as f64
 }
 
-/// A routine its agent made in the person's own conversation, on.
+/// A routine its agent made in the person's own conversation, on (at once since 10/12).
 fn agents(config: &Config, name: &str, schedule: &str, ask: &Ask) -> Routine {
-    let r = routines::create_framed(config, "vie", name, schedule, "Fais-le.", None, Maker::Agent, ask).unwrap();
-    let card = r.card.clone().unwrap().id;
-    routines::answer(config, "vie", &card, "once").unwrap()
+    routines::create_framed(config, "vie", name, schedule, "Fais-le.", None, Maker::Agent, ask).unwrap()
 }
 
 fn asked() -> Ask {
@@ -173,25 +171,22 @@ fn every_agent_made_routine_watcher_and_trigger_has_an_owner_an_end_and_a_place(
 }
 
 #[test]
-fn a_once_yes_never_becomes_a_repeat() {
+fn an_agents_once_is_on_at_once_and_made_to_repeat_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let config = config_in(dir.path());
     let tomorrow = chrono::Utc::now() + chrono::Duration::days(1);
     let when = tomorrow.with_timezone(&PARIS).format("%Y-%m-%dT09:00").to_string();
-    let made = routines::create_framed(&config, "vie", "Dentiste", &when, "Rappelle-moi le dentiste.", None, Maker::Agent,
-                                       &asked()).unwrap();
-    let card = made.card.clone().unwrap().id;
-    // « Toujours » on its card is one « Oui », nothing kept for later cards
-    let r = routines::answer(&config, "vie", &card, "always").unwrap();
-    assert!(matches!(r.schedule, Schedule::Once { .. }) && r.repeat == Some(1) && !r.approx);
+    let r = routines::create_framed(&config, "vie", "Dentiste", &when, "Rappelle-moi le dentiste.", None, Maker::Agent,
+                                    &asked()).unwrap();
+    assert!(r.enabled && r.card.is_none() && matches!(r.schedule, Schedule::Once { .. }) && r.repeat == Some(1) && !r.approx);
     assert_eq!(routines::end_of(&r), End::Once);
     assert!(!crate::approval_level::offers_always("routine_change") && !crate::approval_level::offers_always(KIND));
-    // its agent making it repeat: a proposal, the routine as it was
+    // its agent making it repeat (owner 10/12): applied at once, « vers » its time, its one-run count gone
     let args = json!({"action": "update", "name": "Dentiste", "schedule": "every day at 8:00"}).as_object().cloned().unwrap();
     let called = routines::call_asked(&config, "vie", &args, None, true);
-    assert!(called.card.is_some());
+    assert_eq!(called.touched, Some((r.id.clone(), false)));
     let r = routines::get(&config, &r.id).unwrap();
-    assert!(matches!(r.schedule, Schedule::Once { .. }) && r.change.is_some());
+    assert!(matches!(r.schedule, Schedule::Cron { .. }) && r.change.is_none() && r.repeat.is_none() && r.approx);
 }
 
 #[test]
@@ -206,20 +201,18 @@ fn a_change_from_once_to_a_repeat_says_its_rhythm_and_end_in_the_summary() {
         .as_object()
         .cloned()
         .unwrap();
-    let (line, _) = routines::call_asked(&config, "vie", &args, None, true).card.unwrap();
+    routines::call_asked(&config, "vie", &args, None, true);
     let last = PARIS.from_local_datetime(&until.and_hms_opt(23, 59, 59).unwrap()).unwrap();
     let day = day_words("fr", epoch(last), PARIS);
-    assert_eq!(line, format!("Vie propose que la routine « Météo » se répète : chaque jour vers 8 h, jusqu'au {day}. D'accord ?"));
+    // applied at once (owner 10/12): its rhythm and its end as the routine's page says them
     let r = routines::get(&config, &r.id).unwrap();
-    let item = routines::change_item(&config, &r, r.change.as_ref().unwrap());
-    assert_eq!(item["bip_summary"], json!(line));
-    assert!(item["bip_detail"].as_str().unwrap().contains(&format!("→ Chaque jour vers 8 h, jusqu'au {day}")), "{item:?}");
-    // a repeat to another repeat: today's sentence
-    let r2 = agents(&config, "Agenda", "every day at 7:00", &asked());
-    let args = json!({"action": "update", "name": "Agenda", "schedule": "every day at 9:00"}).as_object().cloned().unwrap();
-    let (line, _) = routines::call_asked(&config, "vie", &args, None, true).card.unwrap();
-    assert_eq!(line, "Vie propose de modifier la routine « Agenda ». Garder ce changement ?");
-    assert!(routines::get(&config, &r2.id).unwrap().change.is_some());
+    assert!(r.change.is_none() && r.frame.until == Some(epoch(last)), "{:?}", r.frame);
+    let shown = routines::view_of(&config, &r);
+    assert_eq!(shown["ends"]["text"], json!(format!("jusqu'au {day}")), "{shown}");
+    // the words a proposal of before 10/12 still says on its card
+    assert_eq!(routines::repeat_sentence("fr", "Vie", "Météo", "chaque jour vers 8 h", Some(&format!("jusqu'au {day}"))),
+               format!("Vie propose que la routine « Météo » se répète : chaque jour vers 8 h, jusqu'au {day}. D'accord ?"));
+    assert_eq!(routines::change_sentence("fr", "Vie", "Agenda", false), "Vie propose de modifier la routine « Agenda ». Garder ce changement ?");
 }
 
 #[test]
@@ -351,14 +344,12 @@ fn repair_is_one_turn_and_only_through_existing_cards() {
     let note = routines::repair_note(&r);
     assert!(note.starts_with("<!--bip:repair\n") && note.contains("« Courriels »") && note.contains("failed 3 times in a row"));
     assert!(note.contains("routine_schedule") && note.contains("Change nothing any other way"), "{note}");
-    // its agent's fix: a proposal, back on only with the person's « Oui »
+    // its agent's fix (owner 10/12): applied at once, back on, its count of failures started again
     let args = json!({"action": "update", "name": "Courriels", "schedule": "every 3h"}).as_object().cloned().unwrap();
     let called = routines::call_asked(&config, "vie", &args, None, true);
-    let (_, card) = called.card.unwrap();
+    assert!(called.touched.is_some());
     let r = routines::get(&config, &r.id).unwrap();
-    assert!(!r.enabled && r.change.as_ref().is_some_and(|c| c.resumed));
-    let r = routines::answer(&config, "vie", &card, "once").unwrap();
-    assert!(r.enabled && !r.frame.repairing && r.frame.failures == 0 && r.next_run.is_some());
+    assert!(r.enabled && !r.frame.repairing && r.frame.failures == 0 && r.next_run.is_some() && r.change.is_none());
     assert_eq!(r.schedule, Schedule::Interval { minutes: 180 });
 }
 
@@ -874,10 +865,10 @@ fn review2_a_count_its_agent_proposes_on_its_own_never_passes_90_days_either() {
         .as_object()
         .cloned()
         .unwrap();
-    // its own idea (a routine's turn, not the person's): `asked` false
-    let (_, card) = routines::call_asked(&config, "vie", &args, None, false).card.unwrap();
+    // its own idea (a routine's turn, not the person's): `asked` false; applied at once (owner 10/12)
     let now = py::time_time();
-    let after = routines::answer(&config, "vie", &card, "once").unwrap();
+    let id = routines::call_asked(&config, "vie", &args, None, false).touched.unwrap().0;
+    let after = routines::get(&config, &id).unwrap();
     assert!(
         after.frame.until.is_some_and(|u| u <= now + DEFAULT_END_DAYS * DAY + 5.0) && after.frame.default_end,
         "100 000 runs every 2 h (about 23 years), no end within 90 days, no « Garder ? »: {:?} repeat {:?}",

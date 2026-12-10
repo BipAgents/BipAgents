@@ -64,10 +64,10 @@ async fn a_routine_starts_on_a_new_outlook_mail_its_text_kept_as_data() {
     assert!(!failed && read.contains("Soldes d'hiver"), "{read}");
 }
 
-/// The agent proposes one (`routine_trigger`) on its Outlook mailbox: a `bip-trig-` card the person turns on, as for
-/// an IMAP box; another agent's Outlook mailbox is refused.
+/// The agent makes one (`routine_trigger`) on its Outlook mailbox: on at once, no card (owner 10/12), as for an IMAP
+/// box; another agent's Outlook mailbox is refused.
 #[tokio::test]
-async fn an_agent_proposes_a_routine_on_its_outlook_mailbox() {
+async fn an_agent_makes_a_routine_on_its_outlook_mailbox() {
     let (url, _graph) = fake_graph().await;
     let dir = tempfile::tempdir().unwrap();
     let config = config_for(dir.path(), &url, true);
@@ -77,10 +77,10 @@ async fn an_agent_proposes_a_routine_on_its_outlook_mailbox() {
     assert_eq!(connect(&app, &h, "good").await.0, 200);
     let (failed, said) = tool(&app, "routine_trigger", json!({"action": "create", "kind": "mail", "name": "Banque",
         "prompt": "Dis-moi le montant.", "mailbox": "Outlook", "from": "banque.example"}), "h1").await;
-    assert!(!failed && said.contains("waits for your person's OK"), "{said}");
+    assert!(!failed && said.contains("is on"), "{said}");
     let t = bipbridge::triggers::load(&config).triggers[0].clone();
     assert_eq!(t.mail.as_ref().map(|m| m.account.as_str()), Some("outlook-1"));
-    assert!(!t.enabled && t.card.is_some(), "on without the person: {t:?}");
+    assert!(t.enabled && t.card.is_none(), "on at once, no card: {t:?}");
     // taken out of Outlook's agents: its mailbox refused
     assert_eq!(app.send_json("PUT", "/v1/outlook/agents", &h, &json!({"agents": []})).await.status, 200);
     let refused = app
@@ -104,8 +104,8 @@ async fn a_standing_rule_files_new_outlook_mail() {
     let state = app.app.state.clone();
     bipbridge::outlook_watch::look(&state).await; // nothing watched yet
     let (failed, said) = tool(&app, "mail_bulk", json!({"action": "move:Factures", "rule": true, "from": "factures@edf.fr", "mailbox": "Outlook"}), "h1").await;
-    assert!(!failed && said.contains("Rule card"), "{said}");
-    common::answer_card(&app, "bip-mailrule-", "once").await;
+    // a rule that files, never deletes: on at once (the one rule, owner 10/12), no card
+    assert!(!failed && said.contains("Approved at once"), "{said}");
     for _ in 0..100 {
         if graph.lock().unwrap().messages["m1"]["parentFolderId"] == "factures-id" {
             break;

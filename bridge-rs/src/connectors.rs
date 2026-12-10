@@ -1,15 +1,18 @@
 //! Connectors an agent makes on request (owner decision 2026-10-28, internal/next/agent-connectors.md; the apps' API:
 //! internal/next/agent-connectors-api.md). « Crée-moi un connecteur Garmin »: the agent builds a small MCP server (or a
 //! script) in its own sandbox, asks for the password with `ask_secret` (secrets.rs: a card, the vault), then registers
-//! it with `connector_register`: ONE approval card says what it does, the sites it reaches, the secrets it uses and
-//! when it runs. Approved, it appears in the agent's tools in the apps (icon, switch, detail page) and in its Hermes as
-//! an MCP entry of its own, `bipconn_<slug>`, served by the bridge, which runs the connector in the agent's sandbox for
-//! each call (connectors_run.rs).
+//! it with `connector_register`. One that uses a secret of the person's (or comes from a template, someone else's code)
+//! asks ONE approval card that says what it does, the sites it reaches, the secrets it uses and when it runs; one that
+//! uses none, a watcher's light check of a public page included, is approved at once and its agent says so (owner
+//! 10/12, the one rule: no card for a routine, a watcher or a trigger its agent makes; `needs_card`). Approved, it
+//! appears in the agent's tools in the apps (icon, switch, detail page) and in its Hermes as an MCP entry of its own,
+//! `bipconn_<slug>`, served by the bridge, which runs the connector in the agent's sandbox for each call
+//! (connectors_run.rs).
 //!
 //! What holds « l'agent ne voit pas ton mot de passe », all three together:
 //! - **the fingerprint**: approval pins a SHA-256 over the connector's folder and runs a copy of exactly those files;
 //!   any change (`connector_update`, or files changed in its folder, found before each run) means « à réapprouver »
-//!   and no run until the person approves again;
+//!   and no run until the person approves again (one with no secret is pinned again at once);
 //! - **the blanking**: whatever the connector sends back has every secret value (raw, URL-encoded, base64, hex)
 //!   replaced by « [secret] » before Hermes, the model, the history or a log line sees it;
 //! - **the allowed sites**: its container reaches only the hosts on its card, through the egress proxy's strict side.
@@ -688,9 +691,21 @@ pub(crate) async fn announce(state: &AppState, agent: &str, conn: &Connector, ca
     state.push.notify_bridge_card(agent, &line, "connector_request", &card.id).await;
 }
 
-/// The connector's files changed since approved (found before a run): « à réapprouver », a card for the person.
-pub async fn mark_changed(state: &AppState, agent: &AgentConfig, id: &str, now: &str) {
+/// The connector's files changed since approved (found before a run): « à réapprouver », a card for the person; one
+/// that needs no card (`needs_card`) pinned again at once (true: approved again, the run may go on).
+pub async fn mark_changed(state: &AppState, agent: &AgentConfig, id: &str, now: &str) -> bool {
     let config = state.config();
+    if get(&config, &agent.name, id).is_some_and(|c| !needs_card(&c) && c.card.is_none()) {
+        let _ = change(&config, |store| {
+            if let Some(conn) = find(store, &agent.name, id) {
+                conn.status = REAPPROVE.into();
+                conn.pending_fingerprint = now.to_string();
+            }
+        });
+        if approve_at_once(state, agent, id).await {
+            return true;
+        }
+    }
     let raised = change(&config, |store| {
         let conn = find(store, &agent.name, id)?;
         conn.status = REAPPROVE.into();
@@ -709,6 +724,7 @@ pub async fn mark_changed(state: &AppState, agent: &AgentConfig, id: &str, now: 
     if let Some((conn, card)) = raised {
         announce(state, &agent.name, &conn, &card).await;
     }
+    false
 }
 
 /// How a card's answer went.
@@ -742,6 +758,49 @@ fn wake(card: &str, approved: bool) {
     }
 }
 
+/// Whether a connector asks the person on a card before it runs: it uses one of their secrets (their password goes to
+/// its code and its sites: what the card shows and pins), or its code comes from a template (someone else's). Else its
+/// agent's own code with nothing of theirs (a watcher of a public page, a public API): approved at once (owner 10/12).
+pub fn needs_card(conn: &Connector) -> bool {
+    !conn.secrets.is_empty() || conn.from_template
+}
+
+/// A connector that needs no card, approved at once by the bridge (no push, no line in the conversation; one line in
+/// « Ce que tes agents font tout seuls »): as the person's « Oui » would (its files pinned, its tools found, its entry
+/// in Hermes). False: its files changed meanwhile (the caller asks the card instead).
+/// (Boxed and `Send` by its type: a run's checks call it, and an approval starts a run's icon fetch, so its future's
+/// type would otherwise depend on itself.)
+fn approve_at_once<'a>(
+    state: &'a AppState,
+    agent: &'a AgentConfig,
+    id: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    Box::pin(approve_at_once_now(state, agent, id))
+}
+
+async fn approve_at_once_now(state: &AppState, agent: &AgentConfig, id: &str) -> bool {
+    let config = state.config();
+    let mut approved = None;
+    for _ in 0..2 {
+        let Some(conn) = get(&config, &agent.name, id) else { return false };
+        if approve(state, agent, &conn, None).await == Answered::Approved {
+            approved = Some(conn);
+            break;
+        }
+    }
+    let Some(conn) = approved else { return false };
+    let conn = &conn;
+    let lang = crate::names::person_lang(&config, Some(&agent.name));
+    let change = if conn.approved_at.is_some() { "update" } else { "new" };
+    crate::approval_level::record(&config, crate::approval_level::Line {
+        agent: agent.name.clone(),
+        kind: "connector".into(),
+        summary: sentence(lang, &shown_name(&config, &agent.name), conn, change),
+        ..Default::default()
+    });
+    true
+}
+
 /// The person answered connector card `card_id` (the app or a notification).
 pub async fn answer(state: &AppState, card_id: &str, allow: bool, via: &str) -> Answered {
     let config = state.config();
@@ -770,9 +829,17 @@ pub async fn answer(state: &AppState, card_id: &str, allow: bool, via: &str) -> 
         wake(card_id, false);
         return Answered::Refused;
     }
+    approve(state, &agent_cfg, &conn, Some((&card, via))).await
+}
+
+/// Connector `conn` approved: by the person's answer to its card (`card`, with how it came), or at once (`None`,
+/// `approve_at_once`). Its files checked again, then copied and checked once more; changed meanwhile: a new card.
+async fn approve(state: &AppState, agent_cfg: &AgentConfig, conn: &Connector, card: Option<(&CardInfo, &str)>) -> Answered {
+    let config = state.config();
+    let agent = agent_cfg.name.clone();
     // The files approved are the ones on the card: checked again, then copied and checked once more.
     let code = code_dir(&config, &agent, &conn.id);
-    let source = runner::workspace(&config, &agent_cfg, &conn.folder);
+    let source = runner::workspace(&config, agent_cfg, &conn.folder);
     let wanted = conn.pending_fingerprint.clone();
     let pinned = tokio::task::spawn_blocking(move || -> Result<String, String> {
         match source {
@@ -791,8 +858,16 @@ pub async fn answer(state: &AppState, card_id: &str, allow: bool, via: &str) -> 
     .ok()
     .and_then(Result::ok);
     let Some(pinned) = pinned.filter(|p| *p == conn.pending_fingerprint) else {
-        // changed meanwhile: a new card with what is there now
-        let fresh = runner::workspace_fingerprint(&config, &agent_cfg, &conn.folder).await.and_then(Result::ok);
+        // changed meanwhile: a new card with what is there now (at once: those files, the caller tries once more)
+        let fresh = runner::workspace_fingerprint(&config, agent_cfg, &conn.folder).await.and_then(Result::ok);
+        if card.is_none() {
+            let _ = change(&config, |store| {
+                if let Some(c) = find(store, &agent, &conn.id) {
+                    c.pending_fingerprint = fresh.clone().unwrap_or_default();
+                }
+            });
+            return Answered::Changed;
+        }
         let replaced = change(&config, |store| {
             let c = find(store, &agent, &conn.id)?;
             c.pending_fingerprint = fresh.clone().unwrap_or_default();
@@ -803,17 +878,21 @@ pub async fn answer(state: &AppState, card_id: &str, allow: bool, via: &str) -> 
         })
         .ok()
         .flatten();
-        if let Some((c, card)) = replaced {
-            announce(state, &agent, &c, &card).await;
+        if let Some((c, fresh_card)) = replaced {
+            announce(state, &agent, &c, &fresh_card).await;
             // the call waiting for this card waits for the new one
-            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).insert(card_id.to_string(), card.id.clone());
-            if let Some((notify, _)) = waiters().remove(card_id) {
-                notify.notify_waiters();
+            if let Some((card, _)) = card {
+                REPLACED.lock().unwrap_or_else(|e| e.into_inner()).insert(card.id.clone(), fresh_card.id.clone());
+                if let Some((notify, _)) = waiters().remove(&card.id) {
+                    notify.notify_waiters();
+                }
             }
         }
         return Answered::Changed;
     };
-    record(&config, &agent, &conn, &card, true, via);
+    if let Some((card, via)) = card {
+        record(&config, &agent, conn, card, true, via);
+    }
     let _ = change(&config, |store| {
         if let Some(c) = find(store, &agent, &conn.id) {
             c.fingerprint = pinned.clone();
@@ -830,7 +909,8 @@ pub async fn answer(state: &AppState, card_id: &str, allow: bool, via: &str) -> 
         // its first check soon: what it sees then is where the comparisons start
         crate::watchers::approved(&config, &agent, &conn.id);
     }
-    tracing::info!(target: "bipbridge::connectors", agent = %agent, connector = %conn.id, fingerprint = %&pinned[..12], "connector approved by the person");
+    let by = if card.is_some() { "the person" } else { "the one rule (no secret)" };
+    tracing::info!(target: "bipbridge::connectors", agent = %agent, connector = %conn.id, fingerprint = %&pinned[..12], by, "connector approved");
     // its tools asked of its server, then its entry in the agent's Hermes; its icon in the background
     if let Some(tools) = runner::discover(state, &agent_cfg, &conn.id).await {
         let _ = change(&config, |store| {
@@ -850,10 +930,12 @@ pub async fn answer(state: &AppState, card_id: &str, allow: bool, via: &str) -> 
             }
         });
     }
-    register_now(state, &agent_cfg).await;
+    register_now(state, agent_cfg).await;
     let (s, a, id) = (state.clone(), agent_cfg.clone(), conn.id.clone());
     tokio::spawn(async move { runner::fetch_icon(&s, &a, &id).await });
-    wake(card_id, true);
+    if let Some((card, _)) = card {
+        wake(&card.id, true);
+    }
     Answered::Approved
 }
 
@@ -985,17 +1067,19 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": REGISTER,
             "description": format!("Register a connector you built at the person's request, so it appears in their \
-        tools: ONE approval card shows what it does, its sites, its secrets and when it runs. Once approved, its tools \
-        are yours (mcp__bipconn_<name>__<tool>); it runs in your isolated space with its secrets and only its sites. \
-        Any later change to its files needs the person's approval again. {BUILD} {WATCH}"),
+        tools. One that uses none of their secrets (a watcher of a public page, a public API) is on at once: tell them \
+        in a few words. One that uses a secret asks ONE approval card (what it does, its sites, its secrets, when it \
+        runs), and any later change to its files asks again. Then its tools are yours (mcp__bipconn_<name>__<tool>); it \
+        runs in your isolated space with its secrets and only its sites. {BUILD} {WATCH}"),
             "inputSchema": {"type": "object", "properties": fields,
                             "required": ["name", "sites", "description", "icon", "folder", "entry"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         }),
         json!({
             "name": UPDATE,
-            "description": "Change a connector you registered (its files, sites, secrets, schedule…): the person \
-        approves it again before it runs. Give its current name and only what changes.",
+            "description": "Change a connector you registered (its files, sites, secrets, schedule…): one that \
+        uses a secret of your person's is approved again on a card before it runs; one with none, at once. Give its \
+        current name and only what changes.",
             "inputSchema": {"type": "object", "properties": update_fields, "required": ["name"]},
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false},
         }),
@@ -1201,6 +1285,40 @@ fn apply_fields_in(base: &mut Connector, arguments: &Dict, creating: bool, zone:
     Ok(())
 }
 
+/// What an approved connector's agent reads: its tools are there, and the schedule it keeps itself.
+fn ready_text(schedule: &Option<Schedule>) -> String {
+    let routine = match schedule {
+        Some(s) if !s.mechanical => {
+            format!(" Its schedule ({}) is yours to keep: create a routine that calls its tool {} then.", s.when, s.tool)
+        }
+        _ => String::new(),
+    };
+    format!("its tools are available now (in a new conversation if you don't see them yet).{routine}")
+}
+
+/// A connector that needs no card (`needs_card`) approved at once, else its card raised and waited for.
+async fn at_once_or_card(state: &AppState, agent: &AgentConfig, conn: &Connector) -> anyhow::Result<Dict> {
+    let config = state.config();
+    if !needs_card(conn) && approve_at_once(state, agent, &conn.id).await {
+        let what = if conn.watch.is_some() { "watcher" } else { "connector" };
+        return Ok(text(&format!(
+            "« {} » is on (a {what} with none of your person's secrets needs no card): {} Tell your person in a few \
+             plain words what it does (they can turn it off in the app).",
+            conn.name,
+            ready_text(&conn.schedule)
+        )));
+    }
+    let card = new_card(if conn.approved_at.is_some() { "update" } else { "new" });
+    let raised = change(&config, |store| {
+        let c = find(store, &agent.name, &conn.id)?;
+        c.card = Some(card.clone());
+        Some(c.clone())
+    })?;
+    let Some(conn) = raised else { return Ok(refusal("That connector is gone.")) };
+    announce(state, &agent.name, &conn, &card).await;
+    Ok(waited(state, &card.id, &conn.name, &conn.schedule).await)
+}
+
 async fn waited(state: &AppState, card: &str, name: &str, schedule: &Option<Schedule>) -> Dict {
     let (card, answer) = wait_answer(card).await;
     if answer.is_some() {
@@ -1208,19 +1326,7 @@ async fn waited(state: &AppState, card: &str, name: &str, schedule: &Option<Sche
         crate::card_place::taken(&state.config(), &format!("{RUN_PREFIX}{card}"));
     }
     match answer {
-        Some(true) => {
-            let routine = match schedule {
-                Some(s) if !s.mechanical => format!(
-                    " Its schedule ({}) is yours to keep: create a routine that calls its tool {} then.",
-                    s.when, s.tool
-                ),
-                _ => String::new(),
-            };
-            text(&format!(
-                "The person approved « {name} »: its tools are available now (in a new conversation if you don't see \
-                 them yet).{routine}"
-            ))
-        }
+        Some(true) => text(&format!("The person approved « {name} »: {}", ready_text(schedule))),
         Some(false) => refusal(&format!(
             "The person refused « {name} »: it doesn't run. Don't register it again unless they ask you to."
         )),
@@ -1263,11 +1369,8 @@ async fn register_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict) 
     conn.proxy_token = py::token_urlsafe(24);
     conn.created_at = crate::vault::now();
     conn.updated_at = conn.created_at.clone();
-    let card = new_card("new");
-    conn.card = Some(card.clone());
     change(&config, |store| store.agents.entry(agent.name.clone()).or_default().push(conn.clone()))?;
-    announce(state, &agent.name, &conn, &card).await;
-    Ok(waited(state, &card.id, &conn.name, &conn.schedule).await)
+    at_once_or_card(state, agent, &conn).await
 }
 
 fn named(config: &Config, agent: &str, name: &str) -> Option<Connector> {
@@ -1313,8 +1416,7 @@ async fn update_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict) ->
         });
         register_now(state, agent).await;
     }
-    let card = new_card("update");
-    conn.card = Some(card.clone());
+    conn.card = None;
     conn.pending_fingerprint = fp;
     conn.status = if before.approved_at.is_some() { REAPPROVE.into() } else { PENDING.into() };
     conn.updated_at = crate::vault::now();
@@ -1329,9 +1431,9 @@ async fn update_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict) ->
     })?;
     if let Some(old) = &before.card {
         waiters().remove(&old.id);
+        crate::card_place::taken(&config, &format!("{RUN_PREFIX}{}", old.id));
     }
-    announce(state, &agent.name, &conn, &card).await;
-    Ok(waited(state, &card.id, &conn.name, &conn.schedule).await)
+    at_once_or_card(state, agent, &conn).await
 }
 
 /// A connector removed: its entry, its files, its icon (its secrets stay in the vault).
@@ -1622,8 +1724,8 @@ pub async fn call(state: &AppState, agent: &AgentConfig, name: &str, arguments: 
 }
 
 const INSTRUCTIONS: &str = "BipAgents connectors: build a connector the person asks for in your space, ask its \
-secrets with ask_secret (never in the conversation), then connector_register: the person approves it once and it \
-appears in their tools.";
+secrets with ask_secret (never in the conversation), then connector_register: it appears in their tools (one that \
+uses a secret after their approval on a card).";
 
 fn call_boxed<'a>(
     state: &'a AppState,

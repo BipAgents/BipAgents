@@ -121,13 +121,18 @@ flowchart TD
 > **Never on this path:** an « always » for a payment, a secret, a login or a command; the bridge answering a critical
 > card by itself; one « Oui » for several critical requests.
 
-**What is enforced.** Every action that is critical goes through a card the person answers in the app; the agent
-waits (or, when nobody follows the turn, the request is kept as a card and the turn ends). One table in
-`bridge-rs/src/approval_level.rs` (`TABLE`) classifies every kind of approval, the bridge's own cards and Hermes'.
-Critical, among others: anything that spends money or uses a card, a password, a secret or a login; sending in the
-person's name; deleting for good; running a connector (new code with secrets); sharing with other people; a command
-on the person's machine; using their home connection (the phone exit); starting an agent-made routine; going past a
-budget. No site needs the person's OK (since 09/12/2026: see [prompt injection](#%EF%B8%8F-prompt-injection)).
+**What is enforced.** ONE rule for everyone (owner decision 10/12/2026; the levels « Tout valider moi-même » and
+« Seulement le critique » are gone, an older app's level is ignored). Every action that is critical goes through a card
+the person answers in the app; the agent waits (or, when nobody follows the turn, the request is kept as a card and the
+turn ends). One table in `bridge-rs/src/approval_level.rs` (`TABLE`) classifies every kind of approval, the bridge's
+own cards and Hermes'. Critical: paying or using a card; writing to someone in the person's name (mail to a new
+address, a message to the family, sharing their free time with another household, an outside service's tool that
+sends, posts or isn't recognised); deleting (mail to the trash, a trash rule, an event, a file of a shared folder, a
+delete in an outside service); a password or a secret typed for the agent; a connector or watcher that uses one of the
+person's secrets (or comes from a template); the phone exit (each time); the calendars' adds and changes (as before);
+on a machine with no sandbox, Hermes' own card before a risky command or code; the person's choices (an agent, a plan,
+an offer, a repair) and the agents' questions. No site needs the person's OK (since 09/12/2026: see
+[prompt injection](#%EF%B8%8F-prompt-injection)).
 
 - **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
   on a café's site showed seven « Accordé » lines, three site cards and two asks in words: « 1 carte au maximum et
@@ -145,28 +150,33 @@ budget. No site needs the person's OK (since 09/12/2026: see [prompt injection](
   (with a strong vault password, their e-mail or details from « Coordonnées ») without the person seeing it before;
   they see it afterwards in « Ce que tes agents font tout seuls ». The cards that protect irreversible acts on the
   person's own data keep their behaviour outside a purchase: an event deleted from their calendar
-  (`calendar_delete`), mail to the trash (`mail_trash`, `mail_rule_trash`), changes to their notes (`notes_change`),
-  a file of their online documents replaced (`drive_replace`), a deletion in a shared folder (`files_delete`), mail
-  in their name to a new address (`held_mail`), a message to the family, a connector, a password typed, a payment.
+  (`calendar_delete`), mail to the trash (`mail_trash`, `mail_rule_trash`), a deletion in a shared folder
+  (`files_delete`), mail in their name to a new address (`held_mail`), a message to the family, a connector with a
+  secret, a password typed, a payment.
 
-- **Levels.** « Tout valider moi-même » (default: every card is asked) or « Seulement le critique »: then the bridge
-  answers the non-critical cards itself (sorting mail, a non-deleting mail rule, a small background task up to
-  0.50 €…), through the same code as the person's « Oui », and lists each one with « Annuler » where it can be undone.
-  **Critical kinds are never answered by the bridge.**
+- **Everything else the agent just does** (owner decision 10/12/2026). What is not critical is answered by the bridge
+  at once, through the same code as the person's « Oui »: no card, no notification, no « Annuler », never a line in the
+  conversation; one line in « Ce que tes agents font tout seuls » (the auto log). Among them: filing, labelling or
+  moving mail and a mail rule that doesn't delete; writing in the person's own services (a page in Notion or any MCP
+  service through Hermes' trust gate, told by Hermes' exact words with or without its `pattern_key`, as the card
+  payment is: a conversation's run comes without the key since Hermes 0.23, and until 10/12 such a write was asked
+  each time); a note in Obsidian, new, added to or changed (a copy is kept first); a document or a picture in their
+  online documents, new or a new version (the old one stays in the service's history; another type, an HTML page or an
+  archive that may fetch something when opened, still asks, review B1); a contact in Outlook; files in the agent's own
+  space; a routine, a trigger or a watcher its agent makes or changes (below). **Critical kinds are never answered by
+  the bridge.**
 - **Bound to the exact action.** A card carries what will be done: the site, the amount, the card, the identifier, the
   command. A « Oui » answers that request only. A request kept while nobody was there (`held_approvals.rs`) keeps a
   hash of the call's arguments as shown, and a later « Oui » is a one-use grant for that same call; a different call
   asks again.
 - **No « always » for what matters.** Hermes runs with `approvals.mode: manual` (outside an isolated sandbox, its risky
-  commands ask; inside one, see [isolation](#-isolation)). « Toujours autoriser » exists only for six non-critical
-  kinds (`ALWAYS_KINDS`: archiving, marking read, moving mail, a mail rule, writing in one service the person
-  connected, files in the agent's own space) and one critical kind its rule names (`own_always`: adding or changing
-  an event in the person's Google Calendar, its primary calendar only; their approval level never lets it through,
-  and deleting an event is asked each time), is granted only by the person's own answer (never by the bridge, a
-  relative or an agent tool), is listed in the agent's settings and can be taken back (a Google Calendar one also goes
-  when the agent is taken out of its list or Google Calendar is disconnected). It is never offered for a payment, a
-  secret, a login, a command or a family agent's card. When the app sends « always » on a Hermes approval,
-  the bridge answers Hermes « once » and keeps the rule itself, so it can be revoked.
+  commands ask; inside one, see [isolation](#-isolation)). « Toujours autoriser » is no longer offered on any card
+  (1.2); one given before still counts only for the critical kind its rule names (`own_always`: adding or changing an
+  event in the person's Google or Outlook calendar, its primary calendar only; the rule never lets it through, and
+  deleting an event is asked each time), is listed in Réglages › Validations and can be taken back (a calendar's also
+  goes when the agent is taken out of its list or the calendar is disconnected). One given before for a kind that is
+  not critical changes nothing since 10/12 and is not listed. When an app sends « always » on a Hermes approval, the
+  bridge answers Hermes « once ».
 - **Bulk requests fold, decisions don't.** Similar requests of one agent fold into one card (the same action on the
   same mail folder, the same kind of held request) with « Voir la liste ». A payment, a secret, an account, a site, a
   connector, a space or a tip never folds, and a critical held request never folds: one « Oui » can't delete an event,
@@ -174,8 +184,10 @@ budget. No site needs the person's OK (since 09/12/2026: see [prompt injection](
 - **Answers come from the person.** A relative's turn's approvals are answered by that relative, not the person
   (`app.rs`), and an agent tool can't answer a card.
 
-**What relies on the model.** Under « Seulement le critique », the agent is told not to ask « shall I…? » for what is
-not critical. Whether it asks a confirmation question in the conversation is the model's choice; the cards are not.
+**What relies on the model.** Every agent is told (its personality, `approval_level.rs` `RULE`) not to ask « shall
+I…? » for what is not critical, to say in a few words what it did, and that a critical tool's card is the question,
+never asked twice. Whether it asks a confirmation question in the conversation is the model's choice; the cards are
+not.
 
 ---
 
@@ -240,7 +252,13 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   and refuses any other tool in Hermes' dispatcher, whatever the model asks; the person's profile (USER.md) is left out
   of the prompt and nothing is written to the agent's memory. A Live call closes media and long-work tools the same way
   (patch 0024).
-- **Agent-made routines start off.** A routine an agent creates runs only after the person's answer to its card.
+- **Agent-made routines, triggers and watchers start at once** (owner decision 10/12/2026, made knowing audit PI-6): no
+  « La démarrer ? » card any more, nor one for an agent's change of a routine or its trigger; the agent says it made
+  it, and the person pauses or deletes it on its page. A watcher (a connector with `watch`) that uses none of the
+  person's secrets is approved at once too; one that uses a secret, and a template's, keeps its card. What still
+  stands: the content rule below, a routine's runs with the same caps, budget and brakes as any turn, and the cards of
+  what each run may then try (a payment, a message in the person's name, a deletion). Cards made before 10/12 (a
+  routine or a trigger waiting for its start, a proposal) are still listed and answered as they were.
 - **A brake on loops** (`loop_brake.rs`): a turn that repeats the same tool or call too often, or makes too many calls,
   is stopped by the bridge, whatever the model says.
 - **Unsafe browser addresses refused**: `file:`, `chrome:`, `devtools:`, `view-source:` and similar pages are refused
@@ -268,9 +286,14 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 > [!WARNING]
 > Said plainly, so nobody counts on more:
 >
-> - **A steered agent can still act within what needs no card.** It can read pages, move or archive mail where the
->   person allowed it without asking, write in its own files, start a small background task under « Seulement le
->   critique », and **send what it read to any site** (since 09/12/2026, no site needs a card).
+> - **A steered agent can still act within what needs no card.** It can read pages, move or archive mail, write in the
+>   person's own services, notes and online documents, write in its own files, start a small background task, and
+>   **send what it read to any site** (since 09/12/2026, no site needs a card).
+> - **What we gave up on 10/12/2026**, with the one rule: a page or a message that steers an agent can make it **set up
+>   a routine, a trigger or a watcher** that keeps running unattended with its tools (audit PI-6), or change one, with
+>   no card; and write or change things in the person's own services (a Notion page, a note, a document), each kept in
+>   the service's history or a copy, none sent to anyone by that write. The person sees it afterwards on the
+>   routine's page and in « Ce que tes agents font tout seuls ».
 > - **What we gave up on 09/12/2026**, with the site cards: a steered agent can send the person's mail, notes or
 >   Carnet text **in plain words** to any site not on the lists (a form, an address, an upload, a program's request):
 >   the quick check catches secrets, card numbers, encoded blobs and known-bad sites, not readable text. There is no

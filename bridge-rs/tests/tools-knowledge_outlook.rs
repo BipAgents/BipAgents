@@ -158,23 +158,12 @@ async fn connected_once_mail_read_searched_drafted_and_tidied_after_a_card() {
     assert!(!failed && overview.contains("domain:shop.example"), "{overview}");
     assert!(overview.contains("rule: true"), "standing rules offered as for the IMAP boxes: {overview}");
 
-    // tidied: ONE card first (« Non »: nothing moves), the flagged one and the person's own never
-    let before = writes(&graph).len();
+    // tidied at once, no card (the one rule, owner 10/12), the flagged one and the person's own never
     let archive = json!({"action": "archive", "domain": "shop.example"});
-    let ((failed, said), card) =
-        tokio::join!(tool(&app, "mail_bulk", archive.clone(), "h1"), common::answer_card(&app, "bip-ok-", "deny"));
-    assert!(failed && said.contains("said no"), "{said}");
-    assert_eq!(card["bip_ok"]["kind"], "mail_archive");
-    assert_eq!(card["bip_summary"], "Coach wants to archive 2 e-mails (from shop.example)");
-    assert_eq!(card["choices"], json!(["once", "deny"]));
-    // 1.2: no « Toujours autoriser » any more (Alex 29/11)
-    assert!(card.get("bip_always_kind").is_none(), "{card}");
-    assert!(!card["bip_detail"].as_str().unwrap().contains(">>>"), "{card}");
-    assert_eq!(writes(&graph).len(), before, "moved with no « Oui »");
-    // « Oui » (under « Seulement le critique » it goes through at once: tools-knowledge_outlook_plus.rs)
-    let ((failed, said), _) =
-        tokio::join!(tool(&app, "mail_bulk", archive.clone(), "h1"), common::answer_card(&app, "bip-ok-", "once"));
-    assert!(!failed && said.contains("2 e-mails archived in Outlook"), "{said}");
+    let (failed, said) = tool(&app, "mail_bulk", archive.clone(), "h1").await;
+    assert!(!failed && said.contains("2 e-mails archived in Outlook") && said.contains("at once"), "{said}");
+    let pending = app.get("/v1/approvals", &h).await.json();
+    assert!(!pending.to_string().contains("bip-ok-"), "{pending}");
     let job = said.split("Job ").nth(1).unwrap().split(':').next().unwrap().to_string();
     {
         let g = graph.lock().unwrap();
@@ -192,13 +181,15 @@ async fn connected_once_mail_read_searched_drafted_and_tidied_after_a_card() {
     assert!(failed && said.contains("never touched"), "{said}");
     let (failed, said) = tool(&app, "mail_bulk", json!({"action": "archive", "subject_contains": "promo"}), "h1").await;
     assert!(failed && said.contains("not enough"), "{said}");
-    // trash: critical, its own kind
+    // trash: critical, its own kind, its card says what (no « Toujours », 1.2)
     let ((failed, _), card) = tokio::join!(
         tool(&app, "mail_bulk", json!({"action": "trash", "from": "deals@mail.shop.example"}), "h1"),
         common::answer_card(&app, "bip-ok-", "once")
     );
     assert!(!failed);
     assert_eq!(card["bip_ok"]["kind"], "mail_trash");
+    assert_eq!(card["choices"], json!(["once", "deny"]));
+    assert!(card.get("bip_always_kind").is_none(), "{card}");
     assert_eq!(graph.lock().unwrap().messages["m3"]["parentFolderId"], "deleted-id");
 }
 
@@ -588,15 +579,14 @@ async fn review_an_outlook_tidying_card_is_never_answered_by_another_calls_level
     let (k, v) = auth();
     let h = [(k, v.as_str())];
     assert_eq!(connect(&app, &h, "good").await.0, 200);
-    // (1.1: under « Seulement le critique » a tidying goes through at once, as an IMAP box's; a « Toujours » for another
-    // kind makes another call's `settle_new` look at the cards all the same)
-    bipbridge::approval_level::grant_always(&config, "coach", "mail_move").unwrap();
+    // (since 10/12 the only Outlook tidying that asks is the trash; another call's `settle_new` looks at the cards
+    // after every call)
     let state = app.app.state.clone();
     let coach = config.agent(Some("coach")).cloned().unwrap();
     // another call of Coach starts now: the cards waiting before it
     let before = bipbridge::card_place::waiting(&state, "coach");
     let writes_before = writes(&graph).len();
-    let bulk = tool(&app, "mail_bulk", json!({"action": "archive", "domain": "shop.example"}), "h1");
+    let bulk = tool(&app, "mail_bulk", json!({"action": "trash", "domain": "shop.example"}), "h1");
     let other = async {
         // the Outlook card shows…
         for _ in 0..200 {
@@ -630,8 +620,7 @@ async fn review_an_outlook_undo_leaves_a_mail_the_person_moved_since() {
     let h = [(k, v.as_str())];
     assert_eq!(connect(&app, &h, "good").await.0, 200);
     let archive = json!({"action": "archive", "domain": "shop.example"});
-    let ((failed, said), _) =
-        tokio::join!(tool(&app, "mail_bulk", archive, "h1"), common::answer_card(&app, "bip-ok-", "once"));
+    let (failed, said) = tool(&app, "mail_bulk", archive, "h1").await;
     assert!(!failed && said.contains("2 e-mails archived"), "{said}");
     let job = said.split("Job ").nth(1).unwrap().split(':').next().unwrap().to_string();
     // the person files one of the two in « Factures » herself, in Outlook
@@ -809,7 +798,7 @@ async fn a_card_answered_after_outlook_was_taken_back_writes_nothing() {
         answer(&app, &h, &card, "once").await;
     };
     let ((failed, said), ()) =
-        tokio::join!(tool(&app, "mail_bulk", json!({"action": "archive", "domain": "shop.example"}), "h1"), flow);
+        tokio::join!(tool(&app, "mail_bulk", json!({"action": "trash", "domain": "shop.example"}), "h1"), flow);
     assert!(failed && said.contains("nothing was written"), "{said}");
     assert!(writes(&graph).is_empty(), "mails moved for an agent taken out");
     // chosen again: a mail flagged after the scan, before the « Oui », stays
@@ -821,10 +810,10 @@ async fn a_card_answered_after_outlook_was_taken_back_writes_nothing() {
         answer(&app, &h, &card, "once").await;
     };
     let ((failed, said), ()) =
-        tokio::join!(tool(&app, "mail_bulk", json!({"action": "archive", "domain": "shop.example"}), "h1"), flow);
-    assert!(!failed && said.contains("1 e-mails archived"), "{said}");
+        tokio::join!(tool(&app, "mail_bulk", json!({"action": "trash", "domain": "shop.example"}), "h1"), flow);
+    assert!(!failed && said.contains("1 e-mails put in"), "{said}");
     let g = graph.lock().unwrap();
-    assert_eq!(g.messages["m2"]["parentFolderId"], "archive-id");
+    assert_eq!(g.messages["m2"]["parentFolderId"], "deleted-id");
     assert_eq!(g.messages["m3"]["parentFolderId"], "inbox-id", "flagged since the scan, moved all the same");
 }
 

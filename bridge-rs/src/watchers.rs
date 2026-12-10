@@ -1,8 +1,9 @@
 //! Watchers, « veilleurs » (Alex, 2026-10-28): « préviens-moi quand un créneau se libère, quand le prix baisse, quand
 //! le colis bouge, quand il y a une nouvelle note… ». A watcher is a connector (connectors.rs) with `watch: {every,
 //! notify}`: a small program the agent writes in its connector folder that makes ONE light check and prints ONE JSON
-//! object, `{"state": …, "summary": "…", "condition": true|false}` (or just the state). The person approves it on the
-//! usual connector card (« Vérifie toutes les 15 min, ne réveille l'agent que si ça change »). Then the bridge runs it
+//! object, `{"state": …, "summary": "…", "condition": true|false}` (or just the state). Made by its agent with none of
+//! the person's secrets, it is on at once (owner 10/12, connectors.rs `needs_card`); one that uses a secret is approved
+//! on the usual connector card (« Vérifie toutes les 15 min, ne réveille l'agent que si ça change »). Then the bridge runs it
 //! on its own, with NO model call, exactly like a connector's call (connectors_run.rs: pinned files, its secrets, its
 //! sites only, blanked), and compares what it printed with the state the agent last knew:
 //!
@@ -1293,8 +1294,8 @@ pub fn repair_note(conn: &Connector, failures: u32, message: &str) -> String {
     format!(
         "<!--bip:watch\nYour person asked you to repair your watcher « {} »: it failed {failures} times in a row (its \
 last error: {}) and keeps trying, less often. Find out why with your tools: if a password or an access is refused, ask \
-for it again with ask_secret; if the site changed, fix its program and call connector_update (your person approves the \
-change on its card). Change nothing any other way, never remove nor switch it off (your person decides that), never \
+for it again with ask_secret; if the site changed, fix its program and call connector_update (one that uses a password \
+of theirs is approved again on its card). Change nothing any other way, never remove nor switch it off (your person decides that), never \
 a site that forbids automatic checks. Then tell your person, \
 in their language, in one or two short plain sentences, what you found and what you did or propose. Never write the \
 error's technical words, file names or tool names.\n-->",

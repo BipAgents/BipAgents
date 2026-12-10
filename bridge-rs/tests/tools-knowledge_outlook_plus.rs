@@ -40,12 +40,11 @@ async fn approved_lines(app: &common::TestApp, h: &[(&str, &str)]) -> Vec<Value>
 
 // -- 1. tidied by the level, with « Annuler » ---------------------------------------------------------------------------
 
-/// Under « Seulement le critique » an Outlook tidying is done at once, no card, as an IMAP box's: its line in « Validé
-/// pour toi » with « Annuler », which puts back only the mails still where it put them. Under « Tout demander » its card
-/// offers « Toujours autoriser » for that kind (as the IMAP cards do), and a « Toujours » given lets the next one
-/// through. The trash stays a card at every level. A `bip-ok-` card is still never answered by another call's level.
+/// The one rule (owner 10/12): an Outlook tidying is done at once, no card, as an IMAP box's: its line in « Ce que tes
+/// agents font tout seuls », whose undo route (no app shows an « Annuler » any more) puts back only the mails still
+/// where it put them. An older app's level changes nothing. The trash stays a card.
 #[tokio::test]
-async fn tidying_follows_the_level_as_the_imap_boxes_and_its_line_undoes_it() {
+async fn tidying_goes_at_once_as_the_imap_boxes_and_its_line_undoes_it() {
     let (url, graph) = fake_graph().await;
     let dir = tempfile::tempdir().unwrap();
     let app = common::TestApp::new(config_for(dir.path(), &url, true));
@@ -94,38 +93,22 @@ async fn tidying_follows_the_level_as_the_imap_boxes_and_its_line_undoes_it() {
     assert_eq!(card["bip_ok"]["kind"], "mail_trash");
     assert!(card.get("bip_always").is_none(), "« Toujours » offered for the trash: {card}");
 
-    // « Tout demander »: a card (1.2: never « Toujours autoriser » on it; an `always` is a plain « Oui »)
+    // an older app's « Tout demander »: ignored (the one rule, owner 10/12), marking read goes at once too, no card
     level(&app, &h, "all").await;
-    let ((failed, said), card) = tokio::join!(
-        tool(&app, "mail_bulk", json!({"action": "mark_read", "domain": "shop.example"}), "h1"),
-        common::answer_card(&app, "bip-ok-", "always")
-    );
-    assert!(!failed && said.contains("marked read"), "{said}");
-    assert_eq!((card["bip_ok"]["kind"].as_str(), card["bip_always_kind"].as_str()), (Some("mail_mark_read"), None), "{card}");
-    assert!(card.get("bip_always").is_none());
-    // a « Toujours » given before 1.2 lets the next one through, its line marked
-    bipbridge::approval_level::grant_always(&app.app.state.config(), "coach", "mail_mark_read").unwrap();
-    graph.lock().unwrap().messages.get_mut("m2").unwrap()["isRead"] = json!(false);
-    let (failed, said) = tool(&app, "mail_bulk", json!({"action": "mark_read", "from": "news@shop.example"}), "h2").await;
-    assert!(!failed && said.contains("marked read"), "{said}");
+    let (failed, said) = tool(&app, "mail_bulk", json!({"action": "mark_read", "domain": "shop.example"}), "h1").await;
+    assert!(!failed && said.contains("marked read") && said.contains("at once"), "{said}");
     assert!(cards(&app, &h, "bip-ok-").await.is_empty());
     let marked = approved_lines(&app, &h).await.into_iter().find(|l| l["kind"] == "mail_mark_read").unwrap();
-    assert_eq!(marked["always"], true, "{marked}");
-    // its « Annuler »: unread again
+    assert_eq!(marked["always"], false, "{marked}");
+    // its undo route (no app shows it): unread again
     let undone = app.send_json("POST", &format!("/v1/approvals/auto/{}/undo", marked["id"].as_str().unwrap()), &h, &json!({})).await;
     assert_eq!(undone.status, 200, "{}", undone.text());
     assert_eq!(graph.lock().unwrap().messages["m2"]["isRead"], false);
-    // another kind is still asked (its « Toujours » is for marking read only)
-    let ((_, _), card) = tokio::join!(
-        tool(&app, "mail_bulk", json!({"action": "archive", "domain": "shop.example"}), "h3"),
-        common::answer_card(&app, "bip-ok-", "deny")
-    );
-    assert_eq!(card["bip_ok"]["kind"], "mail_archive");
 }
 
-/// The rule of the review (B1) still holds with the « Toujours » of 1.1: under « Tout demander », with a « Toujours »
-/// for another kind (so another call's `settle_new` looks at the cards), an Outlook tidying card that waits for the
-/// person is never answered in her place.
+/// The rule of the review (B1) still holds with the one rule (10/12): another call's `settle_new` looks at the cards
+/// after every call, and an Outlook tidying card that waits for the person (a trash, the only one left) is never
+/// answered in her place.
 #[tokio::test]
 async fn a_tidying_card_is_still_never_answered_by_another_calls_level() {
     let (url, graph) = fake_graph().await;
@@ -135,12 +118,11 @@ async fn a_tidying_card_is_still_never_answered_by_another_calls_level() {
     let (k, v) = auth();
     let h = [(k, v.as_str())];
     assert_eq!(connect(&app, &h, "good").await.0, 200);
-    bipbridge::approval_level::grant_always(&config, "coach", "mail_move").unwrap();
     let state = app.app.state.clone();
     let coach = config.agent(Some("coach")).cloned().unwrap();
     let before = bipbridge::card_place::waiting(&state, "coach");
     let writes_before = writes(&graph).len();
-    let bulk = tool(&app, "mail_bulk", json!({"action": "archive", "domain": "shop.example"}), "h1");
+    let bulk = tool(&app, "mail_bulk", json!({"action": "trash", "domain": "shop.example"}), "h1");
     let other = async {
         card_shown(&app, &h, "bip-ok-").await;
         bipbridge::approval_level::settle_new(&state, &coach, &before, None).await
@@ -164,15 +146,13 @@ async fn standing_rules_on_outlook_as_on_the_imap_boxes() {
     let (k, v) = auth();
     let h = [(k, v.as_str())];
     assert_eq!(connect(&app, &h, "good").await.0, 200);
+    // a rule that files, never deletes: on at once (the one rule, owner 10/12), no card, its line says what
     let (failed, said) =
         tool(&app, "mail_bulk", json!({"action": "archive", "rule": true, "domain": "shop.example", "mailbox": "Outlook"}), "h1").await;
-    assert!(!failed && said.contains("Rule card"), "{said}");
-    let [card] = cards(&app, &h, "bip-mailrule-").await.try_into().unwrap_or_else(|c: Vec<Value>| panic!("{c:?}"));
-    assert!(card["bip_summary"].as_str().unwrap().contains("shop.example"), "{card}");
-    assert!(card["bip_detail"].as_str().unwrap().starts_with("Outlook › "), "{card}");
-    assert_eq!(card["bip_mail_rule"]["existing"], 2, "{card}");
-    assert!(writes(&graph).is_empty(), "filed before the « Oui »");
-    answer(&app, &h, &card, "once").await;
+    assert!(!failed && said.contains("Approved at once"), "{said}");
+    assert!(cards(&app, &h, "bip-mailrule-").await.is_empty());
+    let line = approved_lines(&app, &h).await.into_iter().find(|l| l["kind"] == "mail_rule").expect("its line");
+    assert!(line["summary"].as_str().unwrap().contains("shop.example"), "{line}");
     // the mails already there, filed in the background
     for _ in 0..100 {
         if graph.lock().unwrap().messages["m3"]["parentFolderId"] == "archive-id" {
@@ -215,12 +195,11 @@ async fn standing_rules_on_outlook_as_on_the_imap_boxes() {
     let (failed, said) = tool(&app, "mail_bulk", json!({"action": "archive", "rule": true, "list_id": "news.shop.example", "mailbox": "Outlook"}), "h1").await;
     assert!(failed && said.contains("sender"), "{said}");
 
-    // « Seulement le critique »: the rule's card goes through as an IMAP box's, its line with « Annuler » (stops it)
-    level(&app, &h, "critical").await;
+    // another rule: through as an IMAP box's, its line's undo route stops it
     let (failed, said) = tool(&app, "mail_bulk", json!({"action": "mark_read", "rule": true, "from": "help@service.example", "mailbox": "Outlook"}), "h1").await;
     assert!(!failed && said.contains("Approved at once"), "{said}");
     assert!(cards(&app, &h, "bip-mailrule-").await.is_empty());
-    let line = approved_lines(&app, &h).await.into_iter().find(|l| l["kind"] == "mail_rule").expect("its line");
+    let line = approved_lines(&app, &h).await.into_iter().filter(|l| l["kind"] == "mail_rule").find(|l| l["summary"].as_str().is_some_and(|s| s.contains("help@service.example"))).expect("its line");
     assert_eq!(line["undo"], true);
     for _ in 0..100 {
         if graph.lock().unwrap().messages["m5"]["isRead"] == true {
@@ -306,13 +285,13 @@ async fn two_accounts_each_its_own_and_one_disconnected() {
     let sam = id_of(&theirs, "Relevé de Sam");
     let (failed, read) = tool(&app, "mail_read", json!({"id": sam}), "h1").await;
     assert!(!failed && read.contains("info@banque.example"), "its id finds its account: {read}");
-    // a tidying card names the account when there are several
+    // a tidying card (the trash) names the account when there are several
     let ((_, _), card) = tokio::join!(
-        tool(&app, "mail_bulk", json!({"action": "archive", "domain": "shop.example", "mailbox": SECOND}), "h1"),
+        tool(&app, "mail_bulk", json!({"action": "trash", "domain": "shop.example", "mailbox": SECOND}), "h1"),
         common::answer_card(&app, "bip-ok-", "once")
     );
     assert!(card["bip_detail"].as_str().unwrap().contains(SECOND), "{card}");
-    assert_eq!(second.lock().unwrap().messages["s2"]["parentFolderId"], "archive-id");
+    assert_eq!(second.lock().unwrap().messages["s2"]["parentFolderId"], "deleted-id");
     assert_eq!(graph.lock().unwrap().messages["m2"]["parentFolderId"], "inbox-id", "the other account touched");
 
     // both calendars listed, each named
@@ -416,24 +395,12 @@ async fn a_contact_created_then_changed_on_cards_by_the_level() {
     named.sort();
     assert_eq!(named, vec!["contacts_add", "contacts_birthdays", "contacts_list_group", "contacts_search", "contacts_update"]);
 
-    // added: a card first (« Non »: nothing written), then « Oui »
+    // added at once, no card (the one rule, owner 10/12: a contact in their own service), its line kept
     let add = json!({"name": "Nina Durand", "phones": ["+33 6 00 00 00 01"], "emails": ["nina@example.org"],
                      "organization": "Kerfy", "birthday": "1991-04-02", "group": "Famille"});
-    let ((failed, said), card) =
-        tokio::join!(tool(&app, "contacts_add", add.clone(), "h1"), common::answer_card(&app, "bip-ok-", "deny"));
-    assert!(failed && said.contains("said no"), "{said}");
-    assert_eq!(card["bip_ok"]["kind"], "contacts_write", "{card}");
-    assert!(card["bip_summary"].as_str().unwrap().contains("Nina Durand"), "{card}");
-    assert!(card.get("bip_always").is_none(), "1.2: never « Toujours »: {card}");
-    // its fields by their plain names in the agent's language (English here), never Microsoft's keys (Alex 25/11)
-    let lines = card["bip_detail"].as_str().unwrap();
-    assert!(lines.contains("Mobile: +33 6 00 00 00 01") && lines.contains("Company: Kerfy"), "{lines}");
-    for key in ["mobilePhone", "emailAddresses", "companyName", "categories", "birthday", "displayName"] {
-        assert!(!lines.contains(key), "{key} in {lines}");
-    }
-    assert!(writes(&graph).is_empty(), "written with no « Oui »");
-    let ((failed, said), _) = tokio::join!(tool(&app, "contacts_add", add, "h1"), common::answer_card(&app, "bip-ok-", "once"));
+    let (failed, said) = tool(&app, "contacts_add", add, "h1").await;
     assert!(!failed && said.contains("Added"), "{said}");
+    assert!(cards(&app, &h, "bip-ok-").await.is_empty());
     let made = graph.lock().unwrap().contacts.iter().find(|c| c["displayName"] == "Nina Durand").cloned().expect("not added");
     assert_eq!(made["mobilePhone"], "+33 6 00 00 00 01");
     assert_eq!(made["emailAddresses"], json!([{"address": "nina@example.org", "name": "Nina Durand"}]));
@@ -445,8 +412,7 @@ async fn a_contact_created_then_changed_on_cards_by_the_level() {
     let id = id_of(&found, "Nina Durand");
     assert!(id.starts_with("outlook:"), "{id} / {found}");
 
-    // changed at once under « Seulement le critique », its line kept; a phone added, never one removed
-    level(&app, &h, "critical").await;
+    // changed at once, its line kept; a phone added, never one removed
     let (failed, said) =
         tool(&app, "contacts_update", json!({"id": id, "job": "Designer", "add_phones": ["+33 1 00 00 00 02"]}), "h2").await;
     assert!(!failed && said.contains("Changed"), "{said}");

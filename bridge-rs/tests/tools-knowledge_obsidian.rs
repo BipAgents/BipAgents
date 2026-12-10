@@ -1,6 +1,7 @@
 //! The person's Obsidian vault (obsidian.rs, obsidian_ob.rs): the sign-in typed into `ob` on a terminal of the
 //! bridge's (a fake `ob`, tests/fixtures/fake_ob.py, asks the same questions), the vault set up and synced, the
-//! agents chosen, and their tools: reads straight away, every write after the person's card.
+//! agents chosen, and their tools: reads and writes straight away (owner 10/12: a note in the person's own space needs
+//! no card; a copy is kept before a change).
 
 mod common;
 
@@ -81,9 +82,10 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// A vault already on the machine (a self-install): no sign-in; the agents chosen read at once and write after a card.
+/// A vault already on the machine (a self-install): no sign-in; the agents chosen read and write at once (owner 10/12,
+/// the one rule): a line in « Ce que tes agents font tout seuls », no card, a copy kept before a change.
 #[tokio::test]
-async fn a_local_vault_is_read_at_once_and_written_only_after_the_persons_yes() {
+async fn a_local_vault_is_read_and_written_at_once_with_no_card() {
     let dir = tempfile::tempdir().unwrap();
     let vault = dir.path().join("Coffre");
     std::fs::create_dir_all(vault.join("Projets")).unwrap();
@@ -114,59 +116,39 @@ async fn a_local_vault_is_read_at_once_and_written_only_after_the_persons_yes() 
     let (_, read) = tool(&app, "obsidian_read", json!({"note": "Projets/Maison"})).await;
     assert!(read.contains("## Travaux"), "{read}");
 
-    // a new note: a card first, « Oui », then written
-    let ((failed, said), card) = tokio::join!(
-        tool(&app, "obsidian_create", json!({"note": "Idées/Cadeaux", "text": "- un livre pour Chi"})),
-        common::answer_card(&app, "bip-ok-", "once")
-    );
+    // a new note: written at once, no card
+    let (failed, said) = tool(&app, "obsidian_create", json!({"note": "Idées/Cadeaux", "text": "- un livre pour Chi"})).await;
     assert!(!failed, "{said}");
-    assert_eq!(card["bip_summary"], "Coach wants to create the note « Cadeaux » in Obsidian");
-    assert_eq!(card["bip_detail"], "Folder: Idées\nNew note:\n- un livre pour Chi");
-    assert_eq!(card["bip_ok"]["kind"], "service_write");
-    assert!(card.get("bip_always").is_none(), "1.2: no « Toujours » on any card (Alex 29/11)");
     assert_eq!(std::fs::read_to_string(vault.join("Idées/Cadeaux.md")).unwrap(), "- un livre pour Chi");
     let (failed, said) = tool(&app, "obsidian_create", json!({"note": "Idées/Cadeaux", "text": "x"})).await;
     assert!(failed && said.contains("exists already"), "{said}");
-
-    // « Non »: nothing written
-    let ((failed, said), _) = tokio::join!(
-        tool(&app, "obsidian_append", json!({"note": "Projets/Maison", "heading": "Travaux", "text": "- isolation"})),
-        common::answer_card(&app, "bip-ok-", "deny")
-    );
-    assert!(failed && said.contains("said no"), "{said}");
-    assert!(!std::fs::read_to_string(vault.join("Projets/Maison.md")).unwrap().contains("isolation"));
-
-    // a change of text already there: critical, its before and after shown, a copy kept
-    let ((failed, said), card) = tokio::join!(
-        tool(&app, "obsidian_edit", json!({"note": "Projets/Maison", "find": "- toiture", "replace": "- toiture (devis reçu)"})),
-        common::answer_card(&app, "bip-ok-", "once")
-    );
-    assert!(!failed, "{said}");
-    assert_eq!(card["bip_ok"]["kind"], "notes_change");
-    assert!(card.get("bip_always").is_none(), "never « Toujours » for a change: {card}");
-    assert_eq!(card["bip_detail"], "Folder: Projets\nBefore:\n- toiture\nAfter:\n- toiture (devis reçu)");
-    assert!(std::fs::read_to_string(vault.join("Projets/Maison.md")).unwrap().contains("(devis reçu)"));
-    let backups = walk(&dir.path().join("data").join("obsidian").join("backups"));
-    assert_eq!(backups.len(), 1, "{backups:?}");
-    assert!(!std::fs::read_to_string(&backups[0]).unwrap().contains("devis"), "the copy is the old version");
-
-    // « Seulement le critique »: creating and adding go at once, a change is still asked
-    let level = app.send_json("PUT", "/v1/approval-level", &h, &json!({"level": "critical"})).await;
-    assert_eq!(level.status, 200, "{}", level.text());
+    // added under a heading: at once too
     let (failed, said) =
         tool(&app, "obsidian_append", json!({"note": "Projets/Maison", "heading": "Travaux", "text": "- isolation"})).await;
+    assert!(!failed, "{said}");
+    // a change of text already there: at once, a copy kept first
+    let (failed, said) =
+        tool(&app, "obsidian_edit", json!({"note": "Projets/Maison", "find": "- toiture", "replace": "- toiture (devis reçu)"})).await;
     assert!(!failed, "{said}");
     assert_eq!(
         std::fs::read_to_string(vault.join("Projets/Maison.md")).unwrap(),
         "# Maison\n\n## Travaux\n- toiture (devis reçu)\n- isolation\n"
     );
+    // a copy before each write to a note already there (the addition, the change)
+    let backups = walk(&dir.path().join("data").join("obsidian").join("backups"));
+    assert_eq!(backups.len(), 2, "{backups:?}");
+    assert!(backups.iter().all(|b| !std::fs::read_to_string(b).unwrap().contains("devis")), "the copies are the old versions");
+    // no card ever, three lines in « Ce que tes agents font tout seuls »; an older app's level changes nothing
+    let pending = app.get("/v1/approvals?agent=coach", &h).await.json();
+    assert!(!pending.to_string().contains("bip-ok-"), "{pending}");
     let auto = app.get("/v1/approvals/auto?agent=coach", &h).await.json();
+    let kinds: Vec<&str> = auto["items"].as_array().unwrap().iter().filter_map(|l| l["kind"].as_str()).collect();
+    assert_eq!(kinds, ["notes_change", "service_write", "service_write"], "{auto}");
     assert!(auto.to_string().contains("Coach wants to add to the note « Maison » in Obsidian"), "{auto}");
-    let ((failed, _), card) = tokio::join!(
-        tool(&app, "obsidian_edit", json!({"note": "Projets/Maison", "find": "- isolation", "replace": ""})),
-        common::answer_card(&app, "bip-ok-", "deny")
-    );
-    assert!(failed && card["bip_ok"]["kind"] == "notes_change");
+    let level = app.send_json("PUT", "/v1/approval-level", &h, &json!({"level": "all"})).await;
+    assert_eq!(level.status, 200, "{}", level.text());
+    let (failed, said) = tool(&app, "obsidian_edit", json!({"note": "Projets/Maison", "find": "- isolation", "replace": ""})).await;
+    assert!(!failed, "{said}");
 
     // the daily note, made where the vault's settings say
     std::fs::create_dir_all(vault.join(".obsidian")).unwrap();
@@ -257,10 +239,7 @@ async fn signing_in_from_the_app_sets_up_the_vault_and_syncs_both_ways() {
     assert!(found.contains("Journal/Lundi.md"), "{found}");
 
     // a write goes out at the next sync (the scheduler's, a few seconds after it; here asked by the app's button)
-    let ((failed, said), _) = tokio::join!(
-        tool(&app, "obsidian_append", json!({"note": "Journal/Lundi", "text": "- apporter le RIB"})),
-        common::answer_card(&app, "bip-ok-", "once")
-    );
+    let (failed, said) = tool(&app, "obsidian_append", json!({"note": "Journal/Lundi", "text": "- apporter le RIB"})).await;
     assert!(!failed, "{said}");
     assert_eq!(app.send_json("POST", "/v1/obsidian/sync", &h, &json!({})).await.status, 200);
     let remote = server.join("remote/v2/Journal/Lundi.md");
@@ -318,15 +297,15 @@ async fn adding_to_a_note_that_cant_be_read_never_replaces_it() {
     let (k, v) = auth();
     let h = [(k, v.as_str())];
     assert_eq!(app.send_json("PUT", "/v1/obsidian/agents", &h, &json!({"agents": ["coach"]})).await.status, 200);
-    assert_eq!(app.send_json("PUT", "/v1/approval-level", &h, &json!({"level": "critical"})).await.status, 200);
     let (_failed, said) = tool(&app, "obsidian_append", json!({"note": "Recettes", "text": "- sucre"})).await;
     let now = std::fs::read(vault.join("Recettes.md")).unwrap();
     assert!(now.starts_with(original), "the note's text is gone ({said}): {:?}", String::from_utf8_lossy(&now));
 }
 
-/// Review 20/11: a « Oui » given after the person disconnected the vault writes nothing (and makes no folder again).
+/// Review 20/11 (since 10/12 with no card): a write after the person disconnected the vault writes nothing (and makes
+/// no folder again).
 #[tokio::test]
-async fn a_yes_after_the_vault_was_disconnected_writes_nothing() {
+async fn a_write_after_the_vault_was_disconnected_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let vault = dir.path().join("Coffre");
     std::fs::create_dir_all(&vault).unwrap();
@@ -335,20 +314,9 @@ async fn a_yes_after_the_vault_was_disconnected_writes_nothing() {
     let (k, v) = auth();
     let h = [(k, v.as_str())];
     assert_eq!(app.send_json("PUT", "/v1/obsidian/agents", &h, &json!({"agents": ["coach"]})).await.status, 200);
-    let late_yes = async {
-        let card = loop {
-            let items = app.get("/v1/approvals", &h).await.json()["items"].clone();
-            if let Some(c) = items.as_array().and_then(|a| a.iter().find(|i| i["run_id"].as_str().is_some_and(|r| r.starts_with("bip-ok-"))).cloned()) {
-                break c;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        };
-        assert_eq!(app.send_json("DELETE", "/v1/obsidian", &h, &json!({})).await.status, 200);
-        let body = json!({"agent": card["agent"], "run_id": card["run_id"], "choice": "once"});
-        assert_eq!(app.send_json("POST", "/v1/approve", &h, &body).await.status, 200);
-    };
-    let ((failed, said), _) = tokio::join!(tool(&app, "obsidian_create", json!({"note": "Tard", "text": "x"})), late_yes);
-    assert!(failed && said.contains("no longer connected"), "{said}");
+    assert_eq!(app.send_json("DELETE", "/v1/obsidian", &h, &json!({})).await.status, 200);
+    let (failed, said) = tool(&app, "obsidian_create", json!({"note": "Tard", "text": "x"})).await;
+    assert!(failed, "{said}");
     assert!(!vault.join("Tard.md").exists());
 }
 

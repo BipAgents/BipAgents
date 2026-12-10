@@ -10,11 +10,10 @@
 //!                      bridge asks no `Mail.Send`
 //!     mail_overview    the newest headers counted by sender domain (mail_tidy.rs' overview)
 //!     mail_bulk        archive, mark_read, move:<folder>, trash (Deleted Items) by mail_tidy.rs' selectors, by the
-//!                      person's approval level as an IMAP box's (1.1, Alex 24/11: approval_level.rs `at_once`):
-//!                      « Seulement le critique » or their « Toujours » for that kind lets it through at once, its line
-//!                      in « Validé pour toi » with « Annuler » (`Undo::OutlookJob`); else ONE card (person_ok.rs,
-//!                      `bip-ok-`, kinds `mail_archive` / `mail_mark_read` / `mail_move` / `mail_trash`, « Toujours
-//!                      autoriser » but for the trash) before anything moves; the trash always asks. Then done here,
+//!                      one rule as an IMAP box's (approval_level.rs `at_once`): archive, mark read and move go
+//!                      through at once, a line in « Ce que tes agents font tout seuls » (its undo kept,
+//!                      `Undo::OutlookJob`, no app shows it); the trash asks ONE card (person_ok.rs, `bip-ok-`, kind
+//!                      `mail_trash`) before anything moves. Then done here,
 //!                      `MAX_PER_CARD` at most, kept `UNDO_DAYS` for its undo (`mail_bulk(action: "undo", job)`).
 //!                      `rule: true`, `rules`, `stop_rule`, `undo_rule`: the IMAP boxes' standing rules (outlook_rules.rs)
 //!

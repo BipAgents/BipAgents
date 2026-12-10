@@ -940,17 +940,17 @@ mod tests {
             AgentConfig { name: "cuisine".into(), display_name: "Cuisine".into(), ..Default::default() },
         );
         std::fs::create_dir_all(config.data_dir()).unwrap();
-        // the routine tool's call as agent_tools.rs makes it: in a member's own turn (`set_card_by`), else
-        // (`drop_asker`); its card id
+        // the routine tool's call as agent_tools.rs makes it (owner 10/12: made or changed at once, no card): in a
+        // member's own turn (`set_by`), else (`drop_asker`); the routine's id
         let call = |arguments: Value, member: Option<&str>| -> String {
             let Value::Object(arguments) = arguments else { panic!("an object") };
-            let called = routines::call_in_turn(&config, "cuisine", &arguments, None, true, None);
-            let (_, card) = called.card.unwrap_or_else(|| panic!("a card: {:?}", called.result));
+            let called = routines::call_in_turn(&config, "cuisine", &arguments, None, true);
+            let (id, made) = called.touched.clone().unwrap_or_else(|| panic!("a routine: {:?}", called.result));
             match member {
-                Some(household) => routines::set_card_by(&config, "cuisine", &card, household),
-                None => routines::drop_asker(&config, "cuisine", &card),
+                Some(household) => routines::set_by(&config, "cuisine", &id, household, made),
+                None => routines::drop_asker(&config, "cuisine", &id),
             }
-            card
+            id
         };
         let make = |name: &str, words: &str, member: Option<&str>| {
             call(json!({"action": "create", "name": name, "schedule": "every day at 7:00", "prompt": words}), member);
@@ -963,8 +963,8 @@ mod tests {
             .unwrap();
             session
         };
-        let at_8 = |name: &str, member: Option<&str>| {
-            call(json!({"action": "update", "name": name, "schedule": "every day at 8:00"}), member);
+        let at = |name: &str, hour: u32, member: Option<&str>| {
+            call(json!({"action": "update", "name": name, "schedule": format!("every day at {hour}:00")}), member);
         };
         let whose = |session: &str| routine_member(&config, "cuisine", session).map(|a| a.household);
 
@@ -972,27 +972,27 @@ mod tests {
         let marie = make("Traitement", "Rappelle-moi mon traitement contre le diabète", Some("marie"));
         assert_eq!(whose(&marie).as_deref(), Some("marie"));
         assert!(routine_member(&config, "cuisine", &marie).is_some_and(|a| !a.is_creator() && !a.name.is_empty()));
-        // Tom proposes « 8 h plutôt » (Marie may say no): its cards are his to see, its health nobody's
-        at_8("Traitement", Some("tom"));
+        // Tom changes it to « 8 h »: his to see now, its health nobody's
+        at("Traitement", 8, Some("tom"));
         let r = routines::all(&config, Some("cuisine")).into_iter().find(|r| r.name == "Traitement").unwrap();
-        assert_eq!(r.by.as_deref(), Some("tom"), "the cards follow as before");
+        assert_eq!(r.by.as_deref(), Some("tom"), "whose it is follows as before");
         assert_eq!(whose(&marie), None, "never Tom's");
-        // and it does not come back to Marie with a later proposal of hers
-        at_8("Traitement", Some("marie"));
+        // and it does not come back to Marie with a later change of hers
+        at("Traitement", 9, Some("marie"));
         assert_eq!(whose(&marie), None);
 
         // Léa's own change on her own routine: still hers
         let lea = make("Menus", "Propose-moi trois menus", Some("lea"));
-        at_8("Menus", Some("lea"));
+        at("Menus", 8, Some("lea"));
         assert_eq!(whose(&lea).as_deref(), Some("lea"));
         // her creator's change, outside her turn: nobody's
-        at_8("Menus", None);
+        at("Menus", 9, None);
         assert_eq!(whose(&lea), None);
 
         // the creator's routine: nobody's, and a member's proposal does not make it hers
         let his = make("Courses", "Fais la liste des courses", None);
         assert_eq!(whose(&his), None);
-        at_8("Courses", Some("tom"));
+        at("Courses", 8, Some("tom"));
         assert_eq!(whose(&his), None);
 
         assert_eq!(routine_member(&config, "potager", &marie), None, "another agent's");

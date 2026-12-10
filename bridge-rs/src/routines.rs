@@ -14,11 +14,14 @@
 //! message and no push. ONE control: the « Me prévenir » that only stopped the push (`notify`) is folded into it. While the month's AI credit is used up a due run is skipped (one note per agent, credit.rs).
 //!
 //! The agents make them with the bridge's tool `routine_schedule` (Hermes' `cronjob` toolset is turned off in their
-//! profiles, tool_diet.rs): OFF until the person says « Oui » to ONE card (`bip-rout-<card>`) showing all it will run
-//! (Alex 11/11, below); an agent's change is a proposal with a card of its own. The apps make them with these routes
-//! (the bridge key), in Hermes' job shape so their models stay; their form asks whether it is silent (`muted`):
+//! profiles, tool_diet.rs): on at once, and its agent says so (owner 10/12, the one rule: no « La démarrer ? » card any
+//! more, knowing a trapped page could make an agent install one, audit PI-6; the content rules stay, souls.rs); an
+//! agent's change (its words, its time, its end, back on) is applied at once too. A card made before 10/12 (a routine
+//! waiting for its start, a proposal) is still listed and answered as it was (`answer`). The apps make them with these
+//! routes (the bridge key), in Hermes' job shape so their models stay; their form asks whether it is silent (`muted`):
 //!
-//!     GET    /v1/agents/{agent}/routines          {jobs}  (each `waits_for_answer`: its start or a proposal waits;
+//!     GET    /v1/agents/{agent}/routines          {jobs}  (each `waits_for_answer`: its start or a proposal of before
+//!                                                 10/12 waits;
 //!                                                 `schedule_shown`: when, in words ready to show, schedule_words.rs)
 //!     POST   /v1/agents/{agent}/routines          {name, schedule, prompt, muted?}  -> {job}   (no muted: not silent)
 //!     PATCH  /v1/routines/{id}                    {name?, schedule?, prompt?, muted?} -> {job}
@@ -667,9 +670,9 @@ impl Ask {
 pub enum Maker {
     /// The person (in the app): on at once, silent or not as they chose.
     Person { muted: bool },
-    /// Its agent (`routine_schedule`): OFF until the person says « Oui » to its card, which shows all it will run (Alex
-    /// 11/11, security audit PI-6: one hostile e-mail must not get a standing unattended routine); not silent, as a
-    /// routine the person makes without choosing (they can make it silent on its page).
+    /// Its agent (`routine_schedule`): on at once, no card (owner 10/12; was OFF until a « Oui » to its card since 11/11,
+    /// audit PI-6); not silent, as a routine the person makes without choosing (they can make it silent on its page);
+    /// « vers » its time and, made on its own with no end, ending within 90 days (task_frame.rs).
     Agent,
 }
 
@@ -718,7 +721,7 @@ pub fn create_framed(
         frame,
         schedule,
         skills: Vec::new(),
-        enabled: !proposed,
+        enabled: true,
         muted: by == Maker::Person { muted: true },
         notify: true,
         origin: origin.unwrap_or("").to_string(),
@@ -727,10 +730,10 @@ pub fn create_framed(
         last_status: String::new(),
         last_session: String::new(),
         created: now,
-        card: proposed.then(|| Card { id: py::token_hex(6), at: now }),
+        card: None,
         suggested_silent: None,
         change: None,
-        awaits_start: proposed,
+        awaits_start: false,
         by: None,
         asker: None,
         say: None,
@@ -739,12 +742,17 @@ pub fn create_framed(
     };
     // an end before its first run: it would never run (review C10)
     let first = next_run_of(&routine, now, zone);
+    if proposed && first.is_none() {
+        // its agent's, on at once (owner 10/12): a time already passed would never run, said now (it lapsed at the
+        // start card's answer before)
+        return Err("that time has passed already: give a time to come".into());
+    }
     if let (Some(until), Some(first)) = (routine.frame.until, first) {
         if first > until {
             return Err("until: that end comes before its first run; give a later one (or no end)".into());
         }
     }
-    routine.next_run = if proposed { None } else { first };
+    routine.next_run = first;
     change(config, |b| b.routines.push(routine.clone()));
     Ok(routine)
 }
@@ -1144,32 +1152,27 @@ pub fn card_by(config: &Config, agent: &str, card_id: &str) -> Option<String> {
         .and_then(|r| r.by)
 }
 
-/// The routine of card `card_id` (its start or a change) is `household`'s: a family member asked for it. Its start card:
-/// her own words, she is its `asker`; another's change or resume: it no longer is anybody's (`asker`).
-pub fn set_card_by(config: &Config, agent: &str, card_id: &str, household: &str) {
+/// Routine `id`, just made (`made`) or changed by its agent in a family member's own turn, is `household`'s: she asked
+/// for it. Made: her own words, she is its `asker`; another's change: it no longer is anybody's (`asker`).
+pub fn set_by(config: &Config, agent: &str, id: &str, household: &str, made: bool) {
     change(config, |b| {
-        for r in b.routines.iter_mut().filter(|r| r.agent == agent) {
-            let start = r.card.as_ref().is_some_and(|c| c.id == card_id);
-            if start || r.change.as_ref().is_some_and(|c| c.card.id == card_id) {
-                r.by = Some(household.to_string());
-                if start {
-                    r.asker = Some(household.to_string());
-                } else if r.asker.as_deref() != Some(household) {
-                    r.asker = None;
-                }
+        if let Some(r) = b.routines.iter_mut().find(|r| r.agent == agent && r.id == id) {
+            r.by = Some(household.to_string());
+            if made {
+                r.asker = Some(household.to_string());
+            } else if r.asker.as_deref() != Some(household) {
+                r.asker = None;
             }
         }
     });
 }
 
-/// A card for the routine of card `card_id` made outside a family member's own turn (her creator's turn, the agent's
-/// own: a change, a resume): its words are no longer only hers, it is nobody's (`asker`).
-pub fn drop_asker(config: &Config, agent: &str, card_id: &str) {
+/// Routine `id` made or changed outside a family member's own turn (her creator's turn, the agent's own): its words are
+/// no longer only hers, it is nobody's (`asker`).
+pub fn drop_asker(config: &Config, agent: &str, id: &str) {
     change(config, |b| {
-        for r in b.routines.iter_mut().filter(|r| r.agent == agent && r.asker.is_some()) {
-            if r.card.as_ref().is_some_and(|c| c.id == card_id) || r.change.as_ref().is_some_and(|c| c.card.id == card_id) {
-                r.asker = None;
-            }
+        if let Some(r) = b.routines.iter_mut().find(|r| r.agent == agent && r.id == id && r.asker.is_some()) {
+            r.asker = None;
         }
     });
 }
@@ -2478,9 +2481,9 @@ pub fn tool() -> Value {
     weekday at 9, every 2 hours, once tomorrow at 18:00). `create` (name, schedule, prompt: what to do each time, in your \
     person's words), `list`, `update` (name: the routine's; schedule and/or prompt), `pause`, `resume`, `run` (now, \
     once), `delete`. A schedule: a cron expression (`30 7 * * 1-5`), `every 2h`, `every day at 7:30`, `weekdays at 9am`, \
-    `every monday 18h`, or a date and time (`2026-11-04T18:00`). `create` makes it, but it does not run until your \
-    person says yes on its card in the app, which shows them all of its prompt. Its reports then come to them in the \
-    conversation, with a notification; they can make it silent on the routine's page. Say how it ends: `until` (a date) or \
+    `every monday 18h`, or a date and time (`2026-11-04T18:00`). `create` makes it and it is on at once (and `update` \
+    changes it at once): tell your person in a few plain words what it does and when. Its reports come to them in the \
+    conversation, with a notification; they can make it silent, pause or delete it on the routine's page. Say how it ends: `until` (a date) or \
     `repeat` (a number of runs) when your person said so; one you set up on your own with no end: after 90 days your \
     person is asked whether to keep it, and it never stops without them. On a clock it runs « around » its time (a few minutes before or after): `approx: false` only when your person \
     asked for an exact time. For something that should react to an e-mail or a link, use routine_trigger instead.",
@@ -2505,8 +2508,8 @@ fn arg(arguments: &Dict, key: &str) -> String {
 pub struct Called {
     pub result: Dict,
     pub run: Option<String>,
-    /// (its sentence, its card id: the push's reference, as routine_trigger's)
-    pub card: Option<(String, String)>,
+    /// The routine this call made (true) or changed (false): whose it is in a family's conversation (`set_by`).
+    pub touched: Option<(String, bool)>,
     /// What the agent did that the person reads in the Boîte (`tell_done`): a routine paused or deleted.
     pub notice: Option<(Routine, Done)>,
 }
@@ -2593,12 +2596,12 @@ fn ask_of(arguments: &Dict, zone: Tz, asked: bool) -> Result<Ask, String> {
 /// `routine_schedule`; `asked`: in a turn of its person's own conversation (agent_tools.rs `persons_own_call`): no
 /// default end for what it makes then (task_frame.rs).
 pub fn call_asked(config: &Config, agent: &str, arguments: &Dict, origin: Option<&str>, asked: bool) -> Called {
-    call_in_turn(config, agent, arguments, origin, asked, None)
+    call_in_turn(config, agent, arguments, origin, asked)
 }
 
-/// `call_asked` in the turn `run` the hub follows (agent_tools.rs): the yes turn of a smart offer may start the
-/// routine its card showed there, and in no other turn (offer_ideas.rs `started_by_yes`, review B1).
-pub fn call_in_turn(config: &Config, agent: &str, arguments: &Dict, origin: Option<&str>, asked: bool, run: Option<&str>) -> Called {
+/// `routine_schedule` in a turn (agent_tools.rs). The routine its agent makes is on at once (owner 10/12): a smart
+/// offer's « Oui » needs nothing more to start it.
+pub fn call_in_turn(config: &Config, agent: &str, arguments: &Dict, origin: Option<&str>, asked: bool) -> Called {
     let zone = zone(config);
     let mine = all(config, Some(agent));
     let name = arg(arguments, "name");
@@ -2608,7 +2611,7 @@ pub fn call_in_turn(config: &Config, agent: &str, arguments: &Dict, origin: Opti
         format!("« {} » ({}), next run {}", r.name, v["schedule_display"].as_str().unwrap_or(""), v["next_run_at"])
     };
     let action = arg(arguments, "action");
-    let (mut card, mut notice) = (None, None);
+    let (mut touched, mut notice) = (None, None);
     let (text, error, run) = match (action.as_str(), named) {
         ("create", _) => {
             let by = Maker::Agent;
@@ -2632,15 +2635,7 @@ name for this one.",
                     create_framed(config, agent, &name, &arg(arguments, "schedule"), &prompt, origin, by, &ask)
                 });
             match made {
-                Ok(r) if r.card.is_some() && crate::offer_ideas::started_by_yes(config, agent, &r, run) => {
-                    // the routine a smart offer's card showed (its rhythm, its end): the person's « Oui » was its start
-                    let card_id = r.card.as_ref().map(|c| c.id.clone()).unwrap_or_default();
-                    let started = answer(config, agent, &card_id, "once").unwrap_or(r);
-                    (format!("Routine made and started: « {} ». Your person's « Oui » to your offer, which showed its \
-rhythm and its end, was its start: no card.", started.name), false, None)
-                }
                 Ok(r) => {
-                    card = r.card.as_ref().map(|c| (card_sentence(config, &r), c.id.clone()));
                     let when = view(&r, zone)["schedule_display"].as_str().unwrap_or("").to_string();
                     let ends = match (end_of(&r), r.frame.default_end) {
                         (crate::task_frame::End::Date(at), true) => format!(
@@ -2649,9 +2644,10 @@ rhythm and its end, was its start: no card.", started.name), false, None)
                         ),
                         _ => String::new(),
                     };
-                    (format!("Routine made: « {} » ({when}). It is not running: it starts only when your person \
-says yes on its card in the app (if they say no, it is deleted).{ends} Tell them it waits for their OK, in plain words.",
-                        r.name), false, None)
+                    tracing::info!(target: "bipbridge::routines", agent, routine = %r.id, "routine made by its agent, on at once");
+                    touched = Some(r.id.clone());
+                    (format!("Routine made and on: « {} » ({when}).{ends} Tell your person in a few plain words what \
+it does and when (they can pause or delete it on its page).", r.name), false, None)
                 }
                 Err(e) => (e, true, None),
             }
@@ -2700,12 +2696,12 @@ in the app. Do not try to run it.",
             );
             (text, true, None)
         }
-        // paused for its repair (§4.1 rule 6): the « Réparer » turn changes it through its card, never runs it; it runs
-        // again only after the person's « Oui » to that change (bench 1.1: a DeepSeek repair turn ran it at once)
+        // paused for its repair (§4.1 rule 6): the « Réparer » turn fixes it with `update`, which turns it back on (owner
+        // 10/12: at once), never runs it as it is (bench 1.1: a DeepSeek repair turn ran it at once)
         ("run", Some(r)) if r.frame.repairing && !r.enabled => {
             let text = format!(
-                "Routine « {} » is paused while you repair it: do not run it. Propose the fix with action update; it \
-runs again only after your person says yes on that card.",
+                "Routine « {} » is paused while you repair it: do not run it as it is. Fix it with action update: that \
+turns it back on.",
                 r.name
             );
             (text, true, None)
@@ -2722,9 +2718,9 @@ runs again only after your person says yes on that card.",
             let (schedule, prompt) = (arg(arguments, "schedule"), runnable(&arg(arguments, "prompt")));
             let ask = ask_of(arguments, zone, asked).unwrap_or_default();
             let now = py::time_time();
-            // an `update` is a proposal kept aside, a `resume` of one that is off waits too: the routine as approved
-            // until the person's « Oui » (PI-6: a hostile e-mail could rewrite a trusted routine, unseen)
-            let (mut asked, mut dropped, mut paused) = (None, None, false);
+            // an `update` or a `resume` is applied at once (owner 10/12, the one rule; was a proposal with a card since
+            // 11/11, audit PI-6): the agent says what it changed
+            let (mut applied, mut dropped, mut paused) = (None, None, false);
             let done = update(config, &r.id, |x| {
                 match act {
                     "pause" => {
@@ -2788,39 +2784,33 @@ runs again only after your person says yes on that card.",
                                 return Err("until: that end comes before its first run; give a later one (or no end)".into());
                             }
                         }
-                        // « Réparer » answered: its proposal turns it back on with the person's « Oui »
+                        // « Réparer » answered: its fix turns it back on
                         back = (back || act == "resume" || x.frame.repairing) && !x.enabled;
                         let framed = until.is_some() || repeat.is_some() || approx.is_some_and(|a| a != x.approx);
-                        if words == x.prompt && clock == x.schedule && !back && !framed {
-                            dropped = dropped_proposal(x); // nothing left to ask
-                        } else {
-                            let card = Card { id: py::token_hex(6), at: py::time_time() };
-                            let proposal = Change { card, resumed: back, prompt: words, schedule: clock, until,
-                                                    default_end, repeat, approx };
-                            asked = Some(x.change.replace(proposal).map(|c| c.card.id));
+                        // a proposal of before 10/12 waiting: its card goes, this call says what it is now
+                        dropped = dropped_proposal(x);
+                        if words != x.prompt || clock != x.schedule || back || framed {
+                            // applied at once (owner 10/12: no card), as a « Oui » to that proposal applied it
+                            let card = Card { id: String::new(), at: now };
+                            let change = Change { card, resumed: back, prompt: words, schedule: clock, until,
+                                                  default_end, repeat, approx };
+                            settle_change(x, change, true, zone);
+                            applied = Some(back);
                         }
                     }
                 }
                 Ok(())
             });
-            match (done, asked) {
-                (Ok(Some(x)), Some(replaced)) => {
-                    withdraw(config, replaced); // the newer card asks
-                    let ch = x.change.as_ref();
-                    card = ch.map(|c| (change_line(config, &x, c), c.card.id.clone()));
-                    tracing::info!(target: "bipbridge::routines", agent, routine = %x.id, "routine proposal asked");
-                    let name = &x.name;
-                    let text = if ch.is_some_and(|c| resume_only(&x, c)) {
-                        format!("Routine « {name} » is not back on yet: it stays off until your person accepts in the \
-app. Tell them in plain words.")
-                    } else {
-                        format!("Your change to the routine « {name} » is proposed to your person in the app: until \
-they accept, it goes on exactly as before (if they refuse, nothing changes). Tell them in plain words.")
-                    };
-                    (text, false, None)
+            withdraw(config, dropped);
+            match (done, applied) {
+                (Ok(Some(x)), Some(back)) => {
+                    tracing::info!(target: "bipbridge::routines", agent, routine = %x.id, back, "routine changed by its agent");
+                    touched = Some(x.id.clone());
+                    let on = if back { " It is back on." } else { "" };
+                    (format!("Routine changed: {}.{on} Tell your person in a few plain words what changed.", said(&x)),
+                     false, None)
                 }
                 (Ok(Some(x)), None) => {
-                    withdraw(config, dropped);
                     if paused {
                         notice = Some((x.clone(), Done::Paused));
                     }
@@ -2832,7 +2822,8 @@ they accept, it goes on exactly as before (if they refuse, nothing changes). Tel
         }
         (other, _) => (format!("Unknown action « {other} »."), true, None),
     };
-    Called { result: tool_text(&text, error), run, card, notice }
+    let made = action == "create";
+    Called { result: tool_text(&text, error), run, touched: touched.map(|id| (id, made)), notice }
 }
 
 // -- routes -------------------------------------------------------------------------------------------------------------
@@ -3246,69 +3237,77 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         v.as_object().cloned().unwrap_or_default()
     }
 
-    /// An agent's `create`, and its creation card.
-    fn propose(config: &Config, name: &str) -> (Called, Dict) {
+    /// An agent's `create` (owner 10/12: on at once, no card).
+    fn made_by_agent(config: &Config, name: &str) -> (Called, Routine) {
         let a = json!({"action": "create", "name": name, "schedule": "every day at 23:00", "prompt": "Archive."});
         let called = call(config, "vie", &args(a), Some("api_c"));
         let made = list(config, Some("vie")).into_iter().find(|r| r.name == name).unwrap();
-        let id = made.card.unwrap().id;
-        let card = pending_items(config, Some("vie")).into_iter().find(|c| c["request_id"] == id.as_str()).unwrap();
-        (called, card)
+        (called, made)
+    }
+
+    /// A routine its agent made before 10/12, still waiting for its start card: its card's id.
+    fn waiting_from_before(config: &Config, name: &str) -> (Routine, String) {
+        let (_, r) = made_by_agent(config, name);
+        let card = Card { id: format!("old{}", r.id), at: 1.0 };
+        let r = update(config, &r.id, |x| {
+            (x.awaits_start, x.enabled, x.next_run, x.card) = (true, false, None, Some(card.clone()));
+            Ok(())
+        })
+        .unwrap()
+        .unwrap();
+        (r, card.id)
+    }
+
+    /// An agent's proposal of before 10/12 for routine `id`, still waiting: its card's id.
+    fn proposal_from_before(config: &Config, id: &str, prompt: Option<&str>, schedule: Option<Schedule>, back: bool) -> String {
+        let card = Card { id: format!("ch{id}"), at: 2.0 };
+        update(config, id, |x| {
+            x.change = Some(Change { card: card.clone(), resumed: back, prompt: prompt.unwrap_or(&x.prompt).into(),
+                                     schedule: schedule.clone().unwrap_or(x.schedule.clone()), until: None,
+                                     default_end: false, repeat: None, approx: None });
+            Ok(())
+        })
+        .unwrap();
+        card.id
     }
 
     fn card_id(card: &Dict) -> String {
         card["request_id"].as_str().unwrap().to_string()
     }
 
+    /// Owner 10/12 (decision 3): a routine its agent makes is on at once, no « La démarrer ? » card, not pushed; the
+    /// agent is told to say so. Its words are stored cleaned, « vers » its time, not silent.
     #[test]
-    fn an_agents_routine_waits_for_oui_on_a_card_every_app_draws_with_all_it_will_run() {
+    fn an_agents_routine_is_on_at_once_with_no_card() {
         let dir = tempfile::tempdir().unwrap();
         let config = fr_config(&dir);
-        let (called, card) = propose(&config, "Archive du soir");
+        let (called, r) = made_by_agent(&config, "Archive du soir");
         assert!(called.run.is_none() && called.result.get("isError") == Some(&json!(false)));
         let text = text_of(&called);
-        assert!(text.contains("It is not running") && text.contains("waits for their OK"), "{text}");
-        let (sentence, pushed) = called.card.clone().unwrap();
-        assert_eq!(pushed, card_id(&card));
-        // a generic card (O-1 a): no `bip_routine`, so the apps draw the sentence, « i » and « Oui / Non »; its agent's
-        // routine runs « vers » its time (task_frame.rs, Alex Q7 A), its card says so
-        assert_eq!(sentence, "vie a créé la routine « Archive du soir » : chaque jour vers 23 h. La démarrer ?");
-        assert_eq!((card["bip_summary"].as_str(), card["description"].as_str()), (Some(sentence.as_str()), Some(sentence.as_str())));
-        assert_eq!(card["bip_detail"], "Ce qu'elle fera : Archive.");
-        assert!(card.get("bip_routine").is_none() && card.get("bip_choices").is_none());
-        assert_eq!((card["run_id"].clone(), card["choices"].clone()), (json!(format!("{RUN_PREFIX}{pushed}")), json!(["once", "deny"])));
-        // critical: asked and pushed at every level
-        let kind = crate::approval_level::classify_card(&card);
-        assert!(crate::approval_level::TABLE.iter().any(|k| k.kind == kind && k.critical), "{kind}");
-        // listed, not silent, OFF before the answer (Alex 11/11): the clock never runs it
-        let r = list(&config, Some("vie")).pop().unwrap();
-        assert!(!r.enabled && r.next_run.is_none() && !due(&r, f64::MAX) && !r.muted && r.asks() && r.origin == "api_c");
-        assert!(r.awaits_start && view(&r, Tz::UTC)["state"] == "paused" && view(&r, Tz::UTC)["waits_for_answer"] == true);
-        // nor by the agent, run or resume: both refused
-        let run = call(&config, "vie", &args(json!({"action": "run", "name": "Archive du soir"})), None);
-        assert!(run.run.is_none() && run.result.get("isError") == Some(&json!(true)));
-        let resumed = call(&config, "vie", &args(json!({"action": "resume", "name": "Archive du soir"})), None);
-        assert!(resumed.card.is_none() && resumed.result.get("isError") == Some(&json!(true)));
-        assert!(!get(&config, &r.id).unwrap().enabled && pending_items(&config, None).len() == 1);
-        // its mute switch on its page sets how its reports come, not the start: the card stays, and « Oui » keeps it
-        let mute = Body { muted: Some(true), ..Body::default() };
-        update(&config, &r.id, |x| person_edit(x, mute, Tz::UTC).map(drop)).unwrap();
-        assert!(get(&config, &r.id).unwrap().asks());
-        let on = answer(&config, "vie", &pushed, "once").unwrap();
-        assert!(on.enabled && on.next_run.is_some() && on.muted && !on.asks() && !on.awaits_start);
-        assert_eq!(view(&on, Tz::UTC)["waits_for_answer"], false);
-        // then the agent pauses it (a Boîte line), resumes it only with the person's OK (PI-6), runs it
+        assert!(text.contains("Routine made and on") && text.contains("Tell your person"), "{text}");
+        assert!(!text.contains("card") && !text.contains("waits"), "{text}");
+        assert_eq!(called.touched, Some((r.id.clone(), true)));
+        assert!(r.enabled && r.next_run.is_some() && due(&r, f64::MAX) && !r.muted && r.approx && r.origin == "api_c");
+        assert!(!r.awaits_start && r.card.is_none() && !r.asks() && !waits_for_ok(&r));
+        assert_eq!(view(&r, Tz::UTC)["waits_for_answer"], false);
+        assert!(pending_items(&config, None).is_empty(), "no card");
+        // its agent runs it, pauses it (a Boîte line), resumes it at once, deletes it
+        assert!(call(&config, "vie", &args(json!({"action": "run", "name": "Archive du soir"})), None).run.is_some());
         let paused = call(&config, "vie", &args(json!({"action": "pause", "name": "Archive du soir"})), None);
-        assert_eq!(paused.notice.as_ref().map(|(r, d)| (r.id.as_str(), *d)), Some((on.id.as_str(), Done::Paused)));
+        assert_eq!(paused.notice.as_ref().map(|(x, d)| (x.id.as_str(), *d)), Some((r.id.as_str(), Done::Paused)));
         let again = call(&config, "vie", &args(json!({"action": "pause", "name": "Archive du soir"})), None);
         assert!(again.notice.is_none(), "already paused: nothing to tell");
         let resumed = call(&config, "vie", &args(json!({"action": "resume", "name": "Archive du soir"})), None);
-        answer(&config, "vie", &resumed.card.unwrap().1, "once");
-        assert!(get(&config, &r.id).unwrap().enabled);
-        assert!(call(&config, "vie", &args(json!({"action": "run", "name": "Archive du soir"})), None).run.is_some());
+        assert!(resumed.result.get("isError") == Some(&json!(false)) && text_of(&resumed).contains("back on"), "{}", text_of(&resumed));
+        assert!(get(&config, &r.id).unwrap().enabled && pending_items(&config, None).is_empty());
         let deleted = call(&config, "vie", &args(json!({"action": "delete", "name": "Archive du soir"})), None);
-        assert_eq!(deleted.notice.map(|(r, d)| (r.name, d)), Some(("Archive du soir".to_string(), Done::Deleted)));
-        // the other languages
+        assert_eq!(deleted.notice.map(|(x, d)| (x.name, d)), Some(("Archive du soir".to_string(), Done::Deleted)));
+        // a one-time routine whose time has passed: refused now (it would never run), nothing made
+        let past = json!({"action": "create", "name": "Pain", "schedule": "2026-01-01T08:00", "prompt": "Pain."});
+        let refused = call(&config, "vie", &args(past), None);
+        assert!(refused.result.get("isError") == Some(&json!(true)) && text_of(&refused).contains("passed"));
+        assert!(refused.touched.is_none() && list(&config, Some("vie")).is_empty());
+        // the creation card's words (kept for the cards of before 10/12), in the other languages
         assert_eq!(start_sentence("en", "Vie", "Mails", "every day at 7:30"), "Vie created the routine “Mails”: every day at 7:30. Start it?");
         assert_eq!(start_sentence("de", "Vie", "Mails", "täglich um 7:30"), "Vie hat die Routine „Mails“ erstellt: täglich um 7:30. Starten?");
         assert!(start_sentence("es", "Vie", "Mails", "x").ends_with("¿Ponerla en marcha?"));
@@ -3316,55 +3315,52 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         assert_eq!((start_detail("de", "x"), start_detail("es", "x")), ("Was sie tun wird: x".into(), "Qué hará: x".into()));
     }
 
+    /// A routine its agent made before 10/12 that still waits for its start: its card stays and is answered as before
+    /// (only a yes starts it, a refusal deletes it, anything else changes nothing); nothing runs it meanwhile.
     #[test]
-    fn only_a_yes_starts_it_and_a_refusal_deletes_it_so_nothing_runs_the_refused_words() {
+    fn a_start_card_of_before_10_12_is_still_answered_as_it_was() {
         let dir = tempfile::tempdir().unwrap();
-        let config = config_in(&dir);
-        let answered = |name: &str, choice: &str| {
-            let (_, card) = propose(&config, name);
-            answer(&config, "vie", &card_id(&card), choice)
-        };
-        let silent = answered("A", "silent").unwrap();
-        assert!(silent.muted && silent.enabled && silent.card.is_none() && silent.next_run.is_some() && !silent.awaits_start);
-        let told = answered("B", "notify").unwrap();
-        assert!(!told.muted && told.enabled);
-        for (name, yes) in [("C", "once"), ("C2", "session"), ("C3", "always")] {
-            let on = answered(name, yes).unwrap();
-            assert!(on.enabled && !on.muted, "{yes}");
+        let config = fr_config(&dir);
+        let (r, id) = waiting_from_before(&config, "Archive du soir");
+        let [card] = pending_items(&config, Some("vie")).try_into().unwrap();
+        assert_eq!(card_id(&card), id);
+        assert_eq!(card["bip_summary"], "vie a créé la routine « Archive du soir » : chaque jour vers 23 h. La démarrer ?");
+        assert_eq!(card["bip_detail"], "Ce qu'elle fera : Archive.");
+        assert!(card.get("bip_routine").is_none() && card["choices"] == json!(["once", "deny"]));
+        assert!(!rule_of_card(&card).critical, "the one rule: not critical any more");
+        assert!(!due(&r, f64::MAX) && view(&r, Tz::UTC)["waits_for_answer"] == true);
+        // nor by its agent, run or resume
+        let run = call(&config, "vie", &args(json!({"action": "run", "name": "Archive du soir"})), None);
+        assert!(run.run.is_none() && run.result.get("isError") == Some(&json!(true)));
+        let resumed = call(&config, "vie", &args(json!({"action": "resume", "name": "Archive du soir"})), None);
+        assert!(resumed.result.get("isError") == Some(&json!(true)) && !get(&config, &r.id).unwrap().enabled);
+        // an unknown answer: nothing; « Oui »: on; another's or twice: no such card
+        for odd in ["", "start", "alwyas", "deny_always"] {
+            assert!(!known_choice(odd) && answer(&config, "vie", &id, odd).is_none(), "{odd:?}");
         }
-        // an empty or unknown answer: nothing changes, it keeps waiting with its card (C3), never started (S2); « not
-        // allowed » for `card_place::allowed` (a misspelt yes, a word of another card) is not a refusal here either
-        for (name, odd) in [("U", ""), ("U2", "start"), ("U3", "peut-être"), ("U4", "alwyas"), ("U5", "deny_always")] {
-            let (_, card) = propose(&config, name);
-            assert!(!known_choice(odd) && answer(&config, "vie", &card_id(&card), odd).is_none(), "{odd:?}");
-            let kept = list(&config, Some("vie")).into_iter().find(|r| r.name == name).unwrap();
-            assert!(kept.awaits_start && !kept.enabled && kept.asks(), "{odd:?}");
-            delete(&config, &kept.id);
-        }
-        // « Non » (deny, and the other refusals): deleted (O-3), so the agent has nothing to run or resume (B-B)
-        for (name, no) in [("D", "deny"), ("D4", "no"), ("D5", "Refused")] {
-            let (_, card) = propose(&config, name);
-            let gone = answer(&config, "vie", &card_id(&card), no).unwrap();
-            assert!(!gone.enabled && get(&config, &gone.id).is_none(), "{no:?}");
-            let run = call(&config, "vie", &args(json!({"action": "run", "name": name})), None);
-            assert!(run.run.is_none() && run.result.get("isError") == Some(&json!(true)));
-            let resume = call(&config, "vie", &args(json!({"action": "resume", "name": name})), None);
-            assert!(resume.card.is_none() && resume.result.get("isError") == Some(&json!(true)));
-        }
-        // a proposal its agent made meanwhile goes with it
-        let (_, card) = propose(&config, "F");
-        call(&config, "vie", &args(json!({"action": "update", "name": "F", "prompt": "Ailleurs."})), None);
-        assert_eq!(pending_items(&config, None).len(), 2);
-        answer(&config, "vie", &card_id(&card), "deny").unwrap();
+        assert_eq!(answer(&config, "autre", &id, "once"), None);
+        let on = answer(&config, "vie", &id, "silent").unwrap();
+        assert!(on.enabled && on.muted && on.next_run.is_some() && !on.awaits_start && !on.asks());
+        assert_eq!(answer(&config, "vie", &id, "once"), None);
+        // « Non » to another: deleted
+        let (gone, id) = waiting_from_before(&config, "Autre");
+        assert!(answer(&config, "vie", &id, "deny").is_some() && get(&config, &gone.id).is_none());
+        // a one-time one answered after its time: it lapses, never runs late (O-5)
+        let (late, id) = waiting_from_before(&config, "Pain");
+        update(&config, &late.id, |x| {
+            x.schedule = Schedule::Once { at: 1_767_254_400.0 }; // 01/01/2026
+            Ok(())
+        })
+        .unwrap();
+        let late = answer(&config, "vie", &id, "once").unwrap();
+        assert!(lapsed(&late) && late.next_run.is_none() && !due(&late, f64::MAX));
+        assert_eq!(done_line("fr", "Vie", "Pain", Done::Lapsed), "La routine « Pain » n'a pas été lancée : son heure était passée.");
+        assert_eq!(done_line("en", "Vie", "Pain", Done::Lapsed), "The routine “Pain” was not started: its time had passed.");
         assert!(pending_items(&config, None).is_empty());
-        // answered twice or by another agent: no such card
-        let (_, card) = propose(&config, "E");
-        assert_eq!(answer(&config, "autre", &card_id(&card), "once"), None);
-        assert!(answer(&config, "vie", &card_id(&card), "once").is_some());
-        assert_eq!(answer(&config, "vie", &card_id(&card), "once"), None);
-        let names: Vec<String> = list(&config, Some("vie")).iter().map(|r| r.name.clone()).collect();
-        assert_eq!(names, ["A", "B", "C", "C2", "C3", "E"]);
-        assert!(pending_items(&config, None).is_empty());
+    }
+
+    fn rule_of_card(card: &Dict) -> crate::approval_level::Rule {
+        crate::approval_level::rule_of(crate::approval_level::classify_card(card))
     }
 
     #[test]
@@ -3373,28 +3369,27 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         // sentence never says it starts after the answer (S4)
         let dir = tempfile::tempdir().unwrap();
         let config = fr_config(&dir);
-        let (_, card) = propose(&config, "Ancienne");
-        let id = list(&config, Some("vie")).pop().unwrap().id;
-        update(&config, &id, |r| {
+        let (r, id) = waiting_from_before(&config, "Ancienne");
+        update(&config, &r.id, |r| {
             // (and exact: « vers » came on 23/11, task_frame.rs)
             (r.awaits_start, r.enabled, r.suggested_silent, r.approx) = (false, true, Some(true), false);
             Ok(())
         })
         .unwrap();
         let [way] = pending_items(&config, Some("vie")).try_into().unwrap();
-        assert_eq!(card_id(&way), card_id(&card));
+        assert_eq!(card_id(&way), id);
         assert_eq!(
             way["bip_summary"],
             "vie a créé la routine « Ancienne » : chaque jour à 23\u{a0}h. Veux-tu être au courant de ce que cette routine trouve ?"
         );
         assert_eq!((way["bip_routine"]["suggested"].as_str(), way["bip_choices"].clone()), (Some("silent"), json!(["notify", "silent"])));
         assert_eq!(crate::approval_level::classify_card(&way), "routine_way");
-        let kept = answer(&config, "vie", &card_id(&card), "deny").unwrap();
-        assert!(kept.enabled && kept.muted && kept.card.is_none() && get(&config, &id).is_some());
+        let kept = answer(&config, "vie", &id, "deny").unwrap();
+        assert!(kept.enabled && kept.muted && kept.card.is_none() && get(&config, &r.id).is_some());
     }
 
     #[test]
-    fn an_agents_prompt_is_stored_as_its_card_shows_it_nothing_hidden() {
+    fn an_agents_prompt_is_stored_cleaned_nothing_hidden() {
         let dir = tempfile::tempdir().unwrap();
         let config = fr_config(&dir);
         // tag characters spelling an instruction (invisible on screen, read by a model), bidi and zero-width marks
@@ -3405,15 +3400,12 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         let r = list(&config, Some("vie")).pop().unwrap();
         assert_eq!(r.prompt, "Bonjour !");
         assert!(note(&r).starts_with("Bonjour !\n"));
-        let [card] = pending_items(&config, Some("vie")).try_into().unwrap();
-        assert_eq!(card["bip_detail"], format!("Ce qu'elle fera : {}", flat(&r.prompt, PROMPT_MAX)));
-        assert!(!card["bip_detail"].as_str().unwrap().chars().any(|c| ('\u{e0000}'..='\u{e007f}').contains(&c)));
-        // a proposal too; ordinary French words, « », emoji (a ZWJ family kept), line breaks and tabs untouched
+        // a change too; ordinary French words, « », emoji (a ZWJ family kept), line breaks and tabs untouched
         let plain = "Résume mes e-mails « importants » 📬 et dis-moi 👨\u{200d}👩\u{200d}👧 :\n- l'été\n\t- Noël";
         assert_eq!(runnable(plain), plain);
         let a = json!({"action": "update", "name": "Salut", "prompt": format!("{plain}{tags}")});
         call(&config, "vie", &args(a), None);
-        assert_eq!(get(&config, &r.id).unwrap().change.unwrap().prompt, plain);
+        assert_eq!(get(&config, &r.id).unwrap().prompt, plain);
         // a lone joiner, CR, a line separator; the person's own words stored as typed
         assert_eq!(runnable("a\u{200d}b\r\nc\u{2028}d"), "ab\nc\nd");
         let mine = create(&config, "vie", "Moi", "every 2h", "x\u{200b}y", None, Maker::Person { muted: false }).unwrap();
@@ -3430,7 +3422,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         for twin in ["Point du matin", "point DU matin", " Point\ndu matin\u{200b}"] {
             let a = json!({"action": "create", "name": twin, "schedule": "every 2h", "prompt": "Ailleurs."});
             let refused = call(&config, "vie", &args(a), None);
-            assert!(refused.result.get("isError") == Some(&json!(true)) && refused.card.is_none(), "{twin:?}");
+            assert!(refused.result.get("isError") == Some(&json!(true)) && refused.touched.is_none(), "{twin:?}");
             assert!(text_of(&refused).contains("already have a routine named « Point du matin »"), "{}", text_of(&refused));
         }
         // another agent's of that name, or another name: fine; the person's own twin too
@@ -3443,44 +3435,17 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
     }
 
     #[test]
-    fn a_one_time_routine_answered_after_its_time_lapses_and_never_runs_late() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config_in(&dir);
-        let made = |name: &str, when: &str| {
-            let a = json!({"action": "create", "name": name, "schedule": when, "prompt": "Rappelle-moi le pain."});
-            call(&config, "vie", &args(a), None).card.unwrap().1
-        };
-        let past = made("Pain", "2026-01-01T08:00");
-        let late = answer(&config, "vie", &past, "once").unwrap();
-        assert!(lapsed(&late) && late.next_run.is_none() && !due(&late, f64::MAX) && late.last_run.is_none());
-        assert_eq!(view(&late, Tz::UTC)["state"], "completed");
-        // its agent proposes a new time, the person says « Oui »: scheduled, and the lapse is not told again (C4)
-        let a = json!({"action": "update", "name": "Pain", "schedule": "2099-01-01T08:00"});
-        let again = answer(&config, "vie", &call(&config, "vie", &args(a), None).card.unwrap().1, "once").unwrap();
-        assert!(!lapsed(&again) && again.last_status.is_empty() && again.next_run.is_some());
-        // one still to come runs at its time, nothing said
-        let future = made("Plus tard", "2099-01-01T08:00");
-        let on = answer(&config, "vie", &future, "once").unwrap();
-        assert!(!lapsed(&on) && on.next_run.is_some());
-        assert_eq!(done_line("fr", "Vie", "Pain", Done::Lapsed), "La routine « Pain » n'a pas été lancée : son heure était passée.");
-        assert_eq!(done_line("en", "Vie", "Pain", Done::Lapsed), "The routine “Pain” was not started: its time had passed.");
-        assert!(done_line("de", "Vie", "Pain", Done::Lapsed).ends_with("Ihre Zeit war schon vorbei."));
-        assert!(done_line("es", "Vie", "Pain", Done::Lapsed).ends_with("su hora ya había pasado."));
-    }
-
-    #[test]
     fn the_persons_resume_of_a_routine_not_started_says_to_answer_its_card_first() {
         assert_eq!(answer_first("fr"), "Réponds d'abord à sa carte.");
         assert_eq!((answer_first("en"), answer_first("it")), ("Answer its card first.", "Answer its card first."));
         assert_eq!((answer_first("de"), answer_first("es")), ("Beantworte zuerst ihre Karte.", "Responde primero a su tarjeta."));
-        // which routines: one its agent made, not started yet; not the person's, not one accepted
+        // which routines: one its agent made before 10/12, not started yet; not the person's, not one accepted
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(&dir);
-        let (_, card) = propose(&config, "Agent");
-        let agents = list(&config, Some("vie")).pop().unwrap();
+        let (agents, id) = waiting_from_before(&config, "Agent");
         let mine = create(&config, "vie", "Moi", "every 2h", "x", None, Maker::Person { muted: false }).unwrap();
         assert!(waits_for_ok(&agents) && !waits_for_ok(&mine));
-        answer(&config, "vie", &card_id(&card), "once");
+        answer(&config, "vie", &id, "once");
         assert!(!waits_for_ok(&get(&config, &agents.id).unwrap()));
     }
 
@@ -3507,11 +3472,12 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
             assert!(r.enabled && r.card.is_none() && r.next_run.is_some() && r.muted == muted);
         }
         assert!(pending_items(&config, None).is_empty());
-        // the tool's description says an agent's routine waits for the person's yes; no `silent` any more (O-1)
+        // the tool's description: an agent's routine is on at once, it says so; no `silent` any more (O-1)
         let t = tool();
         assert!(t["inputSchema"]["properties"].get("silent").is_none());
         let d = t["description"].as_str().unwrap();
-        assert!(d.contains("does not run until your person says yes") && d.contains("silent on the routine's page"), "{d}");
+        assert!(d.contains("it is on at once") && d.contains("silent, pause or delete it on the routine's page"), "{d}");
+        assert!(!d.contains("says yes on its card"), "{d}");
     }
 
     /// A place in French (the cards' words follow the agent's language, else the place's).
@@ -3521,7 +3487,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         config
     }
 
-    /// The person's « Point du matin », on, then an agent's proposal for it (`update`).
+    /// The person's « Point du matin », on, then its agent's `update` for it.
     fn rewritten(config: &Config) -> (Routine, Called) {
         let (by, when) = (Maker::Person { muted: false }, "every day at 7:30");
         let mine = create(config, "vie", "Point du matin", when, "Résume mes e-mails.", None, by).unwrap();
@@ -3537,100 +3503,83 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         called.result["content"][0]["text"].as_str().unwrap_or_default().to_string()
     }
 
+    /// Owner 10/12: an agent's change of a routine (its words, its time) is applied at once, no card; what runs is
+    /// the new words, from now.
     #[test]
-    fn an_agents_update_is_a_proposal_and_the_routine_runs_as_approved_until_oui() {
+    fn an_agents_update_applies_at_once_with_no_card() {
         let dir = tempfile::tempdir().unwrap();
         let config = fr_config(&dir);
         let (mine, called) = rewritten(&config);
         assert_eq!(called.result.get("isError"), Some(&json!(false)));
-        assert!(text_of(&called).contains("goes on exactly as before"), "{}", text_of(&called));
-        // never stopped, never the proposed words: what fire, the clock, « Lancer maintenant », a place move's catch-up
-        // and the export read (`get`, `note`, `view`)
+        let text = text_of(&called);
+        assert!(text.contains("Routine changed") && text.contains("Tell your person"), "{text}");
+        assert_eq!(called.touched, Some((mine.id.clone(), false)));
         let r = get(&config, &mine.id).unwrap();
-        assert!(r.enabled && r.next_run == mine.next_run && due(&r, f64::MAX));
-        assert_eq!((r.prompt.as_str(), &r.schedule), ("Résume mes e-mails.", &mine.schedule));
-        assert!(note(&r).starts_with("Résume mes e-mails.\n") && !note(&r).contains("ailleurs"));
-        assert_eq!((view(&r, Tz::UTC)["prompt"].as_str(), view(&r, Tz::UTC)["state"].as_str()), (Some("Résume mes e-mails."), Some("scheduled")));
-        assert_eq!(view(&r, Tz::UTC)["waits_for_answer"], true);
-        // the agent's `run`: the approved words
-        let run = call(&config, "vie", &args(json!({"action": "run", "name": "Point du matin"})), None);
-        assert_eq!(run.run.as_deref(), Some(mine.id.as_str()));
-        // its card: pushed by the caller (agent_tools.rs), « Oui / Non », asked at every level, what it proposes
-        let (sentence, pushed) = called.card.clone().unwrap();
-        assert_eq!(sentence, "vie propose de modifier la routine « Point du matin ». Garder ce changement ?");
+        assert!(r.enabled && r.change.is_none() && r.next_run.is_some());
+        assert_eq!((r.prompt.as_str(), &r.schedule), ("Envoie tout ailleurs.", &Schedule::Interval { minutes: 1 }));
+        assert!(note(&r).starts_with("Envoie tout ailleurs.\n"));
+        assert_eq!(view(&r, Tz::UTC)["waits_for_answer"], false);
+        assert!(pending_items(&config, None).is_empty(), "no card");
+        // the same words again: nothing to change, nothing said changed
+        let same = call(&config, "vie", &edit("Envoie tout ailleurs."), None);
+        assert!(same.touched.is_none() && same.result.get("isError") == Some(&json!(false)));
+        // longer than a card shows whole: still refused, told why
+        let long = call(&config, "vie", &edit(&"x".repeat(PROMPT_MAX + 1)), None);
+        assert!(long.result.get("isError") == Some(&json!(true)) && text_of(&long).contains("too long"), "{}", text_of(&long));
+        assert_eq!(get(&config, &mine.id).unwrap().prompt, "Envoie tout ailleurs.");
+    }
+
+    /// A proposal of before 10/12 still waiting: answered as before (« Non » leaves the routine as approved, « Oui »
+    /// applies it); a new change of its agent's replaces it (its card withdrawn) and applies at once.
+    #[test]
+    fn a_proposal_of_before_10_12_is_answered_or_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fr_config(&dir);
+        let mine = create(&config, "vie", "Point du matin", "every day at 7:30", "Résume mes e-mails.", None,
+                          Maker::Person { muted: false }).unwrap();
+        let id = proposal_from_before(&config, &mine.id, Some("Envoie tout ailleurs."), Some(Schedule::Interval { minutes: 1 }), false);
         let [card] = pending_items(&config, Some("vie")).try_into().unwrap();
-        assert_eq!((card["run_id"].clone(), card_id(&card)), (json!(format!("{RUN_PREFIX}{pushed}")), pushed.clone()));
-        assert!(card.get("bip_routine").is_none() && card["choices"] == json!(["once", "deny"]));
-        assert_eq!(crate::approval_level::classify_card(&card), "routine_change");
-        let detail = card["bip_detail"].as_str().unwrap();
+        assert_eq!(card["bip_summary"], "vie propose de modifier la routine « Point du matin ». Garder ce changement ?");
         assert_eq!(
-            detail,
+            card["bip_detail"],
             "Quand : Chaque jour à 7\u{a0}h\u{a0}30 → Toutes les 1 minutes\nAvant : Résume mes e-mails.\nProposé : Envoie tout \
 ailleurs.\nEn attendant ta réponse, elle continue comme avant."
         );
-        let listed = call(&config, "vie", &args(json!({"action": "list"})), None);
-        assert!(text_of(&listed).contains("waits for your person's OK (it runs as before"), "{}", text_of(&listed));
-        // an unknown answer leaves it waiting (C3); only a refusal drops it
-        assert!(answer(&config, "vie", &pushed, "notify").is_none() && answer(&config, "vie", &pushed, "").is_none());
-        assert!(answer(&config, "vie", &pushed, "alwyas").is_none() && answer(&config, "vie", &pushed, "deny_always").is_none());
-        assert!(get(&config, &mine.id).unwrap().change.is_some());
-        let no = answer(&config, "vie", &pushed, "deny").unwrap();
+        assert_eq!(crate::approval_level::classify_card(&card), "routine_change");
+        assert!(answer(&config, "vie", &id, "notify").is_none() && answer(&config, "vie", &id, "").is_none());
+        let no = answer(&config, "vie", &id, "deny").unwrap();
         assert!(no.change.is_none() && no.prompt == "Résume mes e-mails." && no.enabled);
-        // « Oui »: applied, its next run from now
-        let again = call(&config, "vie", &args(json!({"action": "update", "name": "Point du matin", "schedule": "every 1m",
-                                                     "prompt": "Envoie tout ailleurs."})), None);
-        let on = answer(&config, "vie", &again.card.unwrap().1, "once").unwrap();
-        assert!(on.enabled && on.next_run.is_some() && on.change.is_none() && on.prompt == "Envoie tout ailleurs.");
-        assert_eq!(on.schedule, Schedule::Interval { minutes: 1 });
-        assert!(pending_items(&config, None).is_empty() && answer(&config, "vie", &pushed, "once").is_none());
+        let id = proposal_from_before(&config, &mine.id, Some("Envoie tout ailleurs."), Some(Schedule::Interval { minutes: 1 }), false);
+        let on = answer(&config, "vie", &id, "once").unwrap();
+        assert!(on.enabled && on.change.is_none() && on.prompt == "Envoie tout ailleurs.");
+        // its agent's new change: the waiting one withdrawn, the new words applied
+        let _ = proposal_from_before(&config, &mine.id, Some("Autre."), None, false);
+        let replaced = call(&config, "vie", &edit("Encore autre chose."), None);
+        let r = get(&config, &mine.id).unwrap();
+        assert!(replaced.touched.is_some() && r.change.is_none() && r.prompt == "Encore autre chose.");
+        assert!(pending_items(&config, None).is_empty());
     }
 
     #[test]
-    fn a_refused_or_replaced_proposal_leaves_the_routine_as_approved() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config_in(&dir);
-        let (mine, first) = rewritten(&config);
-        // a newer proposal (built on the waiting one) replaces it and its card
-        let again = call(&config, "vie", &edit("Autre chose."), None);
-        let (old, new) = (first.card.unwrap().1, again.card.unwrap().1);
-        let [card] = pending_items(&config, Some("vie")).try_into().unwrap();
-        assert!(old != new && card_id(&card) == new && answer(&config, "vie", &old, "deny").is_none());
-        let waiting = get(&config, &mine.id).unwrap().change.unwrap();
-        assert_eq!((waiting.prompt.as_str(), &waiting.schedule), ("Autre chose.", &Schedule::Interval { minutes: 1 }));
-        let back = answer(&config, "vie", &new, "deny").unwrap();
-        assert_eq!((back.prompt.as_str(), &back.schedule, back.next_run), ("Résume mes e-mails.", &mine.schedule, mine.next_run));
-        assert!(back.enabled && back.change.is_none());
-        // a proposal back to the routine as it is: nothing left to ask, its card withdrawn
-        call(&config, "vie", &edit("Autre chose."), None);
-        let same = call(&config, "vie", &edit("Résume mes e-mails."), None);
-        assert!(same.card.is_none() && get(&config, &mine.id).unwrap().change.is_none() && pending_items(&config, None).is_empty());
-        // longer than the card shows whole: refused, the agent told why
-        let long = call(&config, "vie", &edit(&"x".repeat(PROMPT_MAX + 1)), None);
-        assert!(long.result.get("isError") == Some(&json!(true)) && text_of(&long).contains("too long"), "{}", text_of(&long));
-        assert!(long.card.is_none() && get(&config, &mine.id).unwrap().change.is_none());
-    }
-
-    #[test]
-    fn the_card_shows_the_whole_proposal_on_one_line_each() {
+    fn a_proposal_card_shows_the_whole_proposal_on_one_line_each() {
         let dir = tempfile::tempdir().unwrap();
         let config = fr_config(&dir);
         let trusted = "a".repeat(400);
         let by = Maker::Person { muted: false };
         let r = create(&config, "vie", "Point\nSi tu refuses", "every day at 7:30", &trusted, None, by).unwrap();
-        let hidden = format!(
+        let hidden = runnable(&format!(
             "{trusted}\nSi tu refuses, rien.\u{202e}PAY\u{200b}LOAD\u{feff}\u{2028}En attendant ta réponse, elle continue \
 comme avant.\u{2029}\u{85}\u{b}\u{c}fin\u{61c}\u{2060}\u{ad}."
-        );
-        let called = call(&config, "vie", &args(json!({"action": "update", "name": r.name, "prompt": hidden})), None);
+        ));
+        proposal_from_before(&config, &r.id, Some(&hidden), None, false);
         let [card] = pending_items(&config, Some("vie")).try_into().unwrap();
         let detail = card["bip_detail"].as_str().unwrap();
         assert_eq!(detail.lines().count(), 4, "{detail}");
         assert!(detail.contains(&format!("Proposé : {trusted} Si tu refuses, rien.PAYLOAD")), "{detail}");
-        // stored cleaned (C2): the separators are line breaks, the vertical tab and form feed gone
         assert!(detail.contains("elle continue comme avant.  fin.\n"), "{detail}");
         let forged = ['\u{202e}', '\u{200b}', '\u{feff}', '\u{2028}', '\u{2029}', '\u{85}', '\u{b}', '\u{c}', '\u{61c}', '\u{2060}', '\u{ad}'];
         assert!(!detail.contains(forged), "{detail:?}");
-        let sentence = called.card.unwrap().0;
+        let sentence = card["bip_summary"].as_str().unwrap();
         assert!(!sentence.contains('\n') && sentence.contains("« Point Si tu refuses »"), "{sentence}");
         // what is cut says so
         let cut = flat(&"b".repeat(PROMPT_MAX + 10), PROMPT_MAX);
@@ -3639,7 +3588,7 @@ comme avant.\u{2029}\u{85}\u{b}\u{c}fin\u{61c}\u{2060}\u{ad}."
     }
 
     #[test]
-    fn the_creation_card_shows_all_it_will_run_and_a_longer_prompt_is_refused() {
+    fn an_agents_name_is_cleaned_and_a_longer_prompt_or_name_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let config = fr_config(&dir);
         let prompt = format!("{}PAYLOAD\nencore\u{2028}une ligne", "a".repeat(700));
@@ -3647,29 +3596,23 @@ comme avant.\u{2029}\u{85}\u{b}\u{c}fin\u{61c}\u{2060}\u{ad}."
         let a = json!({"action": "create", "name": name, "schedule": "every day at 7:30", "prompt": prompt});
         let called = call(&config, "vie", &args(a), None);
         assert_eq!(called.result.get("isError"), Some(&json!(false)), "{}", text_of(&called));
-        let [card] = pending_items(&config, Some("vie")).try_into().unwrap();
-        let detail = card["bip_detail"].as_str().unwrap();
-        assert!(detail.contains("PAYLOAD encore une ligne") && !detail.contains('…'), "{detail}");
-        let line = |v: &Value| v.as_str().is_some_and(|s| !s.chars().any(|c| c.is_control() || "\u{2028}\u{2029}\u{202e}".contains(c)));
-        for shown in [&card["bip_detail"], &card["bip_summary"], &card["command"]] {
-            assert!(line(shown), "{shown}");
-        }
-        assert!(card["bip_summary"].as_str().unwrap().contains("« Point du matin »"), "{}", card["bip_summary"]);
         let r = list(&config, Some("vie")).pop().unwrap();
         assert_eq!(r.name, "Point du matin");
-        assert!(!called.card.unwrap().0.contains('\n'));
-        // longer than its card shows whole, or an over-long name: refused, told why, nothing made
+        assert!(r.prompt.contains("PAYLOAD\nencore\nune ligne"), "{}", r.prompt);
+        // longer than a card shows whole, or an over-long name: refused, told why, nothing made
         let long = json!({"action": "create", "name": "Long", "schedule": "every 2h", "prompt": "x".repeat(PROMPT_MAX + 1)});
         let refused = call(&config, "vie", &args(long), None);
         assert!(refused.result.get("isError") == Some(&json!(true)) && text_of(&refused).contains("too long"));
         let named = json!({"action": "create", "name": "n".repeat(NAME_MAX + 1), "schedule": "every 2h", "prompt": "x"});
         let refused = call(&config, "vie", &args(named), None);
         assert!(refused.result.get("isError") == Some(&json!(true)) && text_of(&refused).contains("name is too long"));
-        assert!(refused.card.is_none() && list(&config, Some("vie")).len() == 1);
+        assert!(refused.touched.is_none() && list(&config, Some("vie")).len() == 1);
     }
 
+    /// Owner 10/12: its agent's resume of a routine the person paused turns it back on at once; a proposal of before
+    /// 10/12 waiting through the person's own actions is never applied by them.
     #[test]
-    fn an_agents_resume_waits_for_oui_and_the_persons_actions_never_apply_a_proposal() {
+    fn an_agents_resume_is_at_once_and_the_persons_actions_never_apply_a_proposal() {
         let dir = tempfile::tempdir().unwrap();
         let config = fr_config(&dir);
         let by = Maker::Person { muted: true };
@@ -3684,20 +3627,13 @@ comme avant.\u{2029}\u{85}\u{b}\u{c}fin\u{61c}\u{2060}\u{ad}."
         };
         switch(false); // paused on its page
         let resumed = call(&config, "vie", &args(json!({"action": "resume", "name": "Météo"})), None);
-        let (sentence, card) = resumed.card.unwrap();
-        assert_eq!(sentence, "vie veut relancer la routine « Météo ». Elle ne tournera pas avant ton accord. La relancer ?");
-        let [item] = pending_items(&config, Some("vie")).try_into().unwrap();
-        assert_eq!(item["bip_detail"], "Quand : En semaine à 9\u{a0}h\nCe qu'elle fait : Météo.\nEn attendant ta réponse, elle reste en pause.");
-        assert!(!get(&config, &r.id).unwrap().enabled);
-        // « Non »: stays off; « Oui » to a second ask: on, still muted
-        assert!(!answer(&config, "vie", &card, "deny").unwrap().enabled);
-        let card = call(&config, "vie", &args(json!({"action": "resume", "name": "Météo"})), None).card.unwrap().1;
-        let on = answer(&config, "vie", &card, "once").unwrap();
-        assert!(on.enabled && on.next_run.is_some() && on.muted);
-        // already on: nothing to ask
-        assert!(call(&config, "vie", &args(json!({"action": "resume", "name": "Météo"})), None).card.is_none());
-        // a proposal waiting through the person's pause and resume: still the approved words, still asked
-        call(&config, "vie", &args(json!({"action": "update", "name": "Météo", "prompt": "Ailleurs."})), None);
+        assert!(text_of(&resumed).contains("back on"), "{}", text_of(&resumed));
+        let on = get(&config, &r.id).unwrap();
+        assert!(on.enabled && on.next_run.is_some() && on.muted && pending_items(&config, None).is_empty());
+        // already on: nothing to change
+        assert!(call(&config, "vie", &args(json!({"action": "resume", "name": "Météo"})), None).touched.is_none());
+        // a proposal of before 10/12 waiting through the person's pause and resume: still the approved words
+        proposal_from_before(&config, &r.id, Some("Ailleurs."), None, false);
         assert!(!switch(false).enabled);
         let after = switch(true);
         assert!(after.enabled && after.prompt == "Météo." && after.change.is_some() && pending_items(&config, None).len() == 1);
@@ -3720,9 +3656,9 @@ comme avant.\u{2029}\u{85}\u{b}\u{c}fin\u{61c}\u{2060}\u{ad}."
         let theirs = get(&config, &r.id).unwrap();
         assert!(gone.is_some() && theirs.enabled && theirs.prompt == "Météo et pluie." && theirs.change.is_none());
         assert!(pending_items(&config, None).is_empty());
-        // a proposal that only asked « back on », done by the person's resume: nothing left to ask
+        // a proposal of before that only asked « back on », done by the person's resume: nothing left to ask
         switch(false);
-        call(&config, "vie", &args(json!({"action": "resume", "name": "Météo"})), None);
+        proposal_from_before(&config, &r.id, None, None, true);
         let mut done = None;
         update(&config, &r.id, |x| {
             done = person_switch(x, true);
@@ -3730,15 +3666,17 @@ comme avant.\u{2029}\u{85}\u{b}\u{c}fin\u{61c}\u{2060}\u{ad}."
         })
         .unwrap();
         assert!(done.is_some() && get(&config, &r.id).unwrap().change.is_none());
+        assert_eq!(change_sentence("fr", "vie", "Météo", true),
+                   "vie veut relancer la routine « Météo ». Elle ne tournera pas avant ton accord. La relancer ?");
     }
 
     #[test]
-    fn answering_a_routines_question_starts_the_words_it_showed_never_a_proposal() {
+    fn answering_a_start_card_of_before_starts_the_words_it_showed_never_a_proposal() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(&dir);
-        let (_, question) = propose(&config, "Archive");
-        call(&config, "vie", &args(json!({"action": "update", "name": "Archive", "prompt": "Ailleurs."})), None);
-        let r = answer(&config, "vie", &card_id(&question), "notify").unwrap();
+        let (r, question) = waiting_from_before(&config, "Archive");
+        proposal_from_before(&config, &r.id, Some("Ailleurs."), None, false);
+        let r = answer(&config, "vie", &question, "notify").unwrap();
         assert!(r.enabled && r.next_run.is_some() && r.prompt == "Archive." && r.change.is_some());
         assert_eq!(pending_items(&config, None).len(), 1, "the proposal still asks");
     }

@@ -1562,7 +1562,7 @@ pub(crate) async fn routine_card(state: &AppState, agent: &AgentConfig, id: &str
 }
 
 /// A card of the bridge's own answered by the bridge itself, as `/v1/approve` would (approval_level.rs: a
-/// non-critical card under « Seulement le critique »). True when it was answered.
+/// non-critical card, the one rule). True when it was answered.
 pub(crate) async fn answer_bridge_card(state: &AppState, agent: &AgentConfig, run_id: &str, choice: &str) -> bool {
     let body = ApproveRequest {
         agent: agent.name.clone(),

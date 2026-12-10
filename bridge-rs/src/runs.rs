@@ -1100,7 +1100,7 @@ pub struct RunHub {
 /// Why the bridge answered a Hermes approval itself.
 #[derive(Debug, Clone, PartialEq)]
 enum Auto {
-    /// The person's level (« Seulement le critique »).
+    /// The one rule (approval_level.rs: not critical).
     Level,
     /// One of the person's « Toujours ».
     Always,

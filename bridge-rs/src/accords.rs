@@ -85,7 +85,8 @@ mod tests {
     use super::*;
     use crate::config::AgentConfig;
 
-    /// 1.2: the « Toujours » of before, in one list, each removable (no site since 09/12).
+    /// 1.2: the « Toujours » of before, in one list, each removable (no site since 09/12); since the one rule (10/12)
+    /// only those that still change something (a calendar's), not one for what goes through anyway.
     #[test]
     fn one_list_of_what_was_allowed_for_good() {
         let dir = tempfile::tempdir().unwrap();
@@ -95,14 +96,15 @@ mod tests {
             .agents
             .insert("vie".into(), AgentConfig { name: "vie".into(), display_name: "Vie".into(), ..Default::default() });
         crate::approval_level::grant_always(&config, "vie", "mail_move").unwrap();
+        crate::approval_level::grant_always(&config, "vie", "calendar_write").unwrap();
         let items = listing(&config)["items"].as_array().unwrap().clone();
         let kinds: Vec<(&str, &str)> = items
             .iter()
             .map(|i| (i["kind"].as_str().unwrap(), i["host"].as_str().or(i["key"].as_str()).unwrap()))
             .collect();
-        assert_eq!(kinds, [("always", "mail_move")]);
+        assert_eq!(kinds, [("always", "calendar_write")], "mail_move goes through anyway: not listed");
         assert!(items.iter().all(|i| i["agent_name"] == "Vie" && !i["label"].as_str().unwrap().is_empty()));
-        assert!(crate::approval_level::revoke_always(&config, "vie", "mail_move"));
+        assert!(crate::approval_level::revoke_always(&config, "vie", "calendar_write"));
         assert!(listing(&config)["items"].as_array().unwrap().is_empty());
     }
 }

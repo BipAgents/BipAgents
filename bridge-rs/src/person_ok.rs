@@ -16,9 +16,9 @@
 //! routine…): the card is held as the night's other approvals (held_approvals.rs) and its « Oui » later lets that very
 //! call (its command and what it showed) through once.
 //!
-//! - **a write in the person's Obsidian vault** (obsidian.rs, Alex 20/11): a new note or added text (kind
-//!   `service_write`, as a write in their other services: their level or a « Toujours » may let it through, checked
-//!   by obsidian.rs before asking), or text already there changed (`notes_change`, critical).
+//! - **a write in a family agent's Obsidian vault** (obsidian.rs, Alex 20/11): a new note or added text
+//!   (`service_write`), or text already there changed (`notes_change`); a person's own agent writes at once since
+//!   10/12 (the one rule, approval_level.rs).
 //!
 //! - **an event added or changed in the person's Google Calendar** (google_calendar.rs, Alex 20/11: never silently):
 //!   « Oui » or « Non »; a « Toujours » given before 1.2 (`calendar_write`) still lets that agent's adds and changes
@@ -28,10 +28,11 @@
 //!   Google Calendar's, its « Toujours » kept apart, and each account's apart: `calendar_write:outlook:<id>`), an event
 //!   deleted (`calendar_delete`), mails tidied in its mailbox (`mail_archive`, `mail_move`, `mail_mark_read`,
 //!   `mail_trash`) and a contact added or changed (`contacts_write`). 1.1 (Alex 24/11): the tidyings and the contacts
-//!   follow the approval level as the IMAP boxes' do — outlook_mail.rs and outlook_contacts.rs look at it BEFORE making
-//!   this card (approval_level.rs `at_once`): let through, no card, a line in « Validé pour toi »; else this card, with
-//!   « Toujours autoriser » for its kind when it isn't critical. Once made, a card is still never answered by the
-//!   level (approval_level.rs `settled_by_level`).
+//!   follow the one rule as the IMAP boxes' do — outlook_mail.rs and outlook_contacts.rs look at it BEFORE making
+//!   this card (approval_level.rs `at_once`): let through, no card, a line in « Ce que tes agents font tout seuls »;
+//!   else (a trash) this card. Once made, a card is still never answered by the bridge (approval_level.rs
+//!   `settled_by_level`). A new version of a document in their online documents goes through too since 10/12
+//!   (drives_write.rs); another type still asks here.
 //!
 //! The other kinds are critical (approval_level.rs: always asked, whatever the level). Not a Python module.
 
@@ -64,7 +65,7 @@ pub const HOLDS_THE_CALL: &[&str] = &[
 pub const CALENDAR_DELETE: &str = "calendar_delete";
 /// A new note, or text added to one, in the person's Obsidian vault (obsidian.rs): a write in their own service.
 pub const NOTES_WRITE: &str = "service_write";
-/// Text already in one of the person's notes changed (obsidian.rs): critical.
+/// Text already in one of the person's notes changed (obsidian.rs): not critical since 10/12 (a family agent's asks).
 pub const NOTES_CHANGE: &str = "notes_change";
 /// An event added to or changed in the person's Google Calendar (google_calendar.rs).
 pub const CALENDAR_WRITE: &str = "calendar_write";

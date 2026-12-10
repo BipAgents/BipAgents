@@ -22,7 +22,7 @@
 //!   a one-time reminder said as written, the event written as shown: no model), or the agent gets ONE turn in the
 //!   offer's conversation with exactly the words under « i » (`yes_note`): draft, page, cart; drafts only, nothing
 //!   booked, paid or sent without its own card.
-//! - **Only the person answers**: `offer` is critical (approval_level.rs: never « Seulement le critique », never a
+//! - **Only the person answers**: `offer` is critical (approval_level.rs: never answered by the bridge, never a
 //!   « Toujours »), a `calendar` offer is that write's own card (`calendar_write`); an agent other people talk to makes
 //!   none; the call took the card (`card_place::taken`), so nothing resumes on its own.
 //! - **The caps** (D2 A, shared with plans.rs): 2 offers per reply in the person's own turn (a plan's offers on its
@@ -2818,8 +2818,6 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
             }
         }
         _ => {
-            // a free-form offer's routine: the « Oui » is its start, in its turn (offer_ideas.rs)
-            crate::offer_ideas::grant(&config, &offer, py::time_time());
             // kept until done: a restart meanwhile does it then (review, remark)
             let doing = Doing { offer, session: place.session.clone(), report: place.report.clone(), at: py::time_time(), tries: 1 };
             change(&config, |s| s.doing.push(doing.clone()));
@@ -3092,8 +3090,6 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
             if routine_thread {
                 state.hub.mark_hidden_thread(&agent.name, run);
             }
-            // the routine a free-form offer showed may start in this run, and in no other (offer_ideas.rs, review B1)
-            crate::offer_ideas::grant_run(&config, &offer.id, run);
             // the run marked as an offer's « Oui » while it works (card_pay: its payment asks calmly); what only
             // informs had no « Oui »: its run opens the bridge's reading tools only (`direct_gate`)
             if offer.direct {

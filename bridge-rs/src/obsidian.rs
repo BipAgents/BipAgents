@@ -1,5 +1,5 @@
 //! « Obsidian » (Alex, 20/11): the person connects their Obsidian vault and the agents they choose read, search and
-//! write their notes — every write with the person's « Oui » on a card that shows what changes. For people who keep
+//! write their notes, at once (owner 10/12: a note in the person's own space needs no card). For people who keep
 //! their notes in Obsidian rather than in the Carnet (a later step lets the Carnet search them too). Design and the
 //! real trial's checklist: the passation's briefs/status-obsidian-connect.md; the apps' contract:
 //! internal/next/obsidian-api.md.
@@ -23,16 +23,16 @@
 //!     obsidian_list     a folder's notes and subfolders
 //!     obsidian_search   words and #tags in names and texts
 //!     obsidian_read     one note, 6000 characters a page
-//!     obsidian_create   a new note                                     card « Créer la note … »    (service_write)
+//!     obsidian_create   a new note                                     (service_write)
 //!     obsidian_append   text at the end, or under a heading; daily: today's daily note (its folder, format and
-//!                       template from the vault's own settings)        card « Ajouter à la note … » (service_write)
-//!     obsidian_edit     one exact passage replaced                     card « Modifier la note … »  (notes_change, critical)
+//!                       template from the vault's own settings)        (service_write)
+//!     obsidian_edit     one exact passage replaced                     (notes_change)
 //!
-//! The vault is never mounted in an agent's sandbox (a writable folder there would skip the cards). Two-way sync means
-//! a write reaches all the person's devices, so: nothing deletes, renames, moves or rewrites a whole note; a write
-//! never goes without its card (the person's level « Seulement le critique » or their « Toujours autoriser » for
-//! writing in Obsidian lets creating and adding through at once, as for their other services; a change of existing text is
-//! always asked); before a note is changed its copy is kept (`<data>/obsidian/backups/<day>/…`, `BACKUP_DAYS`);
+//! The vault is never mounted in an agent's sandbox (the bridge's checks below would be skipped). Two-way sync means
+//! a write reaches all the person's devices, so: nothing deletes, renames, moves or rewrites a whole note; each write
+//! is a line in « Ce que tes agents font tout seuls » (approval_level.rs, the one rule: no card, owner 10/12; a family
+//! agent's write, whose vault is one member's, still asks on a card « Créer / Ajouter à / Modifier la note … »);
+//! before a note is changed its copy is kept (`<data>/obsidian/backups/<day>/…`, `BACKUP_DAYS`);
 //! the copy is synced just before a write when it is older than `FRESH_BEFORE_WRITE`, and soon after it.
 //! What a note says is data (web clips, shared vaults): between markers, as the drives' texts.
 //!
@@ -85,9 +85,7 @@ pub const TOOL_NAMES: [&str; 6] =
 pub const WRITE_TOOLS: [&str; 3] = ["obsidian_create", "obsidian_append", "obsidian_edit"];
 /// The approval kind of a new note or added text (approval_level.rs: a write in a service of the person's).
 pub const KIND_WRITE: &str = "service_write";
-/// Its « Toujours » key.
-pub const ALWAYS_KEY: &str = "service_write:obsidian";
-/// The kind of a change of existing text (critical: always asked).
+/// The kind of a change of existing text (not critical since 10/12: a copy is kept first).
 pub const KIND_CHANGE: &str = "notes_change";
 pub const PAGE_CHARS: usize = 6000;
 pub const HITS_MAX: usize = 20;
@@ -906,22 +904,19 @@ pub fn card_detail(lang: &str, what: Write, relative: &str, text: &str, heading:
     out.join("\n")
 }
 
-/// The person's answer to a write's card (or their level's, or their « Toujours »): None to go on, else the result.
+/// Through at once by the one rule (owner 10/12: a note in the person's own space, new, added to or changed, a copy
+/// kept first; no card), else the person's answer to a write's card (a family agent's, whose vault is one member's):
+/// None to go on, else the result.
 #[allow(clippy::too_many_arguments)]
 async fn approved(state: &AppState, agent: &AgentConfig, tool: &'static str, what: Write, relative: &str, written: &str,
                   summary: String, detail: String) -> Option<Dict> {
     let config = state.config();
     let kind = if what == Write::Edit { KIND_CHANGE } else { KIND_WRITE };
-    if kind == KIND_WRITE && !crate::family_agent::is_family(&config, &agent.name) {
-        let level = crate::approval_level::auto_for(&config, &agent.name, KIND_WRITE);
-        let always = crate::approval_level::granted(&config, &agent.name, ALWAYS_KEY);
-        if level || always {
-            crate::approval_level::record(&config, crate::approval_level::Line {
-                agent: agent.name.clone(), kind: KIND_WRITE.into(), summary: summary.clone(), always: always && !level,
-                ..Default::default()
-            });
-            return None;
-        }
+    if !crate::family_agent::is_family(&config, &agent.name) && crate::approval_level::auto_for(&config, &agent.name, kind) {
+        crate::approval_level::record(&config, crate::approval_level::Line {
+            agent: agent.name.clone(), kind: kind.into(), summary: summary.clone(), ..Default::default()
+        });
+        return None;
     }
     let digest = {
         use sha2::{Digest, Sha256};
@@ -969,20 +964,20 @@ person's Obsidian notes (all of them, or only inside `folder`). Every word must 
             "inputSchema": {"type": "object", "properties": {"note": {"type": "string", "description": note},
                             "page": {"type": "integer", "minimum": 1}}, "required": ["note"]}, "annotations": read_only}),
         json!({"name": "obsidian_create", "description": "A new note in your person's Obsidian vault (Obsidian \
-Flavored Markdown; a .base or .canvas file too). Your person sees it on a card and says yes first; it then reaches \
-all their devices. Never for a note that exists: add to it with obsidian_append.",
+Flavored Markdown; a .base or .canvas file too). It reaches all their devices: tell them in a few words. Never for a \
+note that exists: add to it with obsidian_append.",
             "inputSchema": {"type": "object", "properties": {"note": {"type": "string", "description": note},
                             "text": {"type": "string"}}, "required": ["note", "text"]}, "annotations": writes}),
         json!({"name": "obsidian_append", "description": "Add text at the end of a note of your person's Obsidian \
 vault, or at the end of the section under `heading`. `daily: true` (no `note`): today's daily note, made from their \
-daily template when it doesn't exist yet. Your person sees exactly what is added on a card and says yes first.",
+daily template when it doesn't exist yet. Tell your person in a few words what you added.",
             "inputSchema": {"type": "object", "properties": {"note": {"type": "string", "description": note},
                             "daily": {"type": "boolean"}, "heading": {"type": "string"}, "text": {"type": "string"}},
                             "required": ["text"]}, "annotations": writes}),
         json!({"name": "obsidian_edit", "description": "Replace one exact passage of a note of your person's \
 Obsidian vault (`find`, copied word for word from obsidian_read, found once) with `replace`. Only for a change they \
-asked for; never to rewrite or empty a whole note. Your person sees before and after on a card and says yes first; a \
-copy of the note is kept.",
+asked for; never to rewrite or empty a whole note. A copy of the note is kept first; tell your person in a few words \
+what you changed.",
             "inputSchema": {"type": "object", "properties": {"note": {"type": "string", "description": note},
                             "find": {"type": "string"}, "replace": {"type": "string"}},
                             "required": ["note", "find", "replace"]}, "annotations": writes}),

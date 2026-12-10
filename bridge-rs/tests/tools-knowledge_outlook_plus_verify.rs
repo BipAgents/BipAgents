@@ -90,8 +90,8 @@ async fn verify_after_a_rollback_no_number_is_given_again() {
     assert_eq!(status, 200, "{shown}");
     let (failed, said) =
         tool(&app, "mail_bulk", json!({"action": "archive", "rule": true, "from": "news@shop.example", "mailbox": SECOND}), "h1").await;
-    assert!(!failed && said.contains("Rule card"), "{said}");
-    common::answer_card(&app, "bip-mailrule-", "once").await;
+    // a rule that files, never deletes: on at once (the one rule, owner 10/12), no card
+    assert!(!failed && said.contains("Approved at once"), "{said}");
     settle().await;
     assert_eq!(bipbridge::mail_rules::rules_of(&config, None).len(), 1, "Sam's rule kept");
     // the older bridge's write; then another person's Microsoft account signs in (the fake's second slot)

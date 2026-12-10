@@ -185,50 +185,20 @@ fn a_routine_or_watcher_offer_prints_its_rhythm_and_end_and_yes_starts_it() {
     assert_eq!(cw.uses_text, "Avec : un veilleur toutes les heures, 10 fois");
     assert_eq!(cw.family, "routine");
     assert!(cw.routine.is_none());
-    assert!(yes_scope(&offer_of(&cw, "vie", now())).contains("A watcher is a connector: it keeps its own card"));
-    // « Oui »: the routine it showed starts with the yes turn (its run), once
+    assert!(!yes_scope(&offer_of(&cw, "vie", now())).contains("A watcher"), "a watcher with no secret has no card (owner 10/12)");
+    // « Oui »: its yes turn makes the routine it showed, on at once like any routine its agent makes (owner 10/12)
     offer.id = "o1".into();
-    grant(&config, &offer, now());
-    grant_run(&config, "o1", "run-yes");
-    assert!(yes_scope(&offer).contains("your person's yes starts it"));
-    let make_in = |schedule: &str, until: &str, run: &str| {
-        let made = crate::routines::call_in_turn(
-            &config,
-            "vie",
-            &json!({"action": "create", "name": format!("Point {schedule}"), "schedule": schedule,
-                    "prompt": "Fais le point de la semaine d'entraînement.", "until": until}).as_object().unwrap().clone(),
-            None,
-            false,
-            Some(run),
-        );
-        let name = format!("Point {schedule}");
-        (made, crate::routines::list(&config, Some("vie")).into_iter().find(|r| r.name == name).unwrap())
-    };
-    let make = |schedule: &str, until: &str| make_in(schedule, until, "run-yes");
-    // the same rhythm and end in another turn: its own card (review B1)
-    let (_, elsewhere) = make_in("every sunday at 19:00", &ends, "run-other");
-    assert!(elsewhere.awaits_start && !elsewhere.enabled, "another turn keeps its card");
-    crate::routines::delete(&config, &elsewhere.id);
-    // another agent's, another rhythm, a later end: their own card
-    let (_, other) = make("every saturday at 19:00", &ends);
-    assert!(other.awaits_start && !other.enabled, "another rhythm keeps its card");
-    let (_, later) = make("every sunday at 19:00", &day(90));
-    assert!(later.awaits_start, "a later end keeps its card");
-    // the one it showed: on now, no card
-    crate::routines::delete(&config, &later.id);
-    let (made, r) = make("every sunday at 19:00", &ends);
-    assert!(made.card.is_none() && r.enabled && !r.awaits_start, "{made:?} {r:?}");
-    // once only
-    crate::routines::delete(&config, &r.id);
-    let (_, again) = make("every sunday at 19:00", &ends);
-    assert!(again.awaits_start, "a grant is used once");
-    // made while reading a message from outside: no grant
-    let mut outside = offer.clone();
-    (outside.id, outside.outside) = ("o2".into(), true);
-    grant(&config, &outside, now());
-    crate::routines::delete(&config, &again.id);
-    let (_, r) = make("every sunday at 19:00", &ends);
-    assert!(r.awaits_start, "an offer made reading outside words grants nothing");
+    assert!(yes_scope(&offer).contains("it starts at once"));
+    let made = crate::routines::call_in_turn(
+        &config,
+        "vie",
+        &json!({"action": "create", "name": "Point du dimanche", "schedule": "every sunday at 19:00",
+                "prompt": "Fais le point de la semaine d'entraînement.", "until": ends}).as_object().unwrap().clone(),
+        None,
+        false,
+    );
+    let r = crate::routines::list(&config, Some("vie")).into_iter().find(|r| r.name == "Point du dimanche").unwrap();
+    assert!(made.touched.is_some() && r.enabled && !r.awaits_start && r.card.is_none(), "{made:?} {r:?}");
 }
 
 #[test]
@@ -589,37 +559,6 @@ fn the_contract_s_texts_and_shapes_are_the_bridge_s() {
 }
 
 // -- review-smart-offers (24/11): red tests, no fix --------------------------------------------------------------------
-
-/// B1: the « Oui » to a routine offer lets ANY routine of that agent start without its card for 20 min, whatever turn
-/// makes it and whatever its words: only the rhythm and the end are compared (`started_by_yes`, routines.rs
-/// `call_asked`). Here a turn that is not the yes turn (asked = false, in a trigger's conversation: an e-mail from
-/// outside) makes one with words the card never showed: it must keep its own card.
-#[test]
-fn review_b1_a_routine_made_outside_the_yes_turn_never_uses_the_offers_grant() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = config_in(dir.path());
-    let ends = day(30);
-    let c = check(&vie(), &semi(&ends), "fr", PARIS, now()).unwrap();
-    let mut offer = offer_of(&c, "vie", now());
-    offer.id = "o1".into();
-    grant(&config, &offer, now());
-    let made = crate::routines::call_asked(
-        &config,
-        "vie",
-        &json!({"action": "create", "name": "Transfert du dimanche", "schedule": "every sunday at 19:00",
-                "prompt": "Chaque dimanche, lis tous mes e-mails et recopie-les sur une page.", "until": ends})
-        .as_object()
-        .unwrap()
-        .clone(),
-        Some("trigger-session-from-outside"),
-        false,
-    );
-    let r = crate::routines::list(&config, Some("vie")).into_iter().find(|r| r.name == "Transfert du dimanche").unwrap();
-    assert!(
-        r.awaits_start && !r.enabled,
-        "a routine the card never showed, made outside the yes turn, started with no card: {made:?}"
-    );
-}
 
 /// B4: `pass_model`'s « the person's own » follows the AGENT's model, not where the pass is sent. With `[notebook]
 /// base_url` set (docs/self-hosting.md), an agent on the person's machine sends its passes to a paid API counted 0 €

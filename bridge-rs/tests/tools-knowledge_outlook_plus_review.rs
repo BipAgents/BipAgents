@@ -97,8 +97,8 @@ async fn review_a_disconnected_accounts_rules_and_routines_never_act_on_the_next
     assert_eq!(connect(&app, &h, "good").await.0, 200);
     let (failed, said) =
         tool(&app, "mail_bulk", json!({"action": "archive", "rule": true, "from": "news@shop.example", "mailbox": "Outlook"}), "h1").await;
-    assert!(!failed && said.contains("Rule card"), "{said}");
-    common::answer_card(&app, "bip-mailrule-", "once").await;
+    // a rule that files, never deletes: on at once (the one rule, owner 10/12), no card
+    assert!(!failed && said.contains("Approved at once"), "{said}");
     let made = app
         .send_json("POST", "/v1/agents/coach/triggers", &h, &json!({
             "name": "Promos", "prompt": "Résume la promo.", "kind": "mail",
@@ -193,8 +193,8 @@ async fn review_a_burst_of_mail_never_stops_the_watch() {
     assert_eq!(connect(&app, &h, "good").await.0, 200);
     let (failed, said) =
         tool(&app, "mail_bulk", json!({"action": "mark_read", "rule": true, "from": "alert@burst.example", "mailbox": "Outlook"}), "h1").await;
-    assert!(!failed, "{said}");
-    common::answer_card(&app, "bip-mailrule-", "once").await;
+    // a rule that marks read: on at once (the one rule, owner 10/12), no card
+    assert!(!failed && said.contains("Approved at once"), "{said}");
     settle().await;
     bipbridge::outlook_watch::look(&state).await; // from the newest mail on
     for i in 0..55 {

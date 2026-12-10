@@ -126,35 +126,43 @@ flowchart TD
 > **Jamais sur ce chemin :** un « toujours » pour un paiement, un secret, un identifiant ou une commande ; le bridge
 > qui répond seul à une carte critique ; un seul « Oui » pour plusieurs demandes critiques.
 
-**Ce qui est imposé.** Toute action critique passe par une carte à laquelle tu réponds dans l'app ; l'agent attend
-(ou, quand personne ne suit le tour, la demande est gardée en carte et le tour se termine). Une seule table, dans
-`bridge-rs/src/approval_level.rs` (`TABLE`), classe chaque sorte de validation, celles du bridge comme celles de
-Hermes. Sont critiques, entre autres : tout ce qui dépense de l'argent ou utilise une carte, un mot de passe, un secret
-ou un identifiant ; envoyer quelque chose en ton nom ; supprimer définitivement ; lancer un connecteur (du code nouveau
-avec des secrets) ; partager avec d'autres personnes ; une commande sur ta machine ; utiliser ta connexion à la maison
-(la sortie par le téléphone) ; démarrer une routine créée par un agent ; dépasser un budget. Aucun site ne demande ton
-accord (depuis le 09/12/2026 : voir [injection de consignes](#%EF%B8%8F-injection-de-consignes)).
+**Ce qui est imposé.** UNE règle pour tout le monde (décision du 10/12/2026 ; les niveaux « Tout valider moi-même » et
+« Seulement le critique » n'existent plus, le niveau qu'envoie une ancienne app est ignoré). Toute action critique passe
+par une carte à laquelle tu réponds dans l'app ; l'agent attend (ou, quand personne ne suit le tour, la demande est
+gardée en carte et le tour se termine). Une seule table, dans `bridge-rs/src/approval_level.rs` (`TABLE`), classe
+chaque sorte de validation, celles du bridge comme celles de Hermes. Sont critiques : payer ou utiliser une carte ;
+écrire à quelqu'un en ton nom (un mail à une nouvelle adresse, un message à la famille, tes disponibilités à un autre
+foyer, l'outil d'un service qui envoie, publie ou n'est pas reconnu) ; supprimer (des mails à la corbeille, une règle
+qui supprime, un rendez-vous, un fichier d'un dossier partagé, une suppression dans un service) ; un mot de passe ou
+un secret tapé pour l'agent ; un connecteur ou un veilleur qui utilise un de tes secrets (ou vient d'un modèle) ; la
+sortie par le téléphone (à chaque fois) ; les ajouts et changements dans tes agendas (comme avant) ; sur une machine
+sans bac à sable, la carte de Hermes avant une commande ou du code à risque ; tes choix (un agent, un plan, une offre,
+une réparation) et les questions des agents. Aucun site ne demande ton accord (depuis le 09/12/2026 : voir
+[injection de consignes](#%EF%B8%8F-injection-de-consignes)).
 
-- **Niveaux.** « Tout valider moi-même » (par défaut : chaque carte est demandée) ou « Seulement le critique » : le
-  bridge répond alors lui-même aux cartes non critiques (ranger des mails, une règle de tri qui ne supprime rien, une
-  petite tâche de fond jusqu'à 0,50 €…), par le même code que ton « Oui », et liste chacune avec « Annuler » quand
-  c'est réversible. **Le bridge ne répond jamais à une sorte critique.**
+- **Tout le reste, l'agent le fait** (décision du 10/12/2026). Ce qui n'est pas critique, le bridge y répond tout de
+  suite, par le même code que ton « Oui » : pas de carte, pas de notification, pas d'« Annuler », jamais de ligne dans
+  la conversation ; une ligne dans « Ce que tes agents font tout seuls ». Par exemple : ranger, étiqueter ou déplacer
+  des mails, une règle de tri qui ne supprime rien ; écrire dans tes propres services (une page Notion ou tout service
+  MCP, par la porte de confiance de Hermes, reconnue à ses mots exacts avec ou sans sa `pattern_key`, comme le
+  paiement : jusqu'au 10/12 une telle écriture était demandée à chaque fois) ; une note Obsidian, nouvelle, complétée ou
+  modifiée (une copie est gardée avant) ; un document ou une image dans tes documents en ligne, nouveau ou en nouvelle
+  version (l'ancienne reste dans l'historique du service ; un autre type, une page HTML ou une archive qui peut aller
+  chercher quelque chose à l'ouverture, demande encore) ; un contact Outlook ; des fichiers dans l'espace de l'agent ;
+  une routine, un déclencheur ou un veilleur que l'agent crée ou change (voir plus bas). **Le bridge ne répond jamais à
+  une sorte critique.**
 - **Liée à l'action exacte.** Une carte porte ce qui sera fait : le site, le montant, la carte, l'identifiant, la
   commande. Un « Oui » ne répond qu'à cette demande. Une demande gardée pendant que personne n'était là
   (`held_approvals.rs`) garde une empreinte des arguments de l'appel tels qu'affichés, et un « Oui » plus tard vaut
   pour ce même appel, une seule fois ; un autre appel redemande.
 - **Pas de « toujours » pour ce qui compte.** Hermes tourne en `approvals.mode: manual` (hors d'un bac à sable isolé,
-  ses commandes à risque demandent ; dedans, voir [isolement](#-isolement)). « Toujours autoriser » n'existe que pour
-  six sortes non critiques (`ALWAYS_KINDS` : archiver, marquer comme lu, déplacer un mail, une règle de tri, écrire
-  dans un service que tu as connecté, des fichiers dans l'espace de l'agent) et une sorte critique que sa règle nomme
-  (`own_always` : ajouter ou modifier un rendez-vous de ton agenda Google, son agenda principal seulement ; ton niveau
-  de validation ne le laisse jamais passer, et supprimer un rendez-vous est demandé à chaque fois), n'est accordé que
-  par ta propre réponse (jamais par le bridge, un proche ou un outil d'agent), se retrouve dans les réglages de l'agent
-  et se retire (celui de Google Calendar part aussi quand l'agent est retiré de sa liste ou que Google Calendar est
-  déconnecté). Il n'est jamais proposé pour un paiement, un secret, un identifiant, une commande ou une carte de
-  l'agent de la famille.
-  Quand l'app envoie « toujours » pour une validation de Hermes, le bridge répond « une fois » à Hermes et garde la
-  règle lui-même, pour pouvoir la retirer.
+  ses commandes à risque demandent ; dedans, voir [isolement](#-isolement)). « Toujours autoriser » n'est plus proposé
+  sur aucune carte (1.2) ; celui donné avant ne compte plus que pour la sorte critique que sa règle nomme
+  (`own_always` : ajouter ou modifier un rendez-vous de ton agenda Google ou Outlook, son agenda principal seulement ;
+  la règle ne le laisse jamais passer, et supprimer un rendez-vous est demandé à chaque fois) ; il se retrouve dans
+  Réglages › Validations et se retire (celui d'un agenda part aussi quand l'agent est retiré de sa liste ou que
+  l'agenda est déconnecté). Celui donné avant pour une sorte non critique ne change plus rien depuis le 10/12 et n'est
+  plus listé. Quand une app envoie « toujours » pour une validation de Hermes, le bridge répond « une fois » à Hermes.
 - **Les demandes en masse se regroupent, les décisions non.** Les demandes semblables d'un même agent forment une
   seule carte (la même action sur le même dossier de mails, la même sorte de demande gardée), avec « Voir la liste ».
   Un paiement, un secret, un compte, un site, un connecteur, un espace ou un pourboire ne se regroupe jamais, ni une
@@ -163,9 +171,10 @@ accord (depuis le 09/12/2026 : voir [injection de consignes](#%EF%B8%8F-injectio
 - **Les réponses viennent de toi.** Les validations du tour d'un proche sont répondues par ce proche, pas par toi
   (`app.rs`), et aucun outil d'agent ne peut répondre à une carte.
 
-**Ce qui repose sur le modèle.** Avec « Seulement le critique », l'agent a pour consigne de ne pas te demander « je le
-fais ? » pour ce qui n'est pas critique. Qu'il pose ou non une question de confirmation dans la conversation dépend du
-modèle ; les cartes, non.
+**Ce qui repose sur le modèle.** Chaque agent a pour consigne (sa personnalité, `approval_level.rs` `RULE`) de ne pas
+te demander « je le fais ? » pour ce qui n'est pas critique, de dire en quelques mots ce qu'il a fait, et qu'une carte
+d'outil critique est la question, jamais posée deux fois. Qu'il pose ou non une question de confirmation dans la
+conversation dépend du modèle ; les cartes, non.
 
 ---
 
@@ -237,7 +246,14 @@ comptent sont donc celles du code.
   météo, cartes, recherche web) et refuse tout autre outil dans le répartiteur de Hermes, quoi que demande le modèle ;
   ton profil (USER.md) est retiré de l'invite et rien n'est écrit dans la mémoire de l'agent. Un appel Live ferme de la
   même façon les outils de médias et de travail long (patch 0024).
-- **Les routines créées par un agent démarrent éteintes.** Elles ne tournent qu'après ta réponse à leur carte.
+- **Les routines, déclencheurs et veilleurs créés par un agent démarrent tout de suite** (décision du 10/12/2026,
+  prise en connaissant l'audit PI-6) : plus de carte « La démarrer ? », ni pour un changement de routine ou de
+  déclencheur fait par l'agent ; l'agent dit qu'il l'a créé, et tu le mets en pause ou le supprimes sur sa page. Un
+  veilleur (un connecteur avec `watch`) qui n'utilise aucun de tes secrets est approuvé tout de suite aussi ; celui
+  qui en utilise un, et celui d'un modèle, gardent leur carte. Ce qui reste : la règle de contenu plus bas, les mêmes
+  plafonds, budgets et freins qu'un tour, et les cartes de ce que chaque passage essaierait ensuite (payer, écrire en
+  ton nom, supprimer). Les cartes faites avant le 10/12 (une routine ou un déclencheur qui attend, une proposition)
+  restent affichées et se répondent comme avant.
 - **Un frein aux boucles** (`loop_brake.rs`) : un tour qui répète trop souvent le même outil ou le même appel, ou qui
   fait trop d'appels, est arrêté par le bridge, quoi que dise le modèle.
 - **Adresses dangereuses refusées dans le navigateur** : `file:`, `chrome:`, `devtools:`, `view-source:` et pages
@@ -271,9 +287,15 @@ comptent sont donc celles du code.
 > Dit franchement, pour que tu ne comptes pas sur plus :
 >
 > - **Un agent manipulé peut encore agir dans ce qui ne demande pas de carte.** Il peut lire des pages, déplacer ou
->   archiver des mails là où tu l'as permis sans demander, écrire dans ses propres fichiers, lancer une petite tâche
->   de fond avec « Seulement le critique », et **envoyer ce qu'il a lu à n'importe quel site** (depuis le 09/12/2026,
->   aucun site ne demande de carte).
+>   archiver des mails, écrire dans tes services, tes notes et tes documents en ligne, écrire dans ses propres
+>   fichiers, lancer une petite tâche de fond, et **envoyer ce qu'il a lu à n'importe quel site** (depuis le
+>   09/12/2026, aucun site ne demande de carte).
+> - **Ce qu'on a accepté de perdre le 10/12/2026**, avec la règle unique : une page ou un message qui manipule un
+>   agent peut lui faire **créer une routine, un déclencheur ou un veilleur** qui tourne ensuite seul avec ses outils
+>   (audit PI-6), ou en changer un, sans carte ; et écrire ou changer des choses dans tes propres services (une page
+>   Notion, une note, un document), chacune gardée dans l'historique du service ou une copie, aucune envoyée à
+>   quelqu'un par cette écriture. Tu le vois après, sur la page de la routine et dans « Ce que tes agents font tout
+>   seuls ».
 > - **Ce qu'on a accepté de perdre le 09/12/2026**, avec les cartes de sites : un agent manipulé peut envoyer tes
 >   mails, tes notes ou le texte de ton Carnet **en clair** à n'importe quel site absent des listes (un formulaire,
 >   une adresse, un fichier envoyé, la requête d'un programme) : la vérification rapide attrape les secrets, les

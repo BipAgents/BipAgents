@@ -5,8 +5,8 @@
 //! - the mail tools (outlook_mail.rs): `mail_search`, `mail_read`, `mail_attachment`, `mail_draft` and the tidying
 //!   `mail_overview` / `mail_bulk`, on a mailbox named « Outlook » beside the IMAP ones (mailbox.rs). Nothing is ever
 //!   sent: a draft waits in Outlook's Drafts for the person; a tidying (archive, move, mark read, trash) follows the
-//!   person's approval level as an IMAP box's (1.1: done at once under « Seulement le critique », its line with
-//!   « Annuler »; else its card, person_ok.rs); its standing sort rules are the IMAP boxes' (mail_rules.rs), and its
+//!   one rule as an IMAP box's (done at once, a line; a trash: its card, person_ok.rs); its standing sort rules are the
+//!   IMAP boxes' (mail_rules.rs), and its
 //!   new mail starts the routines that wait for one (outlook_watch.rs);
 //! - the calendar tools (outlook_calendar.rs): its calendars listed beside the phone's, the mailboxes' and Google's;
 //!   every add or change asked on the same card as Google Calendar's (`calendar_write`, « Toujours autoriser » for the
