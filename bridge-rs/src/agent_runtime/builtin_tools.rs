@@ -1,30 +1,61 @@
 //! Native Rust built-in tools replacing Hermes' Python core tools:
-//! `web_search`, `web_extract`, `terminal` (Podman + TZ [0008] + OOM detection [0031]),
-//! `read_file`, `write_file`, `patch`, `search_files`, `memory`, `session_search`,
-//! `todo_list` (emits `todo.updated` [0026]), `skills_list`, `skill_view`, `skill_manage`,
-//! `clarify`, `vision_analyze`, `image_generate`, and `browser_vault` (delegated to `browser_vault.rs`).
+//! `web_search`, `web_extract` (DNS + per-redirect SSRF guard + 2 MiB body cap), `terminal` (delegated to
+//! `sandbox_exec.rs`), `execute_code` (sandboxed Python/JS), `process_manage`, `read_file`, `write_file`, `patch`,
+//! `search_files` (no symlink traversal, read-only upload root enforcement, `spawn_blocking`), `memory` (flock +
+//! prompt-injection scan), `session_search`, `todo_list` (emits redacted `todo.updated` [0026]), `skills_list`,
+//! `skill_view`, `skill_manage` (strict name validation + prompt-injection scan), `clarify`, `vision_analyze`,
+//! `image_generate`, `delegate_task`, and `browser_vault` (delegated to `browser_vault.rs`).
+//!
+//! ALL built-in tools pass through a single fail-closed policy gate (`is_toolset_allowed`) honoring:
+//! 1. `agent.disabled_toolsets`,
+//! 2. `agents_admin::DISK_TOOLS` denied for family, project, and non-isolated/non-sandboxed agents,
+//! 3. `platform_toolsets.api_server` explicit allowlist (Claude Step 2 Review Finding #1).
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+use futures::StreamExt;
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use tokio::process::Command;
 
-use super::profile::{load_skills, read_memory_entries, write_memory_entries, LoadedProfile};
+use super::profile::{
+    load_skills, read_memory_entries, scan_untrusted_memory_or_skill, write_memory_entries, LoadedProfile,
+};
 use super::state_db::StateDb;
 use super::tools::{ToolDef, ToolSource};
 
-const MEMORY_STOPPED_NOTE: &str = "\n[System: Only that command was stopped because the place ran out of memory. \
-    Do not retry the same heavy command; tell the user briefly and propose a lighter approach.]";
+const MAX_FILE_READ_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB cap for read_file / vision_analyze
+const MAX_SEARCH_FILE_BYTES: u64 = 1024 * 1024; // 1 MiB cap per file in search_files
+const MAX_WEB_EXTRACT_BYTES: usize = 2 * 1024 * 1024; // 2 MiB cap per page in web_extract
+const MAX_REDIRECTS: usize = 5;
 
-/// Returns the core built-in tool definitions enabled for `profile` (honoring `disabled_toolsets`, `browser_vault_only`,
-/// and `image_endpoint` presence so 0 tokens are wasted on unused tools).
+/// Single fail-closed toolset gate reproducing Hermes' `platform_toolsets.api_server`, `disabled_toolsets`,
+/// and BipAgents' `DISK_TOOLS` isolation policy for family, project, and non-isolated agents (Claude Finding #1).
+pub fn is_toolset_allowed(profile: &LoadedProfile, toolset: &str) -> bool {
+    if profile.disabled_toolsets.contains(toolset) {
+        return false;
+    }
+    let is_disk_tool = crate::agents_admin::DISK_TOOLS.contains(&toolset);
+    // Family and project agents NEVER expose disk/shell/browser toolsets (defense-in-depth).
+    if profile.is_family_or_project && is_disk_tool {
+        return false;
+    }
+    if let Some(explicit) = &profile.explicit_toolsets {
+        return explicit.contains(toolset);
+    }
+    // Non-isolated, non-sandboxed installs keep disk tools closed by default unless explicitly enabled.
+    if !profile.isolated && !profile.sandboxed && is_disk_tool {
+        return false;
+    }
+    true
+}
+
+/// Returns the core built-in tool definitions enabled for `profile` behind the single fail-closed gate.
 pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
     let mut tools = Vec::new();
-    let disabled = |ts: &str| profile.disabled_toolsets.contains(ts);
+    let allowed = |ts: &str| is_toolset_allowed(profile, ts);
 
-    if !disabled("web") {
+    if allowed("web") {
         tools.push(ToolDef {
             name: "web_search".into(),
             description: "Search the public web for up-to-date facts, pages, prices, or news.".into(),
@@ -38,6 +69,7 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: true,
         });
         tools.push(ToolDef {
             name: "web_extract".into(),
@@ -51,10 +83,11 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: true,
         });
     }
 
-    if !disabled("terminal") {
+    if allowed("terminal") {
         tools.push(ToolDef {
             name: "terminal".into(),
             description: "Run a shell command in the agent's sandboxed workspace.".into(),
@@ -68,13 +101,48 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: false,
+        });
+        tools.push(ToolDef {
+            name: "process_manage".into(),
+            description: "Inspect or stop running sandbox containers/processes for this agent.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "kill"]},
+                    "target": {"type": "string", "description": "Container name (hermes-...) when action=kill"}
+                },
+                "required": ["action"]
+            }),
+            source: ToolSource::Builtin,
+            untrusted: false,
+            read_only_hint: false,
         });
     }
 
-    if !disabled("file") {
+    if allowed("code_execution") {
+        tools.push(ToolDef {
+            name: "execute_code".into(),
+            description: "Execute a Python or JavaScript snippet inside the agent's sandboxed workspace.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "Source code to run"},
+                    "language": {"type": "string", "enum": ["python", "javascript"], "description": "Language (default python)"},
+                    "timeout": {"type": "integer", "description": "Timeout in seconds (default 60)"}
+                },
+                "required": ["code"]
+            }),
+            source: ToolSource::Builtin,
+            untrusted: false,
+            read_only_hint: false,
+        });
+    }
+
+    if allowed("file") {
         tools.push(ToolDef {
             name: "read_file".into(),
-            description: "Read text from a file in the agent's workspace.".into(),
+            description: "Read text from a file in the agent's workspace or read-only uploads.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -86,6 +154,7 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: true,
         });
         tools.push(ToolDef {
             name: "write_file".into(),
@@ -100,6 +169,7 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: false,
         });
         tools.push(ToolDef {
             name: "patch".into(),
@@ -115,6 +185,7 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: false,
         });
         tools.push(ToolDef {
             name: "search_files".into(),
@@ -129,10 +200,11 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: true,
         });
     }
 
-    if !disabled("memory") {
+    if allowed("memory") {
         tools.push(ToolDef {
             name: "memory".into(),
             description: "Persist durable facts in MEMORY.md or user preferences in USER.md (actions: add, replace, remove).".into(),
@@ -148,100 +220,115 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: false,
         });
     }
 
-    tools.push(ToolDef {
-        name: "session_search".into(),
-        description: "Search past conversations of this agent by keyword.".into(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "query": {"type": "string"},
-                "limit": {"type": "integer"}
-            },
-            "required": ["query"]
-        }),
-        source: ToolSource::Builtin,
-        untrusted: false,
-    });
+    if allowed("session_search") {
+        tools.push(ToolDef {
+            name: "session_search".into(),
+            description: "Search past conversations of this agent by keyword.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["query"]
+            }),
+            source: ToolSource::Builtin,
+            untrusted: false,
+            read_only_hint: true,
+        });
+    }
 
-    tools.push(ToolDef {
-        name: "todo_list".into(),
-        description: "Track multi-step task progress shown live to the user.".into(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "todos": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "id": {"type": "string"},
-                            "content": {"type": "string"},
-                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"]}
-                        },
-                        "required": ["content", "status"]
+    if allowed("todo") {
+        tools.push(ToolDef {
+            name: "todo_list".into(),
+            description: "Track multi-step task progress shown live to the user.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string"},
+                                "content": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "cancelled"]}
+                            },
+                            "required": ["content", "status"]
+                        }
                     }
-                }
-            },
-            "required": ["todos"]
-        }),
-        source: ToolSource::Builtin,
-        untrusted: false,
-    });
+                },
+                "required": ["todos"]
+            }),
+            source: ToolSource::Builtin,
+            untrusted: false,
+            read_only_hint: false,
+        });
+    }
 
-    tools.push(ToolDef {
-        name: "skills_list".into(),
-        description: "List available skill guides for this agent.".into(),
-        input_schema: json!({"type": "object", "properties": {}}),
-        source: ToolSource::Builtin,
-        untrusted: false,
-    });
-    tools.push(ToolDef {
-        name: "skill_view".into(),
-        description: "Read the full instructions of a skill by name.".into(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {"name": {"type": "string"}},
-            "required": ["name"]
-        }),
-        source: ToolSource::Builtin,
-        untrusted: false,
-    });
-    tools.push(ToolDef {
-        name: "skill_manage".into(),
-        description: "Create, update, or delete a custom skill in the agent's profile.".into(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["create", "edit", "delete"]},
-                "name": {"type": "string"},
-                "content": {"type": "string"}
-            },
-            "required": ["action", "name"]
-        }),
-        source: ToolSource::Builtin,
-        untrusted: false,
-    });
+    if allowed("skills") {
+        tools.push(ToolDef {
+            name: "skills_list".into(),
+            description: "List available skill guides for this agent.".into(),
+            input_schema: json!({"type": "object", "properties": {}}),
+            source: ToolSource::Builtin,
+            untrusted: false,
+            read_only_hint: true,
+        });
+        tools.push(ToolDef {
+            name: "skill_view".into(),
+            description: "Read the full instructions of a skill by name.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"]
+            }),
+            source: ToolSource::Builtin,
+            untrusted: false,
+            read_only_hint: true,
+        });
+        tools.push(ToolDef {
+            name: "skill_manage".into(),
+            description: "Create, update, or delete a custom skill in the agent's profile.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["create", "edit", "delete"]},
+                    "name": {"type": "string"},
+                    "content": {"type": "string"}
+                },
+                "required": ["action", "name"]
+            }),
+            source: ToolSource::Builtin,
+            untrusted: false,
+            read_only_hint: false,
+        });
+    }
 
-    tools.push(ToolDef {
-        name: "clarify".into(),
-        description: "Ask the user a clarifying question (with optional multiple-choice buttons) and wait for their answer.".into(),
-        input_schema: json!({
-            "type": "object",
-            "properties": {
-                "question": {"type": "string"},
-                "choices": {"type": "array", "items": {"type": "string"}}
-            },
-            "required": ["question"]
-        }),
-        source: ToolSource::Builtin,
-        untrusted: false,
-    });
+    if allowed("clarify") {
+        tools.push(ToolDef {
+            name: "clarify".into(),
+            description: "Ask the user a clarifying question (with optional multiple-choice buttons) and wait for their answer.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "question": {"type": "string"},
+                    "choices": {"type": "array", "items": {"type": "string"}}
+                },
+                "required": ["question"]
+            }),
+            source: ToolSource::Builtin,
+            untrusted: false,
+            read_only_hint: true,
+        });
+    }
 
-    // Browser vault tool (patch 0007: available even when Hermes' built-in browser tools are omitted).
-    if !disabled("browser") && profile.browser_vault_only {
+    // Browser vault tool (patch 0007): gated behind `browser` toolset!
+    if allowed("browser") && profile.browser_vault_only {
         tools.push(ToolDef {
             name: "browser_vault".into(),
             description: "List saved vault labels or fill a saved login/contact entry directly into the visible browser without seeing secrets.".into(),
@@ -255,10 +342,11 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: false,
         });
     }
 
-    if profile.model.supports_vision || profile.vision_model.is_some() {
+    if allowed("vision") && (profile.model.supports_vision || profile.vision_model.is_some()) {
         tools.push(ToolDef {
             name: "vision_analyze".into(),
             description: "Analyze an image URL or local image path and answer a question about it.".into(),
@@ -272,11 +360,12 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: true,
         });
     }
 
     // Only expose `image_generate` when an image generation model is configured (0 wasted tokens otherwise!).
-    if profile.image_endpoint.is_some() {
+    if allowed("image_generation") && profile.image_endpoint.is_some() {
         tools.push(ToolDef {
             name: "image_generate".into(),
             description: "Generate an image from a text prompt using the configured image model.".into(),
@@ -290,10 +379,11 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: false,
         });
     }
 
-    if !disabled("delegation") {
+    if allowed("delegation") {
         tools.push(ToolDef {
             name: "delegate_task".into(),
             description: "Delegate a self-contained sub-task to a focused child run and return its final summary.".into(),
@@ -308,19 +398,26 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: false,
         });
     }
 
     tools
 }
 
-/// Web search: Brave / Tavily / Exa when API key is present in `.env`, otherwise DuckDuckGo HTML fallback.
+/// Web search: Brave / Tavily / Firecrawl / Exa when configured in profile `.env`.
+/// Never silently sends queries to an unconfigured third-party scraper (Claude Finding #12):
+/// DuckDuckGo HTML fallback is used ONLY if `WEB_SEARCH_BACKEND=ddg` or `WEB_SEARCH_DDG=1` is explicitly configured.
 pub async fn exec_web_search(http: &reqwest::Client, profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
-    let query = args.get("query").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or("web_search: missing `query`")?;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5).clamp(1, 10) as usize;
 
-    // 1. Brave Search API if configured
+    // 1. Brave Search API
     if let Some(key) = profile.env.get("BRAVE_API_KEY").filter(|k| !k.is_empty()) {
         let resp = http
             .get("https://api.search.brave.com/res/v1/web/search")
@@ -354,7 +451,7 @@ pub async fn exec_web_search(http: &reqwest::Client, profile: &LoadedProfile, ar
         }
     }
 
-    // 2. Tavily API if configured
+    // 2. Tavily API
     if let Some(key) = profile.env.get("TAVILY_API_KEY").filter(|k| !k.is_empty()) {
         let resp = http
             .post("https://api.tavily.com/search")
@@ -369,7 +466,51 @@ pub async fn exec_web_search(http: &reqwest::Client, profile: &LoadedProfile, ar
         }
     }
 
-    // 3. Keyless DuckDuckGo HTML fallback
+    // 3. Firecrawl Search API
+    if let Some(key) = profile.env.get("FIRECRAWL_API_KEY").filter(|k| !k.is_empty()) {
+        let resp = http
+            .post("https://api.firecrawl.dev/v1/search")
+            .header("Authorization", format!("Bearer {key}"))
+            .timeout(Duration::from_secs(20))
+            .json(&json!({"query": query, "limit": limit}))
+            .send()
+            .await
+            .map_err(|e| format!("firecrawl search failed: {e}"))?;
+        if resp.status().is_success() {
+            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+            return Ok(serde_json::to_string_pretty(&v).unwrap_or_default());
+        }
+    }
+
+    // 4. Exa Search API
+    if let Some(key) = profile.env.get("EXA_API_KEY").filter(|k| !k.is_empty()) {
+        let resp = http
+            .post("https://api.exa.ai/search")
+            .header("x-api-key", key)
+            .timeout(Duration::from_secs(20))
+            .json(&json!({"query": query, "numResults": limit}))
+            .send()
+            .await
+            .map_err(|e| format!("exa search failed: {e}"))?;
+        if resp.status().is_success() {
+            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+            return Ok(serde_json::to_string_pretty(&v).unwrap_or_default());
+        }
+    }
+
+    // 5. Explicit opt-in DuckDuckGo HTML fallback only (never called silently without opt-in!)
+    let ddg_opted_in = profile
+        .env
+        .get("WEB_SEARCH_BACKEND")
+        .is_some_and(|v| v.eq_ignore_ascii_case("ddg") || v.eq_ignore_ascii_case("duckduckgo"))
+        || profile.env.get("WEB_SEARCH_DDG").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !ddg_opted_in {
+        return Err(
+            "web_search: no search provider configured (set BRAVE_API_KEY, TAVILY_API_KEY, FIRECRAWL_API_KEY, EXA_API_KEY, or WEB_SEARCH_BACKEND=ddg)"
+                .into(),
+        );
+    }
+
     let resp = http
         .post("https://html.duckduckgo.com/html/")
         .header("User-Agent", "Mozilla/5.0 (compatible; BipAgents/1.2)")
@@ -378,7 +519,7 @@ pub async fn exec_web_search(http: &reqwest::Client, profile: &LoadedProfile, ar
         .send()
         .await
         .map_err(|e| format!("web_search request failed: {e}"))?;
-    let html = resp.text().await.map_err(|e| e.to_string())?;
+    let html = read_capped_text(resp, MAX_WEB_EXTRACT_BYTES).await?;
     let link_re = Regex::new(r#"(?is)<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap();
     let snip_re = Regex::new(r#"(?is)<a[^>]*class="result__snippet"[^>]*>(.*?)</a>"#).unwrap();
     let snips: Vec<String> = snip_re.captures_iter(&html).map(|c| strip_html(&c[1])).collect();
@@ -399,7 +540,8 @@ pub async fn exec_web_search(http: &reqwest::Client, profile: &LoadedProfile, ar
     Ok(serde_json::to_string_pretty(&json!({"query": query, "results": results})).unwrap_or_default())
 }
 
-/// Returns true if `ip` is loopback, private, link-local, CGNAT/Tailscale (100.64.0.0/10), unspecified, or multicast.
+/// Returns true if `ip` is loopback, private, link-local, CGNAT/Tailscale (100.64.0.0/10), cloud metadata,
+/// unspecified, documentation, or multicast.
 pub fn is_private_or_local_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
@@ -412,6 +554,9 @@ pub fn is_private_or_local_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_multicast()
                 || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT / Tailscale
                 || o[0] == 0
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // IETF protocol assignments
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Benchmarking 198.18.0.0/15
+                || o[0] >= 240 // Reserved
         }
         std::net::IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
@@ -423,11 +568,12 @@ pub fn is_private_or_local_ip(ip: std::net::IpAddr) -> bool {
                 || v6.is_multicast()
                 || (seg0 & 0xfe00) == 0xfc00 // Unique local fc00::/7
                 || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+                || (seg0 & 0xffc0) == 0xfec0 // Deprecated site-local fec0::/10
         }
     }
 }
 
-/// Validates that `raw_url` is a public HTTP(S) URL whose host and resolved DNS records are non-private (SSRF guard).
+/// Validates that `raw_url` is a public HTTP(S) URL whose host and ALL resolved DNS records are public (SSRF guard).
 pub async fn validate_public_url(raw_url: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(raw_url).map_err(|e| format!("invalid url `{raw_url}`: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -435,7 +581,13 @@ pub async fn validate_public_url(raw_url: &str) -> Result<url::Url, String> {
     }
     let host = parsed.host_str().ok_or("URL missing host")?.trim_matches(['[', ']']);
     let low = host.to_ascii_lowercase();
-    if low == "localhost" || low.ends_with(".localhost") || low.ends_with(".local") || low.ends_with(".internal") || low.ends_with(".ts.net") {
+    if low == "localhost"
+        || low.ends_with(".localhost")
+        || low.ends_with(".local")
+        || low.ends_with(".internal")
+        || low.ends_with(".ts.net")
+        || low == "metadata.google.internal"
+    {
         return Err("local/private network URLs are blocked".into());
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
@@ -445,17 +597,83 @@ pub async fn validate_public_url(raw_url: &str) -> Result<url::Url, String> {
         return Ok(parsed);
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
-    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
-        for addr in addrs {
-            if is_private_or_local_ip(addr.ip()) {
-                return Err("URL resolved to a local/private network address and was blocked".into());
-            }
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for `{host}`: {e}"))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if is_private_or_local_ip(addr.ip()) {
+            return Err("URL resolved to a local/private network address and was blocked".into());
         }
+    }
+    if !saw_any {
+        return Err(format!("DNS resolution returned no addresses for `{host}`"));
     }
     Ok(parsed)
 }
 
-pub async fn exec_web_extract(http: &reqwest::Client, args: &Map<String, Value>) -> Result<String, String> {
+async fn read_capped_text(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(format!("response body too large ({len} bytes > {max_bytes} limit)"));
+        }
+    }
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("body read failed: {e}"))?;
+        let remaining = max_bytes.saturating_sub(out.len());
+        if bytes.len() > remaining {
+            out.extend_from_slice(&bytes[..remaining]);
+            break;
+        }
+        out.extend_from_slice(&bytes);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Fetches a public URL using a no-redirect HTTP client, validating `validate_public_url()` BEFORE EVERY REDIRECT HOP
+/// and capping total downloaded bytes at 2 MiB (Claude Finding #5).
+pub async fn fetch_public_url_safe(raw_url: &str) -> Result<(u16, String, String), String> {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| format!("http client init failed: {e}"))?;
+
+    let mut current = validate_public_url(raw_url).await?;
+    for _hop in 0..=MAX_REDIRECTS {
+        let resp = client
+            .get(current.as_str())
+            .header("User-Agent", "Mozilla/5.0 (compatible; BipAgents/1.2)")
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let status = resp.status();
+        if status.is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or("redirect without Location header")?;
+            let next_url = current.join(loc).map_err(|e| format!("invalid redirect `{loc}`: {e}"))?;
+            current = validate_public_url(next_url.as_str()).await?;
+            continue;
+        }
+
+        let code = status.as_u16();
+        let body = read_capped_text(resp, MAX_WEB_EXTRACT_BYTES).await?;
+        return Ok((code, current.to_string(), body));
+    }
+    Err(format!("too many redirects (max {MAX_REDIRECTS})"))
+}
+
+pub async fn exec_web_extract(_http: &reqwest::Client, args: &Map<String, Value>) -> Result<String, String> {
     let mut urls: Vec<String> = args
         .get("urls")
         .and_then(Value::as_array)
@@ -469,30 +687,13 @@ pub async fn exec_web_extract(http: &reqwest::Client, args: &Map<String, Value>)
     }
     let mut out = Vec::new();
     for raw_url in urls.into_iter().take(3) {
-        if let Err(why) = validate_public_url(&raw_url).await {
-            out.push(json!({"url": raw_url, "error": why}));
-            continue;
-        }
-        match http
-            .get(raw_url.as_str())
-            .header("User-Agent", "Mozilla/5.0 (compatible; BipAgents/1.2)")
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                // Re-check final URL after any HTTP redirect to prevent redirect-to-loopback SSRF!
-                if let Err(why) = validate_public_url(resp.url().as_str()).await {
-                    out.push(json!({"url": raw_url, "error": why}));
-                    continue;
-                }
-                let status = resp.status().as_u16();
-                let body = resp.text().await.unwrap_or_default();
+        match fetch_public_url_safe(&raw_url).await {
+            Ok((status, final_url, body)) => {
                 let clean = strip_html(&body);
                 let clipped: String = clean.chars().take(16_000).collect();
-                out.push(json!({"url": raw_url, "status": status, "text": clipped}));
+                out.push(json!({"url": final_url, "status": status, "text": clipped}));
             }
-            Err(e) => out.push(json!({"url": raw_url, "error": e.to_string()})),
+            Err(why) => out.push(json!({"url": raw_url, "error": why})),
         }
     }
     Ok(serde_json::to_string_pretty(&json!({"pages": out})).unwrap_or_default())
@@ -514,101 +715,92 @@ fn strip_html(html: &str) -> String {
     ws.replace_all(s.trim(), " ").into_owned()
 }
 
-/// Executes a shell command in the agent's workspace or Podman sandbox container with `TZ=<zone>` (patch 0008)
-/// and cgroup / seat-agent OOM detection (patch 0031).
-pub async fn exec_terminal(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
-    let command = args.get("command").and_then(Value::as_str).ok_or("terminal: missing `command`")?;
-    let timeout_secs = args.get("timeout").and_then(Value::as_u64).unwrap_or(60).clamp(1, 300);
-    let started_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+/// Executes Python or JavaScript code strictly inside `sandbox_exec` (never directly on host).
+pub async fn exec_code(
+    config: &crate::config::Config,
+    profile: &LoadedProfile,
+    args: &Map<String, Value>,
+    approve_risky: Option<super::sandbox_exec::ApprovalCallback>,
+) -> Result<String, String> {
+    let code = args.get("code").and_then(Value::as_str).ok_or("execute_code: missing `code`")?;
+    let lang = args.get("language").and_then(Value::as_str).unwrap_or("python").to_ascii_lowercase();
+    let timeout = args.get("timeout").and_then(Value::as_u64).unwrap_or(60).clamp(1, 300);
 
-    let tz_quoted = shlex::try_quote(&profile.timezone).unwrap_or_else(|_| "UTC".into());
-    let wrapped = format!("export TZ={tz_quoted}; {command}");
-
-    // Security invariant (Condition 2): on the offer or any sandboxed/isolated place, terminal commands
-    // MUST ALWAYS run inside the Podman sandbox container — NEVER fall back to the host shell!
-    let must_sandbox = profile.terminal.backend == "docker"
-        || profile.sandboxed
-        || profile.isolated
-        || crate::handover::on_offer();
-
-    let mut cmd = if must_sandbox {
-        if profile.terminal.docker_image.trim().is_empty() {
-            return Err("terminal: sandbox container image is not configured; host shell execution is forbidden".into());
-        }
-        let mut c = Command::new(&profile.terminal.docker_binary);
-        c.args([
-            "run",
-            "--rm",
-            "--init",
-            "--label",
-            "hermes-agent=1",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-        ]);
-        if let Some(net) = &profile.terminal.docker_network {
-            c.args(["--network", net]);
-        }
-        for vol in &profile.terminal.docker_volumes {
-            c.args(["-v", vol]);
-        }
-        for (k, v) in &profile.terminal.docker_env {
-            c.args(["-e", &format!("{k}={v}")]);
-        }
-        c.args(["-e", &format!("TZ={}", profile.timezone)]);
-        for extra in &profile.terminal.docker_extra_args {
-            c.arg(extra);
-        }
-        c.arg(&profile.terminal.docker_image);
-        c.args(["sh", "-c", &wrapped]);
-        c
-    } else {
-        let _ = std::fs::create_dir_all(&profile.terminal.cwd);
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(&wrapped).current_dir(&profile.terminal.cwd).env("TZ", &profile.timezone);
-        c
+    let (ext, runner) = match lang.as_str() {
+        "python" | "py" | "python3" => ("py", "python3"),
+        "javascript" | "js" | "node" => ("js", "node"),
+        other => return Err(format!("execute_code: unsupported language `{other}`")),
     };
+    let _ = std::fs::create_dir_all(&profile.terminal.cwd);
+    let fname = format!(".exec_{}.{ext}", &crate::py::uuid4_hex()[..10]);
+    let host_script = profile.terminal.cwd.join(&fname);
+    std::fs::write(&host_script, code).map_err(|e| format!("execute_code write failed: {e}"))?;
 
-    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
-        .await
-        .map_err(|_| format!("command timed out after {timeout_secs}s"))?
-        .map_err(|e| format!("failed to run command: {e}"))?;
+    // Run inside the sandboxed workspace (Podman on Linux/aibox, Seatbelt on macOS), then remove temp script.
+    let mut term_args = Map::new();
+    let qname = shlex::try_quote(&fname).unwrap_or_else(|_| fname.clone().into());
+    term_args.insert("command".into(), json!(format!("{runner} {qname}")));
+    term_args.insert("timeout".into(), json!(timeout));
+    let res = super::sandbox_exec::exec_sandboxed_terminal(config, profile, &term_args, approve_risky).await;
+    let _ = std::fs::remove_file(&host_script);
+    res
+}
 
-    let code = out.status.code().unwrap_or(-1);
-    let mut combined = String::new();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    if !stdout.is_empty() {
-        combined.push_str(&stdout);
-    }
-    if !stderr.is_empty() {
-        if !combined.is_empty() {
-            combined.push('\n');
+/// Lists or stops `hermes-*` sandbox containers owned by this agent (never touches arbitrary host PIDs!).
+pub async fn exec_process_manage(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
+    let action = args.get("action").and_then(Value::as_str).ok_or("process_manage: missing `action`")?;
+    let bin = &profile.terminal.docker_binary;
+    match action {
+        "list" => {
+            let out = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::new(bin)
+                    .args(["ps", "--filter", "label=hermes-agent=1", "--format", "{{.Names}}\t{{.Status}}"])
+                    .output(),
+            )
+            .await
+            .map_err(|_| "process_manage list timed out".to_string())?
+            .map_err(|e| format!("process_manage unavailable: {e}"))?;
+            let txt = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            Ok(if txt.is_empty() { "No running sandbox processes.".into() } else { txt })
         }
-        combined.push_str(&stderr);
+        "kill" => {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .ok_or("process_manage kill: missing `target`")?;
+            let valid = target.starts_with("hermes-")
+                && target.len() <= 24
+                && target.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+            if !valid {
+                return Err("process_manage kill: only `hermes-*` sandbox containers may be stopped".into());
+            }
+            let out = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::new(bin).args(["rm", "-f", target]).output(),
+            )
+            .await
+            .map_err(|_| "process_manage kill timed out".to_string())?
+            .map_err(|e| format!("process_manage kill failed: {e}"))?;
+            if out.status.success() {
+                Ok(format!("Stopped sandbox container `{target}`."))
+            } else {
+                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            }
+        }
+        other => Err(format!("process_manage: unknown action `{other}`")),
     }
-    let mut clipped: String = combined.chars().take(16_000).collect();
-
-    // Patch 0031: detect OOM kills via exit 137 or `/run/bipagents/stopped/<uid>.json`.
-    if code == 137 || seat_stopped_since(started_at) {
-        clipped.push_str(MEMORY_STOPPED_NOTE);
-    }
-    Ok(format!("exit_code: {code}\n{clipped}"))
 }
 
-fn seat_stopped_since(started_at: f64) -> bool {
-    let uid = unsafe { libc::geteuid() };
-    let path = format!("/run/bipagents/stopped/{uid}.json");
-    let Ok(raw) = std::fs::read_to_string(path) else { return false };
-    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return false };
-    v.get("at").and_then(Value::as_f64).is_some_and(|at| at >= started_at - 1.0)
-}
-
-fn resolve_workspace_path(profile: &LoadedProfile, raw: &str) -> Result<PathBuf, String> {
-    let root = &profile.terminal.cwd;
+fn resolve_path_within(root: &Path, raw: &str) -> Result<PathBuf, String> {
     let _ = std::fs::create_dir_all(root);
-    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-    let candidate = if Path::new(raw).is_absolute() { PathBuf::from(raw) } else { canon_root.join(raw) };
-    // Prevent escaping the workspace root via `..`
+    let canon_root = std::fs::canonicalize(root).map_err(|e| format!("workspace root invalid: {e}"))?;
+    let candidate = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        canon_root.join(raw)
+    };
     let mut normalized = PathBuf::new();
     for comp in candidate.components() {
         match comp {
@@ -620,90 +812,150 @@ fn resolve_workspace_path(profile: &LoadedProfile, raw: &str) -> Result<PathBuf,
         }
     }
     if !normalized.starts_with(&canon_root) {
-        return Err(format!("path `{raw}` escapes the agent workspace"));
+        return Err(format!("path `{raw}` escapes the allowed directory"));
     }
-    // Symlink-escape guard: canonicalize the deepest existing ancestor and verify it remains inside `canon_root`.
+    // Check EVERY existing component (and symlink target!) up to the leaf to prevent symlink escape (Claude Finding #4).
     let mut probe = normalized.as_path();
-    while !probe.exists() {
+    while !probe.exists() && probe.symlink_metadata().is_err() {
         match probe.parent() {
             Some(p) => probe = p,
             None => break,
         }
     }
-    if probe.exists() {
+    if probe.symlink_metadata().is_ok() {
         let canon_probe = std::fs::canonicalize(probe).map_err(|e| format!("invalid path `{raw}`: {e}"))?;
         if !canon_probe.starts_with(&canon_root) {
-            return Err(format!("path `{raw}` resolves outside the agent workspace via symlink"));
+            return Err(format!("path `{raw}` resolves outside the allowed directory via symlink"));
         }
     }
     Ok(normalized)
 }
 
-pub fn exec_read_file(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
-    let raw = args.get("path").and_then(Value::as_str).ok_or("read_file: missing `path`")?;
-    let path = resolve_workspace_path(profile, raw)?;
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("read_file failed: {e}"))?;
+/// Resolves a writable path strictly inside `profile.terminal.cwd` (NEVER `read_only_paths` / `upload_dir_host`).
+fn resolve_writable_path(profile: &LoadedProfile, raw: &str) -> Result<PathBuf, String> {
+    resolve_path_within(&profile.terminal.cwd, raw)
+}
+
+/// Resolves a readable path inside `profile.terminal.cwd` OR any explicitly configured `profile.read_only_paths`.
+fn resolve_readable_path(profile: &LoadedProfile, raw: &str) -> Result<PathBuf, String> {
+    if let Ok(p) = resolve_path_within(&profile.terminal.cwd, raw) {
+        return Ok(p);
+    }
+    for ro in &profile.read_only_paths {
+        if ro.exists() {
+            if let Ok(p) = resolve_path_within(ro, raw) {
+                return Ok(p);
+            }
+        }
+    }
+    Err(format!("path `{raw}` escapes the agent workspace"))
+}
+
+pub async fn exec_read_file(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
+    let raw = args.get("path").and_then(Value::as_str).ok_or("read_file: missing `path`")?.to_string();
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(400) as usize;
-    let lines: Vec<&str> = text.lines().skip(offset).take(limit).collect();
-    Ok(lines.join("\n"))
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(400).clamp(1, 2000) as usize;
+    let prof = profile.clone();
+    tokio::task::spawn_blocking(move || {
+        let path = resolve_readable_path(&prof, &raw)?;
+        let meta = std::fs::metadata(&path).map_err(|e| format!("read_file failed: {e}"))?;
+        if meta.len() > MAX_FILE_READ_BYTES {
+            return Err(format!("read_file: file exceeds 2 MiB safety cap ({} bytes)", meta.len()));
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("read_file failed: {e}"))?;
+        let lines: Vec<&str> = text.lines().skip(offset).take(limit).collect();
+        Ok(lines.join("\n"))
+    })
+    .await
+    .map_err(|e| format!("read_file join failed: {e}"))?
 }
 
-pub fn exec_write_file(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
-    let raw = args.get("path").and_then(Value::as_str).ok_or("write_file: missing `path`")?;
-    let content = args.get("content").and_then(Value::as_str).ok_or("write_file: missing `content`")?;
-    let path = resolve_workspace_path(profile, raw)?;
-    if let Some(p) = path.parent() {
-        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+pub async fn exec_write_file(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
+    let raw = args.get("path").and_then(Value::as_str).ok_or("write_file: missing `path`")?.to_string();
+    let content = args.get("content").and_then(Value::as_str).ok_or("write_file: missing `content`")?.to_string();
+    if content.len() as u64 > MAX_FILE_READ_BYTES {
+        return Err("write_file: content exceeds 2 MiB limit".into());
     }
-    std::fs::write(&path, content).map_err(|e| format!("write_file failed: {e}"))?;
-    Ok(format!("Wrote {} bytes to {raw}", content.len()))
+    let prof = profile.clone();
+    tokio::task::spawn_blocking(move || {
+        let path = resolve_writable_path(&prof, &raw)?;
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        }
+        // Re-verify parent wasn't swapped for a symlink after create_dir_all.
+        let _ = resolve_writable_path(&prof, &raw)?;
+        std::fs::write(&path, &content).map_err(|e| format!("write_file failed: {e}"))?;
+        Ok(format!("Wrote {} bytes to {raw}", content.len()))
+    })
+    .await
+    .map_err(|e| format!("write_file join failed: {e}"))?
 }
 
-pub fn exec_patch_file(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
-    let raw = args.get("path").and_then(Value::as_str).ok_or("patch: missing `path`")?;
-    let old_s = args.get("old_string").and_then(Value::as_str).ok_or("patch: missing `old_string`")?;
-    let new_s = args.get("new_string").and_then(Value::as_str).ok_or("patch: missing `new_string`")?;
-    let path = resolve_workspace_path(profile, raw)?;
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("patch read failed: {e}"))?;
-    if !text.contains(old_s) {
-        return Err("patch: `old_string` not found in file".into());
-    }
-    let updated = text.replacen(old_s, new_s, 1);
-    std::fs::write(&path, updated).map_err(|e| format!("patch write failed: {e}"))?;
-    Ok(format!("Patched {raw}"))
+pub async fn exec_patch_file(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
+    let raw = args.get("path").and_then(Value::as_str).ok_or("patch: missing `path`")?.to_string();
+    let old_s = args.get("old_string").and_then(Value::as_str).ok_or("patch: missing `old_string`")?.to_string();
+    let new_s = args.get("new_string").and_then(Value::as_str).ok_or("patch: missing `new_string`")?.to_string();
+    let prof = profile.clone();
+    tokio::task::spawn_blocking(move || {
+        let path = resolve_writable_path(&prof, &raw)?;
+        let meta = std::fs::metadata(&path).map_err(|e| format!("patch read failed: {e}"))?;
+        if meta.len() > MAX_FILE_READ_BYTES {
+            return Err("patch: file exceeds 2 MiB limit".into());
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("patch read failed: {e}"))?;
+        if !text.contains(&old_s) {
+            return Err("patch: `old_string` not found in file".into());
+        }
+        let updated = text.replacen(&old_s, &new_s, 1);
+        std::fs::write(&path, updated).map_err(|e| format!("patch write failed: {e}"))?;
+        Ok(format!("Patched {raw}"))
+    })
+    .await
+    .map_err(|e| format!("patch join failed: {e}"))?
 }
 
-pub fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
-    let pattern = args.get("pattern").and_then(Value::as_str).ok_or("search_files: missing `pattern`")?;
-    let re = Regex::new(pattern).map_err(|e| format!("invalid regex: {e}"))?;
-    let sub = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let root = resolve_workspace_path(profile, sub)?;
-    let mut hits = Vec::new();
-    walk_search(&root, &root, &re, &mut hits);
-    if hits.is_empty() {
-        Ok("No matches found.".into())
-    } else {
-        Ok(hits.join("\n"))
-    }
+pub async fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
+    let pattern = args.get("pattern").and_then(Value::as_str).ok_or("search_files: missing `pattern`")?.to_string();
+    let re = Regex::new(&pattern).map_err(|e| format!("invalid regex: {e}"))?;
+    let sub = args.get("path").and_then(Value::as_str).unwrap_or(".").to_string();
+    let prof = profile.clone();
+    tokio::task::spawn_blocking(move || {
+        let root = resolve_readable_path(&prof, &sub)?;
+        let mut hits = Vec::new();
+        walk_search(&root, &root, &re, &mut hits, 0);
+        if hits.is_empty() {
+            Ok("No matches found.".into())
+        } else {
+            Ok(hits.join("\n"))
+        }
+    })
+    .await
+    .map_err(|e| format!("search_files join failed: {e}"))?
 }
 
-fn walk_search(root: &Path, dir: &Path, re: &Regex, hits: &mut Vec<String>) {
-    if hits.len() >= 100 {
+fn walk_search(root: &Path, dir: &Path, re: &Regex, hits: &mut Vec<String>, depth: usize) {
+    if hits.len() >= 100 || depth > 24 {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
-            walk_search(root, &p, re, hits);
-        } else if let Ok(text) = std::fs::read_to_string(&p) {
-            let rel = p.strip_prefix(root).unwrap_or(&p).display().to_string();
-            for (idx, line) in text.lines().enumerate() {
-                if re.is_match(line) {
-                    hits.push(format!("{rel}:{}: {}", idx + 1, line.chars().take(160).collect::<String>()));
-                    if hits.len() >= 100 {
-                        return;
+        // NEVER follow symlinks during search (prevents both symlink escape and cycles, Claude Finding #4).
+        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            walk_search(root, &p, re, hits, depth + 1);
+        } else if meta.is_file() && meta.len() <= MAX_SEARCH_FILE_BYTES {
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                let rel = p.strip_prefix(root).unwrap_or(&p).display().to_string();
+                for (idx, line) in text.lines().enumerate() {
+                    if re.is_match(line) {
+                        hits.push(format!("{rel}:{}: {}", idx + 1, line.chars().take(160).collect::<String>()));
+                        if hits.len() >= 100 {
+                            return;
+                        }
                     }
                 }
             }
@@ -729,8 +981,13 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
     let mut entries = read_memory_entries(&profile.profile_dir, file);
     match action {
         "add" => {
-            let content = args.get("content").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or("memory add: missing `content`")?;
+            scan_untrusted_memory_or_skill(content)?;
             if !entries.iter().any(|e| e == content) {
                 entries.push(content.to_string());
             }
@@ -739,15 +996,23 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
         }
         "replace" => {
             let old = args.get("old_text").and_then(Value::as_str).ok_or("memory replace: missing `old_text`")?;
-            let content = args.get("content").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            let content = args
+                .get("content")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .ok_or("memory replace: missing `content`")?;
+            scan_untrusted_memory_or_skill(content)?;
             let pos = entries.iter().position(|e| e.contains(old)).ok_or("memory replace: entry not found")?;
             entries[pos] = content.to_string();
             write_memory_entries(&profile.profile_dir, file, &entries, limit)?;
             Ok(format!("Replaced entry in {file}."))
         }
         "remove" => {
-            let old = args.get("old_text").or_else(|| args.get("content")).and_then(Value::as_str)
+            let old = args
+                .get("old_text")
+                .or_else(|| args.get("content"))
+                .and_then(Value::as_str)
                 .ok_or("memory remove: missing `old_text`")?;
             let before = entries.len();
             entries.retain(|e| !e.contains(old));
@@ -762,7 +1027,11 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
 }
 
 pub fn exec_session_search(db: &StateDb, current_session: &str, args: &Map<String, Value>) -> Result<String, String> {
-    let query = args.get("query").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    let query = args
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or("session_search: missing `query`")?;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
     let hits = db.search_messages(query, Some(current_session), limit).map_err(|e| e.to_string())?;
@@ -785,25 +1054,39 @@ pub fn exec_skill_view(profile: &LoadedProfile, args: &Map<String, Value>) -> Re
     std::fs::read_to_string(&found.path).map_err(|e| e.to_string())
 }
 
+/// Strict skill name check: prevents `.` / `..` / path traversal from wiping `skills/` (Claude Finding #8b).
+pub fn is_valid_skill_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
+}
+
 pub fn exec_skill_manage(profile: &LoadedProfile, args: &Map<String, Value>, guest_turn: bool) -> Result<String, String> {
     if guest_turn {
         return Err("Skills cannot be modified during guest turns.".into());
     }
     let action = args.get("action").and_then(Value::as_str).ok_or("skill_manage: missing `action`")?;
     let name = args.get("name").and_then(Value::as_str).ok_or("skill_manage: missing `name`")?;
-    if name.contains('/') || name.contains("..") || name.is_empty() {
-        return Err("invalid skill name".into());
+    if !is_valid_skill_name(name) {
+        return Err(format!("invalid skill name `{name}`: must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{{0,63}}$"));
     }
-    let dir = profile.profile_dir.join("skills").join(name);
+    let skills_root = profile.profile_dir.join("skills");
+    let dir = skills_root.join(name);
     match action {
         "create" | "edit" => {
             let content = args.get("content").and_then(Value::as_str).ok_or("skill_manage: missing `content`")?;
+            scan_untrusted_memory_or_skill(content)?;
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             std::fs::write(dir.join("SKILL.md"), content).map_err(|e| e.to_string())?;
             Ok(format!("Saved skill `{name}`."))
         }
         "delete" => {
-            if dir.is_dir() {
+            if dir.is_dir() && dir != skills_root {
                 std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
             }
             Ok(format!("Deleted skill `{name}`."))
@@ -820,14 +1103,18 @@ pub async fn exec_vision_analyze(
     let raw_image = args.get("image_url").and_then(Value::as_str).ok_or("vision_analyze: missing `image_url`")?;
     let question = args.get("question").and_then(Value::as_str).unwrap_or("Describe this image accurately.");
 
-    // Security: validate public URL (SSRF guard) or confine local file paths to the agent's workspace!
+    // Security: validate public URL (SSRF guard) or confine local file paths to the agent's workspace / read-only uploads!
     let image_url = if raw_image.starts_with("data:") {
         raw_image.to_string()
     } else if raw_image.starts_with("http://") || raw_image.starts_with("https://") {
         validate_public_url(raw_image).await?;
         raw_image.to_string()
     } else {
-        let path = resolve_workspace_path(profile, raw_image)?;
+        let path = resolve_readable_path(profile, raw_image)?;
+        let meta = std::fs::metadata(&path).map_err(|e| format!("vision_analyze failed: {e}"))?;
+        if meta.len() > MAX_FILE_READ_BYTES * 5 {
+            return Err("vision_analyze: image exceeds 10 MiB limit".into());
+        }
         let bytes = std::fs::read(&path).map_err(|e| format!("vision_analyze read failed: {e}"))?;
         let mime = if raw_image.ends_with(".png") {
             "image/png"

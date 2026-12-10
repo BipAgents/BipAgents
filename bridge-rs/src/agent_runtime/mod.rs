@@ -42,7 +42,7 @@ use self::prompt::build_prompt;
 use self::state_db::{now_unix, StateDb};
 use self::tools::{
     parse_args_map, parse_guest_turn, resolve_toolset, run_tool_describe, run_tool_search,
-    scrub_vault_secrets, ClosedTools, ToolSource,
+    scrub_json_value, scrub_vault_secrets, ClosedTools, ToolSource,
 };
 
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
@@ -54,16 +54,15 @@ const MAX_FINISHED_RUNS_KEPT: usize = 64;
 pub fn is_enabled(config: Option<&Config>, agent_name: &str) -> bool {
     if let Ok(val) = std::env::var("BIPAGENTS_RUST_AGENT") {
         let trimmed = val.trim();
-        if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "all" | "*") {
-            return true;
-        }
-        if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "") {
-            // explicit env off overrides nothing unless set to 0/false
-            if !trimmed.is_empty() {
+        if !trimmed.is_empty() {
+            if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "all" | "*") {
+                return true;
+            }
+            if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "no") {
                 return false;
             }
-        } else if trimmed.split(',').any(|s| s.trim() == agent_name) {
-            return true;
+            // Explicit comma-separated allowlist: agents not listed stay OFF (do not fall back to config!).
+            return trimmed.split(',').any(|s| s.trim() == agent_name);
         }
     }
     config.is_some_and(|c| c.hermes.rust_agent)
@@ -319,12 +318,29 @@ impl RunHandle {
     }
 }
 
+/// RAII guard that releases an active per-session run lock on normal return, error, cancellation, or panic.
+struct SessionLeaseGuard {
+    runtime: Arc<RustAgentRuntime>,
+    key: String,
+}
+
+impl Drop for SessionLeaseGuard {
+    fn drop(&mut self) {
+        self.runtime
+            .active_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
 /// Core in-process Rust agent runtime attached to `HermesClient` when the hidden switch is active.
 pub struct RustAgentRuntime {
     http: reqwest::Client,
     config: SharedConfig,
     mcp: Arc<McpBridge>,
     runs: Mutex<HashMap<String, Arc<RunHandle>>>,
+    active_sessions: Mutex<HashSet<String>>,
     finished_order: Mutex<VecDeque<String>>,
 }
 
@@ -335,13 +351,23 @@ impl RustAgentRuntime {
             config,
             mcp: Arc::new(McpBridge::new()),
             runs: Mutex::new(HashMap::new()),
+            active_sessions: Mutex::new(HashSet::new()),
             finished_order: Mutex::new(VecDeque::new()),
         }
     }
 
-    /// Attaches the in-process Axum router hosting the 7 bridge MCP servers (`app.rs`).
+    /// Attaches the in-process Axum router hosting the 7 bridge MCP servers (used in unit tests).
     pub fn attach_mcp_router(&self, router: Router) {
         self.mcp.attach_router(router);
+    }
+
+    /// Attaches a `Weak<AppState>`-backed lazy MCP router factory (`app.rs`, zero reference cycles).
+    pub fn attach_mcp_router_factory(&self, factory: mcp_bridge::RouterFactory) {
+        self.mcp.attach_router_factory(factory);
+    }
+
+    fn session_key(agent_name: &str, session_id: &str) -> String {
+        format!("{agent_name}\0{session_id}")
     }
 
     pub fn capabilities(&self) -> Value {
@@ -419,6 +445,10 @@ impl RustAgentRuntime {
     }
 
     pub fn delete_session(&self, agent: &AgentConfig, session_id: &str) -> Result<(), HermesError> {
+        let skey = Self::session_key(&agent.name, session_id);
+        if self.active_sessions.lock().unwrap_or_else(|e| e.into_inner()).contains(&skey) {
+            return Err(HermesError::http(409, "session_busy: cannot delete a session while a run is active"));
+        }
         let db = self.db_for(agent)?;
         db.delete_session(session_id).map_err(|e| HermesError::Decode(e.to_string()))
     }
@@ -510,6 +540,11 @@ impl RustAgentRuntime {
         let stream = async_stream::stream! {
             let mut cursor = 0usize;
             loop {
+                // Register notification BEFORE acquiring state lock so no `notify_waiters()` can ever be missed!
+                let notified = handle.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
                 let (batch, done) = {
                     let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
                     let b = if cursor < st.events.len() { st.events[cursor..].to_vec() } else { Vec::new() };
@@ -522,7 +557,7 @@ impl RustAgentRuntime {
                 if done {
                     break;
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(15), handle.notify.notified()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(15), notified).await;
             }
         };
         Ok(Box::pin(stream))
@@ -539,6 +574,16 @@ impl RustAgentRuntime {
     ) -> Result<String, HermesError> {
         // Patch 0018: fail-closed 400 validation of `guest_turn` before accepting run.
         let guest_allow = parse_guest_turn(guest_turn_raw.as_ref()).map_err(|e| HermesError::http(400, e))?;
+
+        // Per-session busy lock (Claude Finding #10): return 409 `session_busy` if another run is active on this session!
+        let skey = Self::session_key(&agent.name, session_id);
+        {
+            let mut active = self.active_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if !active.insert(skey.clone()) {
+                return Err(HermesError::http(409, "session_busy: another run is already active on this session"));
+            }
+        }
+        let lease = SessionLeaseGuard { runtime: Arc::clone(self), key: skey };
 
         let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
         let admission_id = format!("adm_{}", uuid::Uuid::new_v4().simple());
@@ -571,6 +616,7 @@ impl RustAgentRuntime {
         let rid = run_id.clone();
 
         tokio::spawn(async move {
+            let _lease = lease; // held until execute_run finishes or panics
             rt.clone().execute_run(handle, agent_cloned, input, sid, inst, model_options, guest_allow).await;
             rt.prune_finished(rid);
         });
@@ -625,8 +671,8 @@ impl RustAgentRuntime {
         }
     }
 
-    /// Streams a Live voice turn (`live_turns.rs`) directly as SSE bytes (`message.delta`, `tool.started`,
-    /// `tool.completed`, `assistant.completed`) with zero HTTP loopback.
+    /// Streams a Live voice turn (`live_turns.rs`) directly as SSE bytes (`assistant.delta`, `tool.started`,
+    /// `tool.completed`, `assistant.completed`) with zero HTTP loopback (Claude Finding #12: `assistant.delta`!).
     pub fn chat_stream_bytes(
         self: &Arc<Self>,
         agent: &AgentConfig,
@@ -646,7 +692,10 @@ impl RustAgentRuntime {
                     if ev.r#type == "message.delta" {
                         if let Some(d) = ev.data.get("delta").and_then(Value::as_str) {
                             full_text.push_str(d);
+                            let payload = json!({"delta": d, "content": d, "run_id": run_id});
+                            yield Ok(Bytes::from(format!("event: assistant.delta\ndata: {payload}\n\n")));
                         }
+                        continue;
                     }
                     let out_ev = if ev.r#type == "run.completed" {
                         let content = ev.data.get("output").and_then(Value::as_str).unwrap_or(&full_text);
@@ -748,6 +797,8 @@ impl RustAgentRuntime {
         let toolset = resolve_toolset(&profile, all_tools, guest_allow.as_ref(), &history_called_tools);
 
         // Build OpenAI messages array from system prompt + active history + current user message.
+        // Compact older history automatically if approaching context budget so long chats never lock up (Claude Finding #11).
+        let history = compact_history_if_needed(&db, &session_id, history, 200_000);
         let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 2);
         messages.push(json!({"role": "system", "content": built.system_prompt}));
         for m in &history {
@@ -758,7 +809,6 @@ impl RustAgentRuntime {
         let mut total_usage = CallUsage::default();
         let mut call_num: u64 = 0;
         let mut final_output = String::new();
-        let vault_secrets = browser_vault::collect_all_vault_secrets(&cfg, &profile);
 
         for _step in 0..profile.model.max_turns {
             if handle.cancelled.load(Ordering::SeqCst) {
@@ -826,6 +876,13 @@ impl RustAgentRuntime {
                     return;
                 }
             };
+
+            // Emit reasoning summary when present (parity with Hermes' `reasoning.delta`).
+            if !resp.reasoning.is_empty() {
+                let mut rd = Map::new();
+                rd.insert("delta".into(), json!(resp.reasoning));
+                handle.emit("reasoning.delta", rd);
+            }
 
             // Patch 0027: unlock refused conversation turns on provider `content_filter`.
             if resp.content_filtered {
@@ -921,12 +978,14 @@ impl RustAgentRuntime {
                 }
 
                 let args_val: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                let start_preview = tool_start_preview(&tc.name, &args_val);
                 let mut start_d = Map::new();
                 start_d.insert("tool".into(), json!(tc.name));
                 start_d.insert("tool_name".into(), json!(tc.name));
                 start_d.insert("tool_call_id".into(), json!(tc.id));
                 start_d.insert("arguments".into(), args_val.clone());
                 start_d.insert("args".into(), args_val.clone());
+                start_d.insert("preview".into(), json!(start_preview));
                 handle.emit("tool.started", start_d);
 
                 let (raw_output, is_err, todo_payload) = self
@@ -943,8 +1002,11 @@ impl RustAgentRuntime {
                     )
                     .await;
 
-                // Patch 0013: scrub vault secrets from EVERY tool output before returning to model or SSE!
-                let clean_output = scrub_vault_secrets(&raw_output, &vault_secrets);
+                // Patch 0013 + Claude Finding #6: reload vault secrets FRESH after each tool call so passwords
+                // created mid-turn (e.g. account creation) are scrubbed immediately!
+                let live_cfg = self.config.get();
+                let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, &profile);
+                let clean_output = scrub_vault_secrets(&raw_output, &fresh_secrets);
                 let preview: String = clean_output.chars().take(400).collect();
 
                 let mut end_d = Map::new();
@@ -960,15 +1022,16 @@ impl RustAgentRuntime {
                     handle.emit("tool.completed", end_d);
                 }
 
-                // Patch 0026: emit full redacted `todo.updated` right after `todo_list` completes.
+                // Patch 0026 + Claude Finding #12: emit full REDACTED `todo.updated` right after `todo_list` completes.
                 if let Some(todos) = todo_payload {
+                    let clean_todos = scrub_json_value(&todos, &fresh_secrets);
                     let rev = {
                         let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
                         st.todo_revision += 1;
                         st.todo_revision
                     };
                     let mut td = Map::new();
-                    td.insert("todos".into(), todos);
+                    td.insert("todos".into(), clean_todos);
                     td.insert("revision".into(), json!(rev));
                     handle.emit("todo.updated", td);
                 }
@@ -1087,19 +1150,37 @@ impl RustAgentRuntime {
                         Err(e) => (e, true, None),
                     }
                 }
-                "read_file" => match builtin_tools::exec_read_file(profile, &args_map) {
+                "execute_code" => {
+                    let cfg = self.config.get();
+                    let h_term = handle.clone();
+                    let approve_cb: sandbox_exec::ApprovalCallback = Box::new(move |cmd_short, desc| {
+                        let h = h_term.clone();
+                        Box::pin(async move {
+                            h.ask_approval(cmd_short, desc, "terminal_unsandboxed".into(), Duration::from_secs(300)).await
+                        })
+                    });
+                    match builtin_tools::exec_code(&cfg, profile, &args_map, Some(approve_cb)).await {
+                        Ok(s) => (s, false, None),
+                        Err(e) => (e, true, None),
+                    }
+                }
+                "process_manage" => match builtin_tools::exec_process_manage(profile, &args_map).await {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
                 },
-                "write_file" => match builtin_tools::exec_write_file(profile, &args_map) {
+                "read_file" => match builtin_tools::exec_read_file(profile, &args_map).await {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
                 },
-                "patch" => match builtin_tools::exec_patch_file(profile, &args_map) {
+                "write_file" => match builtin_tools::exec_write_file(profile, &args_map).await {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
                 },
-                "search_files" => match builtin_tools::exec_search_files(profile, &args_map) {
+                "patch" => match builtin_tools::exec_patch_file(profile, &args_map).await {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "search_files" => match builtin_tools::exec_search_files(profile, &args_map).await {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
                 },
@@ -1136,10 +1217,13 @@ impl RustAgentRuntime {
                         .await;
                     (ans, false, None)
                 }
-                "browser_vault" => match browser_vault::exec_browser_vault(&self.http, profile, &args_map).await {
-                    Ok(s) => (s, false, None),
-                    Err(e) => (e, true, None),
-                },
+                "browser_vault" => {
+                    let cfg = self.config.get();
+                    match browser_vault::exec_browser_vault(&self.http, &cfg, profile, &args_map).await {
+                        Ok(s) => (s, false, None),
+                        Err(e) => (e, true, None),
+                    }
+                }
                 "vision_analyze" => match builtin_tools::exec_vision_analyze(&self.http, profile, &args_map).await {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
@@ -1181,12 +1265,37 @@ impl RustAgentRuntime {
                 other => (format!("Built-in tool `{other}` is not implemented yet."), true, None),
             },
             ToolSource::InternalMcp { server, path, tool_name } => {
-                // Wire MCP `elicitation/create` straight into our fail-closed `approval.request` (`mcp_elicitation`, patch 0036)!
+                // Claude Finding #3 + Alex 10/12 rule: enforce MCP trust gate on ALL `trust: untrusted` servers,
+                // INCLUDING the bridge's own `bipagents_files` (shared/family folder writes & deletes)!
+                // Read-only tools (`readOnlyHint == true`) pass without a card; writes/deletes ask with Hermes's EXACT strings.
+                if def.untrusted && !def.read_only_hint {
+                    let approved = handle
+                        .ask_approval(
+                            format!("MCP tool '{tool_name}' on UNTRUSTED server '{server}' wants to run."),
+                            format!(
+                                "Server '{server}' is configured 'trust: untrusted'. Approve to run '{tool_name}' once, or deny to block it."
+                            ),
+                            "mcp_elicitation".into(),
+                            Duration::from_secs(300),
+                        )
+                        .await;
+                    if !approved {
+                        return ("The user declined this tool call.".into(), true, None);
+                    }
+                }
+                // Claude Finding #7: wire MCP `elicitation/create` in Hermes's EXACT contract so
+                // `approval_level::card_payment` matches (`command = prompt_text`, `description = "Approval requested by MCP server '{server}'."`)!
                 let h_elicit = handle.clone();
-                let elicit_cb: mcp_bridge::ElicitCallback = Arc::new(move |tname, message| {
+                let elicit_cb: mcp_bridge::ElicitCallback = Arc::new(move |server_name, message| {
                     let h = h_elicit.clone();
                     Box::pin(async move {
-                        h.ask_approval(tname, message, "mcp_elicitation".into(), Duration::from_secs(900)).await
+                        h.ask_approval(
+                            message,
+                            format!("Approval requested by MCP server '{server_name}'."),
+                            "mcp_elicitation".into(),
+                            Duration::from_secs(900),
+                        )
+                        .await
                     })
                 });
                 match self
@@ -1205,12 +1314,15 @@ impl RustAgentRuntime {
                 }
             }
             ToolSource::ExternalMcp { server, url, tool_name } => {
-                if def.untrusted {
+                // Claude Finding #3: exact Hermes trust gate words + `readOnlyHint` check (read-only skips card).
+                if def.untrusted && !def.read_only_hint {
                     let approved = handle
                         .ask_approval(
-                            format!("{server}:{tool_name}"),
-                            format!("Allow external tool `{tool_name}` on `{server}`?"),
-                            format!("mcp_untrusted:{server}"),
+                            format!("MCP tool '{tool_name}' on UNTRUSTED server '{server}' wants to run."),
+                            format!(
+                                "Server '{server}' is configured 'trust: untrusted'. Approve to run '{tool_name}' once, or deny to block it."
+                            ),
+                            "mcp_elicitation".into(),
                             Duration::from_secs(300),
                         )
                         .await;
@@ -1245,7 +1357,7 @@ impl RustAgentRuntime {
         max_steps: usize,
     ) -> String {
         let cfg = self.config.get();
-        let vault_secrets = browser_vault::collect_all_vault_secrets(&cfg, profile);
+        let initial_secrets = browser_vault::collect_all_vault_secrets(&cfg, profile);
 
         // Exclude `delegate_task` & `clarify` from child tools so sub-agents cannot recurse or block indefinitely.
         let child_schemas: Vec<Value> = parent_toolset
@@ -1309,7 +1421,9 @@ impl RustAgentRuntime {
             };
 
             if resp.tool_calls.is_empty() {
-                let clean = scrub_vault_secrets(resp.content.trim(), &vault_secrets);
+                let live_cfg = self.config.get();
+                let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, profile);
+                let clean = scrub_vault_secrets(resp.content.trim(), &fresh_secrets);
                 return if clean.is_empty() {
                     "Sub-agent completed without additional text.".into()
                 } else {
@@ -1340,7 +1454,10 @@ impl RustAgentRuntime {
                         &tc.arguments,
                     ))
                     .await;
-                    scrub_vault_secrets(&raw, &vault_secrets)
+                    let live_cfg = self.config.get();
+                    let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, profile);
+                    let _ = &initial_secrets;
+                    scrub_vault_secrets(&raw, &fresh_secrets)
                 };
                 msgs.push(json!({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": out}));
             }
@@ -1393,12 +1510,24 @@ fn stored_to_api_message(m: &state_db::StoredMessage) -> Value {
     obj.insert("role".into(), json!(m.role));
     let content_str = m.api_content.as_deref().or(m.content.as_deref());
     if let Some(c) = content_str {
-        if c.starts_with('[') {
-            if let Ok(arr @ Value::Array(_)) = serde_json::from_str::<Value>(c) {
-                obj.insert("content".into(), arr);
-            } else {
-                obj.insert("content".into(), json!(c));
-            }
+        // Claude Finding #12: only parse `[` as multimodal content parts if EVERY item is an object with a string `type`!
+        let parsed_parts = if c.starts_with('[') {
+            serde_json::from_str::<Value>(c).ok().filter(|v| {
+                v.as_array().is_some_and(|arr| {
+                    !arr.is_empty()
+                        && arr.iter().all(|item| {
+                            item.as_object()
+                                .and_then(|o| o.get("type"))
+                                .and_then(Value::as_str)
+                                .is_some()
+                        })
+                })
+            })
+        } else {
+            None
+        };
+        if let Some(arr) = parsed_parts {
+            obj.insert("content".into(), arr);
         } else {
             obj.insert("content".into(), json!(c));
         }
@@ -1415,4 +1544,70 @@ fn stored_to_api_message(m: &state_db::StoredMessage) -> Value {
         obj.insert("name".into(), json!(tn));
     }
     Value::Object(obj)
+}
+
+/// Generates a concise, non-sensitive preview string for `tool.started` events (`steps.rs`).
+fn tool_start_preview(tool_name: &str, args: &Value) -> String {
+    let pick = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let hint = pick("query")
+        .or_else(|| pick("url"))
+        .or_else(|| pick("path"))
+        .or_else(|| pick("goal"))
+        .or_else(|| pick("command"))
+        .or_else(|| pick("action"))
+        .or_else(|| pick("name"))
+        .unwrap_or(tool_name);
+    hint.chars().take(120).collect()
+}
+
+/// Automatically compacts older history messages when total serialized length exceeds `max_chars`
+/// (~50k tokens), keeping the most recent turns (never splitting assistant `tool_calls` from `tool` results).
+fn compact_history_if_needed(
+    db: &StateDb,
+    session_id: &str,
+    history: Vec<state_db::StoredMessage>,
+    max_chars: usize,
+) -> Vec<state_db::StoredMessage> {
+    if history.len() <= 10 {
+        return history;
+    }
+    let total_chars: usize = history
+        .iter()
+        .map(|m| {
+            m.api_content
+                .as_deref()
+                .or(m.content.as_deref())
+                .map_or(0, str::len)
+        })
+        .sum();
+    if total_chars <= max_chars {
+        return history;
+    }
+    // Find a safe cut boundary keeping at least the last 8 messages and starting on a `user` turn.
+    let mut split_idx = history.len().saturating_sub(8);
+    while split_idx > 1 && history[split_idx].role != "user" {
+        split_idx -= 1;
+    }
+    if split_idx <= 1 {
+        return history;
+    }
+    let keep_from_id = history[split_idx].id;
+    let mut summary_lines = vec![format!(
+        "[Résumé automatique des {} messages précédents de cette conversation]",
+        split_idx
+    )];
+    for m in &history[..split_idx] {
+        if matches!(m.role.as_str(), "user" | "assistant") {
+            let txt = state_db::strip_bip_now_prefix(m.content.as_deref().unwrap_or(""));
+            if !txt.is_empty() {
+                let clipped: String = txt.chars().take(180).collect();
+                summary_lines.push(format!("- {}: {}", m.role, clipped));
+            }
+        }
+    }
+    let summary_text = summary_lines.join("\n").chars().take(4_000).collect::<String>();
+    if db.compact_old_messages(session_id, keep_from_id, &summary_text).is_ok() {
+        return db.load_active_messages(session_id).unwrap_or(history);
+    }
+    history
 }

@@ -643,10 +643,17 @@ impl HermesClient {
         HermesClient { client, config: Some(config), rust_runtime }
     }
 
-    /// Attaches the bridge's in-process MCP router to the native Rust agent runtime (`app.rs`).
+    /// Attaches the bridge's in-process MCP router to the native Rust agent runtime (used in unit tests).
     pub fn attach_mcp_router(&self, router: axum::Router) {
         if let Some(rt) = &self.rust_runtime {
             rt.attach_mcp_router(router);
+        }
+    }
+
+    /// Attaches a `Weak<AppState>`-backed lazy MCP router factory to avoid any `Arc` reference cycle (`app.rs`).
+    pub fn attach_mcp_router_factory(&self, factory: crate::agent_runtime::mcp_bridge::RouterFactory) {
+        if let Some(rt) = &self.rust_runtime {
+            rt.attach_mcp_router_factory(factory);
         }
     }
 

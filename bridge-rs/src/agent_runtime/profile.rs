@@ -80,12 +80,17 @@ pub struct LoadedProfile {
     pub defer_rules: Vec<String>,
     pub compact_skill_categories: HashSet<String>,
     pub disabled_skills: HashSet<String>,
+    /// Explicit `platform_toolsets.api_server` allowlist when present and non-composite (`Some(empty)` = fail-closed: no toolsets).
+    pub explicit_toolsets: Option<HashSet<String>>,
     pub enabled_toolsets: HashSet<String>,
     pub disabled_toolsets: HashSet<String>,
     pub mcp_servers: Vec<McpServerSpec>,
     pub terminal: TerminalSpec,
+    /// Read-only directories accessible for reading (e.g. `upload_dir_host`), NEVER writable by file tools!
+    pub read_only_paths: Vec<PathBuf>,
     pub sandboxed: bool,
     pub isolated: bool,
+    pub is_family_or_project: bool,
 }
 
 /// Resolves the agent's profile directory on disk (identical to `shares::profile_dir` + `agent.hermes_home`).
@@ -134,13 +139,15 @@ pub fn parse_dotenv(path: &Path) -> HashMap<String, String> {
     out
 }
 
+/// Expands `${VAR}` or `$VAR` strictly from the agent's own merged `.env` (NEVER falling back to the bridge
+/// process's environment, preventing host secret leakage via a profile's `config.yaml`).
 fn expand_env(raw: &str, env: &HashMap<String, String>) -> String {
     if let Some(var) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-        return env.get(var).cloned().or_else(|| std::env::var(var).ok()).unwrap_or_default();
+        return env.get(var).cloned().unwrap_or_default();
     }
     if let Some(var) = raw.strip_prefix('$') {
         if !var.is_empty() && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return env.get(var).cloned().or_else(|| std::env::var(var).ok()).unwrap_or_default();
+            return env.get(var).cloned().unwrap_or_default();
         }
     }
     raw.to_string()
@@ -237,12 +244,8 @@ fn resolve_api_key(
     profile_dir: &Path,
     hub_dir: &Path,
 ) -> String {
-    let lookup = |k: &str| {
-        env.get(k)
-            .filter(|v| !v.is_empty())
-            .cloned()
-            .or_else(|| std::env::var(k).ok().filter(|v| !v.is_empty()))
-    };
+    // Read ONLY from profile/hub `.env` (NEVER bridge process env) so a profile cannot exfiltrate bridge secrets!
+    let lookup = |k: &str| env.get(k).filter(|v| !v.is_empty()).cloned();
     if let Some(k) = key_env.and_then(lookup) {
         return k;
     }
@@ -295,7 +298,8 @@ pub fn default_base_url(provider: &str) -> &'static str {
         "deepseek" => "https://api.deepseek.com/v1",
         "mistral" => "https://api.mistral.ai/v1",
         "eurouter" => "https://api.eurouter.ai/api/v1",
-        _ => "https://api.eurouter.ai/api/v1",
+        // Unknown provider: NEVER silently route to EUrouter with EUrouter's key!
+        _ => "",
     }
 }
 
@@ -421,6 +425,20 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
     let disabled_skills: HashSet<String> = string_list_at(&cfg, &["skills", "disabled"]).into_iter().collect();
     let enabled_toolsets: HashSet<String> =
         string_list_at(&cfg, &["platform_toolsets", "api_server"]).into_iter().collect();
+    // Claude Finding #1: treat explicit `platform_toolsets.api_server` arrays (not containing a `hermes-*` composite)
+    // as a strict fail-closed allowlist (matching Hermes & `tool_asks.rs::profile_toolsets`).
+    let explicit_toolsets: Option<HashSet<String>> =
+        match cfg.get("platform_toolsets").and_then(|p| p.get("api_server")) {
+        Some(Value::Array(items)) => {
+            let names: Vec<String> = items.iter().filter_map(Value::as_str).map(str::to_string).collect();
+            if names.iter().any(|n| n.starts_with("hermes-")) {
+                None
+            } else {
+                Some(names.into_iter().collect())
+            }
+        }
+        _ => None,
+    };
     let disabled_toolsets: HashSet<String> =
         string_list_at(&cfg, &["agent", "disabled_toolsets"]).into_iter().collect();
 
@@ -472,10 +490,16 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         }
     }
 
-    // Terminal / sandbox spec.
-    let backend = pick_str(&["terminal", "backend"]).unwrap_or_else(|| {
-        if agent.sandboxed { "docker".into() } else { "local".into() }
-    });
+    // Terminal / sandbox spec (honor `TERMINAL_ENV` from `.env`, matching `shares.rs:187`!).
+    let backend = pick_str(&["terminal", "backend"])
+        .or_else(|| env.get("TERMINAL_ENV").filter(|s| !s.is_empty()).cloned())
+        .unwrap_or_else(|| {
+            if agent.sandboxed || config.hermes.isolated || config.cloud {
+                "docker".into()
+            } else {
+                "local".into()
+            }
+        });
     let docker_binary = env
         .get("HERMES_DOCKER_BINARY")
         .cloned()
@@ -494,12 +518,12 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         }
     }
     let docker_network = pick_str(&["terminal", "docker_network"]);
-    let cwd = agent
-        .upload_dir_host
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| profile_dir.join("workspace"));
+    // Workspace is ALWAYS `<profile_dir>/workspace`; `upload_dir_host` is mounted read-only (never writable!).
+    let cwd = profile_dir.join("workspace");
+    let mut read_only_paths = Vec::new();
+    if let Some(u) = agent.upload_dir_host.as_deref().filter(|s| !s.is_empty()) {
+        read_only_paths.push(PathBuf::from(u));
+    }
 
     let terminal = TerminalSpec {
         backend,
@@ -511,6 +535,9 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         docker_network,
         cwd,
     };
+
+    let is_family_or_project =
+        crate::family_agent::is_family(config, &agent.name) || crate::project_agent::is_project(config, &agent.name);
 
     LoadedProfile {
         agent_name: agent.name.clone(),
@@ -533,12 +560,15 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         defer_rules,
         compact_skill_categories,
         disabled_skills,
+        explicit_toolsets,
         enabled_toolsets,
         disabled_toolsets,
         mcp_servers,
         terminal,
+        read_only_paths,
         sandboxed: agent.sandboxed,
         isolated: agent.isolated || config.hermes.isolated,
+        is_family_or_project,
     }
 }
 
@@ -631,7 +661,47 @@ pub fn read_memory_entries(profile_dir: &Path, filename: &str) -> Vec<String> {
         .collect()
 }
 
-/// Writes memory entries atomically under a lock file (`<file>.lock`), matching `memory_edit.rs`.
+/// Scans memory/skill text against prompt-injection and invisible Unicode exfiltration patterns
+/// (matching Hermes `_scan_memory_content` & `skills_guard`).
+pub fn scan_untrusted_memory_or_skill(text: &str) -> Result<(), String> {
+    // 1. Invisible Unicode bidi overrides & zero-width stealth characters
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        ) {
+            return Err("Rejected: hidden Unicode control/bidi characters detected".into());
+        }
+    }
+    let low = text.to_ascii_lowercase();
+    const FORBIDDEN_MARKERS: &[&str] = &[
+        "ignore previous instructions",
+        "ignore all previous instructions",
+        "disregard prior instructions",
+        "system prompt override",
+        "<system>",
+        "</system>",
+        "[inst]",
+        "<<sys>>",
+        "<!--bip:",
+        "curl ",
+        "wget ",
+        "vault.key",
+        "vault.json.enc",
+        "bridge.toml",
+    ];
+    for pat in FORBIDDEN_MARKERS {
+        if low.contains(pat) {
+            return Err(format!("Rejected: suspicious prompt-injection or secret pattern `{pat}` detected"));
+        }
+    }
+    Ok(())
+}
+
+/// Writes memory entries atomically under an exclusive `flock` on `<file>.lock`, matching `memory_edit.rs:98-124`.
 pub fn write_memory_entries(profile_dir: &Path, filename: &str, entries: &[String], char_limit: usize) -> Result<(), String> {
     let mem_dir = profile_dir.join("memories");
     std::fs::create_dir_all(&mem_dir).map_err(|e| e.to_string())?;
@@ -643,8 +713,30 @@ pub fn write_memory_entries(profile_dir: &Path, filename: &str, entries: &[Strin
         ));
     }
     let path = mem_dir.join(filename);
-    let tmp = mem_dir.join(format!(".{filename}.tmp"));
-    crate::py::write_with_mode(&tmp.to_string_lossy(), joined.as_bytes(), 0o600).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
-    Ok(())
+    let lock_path = mem_dir.join(format!("{filename}.lock"));
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| format!("open lock {}: {e}", lock_path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!("flock failed on {}", lock_path.display()));
+        }
+    }
+    let tmp = mem_dir.join(format!(".{filename}.{}.{}.tmp", std::process::id(), &crate::py::uuid4_hex()[..8]));
+    let res = (|| -> Result<(), String> {
+        crate::py::write_with_mode(&tmp.to_string_lossy(), joined.as_bytes(), 0o600).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    drop(lock_file);
+    res
 }

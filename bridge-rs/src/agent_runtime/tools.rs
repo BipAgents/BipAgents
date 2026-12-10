@@ -30,6 +30,8 @@ pub struct ToolDef {
     pub input_schema: Value,
     pub source: ToolSource,
     pub untrusted: bool,
+    /// MCP `annotations.readOnlyHint` (Alex's 10/12 rule: read-only tools never show a card).
+    pub read_only_hint: bool,
 }
 
 impl ToolDef {
@@ -160,6 +162,7 @@ pub fn meta_search_tools() -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: true,
         },
         ToolDef {
             name: "tool_describe".into(),
@@ -173,6 +176,7 @@ pub fn meta_search_tools() -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: true,
         },
         ToolDef {
             name: "tool_call".into(),
@@ -187,6 +191,7 @@ pub fn meta_search_tools() -> Vec<ToolDef> {
             }),
             source: ToolSource::Builtin,
             untrusted: false,
+            read_only_hint: false,
         },
     ]
 }
@@ -391,6 +396,23 @@ fn escaped_forms(secret: &str) -> Vec<String> {
         out.push(url_enc);
     }
     out
+}
+
+/// Recursively scrubs vault secrets from all strings inside a JSON value (used for `todo.updated`, patch 0026).
+pub fn scrub_json_value(val: &Value, secrets: &[String]) -> Value {
+    if secrets.is_empty() {
+        return val.clone();
+    }
+    match val {
+        Value::String(s) => Value::String(scrub_vault_secrets(s, secrets)),
+        Value::Array(arr) => Value::Array(arr.iter().map(|v| scrub_json_value(v, secrets)).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), scrub_json_value(v, secrets)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// Helper to parse JSON arguments string into a `serde_json::Map`.

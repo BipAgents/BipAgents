@@ -735,8 +735,11 @@ async fn turn(
     chain: Option<&str>,
     origin: Option<&Origin>,
 ) -> (Answer, Option<&'static str>) {
-    // the place's files read as the turn starts (`session_search` closed for an agent the protection covers)
-    let hermes = HermesClient::of_place(http.clone(), crate::config::SharedConfig::new(config.clone()));
+    // Reuse the bridge's single shared HermesClient (and its live RustAgentRuntime + MCP routers) whenever a RunHub is present!
+    let hermes = match &hub {
+        Some(h) => h.hermes.clone(),
+        None => HermesClient::of_place(http.clone(), crate::config::SharedConfig::new(config.clone())),
+    };
     let input = crate::dates::now::stamped(config, target, framed);
     let (answer, broken, cause) = turn_in(&hermes, hub.clone(), config, id, target, &input, guest, wait, chain, origin).await;
     if !broken {

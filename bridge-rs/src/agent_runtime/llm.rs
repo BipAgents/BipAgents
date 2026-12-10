@@ -837,7 +837,8 @@ where
             .unwrap_or_default()
             .as_millis();
         let path = format!("{dir}/request_dump_{ts}.json");
-        let _ = std::fs::write(path, serde_json::to_string_pretty(&payload).unwrap_or_default());
+        let body = serde_json::to_string_pretty(&payload).unwrap_or_default();
+        let _ = crate::py::write_with_mode(&path, body.as_bytes(), 0o600);
     }
 
     let mut req = http
@@ -855,12 +856,15 @@ where
         let body = resp.text().await.unwrap_or_default();
         let snippet: String = body.chars().take(500).collect();
         let lowered = snippet.to_ascii_lowercase();
-        if status == 400
-            && (lowered.contains("content_filter")
-                || lowered.contains("content_policy")
-                || lowered.contains("safety")
-                || lowered.contains("refused"))
-        {
+        // Only treat explicit provider content-filter error codes as `content_filter` (Claude Finding #12:
+        // do not misclassify arbitrary HTTP 400 errors mentioning "safety" or "refused").
+        let is_explicit_filter = status == 400
+            && (lowered.contains("\"code\":\"content_filter\"")
+                || lowered.contains("\"code\": \"content_filter\"")
+                || lowered.contains("content_policy_violation")
+                || lowered.contains("\"type\":\"content_filter\"")
+                || lowered.contains("data_inspection_failed"));
+        if is_explicit_filter {
             return Ok(LlmResponse {
                 content: String::new(),
                 reasoning: String::new(),

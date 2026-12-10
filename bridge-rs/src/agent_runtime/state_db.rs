@@ -14,10 +14,16 @@ use serde_json::{json, Map, Value};
 use std::sync::LazyLock;
 
 const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS state_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+INSERT OR IGNORE INTO state_meta (key, value) VALUES ('schema_version', '1');
+
 CREATE TABLE IF NOT EXISTS system_prompts (
     hash TEXT PRIMARY KEY,
-    content TEXT NOT NULL,
-    created_at REAL NOT NULL
+    prompt TEXT NOT NULL,
+    created_at REAL
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -332,10 +338,66 @@ impl StateDb {
         Ok(())
     }
 
+    /// Atomically deletes a session and its child sessions inside a single SQLite transaction, cleaning up any
+    /// Hermes v0.23.6 runtime ledger tables first so `sessions_runtime_ledger_delete_guard` never leaves partial
+    /// half-deleted sessions (Claude Finding #11).
     pub fn delete_session(&self, session_id: &str) -> rusqlite::Result<()> {
         let conn = self.conn()?;
-        conn.execute("DELETE FROM messages WHERE session_id = ?1", params![session_id])?;
-        conn.execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        let tx = conn.unchecked_transaction()?;
+
+        // Gather target session plus any descendant sub-agent sessions (`parent_session_id`).
+        let mut to_delete = vec![session_id.to_string()];
+        let mut idx = 0;
+        while idx < to_delete.len() {
+            let parent = to_delete[idx].clone();
+            idx += 1;
+            let mut stmt = tx.prepare("SELECT id FROM sessions WHERE parent_session_id = ?1")?;
+            let kids: Vec<String> = stmt
+                .query_map(params![parent], |r| r.get(0))?
+                .filter_map(Result::ok)
+                .collect();
+            for k in kids {
+                if !to_delete.contains(&k) {
+                    to_delete.push(k);
+                }
+            }
+        }
+
+        // Delete bottom-up (children before parent) so foreign keys stay satisfied.
+        to_delete.reverse();
+
+        // Check for Hermes v0.23.6 runtime ledger / auxiliary tables that may have FK or delete-guard triggers.
+        let aux_tables = [
+            "session_runtime_events",
+            "runtime_ledger",
+            "session_leases",
+            "runtime_runs",
+            "session_artifacts",
+        ];
+        let mut existing_aux = Vec::new();
+        for tbl in aux_tables {
+            let exists: bool = tx
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+                    params![tbl],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if exists {
+                existing_aux.push(tbl);
+            }
+        }
+
+        for sid in &to_delete {
+            for tbl in &existing_aux {
+                let sql = format!("DELETE FROM {tbl} WHERE session_id = ?1");
+                let _ = tx.execute(&sql, params![sid]);
+            }
+            tx.execute("DELETE FROM messages WHERE session_id = ?1", params![sid])?;
+            tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -354,17 +416,18 @@ impl StateDb {
         display_kind: Option<&str>,
     ) -> rusqlite::Result<i64> {
         let conn = self.conn()?;
+        let tx = conn.unchecked_transaction()?;
         let now = now_unix();
         let uid = format!("msg_{}", uuid::Uuid::new_v4().simple());
         let tc_json = tool_calls.map(|v| serde_json::to_string(v).unwrap_or_default());
-        let next_order: i64 = conn
+        let next_order: i64 = tx
             .query_row(
                 "SELECT COALESCE(MAX(display_order), 0) + 1 FROM messages WHERE session_id = ?1",
                 params![session_id],
                 |r| r.get(0),
             )
             .unwrap_or(1);
-        conn.execute(
+        tx.execute(
             "INSERT INTO messages (session_id, role, content, api_content, tool_call_id, tool_calls, tool_name,
                                    timestamp, finish_reason, reasoning, active, compacted, display_kind, display_order, message_uid)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, 0, ?11, ?12, ?13)",
@@ -384,9 +447,9 @@ impl StateDb {
                 uid
             ],
         )?;
-        let row_id = conn.last_insert_rowid();
+        let row_id = tx.last_insert_rowid();
         let tc_inc: i64 = if role == "tool" { 1 } else { 0 };
-        conn.execute(
+        tx.execute(
             "UPDATE sessions
              SET message_count = COALESCE(message_count, 0) + 1,
                  tool_call_count = COALESCE(tool_call_count, 0) + ?2,
@@ -396,7 +459,43 @@ impl StateDb {
              WHERE id = ?1",
             params![session_id, tc_inc, now],
         )?;
+        tx.commit()?;
         Ok(row_id)
+    }
+
+    /// Compacts older active messages into a single summary message atomically inside a transaction when a long
+    /// conversation approaches the model's context limit (Claude Finding #11).
+    pub fn compact_old_messages(
+        &self,
+        session_id: &str,
+        keep_from_id: i64,
+        summary_text: &str,
+    ) -> rusqlite::Result<usize> {
+        let conn = self.conn()?;
+        let tx = conn.unchecked_transaction()?;
+        let marked = tx.execute(
+            "UPDATE messages SET compacted = 1 WHERE session_id = ?1 AND active = 1 AND compacted = 0 AND id < ?2",
+            params![session_id, keep_from_id],
+        )?;
+        if marked > 0 {
+            let now = now_unix();
+            let uid = format!("msg_{}", uuid::Uuid::new_v4().simple());
+            // Insert summary right before the kept window (`display_order = 0` or earliest kept - 1).
+            let min_order: i64 = tx
+                .query_row(
+                    "SELECT COALESCE(MIN(display_order), 1) - 1 FROM messages WHERE session_id = ?1 AND id >= ?2",
+                    params![session_id, keep_from_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            tx.execute(
+                "INSERT INTO messages (session_id, role, content, api_content, timestamp, _compressed_summary, active, compacted, display_order, message_uid)
+                 VALUES (?1, 'user', ?2, ?2, ?3, 1, 1, 0, ?4, ?5)",
+                params![session_id, summary_text, now, min_order, uid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(marked)
     }
 
     /// Marks rows from `from_row_id` onward as inactive so a provider `content_filter` refusal never permanently

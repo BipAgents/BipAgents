@@ -38,16 +38,22 @@ pub enum SandboxMode {
 }
 
 /// Resolves the mandatory sandbox mode for this execution environment.
+/// Fails closed on any unknown `terminal.backend` (Claude Finding #2).
 /// On the all-included offer (`on_offer()`) or `config.cloud`, expert unsandboxed mode is NEVER permitted.
-pub fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> SandboxMode {
+pub fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> Result<SandboxMode, String> {
+    let backend = profile.terminal.backend.trim().to_ascii_lowercase();
+    if !matches!(backend.as_str(), "" | "local" | "docker" | "podman") {
+        return Err(format!("terminal: unknown backend `{backend}` (refused fail-closed)"));
+    }
     let is_hosted = config.cloud || crate::handover::on_offer();
-    if !is_hosted && config.hermes.expert_unsandboxed && profile.terminal.backend != "docker" && !profile.sandboxed {
-        return SandboxMode::ExpertUnsandboxed;
+    let wants_container = matches!(backend.as_str(), "docker" | "podman");
+    if !is_hosted && config.hermes.expert_unsandboxed && !wants_container && !profile.sandboxed && !profile.isolated {
+        return Ok(SandboxMode::ExpertUnsandboxed);
     }
-    if cfg!(target_os = "macos") && profile.terminal.backend != "docker" {
-        return SandboxMode::MacSeatbelt;
+    if cfg!(target_os = "macos") && !wants_container {
+        return Ok(SandboxMode::MacSeatbelt);
     }
-    SandboxMode::Podman
+    Ok(SandboxMode::Podman)
 }
 
 /// Returns true when a shell command is potentially risky in expert unsandboxed mode and MUST ask
@@ -212,7 +218,8 @@ pub async fn exec_sandboxed_terminal(
     let tz_quoted = shlex::try_quote(&profile.timezone).unwrap_or_else(|_| "UTC".into());
     let wrapped = format!("export TZ={tz_quoted}; {command}");
 
-    let mode = resolve_sandbox_mode(config, profile);
+    let mode = resolve_sandbox_mode(config, profile)?;
+    let mut podman_cname: Option<String> = None;
     let mut cmd = match mode {
         SandboxMode::Podman => {
             if profile.terminal.docker_image.trim().is_empty() {
@@ -220,7 +227,9 @@ pub async fn exec_sandboxed_terminal(
             }
             // Name matches `place_check.py::OUR_CONTAINERS` (`hermes-[0-9a-f]{8}`)!
             let cname = format!("hermes-{}", &crate::py::uuid4_hex()[..8]);
+            podman_cname = Some(cname.clone());
             let mut c = Command::new(&profile.terminal.docker_binary);
+            c.kill_on_drop(true);
             c.args([
                 "run",
                 "--rm",
@@ -231,6 +240,9 @@ pub async fn exec_sandboxed_terminal(
                 "hermes-agent=1",
                 "--cap-drop=ALL",
                 "--security-opt=no-new-privileges",
+                "--pids-limit=256",
+                "--tmpfs",
+                "/tmp:rw,noexec,nosuid,size=256m",
             ]);
             if let Some(net) = &profile.terminal.docker_network {
                 c.args(["--network", net]);
@@ -256,6 +268,7 @@ pub async fn exec_sandboxed_terminal(
             let shares = shared_folder_mounts(profile);
             let sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &agent_tmp, &shares, false);
             let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.kill_on_drop(true);
             c.args(["-p", &sbpl, "/bin/sh", "-c", &wrapped])
                 .current_dir(&profile.terminal.cwd)
                 .env("TZ", &profile.timezone)
@@ -263,9 +276,9 @@ pub async fn exec_sandboxed_terminal(
             c
         }
         SandboxMode::ExpertUnsandboxed => {
-            // Double defense: NEVER allow on cloud/offer even if reached somehow.
-            if config.cloud || crate::handover::on_offer() {
-                return Err("terminal: unsandboxed mode is forbidden on hosted places".into());
+            // Double defense: NEVER allow on cloud/offer or isolated places even if reached somehow.
+            if config.cloud || crate::handover::on_offer() || profile.isolated || profile.sandboxed {
+                return Err("terminal: unsandboxed mode is forbidden on hosted or isolated places".into());
             }
             if is_risky_command(command) {
                 let approved = match approve_risky {
@@ -284,6 +297,7 @@ pub async fn exec_sandboxed_terminal(
             }
             let _ = std::fs::create_dir_all(&profile.terminal.cwd);
             let mut c = Command::new("/bin/sh");
+            c.kill_on_drop(true);
             c.arg("-c")
                 .arg(&wrapped)
                 .current_dir(&profile.terminal.cwd)
@@ -292,10 +306,21 @@ pub async fn exec_sandboxed_terminal(
         }
     };
 
-    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
-        .await
-        .map_err(|_| format!("command timed out after {timeout_secs}s"))?
-        .map_err(|e| format!("failed to run command: {e}"))?;
+    let out = match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
+        Ok(res) => res.map_err(|e| format!("failed to run command: {e}"))?,
+        Err(_) => {
+            // Ensure timed-out Podman container is forcibly removed immediately (Claude Finding #2).
+            if let Some(cname) = podman_cname {
+                let bin = profile.terminal.docker_binary.clone();
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    Command::new(&bin).args(["rm", "-f", &cname]).output(),
+                )
+                .await;
+            }
+            return Err(format!("command timed out after {timeout_secs}s"));
+        }
+    };
 
     let code = out.status.code().unwrap_or(-1);
     let mut combined = String::new();

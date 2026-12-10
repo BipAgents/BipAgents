@@ -2151,17 +2151,22 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::seat_nudge::router())
         .merge(crate::phone_exit::open_router());
 
-    // Attach the 7 internal bridge MCP routers to the in-process Rust agent runtime (zero sockets when hidden switch is ON).
-    let internal_mcp = Router::new()
-        .merge(crate::sandbox::router())
-        .merge(crate::card_pay::router())
-        .merge(crate::vault_logins::router())
-        .merge(crate::connectors::router())
-        .merge(crate::handover::router())
-        .merge(crate::link_wallet::router())
-        .merge(crate::agent_tools::router())
-        .with_state(state.clone());
-    state.hermes.attach_mcp_router(internal_mcp);
+    // Attach the 7 internal bridge MCP routers lazily via `Weak` (zero reference cycle, zero sockets when ON).
+    let weak_state = Arc::downgrade(&state.0);
+    state.hermes.attach_mcp_router_factory(Arc::new(move || {
+        let st = weak_state.upgrade()?;
+        Some(
+            Router::new()
+                .merge(crate::sandbox::router())
+                .merge(crate::card_pay::router())
+                .merge(crate::vault_logins::router())
+                .merge(crate::connectors::router())
+                .merge(crate::handover::router())
+                .merge(crate::link_wallet::router())
+                .merge(crate::agent_tools::router())
+                .with_state(AppState(st)),
+        )
+    }));
 
     let mut app = Router::new()
         .route("/health", get(health))
