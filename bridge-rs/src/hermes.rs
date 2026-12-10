@@ -625,16 +625,42 @@ pub struct HermesClient {
     pub client: reqwest::Client,
     /// The place's configuration, read as each turn starts (`with_closed_search`); None: a client of the tests.
     config: Option<crate::config::SharedConfig>,
+    /// Native Rust agent runtime (used only when hidden switch `agent_runtime::is_enabled` is true).
+    rust_runtime: Option<std::sync::Arc<crate::agent_runtime::RustAgentRuntime>>,
 }
 
 impl HermesClient {
     pub fn new(client: reqwest::Client) -> Self {
-        HermesClient { client, config: None }
+        HermesClient { client, config: None, rust_runtime: None }
     }
 
     /// The bridge's client: its turns read the place's configuration as they start (`with_closed_search`).
     pub fn of_place(client: reqwest::Client, config: crate::config::SharedConfig) -> Self {
-        HermesClient { client, config: Some(config) }
+        let rust_runtime = Some(std::sync::Arc::new(crate::agent_runtime::RustAgentRuntime::new(
+            client.clone(),
+            config.clone(),
+        )));
+        HermesClient { client, config: Some(config), rust_runtime }
+    }
+
+    /// Attaches the bridge's in-process MCP router to the native Rust agent runtime (`app.rs`).
+    pub fn attach_mcp_router(&self, router: axum::Router) {
+        if let Some(rt) = &self.rust_runtime {
+            rt.attach_mcp_router(router);
+        }
+    }
+
+    /// True when `agent` is routed to the in-process Rust agent runtime via the hidden switch.
+    pub fn is_rust_agent(&self, agent: &AgentConfig) -> bool {
+        if self.rust_runtime.is_none() {
+            return false;
+        }
+        let cfg = self.config.as_ref().map(|c| c.get());
+        crate::agent_runtime::is_enabled(cfg.as_deref(), &agent.name)
+    }
+
+    fn rust_for(&self, agent: &AgentConfig) -> Option<&std::sync::Arc<crate::agent_runtime::RustAgentRuntime>> {
+        if self.is_rust_agent(agent) { self.rust_runtime.as_ref() } else { None }
     }
 
     /// A turn's `model_options` as Hermes gets them ([`with_closed_search`], [`with_closed_delegation`]).
@@ -681,6 +707,9 @@ impl HermesClient {
     /// prompts a parked run waits for (`pending_controls`, hermes_prompts.rs). A run Hermes reports `unknown` comes back
     /// settled (`resolve_unknown`).
     pub async fn run(&self, agent: &AgentConfig, run_id: &str) -> Result<Map<String, Value>, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.get_run(run_id);
+        }
         let data = self.get_json(agent, &format!("/v1/runs/{run_id}"), &[]).await?;
         let mut run = match data {
             Value::Object(m) => m,
@@ -731,11 +760,22 @@ impl HermesClient {
 
     /// `GET /v1/capabilities`: answers when the agent's gateway is up.
     pub async fn capabilities(&self, agent: &AgentConfig) -> Result<Value, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return Ok(rt.capabilities());
+        }
         self.get_json(agent, "/v1/capabilities", &[]).await
     }
 
     /// A `GET` of Hermes' API answered in JSON (`/health/detailed`: agent_restart.rs `hermes_busy`).
     pub async fn get_value(&self, agent: &AgentConfig, path: &str) -> Result<Value, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            if path == "/health/detailed" {
+                return Ok(rt.health_detailed());
+            }
+            if path == "/v1/capabilities" {
+                return Ok(rt.capabilities());
+            }
+        }
         self.get_json(agent, path, &[]).await
     }
 
@@ -775,18 +815,27 @@ impl HermesClient {
     /// `GET /api/jobs?include_disabled=true`: the jobs Hermes kept before the bridge ran the routines (read once by
     /// routines.rs `migrate`).
     pub async fn routines(&self, agent: &AgentConfig) -> Result<Vec<Map<String, Value>>, HermesError> {
+        if self.rust_for(agent).is_some() {
+            return Ok(Vec::new());
+        }
         let data = self.get_json(agent, "/api/jobs", &[("include_disabled", "true".to_string())]).await?;
         Ok(Self::items(data, ["jobs", "data", "items"]))
     }
 
     /// `DELETE /api/jobs/{id}`: a job moved to the bridge's routines (routines.rs `migrate`).
     pub async fn delete_routine(&self, agent: &AgentConfig, id: &str) -> Result<(), HermesError> {
+        if self.rust_for(agent).is_some() {
+            return Ok(());
+        }
         self.send(agent, reqwest::Method::DELETE, &format!("/api/jobs/{id}"), None, 15.0).await?;
         Ok(())
     }
 
     /// `GET /api/sessions` (most recent first).
     pub async fn list_sessions(&self, agent: &AgentConfig, limit: i64) -> Result<Vec<Map<String, Value>>, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.list_sessions(agent, limit, 0, None, false, false);
+        }
         let data = self.get_json(agent, "/api/sessions", &[("limit", limit.to_string())]).await?;
         Ok(Self::items(data, ["sessions", "data", "items"]))
     }
@@ -797,6 +846,14 @@ impl HermesClient {
         agent: &AgentConfig,
         params: &[(&str, String)],
     ) -> Result<Vec<Map<String, Value>>, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            let limit = params.iter().find(|(k, _)| *k == "limit").and_then(|(_, v)| v.parse().ok()).unwrap_or(200);
+            let offset = params.iter().find(|(k, _)| *k == "offset").and_then(|(_, v)| v.parse().ok()).unwrap_or(0);
+            let title = params.iter().find(|(k, _)| *k == "title").map(|(_, v)| v.as_str());
+            let include_children = params.iter().any(|(k, v)| *k == "include_children" && (v == "1" || v == "true"));
+            let include_hidden = params.iter().any(|(k, v)| *k == "include_hidden" && (v == "1" || v == "true"));
+            return rt.list_sessions(agent, limit, offset, title, include_children, include_hidden);
+        }
         let data = self.get_json(agent, "/api/sessions", params).await?;
         Ok(Self::items(data, ["sessions", "data", "items"]))
     }
@@ -804,6 +861,15 @@ impl HermesClient {
     /// The agent's « Bot Chat » session(s) (its single thread), hidden ones included, oldest first (read_shares.rs:
     /// a project agent's whole thread shared).
     pub async fn bot_chat_sessions(&self, agent: &AgentConfig) -> Result<Vec<Map<String, Value>>, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            let mut rows = rt.list_sessions(agent, 200, 0, Some(crate::threads::LEGACY_MAIN_TITLE), false, true)?;
+            rows.sort_by(|a, b| {
+                let sa = a.get("started_at").and_then(Value::as_f64).unwrap_or(0.0);
+                let sb = b.get("started_at").and_then(Value::as_f64).unwrap_or(0.0);
+                sa.total_cmp(&sb)
+            });
+            return Ok(rows);
+        }
         let params = [("limit", "200".to_string()), ("title", crate::threads::LEGACY_MAIN_TITLE.to_string()), ("include_hidden", "1".into())];
         let data = self.get_json(agent, "/api/sessions", &params).await?;
         let mut rows: Vec<Map<String, Value>> = Self::items(data, ["sessions", "data", "items"])
@@ -827,6 +893,9 @@ impl HermesClient {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<Map<String, Value>>, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.list_sessions(agent, limit, offset, None, false, false);
+        }
         let params = [("limit", limit.to_string()), ("offset", offset.to_string())];
         let data = self.get_json(agent, "/api/sessions", &params).await?;
         Ok(Self::items(data, ["sessions", "data", "items"]))
@@ -834,6 +903,9 @@ impl HermesClient {
 
     /// `GET /api/sessions/{id}`.
     pub async fn session(&self, agent: &AgentConfig, session_id: &str) -> Result<Map<String, Value>, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.get_session(agent, session_id);
+        }
         let data = self.get_json(agent, &format!("/api/sessions/{session_id}"), &[]).await?;
         Ok(match data {
             Value::Object(mut m) => match m.remove("session") {
@@ -854,6 +926,9 @@ impl HermesClient {
         agent: &AgentConfig,
         session_id: &str,
     ) -> Result<Vec<Map<String, Value>>, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.session_messages_page(agent, session_id, 0, 500, false);
+        }
         let data = self
             .get_json(agent, &format!("/api/sessions/{session_id}/messages"), &[("inline_images", "false".into())])
             .await?;
@@ -866,6 +941,9 @@ impl HermesClient {
         agent: &AgentConfig,
         session_id: &str,
     ) -> Result<Vec<Map<String, Value>>, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.session_messages_page(agent, session_id, 0, 500, false);
+        }
         let data = self
             .get_json(agent, &format!("/api/sessions/{session_id}/messages"), &[("inline_images", "true".into())])
             .await?;
@@ -882,6 +960,9 @@ impl HermesClient {
         offset: usize,
         images: bool,
     ) -> Result<Vec<Map<String, Value>>, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.session_messages_page(agent, session_id, offset, 500, true);
+        }
         let params = [
             ("order", "oldest".to_string()),
             ("limit", "500".to_string()),
@@ -921,6 +1002,9 @@ impl HermesClient {
 
     /// `POST /api/sessions`: the new session's id.
     pub async fn create_session(&self, agent: &AgentConfig, title: &str) -> Result<String, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.create_session(agent, title);
+        }
         let data =
             self.send(agent, reqwest::Method::POST, "/api/sessions", Some(json!({"title": title})), 15.0).await?;
         let inner = match data.get("session") {
@@ -977,6 +1061,9 @@ impl HermesClient {
         session_id: &str,
         fields: Map<String, Value>,
     ) -> Result<(), HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.update_session(agent, session_id, &fields);
+        }
         self.send(
             agent,
             reqwest::Method::PATCH,
@@ -989,6 +1076,9 @@ impl HermesClient {
     }
 
     pub async fn delete_session(&self, agent: &AgentConfig, session_id: &str) -> Result<(), HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.delete_session(agent, session_id);
+        }
         self.send(agent, reqwest::Method::DELETE, &format!("/api/sessions/{session_id}"), None, 15.0).await?;
         Ok(())
     }
@@ -1002,6 +1092,12 @@ impl HermesClient {
         extra: Option<Map<String, Value>>,
         timeout: f64,
     ) -> Result<String, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            let mut ex = extra.unwrap_or_default();
+            let opts = self.turn_options(agent, ex.remove("model_options"));
+            let gt = ex.remove("guest_turn");
+            return rt.session_chat(agent, session_id, message, opts, gt, timeout).await;
+        }
         turn_ready(agent).await;
         let mut body = Map::new();
         body.insert("message".into(), Value::String(message.to_string()));
@@ -1023,6 +1119,24 @@ impl HermesClient {
         let reply = data.get("message").and_then(|m| m.get("content")).and_then(Value::as_str).unwrap_or("");
         // without Hermes' file-mutation verifier (hermes_footer.rs)
         Ok(crate::hermes_footer::without(reply, &agent.name, session_id).unwrap_or_else(|| reply.to_string()))
+    }
+
+    /// Streaming Live voice turn on the in-process Rust agent runtime (`live_turns.rs`).
+    pub fn chat_stream_rust(
+        &self,
+        agent: &AgentConfig,
+        session_id: &str,
+        mut body: Value,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>>, HermesError> {
+        let Some(rt) = self.rust_for(agent) else {
+            return Err(HermesError::http(500, "rust agent runtime not active"));
+        };
+        if let Some(map) = body.as_object_mut() {
+            if let Some(options) = self.turn_options(agent, map.remove("model_options")) {
+                map.insert("model_options".into(), options);
+            }
+        }
+        rt.chat_stream_bytes(agent, session_id, body)
     }
 
     /// `POST /api/sessions/{id}/chat/stream`: one turn, Hermes' SSE answer as it comes (a Live call's, live_turns.rs).
@@ -1118,6 +1232,11 @@ impl HermesClient {
         model_options: Option<Value>,
         guest_tools: Option<&[String]>,
     ) -> Result<String, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            let opts = self.turn_options(agent, model_options);
+            let gt = guest_tools.map(guest_turn);
+            return rt.start_run(agent, input, session_id, instructions, opts, gt);
+        }
         turn_ready(agent).await;
         let mut body = Map::new();
         if let Some(tools) = guest_tools {
@@ -1210,12 +1329,18 @@ impl HermesClient {
 
     /// `POST /v1/runs/{id}/stop`: Hermes interrupts the run (its status then turns to cancelled).
     pub async fn stop_run(&self, agent: &AgentConfig, run_id: &str) -> Result<(), HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.stop_run(run_id);
+        }
         self.send(agent, reqwest::Method::POST, &format!("/v1/runs/{run_id}/stop"), None, 15.0).await?;
         Ok(())
     }
 
     /// `POST /v1/runs/{id}/steer`: words delivered to the running turn after its next tool batch (409 unless running).
     pub async fn steer_run(&self, agent: &AgentConfig, run_id: &str, text: &str) -> Result<(), HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.steer_run(run_id, text);
+        }
         let body = serde_json::json!({"input": text});
         self.send(agent, reqwest::Method::POST, &format!("/v1/runs/{run_id}/steer"), Some(body), 15.0).await?;
         Ok(())
@@ -1225,6 +1350,9 @@ impl HermesClient {
     /// `HermesError::Http` on a non-200 answer (before any event), with a transport error when unreachable.
     /// Timeouts as in Python: 5 s to connect, 60 s between two reads (Hermes sends keepalives every 10 s).
     pub async fn run_events(&self, agent: &AgentConfig, run_id: &str) -> Result<EventStream, HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return rt.run_events(run_id);
+        }
         ready(agent).await;
         let url = format!("{}/v1/runs/{run_id}/events", agent.hermes_url);
         let request = self.client.get(url).headers(Self::headers(agent, "text/event-stream")).send();
@@ -1269,6 +1397,9 @@ impl HermesClient {
         value: &str,
         request_id: Option<&str>,
     ) -> Result<(u16, Value), HermesError> {
+        if let Some(rt) = self.rust_for(agent) {
+            return Ok(rt.answer_prompt(run_id, kind, value, request_id));
+        }
         let run = match self.run(agent, run_id).await {
             Ok(run) => run,
             // the run Hermes does not know (404), or refuses to show: its answer, as an answer's would be

@@ -1,0 +1,650 @@
+//! Profile, model, environment, memory, and skills loader for the native Rust agent runtime.
+//!
+//! Reads the exact on-disk layout written by `bridge-rs` (`profile_files.rs`, `model_choice.rs`,
+//! `memory_edit.rs`, `own_skills.rs`): `config.yaml`, `.env`, `SOUL.md`, `memories/{MEMORY.md, USER.md}`,
+//! and `skills/*/SKILL.md`. Re-reads `timezone` dynamically on every turn (patch 0008).
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::agents_admin::pyyaml;
+use crate::config::{AgentConfig, Config};
+
+#[derive(Debug, Clone)]
+pub struct ModelEndpoint {
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub supports_vision: bool,
+    pub default_reasoning_effort: Option<String>,
+    pub provider_order: Vec<String>,
+    pub max_turns: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpServerSpec {
+    pub name: String,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub timeout_secs: u64,
+    pub call_context: bool,
+    pub untrusted: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SkillMeta {
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub optional: bool,
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct TerminalSpec {
+    pub backend: String,
+    pub docker_binary: String,
+    pub docker_image: String,
+    pub docker_volumes: Vec<String>,
+    pub docker_extra_args: Vec<String>,
+    pub docker_env: BTreeMap<String, String>,
+    pub docker_network: Option<String>,
+    pub cwd: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct LoadedProfile {
+    pub agent_name: String,
+    pub profile_dir: PathBuf,
+    pub hub_dir: PathBuf,
+    pub env: HashMap<String, String>,
+    pub model: ModelEndpoint,
+    pub vision_model: Option<ModelEndpoint>,
+    pub image_endpoint: Option<ModelEndpoint>,
+    pub timezone: String,
+    pub soul: String,
+    pub user_profile_enabled: bool,
+    pub memory_char_limit: usize,
+    pub user_char_limit: usize,
+    pub instructions_as_note: bool,
+    pub clarify_timeout_secs: u64,
+    pub browser_vault_only: bool,
+    pub browser_cdp_url: Option<String>,
+    pub order_first: Vec<String>,
+    pub defer_rules: Vec<String>,
+    pub compact_skill_categories: HashSet<String>,
+    pub disabled_skills: HashSet<String>,
+    pub enabled_toolsets: HashSet<String>,
+    pub disabled_toolsets: HashSet<String>,
+    pub mcp_servers: Vec<McpServerSpec>,
+    pub terminal: TerminalSpec,
+    pub sandboxed: bool,
+    pub isolated: bool,
+}
+
+/// Resolves the agent's profile directory on disk (identical to `shares::profile_dir` + `agent.hermes_home`).
+pub fn resolve_profile_dir(config: &Config, agent: &AgentConfig) -> (PathBuf, PathBuf) {
+    let hub_home = agent
+        .space
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| (!config.hermes.home.is_empty()).then(|| PathBuf::from(&config.hermes.home)))
+        .unwrap_or_else(|| PathBuf::from(crate::py::join(&crate::py::expanduser("~"), ".hermes")));
+
+    if let Some(h) = agent.hermes_home.as_deref().filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(h);
+        if p.join("config.yaml").is_file() || p.join("state.db").is_file() || p.is_dir() {
+            return (p, hub_home);
+        }
+    }
+    let profile = hub_home.join("profiles").join(&agent.name);
+    (profile, hub_home)
+}
+
+/// Parses a `.env` file (`KEY=VALUE`, ignoring comments/blank lines, unquoting single/double quotes).
+pub fn parse_dotenv(path: &Path) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else { return out };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let key = k.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let mut val = v.trim().to_string();
+        if (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+            || (val.starts_with('\'') && val.ends_with('\'') && val.len() >= 2)
+        {
+            val = val[1..val.len() - 1].to_string();
+        }
+        out.insert(key.to_string(), val);
+    }
+    out
+}
+
+fn expand_env(raw: &str, env: &HashMap<String, String>) -> String {
+    if let Some(var) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        return env.get(var).cloned().or_else(|| std::env::var(var).ok()).unwrap_or_default();
+    }
+    if let Some(var) = raw.strip_prefix('$') {
+        if !var.is_empty() && var.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return env.get(var).cloned().or_else(|| std::env::var(var).ok()).unwrap_or_default();
+        }
+    }
+    raw.to_string()
+}
+
+fn load_yaml_json(path: &Path) -> Value {
+    let Ok(text) = std::fs::read_to_string(path) else { return Value::Object(Default::default()) };
+    pyyaml::load(&text).map(|d| pyyaml::to_json(&d)).unwrap_or_else(|_| Value::Object(Default::default()))
+}
+
+fn str_at<'a>(val: &'a Value, path: &[&str]) -> Option<&'a str> {
+    let mut cur = val;
+    for k in path {
+        cur = cur.get(*k)?;
+    }
+    cur.as_str().filter(|s| !s.is_empty())
+}
+
+fn bool_at(val: &Value, path: &[&str], default: bool) -> bool {
+    let mut cur = val;
+    for k in path {
+        let Some(next) = cur.get(*k) else { return default };
+        cur = next;
+    }
+    cur.as_bool().unwrap_or(default)
+}
+
+fn u64_at(val: &Value, path: &[&str], default: u64) -> u64 {
+    let mut cur = val;
+    for k in path {
+        let Some(next) = cur.get(*k) else { return default };
+        cur = next;
+    }
+    cur.as_u64().or_else(|| cur.as_f64().map(|f| f as u64)).unwrap_or(default)
+}
+
+fn string_list_at(val: &Value, path: &[&str]) -> Vec<String> {
+    let mut cur = val;
+    for k in path {
+        let Some(next) = cur.get(*k) else { return Vec::new() };
+        cur = next;
+    }
+    cur.as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn read_auth_json_token(provider: &str, profile_dir: &Path, hub_dir: &Path) -> Option<String> {
+    let prov = provider.trim().to_ascii_lowercase();
+    let pool_keys: &[&str] = match prov.as_str() {
+        "openai-codex" | "codex" => &["openai-codex", "codex"],
+        "anthropic" | "claude" | "claude-oauth" => &["anthropic", "claude"],
+        "xai-oauth" | "xai_oauth" => &["xai-oauth", "xai_oauth", "xai"],
+        "gemini-oauth" | "solstice" | "solstice-oauth" => &["solstice", "gemini-oauth", "gemini"],
+        _ => return None,
+    };
+    for dir in [profile_dir, hub_dir] {
+        let Ok(raw) = std::fs::read_to_string(dir.join("auth.json")) else { continue };
+        let Ok(doc) = serde_json::from_str::<Value>(&raw) else { continue };
+        // 1. Hermes `providers.<name>.access_token` or `providers.<name>.token`
+        if let Some(providers) = doc.get("providers").and_then(Value::as_object) {
+            for k in pool_keys {
+                if let Some(entry) = providers.get(*k) {
+                    for field in ["access_token", "token", "api_key"] {
+                        if let Some(tok) = entry.get(field).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                            return Some(tok.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        // 2. Hermes `credential_pool.<name>[].token` / `access_token` / `api_key`
+        if let Some(pool) = doc.get("credential_pool").and_then(Value::as_object) {
+            for k in pool_keys {
+                if let Some(rows) = pool.get(*k).and_then(Value::as_array) {
+                    for row in rows {
+                        for field in ["access_token", "token", "api_key"] {
+                            if let Some(tok) = row.get(field).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                return Some(tok.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_api_key(
+    provider: &str,
+    key_env: Option<&str>,
+    env: &HashMap<String, String>,
+    profile_dir: &Path,
+    hub_dir: &Path,
+) -> String {
+    let lookup = |k: &str| {
+        env.get(k)
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .or_else(|| std::env::var(k).ok().filter(|v| !v.is_empty()))
+    };
+    if let Some(k) = key_env.and_then(lookup) {
+        return k;
+    }
+    let prov = provider.trim().to_ascii_lowercase();
+    let candidates: &[&str] = match prov.as_str() {
+        "openrouter" => &["OPENROUTER_API_KEY", "BIPAGENTS_AGENT_MODEL_KEY", "OPENAI_API_KEY"],
+        "anthropic" | "claude" | "claude-oauth" => &[
+            "ANTHROPIC_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "BIPAGENTS_AGENT_MODEL_KEY",
+        ],
+        "openai" | "openai-api" => &["BIPAGENTS_AGENT_MODEL_KEY", "OPENAI_API_KEY"],
+        "openai-codex" | "codex" => &["OPENAI_CODEX_TOKEN", "BIPAGENTS_AGENT_MODEL_KEY"],
+        "gemini" | "google" => &["BIPAGENTS_AGENT_MODEL_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        "gemini-oauth" | "solstice" | "solstice-oauth" => &["GEMINI_OAUTH_TOKEN", "SOLSTICE_OAUTH_TOKEN"],
+        "xai" | "x-ai" | "grok" => &["BIPAGENTS_AGENT_MODEL_KEY", "XAI_API_KEY"],
+        "xai-oauth" | "xai_oauth" => &["XAI_OAUTH_TOKEN", "XAI_API_KEY"],
+        "deepseek" => &["BIPAGENTS_AGENT_MODEL_KEY", "DEEPSEEK_API_KEY"],
+        "mistral" => &["BIPAGENTS_AGENT_MODEL_KEY", "MISTRAL_API_KEY"],
+        "eurouter" => &["BIPAGENTS_AGENT_MODEL_KEY", "EUROUTER_API_KEY", "OPENAI_API_KEY"],
+        _ => &[
+            "BIPAGENTS_AGENT_MODEL_KEY",
+            "CUSTOM_MODEL_API_KEY",
+            "OPENAI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "LLM_API_KEY",
+        ],
+    };
+    for c in candidates {
+        if let Some(v) = lookup(c) {
+            return v;
+        }
+    }
+    if let Some(tok) = read_auth_json_token(&prov, profile_dir, hub_dir) {
+        return tok;
+    }
+    String::new()
+}
+
+pub fn default_base_url(provider: &str) -> &'static str {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "openai" | "openai-api" => "https://api.openai.com/v1",
+        "openai-codex" | "codex" => "https://chatgpt.com/backend-api/codex",
+        "anthropic" | "claude" | "claude-oauth" => "https://api.anthropic.com/v1",
+        "gemini" | "google" => "https://generativelanguage.googleapis.com/v1beta/openai",
+        "gemini-oauth" | "solstice" | "solstice-oauth" => "https://cloudcode-pa.googleapis.com/v1internal",
+        "xai" | "x-ai" | "grok" | "xai-oauth" | "xai_oauth" => "https://api.x.ai/v1",
+        "deepseek" => "https://api.deepseek.com/v1",
+        "mistral" => "https://api.mistral.ai/v1",
+        "eurouter" => "https://api.eurouter.ai/api/v1",
+        _ => "https://api.eurouter.ai/api/v1",
+    }
+}
+
+/// Reads an agent's profile dynamically from disk so live edits (timezone, tools, SOUL, model) take effect immediately.
+pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
+    let (profile_dir, hub_dir) = resolve_profile_dir(config, agent);
+
+    // Merge env: hub .env first, then profile .env overrides.
+    let mut env = parse_dotenv(&hub_dir.join(".env"));
+    for (k, v) in parse_dotenv(&profile_dir.join(".env")) {
+        env.insert(k, v);
+    }
+
+    let hub_cfg = load_yaml_json(&hub_dir.join("config.yaml"));
+    let cfg = load_yaml_json(&profile_dir.join("config.yaml"));
+
+    let pick_str = |p: &[&str]| str_at(&cfg, p).or_else(|| str_at(&hub_cfg, p)).map(str::to_string);
+
+    let provider = pick_str(&["model", "provider"]).unwrap_or_else(|| "custom".into());
+    let model_name = pick_str(&["model", "default"])
+        .or_else(|| pick_str(&["model", "name"]))
+        .unwrap_or_else(|| "glm-5.3-flash".into());
+    let base_url = pick_str(&["model", "base_url"])
+        .or_else(|| env.get("OPENAI_BASE_URL").cloned())
+        .unwrap_or_else(|| default_base_url(&provider).to_string());
+    let key_env = pick_str(&["model", "key_env"]);
+    let api_key = pick_str(&["model", "api_key"])
+        .map(|s| expand_env(&s, &env))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| resolve_api_key(&provider, key_env.as_deref(), &env, &profile_dir, &hub_dir));
+    let supports_vision = bool_at(&cfg, &["model", "supports_vision"], bool_at(&hub_cfg, &["model", "supports_vision"], false));
+    let default_reasoning_effort = pick_str(&["model", "reasoning_effort"])
+        .or_else(|| pick_str(&["agent", "reasoning_effort"]));
+    let provider_order = {
+        let v = string_list_at(&cfg, &["model", "provider_order"]);
+        if v.is_empty() { string_list_at(&hub_cfg, &["model", "provider_order"]) } else { v }
+    };
+    let max_turns = u64_at(&cfg, &["agent", "max_turns"], 150).clamp(1, 300) as usize;
+
+    let model = ModelEndpoint {
+        provider: provider.clone(),
+        model: model_name,
+        base_url,
+        api_key,
+        supports_vision,
+        default_reasoning_effort,
+        provider_order,
+        max_turns,
+    };
+
+    // Optional auxiliary vision endpoint.
+    let vision_model = cfg.get("auxiliary").and_then(|a| a.get("vision")).and_then(|v| {
+        let m = str_at(v, &["model"])?.to_string();
+        let p = str_at(v, &["provider"]).unwrap_or(&model.provider).to_string();
+        let u = str_at(v, &["base_url"]).unwrap_or(&model.base_url).to_string();
+        let k = str_at(v, &["api_key"])
+            .map(|s| expand_env(s, &env))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| resolve_api_key(&p, str_at(v, &["key_env"]), &env, &profile_dir, &hub_dir));
+        Some(ModelEndpoint {
+            provider: p,
+            model: m,
+            base_url: u,
+            api_key: if k.is_empty() { model.api_key.clone() } else { k },
+            supports_vision: true,
+            default_reasoning_effort: None,
+            provider_order: Vec::new(),
+            max_turns: 4,
+        })
+    });
+
+    // Optional image generation endpoint (only exposed when configured).
+    let image_endpoint = cfg
+        .get("image_generation")
+        .or_else(|| hub_cfg.get("image_generation"))
+        .and_then(|ig| {
+            let m = str_at(ig, &["model"])?.to_string();
+            let u = str_at(ig, &["base_url"]).unwrap_or(&model.base_url).to_string();
+            let k = str_at(ig, &["api_key"])
+                .map(|s| expand_env(s, &env))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| resolve_api_key("openai", str_at(ig, &["key_env"]), &env, &profile_dir, &hub_dir));
+            if k.is_empty() {
+                return None;
+            }
+            Some(ModelEndpoint {
+                provider: "openai".into(),
+                model: m,
+                base_url: u,
+                api_key: k,
+                supports_vision: false,
+                default_reasoning_effort: None,
+                provider_order: Vec::new(),
+                max_turns: 1,
+            })
+        });
+
+    // Dynamic timezone (patch 0008): profile config -> hub config -> place time.json -> UTC.
+    let timezone = pick_str(&["timezone"])
+        .or_else(|| {
+            let tpath = PathBuf::from(config.data_dir()).join("time.json");
+            std::fs::read_to_string(tpath)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v.get("timezone").and_then(Value::as_str).map(str::to_string))
+        })
+        .unwrap_or_else(|| "Europe/Paris".into());
+
+    let soul = std::fs::read_to_string(profile_dir.join("SOUL.md")).unwrap_or_default();
+
+    let user_profile_enabled = bool_at(&cfg, &["memory", "user_profile_enabled"], true);
+    let memory_char_limit = u64_at(&cfg, &["memory", "memory_char_limit"], 2200) as usize;
+    let user_char_limit = u64_at(&cfg, &["memory", "user_char_limit"], 1375) as usize;
+    let instructions_as_note = bool_at(&cfg, &["agent", "instructions_as_note"], true);
+    let clarify_timeout_secs = u64_at(&cfg, &["agent", "clarify_timeout"], u64_at(&cfg, &["clarify", "timeout"], 3600));
+    let browser_vault_only = bool_at(&cfg, &["browser", "vault_only"], true);
+    let browser_cdp_url = pick_str(&["browser", "cdp_url"]);
+
+    let order_first = string_list_at(&cfg, &["tools", "order_first"]);
+    let defer_rules = string_list_at(&cfg, &["tools", "tool_search", "defer"]);
+    let compact_skill_categories: HashSet<String> =
+        string_list_at(&cfg, &["skills", "compact_categories"]).into_iter().collect();
+    let disabled_skills: HashSet<String> = string_list_at(&cfg, &["skills", "disabled"]).into_iter().collect();
+    let enabled_toolsets: HashSet<String> =
+        string_list_at(&cfg, &["platform_toolsets", "api_server"]).into_iter().collect();
+    let disabled_toolsets: HashSet<String> =
+        string_list_at(&cfg, &["agent", "disabled_toolsets"]).into_iter().collect();
+
+    // Parse mcp_servers from profile config.yaml.
+    let mut mcp_servers = Vec::new();
+    if let Some(map) = cfg.get("mcp_servers").and_then(Value::as_object) {
+        for (name, val) in map {
+            let Some(obj) = val.as_object() else { continue };
+            if obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let url = obj.get("url").and_then(Value::as_str).map(|s| expand_env(s, &env));
+            let command = obj.get("command").and_then(Value::as_str).map(str::to_string);
+            let args = obj
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(|s| expand_env(s, &env)).collect())
+                .unwrap_or_default();
+            let mut headers = BTreeMap::new();
+            if let Some(hmap) = obj.get("headers").and_then(Value::as_object) {
+                for (hk, hv) in hmap {
+                    if let Some(s) = hv.as_str() {
+                        headers.insert(hk.clone(), expand_env(s, &env));
+                    }
+                }
+            }
+            let mut senv = BTreeMap::new();
+            if let Some(emap) = obj.get("env").and_then(Value::as_object) {
+                for (ek, ev) in emap {
+                    if let Some(s) = ev.as_str() {
+                        senv.insert(ek.clone(), expand_env(s, &env));
+                    }
+                }
+            }
+            let timeout_secs = obj.get("timeout").and_then(Value::as_u64).unwrap_or(180);
+            let call_context = obj.get("call_context").and_then(Value::as_bool).unwrap_or(false);
+            let untrusted = obj.get("trust").and_then(Value::as_str) == Some("untrusted");
+            mcp_servers.push(McpServerSpec {
+                name: name.clone(),
+                url,
+                headers,
+                command,
+                args,
+                env: senv,
+                timeout_secs,
+                call_context,
+                untrusted,
+            });
+        }
+    }
+
+    // Terminal / sandbox spec.
+    let backend = pick_str(&["terminal", "backend"]).unwrap_or_else(|| {
+        if agent.sandboxed { "docker".into() } else { "local".into() }
+    });
+    let docker_binary = env
+        .get("HERMES_DOCKER_BINARY")
+        .cloned()
+        .or_else(|| std::env::var("HERMES_DOCKER_BINARY").ok())
+        .unwrap_or_else(|| "podman".into());
+    let docker_image = pick_str(&["terminal", "docker_image"])
+        .unwrap_or_else(|| "localhost/bipagents-sandbox:latest".into());
+    let docker_volumes = string_list_at(&cfg, &["terminal", "docker_volumes"]);
+    let docker_extra_args = string_list_at(&cfg, &["terminal", "docker_extra_args"]);
+    let mut docker_env = BTreeMap::new();
+    if let Some(emap) = cfg.get("terminal").and_then(|t| t.get("docker_env")).and_then(Value::as_object) {
+        for (k, v) in emap {
+            if let Some(s) = v.as_str() {
+                docker_env.insert(k.clone(), expand_env(s, &env));
+            }
+        }
+    }
+    let docker_network = pick_str(&["terminal", "docker_network"]);
+    let cwd = agent
+        .upload_dir_host
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| profile_dir.join("workspace"));
+
+    let terminal = TerminalSpec {
+        backend,
+        docker_binary,
+        docker_image,
+        docker_volumes,
+        docker_extra_args,
+        docker_env,
+        docker_network,
+        cwd,
+    };
+
+    LoadedProfile {
+        agent_name: agent.name.clone(),
+        profile_dir,
+        hub_dir,
+        env,
+        model,
+        vision_model,
+        image_endpoint,
+        timezone,
+        soul,
+        user_profile_enabled,
+        memory_char_limit,
+        user_char_limit,
+        instructions_as_note,
+        clarify_timeout_secs,
+        browser_vault_only,
+        browser_cdp_url,
+        order_first,
+        defer_rules,
+        compact_skill_categories,
+        disabled_skills,
+        enabled_toolsets,
+        disabled_toolsets,
+        mcp_servers,
+        terminal,
+        sandboxed: agent.sandboxed,
+        isolated: agent.isolated || config.hermes.isolated,
+    }
+}
+
+/// Discovers `skills/**/SKILL.md` in the profile (and optional hub skills), respecting `skills.disabled` and
+/// parsing YAML frontmatter (`name`, `description`, `category`, `metadata.hermes.optional`, patch 0037).
+pub fn load_skills(profile: &LoadedProfile) -> Vec<SkillMeta> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let roots = [profile.profile_dir.join("skills"), profile.hub_dir.join("skills")];
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        collect_skills(&root, &root, &profile.disabled_skills, &mut seen, &mut out);
+    }
+    out.sort_by(|a, b| a.category.cmp(&b.category).then_with(|| a.name.cmp(&b.name)));
+    out
+}
+
+fn collect_skills(
+    root: &Path,
+    dir: &Path,
+    disabled: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<SkillMeta>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
+        if fname.starts_with('.') {
+            continue;
+        }
+        if p.is_dir() {
+            collect_skills(root, &p, disabled, seen, out);
+        } else if fname == "SKILL.md" {
+            if let Some(meta) = parse_skill_file(root, &p) {
+                if !disabled.contains(&meta.name) && seen.insert(meta.name.clone()) {
+                    out.push(meta);
+                }
+            }
+        }
+    }
+}
+
+fn parse_skill_file(root: &Path, path: &Path) -> Option<SkillMeta> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let rel = path.parent()?.strip_prefix(root).ok()?;
+    let mut comps: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+    let folder_name = comps.pop().unwrap_or_else(|| "skill".into());
+    let default_cat = comps.first().cloned().unwrap_or_else(|| "general".into());
+
+    let (mut name, mut desc, mut category, mut optional) = (folder_name, String::new(), default_cat, false);
+    if let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) {
+        if let Some(end) = rest.find("\n---") {
+            let fm = &rest[..end];
+            if let Ok(doc) = pyyaml::load(fm) {
+                let v = pyyaml::to_json(&doc);
+                if let Some(n) = v.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    name = n.to_string();
+                }
+                if let Some(d) = v.get("description").and_then(Value::as_str) {
+                    desc = d.trim().to_string();
+                }
+                if let Some(c) = v.get("category").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    category = c.to_string();
+                }
+                if v.get("metadata")
+                    .and_then(|m| m.get("hermes"))
+                    .and_then(|h| h.get("optional"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    optional = true;
+                }
+            }
+        }
+    }
+    Some(SkillMeta { name, description: desc, category, optional, path: path.to_path_buf() })
+}
+
+/// Reads memory entries (`\n§\n` delimited) from `memories/<filename>`.
+pub fn read_memory_entries(profile_dir: &Path, filename: &str) -> Vec<String> {
+    let path = profile_dir.join("memories").join(filename);
+    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    text.split("\n§\n")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Writes memory entries atomically under a lock file (`<file>.lock`), matching `memory_edit.rs`.
+pub fn write_memory_entries(profile_dir: &Path, filename: &str, entries: &[String], char_limit: usize) -> Result<(), String> {
+    let mem_dir = profile_dir.join("memories");
+    std::fs::create_dir_all(&mem_dir).map_err(|e| e.to_string())?;
+    let joined = entries.join("\n§\n");
+    if joined.chars().count() > char_limit {
+        return Err(format!(
+            "{filename} exceeds character limit ({} > {char_limit}); remove or shorten an entry first",
+            joined.chars().count()
+        ));
+    }
+    let path = mem_dir.join(filename);
+    let tmp = mem_dir.join(format!(".{filename}.tmp"));
+    crate::py::write_with_mode(&tmp.to_string_lossy(), joined.as_bytes(), 0o600).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    Ok(())
+}

@@ -260,6 +260,9 @@ pub struct HermesInstall {
     /// does not see them). Without it the bridge keeps no credentials: an agent with a terminal or the file tools,
     /// running under the same account, could read the vault, its key and every agent's key in this file.
     pub isolated: bool,
+    /// Hidden switch: run agents on the in-process Rust runtime (`agent_runtime`) instead of Hermes Gateway.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rust_agent: bool,
 }
 
 impl HermesInstall {
@@ -1724,6 +1727,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         python: command(get(hermes_t, "python")),
         root: opt_s(hermes_t, "root").map(|p| expand(&p)).unwrap_or_default(),
         isolated: b(hermes_t, "isolated", false),
+        rust_agent: b(hermes_t, "rust_agent", false),
     };
     if !hermes.home.is_empty() && hermes.python.is_empty() {
         // Hermes' official install: its own Python under <home>/tools, its code in <home>/hermes-agent.

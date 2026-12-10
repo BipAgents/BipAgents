@@ -174,25 +174,42 @@ async fn turn(State(state): State<AppState>, Json(body): Json<Turn>) -> ApiResul
         words => words,
     };
     let request = json!({"input": input, "model_options": live_turn_options(&config, &agent)});
-    let upstream = state.hermes.chat_stream(&agent, &body.live_session, request).await.map_err(|exc| match exc.status() {
-        Some(status @ (400..=499)) => HttpError::new(status, "your agent refused this message"),
-        _ => HttpError::new(502, UNREACHABLE),
-    })?;
     let lang = crate::handback::language_of(&config, &agent);
     let name = if agent.display_name.trim().is_empty() { &agent.name } else { &agent.display_name };
     let brake = LiveBrake::new(&config.brake, &lang, name, &body.live_session);
-    let events = without_media(upstream.bytes_stream(), agent.clone(), brake, state.hermes.clone());
-    // read to its end whoever listens (the brake still works after a hang-up); the phone gets what it can
     let (tx, rx) = tokio::sync::mpsc::channel(256);
-    tokio::spawn(async move {
-        futures::pin_mut!(events);
-        let mut listening = true;
-        while let Some(item) = events.next().await {
-            if listening && tx.send(item).await.is_err() {
-                listening = false;
+    if state.hermes.is_rust_agent(&agent) {
+        let upstream = state.hermes.chat_stream_rust(&agent, &body.live_session, request).map_err(|exc| match exc.status() {
+            Some(status @ (400..=499)) => HttpError::new(status, "your agent refused this message"),
+            _ => HttpError::new(502, UNREACHABLE),
+        })?;
+        let events = without_media(upstream, agent.clone(), brake, state.hermes.clone());
+        tokio::spawn(async move {
+            futures::pin_mut!(events);
+            let mut listening = true;
+            while let Some(item) = events.next().await {
+                if listening && tx.send(item).await.is_err() {
+                    listening = false;
+                }
             }
-        }
-    });
+        });
+    } else {
+        let upstream = state.hermes.chat_stream(&agent, &body.live_session, request).await.map_err(|exc| match exc.status() {
+            Some(status @ (400..=499)) => HttpError::new(status, "your agent refused this message"),
+            _ => HttpError::new(502, UNREACHABLE),
+        })?;
+        let events = without_media(upstream.bytes_stream(), agent.clone(), brake, state.hermes.clone());
+        // read to its end whoever listens (the brake still works after a hang-up); the phone gets what it can
+        tokio::spawn(async move {
+            futures::pin_mut!(events);
+            let mut listening = true;
+            while let Some(item) = events.next().await {
+                if listening && tx.send(item).await.is_err() {
+                    listening = false;
+                }
+            }
+        });
+    }
     let mut response = Response::new(axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)));
     for (name, value) in [("content-type", "text/event-stream; charset=utf-8"), ("cache-control", "no-store"), ("x-accel-buffering", "no")] {
         response.headers_mut().insert(name, axum::http::HeaderValue::from_static(value));

@@ -32,6 +32,8 @@ pub mod auth;
 pub mod config;
 pub mod guard;
 pub mod hermes;
+/// Native Rust agent runtime embedded behind hidden switch (`BIPAGENTS_RUST_AGENT=1` or `[hermes] rust_agent = true`).
+pub mod agent_runtime;
 pub mod hermes_prompts;
 pub mod lan;
 pub mod tls;

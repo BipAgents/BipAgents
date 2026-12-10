@@ -1,0 +1,1245 @@
+//! Native Rust agent runtime embedded inside `bipbridge` (behind hidden switch `BIPAGENTS_RUST_AGENT=1` or
+//! `[hermes] rust_agent = true`).
+//!
+//! Replaces the Python Hermes Gateway process (~372–522 MB RAM, 14–27% idle CPU, 27 patches) with a single
+//! in-process Rust runtime sharing the exact `state.db` schema, profile files, prompt-cache discipline,
+//! tool diet, security invariants, and Runs API event stream expected by `bridge-rs` and all BipAgents apps.
+
+pub mod browser_vault;
+pub mod builtin_tools;
+pub mod llm;
+pub mod mcp_bridge;
+pub mod profile;
+pub mod prompt;
+pub mod state_db;
+pub mod tools;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use bytes::Bytes;
+use futures::Stream;
+use serde_json::{json, Map, Value};
+use tokio::sync::{oneshot, Notify};
+
+use crate::config::{AgentConfig, Config, SharedConfig};
+use crate::hermes::{EventStream, HermesError, SSEEvent};
+
+use self::llm::{chat_with_resilience, generate_title, CallUsage};
+use self::mcp_bridge::McpBridge;
+use self::profile::{load_profile, resolve_profile_dir, LoadedProfile};
+use self::prompt::build_prompt;
+use self::state_db::{now_unix, StateDb};
+use self::tools::{
+    parse_args_map, parse_guest_turn, resolve_toolset, run_tool_describe, run_tool_search,
+    scrub_vault_secrets, ClosedTools, ToolSource,
+};
+
+const MAX_FINISHED_RUNS_KEPT: usize = 64;
+
+/// Hidden switch: returns true when `agent_name` should run on the native Rust agent engine instead of Hermes.
+/// OFF by default so all existing places and tests keep Hermes untouched unless explicitly opted in.
+pub fn is_enabled(config: Option<&Config>, agent_name: &str) -> bool {
+    if let Ok(val) = std::env::var("BIPAGENTS_RUST_AGENT") {
+        let trimmed = val.trim();
+        if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "all" | "*") {
+            return true;
+        }
+        if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "") {
+            // explicit env off overrides nothing unless set to 0/false
+            if !trimmed.is_empty() {
+                return false;
+            }
+        } else if trimmed.split(',').any(|s| s.trim() == agent_name) {
+            return true;
+        }
+    }
+    config.is_some_and(|c| c.hermes.rust_agent)
+}
+
+#[derive(Debug, Clone)]
+struct PendingPrompt {
+    kind: String, // "approval" | "clarify"
+    prompt_id: String,
+    execution_generation: u64,
+    command: Option<String>,
+    description: Option<String>,
+    pattern_key: Option<String>,
+    question: Option<String>,
+    choices: Vec<String>,
+}
+
+struct PromptWaiter {
+    meta: PendingPrompt,
+    tx: Option<oneshot::Sender<String>>,
+}
+
+struct RunState {
+    run_id: String,
+    agent_name: String,
+    session_id: String,
+    admission_id: String,
+    execution_generation: u64,
+    status: String,
+    output: String,
+    error: Option<String>,
+    events: Vec<SSEEvent>,
+    terminal: bool,
+    pending_prompt: Option<PromptWaiter>,
+    steer_queue: VecDeque<String>,
+    todo_revision: u64,
+}
+
+impl RunState {
+    fn push_event(&mut self, event_name: &str, mut data: Map<String, Value>) {
+        data.entry("event").or_insert_with(|| json!(event_name));
+        data.entry("run_id").or_insert_with(|| json!(self.run_id));
+        data.entry("session_id").or_insert_with(|| json!(self.session_id));
+        data.entry("timestamp").or_insert_with(|| json!(now_unix()));
+        let raw = serde_json::to_string(&data).unwrap_or_else(|_| "{}".into());
+        self.events.push(SSEEvent { r#type: event_name.to_string(), data, raw });
+    }
+
+    fn to_run_map(&self) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("run_id".into(), json!(self.run_id));
+        m.insert("id".into(), json!(self.run_id));
+        m.insert("agent".into(), json!(self.agent_name));
+        m.insert("status".into(), json!(self.status));
+        m.insert("session_id".into(), json!(self.session_id));
+        m.insert("output".into(), json!(self.output));
+        m.insert("admission_id".into(), json!(self.admission_id));
+        m.insert("execution_generation".into(), json!(self.execution_generation));
+        if let Some(err) = &self.error {
+            m.insert("error".into(), json!(err));
+        }
+        let mut controls = Vec::new();
+        if let Some(p) = &self.pending_prompt {
+            let mut c = Map::new();
+            c.insert("kind".into(), json!(p.meta.kind));
+            c.insert("prompt_id".into(), json!(p.meta.prompt_id));
+            c.insert("request_id".into(), json!(p.meta.prompt_id));
+            c.insert("execution_generation".into(), json!(p.meta.execution_generation));
+            if let Some(cmd) = &p.meta.command {
+                c.insert("command".into(), json!(cmd));
+            }
+            if let Some(desc) = &p.meta.description {
+                c.insert("description".into(), json!(desc));
+            }
+            if let Some(pk) = &p.meta.pattern_key {
+                c.insert("pattern_key".into(), json!(pk));
+            }
+            if let Some(q) = &p.meta.question {
+                c.insert("question".into(), json!(q));
+            }
+            if !p.meta.choices.is_empty() {
+                c.insert("choices".into(), json!(p.meta.choices));
+            }
+            controls.push(Value::Object(c));
+        }
+        m.insert("pending_controls".into(), Value::Array(controls));
+        m
+    }
+}
+
+struct RunHandle {
+    state: Mutex<RunState>,
+    notify: Notify,
+    cancelled: AtomicBool,
+}
+
+impl RunHandle {
+    fn emit(&self, event: &str, data: Map<String, Value>) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).push_event(event, data);
+        self.notify.notify_waiters();
+    }
+
+    fn set_terminal(&self, status: &str, output: String, error: Option<String>, usage: &CallUsage) {
+        let pending_steer = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.status = status.to_string();
+            st.output = output.clone();
+            st.error = error.clone();
+            st.terminal = true;
+            st.pending_prompt = None;
+            let steer = st.steer_queue.pop_front();
+            let ev_name = match status {
+                "completed" => "run.completed",
+                "cancelled" => "run.cancelled",
+                "interrupted" => "run.interrupted",
+                _ => "run.failed",
+            };
+            let mut d = Map::new();
+            d.insert("output".into(), json!(output));
+            d.insert("status".into(), json!(status));
+            if let Some(err) = error {
+                d.insert("error".into(), json!(err));
+            }
+            if let Some(ps) = &steer {
+                d.insert("pending_steer".into(), json!(ps));
+            }
+            d.insert(
+                "usage".into(),
+                json!({
+                    "input_tokens": usage.input_tokens,
+                    "output_tokens": usage.output_tokens,
+                    "total_tokens": usage.total_tokens(),
+                    "cache_read_tokens": usage.cache_read_tokens,
+                    "cache_write_tokens": usage.cache_write_tokens,
+                    "reasoning_tokens": usage.reasoning_tokens,
+                }),
+            );
+            st.push_event(ev_name, d);
+            steer
+        };
+        let _ = pending_steer;
+        self.notify.notify_waiters();
+    }
+
+    async fn ask_approval(&self, command: String, description: String, pattern_key: String, timeout: Duration) -> bool {
+        let prompt_id = format!("apr_{}", uuid::Uuid::new_v4().simple());
+        let (tx, rx) = oneshot::channel();
+        let gen = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let gen = st.execution_generation;
+            st.status = "waiting_for_approval".into();
+            let meta = PendingPrompt {
+                kind: "approval".into(),
+                prompt_id: prompt_id.clone(),
+                execution_generation: gen,
+                command: Some(command.clone()),
+                description: Some(description.clone()),
+                pattern_key: Some(pattern_key.clone()),
+                question: None,
+                choices: vec!["once".into(), "deny".into()],
+            };
+            st.pending_prompt = Some(PromptWaiter { meta, tx: Some(tx) });
+            let mut d = Map::new();
+            d.insert("prompt_id".into(), json!(prompt_id));
+            d.insert("request_id".into(), json!(prompt_id));
+            d.insert("execution_generation".into(), json!(gen));
+            d.insert("command".into(), json!(command));
+            d.insert("description".into(), json!(description));
+            d.insert("pattern_key".into(), json!(pattern_key));
+            d.insert("choices".into(), json!(["once", "deny"]));
+            st.push_event("approval.request", d);
+            gen
+        };
+        self.notify.notify_waiters();
+
+        // Fail-closed: timeout, cancel, or anything other than explicit "once"/"accept" = deny!
+        let choice = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(val)) => val,
+            _ => "deny".into(),
+        };
+        let approved = matches!(choice.as_str(), "once" | "accept" | "yes" | "allow");
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending_prompt = None;
+            if !st.terminal {
+                st.status = "running".into();
+            }
+            let mut d = Map::new();
+            d.insert("prompt_id".into(), json!(prompt_id));
+            d.insert("request_id".into(), json!(prompt_id));
+            d.insert("execution_generation".into(), json!(gen));
+            d.insert("choice".into(), json!(if approved { "once" } else { "deny" }));
+            st.push_event("approval.settled", d);
+        }
+        self.notify.notify_waiters();
+        approved
+    }
+
+    async fn ask_clarify(&self, question: String, choices: Vec<String>, timeout: Duration) -> String {
+        let prompt_id = format!("clr_{}", uuid::Uuid::new_v4().simple());
+        let (tx, rx) = oneshot::channel();
+        let gen = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let gen = st.execution_generation;
+            st.status = "waiting_for_approval".into();
+            let meta = PendingPrompt {
+                kind: "clarify".into(),
+                prompt_id: prompt_id.clone(),
+                execution_generation: gen,
+                command: None,
+                description: None,
+                pattern_key: None,
+                question: Some(question.clone()),
+                choices: choices.clone(),
+            };
+            st.pending_prompt = Some(PromptWaiter { meta, tx: Some(tx) });
+            let mut d = Map::new();
+            d.insert("prompt_id".into(), json!(prompt_id));
+            d.insert("request_id".into(), json!(prompt_id));
+            d.insert("execution_generation".into(), json!(gen));
+            d.insert("question".into(), json!(question));
+            if !choices.is_empty() {
+                d.insert("choices".into(), json!(choices));
+            }
+            st.push_event("clarify.request", d);
+            gen
+        };
+        self.notify.notify_waiters();
+
+        let answer = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(val)) => val,
+            _ => crate::hermes_prompts::SKIPPED.to_string(),
+        };
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending_prompt = None;
+            if !st.terminal {
+                st.status = "running".into();
+            }
+            let mut d = Map::new();
+            d.insert("prompt_id".into(), json!(prompt_id));
+            d.insert("request_id".into(), json!(prompt_id));
+            d.insert("execution_generation".into(), json!(gen));
+            d.insert("answer".into(), json!(answer));
+            st.push_event("clarify.settled", d);
+        }
+        self.notify.notify_waiters();
+        if answer == crate::hermes_prompts::SKIPPED || answer.trim().is_empty() {
+            "The user skipped this question; proceed with reasonable defaults or explain what you need.".into()
+        } else {
+            answer
+        }
+    }
+}
+
+/// Core in-process Rust agent runtime attached to `HermesClient` when the hidden switch is active.
+pub struct RustAgentRuntime {
+    http: reqwest::Client,
+    config: SharedConfig,
+    mcp: Arc<McpBridge>,
+    runs: Mutex<HashMap<String, Arc<RunHandle>>>,
+    finished_order: Mutex<VecDeque<String>>,
+}
+
+impl RustAgentRuntime {
+    pub fn new(http: reqwest::Client, config: SharedConfig) -> Self {
+        Self {
+            http,
+            config,
+            mcp: Arc::new(McpBridge::new()),
+            runs: Mutex::new(HashMap::new()),
+            finished_order: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    /// Attaches the in-process Axum router hosting the 7 bridge MCP servers (`app.rs`).
+    pub fn attach_mcp_router(&self, router: Router) {
+        self.mcp.attach_router(router);
+    }
+
+    pub fn capabilities(&self) -> Value {
+        json!({
+            "ok": true,
+            "engine": "bipbridge-rust",
+            "version": crate::VERSION,
+            "runs": true,
+            "clarify": true,
+            "guest_turn": true,
+        })
+    }
+
+    pub fn health_detailed(&self) -> Value {
+        let active = self.active_run_count();
+        json!({
+            "ok": true,
+            "engine": "bipbridge-rust",
+            "gateway_busy": active > 0,
+            "active_agents": active,
+            "readiness": {
+                "checks": {
+                    "background_queues": {
+                        "active_api_runs": active
+                    }
+                }
+            }
+        })
+    }
+
+    fn active_run_count(&self) -> usize {
+        let map = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().filter(|h| !h.state.lock().unwrap_or_else(|e| e.into_inner()).terminal).count()
+    }
+
+    fn db_for(&self, agent: &AgentConfig) -> Result<StateDb, HermesError> {
+        let cfg = self.config.get();
+        let (profile_dir, _) = resolve_profile_dir(&cfg, agent);
+        StateDb::open(&profile_dir).map_err(|e| HermesError::Decode(format!("state.db open failed: {e}")))
+    }
+
+    pub fn list_sessions(
+        &self,
+        agent: &AgentConfig,
+        limit: i64,
+        offset: i64,
+        title: Option<&str>,
+        include_children: bool,
+        include_hidden: bool,
+    ) -> Result<Vec<Map<String, Value>>, HermesError> {
+        let db = self.db_for(agent)?;
+        db.list_sessions(limit, offset, title, include_children, include_hidden)
+            .map_err(|e| HermesError::Decode(e.to_string()))
+    }
+
+    pub fn get_session(&self, agent: &AgentConfig, session_id: &str) -> Result<Map<String, Value>, HermesError> {
+        let db = self.db_for(agent)?;
+        match db.get_session(session_id).map_err(|e| HermesError::Decode(e.to_string()))? {
+            Some(m) => Ok(m),
+            None => Err(HermesError::http(404, "session not found")),
+        }
+    }
+
+    pub fn create_session(&self, agent: &AgentConfig, title: &str) -> Result<String, HermesError> {
+        let db = self.db_for(agent)?;
+        let cfg = self.config.get();
+        let prof = load_profile(&cfg, agent);
+        db.create_session(title, &agent.name, Some(&prof.model.model))
+            .map_err(|e| HermesError::http(400, e))
+    }
+
+    pub fn update_session(&self, agent: &AgentConfig, session_id: &str, fields: &Map<String, Value>) -> Result<(), HermesError> {
+        let db = self.db_for(agent)?;
+        db.update_session(session_id, fields).map_err(|e| HermesError::Decode(e.to_string()))
+    }
+
+    pub fn delete_session(&self, agent: &AgentConfig, session_id: &str) -> Result<(), HermesError> {
+        let db = self.db_for(agent)?;
+        db.delete_session(session_id).map_err(|e| HermesError::Decode(e.to_string()))
+    }
+
+    pub fn session_messages_page(
+        &self,
+        agent: &AgentConfig,
+        session_id: &str,
+        offset: usize,
+        limit: usize,
+        include_compacted: bool,
+    ) -> Result<Vec<Map<String, Value>>, HermesError> {
+        let db = self.db_for(agent)?;
+        db.session_messages_page(session_id, offset, limit, include_compacted)
+            .map_err(|e| HermesError::Decode(e.to_string()))
+    }
+
+    pub fn get_run(&self, run_id: &str) -> Result<Map<String, Value>, HermesError> {
+        let handle = {
+            self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run_id).cloned()
+        };
+        match handle {
+            Some(h) => Ok(h.state.lock().unwrap_or_else(|e| e.into_inner()).to_run_map()),
+            None => Err(HermesError::http(404, "run not found")),
+        }
+    }
+
+    pub fn stop_run(&self, run_id: &str) -> Result<(), HermesError> {
+        let handle = { self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run_id).cloned() };
+        if let Some(h) = handle {
+            h.cancelled.store(true, Ordering::SeqCst);
+            let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut waiter) = st.pending_prompt.take() {
+                if let Some(tx) = waiter.tx.take() {
+                    let _ = tx.send("deny".into());
+                }
+            }
+            h.notify.notify_waiters();
+            Ok(())
+        } else {
+            Err(HermesError::http(404, "run not found"))
+        }
+    }
+
+    pub fn steer_run(&self, run_id: &str, text: &str) -> Result<(), HermesError> {
+        let handle = { self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run_id).cloned() };
+        let Some(h) = handle else { return Err(HermesError::http(404, "run not found")) };
+        let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.terminal {
+            return Err(HermesError::http(409, "run already finished"));
+        }
+        st.steer_queue.push_back(text.to_string());
+        Ok(())
+    }
+
+    pub fn answer_prompt(
+        &self,
+        run_id: &str,
+        kind: &str,
+        value: &str,
+        request_id: Option<&str>,
+    ) -> (u16, Value) {
+        let handle = { self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run_id).cloned() };
+        let Some(h) = handle else { return (404, json!({"detail": "run not found"})) };
+        let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = st.pending_prompt.as_ref().is_some_and(|w| {
+            w.meta.kind == kind && request_id.map_or(true, |r| r == w.meta.prompt_id)
+        });
+        if !matches {
+            return (409, json!({"detail": "nothing of this run waits for this answer"}));
+        }
+        if let Some(mut waiter) = st.pending_prompt.take() {
+            let reply = if kind == "clarify" && value.trim().is_empty() {
+                crate::hermes_prompts::SKIPPED.to_string()
+            } else {
+                value.to_string()
+            };
+            if let Some(tx) = waiter.tx.take() {
+                let _ = tx.send(reply);
+            }
+            return (200, json!({"ok": true, "request_id": waiter.meta.prompt_id}));
+        }
+        (409, json!({"detail": "already answered"}))
+    }
+
+    pub fn run_events(&self, run_id: &str) -> Result<EventStream, HermesError> {
+        let handle = { self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(run_id).cloned() };
+        let Some(handle) = handle else { return Err(HermesError::http(404, "run not found")) };
+        let stream = async_stream::stream! {
+            let mut cursor = 0usize;
+            loop {
+                let (batch, done) = {
+                    let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let b = if cursor < st.events.len() { st.events[cursor..].to_vec() } else { Vec::new() };
+                    cursor = st.events.len();
+                    (b, st.terminal)
+                };
+                for ev in batch {
+                    yield Ok(ev);
+                }
+                if done {
+                    break;
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(15), handle.notify.notified()).await;
+            }
+        };
+        Ok(Box::pin(stream))
+    }
+
+    pub fn start_run(
+        self: &Arc<Self>,
+        agent: &AgentConfig,
+        input: Value,
+        session_id: &str,
+        instructions: Option<&str>,
+        model_options: Option<Value>,
+        guest_turn_raw: Option<Value>,
+    ) -> Result<String, HermesError> {
+        // Patch 0018: fail-closed 400 validation of `guest_turn` before accepting run.
+        let guest_allow = parse_guest_turn(guest_turn_raw.as_ref()).map_err(|e| HermesError::http(400, e))?;
+
+        let run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
+        let admission_id = format!("adm_{}", uuid::Uuid::new_v4().simple());
+        let handle = Arc::new(RunHandle {
+            state: Mutex::new(RunState {
+                run_id: run_id.clone(),
+                agent_name: agent.name.clone(),
+                session_id: session_id.to_string(),
+                admission_id,
+                execution_generation: 1,
+                status: "running".into(),
+                output: String::new(),
+                error: None,
+                events: Vec::new(),
+                terminal: false,
+                pending_prompt: None,
+                steer_queue: VecDeque::new(),
+                todo_revision: 0,
+            }),
+            notify: Notify::new(),
+            cancelled: AtomicBool::new(false),
+        });
+
+        self.runs.lock().unwrap_or_else(|e| e.into_inner()).insert(run_id.clone(), handle.clone());
+
+        let rt = Arc::clone(self);
+        let agent_cloned = agent.clone();
+        let sid = session_id.to_string();
+        let inst = instructions.map(str::to_string);
+        let rid = run_id.clone();
+
+        tokio::spawn(async move {
+            rt.clone().execute_run(handle, agent_cloned, input, sid, inst, model_options, guest_allow).await;
+            rt.prune_finished(rid);
+        });
+
+        Ok(run_id)
+    }
+
+    fn prune_finished(&self, finished_id: String) {
+        let mut order = self.finished_order.lock().unwrap_or_else(|e| e.into_inner());
+        order.push_back(finished_id);
+        while order.len() > MAX_FINISHED_RUNS_KEPT {
+            if let Some(old) = order.pop_front() {
+                self.runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&old);
+            }
+        }
+    }
+
+    pub async fn session_chat(
+        self: &Arc<Self>,
+        agent: &AgentConfig,
+        session_id: &str,
+        message: &str,
+        model_options: Option<Value>,
+        guest_turn: Option<Value>,
+        timeout_secs: f64,
+    ) -> Result<String, HermesError> {
+        let run_id = self.start_run(agent, Value::String(message.to_string()), session_id, None, model_options, guest_turn)?;
+        let handle = self
+            .runs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&run_id)
+            .cloned()
+            .ok_or_else(|| HermesError::http(500, "run missing"))?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(timeout_secs.max(5.0));
+        loop {
+            {
+                let st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.terminal {
+                    if let Some(err) = &st.error {
+                        return Err(HermesError::http(502, err.clone()));
+                    }
+                    return Ok(st.output.clone());
+                }
+            }
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                let _ = self.stop_run(&run_id);
+                return Err(HermesError::ReadTimeout);
+            }
+            let _ = tokio::time::timeout(rem.min(Duration::from_secs(2)), handle.notify.notified()).await;
+        }
+    }
+
+    /// Streams a Live voice turn (`live_turns.rs`) directly as SSE bytes (`message.delta`, `tool.started`,
+    /// `tool.completed`, `assistant.completed`) with zero HTTP loopback.
+    pub fn chat_stream_bytes(
+        self: &Arc<Self>,
+        agent: &AgentConfig,
+        session_id: &str,
+        body: Value,
+    ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>, HermesError> {
+        let input = body.get("input").or_else(|| body.get("message")).cloned().unwrap_or(Value::String(String::new()));
+        let model_options = body.get("model_options").cloned();
+        let guest_turn = body.get("guest_turn").cloned();
+        let run_id = self.start_run(agent, input, session_id, None, model_options, guest_turn)?;
+        let mut events = self.run_events(&run_id)?;
+        let stream = async_stream::stream! {
+            use futures::StreamExt;
+            let mut full_text = String::new();
+            while let Some(item) = events.next().await {
+                if let Ok(ev) = item {
+                    if ev.r#type == "message.delta" {
+                        if let Some(d) = ev.data.get("delta").and_then(Value::as_str) {
+                            full_text.push_str(d);
+                        }
+                    }
+                    let out_ev = if ev.r#type == "run.completed" {
+                        let content = ev.data.get("output").and_then(Value::as_str).unwrap_or(&full_text);
+                        format!("event: assistant.completed\ndata: {}\n\n", json!({"content": content, "run_id": run_id}))
+                    } else {
+                        format!("event: {}\ndata: {}\n\n", ev.r#type, Value::Object(ev.data))
+                    };
+                    yield Ok(Bytes::from(out_ev));
+                }
+            }
+        };
+        Ok(Box::pin(stream))
+    }
+
+    async fn execute_run(
+        self: Arc<Self>,
+        handle: Arc<RunHandle>,
+        agent: AgentConfig,
+        input: Value,
+        session_id: String,
+        instructions: Option<String>,
+        model_options: Option<Value>,
+        guest_allow: Option<HashSet<String>>,
+    ) {
+        let cfg = self.config.get();
+        let profile = load_profile(&cfg, &agent);
+        let guest_turn = guest_allow.is_some();
+        let closed_tools = ClosedTools::from_model_options(model_options.as_ref());
+        let base_reasoning = model_options.as_ref().and_then(|o| o.get("reasoning")).cloned();
+
+        let db = match StateDb::open(&profile.profile_dir) {
+            Ok(db) => db,
+            Err(e) => {
+                handle.set_terminal("failed", String::new(), Some(format!("state.db error: {e}")), &CallUsage::default());
+                return;
+            }
+        };
+        let _ = db.ensure_session(&session_id, &agent.name, Some(&profile.model.model));
+
+        // Load active conversation history and extract previously-seen turn notes + directly-called tools (patch 0035).
+        let history = db.load_active_messages(&session_id).unwrap_or_default();
+        let mut seen_notes = HashSet::new();
+        let mut history_called_tools = HashSet::new();
+        for msg in &history {
+            if let Some(api_c) = &msg.api_content {
+                for line in api_c.split("\n\n") {
+                    if line.starts_with("[System:") {
+                        seen_notes.insert(line.to_string());
+                    }
+                }
+            }
+            if let Some(Value::Array(tcs)) = &msg.tool_calls {
+                for tc in tcs {
+                    if let Some(name) = tc.get("function").and_then(|f| f.get("name")).and_then(Value::as_str) {
+                        history_called_tools.insert(name.to_string());
+                    }
+                }
+            }
+        }
+
+        // Build cache-stable tiered system prompt + deduplicated turn notes (patches 0015, 0018, 0023, 0037).
+        let built = build_prompt(&profile, instructions.as_deref(), guest_turn, &seen_notes);
+
+        // Extract display text and API content (supporting multimodal image arrays).
+        let (display_user_text, api_user_content) = format_user_input(&input, &built.turn_notes);
+        let api_content_str = match &api_user_content {
+            Value::String(s) => Some(s.clone()),
+            other => Some(other.to_string()),
+        };
+
+        let user_row_id = db
+            .append_message(
+                &session_id,
+                "user",
+                Some(&display_user_text),
+                api_content_str.as_deref(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap_or(0);
+
+        // Assemble tool definitions: built-ins + in-process bridge MCP + cached stealth browser + external MCP.
+        let mut all_tools = builtin_tools::builtin_tool_defs(&profile);
+        all_tools.extend(self.mcp.list_tools(&self.http, &profile).await);
+        let toolset = resolve_toolset(&profile, all_tools, guest_allow.as_ref(), &history_called_tools);
+
+        // Build OpenAI messages array from system prompt + active history + current user message.
+        let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 2);
+        messages.push(json!({"role": "system", "content": built.system_prompt}));
+        for m in &history {
+            messages.push(stored_to_api_message(m));
+        }
+        messages.push(json!({"role": "user", "content": api_user_content}));
+
+        let mut total_usage = CallUsage::default();
+        let mut call_num: u64 = 0;
+        let mut final_output = String::new();
+        let vault_secrets = browser_vault::collect_profile_vault_secrets(&profile);
+
+        for _step in 0..profile.model.max_turns {
+            if handle.cancelled.load(Ordering::SeqCst) {
+                handle.set_terminal("cancelled", final_output, None, &total_usage);
+                return;
+            }
+
+            let h_delta = handle.clone();
+            let h_usage = handle.clone();
+            let db_usage = db.clone();
+            let sid_usage = session_id.clone();
+
+            let resp = match chat_with_resilience(
+                &self.http,
+                &profile.model,
+                &messages,
+                &toolset.direct_schemas,
+                &toolset.expanded_schemas,
+                base_reasoning.clone(),
+                true,
+                &toolset.all_names,
+                |delta| {
+                    let mut d = Map::new();
+                    d.insert("delta".into(), json!(delta));
+                    h_delta.emit("message.delta", d);
+                },
+                |call_u| {
+                    call_num += 1;
+                    total_usage.add(call_u);
+                    let _ = db_usage.add_usage(
+                        &sid_usage,
+                        call_u.input_tokens,
+                        call_u.output_tokens,
+                        call_u.cache_read_tokens,
+                        call_u.cache_write_tokens,
+                        call_u.reasoning_tokens,
+                    );
+                    // Patch 0020: emit `model.usage` immediately after EVERY model call!
+                    let mut d = Map::new();
+                    d.insert("call".into(), json!(call_num));
+                    d.insert("input_tokens".into(), json!(call_u.input_tokens));
+                    d.insert("output_tokens".into(), json!(call_u.output_tokens));
+                    d.insert("cache_read_tokens".into(), json!(call_u.cache_read_tokens));
+                    d.insert("cache_write_tokens".into(), json!(call_u.cache_write_tokens));
+                    d.insert("reasoning_tokens".into(), json!(call_u.reasoning_tokens));
+                    d.insert(
+                        "totals".into(),
+                        json!({
+                            "input_tokens": total_usage.input_tokens,
+                            "output_tokens": total_usage.output_tokens,
+                            "total_tokens": total_usage.total_tokens(),
+                            "cache_read_tokens": total_usage.cache_read_tokens,
+                            "cache_write_tokens": total_usage.cache_write_tokens,
+                            "reasoning_tokens": total_usage.reasoning_tokens,
+                        }),
+                    );
+                    h_usage.emit("model.usage", d);
+                },
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    handle.set_terminal("failed", final_output, Some(e), &total_usage);
+                    return;
+                }
+            };
+
+            // Patch 0027: unlock refused conversation turns on provider `content_filter`.
+            if resp.content_filtered {
+                if user_row_id > 0 {
+                    let _ = db.deactivate_from(&session_id, user_row_id);
+                }
+                let refusal = "Ce message a été refusé par le filtre de sécurité du modèle.";
+                let _ = db.append_message(
+                    &session_id,
+                    "assistant",
+                    Some(refusal),
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("content_filter"),
+                    None,
+                    Some("content_refused"),
+                );
+                handle.set_terminal("completed", refusal.into(), None, &total_usage);
+                return;
+            }
+
+            if resp.tool_calls.is_empty() {
+                final_output = resp.content.trim().to_string();
+                let _ = db.append_message(
+                    &session_id,
+                    "assistant",
+                    Some(&final_output),
+                    None,
+                    None,
+                    None,
+                    None,
+                    resp.finish_reason.as_deref(),
+                    (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
+                    None,
+                );
+                // Auto-title untitled non-guest sessions in background (patch 0011: GLM floored to `low`).
+                if !guest_turn && !db.has_title(&session_id) && !display_user_text.is_empty() {
+                    let http_t = self.http.clone();
+                    let ep_t = profile.model.clone();
+                    let db_t = db.clone();
+                    let sid_t = session_id.clone();
+                    let msg_t = display_user_text.clone();
+                    tokio::spawn(async move {
+                        if let Some(title) = generate_title(&http_t, &ep_t, &msg_t).await {
+                            let mut fields = Map::new();
+                            fields.insert("title".into(), json!(title));
+                            let _ = db_t.update_session(&sid_t, &fields);
+                        }
+                    });
+                }
+                handle.set_terminal("completed", final_output, None, &total_usage);
+                return;
+            }
+
+            // Persist assistant tool-calling turn.
+            let tc_json: Vec<Value> = resp
+                .tool_calls
+                .iter()
+                .map(|tc| {
+                    json!({
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.name, "arguments": tc.arguments}
+                    })
+                })
+                .collect();
+            let tc_arr = Value::Array(tc_json.clone());
+            let _ = db.append_message(
+                &session_id,
+                "assistant",
+                (!resp.content.is_empty()).then_some(resp.content.as_str()),
+                None,
+                None,
+                Some(&tc_arr),
+                None,
+                resp.finish_reason.as_deref(),
+                (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
+                None,
+            );
+            messages.push(json!({
+                "role": "assistant",
+                "content": if resp.content.is_empty() { Value::Null } else { json!(resp.content) },
+                "tool_calls": tc_json,
+            }));
+
+            // Execute each tool call in the batch.
+            for tc in &resp.tool_calls {
+                if handle.cancelled.load(Ordering::SeqCst) {
+                    handle.set_terminal("cancelled", final_output, None, &total_usage);
+                    return;
+                }
+
+                let args_val: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                let mut start_d = Map::new();
+                start_d.insert("tool".into(), json!(tc.name));
+                start_d.insert("tool_name".into(), json!(tc.name));
+                start_d.insert("tool_call_id".into(), json!(tc.id));
+                start_d.insert("arguments".into(), args_val.clone());
+                start_d.insert("args".into(), args_val.clone());
+                handle.emit("tool.started", start_d);
+
+                let (raw_output, is_err, todo_payload) = self
+                    .dispatch_tool(
+                        &handle,
+                        &profile,
+                        &db,
+                        &session_id,
+                        &toolset,
+                        &closed_tools,
+                        guest_turn,
+                        &tc.name,
+                        &tc.arguments,
+                    )
+                    .await;
+
+                // Patch 0013: scrub vault secrets from EVERY tool output before returning to model or SSE!
+                let clean_output = scrub_vault_secrets(&raw_output, &vault_secrets);
+                let preview: String = clean_output.chars().take(400).collect();
+
+                let mut end_d = Map::new();
+                end_d.insert("tool".into(), json!(tc.name));
+                end_d.insert("tool_name".into(), json!(tc.name));
+                end_d.insert("tool_call_id".into(), json!(tc.id));
+                end_d.insert("preview".into(), json!(preview));
+                end_d.insert("is_error".into(), json!(is_err));
+                if is_err {
+                    end_d.insert("error".into(), json!(preview));
+                    handle.emit("tool.failed", end_d);
+                } else {
+                    handle.emit("tool.completed", end_d);
+                }
+
+                // Patch 0026: emit full redacted `todo.updated` right after `todo_list` completes.
+                if let Some(todos) = todo_payload {
+                    let rev = {
+                        let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.todo_revision += 1;
+                        st.todo_revision
+                    };
+                    let mut td = Map::new();
+                    td.insert("todos".into(), todos);
+                    td.insert("revision".into(), json!(rev));
+                    handle.emit("todo.updated", td);
+                }
+
+                let _ = db.append_message(
+                    &session_id,
+                    "tool",
+                    Some(&clean_output),
+                    None,
+                    Some(&tc.id),
+                    None,
+                    Some(&tc.name),
+                    None,
+                    None,
+                    None,
+                );
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "name": tc.name,
+                    "content": clean_output,
+                }));
+            }
+
+            // Drain any mid-run steer message queued by the user (patch 0019).
+            let steered: Vec<String> = {
+                let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.steer_queue.drain(..).collect()
+            };
+            for steer in steered {
+                let _ = db.append_message(&session_id, "user", Some(&steer), None, None, None, None, None, None, None);
+                messages.push(json!({"role": "user", "content": steer}));
+            }
+        }
+
+        handle.set_terminal(
+            "completed",
+            if final_output.is_empty() {
+                "J'ai atteint la limite d'étapes pour ce tour. Dis-moi si tu veux que je continue.".into()
+            } else {
+                final_output
+            },
+            None,
+            &total_usage,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_tool(
+        &self,
+        handle: &Arc<RunHandle>,
+        profile: &LoadedProfile,
+        db: &StateDb,
+        session_id: &str,
+        toolset: &tools::ResolvedToolset,
+        closed: &ClosedTools,
+        guest_turn: bool,
+        name: &str,
+        raw_args: &str,
+    ) -> (String, bool, Option<Value>) {
+        // Unwrap `tool_call` indirection cleanly so closed_tools & guest_turn apply to the underlying tool too!
+        let (effective_name, args_map) = if name == "tool_call" {
+            let outer = parse_args_map(raw_args);
+            let target = outer.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let inner = outer
+                .get("arguments")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            (target, inner)
+        } else {
+            (name.to_string(), parse_args_map(raw_args))
+        };
+
+        // Patch 0024: closed_tools enforced at dispatch while keeping tools[] unchanged for prompt cache.
+        if let Some(refusal) = closed.refusal_for(&effective_name) {
+            return (refusal, true, None);
+        }
+
+        // Meta search tools (count-free, patch 0009).
+        if effective_name == "tool_search" {
+            let q = args_map.get("query").and_then(Value::as_str).unwrap_or("*");
+            return (run_tool_search(toolset, q), false, None);
+        }
+        if effective_name == "tool_describe" {
+            let n = args_map.get("name").and_then(Value::as_str).unwrap_or("");
+            return (run_tool_describe(toolset, n), false, None);
+        }
+
+        // Fail-closed lookup: tool must exist in resolved scope (guest_turn allowlist enforced here too, patch 0018).
+        let Some(def) = toolset.by_name.get(&effective_name) else {
+            return (format!("Tool `{effective_name}` is not available for this turn."), true, None);
+        };
+
+        match &def.source {
+            ToolSource::Builtin => match effective_name.as_str() {
+                "web_search" => match builtin_tools::exec_web_search(&self.http, profile, &args_map).await {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "web_extract" => match builtin_tools::exec_web_extract(&self.http, &args_map).await {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "terminal" => match builtin_tools::exec_terminal(profile, &args_map).await {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "read_file" => match builtin_tools::exec_read_file(profile, &args_map) {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "write_file" => match builtin_tools::exec_write_file(profile, &args_map) {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "patch" => match builtin_tools::exec_patch_file(profile, &args_map) {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "search_files" => match builtin_tools::exec_search_files(profile, &args_map) {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "memory" => match builtin_tools::exec_memory(profile, &args_map, guest_turn) {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "session_search" => match builtin_tools::exec_session_search(db, session_id, &args_map) {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "todo_list" => {
+                    let todos = args_map.get("todos").cloned().unwrap_or_else(|| json!([]));
+                    ("Todo list updated.".into(), false, Some(todos))
+                }
+                "skills_list" => (builtin_tools::exec_skills_list(profile), false, None),
+                "skill_view" => match builtin_tools::exec_skill_view(profile, &args_map) {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "skill_manage" => match builtin_tools::exec_skill_manage(profile, &args_map, guest_turn) {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "clarify" => {
+                    let q = args_map.get("question").and_then(Value::as_str).unwrap_or("").to_string();
+                    let choices: Vec<String> = args_map
+                        .get("choices")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                        .unwrap_or_default();
+                    let ans = handle
+                        .ask_clarify(q, choices, Duration::from_secs(profile.clarify_timeout_secs))
+                        .await;
+                    (ans, false, None)
+                }
+                "browser_vault" => match browser_vault::exec_browser_vault(&self.http, profile, &args_map).await {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "vision_analyze" => match builtin_tools::exec_vision_analyze(&self.http, profile, &args_map).await {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                "image_generate" => match builtin_tools::exec_image_generate(&self.http, profile, &args_map).await {
+                    Ok(s) => (s, false, None),
+                    Err(e) => (e, true, None),
+                },
+                other => (format!("Built-in tool `{other}` is not implemented yet."), true, None),
+            },
+            ToolSource::InternalMcp { server, path, tool_name } => {
+                // Wire MCP `elicitation/create` straight into our fail-closed `approval.request` (`mcp_elicitation`, patch 0036)!
+                let h_elicit = handle.clone();
+                let elicit_cb: mcp_bridge::ElicitCallback = Arc::new(move |tname, message| {
+                    let h = h_elicit.clone();
+                    Box::pin(async move {
+                        h.ask_approval(tname, message, "mcp_elicitation".into(), Duration::from_secs(900)).await
+                    })
+                });
+                match self
+                    .mcp
+                    .call_internal(profile, server, path, tool_name, Value::Object(args_map), session_id, elicit_cb)
+                    .await
+                {
+                    Ok((txt, err)) => (txt, err, None),
+                    Err(e) => (e, true, None),
+                }
+            }
+            ToolSource::StealthBrowser { tool_name } => {
+                match self.mcp.call_stealth(profile, tool_name, Value::Object(args_map), session_id).await {
+                    Ok((txt, err)) => (txt, err, None),
+                    Err(e) => (e, true, None),
+                }
+            }
+            ToolSource::ExternalMcp { server, url, tool_name } => {
+                if def.untrusted {
+                    let approved = handle
+                        .ask_approval(
+                            format!("{server}:{tool_name}"),
+                            format!("Allow external tool `{tool_name}` on `{server}`?"),
+                            format!("mcp_untrusted:{server}"),
+                            Duration::from_secs(300),
+                        )
+                        .await;
+                    if !approved {
+                        return ("The user declined this external tool call.".into(), true, None);
+                    }
+                }
+                match self
+                    .mcp
+                    .call_external(&self.http, profile, server, url, tool_name, Value::Object(args_map))
+                    .await
+                {
+                    Ok((txt, err)) => (txt, err, None),
+                    Err(e) => (e, true, None),
+                }
+            }
+        }
+    }
+}
+
+fn format_user_input(input: &Value, turn_notes: &[String]) -> (String, Value) {
+    let notes_suffix = if turn_notes.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", turn_notes.join("\n\n"))
+    };
+
+    match input {
+        Value::String(s) => {
+            let api = if notes_suffix.is_empty() { s.clone() } else { format!("{s}{notes_suffix}") };
+            (s.clone(), Value::String(api))
+        }
+        Value::Array(items) => {
+            // Runs API multimodal format: `[{"role":"user","content":[{type:"text",...},{type:"image_url",...}]}]`
+            let parts = items
+                .first()
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_else(|| items.clone());
+            let mut text_parts = Vec::new();
+            let mut api_parts = parts.clone();
+            for p in &parts {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    text_parts.push(t.to_string());
+                }
+            }
+            if !notes_suffix.is_empty() {
+                api_parts.push(json!({"type": "text", "text": notes_suffix.trim_start()}));
+            }
+            (text_parts.join("\n"), Value::Array(api_parts))
+        }
+        other => {
+            let s = other.to_string();
+            (s.clone(), Value::String(format!("{s}{notes_suffix}")))
+        }
+    }
+}
+
+fn stored_to_api_message(m: &state_db::StoredMessage) -> Value {
+    let mut obj = Map::new();
+    obj.insert("role".into(), json!(m.role));
+    let content_str = m.api_content.as_deref().or(m.content.as_deref());
+    if let Some(c) = content_str {
+        if c.starts_with('[') {
+            if let Ok(arr @ Value::Array(_)) = serde_json::from_str::<Value>(c) {
+                obj.insert("content".into(), arr);
+            } else {
+                obj.insert("content".into(), json!(c));
+            }
+        } else {
+            obj.insert("content".into(), json!(c));
+        }
+    } else {
+        obj.insert("content".into(), Value::Null);
+    }
+    if let Some(tc) = &m.tool_calls {
+        obj.insert("tool_calls".into(), tc.clone());
+    }
+    if let Some(id) = &m.tool_call_id {
+        obj.insert("tool_call_id".into(), json!(id));
+    }
+    if let Some(tn) = &m.tool_name {
+        obj.insert("name".into(), json!(tn));
+    }
+    Value::Object(obj)
+}

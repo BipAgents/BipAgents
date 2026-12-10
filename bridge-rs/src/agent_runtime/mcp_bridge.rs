@@ -1,0 +1,563 @@
+//! In-process MCP bridge caller (zero TCP sockets, zero 5s polling!) + on-demand stealth browser proxy
+//! + external MCP HTTP client.
+//!
+//! All 7 internal bridge MCP routers (`bipagents`, `bipagents_files`, `bipagents_pay`, `bipagents_vault`,
+//! `bipagents_connectors`, `bipconn_*`, `bipagents_checkout`, `bipagents_link`) are called directly in-process
+//! via `tower::ServiceExt::oneshot`, including full MCP `elicitation/create` SSE streaming -> `approval.request`
+//! (`pattern_key: "mcp_elicitation"`, patch 0036) for card payments and checkout handovers!
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex as AsyncMutex;
+use tower::ServiceExt;
+
+use super::profile::{LoadedProfile, McpServerSpec};
+use super::tools::{ToolDef, ToolSource};
+
+pub type ElicitCallback = Arc<
+    dyn Fn(String, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync,
+>;
+
+const INTERNAL_PATHS: &[&str] = &[
+    "/v1/agent-tools/mcp",
+    "/v1/agent-tools/files",
+    "/v1/agent-tools/pay",
+    "/v1/agent-tools/vault",
+    "/v1/agent-tools/connectors",
+    "/v1/agent-tools/connector/",
+    "/v1/agent-tools/checkout",
+    "/v1/agent-tools/link",
+];
+
+/// Returns the internal router path if `url` points at one of `bipbridge`'s own MCP servers.
+pub fn internal_mcp_path(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let path = parsed.path();
+    let is_internal = INTERNAL_PATHS.iter().any(|p| path == *p || path.starts_with(p));
+    if !is_internal {
+        return None;
+    }
+    match parsed.query() {
+        Some(q) if !q.is_empty() => Some(format!("{path}?{q}")),
+        _ => Some(path.to_string()),
+    }
+}
+
+/// Persistent lazy stdio child handle for a stealth browser (`bip-browser-mcp`), spawned ONLY on first tool call
+/// (0 processes and 0 MB RAM while idle!).
+struct LazyStdioClient {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl LazyStdioClient {
+    async fn spawn(spec: &McpServerSpec) -> Result<Self, String> {
+        let cmd_str = spec.command.as_deref().ok_or("missing stdio command")?;
+        let mut cmd = Command::new(cmd_str);
+        cmd.args(&spec.args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().map_err(|e| format!("failed to spawn {}: {e}", spec.name))?;
+        let stdin = child.stdin.take().ok_or("no stdin")?;
+        let stdout = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+        let mut client = Self { child, stdin, stdout, next_id: 1 };
+        // MCP handshake
+        let _ = client
+            .rpc(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "bipbridge-agent", "version": crate::VERSION}
+                }),
+                Duration::from_secs(30),
+            )
+            .await?;
+        let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n";
+        client.stdin.write_all(notif.as_bytes()).await.map_err(|e| e.to_string())?;
+        let _ = client.stdin.flush().await;
+        Ok(client)
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        line.push('\n');
+        self.stdin.write_all(line.as_bytes()).await.map_err(|e| format!("stdio write: {e}"))?;
+        self.stdin.flush().await.map_err(|e| format!("stdio flush: {e}"))?;
+
+        let read_fut = async {
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                let n = self.stdout.read_line(&mut buf).await.map_err(|e| format!("stdio read: {e}"))?;
+                if n == 0 {
+                    return Err("stdio MCP server exited".to_string());
+                }
+                let trimmed = buf.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(trimmed) else { continue };
+                if v.get("id").and_then(Value::as_u64) == Some(id) {
+                    return Ok(v);
+                }
+            }
+        };
+        tokio::time::timeout(timeout, read_fut)
+            .await
+            .map_err(|_| format!("stdio MCP timeout after {}s", timeout.as_secs()))?
+    }
+}
+
+impl Drop for LazyStdioClient {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+/// Manages in-process internal MCP calls and lazy on-demand stealth browser stdio sessions.
+#[derive(Default)]
+pub struct McpBridge {
+    router: Mutex<Option<Router>>,
+    internal_sessions: Mutex<HashMap<(String, String), String>>,
+    stealth_clients: Mutex<HashMap<String, Arc<AsyncMutex<Option<LazyStdioClient>>>>>,
+}
+
+impl McpBridge {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn attach_router(&self, router: Router) {
+        *self.router.lock().unwrap_or_else(|e| e.into_inner()) = Some(router);
+    }
+
+    fn router(&self) -> Option<Router> {
+        self.router.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Reads cached tool definitions for a `stealth` browser without spawning any process at idle!
+    fn cached_stealth_tools(spec: &McpServerSpec) -> Vec<ToolDef> {
+        let Some(cfg_path) = spec.args.first() else { return Vec::new() };
+        let Ok(cfg_raw) = std::fs::read_to_string(cfg_path) else { return Vec::new() };
+        let Ok(cfg_val) = serde_json::from_str::<Value>(&cfg_raw) else { return Vec::new() };
+        for key in ["cache", "shared_cache"] {
+            if let Some(p) = cfg_val.get(key).and_then(Value::as_str) {
+                if let Ok(raw) = std::fs::read_to_string(Path::new(p)) {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if let Some(arr) = v
+                            .get("tools/list")
+                            .and_then(|t| t.get("tools"))
+                            .and_then(Value::as_array)
+                            .or_else(|| v.get("tools").and_then(Value::as_array))
+                        {
+                            return Self::parse_tool_list(arr, spec, None, true);
+                        }
+                    }
+                }
+            }
+        }
+        // Fallback minimal stealth browser tool schemas when no cache file exists yet.
+        let fallback = [
+            ("navigate", "Open a URL in the visible browser.", json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]})),
+            ("get_page_content", "Read the visible readable text of the current page.", json!({"type":"object","properties":{}})),
+            ("click_element", "Click an element on the page by CSS selector or text.", json!({"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"}}})),
+            ("type_text", "Type text into an input field.", json!({"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"}},"required":["text"]})),
+            ("take_screenshot", "Take a screenshot of the current browser tab.", json!({"type":"object","properties":{}})),
+            ("execute_script", "Run a JavaScript snippet in the current page.", json!({"type":"object","properties":{"script":{"type":"string"}},"required":["script"]})),
+            ("go_back", "Go back to the previous page.", json!({"type":"object","properties":{}})),
+        ];
+        fallback
+            .into_iter()
+            .map(|(t, d, s)| ToolDef {
+                name: format!("mcp__{}__{}", spec.name, t),
+                description: d.into(),
+                input_schema: s,
+                source: ToolSource::StealthBrowser { tool_name: t.into() },
+                untrusted: spec.untrusted,
+            })
+            .collect()
+    }
+
+    fn parse_tool_list(
+        arr: &[Value],
+        spec: &McpServerSpec,
+        internal_path: Option<&str>,
+        is_stealth: bool,
+    ) -> Vec<ToolDef> {
+        arr.iter()
+            .filter_map(|item| {
+                let raw_name = item.get("name").and_then(Value::as_str)?;
+                let desc = item.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+                let schema = item
+                    .get("inputSchema")
+                    .cloned()
+                    .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+                let full_name = format!("mcp__{}__{}", spec.name, raw_name);
+                let source = if is_stealth {
+                    ToolSource::StealthBrowser { tool_name: raw_name.to_string() }
+                } else if let Some(path) = internal_path {
+                    ToolSource::InternalMcp {
+                        server: spec.name.clone(),
+                        path: path.to_string(),
+                        tool_name: raw_name.to_string(),
+                    }
+                } else {
+                    ToolSource::ExternalMcp {
+                        server: spec.name.clone(),
+                        url: spec.url.clone().unwrap_or_default(),
+                        tool_name: raw_name.to_string(),
+                    }
+                };
+                Some(ToolDef { name: full_name, description: desc, input_schema: schema, source, untrusted: spec.untrusted })
+            })
+            .collect()
+    }
+
+    /// Lists all MCP tools available to `profile` (in-process `oneshot` for bridge servers, cached for `stealth` so
+    /// 0 child processes spawn at idle, HTTP JSON-RPC for external servers).
+    pub async fn list_tools(&self, http: &reqwest::Client, profile: &LoadedProfile) -> Vec<ToolDef> {
+        let mut all = Vec::new();
+        for spec in &profile.mcp_servers {
+            if spec.name == "stealth" || spec.command.is_some() {
+                if spec.name == "stealth" {
+                    all.extend(Self::cached_stealth_tools(spec));
+                }
+                continue;
+            }
+            let Some(url) = spec.url.as_deref() else { continue };
+            if let Some(path) = internal_mcp_path(url) {
+                if let Some(router) = self.router() {
+                    if let Ok(tools) = self.list_internal(router, &profile.agent_name, &path, spec).await {
+                        all.extend(tools);
+                    }
+                }
+            } else {
+                if let Ok(tools) = self.list_external(http, url, spec).await {
+                    all.extend(tools);
+                }
+            }
+        }
+        all
+    }
+
+    async fn list_internal(
+        &self,
+        router: Router,
+        agent_name: &str,
+        path: &str,
+        spec: &McpServerSpec,
+    ) -> Result<Vec<ToolDef>, String> {
+        let session_id = self.get_or_init_internal(router.clone(), agent_name, path, spec).await.ok();
+        let body = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}});
+        let resp = Self::oneshot_json(router, path, spec, session_id.as_deref(), &body, false).await?;
+        let raw_bytes = resp.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
+        let val: Value = serde_json::from_slice(&raw_bytes).map_err(|e| e.to_string())?;
+        let arr = val
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(Self::parse_tool_list(&arr, spec, Some(path), false))
+    }
+
+    async fn get_or_init_internal(
+        &self,
+        router: Router,
+        agent_name: &str,
+        path: &str,
+        spec: &McpServerSpec,
+    ) -> Result<String, String> {
+        let key = (agent_name.to_string(), spec.name.clone());
+        if let Some(cached) = self.internal_sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+            if !cached.is_empty() {
+                return Ok(cached);
+            }
+        }
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {"elicitation": {}},
+                "clientInfo": {"name": "bipbridge-agent", "version": crate::VERSION}
+            }
+        });
+        let resp = Self::oneshot_json(router, path, spec, None, &body, false).await?;
+        let sid = resp
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        if !sid.is_empty() {
+            self.internal_sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(key, sid.clone());
+        }
+        Ok(sid)
+    }
+
+    async fn oneshot_json(
+        router: Router,
+        path: &str,
+        spec: &McpServerSpec,
+        session_id: Option<&str>,
+        payload: &Value,
+        accept_sse: bool,
+    ) -> Result<axum::response::Response, String> {
+        let accept = if accept_sse { "text/event-stream, application/json" } else { "application/json" };
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("accept", accept);
+        for (k, v) in &spec.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(sid) = session_id.filter(|s| !s.is_empty()) {
+            req = req.header("mcp-session-id", sid);
+        }
+        let bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
+        let request = req.body(Body::from(bytes)).map_err(|e| e.to_string())?;
+        let Ok(resp) = router.oneshot(request).await;
+        Ok(resp)
+    }
+
+    /// Calls an internal bridge MCP tool directly in-process via `tower::ServiceExt::oneshot`.
+    /// Supports both JSON responses and SSE `elicitation/create` interactive approval streams (card_pay, handover, link)!
+    pub async fn call_internal(
+        &self,
+        profile: &LoadedProfile,
+        server_name: &str,
+        path: &str,
+        tool_name: &str,
+        arguments: Value,
+        session_id_meta: &str,
+        elicit: ElicitCallback,
+    ) -> Result<(String, bool), String> {
+        let router = self.router().ok_or("internal MCP router not attached")?;
+        let spec = profile
+            .mcp_servers
+            .iter()
+            .find(|s| s.name == server_name)
+            .ok_or_else(|| format!("MCP server `{server_name}` not configured"))?;
+
+        let mcp_sid = self.get_or_init_internal(router.clone(), &profile.agent_name, path, spec).await.ok();
+        let mut params = json!({"name": tool_name, "arguments": arguments});
+        if spec.call_context || server_name.starts_with("bipagents") {
+            params["_meta"] = json!({ crate::agent_tools::CALL_SESSION_META: session_id_meta });
+        }
+        let call_req = json!({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": params});
+        let resp = Self::oneshot_json(router.clone(), path, spec, mcp_sid.as_deref(), &call_req, true).await?;
+
+        if resp.status() != StatusCode::OK {
+            let bytes = resp.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
+            return Err(format!("internal MCP `{server_name}` HTTP error: {}", String::from_utf8_lossy(&bytes)));
+        }
+
+        let is_sse = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.contains("text/event-stream"));
+
+        if !is_sse {
+            let bytes = resp.into_body().collect().await.map_err(|e| e.to_string())?.to_bytes();
+            let val: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            return Ok(extract_mcp_tool_result(&val));
+        }
+
+        // SSE stream: handle `elicitation/create` requests inline and wait for the JSON-RPC response for id=10!
+        let mut body = resp.into_body();
+        let mut buf = String::new();
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|e| e.to_string())?;
+            let Ok(chunk) = frame.into_data() else { continue };
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(nl) = buf.find('\n') {
+                let line = buf[..nl].trim_end_matches('\r').to_string();
+                buf.drain(..=nl);
+                let Some(data) = line.strip_prefix("data:") else { continue };
+                let data = data.trim();
+                if data.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(data) else { continue };
+                if msg.get("method").and_then(Value::as_str) == Some("elicitation/create") {
+                    let req_id = msg.get("id").cloned().unwrap_or(Value::Null);
+                    let prompt_text = msg
+                        .get("params")
+                        .and_then(|p| p.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("Approve this action?")
+                        .to_string();
+                    let router_c = router.clone();
+                    let path_c = path.to_string();
+                    let spec_c = spec.clone();
+                    let sid_c = mcp_sid.clone();
+                    let elicit_c = elicit.clone();
+                    let tname = tool_name.to_string();
+                    tokio::spawn(async move {
+                        let approved = elicit_c(tname, prompt_text).await;
+                        let action = if approved { "accept" } else { "decline" };
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"action": action, "content": {}}
+                        });
+                        let _ = Self::oneshot_json(router_c, &path_c, &spec_c, sid_c.as_deref(), &reply, false).await;
+                    });
+                } else if msg.get("id").and_then(Value::as_u64) == Some(10) {
+                    return Ok(extract_mcp_tool_result(&msg));
+                }
+            }
+        }
+        Err(format!("internal MCP `{server_name}` SSE stream ended without a tool result"))
+    }
+
+    /// Calls a `stealth` browser tool via lazy on-demand stdio `bip-browser-mcp` (0 MB at idle!).
+    pub async fn call_stealth(
+        &self,
+        profile: &LoadedProfile,
+        tool_name: &str,
+        arguments: Value,
+        session_id_meta: &str,
+    ) -> Result<(String, bool), String> {
+        let spec = profile
+            .mcp_servers
+            .iter()
+            .find(|s| s.name == "stealth")
+            .ok_or("stealth browser MCP not configured for this agent")?;
+
+        let slot = {
+            let mut map = self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(profile.agent_name.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+                .clone()
+        };
+
+        let mut guard = slot.lock().await;
+        if guard.is_none() {
+            *guard = Some(LazyStdioClient::spawn(spec).await?);
+        }
+        let client = guard.as_mut().unwrap();
+        let timeout = Duration::from_secs(spec.timeout_secs.max(120));
+        let mut params = json!({"name": tool_name, "arguments": arguments});
+        if spec.call_context {
+            params["_meta"] = json!({ crate::agent_tools::CALL_SESSION_META: session_id_meta });
+        }
+        match client.rpc("tools/call", params, timeout).await {
+            Ok(v) => Ok(extract_mcp_tool_result(&v)),
+            Err(e) => {
+                // Drop dead client so next call respawns cleanly.
+                *guard = None;
+                Err(e)
+            }
+        }
+    }
+
+    /// Drops any idle stealth stdio child process for an agent (called when idle or resetting).
+    pub async fn drop_stealth(&self, agent_name: &str) {
+        let slot = { self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner()).remove(agent_name) };
+        if let Some(s) = slot {
+            *s.lock().await = None;
+        }
+    }
+
+    async fn list_external(&self, http: &reqwest::Client, url: &str, spec: &McpServerSpec) -> Result<Vec<ToolDef>, String> {
+        let mut req = http
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(15))
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}));
+        for (k, v) in &spec.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+        let arr = val
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(Self::parse_tool_list(&arr, spec, None, false))
+    }
+
+    pub async fn call_external(
+        &self,
+        http: &reqwest::Client,
+        profile: &LoadedProfile,
+        server_name: &str,
+        url: &str,
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<(String, bool), String> {
+        let spec = profile.mcp_servers.iter().find(|s| s.name == server_name);
+        let timeout = Duration::from_secs(spec.map_or(60, |s| s.timeout_secs));
+        let mut req = http
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .timeout(timeout)
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments}}));
+        if let Some(s) = spec {
+            for (k, v) in &s.headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+        Ok(extract_mcp_tool_result(&val))
+    }
+}
+
+fn extract_mcp_tool_result(val: &Value) -> (String, bool) {
+    if let Some(err) = val.get("error") {
+        let msg = err.get("message").and_then(Value::as_str).unwrap_or("MCP error");
+        return (msg.to_string(), true);
+    }
+    let result = match val.get("result") {
+        Some(r) => r,
+        None => return (val.to_string(), false),
+    };
+    let is_error = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(content) = result.get("content").and_then(Value::as_array) {
+        let mut parts = Vec::new();
+        for block in content {
+            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                parts.push(t.to_string());
+            } else if block.get("type").and_then(Value::as_str) == Some("image") {
+                parts.push("[image captured]".to_string());
+            }
+        }
+        if !parts.is_empty() {
+            return (parts.join("\n"), is_error);
+        }
+    }
+    (serde_json::to_string(result).unwrap_or_default(), is_error)
+}

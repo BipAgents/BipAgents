@@ -1,0 +1,959 @@
+//! OpenAI-compatible streaming LLM client with full GLM-5.3 Flash, DeepSeek V4.1 Flash, and local
+//! thinking-model resilience (patches 0010, 0011, 0020, 0025, 0027).
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use futures::StreamExt;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use super::profile::ModelEndpoint;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CallUsage {
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+}
+
+impl CallUsage {
+    pub fn total_tokens(&self) -> i64 {
+        self.input_tokens + self.output_tokens
+    }
+
+    pub fn add(&mut self, other: &CallUsage) {
+        self.input_tokens += other.input_tokens;
+        self.output_tokens += other.output_tokens;
+        self.cache_read_tokens += other.cache_read_tokens;
+        self.cache_write_tokens += other.cache_write_tokens;
+        self.reasoning_tokens += other.reasoning_tokens;
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LlmResponse {
+    pub content: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish_reason: Option<String>,
+    pub usage: CallUsage,
+    pub content_filtered: bool,
+    pub call_markup_only: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CallOptions {
+    pub reasoning: Option<Value>,
+    pub stream: bool,
+    pub disable_thinking_for_recovery: bool,
+    pub drop_tools: bool,
+    pub extra_user_hint: Option<String>,
+}
+
+/// True when the model's bare name starts with `glm` (patch 0011: GLM returns empty on reasoning disabled).
+pub fn is_glm_model(model: &str) -> bool {
+    let bare = model.rsplit('/').next().unwrap_or(model).to_ascii_lowercase();
+    bare.starts_with("glm")
+}
+
+/// True when leaked tool-call markup recovery is allowed (patch 0010: custom/local servers or DeepSeek models).
+pub fn allows_leaked_tool_recovery(endpoint: &ModelEndpoint) -> bool {
+    endpoint.provider.eq_ignore_ascii_case("custom")
+        || endpoint.model.to_ascii_lowercase().contains("deepseek")
+}
+
+static THINK_BLOCK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<think>.*?</think>").expect("valid regex"));
+static TOOL_CALL_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)<tool_call>\s*(\{.*?\})\s*</tool_call>").expect("valid regex"));
+static DSML_INVOKE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<[|｜]DSML[|｜]invoke\s+name="([^"]+)"[^>]*>(.*?)</[|｜]DSML[|｜]invoke>"#).expect("valid regex")
+});
+static DSML_PARAM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<[|｜]DSML[|｜]parameter\s+name="([^"]+)"[^>]*>(.*?)</[|｜]DSML[|｜]parameter>"#)
+        .expect("valid regex")
+});
+static DEEPSEEK_CALL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<[|｜]tool[▁_]call[▁_]begin[|｜]>\s*function<[|｜]tool[▁_]sep[|｜]>([A-Za-z0-9_.:-]+)\s*```(?:json)?\s*(\{.*?\})\s*```\s*<[|｜]tool[▁_]call[▁_]end[|｜]>")
+        .expect("valid regex")
+});
+static ANY_MARKUP_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?is)</?(?:tool_call|arg_key|arg_value|function_call|[|｜]DSML|[|｜]tool)").expect("valid regex"));
+
+/// Attempts strict markup-only recovery of leaked tool calls (patch 0010 security invariant: ONLY when non-`<think>`
+/// content is 100% markup with zero prose, and ONLY for exact tool names in `allowed_tools`).
+pub fn recover_leaked_tool_calls(
+    raw: &str,
+    endpoint: &ModelEndpoint,
+    allowed_tools: &HashSet<String>,
+) -> (Vec<ToolCall>, bool) {
+    let without_think = THINK_BLOCK.replace_all(raw, "");
+    let trimmed = without_think.trim();
+    if trimmed.is_empty() {
+        return (Vec::new(), false);
+    }
+
+    let mut recovered = Vec::new();
+    let mut remainder = trimmed.to_string();
+
+    if allows_leaked_tool_recovery(endpoint) {
+        // 1. <tool_call>{"name": "...", "arguments": {...}}</tool_call>
+        for cap in TOOL_CALL_TAG.captures_iter(trimmed) {
+            if let Ok(v) = serde_json::from_str::<Value>(&cap[1]) {
+                if let Some(name) = v.get("name").and_then(Value::as_str) {
+                    if allowed_tools.contains(name) {
+                        let args = v
+                            .get("arguments")
+                            .map(|a| if a.is_string() { a.as_str().unwrap().to_string() } else { a.to_string() })
+                            .unwrap_or_else(|| "{}".into());
+                        recovered.push(ToolCall {
+                            id: format!("call_rec_{}", uuid::Uuid::new_v4().simple()),
+                            name: name.to_string(),
+                            arguments: args,
+                        });
+                    }
+                }
+            }
+        }
+        remainder = TOOL_CALL_TAG.replace_all(&remainder, "").to_string();
+
+        // 2. DeepSeek V3 native <|tool_call_begin|>
+        for cap in DEEPSEEK_CALL.captures_iter(trimmed) {
+            let name = cap[1].trim();
+            if allowed_tools.contains(name) {
+                recovered.push(ToolCall {
+                    id: format!("call_rec_{}", uuid::Uuid::new_v4().simple()),
+                    name: name.to_string(),
+                    arguments: cap[2].trim().to_string(),
+                });
+            }
+        }
+        remainder = DEEPSEEK_CALL.replace_all(&remainder, "").to_string();
+
+        // 3. DSML invoke blocks
+        for cap in DSML_INVOKE.captures_iter(trimmed) {
+            let name = cap[1].trim();
+            if allowed_tools.contains(name) {
+                let mut obj = Map::new();
+                for pcap in DSML_PARAM.captures_iter(&cap[2]) {
+                    let k = pcap[1].trim().to_string();
+                    let raw_v = pcap[2].trim();
+                    let val = serde_json::from_str::<Value>(raw_v).unwrap_or_else(|_| Value::String(raw_v.to_string()));
+                    obj.insert(k, val);
+                }
+                recovered.push(ToolCall {
+                    id: format!("call_rec_{}", uuid::Uuid::new_v4().simple()),
+                    name: name.to_string(),
+                    arguments: Value::Object(obj).to_string(),
+                });
+            }
+        }
+        remainder = DSML_INVOKE.replace_all(&remainder, "").to_string();
+        // Strip outer DSML wrapper tags if present
+        let dsml_wrap = Regex::new(r"(?is)</?[|｜]DSML[|｜]function_calls>").unwrap();
+        remainder = dsml_wrap.replace_all(&remainder, "").to_string();
+
+        // Security audit invariant (patch 0010): if ANY non-markup prose remains alongside recovered calls, reject!
+        if !recovered.is_empty() && !remainder.trim().is_empty() {
+            recovered.clear();
+        }
+    }
+
+    // Check if the reply was raw non-reasoning tool markup with zero visible text (e.g., GLM `<arg_key>`).
+    let stripped_tags = Regex::new(r"(?is)<[^>]+>").unwrap().replace_all(trimmed, "");
+    let call_markup_only = recovered.is_empty() && ANY_MARKUP_TAG.is_match(trimmed) && stripped_tags.trim().is_empty();
+
+    (recovered, call_markup_only)
+}
+
+/// Strips `<think>...</think>` blocks if a local server emitted them inline inside `content`.
+pub fn strip_inline_think(text: &str) -> (String, String) {
+    let mut thoughts = Vec::new();
+    for m in THINK_BLOCK.find_iter(text) {
+        let inner = m
+            .as_str()
+            .trim_start_matches("<think>")
+            .trim_start_matches("<THINK>")
+            .trim_end_matches("</think>")
+            .trim_end_matches("</THINK>")
+            .trim();
+        if !inner.is_empty() {
+            thoughts.push(inner.to_string());
+        }
+    }
+    let clean = THINK_BLOCK.replace_all(text, "").trim().to_string();
+    (clean, thoughts.join("\n"))
+}
+
+fn extract_usage(val: &Value) -> CallUsage {
+    let u = match val.get("usage") {
+        Some(v @ Value::Object(_)) => v,
+        _ => return CallUsage::default(),
+    };
+    let input = u.get("prompt_tokens").and_then(Value::as_i64).unwrap_or(0);
+    let output = u.get("completion_tokens").and_then(Value::as_i64).unwrap_or(0);
+    let cache_read = u
+        .get("prompt_tokens_details")
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_i64)
+        .or_else(|| u.get("cache_read_input_tokens").and_then(Value::as_i64))
+        .unwrap_or(0);
+    let cache_write = u
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_i64)
+        .or_else(|| u.get("prompt_tokens_details").and_then(|d| d.get("cache_write_tokens")).and_then(Value::as_i64))
+        .unwrap_or(0);
+    let reasoning = u
+        .get("completion_tokens_details")
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    CallUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        reasoning_tokens: reasoning,
+    }
+}
+
+fn build_payload(
+    endpoint: &ModelEndpoint,
+    messages: &[Value],
+    tools: &[Value],
+    opts: &CallOptions,
+) -> Value {
+    let mut msgs = messages.to_vec();
+    if let Some(hint) = &opts.extra_user_hint {
+        msgs.push(json!({"role": "user", "content": hint}));
+    }
+
+    let mut body = Map::new();
+    body.insert("model".into(), json!(endpoint.model));
+    body.insert("messages".into(), Value::Array(msgs));
+    body.insert("stream".into(), json!(opts.stream));
+    if opts.stream {
+        body.insert("stream_options".into(), json!({"include_usage": true}));
+    }
+
+    if !opts.drop_tools && !tools.is_empty() {
+        body.insert("tools".into(), Value::Array(tools.to_vec()));
+        body.insert("tool_choice".into(), json!("auto"));
+    }
+
+    // Reasoning / thinking controls (patches 0010 & 0011):
+    // GLM on EUrouter returns empty when reasoning is disabled -> enforce `low` floor!
+    let glm = is_glm_model(&endpoint.model);
+    if opts.disable_thinking_for_recovery {
+        if glm {
+            body.insert("reasoning".into(), json!({"effort": "low"}));
+        } else {
+            body.insert("reasoning".into(), json!({"enabled": false}));
+            if endpoint.provider.eq_ignore_ascii_case("custom") {
+                body.insert("chat_template_kwargs".into(), json!({"enable_thinking": false, "thinking": false}));
+            }
+        }
+    } else if let Some(r) = &opts.reasoning {
+        let mut r_val = r.clone();
+        if glm {
+            let disabled = r_val.get("enabled").and_then(Value::as_bool) == Some(false)
+                || r_val.get("effort").and_then(Value::as_str) == Some("none");
+            if disabled {
+                r_val = json!({"effort": "low"});
+            }
+        }
+        body.insert("reasoning".into(), r_val);
+    } else if let Some(eff) = &endpoint.default_reasoning_effort {
+        let eff_adj = if glm && eff.eq_ignore_ascii_case("none") { "low" } else { eff.as_str() };
+        body.insert("reasoning".into(), json!({"effort": eff_adj}));
+    } else if glm {
+        // Default for GLM-5.3 Flash (offer-model-fixed.md 27/10): `low` (-74% cost, 3x faster, same quality).
+        body.insert("reasoning".into(), json!({"effort": "low"}));
+    }
+
+    if !endpoint.provider_order.is_empty() {
+        body.insert("provider".into(), json!({"order": endpoint.provider_order}));
+    }
+
+    Value::Object(body)
+}
+
+/// True when the endpoint speaks the native Anthropic Messages API (`api.anthropic.com/v1/messages`).
+pub fn is_anthropic_endpoint(endpoint: &ModelEndpoint) -> bool {
+    let p = endpoint.provider.trim().to_ascii_lowercase();
+    matches!(p.as_str(), "anthropic" | "claude" | "claude-oauth")
+        || endpoint.base_url.to_ascii_lowercase().contains("anthropic.com")
+}
+
+/// Executes one chat-completion request (OpenAI-compatible OR native Anthropic Messages API),
+/// invoking `on_delta` for visible text.
+pub async fn chat_once<F>(
+    http: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    messages: &[Value],
+    tools: &[Value],
+    opts: &CallOptions,
+    allowed_recovery_tools: &HashSet<String>,
+    on_delta: F,
+) -> Result<LlmResponse, String>
+where
+    F: FnMut(&str),
+{
+    if is_anthropic_endpoint(endpoint) {
+        return chat_once_anthropic(http, endpoint, messages, tools, opts, on_delta).await;
+    }
+    chat_once_openai(http, endpoint, messages, tools, opts, allowed_recovery_tools, on_delta).await
+}
+
+async fn chat_once_anthropic<F>(
+    http: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    messages: &[Value],
+    tools: &[Value],
+    opts: &CallOptions,
+    mut on_delta: F,
+) -> Result<LlmResponse, String>
+where
+    F: FnMut(&str),
+{
+    // Convert OpenAI-format messages + tools into Anthropic Messages payload with prompt caching.
+    let mut system_blocks: Vec<Value> = Vec::new();
+    let mut anthropic_msgs: Vec<Value> = Vec::new();
+
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        match role {
+            "system" => {
+                if let Some(s) = m.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    system_blocks.push(json!({"type": "text", "text": s, "cache_control": {"type": "ephemeral"}}));
+                }
+            }
+            "user" => {
+                let text = m.get("content").and_then(Value::as_str).unwrap_or("");
+                anthropic_msgs.push(json!({"role": "user", "content": text}));
+            }
+            "assistant" => {
+                let mut blocks: Vec<Value> = Vec::new();
+                if let Some(s) = m.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    blocks.push(json!({"type": "text", "text": s}));
+                }
+                if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        let id = tc.get("id").and_then(Value::as_str).unwrap_or("tc");
+                        let name = tc.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
+                        let raw_args = tc.get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str).unwrap_or("{}");
+                        let input: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+                        blocks.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
+                    }
+                }
+                if !blocks.is_empty() {
+                    anthropic_msgs.push(json!({"role": "assistant", "content": blocks}));
+                }
+            }
+            "tool" => {
+                let tc_id = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+                let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+                let block = json!({"type": "tool_result", "tool_use_id": tc_id, "content": content});
+                if let Some(last) = anthropic_msgs.last_mut() {
+                    if last.get("role").and_then(Value::as_str) == Some("user") {
+                        if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut) {
+                            arr.push(block);
+                            continue;
+                        }
+                    }
+                }
+                anthropic_msgs.push(json!({"role": "user", "content": [block]}));
+            }
+            _ => {}
+        }
+    }
+    if let Some(hint) = &opts.extra_user_hint {
+        anthropic_msgs.push(json!({"role": "user", "content": hint}));
+    }
+
+    let mut body = Map::new();
+    body.insert("model".into(), json!(endpoint.model));
+    body.insert("max_tokens".into(), json!(8192));
+    body.insert("stream".into(), json!(opts.stream));
+    if !system_blocks.is_empty() {
+        body.insert("system".into(), Value::Array(system_blocks));
+    }
+    body.insert("messages".into(), Value::Array(anthropic_msgs));
+
+    if !opts.drop_tools && !tools.is_empty() {
+        let mut atools: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let f = t.get("function")?;
+                Some(json!({
+                    "name": f.get("name")?.as_str()?,
+                    "description": f.get("description").and_then(Value::as_str).unwrap_or(""),
+                    "input_schema": f.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                }))
+            })
+            .collect();
+        if let Some(last) = atools.last_mut().and_then(Value::as_object_mut) {
+            last.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        }
+        body.insert("tools".into(), Value::Array(atools));
+    }
+
+    let base = endpoint.base_url.trim_end_matches('/');
+    let url = if base.ends_with("/messages") { base.to_string() } else { format!("{base}/messages") };
+    let payload = Value::Object(body);
+
+    let mut req = http
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("anthropic-version", "2023-06-01")
+        .timeout(Duration::from_secs(180))
+        .json(&payload);
+
+    // Support both standard API key (`x-api-key`) and Claude OAuth token (`sk-ant-oat…` -> Bearer + oauth beta).
+    let is_oauth = endpoint.api_key.starts_with("sk-ant-oat")
+        || endpoint.provider.eq_ignore_ascii_case("claude-oauth");
+    if is_oauth {
+        req = req
+            .header("Authorization", format!("Bearer {}", endpoint.api_key))
+            .header("anthropic-beta", "oauth-2025-04-20,prompt-caching-2024-07-31");
+    } else if !endpoint.api_key.is_empty() {
+        req = req
+            .header("x-api-key", &endpoint.api_key)
+            .header("anthropic-beta", "prompt-caching-2024-07-31");
+    }
+
+    let resp = req.send().await.map_err(|e| format!("anthropic request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err_text = resp.text().await.unwrap_or_default();
+        return Err(format!("anthropic HTTP {}: {}", status.as_u16(), err_text.chars().take(400).collect::<String>()));
+    }
+
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut usage = CallUsage::default();
+    let mut finish_reason = None;
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+
+    if !opts.stream {
+        let val: Value = resp.json().await.map_err(|e| format!("invalid anthropic JSON: {e}"))?;
+        if let Some(u) = val.get("usage") {
+            usage.input_tokens = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+            usage.output_tokens = u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+            usage.cache_read_tokens = u.get("cache_read_input_tokens").and_then(Value::as_i64).unwrap_or(0);
+            usage.cache_write_tokens = u.get("cache_creation_input_tokens").and_then(Value::as_i64).unwrap_or(0);
+        }
+        finish_reason = val.get("stop_reason").and_then(Value::as_str).map(str::to_string);
+        if let Some(blocks) = val.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                match b.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text" => {
+                        if let Some(t) = b.get("text").and_then(Value::as_str) {
+                            content.push_str(t);
+                        }
+                    }
+                    "thinking" => {
+                        if let Some(t) = b.get("thinking").and_then(Value::as_str) {
+                            reasoning.push_str(t);
+                        }
+                    }
+                    "tool_use" => {
+                        let id = b.get("id").and_then(Value::as_str).unwrap_or("tc").to_string();
+                        let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                        let args = b.get("input").map(|v| v.to_string()).unwrap_or_else(|| "{}".into());
+                        if !name.is_empty() {
+                            tool_calls.push(ToolCall { id, name, arguments: args });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !content.is_empty() {
+            on_delta(&content);
+        }
+        return Ok(LlmResponse {
+            content,
+            reasoning,
+            tool_calls,
+            finish_reason,
+            usage,
+            content_filtered: false,
+            call_markup_only: false,
+        });
+    }
+
+    // Streaming Anthropic SSE (`message_start`, `content_block_start`, `content_block_delta`, `message_delta`)
+    let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut buf = String::new();
+    let mut byte_stream = resp.bytes_stream();
+    while let Some(chunk) = byte_stream.next().await {
+        let bytes = chunk.map_err(|e| format!("anthropic stream read error: {e}"))?;
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = buf.find('\n') {
+            let line = buf[..nl].trim_end_matches('\r').to_string();
+            buf.drain(..=nl);
+            let Some(data) = line.strip_prefix("data:") else { continue };
+            let data = data.trim();
+            if data.is_empty() {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<Value>(data) else { continue };
+            match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+                "message_start" => {
+                    if let Some(u) = ev.get("message").and_then(|m| m.get("usage")) {
+                        usage.input_tokens = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+                        usage.cache_read_tokens = u.get("cache_read_input_tokens").and_then(Value::as_i64).unwrap_or(0);
+                        usage.cache_write_tokens = u.get("cache_creation_input_tokens").and_then(Value::as_i64).unwrap_or(0);
+                    }
+                }
+                "content_block_start" => {
+                    let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if let Some(cb) = ev.get("content_block") {
+                        if cb.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            let id = cb.get("id").and_then(Value::as_str).unwrap_or("tc").to_string();
+                            let name = cb.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                            tc_acc.insert(idx, (id, name, String::new()));
+                        }
+                    }
+                }
+                "content_block_delta" => {
+                    let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    if let Some(delta) = ev.get("delta") {
+                        match delta.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "text_delta" => {
+                                if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                                    content.push_str(t);
+                                    on_delta(t);
+                                }
+                            }
+                            "thinking_delta" => {
+                                if let Some(t) = delta.get("thinking").and_then(Value::as_str) {
+                                    reasoning.push_str(t);
+                                }
+                            }
+                            "input_json_delta" => {
+                                if let Some(part) = delta.get("partial_json").and_then(Value::as_str) {
+                                    if let Some(entry) = tc_acc.get_mut(&idx) {
+                                        entry.2.push_str(part);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "message_delta" => {
+                    if let Some(sr) = ev.get("delta").and_then(|d| d.get("stop_reason")).and_then(Value::as_str) {
+                        finish_reason = Some(sr.to_string());
+                    }
+                    if let Some(u) = ev.get("usage") {
+                        if let Some(o) = u.get("output_tokens").and_then(Value::as_i64) {
+                            usage.output_tokens = o;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (_, (id, name, args)) in tc_acc {
+        if !name.is_empty() {
+            tool_calls.push(ToolCall { id, name, arguments: if args.is_empty() { "{}".into() } else { args } });
+        }
+    }
+    Ok(LlmResponse {
+        content,
+        reasoning,
+        tool_calls,
+        finish_reason,
+        usage,
+        content_filtered: false,
+        call_markup_only: false,
+    })
+}
+
+/// Executes one OpenAI-compatible chat-completion request (streaming SSE or non-streaming JSON).
+async fn chat_once_openai<F>(
+    http: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    messages: &[Value],
+    tools: &[Value],
+    opts: &CallOptions,
+    allowed_recovery_tools: &HashSet<String>,
+    mut on_delta: F,
+) -> Result<LlmResponse, String>
+where
+    F: FnMut(&str),
+{
+    let url = format!("{}/chat/completions", endpoint.base_url.trim_end_matches('/'));
+    let payload = build_payload(endpoint, messages, tools, opts);
+
+    // Optional request dump for `token-lab` (`HERMES_DUMP_REQUESTS=1`).
+    if std::env::var("HERMES_DUMP_REQUESTS").as_deref() == Ok("1") {
+        let dir = std::env::var("HERMES_DUMP_DIR").unwrap_or_else(|_| {
+            format!("{}/.hermes/dumps", crate::py::expanduser("~"))
+        });
+        let _ = std::fs::create_dir_all(&dir);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let path = format!("{dir}/request_dump_{ts}.json");
+        let _ = std::fs::write(path, serde_json::to_string_pretty(&payload).unwrap_or_default());
+    }
+
+    let mut req = http
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .timeout(Duration::from_secs(180))
+        .json(&payload);
+    if !endpoint.api_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", endpoint.api_key));
+    }
+
+    let resp = req.send().await.map_err(|e| format!("model request failed: {e}"))?;
+    let status = resp.status().as_u16();
+    if status != 200 {
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(500).collect();
+        let lowered = snippet.to_ascii_lowercase();
+        if status == 400
+            && (lowered.contains("content_filter")
+                || lowered.contains("content_policy")
+                || lowered.contains("safety")
+                || lowered.contains("refused"))
+        {
+            return Ok(LlmResponse {
+                content: String::new(),
+                reasoning: String::new(),
+                tool_calls: Vec::new(),
+                finish_reason: Some("content_filter".into()),
+                usage: CallUsage::default(),
+                content_filtered: true,
+                call_markup_only: false,
+            });
+        }
+        return Err(format!("model HTTP {status}: {snippet}"));
+    }
+
+    if !opts.stream {
+        let val: Value = resp.json().await.map_err(|e| format!("model JSON decode failed: {e}"))?;
+        let usage = extract_usage(&val);
+        let choice = val.get("choices").and_then(Value::as_array).and_then(|a| a.first());
+        let finish_reason = choice.and_then(|c| c.get("finish_reason")).and_then(Value::as_str).map(str::to_string);
+        let msg = choice.and_then(|c| c.get("message"));
+        let raw_content = msg.and_then(|m| m.get("content")).and_then(Value::as_str).unwrap_or("").to_string();
+        let mut reasoning = msg
+            .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut tool_calls = Vec::new();
+        if let Some(arr) = msg.and_then(|m| m.get("tool_calls")).and_then(Value::as_array) {
+            for tc in arr {
+                let id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4().simple()));
+                let f = tc.get("function");
+                let name = f.and_then(|x| x.get("name")).and_then(Value::as_str).unwrap_or("").to_string();
+                let args = f
+                    .and_then(|x| x.get("arguments"))
+                    .map(|a| if let Some(s) = a.as_str() { s.to_string() } else { a.to_string() })
+                    .unwrap_or_else(|| "{}".into());
+                if !name.is_empty() {
+                    tool_calls.push(ToolCall { id, name, arguments: args });
+                }
+            }
+        }
+        let (content, inline_think) = strip_inline_think(&raw_content);
+        if reasoning.is_empty() && !inline_think.is_empty() {
+            reasoning = inline_think;
+        }
+        let mut call_markup_only = false;
+        let final_content = if tool_calls.is_empty() && !raw_content.is_empty() {
+            let (rec, markup) = recover_leaked_tool_calls(&raw_content, endpoint, allowed_recovery_tools);
+            call_markup_only = markup;
+            if !rec.is_empty() {
+                tool_calls = rec;
+                String::new()
+            } else {
+                content
+            }
+        } else {
+            content
+        };
+        if !final_content.is_empty() && tool_calls.is_empty() {
+            on_delta(&final_content);
+        }
+        let content_filtered = finish_reason.as_deref() == Some("content_filter");
+        return Ok(LlmResponse {
+            content: final_content,
+            reasoning,
+            tool_calls,
+            finish_reason,
+            usage,
+            content_filtered,
+            call_markup_only,
+        });
+    }
+
+    // Streaming SSE parsing (patch 0025: line-start-only SSE-echo guard so French `" :"` tokens stream immediately!).
+    let mut raw_content = String::new();
+    let mut reasoning = String::new();
+    let mut tc_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut finish_reason: Option<String> = None;
+    let mut usage = CallUsage::default();
+    let mut buf = String::new();
+    let mut in_think_tag = false;
+    let mut at_line_start = true;
+    let mut pending_stream = String::new();
+
+    let mut byte_stream = resp.bytes_stream();
+    while let Some(chunk) = byte_stream.next().await {
+        let bytes = chunk.map_err(|e| format!("model stream read failed: {e}"))?;
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = buf.find('\n') {
+            let line = buf[..nl].trim_end_matches('\r').to_string();
+            buf.drain(..=nl);
+            if line.is_empty() || line.starts_with(':') {
+                continue;
+            }
+            let Some(data) = line.strip_prefix("data:") else { continue };
+            let data = data.trim();
+            if data == "[DONE]" {
+                break;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            let u = extract_usage(&v);
+            if u.input_tokens > 0 || u.output_tokens > 0 {
+                usage = u;
+            }
+            let Some(choice) = v.get("choices").and_then(Value::as_array).and_then(|a| a.first()) else {
+                continue;
+            };
+            if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
+                finish_reason = Some(fr.to_string());
+            }
+            let Some(delta) = choice.get("delta") else { continue };
+            if let Some(rc) = delta.get("reasoning_content").or_else(|| delta.get("reasoning")).and_then(Value::as_str)
+            {
+                reasoning.push_str(rc);
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let entry = tc_acc.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
+                    if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                        if !id.is_empty() {
+                            entry.0 = id.to_string();
+                        }
+                    }
+                    if let Some(f) = tc.get("function") {
+                        if let Some(n) = f.get("name").and_then(Value::as_str) {
+                            entry.1.push_str(n);
+                        }
+                        if let Some(a) = f.get("arguments").and_then(Value::as_str) {
+                            entry.2.push_str(a);
+                        }
+                    }
+                }
+            }
+            if let Some(c) = delta.get("content").and_then(Value::as_str) {
+                if !c.is_empty() {
+                    raw_content.push_str(c);
+                    // Suppress streaming of inline `<think>` or raw leaked tool-call markup, while streaming normal
+                    // French text (including mid-line `" :"`) immediately!
+                    if c.contains("<think>") || c.contains("<THINK>") {
+                        in_think_tag = true;
+                    }
+                    if in_think_tag {
+                        if c.contains("</think>") || c.contains("</THINK>") {
+                            in_think_tag = false;
+                        }
+                        continue;
+                    }
+                    let looks_like_markup = raw_content.trim_start().starts_with("<tool_call>")
+                        || raw_content.trim_start().starts_with("<｜")
+                        || raw_content.trim_start().starts_with("<|");
+                    if looks_like_markup {
+                        continue;
+                    }
+                    // Patch 0025: only treat `:` as potential SSE-echo at line start (column 0), NEVER mid-sentence!
+                    if at_line_start && c.starts_with(':') {
+                        pending_stream.push_str(c);
+                        continue;
+                    }
+                    if !pending_stream.is_empty() {
+                        on_delta(&pending_stream);
+                        pending_stream.clear();
+                    }
+                    on_delta(c);
+                    at_line_start = c.ends_with('\n') || c.ends_with('\r');
+                }
+            }
+        }
+    }
+    if !pending_stream.is_empty() {
+        on_delta(&pending_stream);
+    }
+
+    let mut tool_calls: Vec<ToolCall> = tc_acc
+        .into_values()
+        .filter(|(_, name, _)| !name.is_empty())
+        .map(|(id, name, args)| ToolCall {
+            id: if id.is_empty() { format!("call_{}", uuid::Uuid::new_v4().simple()) } else { id },
+            name,
+            arguments: if args.trim().is_empty() { "{}".into() } else { args },
+        })
+        .collect();
+
+    let (clean_content, inline_think) = strip_inline_think(&raw_content);
+    if reasoning.is_empty() && !inline_think.is_empty() {
+        reasoning = inline_think;
+    }
+
+    let mut call_markup_only = false;
+    let final_content = if tool_calls.is_empty() && !raw_content.is_empty() {
+        let (rec, markup) = recover_leaked_tool_calls(&raw_content, endpoint, allowed_recovery_tools);
+        call_markup_only = markup;
+        if !rec.is_empty() {
+            tool_calls = rec;
+            String::new()
+        } else {
+            clean_content
+        }
+    } else {
+        clean_content
+    };
+
+    let content_filtered = finish_reason.as_deref() == Some("content_filter");
+    Ok(LlmResponse {
+        content: final_content,
+        reasoning,
+        tool_calls,
+        finish_reason,
+        usage,
+        content_filtered,
+        call_markup_only,
+    })
+}
+
+/// Calls the model with automatic empty-reply & swallowed-stream resilience (patch 0010):
+/// 1. If streamed call returned `output_tokens > 0` with empty content/reasoning/tools -> retries once non-streaming.
+/// 2. If still empty (or `call_markup_only`) -> up to 2 changed retries with thinking off (GLM floored to `low`),
+///    request-local hints, and full deferred-tool expansion when `call_markup_only`.
+pub async fn chat_with_resilience<F, U>(
+    http: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    messages: &[Value],
+    direct_tools: &[Value],
+    all_tools_expanded: &[Value],
+    base_reasoning: Option<Value>,
+    stream: bool,
+    allowed_recovery_tools: &HashSet<String>,
+    mut on_delta: F,
+    mut on_usage: U,
+) -> Result<LlmResponse, String>
+where
+    F: FnMut(&str),
+    U: FnMut(&CallUsage),
+{
+    let opts = CallOptions {
+        reasoning: base_reasoning.clone(),
+        stream,
+        disable_thinking_for_recovery: false,
+        drop_tools: false,
+        extra_user_hint: None,
+    };
+    let mut resp = chat_once(http, endpoint, messages, direct_tools, &opts, allowed_recovery_tools, &mut on_delta).await?;
+    on_usage(&resp.usage);
+
+    if resp.content_filtered || !resp.content.trim().is_empty() || !resp.tool_calls.is_empty() {
+        return Ok(resp);
+    }
+
+    // Swallowed stream retry (patch 0010): completion_tokens > 0 with nothing visible -> retry non-streaming once.
+    if stream && resp.usage.output_tokens > 0 && resp.reasoning.is_empty() {
+        tracing::warn!(model = %endpoint.model, output_tokens = resp.usage.output_tokens, "swallowed stream reply, retrying non-streaming");
+        let ns_opts = CallOptions { stream: false, ..opts.clone() };
+        resp = chat_once(http, endpoint, messages, direct_tools, &ns_opts, allowed_recovery_tools, &mut on_delta).await?;
+        on_usage(&resp.usage);
+        if resp.content_filtered || !resp.content.trim().is_empty() || !resp.tool_calls.is_empty() {
+            return Ok(resp);
+        }
+    }
+
+    let mut expand_all = resp.call_markup_only && all_tools_expanded.len() > direct_tools.len();
+
+    // Up to 2 changed retries (never identical payloads, thinking off / GLM floored to `low`).
+    for retry_idx in 1..=2 {
+        tracing::warn!(model = %endpoint.model, retry = retry_idx, expand_all, "empty model reply, running changed recovery retry");
+        let tools_for_try = if expand_all { all_tools_expanded } else { direct_tools };
+        let drop_tools = retry_idx == 2 && !expand_all;
+        let hint = if retry_idx == 1 {
+            "Your previous response was empty. Please reply concisely in plain text or call one of the available tools (or use `tool_search` if you need another tool)."
+        } else {
+            "Please provide a direct plain-text answer to the user now."
+        };
+        let retry_opts = CallOptions {
+            reasoning: None,
+            stream: false,
+            disable_thinking_for_recovery: true,
+            drop_tools,
+            extra_user_hint: Some(hint.to_string()),
+        };
+        resp = chat_once(http, endpoint, messages, tools_for_try, &retry_opts, allowed_recovery_tools, &mut on_delta).await?;
+        on_usage(&resp.usage);
+        if resp.content_filtered || !resp.content.trim().is_empty() || !resp.tool_calls.is_empty() {
+            return Ok(resp);
+        }
+        if resp.call_markup_only && all_tools_expanded.len() > direct_tools.len() {
+            expand_all = true;
+        }
+    }
+
+    Ok(resp)
+}
+
+/// Generates a short conversation title (3–6 words) respecting GLM's `low` reasoning floor (patch 0011).
+pub async fn generate_title(http: &reqwest::Client, endpoint: &ModelEndpoint, first_user_msg: &str) -> Option<String> {
+    let clean = super::state_db::strip_bip_now_prefix(first_user_msg);
+    if clean.is_empty() {
+        return None;
+    }
+    let snippet: String = clean.chars().take(400).collect();
+    let msgs = vec![
+        json!({
+            "role": "system",
+            "content": "Give a very short conversation title (3 to 6 words, same language as the user, no quotes, no trailing period)."
+        }),
+        json!({"role": "user", "content": snippet}),
+    ];
+    let opts = CallOptions {
+        reasoning: None,
+        stream: false,
+        disable_thinking_for_recovery: true, // automatically floors GLM to `low` (patch 0011)!
+        drop_tools: true,
+        extra_user_hint: None,
+    };
+    let empty_set = HashSet::new();
+    let resp = chat_once(http, endpoint, &msgs, &[], &opts, &empty_set, |_| {}).await.ok()?;
+    let title = resp.content.trim().trim_matches('"').trim_matches('«').trim_matches('»').trim().to_string();
+    if title.is_empty() { None } else { Some(title.chars().take(80).collect()) }
+}
