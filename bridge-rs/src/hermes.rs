@@ -1127,7 +1127,7 @@ impl HermesClient {
         agent: &AgentConfig,
         session_id: &str,
         mut body: Value,
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send>>, HermesError> {
+    ) -> Result<crate::agent_runtime::ByteStream, HermesError> {
         let Some(rt) = self.rust_for(agent) else {
             return Err(HermesError::http(500, "rust agent runtime not active"));
         };

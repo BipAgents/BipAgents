@@ -45,6 +45,8 @@ use self::tools::{
     scrub_vault_secrets, ClosedTools, ToolSource,
 };
 
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
+
 const MAX_FINISHED_RUNS_KEPT: usize = 64;
 
 /// Hidden switch: returns true when `agent_name` should run on the native Rust agent engine instead of Hermes.
@@ -483,7 +485,7 @@ impl RustAgentRuntime {
         let Some(h) = handle else { return (404, json!({"detail": "run not found"})) };
         let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());
         let matches = st.pending_prompt.as_ref().is_some_and(|w| {
-            w.meta.kind == kind && request_id.map_or(true, |r| r == w.meta.prompt_id)
+            w.meta.kind == kind && request_id.is_none_or(|r| r == w.meta.prompt_id)
         });
         if !matches {
             return (409, json!({"detail": "nothing of this run waits for this answer"}));
@@ -630,7 +632,7 @@ impl RustAgentRuntime {
         agent: &AgentConfig,
         session_id: &str,
         body: Value,
-    ) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>, HermesError> {
+    ) -> Result<ByteStream, HermesError> {
         let input = body.get("input").or_else(|| body.get("message")).cloned().unwrap_or(Value::String(String::new()));
         let model_options = body.get("model_options").cloned();
         let guest_turn = body.get("guest_turn").cloned();
@@ -659,6 +661,7 @@ impl RustAgentRuntime {
         Ok(Box::pin(stream))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_run(
         self: Arc<Self>,
         handle: Arc<RunHandle>,

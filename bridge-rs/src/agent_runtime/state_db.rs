@@ -339,6 +339,7 @@ impl StateDb {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn append_message(
         &self,
         session_id: &str,

@@ -21,6 +21,7 @@ use super::profile::LoadedProfile;
 /// 1. The profile's Hermes vault copy (`vault/vault.json.enc`),
 /// 2. The bridge's master vault (`<data_dir>/vault`, including sealed-key places, cards, logins, connector secrets),
 /// 3. Any active one-time codes for this agent (`secrets::codes_of`).
+///
 /// Used to scrub EVERY tool output and error message (`«redacted-vault-secret»`, patch 0013).
 pub fn collect_all_vault_secrets(config: &crate::config::Config, profile: &LoadedProfile) -> Vec<String> {
     let mut secrets = collect_profile_vault_secrets(profile);

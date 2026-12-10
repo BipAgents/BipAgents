@@ -1083,6 +1083,7 @@ where
 /// 1. If streamed call returned `output_tokens > 0` with empty content/reasoning/tools -> retries once non-streaming.
 /// 2. If still empty (or `call_markup_only`) -> up to 2 changed retries with thinking off (GLM floored to `low`),
 ///    request-local hints, and full deferred-tool expansion when `call_markup_only`.
+#[allow(clippy::too_many_arguments)]
 pub async fn chat_with_resilience<F, U>(
     http: &reqwest::Client,
     endpoint: &ModelEndpoint,

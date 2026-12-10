@@ -348,6 +348,7 @@ impl McpBridge {
 
     /// Calls an internal bridge MCP tool directly in-process via `tower::ServiceExt::oneshot`.
     /// Supports both JSON responses and SSE `elicitation/create` interactive approval streams (card_pay, handover, link)!
+    #[allow(clippy::too_many_arguments)]
     pub async fn call_internal(
         &self,
         profile: &LoadedProfile,
