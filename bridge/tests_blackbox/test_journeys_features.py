@@ -125,10 +125,9 @@ def test_j40_only_the_critical_a_critical_card_is_still_asked(journey):
 
 # -- a routine, then one question ------------------------------------------------------------------------------------
 
-def test_j41_a_routine_is_made_first_then_one_question(journey):
-    """The agent makes a routine: listed, off until the person answers (Alex 11/11, PI-6), and its card in the
-    conversation asks one thing: « … a créé la routine « Le point du soir » : chaque jour à 19:00. La démarrer ? »,
-    all it will run behind « i »; « Oui » starts it, told each time (O-1 a)."""
+def test_j41_a_routine_is_made_and_on_at_once_with_no_card(journey):
+    """The agent makes a routine: listed and on at once, told each time, no card in the conversation (owner 10/12:
+    no « La démarrer ? »); the agent says it made it."""
     journey.model.calls["routine"] = lambda run: mcp_as(journey.bridge, journey.token, "/v1/agent-tools/mcp",
                                                         "routine_schedule", {
         "action": "create", "name": "Le point du soir", "schedule": "every day at 19:00",
@@ -136,22 +135,10 @@ def test_j41_a_routine_is_made_first_then_one_question(journey):
     assert journey.send(cid(41), "Fais-moi le point chaque soir #routine").status_code == 200
     page = reply_done(journey, "la routine « Le point du soir » est créée")
     routines = {j["name"]: j for j in journey.bridge.get(f"/v1/agents/{AGENT}/routines", headers=AUTH).json()["jobs"]}
-    assert routines["Le point du soir"]["state"] == "paused", routines   # off until the answer (Alex 11/11, PI-6)
-    cards = [c for c in page["pending"].get("approvals") or [] if c["run_id"].startswith("bip-rout-")]
-    assert len(cards) == 1, page["pending"]   # one question, in the conversation it was made in
-    card = cards[0]
-    assert not shown.routine_card_problems(card), shown.routine_card_problems(card)
-    assert "« Le point du soir »" in card["bip_summary"], card
-    assert card["bip_detail"] == "Ce qu'elle fera : Fais le point de la journée.", card
+    point = routines["Le point du soir"]
+    assert (point["state"], point["muted"], point["waits_for_answer"]) == ("scheduled", False, False), routines
+    assert not [c for c in page["pending"].get("approvals") or [] if c["run_id"].startswith("bip-rout-")], page["pending"]
     shown.check_page(journey.bridge, page, AGENT)
-    answered = journey.bridge.post("/v1/approve", headers=AUTH, json={"agent": AGENT, "run_id": card["run_id"],
-                                                                      "choice": "once"})
-    assert answered.status_code == 200 and answered.json()["muted"] is False, answered.text
-    assert not [c for c in journey.page()["pending"].get("approvals") or [] if c["run_id"].startswith("bip-rout-")]
-    routines = {j["name"]: j for j in journey.bridge.get(f"/v1/agents/{AGENT}/routines", headers=AUTH).json()["jobs"]}
-    assert (routines["Le point du soir"]["state"], routines["Le point du soir"]["muted"]) == ("scheduled", False)
-    assert journey.bridge.post("/v1/approve", headers=AUTH, json={
-        "agent": AGENT, "run_id": card["run_id"], "choice": "once"}).status_code == 404   # asked once
 
 
 # -- « Étapes » -------------------------------------------------------------------------------------------------------

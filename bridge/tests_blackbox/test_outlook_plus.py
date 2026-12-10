@@ -374,14 +374,13 @@ def test_a_contact_created_then_changed(bridges, fakes):
                                               "contacts_write": True})
         token = [s for s in microsoft.seen if s[0] == "POST" and s[1] == "/token"][-1][2]
         assert "Contacts.ReadWrite" in token["scope"] and "Contacts.Read " not in token["scope"] + " "
-        card, text, failed = answered(bridge, "once", "contacts_add", name="Nina Durand", emails=["nina@example.org"])
-        assert card["bip_ok"]["kind"] == "contacts_write" and "Nina Durand" in card["bip_summary"]
-        assert not failed and "Added" in text, text
+        # added at once, no card (owner 10/12: a contact in the person's own service)
+        text, failed = tool(bridge, "contacts_add", name="Nina Durand", emails=["nina@example.org"])
+        assert not failed and "Added" in text and cards(bridge) == [], text
         [nina] = microsoft.boxes["a"].contacts
         text, failed = tool(bridge, "contacts_search", query="nina")
         assert not failed and "Nina Durand" in text, text
         contact_id = text.split("outlook:")[1].split()[0].strip('",')
-        level(bridge, "critical")
         text, failed = tool(bridge, "contacts_update", id=f"outlook:{contact_id}", job="Designer")
         assert not failed and "Changed" in text, text
         assert cards(bridge) == []

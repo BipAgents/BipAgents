@@ -513,7 +513,32 @@ def test_an_app_1_0_sees_today_s_answers(bridges, fakes):
         RECORDED.write_text(json.dumps(seen, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
         return
     base = json.loads(RECORDED.read_text())
-    assert without_added(seen) == base
+    seen = without_added(seen)
+    # owner 10/12 (one rule): what its agent makes is on at once, with no card: its routine and its trigger (and the
+    # two cards the base had for them) differ on purpose; their shape stays what an app 1.0 reads
+    made = {"Relevés", "Raccourci"}
+
+    def of_made(rows):
+        return {r.get("name") or r.get("title"): r for r in rows if (r.get("name") or r.get("title")) in made}
+
+    def without_made(v):
+        if isinstance(v, dict):
+            return {k: without_made(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [without_made(x) for x in v if not (isinstance(x, dict) and (x.get("name") or x.get("title")) in made)]
+        return v
+    for key, rows in (("routines", lambda a: a["routines"]["jobs"]), ("autonomous", lambda a: a["autonomous"]),
+                      ("triggers", lambda a: a["triggers"]["items"])):
+        now, then = of_made(rows(seen)), of_made(rows(base))
+        assert set(now) == set(then), key
+        for name in now:
+            assert set(now[name]) >= set(then[name]) - {"card_run_id"}, (key, name, set(then[name]) - set(now[name]))
+    jobs = of_made(seen["routines"]["jobs"])
+    assert (jobs["Relevés"]["state"], jobs["Relevés"]["waits_for_answer"]) == ("scheduled", False), jobs
+    assert of_made(seen["triggers"]["items"])["Raccourci"]["state"] == "active"
+    assert seen["approvals"] == [] and len(base["approvals"]) == 2
+    base["approvals"] = []
+    assert without_made(seen) == without_made(base)
 
 
 def test_switching_a_broken_watcher_off_or_removing_it_takes_its_card(bridges, fakes):

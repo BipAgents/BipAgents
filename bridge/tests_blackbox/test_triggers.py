@@ -242,6 +242,7 @@ def test_a_trigger_card_of_before_10_12_is_still_answered(bridges, fakes):
     """A trigger an agent proposed before 10/12 still waits for its card (triggers.json as a 1.2 bridge left it):
     listed, never a dead card; « Oui » turns it on, anything else but « Non » changes nothing."""
     bridge = bridges.new()
+    bridge.state_dir.mkdir(parents=True, exist_ok=True)
     (bridge.state_dir / "triggers.json").write_text(json.dumps({"triggers": [
         {"id": "gold000001", "agent": "wellness", "name": "Raccourci", "prompt": "Note.", "kind": "link",
          "token": "t" * 32, "enabled": False, "by": "agent", "card": {"id": "k1", "at": 1.0},

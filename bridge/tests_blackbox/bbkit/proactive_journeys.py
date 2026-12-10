@@ -21,7 +21,6 @@ import email.utils
 import json
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List
 from zoneinfo import ZoneInfo
 
@@ -127,7 +126,7 @@ def approvals(bridge, prefix: str) -> List[Dict[str, Any]]:
 
 
 def watchers(journey) -> Dict[str, Dict[str, Any]]:
-    """The two watchers of Vie's, approved (their connector card), their first check done, failing from then on: the
+    """The two watchers of Vie's, on at once (no secret: no card since 10/12), their first check done, failing from then on: the
     apps' journeys make them « en panne » with « Lancer maintenant » (`POST …/connectors/{id}/run`, three times)."""
     bridge = journey.bridge
     made: Dict[str, Dict[str, Any]] = {}
@@ -137,20 +136,12 @@ def watchers(journey) -> Dict[str, Dict[str, Any]]:
         work = journey.profile / "sandboxes" / "docker" / "default" / "workspace" / "connecteurs" / slug
         work.mkdir(parents=True, exist_ok=True)
         (work / "check.py").write_text(CHECK.replace("__VALUE__", repr(str(value))))
-        seen = {c["request_id"] for c in approvals(bridge, "bip-conn-")}
         arguments = {**about, "folder": f"/workspace/connecteurs/{slug}", "entry": "python3 check.py",
                      "watch": {"every": "15m", "notify": "on_change"}}
-        with ThreadPoolExecutor(1) as pool:
-            call = pool.submit(journey.mcp, "/v1/agent-tools/connectors", "connector_register", arguments)
-            found: List[Dict[str, Any]] = []
-            wait_until(lambda: found.extend(c for c in approvals(bridge, "bip-conn-")
-                                            if c["request_id"] not in seen) or found or call.done(), timeout=30)
-            if not found:   # its call ended without a card: why
-                raise AssertionError(f"no connector card for {about['name']}: "
-                                     f"{call.exception(timeout=1) if call.done() else 'still waiting'}")
-            allowed = bridge.post(f"/v1/connectors/requests/{found[0]['request_id']}", headers=AUTH, json={"allow": True})
-            assert allowed.status_code == 200, allowed.text
-            assert "approved" in call.result(timeout=60)
+        # owner 10/12: a watcher with none of the person's secrets is on at once, no card
+        said = journey.mcp("/v1/agent-tools/connectors", "connector_register", arguments)
+        assert "is on" in said, said
+        assert not approvals(bridge, "bip-conn-"), approvals(bridge, "bip-conn-")
         conn = next(c for c in bridge.get(f"/v1/agents/{AGENT}/connectors", headers=AUTH).json()["items"]
                     if c["name"] == about["name"])
         assert check(bridge, conn["id"])["step"] == "baseline"

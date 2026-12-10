@@ -107,6 +107,7 @@ def test_a_start_card_of_before_10_12_is_still_answered_and_a_one_time_one_lapse
     answer; « Oui » starts it; a one-time one answered after its time lapses with one line in the Boîte (O-5)."""
     import json
     bridge = with_device(bridges)
+    bridge.state_dir.mkdir(parents=True, exist_ok=True)
     waiting = {"agent": "wellness", "schedule": {"kind": "cron", "expr": "0 23 * * *"}, "enabled": False,
                "awaits_start": True, "approx": True, "created": 1.0}
     (bridge.state_dir / "routines.json").write_text(json.dumps({"migrated": ["wellness"], "routines": [
@@ -270,11 +271,8 @@ def test_a_routine_made_in_a_conversation_runs_with_the_conversation_prompt_and_
     made = call(bridge, "routine_schedule", {"action": "create", "name": "Météo du matin",
                                              "schedule": "every day at 7:30", "prompt": "Dis-moi la météo du jour."})
     assert not made["isError"], text_of(made)
-    # on at once (Alex 6/11); its card asks only whether the person wants to hear what it finds
-    [card] = routine_cards(bridge)
-    answered = bridge.post("/v1/approve", headers=AUTH, json={"agent": "wellness", "run_id": card["run_id"],
-                                                             "choice": "notify"})
-    assert answered.status_code == 200 and answered.json()["muted"] is False, answered.text
+    # on at once, no card (owner 10/12), told each time
+    assert not routine_cards(bridge)
     gate.set()
     [job] = bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"]
     assert (job["name"], job["schedule"]["expr"], job["state"]) == ("Météo du matin", "30 7 * * *", "scheduled")

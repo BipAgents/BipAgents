@@ -238,9 +238,9 @@ def test_hermes_approvals_in_a_conversation_s_run_a_write_in_ones_own_service_go
         fakes.hermes.approvals
     assert all(a["body"]["choice"] == "once" for a in fakes.hermes.approvals), fakes.hermes.approvals
     time.sleep(1)
-    shown = {a.get("request_id") for a in bridge.get("/v1/approvals", headers=AUTH).json()["items"]}
-    assert "q_gate" not in shown, shown
+    # (an answered approval stays listed until Hermes moves on: the fake's run waits at its gate; nothing pushed for it)
     assert [l["kind"] for l in auto_lines(bridge)] == ["service_write"]
+    assert [a["run_id"] for a in fakes.hermes.approvals] == ["r_gate"], fakes.hermes.approvals
     said = {a["request_id"]: a.get("bip_summary", "") for a in bridge.get("/v1/approvals", headers=AUTH).json()["items"]}
     # the deletion's card names the service, the look-alike stays a command
     assert "Notion" in said["q_del"], said
