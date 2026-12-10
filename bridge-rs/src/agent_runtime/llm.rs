@@ -1226,10 +1226,16 @@ where
 }
 
 /// Generates a short conversation title (3–6 words) respecting GLM's `low` reasoning floor (patch 0011).
-pub async fn generate_title(http: &reqwest::Client, endpoint: &ModelEndpoint, first_user_msg: &str) -> Option<String> {
+/// Returns `(title, usage)` so EVERY title API call is billed to the session counters (`sessions.api_call_count`
+/// + `session_model_usage`, Claude Step 3b #1).
+pub async fn generate_title(
+    http: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    first_user_msg: &str,
+) -> (Option<String>, Option<CallUsage>) {
     let clean = super::state_db::strip_bip_now_prefix(first_user_msg);
     if clean.is_empty() {
-        return None;
+        return (None, None);
     }
     let snippet: String = clean.chars().take(400).collect();
     let msgs = vec![
@@ -1249,7 +1255,12 @@ pub async fn generate_title(http: &reqwest::Client, endpoint: &ModelEndpoint, fi
         dump_session_id: None,
     };
     let empty_set = HashSet::new();
-    let resp = chat_once(http, endpoint, &msgs, &[], &opts, &empty_set, |_| {}).await.ok()?;
-    let title = resp.content.trim().trim_matches('"').trim_matches('«').trim_matches('»').trim().to_string();
-    if title.is_empty() { None } else { Some(title.chars().take(80).collect()) }
+    match chat_once(http, endpoint, &msgs, &[], &opts, &empty_set, |_| {}).await {
+        Ok(resp) => {
+            let title = resp.content.trim().trim_matches('"').trim_matches('«').trim_matches('»').trim().to_string();
+            let title_opt = if title.is_empty() { None } else { Some(title.chars().take(80).collect()) };
+            (title_opt, Some(resp.usage))
+        }
+        Err(_) => (None, None),
+    }
 }

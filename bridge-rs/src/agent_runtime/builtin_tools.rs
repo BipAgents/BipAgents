@@ -142,13 +142,13 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
     if allowed("file") {
         tools.push(ToolDef {
             name: "read_file".into(),
-            description: "Read text from a file in the agent's workspace or read-only uploads.".into(),
+            description: "Read a text file with line numbers and pagination, or list a directory, in /workspace, /partage, /fichiers, /envoi, or /lecture. Use this instead of cat/head/tail/ls in terminal.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string"},
-                    "offset": {"type": "integer"},
-                    "limit": {"type": "integer"}
+                    "path": {"type": "string", "description": "File to read, or directory to list (relative to /workspace, or /workspace/..., /partage/..., /fichiers/..., /envoi/..., /lecture/...)"},
+                    "offset": {"type": "integer", "description": "Line number to start reading from (1-indexed, default 1)"},
+                    "limit": {"type": "integer", "description": "Maximum number of lines to read (default 400)"}
                 },
                 "required": ["path"]
             }),
@@ -332,14 +332,27 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
     if allowed("clarify") {
         tools.push(ToolDef {
             name: "clarify".into(),
-            description: "Ask the user a clarifying question (with optional multiple-choice buttons) and wait for their answer.".into(),
+            description: "Ask the user one or more questions when you need a decision or feedback. Pass every question in `questions` (recommended option first; omit `choices` for free-text).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
+                    "questions": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 5,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": {"type": "string"},
+                                "choices": {"type": "array", "items": {"type": "string"}},
+                                "multi_select": {"type": "boolean"}
+                            },
+                            "required": ["question"]
+                        }
+                    },
                     "question": {"type": "string"},
                     "choices": {"type": "array", "items": {"type": "string"}}
-                },
-                "required": ["question"]
+                }
             }),
             source: ToolSource::Builtin,
             untrusted: false,
@@ -445,9 +458,11 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
     tools
 }
 
-/// Web search: Brave / Tavily / Firecrawl / Exa when configured in profile `.env`.
-/// Never silently sends queries to an unconfigured third-party scraper (Claude Finding #12):
-/// DuckDuckGo HTML fallback is used ONLY if `WEB_SEARCH_BACKEND=ddg` or `WEB_SEARCH_DDG=1` is explicitly configured.
+/// Web search matching Hermes v0.23.6 backend ladder (`tools/web_tools.py` + `plugins/web/firecrawl/provider.py`):
+/// 1. Configured keyed/self-hosted backends (`TAVILY_API_KEY`, `EXA_API_KEY`, `BRAVE_API_KEY` / `BRAVE_SEARCH_API_KEY`,
+///    `FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL`, `SEARXNG_URL`),
+/// 2. Explicit `WEB_SEARCH_BACKEND=ddg` HTML fallback,
+/// 3. Default keyless Firecrawl v2 search (`POST https://api.firecrawl.dev/v2/search`, no auth header — exact Hermes 0.23.6 default!).
 pub async fn exec_web_search(http: &reqwest::Client, profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
     let query = args
         .get("query")
@@ -455,16 +470,55 @@ pub async fn exec_web_search(http: &reqwest::Client, profile: &LoadedProfile, ar
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or("web_search: missing `query`")?;
-    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5).clamp(1, 10) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(5).clamp(1, 20) as usize;
+    let mut configured_err: Option<String> = None;
 
-    // 1. Brave Search API
-    if let Some(key) = profile.env.get("BRAVE_API_KEY").filter(|k| !k.is_empty()) {
+    // 1. Tavily API
+    if let Some(key) = profile.env.get("TAVILY_API_KEY").filter(|k| !k.is_empty()) {
+        let resp = http
+            .post("https://api.tavily.com/search")
+            .timeout(Duration::from_secs(25))
+            .json(&json!({"api_key": key, "query": query, "max_results": limit}))
+            .send()
+            .await
+            .map_err(|e| format!("tavily search failed: {e}"))?;
+        if resp.status().is_success() {
+            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+            return Ok(serde_json::to_string_pretty(&v).unwrap_or_default());
+        }
+        configured_err = Some(format!("tavily search HTTP {}", resp.status()));
+    }
+
+    // 2. Exa Search API
+    if let Some(key) = profile.env.get("EXA_API_KEY").filter(|k| !k.is_empty()) {
+        let resp = http
+            .post("https://api.exa.ai/search")
+            .header("x-api-key", key)
+            .timeout(Duration::from_secs(25))
+            .json(&json!({"query": query, "numResults": limit}))
+            .send()
+            .await
+            .map_err(|e| format!("exa search failed: {e}"))?;
+        if resp.status().is_success() {
+            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+            return Ok(serde_json::to_string_pretty(&v).unwrap_or_default());
+        }
+        configured_err = Some(format!("exa search HTTP {}", resp.status()));
+    }
+
+    // 3. Brave Search API (`BRAVE_API_KEY` or Hermes' `BRAVE_SEARCH_API_KEY`)
+    if let Some(key) = profile
+        .env
+        .get("BRAVE_API_KEY")
+        .or_else(|| profile.env.get("BRAVE_SEARCH_API_KEY"))
+        .filter(|k| !k.is_empty())
+    {
         let resp = http
             .get("https://api.search.brave.com/res/v1/web/search")
             .query(&[("q", query), ("count", &limit.to_string())])
             .header("X-Subscription-Token", key)
             .header("Accept", "application/json")
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(25))
             .send()
             .await
             .map_err(|e| format!("brave search failed: {e}"))?;
@@ -489,95 +543,141 @@ pub async fn exec_web_search(http: &reqwest::Client, profile: &LoadedProfile, ar
                 .unwrap_or_default();
             return Ok(serde_json::to_string_pretty(&json!({"results": results})).unwrap_or_default());
         }
+        configured_err = Some(format!("brave search HTTP {}", resp.status()));
     }
 
-    // 2. Tavily API
-    if let Some(key) = profile.env.get("TAVILY_API_KEY").filter(|k| !k.is_empty()) {
-        let resp = http
-            .post("https://api.tavily.com/search")
-            .timeout(Duration::from_secs(20))
-            .json(&json!({"api_key": key, "query": query, "max_results": limit}))
-            .send()
-            .await
-            .map_err(|e| format!("tavily search failed: {e}"))?;
-        if resp.status().is_success() {
-            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-            return Ok(serde_json::to_string_pretty(&v).unwrap_or_default());
+    // 4. Firecrawl Search API (keyed or self-hosted `FIRECRAWL_API_URL`, v2 first with v1 fallback)
+    let fc_key = profile.env.get("FIRECRAWL_API_KEY").filter(|k| !k.is_empty());
+    let fc_url_env = profile.env.get("FIRECRAWL_API_URL").filter(|u| !u.is_empty());
+    if fc_key.is_some() || fc_url_env.is_some() {
+        let base = fc_url_env
+            .map(|u| u.trim_end_matches('/').to_string())
+            .unwrap_or_else(|| "https://api.firecrawl.dev".to_string());
+        for path in ["/v2/search", "/v1/search"] {
+            let mut req = http
+                .post(format!("{base}{path}"))
+                .header("Content-Type", "application/json")
+                .timeout(Duration::from_secs(30))
+                .json(&json!({"query": query, "limit": limit}));
+            if let Some(k) = fc_key {
+                req = req.header("Authorization", format!("Bearer {k}"));
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+                    return Ok(serde_json::to_string_pretty(&v).unwrap_or_default());
+                }
+                Ok(resp) => configured_err = Some(format!("firecrawl search HTTP {}", resp.status())),
+                Err(e) => configured_err = Some(format!("firecrawl search failed: {e}")),
+            }
         }
     }
 
-    // 3. Firecrawl Search API
-    if let Some(key) = profile.env.get("FIRECRAWL_API_KEY").filter(|k| !k.is_empty()) {
+    // 5. SearXNG (`SEARXNG_URL`)
+    if let Some(base) = profile.env.get("SEARXNG_URL").filter(|u| !u.is_empty()) {
+        let url = format!("{}/search", base.trim_end_matches('/'));
         let resp = http
-            .post("https://api.firecrawl.dev/v1/search")
-            .header("Authorization", format!("Bearer {key}"))
-            .timeout(Duration::from_secs(20))
-            .json(&json!({"query": query, "limit": limit}))
+            .get(&url)
+            .query(&[("q", query), ("format", "json")])
+            .timeout(Duration::from_secs(25))
             .send()
             .await
-            .map_err(|e| format!("firecrawl search failed: {e}"))?;
+            .map_err(|e| format!("searxng search failed: {e}"))?;
         if resp.status().is_success() {
             let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-            return Ok(serde_json::to_string_pretty(&v).unwrap_or_default());
+            let results: Vec<Value> = v
+                .get("results")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .take(limit)
+                        .map(|r| {
+                            json!({
+                                "title": r.get("title").and_then(Value::as_str).unwrap_or(""),
+                                "url": r.get("url").and_then(Value::as_str).unwrap_or(""),
+                                "snippet": r.get("content").and_then(Value::as_str).unwrap_or(""),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok(serde_json::to_string_pretty(&json!({"results": results})).unwrap_or_default());
         }
+        configured_err = Some(format!("searxng search HTTP {}", resp.status()));
     }
 
-    // 4. Exa Search API
-    if let Some(key) = profile.env.get("EXA_API_KEY").filter(|k| !k.is_empty()) {
-        let resp = http
-            .post("https://api.exa.ai/search")
-            .header("x-api-key", key)
-            .timeout(Duration::from_secs(20))
-            .json(&json!({"query": query, "numResults": limit}))
-            .send()
-            .await
-            .map_err(|e| format!("exa search failed: {e}"))?;
-        if resp.status().is_success() {
-            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-            return Ok(serde_json::to_string_pretty(&v).unwrap_or_default());
-        }
-    }
-
-    // 5. Explicit opt-in DuckDuckGo HTML fallback only (never called silently without opt-in!)
+    // 6. Explicit opt-in DuckDuckGo HTML fallback
     let ddg_opted_in = profile
         .env
         .get("WEB_SEARCH_BACKEND")
         .is_some_and(|v| v.eq_ignore_ascii_case("ddg") || v.eq_ignore_ascii_case("duckduckgo"))
         || profile.env.get("WEB_SEARCH_DDG").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if !ddg_opted_in {
-        return Err(
-            "web_search: no search provider configured (set BRAVE_API_KEY, TAVILY_API_KEY, FIRECRAWL_API_KEY, EXA_API_KEY, or WEB_SEARCH_BACKEND=ddg)"
-                .into(),
-        );
+    if ddg_opted_in {
+        let resp = http
+            .post("https://html.duckduckgo.com/html/")
+            .header("User-Agent", "Mozilla/5.0 (compatible; BipAgents/1.2)")
+            .form(&[("q", query)])
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .map_err(|e| format!("web_search request failed: {e}"))?;
+        let html = read_capped_text(resp, MAX_WEB_EXTRACT_BYTES).await?;
+        let link_re = Regex::new(r#"(?is)<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap();
+        let snip_re = Regex::new(r#"(?is)<a[^>]*class="result__snippet"[^>]*>(.*?)</a>"#).unwrap();
+        let snips: Vec<String> = snip_re.captures_iter(&html).map(|c| strip_html(&c[1])).collect();
+
+        let mut results = Vec::new();
+        for (idx, cap) in link_re.captures_iter(&html).take(limit).enumerate() {
+            let mut href = cap[1].to_string();
+            if let Some(u) = href.split("uddg=").nth(1) {
+                let raw = u.split('&').next().unwrap_or(u);
+                href = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
+            }
+            results.push(json!({
+                "title": strip_html(&cap[2]),
+                "url": href,
+                "snippet": snips.get(idx).cloned().unwrap_or_default(),
+            }));
+        }
+        return Ok(serde_json::to_string_pretty(&json!({"query": query, "results": results})).unwrap_or_default());
     }
 
+    if let Some(err) = configured_err {
+        return Err(err);
+    }
+
+    // 7. Default keyless Firecrawl v2 search (exact Hermes 0.23.6 `_KeylessFirecrawlClient` behavior: no auth header,
+    //    opt-out via `WEB_SEARCH_BACKEND=off` for offline tests).
+    if profile
+        .env
+        .get("WEB_SEARCH_BACKEND")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "off" | "none" | "disabled"))
+    {
+        return Err("web_search: disabled by WEB_SEARCH_BACKEND".into());
+    }
+    let keyless_base = profile
+        .env
+        .get("FIRECRAWL_KEYLESS_URL")
+        .filter(|u| !u.is_empty())
+        .map(|u| u.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "https://api.firecrawl.dev".to_string());
     let resp = http
-        .post("https://html.duckduckgo.com/html/")
-        .header("User-Agent", "Mozilla/5.0 (compatible; BipAgents/1.2)")
-        .form(&[("q", query)])
-        .timeout(Duration::from_secs(20))
+        .post(format!("{keyless_base}/v2/search"))
+        .header("Content-Type", "application/json")
+        .timeout(Duration::from_secs(30))
+        .json(&json!({"query": query, "limit": limit}))
         .send()
         .await
         .map_err(|e| format!("web_search request failed: {e}"))?;
-    let html = read_capped_text(resp, MAX_WEB_EXTRACT_BYTES).await?;
-    let link_re = Regex::new(r#"(?is)<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap();
-    let snip_re = Regex::new(r#"(?is)<a[^>]*class="result__snippet"[^>]*>(.*?)</a>"#).unwrap();
-    let snips: Vec<String> = snip_re.captures_iter(&html).map(|c| strip_html(&c[1])).collect();
-
-    let mut results = Vec::new();
-    for (idx, cap) in link_re.captures_iter(&html).take(limit).enumerate() {
-        let mut href = cap[1].to_string();
-        if let Some(u) = href.split("uddg=").nth(1) {
-            let raw = u.split('&').next().unwrap_or(u);
-            href = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
+    let status = resp.status();
+    let body = read_capped_text(resp, MAX_WEB_EXTRACT_BYTES).await?;
+    if status.is_success() {
+        if let Ok(v) = serde_json::from_str::<Value>(&body) {
+            return Ok(serde_json::to_string_pretty(&v).unwrap_or(body));
         }
-        results.push(json!({
-            "title": strip_html(&cap[2]),
-            "url": href,
-            "snippet": snips.get(idx).cloned().unwrap_or_default(),
-        }));
+        return Ok(body);
     }
-    Ok(serde_json::to_string_pretty(&json!({"query": query, "results": results})).unwrap_or_default())
+    Err(format!("web_search failed (HTTP {status}): {}", body.chars().take(240).collect::<String>()))
 }
 
 /// Returns true if `ip` is loopback, private, link-local, CGNAT/Tailscale (100.64.0.0/10), cloud metadata,
@@ -931,7 +1031,9 @@ pub async fn exec_read_file_with_config(
     args: &Map<String, Value>,
 ) -> Result<String, String> {
     let raw = args.get("path").and_then(Value::as_str).ok_or("read_file: missing `path`")?;
-    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    // Hermes `offset` is 1-indexed (default 1); treat 0 and 1 identically as start-of-file.
+    let offset_1 = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+    let skip = offset_1 - 1;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(400).clamp(1, 2000) as usize;
 
     // Claude Step 3 re-measurement #6: Podman named volumes (`/partage`, `/fichiers`, `/envoi`, `/lecture`) live
@@ -946,9 +1048,9 @@ pub async fn exec_read_file_with_config(
             let q = shlex::try_quote(raw).map_err(|e| e.to_string())?;
             let py_cmd = format!(
                 "python3 -c 'import sys, pathlib; p = pathlib.Path(sys.argv[1]); \
-                 lines = p.read_text(encoding=\"utf-8\", errors=\"replace\").splitlines(); \
-                 print(\"\\n\".join(lines[{offset}:{end}]))' {q}",
-                end = offset.saturating_add(limit)
+                 (print(\"\\n\".join(sorted((x.name + (\"/\" if x.is_dir() else \"\")) for x in p.iterdir()))) if p.is_dir() \
+                 else print(\"\\n\".join(f\"{{i}}|{{l}}\" for i, l in enumerate(p.read_text(encoding=\"utf-8\", errors=\"replace\").splitlines(), 1)[{skip}:{end}])))' {q}",
+                end = skip.saturating_add(limit)
             );
             let mut targs = Map::new();
             targs.insert("command".into(), json!(py_cmd));
@@ -962,11 +1064,34 @@ pub async fn exec_read_file_with_config(
 
 pub async fn exec_read_file(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
     let raw = args.get("path").and_then(Value::as_str).ok_or("read_file: missing `path`")?.to_string();
-    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let offset_1 = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+    let skip = offset_1 - 1;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(400).clamp(1, 2000) as usize;
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
+        // Support listing a workspace directory cleanly when `path` is a folder (matching Hermes `read_file`).
+        if let Some(rel) = relative_within_root(&prof.terminal.cwd, &raw, true) {
+            if let Ok(root) = crate::beneath::Dir::open_or_make(&prof.terminal.cwd) {
+                let target_dir = if rel.as_os_str().is_empty() {
+                    Ok(root)
+                } else {
+                    root.sub(&rel)
+                };
+                if let Ok(d) = target_dir {
+                    if let Ok(entries) = d.entries() {
+                        let names: Vec<String> = entries
+                            .into_iter()
+                            .map(|(name, st)| {
+                                let n = name.to_string_lossy().to_string();
+                                if st.kind == crate::beneath::Kind::Dir { format!("{n}/") } else { n }
+                            })
+                            .collect();
+                        return Ok(names.join("\n"));
+                    }
+                }
+            }
+        }
         let file = open_readable_file_beneath(&prof, &raw)?;
         let meta = file.metadata().map_err(|e| format!("read_file failed: {e}"))?;
         if meta.len() > MAX_FILE_READ_BYTES {
@@ -980,7 +1105,13 @@ pub async fn exec_read_file(profile: &LoadedProfile, args: &Map<String, Value>) 
             return Err("read_file: file exceeds 2 MiB safety cap".into());
         }
         let text = String::from_utf8(buf).map_err(|_| "read_file: file is not valid UTF-8 text".to_string())?;
-        let lines: Vec<&str> = text.lines().skip(offset).take(limit).collect();
+        let lines: Vec<String> = text
+            .lines()
+            .enumerate()
+            .skip(skip)
+            .take(limit)
+            .map(|(idx, l)| format!("{}|{l}", idx + 1))
+            .collect();
         Ok(lines.join("\n"))
     })
     .await
@@ -1314,23 +1445,36 @@ pub fn exec_skill_manage(profile: &LoadedProfile, args: &Map<String, Value>, gue
     }
 }
 
-pub async fn exec_vision_analyze(
+pub async fn exec_vision_analyze_with_config(
     http: &reqwest::Client,
+    config: &crate::config::Config,
     profile: &LoadedProfile,
     args: &Map<String, Value>,
-) -> Result<String, String> {
+) -> Result<(String, super::llm::CallUsage), String> {
     let raw_image = args.get("image_url").and_then(Value::as_str).ok_or("vision_analyze: missing `image_url`")?;
     let question = args.get("question").and_then(Value::as_str).unwrap_or("Describe this image accurately.");
 
-    // Security: validate public URL (SSRF guard) or confine local file paths to the agent's workspace / read-only uploads!
+    let mime_for = |p: &str| {
+        let low = p.to_ascii_lowercase();
+        if low.ends_with(".png") {
+            "image/png"
+        } else if low.ends_with(".webp") {
+            "image/webp"
+        } else if low.ends_with(".gif") {
+            "image/gif"
+        } else {
+            "image/jpeg"
+        }
+    };
+
+    // Security: validate public URL (SSRF guard) or confine local file paths to workspace / sandbox volumes!
     let image_url = if raw_image.starts_with("data:") {
         raw_image.to_string()
     } else if raw_image.starts_with("http://") || raw_image.starts_with("https://") {
         validate_public_url(raw_image).await?;
         raw_image.to_string()
-    } else {
+    } else if let Ok(file) = open_readable_file_beneath(profile, raw_image) {
         use std::io::Read;
-        let file = open_readable_file_beneath(profile, raw_image)?;
         let meta = file.metadata().map_err(|e| format!("vision_analyze failed: {e}"))?;
         if meta.len() > MAX_FILE_READ_BYTES * 5 {
             return Err("vision_analyze: image exceeds 10 MiB limit".into());
@@ -1339,48 +1483,65 @@ pub async fn exec_vision_analyze(
         file.take(MAX_FILE_READ_BYTES * 5 + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("vision_analyze read failed: {e}"))?;
-        let mime = if raw_image.ends_with(".png") {
-            "image/png"
-        } else if raw_image.ends_with(".webp") {
-            "image/webp"
-        } else {
-            "image/jpeg"
-        };
         use base64::Engine;
-        format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes))
+        format!("data:{};base64,{}", mime_for(raw_image), base64::engine::general_purpose::STANDARD.encode(&bytes))
+    } else if is_container_volume_path(raw_image)
+        && matches!(
+            super::sandbox_exec::resolve_sandbox_mode(config, profile),
+            Ok(super::sandbox_exec::SandboxMode::Podman)
+        )
+    {
+        // Podman named volumes (`/envoi/...`, `/partage/...`) live inside the sandbox container — read & base64 inside it!
+        let q = shlex::try_quote(raw_image).map_err(|e| e.to_string())?;
+        let py_cmd = format!(
+            "python3 -c 'import sys, base64, pathlib; p = pathlib.Path(sys.argv[1]); b = p.read_bytes(); \
+             assert len(b) <= 10*1024*1024, \"too large\"; print(base64.b64encode(b).decode(\"ascii\"))' {q}"
+        );
+        let mut targs = Map::new();
+        targs.insert("command".into(), json!(py_cmd));
+        targs.insert("timeout".into(), json!(15));
+        let res = super::sandbox_exec::exec_sandboxed_terminal(config, profile, &targs, None).await?;
+        let b64 = res.strip_prefix("exit_code: 0\n").unwrap_or(&res).trim().to_string();
+        if b64.is_empty() || b64.starts_with("exit_code:") {
+            return Err(format!("vision_analyze: unable to read container image `{raw_image}`: {b64}"));
+        }
+        format!("data:{};base64,{b64}", mime_for(raw_image))
+    } else {
+        return Err(format!("vision_analyze: path `{raw_image}` escapes the agent workspace"));
     };
 
     let ep = profile.vision_model.as_ref().unwrap_or(&profile.model);
-    let url = format!("{}/chat/completions", ep.base_url.trim_end_matches('/'));
-    let mut payload = super::llm::build_payload(
-        ep,
-        &[json!({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": question},
-                {"type": "image_url", "image_url": {"url": image_url}}
-            ]
-        })],
-        &[],
-        &super::llm::CallOptions { stream: false, ..Default::default() },
-    );
-    if let Some(m) = payload.as_object_mut() {
-        m.remove("tools");
-    }
-    let mut req = http.post(&url).timeout(Duration::from_secs(60)).json(&payload);
-    if !ep.api_key.is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", ep.api_key));
-    }
-    let resp = req.send().await.map_err(|e| format!("vision request failed: {e}"))?;
-    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let text = val
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    Ok(text.to_string())
+    let msgs = vec![json!({
+        "role": "user",
+        "content": [
+            {"type": "text", "text": question},
+            {"type": "image_url", "image_url": {"url": image_url}}
+        ]
+    })];
+    // Use `llm::chat_once` with GLM `low` reasoning floor + full `provider` routing + exact `CallUsage` accounting!
+    let opts = super::llm::CallOptions {
+        reasoning: None,
+        stream: false,
+        disable_thinking_for_recovery: true,
+        drop_tools: true,
+        extra_user_hint: None,
+        dump_sessions_dir: None,
+        dump_session_id: None,
+    };
+    let empty_set = std::collections::HashSet::new();
+    let resp = super::llm::chat_once(http, ep, &msgs, &[], &opts, &empty_set, |_| {}).await?;
+    Ok((resp.content, resp.usage))
+}
+
+#[allow(dead_code)]
+pub async fn exec_vision_analyze(
+    http: &reqwest::Client,
+    profile: &LoadedProfile,
+    args: &Map<String, Value>,
+) -> Result<String, String> {
+    let cfg = crate::config::Config::with_key("");
+    let (txt, _) = exec_vision_analyze_with_config(http, &cfg, profile, args).await?;
+    Ok(txt)
 }
 
 pub async fn exec_image_generate(

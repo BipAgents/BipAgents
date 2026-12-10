@@ -635,6 +635,15 @@ async fn clarify_pauses_run_and_resumes_on_answer() {
         post(move |axum::Json(body): axum::Json<Value>| {
             let c = c.clone();
             async move {
+                if body.get("stream").and_then(Value::as_bool) == Some(false) {
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"choices":[{"message":{"role":"assistant","content":"Choix t-shirt"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":4}}).to_string(),
+                        ))
+                        .unwrap();
+                }
                 let n = c.fetch_add(1, Ordering::SeqCst);
                 let sse = if n == 0 {
                     let tc = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tc_cl","type":"function","function":{"name":"clarify","arguments":"{\"question\":\"Quelle taille ?\",\"choices\":[\"M\",\"L\"]}"}}]},"finish_reason":"tool_calls"}]});
@@ -1159,7 +1168,7 @@ async fn claude_review_finding2_4_5_8_sandbox_uploads_ssrf_and_memory_skills() {
     prof.read_only_paths.push(uploads.clone());
     let mut r_args = serde_json::Map::new();
     r_args.insert("path".into(), json!(sent.to_string_lossy()));
-    assert_eq!(exec_read_file(&prof, &r_args).await.unwrap(), "Total: 42 EUR");
+    assert_eq!(exec_read_file(&prof, &r_args).await.unwrap(), "1|Total: 42 EUR");
     let mut w_args = serde_json::Map::new();
     w_args.insert("path".into(), json!(sent.to_string_lossy()));
     w_args.insert("content".into(), json!("hacked"));
@@ -1696,7 +1705,7 @@ async fn claude_remeasurement_2_to_10_catalog_stealth_taming_untrusted_glm_skill
     assert!(built.system_prompt.contains("<mandatory_tool_use>"));
     assert!(built.system_prompt.contains("<act_dont_ask>"));
     assert!(built.system_prompt.contains("## Mid-turn user steering"));
-    assert!(built.system_prompt.contains("MUST load it with `skill_view(name)`"));
+    assert!(built.system_prompt.contains("MUST load it with skill_view(name)"));
     assert!(built.system_prompt.contains("Active profile: `bip`"));
 
     // #5b: Atomic `memory` batch `operations: [remove, patch, add]`!
@@ -2007,4 +2016,279 @@ terminal:
     pm_args.insert("action".into(), json!("kill"));
     pm_args.insert("target".into(), json!("hermes-deadbeef"));
     assert!(exec_process_manage(&prof, &pm_args).await.is_err());
+}
+
+#[tokio::test]
+async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_note() {
+    use super::builtin_tools::{exec_read_file, exec_web_search};
+    use super::prompt::{
+        build_prompt, newest_note_in_history, INSTRUCTIONS_NOTE_END, INSTRUCTIONS_NOTE_PREFIX,
+        MEMORY_NOTE_END, MEMORY_NOTE_PREFIX,
+    };
+    use super::tools::{resolve_toolset, run_tool_describe_multi};
+
+    // 1. Exact GLM prompt rules: `# Tool-use enforcement` (826 chars), full `# Parallel tool calls` (1,746 chars),
+    //    `# Execution discipline`, SOUL.md first, and exact Hermes patch 0023 memory note + `_newest_note` dedup!
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg0, agent0) = make_test_place(&tmp, "http://127.0.0.1:9/v1", "glm-5.3-flash");
+    let prof0 = load_profile(&cfg0, &agent0);
+    let p_day1 = build_prompt(&prof0, Some("Line A\n\nLine B"), false, &HashSet::new());
+    assert!(p_day1.system_prompt.starts_with("Tu es Bip"), "SOUL.md must come first like Hermes 0.23.6");
+    assert!(
+        p_day1.system_prompt.contains("# Tool-use enforcement\nYou MUST use your tools to take action"),
+        "missing full # Tool-use enforcement block"
+    );
+    assert!(
+        p_day1
+            .system_prompt
+            .contains("# Parallel tool calls\nWhen you need several pieces of information that don't depend on each other"),
+        "missing full # Parallel tool calls block"
+    );
+    assert!(p_day1.system_prompt.contains("Skills come first: when you learn something while doing a task"));
+    assert!(p_day1.system_prompt.contains("# Execution discipline\n<tool_persistence>"));
+    assert_eq!(p_day1.turn_notes.len(), 1);
+    assert!(p_day1.turn_notes[0].starts_with(INSTRUCTIONS_NOTE_PREFIX));
+    assert!(p_day1.turn_notes[0].ends_with(INSTRUCTIONS_NOTE_END));
+
+    // Mutate USER.md after daily snapshot -> exact Hermes patch 0023 wording + deduplication via `newest_note_in_history`!
+    std::fs::write(prof0.profile_dir.join("memories/USER.md"), "Chat: Moustache\n§\nAllergie: noix\n").unwrap();
+    let p_changed = build_prompt(&prof0, Some("Line A\n\nLine B"), false, &HashSet::new());
+    let mem_note = p_changed
+        .turn_notes
+        .iter()
+        .find(|n| n.starts_with(MEMORY_NOTE_PREFIX))
+        .expect("patch 0023 memory note must be emitted");
+    assert!(mem_note.contains("its copy there is refreshed each night"));
+    assert!(mem_note.contains("Now in your memory too:\n- USER PROFILE: Chat: Moustache\n- USER PROFILE: Allergie: noix"));
+    assert!(mem_note.ends_with(MEMORY_NOTE_END));
+
+    // Deduplicate multi-paragraph instructions + memory note using `newest_note_in_history`!
+    let msg1 = format!("Bonjour\n\n{}\n\n{}", mem_note, p_day1.turn_notes[0]);
+    let mut seen = HashSet::new();
+    seen.insert(newest_note_in_history(&[msg1.as_str()], MEMORY_NOTE_PREFIX, MEMORY_NOTE_END).unwrap());
+    seen.insert(newest_note_in_history(&[msg1.as_str()], INSTRUCTIONS_NOTE_PREFIX, INSTRUCTIONS_NOTE_END).unwrap());
+    let p_dedup = build_prompt(&prof0, Some("Line A\n\nLine B"), false, &seen);
+    assert!(p_dedup.turn_notes.is_empty(), "both memory and multi-paragraph instruction notes must dedup");
+
+    // 2. `web_search` supports Firecrawl keyless v2 default (exact Hermes 0.23.6 behavior!) + `WEB_SEARCH_BACKEND=off`.
+    let fc_router = Router::new().route(
+        "/v2/search",
+        post(|axum::Json(body): axum::Json<Value>| async move {
+            let q = body.get("query").and_then(Value::as_str).unwrap_or("");
+            axum::Json(json!({"success": true, "data": {"web": [{"title": format!("Hit {q}"), "url": "https://example.test"}]}}))
+        }),
+    );
+    let fc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fc_addr = fc_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(fc_listener, fc_router).await.unwrap() });
+    let mut prof_ws = prof0.clone();
+    prof_ws.env.insert("FIRECRAWL_KEYLESS_URL".into(), format!("http://{fc_addr}"));
+    let mut ws_args = serde_json::Map::new();
+    ws_args.insert("query".into(), json!("mutuelle famille"));
+    let ws_out = exec_web_search(&reqwest::Client::new(), &prof_ws, &ws_args).await.unwrap();
+    assert!(ws_out.contains("Hit mutuelle famille"), "keyless Firecrawl v2 must work: {ws_out}");
+
+    prof_ws.env.insert("WEB_SEARCH_BACKEND".into(), "off".into());
+    assert!(exec_web_search(&reqwest::Client::new(), &prof_ws, &ws_args).await.is_err());
+
+    // 3. Batch `tool_describe(names: [...])` + directory listing & 1-indexed `read_file`.
+    let ts = resolve_toolset(&prof0, super::builtin_tools::builtin_tool_defs(&prof0), None, &HashSet::new());
+    let desc_multi = run_tool_describe_multi(&ts, &["skill_manage".into(), "web_search".into()]);
+    assert!(desc_multi.contains("\"skill_manage\"") && desc_multi.contains("\"web_search\""));
+    std::fs::write(prof0.terminal.cwd.join("lines.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    let mut rf_args = serde_json::Map::new();
+    rf_args.insert("path".into(), json!("lines.txt"));
+    rf_args.insert("offset".into(), json!(2));
+    rf_args.insert("limit".into(), json!(2));
+    assert_eq!(exec_read_file(&prof0, &rf_args).await.unwrap(), "2|beta\n3|gamma");
+    let mut dir_args = serde_json::Map::new();
+    dir_args.insert("path".into(), json!("/workspace"));
+    assert!(exec_read_file(&prof0, &dir_args).await.unwrap().contains("lines.txt"));
+
+    // 4. EXACT wire-call == session-counter parity across:
+    //    - concurrent `generate_title` (1 call, AT MOST ONCE across 2 turns!)
+    //    - empty-reply retry (2 calls on step 0)
+    //    - parallel tool batch: `vision_analyze` (1 call) + `delegate_task` (1 call) + batch `tool_call(calls=[...])`
+    //    - final answer turn 1 (1 call)
+    //    - turn 2 (1 call, NO duplicate title call!)
+    //    Total wire calls = 7; total wire prompt tokens = 700 + 800 + 50 + 300 + 400 + 900 + 1000 = 4150!
+    let wire_calls = Arc::new(AtomicUsize::new(0));
+    let wire_prompt_tokens = Arc::new(AtomicUsize::new(0));
+    let title_calls = Arc::new(AtomicUsize::new(0));
+    let main_step = Arc::new(AtomicUsize::new(0));
+
+    let wc = wire_calls.clone();
+    let wp = wire_prompt_tokens.clone();
+    let tc = title_calls.clone();
+    let ms = main_step.clone();
+
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let wc = wc.clone();
+            let wp = wp.clone();
+            let tc = tc.clone();
+            let ms = ms.clone();
+            async move {
+                wc.fetch_add(1, Ordering::SeqCst);
+                let body_s = body.to_string();
+                let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+
+                // (a) Title generation call
+                if !is_stream && body_s.contains("Give a very short conversation title") {
+                    tc.fetch_add(1, Ordering::SeqCst);
+                    wp.fetch_add(50, Ordering::SeqCst);
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"choices":[{"message":{"role":"assistant","content":"Analyse photo et fichier"},"finish_reason":"stop"}],"usage":{"prompt_tokens":50,"completion_tokens":6}}).to_string(),
+                        ))
+                        .unwrap();
+                }
+
+                // (b) Vision call (no `tools` key; has `image_url` inside messages)
+                if !is_stream && body.get("tools").is_none() && body_s.contains("image_url") {
+                    wp.fetch_add(300, Ordering::SeqCst);
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"choices":[{"message":{"role":"assistant","content":"Rouge vif"},"finish_reason":"stop"}],"usage":{"prompt_tokens":300,"completion_tokens":5}}).to_string(),
+                        ))
+                        .unwrap();
+                }
+
+                // (c) Sub-agent (`delegate_task`) call
+                if !is_stream && body_s.contains("focused sub-agent") {
+                    wp.fetch_add(400, Ordering::SeqCst);
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"choices":[{"message":{"role":"assistant","content":"Sous-tâche OK"},"finish_reason":"stop"}],"usage":{"prompt_tokens":400,"completion_tokens":8}}).to_string(),
+                        ))
+                        .unwrap();
+                }
+
+                // (d) Main conversation calls (including 1 empty-reply retry on step 0!)
+                let step = ms.fetch_add(1, Ordering::SeqCst);
+                if step == 0 {
+                    // Empty reply -> forces changed non-streaming retry (step 1)!
+                    wp.fetch_add(700, Ordering::SeqCst);
+                    let sse = format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}),
+                        json!({"choices":[],"usage":{"prompt_tokens":700,"completion_tokens":0}})
+                    );
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap();
+                }
+                if step == 1 {
+                    // Recovery retry returns parallel batch: `vision_analyze` + `delegate_task` + batch `tool_call`!
+                    wp.fetch_add(800, Ordering::SeqCst);
+                    let resp_json = json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {"id": "tc_v", "type": "function", "function": {"name": "vision_analyze", "arguments": "{\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\",\"question\":\"Couleur ?\"}"}},
+                                    {"id": "tc_d", "type": "function", "function": {"name": "delegate_task", "arguments": "{\"goal\":\"Vérifier calcul\"}"}},
+                                    {"id": "tc_b", "type": "function", "function": {"name": "tool_call", "arguments": "{\"calls\":[{\"name\":\"skill_view\",\"arguments\":{\"name\":\"visible-browser\"}},{\"name\":\"web_search\",\"arguments\":{\"query\":\"blocked\"}}]}"}}
+                                ]
+                            },
+                            "finish_reason": "tool_calls"
+                        }],
+                        "usage": {"prompt_tokens": 800, "completion_tokens": 45}
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(resp_json.to_string()))
+                        .unwrap();
+                }
+                if step == 2 {
+                    // Verify batch `tool_call` enforced `closed_tools` on `web_search` while allowing `skill_view`!
+                    assert!(body_s.contains("Rouge vif"), "vision result missing");
+                    assert!(body_s.contains("Sous-tâche OK"), "subagent result missing");
+                    assert!(body_s.contains("Details here"), "batch skill_view result missing");
+                    assert!(body_s.contains("is not available") || body_s.contains("closed"), "closed tool inside batch must be refused");
+                    wp.fetch_add(900, Ordering::SeqCst);
+                    let sse = format!(
+                        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        json!({"choices":[{"index":0,"delta":{"content":"Tour 1 fini."},"finish_reason":"stop"}]}),
+                        json!({"choices":[],"usage":{"prompt_tokens":900,"completion_tokens":12}})
+                    );
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(sse))
+                        .unwrap();
+                }
+                // Turn 2
+                wp.fetch_add(1000, Ordering::SeqCst);
+                let sse = format!(
+                    "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices":[{"index":0,"delta":{"content":"Tour 2 fini."},"finish_reason":"stop"}]}),
+                    json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":10}})
+                );
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let (cfg, agent) = make_test_place(&tmp, &format!("http://{addr}/v1"), "glm-5.3-flash");
+    let cfg_yaml_path = tmp.path().join("hermes/profiles/bip/config.yaml");
+    let old_yaml = std::fs::read_to_string(&cfg_yaml_path).unwrap();
+    std::fs::write(&cfg_yaml_path, old_yaml.replace("  default: glm-5.3-flash\n", "  default: glm-5.3-flash\n  supports_vision: true\n")).unwrap();
+    let prof = load_profile(&cfg, &agent);
+    std::fs::write(prof.terminal.cwd.join("lines.txt"), "alpha\nbeta\n").unwrap();
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+    let sid = rt.create_session(&agent, "Nouvelle conversation").unwrap();
+
+    // Turn 1 with `closed_tools: ["web_search"]`
+    let opts = json!({"closed_tools": ["web_search"]});
+    let r1 = rt.start_run(&agent, Value::String("Analyse l'image et le fichier".into()), &sid, None, Some(opts), None).unwrap();
+    let mut ev1 = rt.run_events(&r1).unwrap();
+    let mut usage_events = 0usize;
+    while let Some(Ok(ev)) = ev1.next().await {
+        if ev.r#type == "model.usage" {
+            usage_events += 1;
+        }
+        if ev.r#type == "run.completed" {
+            break;
+        }
+    }
+    assert_eq!(usage_events, 6, "Turn 1 must emit model.usage for all 6 wire calls (empty+retry+vision+subagent+final+title)");
+
+    // Turn 2 immediately -> must NOT re-trigger `generate_title`!
+    let r2 = rt.start_run(&agent, Value::String("Merci !".into()), &sid, None, None, None).unwrap();
+    let mut ev2 = rt.run_events(&r2).unwrap();
+    while let Some(Ok(ev)) = ev2.next().await {
+        if ev.r#type == "run.completed" {
+            break;
+        }
+    }
+
+    assert_eq!(title_calls.load(Ordering::SeqCst), 1, "generate_title must fire AT MOST ONCE across turns");
+    let sess = rt.get_session(&agent, &sid).unwrap();
+    let db_calls = sess.get("api_call_count").and_then(Value::as_u64).unwrap() as usize;
+    let db_input = sess.get("input_tokens").and_then(Value::as_u64).unwrap() as usize;
+    assert_eq!(db_calls, wire_calls.load(Ordering::SeqCst), "session api_call_count MUST equal exact wire calls (7 == 7)");
+    assert_eq!(db_calls, 7);
+    assert_eq!(db_input, wire_prompt_tokens.load(Ordering::SeqCst), "session input_tokens MUST equal exact wire prompt_tokens (4150 == 4150)");
+    assert_eq!(db_input, 4150);
+    assert_eq!(sess.get("title").and_then(Value::as_str), Some("Analyse photo et fichier"));
 }

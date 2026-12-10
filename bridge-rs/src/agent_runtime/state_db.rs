@@ -435,7 +435,8 @@ impl StateDb {
         conn.query_row(
             "SELECT id, title, source, parent_session_id, started_at, ended_at, hidden, archived,
                     message_count, tool_call_count, input_tokens, output_tokens, cache_read_tokens,
-                    cache_write_tokens, reasoning_tokens, model, end_reason, last_activity_at
+                    cache_write_tokens, reasoning_tokens, model, end_reason, last_activity_at,
+                    COALESCE(api_call_count, 0)
              FROM sessions WHERE id = ?1",
             params![session_id],
             Self::row_to_session_map,
@@ -455,7 +456,8 @@ impl StateDb {
         let mut sql = String::from(
             "SELECT id, title, source, parent_session_id, started_at, ended_at, hidden, archived,
                     message_count, tool_call_count, input_tokens, output_tokens, cache_read_tokens,
-                    cache_write_tokens, reasoning_tokens, model, end_reason, last_activity_at
+                    cache_write_tokens, reasoning_tokens, model, end_reason, last_activity_at,
+                    COALESCE(api_call_count, 0)
              FROM sessions WHERE archived = 0",
         );
         if !include_children {
@@ -512,6 +514,7 @@ impl StateDb {
         if let Some(v) = row.get::<_, Option<f64>>(17)? {
             m.insert("last_activity_at".into(), json!(v));
         }
+        m.insert("api_call_count".into(), json!(row.get::<_, i64>(18).unwrap_or(0)));
         Ok(m)
     }
 
@@ -762,7 +765,29 @@ impl StateDb {
         cache_write_tokens: i64,
         reasoning_tokens: i64,
     ) -> rusqlite::Result<()> {
+        self.add_usage_for_model(
+            session_id,
+            "",
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+        )
+    }
+
+    pub fn add_usage_for_model(
+        &self,
+        session_id: &str,
+        model: &str,
+        input_tokens: i64,
+        output_tokens: i64,
+        cache_read_tokens: i64,
+        cache_write_tokens: i64,
+        reasoning_tokens: i64,
+    ) -> rusqlite::Result<()> {
         let conn = self.conn()?;
+        let now = now_unix();
         conn.execute(
             "UPDATE sessions
              SET input_tokens = COALESCE(input_tokens, 0) + ?2,
@@ -780,9 +805,35 @@ impl StateDb {
                 cache_read_tokens,
                 cache_write_tokens,
                 reasoning_tokens,
-                now_unix()
+                now
             ],
         )?;
+        if !model.is_empty() {
+            let _ = conn.execute(
+                "INSERT INTO session_model_usage (
+                    session_id, model, input_tokens, output_tokens, cache_read_tokens,
+                    cache_write_tokens, reasoning_tokens, api_call_count, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)
+                 ON CONFLICT(session_id, model) DO UPDATE SET
+                    input_tokens = input_tokens + excluded.input_tokens,
+                    output_tokens = output_tokens + excluded.output_tokens,
+                    cache_read_tokens = cache_read_tokens + excluded.cache_read_tokens,
+                    cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+                    reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
+                    api_call_count = api_call_count + 1,
+                    updated_at = excluded.updated_at",
+                params![
+                    session_id,
+                    model,
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    reasoning_tokens,
+                    now
+                ],
+            );
+        }
         Ok(())
     }
 

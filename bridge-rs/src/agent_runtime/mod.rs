@@ -38,10 +38,13 @@ use crate::hermes::{EventStream, HermesError, SSEEvent};
 use self::llm::{chat_with_resilience, generate_title, CallUsage};
 use self::mcp_bridge::McpBridge;
 use self::profile::{load_profile, resolve_profile_dir, LoadedProfile};
-use self::prompt::build_prompt;
+use self::prompt::{
+    build_prompt, newest_note_in_history, INSTRUCTIONS_NOTE_END, INSTRUCTIONS_NOTE_PREFIX,
+    MEMORY_NOTE_END, MEMORY_NOTE_PREFIX,
+};
 use self::state_db::{now_unix, StateDb};
 use self::tools::{
-    parse_args_map, parse_guest_turn, resolve_toolset, run_tool_describe, run_tool_search_multi,
+    parse_args_map, parse_guest_turn, resolve_toolset, run_tool_describe_multi, run_tool_search_multi,
     scrub_json_value, scrub_vault_secrets, wrap_untrusted_tool_result, ClosedTools, ToolSource,
 };
 
@@ -343,6 +346,64 @@ impl Drop for SessionLeaseGuard {
     }
 }
 
+/// Thread-safe per-run usage & API-call tracker ensuring EVERY model call (main loop, retries,
+/// concurrent title generation, `vision_analyze`, `delegate_task` subagents) is counted in
+/// `sessions.api_call_count`, `session_model_usage`, and `model.usage` events (Claude Step 3b #1).
+struct RunUsageTracker {
+    handle: Arc<RunHandle>,
+    db: StateDb,
+    session_id: String,
+    state: Mutex<(u64, CallUsage)>,
+}
+
+impl RunUsageTracker {
+    fn new(handle: Arc<RunHandle>, db: StateDb, session_id: String) -> Self {
+        Self { handle, db, session_id, state: Mutex::new((0, CallUsage::default())) }
+    }
+
+    fn record(&self, model: &str, call_u: &CallUsage) {
+        let (call_num, totals) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.0 += 1;
+            st.1.add(call_u);
+            (st.0, st.1.clone())
+        };
+        let _ = self.db.add_usage_for_model(
+            &self.session_id,
+            model,
+            call_u.input_tokens,
+            call_u.output_tokens,
+            call_u.cache_read_tokens,
+            call_u.cache_write_tokens,
+            call_u.reasoning_tokens,
+        );
+        // Patch 0020: emit `model.usage` immediately after EVERY model call!
+        let mut d = Map::new();
+        d.insert("call".into(), json!(call_num));
+        d.insert("input_tokens".into(), json!(call_u.input_tokens));
+        d.insert("output_tokens".into(), json!(call_u.output_tokens));
+        d.insert("cache_read_tokens".into(), json!(call_u.cache_read_tokens));
+        d.insert("cache_write_tokens".into(), json!(call_u.cache_write_tokens));
+        d.insert("reasoning_tokens".into(), json!(call_u.reasoning_tokens));
+        d.insert(
+            "totals".into(),
+            json!({
+                "input_tokens": totals.input_tokens,
+                "output_tokens": totals.output_tokens,
+                "total_tokens": totals.total_tokens(),
+                "cache_read_tokens": totals.cache_read_tokens,
+                "cache_write_tokens": totals.cache_write_tokens,
+                "reasoning_tokens": totals.reasoning_tokens,
+            }),
+        );
+        self.handle.emit("model.usage", d);
+    }
+
+    fn snapshot(&self) -> CallUsage {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
+}
+
 /// Core in-process Rust agent runtime attached to `HermesClient` when the hidden switch is active.
 pub struct RustAgentRuntime {
     http: reqwest::Client,
@@ -351,6 +412,8 @@ pub struct RustAgentRuntime {
     runs: Mutex<HashMap<String, Arc<RunHandle>>>,
     active_sessions: Mutex<HashSet<String>>,
     finished_order: Mutex<VecDeque<String>>,
+    /// Sessions where auto-titling has already been triggered (prevents multi-turn races on fast conversations!).
+    title_attempted: Mutex<HashSet<String>>,
 }
 
 impl RustAgentRuntime {
@@ -362,6 +425,7 @@ impl RustAgentRuntime {
             runs: Mutex::new(HashMap::new()),
             active_sessions: Mutex::new(HashSet::new()),
             finished_order: Mutex::new(VecDeque::new()),
+            title_attempted: Mutex::new(HashSet::new()),
         }
     }
 
@@ -772,12 +836,11 @@ impl RustAgentRuntime {
         let history = compact_history_if_needed(&db, &session_id, history, 200_000);
         let mut seen_notes = HashSet::new();
         let mut history_called_tools = HashSet::new();
+        let mut user_api_texts: Vec<&str> = Vec::new();
         for msg in &history {
-            if let Some(api_c) = &msg.api_content {
-                for line in api_c.split("\n\n") {
-                    if line.starts_with("[System:") {
-                        seen_notes.insert(line.to_string());
-                    }
+            if msg.role == "user" {
+                if let Some(api_c) = msg.api_content.as_deref().or(msg.content.as_deref()) {
+                    user_api_texts.push(api_c);
                 }
             }
             if let Some(Value::Array(tcs)) = &msg.tool_calls {
@@ -787,6 +850,13 @@ impl RustAgentRuntime {
                     }
                 }
             }
+        }
+        // Patch 0023 `_newest_note`: extract newest memory & instructions notes cleanly (handles multi-paragraph notes!).
+        if let Some(n) = newest_note_in_history(&user_api_texts, MEMORY_NOTE_PREFIX, MEMORY_NOTE_END) {
+            seen_notes.insert(n);
+        }
+        if let Some(n) = newest_note_in_history(&user_api_texts, INSTRUCTIONS_NOTE_PREFIX, INSTRUCTIONS_NOTE_END) {
+            seen_notes.insert(n);
         }
 
         // Build cache-stable tiered system prompt + deduplicated turn notes (patches 0015, 0018, 0023, 0037).
@@ -827,20 +897,87 @@ impl RustAgentRuntime {
         }
         messages.push(json!({"role": "user", "content": api_user_content}));
 
-        let mut total_usage = CallUsage::default();
-        let mut call_num: u64 = 0;
+        let usage_tracker = Arc::new(RunUsageTracker::new(handle.clone(), db.clone(), session_id.clone()));
+
+        // Launch auto-titling ONCE per non-guest session concurrently with the first LLM turn (0 ms added latency,
+        // zero multi-turn races on fast conversations, and 100% billed to `sessions.api_call_count` before completion!).
+        let mut title_task: Option<tokio::task::JoinHandle<(Option<String>, Option<CallUsage>, String)>> = None;
+        if !guest_turn && !display_user_text.is_empty() && db.needs_llm_title(&session_id) {
+            let tkey = Self::session_key(&agent.name, &session_id);
+            let should_start = {
+                let mut set = self.title_attempted.lock().unwrap_or_else(|e| e.into_inner());
+                if set.len() >= 1024 {
+                    set.clear();
+                }
+                set.insert(tkey)
+            };
+            if should_start {
+                let http_t = self.http.clone();
+                let ep_t = profile.model.clone();
+                let msg_t = display_user_text.clone();
+                title_task = Some(tokio::spawn(async move {
+                    let model_name = ep_t.model.clone();
+                    let (title, usage) = generate_title(&http_t, &ep_t, &msg_t).await;
+                    (title, usage, model_name)
+                }));
+            }
+        }
+
+        // Helper to settle any in-flight title task and record its usage before terminal status.
+        async fn settle_title_task(
+            task: &mut Option<tokio::task::JoinHandle<(Option<String>, Option<CallUsage>, String)>>,
+            db: &StateDb,
+            session_id: &str,
+            tracker: &Arc<RunUsageTracker>,
+            wait: Duration,
+        ) {
+            let Some(jh) = task.take() else { return };
+            if wait.is_zero() && !jh.is_finished() {
+                let db_c = db.clone();
+                let sid_c = session_id.to_string();
+                let tr_c = tracker.clone();
+                tokio::spawn(async move {
+                    if let Ok((title, usage, model_name)) = jh.await {
+                        if let Some(u) = usage {
+                            tr_c.record(&model_name, &u);
+                        }
+                        if let Some(t) = title {
+                            let _ = db_c.set_llm_title(&sid_c, &t);
+                        }
+                    }
+                });
+                return;
+            }
+            let db_c = db.clone();
+            let sid_c = session_id.to_string();
+            let tr_c = tracker.clone();
+            let (tx, rx) = oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok((title, usage, model_name)) = jh.await {
+                    if let Some(u) = usage {
+                        tr_c.record(&model_name, &u);
+                    }
+                    if let Some(t) = title {
+                        let _ = db_c.set_llm_title(&sid_c, &t);
+                    }
+                }
+                let _ = tx.send(());
+            });
+            let _ = tokio::time::timeout(wait, rx).await;
+        }
+
         let mut final_output = String::new();
 
         for _step in 0..profile.model.max_turns {
             if handle.cancelled.load(Ordering::SeqCst) {
-                handle.set_terminal("cancelled", final_output, None, &total_usage);
+                settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
+                handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
                 return;
             }
 
             let h_delta = handle.clone();
-            let h_usage = handle.clone();
-            let db_usage = db.clone();
-            let sid_usage = session_id.clone();
+            let tracker_step = usage_tracker.clone();
+            let model_step = profile.model.model.clone();
 
             let dump_dir = profile.profile_dir.join("sessions");
             let resp = match chat_with_resilience(
@@ -859,43 +996,15 @@ impl RustAgentRuntime {
                     h_delta.emit("message.delta", d);
                 },
                 |call_u| {
-                    call_num += 1;
-                    total_usage.add(call_u);
-                    let _ = db_usage.add_usage(
-                        &sid_usage,
-                        call_u.input_tokens,
-                        call_u.output_tokens,
-                        call_u.cache_read_tokens,
-                        call_u.cache_write_tokens,
-                        call_u.reasoning_tokens,
-                    );
-                    // Patch 0020: emit `model.usage` immediately after EVERY model call!
-                    let mut d = Map::new();
-                    d.insert("call".into(), json!(call_num));
-                    d.insert("input_tokens".into(), json!(call_u.input_tokens));
-                    d.insert("output_tokens".into(), json!(call_u.output_tokens));
-                    d.insert("cache_read_tokens".into(), json!(call_u.cache_read_tokens));
-                    d.insert("cache_write_tokens".into(), json!(call_u.cache_write_tokens));
-                    d.insert("reasoning_tokens".into(), json!(call_u.reasoning_tokens));
-                    d.insert(
-                        "totals".into(),
-                        json!({
-                            "input_tokens": total_usage.input_tokens,
-                            "output_tokens": total_usage.output_tokens,
-                            "total_tokens": total_usage.total_tokens(),
-                            "cache_read_tokens": total_usage.cache_read_tokens,
-                            "cache_write_tokens": total_usage.cache_write_tokens,
-                            "reasoning_tokens": total_usage.reasoning_tokens,
-                        }),
-                    );
-                    h_usage.emit("model.usage", d);
+                    tracker_step.record(&model_step, call_u);
                 },
             )
             .await
             {
                 Ok(r) => r,
                 Err(e) => {
-                    handle.set_terminal("failed", final_output, Some(e), &total_usage);
+                    settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
+                    handle.set_terminal("failed", final_output, Some(e), &usage_tracker.snapshot());
                     return;
                 }
             };
@@ -925,7 +1034,8 @@ impl RustAgentRuntime {
                     None,
                     Some("content_refused"),
                 );
-                handle.set_terminal("completed", refusal.into(), None, &total_usage);
+                settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(2)).await;
+                handle.set_terminal("completed", refusal.into(), None, &usage_tracker.snapshot());
                 return;
             }
 
@@ -943,20 +1053,10 @@ impl RustAgentRuntime {
                     (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
                     None,
                 );
-                // Auto-title non-guest sessions that only have an empty or `api` placeholder title (Claude Re-measurement #8 + patch 0011).
-                if !guest_turn && db.needs_llm_title(&session_id) && !display_user_text.is_empty() {
-                    let http_t = self.http.clone();
-                    let ep_t = profile.model.clone();
-                    let db_t = db.clone();
-                    let sid_t = session_id.clone();
-                    let msg_t = display_user_text.clone();
-                    tokio::spawn(async move {
-                        if let Some(title) = generate_title(&http_t, &ep_t, &msg_t).await {
-                            let _ = db_t.set_llm_title(&sid_t, &title);
-                        }
-                    });
-                }
-                handle.set_terminal("completed", final_output, None, &total_usage);
+                // Title ran concurrently with the LLM turn; wait briefly only if still finishing so its usage is
+                // recorded BEFORE `run.completed`!
+                settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(6)).await;
+                handle.set_terminal("completed", final_output, None, &usage_tracker.snapshot());
                 return;
             }
 
@@ -991,100 +1091,201 @@ impl RustAgentRuntime {
                 "tool_calls": tc_json,
             }));
 
-            // Execute each tool call in the batch.
-            for tc in &resp.tool_calls {
+            // Emit `tool.started` for every call in the batch up front, then execute concurrently when 2+
+            // non-interactive calls are requested in the same turn (matching `# Parallel tool calls`!).
+            let can_parallelize = resp.tool_calls.len() > 1
+                && !resp.tool_calls.iter().any(|tc| matches!(tc.name.as_str(), "clarify" | "todo_list"));
+
+            if can_parallelize {
                 if handle.cancelled.load(Ordering::SeqCst) {
-                    handle.set_terminal("cancelled", final_output, None, &total_usage);
+                    settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
+                    handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
                     return;
                 }
-
-                let args_val: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
-                let start_preview = tool_start_preview(&tc.name, &args_val);
                 let live_cfg_pre = self.config.get();
                 let pre_secrets = browser_vault::collect_all_vault_secrets(&live_cfg_pre, &profile);
-                let safe_preview = scrub_vault_secrets(&start_preview, &pre_secrets);
-                let mut start_d = Map::new();
-                start_d.insert("tool".into(), json!(tc.name));
-                start_d.insert("tool_name".into(), json!(tc.name));
-                start_d.insert("tool_call_id".into(), json!(tc.id));
-                start_d.insert("preview".into(), json!(safe_preview));
-                handle.emit("tool.started", start_d);
+                for tc in &resp.tool_calls {
+                    let args_val: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                    let safe_preview = scrub_vault_secrets(&tool_start_preview(&tc.name, &args_val), &pre_secrets);
+                    let mut start_d = Map::new();
+                    start_d.insert("tool".into(), json!(tc.name));
+                    start_d.insert("tool_name".into(), json!(tc.name));
+                    start_d.insert("tool_call_id".into(), json!(tc.id));
+                    start_d.insert("preview".into(), json!(safe_preview));
+                    handle.emit("tool.started", start_d);
+                }
 
-                let (raw_output, is_err, todo_payload) = self
-                    .dispatch_tool(
+                let futs = resp.tool_calls.iter().map(|tc| {
+                    self.dispatch_tool(
                         &handle,
                         &profile,
                         &db,
                         &session_id,
+                        &usage_tracker,
                         &toolset,
                         &closed_tools,
                         guest_turn,
                         &tc.name,
                         &tc.arguments,
                     )
-                    .await;
+                });
+                let results = futures::future::join_all(futs).await;
 
-                // Patch 0013 + Claude Finding #6: reload vault secrets FRESH after each tool call so passwords
-                // created mid-turn (e.g. account creation) are scrubbed immediately!
                 let live_cfg = self.config.get();
                 let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, &profile);
-                let scrubbed_output = scrub_vault_secrets(&raw_output, &fresh_secrets);
-                let preview: String = scrubbed_output.chars().take(400).collect();
-
-                // Claude Re-measurement #4: wrap MCP, browser, and web tool outputs in Hermes' exact
-                // `<untrusted_tool_result source="...">` prompt-injection boundary before feeding to the model!
-                let clean_output = if should_wrap_untrusted(&toolset, &tc.name, &tc.arguments) {
-                    let eff = effective_tool_name(&tc.name, &tc.arguments);
-                    wrap_untrusted_tool_result(&eff, &scrubbed_output)
-                } else {
-                    scrubbed_output
-                };
-
-                let mut end_d = Map::new();
-                end_d.insert("tool".into(), json!(tc.name));
-                end_d.insert("tool_name".into(), json!(tc.name));
-                end_d.insert("tool_call_id".into(), json!(tc.id));
-                end_d.insert("preview".into(), json!(preview));
-                end_d.insert("is_error".into(), json!(is_err));
-                if is_err {
-                    end_d.insert("error".into(), json!(preview));
-                    handle.emit("tool.failed", end_d);
-                } else {
-                    handle.emit("tool.completed", end_d);
-                }
-
-                // Patch 0026 + Claude Finding #12: emit full REDACTED `todo.updated` right after `todo_list` completes.
-                if let Some(todos) = todo_payload {
-                    let clean_todos = scrub_json_value(&todos, &fresh_secrets);
-                    let rev = {
-                        let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.todo_revision += 1;
-                        st.todo_revision
+                for (tc, (raw_output, is_err, todo_payload)) in resp.tool_calls.iter().zip(results.into_iter()) {
+                    let scrubbed_output = scrub_vault_secrets(&raw_output, &fresh_secrets);
+                    let preview: String = scrubbed_output.chars().take(400).collect();
+                    let clean_output = if should_wrap_untrusted(&toolset, &tc.name, &tc.arguments) {
+                        let eff = effective_tool_name(&tc.name, &tc.arguments);
+                        wrap_untrusted_tool_result(&eff, &scrubbed_output)
+                    } else {
+                        scrubbed_output
                     };
-                    let mut td = Map::new();
-                    td.insert("todos".into(), clean_todos);
-                    td.insert("revision".into(), json!(rev));
-                    handle.emit("todo.updated", td);
-                }
 
-                let _ = db.append_message(
-                    &session_id,
-                    "tool",
-                    Some(&clean_output),
-                    None,
-                    Some(&tc.id),
-                    None,
-                    Some(&tc.name),
-                    None,
-                    None,
-                    None,
-                );
-                messages.push(json!({
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "name": tc.name,
-                    "content": clean_output,
-                }));
+                    let mut end_d = Map::new();
+                    end_d.insert("tool".into(), json!(tc.name));
+                    end_d.insert("tool_name".into(), json!(tc.name));
+                    end_d.insert("tool_call_id".into(), json!(tc.id));
+                    end_d.insert("preview".into(), json!(preview));
+                    end_d.insert("is_error".into(), json!(is_err));
+                    if is_err {
+                        end_d.insert("error".into(), json!(preview));
+                        handle.emit("tool.failed", end_d);
+                    } else {
+                        handle.emit("tool.completed", end_d);
+                    }
+
+                    if let Some(todos) = todo_payload {
+                        let clean_todos = scrub_json_value(&todos, &fresh_secrets);
+                        let rev = {
+                            let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.todo_revision += 1;
+                            st.todo_revision
+                        };
+                        let mut td = Map::new();
+                        td.insert("todos".into(), clean_todos);
+                        td.insert("revision".into(), json!(rev));
+                        handle.emit("todo.updated", td);
+                    }
+
+                    let _ = db.append_message(
+                        &session_id,
+                        "tool",
+                        Some(&clean_output),
+                        None,
+                        Some(&tc.id),
+                        None,
+                        Some(&tc.name),
+                        None,
+                        None,
+                        None,
+                    );
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": clean_output,
+                    }));
+                }
+            } else {
+                // Execute tool calls sequentially (single call, or batch containing interactive `clarify` / `todo_list`).
+                for tc in &resp.tool_calls {
+                    if handle.cancelled.load(Ordering::SeqCst) {
+                        settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
+                        handle.set_terminal("cancelled", final_output, None, &usage_tracker.snapshot());
+                        return;
+                    }
+
+                    let args_val: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
+                    let start_preview = tool_start_preview(&tc.name, &args_val);
+                    let live_cfg_pre = self.config.get();
+                    let pre_secrets = browser_vault::collect_all_vault_secrets(&live_cfg_pre, &profile);
+                    let safe_preview = scrub_vault_secrets(&start_preview, &pre_secrets);
+                    let mut start_d = Map::new();
+                    start_d.insert("tool".into(), json!(tc.name));
+                    start_d.insert("tool_name".into(), json!(tc.name));
+                    start_d.insert("tool_call_id".into(), json!(tc.id));
+                    start_d.insert("preview".into(), json!(safe_preview));
+                    handle.emit("tool.started", start_d);
+
+                    let (raw_output, is_err, todo_payload) = self
+                        .dispatch_tool(
+                            &handle,
+                            &profile,
+                            &db,
+                            &session_id,
+                            &usage_tracker,
+                            &toolset,
+                            &closed_tools,
+                            guest_turn,
+                            &tc.name,
+                            &tc.arguments,
+                        )
+                        .await;
+
+                    // Patch 0013 + Claude Finding #6: reload vault secrets FRESH after each tool call so passwords
+                    // created mid-turn (e.g. account creation) are scrubbed immediately!
+                    let live_cfg = self.config.get();
+                    let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, &profile);
+                    let scrubbed_output = scrub_vault_secrets(&raw_output, &fresh_secrets);
+                    let preview: String = scrubbed_output.chars().take(400).collect();
+
+                    // Claude Re-measurement #4: wrap MCP, browser, and web tool outputs in Hermes' exact
+                    // `<untrusted_tool_result source="...">` prompt-injection boundary before feeding to the model!
+                    let clean_output = if should_wrap_untrusted(&toolset, &tc.name, &tc.arguments) {
+                        let eff = effective_tool_name(&tc.name, &tc.arguments);
+                        wrap_untrusted_tool_result(&eff, &scrubbed_output)
+                    } else {
+                        scrubbed_output
+                    };
+
+                    let mut end_d = Map::new();
+                    end_d.insert("tool".into(), json!(tc.name));
+                    end_d.insert("tool_name".into(), json!(tc.name));
+                    end_d.insert("tool_call_id".into(), json!(tc.id));
+                    end_d.insert("preview".into(), json!(preview));
+                    end_d.insert("is_error".into(), json!(is_err));
+                    if is_err {
+                        end_d.insert("error".into(), json!(preview));
+                        handle.emit("tool.failed", end_d);
+                    } else {
+                        handle.emit("tool.completed", end_d);
+                    }
+
+                    // Patch 0026 + Claude Finding #12: emit full REDACTED `todo.updated` right after `todo_list` completes.
+                    if let Some(todos) = todo_payload {
+                        let clean_todos = scrub_json_value(&todos, &fresh_secrets);
+                        let rev = {
+                            let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.todo_revision += 1;
+                            st.todo_revision
+                        };
+                        let mut td = Map::new();
+                        td.insert("todos".into(), clean_todos);
+                        td.insert("revision".into(), json!(rev));
+                        handle.emit("todo.updated", td);
+                    }
+
+                    let _ = db.append_message(
+                        &session_id,
+                        "tool",
+                        Some(&clean_output),
+                        None,
+                        Some(&tc.id),
+                        None,
+                        Some(&tc.name),
+                        None,
+                        None,
+                        None,
+                    );
+                    messages.push(json!({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "name": tc.name,
+                        "content": clean_output,
+                    }));
+                }
             }
 
             // Drain any mid-run steer message queued by the user (patch 0019) using Hermes' exact steering marker.
@@ -1101,6 +1302,7 @@ impl RustAgentRuntime {
             }
         }
 
+        settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(2)).await;
         handle.set_terminal(
             "completed",
             if final_output.is_empty() {
@@ -1109,7 +1311,7 @@ impl RustAgentRuntime {
                 final_output
             },
             None,
-            &total_usage,
+            &usage_tracker.snapshot(),
         );
     }
 
@@ -1120,13 +1322,60 @@ impl RustAgentRuntime {
         profile: &LoadedProfile,
         db: &StateDb,
         session_id: &str,
+        usage_tracker: &Arc<RunUsageTracker>,
         toolset: &tools::ResolvedToolset,
         closed: &ClosedTools,
         guest_turn: bool,
         name: &str,
         raw_args: &str,
     ) -> (String, bool, Option<Value>) {
-        // Unwrap `tool_call` indirection cleanly so closed_tools & guest_turn apply to the underlying tool too!
+        // Support Hermes' batched `tool_call(calls=[{name, arguments}, ...])` with full fail-closed `closed_tools`,
+        // `guest_turn`, secret scrubbing, and `<untrusted_tool_result>` wrapping on EVERY inner call!
+        if name == "tool_call" {
+            let outer = parse_args_map(raw_args);
+            if let Some(Value::Array(calls)) = outer.get("calls") {
+                if calls.is_empty() {
+                    return ("tool_call: `calls` array is empty.".into(), true, None);
+                }
+                let mut results = Vec::with_capacity(calls.len());
+                let mut any_err = false;
+                for item in calls {
+                    let target = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let args_str = item
+                        .get("arguments")
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "{}".into());
+                    let (raw_out, is_err, _) = Box::pin(self.dispatch_tool(
+                        handle,
+                        profile,
+                        db,
+                        session_id,
+                        usage_tracker,
+                        toolset,
+                        closed,
+                        guest_turn,
+                        &target,
+                        &args_str,
+                    ))
+                    .await;
+                    if is_err {
+                        any_err = true;
+                    }
+                    let live_cfg = self.config.get();
+                    let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, profile);
+                    let scrubbed = scrub_vault_secrets(&raw_out, &fresh_secrets);
+                    let wrapped = if should_wrap_untrusted(toolset, &target, &args_str) {
+                        wrap_untrusted_tool_result(&target, &scrubbed)
+                    } else {
+                        scrubbed
+                    };
+                    results.push(json!({"name": target, "is_error": is_err, "result": wrapped}));
+                }
+                return (serde_json::to_string_pretty(&results).unwrap_or_default(), any_err, None);
+            }
+        }
+
+        // Unwrap single `tool_call` indirection cleanly so closed_tools & guest_turn apply to the underlying tool too!
         let (effective_name, args_map) = if name == "tool_call" {
             let outer = parse_args_map(raw_args);
             let target = outer.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1145,7 +1394,7 @@ impl RustAgentRuntime {
             return (refusal, true, None);
         }
 
-        // Meta search tools (count-free + batch `queries: [...]`, patch 0009 + Claude Re-measurement #2).
+        // Meta search tools (count-free + batch `queries: [...]` & `names: [...]`, patch 0009 + Claude Re-measurement #2).
         if effective_name == "tool_search" {
             let limit = args_map.get("limit").and_then(Value::as_u64).unwrap_or(5).clamp(1, 50) as usize;
             let queries: Vec<String> = if let Some(arr) = args_map.get("queries").and_then(Value::as_array) {
@@ -1158,8 +1407,16 @@ impl RustAgentRuntime {
             return (run_tool_search_multi(toolset, &queries, limit), false, None);
         }
         if effective_name == "tool_describe" {
-            let n = args_map.get("name").and_then(Value::as_str).unwrap_or("");
-            return (run_tool_describe(toolset, n), false, None);
+            let names: Vec<String> = if let Some(arr) = args_map.get("names").and_then(Value::as_array) {
+                arr.iter().filter_map(Value::as_str).map(str::to_string).collect()
+            } else if let Some(s) = args_map.get("names").and_then(Value::as_str) {
+                vec![s.to_string()]
+            } else if let Some(n) = args_map.get("name").and_then(Value::as_str) {
+                vec![n.to_string()]
+            } else {
+                Vec::new()
+            };
+            return (run_tool_describe_multi(toolset, &names), false, None);
         }
 
         // Fail-closed lookup: tool must exist in resolved scope (guest_turn allowlist enforced here too, patch 0018).
@@ -1250,16 +1507,41 @@ impl RustAgentRuntime {
                     Err(e) => (e, true, None),
                 },
                 "clarify" => {
-                    let q = args_map.get("question").and_then(Value::as_str).unwrap_or("").to_string();
-                    let choices: Vec<String> = args_map
-                        .get("choices")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-                        .unwrap_or_default();
-                    let ans = handle
-                        .ask_clarify(q, choices, Duration::from_secs(profile.clarify_timeout_secs))
-                        .await;
-                    (ans, false, None)
+                    // Support both Hermes' `questions: [{question, choices}]` array and single `{question, choices}`.
+                    let mut answers = Vec::new();
+                    if let Some(Value::Array(qs)) = args_map.get("questions") {
+                        for item in qs {
+                            let q = item.get("question").and_then(Value::as_str).unwrap_or("").to_string();
+                            if q.is_empty() {
+                                continue;
+                            }
+                            let choices: Vec<String> = item
+                                .get("choices")
+                                .and_then(Value::as_array)
+                                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                                .unwrap_or_default();
+                            let ans = handle
+                                .ask_clarify(q.clone(), choices, Duration::from_secs(profile.clarify_timeout_secs))
+                                .await;
+                            answers.push(if qs.len() == 1 { ans } else { format!("{q}: {ans}") });
+                        }
+                        if answers.is_empty() {
+                            ("clarify: missing `question`".into(), true, None)
+                        } else {
+                            (answers.join("\n"), false, None)
+                        }
+                    } else {
+                        let q = args_map.get("question").and_then(Value::as_str).unwrap_or("").to_string();
+                        let choices: Vec<String> = args_map
+                            .get("choices")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                            .unwrap_or_default();
+                        let ans = handle
+                            .ask_clarify(q, choices, Duration::from_secs(profile.clarify_timeout_secs))
+                            .await;
+                        (ans, false, None)
+                    }
                 }
                 "browser_vault" => {
                     let cfg = self.config.get();
@@ -1268,10 +1550,21 @@ impl RustAgentRuntime {
                         Err(e) => (e, true, None),
                     }
                 }
-                "vision_analyze" => match builtin_tools::exec_vision_analyze(&self.http, profile, &args_map).await {
-                    Ok(s) => (s, false, None),
-                    Err(e) => (e, true, None),
-                },
+                "vision_analyze" => {
+                    let cfg = self.config.get();
+                    let vision_model_name = profile
+                        .vision_model
+                        .as_ref()
+                        .map(|m| m.model.as_str())
+                        .unwrap_or(profile.model.model.as_str());
+                    match builtin_tools::exec_vision_analyze_with_config(&self.http, &cfg, profile, &args_map).await {
+                        Ok((s, u)) => {
+                            usage_tracker.record(vision_model_name, &u);
+                            (s, false, None)
+                        }
+                        Err(e) => (e, true, None),
+                    }
+                }
                 "image_generate" => match builtin_tools::exec_image_generate(&self.http, profile, &args_map).await {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
@@ -1294,7 +1587,7 @@ impl RustAgentRuntime {
                     handle.emit("subagent.start", sd);
 
                     let summary = Box::pin(self.run_subagent(
-                        handle, profile, db, session_id, toolset, closed, &goal, &context, max_steps,
+                        handle, profile, db, session_id, usage_tracker, toolset, closed, &goal, &context, max_steps,
                     ))
                     .await;
 
@@ -1394,6 +1687,7 @@ impl RustAgentRuntime {
         profile: &LoadedProfile,
         db: &StateDb,
         session_id: &str,
+        usage_tracker: &Arc<RunUsageTracker>,
         parent_toolset: &tools::ResolvedToolset,
         parent_closed: &ClosedTools,
         goal: &str,
@@ -1438,6 +1732,8 @@ impl RustAgentRuntime {
                 return "Sub-agent cancelled by parent.".into();
             }
             let dump_dir = profile.profile_dir.join("sessions");
+            let tr_sub = usage_tracker.clone();
+            let sub_model = profile.model.model.clone();
             let resp = match chat_with_resilience(
                 &self.http,
                 &profile.model,
@@ -1450,14 +1746,7 @@ impl RustAgentRuntime {
                 Some((dump_dir.as_path(), session_id)),
                 |_| {},
                 |u| {
-                    let _ = db.add_usage(
-                        session_id,
-                        u.input_tokens,
-                        u.output_tokens,
-                        u.cache_read_tokens,
-                        u.cache_write_tokens,
-                        u.reasoning_tokens,
-                    );
+                    tr_sub.record(&sub_model, u);
                 },
             )
             .await
@@ -1490,6 +1779,7 @@ impl RustAgentRuntime {
                     profile,
                     db,
                     session_id,
+                    usage_tracker,
                     parent_toolset,
                     &child_closed,
                     false,

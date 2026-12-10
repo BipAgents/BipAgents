@@ -221,13 +221,17 @@ pub fn meta_search_tools_with_catalog(catalog_desc: String) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "tool_describe".into(),
-            description: "Read the exact parameter schema of a deferred tool before calling it via `tool_call`.".into(),
+            description: "Load the full JSON schemas for tools returned by `tool_search`. Required before `tool_call` if a tool's parameters are unknown. Batch every schema you need into one call.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Exact tool name returned by tool_search"}
-                },
-                "required": ["name"]
+                    "names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Exact tool names (as returned by tool_search). Batch all needed schemas in one call."
+                    },
+                    "name": {"type": "string", "description": "Single exact tool name"}
+                }
             }),
             source: ToolSource::Builtin,
             untrusted: false,
@@ -235,14 +239,25 @@ pub fn meta_search_tools_with_catalog(catalog_desc: String) -> Vec<ToolDef> {
         },
         ToolDef {
             name: "tool_call".into(),
-            description: "Invoke a deferred tool by its exact name and JSON arguments object.".into(),
+            description: "Invoke deferred tools: `calls` is an array of {name, arguments}, one entry per invocation (batch independent calls; results come back in order). Arguments match the schema from `tool_describe`; approvals and hooks apply as usual.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Exact deferred tool name"},
-                    "arguments": {"type": "object", "description": "JSON arguments for the tool"}
-                },
-                "required": ["name"]
+                    "calls": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "Exact tool name to invoke."},
+                                "arguments": {"type": "object", "description": "Arguments matching the tool schema."}
+                            },
+                            "required": ["name", "arguments"]
+                        },
+                        "description": "One or more independent deferred tool invocations."
+                    },
+                    "name": {"type": "string", "description": "Single deferred tool name (when not using `calls`)"},
+                    "arguments": {"type": "object", "description": "JSON arguments for single tool call"}
+                }
             }),
             source: ToolSource::Builtin,
             untrusted: false,
@@ -450,6 +465,24 @@ pub fn run_tool_describe(toolset: &ResolvedToolset, name: &str) -> String {
         .unwrap_or_default(),
         None => format!("Unknown tool `{name}`."),
     }
+}
+
+pub fn run_tool_describe_multi(toolset: &ResolvedToolset, names: &[String]) -> String {
+    if names.len() <= 1 {
+        return run_tool_describe(toolset, names.first().map(String::as_str).unwrap_or(""));
+    }
+    let items: Vec<Value> = names
+        .iter()
+        .map(|name| match toolset.by_name.get(name) {
+            Some(def) => json!({
+                "name": def.name,
+                "description": def.description,
+                "parameters": def.input_schema,
+            }),
+            None => json!({"name": name, "error": format!("Unknown tool `{name}`.")}),
+        })
+        .collect();
+    serde_json::to_string_pretty(&items).unwrap_or_default()
 }
 
 /// Scrubs vault secrets from ANY tool result in raw, single-JSON-escaped, and double-JSON-escaped forms (patch 0013).
