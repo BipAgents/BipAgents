@@ -52,9 +52,11 @@
 //! burn each other's (single-use refresh tokens). No Hermes patch is needed. The app never sees a token, nor does the
 //! model: they're not in config.yaml, not on a command line, not in any answer.
 //!
-//! Safety: `trust: untrusted` makes Hermes ask the person before each tool without `readOnlyHint` (writes, as for
-//! the other services), the souls' CONTENT_RULE keeps what a page says as data, and an agent needs its own protected
-//! space (vault::holder, as the services with a token) to hold the keys.
+//! Safety: `trust: untrusted` makes Hermes ask before each tool without `readOnlyHint`; the bridge answers « once »
+//! itself only for a plain write of an allowlisted service on its own connection for that agent (approval_level.rs
+//! `PLAIN_WRITES`: Notion's create, update, move, duplicate, owner 10/12); every other write (a delete, an update that
+//! bins, another service's) is the person's card. The souls' CONTENT_RULE keeps what a page says as data, and an agent
+//! needs its own protected space (vault::holder, as the services with a token) to hold the keys.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

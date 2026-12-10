@@ -143,10 +143,13 @@ une réparation) et les questions des agents. Aucun site ne demande ton accord (
 - **Tout le reste, l'agent le fait** (décision du 10/12/2026). Ce qui n'est pas critique, le bridge y répond tout de
   suite, par le même code que ton « Oui » : pas de carte, pas de notification, pas d'« Annuler », jamais de ligne dans
   la conversation ; une ligne dans « Ce que tes agents font tout seuls ». Par exemple : ranger, étiqueter ou déplacer
-  des mails, une règle de tri qui ne supprime rien ; écrire dans tes propres services (une page Notion ou tout service
-  MCP, par la porte de confiance de Hermes, reconnue à ses mots exacts avec ou sans sa `pattern_key`, comme le
-  paiement : jusqu'au 10/12 une telle écriture était demandée à chaque fois) ; une note Obsidian, nouvelle, complétée ou
-  modifiée (une copie est gardée avant) ; un document ou une image dans tes documents en ligne, nouveau ou en nouvelle
+  des mails dans un dossier (jamais vers la corbeille : c'est une suppression), une règle de tri qui ne supprime rien ;
+  une écriture simple dans Notion par la connexion du bridge pour cet agent (une LISTE fermée, `PLAIN_WRITES` : créer,
+  changer, déplacer ou dupliquer une page, jamais une modification qui l'archive ou la met à la corbeille ; la porte
+  de confiance de Hermes reconnue à ses mots exacts avec ou sans sa `pattern_key`, comme le paiement ; jusqu'au 10/12
+  une telle écriture était demandée à chaque fois ; l'écriture de tout autre service, GitHub compris, et d'un serveur
+  que tu as ajouté toi-même dans ton Hermes garde sa carte) ; une note Obsidian, nouvelle, complétée ou modifiée (une
+  copie est gardée avant ; vider l'essentiel d'une note est une suppression et demande) ; un document ou une image dans tes documents en ligne, nouveau ou en nouvelle
   version (l'ancienne reste dans l'historique du service ; un autre type, une page HTML ou une archive qui peut aller
   chercher quelque chose à l'ouverture, demande encore) ; un contact Outlook ; des fichiers dans l'espace de l'agent ;
   une routine, un déclencheur ou un veilleur que l'agent crée ou change (voir plus bas). **Le bridge ne répond jamais à
@@ -248,7 +251,8 @@ comptent sont donc celles du code.
   même façon les outils de médias et de travail long (patch 0024).
 - **Les routines, déclencheurs et veilleurs créés par un agent démarrent tout de suite** (décision du 10/12/2026,
   prise en connaissant l'audit PI-6) : plus de carte « La démarrer ? », ni pour un changement de routine fait par
-  l'agent ; l'agent dit qu'il l'a créé, et tu le mets en pause ou le supprimes sur sa page. Un
+  l'agent ; l'agent dit qu'il l'a créé, une ligne dans « Ce que tes agents font tout seuls » note chaque création ou
+  changement, et tu le mets en pause ou le supprimes sur sa page. Un
   veilleur (un connecteur avec `watch`) qui n'utilise aucun de tes secrets est approuvé tout de suite aussi ; celui
   qui en utilise un, et celui d'un modèle, gardent leur carte. Ce qui reste : la règle de contenu plus bas, les mêmes
   plafonds, budgets et freins qu'un tour, et les cartes de ce que chaque passage essaierait ensuite (payer, écrire en
@@ -292,9 +296,9 @@ comptent sont donc celles du code.
 >   09/12/2026, aucun site ne demande de carte).
 > - **Ce qu'on a accepté de perdre le 10/12/2026**, avec la règle unique : une page ou un message qui manipule un
 >   agent peut lui faire **créer une routine, un déclencheur ou un veilleur** qui tourne ensuite seul avec ses outils
->   (audit PI-6), ou en changer un, sans carte ; et écrire ou changer des choses dans tes propres services (une page
->   Notion, une note, un document), chacune gardée dans l'historique du service ou une copie, aucune envoyée à
->   quelqu'un par cette écriture. Tu le vois après, sur la page de la routine et dans « Ce que tes agents font tout
+>   (audit PI-6), ou en changer un, sans carte ; et écrire ou changer des pages de ton Notion (par la connexion du
+>   bridge), tes notes et tes documents, chacun gardé dans l'historique du service ou une copie ; une telle écriture
+>   n'atteint personne d'elle-même (une page partagée dans Notion montre le changement à qui la voit). Tu le vois après, sur la page de la routine et dans « Ce que tes agents font tout
 >   seuls ».
 > - **Ce qu'on a accepté de perdre le 09/12/2026**, avec les cartes de sites : un agent manipulé peut envoyer tes
 >   mails, tes notes ou le texte de ton Carnet **en clair** à n'importe quel site absent des listes (un formulaire,

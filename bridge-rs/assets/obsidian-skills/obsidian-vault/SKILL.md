@@ -12,8 +12,8 @@ The vault is not in your files or your sandbox: reach it only with these tools.
   (`daily: true` for today's daily note, made from their daily template when it doesn't exist yet),
   `obsidian_edit` to replace one exact passage of a note.
 
-Every write shows your person a card first (what changes, word for word); they say yes or no. Their vault is synced to
-all their devices, so:
+A write needs no card: it is done at once (a copy of a changed note is kept first); tell your person in a few words what
+you wrote. Removing most of a note asks them on a card first. Their vault is synced to all their devices, so:
 
 - prefer adding (`obsidian_append`) or a new note (`obsidian_create`) to changing what is there;
 - change existing text (`obsidian_edit`) only when they asked for that change; never rewrite or empty a whole note,

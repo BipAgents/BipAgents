@@ -157,10 +157,13 @@ an offer, a repair) and the agents' questions. No site needs the person's OK (si
 - **Everything else the agent just does** (owner decision 10/12/2026). What is not critical is answered by the bridge
   at once, through the same code as the person's « Oui »: no card, no notification, no « Annuler », never a line in the
   conversation; one line in « Ce que tes agents font tout seuls » (the auto log). Among them: filing, labelling or
-  moving mail and a mail rule that doesn't delete; writing in the person's own services (a page in Notion or any MCP
-  service through Hermes' trust gate, told by Hermes' exact words with or without its `pattern_key`, as the card
-  payment is: a conversation's run comes without the key since Hermes 0.23, and until 10/12 such a write was asked
-  each time); a note in Obsidian, new, added to or changed (a copy is kept first); a document or a picture in their
+  moving mail into a folder (never into the trash: that is a delete) and a mail rule that doesn't delete; a plain
+  write in Notion through the bridge's own connection for that agent (an ALLOWLIST, `PLAIN_WRITES`: creating,
+  updating, moving or duplicating a page, never an update that archives or bins it; Hermes' trust gate told by its
+  exact words with or without its `pattern_key`, as the card payment is: a conversation's run comes without the key
+  since Hermes 0.23, and until 10/12 such a write was asked each time; any other service's write, GitHub's included,
+  and a server the person set up in their own Hermes keep their card); a note in Obsidian, new, added to or changed
+  (a copy is kept first; removing most of a note is a delete and asks); a document or a picture in their
   online documents, new or a new version (the old one stays in the service's history; another type, an HTML page or an
   archive that may fetch something when opened, still asks, review B1); a contact in Outlook; files in the agent's own
   space; a routine, a trigger or a watcher its agent makes or changes (below). **Critical kinds are never answered by
@@ -253,8 +256,9 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   of the prompt and nothing is written to the agent's memory. A Live call closes media and long-work tools the same way
   (patch 0024).
 - **Agent-made routines, triggers and watchers start at once** (owner decision 10/12/2026, made knowing audit PI-6): no
-  « La démarrer ? » card any more, nor one for an agent's change of a routine; the agent says it made
-  it, and the person pauses or deletes it on its page. A watcher (a connector with `watch`) that uses none of the
+  « La démarrer ? » card any more, nor one for an agent's change of a routine; the agent says it made it, a line in
+  « Ce que tes agents font tout seuls » records each one made or changed, and the person pauses or deletes it on its
+  page. A watcher (a connector with `watch`) that uses none of the
   person's secrets is approved at once too; one that uses a secret, and a template's, keeps its card. What still
   stands: the content rule below, a routine's runs with the same caps, budget and brakes as any turn, and the cards of
   what each run may then try (a payment, a message in the person's name, a deletion). Cards made before 10/12 (a
@@ -291,9 +295,10 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 >   **send what it read to any site** (since 09/12/2026, no site needs a card).
 > - **What we gave up on 10/12/2026**, with the one rule: a page or a message that steers an agent can make it **set up
 >   a routine, a trigger or a watcher** that keeps running unattended with its tools (audit PI-6), or change one, with
->   no card; and write or change things in the person's own services (a Notion page, a note, a document), each kept in
->   the service's history or a copy, none sent to anyone by that write. The person sees it afterwards on the
->   routine's page and in « Ce que tes agents font tout seuls ».
+>   no card; and write or change pages in their Notion (through the bridge's own connection), their notes and their
+>   documents, each kept in the service's history or a copy; such a write reaches nobody by itself (a page shared in
+>   Notion shows the change to whoever it is shared with). The person sees it afterwards on the routine's page and in
+>   « Ce que tes agents font tout seuls ».
 > - **What we gave up on 09/12/2026**, with the site cards: a steered agent can send the person's mail, notes or
 >   Carnet text **in plain words** to any site not on the lists (a form, an address, an upload, a program's request):
 >   the quick check catches secrets, card numbers, encoded blobs and known-bad sites, not readable text. There is no
