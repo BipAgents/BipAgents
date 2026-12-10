@@ -458,12 +458,138 @@ SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task pro
     tools
 }
 
-/// Web search matching Hermes v0.23.6 backend ladder (`tools/web_tools.py` + `plugins/web/firecrawl/provider.py`):
-/// 1. Configured keyed/self-hosted backends (`TAVILY_API_KEY`, `EXA_API_KEY`, `BRAVE_API_KEY` / `BRAVE_SEARCH_API_KEY`,
-///    `FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL`, `SEARXNG_URL`),
-/// 2. Explicit `WEB_SEARCH_BACKEND=ddg` HTML fallback,
-/// 3. Default keyless Firecrawl v2 search (`POST https://api.firecrawl.dev/v2/search`, no auth header — exact Hermes 0.23.6 default!).
+/// Web search for BipAgents 1.3 (local-first, zero third-party keyless leaks):
+/// 1. User's own explicit API key / endpoint in their profile `.env` (`TAVILY_API_KEY`, `EXA_API_KEY`,
+///    `BRAVE_API_KEY` / `BRAVE_SEARCH_API_KEY`, `FIRECRAWL_API_KEY` / `FIRECRAWL_API_URL`, `SEARXNG_URL`, `WEBSURFX_URL`),
+/// 2. Local per-server search engine (`[search]` in `bridge.toml`, default `websurfx` on `http://127.0.0.1:8888`,
+///    or `searxng` when `backend = "searxng"`).
+///
+/// NEVER falls back to keyless third-party services (Exa, Parallel, Firecrawl, Keenable, etc.): if the local search
+/// engine is down or returns an error, report it clearly to the agent instead of sending user queries elsewhere.
 pub async fn exec_web_search(http: &reqwest::Client, profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
+    exec_web_search_with_config(http, &crate::config::Config::with_key(""), profile, args).await
+}
+
+async fn query_websurfx(http: &reqwest::Client, base: &str, query: &str, limit: usize) -> Result<String, String> {
+    let url = format!("{}/search", base.trim_end_matches('/'));
+    let resp = http
+        .get(&url)
+        .query(&[("q", query), ("json", "true")])
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .map_err(|e| format!("Le moteur de recherche web local (websurfx) n'est pas joignable : {e}"))?;
+    let status = resp.status();
+    let body = read_capped_text(resp, MAX_WEB_EXTRACT_BYTES).await?;
+    if !status.is_success() {
+        return Err(format!(
+            "Le moteur de recherche web local (websurfx) a répondu HTTP {status} : {}",
+            body.chars().take(200).collect::<String>()
+        ));
+    }
+    let v: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Réponse JSON invalide du moteur de recherche local (websurfx) : {e}"))?;
+    let results: Vec<Value> = v
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(limit)
+                .map(|r| {
+                    let engines: Vec<&str> = r
+                        .get("engine")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let raw_url = r.get("url").and_then(Value::as_str).unwrap_or("").trim();
+                    let norm_url = if !raw_url.is_empty() && !raw_url.starts_with("http://") && !raw_url.starts_with("https://") {
+                        format!("https://{raw_url}")
+                    } else {
+                        raw_url.to_string()
+                    };
+                    let snippet = strip_html(r.get("description").and_then(Value::as_str).unwrap_or(""));
+                    json!({
+                        "title": strip_html(r.get("title").and_then(Value::as_str).unwrap_or("")),
+                        "url": norm_url,
+                        "snippet": snippet,
+                        "engines": engines,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if results.is_empty() {
+        let errs: Vec<String> = v
+            .get("engineErrorsInfo")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| {
+                        let eng = e.get("engine").and_then(Value::as_str).unwrap_or("?");
+                        let msg = e.get("error").and_then(Value::as_str).unwrap_or("");
+                        (!msg.is_empty()).then(|| format!("{eng}: {msg}"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        return Ok(serde_json::to_string_pretty(&json!({
+            "query": query,
+            "results": [],
+            "note": if errs.is_empty() {
+                "Aucun résultat trouvé pour cette requête.".to_string()
+            } else {
+                format!("Aucun résultat trouvé (moteurs : {}).", errs.join("; "))
+            }
+        }))
+        .unwrap_or_default());
+    }
+    Ok(serde_json::to_string_pretty(&json!({"query": query, "results": results})).unwrap_or_default())
+}
+
+async fn query_searxng(http: &reqwest::Client, base: &str, query: &str, limit: usize) -> Result<String, String> {
+    let url = format!("{}/search", base.trim_end_matches('/'));
+    let resp = http
+        .get(&url)
+        .query(&[("q", query), ("format", "json")])
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .map_err(|e| format!("Le moteur de recherche web local (SearXNG) n'est pas joignable : {e}"))?;
+    let status = resp.status();
+    let body = read_capped_text(resp, MAX_WEB_EXTRACT_BYTES).await?;
+    if !status.is_success() {
+        return Err(format!(
+            "Le moteur de recherche web local (SearXNG) a répondu HTTP {status} : {}",
+            body.chars().take(200).collect::<String>()
+        ));
+    }
+    let v: Value = serde_json::from_str(&body)
+        .map_err(|e| format!("Réponse JSON invalide du moteur de recherche local (SearXNG) : {e}"))?;
+    let results: Vec<Value> = v
+        .get("results")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(limit)
+                .map(|r| {
+                    json!({
+                        "title": r.get("title").and_then(Value::as_str).unwrap_or(""),
+                        "url": r.get("url").and_then(Value::as_str).unwrap_or(""),
+                        "snippet": r.get("content").and_then(Value::as_str).unwrap_or(""),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(serde_json::to_string_pretty(&json!({"query": query, "results": results})).unwrap_or_default())
+}
+
+pub async fn exec_web_search_with_config(
+    http: &reqwest::Client,
+    config: &crate::config::Config,
+    profile: &LoadedProfile,
+    args: &Map<String, Value>,
+) -> Result<String, String> {
     let query = args
         .get("query")
         .and_then(Value::as_str)
@@ -573,111 +699,40 @@ pub async fn exec_web_search(http: &reqwest::Client, profile: &LoadedProfile, ar
         }
     }
 
-    // 5. SearXNG (`SEARXNG_URL`)
+    // 5. Explicit SearXNG (`SEARXNG_URL` in profile `.env`)
     if let Some(base) = profile.env.get("SEARXNG_URL").filter(|u| !u.is_empty()) {
-        let url = format!("{}/search", base.trim_end_matches('/'));
-        let resp = http
-            .get(&url)
-            .query(&[("q", query), ("format", "json")])
-            .timeout(Duration::from_secs(25))
-            .send()
-            .await
-            .map_err(|e| format!("searxng search failed: {e}"))?;
-        if resp.status().is_success() {
-            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-            let results: Vec<Value> = v
-                .get("results")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .take(limit)
-                        .map(|r| {
-                            json!({
-                                "title": r.get("title").and_then(Value::as_str).unwrap_or(""),
-                                "url": r.get("url").and_then(Value::as_str).unwrap_or(""),
-                                "snippet": r.get("content").and_then(Value::as_str).unwrap_or(""),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            return Ok(serde_json::to_string_pretty(&json!({"results": results})).unwrap_or_default());
-        }
-        configured_err = Some(format!("searxng search HTTP {}", resp.status()));
+        return query_searxng(http, base, query, limit).await;
     }
 
-    // 6. Explicit opt-in DuckDuckGo HTML fallback
-    let ddg_opted_in = profile
-        .env
-        .get("WEB_SEARCH_BACKEND")
-        .is_some_and(|v| v.eq_ignore_ascii_case("ddg") || v.eq_ignore_ascii_case("duckduckgo"))
-        || profile.env.get("WEB_SEARCH_DDG").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if ddg_opted_in {
-        let resp = http
-            .post("https://html.duckduckgo.com/html/")
-            .header("User-Agent", "Mozilla/5.0 (compatible; BipAgents/1.2)")
-            .form(&[("q", query)])
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await
-            .map_err(|e| format!("web_search request failed: {e}"))?;
-        let html = read_capped_text(resp, MAX_WEB_EXTRACT_BYTES).await?;
-        let link_re = Regex::new(r#"(?is)<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#).unwrap();
-        let snip_re = Regex::new(r#"(?is)<a[^>]*class="result__snippet"[^>]*>(.*?)</a>"#).unwrap();
-        let snips: Vec<String> = snip_re.captures_iter(&html).map(|c| strip_html(&c[1])).collect();
-
-        let mut results = Vec::new();
-        for (idx, cap) in link_re.captures_iter(&html).take(limit).enumerate() {
-            let mut href = cap[1].to_string();
-            if let Some(u) = href.split("uddg=").nth(1) {
-                let raw = u.split('&').next().unwrap_or(u);
-                href = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
-            }
-            results.push(json!({
-                "title": strip_html(&cap[2]),
-                "url": href,
-                "snippet": snips.get(idx).cloned().unwrap_or_default(),
-            }));
-        }
-        return Ok(serde_json::to_string_pretty(&json!({"query": query, "results": results})).unwrap_or_default());
+    // 6. Explicit websurfx (`WEBSURFX_URL` in profile `.env`)
+    if let Some(base) = profile.env.get("WEBSURFX_URL").filter(|u| !u.is_empty()) {
+        return query_websurfx(http, base, query, limit).await;
     }
 
     if let Some(err) = configured_err {
         return Err(err);
     }
 
-    // 7. Default keyless Firecrawl v2 search (exact Hermes 0.23.6 `_KeylessFirecrawlClient` behavior: no auth header,
-    //    opt-out via `WEB_SEARCH_BACKEND=off` for offline tests).
+    // 7. Local per-server search engine (`[search]` in bridge.toml: websurfx by default, or searxng; NEVER keyless external APIs!).
     if profile
         .env
         .get("WEB_SEARCH_BACKEND")
         .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "off" | "none" | "disabled"))
+        || config.search.backend == "off"
     {
-        return Err("web_search: disabled by WEB_SEARCH_BACKEND".into());
+        return Err("La recherche web est désactivée sur cette place.".into());
     }
-    let keyless_base = profile
-        .env
-        .get("FIRECRAWL_KEYLESS_URL")
-        .filter(|u| !u.is_empty())
-        .map(|u| u.trim_end_matches('/').to_string())
-        .unwrap_or_else(|| "https://api.firecrawl.dev".to_string());
-    let resp = http
-        .post(format!("{keyless_base}/v2/search"))
-        .header("Content-Type", "application/json")
-        .timeout(Duration::from_secs(30))
-        .json(&json!({"query": query, "limit": limit}))
-        .send()
-        .await
-        .map_err(|e| format!("web_search request failed: {e}"))?;
-    let status = resp.status();
-    let body = read_capped_text(resp, MAX_WEB_EXTRACT_BYTES).await?;
-    if status.is_success() {
-        if let Ok(v) = serde_json::from_str::<Value>(&body) {
-            return Ok(serde_json::to_string_pretty(&v).unwrap_or(body));
-        }
-        return Ok(body);
+    let local_url = std::env::var("BIPAGENTS_SEARCH_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| config.search.url.clone());
+    if local_url.trim().is_empty() {
+        return Err("Aucun moteur de recherche web local n'est configuré.".into());
     }
-    Err(format!("web_search failed (HTTP {status}): {}", body.chars().take(240).collect::<String>()))
+    match config.search.backend.as_str() {
+        "websurfx" => query_websurfx(http, &local_url, query, limit).await,
+        _ => query_searxng(http, &local_url, query, limit).await,
+    }
 }
 
 /// Returns true if `ip` is loopback, private, link-local, CGNAT/Tailscale (100.64.0.0/10), cloud metadata,
@@ -1025,6 +1080,18 @@ fn is_container_volume_path(raw: &str) -> bool {
         .any(|p| t == *p || t.starts_with(&format!("{p}/")))
 }
 
+pub(crate) fn container_read_file_python_cmd(raw: &str, offset_1: usize, limit: usize) -> Result<String, String> {
+    let offset_1 = offset_1.max(1);
+    let skip = offset_1 - 1;
+    let end = skip.saturating_add(limit.clamp(1, 2000));
+    let q = shlex::try_quote(raw).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "python3 -c 'import sys, pathlib; p = pathlib.Path(sys.argv[1]); \
+         (print(\"\\n\".join(sorted((x.name + (\"/\" if x.is_dir() else \"\")) for x in p.iterdir()))) if p.is_dir() \
+         else print(\"\\n\".join(f\"{{i}}|{{l}}\" for i, l in enumerate(p.read_text(encoding=\"utf-8\", errors=\"replace\").splitlines()[{skip}:{end}], {offset_1}))))' {q}"
+    ))
+}
+
 pub async fn exec_read_file_with_config(
     config: &crate::config::Config,
     profile: &LoadedProfile,
@@ -1033,10 +1100,9 @@ pub async fn exec_read_file_with_config(
     let raw = args.get("path").and_then(Value::as_str).ok_or("read_file: missing `path`")?;
     // Hermes `offset` is 1-indexed (default 1); treat 0 and 1 identically as start-of-file.
     let offset_1 = args.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
-    let skip = offset_1 - 1;
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(400).clamp(1, 2000) as usize;
 
-    // Claude Step 3 re-measurement #6: Podman named volumes (`/partage`, `/fichiers`, `/envoi`, `/lecture`) live
+    // Claude Step 3 re-measurement #6 & Step 3c #1: Podman named volumes (`/partage`, `/fichiers`, `/envoi`, `/lecture`) live
     // inside the agent's sandbox container — read them INSIDE the container (never on the host)!
     if is_container_volume_path(raw)
         && matches!(
@@ -1045,13 +1111,7 @@ pub async fn exec_read_file_with_config(
         )
         && open_readable_file_beneath(profile, raw).is_err()
     {
-        let q = shlex::try_quote(raw).map_err(|e| e.to_string())?;
-        let py_cmd = format!(
-            "python3 -c 'import sys, pathlib; p = pathlib.Path(sys.argv[1]); \
-             (print(\"\\n\".join(sorted((x.name + (\"/\" if x.is_dir() else \"\")) for x in p.iterdir()))) if p.is_dir() \
-             else print(\"\\n\".join(f\"{{i}}|{{l}}\" for i, l in enumerate(p.read_text(encoding=\"utf-8\", errors=\"replace\").splitlines(), 1)[{skip}:{end}])))' {q}",
-            end = skip.saturating_add(limit)
-        );
+        let py_cmd = container_read_file_python_cmd(raw, offset_1, limit)?;
         let mut targs = Map::new();
         targs.insert("command".into(), json!(py_cmd));
         targs.insert("timeout".into(), json!(15));

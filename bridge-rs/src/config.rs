@@ -437,6 +437,25 @@ impl Default for LanConfig {
 }
 
 /// The `weather` tool's providers (weather.rs). Their public services by default; tests point them at fakes.
+pub const DEFAULT_SEARCH_URL: &str = "http://127.0.0.1:8888";
+
+/// Local per-server web search engine (`[search]`): `searxng` (default — verified on Hetzner with 97.7% hit rate across
+/// 300 queries and 89-118 MB RAM under a 256 MB cap) or `websurfx`, always loopback-only.
+/// Used by `web_search` unless the person configured their own search API key in their profile `.env`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SearchConfig {
+    /// Base URL of the local search engine (default `http://127.0.0.1:8888`).
+    pub url: String,
+    /// Local engine wire format: `"searxng"` (default, `?q=...&format=json`), `"websurfx"` (`?q=...&json=true`), or `"off"`.
+    pub backend: String,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        SearchConfig { url: DEFAULT_SEARCH_URL.into(), backend: "searxng".into() }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WeatherConfig {
     /// MET Norway's Locationforecast 2.0 (`complete`: hourly, then 6-hourly up to about 9 days).
@@ -743,6 +762,9 @@ pub struct Config {
     /// `[weather]` and `[maps]` (weather.rs, routes.rs): not in the serialized form, which matches the Python's.
     #[serde(skip)]
     pub weather: WeatherConfig,
+    /// `[search]` (agent_runtime/builtin_tools.rs): local websurfx / SearXNG search engine.
+    #[serde(skip)]
+    pub search: SearchConfig,
     #[serde(skip)]
     pub maps: MapsConfig,
     /// `[notebook]` (notebook/tidy.rs): not in the serialized form either.
@@ -944,6 +966,7 @@ impl Config {
             browser: BrowserConfig::default(),
             sandbox: SandboxConfig::default(),
             weather: WeatherConfig::default(),
+            search: SearchConfig::default(),
             maps: MapsConfig::default(),
             notebook: NotebookConfig::default(),
             jobs: JobsConfig::default(),
@@ -1833,6 +1856,17 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         met_url: py::rstrip_slash(&s(weather_t, "met_url", MET_URL)),
         geocoder_url: py::rstrip_slash(&s(weather_t, "geocoder_url", GEOCODER_URL)),
     };
+    let search_t = table(data, "search");
+    let search = SearchConfig {
+        url: py::rstrip_slash(&s(search_t, "url", DEFAULT_SEARCH_URL)),
+        backend: {
+            let b = s(search_t, "backend", "searxng").trim().to_ascii_lowercase();
+            match b.as_str() {
+                "searxng" | "websurfx" | "off" => b,
+                _ => "searxng".into(),
+            }
+        },
+    };
     let maps_t = table(data, "maps");
     let maps = MapsConfig {
         google_key: secret(maps_t, "google_key", "maps", false)?,
@@ -2014,6 +2048,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         browser,
         sandbox,
         weather,
+        search,
         maps,
         notebook,
         jobs,

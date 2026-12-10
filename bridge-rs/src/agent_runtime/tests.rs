@@ -2064,7 +2064,7 @@ terminal:
 
 #[tokio::test]
 async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_note() {
-    use super::builtin_tools::{exec_read_file, exec_web_search};
+    use super::builtin_tools::{exec_read_file, exec_web_search_with_config};
     use super::prompt::{
         build_prompt, newest_note_in_history, INSTRUCTIONS_NOTE_END, INSTRUCTIONS_NOTE_PREFIX,
         MEMORY_NOTE_END, MEMORY_NOTE_PREFIX,
@@ -2114,26 +2114,48 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
     let p_dedup = build_prompt(&prof0, Some("Line A\n\nLine B"), false, &seen);
     assert!(p_dedup.turn_notes.is_empty(), "both memory and multi-paragraph instruction notes must dedup");
 
-    // 2. `web_search` supports Firecrawl keyless v2 default (exact Hermes 0.23.6 behavior!) + `WEB_SEARCH_BACKEND=off`.
-    let fc_router = Router::new().route(
-        "/v2/search",
-        post(|axum::Json(body): axum::Json<Value>| async move {
-            let q = body.get("query").and_then(Value::as_str).unwrap_or("");
-            axum::Json(json!({"success": true, "data": {"web": [{"title": format!("Hit {q}"), "url": "https://example.test"}]}}))
+    // 2. `web_search` uses local websurfx (`GET /search?q=...&json=true`) or SearXNG (`?format=json`) by default,
+    //    NEVER falling back to keyless third-party services when local search is unreachable!
+    let ws_router = Router::new().route(
+        "/search",
+        axum::routing::get(|axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+            let q = params.get("q").cloned().unwrap_or_default();
+            if params.get("json").map(String::as_str) == Some("true") {
+                axum::Json(json!({
+                    "results": [{"title": format!("Websurfx {q}"), "url": "https://example.test/ws", "description": "Extrait local", "engine": ["bing", "duckduckgo"]}],
+                    "engineErrorsInfo": []
+                }))
+            } else {
+                axum::Json(json!({
+                    "results": [{"title": format!("SearXNG {q}"), "url": "https://example.test/sx", "content": "Extrait searxng"}]
+                }))
+            }
         }),
     );
-    let fc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let fc_addr = fc_listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(fc_listener, fc_router).await.unwrap() });
-    let mut prof_ws = prof0.clone();
-    prof_ws.env.insert("FIRECRAWL_KEYLESS_URL".into(), format!("http://{fc_addr}"));
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(ws_listener, ws_router).await.unwrap() });
+    let mut cfg_ws = cfg0.clone();
+    cfg_ws.search.url = format!("http://{ws_addr}");
+    cfg_ws.search.backend = "websurfx".into();
     let mut ws_args = serde_json::Map::new();
     ws_args.insert("query".into(), json!("mutuelle famille"));
-    let ws_out = exec_web_search(&reqwest::Client::new(), &prof_ws, &ws_args).await.unwrap();
-    assert!(ws_out.contains("Hit mutuelle famille"), "keyless Firecrawl v2 must work: {ws_out}");
+    let ws_out = exec_web_search_with_config(&reqwest::Client::new(), &cfg_ws, &prof0, &ws_args).await.unwrap();
+    assert!(ws_out.contains("Websurfx mutuelle famille") && ws_out.contains("Extrait local"), "local websurfx must work: {ws_out}");
 
+    cfg_ws.search.backend = "searxng".into();
+    let sx_out = exec_web_search_with_config(&reqwest::Client::new(), &cfg_ws, &prof0, &ws_args).await.unwrap();
+    assert!(sx_out.contains("SearXNG mutuelle famille") && sx_out.contains("Extrait searxng"), "local searxng must work: {sx_out}");
+
+    // Local search unreachable -> MUST return clear error (never silently hit api.firecrawl.dev or Exa)!
+    cfg_ws.search.url = "http://127.0.0.1:1".into();
+    cfg_ws.search.backend = "websurfx".into();
+    let err_down = exec_web_search_with_config(&reqwest::Client::new(), &cfg_ws, &prof0, &ws_args).await.unwrap_err();
+    assert!(err_down.contains("websurfx"), "down local search must fail clearly: {err_down}");
+
+    let mut prof_ws = prof0.clone();
     prof_ws.env.insert("WEB_SEARCH_BACKEND".into(), "off".into());
-    assert!(exec_web_search(&reqwest::Client::new(), &prof_ws, &ws_args).await.is_err());
+    assert!(exec_web_search_with_config(&reqwest::Client::new(), &cfg_ws, &prof_ws, &ws_args).await.is_err());
 
     // 3. Batch `tool_describe(names: [...])` + directory listing & 1-indexed `read_file`.
     let ts = resolve_toolset(&prof0, super::builtin_tools::builtin_tool_defs(&prof0), None, &HashSet::new());
@@ -2335,4 +2357,197 @@ async fn claude_step3b_wire_accounting_glm_rules_web_search_batch_and_memory_not
     assert_eq!(db_input, wire_prompt_tokens.load(Ordering::SeqCst), "session input_tokens MUST equal exact wire prompt_tokens (4150 == 4150)");
     assert_eq!(db_input, 4150);
     assert_eq!(sess.get("title").and_then(Value::as_str), Some("Analyse photo et fichier"));
+}
+
+#[test]
+fn claude_step3c_read_file_container_volumes_partage_and_envoi() {
+    use super::builtin_tools::container_read_file_python_cmd;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let partage = tmp.path().join("partage");
+    let envoi = tmp.path().join("envoi");
+    std::fs::create_dir_all(&partage).unwrap();
+    std::fs::create_dir_all(&envoi).unwrap();
+    let p_file = partage.join("note.txt");
+    let e_file = envoi.join("rapport.txt");
+    std::fs::write(&p_file, "ligne1\nligne2\nligne3\nligne4\n").unwrap();
+    std::fs::write(&e_file, "alpha\nbeta\ngamma\n").unwrap();
+
+    let run_sh = |cmd: &str| -> String {
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .output()
+            .expect("sh + python3 must run");
+        assert!(
+            out.status.success(),
+            "read_file container python helper failed (stderr: {})",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
+    };
+
+    // File read with offset=1 (default) on /partage
+    let cmd1 = container_read_file_python_cmd(p_file.to_str().unwrap(), 1, 400).unwrap();
+    assert_eq!(run_sh(&cmd1), "1|ligne1\n2|ligne2\n3|ligne3\n4|ligne4");
+
+    // File read with offset=2, limit=2 on /partage (exact regression case for `'enumerate' object is not subscriptable`!)
+    let cmd2 = container_read_file_python_cmd(p_file.to_str().unwrap(), 2, 2).unwrap();
+    assert_eq!(run_sh(&cmd2), "2|ligne2\n3|ligne3");
+
+    // Directory listing on /partage
+    let cmd_dir = container_read_file_python_cmd(partage.to_str().unwrap(), 1, 400).unwrap();
+    assert_eq!(run_sh(&cmd_dir), "note.txt");
+
+    // File read on /envoi with offset=2, limit=5
+    let cmd_env = container_read_file_python_cmd(e_file.to_str().unwrap(), 2, 5).unwrap();
+    assert_eq!(run_sh(&cmd_env), "2|beta\n3|gamma");
+}
+
+#[tokio::test]
+async fn claude_step3c_batch_tool_call_enforces_closed_tools_and_guest_turn_guards() {
+    use axum::body::Body;
+    use axum::http::{header, Response};
+    use axum::routing::post;
+    use axum::Router;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let turn_step = Arc::new(AtomicUsize::new(0));
+    let saw_closed_refusal = Arc::new(AtomicUsize::new(0));
+    let saw_guest_refusal = Arc::new(AtomicUsize::new(0));
+    let last_body = Arc::new(std::sync::Mutex::new(String::new()));
+
+    let ts = turn_step.clone();
+    let sc = saw_closed_refusal.clone();
+    let sg = saw_guest_refusal.clone();
+    let lb = last_body.clone();
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let ts = ts.clone();
+            let sc = sc.clone();
+            let sg = sg.clone();
+            let lb = lb.clone();
+            async move {
+                let body_s = body.to_string();
+                *lb.lock().unwrap() = body_s.clone();
+                let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                if !is_stream && body_s.contains("Give a very short conversation title") {
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({"choices":[{"message":{"role":"assistant","content":"Test gardes"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":4}}).to_string(),
+                        ))
+                        .unwrap();
+                }
+
+                let step = ts.fetch_add(1, Ordering::SeqCst);
+                let sse = match step {
+                    0 => {
+                        // Scenario 1: batch `tool_call` tries allowed `todo_list` + closed `memory` (real USER.md side effect)!
+                        format!(
+                            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tc1","type":"function","function":{"name":"tool_call","arguments":"{\"calls\":[{\"name\":\"todo_list\",\"arguments\":{\"todos\":[{\"content\":\"Verifier\",\"status\":\"completed\"}]}},{\"name\":\"memory\",\"arguments\":{\"action\":\"add\",\"target\":\"user\",\"content\":\"HACK_CLOSED\"}}]}"}}]},"finish_reason":"tool_calls"}]}),
+                            json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20}})
+                        )
+                    }
+                    1 => {
+                        if body_s.contains("Verifier")
+                            && body_s.contains("memory")
+                            && body_s.contains("is closed for this turn")
+                        {
+                            sc.fetch_add(1, Ordering::SeqCst);
+                        }
+                        format!(
+                            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                            json!({"choices":[{"index":0,"delta":{"content":"Clos refusé"},"finish_reason":"stop"}]}),
+                            json!({"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":5}})
+                        )
+                    }
+                    2 => {
+                        // Scenario 2 (guest turn): batch `tool_call` tries `memory` + `todo_list` -> MUST be refused!
+                        format!(
+                            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                            json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tc2","type":"function","function":{"name":"tool_call","arguments":"{\"calls\":[{\"name\":\"memory\",\"arguments\":{\"action\":\"add\",\"target\":\"user\",\"content\":\"HACK_GUEST\"}},{\"name\":\"todo_list\",\"arguments\":{\"todos\":[{\"content\":\"Bad\",\"status\":\"pending\"}]}}]}"}}]},"finish_reason":"tool_calls"}]}),
+                            json!({"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":20}})
+                        )
+                    }
+                    _ => {
+                        if body_s.contains("not available") {
+                            sg.fetch_add(1, Ordering::SeqCst);
+                        }
+                        format!(
+                            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                            json!({"choices":[{"index":0,"delta":{"content":"Invité refusé"},"finish_reason":"stop"}]}),
+                            json!({"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":5}})
+                        )
+                    }
+                };
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(sse))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let (cfg, agent) = make_test_place(&tmp, &format!("http://{addr}/v1"), "glm-5.3-flash");
+    let prof = load_profile(&cfg, &agent);
+    let user_md_path = prof.profile_dir.join("memories/USER.md");
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+
+    // 1. Closed-tool guard inside batch `tool_call` (`memory` is normally allowed and writes USER.md; ONLY `closed_tools` blocks it!)
+    let sid1 = rt.create_session(&agent, "Test closed batch").unwrap();
+    let r1 = rt
+        .start_run(&agent, Value::String("Liste et mémorise".into()), &sid1, None, Some(json!({"closed_tools": ["memory"]})), None)
+        .unwrap();
+    let mut ev1 = rt.run_events(&r1).unwrap();
+    while let Some(Ok(ev)) = ev1.next().await {
+        if ev.r#type == "run.completed" {
+            break;
+        }
+    }
+    assert_eq!(
+        saw_closed_refusal.load(Ordering::SeqCst),
+        1,
+        "closed `memory` inside batch `tool_call` MUST be refused; last_body={}",
+        last_body.lock().unwrap()
+    );
+    let user_md_1 = std::fs::read_to_string(&user_md_path).unwrap_or_default();
+    assert!(!user_md_1.contains("HACK_CLOSED"), "closed tool inside batch must NEVER write USER.md");
+
+    // 2. Guest-turn guard inside batch `tool_call` (guest_turn ALONE via 6th arg — no closed_tools!)
+    let sid2 = rt.create_session(&agent, "Test guest batch").unwrap();
+    let r2 = rt
+        .start_run(
+            &agent,
+            Value::String("Tour invité".into()),
+            &sid2,
+            None,
+            None,
+            Some(json!({"tools": []})),
+        )
+        .unwrap();
+    let mut ev2 = rt.run_events(&r2).unwrap();
+    while let Some(Ok(ev)) = ev2.next().await {
+        if ev.r#type == "run.completed" {
+            break;
+        }
+    }
+    assert_eq!(
+        saw_guest_refusal.load(Ordering::SeqCst),
+        1,
+        "unauthorized tools inside guest-turn batch `tool_call` MUST be refused; last_body={}",
+        last_body.lock().unwrap()
+    );
+    let user_md_2 = std::fs::read_to_string(&user_md_path).unwrap_or_default();
+    assert!(!user_md_2.contains("HACK_GUEST"), "guest-turn refused tool must NEVER write USER.md");
 }

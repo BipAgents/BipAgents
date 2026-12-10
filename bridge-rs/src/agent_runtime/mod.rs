@@ -1339,6 +1339,12 @@ impl RustAgentRuntime {
         // Support Hermes' batched `tool_call(calls=[{name, arguments}, ...])` with full fail-closed `closed_tools`,
         // `guest_turn`, secret scrubbing, and `<untrusted_tool_result>` wrapping on EVERY inner call!
         if name == "tool_call" {
+            if let Some(refusal) = closed.refusal_for("tool_call") {
+                return (refusal, true, None);
+            }
+            if guest_turn && !toolset.by_name.contains_key("tool_call") {
+                return ("Tool `tool_call` is not available for this turn.".into(), true, None);
+            }
             let outer = parse_args_map(raw_args);
             if let Some(Value::Array(calls)) = outer.get("calls") {
                 if calls.is_empty() {
@@ -1348,6 +1354,11 @@ impl RustAgentRuntime {
                 let mut any_err = false;
                 for item in calls {
                     let target = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    if target == "tool_call" {
+                        any_err = true;
+                        results.push(json!({"name": target, "is_error": true, "result": "Nested `tool_call` is not permitted."}));
+                        continue;
+                    }
                     let args_str = item
                         .get("arguments")
                         .map(|v| v.to_string())
@@ -1433,10 +1444,13 @@ impl RustAgentRuntime {
 
         match &def.source {
             ToolSource::Builtin => match effective_name.as_str() {
-                "web_search" => match builtin_tools::exec_web_search(&self.http, profile, &args_map).await {
-                    Ok(s) => (s, false, None),
-                    Err(e) => (e, true, None),
-                },
+                "web_search" => {
+                    let cfg = self.config.get();
+                    match builtin_tools::exec_web_search_with_config(&self.http, &cfg, profile, &args_map).await {
+                        Ok(s) => (s, false, None),
+                        Err(e) => (e, true, None),
+                    }
+                }
                 "web_extract" => match builtin_tools::exec_web_extract(&self.http, &args_map).await {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
