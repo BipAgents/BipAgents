@@ -1590,9 +1590,9 @@ async fn claude_remeasurement_2_to_10_catalog_stealth_taming_untrusted_glm_skill
     std::fs::write(&cfg_json_path, json!({"cache": cache_path}).to_string()).unwrap();
 
     let mut cfg_yaml = std::fs::read_to_string(prof_dir.join("config.yaml")).unwrap();
-    cfg_yaml.push_str(&format!(
-        "browser:\n  vault_only: true\n  cdp_url: http://127.0.0.1:19222\n  stealth:\n    enabled: true\n"
-    ));
+    cfg_yaml.push_str(
+        "browser:\n  vault_only: true\n  cdp_url: http://127.0.0.1:19222\n  stealth:\n    enabled: true\n",
+    );
     cfg_yaml.push_str(&format!(
         "  stealth:\n    command: /usr/bin/true\n    args:\n      - {}\n",
         cfg_json_path.to_string_lossy()

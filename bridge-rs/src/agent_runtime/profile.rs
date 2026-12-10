@@ -340,8 +340,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         if !v.is_empty() {
             v
         } else {
-            let h = string_list_at(&hub_cfg, &["model", "provider_order"]);
-            h
+            string_list_at(&hub_cfg, &["model", "provider_order"])
         }
     };
     let extra_body = resolve_extra_body(&cfg, &hub_cfg, &base_url, &model_name, &provider_order);

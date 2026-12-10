@@ -1668,8 +1668,8 @@ fn should_wrap_untrusted(toolset: &tools::ResolvedToolset, name: &str, raw_args:
     if matches!(eff.as_str(), "web_search" | "web_extract") {
         return true;
     }
-    match toolset.by_name.get(&eff).map(|d| &d.source) {
-        Some(ToolSource::InternalMcp { .. } | ToolSource::ExternalMcp { .. } | ToolSource::StealthBrowser { .. }) => true,
-        _ => false,
-    }
+    matches!(
+        toolset.by_name.get(&eff).map(|d| &d.source),
+        Some(ToolSource::InternalMcp { .. } | ToolSource::ExternalMcp { .. } | ToolSource::StealthBrowser { .. })
+    )
 }
