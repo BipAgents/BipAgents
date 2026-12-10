@@ -63,15 +63,12 @@ pub const OFF_KEYS: [(&str, &str); 3] =
 /// `fetch_policy`), whatever its homes' configs say.
 pub const LAZY_OFF_ENV: &str = "HERMES_DISABLE_LAZY_INSTALLS";
 
-/// [`LAZY_OFF_ENV`] in this bridge's own environment, inherited by every Hermes command it runs, on an install whose
-/// Hermes it manages (never with a Hermes the person brought: theirs stays as they set it). At start, before any
-/// command; whether it was set.
-pub fn lazy_off_for_children(config: &Config) -> bool {
-    if !config.hermes.enabled() || crate::profile_files::hands_off_home(config).is_some() {
-        return false;
-    }
-    std::env::set_var(LAZY_OFF_ENV, "1");
-    true
+/// Whether every Hermes command this bridge runs carries [`LAZY_OFF_ENV`]: on an install whose Hermes it manages, never
+/// with a Hermes the person brought (theirs stays as they set it). `main_cli` puts it in the bridge's own environment
+/// before the runtime and its threads start (setting the environment with threads running is unsound on glibc), and
+/// every child (profile create, tools, spaces' gateways…) inherits it.
+pub fn lazy_off_wanted(config: &Config) -> bool {
+    config.hermes.enabled() && crate::profile_files::hands_off_home(config).is_none()
 }
 
 /// Hermes' default plugins (its live catalog's `default`, 10/12) a BipAgents home never runs: the connector of Hermes'

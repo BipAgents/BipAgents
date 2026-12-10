@@ -776,3 +776,44 @@ def test_the_gateway_units_start_hermes_with_its_installs_off(tmp_path):
         assert "\n[Service]\nEnvironment=HERMES_DISABLE_LAZY_INSTALLS=1\n" in text
     assert "2026-12-10-hermes-installs-off" in [mid for mid, _ in migrations.MIGRATIONS]
     assert "2026-12-10-hermes-installs-off" not in migrations.BRIDGE_ONLY   # never on a Hermes the person brought
+
+
+def test_root_s_managed_config_only_on_a_server_of_the_offer(tmp_path, monkeypatch):
+    """A family or home machine that turned the shared Hermes on keeps a person's own Hermes free of root's managed
+    config (review of 10/12): written at a server of the offer's first boot or by its seat agent only."""
+    managed = tmp_path / "etc-hermes" / "config.yaml"
+    monkeypatch.setattr(shared_hermes, "MANAGED", managed)
+    setting = tmp_path / "setting.json"
+    setting.write_text(json.dumps({"enabled": True, "root": str(tmp_path / "opt")}))
+    monkeypatch.setattr(shared_hermes, "SETTING", setting)
+    monkeypatch.setattr(shared_hermes, "CLOUD_SETUPS", tmp_path / "no-setups")
+    monkeypatch.setattr(shared_hermes, "build", lambda runner, base, version, **k: base / version)
+    monkeypatch.delenv("BIPAGENTS_OFFER_SERVER", raising=False)
+    monkeypatch.setattr(shared_hermes.os, "geteuid", lambda: 0)   # root's command
+    assert shared_hermes.main(["build"]) == 0 and not managed.exists()   # a family machine
+    monkeypatch.setenv("BIPAGENTS_OFFER_SERVER", "1")   # the seat agent's builds
+    assert shared_hermes.main(["build"]) == 0 and managed.read_text() == shared_hermes.MANAGED_TEXT
+    managed.unlink()
+    monkeypatch.delenv("BIPAGENTS_OFFER_SERVER")
+    (tmp_path / "no-setups").mkdir()
+    (tmp_path / "no-setups" / "cloud.json").write_text("{}")   # a server of the offer's first boot
+    assert shared_hermes.main(["build"]) == 0 and managed.is_file()
+    seat = (Path(__file__).parents[1] / "cloud" / "seat-agent.py").read_text()
+    builds = [n for n, line in enumerate(seat.splitlines()) if '"bipinstall.shared_hermes", "build"' in line]
+    assert builds and all('BIPAGENTS_OFFER_SERVER="1"' in "\n".join(seat.splitlines()[n - 4:n]) for n in builds)
+
+
+def test_the_switch_goes_only_on_a_hermes_that_came_with_bipagents(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
+    echo = ["/bin/sh", "-c", "echo x$HERMES_DISABLE_LAZY_INSTALLS"]
+    assert hermes.Runner().run(echo).strip() == "x1"   # ours (no record of a Hermes of their own)
+    record = tmp_path / ".config" / "bipagents" / "existing-hermes.json"
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"preexisting": True}))   # theirs: e.g. their own `hermes update` through us
+    assert hermes.Runner().run(echo).strip() == "x"
+    record.unlink()
+    assert hermes.Runner(lazy_off=False).run(echo).strip() == "x"   # an install over their Hermes, before its record
+    main = (Path(__file__).parents[1] / "bipinstall" / "__main__.py").read_text()
+    body = main[main.index("def install_on_existing("):]
+    assert body.index("runner.lazy_off = False") < body.index("runner.run(")

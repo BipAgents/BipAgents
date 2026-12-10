@@ -397,9 +397,10 @@ def seal(target: Path, *, version: str, commit: str) -> None:
 
 
 # Hermes' managed scope (hermes_cli/managed_scope.py: /etc/hermes/config.yaml, root's, laid over every account's own
-# config, which can't undo it): on a server of the offer, Hermes fetches and installs nothing by itself in any place,
-# from its first start, before any bridge wrote a profile (10/12). Written by root at `enable` and at every `build`
-# (the seat agent builds before it updates a place), only into a file that is BipAgents' own (its first line).
+# config, which can't undo it): on a server of the offer (`offer_server`, only there), Hermes fetches and installs
+# nothing by itself in any place, from its first start, before any bridge wrote a profile (10/12). Written by root at
+# `enable` and at every `build` (the seat agent builds before it updates a place), only into a file that is
+# BipAgents' own (its first line).
 MANAGED = Path(os.environ.get("BIPAGENTS_HERMES_MANAGED", "/etc/hermes/config.yaml"))
 MANAGED_TEXT = """# BipAgents (installer/bipinstall/shared_hermes.py): Hermes installs nothing by itself on this server's places.
 security:
@@ -407,6 +408,14 @@ security:
 plugins:
   auto_update_check_hours: 0
 """
+
+
+def offer_server() -> bool:
+    """A server of the offer, whose accounts are all places: its first boot (cloud_install) or the guichet's seat agent
+    (BIPAGENTS_OFFER_SERVER, its builds before each update). Never a family or home machine that turned the shared
+    Hermes on: a person's own Hermes there must not be bound by root's managed config (review of 10/12); those
+    rely on the variable and the gateway's drop-in (hermes.py LAZY_OFF, migrations.py)."""
+    return cloud_install() or os.environ.get("BIPAGENTS_OFFER_SERVER") == "1"
 
 
 def managed_config(runner: hermes.Runner, path: Optional[Path] = None) -> bool:
@@ -1419,7 +1428,8 @@ def main(argv: List[str]) -> int:
     if base is None:
         say(f"Not turned on here ({SETTING}): `bipinstall shared-hermes enable` first.")
         return 1
-    managed_config(runner)
+    if offer_server():
+        managed_config(runner)
     target = build(runner, base, version_id(), browser=not args.no_browser, ready_made=not args.no_prebuilt,
                    wait=wait_minutes())
     if runner.dry:

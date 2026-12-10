@@ -57,6 +57,12 @@ class Runner:
     dry: bool = False
     env: Dict[str, str] = field(default_factory=dict)
     log: List[str] = field(default_factory=list)
+    # LAZY_OFF on its commands: None = on a Hermes that came with BipAgents (ours_to_lock), False = the person's own
+    # (an install over their Hermes says so before its first command: __main__.py install_on_existing)
+    lazy_off: Optional[bool] = None
+
+    def locks(self) -> bool:
+        return ours_to_lock() if self.lazy_off is None else self.lazy_off
 
     def run(self, args: Sequence[str], *, input_text: Optional[str] = None, shell: bool = False, check: bool = True,
             cwd: Optional[Path] = None, timeout: Optional[float] = None) -> str:
@@ -68,13 +74,24 @@ class Runner:
             return ""
         try:
             result = subprocess.run(args, input=input_text, text=True, capture_output=True, shell=shell,
-                                    env={**os.environ, **LAZY_OFF, **self.env}, check=False, cwd=cwd, timeout=timeout)
+                                    env={**os.environ, **(LAZY_OFF if self.locks() else {}), **self.env}, check=False,
+                                    cwd=cwd, timeout=timeout)
         except subprocess.TimeoutExpired:
             raise RuntimeError(f"{shown} took more than {timeout:.0f} s: stopped")
         if result.returncode != 0 and check:
             said = result.stderr.strip() or result.stdout.strip()   # Hermes prints its errors on stdout
             raise RuntimeError(f"{shown} failed ({result.returncode}): {said[-600:]}")
         return result.stdout
+
+
+def ours_to_lock() -> bool:
+    """A Hermes BipAgents manages: not the person's own (its record, existing.py RECORD, says « preexisting »)."""
+    import json
+    try:
+        record = json.loads((Path.home() / ".config" / "bipagents" / "existing-hermes.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    return not (isinstance(record, dict) and record.get("preexisting"))
 
 
 def hermes_bin() -> str:

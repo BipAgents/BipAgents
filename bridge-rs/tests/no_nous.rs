@@ -176,9 +176,13 @@ fn an_agent_set_up_by_hand_keeps_its_own_nous_settings() {
 fn the_hermes_commands_of_a_managed_install_install_nothing_by_themselves() {
     // a Hermes the person brought: their commands as they set them (nothing set by this bridge)
     let theirs = tempfile::tempdir().unwrap();
-    assert!(!bipbridge::no_nous::lazy_off_for_children(&config(theirs.path(), true)));
-    // ours: every Hermes command the bridge runs inherits Hermes' own switch (10/12)
+    assert!(!bipbridge::no_nous::lazy_off_wanted(&config(theirs.path(), true)));
+    // ours: every Hermes command the bridge runs inherits Hermes' own switch (10/12), set before the runtime starts
     let ours = tempfile::tempdir().unwrap();
-    assert!(bipbridge::no_nous::lazy_off_for_children(&config(ours.path(), false)));
-    assert_eq!(std::env::var(bipbridge::no_nous::LAZY_OFF_ENV).as_deref(), Ok("1"));
+    assert!(bipbridge::no_nous::lazy_off_wanted(&config(ours.path(), false)));
+    let main_cli = include_str!("../src/main_cli.rs");
+    let set = main_cli.find("std::env::set_var(crate::no_nous::LAZY_OFF_ENV").expect("set in main_cli");
+    let runtime = main_cli.find("tokio::runtime::Builder::new_current_thread()").expect("the runtime");
+    assert!(set < runtime, "the environment is set before the runtime's threads exist");
+    assert!(!include_str!("../src/app.rs").contains("set_var(crate::no_nous"), "never with the runtime running");
 }

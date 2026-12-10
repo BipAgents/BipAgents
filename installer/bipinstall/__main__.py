@@ -595,6 +595,7 @@ def install_on_existing(args, runner: hermes.Runner, machine: Machine, existing)
     Only the local API and each shown agent's key are added (existing.py), and written down for `uninstall`."""
     from .existing import (RECORD, apply_changes, bridge_writes, clarify_plan, key_of, plan_changes, profile_label,
                            same_version)
+    runner.lazy_off = False   # their Hermes: its commands as they set them (hermes.py LAZY_OFF is for ours only)
 
     say(f"\nYou already have Hermes ({existing.version}): I'll plug into it without touching your settings, your model "
            f"({existing.model or 'not set'}), your tools or your agents.")
