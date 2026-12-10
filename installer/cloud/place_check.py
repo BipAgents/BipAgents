@@ -131,6 +131,8 @@ def our_drop_in(home_fd, home, unit, name, rel):
     text = (read(home_fd, rel) or b"").decode("utf-8", "replace")
     if name == "60-bipagents-sandboxes.conf":
         return unit in GATEWAY_UNITS and text == SANDBOXES_DROPIN
+    if name == "70-bipagents-hermes-installs-off.conf":
+        return unit in GATEWAY_UNITS and text == INSTALLS_OFF_DROPIN
     if name == "50-bipagents-space.conf":
         m = SPACE_DROPIN.fullmatch(text)
         return bool(m) and m.group(1).startswith(home.rstrip("/") + "/") and "/.." not in m.group(1)
@@ -254,6 +256,7 @@ def yaml_load(data):
 # place's (space.py drop_in), podman's short names (hermes.py podman_short_names) and its shared images (shared_images.py
 # storage_conf, both versions in service).
 SANDBOXES_DROPIN = '# BipAgents (installer/bipinstall/migrations.py): the agents\' sandboxes this gateway started die with it (their\n# fuse-overlayfs mounts live in its cgroup) and Hermes would keep the dead containers: every terminal and file tool then\n# fails (« transport endpoint is not connected », bench of 2026-10-31). Removed before it starts; Hermes makes them\n# again at their next use (the agents\' files are in their volumes, kept).\n[Service]\nExecStartPre=-/bin/sh -c \'podman ps -a --format "{{.Names}}" | grep "^hermes-" | xargs -r podman rm -f >/dev/null 2>&1; exit 0\'\n'
+INSTALLS_OFF_DROPIN = '# BipAgents (installer/bipinstall/migrations.py): Hermes fetches and installs nothing by itself (its live catalog\'s\n# default plugins, packages on demand), from the gateway\'s very first start (10/12).\n[Service]\nEnvironment=HERMES_DISABLE_LAZY_INSTALLS=1\n'
 GATEWAY_UNITS = ('hermes-gateway.service', 'bipagents-hermes.service')
 REGISTRIES = '# BipAgents: where Hermes\' sandbox images come from (podman won\'t guess in a service).\n[aliases]\n"nousresearch/hermes-sandbox" = "docker.io/nousresearch/hermes-sandbox"\n"nikolaik/python-nodejs" = "docker.io/nikolaik/python-nodejs"\n'
 SPACE_DROPIN = re.compile(r"# BipAgents: this service waits for the encrypted space to be open \(bipagents encrypt\)\.\n"
@@ -1094,10 +1097,11 @@ def pth_ok(data, home):
 def hermes_launcher(name, text, home):
     """~/.local/bin/<name> as Hermes 0.23.1 writes it (hermes_cli/_launchers.py `_write_shell`:
     `exec {shlex.join(command)} "$@"`, hermes-agent with `--run-module run_agent`) or as shared_hermes.py does
-    (`exec "<home>/.hermes/shared/hermes-agent/.hermes/bin/<name>" "$@"`, hermes and hermes-acp), on the place's own
+    (`exec "<home>/.hermes/shared/hermes-agent/.hermes/bin/<name>" "$@"`, hermes and hermes-acp; since 10/12 with
+    `HERMES_DISABLE_LAZY_INSTALLS=1 ` before `exec`), on the place's own
     checkout, the shared one or root's shared versions (/opt/bipagents/hermes/<version>). Exactly these."""
     import shlex
-    found = re.fullmatch(r'#!/bin/sh\nexec (.+) "\$@"\n', text, re.S)
+    found = re.fullmatch(r'#!/bin/sh\n(?:HERMES_DISABLE_LAZY_INSTALLS=1 )?exec (.+) "\$@"\n', text, re.S)
     if not found or "\n" in found.group(1):
         return False
     try:
@@ -1113,8 +1117,11 @@ def hermes_launcher(name, text, home):
     root = argv[0][:-len(f"/hermes-agent/.hermes/bin/{program}")]
     ours = root in (home.rstrip("/") + "/.hermes", home.rstrip("/") + "/.hermes/shared") or \
         re.fullmatch(r"/opt/bipagents/hermes/[A-Za-z0-9._-]+", root) is not None
+    shared = name in ("hermes", "hermes-acp") and not tail
     rendered = (f'#!/bin/sh\nexec {shlex.join(argv)} "$@"\n',
-                f'#!/bin/sh\nexec "{argv[0]}" "$@"\n' if name in ("hermes", "hermes-acp") and not tail else None)
+                f'#!/bin/sh\nexec "{argv[0]}" "$@"\n' if shared else None,
+                # shared_hermes.py since 10/12: Hermes installs nothing by itself (hermes.py LAZY_OFF)
+                f'#!/bin/sh\nHERMES_DISABLE_LAZY_INSTALLS=1 exec "{argv[0]}" "$@"\n' if shared else None)
     return ours and text in rendered
 
 

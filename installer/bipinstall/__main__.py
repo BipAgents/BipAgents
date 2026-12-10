@@ -421,6 +421,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     from . import hermes_auto, migrations
     from .upgrade import install_command
     migrations.sandboxes_at_gateway_start(runner, Path.home())   # what that last migration sets, a fresh install too
+    migrations.installs_off_at_gateway(runner, Path.home())
     migrations.mark([mid for mid, _ in migrations.MIGRATIONS], runner)   # a fresh install has them all already
     hermes_auto.choose(follow, runner)
     install_command(runner)   # `bipagents update` later
@@ -507,6 +508,7 @@ def cloud_install(args, runner: hermes.Runner, machine: Machine) -> int:
     hermes.apply_patches(runner, REPO / "hermes" / "patches")
     hermes.setup_hub(runner, inst.ports.hermes, model, sandbox=sandbox)
     migrations.sandboxes_at_gateway_start(runner, Path.home())
+    migrations.installs_off_at_gateway(runner, Path.home())
     migrations.mark([mid for mid, _ in migrations.MIGRATIONS], runner)
     install_command(runner)
     gateway_service(inst, machine, runner)

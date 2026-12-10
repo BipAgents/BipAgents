@@ -53,6 +53,32 @@ def sandboxes_at_gateway_start(runner: hermes.Runner, home: Path) -> str:
     return "the gateway removes the agents' dead sandboxes before it starts (from its next start)"
 
 
+INSTALLS_OFF_DROPIN = "70-bipagents-hermes-installs-off.conf"
+INSTALLS_OFF_TEXT = """# BipAgents (installer/bipinstall/migrations.py): Hermes fetches and installs nothing by itself (its live catalog's
+# default plugins, packages on demand), from the gateway's very first start (10/12).
+[Service]
+Environment=HERMES_DISABLE_LAZY_INSTALLS=1
+"""
+
+
+def installs_off_at_gateway(runner: hermes.Runner, home: Path) -> str:
+    """Hermes' gateway starts with its installs off (hermes.py LAZY_OFF): a drop-in for each name its unit may have,
+    as sandboxes_at_gateway_start. Before the move to Hermes 0.23.6, whose first start read its live plugin catalog and
+    built the place a Python environment of its own for `hermes-mobile-app-connector` (1.2.1's battery, 9/12)."""
+    import sys
+    if sys.platform == "darwin":
+        return "macOS: our own gateway service carries it (stack.py hermes_service)"
+    units = home / ".config" / "systemd" / "user"
+    for unit in GATEWAY_UNITS:
+        path = units / (unit + ".d") / INSTALLS_OFF_DROPIN
+        runner.log.append(f"write {path}")
+        if not runner.dry:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(INSTALLS_OFF_TEXT, encoding="utf-8")
+    runner.run(["systemctl", "--user", "daemon-reload"], check=False)
+    return "Hermes' gateway installs nothing by itself (from its next start)"
+
+
 def push_relay_service(runner: hermes.Runner, home: Path) -> str:
     """The relay between bridges retired (2026-11-04): an install that sent its notifications through another
     person's bridge (`[push] relay_url`, `relay_key`: Chi through Alex's) sends them through the publisher's relay
@@ -481,6 +507,7 @@ MIGRATIONS: List[Tuple[str, Callable[[hermes.Runner, Path], str]]] = [
     (HERMES_AUTO_UPDATE, hermes_auto_update),
     (BRIDGE_DOOR, bridge_door),
     (BACKUP_SLICE, backup_slice),
+    ("2026-12-10-hermes-installs-off", installs_off_at_gateway),
 ]
 
 # BipAgents' own settings (bridge.toml, its backup units, its service), never the person's Hermes: applied on an

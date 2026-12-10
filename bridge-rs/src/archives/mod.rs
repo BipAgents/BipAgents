@@ -544,7 +544,7 @@ pub fn view(config: &Config, archive: &Archive) -> Value {
 
 /// The tools of an agent with archives (their names in the description: a new archive is a new tools' version).
 pub fn tools(config: &Config, agent: &str) -> Vec<Value> {
-    let names: Vec<String> = of_agent(config, agent).iter().map(|a| format!("« {} »", a.name)).collect();
+    let names: Vec<String> = of_agent(config, agent).iter().map(|a| crate::names::own(&a.name)).collect();
     let mut list = vec![
         json!({
             "name": SEARCH,
@@ -768,7 +768,7 @@ fn search_tool(config: &Config, agent: &str, arguments: &Dict, opener: &Connect)
         return Ok(tool_text(
             &format!(
                 "Nothing found in {}.{note}",
-                archives.iter().map(|a| format!("« {} »", a.name)).collect::<Vec<_>>().join(", ")
+                archives.iter().map(|a| crate::names::own(&a.name)).collect::<Vec<_>>().join(", ")
             ),
             false,
         ));

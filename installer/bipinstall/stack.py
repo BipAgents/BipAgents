@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from xml.sax.saxutils import escape
 
-from .hermes import Model, agent_url, profile_dir
+from .hermes import LAZY_OFF, Model, agent_url, profile_dir
 from .ports import Ports, browser_ports
 
 POCKET_PORT = 8098
@@ -308,7 +308,7 @@ def hermes_service(inst: Install, system: str, hermes: str, hermes_home: Path) -
     container, or a service manager it does not handle)."""
     program = [hermes, "gateway", "run"]
     env = {"HERMES_HOME": str(hermes_home), "PATH": f"{inst.home}/.local/bin:/usr/local/bin:/usr/bin:/bin",
-           "PYTHONUNBUFFERED": "1"}
+           "PYTHONUNBUFFERED": "1", **LAZY_OFF}   # (Linux: also migrations.py `installs_off_at_gateway`)
     if system == "macos":
         path = inst.home / "Library" / "LaunchAgents" / "io.github.bipagents.hermes.plist"
         return "io.github.bipagents.hermes", path, launchd_plist(

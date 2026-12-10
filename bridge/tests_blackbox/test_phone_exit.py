@@ -1191,6 +1191,7 @@ def test_a_tasks_card_shows_where_it_was_asked_and_its_call_waits_for_the_yes(br
     said = call(bridge, "ask_phone_exit", {"site": f"https://www.{SITE}/catalog", "reason": "Access denied"},
                 token=TOKENS["vie"], session=job["session_id"])
     helper.join(20)
+    assert not helper.is_alive(), "the person's helper thread never ended"
     assert answered == {"shown": True, "yes": 200}, answered
     assert time.time() - started >= 2, "the call did not wait for the answer"
     assert "said yes" in text_of(said) and f"Open {SITE} again now" in text_of(said), said

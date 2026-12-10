@@ -306,7 +306,7 @@ def build(runner: hermes.Runner, base: Path, version: str, *, browser: bool = Tr
     started = time.monotonic()
     home = target / ".build-home"
     as_builder = ["sudo", "-u", BUILD_USER, "env", "-i", f"HOME={home}", f"HERMES_HOME={target}", f"PATH={PATH}",
-                  f"USER={BUILD_USER}", "LANG=C.UTF-8", "TERM=dumb"]
+                  f"USER={BUILD_USER}", "LANG=C.UTF-8", "TERM=dumb", "HERMES_DISABLE_LAZY_INSTALLS=1"]
     runner.run(f"id -u {BUILD_USER} >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "
                f"--home-dir /nonexistent {BUILD_USER}", shell=True)
     runner.run(["rm", "-rf", str(target)])   # an unfinished build starts over
@@ -396,6 +396,61 @@ def seal(target: Path, *, version: str, commit: str) -> None:
                     str(store_python(target).parents[1] / "lib"), str(venv)], capture_output=True)
 
 
+# Hermes' managed scope (hermes_cli/managed_scope.py: /etc/hermes/config.yaml, root's, laid over every account's own
+# config, which can't undo it): on a server of the offer, Hermes fetches and installs nothing by itself in any place,
+# from its first start, before any bridge wrote a profile (10/12). Written by root at `enable` and at every `build`
+# (the seat agent builds before it updates a place), only into a file that is BipAgents' own (its first line).
+MANAGED = Path(os.environ.get("BIPAGENTS_HERMES_MANAGED", "/etc/hermes/config.yaml"))
+MANAGED_TEXT = """# BipAgents (installer/bipinstall/shared_hermes.py): Hermes installs nothing by itself on this server's places.
+security:
+  allow_lazy_installs: false
+plugins:
+  auto_update_check_hours: 0
+"""
+
+
+def managed_config(runner: hermes.Runner, path: Optional[Path] = None) -> bool:
+    """Root's managed Hermes config kept as BipAgents writes it. False: someone else's file there, left as it is."""
+    path = path or MANAGED
+    runner.log.append(f"write {path}")
+    if runner.dry:
+        return True
+    try:
+        current = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        current = None
+    if current is not None and not current.startswith(MANAGED_TEXT.splitlines()[0]):
+        say(f"{path} is not BipAgents' own: left as it is (it must say security.allow_lazy_installs: false).")
+        return False
+    if current != MANAGED_TEXT:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o755)
+        fresh = path.with_name(f".{path.name}.bipagents")
+        fresh.write_text(MANAGED_TEXT, encoding="utf-8")
+        os.chmod(fresh, 0o644)
+        os.replace(fresh, path)
+    return True
+
+
+def installs_off(hermes_home: Path, spaces: Iterable[Path] = (), managed: Optional[Path] = None) -> List[Path]:
+    """The homes of this place whose Hermes could still fetch or install something by itself: none when root's managed
+    config says no for every account, else each home whose config.yaml lacks `allow_lazy_installs: false`."""
+    try:
+        if re.search(r"^\s+allow_lazy_installs:\s*false\s*$", (managed or MANAGED).read_text(encoding="utf-8"), re.M):
+            return []
+    except OSError:
+        pass
+    lacking = []
+    for home in hermes_homes(hermes_home, spaces):
+        try:
+            text = (home / "config.yaml").read_text(encoding="utf-8")
+        except OSError:
+            continue
+        if not re.search(r"^\s+allow_lazy_installs:\s*false\s*$", text, re.M):
+            lacking.append(home)
+    return lacking
+
+
 # -- a place pointing at a version (as the person) ----------------------------------------------------------------
 
 def _symlink(link: Path, target: str) -> None:
@@ -425,8 +480,9 @@ def point(runner: hermes.Runner, base: Path, version: str, home: Optional[Path] 
     for name in LAUNCHERS:   # the shape Hermes' installer writes there itself
         path = bindir / name
         tmp = path.with_name(f".{name}.new")
-        tmp.write_text(f'#!/bin/sh\nexec "{hermes_home / POINTER}/hermes-agent/.hermes/bin/{name}" "$@"\n',
-                       encoding="utf-8")
+        # Hermes installs nothing by itself, from any start of it (hermes.py LAZY_OFF; place_check.py knows this text)
+        tmp.write_text(f'#!/bin/sh\nHERMES_DISABLE_LAZY_INSTALLS=1 exec "{hermes_home / POINTER}/hermes-agent/.hermes/bin/{name}" '
+                       '"$@"\n', encoding="utf-8")
         tmp.chmod(0o755)
         os.replace(tmp, path)
 
@@ -495,15 +551,146 @@ def remove_own_copy(runner: hermes.Runner, paths: List[Path]) -> int:
     return freed
 
 
-def gateway_again(runner: hermes.Runner) -> None:
+def gateway_again(runner: hermes.Runner, between: Optional[Callable[[], None]] = None) -> None:
     """The gateway's service names the version's own files (Hermes writes ExecStart with them): written again by
-    the version now pointed at, then restarted on it. Our own unit (stack.hermes_service) calls ~/.local/bin/hermes
-    and only needs the restart."""
+    the version now pointed at, then started on it. Our own unit (stack.hermes_service) calls ~/.local/bin/hermes
+    and only needs the start. `between`: run while every gateway is stopped (once the turns going on ended), never
+    under a running one: removing ~/.hermes/installs while the new gateway was building its own environment there
+    left it without its packages (« Directory not empty », 1.2.1's battery, 9/12)."""
     from . import update
-    for kind, _ in update.gateway_units():
-        if kind == "hermes":
-            runner.run([hermes.hermes_bin(), "gateway", "install", "--start-on-login"], check=False)
-    update.restart(runner)
+    if between is None:
+        for kind, _ in update.gateway_units():
+            if kind == "hermes":
+                runner.run([hermes.hermes_bin(), "gateway", "install", "--start-on-login"], check=False)
+        update.restart(runner)
+        return
+    if not runner.dry:
+        say(update.ui.note(update.drain.until_quiet(what="gateways")))
+    units = update.gateway_units()
+    for how, name in units:
+        if how == "systemd":
+            runner.run(["systemctl", "--user", "stop", name], check=False)
+        elif how == "hermes":
+            runner.run([hermes.hermes_bin(), "gateway", "stop"], check=False)
+        # launchd (a Mac): KeepAlive starts it again at once; the shared Hermes is Linux only (/opt, root's build)
+    try:
+        between()
+    finally:
+        for how, name in units:
+            if how == "systemd":
+                runner.run(["systemctl", "--user", "start", name], check=False)
+            elif how == "launchd":
+                runner.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{name}"], check=False)
+            else:
+                runner.run([hermes.hermes_bin(), "gateway", "install", "--start-on-login"], check=False)
+                runner.run([hermes.hermes_bin(), "gateway", "start"], check=False)
+        if not runner.dry:
+            update.drain.done()
+
+
+# Hermes' default plugins a BipAgents home never runs (bridge-rs/src/no_nous.rs REFUSED_PLUGINS, which also disables
+# them in every config): their files go, the gateway stopped.
+REFUSED_PLUGINS = ("hermes-mobile-app-connector",)
+
+
+def hermes_homes(hermes_home: Path, spaces: Iterable[Path] = ()) -> List[Path]:
+    """Every Hermes home of this place: the hub's and each space's, and their profiles (agents and spares)."""
+    found: List[Path] = []
+    for folder in [hermes_home, *spaces]:
+        found.append(folder)
+        found += sorted(p for p in (folder / "profiles").glob("*") if p.is_dir() and not p.is_symlink())
+    return found
+
+
+def leftovers(hermes_home: Path, spaces: Iterable[Path] = ()) -> List[Path]:
+    """What a place on the shared Hermes must not keep: Hermes' writable store when it holds an environment
+    (~/.hermes/installs and each space's: a whole Python environment of the place's own, ~480 MB, as soon as a plugin
+    wants a package the shared tree lacks; 1.2.1's battery, 9/12) and a refused default plugin's files."""
+    spaces = list(spaces)
+    # (only with an environment in it: Hermes keeps a lock and its bootstrap record there at each start, ~20 KB)
+    found = [folder / "installs" for folder in [hermes_home, *spaces]
+             if not (folder / "installs").is_symlink() and own_environments(folder)]
+    for home in hermes_homes(hermes_home, spaces):
+        found += [home / "plugins" / name for name in REFUSED_PLUGINS
+                  if (home / "plugins" / name).exists() or (home / "plugins" / name).is_symlink()]
+    return found
+
+
+def own_environments(hermes_home: Path, spaces: Iterable[Path] = ()) -> List[Path]:
+    """Python environments Hermes built in this place's own account (its package manager's, installs/*/environments)."""
+    return [env for folder in [hermes_home, *spaces] for env in sorted(folder.glob("installs/*/environments/*"))]
+
+
+# How long a gateway started on the shared Hermes is watched for an environment of its own (it builds one at start,
+# before it serves anything: 1.2.1's battery saw it within 30 s).
+WATCH_SECONDS = float(os.environ.get("BIPAGENTS_SHARED_WATCH", "45"))
+
+
+PROBE_SECONDS = 120
+
+
+def missing_packages(tree: Path, hermes_home: Path, spaces: Iterable[Path] = ()) -> Dict[str, List[str]]:
+    """The shared Hermes in `tree` against every plugin this place's homes turn on: plugin → why Hermes would build it
+    an environment: it declares Python packages (admission builds a generation for it, core-satisfied or not), its
+    package manager's verdict (pm/plugin_declarations.py `assess_workspace_membership`: the
+    pyproject's build system, extras, uv sources, requires-python, requirements outside the core's locked closure)
+    or a requirement the tree's environment can't import (its loader's `missing_python_dependencies`). Asked in the
+    tree's environment with Hermes' own discovery and gate, without loading a plugin. Raises when Hermes can't be
+    asked in time."""
+    homes = [str(h) for h in hermes_homes(hermes_home, spaces)]
+    venv = tree / json.loads((tree / "manifest.json").read_text(encoding="utf-8"))["venv"]
+    probe = r"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[2])
+import hermes_yaml as yaml
+from hermes_cli.plugins_discovery import collect_directory_manifests, gate_manifest, resolve_manifest_winners
+from hermes_cli.plugins import manifest_key
+from pm.plugin_declarations import assess_workspace_membership, read_python_declaration
+from hermes_cli.plugins_loader import missing_python_dependencies
+root = Path(sys.argv[2])
+out = {}
+for home in json.loads(sys.argv[1]):
+    try:
+        cfg = yaml.safe_load((Path(home) / "config.yaml").read_text(encoding="utf-8")) or {}
+    except FileNotFoundError:
+        cfg = {}
+    plugins = cfg.get("plugins") if isinstance(cfg.get("plugins"), dict) else {}
+    disabled = set(plugins.get("disabled") or []) if isinstance(plugins.get("disabled"), list) else set()
+    enabled = set(plugins["enabled"]) if isinstance(plugins.get("enabled"), list) else None
+    for key, manifest in resolve_manifest_winners(collect_directory_manifests(user_home=Path(home))).items():
+        if manifest.source == "bundled" or gate_manifest(manifest, disabled, enabled).action == "placeholder":
+            continue
+        if not manifest.path or not Path(manifest.path).is_dir():
+            continue
+        # Hermes' package manager's own verdict (pm/plugin_declarations.py): a workspace member = an environment
+        declaration = read_python_declaration(Path(manifest.path))
+        verdict = assess_workspace_membership(declaration, project_root=root)
+        missing = missing_python_dependencies(manifest)   # what this very environment can't import
+        # A plugin that declares packages gets a dependency environment built when it is admitted, satisfied by the
+        # core or not (PythonDeclaration.installs_packages: « each enable or update would build a generation »):
+        # the 9/12 connector's cryptography>=50,<51 was in the shared tree, the place got its own 480 MB anyway.
+        if declaration.installs_packages or verdict.needs_member or missing:
+            out[f"{Path(home).name}/{manifest_key(manifest)}"] = (
+                [f"declares Python packages ({', '.join(declaration.install_requirements) or 'pyproject'})"]
+                * declaration.installs_packages + list(verdict.reasons)
+                + [f"not importable here: {', '.join(missing)}"] * bool(missing))
+print(json.dumps(out))
+"""
+    try:
+        done = subprocess.run([str(venv / "bin" / "python"), "-I", "-c", probe, json.dumps(homes),
+                               str(tree / "hermes-agent")], capture_output=True, text=True, timeout=PROBE_SECONDS,
+                              cwd=str(tree / "hermes-agent"), env={**os.environ, **hermes.LAZY_OFF})
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"Hermes {tree.name} did not say what its plugins need within {PROBE_SECONDS:.0f} s")
+    if done.returncode != 0:
+        raise RuntimeError(f"Hermes {tree.name} could not say what its plugins need: "
+                           f"{(done.stderr.strip().splitlines() or ['?'])[-1]}")
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+class OwnEnvironment(RuntimeError):
+    """A place would run (or runs) a Hermes environment of its own: the update stops, loudly."""
 
 
 def spaces_of(home: Path) -> List[Path]:
@@ -567,19 +754,43 @@ def fit_config_stamps(runner: hermes.Runner, tree: Path, home: Path, hermes_home
 
 def follow(runner: hermes.Runner, home: Optional[Path] = None) -> Optional[str]:
     """At an update: this place moved to the version its BipAgents now pins, when the server has built it (the seat
-    agent builds it before it updates the place). Its own copy goes once the shared one runs. None: nothing to do."""
+    agent builds it before it updates the place). Its own copy, Hermes' writable store and refused plugins go while
+    its gateways are stopped, never under a running one. Raises OwnEnvironment, before anything moves, when a plugin
+    it turns on wants a package the shared Hermes lacks (Hermes would build the place an environment of its own), and
+    after the start when one appeared anyway. None: nothing to do."""
     home = home or Path.home()
     base = root()
     if base is None:
         return None
     hermes_home = hermes.hermes_home()
+    spaces = spaces_of(home)
     wanted = version_id()
     current = pointed(hermes_home)
     if current == wanted:
-        return None
+        left = leftovers(hermes_home, spaces)
+        if not left:
+            return None
+        # a Hermes environment of its own or a refused plugin left by an earlier version (rc-1.2.1): gone, stopped
+        freed = [0]
+        gateway_again(runner, lambda: freed.__setitem__(0, remove_own_copy(runner, left)))
+        watch(runner, hermes_home, spaces)
+        return f"Hermes {wanted}: {freed[0] / 1e9:.1f} GB Hermes had added in this place freed."
     if not ready(base, wanted):
         return (f"Hermes {wanted} is not ready on this server yet: this place keeps "
                 f"{current or 'its own copy'} (the administrator builds it: bipagents shared-hermes build).")
+    if not runner.dry:
+        open_homes = installs_off(hermes_home, spaces)
+        if open_homes:
+            raise OwnEnvironment(
+                f"Hermes {wanted} would start in homes that don't say security.allow_lazy_installs: false yet ("
+                + ", ".join(str(h) for h in open_homes[:3]) + "): their bridge didn't write it (an older one kept?). "
+                "Nothing moved.")
+        needs = missing_packages(base / wanted, hermes_home, spaces)
+        if needs:
+            raise OwnEnvironment(
+                f"Hermes {wanted} lacks what this place's plugins need ("
+                + "; ".join(f"{k}: {', '.join(v)}" for k, v in sorted(needs.items()))
+                + "): it would build this place a Python environment of its own. Nothing moved.")
     point(runner, base, wanted, home, hermes_home)
     # a way back: config.yaml stamped by the newer Hermes, down to what this one writes (before and after the restart:
     # a save of the gateway still running on the newer one in between stamps it again)
@@ -590,17 +801,41 @@ def follow(runner: hermes.Runner, home: Optional[Path] = None) -> Optional[str]:
     except SystemExit:
         config = None
     changed = bool(config) and not runner.dry and bridge_config(config, hermes_home)
-    gateway_again(runner)
+    gone = own_copies(home, hermes_home, spaces)
+    gone += [p for p in leftovers(hermes_home, spaces) if p not in gone]
+    freed = [0]
+
+    def tidy() -> None:
+        freed[0] = remove_own_copy(runner, gone)
+        if not runner.dry and not (hermes_home / "hermes-agent").exists():
+            _symlink(hermes_home / "hermes-agent", f"{POINTER}/hermes-agent")   # where its own copy was
+    gateway_again(runner, tidy)
     stamped += [p for p in fit_config_stamps(runner, base / wanted, home, hermes_home) if p not in stamped]
     if changed:
         from .family import bridge_restart
         runner.run(bridge_restart(), check=False)
-    freed = remove_own_copy(runner, own_copies(home, hermes_home, spaces_of(home)))
-    if not runner.dry and not (hermes_home / "hermes-agent").exists():
-        _symlink(hermes_home / "hermes-agent", f"{POINTER}/hermes-agent")   # where its own copy was
-    note = f", {freed / 1e9:.1f} GB of its own copy freed" if freed else ""
+    watch(runner, hermes_home, spaces)
+    note = f", {freed[0] / 1e9:.1f} GB of its own copy freed" if freed[0] else ""
     note += f", {len(stamped)} settings file(s) set back to its version" if stamped else ""
     return f"Hermes {wanted}, shared on this server{note}."
+
+
+def watch(runner: hermes.Runner, hermes_home: Path, spaces: Iterable[Path], seconds: Optional[float] = None,
+          sleep: Callable[[float], None] = time.sleep) -> None:
+    """The gateways just started on the shared Hermes: none builds a Python environment of its own (WATCH_SECONDS),
+    else OwnEnvironment (the update fails, loudly: `bipagents update` exits non-zero, the seat agent reports it)."""
+    if runner.dry:
+        return
+    spaces = list(spaces)
+    deadline = time.monotonic() + (WATCH_SECONDS if seconds is None else seconds)
+    while True:
+        found = own_environments(hermes_home, spaces)
+        if found:
+            raise OwnEnvironment(f"Hermes built this place an environment of its own ({found[0]}): its shared Hermes "
+                                 "lacks a package a plugin asked for (security.allow_lazy_installs must be false).")
+        if time.monotonic() >= deadline:
+            return
+        sleep(3)
 
 
 # -- the server's versions (as root) ------------------------------------------------------------------------------
@@ -1184,6 +1419,7 @@ def main(argv: List[str]) -> int:
     if base is None:
         say(f"Not turned on here ({SETTING}): `bipinstall shared-hermes enable` first.")
         return 1
+    managed_config(runner)
     target = build(runner, base, version_id(), browser=not args.no_browser, ready_made=not args.no_prebuilt,
                    wait=wait_minutes())
     if runner.dry:
