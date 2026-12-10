@@ -365,7 +365,7 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
     }
 
     // Only expose `image_generate` when an image generation model is configured (0 wasted tokens otherwise!).
-    if allowed("image_generation") && profile.image_endpoint.is_some() {
+    if (allowed("image_gen") || allowed("image_generation")) && profile.image_endpoint.is_some() {
         tools.push(ToolDef {
             name: "image_generate".into(),
             description: "Generate an image from a text prompt using the configured image model.".into(),
