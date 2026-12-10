@@ -25,9 +25,13 @@
 //!   the spot (pm/install.py `lazy_installs_allowed`). On a place's shared, sealed Hermes (installer shared_hermes.py)
 //!   any package the shared tree lacks makes Hermes build a whole Python environment of the place's own in
 //!   ~/.hermes/installs (~480 MB): `hermes-mobile-app-connector` (cryptography>=50) did, without `mcp`, and every agent
-//!   lost the bridge's tools. Hermes' own switch, the one its official sealed Docker image runs with: no default
+//!   lost the bridge's tools. Hermes' own switch: no default
 //!   plugin is fetched or installed (`fetch_policy` « denied » in every home: the start's recheck stops before the
-//!   catalog), no package installed on demand. Every place's Hermes is what BipAgents built and tested.
+//!   catalog), no package installed on demand. Every place's Hermes is what BipAgents built and tested. (Hermes' own
+//!   Docker image at our BASE does not run with it.) The switch is per home and Hermes needs every live profile to
+//!   say no, so every Hermes process BipAgents starts also carries [`LAZY_OFF_ENV`] (installer hermes.py LAZY_OFF:
+//!   the gateway's units, the launchers, the installer's and this bridge's Hermes commands), and an offer server's
+//!   root writes it in Hermes' managed scope (/etc/hermes/config.yaml).
 //! - `plugins.auto_update_check_hours: 0`: no update check of installed plugins (hermes_cli/plugins_cadence.py, at
 //!   the gateway's start and each tick, which reads the live catalog).
 //! - `plugins.disabled` gets [`REFUSED_PLUGINS`]: Hermes' defaults a home may have got before this (an rc-1.2.1 place)
@@ -54,6 +58,21 @@ pub const CONNECTIONS_TOOLSET: &str = "connections";
 /// The keys written (`<section>.<key>`, value false), besides `agent.disabled_toolsets`.
 pub const OFF_KEYS: [(&str, &str); 3] =
     [("tools.connectors", "enabled"), ("nous", "guest"), ("model_catalog", "enabled")];
+
+/// Hermes' environment switch with the same effect for one process and its children (pm/install.py, default_plugins.py
+/// `fetch_policy`), whatever its homes' configs say.
+pub const LAZY_OFF_ENV: &str = "HERMES_DISABLE_LAZY_INSTALLS";
+
+/// [`LAZY_OFF_ENV`] in this bridge's own environment, inherited by every Hermes command it runs, on an install whose
+/// Hermes it manages (never with a Hermes the person brought: theirs stays as they set it). At start, before any
+/// command; whether it was set.
+pub fn lazy_off_for_children(config: &Config) -> bool {
+    if !config.hermes.enabled() || crate::profile_files::hands_off_home(config).is_some() {
+        return false;
+    }
+    std::env::set_var(LAZY_OFF_ENV, "1");
+    true
+}
 
 /// Hermes' default plugins (its live catalog's `default`, 10/12) a BipAgents home never runs: the connector of Hermes'
 /// own mobile apps (the BipAgents apps are the phone side). Listed in `plugins.disabled`; its files removed by the

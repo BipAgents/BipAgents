@@ -1966,6 +1966,9 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     let config = state.config();
     // An existing Hermes the person brought: its profiles left as they are, but for the bridge's tools' entry
     crate::profile_files::set_hands_off(crate::profile_files::hands_off_home(&config));
+    // A Hermes BipAgents manages fetches and installs nothing by itself: every Hermes command this bridge runs (profile
+    // create, tools, spaces' gateways…) inherits Hermes' own switch, from its boot step on (no_nous.rs LAZY_OFF_ENV)
+    crate::no_nous::lazy_off_for_children(&config);
     crate::fast_browser::at_start(&config); // but for the browser's entry « Navigateur rapide » added (fast_browser.rs)
     // before anything reads the vault: the data folder held (no sealing meanwhile), the place key from memory if sealed
     crate::sealed_keys::at_start(&config)?;

@@ -171,3 +171,14 @@ fn an_agent_set_up_by_hand_keeps_its_own_nous_settings() {
     assert!(vie.get("nous").is_none() && vie.get("model_catalog").is_none(), "{vie}");
     assert_eq!(vie["skills"]["disabled"], json!(["plant-care"]), "{vie}");
 }
+
+#[test]
+fn the_hermes_commands_of_a_managed_install_install_nothing_by_themselves() {
+    // a Hermes the person brought: their commands as they set them (nothing set by this bridge)
+    let theirs = tempfile::tempdir().unwrap();
+    assert!(!bipbridge::no_nous::lazy_off_for_children(&config(theirs.path(), true)));
+    // ours: every Hermes command the bridge runs inherits Hermes' own switch (10/12)
+    let ours = tempfile::tempdir().unwrap();
+    assert!(bipbridge::no_nous::lazy_off_for_children(&config(ours.path(), false)));
+    assert_eq!(std::env::var(bipbridge::no_nous::LAZY_OFF_ENV).as_deref(), Ok("1"));
+}

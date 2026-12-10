@@ -2,12 +2,21 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
 from types import SimpleNamespace
 
 from bipinstall import backup, hermes, shared_hermes
+
+
+@pytest.fixture(autouse=True)
+def _managed_says_no(tmp_path, monkeypatch):
+    """Root's managed Hermes config of a server of the offer (shared_hermes.managed_config), never /etc's."""
+    managed = tmp_path / "managed-hermes.yaml"
+    managed.write_text(shared_hermes.MANAGED_TEXT)
+    monkeypatch.setattr(shared_hermes, "MANAGED", managed)
 
 
 def patches(tmp_path, *texts):
@@ -687,3 +696,83 @@ def test_only_a_server_of_the_offer_waits(tmp_path, monkeypatch):
     (tmp_path / "cloud-3.json").write_text("{}")   # add-seat.sh's setup, there while the place installs
     assert shared_hermes.cloud_install() and shared_hermes.wait_minutes() == shared_hermes.RELEASE_WAIT_MINUTES
     assert not shared_hermes.cloud_install(tmp_path / "missing")
+
+
+def test_every_hermes_command_the_installer_runs_installs_nothing_by_itself(tmp_path):
+    """10/12 review: every Hermes command but `update` runs its boot step first, which on a fresh home reads Hermes'
+    live plugin catalog and installs its defaults before any `hermes config set` could say no."""
+    said = hermes.Runner().run(["/bin/sh", "-c", "echo $HERMES_DISABLE_LAZY_INSTALLS"])
+    assert said.strip() == "1"
+
+
+def test_the_shared_launchers_carry_the_switch_and_the_place_check_knows_them(tmp_path):
+    import importlib.util
+    home, base = tmp_path / "home", tmp_path / "opt"
+    hermes_home = home / ".hermes"
+    shared_hermes.point(hermes.Runner(), base, "v1", home, hermes_home)
+    text = (home / ".local" / "bin" / "hermes").read_text()
+    assert text == f'#!/bin/sh\nHERMES_DISABLE_LAZY_INSTALLS=1 exec "{hermes_home}/shared/hermes-agent/.hermes/bin/hermes" "$@"\n'
+    done = subprocess.run([str(home / ".local" / "bin" / "hermes")], capture_output=True, text=True)   # sh parses it
+    assert "not found" in done.stderr or done.returncode != 0
+    spec = importlib.util.spec_from_file_location("place_check", Path(__file__).parents[1] / "cloud" / "place_check.py")
+    check = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(check)
+    for name in ("hermes", "hermes-acp"):
+        assert check.hermes_launcher(name, (home / ".local" / "bin" / name).read_text(), str(home)), name
+
+
+def test_root_s_managed_hermes_config_says_no_for_every_account(tmp_path, monkeypatch):
+    managed = tmp_path / "etc" / "hermes" / "config.yaml"
+    assert shared_hermes.managed_config(hermes.Runner(), managed)
+    assert managed.read_text() == shared_hermes.MANAGED_TEXT and oct(managed.stat().st_mode & 0o777) == "0o644"
+    assert shared_hermes.managed_config(hermes.Runner(), managed)   # kept, once
+    hermes_home = tmp_path / "home" / ".hermes"
+    (hermes_home / "profiles" / "vie").mkdir(parents=True)
+    (hermes_home / "config.yaml").write_text("model: {}\n")
+    assert shared_hermes.installs_off(hermes_home, [], managed) == []   # root's file holds for every home
+    theirs = tmp_path / "theirs.yaml"
+    theirs.write_text("# an administrator's own\nsecurity:\n  allow_lazy_installs: true\n")
+    assert not shared_hermes.managed_config(hermes.Runner(), theirs)
+    assert theirs.read_text().startswith("# an administrator's own")
+    # without it: each home must say it itself
+    assert shared_hermes.installs_off(hermes_home, [], theirs) == [hermes_home]
+    (hermes_home / "config.yaml").write_text("security:\n  allow_lazy_installs: false\n")
+    (hermes_home / "profiles" / "vie" / "config.yaml").write_text("security:\n  allow_lazy_installs: false\n")
+    assert shared_hermes.installs_off(hermes_home, [], theirs) == []
+
+
+def test_a_home_without_the_switch_stops_the_move_before_anything_moves(tmp_path, monkeypatch):
+    calls = []
+    home, hermes_home = _moving_place(tmp_path, monkeypatch, lambda between: calls.append("gateway"))
+    monkeypatch.setattr(shared_hermes, "MANAGED", tmp_path / "no-managed.yaml")
+    (hermes_home / "config.yaml").write_text("model: {}\n")   # an older bridge kept: nothing written
+    monkeypatch.setattr(shared_hermes, "missing_packages", lambda *a: {})
+    monkeypatch.setattr(shared_hermes, "version_id", lambda: "new")
+    with pytest.raises(shared_hermes.OwnEnvironment, match="allow_lazy_installs"):
+        shared_hermes.follow(hermes.Runner(), home)
+    assert shared_hermes.pointed(hermes_home) == "old" and not calls
+
+
+def test_the_plugin_probe_has_a_time_limit(tmp_path, monkeypatch):
+    tree = tmp_path / "v1"
+    (tree / "hermes-agent").mkdir(parents=True)
+    (tree / "manifest.json").write_text('{"venv": "venv"}')
+
+    def slow(*a, **k):
+        raise subprocess.TimeoutExpired(a[0], k.get("timeout"))
+    monkeypatch.setattr(shared_hermes.subprocess, "run", slow)
+    with pytest.raises(RuntimeError, match="within 120 s"):
+        shared_hermes.missing_packages(tree, tmp_path / ".hermes")
+
+
+@pytest.mark.linux
+def test_the_gateway_units_start_hermes_with_its_installs_off(tmp_path):
+    from bipinstall import migrations
+    runner = hermes.Runner(dry=False)
+    runner.run = lambda *a, **k: ""   # no systemctl here
+    migrations.installs_off_at_gateway(runner, tmp_path)
+    for unit in migrations.GATEWAY_UNITS:
+        text = (tmp_path / ".config" / "systemd" / "user" / f"{unit}.d" / migrations.INSTALLS_OFF_DROPIN).read_text()
+        assert "\n[Service]\nEnvironment=HERMES_DISABLE_LAZY_INSTALLS=1\n" in text
+    assert "2026-12-10-hermes-installs-off" in [mid for mid, _ in migrations.MIGRATIONS]
+    assert "2026-12-10-hermes-installs-off" not in migrations.BRIDGE_ONLY   # never on a Hermes the person brought
