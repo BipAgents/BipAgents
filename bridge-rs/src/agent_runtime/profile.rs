@@ -716,6 +716,7 @@ pub fn write_memory_entries(profile_dir: &Path, filename: &str, entries: &[Strin
     let lock_path = mem_dir.join(format!("{filename}.lock"));
     let lock_file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&lock_path)
