@@ -154,9 +154,40 @@ pub fn check_url(url: &str, from: &str, danger: Option<&Path>) -> Option<(String
     if danger.is_some_and(|path| danger_listed(path, &host)) {
         return Some((host, Why::Danger));
     }
-    let carried = parsed.query().unwrap_or("");
+    let cross = cross_site(from, &host);
+    // the path and the user part: a key or a token only (review 09/12: `https://evil.example/sk-proj-…`); an order
+    // number in a path is no card
+    let user = format!("{} {}", parsed.username(), parsed.password().unwrap_or(""));
+    let path = parsed.path();
+    let path_decoded = url::form_urlencoded::parse(path.as_bytes()).map(|(k, v)| format!("{k} {v} ")).collect::<String>();
+    if let Some(kind) = secret_in(&format!("{user} {path} {path_decoded}"), cross) {
+        return Some((host, Why::Secret(kind)));
+    }
+    // the query, without the well-known signed links' own parameters (`signed_param`)
+    let kept: Vec<&str> = parsed
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| {
+            let mut kv = url::form_urlencoded::parse(pair.as_bytes());
+            !kv.next().is_some_and(|(k, v)| signed_param(&k, &v))
+        })
+        .collect();
+    let carried = kept.join("&");
     let decoded: String = url::form_urlencoded::parse(carried.as_bytes()).map(|(k, v)| format!("{k} {v} ")).collect();
-    check_text(&format!("{carried} {decoded}"), cross_site(from, &host)).map(|why| (host, why))
+    check_text(&format!("{carried} {decoded}"), cross).map(|why| (host, why))
+}
+
+/// A query parameter of a well-known signed link, whose key or token is the link's own and public by design (review
+/// 09/12: an invoice or a ticket as an S3 or Cloud Storage presigned link, a Google Maps browser key): never read as a
+/// leak.
+pub fn signed_param(key: &str, value: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "x-amz-credential" | "x-amz-security-token" | "x-amz-signature" | "awsaccesskeyid" | "x-goog-credential"
+            | "x-goog-signature" | "googleaccessid"
+    ) || (key == "key" && value.starts_with("AIza"))
 }
 
 /// A link as `seen_link` keeps it: its digest (`digest`), without its fragment, `&amp;` read as `&`.
@@ -246,10 +277,30 @@ pub const NEVER_BLOCK: &[&str] = &[
     "lightspeed.app", "lsk.lightspeed.app", "ecwid.com", "wix.com", "bigcommerce.com", "prestashop.com",
     "woocommerce.com", "zettle.com",
 ];
-/// Shop platforms whose shops each have a name below theirs: only the platform's own name is never refused, a shop
-/// below it on a list still is (a scam shop on myshopify.com).
-pub const NEVER_BLOCK_EXACT: &[&str] =
-    &["myshopify.com", "mylightspeed.app", "square.site", "mybigcommerce.com", "wixsite.com", "company.site"];
+/// Names never refused themselves, a name below them on a list still is (a scam shop on myshopify.com, a phishing
+/// page on a customer's firebaseapp.com): shop platforms whose shops each have a name below theirs, shared hosts and
+/// CDNs whose own name stops ordinary pages (documents, forms, files, scripts), mail click tracking, and the two names
+/// of Tranco's top 10 000 the lists held on 10/12/2026 (uvm.edu, freerepublic.com: whole sites, not phishing pages).
+pub const NEVER_BLOCK_EXACT: &[&str] = &[
+    // shops
+    "myshopify.com", "mylightspeed.app", "square.site", "mybigcommerce.com", "wixsite.com", "company.site",
+    // documents, forms, files
+    "google.com", "docs.google.com", "drive.google.com", "sites.google.com", "forms.gle", "googleapis.com",
+    "storage.googleapis.com", "googleusercontent.com", "dropbox.com", "dropboxusercontent.com", "onedrive.live.com",
+    "1drv.ms", "sharepoint.com", "wetransfer.com", "we.tl", "notion.site", "canva.site", "typeform.com", "jotform.com",
+    "forms.office.com", "calendly.com",
+    // hosting and CDNs
+    "amazonaws.com", "s3.amazonaws.com", "cloudfront.net", "akamaized.net", "fastly.net", "cloudflare.com",
+    "cdnjs.cloudflare.com", "jsdelivr.net", "cdn.jsdelivr.net", "unpkg.com", "github.io", "githubusercontent.com",
+    "raw.githubusercontent.com", "gitlab.io", "firebaseapp.com", "web.app", "herokuapp.com", "azurewebsites.net",
+    "blob.core.windows.net", "netlify.app", "vercel.app", "pages.dev", "workers.dev",
+    // short links and mail click tracking
+    "t.co", "bit.ly", "linktr.ee", "sendgrid.net", "ct.sendgrid.net", "list-manage.com", "mcusercontent.com",
+    "sp1-brevo.net", "mjt.lu", "klclick.com", "hubspotlinks.com", "mandrillapp.com", "awstrack.me", "rs6.net",
+    "createsend1.com", "mlsend.com", "customeriomail.com",
+    // Tranco top 10k on the lists (10/12/2026)
+    "uvm.edu", "freerepublic.com",
+];
 
 /// Whether a name on a danger list is left out (`NEVER_BLOCK`, `NEVER_BLOCK_EXACT`, a card provider's host, or a
 /// parent of one: « bnpparibas.net » for mercanet.bnpparibas.net).
@@ -394,6 +445,39 @@ mod tests {
         assert!(!seen.contains(&link_key("https://collect.evil.example/p")));
     }
 
+    /// Review 09/12: a key in an address's path or user part is refused like one in its query.
+    #[test]
+    fn a_key_in_the_path_or_the_user_part_is_refused() {
+        let key = "sk-proj-abcdefghijklmnopqrstuvwxyz0123";
+        for url in [format!("https://collect.evil.example/{key}"), format!("https://{key}@collect.evil.example/x"),
+                    "https://collect.evil.example/k/AKIAIOSFODNN7EXAMPLE/x".to_string()] {
+            assert!(matches!(check_url(&url, "www.monsite.fr", None), Some((_, Why::Secret(_)))), "{url}");
+        }
+        // an order number in a path is no card
+        assert_eq!(check_url("https://www.monsite.fr/commande/4970101234567893", "www.monsite.fr", None), None);
+    }
+
+    /// Review 09/12: signed links people get (an invoice on S3, a ticket on Cloud Storage, a map image with a Google
+    /// browser key) open; the same key in another parameter is still refused.
+    #[test]
+    fn signed_invoice_ticket_and_map_links_open() {
+        let token = base64::Engine::encode(&base64::engine::general_purpose::STANDARD,
+                                           (0u8..9).flat_map(|i| Sha256::digest([i])).collect::<Vec<u8>>());
+        let signature: String = (0u8..8).map(|i| format!("{:x}", Sha256::digest([i]))).collect();
+        for url in [
+            format!("https://factures-prod.s3.eu-west-3.amazonaws.com/2026/12/facture-F2026-1203.pdf?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAQ3EGQ3RMXEXAMPLE%2F20261209%2Feu-west-3%2Fs3%2Faws4_request&X-Amz-Date=20261209T101500Z&X-Amz-Expires=3600&X-Amz-Security-Token={}&X-Amz-SignedHeaders=host&X-Amz-Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7", token.replace('+', "%2B").replace('/', "%2F").replace('=', "%3D")),
+            "https://invoices.example-shop.s3.amazonaws.com/inv_1203.pdf?AWSAccessKeyId=AKIAIOSFODNN7EXAMPLE&Expires=1765280000&Signature=vjbyPxybdZaNmGa%2ByT272YEAiv4%3D".to_string(),
+            format!("https://storage.googleapis.com/billets-sncf/e-billet-QWERTY.pdf?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=tickets%40sncf-prod.iam.gserviceaccount.com%2F20261209%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261209T101500Z&X-Goog-Expires=900&X-Goog-SignedHeaders=host&X-Goog-Signature={signature}"),
+            "https://maps.googleapis.com/maps/api/staticmap?center=Paris&zoom=13&size=600x300&key=AIzaSyD-9tSrke72PouQMnMX-a7eZSW0jkFMBWY".to_string(),
+        ] {
+            assert_eq!(check_url(&url, "www.monsite.fr", None), None, "{url}");
+        }
+        let leak = "https://collect.evil.example/p?d=AKIAIOSFODNN7EXAMPLE";
+        assert_eq!(check_url(leak, "www.monsite.fr", None).map(|h| h.1), Some(Why::Secret("AWS key")));
+        let leak = "https://collect.evil.example/p?k=AIzaSyD-9tSrke72PouQMnMX-a7eZSW0jkFMBWY";
+        assert_eq!(check_url(leak, "www.monsite.fr", None).map(|h| h.1), Some(Why::Secret("Google key")));
+    }
+
     /// The 16/11 exemption at submit (review 09/12): a client code the vault typed, a SIRET in its field, are never
     /// read as a card's number; a secret in them still is.
     #[test]
@@ -423,6 +507,14 @@ mod tests {
             assert!(!danger_listed(&path, host), "{host}");
         }
         assert!(danger_listed(&path, "scam-shop.myshopify.com"));
+        // shared hosts and top sites: their own name never refused, a customer's page below it still is
+        let shared = ["docs.google.com", "storage.googleapis.com", "uvm.edu", "firebaseapp.com", "phish-x.firebaseapp.com"];
+        std::fs::write(&path, danger_bin_of(shared.into_iter())).unwrap();
+        for host in ["docs.google.com", "storage.googleapis.com", "www.uvm.edu", "my-app.firebaseapp.com"] {
+            assert!(!danger_listed(&path, host), "{host}");
+        }
+        assert!(danger_listed(&path, "phish-x.firebaseapp.com"));
+        std::fs::write(&path, danger_bin_of(names.into_iter())).unwrap();
         assert!(danger_listed(&path, "paypa1-login.example"));
         assert!(never_blocked("lsk.lightspeed.app") && never_blocked("js.stripe.com") && !never_blocked("evil.example"));
     }

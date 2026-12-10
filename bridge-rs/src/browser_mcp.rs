@@ -5794,9 +5794,9 @@ impl Proxy {
             log(&format!("{tool}: refused (a password field, the site's terms, or a card's details)"));
             return Ok(refusal);
         }
-        // an address the agent opens: the quick check (send_check.rs: a known-bad site, a secret or an encoded blob in
-        // it to another site than the page's), no card
-        if tool == "navigate" {
+        // an address the agent opens, in this tab or a new one (review 09/12: new_tab skipped it): the quick check
+        // (send_check.rs: a known-bad site, a secret or an encoded blob in it to another site than the page's), no card
+        if matches!(tool, "navigate" | "new_tab") {
             let url = args.get("url").and_then(Value::as_str).unwrap_or("");
             if let Some(text) = self.url_refused(url, &instance).await {
                 return Ok(refused(&text));
