@@ -265,7 +265,7 @@ def prepare_pretest(commit, repo=None):
     subprocess.run(["git", "-C", PRETEST_REPO, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--force",
                     commit], check=True, timeout=120)
     if shared_on():
-        env = dict(os.environ, PYTHONPATH=os.path.join(PRETEST_REPO, "installer"))
+        env = dict(os.environ, PYTHONPATH=os.path.join(PRETEST_REPO, "installer"), BIPAGENTS_OFFER_SERVER="1")
         with open("/var/log/bipagents-shared-hermes.log", "a") as out:
             done = subprocess.run(["python3", "-m", "bipinstall.shared_hermes", "build"], env=env, stdout=out,
                                   stderr=out, timeout=3600, cwd=PRETEST_REPO)
@@ -292,7 +292,9 @@ def prepare_shared(commit, repo=None):
         commit = "origin/stable" if stable.returncode == 0 else "origin/main"
     subprocess.run(["git", "-C", SHARED_REPO, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--force",
                     commit], check=True, timeout=120)
-    env = dict(os.environ, PYTHONPATH=os.path.join(SHARED_REPO, "installer"))
+    # BIPAGENTS_OFFER_SERVER: a server of the offer (shared_hermes.py `offer_server`: root's managed Hermes config);
+    # a variable, never a flag, which an older checkout's shared_hermes (a wave going back) would refuse
+    env = dict(os.environ, PYTHONPATH=os.path.join(SHARED_REPO, "installer"), BIPAGENTS_OFFER_SERVER="1")
     if shared_on():
         with open("/var/log/bipagents-shared-hermes.log", "a") as out:
             done = subprocess.run(["python3", "-m", "bipinstall.shared_hermes", "build"], env=env, stdout=out,
@@ -339,7 +341,9 @@ def shared_gc():
     """The shared versions no place points at and no process runs any more, deleted."""
     if not shared_on() or not os.path.isdir(os.path.join(SHARED_REPO, "installer")):
         return
-    env = dict(os.environ, PYTHONPATH=os.path.join(SHARED_REPO, "installer"))
+    # BIPAGENTS_OFFER_SERVER: a server of the offer (shared_hermes.py `offer_server`: root's managed Hermes config);
+    # a variable, never a flag, which an older checkout's shared_hermes (a wave going back) would refuse
+    env = dict(os.environ, PYTHONPATH=os.path.join(SHARED_REPO, "installer"), BIPAGENTS_OFFER_SERVER="1")
     done = subprocess.run(["python3", "-m", "bipinstall.shared_hermes", "gc"], env=env, capture_output=True,
                           text=True, timeout=600, cwd=SHARED_REPO)
     # its own lines only (what it removed, or why it kept them all: place numbers, never a name); anything else it

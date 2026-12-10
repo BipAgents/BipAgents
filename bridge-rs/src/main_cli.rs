@@ -309,6 +309,11 @@ pub fn main(argv: Vec<String>) -> i32 {
     // installer's `browser add --all` wrote the browser's entry, `browser.cdp_url`, `vault_only` and `tools enable
     // browser` into their config). « Navigateur rapide » writes the browser's entries when they turn it on.
     crate::profile_files::set_hands_off(crate::profile_files::hands_off_home(&config));
+    // A Hermes BipAgents manages fetches and installs nothing by itself: every Hermes command this bridge runs inherits
+    // Hermes' own switch from its boot step on (no_nous.rs). Here, before the runtime and its threads exist.
+    if crate::no_nous::lazy_off_wanted(&config) {
+        std::env::set_var(crate::no_nous::LAZY_OFF_ENV, "1");
+    }
     // One thread, like Python's asyncio loop: tasks start in the order they are created (the TTS queue's arrival
     // order depends on it), and a person's bridge needs no more (blocking work goes to spawn_blocking's pool).
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
