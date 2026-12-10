@@ -9,7 +9,7 @@ rule needs no card: done at once."""
 from bbkit.common import AUTH
 from bbkit.mcp import call, not_done, text_of
 from bbkit.servers import wait_until
-from test_mail_cards import mail_cards
+from test_mail_cards import answer, mail_cards
 from test_mailbox import TOKEN, add_mailbox, mail_bridge
 from test_triggers import mail
 
@@ -63,14 +63,25 @@ def test_a_folder_hydroxide_shows_is_filed_into_by_moves_and_rules(bridges, fake
 
 
 def test_a_refused_move_tells_the_agent_the_servers_answer(bridges, fakes):
+    """(Since 10/12 a move asks no card: the move card here is one made before, still waiting, answered after
+    hydroxide restarted.)"""
+    import json
     fakes.imap.as_hydroxide(own=["Copro St Ex"])
     bridge, _ = mail_bridge(bridges, fakes)
     syndic(fakes.imap)
     assert add_mailbox(bridge, fakes).status_code == 201
-    # hydroxide restarted between its list and the move, and no longer sees the folder (the Proton side changed)
-    fakes.imap.hydroxide_forgot_own = True
-    made = call(bridge, "mail_bulk", {"action": "move:Copro St Ex", "domain": "copro.example"}, token=TOKEN)
+    made = call(bridge, "mail_bulk", {"action": "trash", "domain": "copro.example"}, token=TOKEN)
     assert not made.get("isError"), made
+    bridge.stop()
+    store = bridge.state_dir / "mail" / "tidy.json"
+    kept = json.loads(store.read_text())
+    kept["cards"][0]["action"] = {"move": "Copro St Ex"}   # a move card of before 10/12
+    store.write_text(json.dumps(kept))
+    bridge.start(write=False)
+    [card] = mail_cards(bridge)
+    # hydroxide restarted meanwhile and no longer sees the folder (the Proton side changed)
+    fakes.imap.hydroxide_own = []
+    assert answer(bridge, card).status_code == 200
 
     def status():
         return text_of(call(bridge, "mail_bulk", {"action": "status"}, token=TOKEN))
