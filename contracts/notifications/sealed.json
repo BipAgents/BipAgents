@@ -784,66 +784,6 @@
       }
     },
     {
-      "variant": "login/default",
-      "agent": "vie",
-      "payload": {
-        "aps": {
-          "alert": {
-            "loc-key": "notif.login",
-            "body": "notif.login"
-          },
-          "thread-id": "vie/t_contract",
-          "mutable-content": 1,
-          "category": "BRIDGE_CARD",
-          "sound": "default",
-          "badge": 1
-        },
-        "v": 2,
-        "n": "n_contract",
-        "t": "login",
-        "agent": "vie",
-        "c": "t_contract",
-        "r": "login_1",
-        "enc": "BO608V5WfkeA6TvP0Y+gnzH7IDvKKUEyY2ykCeVsYDOXXAFugSYX7v5Tw61BYCn+1QOwg+iHV0IwSXDD5SV+rt+ySf6Tfh08R/JLkbMb5Pzkhlh3hVsJ2dzKlun6JBive/yF0MuDeviPLcmT7vHjIEU8JAvfA2K1+6WEgWBqbJ8UUnEiGKoD9NLYvAg2JdEsQSYNbfiICKlWwYYoyq9Hx1U7U6vlx6eHqeZ4ZuCPH8jZATP005qLhicf6fRLZW7oiQHMoOqvQ/HsJyI6"
-      },
-      "shown": {
-        "v": 1,
-        "t": "login",
-        "title": "Vie",
-        "body": "Veut créer un compte sur exemple.com avec un mot de passe du coffre"
-      }
-    },
-    {
-      "variant": "login/previews_on_de",
-      "agent": "vie",
-      "payload": {
-        "aps": {
-          "alert": {
-            "loc-key": "notif.login",
-            "body": "notif.login"
-          },
-          "thread-id": "vie/t_contract",
-          "mutable-content": 1,
-          "category": "BRIDGE_CARD",
-          "sound": "default",
-          "badge": 1
-        },
-        "v": 2,
-        "n": "n_contract",
-        "t": "login",
-        "agent": "vie",
-        "c": "t_contract",
-        "r": "login_1",
-        "enc": "BGOSC1PGjPjXFh1fRARMhpoO05NaoLzTlYay9Ipezc4hhE7h9FAbwjII9FTAizXTayuyWSB2d9lIMPMjBwfY2OkJtRXBWMCyMA7XEr8e8jc7bTroM2K5LakliUjABFDXY4SKCk4ZZqJYmbgOgaRTH0hfUNrbDeZDjO0K8tY5vneXJw9IrQENjruL8iHfdy/Ez4nT6UMiylLvvNqCUg5/gfW+ACtTZVLlaNtOuwNhHGZaHHFfpm6nnemzlAJ2ycNK2K4p4DWm+PZ8+uq5RXYPArLd"
-      },
-      "shown": {
-        "v": 1,
-        "t": "login",
-        "title": "Vie",
-        "body": "Will ein Konto auf exemple.com mit einem Passwort aus dem Tresor erstellen"
-      }
-    },
-    {
       "variant": "meet/default",
       "agent": "vie",
       "payload": {

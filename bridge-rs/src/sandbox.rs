@@ -834,14 +834,16 @@ pub fn wanted_terminal(
 ///   a table, edits a credential file, pipes a download into a shell or uploads a secret with curl still asks, even
 ///   inside `python -c "…"` or `bash -c "…"` (the patterns read the whole text); its hardline blocks and the person's
 ///   `approvals.deny` rules are untouched, and `approvals.mode` stays « manual »;
-/// - only where the sandbox's network is the bridge's (`isolates`): no route out but the package registries and the
-///   sites the person allowed that agent (a new one is a card, sandbox_sites.rs), so what the code reads cannot be
-///   sent away; nothing of this machine is mounted but its own volumes (and folders the person mounted by hand, the
-///   agent's own working folders, which `sandbox adopt` moves into volumes), and its shared folder is read by the
-///   person's own agents;
-/// - what leaves its space still asks, through other gates: sending (mail drafts only, messages to other agents go
-///   through the bridge's links), payments (each one, with the card's code), deleting a shared file
-///   (`shared_files_delete`), the tools of services the person added (`trust: untrusted`), a new site.
+/// - only where the sandbox's network is the bridge's (`isolates`): its only way out is the egress proxy. Since
+///   09/12/2026 (owner: no card for any site) that proxy lets it reach any public site; it refuses only names on the
+///   public phishing lists and names carrying data (DNS exfiltration's shape), and never sees inside its TLS. So what
+///   the code reads CAN be sent to a site: what keeps the person's secrets is that they never reach the sandbox (no
+///   vault, no saved card, no key in it), not the network. Nothing of this machine is mounted but its own volumes (and
+///   folders the person mounted by hand, which `sandbox adopt` moves into volumes), and its shared folder is read by
+///   the person's own agents;
+/// - what leaves its space by another way still asks, through other gates: sending in the person's name (mail drafts
+///   only, messages to other agents go through the bridge's links), payments (each one), deleting a shared file
+///   (`shared_files_delete`), the tools of services the person added (`trust: untrusted`).
 ///
 /// On an install that doesn't isolate (macOS, docker, `isolate = "off"`), Hermes asks as before (`revert` takes them
 /// out).

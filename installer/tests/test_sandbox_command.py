@@ -1,6 +1,8 @@
 """`bipagents sandbox adopt <agent>`: the bridge's `sandbox adopt` with this account's config."""
 from types import SimpleNamespace
 
+import pytest
+
 import bipinstall.__main__ as main
 
 
@@ -18,9 +20,12 @@ def test_adopt_runs_the_bridge_with_the_accounts_config(monkeypatch, tmp_path):
     assert runs == [["/bin/bipbridge", "sandbox", "adopt", "--agent", "wellness", "--config", str(config), "--dry-run"]]
     assert main.main(["sandbox", "adopt", "vie", "--undo"]) == 0
     assert runs[-1][-1] == "--undo" and "--dry-run" not in runs[-1]
-    assert main.main(["sandbox", "adopt", "wellness", "--link", "~/.garmin-mcp", "--link", "/x/data",
-                      "--allow-sites"]) == 0
-    assert runs[-1][-5:] == ["--link", "~/.garmin-mcp", "--link", "/x/data", "--allow-sites"]
+    assert main.main(["sandbox", "adopt", "wellness", "--link", "~/.garmin-mcp", "--link", "/x/data"]) == 0
+    assert runs[-1][-4:] == ["--link", "~/.garmin-mcp", "--link", "/x/data"]
+    # no site to allow since 09/12 (the bridge refuses the flag): never offered, never passed on
+    with pytest.raises(SystemExit):
+        main.main(["sandbox", "adopt", "wellness", "--allow-sites"])
+    assert runs[-1][-4:] == ["--link", "~/.garmin-mcp", "--link", "/x/data"]
     assert fetched == [tmp_path, tmp_path, tmp_path]   # the bridge of this checkout fetched first (an update before its release)
 
 

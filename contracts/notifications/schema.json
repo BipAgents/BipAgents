@@ -32,7 +32,6 @@
         "scan",
         "family",
         "email_held",
-        "login",
         "card",
         "meet",
         "silent"

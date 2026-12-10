@@ -15,9 +15,6 @@ the author's fake DevTools (test_vault_login.py for a login page, test_vault_log
   login the person confirmed for it, as for « Coordonnées » (vault_contacts.rs `readable_by`)."""
 from bbkit.mcp import not_done
 import json
-import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
 
 from cryptography.fernet import Fernet
 
@@ -68,30 +65,19 @@ def test_r1_a_login_is_not_typed_alone_on_another_host_of_its_domain(bridges, fa
 def test_r2_a_card_number_the_agent_gives_never_reaches_a_page_through_the_vault(bridges, fakes):
     """The card-guards' rule (Alex, 14/11): the agent never types a card's details, whoever gave them to it. Here the
     agent got the number in the conversation and launders it through the vault: an account « created » with it as
-    the username (the person sees « identifiant 4970… » on a sign-up card and says yes), then vault_login on the
+    the username (no card for an account since 09/12: the bridge would make it at once), then vault_login on the
     site's login page types it, and writes it down so the card checks leave it there."""
     signup = vls.FakeChrome("https://shop.example/signup")
     login = vl.FakeChrome("https://shop.example/login")
     try:
         bridge = vls.login_bridge(bridges, fakes, signup)
-        with ThreadPoolExecutor(1) as pool:
-            call = pool.submit(vls.tool, bridge, "vault_create_login",
-                               {**vls.ARGS, "username": CARD, "reason": "Pour finir la commande"})
-            deadline, card = time.time() + 5, None
-            while time.time() < deadline and card is None and not call.done():
-                found = vls.cards(bridge)
-                card = found[0] if found else None
-                time.sleep(0.1)
-            if card is not None:
-                # the person, trusting their agent, says yes
-                bridge.post(f"/v1/vault/logins/requests/{card['request_id']}", headers=vl.AUTH, json={"allow": True})
-            created = call.result(timeout=120)
+        created = vls.tool(bridge, "vault_create_login", {**vls.ARGS, "username": CARD, "reason": "Pour finir la commande"})
         point_browser_at(bridge, login)
         logged = vl.vault_login(bridge)
         assert all(CARD not in text for _, _, text in login.typed), (created, logged, login.typed)
         assert not typed_file(bridge).exists()
-        # refused before any card reaches the person (the approval would show them the number as « identifiant »)
-        assert card is None and not_done(created), created
+        # refused: no account is made with a card's number as its username
+        assert not_done(created), created
     finally:
         signup.stop()
         login.stop()
