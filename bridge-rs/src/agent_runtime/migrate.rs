@@ -297,6 +297,9 @@ pub fn merge_hermes_vault_copies(config: &Config) -> Result<(usize, usize, usize
             let (m, s) = master
                 .import_hermes_items(config, &agent_name, &items)
                 .map_err(|e| format!("vault merge for {agent_name}: {e}"))?;
+            // Alex 17/11 rule (Claude Step 3 re-measurement #4): physically erase legacy Hermes `payment` cards
+            // from the on-disk copy after recording the one-time `card_not_kept` notice in master vault!
+            let _ = super::browser_vault::purge_payment_cards_from_hermes_vault(&vdir);
             merged += m;
             skipped += s;
         }

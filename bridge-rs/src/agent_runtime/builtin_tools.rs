@@ -873,7 +873,8 @@ fn relative_within_root(root: &Path, raw: &str, accept_workspace_alias: bool) ->
     Some(clean)
 }
 
-/// Opens a regular file strictly beneath `profile.terminal.cwd` or `profile.read_only_paths` via `crate::beneath::Dir`
+/// Opens a regular file strictly beneath `profile.terminal.cwd`, any host-mounted volume from `docker_volumes`
+/// (e.g. `/partage`, `/envoi`, `/fichiers`, `/lecture`), or `profile.read_only_paths` via `crate::beneath::Dir`
 /// (zero TOCTOU symlink race!).
 fn open_readable_file_beneath(profile: &LoadedProfile, raw: &str) -> Result<std::fs::File, String> {
     if let Some(rel) = relative_within_root(&profile.terminal.cwd, raw, true) {
@@ -881,6 +882,26 @@ fn open_readable_file_beneath(profile: &LoadedProfile, raw: &str) -> Result<std:
             let dir = crate::beneath::Dir::open_or_make(&profile.terminal.cwd)
                 .map_err(|e| format!("workspace root invalid: {e}"))?;
             return dir.open_file(&rel).map_err(|e| format!("read_file refused/failed for `{raw}`: {e}"));
+        }
+    }
+    // Check host bind-mounted sandbox volumes (`/partage`, `/envoi`, `/fichiers`, `/lecture/...`) via `beneath::Dir`.
+    for spec in &profile.terminal.docker_volumes {
+        let parts: Vec<&str> = spec.split(':').collect();
+        if parts.len() >= 2 && Path::new(parts[0]).is_absolute() {
+            let host_root = Path::new(parts[0]);
+            let container_prefix = parts[1].trim_end_matches('/');
+            if !container_prefix.is_empty()
+                && (raw == container_prefix || raw.starts_with(&format!("{container_prefix}/")))
+            {
+                let suffix = raw.strip_prefix(container_prefix).unwrap_or("").trim_start_matches('/');
+                if let Some(rel) = relative_within_root(host_root, suffix, false) {
+                    if !rel.as_os_str().is_empty() {
+                        let dir = crate::beneath::Dir::open(host_root)
+                            .map_err(|e| format!("mount root invalid: {e}"))?;
+                        return dir.open_file(&rel).map_err(|e| format!("read_file refused/failed for `{raw}`: {e}"));
+                    }
+                }
+            }
         }
     }
     for ro in &profile.read_only_paths {
@@ -895,6 +916,48 @@ fn open_readable_file_beneath(profile: &LoadedProfile, raw: &str) -> Result<std:
         }
     }
     Err(format!("path `{raw}` escapes the agent workspace"))
+}
+
+fn is_container_volume_path(raw: &str) -> bool {
+    let t = raw.trim();
+    ["/partage", "/envoi", "/fichiers", "/lecture"]
+        .iter()
+        .any(|p| t == *p || t.starts_with(&format!("{p}/")))
+}
+
+pub async fn exec_read_file_with_config(
+    config: &crate::config::Config,
+    profile: &LoadedProfile,
+    args: &Map<String, Value>,
+) -> Result<String, String> {
+    let raw = args.get("path").and_then(Value::as_str).ok_or("read_file: missing `path`")?;
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(400).clamp(1, 2000) as usize;
+
+    // Claude Step 3 re-measurement #6: Podman named volumes (`/partage`, `/fichiers`, `/envoi`, `/lecture`) live
+    // inside the agent's sandbox container — read them INSIDE the container (never on the host)!
+    if is_container_volume_path(raw)
+        && matches!(
+            super::sandbox_exec::resolve_sandbox_mode(config, profile),
+            Ok(super::sandbox_exec::SandboxMode::Podman)
+        )
+    {
+        if open_readable_file_beneath(profile, raw).is_err() {
+            let q = shlex::try_quote(raw).map_err(|e| e.to_string())?;
+            let py_cmd = format!(
+                "python3 -c 'import sys, pathlib; p = pathlib.Path(sys.argv[1]); \
+                 lines = p.read_text(encoding=\"utf-8\", errors=\"replace\").splitlines(); \
+                 print(\"\\n\".join(lines[{offset}:{end}]))' {q}",
+                end = offset.saturating_add(limit)
+            );
+            let mut targs = Map::new();
+            targs.insert("command".into(), json!(py_cmd));
+            targs.insert("timeout".into(), json!(15));
+            let res = super::sandbox_exec::exec_sandboxed_terminal(config, profile, &targs, None).await?;
+            return Ok(res.strip_prefix("exit_code: 0\n").unwrap_or(&res).to_string());
+        }
+    }
+    exec_read_file(profile, args).await
 }
 
 pub async fn exec_read_file(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {

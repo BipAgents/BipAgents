@@ -1034,13 +1034,16 @@ fn migration_merges_vault_skipping_cards_and_personal_import_is_strictly_readonl
     assert!(after_rb.contains("rust_agent = false"), "rollback must flip rust_agent = false");
     assert!(after_rb.contains("[agents.new_agent]"), "rollback must NOT erase agents created since switch");
 
-    // Merge vault copies -> login merged, legacy card skipped, master vault secret collected for scrubbing!
+    // Merge vault copies -> login merged, legacy card skipped + PHYSICALLY PURGED from Hermes vault copy, master vault secret collected for scrubbing!
     let mut cfg_with_agent = cfg.clone();
     cfg_with_agent.agents.insert(agent.name.clone(), agent);
     let (merged, skipped, scanned) = merge_hermes_vault_copies(&cfg_with_agent).unwrap();
     assert_eq!(scanned, 1);
     assert_eq!(merged, 1, "login must merge into master vault");
     assert_eq!(skipped, 1, "legacy payment card must be skipped");
+    let after_purge = super::browser_vault::read_hermes_vault_items(&vdir).unwrap();
+    assert_eq!(after_purge.len(), 1, "legacy payment card must be physically erased from Hermes vault copy");
+    assert_eq!(after_purge[0]["kind"], json!("login"));
     let all_sec = super::browser_vault::collect_all_vault_secrets(&cfg_with_agent, &prof);
     assert!(all_sec.contains(&"TrainPass!42".to_string()));
 

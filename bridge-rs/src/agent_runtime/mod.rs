@@ -1209,10 +1209,13 @@ impl RustAgentRuntime {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
                 },
-                "read_file" => match builtin_tools::exec_read_file(profile, &args_map).await {
-                    Ok(s) => (s, false, None),
-                    Err(e) => (e, true, None),
-                },
+                "read_file" => {
+                    let cfg = self.config.get();
+                    match builtin_tools::exec_read_file_with_config(&cfg, profile, &args_map).await {
+                        Ok(s) => (s, false, None),
+                        Err(e) => (e, true, None),
+                    }
+                }
                 "write_file" => match builtin_tools::exec_write_file(profile, &args_map).await {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
