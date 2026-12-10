@@ -15,9 +15,10 @@ Aujourd'hui, une place BipAgents fait tourner **deux programmes** : le pont Rust
 4. **En intégrant la boucle d'agent dans `bipbridge`**, on supprime d'un coup : le processus Python Hermes (372–522 Mo), les 87 sessions MCP HTTP internes + 14–27 % de CPU au repos (appels directs en mémoire entre agent et pont), les 17 sous-processus `bip-browser-mcp` (43 Mo, déjà écrit en Rust dans `src/browser_mcp.rs`), les 3 profils de réserve « spares » (36 Mo + bug 3 req/s), les 27 patchs à maintenir et tout appel vers Nous Research.
 5. **Résultat attendu** : **1 seul binaire Rust à ~25–45 Mo de RAM anonyme au repos** (bien sous la cible `≤ 100 Mo`), **< 1 % CPU au repos**, zéro fuite après les tours, même ou meilleur budget jetons avec cache de prompt stable à ~99 %, et reprise automatique sans perte des places existantes.
 
-**Points à valider par Alex avant l'étape 2 (prototype) :**
-- **Périmètre des outils gardés (~20)** vs jetés (39) ci-dessous (en particulier : confirme-t-on qu'on jette `image_generate` ou veut-on le garder ? Et quel fournisseur par défaut pour `web_search` : DuckDuckGo sans clé + clé optionnelle Tavily/Brave/Exa ?).
-- **Mode « propre Hermes déjà installé »** : on garde 100 % l'**import** d'un Hermes existant vers une place (`own-hermes-import`, `place_import.rs`). En revanche, une fois Hermes retiré (étape 3), confirme-t-on qu'on ne maintient plus le mode « pont branché sur un gateway Hermes externe » (selon `no-compat-window.md`), ou souhaite-t-on garder l'adaptateur HTTP `HermesClient` derrière un mode dédié ?
+**Arbitrages validés par Alex (10/12) :**
+- **`image_generate` gardé** (exposé à l'agent uniquement quand un fournisseur/modèle capable est configuré : ~80 lignes Rust, 0 jeton gaspillé sinon).
+- **`cronjob_manage`, `manage_connections` et `computer_use` d'Hermes jetés** : les routines (`routine_schedule` + `routine_trigger` dans `routines.rs`) et les connecteurs (`connectors.rs`) sont **déjà 100 % dans le pont** (`cronjob` et `connections` sont déjà coupés dans Hermes) ; pour un futur *computer use* sur Mac, on passera par l'app macOS (API macOS), pas par le X11 Linux d'Hermes.
+- **Import d'Hermes externe (`own-hermes-import` / `place_import.rs` / `to_place.py`) retiré** à l'étape 3 (ainsi que le mode pont branché sur un Hermes externe). La **migration automatique sans perte des places BipAgents existantes** reste bien sûr 100 % assurée.
 
 ---
 
@@ -38,7 +39,7 @@ Aujourd'hui, une place BipAgents fait tourner **deux programmes** : le pont Rust
 
 ### B. Outils intégrés d'Hermes (60 dans `tool_kinds.rs:691-702`) : 21 gardés, 39 jetés
 
-#### Ce qu'on GARDE et porte en Rust (21 outils cœur)
+#### Ce qu'on GARDE et porte en Rust (22 outils cœur)
 1. **Recherche & lecture web (2)** :
    - `web_search` : client `reqwest` (fournisseur configuré : Brave / Tavily / Exa / fallback DuckDuckGo) + contrôle silencieux de sûreté (`site-approvals-removed`).
    - `web_extract` : `reqwest` + extraction texte propre HTML → Markdown (plus contrôle silencieux, zéro carte d'approbation de site).
@@ -50,8 +51,9 @@ Aujourd'hui, une place BipAgents fait tourner **deux programmes** : le pont Rust
    - `read_file`, `write_file`, `patch`, `search_files` (exécutés dans le conteneur sandbox ou le dossier autorisé de l'agent ; fermés aux agents famille/projet sur le disque hôte selon `tool_access.rs:6-8`).
 4. **Coffre navigateur (1)** :
    - `browser_vault` : remplissage identifiants & coordonnées via CDP (`tokio-tungstenite` déjà dans `Cargo.toml`) directement sur `browser.cdp_url` avec ré-attachement dynamique après arrêt du navigateur [patch 0005], mode `vault_only` natif [patch 0007], classifieur coordonnées FR/EN (`full_name`, `phone`, `email`, champs optionnels) [patch 0017], et masquage strict des secrets (`«redacted-vault-secret»`) sur tous les retours MCP/navigateur [patch 0013].
-5. **Vision (1)** :
+5. **Vision & génération d'images (2)** :
    - `vision_analyze` : appel multimodal via `reqwest` sur le modèle configuré (ou modèle auxiliaire `auxiliary.vision` si défini, respectant `model.supports_vision`).
+   - `image_generate` : appel API image compatible OpenAI (`/images/generations` ou fournisseur configuré), exposé uniquement quand un modèle image est configuré (0 jeton sinon).
 6. **Mémoire, historique & suivi d'étapes (3)** :
    - `memory` : lecture/écriture `memories/MEMORY.md` (2 200 car.) et `memories/USER.md` (1 375 car.) séparés par `\n§\n` avec `flock`, snapshot quotidien `memories/.prompt-day.json` + note de diff dans `api_content` [patch 0023], blocage écriture en tour invité [patch 0018].
    - `session_search` : requête SQLite directe sur `state.db` (`rusqlite` déjà embarqué).
@@ -64,13 +66,13 @@ Aujourd'hui, une place BipAgents fait tourner **deux programmes** : le pont Rust
 9. **Découverte & régime d'outils (3)** :
    - `tool_search`, `tool_describe`, `tool_call` : diffère les outils rares, garde en vue `!name` [patch 0009], préfixe fixe `tools.order_first` [patch 0022], zéro compteur dynamique dans les descriptions [patch 0009], maintien en fin de liste des outils différés déjà appelés dans l'historique [patch 0035], et `tool_diet::reroute` intégré.
 
-#### Ce qu'on JETTE (39 outils + briques Hermes inutilisées)
+#### Ce qu'on JETTE (38 outils + briques Hermes inutilisées)
 - **Kanban (15 outils)** : `kanban_*` — jamais utilisé.
 - **Navigateur intégré Hermes (13 outils)** : `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press`, `browser_get_images`, `browser_vision`, `browser_console`, `browser_cdp`, `browser_dialog`, `browser_exec` — déjà remplacé par notre navigateur visible `stealth` (patch 0007).
-- **Cron & Connections Hermes (2 outils)** : `cronjob_manage` (routines dans `bridge-rs/src/routines.rs`), `manage_connections` (connecteurs dans `connectors.rs`).
-- **Hors périmètre / Nous / xAI (6 outils)** : `computer_use`, `x_search`, `video_analyze`, `video_generate`, `xai_video_edit`, `xai_video_extend`.
-- **Doublons / inutilisés (3)** : `text_to_speech` (remplacé par `create_audio`/`create_podcast`), `message_agent` intégré (remplacé par celui du pont [patch 0016]), `image_generate` *(à confirmer avec Alex : aucune clé image n'est provisionnée sur les places offre)*.
-- **Plateformes & services Hermes jetés** : Nous Portal, catalogue de plugins en ligne, `nous.guest`, `model_catalog`, `no_nous.rs`, messageries (Telegram/Discord/Slack/WhatsApp), CLI interactive utilisateur, `Bot Chat` FIFO local [patch 0021], `cronwatch.rs` (sauf s'il reste un mode Hermes externe).
+- **Cron & Connections Hermes (2 outils)** : `cronjob_manage` (déjà coupé : les routines tournent dans `bridge-rs/src/routines.rs` via `routine_schedule` / `routine_trigger`), `manage_connections` (déjà coupé : connecteurs dans `bridge-rs/src/connectors.rs`).
+- **Hors périmètre / Nous / xAI (6 outils)** : `computer_use` (X11 Linux d'Hermes ; un futur *computer use* Mac passerait par l'app macOS), `x_search`, `video_analyze`, `video_generate`, `xai_video_edit`, `xai_video_extend`.
+- **Doublons (2)** : `text_to_speech` (remplacé par `create_audio`/`create_podcast`), `message_agent` intégré (remplacé par celui du pont [patch 0016]).
+- **Plateformes, import & services Hermes jetés** : Nous Portal, catalogue de plugins en ligne, `nous.guest`, `model_catalog`, `no_nous.rs`, messageries (Telegram/Discord/Slack/WhatsApp), CLI interactive utilisateur, `Bot Chat` FIFO local [patch 0021], `cronwatch.rs`, import d'un Hermes externe (`place_import.rs`, `to_place.py`, `existing.py`), et mode pont branché sur un Hermes externe.
 
 ### C. Sort des 27 patchs actifs (`hermes/patches/0005`..`0037`)
 
@@ -118,7 +120,7 @@ Règle (`no-compat-window.md`) : pas de double moteur maintenu sur la durée apr
 | **Coffre (identifiants, coordonnées, cartes)** | Coffre maître du pont (`<data>/vault/`) + copies Hermes (`vault/{vault.json.enc, vault.key}`) | Migration one-shot en Rust : déchiffre les éventuels items présents uniquement dans une copie Hermes (`vault.json.enc` + `vault.key` via `fernet`/`aes-gcm`), les fusionne dans le coffre maître du pont (hors cartes de paiement héritées, conformément à `vault-cards.md`), puis supprime les copies Python devenues inutiles. |
 | **Profils, réglages, personnalité, modèles** | `config.yaml`, `.env`, `bipagents-settings.json`, `SOUL.md`, `.bipagents-model.json`, `bridge.toml` | Relus directement par `bipbridge` (mêmes fichiers, `yaml-rust2`). Les agents précédemment en `spaces/<agent>/` gardent leur répertoire de données/volumes/sandbox mais tournent sans gateway Python supplémentaire. |
 | **Routines, Carnet, partages, famille, connecteurs** | Déjà dans `~/.local/share/hermes-bridge/` (`routines.json`, `connectors/`, `family-agent.json`, `agent-shares.json`…) | **Déjà 100 % dans le pont** : aucun changement. |
-| **Import de son propre Hermes** | `place_import.rs` (`archive.bipagents`) | **Inchangé** : continue d'importer `config.yaml`, `SOUL.md`, `memories/`, `skills/`, `state.db` d'un Hermes externe vers le moteur Rust (avec assainissement `profile_guard` porté en Rust). |
+| **Import de son propre Hermes** | `place_import.rs`, `to_place.py` | **Retiré** à l'étape 3 (décision Alex 10/12). Seule la **migration automatique sans perte des places BipAgents existantes** est conservée. |
 | **Services système & disque** | `hermes-gateway*.service`, `bipagents-hermes.service`, `bipagents-space-*.service`, `/opt/bipagents/hermes/` | À la mise à jour : drainage des tours en cours (`drain.py`), arrêt/désactivation des services Hermes, mise à jour de `seat-agent.py` et `place_check.py` (plus d'attente sur `("hermes", "gateway")`), nettoyage des spares et de `/opt/bipagents/hermes/` (libère aussi ~2–3 Go de disque par serveur !). |
 
 ---
