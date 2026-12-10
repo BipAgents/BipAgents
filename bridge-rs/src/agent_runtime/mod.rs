@@ -188,7 +188,11 @@ impl RunHandle {
             st.error = error.clone();
             st.terminal = true;
             st.pending_prompt = None;
-            let steer = st.steer_queue.pop_front();
+            let steer = if st.steer_queue.is_empty() {
+                None
+            } else {
+                Some(st.steer_queue.drain(..).collect::<Vec<_>>().join("\n"))
+            };
             let ev_name = match status {
                 "completed" => "run.completed",
                 "cancelled" => "run.cancelled",
@@ -1905,14 +1909,32 @@ fn stored_to_api_message(m: &state_db::StoredMessage) -> Value {
     Value::Object(obj)
 }
 
-/// Generates a concise, non-sensitive preview string for `tool.started` events (`steps.rs`).
+/// Generates a concise, non-sensitive preview string for `tool.started` events (`steps.rs`, `runs.rs::page_read`).
+/// For `tool_call`, emits only the sanitized tool name(s) as JSON (`{"name":...}` or `{"calls":[{"name":...}]}`)
+/// with zero secret arguments so `runs.rs::wrapped_names` detects every wrapped external/page read!
 fn tool_start_preview(tool_name: &str, args: &Value) -> String {
+    if tool_name == "tool_call" {
+        if let Some(calls) = args.get("calls").and_then(Value::as_array) {
+            let names: Vec<Value> = calls
+                .iter()
+                .filter_map(|c| c.get("name").and_then(Value::as_str))
+                .map(|n| json!({"name": n}))
+                .collect();
+            if !names.is_empty() {
+                return json!({"calls": names}).to_string();
+            }
+        }
+        if let Some(n) = args.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return json!({"name": n}).to_string();
+        }
+    }
     let pick = |k: &str| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let hint = pick("query")
         .or_else(|| pick("url"))
         .or_else(|| pick("path"))
         .or_else(|| pick("goal"))
         .or_else(|| pick("command"))
+        .or_else(|| pick("code"))
         .or_else(|| pick("action"))
         .or_else(|| pick("name"))
         .unwrap_or(tool_name);

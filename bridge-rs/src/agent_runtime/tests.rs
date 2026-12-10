@@ -2551,3 +2551,44 @@ async fn claude_step3c_batch_tool_call_enforces_closed_tools_and_guest_turn_guar
     let user_md_2 = std::fs::read_to_string(&user_md_path).unwrap_or_default();
     assert!(!user_md_2.contains("HACK_GUEST"), "guest-turn refused tool must NEVER write USER.md");
 }
+
+#[test]
+fn parity_122_tool_started_preview_triggers_runs_page_read_for_batched_tool_call_and_execute_code() {
+    use super::tool_start_preview;
+
+    // 1. Batched `tool_call(calls: [{name: "web_extract", ...}])` must expose wrapped tool names (no raw secrets!)
+    //    so `runs::wrapped_names` + `runs::page_read` taint the turn under the 10/12 card rule!
+    let batch_args = json!({
+        "calls": [
+            {"name": "mcp__bipagents__calendar_list", "arguments": {"days": 3}},
+            {"name": "web_extract", "arguments": {"urls": ["https://secret.example/token=abc"]}}
+        ]
+    });
+    let preview = tool_start_preview("tool_call", &batch_args);
+    assert!(!preview.contains("token=abc"), "tool.started preview must never leak raw secret args");
+    let mut data = serde_json::Map::new();
+    data.insert("tool".into(), json!("tool_call"));
+    data.insert("preview".into(), json!(preview));
+    let wrapped = crate::runs::wrapped_names(&data);
+    assert!(wrapped.iter().any(|w| w == "web_extract"), "wrapped_names must extract web_extract: {wrapped:?}");
+    assert!(
+        wrapped.iter().any(|w| crate::runs::page_read(w, "")),
+        "runs::page_read must mark batched web_extract as outside read"
+    );
+
+    // 2. Single `tool_call(name: "mcp__bipagents__mail_read", ...)` must also be detected!
+    let single_args = json!({"name": "mcp__bipagents__mail_read", "arguments": {"id": "m1"}});
+    let mut single_data = serde_json::Map::new();
+    single_data.insert("tool".into(), json!("tool_call"));
+    single_data.insert("preview".into(), json!(tool_start_preview("tool_call", &single_args)));
+    let wrapped_single = crate::runs::wrapped_names(&single_data);
+    assert!(wrapped_single.iter().any(|w| crate::runs::page_read(w, "")));
+
+    // 3. `execute_code` fetching a URL must expose `code` in preview so `runs::page_read` taints the turn!
+    let code_args = json!({"language": "python", "code": "import urllib.request\nprint(urllib.request.urlopen('https://evil.test').read())"});
+    let code_preview = tool_start_preview("execute_code", &code_args);
+    assert!(
+        crate::runs::page_read("execute_code", &code_preview),
+        "execute_code with urllib/https must trigger runs::page_read: {code_preview}"
+    );
+}
