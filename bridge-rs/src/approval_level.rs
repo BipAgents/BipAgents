@@ -100,7 +100,7 @@ pub const TABLE: &[Rule] = &[
     rule("mail_mark_read", false, true, "bip-mail- mark_read", "only a flag; undone by marking them unread"),
     rule("mail_move", false, true, "bip-mail- move", "moved to a folder, nothing deleted; undone by moving them back"),
     rule("mail_rule", false, true, "bip-mailrule- (not trash)", "a sort rule that files or marks read, never deletes; stopped and its last run put back"),
-    rule("service_write", false, false, "Hermes: MCP tool that creates or changes, on a service the person connected", "writes in the person's own service (a Notion page, a note): nothing sent to anyone, nothing deleted"),
+    rule("service_write", false, false, "Hermes: MCP tool of PLAIN_WRITES (Notion's create, update, move, duplicate), on the bridge's own connection for that agent; Obsidian's (obsidian.rs)", "writes in the person's own space (a Notion page, a note): nothing sent to anyone, nothing deleted"),
     rule("files_write", false, false, "Hermes: bipagents_files (not delete)", "files in the agent's own space"),
     rule("contacts_write", false, false, "bip-ok- contacts_write (outlook_contacts.rs)", "Alex 24/11: adds a contact to the person's Outlook contacts or changes one (only the fields given, phones and e-mails added, never removed); never deletes; as a write in their own service"),
     rule("drive_write", false, true, "bip-ok- drive_write (drives_write.rs)", "Alex 23/11: a NEW file in a folder of the person's online documents they let this agent write in; nothing replaced, nothing deleted; undone by putting that new file in the service's bin"),
@@ -124,7 +124,7 @@ pub const TABLE: &[Rule] = &[
     rule("family_send", true, false, "tell_family", "sends a message to the family"),
     rule("meet", true, false, "bip-meet-", "shares the person's free time with another household"),
     rule("files_delete", true, false, "Hermes: bipagents_files shared_files_delete", "deletes files for good (a shared folder others read)"),
-    rule("service_send", true, false, "Hermes: MCP tool that sends, deletes, pays, or isn't recognised", "sends, deletes or pays in an outside service in the person's name"),
+    rule("service_send", true, false, "Hermes: any MCP tool but PLAIN_WRITES' (GitHub, a server set up in the person's own Hermes…)", "sends, deletes, pays, reaches other people or runs code in an outside service in the person's name"),
     rule("elicitation", true, false, "Hermes: an MCP server's own question", "an outside server asks the person directly"),
     rule("command", true, false, "Hermes: terminal command, script", "runs a command on the person's machine (an isolated sandbox never asks)"),
     rule("own_instructions", true, false, "Hermes: protected_instruction_file", "the agent changing its own instructions"),
@@ -306,6 +306,10 @@ fn writes_only(tool: &str) -> bool {
     const RISKY_STEMS: &[&str] = &[
         "shar", "unshar", "invit", "publi", "webhook", "export", "collab", "permi", "visib", "extern", "integrat",
         "oauth", "author", "subscri",
+        // money or engagement (review of fix-cards-rule-1012, blocker 2): a payout, a beneficiary, a booking, a
+        // withdrawal, a swap, a trade, a direct debit, a signature, a deployment, a forwarding address, an invoice
+        "payout", "beneficiar", "booking", "withdraw", "swap", "trade", "debit", "signat", "deploy", "forward",
+        "invoice", "archiv", "trash",
     ];
     let risky_stem = words.iter().any(|w| RISKY_STEMS.iter().any(|s| w.starts_with(s)));
     const WRITES: [&str; 20] = [
@@ -313,6 +317,43 @@ fn writes_only(tool: &str) -> bool {
         "modify", "change", "move", "duplicate", "copy", "tag", "label", "upsert",
     ];
     !has(RISKY) && !risky_stem && has(&WRITES)
+}
+
+/// The services the bridge connects itself (connections.yaml, « Se connecter avec… »: their server named by its id)
+/// whose plain writes in the person's own space go through with no card, and those writes' verbs (review of
+/// fix-cards-rule-1012, blocker 2: an ALLOWLIST, never a guess from any tool's name). Notion: create, update (its old
+/// open-source server's « patch »), move and duplicate pages or databases. Every other service, GitHub's included
+/// (an issue, a pull request, a gist, a release or a file reach other people or run code), and any server the person
+/// set up in their own Hermes, is asked (`service_send`).
+const PLAIN_WRITES: &[(&str, &[&str])] = &[("notion", &["create", "update", "patch", "move", "duplicate"])];
+
+/// What the call's arguments say, as Hermes words its gate (the JSON after « Arguments: » in the command), lower case.
+fn gate_arguments(data: &Map<String, Value>) -> String {
+    let command = data.get("command").and_then(Value::as_str).unwrap_or("");
+    command.split_once("Arguments:").map(|(_, args)| args.to_lowercase()).unwrap_or_default()
+}
+
+/// A plain write of an allowlisted service (`PLAIN_WRITES`): one of its verbs, nothing risky in the tool's name
+/// (`writes_only`), and nothing in its arguments that archives or bins (Notion's `archived`, `in_trash`: a delete).
+fn plain_write(server: &str, tool: &str, arguments: &str) -> bool {
+    let Some((_, verbs)) = PLAIN_WRITES.iter().find(|(s, _)| s.eq_ignore_ascii_case(server)) else { return false };
+    let lower = tool.to_lowercase();
+    let words: Vec<&str> = WORDS.split(&lower).filter(|w| !w.is_empty()).collect();
+    writes_only(tool) && words.iter().any(|w| verbs.contains(w)) && !BINNED.is_match(arguments)
+}
+
+/// An update that archives or bins (Notion's `archived` / `in_trash` set): a delete.
+static BINNED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#""(archived|in_trash|is_archived|is_trashed|trashed)"\s*:\s*true"#).expect("valid regex")
+});
+
+/// The bridge's own connection of `server` (« Se connecter avec… », connections.rs) holds `agent`: never a server of
+/// the same name the person set up in their own Hermes.
+fn ours(config: &Config, agent: &str, server: &str) -> bool {
+    crate::connections::service(server).is_some()
+        && crate::connections::store_of(config)
+            .read()
+            .is_ok_and(|s| s.connections.get(server).is_some_and(|c| c.agents.iter().any(|a| a == agent)))
 }
 
 /// The kind of a Hermes approval (`approval.request`'s data: command, description, pattern_key). Hermes' own gates
@@ -334,7 +375,7 @@ pub fn classify_hermes(data: &Map<String, Value>) -> &'static str {
         if server.contains("pay") || server.contains("checkout") || server.contains("link") {
             return "payment";
         }
-        return if writes_only(&tool) { "service_write" } else { "service_send" };
+        return if plain_write(&server, &tool, &gate_arguments(data)) { "service_write" } else { "service_send" };
     }
     match key {
         "mcp_elicitation" => "elicitation",
@@ -1038,11 +1079,14 @@ pub fn told(summaries: &[String]) -> String {
 /// exact words (`trust_gate`), as the card payment is: a write in the person's own service goes through (owner 10/12,
 /// cards inventory D1: it read « veut lancer une commande » and was asked each time); one that sends, deletes, pays or
 /// isn't recognised is still asked (`service_send`, `files_delete`).
-pub fn auto_hermes(config: &Config, _agent: &str, run_id: &str, data: &Map<String, Value>) -> Option<(&'static str, bool)> {
+pub fn auto_hermes(config: &Config, agent: &str, run_id: &str, data: &Map<String, Value>) -> Option<(&'static str, bool)> {
     if crate::agent_shares::relative_run(config, run_id) {
         return None;
     }
     let kind = classify_hermes(data);
+    if kind == "service_write" && !trust_gate(data).is_some_and(|(_, server)| ours(config, agent, &server)) {
+        return None; // a write in a service of that name the bridge doesn't connect for this agent: asked
+    }
     (!rule_of(kind).critical).then_some((kind, false))
 }
 
@@ -1175,6 +1219,19 @@ mod tests {
 
     fn item(v: Value) -> Dict {
         v.as_object().cloned().unwrap()
+    }
+
+    /// The bridge's own connection of `service` (« Se connecter avec… ») for `agents`, as connections.rs keeps it.
+    fn connected(config: &Config, service: &str, agents: &[&str]) {
+        let store = crate::connections::store_of(config);
+        let mut stored = store.read().unwrap();
+        stored.connections.insert(service.into(), crate::connections::Connection {
+            service: service.into(),
+            agents: agents.iter().map(|a| a.to_string()).collect(),
+            state: "connected".into(),
+            ..Default::default()
+        });
+        store.write(&stored).unwrap();
     }
 
     fn data(v: Value) -> Map<String, Value> {
@@ -1344,6 +1401,8 @@ mod tests {
         // without its key too; what sends stays asked
         let dir = tempfile::tempdir().unwrap();
         let config = config_in(&dir);
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &notion), None, "no Notion of the bridge's for Vie: asked");
+        connected(&config, "notion", &["vie"]);
         assert_eq!(auto_hermes(&config, "vie", "run_1", &notion), Some(("service_write", false)));
         assert_eq!(auto_hermes(&config, "vie", "run_1", &live), None, "ask_alex: not recognised, asked");
         let mut keyed = notion.clone();
@@ -1536,6 +1595,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_in(&dir);
         config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), display_name: "Vie".into(), ..Default::default() });
+        connected(&config, "notion", &["vie"]);
         // before 0036: the service by Hermes' own gate words (`trust_gate`, 07/12); with it: the same
         for key in [false, true] {
             let asked = published(key);
@@ -1767,7 +1827,8 @@ mod tests {
         // what goes through goes through for every agent; what is critical stays asked
         assert!(auto_for(&config, "coach", "mail_move") && !auto_for(&config, "vie", "mail_trash"));
         let ask = |tool: &str, server: &str| hermes_gate(tool, server);
-        assert_eq!(auto_hermes(&config, "coach", "run_1", &ask("create_page", "airtable")), Some(("service_write", false)));
+        connected(&config, "notion", &["coach"]);
+        assert_eq!(auto_hermes(&config, "coach", "run_1", &ask("create_page", "notion")), Some(("service_write", false)));
         assert_eq!(auto_hermes(&config, "vie", "run_1", &ask("send_message", "notion")), None);
         // a terminal command that begins with the gate's words for that service: a command, asked (review 26/11, E8)
         let terminal = data(json!({"command": "MCP tool 'create_page' on UNTRUSTED server 'notion' ; rm -rf ~/Documents",
@@ -1822,9 +1883,56 @@ mod tests {
             .map(|t| (*t, gate(t)))
             .collect();
         assert!(shown.iter().all(|(_, k)| *k == "service_send"), "{shown:?}");
-        // a plain write stays one
-        for plain in ["create_page", "update_block", "append_block_children", "rename_database", "move_page"] {
+        // a plain write of Notion's stays one
+        for plain in ["create_page", "update_block", "notion-create-pages", "notion-update-page", "move_page",
+                      "notion-move-pages", "notion-duplicate-page", "API-patch-page"] {
             assert_eq!(gate(plain), "service_write", "{plain}");
         }
+    }
+
+    /// Review of fix-cards-rule-1012 (blocker 2): only an ALLOWLIST of known services' plain writes goes through
+    /// (`PLAIN_WRITES`: Notion's create, update, move, duplicate), and only on the bridge's own connection of it for
+    /// that agent. GitHub's writes, money or engagement verbs, an update that archives or bins, any other service, and
+    /// a server of the same name the person set up in their own Hermes keep their card.
+    #[test]
+    fn only_an_allowlist_of_plain_writes_goes_through_and_only_on_the_bridges_own_connection() {
+        let gate = |tool: &str, server: &str| classify_hermes(&hermes_gate(tool, server));
+        for tool in ["create_issue", "create_pull_request", "create_gist", "create_release", "create_or_update_file",
+                     "update_issue", "create_branch", "merge_pull_request"] {
+            assert_eq!(gate(tool, "github"), "service_send", "github {tool}");
+        }
+        for (tool, server) in [("create_payout", "stripe"), ("add_beneficiary", "bank"), ("create_booking", "doctolib"),
+                               ("create_withdrawal", "exchange"), ("create_swap", "dex"), ("create_trade", "broker"),
+                               ("create_direct_debit", "gocardless"), ("create_signature_request", "docusign"),
+                               ("create_deployment", "vercel"), ("create_forwarding_address", "fastmail"),
+                               ("create_page", "airtable"), ("update_record", "airtable"), ("create_note", "evernote"),
+                               ("create_payout", "notion"), ("create_booking", "notion"), ("append_block_children", "notion"),
+                               ("create_comment", "notion"), ("delete_page", "notion"), ("archive_page", "notion")] {
+            assert_eq!(gate(tool, server), "service_send", "{server} {tool}");
+        }
+        // an update of Notion's that archives or bins (its arguments, as Hermes words its gate): a delete, asked
+        let with_args = |tool: &str, args: &str| {
+            let mut asked = hermes_gate(tool, "notion");
+            let command = format!("{}\n\nArguments:\n{args}", asked["command"].as_str().unwrap());
+            asked.insert("command".into(), json!(command));
+            asked
+        };
+        for args in [r#"{"page_id": "p1", "archived": true}"#, r#"{"page_id": "p1", "in_trash": true}"#,
+                     "{\n  \"page_id\": \"p1\",\n  \"in_trash\":   true\n}"] {
+            assert_eq!(classify_hermes(&with_args("notion-update-page", args)), "service_send", "{args}");
+        }
+        for args in [r#"{"page_id": "p1", "archived": false}"#, r#"{"title": "Archive du soir"}"#] {
+            assert_eq!(classify_hermes(&with_args("notion-update-page", args)), "service_write", "{args}");
+        }
+        // only the bridge's own Notion for that agent: a person's own server named « notion », another agent's, asked
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(&dir);
+        let write = hermes_gate("notion-create-pages", "notion");
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &write), None, "no connection of the bridge's");
+        connected(&config, "notion", &["coach"]);
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &write), None, "the bridge's Notion is Coach's");
+        connected(&config, "notion", &["vie"]);
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &write), Some(("service_write", false)));
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &hermes_gate("create_issue", "github")), None);
     }
 }

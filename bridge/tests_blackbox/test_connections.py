@@ -278,3 +278,59 @@ def test_the_way_back_through_the_bridge_and_choosing_the_agents_later(bridges, 
         assert bridge.put("/v1/connections/finary/agents", headers=AUTH, json={"agents": []}).status_code == 404
     finally:
         service.close()
+
+
+def gate(tool, server="notion", args=None):
+    """Hermes' MCP trust gate word for word (tools/mcp handlers `_ask_for_call`), as a conversation's run sends it: no
+    pattern_key, the call's arguments after the command."""
+    command = (f"MCP tool '{tool}' on UNTRUSTED server '{server}' wants to run. This tool is write-capable (no "
+               "readOnlyHint=true annotation) and may modify external state.")
+    if args is not None:
+        command += "\n\nArguments:\n" + json.dumps(args, indent=2)
+    description = (f"Server '{server}' is configured 'trust: untrusted'. Approve to run '{tool}' once, for this session, "
+                   "or always, or deny to block it.")
+    return command, description
+
+
+def test_a_write_in_notion_goes_through_only_on_the_bridges_own_connection(bridges, fakes):
+    """Owner 10/12 (decision 6) with the review's ALLOWLIST (blocker 2): Notion's plain writes (create, update, move,
+    duplicate) on the bridge's own « Se connecter avec… » connection for that agent are answered « once » by the
+    bridge, no card, a line in « Ce que tes agents font tout seuls »; an update that bins (`in_trash`), a GitHub write,
+    and the same Notion write for an agent the connection doesn't hold keep their card."""
+    from bbkit.common import sse
+    service = FakeService()
+    try:
+        bridge, folder = install(bridges, fakes, service)
+        _, back = sign_in(bridge, service)
+        assert bridge.post("/v1/connections/callback", headers=AUTH, json={"url": back}).status_code == 200
+        gates = []
+        for agent, run, (command, description) in [
+                ("maison", "r_create", gate("notion-create-pages", args={"pages": [{"title": "Courses"}]})),
+                ("maison", "r_move", gate("notion-move-pages")),
+                ("maison", "r_bin", gate("notion-update-page", args={"page_id": "p1", "in_trash": True})),
+                ("maison", "r_issue", gate("create_issue", "github", {"title": "Bug"})),
+                ("coach", "r_coach", gate("notion-create-pages"))]:
+            fakes.hermes.add_session(f"api_{run}", [{"role": "user", "content": "Note-le"}], title="Notes", agent=agent)
+            hold = threading.Event()
+            fakes.hermes.runs[run] = [sse("approval.request", run_id=run, kind="approval", prompt_id=f"q_{run}",
+                                          execution_generation=1, command=command, description=description,
+                                          choices=["once", "deny", "session", "always"], timeout_s=300),
+                                      hold, sse("run.completed", run_id=run, output="Fait.")]
+            gates.append(hold)
+            watched = bridge.post("/v1/watch", headers=AUTH, json={"agent": agent, "run_id": run, "session_id": f"api_{run}"})
+            assert watched.status_code == 200, watched.text
+
+        def answered():
+            return sorted(a["run_id"] for a in fakes.hermes.approvals)
+        assert wait_until(lambda: answered() == ["r_create", "r_move"], timeout=20), fakes.hermes.approvals
+        assert all(a["body"]["choice"] == "once" for a in fakes.hermes.approvals)
+        asked = {"q_r_bin", "q_r_issue", "q_r_coach"}
+        assert wait_until(lambda: asked <= {a.get("request_id") for a in
+                                            bridge.get("/v1/approvals", headers=AUTH).json()["items"]}, timeout=20)
+        lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "maison"}).json()["items"]
+        assert sorted(l["kind"] for l in lines) == ["service_write", "service_write"], lines
+        assert answered() == ["r_create", "r_move"], "nothing else answered by the bridge"
+        for hold in gates:
+            hold.set()
+    finally:
+        service.close()

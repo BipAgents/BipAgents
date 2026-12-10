@@ -277,10 +277,11 @@ def test_a_toujours_given_before_changes_nothing_and_a_trash_stays_asked(bridges
     assert [c["bip_mail"]["action"] for c in mail_cards(bridge)] == ["trash"], "asked again"
 
 
-def test_a_write_in_ones_own_service_goes_through_with_or_without_its_key_and_hermes_hears_once(bridges, fakes):
-    """Owner 10/12 (decision 6, cards inventory D1): Hermes' MCP gate for a write in the person's own service, word
-    for word, with its key or without it (a conversation's run, Hermes 0.23): answered « once » by the bridge, no
-    card, for any service; a delete in it: asked."""
+def test_a_write_in_a_service_the_bridge_does_not_connect_is_asked_with_or_without_its_key(bridges, fakes):
+    """Owner 10/12 (decision 6) with the review's allowlist (blocker 2): Hermes' MCP gate is told by its exact words,
+    with its key or without it, but a write goes through only on the bridge's own connection of an allowlisted service
+    for that agent (test_connections.py). A server named « notion » the person set up in their own Hermes, another
+    service, a delete: asked, Hermes answered nothing by the bridge."""
     bridge = bridge_with_device(bridges, fakes)
     hermes = fakes.hermes
     head = ("MCP tool '{t}' on UNTRUSTED server '{s}' wants to run. This tool is write-capable (no readOnlyHint=true "
@@ -300,15 +301,12 @@ def test_a_write_in_ones_own_service_goes_through_with_or_without_its_key_and_he
         return gate
 
     gates = [watched("r_a", "q_a", "notion"), watched("r_b", "q_b", "notion", key=False),
-             watched("r_c", "q_c", "airtable", key=False)]
-    for run in ["r_a", "r_b", "r_c"]:
-        assert wait_until(lambda: answered(fakes, run) == ["once"], timeout=15), (run, fakes.hermes.approvals)
-    gates.append(watched("r_d", "q_d", "notion", tool="delete_page", key=False))
-    assert wait_until(lambda: [a for a in approvals(bridge) if a.get("request_id") == "q_d"], timeout=10)
+             watched("r_c", "q_c", "airtable", key=False),
+             watched("r_d", "q_d", "notion", tool="delete_page", key=False)]
+    asked = {"q_a", "q_b", "q_c", "q_d"}
+    assert wait_until(lambda: asked <= {a.get("request_id") for a in approvals(bridge)}, timeout=15)
     time.sleep(1)
-    assert answered(fakes, "r_d") == []
-    # (an answered approval stays listed until Hermes moves on: the fake's run waits at its gate)
-    lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "wellness"}).json()["items"]
-    assert sorted((l["kind"], l["always"]) for l in lines) == [("service_write", False)] * 3, lines
+    assert hermes.approvals == []
+    assert bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "wellness"}).json()["items"] == []
     for gate in gates:
         gate.set()

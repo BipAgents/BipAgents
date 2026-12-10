@@ -192,14 +192,15 @@ def gate_description(tool, server):
             "or always, or deny to block it.")
 
 
-def test_hermes_approvals_in_a_conversation_s_run_a_write_in_ones_own_service_goes_through(bridges, fakes):
+def test_hermes_approvals_in_a_conversation_s_run_are_asked_but_a_notion_write_of_the_bridges_own(bridges, fakes):
     """Hermes' approvals in the shape they have in a conversation's run, every run the bridge starts: Hermes 0.23.1
     keeps only their command, description and choices (gateway/session_pending_controls.py `register`), no
     `pattern_key` (review of fix-card-pay-elicitation, 28/11, M3). The MCP trust gate keyless is told by Hermes' own
     command and description, word for word (approval_level.rs `trust_gate`, 07/12), as the card payment is. Owner 10/12
-    (decision 6, cards inventory D1): a write in the person's own service (Notion) is answered « once » by the bridge,
-    no card, an auto line; a terminal command in the gate's words stays a command (security review 26/11, E8). A
-    command, a payment, a deletion in a service: asked, never answered by the bridge."""
+    (decision 6, cards inventory D1) with the review's allowlist: a Notion write goes through only on the bridge's own
+    connection for that agent (test_connections.py); here there is none, so its card names Notion. A terminal command
+    in the gate's words stays a command (security review 26/11, E8). A command, a payment, a deletion in a service:
+    asked, never answered by the bridge."""
     fakes.hermes.add_session("api_main", [{"role": "user", "content": "Bonjour"}], title="Bot Chat",
                              last_active=10, started_at=1)
     bridge = with_device(bridges).start()
@@ -229,18 +230,13 @@ def test_hermes_approvals_in_a_conversation_s_run_a_write_in_ones_own_service_go
                                  "Arguments:\n{\n  \"title\": \"Réunion du 12\"\n}",
              gate_description("notion_create_page", "notion"), scoped)]:
         gates.append(hermes_approval(bridge, fakes, run, req, command, description, choices))
-    # (q_write's command is not Hermes' gate word for word: never taken for the gate, asked)
-    asked = {"q_write", "q_cmd", "q_pay", "q_del", "q_like"}
+    # (q_write's command is not Hermes' gate word for word: never taken for the gate, asked; q_gate is, but this place
+    # has no Notion connection of the bridge's: asked too)
+    asked = {"q_write", "q_cmd", "q_pay", "q_del", "q_like", "q_gate"}
     assert wait_until(lambda: asked <= {a.get("request_id") for a in
                                         bridge.get("/v1/approvals", headers=AUTH).json()["items"]}, timeout=15)
-    # the write in Notion, Hermes' gate word for word: answered « once » by the bridge, no card, an auto line
-    assert wait_until(lambda: [a["run_id"] for a in fakes.hermes.approvals] == ["r_gate"], timeout=15), \
-        fakes.hermes.approvals
-    assert all(a["body"]["choice"] == "once" for a in fakes.hermes.approvals), fakes.hermes.approvals
     time.sleep(1)
-    # (an answered approval stays listed until Hermes moves on: the fake's run waits at its gate; nothing pushed for it)
-    assert [l["kind"] for l in auto_lines(bridge)] == ["service_write"]
-    assert [a["run_id"] for a in fakes.hermes.approvals] == ["r_gate"], fakes.hermes.approvals
+    assert fakes.hermes.approvals == [] and auto_lines(bridge) == []
     said = {a["request_id"]: a.get("bip_summary", "") for a in bridge.get("/v1/approvals", headers=AUTH).json()["items"]}
     # the deletion's card names the service, the look-alike stays a command
     assert "Notion" in said["q_del"], said
