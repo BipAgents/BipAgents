@@ -101,17 +101,21 @@ def test_a_place_with_its_door_gets_the_agents_share_under_its_own(tmp_path, mon
     agent.ceiling(3800, {}, str(root), lambda *a: calls.append(a), swaps=str(swaps),
                   user_setter=lambda *a: user.append(a))
     # the agents' side of place 1: 1520 less 256 MB for its door and backups, on both of the user manager's slices
-    assert user == [("1", 1000, "set-property", "app.slice", "MemoryHigh=1264M"),
-                    ("1", 1000, "set-property", "user.slice", "MemoryHigh=1264M")]
+    assert user == [("1", 1000, "set-property", "--runtime", "app.slice", "MemoryHigh=1264M"),
+                    ("1", 1000, "set-property", "--runtime", "user.slice", "MemoryHigh=1264M")]
     # its door kept from reclaim along its parents; the slice's own settings unchanged (already as wanted)
     assert calls == [("systemctl", "set-property", "user-1000.slice", "MemoryMin=128M", "MemoryLow=192M"),
-                     ("systemctl", "set-property", "user@1000.service", "MemoryMin=128M", "MemoryLow=192M")]
+                     ("systemctl", "set-property", "user@1000.service", "MemoryMin=128M", "MemoryLow=192M"),
+                     # root's user.slice: one door's worth (review 10/12: a child's protection never passes its parent's)
+                     ("systemctl", "set-property", "user.slice", "MemoryMin=128M", "MemoryLow=192M")]
     # set as wanted: nothing again
     for uid in (1000,):
         for where in ("app.slice", "user.slice"):
             (root / ("user-%d.slice" % uid) / ("user@%d.service" % uid) / where / "memory.high").write_text("%d\n" % (1264 * MB))
         for at in (root / ("user-%d.slice" % uid), root / ("user-%d.slice" % uid) / ("user@%d.service" % uid)):
             (at / "memory.low").write_text("%d\n" % (192 * MB))
+    (root / "memory.min").write_text("%d\n" % (128 * MB))
+    (root / "memory.low").write_text("%d\n" % (192 * MB))
     calls.clear(), user.clear()
     agent.ceiling(3800, {}, str(root), lambda *a: calls.append(a), swaps=str(swaps),
                   user_setter=lambda *a: user.append(a))
@@ -128,11 +132,16 @@ def test_a_small_reserve_keeps_a_quarter_for_its_door():
 def test_the_user_manager_is_reached_as_the_place(monkeypatch):
     agent = _seat_agent()
     ran = []
-    monkeypatch.setattr(agent, "run", lambda *a: ran.append(a))
-    agent.user_systemctl("2", 1001, "set-property", "app.slice", "MemoryHigh=1264M")
-    assert ran == [("sudo", "-u", "bip2", "env", "XDG_RUNTIME_DIR=/run/user/1001",
-                    "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus", "systemctl", "--user",
-                    "set-property", "app.slice", "MemoryHigh=1264M")]
+    monkeypatch.setattr(agent.subprocess, "run", lambda args, **kw: ran.append((tuple(args), kw.get("timeout"))))
+    agent.user_systemctl("2", 1001, "set-property", "--runtime", "app.slice", "MemoryHigh=1264M")
+    assert ran == [(("sudo", "-u", "bip2", "env", "XDG_RUNTIME_DIR=/run/user/1001",
+                     "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus", "systemctl", "--user",
+                     "set-property", "--runtime", "app.slice", "MemoryHigh=1264M"), agent.USER_CALL_SECONDS)]
+
+    def slow(args, **kw):
+        raise agent.subprocess.TimeoutExpired(args, kw["timeout"])
+    monkeypatch.setattr(agent.subprocess, "run", slow)
+    agent.user_systemctl("2", 1001, "set-property", "--runtime", "app.slice", "MemoryHigh=1264M")   # never raises
 
 
 def test_a_place_stuck_is_judged_on_its_agents_share(tmp_path):

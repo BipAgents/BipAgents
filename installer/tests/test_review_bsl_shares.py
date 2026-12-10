@@ -129,6 +129,9 @@ def test_the_soft_share_is_cut_for_the_people_not_for_max_places(tmp_path, monke
     # one person alone with two reserves: never more than the server's half-rule part allows
     got = set_by_uid({"max_places": 3, "occupied": [1]})
     one = int(got[1000][0].split("=")[1][:-1])
+    # (review 10/12) within its hard part less its swap part and its step over MemoryHigh
+    whole = hard["MemoryMax"] + hard["MemorySwapMax"]
     assert one == min(int(3826 * agent.MEMORY_FOR_PLACES - 2 * agent.RESERVE_HIGH_MB),
-                      hard["MemoryMax"] + hard["MemorySwapMax"], 3826 - agent.SYSTEM_MB)
+                      whole - agent.SWAP_PART_MIN_MB - agent.MAX_ABOVE_HIGH_MB,
+                      3826 - agent.SYSTEM_MB - agent.MAX_ABOVE_HIGH_MB) == 1408
     assert int(got[1000][1].split("=")[1][:-1]) <= 3826 - agent.SYSTEM_MB
