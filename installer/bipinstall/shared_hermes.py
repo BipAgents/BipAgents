@@ -547,12 +547,13 @@ def hermes_homes(hermes_home: Path, spaces: Iterable[Path] = ()) -> List[Path]:
 
 
 def leftovers(hermes_home: Path, spaces: Iterable[Path] = ()) -> List[Path]:
-    """What a place on the shared Hermes must not keep: Hermes' writable store (~/.hermes/installs and each space's:
-    a whole Python environment of the place's own, ~480 MB, as soon as a plugin wants a package the shared tree lacks;
-    1.2.1's battery, 9/12) and a refused default plugin's files."""
+    """What a place on the shared Hermes must not keep: Hermes' writable store when it holds an environment
+    (~/.hermes/installs and each space's: a whole Python environment of the place's own, ~480 MB, as soon as a plugin
+    wants a package the shared tree lacks; 1.2.1's battery, 9/12) and a refused default plugin's files."""
     spaces = list(spaces)
+    # (only with an environment in it: Hermes keeps a lock and its bootstrap record there at each start, ~20 KB)
     found = [folder / "installs" for folder in [hermes_home, *spaces]
-             if (folder / "installs").exists() and not (folder / "installs").is_symlink()]
+             if not (folder / "installs").is_symlink() and own_environments(folder)]
     for home in hermes_homes(hermes_home, spaces):
         found += [home / "plugins" / name for name in REFUSED_PLUGINS
                   if (home / "plugins" / name).exists() or (home / "plugins" / name).is_symlink()]

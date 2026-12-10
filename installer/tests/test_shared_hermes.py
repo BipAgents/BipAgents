@@ -232,8 +232,10 @@ def test_hermes_own_environment_and_refused_plugins_go_only_with_the_gateways_st
     assert "freed" in shared_hermes.follow(hermes.Runner(), home)
     assert seen["during"] and not seen["after"]
     seen.clear()
-    assert shared_hermes.follow(hermes.Runner(), home) is None   # nothing left: nothing stopped
-    assert not seen
+    (hermes_home / "installs" / "44244f" / "bootstrap").mkdir(parents=True)   # Hermes' own state at each start
+    (hermes_home / "installs" / "44244f" / "bootstrap" / "default.json").write_text("{}")
+    assert shared_hermes.follow(hermes.Runner(), home) is None   # no environment left: nothing stopped
+    assert not seen and (hermes_home / "installs" / "44244f" / "bootstrap").is_dir()
 
 
 def test_a_plugin_wanting_a_package_the_shared_hermes_lacks_stops_the_update_before_anything_moves(tmp_path, monkeypatch):
