@@ -24,7 +24,7 @@ from bbkit.mcp import not_done
 from bbkit.servers import wait_until
 from conftest import profile, wait_registered
 from test_card_payments import CARD, PAY
-from test_connectors import IMAGE, TOKEN, approve_next, text
+from test_connectors import IMAGE, TOKEN, text, tool
 from test_sandbox import isolated
 from test_watchers import CHECK, NOW
 
@@ -60,11 +60,12 @@ def setup(bridges, fakes):
     tokens = json.loads(path.read_text())["tokens"]
     tokens["vie"] = hashlib.sha256(TOKEN.encode()).hexdigest()
     path.write_text(json.dumps({"tokens": tokens}))
-    result, card = approve_next(bridge, "connector_register", REGISTER)
-    assert "approved" in text(result), text(result)
+    # owner 10/12: a watcher with none of the person's secrets is on at once, no card (its payment keeps its card)
+    result = tool(bridge, "connector_register", REGISTER)
+    assert "is on" in text(result), text(result)
     conn = next(c for c in bridge.get("/v1/agents/vie/connectors", headers=AUTH).json()["items"]
                 if c["name"] == "Billets Stromae")
-    return bridge, conn, card
+    return bridge, conn, None
 
 
 def purchase(bridge, conn):
@@ -170,11 +171,10 @@ def test_the_agent_creates_the_account_in_the_watchers_conversation(bridges, fak
     assert wait_until(lambda: said(bridge), timeout=30)
     assert said(bridge) == ["Ton compte sur shop.example est prêt ; il me manque ton numéro de téléphone."]
     # a watcher of the same agent made for no purchase, an unknown one, an unknown agent
-    result, _ = approve_next(bridge, "connector_register", {**REGISTER, "name": "Météo", "sites": ["meteo.example"],
-                                                            "folder": "/workspace/connecteurs/meteo",
-                                                            "watch": {"every": "1h", "notify": "on_change"}},
-                             seen=(card["request_id"],))
-    assert "approved" in text(result), text(result)
+    result = tool(bridge, "connector_register", {**REGISTER, "name": "Météo", "sites": ["meteo.example"],
+                                                 "folder": "/workspace/connecteurs/meteo",
+                                                 "watch": {"every": "1h", "notify": "on_change"}})
+    assert "is on" in text(result), text(result)
     plain = next(c for c in bridge.get("/v1/agents/vie/connectors", headers=AUTH).json()["items"] if c["name"] == "Météo")
     assert "purchase" not in bridge.get(f"/v1/agents/vie/connectors/{plain['id']}", headers=AUTH).json()["watch"]
     for path in ("account", "rehearse"):

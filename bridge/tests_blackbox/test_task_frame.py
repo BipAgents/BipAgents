@@ -87,8 +87,9 @@ def made_by_agent(bridge, name, schedule, token=None, agent="wellness", **extra)
     made = call(bridge, "routine_schedule", {"action": "create", "name": name, "schedule": schedule,
                                              "prompt": f"{name} : fais-le.", **extra}, **kwargs)
     assert not made["isError"], text_of(made)
-    [card] = [c for c in cards(bridge, "bip-rout-", agent) if c["command"] == f"routine_schedule · {name}"]
-    return made, card
+    # owner 10/12: on at once, no card
+    assert not [c for c in cards(bridge, "bip-rout-", agent) if c["command"] == f"routine_schedule · {name}"]
+    return made, jobs(bridge, agent)[name]
 
 
 def started(bridge):
@@ -100,22 +101,16 @@ def started(bridge):
 def test_every_routine_watcher_and_trigger_has_an_owner_an_end_and_a_place(bridges, fakes):
     """§4.1 rule 1 and 2: who does it and for whom, until when, where it answers — on each row of « Ce que tes agents
     font tout seuls » and on each one's own view."""
-    bridge, value, conn, card = tw.setup(bridges, fakes)
-    # the watcher's card already said how it ends: nothing given, asked (no default end): the line of today
-    assert card["bip_connector_schedule"] == "Vérifie toutes les 15 min, ne réveille l'agent que si ça change"
-    assert card["bip_connector_watch"]["once"] is False and card["bip_connector_watch"]["until"] is None
-    assert card["bip_connector_watch"]["ends"] == {"kind": "never", "text": "until you stop it"}
+    bridge, value, conn, _ = tw.setup(bridges, fakes)
+    # the watcher (on at once, owner 10/12): nothing given, asked (no default end)
+    assert conn["watch"]["once"] is False and conn["watch"]["ends"] == {"kind": "never", "text": "until you stop it"}
     mine = bridge.post("/v1/agents/vie/routines", headers=AUTH,
                        json={"name": "Point du soir", "schedule": "every day at 19:00", "prompt": "Fais le point."})
     assert mine.status_code == 200, mine.text
     until = (datetime.now(timezone.utc) + timedelta(days=40)).date()
-    _, weather = made_by_agent(bridge, "Météo", "every day at 7:30", token=VIE, agent="vie", until=until.isoformat())
+    made_by_agent(bridge, "Météo", "every day at 7:30", token=VIE, agent="vie", until=until.isoformat())
     last = datetime(until.year, until.month, until.day, 23, 59, 59, tzinfo=timezone.utc).timestamp()
-    assert weather["bip_summary"] == \
-        f"Vie created the routine “Météo”: every day around 7:30 AM, until {day_en(last)}. Start it?", weather
-    assert approve(bridge, weather, "once", agent="vie").status_code == 200
-    _, reminders = made_by_agent(bridge, "Rappels", "every monday 18h", token=VIE, agent="vie", repeat=10)
-    assert reminders["bip_summary"] == "Vie created the routine “Rappels”: every Monday around 6 PM, 10 times. Start it?"
+    made_by_agent(bridge, "Rappels", "every monday 18h", token=VIE, agent="vie", repeat=10)
     trigger = bridge.post("/v1/agents/vie/triggers", headers=AUTH,
                           json={"name": "Raccourci", "prompt": "Note ce que je dicte", "kind": "link"})
     assert trigger.status_code in (200, 201), trigger.text
@@ -157,32 +152,22 @@ def test_every_routine_watcher_and_trigger_has_an_owner_an_end_and_a_place(bridg
     assert listed[0]["owner"] == {"agent": "vie", "person": "you"} and listed[0]["ends"]["kind"] == "never"
 
 
-def test_a_once_yes_never_becomes_a_repeat_and_a_repeat_asks_its_own_yes(bridges, fakes):
-    """§4.1 rules 3 and 4: « Oui » (even « Toujours ») to a one-time routine is one run; its agent making it repeat is a
-    proposal of its own, critical, whose sentence says the rhythm and the end (an app 1.0 reads it too)."""
+def test_a_once_is_one_run_and_made_to_repeat_by_its_agent_at_once(bridges, fakes):
+    """§4.1 rules 3 and 4, since 10/12 with no card: a one-time routine its agent makes is one run; its agent making it
+    repeat applies at once, with the rhythm and the end it gave."""
     bridge = started(with_device(bridges))
-    level(bridge, "critical")
     tomorrow = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%dT09:00")
-    _, card = made_by_agent(bridge, "Dentiste", tomorrow)
-    assert approve(bridge, card, "always").status_code == 200
-    job = jobs(bridge)["Dentiste"]
+    _, job = made_by_agent(bridge, "Dentiste", tomorrow)
     assert (job["schedule"]["kind"], job["repeat"], job["state"]) == ("once", 1, "scheduled"), job
     assert job["ends"] == {"kind": "once", "text": "once, then it stops"} and job["approx"] is False
     until = (datetime.now(timezone.utc) + timedelta(days=20)).date()
     last = datetime(until.year, until.month, until.day, 23, 59, 59, tzinfo=timezone.utc).timestamp()
     asked = call(bridge, "routine_schedule", {"action": "update", "name": "Dentiste", "schedule": "every day at 8:00",
                                               "until": until.isoformat()})
-    assert not asked["isError"], text_of(asked)
-    [change] = cards(bridge, "bip-rout-")
-    assert change["bip_summary"] == \
-        f"Wellness suggests repeating the routine “Dentiste”: every day around 8 AM, until {day_en(last)}. OK?", change
-    assert "→ every day around 8 AM, until " in change["bip_detail"], change["bip_detail"]
-    # not applied, not approved for it: « Toujours » on its start covered nothing after it
-    job = jobs(bridge)["Dentiste"]
-    assert job["schedule"]["kind"] == "once" and auto_lines(bridge) == []
+    assert not asked["isError"] and "Routine changed" in text_of(asked), text_of(asked)
+    assert cards(bridge, "bip-rout-") == []
     kinds = {k["kind"]: k for k in bridge.get("/v1/approval-level", headers=AUTH).json()["kinds"]}
-    assert kinds["routine_change"]["critical"] is True and kinds["task_fix"]["critical"] is True
-    assert approve(bridge, change, "once").status_code == 200
+    assert kinds["routine_change"]["critical"] is False and kinds["task_fix"]["critical"] is True
     job = jobs(bridge)["Dentiste"]
     assert (job["schedule"]["kind"], job["schedule"]["expr"], job["approx"]) == ("cron", "0 8 * * *", True), job
     assert job["ends"]["kind"] == "date" and job["ends"]["at"] == last
@@ -256,13 +241,10 @@ def test_a_failing_routine_is_retried_in_silence_then_told_then_paused_with_repa
     assert approve(bridge, card, "once").status_code == 404
     time.sleep(1.0)
     assert len(repair_runs(fakes)) == 1 and len(routine_runs(fakes)) == 3
-    # its agent's fix is a proposal; the person's « Oui » applies it and turns the routine back on
+    # its agent's fix applies at once (owner 10/12) and turns the routine back on
     proposed = call(bridge, "routine_schedule", {"action": "update", "name": "Courriels", "schedule": "every 3h"})
     assert not proposed["isError"], text_of(proposed)
-    [change] = cards(bridge, "bip-rout-")
-    job = jobs(bridge)["Courriels"]
-    assert (job["enabled"], job["schedule"]["minutes"]) == (False, 120), job
-    assert approve(bridge, change, "once").status_code == 200
+    assert cards(bridge, "bip-rout-") == []
     job = jobs(bridge)["Courriels"]
     assert (job["enabled"], job["state"], job["schedule"]["minutes"], job["failures"]) == (True, "scheduled", 180, 0), job
 
@@ -321,7 +303,7 @@ def test_what_the_agent_sets_up_on_its_own_ends_after_90_days_and_asks_3_days_be
     # asked in the person's own conversation, no end given: until the person stops it
     with persons_turn(bridge, fakes):
         _, asked = made_by_agent(bridge, "Agenda", "every day at 8:00")
-    assert asked["bip_summary"] == "Wellness created the routine “Agenda”: every day around 8 AM. Start it?"
+    assert asked["ends"] == {"kind": "never", "text": "until you stop it"}, asked
     # outside any turn the bridge follows: its own idea too (review C8, as plans.rs)
     _, outside = made_by_agent(bridge, "Hors tour", "every day at 9:00")
     end = jobs(bridge)["Hors tour"]["ends"]
@@ -334,13 +316,11 @@ def test_what_the_agent_sets_up_on_its_own_ends_after_90_days_and_asks_3_days_be
     assert wait_until(lambda: hermes.seen("/v1/runs/r1/events"), timeout=20)
     time.sleep(0.5)
     before = time.time()
-    _, card = made_by_agent(bridge, "Météo", "every day at 7:30")
+    made_by_agent(bridge, "Météo", "every day at 7:30")
     gate.set()
     job = jobs(bridge)["Météo"]
     assert job["ends"]["kind"] == "date" and abs(job["ends"]["at"] - (before + 90 * DAY)) < 2 * DAY, job["ends"]
-    assert card["bip_summary"] == \
-        f"Wellness created the routine “Météo”: every day around 7:30 AM, until {day_en(job['ends']['at'])}. Start it?"
-    assert approve(bridge, card, "once").status_code == 200
+    assert job["state"] == "scheduled"
     # 3 days before its end: the card, once, not pushed
     soon = time.time() + 2 * DAY
     edit_routine(bridge, job["id"], frame={"until": soon}, created=time.time() - 88 * DAY)   # made 88 days ago
@@ -432,11 +412,9 @@ def test_repairing_a_watcher_is_one_turn_in_its_conversation(bridges, fakes):
 
 
 def test_a_once_watcher_stops_once_it_told_its_person(bridges, fakes):
-    bridge, value, conn, card = tw.setup(bridges, fakes, watch={"every": "15m", "notify": "on_change", "once": True})
-    assert card["bip_connector_watch"]["once"] is True
-    assert card["bip_connector_watch"]["ends"] == {"kind": "once", "text": "once, then it stops"}
-    assert card["bip_connector_schedule"] == \
-        "Vérifie toutes les 15 min, ne réveille l'agent que si ça change, une seule fois, puis il s'arrête"
+    bridge, value, conn, _ = tw.setup(bridges, fakes, watch={"every": "15m", "notify": "on_change", "once": True})
+    assert conn["watch"]["once"] is True
+    assert conn["watch"]["ends"] == {"kind": "once", "text": "once, then it stops"}
     assert tw.check(bridge, conn)["step"] == "baseline"
     listed = lambda: bridge.get("/v1/agents/vie/connectors", headers=AUTH).json()["items"]  # noqa: E731
     # not yet what the person waits for: its agent keeps it to itself, the watcher goes on (review C2); its note says
@@ -553,18 +531,21 @@ def test_switching_a_broken_watcher_off_or_removing_it_takes_its_card(bridges, f
     assert not kept["agents"]["vie"][0].get("frame", {}).get("fix"), kept["agents"]["vie"][0]
 
 
-def test_a_proposal_on_a_members_routine_is_hers_never_pushed_to_the_creator(bridges, fakes):
-    """Review 2 (C7 bis): a routine a family member asked for (`by`: her household) is hers, its agent's proposal too
-    (after her « Réparer », in the repair's turn, nobody's member turn): told to her bridge, never pushed to the
-    creator, who neither sees it nor may answer it."""
+def test_a_change_on_a_members_routine_is_applied_and_never_pushed_to_the_creator(bridges, fakes):
+    """Review 2 (C7 bis), since 10/12 with no card: a routine a family member asked for (`by`: her household) changed
+    by its agent (after her « Réparer », nobody's member turn) is applied at once, no card, nothing pushed to the
+    creator."""
     bridge = started(with_device(bridges))
     fakes.hermes.add_session("api_main", [{"role": "user", "content": "Bonjour"}], title="Bot Chat")
     rid = bridge.post("/v1/agents/wellness/routines", headers=AUTH,
                       json={"name": "Menus", "schedule": "every 2h", "prompt": "Propose les menus."}).json()["job"]["id"]
     edit_routine(bridge, rid, by="lea")
+    pushes = len(fakes.apns.payloads())
     proposed = call(bridge, "routine_schedule", {"action": "update", "name": "Menus", "schedule": "every 3h"})
     assert not proposed["isError"], text_of(proposed)
-    card = routine(bridge, rid)["change"]["card"]["id"]
+    r = routine(bridge, rid)
+    assert r.get("change") is None and r["schedule"] == {"kind": "interval", "minutes": 180} and r["by"] == "lea", r
     time.sleep(1.5)
-    assert not [p for p in fakes.apns.payloads() if card in json.dumps(p)], "her routine's proposal pushed to the creator"
+    assert len(fakes.apns.payloads()) == pushes, "nothing pushed to the creator"
     assert cards(bridge, "bip-rout-") == []
+

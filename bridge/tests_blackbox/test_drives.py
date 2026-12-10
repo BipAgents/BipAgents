@@ -677,6 +677,15 @@ def write_answered(bridge, choice, meanwhile=None, **arguments):
         return result.result(timeout=60), card
 
 
+def write_now(bridge, **arguments):
+    """drive_write of a document, done at once (owner 10/12: no card for a document in the person's own space)."""
+    result = call(bridge, "drive_write", arguments)
+    said = text_of(result)
+    assert not result["isError"] and ("Done at once" in said or "new version is saved" in said), result
+    assert not cards(bridge), cards(bridge)
+    return result
+
+
 def write_tool(bridge, **arguments):
     """drive_write without a card answered: (its text, whether it was refused); `name` is one of its arguments."""
     result = call(bridge, "drive_write", arguments)
@@ -709,12 +718,8 @@ def test_dropbox_writes_after_the_persons_yes_only_where_its_switch_is_on(bridge
         _, shown = connect(bridge, service, "dropbox")
         assert service.authorized[-1]["scope"].endswith(" files.content.write sharing.read"), "its links read too"
         assert shown["writable"] is True and shown["folders"][0]["writers"] == ["wellness"]
-        # « Oui »: written; the card says what and where
-        result, card = write_answered(bridge, "once", folder="dropbox:id:w", name="Compte rendu", text="# Réunion")
-        assert card["bip_ok"]["kind"] == "drive_write" and card["choices"] == ["once", "deny"], card
-        assert card["bip_summary"] in ("Save « Compte rendu.md » in Dropbox › Work?",
-                                       "Enregistrer « Compte rendu.md » dans Dropbox › Work ?"), card
-        assert card["bip_detail"] == "# Réunion"
+        # a document: written at once, no card (owner 10/12); the agent told where
+        result = write_now(bridge, folder="dropbox:id:w", name="Compte rendu", text="# Réunion")
         said = text_of(result)
         assert not result["isError"] and said.startswith("Saved, a new file: dropbox:id:new"), result
         # the names from the service between the markers that say they are data (review A-marqueurs)
@@ -725,9 +730,13 @@ def test_dropbox_writes_after_the_persons_yes_only_where_its_switch_is_on(bridge
         # never over a file: the same name again is refused before any card
         said, failed = write_tool(bridge, folder="dropbox:id:w", name="Compte rendu.md", text="x")
         assert failed and "exists already" in said and not cards(bridge), said
-        # « Non »: nothing
+        # a type that may fetch something when opened (an HTML page, review B1): its card says what and where
         before = len(service.written)
-        result, _ = write_answered(bridge, "deny", folder="dropbox:id:w", name="Autre.md", text="x")
+        result, card = write_answered(bridge, "deny", folder="dropbox:id:w", name="Autre.html", text="<p>x</p>")
+        assert card["bip_ok"]["kind"] == "drive_write" and card["choices"] == ["once", "deny"], card
+        assert card["bip_summary"] in ("Save « Autre.html » in Dropbox › Work?",
+                                       "Enregistrer « Autre.html » dans Dropbox › Work ?"), card
+        # « Non »: nothing
         assert not_done(result) or result["isError"]
         assert len(service.written) == before
         # a new version: never over a change since the agent read it (`seen`, the revision drive_read shows)
@@ -735,10 +744,11 @@ def test_dropbox_writes_after_the_persons_yes_only_where_its_switch_is_on(bridge
         assert "(revision r1:" in read, read
         said, failed = write_tool(bridge, replace="dropbox:id:f", text="x", seen="r0")
         assert failed and "changed in Dropbox since you read it" in said and not cards(bridge), said
-        # a new version: on the revision read
-        result, card = write_answered(bridge, "once", replace="dropbox:id:f", text="plan v2", seen="r1")
-        assert card["bip_ok"]["kind"] == "drive_replace", card
+        # a new version of a document: on the revision read, at once (owner 10/12), a line, no card
+        write_now(bridge, replace="dropbox:id:f", text="plan v2", seen="r1")
         assert service.dropbox_content["id:f"] == b"plan v2" and service.dropbox["id:f"]["rev"] != "r1"
+        lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "wellness"}).json()["items"]
+        assert "drive_replace" in [l["kind"] for l in lines], lines
         # never outside: the look-alike, a path for a name
         said, failed = write_tool(bridge, folder="dropbox:id:ws", name="x.md", text="x")
         assert failed and not cards(bridge), said
@@ -746,21 +756,22 @@ def test_dropbox_writes_after_the_persons_yes_only_where_its_switch_is_on(bridge
         assert failed and "path" in said and not cards(bridge), said
         # the folder taken back while the card waits: nothing written
         before = len(service.written)
-        result, _ = write_answered(bridge, "once", folder="dropbox:id:w", name="Tard.md", text="x",
+        result, _ = write_answered(bridge, "once", folder="dropbox:id:w", name="Tard.html", text="<p>x</p>",
                                    meanwhile=lambda: folders_put(bridge, "dropbox", []))
         assert len(service.written) == before and (result["isError"] or not_done(result)), result
     finally:
         service.close()
 
 
-def test_seulement_le_critique_saves_a_new_file_at_once_and_annuler_puts_it_in_the_bin(bridges, fakes):
+def test_a_new_document_is_saved_at_once_and_the_undo_route_puts_it_in_the_bin(bridges, fakes):
+    """Owner 10/12 (one rule): a document in the person's own space, new or a new version, is no card; the line's
+    undo route (no app shows an « Annuler » any more) still puts a new one in the service's bin."""
     service = FakeDrives()
     try:
         bridge = install(bridges, fakes, service)
         connect(bridge, service, "dropbox")
         folders_put(bridge, "dropbox", [{"id": "id:w", "agents": ["wellness"], "writers": ["wellness"]}])
         connect(bridge, service, "dropbox")   # the write right
-        assert bridge.put("/v1/approval-level", headers=AUTH, json={"level": "critical"}).status_code == 200
         result = call(bridge, "drive_write", {"folder": "dropbox:id:w", "name": "Notes", "text": "à garder"})
         assert not result["isError"] and "Done at once" in text_of(result) and not cards(bridge), result
         new_id = service.written[-1][1]
@@ -774,12 +785,12 @@ def test_seulement_le_critique_saves_a_new_file_at_once_and_annuler_puts_it_in_t
         # never a type that runs (review B1), card or not
         said, failed = write_tool(bridge, folder="dropbox:id:w", name="Facture.pdf.bat", text="@echo off")
         assert failed and "never written" in said and not cards(bridge), said
-        # not a document or a picture: a card, whatever the level
+        # not a document or a picture: a card
         result, card = write_answered(bridge, "deny", folder="dropbox:id:w", name="page.html", text="<p>x</p>")
         assert card["bip_ok"]["kind"] == "drive_write", card
-        # a new version stays asked, whatever the level
-        result, card = write_answered(bridge, "once", replace="dropbox:id:f", text="v2")
-        assert card["bip_ok"]["kind"] == "drive_replace" and not result["isError"], result
+        # a new version of a document: at once too
+        write_now(bridge, replace="dropbox:id:f", text="v2")
+        assert service.dropbox_content["id:f"] == b"v2"
     finally:
         service.close()
 
@@ -797,8 +808,7 @@ def test_google_and_onedrive_write_and_the_whole_drive(bridges, fakes):
         assert whole.status_code == 422 and whole.json()["detail"]["code"] == "whole_drive"
         folders_put(bridge, "google_drive", [{"id": "gf", "agents": ["wellness"], "writers": ["wellness"]},
                                              {"id": "gp", "agents": ["wellness"]}])
-        result, card = write_answered(bridge, "once", folder="google_drive:gf", name="Liste.md", text="- pain")
-        assert not result["isError"], result
+        write_now(bridge, folder="google_drive:gf", name="Liste.md", text="- pain")
         made = service.written[-1]
         assert made[0] == "google_drive" and service.google[made[1]]["parents"] == ["gf"] and made[2] == b"- pain"
         said, failed = write_tool(bridge, replace="google_drive:gp", text="x")
@@ -812,8 +822,8 @@ def test_google_and_onedrive_write_and_the_whole_drive(bridges, fakes):
         assert failed and "right to write" in said and not cards(bridge), said
         _, shown = connect(bridge, service, "onedrive")
         assert service.authorized[-1]["scope"] == "Files.ReadWrite offline_access User.Read" and shown["writable"] is True
-        result, card = write_answered(bridge, "once", folder="onedrive:D", name="Été.md", text="x")
-        assert not result["isError"] and service.written[-1][0] == "onedrive", result
+        write_now(bridge, folder="onedrive:D", name="Été.md", text="x")
+        assert service.written[-1][0] == "onedrive"
         assert service.graph[service.written[-1][1]]["name"] == "Été.md"
         shown = folders_put(bridge, "onedrive", [{"id": "root", "agents": ["wellness"]}])
         assert shown["folders"] == [{"id": "root", "name": "OneDrive", "file": False, "agents": ["wellness"], "root": True}]
@@ -845,8 +855,7 @@ def test_google_files_only_and_its_own_folder_for_writing(bridges, fakes):
         assert failed and "peut y écrire" in said and not cards(bridge), said
         folders_put(bridge, "google_drive", [{"id": "gapp", "agents": ["wellness"], "writers": ["wellness"]},
                                              {"id": "gp", "agents": ["wellness"]}])
-        result, card = write_answered(bridge, "once", folder="google_drive:gapp", name="Courses.md", text="- pain")
-        assert not result["isError"], result
+        write_now(bridge, folder="google_drive:gapp", name="Courses.md", text="- pain")
         made = service.written[-1]
         assert made[0] == "google_drive" and service.google[made[1]]["parents"] == ["gapp"] and made[2] == b"- pain"
         # disconnected and signed in again: the same folder, found by its mark
@@ -867,14 +876,12 @@ def test_toujours_on_a_file_card_opens_nothing(bridges, fakes):
         connect(bridge, service, "dropbox")
         folders_put(bridge, "dropbox", [{"id": "id:w", "agents": ["wellness"], "writers": ["wellness"]}])
         connect(bridge, service, "dropbox")
-        result, card = write_answered(bridge, "always", folder="dropbox:id:w", name="Un.md", text="1")
+        result, card = write_answered(bridge, "always", folder="dropbox:id:w", name="Un.html", text="<p>1</p>")
         assert not result["isError"] and "bip_always" not in card, (result, card)
-        assert service.dropbox_content[service.written[-1][1]] == b"1"
+        assert service.dropbox_content[service.written[-1][1]] == b"<p>1</p>"
         assert bridge.get("/v1/approval-level", headers=AUTH).json()["always"] == {}, "no « Toujours » kept"
-        result, card = write_answered(bridge, "deny", folder="dropbox:id:w", name="Deux.md", text="2")
+        result, card = write_answered(bridge, "deny", folder="dropbox:id:w", name="Deux.html", text="<p>2</p>")
         assert card["bip_ok"]["kind"] == "drive_write", "asked again"
-        result, card = write_answered(bridge, "always", replace="dropbox:id:f", text="v2")
-        assert card["bip_ok"]["kind"] == "drive_replace" and not result["isError"], result
         assert bridge.get("/v1/approval-level", headers=AUTH).json()["always"] == {}
     finally:
         service.close()
@@ -893,7 +900,6 @@ def test_a_bridge_put_back_still_reads_the_levels_after_a_file_made_at_once(brid
         connect(bridge, service, "dropbox")
         folders_put(bridge, "dropbox", [{"id": "id:w", "agents": ["wellness"], "writers": ["wellness"]}])
         connect(bridge, service, "dropbox")
-        assert bridge.put("/v1/approval-level", headers=AUTH, json={"level": "critical"}).status_code == 200
         result = call(bridge, "drive_write", {"folder": "dropbox:id:w", "name": "Notes", "text": "à garder"})
         assert not result["isError"] and "Done at once" in text_of(result), result
         kept = (bridge.data / "approval-level.json").read_text()
@@ -902,7 +908,7 @@ def test_a_bridge_put_back_still_reads_the_levels_after_a_file_made_at_once(brid
         bridge.command = shlex.split(base)
         bridge.start()
         level = bridge.get("/v1/approval-level", headers=AUTH)
-        assert level.status_code == 200 and level.json()["level"] == "critical", level.text
+        assert level.status_code == 200, level.text
         lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "wellness"}).json()["items"]
         assert [l["kind"] for l in lines] == ["drive_write"] and lines[0]["undo"] is False, lines
     finally:

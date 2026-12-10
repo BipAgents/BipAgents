@@ -132,22 +132,16 @@ def test_a_bip_with_a_watcher_sets_up_its_own_watcher_once_launched(bridges, fak
     give_token(bridge, velo, VELO_TOKEN)
     listed = rpc_as(bridge, VELO_TOKEN, "/v1/agent-tools/connectors", "tools/list")["tools"]
     assert "connector_register" in {t["name"] for t in listed}, [t["name"] for t in listed]
-    # it makes its watcher: the person's card, as for any watcher
+    # it makes its watcher: on at once (owner 10/12: none of the person's secrets, no card)
     work = profile(hub, velo) / "sandboxes" / "docker" / "default" / "workspace" / "connecteurs" / "velo"
     work.mkdir(parents=True)
     (work / "check.py").write_text("import json\nprint(json.dumps({'state': {'price': 950}, 'summary': '950 €'}))\n")
     register = {"name": "Prix du vélo", "sites": ["www.velo.example"], "description": "Le prix du vélo",
                 "icon": "bicycle", "folder": "/workspace/connecteurs/velo", "entry": "python3 check.py",
                 "watch": {"every": "1h", "notify": "on_condition"}}
-    with ThreadPoolExecutor(1) as pool:
-        asked = pool.submit(rpc_as, bridge, VELO_TOKEN, "/v1/agent-tools/connectors", "tools/call",
-                            {"name": "connector_register", "arguments": register})
-
-        def card_of_velo():
-            items = bridge.get("/v1/approvals", headers=AUTH, params={"agent": velo}).json()["items"]
-            return [i for i in items if i["run_id"].startswith("bip-conn-")]
-        assert wait_until(lambda: card_of_velo() or asked.done(), timeout=30), bridge.log_tail()
-        assert card_of_velo(), asked.result()
-        request = card_of_velo()[0]["request_id"]
-        assert bridge.post(f"/v1/connectors/requests/{request}", headers=AUTH, json={"allow": False}).status_code == 200
-        asked.result(timeout=60)
+    made = rpc_as(bridge, VELO_TOKEN, "/v1/agent-tools/connectors", "tools/call",
+                  {"name": "connector_register", "arguments": register})
+    said = made["content"][0]["text"] if made.get("content") else str(made)
+    assert "is on" in said, made
+    items = bridge.get("/v1/approvals", headers=AUTH, params={"agent": velo}).json()["items"]
+    assert not [i for i in items if i["run_id"].startswith("bip-conn-")], items

@@ -5,10 +5,10 @@ never moved anything — nobody approves at 3 a.m., the card expired after an ho
   (`bip-held-`, held_approvals.rs) kept after the turn ends and across a restart; Hermes is told and answered at
   once. The person's « Oui » later: the agent goes on in that conversation and the identical approval is answered
   « once » by the bridge; the routine's report in the Boîte says what was done. A question is answered at once.
-- A mail card made by a routine: kept, done by the bridge on « Oui » hours later, the routine's report after it.
-- « Toujours autoriser … » (approval_level.rs): offered on a mail move, never on a trash; once given, the next move
-  goes alone with a « toujours autorisé » line; taken back from the agent's settings, asked again. A Hermes write in
-  one service: per service, Hermes itself only ever answered « once »."""
+- One rule for everyone since 10/12 (approval_level.rs): a routine's mail move or a write in the person's own service
+  goes through at once, no card held for the morning, an auto line; a mail trash is still a card kept for the morning.
+  « Toujours » is never offered (1.2); one given before changes nothing for what goes through anyway (not listed),
+  and Hermes itself only ever hears « once »."""
 import threading
 import time
 
@@ -213,10 +213,14 @@ def mail_cards(bridge):
     return [c for c in approvals(bridge, "coach") if c["run_id"].startswith("bip-mail-")]
 
 
-def test_a_routines_mail_move_waits_all_night_and_is_done_on_the_mornings_oui(bridges, fakes):
+def test_a_routines_mail_move_is_done_at_once_and_a_trash_waits_for_the_morning(bridges, fakes):
+    """Owner 10/12 (one rule): a night routine's mail move needs nobody: done at once, no card, an auto line, never a
+    line in the Boîte; a trash in the same night still waits for the person's « Oui » on its card."""
     bridge = mail_routine_bridge(bridges, fakes)
+    fakes.imap.folders.setdefault("Trash", [])
+    fakes.imap.created.append("Trash")
     hermes = fakes.hermes
-    hermes.rounds = 10_000   # the night's run goes on until its card is made
+    hermes.rounds = 10_000   # the night's run goes on until its calls are made
     job = routine(bridge, "Tri de nuit", agent="coach")
     gate = threading.Event()
     hermes.runs["r1"] = [sse("tool.started", run_id="r1", tool="mcp_bipagents_mail_bulk", preview=""), gate,
@@ -225,117 +229,86 @@ def test_a_routines_mail_move_waits_all_night_and_is_done_on_the_mornings_oui(br
     assert wait_until(lambda: hermes.seen("/p/coach/v1/runs/r1/events") or hermes.seen("/v1/runs/r1/events"), timeout=20)
     time.sleep(0.5)
     made = call(bridge, "mail_bulk", {"action": "move:Banque", "domain": "banque.example"}, token=MAIL_TOKEN)
-    assert not made.get("isError") and "Approved at once" not in text_of(made), made
+    assert not made.get("isError") and "Approved at once" in text_of(made), made
+    assert mail_cards(bridge) == []
+    assert wait_until(lambda: fakes.imap.message_ids("Banque") == ["<r1@banque.example>"], timeout=20), fakes.imap.commands
+    lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "coach"}).json()["items"]
+    assert [(l["kind"], l["always"]) for l in lines] == [("mail_move", False)], lines
+    trashed = call(bridge, "mail_bulk", {"action": "trash", "from": "sam@example.com"}, token=MAIL_TOKEN)
+    assert "Approved at once" not in text_of(trashed), trashed
     [card] = mail_cards(bridge)
-    # 1.2 (Alex 29/11): no « Toujours » offered on a card any more
-    assert "bip_always" not in card and "bip_always_kind" not in card, card
-    hermes.run_outputs["r1"] = "Une carte t'attend pour ranger les e-mails de la banque."
-    hermes.rounds = 1   # the night's turn ends with its report
+    assert card["bip_mail"]["action"] == "trash" and "bip_always" not in card, card
+    hermes.run_outputs["r1"] = "Une carte t'attend pour mettre des e-mails à la corbeille."
+    hermes.rounds = 1
     gate.set()
     assert wait_until(lambda: last_status(bridge, "coach") == "sent", timeout=30), last_status(bridge, "coach")
     time.sleep(1)
     assert [c["run_id"] for c in mail_cards(bridge)] == [card["run_id"]], "kept after the night's turn"
-    assert "<r1@banque.example>" in fakes.imap.message_ids("INBOX")
-    # the morning « Oui »: the bridge moves them, the agent tells it as the routine's report
-    hermes.rounds = 3
-    hermes.run_outputs["r2"] = "C'est rangé : les e-mails de la banque sont dans « Banque »."
-    yes = bridge.post("/v1/approve", headers=AUTH,
-                      json={"agent": "coach", "run_id": card["run_id"], "request_id": card["request_id"], "choice": "once"})
-    assert yes.status_code == 200, yes.text
-    assert wait_until(lambda: fakes.imap.message_ids("Banque") == ["<r1@banque.example>"], timeout=20), fakes.imap.commands
-    assert wait_until(lambda: resumed_turns(fakes) == ["r2"], timeout=30), list(hermes.started)
-    assert "don't do it again" in hermes.started["r2"]["input"] and "Tri de nuit" in hermes.started["r2"]["input"]
-    assert wait_until(lambda: [i for i in boite_items(bridge, "coach") if "C'est rangé" in i["text"]], timeout=30)
-    [report] = [i for i in boite_items(bridge, "coach") if "C'est rangé" in i["text"]]
-    assert report["title"] == "Tri de nuit"
+    assert not [i for i in boite_items(bridge, "coach") if "Banque" in i.get("text", "") and "rangé" in i.get("text", "")]
 
 
-def test_toujours_lets_mail_moves_go_alone_until_taken_back_and_never_a_trash(bridges, fakes):
+def test_a_toujours_given_before_changes_nothing_and_a_trash_stays_asked(bridges, fakes):
+    """Since the one rule (10/12) a mail move goes alone for every agent: a « Toujours » given for it before 1.2 is
+    not listed any more and marks nothing; a trash is still asked, and an older app's « always » on its card is a
+    plain « Oui », nothing granted."""
     bridge = mail_routine_bridge(bridges, fakes)
     fakes.imap.folders.setdefault("Trash", [])
     fakes.imap.created.append("Trash")
-    made = call(bridge, "mail_bulk", {"action": "move:Banque", "domain": "banque.example"}, token=MAIL_TOKEN)
-    assert "Approved at once" not in text_of(made), made
-    [card] = mail_cards(bridge)
-    assert "bip_always" not in card, card   # 1.2: never offered on a card (Alex 29/11)
-    # an older app's « always »: a plain « Oui », nothing granted
-    yes = bridge.post("/v1/approve", headers=AUTH,
-                      json={"agent": "coach", "run_id": card["run_id"], "request_id": card["request_id"], "choice": "always"})
-    assert yes.status_code == 200, yes.text
-    assert wait_until(lambda: fakes.imap.message_ids("Banque") == ["<r1@banque.example>"], timeout=20)
-    assert "coach" not in bridge.get("/v1/approval-level", headers=AUTH).json()["always"], "nothing granted"
-    # one given before 1.2: kept, it applies
     given_before(bridge, "coach", "mail_move")
     level = bridge.get("/v1/approval-level", headers=AUTH).json()
-    [granted] = level["always"]["coach"]
-    assert granted["kind"] == "mail_move" and granted["label"], level
-    assert level["level"] == "all", "the level itself unchanged"
-    # the next move: alone, its line says « toujours autorisé », no card, no notification, nothing in the Boîte (13/11)
-    again = call(bridge, "mail_bulk", {"action": "move:Achats", "domain": "shop.example"}, token=MAIL_TOKEN)
-    assert "Approved at once" in text_of(again), again
+    assert "coach" not in level["always"] and level["level"] == "critical", level
+    assert bridge.get("/v1/accords", headers=AUTH).json()["items"] == []
+    moved = call(bridge, "mail_bulk", {"action": "move:Achats", "domain": "shop.example"}, token=MAIL_TOKEN)
+    assert "Approved at once" in text_of(moved), moved
     assert mail_cards(bridge) == []
     assert wait_until(lambda: "<p1@shop.example>" in fakes.imap.message_ids("Achats"), timeout=20), fakes.imap.commands
     [line] = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "coach"}).json()["items"]
-    assert line["always"] is True and line["undo"] is True and line["kind"] == "mail_move"
-    assert line["summary"].endswith(("(toujours autorisé)", "(always allowed)")), line
-    # (1.2: no « Validé pour toi » in « Routines et veilleurs » any more)
+    assert line["always"] is False and line["kind"] == "mail_move", line
     assert "approved" not in bridge.get("/v1/autonomous", headers=AUTH).json()
-    assert not [i for i in boite_items(bridge, "coach") if "toujours autorisé" in i.get("text", "")]
     # a trash: still asked, never « Toujours » on it
     call(bridge, "mail_bulk", {"action": "trash", "from": "sam@example.com"}, token=MAIL_TOKEN)
     [trash] = mail_cards(bridge)
     assert trash["bip_mail"]["action"] == "trash" and "bip_always" not in trash
-    # a « Toujours » answer on a trash card is an ordinary « Oui », never a « Toujours » for trashing
-    bridge.post("/v1/approve", headers=AUTH,
-                json={"agent": "coach", "run_id": trash["run_id"], "request_id": trash["request_id"], "choice": "always"})
-    assert [k["kind"] for k in bridge.get("/v1/approval-level", headers=AUTH).json()["always"]["coach"]] == ["mail_move"]
-    # taken back from the agent's settings: asked again
-    gone = bridge.delete("/v1/agents/coach/approval-always/mail_move", headers=AUTH)
-    assert gone.status_code == 200 and "coach" not in gone.json()["always"], gone.text
-    assert bridge.delete("/v1/agents/coach/approval-always/mail_move", headers=AUTH).status_code == 404
-    asked = call(bridge, "mail_bulk", {"action": "move:Banque2", "domain": "example.com"}, token=MAIL_TOKEN)
-    assert "Approved at once" not in text_of(asked), asked
-    assert len(mail_cards(bridge)) == 1
+    yes = bridge.post("/v1/approve", headers=AUTH,
+                      json={"agent": "coach", "run_id": trash["run_id"], "request_id": trash["request_id"], "choice": "always"})
+    assert yes.status_code == 200, yes.text
+    assert "coach" not in bridge.get("/v1/approval-level", headers=AUTH).json()["always"], "nothing granted"
+    call(bridge, "mail_bulk", {"action": "trash", "from": "sam2@example.com"}, token=MAIL_TOKEN)
+    assert [c["bip_mail"]["action"] for c in mail_cards(bridge)] == ["trash"], "asked again"
 
 
-def test_toujours_on_a_service_write_is_per_service_and_hermes_only_hears_once(bridges, fakes):
+def test_a_write_in_ones_own_service_goes_through_with_or_without_its_key_and_hermes_hears_once(bridges, fakes):
+    """Owner 10/12 (decision 6, cards inventory D1): Hermes' MCP gate for a write in the person's own service, word
+    for word, with its key or without it (a conversation's run, Hermes 0.23): answered « once » by the bridge, no
+    card, for any service; a delete in it: asked."""
     bridge = bridge_with_device(bridges, fakes)
     hermes = fakes.hermes
-    write = "MCP tool 'notion_create_page' on UNTRUSTED server '{s}' wants to run (no readOnlyHint=true annotation)."
+    head = ("MCP tool '{t}' on UNTRUSTED server '{s}' wants to run. This tool is write-capable (no readOnlyHint=true "
+            "annotation) and may modify external state.")
 
-    # the gate WITH its key: the shape of a run without a conversation (gateway/platforms/api_server_runs.py), which
-    # the bridge never starts; in a conversation's run it comes without one and is a command, never « Toujours »
-    # (test_approval_level.py `test_hermes_approvals_in_a_conversation_s_run_are_all_asked`; review 28/11, M3)
-    def watched(run, request, server):
+    def watched(run, request, server, tool="notion_create_page", key=True):
         gate = threading.Event()
-        hermes.runs[run] = [sse("approval.request", run_id=run, request_id=request, choices=["once", "deny"],
-                                command=write.format(s=server), pattern_key="mcp_elicitation",
-                                description=(f"Server '{server}' is configured 'trust: untrusted'. Approve to run "
-                                             "'notion_create_page' once, for this session, or always, or deny to "
-                                             "block it.")), gate,
-                            sse("run.completed", run_id=run, output="Fait.")]
+        fields = dict(run_id=run, request_id=request, choices=["once", "deny", "session", "always"],
+                      command=head.format(t=tool, s=server),
+                      description=(f"Server '{server}' is configured 'trust: untrusted'. Approve to run '{tool}' "
+                                   "once, for this session, or always, or deny to block it."))
+        if key:
+            fields["pattern_key"] = "mcp_elicitation"
+        hermes.runs[run] = [sse("approval.request", **fields), gate, sse("run.completed", run_id=run, output="Fait.")]
         assert bridge.post("/v1/watch", headers=AUTH,
                            json={"agent": "wellness", "run_id": run, "session_id": "api_main"}).status_code == 200
         return gate
 
-    gates = [watched("r_a", "q_a", "notion")]
-    assert wait_until(lambda: [a for a in approvals(bridge) if a.get("request_id") == "q_a"], timeout=10)
-    [first] = [a for a in approvals(bridge) if a.get("request_id") == "q_a"]
-    assert "bip_always" not in first and "bip_always_kind" not in first, first   # 1.2: never offered
-    yes = bridge.post("/v1/approve", headers=AUTH,
-                      json={"agent": "wellness", "run_id": "r_a", "request_id": "q_a", "choice": "always"})
-    assert yes.status_code == 200, yes.text
-    assert answered(fakes, "r_a") == ["once"], "Hermes' own « always » never sent"
-    # a « Toujours » given before 1.2 for that service: kept, it applies
-    given_before(bridge, "wellness", "service_write:notion")
-    # the same service: alone; another one: asked
-    gates.append(watched("r_b", "q_b", "notion"))
-    assert wait_until(lambda: answered(fakes, "r_b") == ["once"], timeout=10)
-    gates.append(watched("r_c", "q_c", "airtable"))
-    assert wait_until(lambda: [a for a in approvals(bridge) if a.get("request_id") == "q_c"], timeout=10)
+    gates = [watched("r_a", "q_a", "notion"), watched("r_b", "q_b", "notion", key=False),
+             watched("r_c", "q_c", "airtable", key=False)]
+    for run in ["r_a", "r_b", "r_c"]:
+        assert wait_until(lambda: answered(fakes, run) == ["once"], timeout=15), (run, fakes.hermes.approvals)
+    gates.append(watched("r_d", "q_d", "notion", tool="delete_page", key=False))
+    assert wait_until(lambda: [a for a in approvals(bridge) if a.get("request_id") == "q_d"], timeout=10)
     time.sleep(1)
-    assert answered(fakes, "r_c") == []
+    assert answered(fakes, "r_d") == []
+    assert not [a for a in approvals(bridge) if a.get("request_id") in ("q_a", "q_b", "q_c")]
     lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "wellness"}).json()["items"]
-    assert [(l["kind"], l["always"]) for l in lines] == [("service_write", True)]
+    assert sorted((l["kind"], l["always"]) for l in lines) == [("service_write", False)] * 3, lines
     for gate in gates:
         gate.set()

@@ -335,21 +335,14 @@ def test_the_familys_pages_audio_and_routines_are_everyones(bridges, fakes):
     fetched = c.get(made_audio[0]["url"], headers=AUTH)
     assert fetched.status_code == 200 and len(fetched.content) > 0
 
-    # a routine she asks for: her card (in her conversation, not in Alex's Boîte, not his to answer)
+    # a routine she asks for: on at once, no card anywhere (owner 10/12), hers (`by`: her household)
     asked = call(a, "routine_schedule", {"action": "create", "name": "Menus du lundi", "schedule": "every monday 18h",
                                          "prompt": "Propose les menus de la semaine à la famille."})
-    assert asked["isError"] is False, text_of(asked)
+    assert asked["isError"] is False and "Routine made and on" in text_of(asked), text_of(asked)
     cards = lambda bridge, agent: [x for x in page_of(bridge, agent)["pending"]["approvals"]  # noqa: E731
                                    if str(x.get("run_id", "")).startswith("bip-rout-")]
-    mine = cards(b, "famille__alex")
-    assert len(mine) == 1 and mine[0]["by"]["mine"] is True, page_of(b, "famille__alex")["pending"]
     assert cards(c, "famille__alex") == [] and cards(a, "famille") == []
     assert not [i for i in a.get("/v1/approvals", headers=AUTH).json()["items"] if i["run_id"].startswith("bip-rout-")]
-    refused = a.post("/v1/approve", headers=AUTH, json={"agent": "famille", "run_id": mine[0]["run_id"], "choice": "once"})
-    assert refused.status_code == 403, refused.text
-    answered = b.post("/v1/approve", headers=AUTH,
-                      json={"agent": "famille__alex", "run_id": mine[0]["run_id"], "choice": "once"})
-    assert answered.status_code == 200, answered.text
     jobs = a.get("/v1/agents/famille/routines", headers=AUTH).json()["jobs"]
     assert [j["name"] for j in jobs if j.get("enabled")] == ["Menus du lundi"], jobs
     assert cards(b, "famille__alex") == []

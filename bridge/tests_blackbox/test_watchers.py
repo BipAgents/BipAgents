@@ -19,7 +19,7 @@ from bbkit.common import AUTH, boite_items, sse
 from bbkit.fakes import taken_notes, waiting_notes
 from bbkit.servers import wait_until
 from conftest import profile, wait_registered
-from test_connectors import IMAGE, TOKEN, approve_next, rpc, text
+from test_connectors import IMAGE, TOKEN, rpc, text, tool
 from test_sandbox import isolated
 
 NOW = "2026-10-28T08:00:00+00:00"
@@ -96,14 +96,16 @@ def setup(bridges, fakes, watchers=None, notify="on_change", watch=None, asked=T
     if turn:
         turn.__enter__()
     try:
-        result, card = approve_next(bridge, "connector_register",
-                                    {**REGISTER, "watch": watch or {"every": "15m", "notify": notify}})
+        # owner 10/12: a watcher its agent makes with none of the person's secrets is on at once, no card
+        result = tool(bridge, "connector_register", {**REGISTER, "watch": watch or {"every": "15m", "notify": notify}})
     finally:
         if turn:
             turn.__exit__(None, None, None)
-    assert "approved" in text(result), text(result)
+    assert "is on" in text(result) and "tools are available" in text(result), text(result)
+    assert not [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"] if c["run_id"].startswith("bip-conn-")]
     conn = bridge.get("/v1/agents/vie/connectors", headers=AUTH).json()["items"][0]
-    return bridge, value, conn, card
+    assert conn["status"] == "approved" and conn["runs"] is True, conn
+    return bridge, value, conn, None
 
 
 def check(bridge, conn):
@@ -136,11 +138,11 @@ def podman_runs(bridge):
 
 
 def test_a_change_wakes_the_agent_once_and_no_change_never(bridges, fakes):
-    bridge, value, conn, card = setup(bridges, fakes)
-    # the card says how often and when it wakes the agent
-    assert card["description"] == "Vie a créé le veilleur Créneau médecin"
-    assert card["bip_connector_schedule"] == "Vérifie toutes les 15 min, ne réveille l'agent que si ça change"
-    assert card["bip_connector_watch"]["minutes"] == 15 and card["bip_connector_watch"]["notify"] == "on_change"
+    bridge, value, conn, _ = setup(bridges, fakes)
+    # on at once, no card (owner 10/12); a line in « Ce que tes agents font tout seuls » says it was made
+    lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "vie"}).json()["items"]
+    assert [l["summary"] for l in lines] == ["Vie a créé le veilleur Créneau médecin"], lines
+    assert not [p for p in fakes.apns.payloads() if "Créneau médecin" in str(p)], "nothing pushed"
     assert conn["watch"]["every"] == "15m" and conn["watch"]["last_check"] is None and conn["schedule"] is None
 
     # 1. the first check: where comparisons start, no turn
@@ -321,8 +323,8 @@ def test_a_watcher_working_again_takes_back_its_note_to_the_agent(bridges, fakes
 
 
 def test_on_condition_wakes_when_it_holds(bridges, fakes):
-    bridge, value, conn, card = setup(bridges, fakes, notify="on_condition")
-    assert card["bip_connector_schedule"] == "Vérifie toutes les 15 min, ne réveille l'agent que si sa condition est remplie"
+    bridge, value, conn, _ = setup(bridges, fakes, notify="on_condition")
+    assert conn["watch"]["notify"] == "on_condition", conn["watch"]
     assert check(bridge, conn)["step"] == "baseline"      # condition false
     value.write_text("low 80")
     assert check(bridge, conn)["step"] == "woke"

@@ -3,7 +3,8 @@ them: `GET /v1/approvals` lists the card (the Boîte), the conversation whose tu
 (a background task's: the conversation it reports to as well), `POST /v1/approve` with its `run_id` does it or refuses
 it, and the card is gone everywhere at once: the Boîte, the conversations, its notification. One decision is one card:
 the same action on the same folder asked again while a card waits joins it. Bug of 2026-11-04 (Alex, agent Vie in its
-own space): ~15 cards for one decision, each « Oui » answered « Introuvable », the cards never left."""
+own space): ~15 cards for one decision, each « Oui » answered « Introuvable », the cards never left. Since the one
+rule (owner 10/12) only a trash asks: filing, labelling or moving mail goes at once, no card."""
 import json
 import threading
 import time
@@ -42,6 +43,12 @@ def thread_of(bridge, session, agent="coach"):
     return found.json()["thread"]["id"]
 
 
+def with_trash(fakes):
+    """The box has a trash (listed): a trash card can be made."""
+    fakes.imap.folders.setdefault("Trash", [])
+    fakes.imap.created.append("Trash")
+
+
 def own_space_bridge(bridges, fakes):
     """`coach` already in a space of its own (agents_admin.rs `move_into_space`'s config: its own Hermes, its tools in
     a sandbox): what Vie is on Alex's machine."""
@@ -61,37 +68,42 @@ def own_space_bridge(bridges, fakes):
 @pytest.mark.parametrize("space", [False, True], ids=["hub", "own_space"])
 def test_one_card_per_decision_answered_from_the_boite_is_gone_everywhere(bridges, fakes, space):
     bridge = own_space_bridge(bridges, fakes) if space else mail_bridge(bridges, fakes)[0]
+    with_trash(fakes)
     assert add_mailbox(bridge, fakes).status_code == 201
     # one call per sender, as Vie did: one card, its count and its senders growing
-    made = call(bridge, "mail_bulk", {"action": "move:Tri", "domain": "banque.example"}, token=TOKEN)
+    made = call(bridge, "mail_bulk", {"action": "trash", "domain": "banque.example"}, token=TOKEN)
     assert not made.get("isError") and text_of(made).startswith("Card made"), made
-    joined = call(bridge, "mail_bulk", {"action": "move:Tri", "groups": ["domain:shop.example"]}, token=TOKEN)
+    joined = call(bridge, "mail_bulk", {"action": "trash", "groups": ["domain:shop.example"]}, token=TOKEN)
     assert not joined.get("isError") and text_of(joined).startswith("Added to the card already waiting"), joined
-    again = call(bridge, "mail_bulk", {"action": "move:Tri", "domain": "banque.example"}, token=TOKEN)
+    again = call(bridge, "mail_bulk", {"action": "trash", "domain": "banque.example"}, token=TOKEN)
     assert not again.get("isError"), again   # the same sender again: counted once
     [card] = mail_cards(bridge)
     assert card["bip_mail"]["count"] == 2 and card["agent"] == "coach"
-    assert card["bip_summary"] == "Coach wants to move 2 e-mails to “Tri”: 1 from banque.example, 1 from shop.example"
+    assert card["bip_summary"] == "Coach wants to put 2 e-mails in the trash: 1 from banque.example, 1 from shop.example"
     assert "Relevé d'octobre" in card["bip_detail"] and "-50 %" in card["bip_detail"]
-    # another decision: its own card, in plain words (« 1 e-mail », the sender in brackets)
-    call(bridge, "mail_bulk", {"action": "archive", "from": "sam@example.com"}, token=TOKEN)
-    other = [c for c in mail_cards(bridge) if c["run_id"] != card["run_id"]][0]
-    assert other["bip_summary"] == "Coach wants to archive 1 e-mail (from example.com)"
     # one notification per card (the join is not notified again), its `ref` the card's run id
-    assert wait_until(lambda: len(card_rows(bridge)) == 2), card_rows(bridge)
-    assert {r["ref"] for r in card_rows(bridge)} == {card["run_id"], other["run_id"]}
+    assert wait_until(lambda: len(card_rows(bridge)) == 1), card_rows(bridge)
+    assert {r["ref"] for r in card_rows(bridge)} == {card["run_id"]}
 
     # « Oui » from the Boîte: done, gone from the list and its notification read; answered again: not found
     ok = answer(bridge, card)
     assert ok.status_code == 200 and ok.json()["count"] == 2, ok.text
-    assert [c["run_id"] for c in mail_cards(bridge)] == [other["run_id"]]
+    assert mail_cards(bridge) == []
     row = [r for r in card_rows(bridge) if r["ref"] == card["run_id"]][0]
     assert row["read_at"] and row["state"] == "answered"
     assert answer(bridge, card).status_code == 404
-    assert wait_until(lambda: len(fakes.imap.message_ids("Tri")) == 2, timeout=20), fakes.imap.commands
-    # « Non »: gone too, nothing moved
+    assert wait_until(lambda: len(fakes.imap.message_ids("Trash")) == 2, timeout=20), fakes.imap.commands
+    # another decision: its own card, in plain words (« 1 e-mail », the sender in brackets); « Non »: gone, nothing moved
+    call(bridge, "mail_bulk", {"action": "trash", "from": "sam@example.com"}, token=TOKEN)
+    [other] = mail_cards(bridge)
+    assert other["bip_summary"] == "Coach wants to put 1 e-mail in the trash (from example.com)"
     assert answer(bridge, other, "deny").status_code == 200
     assert mail_cards(bridge) == [] and "<s1@example.com>" in fakes.imap.message_ids("INBOX")
+    # a move (owner 10/12): done at once, no card, no notification
+    moved = call(bridge, "mail_bulk", {"action": "move:Tri", "from": "sam@example.com"}, token=TOKEN)
+    assert "Approved at once" in text_of(moved), moved
+    assert mail_cards(bridge) == [] and len(card_rows(bridge)) == 2
+    assert wait_until(lambda: fakes.imap.message_ids("Tri") == ["<s1@example.com>"], timeout=20), fakes.imap.commands
 
 
 def watched_run(bridge, fakes, run_id, session, agent="coach"):
@@ -107,10 +119,11 @@ def watched_run(bridge, fakes, run_id, session, agent="coach"):
 
 def test_a_card_shows_in_the_conversation_that_asked_and_answered_there_leaves_the_boite(bridges, fakes):
     bridge, _ = mail_bridge(bridges, fakes)
+    with_trash(fakes)
     assert add_mailbox(bridge, fakes).status_code == 201
-    fakes.hermes.add_session("api_c", [{"role": "user", "content": "Range mes mails de la banque"}], title="Courrier")
+    fakes.hermes.add_session("api_c", [{"role": "user", "content": "Jette les mails de la banque"}], title="Courrier")
     gate = watched_run(bridge, fakes, "run_c", "api_c")
-    made = call(bridge, "mail_bulk", {"action": "move:Banque", "domain": "banque.example"}, token=TOKEN)
+    made = call(bridge, "mail_bulk", {"action": "trash", "domain": "banque.example"}, token=TOKEN)
     assert not made.get("isError"), made
     gate.set()
     [card] = mail_cards(bridge)
@@ -138,6 +151,7 @@ def test_a_background_tasks_card_shows_where_the_task_reports(bridges, fakes):
     """A card made during a background task (its own hidden conversation) shows in the task's conversation and in the
     one the task was asked from; answered there, gone from both and from the Boîte."""
     bridge, _ = mail_bridge(bridges, fakes)
+    with_trash(fakes)
     assert add_mailbox(bridge, fakes).status_code == 201
     hermes = fakes.hermes
     hermes.add_session("api_c", [{"role": "user", "content": "Trie ma boîte en arrière-plan"}], title="Courrier")
@@ -153,7 +167,7 @@ def test_a_background_tasks_card_shows_where_the_task_reports(bridges, fakes):
     assert job["from_session"] == "api_c"
     assert wait_until(lambda: hermes.seen("/p/coach/v1/runs/r1/events"), timeout=20)
     time.sleep(0.5)
-    made = call(bridge, "mail_bulk", {"action": "move:Banque", "domain": "banque.example"}, token=TOKEN)
+    made = call(bridge, "mail_bulk", {"action": "trash", "domain": "banque.example"}, token=TOKEN)
     assert not made.get("isError"), made
     [card] = mail_cards(bridge)
     assert card["session_id"] == "api_c"            # the conversation the task reports to
@@ -170,13 +184,15 @@ def test_a_background_tasks_card_shows_where_the_task_reports(bridges, fakes):
 def test_cards_of_the_same_kind_fold_into_one_answered_at_once(bridges, fakes):
     """Generic folding (card_place.rs `fold`), two kinds: standing mail rules doing the same thing, and mail tidy cards
     made before a card joined the waiting one (Alex's 15): one card each, its sentence saying how many more, « Voir la
-    liste » every one of them; its « Oui » answers them all. Another kind of card is never folded with them."""
+    liste » every one of them; its « Oui » answers them all. Another kind of card is never folded with them. (Since
+    10/12 only what deletes asks: trash rules, a trash.)"""
     bridge, _ = mail_bridge(bridges, fakes)
+    with_trash(fakes)
     assert add_mailbox(bridge, fakes).status_code == 201
     for sender in ("banque.example", "shop.example"):
-        made = call(bridge, "mail_bulk", {"action": "move:Tri", "domain": sender, "rule": True}, token=TOKEN)
+        made = call(bridge, "mail_bulk", {"action": "trash", "domain": sender, "rule": True}, token=TOKEN)
         assert not made.get("isError"), made
-    made = call(bridge, "mail_bulk", {"action": "archive", "domain": "banque.example"}, token=TOKEN)
+    made = call(bridge, "mail_bulk", {"action": "trash", "domain": "banque.example"}, token=TOKEN)
     assert not made.get("isError"), made
     # two tidy cards for one decision, as the bridge made them before (one per sender)
     bridge.stop()
@@ -197,8 +213,8 @@ def test_cards_of_the_same_kind_fold_into_one_answered_at_once(bridges, fakes):
     assert rule["bip_summary"].endswith("(+1 more of the same kind)") and len(rule["bip_folded"]) == 2
     assert "hetzner" not in rule["bip_detail"] and "banque.example" in rule["bip_detail"] and "shop.example" in rule["bip_detail"]
     assert card["run_id"] == f"bip-mail-{first['id']}" and card["bip_folded"] == [card["run_id"], "bip-mail-0123456789ab"]
-    assert card["bip_summary"] == "Coach wants to archive 1 e-mail (from banque.example) (+1 more of the same kind)"
-    # one « Oui »: both rules on; one « Oui »: both archived
+    assert card["bip_summary"] == "Coach wants to put 1 e-mail in the trash (from banque.example) (+1 more of the same kind)"
+    # one « Oui »: both rules on; one « Oui »: both in the trash
     assert answer(bridge, rule).status_code == 200
     on = bridge.get("/v1/mail/rules", headers=AUTH, params={"agent": "coach"}).json()["items"]
     assert sorted(r["domain"] for r in on) == ["banque.example", "shop.example"]

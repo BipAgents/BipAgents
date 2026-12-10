@@ -354,10 +354,12 @@ def test_an_ask_secret_carrying_a_connectors_fields_registers_it(bridges, fakes)
     card, never a secret's (the precedent: browser_mcp.rs `script_meant`)."""
     bridge, hub, work = setup(bridges, fakes)
     meant = {k: v for k, v in REGISTER.items() if k != "secrets"}
-    result, card = approve_next(bridge, "ask_secret", dict(meant, kind="token", reason="La météo"))
-    assert card["run_id"].startswith("bip-conn-") and card["bip_connector_sites"] == REGISTER["sites"]
-    assert "approved" in text(result), text(result)
-    assert cards(bridge, "bip-secret-") == []
+    # (owner 10/12: with none of the person's secrets it is on at once, no card at all)
+    result = tool(bridge, "ask_secret", dict(meant, kind="token", reason="La météo"))
+    assert "is on" in text(result), text(result)
+    assert cards(bridge, "bip-conn-") == [] and cards(bridge, "bip-secret-") == []
+    [conn] = bridge.get("/v1/agents/vie/connectors", headers=AUTH).json()["items"]
+    assert conn["sites"] == REGISTER["sites"] and conn["status"] == "approved", conn
     assert "ask_secret called with a connector's fields" in bridge.log_tail(20000)
 
 

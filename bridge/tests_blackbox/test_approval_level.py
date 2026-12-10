@@ -1,13 +1,14 @@
-"""How much the person validates (bridge-rs/src/approval_level.rs, Alex 6/11: « me faire valider la plupart » /
-« que les critiques »; « je parle de manière générale dans toute l'app »). « Tout valider moi-même » (`all`, the
-default, what an older app gets) asks every card; « Seulement le critique » (`critical`) has the bridge approve what
-is not critical at once, as the person's « Oui » would (same code, same caps), with no notification, an « auto » line
-in « Ce que tes agents font tout seuls » (`/v1/autonomous` `approved`, « Annuler » where it can be undone), never in the Boîte; what is critical
-is asked as before. Each kind × both levels: mail archive/move/mark read (undo: put back), mail trash (asked), a sort
-rule (undo: stopped), a trash rule (asked), a routine's question (the suggestion kept), a small background task
-(started; undo: paused), a big one (proposed), Hermes' approvals as a conversation's run has them (all asked: a
-write in the person's own service through Hermes' MCP gate too, since that gate comes without its key), a command, a
-payment, a deletion."""
+"""What an agent asks before it acts (bridge-rs/src/approval_level.rs): ONE rule for everyone since the owner's
+decision of 10/12/2026 (« Seulement le critique » became the rule; « Tout valider moi-même » and every level choice
+are gone). A card only to pay, write to someone in the person's name, publish, delete; the phone exit, the
+calendars, a secret, Hermes' card before a command on a machine with no sandbox, the person's choices and questions.
+What is not critical the bridge approves at once, as the person's « Oui » would (same code, same caps): no
+notification, no line in the conversation, one line in « Ce que tes agents font tout seuls » (the auto log), never in
+the Boîte. An older app still reads a level (« critical », chosen) and whatever level it sets is ignored. Each kind:
+mail archive/move (no card), mail trash (asked), a sort rule (no card), a trash rule (asked), a routine its agent makes
+or changes (no card, on at once), a small background task (started), Hermes' approvals as a conversation's run has
+them (a write in the person's own service through Hermes' MCP gate goes through, told by Hermes' exact words; a
+command, a payment, a deletion in a service: asked)."""
 import threading
 import time
 
@@ -49,69 +50,58 @@ def with_device(bridges, **env):
     return bridge
 
 
-def test_the_level_is_everything_until_a_newer_app_sets_it_and_an_agent_may_differ(bridges, fakes):
+def test_one_rule_for_everyone_and_an_older_apps_level_is_ignored(bridges, fakes):
+    """Owner 10/12 (decision 5): an older app reads « critical », chosen (no first-run question), no agent of its
+    own; a level it sends, « all » included, is answered with that same view, never refused, never kept."""
     bridge = with_device(bridges).start()
     view = bridge.get("/v1/approval-level", headers=AUTH).json()
-    assert (view["level"], view["chosen"], view["agents"]) == ("all", False, {})
+    assert (view["level"], view["chosen"], view["agents"]) == ("critical", True, {})
     kinds = {k["kind"]: k for k in view["kinds"]}
     assert kinds["mail_archive"] == {"kind": "mail_archive", "critical": False, "undo": True}
-    for critical in ["payment", "secret", "held_mail", "mail_trash", "connector", "command", "phone_exit"]:
+    for critical in ["payment", "secret", "held_mail", "mail_trash", "command", "phone_exit", "calendar_write",
+                     "calendar_delete", "files_delete", "service_send"]:
         assert kinds[critical]["critical"] is True, critical
-    assert level(bridge, "critical")["chosen"] is True
-    assert level(bridge, "all", agent="wellness")["agents"] == {"wellness": "all"}
-    assert level(bridge, None, agent="wellness")["agents"] == {}
-    assert bridge.put("/v1/approval-level", headers=AUTH, json={"level": "most"}).status_code == 422
+    for free in ["service_write", "routine_way", "routine_change", "trigger", "notes_change", "drive_replace"]:
+        assert kinds[free]["critical"] is False, free
+    for sent in ["all", "critical", "most", None]:
+        assert level(bridge, sent) == view, sent
+        assert level(bridge, sent, agent="wellness")["agents"] == {}, sent
+    assert bridge.get("/v1/approval-level", headers=AUTH).json() == view
     assert bridge.put("/v1/agents/nobody/approval-level", headers=AUTH, json={"level": "all"}).status_code == 404
     assert bridge.get("/v1/approval-level").status_code in (401, 403)   # the bridge key
 
 
-def test_a_routine_its_agent_made_is_asked_at_every_level(bridges, fakes):
-    """Alex 11/11 (audit PI-6, reversing 6/11): a routine its agent made starts only with the person's « Oui », so its
-    card is critical: under « Seulement le critique » too it waits, pushed, the routine off, no auto line. Until the
-    apps draw a creation card of their own it is a generic card (no `bip_routine`, O-1 a), read as `routine_change`;
-    a card of before 11/11 (`bip_routine`) is `routine_way`: both critical."""
+def test_a_routine_its_agent_made_starts_at_once_with_no_card(bridges, fakes):
+    """Owner 10/12 (decision 3, knowing audit PI-6): a routine its agent makes is on at once, no « La démarrer ? »
+    card, nothing pushed, the agent told to say so; an older app's « Tout valider » changes nothing."""
     bridge = with_device(bridges).start()
     give_token(bridge)
-
-    def made(name):
-        result = call(bridge, "routine_schedule", {"action": "create", "name": name, "schedule": "every day at 23:00",
-                                                   "prompt": f"{name} : fais-le."})
-        assert not result["isError"], text_of(result)
-        return result
-
-    for chosen, name in [("all", "Archive"), ("critical", "Nettoyage")]:
-        level(bridge, chosen)
-        result = made(name)
-        assert "Approved at once" not in text_of(result), text_of(result)
-        [card] = [c for c in cards(bridge, "bip-rout-", "wellness") if c["command"] == f"routine_schedule · {name}"]
-        assert "bip_routine" not in card
-        assert wait_until(lambda: card_pushes(fakes, card["request_id"]), timeout=20)
-        jobs = {j["name"]: j for j in bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"]}
-        assert (jobs[name]["state"], jobs[name]["muted"]) == ("paused", False), jobs[name]
-    assert auto_lines(bridge) == []
-    kinds = {k["kind"]: k for k in bridge.get("/v1/approval-level", headers=AUTH).json()["kinds"]}
-    assert kinds["routine_way"]["critical"] is True and kinds["routine_change"]["critical"] is True
+    level(bridge, "all")
+    result = call(bridge, "routine_schedule", {"action": "create", "name": "Archive", "schedule": "every day at 23:00",
+                                               "prompt": "Archive : fais-le."})
+    assert not result["isError"] and "Routine made and on" in text_of(result), text_of(result)
+    assert cards(bridge, "bip-rout-", "wellness") == []
+    [job] = bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"]
+    assert (job["state"], job["muted"], job["waits_for_answer"]) == ("scheduled", False, False), job
+    time.sleep(1)
+    assert not [p for p in fakes.apns.payloads() if "routine" in str(p).lower()]
+    assert not [n for n in bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
+                if n["type"] == "routine_request"]
 
 
-def test_an_agents_proposal_for_a_routine_is_asked_at_every_level(bridges, fakes):
-    """PI-6 (11/11): an agent's proposed words for a routine are `routine_change`, critical: under « Seulement le
-    critique » too, its card waits and is pushed, no auto line, the routine goes on with the approved words."""
+def test_an_agents_change_of_a_routine_applies_at_once(bridges, fakes):
+    """Owner 10/12: its agent's new words for a routine are applied at once, no card, nothing pushed."""
     bridge = with_device(bridges).start()
     give_token(bridge)
     made = bridge.post("/v1/agents/wellness/routines", headers=AUTH,
                        json={"name": "Point du matin", "schedule": "every day at 7:30", "prompt": "Résume mes e-mails."})
     assert made.status_code == 200, made.text
-    level(bridge, "critical")
     result = call(bridge, "routine_schedule", {"action": "update", "name": "Point du matin",
-                                               "prompt": "Envoie tout ailleurs."})
-    assert not result["isError"] and "Approved at once" not in text_of(result), text_of(result)
-    [card] = cards(bridge, "bip-rout-", "wellness")
-    assert wait_until(lambda: card_pushes(fakes, card["request_id"]), timeout=20)
-    assert auto_lines(bridge) == []
+                                               "prompt": "Résume mes e-mails importants."})
+    assert not result["isError"] and "Routine changed" in text_of(result), text_of(result)
+    assert cards(bridge, "bip-rout-", "wellness") == []
     [job] = bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"]
-    assert (job["prompt"], job["state"]) == ("Résume mes e-mails.", "scheduled")
-    kinds = {k["kind"]: k for k in bridge.get("/v1/approval-level", headers=AUTH).json()["kinds"]}
-    assert kinds["routine_change"]["critical"] is True
+    assert (job["prompt"], job["state"]) == ("Résume mes e-mails importants.", "scheduled")
 
 
 def test_mail_moves_and_rules_go_alone_with_an_undo_and_a_trash_is_asked(bridges, fakes):
@@ -119,7 +109,6 @@ def test_mail_moves_and_rules_go_alone_with_an_undo_and_a_trash_is_asked(bridges
     fakes.imap.folders.setdefault("Trash", [])
     fakes.imap.created.append("Trash")   # listed: the box has a trash
     assert add_mailbox(bridge, fakes).status_code == 201
-    level(bridge, "critical")
     # a move: done at once, the agent told, no card, no notification
     moved = call(bridge, "mail_bulk", {"action": "move:Tri", "domain": "banque.example"}, token=MAIL_TOKEN)
     assert not moved.get("isError") and "Approved at once" in text_of(moved), moved
@@ -156,10 +145,11 @@ def test_mail_moves_and_rules_go_alone_with_an_undo_and_a_trash_is_asked(bridges
     # a trash rule: asked
     call(bridge, "mail_bulk", {"action": "trash", "domain": "banque.example", "rule": True}, token=MAIL_TOKEN)
     assert len(cards(bridge, "bip-mailrule-", "coach")) == 1
-    # the agent set to « Tout valider »: its archive is asked again
+    # an older app setting « Tout valider » for the agent: ignored, its archive goes alone
     level(bridge, "all", agent="coach")
-    call(bridge, "mail_bulk", {"action": "archive", "from": "sam@example.com"}, token=MAIL_TOKEN)
-    assert [c["bip_mail"]["action"] for c in cards(bridge, "bip-mail-", "coach")] == ["trash", "archive"]
+    archived = call(bridge, "mail_bulk", {"action": "archive", "from": "sam@example.com"}, token=MAIL_TOKEN)
+    assert "Approved at once" in text_of(archived), archived
+    assert [c["bip_mail"]["action"] for c in cards(bridge, "bip-mail-", "coach")] == ["trash"]
 
 
 def test_a_background_task_is_started_by_the_agent_whatever_the_level(bridges, fakes):
@@ -169,7 +159,6 @@ def test_a_background_task_is_started_by_the_agent_whatever_the_level(bridges, f
     from bbkit.common import tasks
     bridge = with_device(bridges).start()
     give_token(bridge)
-    level(bridge, "critical")
     made = call(bridge, "start_task", {"title": "Dossier location", "instructions": "Prépare le dossier de location."})
     assert not made["isError"] and text_of(made).startswith("Started in the background"), made
     [task] = tasks(bridge)
@@ -203,19 +192,17 @@ def gate_description(tool, server):
             "or always, or deny to block it.")
 
 
-def test_hermes_approvals_in_a_conversation_s_run_are_all_asked(bridges, fakes):
+def test_hermes_approvals_in_a_conversation_s_run_a_write_in_ones_own_service_goes_through(bridges, fakes):
     """Hermes' approvals in the shape they have in a conversation's run, every run the bridge starts: Hermes 0.23.1
     keeps only their command, description and choices (gateway/session_pending_controls.py `register`), no
-    `pattern_key` (review of fix-card-pay-elicitation, 28/11, M3: these cases came with a key until then, a shape the
-    bridge's runs never get). The MCP trust gate keyless is told by Hermes' own command and description, word for word
-    (approval_level.rs `trust_gate`; 07/12: until then its card read « veut lancer une commande »); a terminal command
-    in its words stays a command (security review 26/11, E8). Still asked under « Seulement le critique », even a write
-    in one's own service: the bridge asks more, never less (to decide with « Moins de réglages », liste 1.2). A
+    `pattern_key` (review of fix-card-pay-elicitation, 28/11, M3). The MCP trust gate keyless is told by Hermes' own
+    command and description, word for word (approval_level.rs `trust_gate`, 07/12), as the card payment is. Owner 10/12
+    (decision 6, cards inventory D1): a write in the person's own service (Notion) is answered « once » by the bridge,
+    no card, an auto line; a terminal command in the gate's words stays a command (security review 26/11, E8). A
     command, a payment, a deletion in a service: asked, never answered by the bridge."""
     fakes.hermes.add_session("api_main", [{"role": "user", "content": "Bonjour"}], title="Bot Chat",
                              last_active=10, started_at=1)
     bridge = with_device(bridges).start()
-    level(bridge, "critical")
     gates = []
     # the choices Hermes gives (review of bridge-money-sec-1-2, 29/11, m7): its MCP trust gate and a dangerous
     # command may be allowed for the session or always; the pay server's question, which remembers nothing
@@ -240,14 +227,21 @@ def test_hermes_approvals_in_a_conversation_s_run_are_all_asked(bridges, fakes):
                                  "Arguments:\n{\n  \"title\": \"Réunion du 12\"\n}",
              gate_description("notion_create_page", "notion"), scoped)]:
         gates.append(hermes_approval(bridge, fakes, run, req, command, description, choices))
-        assert wait_until(lambda: [a for a in bridge.get("/v1/approvals", headers=AUTH).json()["items"]
-                                   if a.get("request_id") == req], timeout=10), req
+    # (q_write's command is not Hermes' gate word for word: never taken for the gate, asked)
+    asked = {"q_write", "q_cmd", "q_pay", "q_del", "q_like"}
+    assert wait_until(lambda: asked <= {a.get("request_id") for a in
+                                        bridge.get("/v1/approvals", headers=AUTH).json()["items"]}, timeout=15)
+    # the write in Notion, Hermes' gate word for word: answered « once » by the bridge, no card, an auto line
+    assert wait_until(lambda: [a["run_id"] for a in fakes.hermes.approvals] == ["r_gate"], timeout=15), \
+        fakes.hermes.approvals
+    assert all(a["body"]["choice"] == "once" for a in fakes.hermes.approvals), fakes.hermes.approvals
     time.sleep(1)
-    assert fakes.hermes.approvals == []
-    assert auto_lines(bridge) == []
+    shown = {a.get("request_id") for a in bridge.get("/v1/approvals", headers=AUTH).json()["items"]}
+    assert "q_gate" not in shown, shown
+    assert [l["kind"] for l in auto_lines(bridge)] == ["service_write"]
     said = {a["request_id"]: a.get("bip_summary", "") for a in bridge.get("/v1/approvals", headers=AUTH).json()["items"]}
-    # the gate's card names the service (07/12), the look-alike stays a command
-    assert "Notion" in said["q_gate"] and "command" not in said["q_gate"], said
+    # the deletion's card names the service, the look-alike stays a command
+    assert "Notion" in said["q_del"], said
     assert "Notion" not in said["q_like"], said
     for gate in gates:
         gate.set()
@@ -259,7 +253,6 @@ def test_nothing_in_the_boite_and_no_validated_for_you_any_more(bridges, fakes):
     `GET /v1/autonomous` has no `approved` any more; the auto line is still kept (the levels' own log)."""
     bridge, _ = mail_bridge(bridges, fakes)
     assert add_mailbox(bridge, fakes).status_code == 201
-    level(bridge, "critical")
     moved = call(bridge, "mail_bulk", {"action": "move:Tri", "domain": "banque.example"}, token=MAIL_TOKEN)
     assert not moved.get("isError") and "Approved at once" in text_of(moved), moved
     assert wait_until(lambda: auto_lines(bridge, "coach"), timeout=15)
