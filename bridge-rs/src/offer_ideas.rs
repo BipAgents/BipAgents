@@ -601,7 +601,8 @@ pub fn plural(key: &str) -> &'static str {
 
 // -- the check (§3b.3) ---------------------------------------------------------------------------------------------------
 
-/// A routine the card shows: its rhythm and end.
+/// A routine the card shows: its rhythm, its end, and what it does each time (`prompt`, on the card too): the yes
+/// starts only a routine with exactly those words (review of fix-cards-rule-1012, point 6); none given: its own card.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RoutineAsk {
     pub schedule: crate::routines::Schedule,
@@ -609,6 +610,14 @@ pub struct RoutineAsk {
     pub until: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub count: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub prompt: String,
+}
+
+/// A routine's words as compared with the offer's (spaces collapsed, ends trimmed).
+pub fn same_words(a: &str, b: &str) -> bool {
+    let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    !flat(a).is_empty() && flat(a) == flat(b)
 }
 
 /// A free-form offer checked: what its card says.
@@ -842,9 +851,19 @@ a skill, a mailbox, a calendar, your browser, a routine, a watcher or a task)"))
             let approx = matches!(schedule, crate::routines::Schedule::Cron { .. });
             let when = crate::routines::schedule_words(&schedule, approx, zone, lang);
             let end = end_words(lang, crate::task_frame::Task::Routine, until, count, zone);
-            add(fill(t.routine, &[("when", &lower_first(&when)), ("end", &end)]));
-            kept.push(json!({"routine": {"schedule": text_arg(r.get("schedule")), "ends": r.get("ends").cloned().unwrap_or(Value::Null)}}));
-            routine = Some(RoutineAsk { schedule, until, count });
+            // what it does each time, on the card: the yes starts only a routine with exactly these words
+            let words = text_arg(r.get("prompt")).split_whitespace().collect::<Vec<_>>().join(" ");
+            if words.chars().count() > 300 {
+                return Err(not_done("uses.routine.prompt: at most 300 characters"));
+            }
+            let shown = if words.is_empty() { String::new() } else { format!(" (« {words} »)") };
+            add(format!("{}{shown}", fill(t.routine, &[("when", &lower_first(&when)), ("end", &end)])));
+            let mut use_item = json!({"schedule": text_arg(r.get("schedule")), "ends": r.get("ends").cloned().unwrap_or(Value::Null)});
+            if !words.is_empty() {
+                use_item["prompt"] = json!(words);
+            }
+            kept.push(json!({"routine": use_item}));
+            routine = Some(RoutineAsk { schedule, until, count, prompt: words });
         } else if let Some(w) = obj.get("watcher") {
             if !have.watchers {
                 return Err(not_done("missing watchers here (you can't write connectors); don't offer one."));
@@ -952,7 +971,7 @@ pub fn capabilities(have: &Have) -> Vec<String> {
         out.push("{\"browser\": true, \"site\": \"<host>\"} your own browser".into());
     }
     if have.routines {
-        out.push("{\"routine\": {\"schedule\": \"every sunday at 19:00\", \"ends\": \"YYYY-MM-DD\" or a number of runs}} a routine".into());
+        out.push("{\"routine\": {\"schedule\": \"every sunday at 19:00\", \"ends\": \"YYYY-MM-DD\" or a number of runs, \"prompt\": what it does each time}} a routine".into());
     }
     if have.watchers {
         out.push("{\"watcher\": {\"every\": \"1h\", \"ends\": \"YYYY-MM-DD\"}} a watcher (a small program, its own card)".into());
@@ -974,7 +993,7 @@ their own life and you can really do it, offer it at the end of your reply with 
 short, in their language), prompt (exactly what you'll do at their yes, plain text: shown to them under « i »), topic \
 (1 to 3 words), uses (what you'll do it with: each item one of {\"tool\": <one of your tools>}, {\"connector\": <id>}, \
 {\"skill\": <name>}, {\"mailbox\": <name>, \"do\": \"read\"|\"draft\"}, {\"calendar\": \"phone\"|\"google\"|\"caldav\", \"do\": \
-\"read\"|\"write\"}, {\"browser\": true, \"site\": <host>}, {\"routine\": {\"schedule\", \"ends\"}}, {\"watcher\": {\"every\", \
+\"read\"|\"write\"}, {\"browser\": true, \"site\": <host>}, {\"routine\": {\"schedule\", \"ends\", \"prompt\"}}, {\"watcher\": {\"every\", \
 \"ends\"}}, {\"task\": {}}), later (the steps that will ask them on their own card: pay, send, book, delete, \
 share). One offer per reply at most; none if they just refused, or when it isn't clearly useful. Say what you would \
 do, not how. Never offer to pay, book, send in their name, delete for good, run a command on their machine or share \
@@ -1127,10 +1146,18 @@ pub fn yes_scope(offer: &Offer) -> String {
             crate::routines::Schedule::Interval { minutes } => format!("every {minutes}m"),
             crate::routines::Schedule::Once { at } => format!("once at {at}"),
         };
-        out.push_str(&format!(
-            ". The routine it showed: make it with routine_schedule on that schedule ({schedule}) and that end ({end}): \
-             your person's yes starts it, once, now"
-        ));
+        if r.prompt.is_empty() {
+            out.push_str(&format!(
+                ". The routine it showed: make it with routine_schedule on that schedule ({schedule}) and that end \
+                 ({end}): it waits for your person's yes on its own card"
+            ));
+        } else {
+            out.push_str(&format!(
+                ". The routine it showed: make it with routine_schedule on that schedule ({schedule}), that end ({end}) \
+                 and exactly this prompt: « {} »: your person's yes starts it, once, now (other words: its own card)",
+                r.prompt
+            ));
+        }
     }
     if offer.uses.iter().any(|u| u.get("watcher").is_some()) {
         out.push_str(". A watcher is a connector: it keeps its own card");
@@ -1164,7 +1191,8 @@ pub fn grant_run(config: &Config, offer: &str, run: &str) {
 
 /// Whether the person's « Oui » to an offer started routine `r` just made by its agent in the turn `run` (routines.rs
 /// `call_in_turn`): a grant of that agent's bound to that very run (the yes turn, review B1), within `GRANT_SECONDS`,
-/// the same rhythm, its end no later; used up. Made in any other turn, or in none: false (its own card).
+/// the same rhythm, its end no later, exactly the words the card showed (`RoutineAsk::prompt`, review of
+/// fix-cards-rule-1012: other words, or none shown, its own card); used up. Made in any other turn, or in none: false.
 pub fn started_by_yes(config: &Config, agent: &str, r: &crate::routines::Routine, run: Option<&str>) -> bool {
     let now = py::time_time();
     let Some(run) = run.filter(|r| !r.is_empty()) else { return false };
@@ -1181,6 +1209,7 @@ pub fn started_by_yes(config: &Config, agent: &str, r: &crate::routines::Routine
             && g.run.as_deref() == Some(run)
             && now - g.at < GRANT_SECONDS
             && g.routine.schedule == r.schedule
+            && same_words(&g.routine.prompt, &r.prompt)
             && end_ok
     };
     change(config, |s| match s.grants.iter().position(fits) {
