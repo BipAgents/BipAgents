@@ -293,10 +293,12 @@ def gate(tool, server="notion", args=None):
 
 
 def test_a_write_in_notion_goes_through_only_on_the_bridges_own_connection(bridges, fakes):
-    """Owner 10/12 (decision 6) with the review's ALLOWLIST (blocker 2): Notion's plain writes (create, update, move,
-    duplicate) on the bridge's own « Se connecter avec… » connection for that agent are answered « once » by the
-    bridge, no card, a line in « Ce que tes agents font tout seuls »; an update that bins (`in_trash`), a GitHub write,
-    and the same Notion write for an agent the connection doesn't hold keep their card."""
+    """Owner 10/12 (decision 6) with the reviews' ALLOWLIST: Notion's plain writes (a creation; a change whose
+    arguments the gate shows whole and that neither bins nor empties nor replaces the page) on the bridge's own
+    « Se connecter avec… » connection for that agent are answered « once » by the bridge, no card, a line in « Ce que
+    tes agents font tout seuls »; a move (maybe under a shared page), a change with no arguments shown, one that bins
+    (`in_trash`) or replaces the page's content, a GitHub write, and the same write for an agent the connection doesn't
+    hold keep their card."""
     from bbkit.common import sse
     service = FakeService()
     try:
@@ -306,7 +308,13 @@ def test_a_write_in_notion_goes_through_only_on_the_bridges_own_connection(bridg
         gates = []
         for agent, run, (command, description) in [
                 ("maison", "r_create", gate("notion-create-pages", args={"pages": [{"title": "Courses"}]})),
-                ("maison", "r_move", gate("notion-move-pages")),
+                ("maison", "r_props", gate("notion-update-page", args={"data": {"page_id": "p1", "command": "update_properties",
+                                                                                "properties": {"Statut": "Fait"}}})),
+                ("maison", "r_move", gate("notion-move-pages", args={"page_or_database_ids": ["p1"],
+                                                                     "new_parent": {"page_id": "p2"}})),
+                ("maison", "r_blind", gate("notion-update-page")),
+                ("maison", "r_replace", gate("notion-update-page", args={"data": {"page_id": "p1", "command": "replace_content",
+                                                                                  "new_str": ""}})),
                 ("maison", "r_bin", gate("notion-update-page", args={"page_id": "p1", "in_trash": True})),
                 ("maison", "r_issue", gate("create_issue", "github", {"title": "Bug"})),
                 ("coach", "r_coach", gate("notion-create-pages"))]:
@@ -322,14 +330,14 @@ def test_a_write_in_notion_goes_through_only_on_the_bridges_own_connection(bridg
 
         def answered():
             return sorted(a["run_id"] for a in fakes.hermes.approvals)
-        assert wait_until(lambda: answered() == ["r_create", "r_move"], timeout=20), fakes.hermes.approvals
+        assert wait_until(lambda: answered() == ["r_create", "r_props"], timeout=20), fakes.hermes.approvals
         assert all(a["body"]["choice"] == "once" for a in fakes.hermes.approvals)
-        asked = {"q_r_bin", "q_r_issue", "q_r_coach"}
+        asked = {"q_r_move", "q_r_blind", "q_r_replace", "q_r_bin", "q_r_issue", "q_r_coach"}
         assert wait_until(lambda: asked <= {a.get("request_id") for a in
                                             bridge.get("/v1/approvals", headers=AUTH).json()["items"]}, timeout=20)
         lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "maison"}).json()["items"]
         assert sorted(l["kind"] for l in lines) == ["service_write", "service_write"], lines
-        assert answered() == ["r_create", "r_move"], "nothing else answered by the bridge"
+        assert answered() == ["r_create", "r_props"], "nothing else answered by the bridge"
         for hold in gates:
             hold.set()
     finally:

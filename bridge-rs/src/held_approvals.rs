@@ -483,7 +483,7 @@ mod tests {
         ask.insert("bip_summary".into(), json!("Vie veut ranger"));
         let now = py::time_time();
         let (card, joined) = hold(&config, "vie", "run_1", Some("s_rout"), &ask, Some("r1"), now + 3600.0);
-        assert!(!joined && card.summary == "Vie veut ranger" && card.kind == "service_write");
+        assert!(!joined && card.summary == "Vie veut ranger" && card.kind == "service_send");
         // the next night's same request: the same card, where it was asked last
         let (again, joined) = hold(&config, "vie", "run_2", Some("s_rout2"), &ask, Some("r1"), now + 7200.0);
         assert!(joined && again.id == card.id && again.run == "run_2");

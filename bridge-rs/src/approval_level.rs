@@ -327,27 +327,60 @@ fn writes_only(tool: &str) -> bool {
 /// open-source server's « patch »), move and duplicate pages or databases. Every other service, GitHub's included
 /// (an issue, a pull request, a gist, a release or a file reach other people or run code), and any server the person
 /// set up in their own Hermes, is asked (`service_send`).
-const PLAIN_WRITES: &[(&str, &[&str])] = &[("notion", &["create", "update", "patch", "move", "duplicate"])];
+/// (Second review: a move or a duplicate may put pages under one that is published or shared, which the bridge can't
+/// see: asked; an update is let through only when Hermes' gate shows its arguments whole and they neither bin nor
+/// empty nor replace the page: a delete or a publish asks, as owner 10/12 says.)
+const PLAIN_WRITES: &[(&str, &[&str])] = &[("notion", &["create", "update", "patch"])];
 
-/// What the call's arguments say, as Hermes words its gate (the JSON after « Arguments: » in the command), lower case.
-fn gate_arguments(data: &Map<String, Value>) -> String {
+/// The call's arguments as Hermes words its gate (the JSON after « Arguments: » in the command); None when the gate
+/// shows none or cuts them short (not whole JSON).
+fn gate_arguments(data: &Map<String, Value>) -> Option<Value> {
     let command = data.get("command").and_then(Value::as_str).unwrap_or("");
-    command.split_once("Arguments:").map(|(_, args)| args.to_lowercase()).unwrap_or_default()
+    let (_, args) = command.split_once("Arguments:")?;
+    serde_json::from_str::<Value>(args.trim()).ok().filter(Value::is_object)
 }
 
 /// A plain write of an allowlisted service (`PLAIN_WRITES`): one of its verbs, nothing risky in the tool's name
-/// (`writes_only`), and nothing in its arguments that archives or bins (Notion's `archived`, `in_trash`: a delete).
-fn plain_write(server: &str, tool: &str, arguments: &str) -> bool {
+/// (`writes_only`); a change (`update`, `patch`) only with its arguments shown whole, none of them binning
+/// (`archived`, `in_trash`: a delete) nor emptying or replacing the page's content (`erases`: most of the page gone,
+/// a delete as obsidian_edit's under half).
+fn plain_write(server: &str, tool: &str, arguments: Option<&Value>) -> bool {
     let Some((_, verbs)) = PLAIN_WRITES.iter().find(|(s, _)| s.eq_ignore_ascii_case(server)) else { return false };
     let lower = tool.to_lowercase();
     let words: Vec<&str> = WORDS.split(&lower).filter(|w| !w.is_empty()).collect();
-    writes_only(tool) && words.iter().any(|w| verbs.contains(w)) && !BINNED.is_match(arguments)
+    if !writes_only(tool) || !words.iter().any(|w| verbs.contains(w)) {
+        return false;
+    }
+    let changing = words.iter().any(|w| ["update", "patch"].contains(w));
+    match arguments {
+        None => !changing,
+        Some(args) => !BINNED.is_match(&args.to_string().to_lowercase()) && !(changing && erases(args)),
+    }
 }
 
 /// An update that archives or bins (Notion's `archived` / `in_trash` set): a delete.
 static BINNED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#""(archived|in_trash|is_archived|is_trashed|trashed)"\s*:\s*true"#).expect("valid regex")
 });
+
+/// Arguments that replace a page's whole content (`replace_content`) or remove a part of it with nothing in its place
+/// (`replace_content_range` with no `new_str`, an empty `replace_content`), at any depth (Notion's server wraps them in
+/// `data`): most of the page may go, so asked.
+fn erases(args: &Value) -> bool {
+    match args {
+        Value::Object(map) => {
+            let text = |k: &str| map.get(k).map(|v| v.as_str().map(str::trim).unwrap_or_default().to_string());
+            let command = map.get("command").and_then(Value::as_str).unwrap_or("").to_lowercase();
+            let empty_new = text("new_str").is_none_or(|t| t.is_empty());
+            command == "replace_content"
+                || (command == "replace_content_range" && empty_new)
+                || text("replace_content").is_some_and(|t| t.is_empty())
+                || map.values().any(erases)
+        }
+        Value::Array(items) => items.iter().any(erases),
+        _ => false,
+    }
+}
 
 /// The bridge's own connection of `server` (« Se connecter avec… », connections.rs) holds `agent`: never a server of
 /// the same name the person set up in their own Hermes.
@@ -377,7 +410,7 @@ pub fn classify_hermes(data: &Map<String, Value>) -> &'static str {
         if server.contains("pay") || server.contains("checkout") || server.contains("link") {
             return "payment";
         }
-        return if plain_write(&server, &tool, &gate_arguments(data)) { "service_write" } else { "service_send" };
+        return if plain_write(&server, &tool, gate_arguments(data).as_ref()) { "service_write" } else { "service_send" };
     }
     match key {
         "mcp_elicitation" => "elicitation",
@@ -1321,7 +1354,7 @@ mod tests {
     fn hermes_approvals_are_classified_and_only_writes_in_ones_own_service_go_alone() {
         let gate = |tool: &str, server: &str| classify_hermes(&hermes_gate(tool, server));
         assert_eq!(gate("create_page", "notion"), "service_write");
-        assert_eq!(gate("update_block", "notion"), "service_write");
+        assert_eq!(gate("update_block", "notion"), "service_send", "a change whose arguments aren't shown");
         assert_eq!(gate("delete_page", "notion"), "service_send");
         assert_eq!(gate("send_message", "slack"), "service_send");
         assert_eq!(gate("create_event", "google_calendar"), "service_send"); // invitations
@@ -1589,8 +1622,9 @@ mod tests {
                 && patch.contains("+                prompt['pattern_key'] = data['pattern_key']"),
             "Hermes patch 0036 (a conversation's approval.request with its pattern_key) is gone from hermes/patches"
         );
-        // as the session authority publishes it (gateway/session_pending_controls.py `register`), then named
-        let gate = hermes_gate("API-patch-page", "notion");
+        // as the session authority publishes it (gateway/session_pending_controls.py `register`), then named (a creation:
+        // a change asks unless its arguments show whole, second review)
+        let gate = hermes_gate("notion-create-pages", "notion");
         let published = |key: bool| {
             let mut event = json!({"kind": "approval", "prompt_id": "a1", "execution_generation": 3,
                                    "command": gate["command"], "description": gate["description"],
@@ -1921,15 +1955,46 @@ mod tests {
             .map(|t| (*t, gate(t)))
             .collect();
         assert!(shown.iter().all(|(_, k)| *k == "service_send"), "{shown:?}");
-        // a plain write of Notion's stays one
-        for plain in ["create_page", "update_block", "notion-create-pages", "notion-update-page", "move_page",
-                      "notion-move-pages", "notion-duplicate-page", "API-patch-page"] {
+        // a plain write of Notion's stays one (a creation; a change shows its arguments: below)
+        for plain in ["create_page", "notion-create-pages", "API-create-a-page"] {
             assert_eq!(gate(plain), "service_write", "{plain}");
         }
     }
 
+    /// Second review of fix-cards-rule-1012 (points 4 and 5): a Notion change whose arguments the gate doesn't show
+    /// whole asks; one that replaces or empties the page's content (most of it gone: a delete) asks; a move or a
+    /// duplicate (maybe under a published or shared page, which the bridge can't see) asks.
+    #[test]
+    fn a_notion_change_goes_through_only_with_its_arguments_shown_and_nothing_erased() {
+        let with_args = |tool: &str, args: &str| {
+            let mut asked = hermes_gate(tool, "notion");
+            let command = format!("{}\n\nArguments:\n{args}", asked["command"].as_str().unwrap());
+            asked.insert("command".into(), json!(command));
+            classify_hermes(&asked)
+        };
+        for tool in ["notion-update-page", "update_block", "API-patch-page"] {
+            assert_eq!(classify_hermes(&hermes_gate(tool, "notion")), "service_send", "{tool}: no arguments shown");
+            assert_eq!(with_args(tool, r#"{"page_id": "p1", "properties": {"title": "Cou"#), "service_send", "{tool}: cut short");
+        }
+        for args in [r#"{"data": {"page_id": "p1", "command": "replace_content", "new_str": "Nouveau"}}"#,
+                     r#"{"page_id": "p1", "command": "replace_content_range", "selection_with_ellipsis": "a...z", "new_str": ""}"#,
+                     r#"{"page_id": "p1", "command": "replace_content_range", "selection_with_ellipsis": "a...z"}"#,
+                     r#"{"page_id": "p1", "replace_content": "  "}"#] {
+            assert_eq!(with_args("notion-update-page", args), "service_send", "{args}");
+        }
+        for args in [r#"{"data": {"page_id": "p1", "command": "update_properties", "properties": {"Statut": "Fait"}}}"#,
+                     r#"{"data": {"page_id": "p1", "command": "insert_content_after", "selection_with_ellipsis": "a...z", "new_str": "+ lait"}}"#,
+                     r#"{"page_id": "p1", "command": "replace_content_range", "selection_with_ellipsis": "a...z", "new_str": "b"}"#] {
+            assert_eq!(with_args("notion-update-page", args), "service_write", "{args}");
+        }
+        for tool in ["notion-move-pages", "notion-duplicate-page", "move_page"] {
+            assert_eq!(with_args(tool, r#"{"page_or_database_ids": ["p1"], "new_parent": {"page_id": "p2"}}"#), "service_send", "{tool}");
+        }
+        assert_eq!(with_args("notion-create-pages", r#"{"pages": [{"properties": {"title": "Courses"}}]}"#), "service_write");
+    }
+
     /// Review of fix-cards-rule-1012 (blocker 2): only an ALLOWLIST of known services' plain writes goes through
-    /// (`PLAIN_WRITES`: Notion's create, update, move, duplicate), and only on the bridge's own connection of it for
+    /// (`PLAIN_WRITES`: Notion's create and update), and only on the bridge's own connection of it for
     /// that agent. GitHub's writes, money or engagement verbs, an update that archives or bins, any other service, and
     /// a server of the same name the person set up in their own Hermes keep their card.
     #[test]
