@@ -81,13 +81,25 @@ pub fn lazy_off_for_children(config: &Config) -> bool {
 pub const REFUSED_PLUGINS: [&str; 1] = ["hermes-mobile-app-connector"];
 
 /// `data` with Hermes' own installs off: no lazy installs (default plugins, packages on demand), no plugin update
-/// checks, [`REFUSED_PLUGINS`] disabled. Every other key kept.
+/// checks, [`REFUSED_PLUGINS`] disabled. Every other key kept. On a server whose root wrote Hermes' managed scope
+/// (installer shared_hermes.py `managed_config`: /etc/hermes/config.yaml) the first two are root's there: Hermes strips a
+/// managed key from a profile at each save of it (hermes_cli/config.py `_strip_managed_keys_for_save`), so writing it
+/// here would only rewrite the file at every start.
 pub fn with_installs_off(data: &mut Yaml) {
-    if let Some(security) = data.section("security") {
-        security.insert("allow_lazy_installs", Yaml::Bool(false));
+    with_installs_off_given(data, managed_says_no());
+}
+
+/// [`with_installs_off`] knowing whether root's managed scope already says no.
+pub fn with_installs_off_given(data: &mut Yaml, managed: bool) {
+    if !managed {
+        if let Some(security) = data.section("security") {
+            security.insert("allow_lazy_installs", Yaml::Bool(false));
+        }
     }
     let Some(plugins) = data.section("plugins") else { return };
-    plugins.insert("auto_update_check_hours", Yaml::Int(0));
+    if !managed {
+        plugins.insert("auto_update_check_hours", Yaml::Int(0));
+    }
     match plugins.get_mut("disabled") {
         Some(Yaml::Seq(items)) => {
             for name in REFUSED_PLUGINS {
@@ -98,6 +110,17 @@ pub fn with_installs_off(data: &mut Yaml) {
         }
         _ => plugins.insert("disabled", Yaml::Seq(REFUSED_PLUGINS.iter().map(|n| Yaml::str(*n)).collect())),
     }
+}
+
+/// Whether Hermes' managed scope (`$HERMES_MANAGED_DIR`, else /etc/hermes: hermes_cli/managed_scope.py) says
+/// `allow_lazy_installs: false` for every account of this machine.
+pub fn managed_says_no() -> bool {
+    let dir = std::env::var("HERMES_MANAGED_DIR").ok().filter(|d| !d.trim().is_empty()).unwrap_or_else(|| "/etc/hermes".into());
+    let Ok(text) = std::fs::read_to_string(std::path::Path::new(&dir).join("config.yaml")) else { return false };
+    let Ok(data) = crate::agents_admin::pyyaml::load(&text) else { return false };
+    let data = crate::agents_admin::pyyaml::to_json(&data);
+    data["security"]["allow_lazy_installs"] == serde_json::json!(false)
+        && data["plugins"]["auto_update_check_hours"] == serde_json::json!(0)
 }
 
 /// `data` with Nous' hosted services off ([`OFF_KEYS`], the `connections` toolset disabled); every other key kept.
@@ -233,9 +256,9 @@ mod tests {
             "security:\n  allow_lazy_installs: true\n  redact_secrets: true\nplugins:\n  disabled: [mine]\n  auto_update_check_hours: 24\n",
         )
         .unwrap();
-        with_installs_off(&mut data);
+        with_installs_off_given(&mut data, false);
         let once = data.clone();
-        with_installs_off(&mut data);
+        with_installs_off_given(&mut data, false);
         assert_eq!(data, once, "once");
         assert_eq!(
             json(&data),
@@ -243,6 +266,13 @@ mod tests {
                 "security": {"allow_lazy_installs": false, "redact_secrets": true},
                 "plugins": {"disabled": ["mine", "hermes-mobile-app-connector"], "auto_update_check_hours": 0},
             })
+        );
+        // root's managed scope says it for every account: only the refused plugin, Hermes would strip the rest at its saves
+        let mut managed = pyyaml::load("security:\n  redact_secrets: true\n").unwrap();
+        with_installs_off_given(&mut managed, true);
+        assert_eq!(
+            json(&managed),
+            serde_json::json!({"security": {"redact_secrets": true}, "plugins": {"disabled": ["hermes-mobile-app-connector"]}})
         );
         // a config without either section: both written
         let mut bare = pyyaml::load("model:\n  default: glm\n").unwrap();
