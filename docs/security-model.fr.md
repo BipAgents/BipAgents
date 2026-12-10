@@ -146,8 +146,10 @@ offre, une réparation) et les questions des agents. Aucun site ne demande ton a
   suite, par le même code que ton « Oui » : pas de carte, pas de notification, pas d'« Annuler », jamais de ligne dans
   la conversation ; une ligne dans « Ce que tes agents font tout seuls ». Par exemple : ranger, étiqueter ou déplacer
   des mails dans un dossier (jamais vers la corbeille : c'est une suppression), une règle de tri qui ne supprime rien ;
-  une écriture simple dans Notion par la connexion du bridge pour cet agent (une LISTE fermée, `PLAIN_WRITES` : créer,
-  changer, déplacer ou dupliquer une page, jamais une modification qui l'archive ou la met à la corbeille ; la porte
+  une écriture simple dans Notion par la connexion du bridge pour cet agent (une LISTE fermée, `PLAIN_WRITES` : créer
+  une page, ou en changer une quand la porte de Hermes montre le changement en entier et qu'il ne l'archive, ne la met à
+  la corbeille, ne la vide ni ne remplace son contenu ; déplacer ou dupliquer, peut-être sous une page publiée ou
+  partagée, demande ; la porte
   de confiance de Hermes reconnue à ses mots exacts avec ou sans sa `pattern_key`, comme le paiement ; jusqu'au 10/12
   une telle écriture était demandée à chaque fois ; l'écriture de tout autre service, GitHub compris, et d'un serveur
   que tu as ajouté toi-même dans ton Hermes garde sa carte) ; une note Obsidian, nouvelle, complétée ou modifiée (une
@@ -255,9 +257,12 @@ comptent sont donc celles du code.
 - **Routines, déclencheurs et veilleurs créés par un agent : tout de suite dans ta conversation, une carte ailleurs**
   (décision du 10/12/2026 : « Une routine qui vient d'une page doit être validée. Si c'est dans le chat avec la
   personne, pas de validation. »), lu strictement. Créé dans un tour que tu as lancé en écrivant ou en parlant à
-  l'agent, un tour qui n'a lu aucune page web : actif tout de suite, l'agent le dit. Créé ailleurs (une tâche de fond,
-  le passage d'une routine, d'un déclencheur ou d'un veilleur, un tour d'après-appel ou de compte rendu, un tri de
-  mails, le tour d'un proche sur un agent partagé, tout tour que tu n'as pas lancé, tout tour qui a lu une page web) :
+  l'agent, sans rien lu du dehors dans ce tour ni plus tôt dans cette conversation depuis une heure (une page web, un
+  mail ou sa pièce jointe, un document ou une note lus, la réponse d'un service extérieur, un téléchargement depuis un
+  terminal, le travail d'un sous-agent : `runs.rs` `page_read`) : actif tout de suite, l'agent le dit. Créé ailleurs
+  (une tâche de fond, le passage d'une routine, d'un déclencheur ou d'un veilleur, un tour d'après-appel ou de compte
+  rendu, un tri de mails, le tour d'un proche sur un agent partagé, tout tour que tu n'as pas lancé, tout tour après
+  quelque chose lu du dehors) :
   éteint jusqu'à ton « Oui »
   sur sa carte « La démarrer ? », qui montre tout ce qu'il fera (audit PI-6). Pareil pour un changement de routine ou
   sa relance par l'agent. Un veilleur ou un connecteur à heure fixe qui n'utilise aucun de tes secrets suit la même
@@ -270,11 +275,15 @@ comptent sont donc celles du code.
   « Coordonnées » du coffre données à cet agent, que le navigateur ne connaît que sous forme d'empreintes salées) sur
   un site (son domaine) qui ne les a jamais eus, la saisie est refusée et l'agent demande
   `vault_give_contact_details` : une carte « Donner tes coordonnées à <site> ? » ; « Oui » retient le site. Les
-  coordonnées d'autres personnes que tu lui demandes de taper ne demandent jamais. Pendant un achat (le panier, la
-  commande ou le paiement d'une boutique, ou la page d'un prestataire de paiement) pas de deuxième carte : la carte de
-  paiement dit en une ligne courte ce qui est parti au site. Ce qu'on perd : des coordonnées tapées touche par touche ou
-  posées par un script de la page ne sont pas vues ; une page de commande dont l'adresse ne dit aucun des mots habituels
-  demande la carte.
+  coordonnées d'autres personnes que tu lui demandes de taper ne demandent jamais. Les empreintes sont écrites au
+  démarrage du bridge et à chaque changement du coffre : des coordonnées que l'agent connaît autrement (sa mémoire, une
+  signature) sont vues aussi. Pendant un achat déjà en cours sur ce site (le navigateur de l'agent y a cliqué un bouton
+  de panier ou d'achat depuis moins de deux heures : « Ajouter au panier », « Acheter », « Réserver »… ; jamais les mots
+  de l'adresse de la page) pas de deuxième carte : la carte de paiement dit en une ligne courte ce qui est parti au
+  site, et le site ne compte comme donné qu'une fois cette carte acceptée. Le « Oui » à une offre intelligente ne lance
+  la routine montrée que si elle a exactement les mots de la carte. Ce qu'on perd : des coordonnées tapées touche par
+  touche ou posées par un script de la page ne sont pas vues ; un achat commencé sans un tel bouton demande la carte en
+  plus de celle du paiement.
 - **Un frein aux boucles** (`loop_brake.rs`) : un tour qui répète trop souvent le même outil ou le même appel, ou qui
   fait trop d'appels, est arrêté par le bridge, quoi que dise le modèle.
 - **Adresses dangereuses refusées dans le navigateur** : `file:`, `chrome:`, `devtools:`, `view-source:` et pages

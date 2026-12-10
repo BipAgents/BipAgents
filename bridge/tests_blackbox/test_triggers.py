@@ -32,8 +32,8 @@ MAIN = "api_main"
 
 
 def with_main(fakes, agent=""):
-    """The agent's main conversation already there (the person talked to it before): the routine's reply may be told
-    there (tasks-one-conversation) or in its own conversation; these tests hold either way."""
+    """The agent's main conversation already there (the person talked to it before): the routine's reply is told there
+    (tasks-one-conversation: one conversation per agent, the trigger's own run hidden)."""
     fakes.hermes.add_session(MAIN, [{"role": "user", "content": "Bonjour"}], title="Bot Chat", agent=agent)
 
 
@@ -103,7 +103,8 @@ def test_a_new_email_starts_the_routine_through_idle_once(bridges, fakes):
     assert created[-1]["title"].startswith("⚡ Factures · ")
     assert wait_until(lambda: boite(bridge, fakes), timeout=20)
     item = boite(bridge, fakes)[0]
-    assert item["preview"] == "Facture de 42 € rangée dans tes dépenses." and item["session_id"] in (turn["session_id"], MAIN)
+    assert item["preview"] == "Facture de 42 € rangée dans tes dépenses." and item["session_id"] == MAIN, item
+    assert turn["session_id"] != MAIN   # its own run, hidden
     assert not [i for i in boite_items(bridge) if i["title"] == "Factures"]
     # the IDLE was told, not polled: no SEARCH every few seconds while waiting
     searches = [c for c in fakes.imap.commands[commands_before:] if c.startswith("UID SEARCH")]
@@ -176,6 +177,7 @@ def test_a_link_starts_the_routine_with_its_body_as_data(bridges, fakes):
     assert "another service called its link" in turn["input"] and '"texte": "lait, pain"' in turn["input"]
     assert UNTRUSTED in turn["input"]
     assert wait_until(lambda: boite(bridge, fakes), timeout=20)
+    assert [r["session_id"] for r in boite(bridge, fakes)] == [MAIN], boite(bridge, fakes)   # told in main
 
     # only POST, nothing else of the bridge reachable with it
     assert bridge.get(path).status_code == 405

@@ -160,8 +160,9 @@ repair) and the agents' questions. No site needs the person's OK otherwise (sinc
   at once, through the same code as the person's « Oui »: no card, no notification, no « Annuler », never a line in the
   conversation; one line in « Ce que tes agents font tout seuls » (the auto log). Among them: filing, labelling or
   moving mail into a folder (never into the trash: that is a delete) and a mail rule that doesn't delete; a plain
-  write in Notion through the bridge's own connection for that agent (an ALLOWLIST, `PLAIN_WRITES`: creating,
-  updating, moving or duplicating a page, never an update that archives or bins it; Hermes' trust gate told by its
+  write in Notion through the bridge's own connection for that agent (an ALLOWLIST, `PLAIN_WRITES`: creating a page,
+  or changing one when Hermes' gate shows the change whole and it neither archives, bins, empties nor replaces the
+  page's content; a move or a duplicate, maybe under a published or shared page, asks; Hermes' trust gate told by its
   exact words with or without its `pattern_key`, as the card payment is: a conversation's run comes without the key
   since Hermes 0.23, and until 10/12 such a write was asked each time; any other service's write, GitHub's included,
   and a server the person set up in their own Hermes keep their card); a note in Obsidian, new, added to or changed
@@ -260,10 +261,12 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   (patch 0024).
 - **Agent-made routines, triggers and watchers: in the person's own conversation at once, elsewhere a card** (owner
   decision 10/12/2026: « Une routine qui vient d'une page doit être validée. Si c'est dans le chat avec la personne,
-  pas de validation. »), read strictly. Made in a turn the person started by writing or speaking to the agent, a turn
-  that read no web page: on at once, the agent says so. Made anywhere else (a background task's run, a routine's, a
+  pas de validation. »), read strictly. Made in a turn the person started by writing or speaking to the agent, with no
+  outside content read in that turn or earlier in that conversation within the hour (a web page, a mail or its
+  attachment, a document or a note read, an outside service's answer, a fetch from a terminal, a sub-agent's work:
+  `runs.rs` `page_read`): on at once, the agent says so. Made anywhere else (a background task's run, a routine's, a
   trigger's or a watcher's own run, an after-call or a hand-back turn, a mail scan, a relative's turn on a shared agent,
-  any turn the person didn't start, any turn that read a web page): off until the person's « Oui » to its card
+  any turn the person didn't start, any turn after outside content): off until the person's « Oui » to its card
   « La démarrer ? », which shows all it will run (audit PI-6). The same for the agent's change of a routine or turning
   it back on. A watcher or a connector on a clock (a connector with `watch` or a schedule) that uses none of the
   person's secrets follows the same rule; one that uses a secret, and a template's, keeps its card everywhere. Each
@@ -275,9 +278,13 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   the vault's « Coordonnées » given to that agent, known to the browser as salted digests only) into a site (its
   registrable domain) that never had them, the typing is refused and the agent asks `vault_give_contact_details`: a card
   « Donner tes coordonnées à <site> ? »; « Oui » remembers the site. Other people's details the person asked it to
-  type never ask. Inside a purchase (a shop's cart, checkout, order or payment page, or a payment provider's page) no
-  second card: the payment card says in one short line which details went to the site. Given up: details typed key by
-  key or set by a page script are not seen; a checkout whose address names none of the usual words asks the card.
+  type never ask. The digests are written at the bridge's start and at each change of the vault, so details the agent
+  knows otherwise (its memory, a signature) are caught too. Inside a purchase already under way on that site (the
+  agent's browser clicked a cart or buy button there within two hours: « Ajouter au panier », « Acheter »,
+  « Réserver »…; never words in the page's address) no second card: the payment card says in one short line which
+  details went to the site, and the site counts as given only once that card is answered yes. A smart offer's « Oui »
+  starts the routine its card showed only with exactly the words the card showed. Given up: details typed key by key or
+  set by a page script are not seen; a purchase started with no such button asks the card beside the payment's.
 - **A brake on loops** (`loop_brake.rs`): a turn that repeats the same tool or call too often, or makes too many calls,
   is stopped by the bridge, whatever the model says.
 - **Unsafe browser addresses refused**: `file:`, `chrome:`, `devtools:`, `view-source:` and similar pages are refused
