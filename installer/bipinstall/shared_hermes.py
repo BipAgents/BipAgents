@@ -630,10 +630,12 @@ PROBE_SECONDS = 120
 
 
 def missing_packages(tree: Path, hermes_home: Path, spaces: Iterable[Path] = ()) -> Dict[str, List[str]]:
-    """The shared Hermes in `tree` against every plugin this place's homes turn on: plugin → why Hermes' package
-    manager would build it an environment (pm/plugin_declarations.py `assess_workspace_membership`: its pyproject's
-    build system, extras, uv sources, requires-python, requirements the core lacks), asked in the tree's environment
-    with its own loader's discovery and gate, without loading a plugin. Raises when Hermes can't be asked in time."""
+    """The shared Hermes in `tree` against every plugin this place's homes turn on: plugin → why Hermes would build it
+    an environment: its package manager's verdict (pm/plugin_declarations.py `assess_workspace_membership`: the
+    pyproject's build system, extras, uv sources, requires-python, requirements outside the core's locked closure)
+    or a requirement the tree's environment can't import (its loader's `missing_python_dependencies`). Asked in the
+    tree's environment with Hermes' own discovery and gate, without loading a plugin. Raises when Hermes can't be
+    asked in time."""
     homes = [str(h) for h in hermes_homes(hermes_home, spaces)]
     venv = tree / json.loads((tree / "manifest.json").read_text(encoding="utf-8"))["venv"]
     probe = r"""
@@ -644,6 +646,7 @@ import hermes_yaml as yaml
 from hermes_cli.plugins_discovery import collect_directory_manifests, gate_manifest, resolve_manifest_winners
 from hermes_cli.plugins import manifest_key
 from pm.plugin_declarations import assess_workspace_membership, read_python_declaration
+from hermes_cli.plugins_loader import missing_python_dependencies
 root = Path(sys.argv[2])
 out = {}
 for home in json.loads(sys.argv[1]):
@@ -661,8 +664,12 @@ for home in json.loads(sys.argv[1]):
             continue
         # Hermes' package manager's own verdict (pm/plugin_declarations.py): a workspace member = an environment
         verdict = assess_workspace_membership(read_python_declaration(Path(manifest.path)), project_root=root)
-        if verdict.needs_member:
-            out[f"{Path(home).name}/{manifest_key(manifest)}"] = list(verdict.reasons)
+        # and what this very environment can't import (the loader's check: on 9/12 the gateway said « installed after
+        # this process started: cryptography>=50,<51 » while the manager's lock-based closure counted it as core's)
+        missing = missing_python_dependencies(manifest)
+        if verdict.needs_member or missing:
+            out[f"{Path(home).name}/{manifest_key(manifest)}"] = list(verdict.reasons) + [
+                f"not importable here: {', '.join(missing)}"] * bool(missing)
 print(json.dumps(out))
 """
     try:
