@@ -255,14 +255,30 @@ async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedPro
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,size=256m",
     ]);
-    // Blocker #5: memory limit (default 512m) so runaway commands stay bounded!
-    let mem = profile.terminal.docker_memory.as_deref().unwrap_or("512m");
-    start.args(["--memory", mem]);
-    // Blocker #5: enforce `--network none` whenever `docker_network: false` OR on hosted/sandboxed places with no explicit network!
-    if let Some(net) = &profile.terminal.docker_network {
-        start.args(["--network", net]);
-    } else if config.cloud || crate::handover::on_offer() || profile.sandboxed {
-        start.args(["--network", "none"]);
+    // Blocker #5: memory limit (default 512m) unless already specified in `docker_extra_args`.
+    let extra_sets_memory = profile
+        .terminal
+        .docker_extra_args
+        .iter()
+        .any(|a| a == "--memory" || a.starts_with("--memory=") || a == "-m");
+    if !extra_sets_memory {
+        let mem = profile.terminal.docker_memory.as_deref().unwrap_or("512m");
+        start.args(["--memory", mem]);
+    }
+    // Blocker #5: enforce `--network none` whenever `docker_network: false` OR on hosted/sandboxed places with no
+    // explicit network — UNLESS `docker_extra_args` already configures the bridge's `--network=bipagents-sandbox`
+    // (avoids Podman's `cannot set multiple networks without bridge network mode` error on real BipAgents places!).
+    let extra_sets_network = profile
+        .terminal
+        .docker_extra_args
+        .iter()
+        .any(|a| a == "--network" || a.starts_with("--network=") || a == "--net" || a.starts_with("--net="));
+    if !extra_sets_network {
+        if let Some(net) = &profile.terminal.docker_network {
+            start.args(["--network", net]);
+        } else if config.cloud || crate::handover::on_offer() || profile.sandboxed {
+            start.args(["--network", "none"]);
+        }
     }
     // Blocker #5: always mount the agent's workspace at `/workspace` (unless already mounted by `docker_volumes`)
     // and set `-w /workspace` so terminal, file tools, and `execute_code` share the exact same workspace!
