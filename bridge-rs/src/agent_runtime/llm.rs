@@ -60,6 +60,8 @@ pub struct CallOptions {
     pub disable_thinking_for_recovery: bool,
     pub drop_tools: bool,
     pub extra_user_hint: Option<String>,
+    pub dump_sessions_dir: Option<std::path::PathBuf>,
+    pub dump_session_id: Option<String>,
 }
 
 /// True when the model's bare name starts with `glm` (patch 0011: GLM returns empty on reasoning disabled).
@@ -828,16 +830,35 @@ where
 
     // Optional request dump for `token-lab` (`HERMES_DUMP_REQUESTS=1`).
     if std::env::var("HERMES_DUMP_REQUESTS").as_deref() == Ok("1") {
-        let dir = std::env::var("HERMES_DUMP_DIR").unwrap_or_else(|_| {
-            format!("{}/.hermes/dumps", crate::py::expanduser("~"))
-        });
+        let dir = opts
+            .dump_sessions_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| std::env::var("HERMES_DUMP_DIR").ok())
+            .unwrap_or_else(|| format!("{}/.hermes/profiles/agent/sessions", crate::py::expanduser("~")));
         let _ = std::fs::create_dir_all(&dir);
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let path = format!("{dir}/request_dump_{ts}.json");
-        let body = serde_json::to_string_pretty(&payload).unwrap_or_default();
+        let now_utc = chrono::Utc::now();
+        let ts_fmt = now_utc.format("%Y%m%d_%H%M%S_%6f");
+        let sid_clean: String = opts
+            .dump_session_id
+            .as_deref()
+            .unwrap_or("rust")
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        let path = format!("{dir}/request_dump_{sid_clean}_{ts_fmt}.json");
+        let wrapper = json!({
+            "timestamp": now_utc.to_rfc3339(),
+            "session_id": sid_clean,
+            "reason": "api",
+            "request": {
+                "method": "POST",
+                "url": url,
+                "headers": {},
+                "body": payload,
+            }
+        });
+        let body = serde_json::to_string_pretty(&wrapper).unwrap_or_default();
         let _ = crate::py::write_with_mode(&path, body.as_bytes(), 0o600);
     }
 
@@ -1097,6 +1118,7 @@ pub async fn chat_with_resilience<F, U>(
     base_reasoning: Option<Value>,
     stream: bool,
     allowed_recovery_tools: &HashSet<String>,
+    dump_ctx: Option<(&std::path::Path, &str)>,
     mut on_delta: F,
     mut on_usage: U,
 ) -> Result<LlmResponse, String>
@@ -1110,6 +1132,8 @@ where
         disable_thinking_for_recovery: false,
         drop_tools: false,
         extra_user_hint: None,
+        dump_sessions_dir: dump_ctx.map(|(d, _)| d.to_path_buf()),
+        dump_session_id: dump_ctx.map(|(_, s)| s.to_string()),
     };
     let mut resp = chat_once(http, endpoint, messages, direct_tools, &opts, allowed_recovery_tools, &mut on_delta).await?;
     on_usage(&resp.usage);
@@ -1147,6 +1171,8 @@ where
             disable_thinking_for_recovery: true,
             drop_tools,
             extra_user_hint: Some(hint.to_string()),
+            dump_sessions_dir: opts.dump_sessions_dir.clone(),
+            dump_session_id: opts.dump_session_id.clone(),
         };
         resp = chat_once(http, endpoint, messages, tools_for_try, &retry_opts, allowed_recovery_tools, &mut on_delta).await?;
         on_usage(&resp.usage);
@@ -1181,6 +1207,8 @@ pub async fn generate_title(http: &reqwest::Client, endpoint: &ModelEndpoint, fi
         disable_thinking_for_recovery: true, // automatically floors GLM to `low` (patch 0011)!
         drop_tools: true,
         extra_user_hint: None,
+        dump_sessions_dir: None,
+        dump_session_id: None,
     };
     let empty_set = HashSet::new();
     let resp = chat_once(http, endpoint, &msgs, &[], &opts, &empty_set, |_| {}).await.ok()?;

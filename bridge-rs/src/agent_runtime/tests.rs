@@ -478,6 +478,7 @@ async fn empty_reply_triggers_changed_retries_and_never_finishes_empty() {
         None,
         true,
         &HashSet::new(),
+        None,
         |_| {},
         |_| usage_calls += 1,
     )

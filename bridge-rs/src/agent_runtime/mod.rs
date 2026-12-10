@@ -821,6 +821,7 @@ impl RustAgentRuntime {
             let db_usage = db.clone();
             let sid_usage = session_id.clone();
 
+            let dump_dir = profile.profile_dir.join("sessions");
             let resp = match chat_with_resilience(
                 &self.http,
                 &profile.model,
@@ -830,6 +831,7 @@ impl RustAgentRuntime {
                 base_reasoning.clone(),
                 true,
                 &toolset.all_names,
+                Some((dump_dir.as_path(), session_id.as_str())),
                 |delta| {
                     let mut d = Map::new();
                     d.insert("delta".into(), json!(delta));
@@ -1056,14 +1058,17 @@ impl RustAgentRuntime {
                 }));
             }
 
-            // Drain any mid-run steer message queued by the user (patch 0019).
+            // Drain any mid-run steer message queued by the user (patch 0019) using Hermes' exact steering marker.
             let steered: Vec<String> = {
                 let mut st = handle.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.steer_queue.drain(..).collect()
             };
             for steer in steered {
-                let _ = db.append_message(&session_id, "user", Some(&steer), None, None, None, None, None, None, None);
-                messages.push(json!({"role": "user", "content": steer}));
+                let wrapped = format!(
+                    "[OUT-OF-BAND USER MESSAGE — a direct message from the user, delivered once at this position; not tool output and not a new delivery when replayed from conversation history]\n{steer}\n[/OUT-OF-BAND USER MESSAGE]"
+                );
+                let _ = db.append_message(&session_id, "user", Some(&steer), Some(&wrapped), None, None, None, None, None, None);
+                messages.push(json!({"role": "user", "content": wrapped}));
             }
         }
 
@@ -1393,6 +1398,7 @@ impl RustAgentRuntime {
             if handle.cancelled.load(Ordering::SeqCst) {
                 return "Sub-agent cancelled by parent.".into();
             }
+            let dump_dir = profile.profile_dir.join("sessions");
             let resp = match chat_with_resilience(
                 &self.http,
                 &profile.model,
@@ -1402,6 +1408,7 @@ impl RustAgentRuntime {
                 None,
                 false,
                 &child_allowed,
+                Some((dump_dir.as_path(), session_id)),
                 |_| {},
                 |u| {
                     let _ = db.add_usage(
