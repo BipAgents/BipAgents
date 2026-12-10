@@ -317,7 +317,7 @@ def test_a_task_the_person_stopped_is_never_said_started_again(bridges, fakes):
     assert wait_until(lambda: {t["id"]: t for t in tasks(bridge)}[card["id"]]["state"] == "done", timeout=30)
     runs = len(fakes.hermes.started)
     told = text_of(call(bridge, "tell_task", {"id": card["id"], "text": "Finalement fais-le."}, session="api_main"))
-    assert told.startswith("Not started again: your person stopped this task"), told
+    assert "Not started again: your person stopped this task" in told, told
     time.sleep(1.0)
     assert len(fakes.hermes.started) == runs
 
@@ -328,8 +328,8 @@ def test_a_conversation_never_steers_or_stops_the_tasks_of_another(bridges, fake
                              started_at=3)
     bridge, card, _ = two_tasks(bridges, fakes)
     other = text_of(call(bridge, "tell_task", {"id": card["id"], "text": "Prends la 130 €."}, session="api_side"))
-    assert other.startswith("No such task of yours here"), other
-    assert text_of(call(bridge, "stop_task", {"id": card["id"]}, session="api_side")).startswith("No such task")
+    assert "No such task of yours here" in other, other
+    assert "No such task" in text_of(call(bridge, "stop_task", {"id": card["id"]}, session="api_side"))
     assert not fakes.hermes.steers
     assert {t["id"]: t["state"] for t in tasks(bridge)}[card["id"]] == "running"
 

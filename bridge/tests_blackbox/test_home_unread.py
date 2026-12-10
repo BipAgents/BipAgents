@@ -56,14 +56,16 @@ def test_what_a_sub_agent_left_in_a_task_conversation_opens_and_is_read_in_the_m
 
     def told():
         rows = bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
-        return [r for r in rows if r["type"] == "reply" and r["session_id"] == "api_task"]
+        return [r for r in rows if r["type"] in ("reply", "boite") and r["c"] == main["id"]]
 
+    # 09/12 (« Plus de sous-conversations »): the task's conversation is hidden: what was said there comes to the main
+    # conversation as the agent's message (background_turn.rs `shown_delivery`), its push opening the main one
     assert wait_until(told, timeout=20)
     row = told()[0]
-    # 09/12 (« Plus de sous-conversations »): the task's conversation is hidden and the push opens the main
-    # conversation, never the task's (threads `shown_thread`)
-    assert row["c"] == main["id"] and row["read_at"] is None, row
-    pushed = [p for p in fakes.apns.payloads() if p.get("t") == "reply"]
+    assert row["read_at"] is None, row
+    page = bridge.get("/v1/threads/main/timeline", headers=AUTH, params={"agent": "wellness"}).json()
+    assert TOLD in [i.get("text") for i in page["items"]], page["items"]
+    pushed = [p for p in fakes.apns.payloads() if p.get("t") in ("reply", "boite")]
     assert pushed and all(p.get("c") == main["id"] for p in pushed), pushed
     before = unread(bridge)
     assert before["agents"].get("wellness") == 1 and before["total"] == 1
