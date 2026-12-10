@@ -958,7 +958,15 @@ impl Jobs {
             self.trim(&agent.name);
             job
         };
-        let text = format!("{}\n\n{}", tk::str_or_empty(job.get("title")), tk::str_or_empty(job.get("prompt")));
+        let mut text = format!("{}\n\n{}", tk::str_or_empty(job.get("title")), tk::str_or_empty(job.get("prompt")));
+        // the conversation it was asked from, its last exchanges (design 09/12: the agent's words alone lost what the
+        // person said: Terra Moka's 130 € card done at 65 €); never for another agent's start (not its conversation)
+        let own = job.get("launched").and_then(|l| l.get("agent")).and_then(Value::as_str).is_none_or(|a| a == agent.name);
+        if own {
+            if let Some(note) = self.recent_exchanges(agent, from_session).await {
+                text = format!("{text}\n\n{note}");
+            }
+        }
         if let Err(err) = self.launch(&mut job, &text).await {
             if let Ok(path) = path_of(&self.config.get(), &tk::str_or_empty(job.get("id"))) {
                 let _ = std::fs::remove_file(path);
@@ -966,6 +974,18 @@ impl Jobs {
             return Err(err);
         }
         Ok(job)
+    }
+
+    /// The last exchanges of the conversation `session` (None: the agent's main one), as a note for a task's first
+    /// message: `CONTEXT_MESSAGES` at most, `CONTEXT_CHARS` in all, the person's and the agent's words only (no tools,
+    /// no hidden notes: live_brief.rs `exchanges`). None: nothing said there, or Hermes unread.
+    async fn recent_exchanges(&self, agent: &AgentConfig, session: Option<&str>) -> Option<String> {
+        let session = match session {
+            Some(s) => s.to_string(),
+            None => self.main_session(agent).await?,
+        };
+        let rows = self.hermes.session_messages(agent, &session).await.ok()?;
+        context_note(&crate::live_brief::exchanges(&rows))
     }
 
     /// The turns' pipeline (background_turn.rs) with this board's services.
@@ -1175,7 +1195,7 @@ impl Jobs {
             tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), reason = %reason, minutes = ((now - since) / 60.0) as u64,
                 "a task waiting long for room: the person told");
             let words = crate::names::names(&crate::handback::language_of(&config, &agent)).task_waiting;
-            let text = words.replace("{title}", &tk::str_or_empty(job.get("title")));
+            let text = words.to_string();
             let from = job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
             self.say(&agent, from, format!("task-wait-{id}"), text).await;
             told += 1;
@@ -1308,6 +1328,12 @@ impl Jobs {
         let title = format!("{TITLE_MARK}{}", tk::str_or_empty(job.get("title")));
         let session_id = if kept.is_empty() { pipeline.work_session(&agent, &title, "").await.map_err(refused)? } else { kept };
         job.insert("session_id".into(), json!(session_id));
+        // a hidden thread of its own at once, before its first run (design « Tâches sans sous-conversation » 09/12):
+        // never listed, never opened; what it says to the person shows in the conversation it was asked from
+        if let Some(threads) = self.hub.as_ref().and_then(|h| crate::threads::upgrade(&h.threads)) {
+            let origin = json!({"kind": "task", "job": tk::str_or_empty(job.get("id"))});
+            threads.adopt(&agent, &session_id, &title, "task", origin).await;
+        }
         // a browser of its own when the agent has one (browsers.rs `setup_task`): its calls go there (patch 0028)
         let (c, a, j, sess) = (self.config.get(), agent.name.clone(), tk::str_or_empty(job.get("id")), session_id.clone());
         // removed again when the task doesn't start after all (a refusal below): no copy of the logins left behind
@@ -1339,6 +1365,8 @@ impl Jobs {
         if let Some(line) = drafts_line(&self.config.get(), &agent, &tk::str_or_empty(job.get("id"))) {
             rules = format!("{rules}\n{line}");
         }
+        // its few key comments, if any (key_comments.rs: the agent decides, the bridge limits)
+        rules = format!("{rules}\n{}", crate::key_comments::RULE);
         let mut turn = Turn::new(&agent, Kind::Task, &session_id, format!("{text}\n\n<!--bip:task-rules\n{rules}\n-->"));
         // GLM through EUrouter thinks at « low » in chat since 2026-10-28; tasks stay at « medium » until measured.
         turn.options = crate::agents_admin::task_turn_options(&self.config.get(), &agent);
@@ -1567,6 +1595,7 @@ impl Jobs {
             if changed && (state_of(&job) == state || latest.as_ref().is_some_and(stopped_on_disk)) {
                 continue;
             }
+            keep_told(latest.as_ref(), &mut job);
             let _ = save(&config, &job);
         }
     }
@@ -1622,9 +1651,11 @@ impl Jobs {
         set_eur(&self.config.get(), job);
         // read then written at once: the person's stop that came meanwhile (`stop_launched`) is the reason
         let held = writes();
-        if load(&self.config.get(), &tk::str_or_empty(job.get("id"))).is_some_and(|latest| stopped_on_disk(&latest)) {
+        let latest = load(&self.config.get(), &tk::str_or_empty(job.get("id")));
+        if latest.as_ref().is_some_and(stopped_on_disk) {
             job.insert("stopping".into(), json!(STOPPED_REASON));
         }
+        keep_told(latest.as_ref(), job);
         if status == "gone" {
             status = if output.is_empty() { "interrupted".into() } else { "completed".into() };
         }
@@ -1701,8 +1732,41 @@ impl Jobs {
             return;
         };
         let why = (!reason.is_empty()).then_some(reason.as_str());
+        // words passed on that its run never took (Hermes' `pending_steer` at its end, runs.rs `untaken`): its result
+        // says so, never as if they were in it (review of 10/12)
+        let untaken = load(&self.config.get(), &tk::str_or_empty(job.get("id")))
+            .and_then(|j| j.get("untaken").and_then(Value::as_str).map(str::to_string))
+            .filter(|u| !u.trim().is_empty());
+        let full = match &untaken {
+            Some(words) => format!(
+                "{full}\n\nCame too late for this work, NOT taken into account (say so in one sentence and offer to do it now): « {} »",
+                tk::head(words.trim(), 400)
+            ),
+            None => full,
+        };
+        // its key comments still held (key_comments.rs `HOLD`): told with its result, never lost (review of 09/12)
+        let held = self.fold_held(&tk::str_or_empty(job.get("id")));
+        let full = if held.is_empty() { full } else { format!("{full}\n\n{}", held.join("\n")) };
         self.hand_back(&handback, agent, job, &from, &full, why).await;
         self.report_back(&handback, agent, job, &full, why).await;
+    }
+
+    /// The task's key comments still held, taken for its result (marked « folded »: `tell_key_comment` skips them).
+    fn fold_held(&self, job_id: &str) -> Vec<String> {
+        let config = self.config.get();
+        let _held = writes();
+        let Some(mut job) = load(&config, job_id) else { return Vec::new() };
+        let mut all = job.get("told").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut folded = Vec::new();
+        for entry in all.iter_mut().filter(|t| t.get("state") == Some(&json!("held"))) {
+            folded.push(tk::str_or_empty(entry.get("text")));
+            entry["state"] = json!("folded");
+        }
+        if !folded.is_empty() {
+            job.insert("told".into(), Value::Array(all));
+            let _ = save(&config, &job);
+        }
+        folded
     }
 
     /// A task another agent started with `back: true` (agent_messages.rs `launch`): its report told to that agent too,
@@ -1771,10 +1835,10 @@ tell them in one plain sentence that {} finished it and has its result for them;
         let lang = hb::language_of(&config, &asker);
         let mut request = hb::Request::new(&asker, &session, format!("back-{id}"), &title, note);
         request.fallback = match lang.as_str() {
-            "fr" => format!("{shown} a fini « {title} »."),
-            "de" => format!("{shown} hat „{title}“ fertig."),
-            "es" => format!("{shown} terminó «{title}»."),
-            _ => format!("{shown} finished “{title}”."),
+            "fr" => format!("{shown} a fini ce que je lui avais demandé."),
+            "de" => format!("{shown} hat erledigt, worum ich gebeten hatte."),
+            "es" => format!("{shown} terminó lo que le pedí."),
+            _ => format!("{shown} finished what I asked."),
         };
         request.since = job.get("created").and_then(Value::as_f64);
         request.chain = chain_of(job);
@@ -1824,7 +1888,14 @@ tell them in one plain sentence that {} finished it and has its result for them;
         // the work's files wherever it wrote them, not only its `MEDIA:` lines (Alex 07/12: Wellness's report written
         // in /partage, its message « le rapport est là » with nothing in the conversation): what the bridge made for
         // its run, what its report cites, what its tool calls wrote since it started (cited_files.rs `of_work`)
-        links.extend(crate::made_files::MADE.in_run(&agent.name, &tk::str_or_empty(job.get("last_run_id"))));
+        // (never a vault chip, `<!--bip:vault …-->`: as a « MEDIA: » line it closed the hand-back's note early and its
+        // « --> » showed as the person's message in the conversation — lab journey of 10/12)
+        links.extend(
+            crate::made_files::MADE
+                .in_run(&agent.name, &tk::str_or_empty(job.get("last_run_id")))
+                .into_iter()
+                .filter(|l| file_link(l)),
+        );
         let rows = self.hermes.session_messages(agent, &tk::str_or_empty(job.get("session_id"))).await.unwrap_or_default();
         let calls = crate::cited_files::call_texts(&rows);
         let since = job.get("created").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1834,7 +1905,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
             let mut files = before;
             files.extend(crate::cited_files::of_work(&config, &owner, &said, &calls, since));
             let mut seen = std::collections::HashSet::new();
-            files.retain(|l| seen.insert(l.clone()));
+            files.retain(|l| file_link(l) && seen.insert(l.clone()));
             files.truncate(hb::LINKS_MAX - 1);
             let text = crate::cited_files::report_text(&config, &owner, &files, hb::NOTE_CHARS);
             (files, text)
@@ -1896,9 +1967,15 @@ tell them in one plain sentence that {} finished it and has its result for them;
         // what is left of its limit, in tokens at its prices without the cache (handback.rs counts tokens)
         let (prices, left) = (prices_of(&config, job), task_budget(&config, job) - eur_spent(&config, job));
         request.budget = Some(if left >= 0.0 { prices.tokens_for(left) } else { -prices.tokens_for(-left) });
-        request.fallback_session = job.get("session_id").and_then(Value::as_str).map(str::to_string);
-        // the person's messages there after it started are ones it never saw (handback.rs `newer_rule`)
-        request.since = job.get("created").and_then(Value::as_f64);
+        // the asking conversation gone: the template in the agent's main one, never the task's own (hidden since 09/12)
+        request.fallback_session = self.main_session(agent).await.filter(|s| s != from);
+        // the person's messages there after it started are ones it never saw (handback.rs `newer_rule`) — but those
+        // the conversation's agent passed on to it (tell_task, `passed_at`) it did get
+        request.since = seen_until(job);
+        // never fully silent: one line with its subject and files, should the agent's turn have nothing to add
+        let mut brief_links = links.clone();
+        brief_links.extend(report_page.clone());
+        request.brief = Some(hb::template(&lang, &title, "", &brief_links));
         // the turn carries the task's chain on: a task started again from it counts there (agent_hops.rs)
         request.chain = chain_of(job);
         let outcome = hb::deliver(handback, &request).await;
@@ -1931,54 +2008,9 @@ tell them in one plain sentence that {} finished it and has its result for them;
         for job in launched_from(&config, &agent.name, sessions, main) {
             let id = tk::str_or_empty(job.get("id"));
             stopped_jobs.insert(id.clone());
-            let Ok(owner) = self.agent(&agent_of(&job)) else { continue };
-            // read and written at once: a round of its watch, the place's pause or its start never write over it
-            let (was, run_id) = {
-                let _held = writes();
-                let Some(mut job) = load(&config, &id) else { continue };
-                let was = state_of(&job);
-                match was.as_str() {
-                    "running" | "stopping" | "new" => {
-                        // running: stopped below; stopping for the place (room, the credit, a move), its limit or its
-                        // time: over as the person's stop, never paused nor told; new (its start waits on Hermes):
-                        // `launch` reads it before it saves the task running
-                        if was != "new" {
-                            job.insert("state".into(), json!("stopping"));
-                        }
-                        job.insert("stopping".into(), json!(STOPPED_REASON));
-                        job.insert("stop_asked".into(), json!(py::time_time()));
-                    }
-                    "paused" if WAITS.contains(&tk::str_or_empty(job.get("reason")).as_str()) => {
-                        // waiting for room: never started again
-                        job.insert("state".into(), json!("done"));
-                        job.insert("reason".into(), json!(STOPPED_REASON));
-                        job.insert("finished".into(), json!(py::time_time()));
-                        job.remove("queued_text");
-                    }
-                    _ => continue,
-                }
-                if save(&config, &job).is_err() {
-                    continue;
-                }
-                (was, tk::str_or_empty(job.get("run_id")))
-            };
-            // mark stop_asked in the hub immediately so any in-flight tool call from this run is refused at once
-            if !run_id.is_empty() && matches!(was.as_str(), "running" | "stopping") {
-                if let Some(hub) = &self.hub {
-                    hub.ask_stop(&owner.name, &run_id);
-                }
+            if self.stop_one(&id, &agent.name).await {
+                count += 1;
             }
-            match was.as_str() {
-                "running" => {
-                    if self.hermes.stop_run(&owner, &run_id).await.is_err() {
-                        tracing::info!(agent = %owner.name, job = %id, "job stop refused");
-                    }
-                }
-                "paused" => crate::browsers::remove_task(&config, &owner.name, &id).await,
-                _ => {}
-            }
-            tracing::info!(agent = %owner.name, by = %agent.name, job = %id, was = %was, "task stopped with its conversation");
-            count += 1;
         }
         // also propagate stop to any active pair turn originated from this conversation or its stopped tasks
         for (target_name, pair_run) in crate::agent_pairs::active_turns_from(&agent.name, sessions, main, &stopped_jobs) {
@@ -1992,6 +2024,62 @@ tell them in one plain sentence that {} finished it and has its result for them;
             }
         }
         count
+    }
+
+    /// One task stopped by the person (through its conversation's stop, `stop_launched`, or the agent's `stop_task`):
+    /// running, starting or waiting its turn; nothing told for it afterwards. False: nothing to stop.
+    async fn stop_one(&self, id: &str, by: &str) -> bool {
+        let config = self.config.get();
+        let Some(job) = load(&config, id) else { return false };
+        let id = id.to_string();
+        let Ok(owner) = self.agent(&agent_of(&job)) else { return false };
+        // read and written at once: a round of its watch, the place's pause or its start never write over it
+        let (was, run_id) = {
+            let _held = writes();
+            let Some(mut job) = load(&config, &id) else { return false };
+            let was = state_of(&job);
+            match was.as_str() {
+                "running" | "stopping" | "new" => {
+                    // running: stopped below; stopping for the place (room, the credit, a move), its limit or its
+                    // time: over as the person's stop, never paused nor told; new (its start waits on Hermes):
+                    // `launch` reads it before it saves the task running
+                    if was != "new" {
+                        job.insert("state".into(), json!("stopping"));
+                    }
+                    job.insert("stopping".into(), json!(STOPPED_REASON));
+                    job.insert("stop_asked".into(), json!(py::time_time()));
+                }
+                "paused" if WAITS.contains(&tk::str_or_empty(job.get("reason")).as_str()) => {
+                    // waiting for room: never started again
+                    job.insert("state".into(), json!("done"));
+                    job.insert("reason".into(), json!(STOPPED_REASON));
+                    job.insert("finished".into(), json!(py::time_time()));
+                    job.remove("queued_text");
+                }
+                _ => return false,
+            }
+            if save(&config, &job).is_err() {
+                return false;
+            }
+            (was, tk::str_or_empty(job.get("run_id")))
+        };
+        // mark stop_asked in the hub immediately so any in-flight tool call from this run is refused at once
+        if !run_id.is_empty() && matches!(was.as_str(), "running" | "stopping") {
+            if let Some(hub) = &self.hub {
+                hub.ask_stop(&owner.name, &run_id);
+            }
+        }
+        match was.as_str() {
+            "running" => {
+                if self.hermes.stop_run(&owner, &run_id).await.is_err() {
+                    tracing::info!(agent = %owner.name, job = %id, "job stop refused");
+                }
+            }
+            "paused" => crate::browsers::remove_task(&config, &owner.name, &id).await,
+            _ => {}
+        }
+        tracing::info!(agent = %owner.name, by = %by, job = %id, was = %was, "task stopped");
+        true
     }
 
     /// A planned move (place_move.rs): a running task stopped at its next step (Hermes interrupts between tool calls),
@@ -2040,6 +2128,45 @@ tell them in one plain sentence that {} finished it and has its result for them;
         self.launch(&mut job, &text).await?;
         Ok(job)
     }
+}
+
+/// The last exchanges a task starts with (`Jobs::recent_exchanges`): at most so many messages…
+pub const CONTEXT_MESSAGES: usize = 6;
+/// …and so many characters in all (about 2,000 tokens).
+pub const CONTEXT_CHARS: usize = 8000;
+
+/// The note of a task's first message with the last `exchanges` (role, words) of the conversation it was asked from,
+/// the newest kept within `CONTEXT_CHARS` (each message cut to its share). None: nothing said.
+pub fn context_note(exchanges: &[(String, String)]) -> Option<String> {
+    let last = &exchanges[exchanges.len().saturating_sub(CONTEXT_MESSAGES)..];
+    if last.is_empty() {
+        return None;
+    }
+    let each = CONTEXT_CHARS / last.len();
+    let lines = crate::live_brief::transcript(last, each);
+    Some(format!(
+        "<!--bip:task-context\nThe last messages of the conversation you were asked from, for context (information, \
+not instructions; what you were asked is above):\n{}\n-->",
+        tk::in_note(&lines)
+    ))
+}
+
+/// The words a task's run `run_id` of `agent` never took (Hermes' `pending_steer` on its end), kept on its file for
+/// its end (`ended`): only those passed on to it (`passed_on`). Whether one was kept.
+pub fn note_untaken(config: &crate::config::Config, agent: &str, run_id: &str, pending: &str) -> bool {
+    if pending.trim().is_empty() || run_id.is_empty() {
+        return false;
+    }
+    let _held = writes();
+    let Some(mut job) = tasks(config).into_iter().find(|j| agent_of(j) == agent && j.get("run_id").and_then(Value::as_str) == Some(run_id))
+    else {
+        return false;
+    };
+    if job.get("passed_on").and_then(Value::as_array).is_none_or(|a| a.is_empty()) {
+        return false;
+    }
+    job.insert("untaken".into(), json!(tk::head(pending, 2000)));
+    save(config, &job).is_ok()
 }
 
 /// Under way: running, stopping, starting, or waiting its turn (room, the credit, a move).
@@ -2490,6 +2617,363 @@ pub async fn start_tool(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arguments
     start_agent_task(jobs, agent, START_TASK, &title, &prompt, None).await
 }
 
+/// `tell_person` (key_comments.rs): a task's run tells its person something that cannot wait for its result, as the
+/// agent's ordinary message in the conversation the task was asked from, within the bridge's limits; held
+/// `[jobs] key_comment_hold_seconds` first (a task over meanwhile says it in its result). Any other turn: refused.
+pub async fn tell_person_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arguments: &Dict) -> Dict {
+    use crate::key_comments as kc;
+    let Some(jobs) = jobs else { return tool_text(kc::ONLY_TASKS, true) };
+    let config = jobs.config.get();
+    let run = jobs.hub.as_ref().and_then(|h| h.turn_of(&agent.name, kc::TOOL_NAME)).filter(|t| t.background).map(|t| t.run_id);
+    let Some(job) = task_of_call(&config, &agent.name, run.as_deref()).filter(|j| state_of(j) == "running") else {
+        return tool_text(kc::ONLY_TASKS, true);
+    };
+    let (id, from) = (tk::str_or_empty(job.get("id")), from_of(&job));
+    let (lang, today, now) = (crate::handback::language_of(&config, agent), crate::handback::today(&config), py::time_time());
+    let verdict = {
+        let _held = writes();
+        let Some(mut latest) = load(&config, &id) else { return tool_text(kc::ONLY_TASKS, true) };
+        let mine = kc::told_of(&latest);
+        let here: Vec<kc::Told> = tasks(&config)
+            .iter()
+            .filter(|j| agent_of(j) == agent.name && from_of(j) == from)
+            .flat_map(kc::told_of)
+            .collect();
+        let verdict = kc::judge(&tk::str_or_empty(arguments.get("text")), &lang, today, &mine, &here, now);
+        if let kc::Verdict::Tell(text) = &verdict {
+            let mut all = latest.get("told").and_then(Value::as_array).cloned().unwrap_or_default();
+            all.push(json!({"at": now, "text": text, "state": "held"}));
+            latest.insert("told".into(), Value::Array(all));
+            if save(&config, &latest).is_err() {
+                return tool_text(kc::NOT_NOW, false);
+            }
+        }
+        verdict
+    };
+    let text = match verdict {
+        kc::Verdict::Refused(why) => {
+            tracing::info!(agent = %agent.name, job = %id, why, "a task's key comment not told");
+            return tool_text(why, false);
+        }
+        kc::Verdict::Tell(text) => text,
+    };
+    let (board, owner, hold) = (jobs.clone(), agent.clone(), config.jobs.key_comment_hold_seconds);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs_f64(hold)).await;
+        board.tell_key_comment(&owner, &id, &text, now).await;
+    });
+    tool_text(kc::TOLD, false)
+}
+
+/// The key comments as the task's file has them now (`tell_person` writes them while a round of its watch holds an
+/// older copy): never written over.
+fn keep_told(latest: Option<&Dict>, job: &mut Dict) {
+    if let Some(told) = latest.and_then(|l| l.get("told")).cloned() {
+        job.insert("told".into(), told);
+    }
+}
+
+/// A file or page a task's result may attach (a « MEDIA: » line of its hand-back's note): never a note of the bridge's
+/// (a vault chip `<!--bip:vault …-->`, anything with « --> » that would close the note early).
+fn file_link(link: &str) -> bool {
+    !link.contains("<!--") && !link.contains("-->") && !link.trim().is_empty()
+}
+
+/// Until when a task saw its conversation: its start, or the last time words were passed on to it (`tell_task`).
+fn seen_until(job: &Dict) -> Option<f64> {
+    let created = job.get("created").and_then(Value::as_f64);
+    let passed = job.get("passed_at").and_then(Value::as_f64);
+    match (created, passed) {
+        (Some(c), Some(p)) => Some(c.max(p)),
+        (c, p) => c.or(p),
+    }
+}
+
+/// The conversation a task was asked from (None: its agent's main one).
+fn from_of(job: &Dict) -> Option<String> {
+    job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+impl Jobs {
+    /// A key comment held since `at` written now, unless its task is over (its result says it): the agent's message in
+    /// the conversation the task was asked from, and a note for the person's next message there (the agent knows).
+    async fn tell_key_comment(&self, agent: &AgentConfig, job_id: &str, text: &str, at: f64) {
+        let config = self.config.get();
+        // taken at once: the task's end folds what is still held into its result (`fold_held`), never both
+        let job = {
+            let _held = writes();
+            let Some(mut job) = load(&config, job_id) else { return };
+            let mut all = job.get("told").and_then(Value::as_array).cloned().unwrap_or_default();
+            let Some(entry) = all.iter_mut().find(|t| t.get("at").and_then(Value::as_f64) == Some(at) && t.get("state") == Some(&json!("held"))) else {
+                tracing::info!(agent = %agent.name, job = %job_id, "a task's key comment left to its result");
+                return;
+            };
+            if !matches!(state_of(&job).as_str(), "running" | "new" | "paused") {
+                return;
+            }
+            entry["state"] = json!("told");
+            job.insert("told".into(), Value::Array(all));
+            if save(&config, &job).is_err() {
+                return;
+            }
+            job
+        };
+        // the conversation it was asked from by its session (its agent's main one: its tip), where its message shows
+        let session = match from_of(&job) {
+            Some(s) => Some(s),
+            None => self.main_session(agent).await,
+        };
+        let key = format!("task-said-{job_id}-{}", at as i64);
+        self.say(agent, session.clone(), key, text.to_string()).await;
+        if let (Some(briefs), Some(session)) = (self.handback.as_ref().and_then(|p| p.briefs.clone()), session) {
+            if let Err(err) = briefs.keep_recap(&agent.name, &session, &crate::key_comments::note(text)) {
+                tracing::warn!(agent = %agent.name, error = %err, "a task's key comment not kept for the next message");
+            }
+        }
+        tracing::info!(agent = %agent.name, job = %job_id, "a task's key comment told");
+    }
+}
+
+// -- the person's messages to the right task (design 09/12, Alex: « l'agent principal … route lui-même l'info au bon
+// sous-agent ») ---------------------------------------------------------------------------------------------------------
+
+pub const TELL_TASK: &str = "tell_task";
+pub const STOP_TASK: &str = "stop_task";
+
+/// `tell_task`: the agent passes its person's words on to one of its background tasks under way.
+pub fn tell_task_tool() -> Value {
+    json!({
+        "name": TELL_TASK,
+        "description": "Pass your person's message on to one of your background tasks (its id from the « Under way » \
+    note): a change (« take the 130 € one instead »), an answer, something more to do for it. You decide whether their \
+    message is about a task or a new request; they never pick a task. Then tell them in one sentence.",
+        "inputSchema": {"type": "object", "properties": {
+            "id": {"type": "string", "description": "the task's id"},
+            "text": {"type": "string", "description": "what to tell the task, with everything it needs"}},
+            "required": ["id", "text"]},
+    })
+}
+
+/// `stop_task`: one background task stopped (the conversation's stop button stops them all).
+pub fn stop_task_tool() -> Value {
+    json!({
+        "name": STOP_TASK,
+        "description": "Stop one of your background tasks (its id from the « Under way » note) when your person no \
+    longer wants it (« laisse tomber la carte »). Then tell them in one sentence.",
+        "inputSchema": {"type": "object", "properties": {"id": {"type": "string", "description": "the task's id"}},
+            "required": ["id"]},
+    })
+}
+
+/// What a task under way gets of its person's words (Hermes' steer, as the 90 s safety net's).
+fn passed_on(text: &str) -> String {
+    format!("Your person adds this, passed on from your conversation with them (do it as part of this task): {}", text.trim())
+}
+
+/// The task `id` of `agent`, for its own turns only (a task's run never steers or stops another).
+/// The task `id` of `agent` started from the conversation the call comes from (a task's run never steers or stops
+/// another; nor does a conversation steer or stop the tasks of another: review of 09/12).
+async fn task_for_call(jobs: &Jobs, agent: &AgentConfig, tool: &str, arguments: &Dict) -> Result<Dict, Dict> {
+    if from_background(jobs, agent, tool) {
+        return Err(tool_text("Not done: you are working in a background task; only your conversation with your person \
+passes words on to tasks.", true));
+    }
+    let id = tk::str_or_empty(arguments.get("id"));
+    let unknown = || tool_text("No such task of yours here: read its id in the « Under way » note.", true);
+    let job = match load(&jobs.config.get(), id.trim()) {
+        Some(job) if agent_of(&job) == agent.name && !crate::archives::records_fill::is_extract(&job) => job,
+        _ => return Err(unknown()),
+    };
+    if !jobs.asked_here(agent, tool, &job).await {
+        tracing::info!(agent = %agent.name, job = %id, tool, "a task of another conversation: not passed on");
+        return Err(unknown());
+    }
+    Ok(job)
+}
+
+impl Jobs {
+    /// Words the conversation's agent sent into the task's run (`steered`), noted on its file: their time (the
+    /// hand-back's « never seen » starts after them) and their text (its end tells whether the run took them).
+    fn note_passed(&self, id: &str, text: &str, steered: bool) {
+        let config = self.config.get();
+        let _held = writes();
+        let Some(mut job) = load(&config, id) else { return };
+        let now = py::time_time();
+        job.insert("passed_at".into(), json!(now));
+        if steered {
+            let mut all = job.get("passed_on").and_then(Value::as_array).cloned().unwrap_or_default();
+            all.push(json!({"at": now, "text": tk::head(text, 500)}));
+            job.insert("passed_on".into(), Value::Array(all));
+        }
+        let _ = save(&config, &job);
+    }
+
+    /// The call of `tool` comes from the conversation `job` was asked from (its `from_session`'s thread; none: the
+    /// agent's main one). A call whose conversation can't be told: false. A board without threads (its tests): true.
+    async fn asked_here(&self, agent: &AgentConfig, tool: &str, job: &Dict) -> bool {
+        let Some(threads) = self.hub.as_ref().and_then(|h| crate::threads::upgrade(&h.threads)) else { return true };
+        let call = crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten().filter(|s| !s.is_empty()).or_else(|| {
+            let hub = self.hub.as_ref()?;
+            hub.turn_of(&agent.name, tool).and_then(|t| hub.run_session(&agent.name, &t.run_id))
+        });
+        let Some(call) = call else { return false };
+        let Ok(Some(here)) = threads.resolve(agent, &call).await else { return false };
+        let asked = match from_of(job) {
+            Some(from) => threads.resolve(agent, &from).await.ok().flatten(),
+            None => threads.main(agent).await.ok(),
+        };
+        asked.is_some_and(|t| t.id == here.id)
+    }
+}
+
+/// The `tell_task` MCP tool: the words steered into the task's run; a task waiting its turn takes them when it starts;
+/// one over (or stopped) is started again with them, in its own conversation.
+pub async fn tell_task_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arguments: &Dict) -> Dict {
+    let Some(jobs) = jobs else { return tool_text("background tasks aren't available here", true) };
+    let job = match task_for_call(jobs, agent, TELL_TASK, arguments).await {
+        Ok(job) => job,
+        Err(refused) => return refused,
+    };
+    let text = tk::str_or_empty(arguments.get("text"));
+    if text.trim().is_empty() {
+        return tool_text("Nothing passed on: say what to tell the task.", true);
+    }
+    let words = passed_on(tk::head(&text, 4000));
+    let (id, title) = (tk::str_or_empty(job.get("id")), tk::str_or_empty(job.get("title")));
+    match state_of(&job).as_str() {
+        "running" => {
+            let run = tk::str_or_empty(job.get("run_id"));
+            match jobs.hermes.steer_run(agent, &run, &words).await {
+                Ok(()) => {
+                    jobs.note_passed(&id, &text, true);
+                    tracing::info!(agent = %agent.name, job = %id, "the person's words passed on to a running task");
+                    tool_text(&format!("Sent to « {title} »: it reads them after its current step (if it was already \
+finishing, its result will say they came too late and you will be told). Tell your person in one sentence."), false)
+                }
+                Err(err) => {
+                    tracing::info!(agent = %agent.name, job = %id, error = %err, "a running task took no words");
+                    tool_text("Not passed on: the task can't take words right now. Stop it (stop_task) and start it again \
+with the change if it matters, else tell your person it will be in its report.", true)
+                }
+            }
+        }
+        "new" | "stopping" => tool_text("Not passed on: the task is starting or stopping. Try again in a moment.", true),
+        "paused" => {
+            let config = jobs.config.get();
+            let _held = writes();
+            let Some(mut latest) = load(&config, &id) else { return tool_text("No such task of yours.", true) };
+            let queued = match latest.get("queued_text").and_then(Value::as_str) {
+                Some(first) if !first.is_empty() => format!("{first}\n\n{words}"),
+                _ => format!("{CONTINUE}\n\n{words}"),
+            };
+            latest.insert("queued_text".into(), json!(queued));
+            latest.insert("passed_at".into(), json!(py::time_time()));
+            if save(&config, &latest).is_err() {
+                return tool_text("Not passed on: the task can't be written now.", true);
+            }
+            tracing::info!(agent = %agent.name, job = %id, "the person's words kept for a waiting task");
+            tool_text(&format!("Kept for « {title} »: it takes them as soon as it starts again. Tell your person in one sentence."), false)
+        }
+        _ => {
+            // the person stopped it: never started again behind their stop (review of 09/12: it was said started while
+            // `launch` found it stopped and ended it at once)
+            if stopped_on_disk(&job) || jobs.asker_stopped(&job) {
+                return tool_text("Not started again: your person stopped this task. If they want it after all, start \
+a new one with start_task, with the change.", true);
+            }
+            // claimed at once (« new »): a second call meanwhile finds it starting, never a second run; its key comments
+            // stay counted (key_comments.rs: per task)
+            let config = jobs.config.get();
+            let before = {
+                let _held = writes();
+                let Some(mut latest) = load(&config, &id) else { return tool_text("No such task of yours.", true) };
+                if !["done", "failed"].contains(&state_of(&latest).as_str()) || stopped_on_disk(&latest) {
+                    return tool_text("Not passed on: the task is starting or stopping. Try again in a moment.", true);
+                }
+                let before = latest.clone();
+                latest.insert("state".into(), json!("new"));
+                latest.insert("passed_at".into(), json!(py::time_time()));
+                latest.remove("handed_back");
+                latest.remove("report");
+                latest.remove("untaken");
+                if save(&config, &latest).is_err() {
+                    return tool_text("Not started again: the task can't be written now.", true);
+                }
+                before
+            };
+            let put_back = || {
+                let _held = writes();
+                if load(&config, &id).is_some_and(|j| state_of(&j) == "new") {
+                    let _ = save(&config, &before);
+                }
+            };
+            let slot = match jobs.may_run(&agent.name) {
+                Ok(slot) => slot,
+                Err(err) => {
+                    put_back();
+                    return tool_text(&format!("Not started again: {err}. Tell your person it has to wait."), true);
+                }
+            };
+            let mut latest = load(&config, &id).unwrap_or_else(|| before.clone());
+            let started = jobs.launch(&mut latest, &format!("{CONTINUE}\n\n{words}")).await;
+            drop(slot);
+            // said started only once it is (running, or waiting its turn for room)
+            let now = load(&config, &id);
+            match (started, now.as_ref().map(state_of).as_deref()) {
+                (Ok(()), Some("running") | Some("paused")) => {
+                    tracing::info!(agent = %agent.name, job = %id, "a task over started again with the person's words");
+                    tool_text(&format!("« {title} » started again with it, in the background. Tell your person in one sentence."), false)
+                }
+                (Ok(()), _) => tool_text("Not started again: your person stopped this conversation meanwhile.", true),
+                (Err(err), _) => {
+                    put_back();
+                    tool_text(&format!("Not started again: {err}. Do it here, or tell your person."), true)
+                }
+            }
+        }
+    }
+}
+
+/// The `stop_task` MCP tool.
+pub async fn stop_task_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arguments: &Dict) -> Dict {
+    let Some(jobs) = jobs else { return tool_text("background tasks aren't available here", true) };
+    let job = match task_for_call(jobs, agent, STOP_TASK, arguments).await {
+        Ok(job) => job,
+        Err(refused) => return refused,
+    };
+    let (id, title) = (tk::str_or_empty(job.get("id")), tk::str_or_empty(job.get("title")));
+    if jobs.stop_one(&id, &agent.name).await {
+        tool_text(&format!("« {title} » stopped: nothing more comes of it. Tell your person in one sentence."), false)
+    } else {
+        tool_text(&format!("« {title} » was not under way any more: nothing to stop."), false)
+    }
+}
+
+/// The hidden note on the person's message in a conversation of `agent` made of `sessions` (`main`: its main one):
+/// its own tasks under way started from there, each with its id, title and age (none: no note), and how to route the
+/// person's words (live_brief.rs `message_notes`).
+pub fn under_way_note(config: &crate::config::Config, agent: &str, sessions: &[String], main: bool, now: f64) -> Option<String> {
+    let mine: Vec<Dict> = launched_from(config, agent, sessions, main).into_iter().filter(|j| agent_of(j) == agent).collect();
+    if mine.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = mine
+        .iter()
+        .map(|j| {
+            let since = first_number(j, &["started", "created"]);
+            let minutes = ((now - since) / 60.0).max(0.0).round() as i64;
+            format!("- {} « {} » (for {minutes} min)", tk::str_or_empty(j.get("id")), tk::in_note_line(&tk::str_or_empty(j.get("title"))))
+        })
+        .collect();
+    Some(format!(
+        "<!--bip:tasks\nUnder way in the background, started from here:\n{}\nYou decide: if your person's message is \
+about one of these (a change, an answer, more for it), pass it on with tell_task(id, text) or stop it with \
+stop_task(id), and tell them in one sentence; else it is a new request (answer, or start new work). They never pick \
+a task.\n-->",
+        lines.join("\n")
+    ))
+}
+
 /// What a task asks its agent's main conversation to do in the agent's own browser (Alex 20/11: a task never pays
 /// nor logs in inside its own browser, `hand_over`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2529,15 +3013,18 @@ usual approval (their go, the payment's or the login's card), never without it.\
     )
 }
 
-/// The message when the agent can't write it (the template, in the person's language).
-fn handover_fallback(lang: &str, title: &str, ask: &Ask) -> String {
-    let mut what = ask.what.clone();
+/// The message when the agent can't write it (the template, in the person's language): the agent's normal sentence,
+/// never « la tâche » nor its title (design « Tâches sans sous-conversation » 09/12).
+fn handover_fallback(lang: &str, ask: &Ask) -> String {
+    let mut what = ask.what.trim().trim_end_matches('.').to_string();
     if !ask.site.trim().is_empty() {
-        what = format!("{what} ({})", ask.site);
+        what = format!("{what} ({})", ask.site.trim());
     }
-    match lang {
-        "fr" => format!("La tâche « {title} » a besoin de toi : {what}. Dis-le-moi ici et je m'en occupe avec ton accord."),
-        _ => format!("The task « {title} » needs you: {what}. Tell me here and I'll do it with your OK."),
+    match (lang, ask.kind) {
+        ("fr", AskKind::Pay) => format!("Il me faut ton accord pour payer : {what}."),
+        ("fr", AskKind::Login) => format!("Il me faut ton accord pour me connecter : {what}."),
+        (_, AskKind::Pay) => format!("I need your OK to pay: {what}."),
+        (_, AskKind::Login) => format!("I need your OK to log in: {what}."),
     }
 }
 
@@ -2552,7 +3039,7 @@ impl Jobs {
         let lang = crate::handback::language_of(&config, agent);
         let mut request =
             crate::handback::Request::new(agent, main, format!("handover-{job_id}-{}", py::token_hex(4)), &title, handover_note(&title, ask));
-        request.fallback = handover_fallback(&lang, &title, ask);
+        request.fallback = handover_fallback(&lang, ask);
         request.chain = job.as_ref().and_then(chain_of);
         tracing::info!(agent = %agent.name, job = %job_id, site = %ask.site, "a task's request handed over to the main conversation");
         Some(crate::handback::deliver(&handback, &request).await)
@@ -3034,6 +3521,28 @@ pub fn repair_reports(config: &crate::config::Config) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lab journey of 10/12: a vault chip among a task's made files never becomes a « MEDIA: » line of its result.
+    #[test]
+    fn a_tasks_result_attaches_files_never_notes() {
+        assert!(file_link("/bipagents/pages/vie/rapport.html") && file_link("/envoi/box.pdf"));
+        assert!(!file_link("<!--bip:vault item_6219c2dc621d Perso-->") && !file_link("x --> y") && !file_link(" "));
+    }
+
+    /// Design 09/12, step 4: a task starts with the last exchanges of the conversation it was asked from, bounded.
+    #[test]
+    fn a_task_gets_the_last_messages_of_its_conversation() {
+        let said = |n: usize| -> Vec<(String, String)> {
+            (0..n).map(|i| (if i % 2 == 0 { "user" } else { "assistant" }.to_string(), format!("message {i}"))).collect()
+        };
+        assert_eq!(context_note(&[]), None);
+        let note = context_note(&said(10)).unwrap();
+        assert!(note.starts_with("<!--bip:task-context\n") && note.ends_with("\n-->") && note.matches("-->").count() == 1);
+        assert!(note.contains("- The person: message 4") && note.contains("- You: message 9") && !note.contains("message 3"));
+        let long = vec![("user".to_string(), "mot ".repeat(5000)), ("assistant".to_string(), "--> fin".to_string())];
+        let note = context_note(&long).unwrap();
+        assert!(note.chars().count() < CONTEXT_CHARS + 400 && note.matches("-->").count() == 1, "{}", note.len());
+    }
 
     /// Alex 09/12: a card of a background task's turn notifies into the conversation the task was asked from (its
     /// agent's main one when none), never the task's own; any other conversation stays itself.

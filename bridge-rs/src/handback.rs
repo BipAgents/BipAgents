@@ -327,13 +327,18 @@ fn fit(text: &str, n: usize) -> Option<String> {
 /// A key point a person reads: plain words (`without_technical`, dates in words), whole sentences, at most
 /// `POINT_CHARS`; None when nothing readable is left.
 pub fn plain_point(text: &str, lang: &str, today: NaiveDate) -> Option<String> {
+    plain_point_within(text, lang, today, POINT_CHARS)
+}
+
+/// `plain_point`, at most `n` characters (a task's key comment: key_comments.rs `CHARS_MAX`).
+pub fn plain_point_within(text: &str, lang: &str, today: NaiveDate, n: usize) -> Option<String> {
     let text = plain(&MD_LINK.replace_all(text, "$1"));
     let text = PAREN.replace_all(&text, |c: &Captures| if technical(&c[1]) { String::new() } else { c[0].to_string() });
     let text = tidy(&dates_in_words(&without_technical(&text), lang, today));
     if text.chars().filter(|c| c.is_alphabetic()).count() < 3 {
         return None;
     }
-    fit(&text, POINT_CHARS)
+    fit(&text, n)
 }
 
 /// Up to `max` key points of a report in plain words (`plain_point`): its list items, else its first sentences
@@ -434,12 +439,15 @@ pub fn report_title(lang: &str, title: &str) -> String {
 /// (the page shows in the message); the work's files and pages last, as attachments.
 pub fn template(lang: &str, title: &str, body: &str, links: &[String]) -> String {
     let (done, empty) = match lang {
-        "fr" => ("C'est fait : « {t} ».", "Le résultat est prêt."),
-        "de" => ("Erledigt: „{t}“.", "Das Ergebnis ist fertig."),
-        "es" => ("Hecho: «{t}».", "El resultado está listo."),
-        _ => ("Done: “{t}”.", "The result is ready."),
+        "fr" => ("C'est fait : {t}.", "Le résultat est prêt."),
+        "de" => ("Erledigt: {t}.", "Das Ergebnis ist fertig."),
+        "es" => ("Hecho: {t}.", "El resultado está listo."),
+        _ => ("Done: {t}.", "The result is ready."),
     };
-    let mut out = done.replace("{t}", title);
+    // its subject named, never in quotes (design « Tâches sans sous-conversation » 09/12: the agent's normal sentence;
+    // the review of 09/12: a bare « C'est fait » said nothing with two tasks under way)
+    let subject = title.trim().trim_end_matches(['.', '…']);
+    let mut out = if subject.is_empty() { done.replace(" : {t}", "").replace(": {t}", "") } else { done.replace("{t}", subject) };
     // a page holds the details: the page only, not the same things twice
     let body = if links.iter().any(|l| is_page(l)) { "" } else { body.trim() };
     if body.is_empty() {
@@ -578,12 +586,13 @@ plain words: what it found, and that you stopped there. No list, no tools, no qu
 /// The one line when the agent can't write it, in `lang`: its title, the first thing it found if any.
 pub fn stopped_template(lang: &str, title: &str, found: Option<&str>, links: &[String]) -> String {
     let (stopped, with) = match lang {
-        "fr" => ("Je me suis arrêté avant la fin de « {t} ».", " Ce que j'ai trouvé : {f}"),
-        "de" => ("Ich habe vor dem Ende von „{t}“ aufgehört.", " Was ich gefunden habe: {f}"),
-        "es" => ("Me detuve antes de terminar «{t}».", " Lo que encontré: {f}"),
-        _ => ("I stopped before the end of “{t}”.", " What I found: {f}"),
+        "fr" => ("Je me suis arrêté avant la fin : {t}.", " Ce que j'ai trouvé : {f}"),
+        "de" => ("Ich habe vor dem Ende aufgehört: {t}.", " Was ich gefunden habe: {f}"),
+        "es" => ("Me detuve antes de terminar: {t}.", " Lo que encontré: {f}"),
+        _ => ("I stopped before the end: {t}.", " What I found: {f}"),
     };
-    let mut out = stopped.replace("{t}", title);
+    let subject = title.trim().trim_end_matches(['.', '…']);
+    let mut out = if subject.is_empty() { stopped.replace(" : {t}", "").replace(": {t}", "") } else { stopped.replace("{t}", subject) };
     if let Some(found) = found.filter(|f| !f.trim().is_empty()) {
         out.push_str(&with.replace("{f}", found.trim()));
     }
@@ -627,6 +636,10 @@ pub struct Request {
     pub busy_wait: f64,
     /// When the work started (seconds since the epoch): the person's messages after it are ones it never saw.
     pub since: Option<f64>,
+    /// One short line of the result (its subject, its files): what lands when the agent's turn would say nothing
+    /// (superseded) — a task's result never stays only in its hidden conversation (review of 10/12). None: silence
+    /// stays allowed (another agent's report, a routine's).
+    pub brief: Option<String>,
     /// The chain of messages between agents the work carried on (agent_hops.rs, a task's `chain`): this turn rejoins
     /// it, so what the agent starts again from here counts there (review of bridge-work-1-2, 29/11).
     pub chain: Option<crate::agent_hops::Link>,
@@ -648,6 +661,7 @@ impl Request {
             turn_max: 360.0,
             busy_wait: 600.0,
             since: None,
+            brief: None,
             chain: None,
         }
     }
@@ -795,6 +809,25 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
         Ok(()) => pipeline.run_then(&turn, joined).await.map_err(|why| why.to_string()),
     };
     let outcome = match ran {
+        Ok(ran) if ran.answered() && crate::background_turn::is_silent(&ran.text) && request.brief.is_some() => {
+            // never fully silent for a task: its one line, the result's subject and files, as the agent's message
+            tracing::info!(agent = %agent.name, session = %request.session, "handback: superseded, its one line sent");
+            let text = request.brief.clone().unwrap_or_default();
+            let delivery = Delivery {
+                agent: agent.clone(),
+                session: ran.session.clone(),
+                key: format!("handback:{}", request.key),
+                title: request.title.clone(),
+                text: text.clone(),
+                as_written: false,
+                seen: false,
+                run_id: None,
+                notify: false,
+                files: request.links.clone(),
+            };
+            pipeline.deliver(&delivery).await;
+            Outcome { by_agent: true, text, tokens: ran.tokens, split: ran.split, why: Some("superseded".into()), superseded: true }
+        }
         Ok(ran) if ran.answered() && newer.messages > 0 && crate::background_turn::is_silent(&ran.text) => {
             // the agent's later answers covered it: nothing lands (the work's report stays in its own place)
             tracing::info!(agent = %agent.name, session = %request.session, "handback: superseded by newer messages");
@@ -1010,7 +1043,7 @@ calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` →
         assert!(note.contains("No file to attach: the result is your message itself."));
         let today = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
         let text = subagent_template("fr", "Prénoms de lapin", "- Noisette\n- Caramel", &[], today);
-        assert!(text.starts_with("C'est fait : « Prénoms de lapin »") && text.contains("Noisette"), "{text}");
+        assert!(text.starts_with("C'est fait : Prénoms de lapin.") && !text.contains('«') && text.contains("Noisette"), "{text}");
     }
 
     #[test]
@@ -1020,17 +1053,17 @@ calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` →
         // the result itself in the message (04/12: no report to open), the work's files as attachments
         assert_eq!(
             template("fr", "Comparer les box", body, &links),
-            "C'est fait : « Comparer les box ».\n\n- Free : 19,99 €\n- Orange : 24,99 €\n\nMEDIA:/envoi/box.pdf"
+            "C'est fait : Comparer les box.\n\n- Free : 19,99 €\n- Orange : 24,99 €\n\nMEDIA:/envoi/box.pdf"
         );
         // a page of the work holds the result: the page alone (2026-10-31, the same tables three times in one message)
         let page = vec!["/bipagents/pages/vie/tables.html".to_string()];
         assert_eq!(
             template("fr", "Comparer les box", body, &page),
-            "C'est fait : « Comparer les box ». Le résultat est prêt.\n\nMEDIA:/bipagents/pages/vie/tables.html"
+            "C'est fait : Comparer les box. Le résultat est prêt.\n\nMEDIA:/bipagents/pages/vie/tables.html"
         );
-        assert!(template("en", "Box", "", &[]).starts_with("Done: “Box”. The result is ready."));
+        assert!(template("en", "Box", "", &[]).starts_with("Done: Box. The result is ready."));
         assert!(!template("de", "Box", body, &links).contains("Bericht"));
-        assert!(template("es", "Box", body, &links).starts_with("Hecho: «Box»."));
+        assert!(template("es", "Box", body, &links).starts_with("Hecho: Box."));
         assert_eq!(report_title("de", "Box"), "Bericht — Box");
     }
 

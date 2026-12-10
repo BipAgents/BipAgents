@@ -184,11 +184,15 @@ def test_a_change_wakes_the_agent_once_and_no_change_never(bridges, fakes):
     assert not turn.get("instructions")
     created = [body for agent, body in fakes.hermes.created if agent == "vie"]
     assert created[-1]["title"] == "Watcher: Créneau médecin"   # in the agent's language (« Veilleur : … » in French)
-    # its message in the Boîte, tagged with its conversation; not urgent: no notification
+    # its message in the agent's MAIN conversation (09/12, no sub-conversation: the watcher's own is hidden work), not
+    # urgent: no notification
     assert wait_until(lambda: boite(bridge), timeout=20)
     item = boite(bridge)[0]
     assert item["text"] == "Un créneau s'est libéré mercredi à 9 h chez le Dr Martin."
-    assert item["session_id"] == turn["session_id"]
+    main = bridge.get("/v1/threads/main", headers=AUTH, params={"agent": "vie"}).json()
+    assert item["session_id"] != turn["session_id"] and item["session_id"] == main["segments"][-1]["session_id"], item
+    hidden = bridge.get("/v1/threads", headers=AUTH, params={"agent": "vie", "include_hidden": 1}).json()["threads"]
+    assert any(t["tip"] == turn["session_id"] and t["kind"] == "routine" and t["hidden"] for t in hidden), hidden
     time.sleep(1)
     assert not [p for p in fakes.apns.payloads() if p.get("outbox_id") == item["id"]]
 

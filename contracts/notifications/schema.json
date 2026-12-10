@@ -81,7 +81,7 @@
           "type": "string"
         },
         "c": {
-          "description": "The thread pointer (docs/conversations.md): main | t_<thread id> | room:<id> | none",
+          "description": "The thread pointer (docs/conversations.md): main | t_<thread id> | room:<id> | none; never a hidden work conversation (a background task's, a routine's run, a pair's): the conversation the person sees for it (09/12, §9.3)",
           "type": "string"
         },
         "m": {

@@ -71,7 +71,7 @@ pub const NAMES: [Names; 4] = [
         background_tasks: "Tâches de fond",
         task_done: "Tâche de fond terminée",
         task_paused: "Tâche de fond en pause",
-        task_waiting: "Je n'ai pas encore pu commencer « {title} » : trop de choses tournent en ce moment. Ça partira tout seul dès qu'il y aura de la place.",
+        task_waiting: "Je n'ai pas encore pu m'y mettre : trop de choses tournent en ce moment. Je m'y mets tout seul dès qu'il y aura de la place.",
         reminders: "Rappels",
         settings: "Réglages",
         apps_tools: "Applis et outils",
@@ -95,7 +95,7 @@ pub const NAMES: [Names; 4] = [
         background_tasks: "Background tasks",
         task_done: "Background task done",
         task_paused: "Background task paused",
-        task_waiting: "I couldn't start « {title} » yet: too much is running right now. It will start by itself as soon as there's room.",
+        task_waiting: "I couldn't get to it yet: too much is running right now. I'll start by myself as soon as there's room.",
         reminders: "Reminders",
         settings: "Settings",
         apps_tools: "Apps and tools",
@@ -119,7 +119,7 @@ pub const NAMES: [Names; 4] = [
         background_tasks: "Hintergrundaufgaben",
         task_done: "Hintergrundaufgabe erledigt",
         task_paused: "Hintergrundaufgabe pausiert",
-        task_waiting: "Ich konnte „{title}“ noch nicht anfangen: Gerade läuft zu viel. Es startet von selbst, sobald wieder Platz ist.",
+        task_waiting: "Ich bin noch nicht dazu gekommen: Gerade läuft zu viel. Ich fange von selbst an, sobald wieder Platz ist.",
         reminders: "Erinnerungen",
         settings: "Einstellungen",
         apps_tools: "Apps und Werkzeuge",
@@ -143,7 +143,7 @@ pub const NAMES: [Names; 4] = [
         background_tasks: "Tareas en segundo plano",
         task_done: "Tarea en segundo plano terminada",
         task_paused: "Tarea en segundo plano en pausa",
-        task_waiting: "Todavía no he podido empezar «{title}»: ahora mismo hay demasiado en marcha. Empezará sola en cuanto haya sitio.",
+        task_waiting: "Todavía no he podido ponerme: ahora mismo hay demasiado en marcha. Empezaré yo solo en cuanto haya sitio.",
         reminders: "Recordatorios",
         settings: "Ajustes",
         apps_tools: "Apps y herramientas",
@@ -413,17 +413,15 @@ mod tests {
     }
 
     /// Alex 25/11 (texts lot 2, nt-tache-en-attente B): no « serveur » (wrong at home), a sentence that ends; since 1.2
-    /// the agent's own word in its conversation (the task is never shown), its title in it.
+    /// the agent's own word in its conversation (the task is never shown); since 09/12 no title in quotes (design
+    /// « Tâches sans sous-conversation »: the bridge's words are the agent's normal sentences).
     #[test]
     fn a_long_wait_in_plain_words() {
         for lang in ["fr", "en", "de", "es"] {
             let said = names(lang).task_waiting;
-            assert!(said.contains("{title}") && !said.contains("serv") && said.ends_with('.'), "{lang}: {said}");
+            assert!(!said.contains("{title}") && !said.contains('«') && !said.contains("serv") && said.ends_with('.'), "{lang}: {said}");
         }
-        assert_eq!(
-            names("fr").task_waiting.replace("{title}", "Mutuelles"),
-            "Je n'ai pas encore pu commencer « Mutuelles » : trop de choses tournent en ce moment. Ça partira tout seul dès qu'il y aura de la place."
-        );
+        assert_eq!(names("fr").task_waiting, "Je n'ai pas encore pu m'y mettre : trop de choses tournent en ce moment. Je m'y mets tout seul dès qu'il y aura de la place.");
     }
 
     #[test]

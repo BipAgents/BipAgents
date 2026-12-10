@@ -194,7 +194,7 @@ pub const MAX_TURNS: u32 = 150;
 /// reads them from the cache another agent left (`tools.order_first`, Hermes patch 0022). Those of the bridge are in
 /// view for every kind ([`diet`]); a tool an agent lacks is skipped (the prefix stops being common there).
 /// (`manage_connections` left the list on 8/12: Nous' hosted connectors are off on every agent, no_nous.rs.)
-pub const COMMON_FIRST: [&str; 27] = [
+pub const COMMON_FIRST: [&str; 30] = [
     "clarify",
     // in view for a voice call's turns, where what it notes can't be made (live_calls.rs, 4/11)
     "mcp__bipagents__after_call",
@@ -212,6 +212,12 @@ pub const COMMON_FIRST: [&str; 27] = [
     "mcp__bipagents__map_image",
     "mcp__bipagents__notebook_search",
     "mcp__bipagents__start_task",
+    // the person's words to the right task and a task's key comments (jobs.rs, key_comments.rs, 09/12): in view for
+    // every kind — behind the search a call by name ends on the in-view tool of the longest common prefix
+    // (`start_task`, `tell_family`), the words never reaching the task (review of 09/12)
+    "mcp__bipagents__stop_task",
+    "mcp__bipagents__tell_person",
+    "mcp__bipagents__tell_task",
     "mcp__stealth__click_element",
     "mcp__stealth__get_page_content",
     "mcp__stealth__navigate",
@@ -1049,6 +1055,19 @@ mod tests {
         // among the common tools at its sorted place, so every browsing agent's tool list starts the same
         let at = COMMON_FIRST.iter().position(|n| *n == "mcp__stealth__select_option");
         assert!(at.is_some_and(|i| COMMON_FIRST[i - 1] < COMMON_FIRST[i] && COMMON_FIRST[i] < COMMON_FIRST[i + 1]));
+    }
+
+    /// Review of 09/12: the tools that route the person's words to a task and a task's key comments are in view for
+    /// every kind: behind the search a call by name lands on `start_task` or `tell_family` (the longest common prefix).
+    #[test]
+    fn the_task_words_tools_are_in_view_for_every_kind() {
+        let tools = names(&["start_task", "tell_task", "stop_task", "tell_person", "tell_family"]);
+        for kind in crate::souls::CATEGORIES.iter().chain(["guide", "custom"].iter()) {
+            let d = diet(kind, &tools, false, false, false);
+            for tool in ["tell_task", "stop_task", "tell_person"] {
+                assert!(d.defer.contains(&format!("!{BRIDGE_PREFIX}{tool}")), "{kind}: {tool}");
+            }
+        }
     }
 
     #[test]

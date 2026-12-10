@@ -165,8 +165,8 @@ def test_a_card_shows_in_the_conversation_that_asked_and_answered_there_leaves_t
 
 @pytest.mark.slow
 def test_a_background_tasks_card_shows_where_the_task_reports(bridges, fakes):
-    """A card made during a background task (its own hidden conversation) shows in the task's conversation and in the
-    one the task was asked from; answered there, gone from both and from the Boîte."""
+    """A card made during a background task (its own hidden conversation) shows in the one the task was asked from,
+    once; answered there, gone."""
     bridge, _ = mail_bridge(bridges, fakes)
     with_trash(fakes)
     assert add_mailbox(bridge, fakes).status_code == 201
@@ -190,13 +190,12 @@ def test_a_background_tasks_card_shows_where_the_task_reports(bridges, fakes):
     assert card["session_id"] == "api_c"            # the conversation the task reports to
     asked_in = thread_of(bridge, "api_c")
     assert [a["run_id"] for a in pending(bridge, asked_in)[1]] == [card["run_id"]]
-    # the task's own conversation shows it too: a hidden one of its own, or the asking one itself once a task's thread
-    # opens the conversation it was asked from (tasks-one-conversation): either way the card is there, once
+    # 09/12 (no sub-conversation): the task's own conversation is hidden work, its link the conversation it reports
+    # to — the card shows there, once
     task_session = tasks(bridge)[0]["session_id"]
-    task_thread = thread_of(bridge, task_session)
-    assert [a["run_id"] for a in pending(bridge, task_thread)[1]] == [card["run_id"]]
+    assert thread_of(bridge, task_session) == asked_in
     assert answer(bridge, card).status_code == 200
-    assert mail_cards(bridge) == [] and pending(bridge, asked_in)[1] == [] and pending(bridge, task_thread)[1] == []
+    assert mail_cards(bridge) == [] and pending(bridge, asked_in)[1] == []
     task_gate.set()
 
 

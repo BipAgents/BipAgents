@@ -807,7 +807,7 @@ async fn conversation(state: &AppState, pipeline: &Pipeline, agent: &AgentConfig
     let config = state.config();
     let lang = handback::language_of(&config, agent);
     let kept = load(&config, &agent.name, &conn.id).session;
-    let session = pipeline.work_session(agent, &session_title(&lang, &conn.name), &kept).await.ok();
+    let session = pipeline.work_session_hidden(agent, &session_title(&lang, &conn.name), &kept, "watcher").await.ok();
     if let Some(s) = session.as_ref().filter(|s| **s != kept) {
         change(&config, &agent.name, &conn.id, |rt| rt.session = s.clone());
     }

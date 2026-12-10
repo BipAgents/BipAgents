@@ -2275,6 +2275,13 @@ impl RunHub {
             if written.is_some() {
                 st.output = written.clone();
             }
+            // a background task's run that never took the words passed on to it (jobs.rs `note_untaken`)
+            if let (true, Some(pending), Some(shared)) = (st.background, as_str(event.data.get("pending_steer")), self.config.as_ref()) {
+                let (config, agent, run) = (shared.get(), sub.agent.name.clone(), sub.run_id.clone());
+                self.spawn(async move {
+                    let _ = tokio::task::spawn_blocking(move || crate::jobs::note_untaken(&config, &agent, &run, &pending)).await;
+                });
+            }
             Self::forget_pending(&mut inner, &sub.agent.name, &sub.run_id, None);
             // the files it hands the person kept (sent_files.rs): its lines and its attachments
             let handed: String = event.data.get("attachments").and_then(Value::as_array).into_iter().flatten()

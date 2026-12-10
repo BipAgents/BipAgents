@@ -147,6 +147,28 @@ fn routine_session(session: &Session) -> bool {
         || (session.id.starts_with("local-") && !titled_main(session))
 }
 
+/// The background task (its id) whose own conversation `session` is: a task's file names it, or Hermes' title carries
+/// the tasks' mark (« 🧩 … », jobs.rs `TITLE_MARK`: a task's file trimmed or lost). None: any other conversation.
+fn task_conversation(config: &crate::config::Config, agent: &str, session: &Session) -> Option<Option<String>> {
+    if let Some(job) = crate::jobs::task_of_session(config, agent, &session.id) {
+        return Some(job.get("id").and_then(Value::as_str).map(str::to_string));
+    }
+    let marked = session.title.as_deref().map(str::trim_start).is_some_and(|t| t.starts_with(crate::jobs::TITLE_MARK.trim_end()));
+    marked.then_some(None)
+}
+
+/// The bridge's other work conversations by Hermes' title (design 09/12, Alex: no sub-conversation at all): a routine
+/// started by an e-mail or a link (« ⚡ <name> · 2/11 », triggers.rs `session_title`) or a watcher's (« Veilleur : … »
+/// and its other languages, watchers.rs `session_title`): their kind of work. None: any other title.
+pub fn work_kind(title: Option<&str>) -> Option<&'static str> {
+    let title = title?.trim_start();
+    if title.starts_with("⚡ ") {
+        return Some("trigger");
+    }
+    const WATCHERS: [&str; 5] = ["Veilleur : ", "Watcher: ", "Wächter: ", "Vigilante: ", "Bewaker: "];
+    WATCHERS.iter().any(|w| title.starts_with(w)).then_some("watcher")
+}
+
 /// The service: the registry, the timelines, the events.
 pub struct Threads {
     config: SharedConfig,
@@ -560,14 +582,21 @@ impl Threads {
             }
             return self.get(&main.id).await;
         }
-        let (kind, hidden) = if routine_session(root) {
-            ("routine", true)
+        let task = task_conversation(&self.config.get(), &agent.name, root);
+        let (kind, hidden) = if task.is_some() {
+            ("task", true) // a background task's own conversation: never one of the person's (design 09/12)
+        } else if routine_session(root) || work_kind(root.title.as_deref()).is_some() {
+            ("routine", true) // a routine's run, a trigger's or a watcher's own conversation: hidden work
         } else if root.id.starts_with("local-") || (titled_main(root) && root.hidden) {
             ("pair", true) // the agents' own conversation (Bot Mode's peers)
         } else {
             ("side", root.hidden)
         };
-        let origin = if kind == "routine" {
+        let origin = if let Some(job) = task {
+            json!({"kind": "task", "job": job})
+        } else if let Some(work) = work_kind(root.title.as_deref()).filter(|_| kind == "routine") {
+            json!({"kind": work})
+        } else if kind == "routine" {
             json!({"kind": "routine", "routine": crate::cronwatch::job_id(&root.id)})
         } else {
             Value::Null
@@ -579,8 +608,24 @@ impl Threads {
         Ok(Some(thread))
     }
 
-    /// A thread by id, or `main` for the agent's.
+    /// A thread by id, or `main` for the agent's, as the person sees it: a background task's own conversation (kind
+    /// `task`, design « Tâches sans sous-conversation » 09/12) is the conversation it shows in (`shown_thread`): an old
+    /// notification, a link or an app that kept its id opens that one, its message goes there.
     pub async fn named(&self, agent: Option<&AgentConfig>, id: &str) -> ApiResult<(AgentConfig, Thread)> {
+        let (agent, thread) = self.named_exact(agent, id).await?;
+        if thread.kind != "task" {
+            return Ok((agent, thread));
+        }
+        let first = self.segments(&thread.id).await?.first().map(|s| s.session_id.clone());
+        let shown = match first {
+            Some(session) => self.shown_thread(&agent, &session).await,
+            None => self.main(&agent).await,
+        };
+        Ok((agent, shown.map_err(unavailable)?))
+    }
+
+    /// A thread by id, or `main` for the agent's, itself (renamed, deleted, a segment linked: never through an alias).
+    pub async fn named_exact(&self, agent: Option<&AgentConfig>, id: &str) -> ApiResult<(AgentConfig, Thread)> {
         if id == "main" {
             let agent = agent.ok_or_else(|| HttpError::new(422, "agent is required with main"))?;
             return Ok((agent.clone(), self.main(agent).await.map_err(unavailable)?));
@@ -667,6 +712,101 @@ impl Threads {
                 None
             }
         }
+    }
+
+    /// The conversation the person sees for `session` (« fil montré », design 09/12): a background task's own
+    /// conversation → the one it was asked from (None: the main one); a pair's, a routine's run, any other hidden work
+    /// conversation → None (the main one); a person's conversation → itself. Every push, card and journal row of a
+    /// session goes there (push.rs `emit`, card_place.rs `report_of`).
+    pub async fn shown_session(&self, agent: &AgentConfig, session: &str) -> Option<String> {
+        let config = self.config.get();
+        if crate::agent_pairs::is_pair_session(&config, &agent.name, session) {
+            return None;
+        }
+        let (name, wanted) = (agent.name.clone(), session.to_string());
+        let task = tokio::task::spawn_blocking(move || {
+            crate::jobs::tasks(&config).into_iter().find(|j| {
+                j.get("agent").and_then(Value::as_str) == Some(name.as_str())
+                    && j.get("session_id").and_then(Value::as_str) == Some(wanted.as_str())
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(task) = task {
+            return task.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        }
+        match self.thread_of(agent, session).await {
+            Some(thread) if thread.hidden => None,
+            _ => Some(session.to_string()),
+        }
+    }
+
+    /// The thread the person sees for `session` (`shown_session`; None: the agent's main one).
+    pub async fn shown_thread(&self, agent: &AgentConfig, session: &str) -> anyhow::Result<Thread> {
+        if let Some(shown) = self.shown_session(agent, session).await {
+            if let Some(thread) = self.resolve(agent, &shown).await?.filter(|t| !t.hidden || t.kind == "main") {
+                return Ok(thread);
+            }
+        }
+        self.main(agent).await
+    }
+
+    /// Once at start (the version that hides them, no compatibility window): the background tasks' conversations
+    /// adopted as visible `side` threads before 09/12 (« 🧩 … », or a task's own session) become hidden `task` threads,
+    /// the triggers' and watchers' (`work_kind`) hidden `routine` ones (their Boîte lines show in the main conversation,
+    /// `boite`), their unread notifications read. Their cards show in the conversation they report to only (card_place.rs
+    /// `Place::shows_in`). How many.
+    pub async fn hide_task_threads(&self) -> anyhow::Result<usize> {
+        let config = self.config.get();
+        let owned: std::collections::HashMap<(String, String), String> = crate::jobs::tasks(&config)
+            .into_iter()
+            .filter_map(|j| {
+                let s = |k: &str| j.get(k).and_then(Value::as_str).filter(|v| !v.is_empty()).map(str::to_string);
+                Some(((s("agent")?, s("session_id")?), s("id")?))
+            })
+            .collect();
+        let _guard = self.registry.lock().await;
+        let rows = self.store.run("SELECT * FROM threads WHERE kind = 'side'", vec![]).await?;
+        let mut changed = 0;
+        for thread in rows.iter().map(Thread::of) {
+            let segments = self.segments(&thread.id).await?;
+            let job = segments.iter().find_map(|s| owned.get(&(thread.agent.clone(), s.session_id.clone())).cloned());
+            let marked = thread.title.as_deref().is_some_and(|t| t.starts_with(crate::jobs::TITLE_MARK.trim_end()));
+            // a trigger's or a watcher's own conversation shown before (« ⚡ … », « Veilleur : … »): hidden work too
+            let work = work_kind(thread.title.as_deref());
+            let (kind, origin) = match (job, marked, work) {
+                (Some(job), _, _) => ("task", json!({"kind": "task", "job": job})),
+                (None, true, _) => ("task", json!({"kind": "task", "job": null})),
+                (None, false, Some(work)) => ("routine", json!({"kind": work})),
+                (None, false, None) => continue,
+            };
+            self.store
+                .run(
+                    "UPDATE threads SET kind = ?, hidden = 1, origin = ?, updated_at = ? WHERE id = ?",
+                    vec![text(kind), text(&origin.to_string()), text(&iso(utcnow())), text(&thread.id)],
+                )
+                .await?;
+            self.store
+                .run(
+                    "UPDATE notifications SET read_at = ? WHERE thread_id = ? AND read_at IS NULL",
+                    vec![text(&iso(utcnow())), text(&thread.id)],
+                )
+                .await?;
+            // its cards (a held approval, a « Panier prêt ») show where it reports now: a task's asker, else main
+            let sessions: Vec<String> = segments.iter().map(|g| g.session_id.clone()).collect();
+            let to = origin
+                .get("job")
+                .and_then(Value::as_str)
+                .and_then(|j| crate::jobs::load(&config, j))
+                .and_then(|j| j.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
+            crate::card_place::report_moved(&config, &thread.agent, &sessions, to);
+            changed += 1;
+        }
+        if changed > 0 {
+            tracing::info!(threads = changed, "background tasks', triggers' and watchers' conversations hidden (one conversation per agent)");
+        }
+        Ok(changed)
     }
 
     /// Appends a session as the thread's next segment (a migration moving the conversation, a test).
@@ -1180,7 +1320,13 @@ async fn resolve(State(state): State<AppState>, q: QueryMap) -> ApiResult<Respon
     let threads = threads_of(&state);
     let thread = match (q.get("session_id").filter(|s| !s.is_empty()), q.get("c").filter(|s| !s.is_empty())) {
         (Some(session), _) => {
-            threads.resolve(&agent, session).await.map_err(unavailable)?.ok_or_else(HttpError::not_found)?
+            let found = threads.resolve(&agent, session).await.map_err(unavailable)?.ok_or_else(HttpError::not_found)?;
+            // a background task's own conversation: the one it shows in (an old notification's `session_id`)
+            if found.kind == "task" {
+                threads.shown_thread(&agent, session).await.map_err(unavailable)?
+            } else {
+                found
+            }
         }
         (None, Some(c)) => threads.named(Some(&agent), c).await?.1,
         _ => return Err(HttpError::new(422, "session_id or c is required")),
@@ -1216,7 +1362,7 @@ async fn link(
     Json(body): Json<LinkBody>,
 ) -> ApiResult<Response> {
     let threads = threads_of(&state);
-    let (agent, thread) = threads.named(agent_param_of(&state, body.agent.as_deref())?.as_ref(), &id).await?;
+    let (agent, thread) = threads.named_exact(agent_param_of(&state, body.agent.as_deref())?.as_ref(), &id).await?;
     threads.link(&agent, &thread, &body.session_id).await?;
     let thread = threads.get(&thread.id).await?.unwrap_or(thread);
     Ok(web::ok(served(&threads, &agent, &thread, true).await.map_err(unavailable)?))
@@ -1250,7 +1396,7 @@ async fn rename(
     Json(body): Json<ThreadPatch>,
 ) -> ApiResult<Response> {
     let threads = threads_of(&state);
-    let (agent, thread) = threads.named(agent_param_of(&state, body.agent.as_deref())?.as_ref(), &id).await?;
+    let (agent, thread) = threads.named_exact(agent_param_of(&state, body.agent.as_deref())?.as_ref(), &id).await?;
     let title = body.title.as_deref().map(str::trim).filter(|t| !t.is_empty());
     threads
         .store
@@ -1288,7 +1434,7 @@ async fn delete_thread(
         return relayed;
     }
     let threads = threads_of(&state);
-    let (agent, thread) = threads.named(agent_param(&state, &q)?.as_ref(), &id).await?;
+    let (agent, thread) = threads.named_exact(agent_param(&state, &q)?.as_ref(), &id).await?;
     if thread.kind == "main" && crate::family_thread::is_common(&state.config(), &agent.name) {
         return Err(HttpError::new(409, "the family's conversation is everyone's: it can't be deleted"));
     }
@@ -1423,9 +1569,7 @@ async fn timeline_route(
         None => Vec::new(),
     };
     crate::bg_work::saw(&agent.name, &thread.id, subagents.len(), now);
-    let lang = crate::handback::language_of(&config, &agent);
-    let background =
-        crate::bg_work::entries(&launched, &subagents, &agent.name, &lang, crate::handback::today(&config), now);
+    let background = crate::bg_work::entries(&launched, &subagents, &agent.name, now);
     let pending = json!({"run": run, "queue": queue, "tasks": tasks, "background": background,
                          "approvals": approvals, "questions": questions});
     let common = crate::family_thread::is_common(&config, &agent.name) && thread.kind == "main";

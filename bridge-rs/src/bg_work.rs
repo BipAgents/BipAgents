@@ -114,56 +114,23 @@ pub fn title_of(text: &str) -> String {
     format!("{}…", cut.trim_end_matches([',', ';', ':', ' ']))
 }
 
-/// A work's line on the working line (Alex 04/12: « que le Bip montre qu'il travaille sur ce sujet en particulier »):
-/// its title or goal in plain words (handback.rs `plain_point`: no ids, paths, codes, tool names; dates as people say
-/// them), one short line cut on a word, then « … » — « Analyse tes dépenses de novembre… ». None when nothing plain is
-/// left (the apps then say their usual « Je réfléchis… »).
-pub fn line_of(title: &str, lang: &str, today: chrono::NaiveDate) -> Option<String> {
-    let first = text_line(title);
-    let plain = crate::handback::plain_point(&first, lang, today)?;
-    let words = plain.trim().trim_end_matches(['.', '…', '!', ';', ':', ',']).trim_end();
-    if !words.chars().any(char::is_alphanumeric) {
-        return None;
-    }
-    let shown = cut_on_word(words, LINE_CHARS);
-    Some(format!("{}…", shown.trim_end_matches('…')))
-}
-
-/// A line's longest (its words; the apps' working line holds two lines at most).
-pub const LINE_CHARS: usize = 60;
-
-fn text_line(text: &str) -> String {
-    tk::squeeze(text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""))
-}
-
-fn cut_on_word(text: &str, n: usize) -> String {
-    if text.chars().count() <= n {
-        return text.to_string();
-    }
-    let head: String = text.chars().take(n).collect();
-    let cut = head.rfind(' ').filter(|i| *i > n / 2).map_or(head.as_str(), |i| &head[..i]);
-    cut.trim_end_matches([',', ';', ':', ' ', '-']).to_string()
-}
-
 /// The conversation's `pending.background`: its tasks at work (from jobs.rs `launched_all`), then its sub-agents;
-/// oldest first. `line`: the work's subject for the working line (`line_of`, in `lang`), when it has a plain one; the
-/// raw title never goes on the wire (review 04/12).
-pub fn entries(tasks: &[Dict], subagents: &[Subagent], agent: &str, lang: &str, today: chrono::NaiveDate, now: f64) -> Vec<Value> {
+/// oldest first. `line`: always null since 09/12 (design « Tâches sans sous-conversation »: the working line says the
+/// agent's usual words, never the work's title — no header, no « task » label); the raw title never goes on the wire.
+pub fn entries(tasks: &[Dict], subagents: &[Subagent], agent: &str, now: f64) -> Vec<Value> {
     let mut out: Vec<(f64, Value)> = Vec::new();
     for job in tasks.iter().filter(|j| crate::jobs::at_work_now(j, now)) {
         let started = ["started", "created"].iter().find_map(|k| job.get(*k).and_then(Value::as_f64)).unwrap_or(now);
-        let title = tk::str_or_empty(job.get("title"));
         out.push((
             started,
             json!({"id": tk::str_or_empty(job.get("id")), "kind": "task", "agent": tk::str_or_empty(job.get("agent")),
-                   "started": started, "line": line_of(&title, lang, today)}),
+                   "started": started, "line": Value::Null}),
         ));
     }
     for sub in subagents {
         out.push((
             sub.started,
-            json!({"id": sub.id, "kind": "subagent", "agent": agent, "started": sub.started,
-                   "line": line_of(&sub.title, lang, today)}),
+            json!({"id": sub.id, "kind": "subagent", "agent": agent, "started": sub.started, "line": Value::Null}),
         ));
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -278,31 +245,13 @@ mod tests {
         assert!(t.ends_with('…') && t.chars().count() <= TITLE_CHARS && long.starts_with(t.trim_end_matches('…')));
     }
 
-    fn day() -> chrono::NaiveDate {
-        chrono::NaiveDate::from_ymd_opt(2026, 12, 4).unwrap()
-    }
-
     #[test]
-    fn the_subject_of_a_work_in_plain_words_on_one_short_line() {
-        let l = |t: &str, lang: &str| line_of(t, lang, day());
-        assert_eq!(l("Comparer les mutuelles", "fr").as_deref(), Some("Comparer les mutuelles…"));
-        assert_eq!(l("Analyse tes dépenses de novembre.", "fr").as_deref(), Some("Analyse tes dépenses de novembre…"));
-        assert_eq!(l("Compare health insurers", "en").as_deref(), Some("Compare health insurers…"));
-        assert_eq!(l("Krankenkassen vergleichen", "de").as_deref(), Some("Krankenkassen vergleichen…"));
-        assert_eq!(l("Comparar seguros médicos", "es").as_deref(), Some("Comparar seguros médicos…"));
-        assert_eq!(l("Zorgverzekeringen vergelijken", "nl").as_deref(), Some("Zorgverzekeringen vergelijken…"));
-        // the first line only, dates as people say them, no id nor path
-        assert_eq!(l("Rappels du 2026-12-05\ndétails", "fr").as_deref(), Some("Rappels de demain…"));
-        assert_eq!(l("Trier les mails (id 98765432)", "fr").as_deref(), Some("Trier les mails…"));
-        // machine words only: nothing (the usual « Je réfléchis… »)
-        assert_eq!(l("run notebook_fill on /home/x/data.json", "en"), None);
-        assert_eq!(l("", "fr"), None);
-        // cut on a word
-        let long = l("Comparer les offres de mutuelle des cinq grandes compagnies pour une famille de quatre", "fr").unwrap();
-        assert!(long.ends_with('…') && long.chars().count() <= LINE_CHARS + 1 && !long.contains("quatre"), "{long}");
-        // in the page's entries
-        let e = entries(&[job("running", json!({}))], &[], "vie", "fr", day(), 400.0);
-        assert_eq!(e[0]["line"], "Comparer les mutuelles…");
+    fn the_working_line_never_carries_the_works_title() {
+        // 09/12: the agent's usual working words, no task title, no header
+        let e = entries(&[job("running", json!({}))], &[], "vie", 400.0);
+        assert!(e[0]["line"].is_null(), "{e:?}");
+        let sub = Subagent { id: "d1".into(), title: "Comparer".into(), started: 1.0 };
+        assert!(entries(&[], &[sub], "vie", 400.0)[0]["line"].is_null());
     }
 
     fn job(state: &str, extra: Value) -> Dict {
@@ -317,22 +266,22 @@ mod tests {
     #[test]
     fn a_task_at_work_until_its_message_is_written() {
         let running = job("running", json!({}));
-        let e = entries(&[running], &[], "vie", "fr", day(), 400.0);
+        let e = entries(&[running], &[], "vie", 400.0);
         assert_eq!(e.len(), 1);
         assert_eq!((e[0]["kind"].as_str(), e[0]["agent"].as_str()), (Some("task"), Some("vie")));
         assert_eq!(e[0]["started"], 110.0);
         // over, its message not written yet: still at work; written: no more
         let over = job("done", json!({"finished": 300.0}));
-        assert_eq!(entries(std::slice::from_ref(&over), &[], "vie", "fr", day(), 400.0).len(), 1);
-        assert!(entries(&[over], &[], "vie", "fr", day(), 300.0 + crate::jobs::LINE_HANDBACK_MAX + 1.0).is_empty());
+        assert_eq!(entries(std::slice::from_ref(&over), &[], "vie", 400.0).len(), 1);
+        assert!(entries(&[over], &[], "vie", 300.0 + crate::jobs::LINE_HANDBACK_MAX + 1.0).is_empty());
         let told = job("done", json!({"finished": 300.0, "handed_back": {"by_agent": true}}));
-        assert!(entries(&[told], &[], "vie", "fr", day(), 400.0).is_empty());
+        assert!(entries(&[told], &[], "vie", 400.0).is_empty());
         // over without a result (it failed, the person's stop): no more either
         let failed = job("failed", json!({"finished": 300.0}));
         let stopped = job("done", json!({"finished": 300.0, "reason": "stopped"}));
-        assert!(entries(&[failed, stopped], &[], "vie", "fr", day(), 400.0).is_empty());
+        assert!(entries(&[failed, stopped], &[], "vie", 400.0).is_empty());
         // waiting its turn (room): at work
-        assert_eq!(entries(&[job("paused", json!({"reason": "memory"}))], &[], "vie", "fr", day(), 400.0).len(), 1);
+        assert_eq!(entries(&[job("paused", json!({"reason": "memory"}))], &[], "vie", 400.0).len(), 1);
         assert!(e[0].get("title").is_none(), "no raw title on the wire");
     }
 
@@ -340,7 +289,7 @@ mod tests {
     /// room only until the person is told it goes once there is room (`WAIT_TOLD_AFTER`); a move while it lasts.
     #[test]
     fn a_long_wait_does_not_keep_the_line_spinning() {
-        let at = |extra: Value, now: f64| entries(&[job("paused", extra)], &[], "vie", "fr", day(), now).len();
+        let at = |extra: Value, now: f64| entries(&[job("paused", extra)], &[], "vie", now).len();
         assert_eq!(at(json!({"reason": "credit"}), 400.0), 0, "the credit's wait has no end");
         assert_eq!(at(json!({"reason": "space", "waiting_since": 300.0}), 400.0), 1, "a short wait for room");
         assert_eq!(at(json!({"reason": "memory", "waiting_since": 300.0, "wait_told": true}), 400.0), 0, "told: no more");
@@ -352,7 +301,7 @@ mod tests {
     #[test]
     fn sub_agents_after_tasks_oldest_first_and_counted_for_the_home() {
         let sub = Subagent { id: "deleg_1".into(), title: "Lire".into(), started: 50.0 };
-        let e = entries(&[job("running", json!({}))], &[sub], "vie", "fr", day(), 400.0);
+        let e = entries(&[job("running", json!({}))], &[sub], "vie", 400.0);
         assert_eq!(e[0]["kind"], "subagent");
         assert_eq!(e[1]["kind"], "task");
         saw("bgtest", "t_a", 2, 1000.0);

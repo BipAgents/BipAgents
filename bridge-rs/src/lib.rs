@@ -218,6 +218,7 @@ pub mod handback;
 pub mod bg_work;
 pub mod health;
 pub mod jobs;
+pub mod key_comments;
 pub mod task_cost;
 pub mod mail_scan;
 pub mod mail_rules;

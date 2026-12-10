@@ -80,11 +80,22 @@ impossible).
 | `kind` | What | Listed by default | Created by |
 |---|---|---|---|
 | `main` | The agent's single ongoing conversation (« Discussion »). Exactly one per agent. | yes (first) | adoption (§8) or the first message |
-| `side` | Another conversation of the person with the agent (« Historique »), including a background task's own conversation (`origin.kind = task`) | yes | the app, a task, the first sight of an unknown root session |
+| `side` | Another conversation of the person with the agent (« Historique » of the apps 1.1) | yes | the app, the first sight of an unknown root session |
+| `task` | A background task's own conversation (`origin = {kind: task, job}`), under the hood only (09/12, « Tâches sans sous-conversation »: one conversation per agent). Its link, its pages and a message sent to it are the conversation it shows in (`shown_thread`: the one it was asked from, else `main`); its pushes and cards go there, once | no | the task's start (jobs.rs `launch`), the first sight of a session a task names or titled « 🧩 … »; the `side` ones of before are hidden at start (`hide_task_threads`) |
 | `routine` | A routine's run (`cron_<job>_<date>_<time>`, `local-<sha256>` on v0.22.5). Its report goes to its origin thread (Hermes patch 0019) or to `main` as a Boîte message; the run itself is a hidden thread | no | the first sight of a routine session |
 | `pair` | Two agents' own conversation (agent_pairs.rs) | no | the household link |
 | `live` | A Live call's throwaway session (live_brief.rs) | no | the Live call |
 | `room` | A group discussion: rooms.rs keeps its store (`data_dir/rooms/<id>.json`), served as the thread `room:<id>` (§6.6) | `GET /v1/threads?kind=room` | rooms.rs |
+
+A background task shows in the conversation it was asked from only (09/12): the agent's usual working line
+(`pending.background`, no title), at most `PER_TASK` (2) key comments the task's run writes with `tell_person`
+(key_comments.rs: ordinary messages of the agent, 200 characters, plain words, one per 10 min per conversation, never
+twice the same, held 60 s and dropped when the result comes first; the conversation's agent gets them as a note with
+the person's next message), its cards and questions, and its result (handback.rs). Its first message carries the
+conversation's last exchanges (jobs.rs `context_note`: 6 messages, ~2,000 tokens, no hidden notes). Each message of
+the person there carries a hidden « Under way » note (jobs.rs `under_way_note`: the agent's tasks from there, id,
+title, age); the agent routes the words itself with `tell_task(id, text)` (steered into the run, kept for a waiting
+task, a task over started again with them) or `stop_task(id)` — the person never picks a task.
 
 `hidden` threads are returned with `include_hidden=1` only. A sub-agent's run (`delegate_task`), a branch or a reset
 child is never a segment of anything: it is ignored.
@@ -110,8 +121,8 @@ thread t_…  (kind main)
   migration moving the person's main conversation to a new session, a hand-over continued elsewhere. The thread's
   history then reads both. `POST /v1/threads/{id}/segments {session_id}` (bridge key; used by migrations and tests).
 - **Resolving any session id** (`resolve(agent, session_id)`): a known segment → its thread; else walk
-  `parent_session_id` up to a known segment (and append the chain); else a routine session → its routine thread; else
-  a root session → a new `side` thread (adopted lazily). This is what makes an old push, a search hit or an old
+  `parent_session_id` up to a known segment (and append the chain); else a task's session → its hidden `task` thread;
+  else a routine session → its routine thread; else a root session → a new `side` thread (adopted lazily). This is what makes an old push, a search hit or an old
   `session_id` from an app land on the live thread.
 
 ### Storage (bridge.db)
@@ -300,11 +311,11 @@ Answer:
   background tasks launched from this conversation are still under way, in this agent or in another one it started
   there: jobs.rs `launched_from`; `POST /v1/threads/{t}/stop` stops them, so the apps keep the stop button while it is
   above 0, after the turn too), `background` (04/12, bg_work.rs: the work launched from here at work now, oldest first,
-  `[{id, kind: task|subagent, agent, title, started, line}]` (`line`: its subject ready for the working line, plain
-  words cut on a word, « Analyse tes dépenses de novembre… »; null when nothing plain is left) — a task under way, or over until the agent's message about it is
+  `[{id, kind: task|subagent, agent, started, line}]` (`line`: always null since 09/12 — the apps say their usual words,
+  never a task's title) — a task under way, or over until the agent's message about it is
   written; a sub-agent Hermes runs in the background until its report comes. While it is not empty and no turn runs, the
-  apps show the agent working exactly as during a turn, their usual working line, its words the works' `line`s in turn
-  (6 s each; none: their usual words), its clock from the oldest `started`;
+  apps show the agent working exactly as during a turn, their usual working line and words, its clock from the oldest
+  `started`;
   Alex: « ça ne doit pas être différent d'une réflexion normale »), the approvals and the questions waiting (the run
   hub's). Each card carries `id`: the item it becomes once answered (`a_…`, also
   `item_id` in the run's `approval.request` / `clarify.request` events), so a card is one row on every device and
@@ -897,6 +908,8 @@ ship right after): the push carries the pointer only, no legacy field (`run_id` 
  "v": 2, "n": "n_01JBX…", "t": "reply", "agent": "vie", "c": "t_01JBX…", "m": "m_3f9a…", "r": "r_123"}
 ```
 
+- `c`: never a hidden work conversation (a background task's, a routine's run, a pair's): the conversation the person
+  sees for it (09/12, threads `shown_thread`: the one a task was asked from, else `main`), and then no `m`.
 - `t`: the type (§9.1); `r`: what it is about (the run, the approval's or question's request, the card, the job, the
   held e-mail, the meet); `c` absent: no conversation (a card for the Boîte, a family note: the app opens the agent
   or the Boîte); `m` absent: the message was not stored within the wait (the app opens the conversation at its end,

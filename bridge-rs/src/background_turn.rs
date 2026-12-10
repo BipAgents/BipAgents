@@ -599,6 +599,17 @@ impl Pipeline {
         self.hermes.create_numbered_session(agent, title, named).await
     }
 
+    /// `work_session`, adopted at once as a hidden `routine` thread whose origin says what work it is (`work`: « trigger »,
+    /// « watcher »): never one of the person's conversations (design 09/12, Alex: no sub-conversation at all); what it
+    /// tells goes to the conversation the person sees (`deliver`).
+    pub async fn work_session_hidden(&self, agent: &AgentConfig, title: &str, kept: &str, work: &str) -> Result<String, HermesError> {
+        let session = self.work_session(agent, title, kept).await?;
+        if let Some(threads) = self.threads() {
+            threads.adopt(agent, &session, title, "routine", serde_json::json!({"kind": work})).await;
+        }
+        Ok(session)
+    }
+
     /// The turn started: its run id and session. The hub follows it from here (its end is not pushed: `deliver`).
     pub async fn start(&self, turn: &Turn) -> Result<(String, String), NotRun> {
         if turn.kind.needs_credit() && self.credit_used() {
@@ -833,6 +844,27 @@ impl Pipeline {
         self.deliver_as(d, true).await
     }
 
+    /// `d` moved to the conversation the person sees when its session is hidden work (None: it is not, or nothing
+    /// tells): a Boîte message there (a reply written in the hidden conversation copied as the bridge's words).
+    async fn shown_delivery(&self, d: &Delivery) -> Option<Delivery> {
+        if d.session.is_empty() {
+            return None;
+        }
+        let threads = self.threads()?;
+        let thread = threads.thread_of(&d.agent, &d.session).await?;
+        if !thread.hidden || thread.kind == "main" || crate::family_thread::is_common(&self.config.get(), &d.agent.name) {
+            return None;
+        }
+        let session = match threads.shown_session(&d.agent, &d.session).await {
+            Some(s) => s,
+            None => {
+                let main = threads.main(&d.agent).await.ok()?;
+                threads.line(&d.agent, &main).await.ok()?.last()?.session_id.clone()
+            }
+        };
+        Some(Delivery { session, as_written: false, seen: false, ..d.clone() })
+    }
+
     /// A Boîte message posted in a conversation under the agent's name: kept for the person's next message there
     /// (posted.rs), by its thread (whichever of its sessions the message names, compressed since or not).
     async fn keep_posted(&self, d: &Delivery) {
@@ -857,6 +889,17 @@ impl Pipeline {
     }
 
     async fn deliver_as(&self, d: &Delivery, urgent: bool) -> bool {
+        // a hidden work conversation's (a trigger's, a watcher's, a task's): told in the conversation the person sees
+        // instead (threads `shown_session`: the one a task was asked from, else the main one's tip), as the agent's own
+        // message there, which that conversation's agent did not see (design 09/12: no sub-conversation)
+        let shown;
+        let d = match self.shown_delivery(d).await {
+            Some(moved) => {
+                shown = moved;
+                &shown
+            }
+            None => d,
+        };
         let agent = &d.agent;
         // a report that carries the code word besides what it tells (27/11): told without it, its push and Boîte line
         let said = if code_word_in(&d.text) { without_code_word(&d.text) } else { d.text.clone() };

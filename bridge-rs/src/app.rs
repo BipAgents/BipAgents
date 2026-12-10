@@ -1970,6 +1970,13 @@ pub fn create_app(config: Config, options: AppOptions) -> anyhow::Result<App> {
     crate::jobs::forget_shown_tasks(&config); // 1.2: no proposal, no budget pause left (sub-tasks hidden)
     crate::approval_level::forget_task_lines(&config); // 1.2: nor the auto lines of tasks started at once
     if options.start_background {
+        // 09/12 (one conversation per agent): the tasks' conversations adopted visible before are hidden, once
+        let threads = crate::threads::threads_of(&state);
+        state.spawn(async move {
+            if let Err(exc) = threads.hide_task_threads().await {
+                tracing::warn!(error = %format!("{exc:#}"), "the tasks' conversations not hidden");
+            }
+        });
         state.start_background();
         state.spawn(queues.run_forever()); // the queues kept before a restart, and looked at again every 10 s
         if !migrated_isolation.is_empty() {

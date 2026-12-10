@@ -1031,7 +1031,7 @@ async fn session_of(pipeline: &Pipeline, agent: &AgentConfig, t: &Trigger) -> Op
     let today = crate::handback::today(&config);
     let day = today.format("%Y-%m-%d").to_string();
     let kept = if t.session_day == day { t.session.as_str() } else { "" };
-    let id = pipeline.work_session(agent, &session_title(&t.name, today), kept).await.ok()?;
+    let id = pipeline.work_session_hidden(agent, &session_title(&t.name, today), kept, "trigger").await.ok()?;
     if id != t.session {
         let (tid, sid) = (t.id.clone(), id.clone());
         change(&config, |store| {
