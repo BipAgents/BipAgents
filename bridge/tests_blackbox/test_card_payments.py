@@ -551,6 +551,27 @@ def test_the_delivery_is_one_of_the_agents_coordonnees_and_shown_with_the_paymen
         chrome.stop()
 
 
+def test_details_given_inside_the_purchase_are_one_line_of_its_payment_card(bridges, fakes):
+    """Owner 10/12: the person's own details its browser typed into the shop inside this purchase, with no card of
+    their own (contact_sites.rs, the browser's note), are one short line at the very end of the payment card, once; the
+    site is then remembered as given."""
+    chrome = FakeChrome()
+    try:
+        bridge = pay_bridge(bridges, fakes, chrome)
+        turn_on(bridge)
+        bridge.post("/v1/vault", headers=AUTH, json=CARD)
+        note = bridge.data / "browsers" / "vie" / "contact-given.json"
+        note.write_text(json.dumps([{"s": "boutique.example", "k": ["email", "address"], "t": time.time()}]))
+        _, asked = pay(bridge, ARGS, hermes="decline", app=None)
+        assert asked.endswith("Approve in the BipAgents app with the card's security code. Details given to "
+                              "boutique.example: email, address."), asked
+        assert json.loads((bridge.data / "contact-sites.json").read_text())["vie"] == ["boutique.example"]
+        _, again = pay(bridge, ARGS, hermes="decline", app=None)
+        assert again and "Details given" not in again, again
+    finally:
+        chrome.stop()
+
+
 def test_a_single_use_card_waits_for_its_new_numbers(bridges, fakes):
     chrome = FakeChrome()
     try:

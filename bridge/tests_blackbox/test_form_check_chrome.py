@@ -67,6 +67,9 @@ def browser(monkeypatch):
     (site / "order.html").write_text(FORM.replace("{port}", str(port)))
     (site / "sent.html").write_text("<!doctype html><title>Merci</title><p>Commande reçue")
     (site / "ids.html").write_text(IDS.replace("{port}", str(port)))
+    # the person's own details (contact_sites.rs): a sign-up outside a purchase, and a shop's checkout
+    (site / "signup.html").write_text(FORM.replace("{port}", str(port)))
+    (site / "checkout.html").write_text(FORM.replace("{port}", str(port)))
     other = f"http://localhost:{port}"
     (site / "links.html").write_text(f"""<!doctype html><meta charset="utf-8"><title>Lettre</title>
 <a id="track" href="{other}/sent.html?upn={UPN}">Voir la commande</a>
@@ -189,3 +192,50 @@ def test_a_secret_to_another_site_is_still_refused(browser):
     said = browser.tool("navigate", url=f"{other}/sent.html?d={UPN}x")
     assert said.startswith("Not sent to localhost: it carries a long encoded block"), said
     assert browser.page("location.pathname") == "/order.html"
+
+
+def own_details(browser, given=()):
+    """What the bridge writes for the agent's browser at a read of its contact details (contact_sites.rs `FILE`): the
+    person's own e-mail and first address line as salted digests, and the sites they were given to."""
+    salt = "5a17" * 8
+
+    def digest(kind, value):
+        return hashlib.sha256(f"{salt}\0{kind}\0{value}".encode()).digest()[:12].hex()
+    (browser.dir / "contact-sites.json").write_text(json.dumps({
+        "salt": salt, "own": [{"k": "email", "h": digest("email", "camille@example.org")},
+                              {"k": "address", "h": digest("address", "1 rue de l essai")}],
+        "given": list(given)}))
+
+
+def test_the_persons_own_details_to_a_new_site_wait_for_their_card(browser):
+    """Owner 10/12 (« Une carte »): the person's own e-mail or address typed into a site that never had them is not
+    typed; the agent is told to ask their card (vault_give_contact_details). Someone else's details are typed. Once the
+    site was given, typed."""
+    own_details(browser)
+    browser.tool("navigate", url=f"{browser.base}/signup.html")
+    said = browser.tool("type_text", selector="#name", text="camille@example.org")
+    assert said.startswith("Not typed: your person's own contact details (email) go to 127.0.0.1"), said
+    assert "vault_give_contact_details" in said and "Donner tes coordonnées à 127.0.0.1 ?" in said, said
+    assert browser.page("document.getElementById('name').value") == ""
+    said = browser.tool("type_text", selector="#message", text="Livrer au 1, rue de l'Essai, 00100 Testville")
+    assert said.startswith("Not typed: your person's own contact details (address)"), said
+    said = browser.tool("type_text", selector="#name", text="sam@example.org")   # not the person's: typed
+    assert "Not typed" not in said, said
+    assert browser.page("document.getElementById('name').value") == "sam@example.org"
+    own_details(browser, given=["127.0.0.1"])   # their « Oui » on the card
+    said = browser.tool("type_text", selector="#message", text="camille@example.org")
+    assert "Not typed" not in said, said
+    assert browser.page("document.getElementById('message').value") == "camille@example.org"
+    assert not (browser.dir / "contact-given.json").exists()
+
+
+def test_inside_a_checkout_the_persons_details_go_with_no_card_noted_for_the_payment_card(browser):
+    """Owner 10/12: inside a purchase (a checkout page) the person's own details are typed with no card of their own;
+    the browser notes the site and what went there, for the one line of the payment card (card_pay.rs)."""
+    own_details(browser)
+    browser.tool("navigate", url=f"{browser.base}/checkout.html")
+    said = browser.tool("type_text", selector="#name", text="camille@example.org")
+    assert "Not typed" not in said, said
+    assert browser.page("document.getElementById('name').value") == "camille@example.org"
+    noted = json.loads((browser.dir / "contact-given.json").read_text())
+    assert [(n["s"], n["k"]) for n in noted] == [("127.0.0.1", ["email"])], noted

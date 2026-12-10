@@ -502,6 +502,8 @@ pub async fn call(state: &crate::app::AppState, agent: &AgentConfig, name: &str,
                     return tool_text("The vault could not be read right now. Tell the person.", true);
                 }
             };
+            // the browser told which details are the person's own: their first time to a site asks a card (contact_sites.rs)
+            crate::contact_sites::write_for(&config, &agent.name, &entries);
             if entries.is_empty() {
                 return tool_text(
                     "The person keeps no contact details for you in their vault. Ask them, or tell them they can add \
@@ -543,6 +545,9 @@ pub async fn call(state: &crate::app::AppState, agent: &AgentConfig, name: &str,
         }
         SAVE => match state.vault.save_contact(&config, agent, arguments).await {
             Ok(item) => {
+                if let Ok(entries) = state.vault.contacts_for(&config, &agent.name) {
+                    crate::contact_sites::write_for(&config, &agent.name, &entries);
+                }
                 let mark = mark(&item.id, &item.label);
                 note_mark(state, &agent.name, crate::vault_logins::SERVER_NAME, name, &mark).await;
                 tracing::info!(agent = %agent.name, item = %item.id, "contact details saved by the agent");

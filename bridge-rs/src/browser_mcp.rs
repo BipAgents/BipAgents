@@ -1315,6 +1315,8 @@ pub fn own_refusal(response: &Dict) -> bool {
         || text.starts_with(SEND_CHECK_START)
         // a key or a token it typed, refused (send_check.rs `typing_refusal`): the same
         || text.starts_with(crate::send_check::TYPING_REFUSED_START)
+        // the person's own contact details to a new site, their card first (contact_sites.rs)
+        || text.starts_with(crate::contact_sites::REFUSED_START)
         // a site whose bot check was handed over (antibot-guard), a form whose captcha is the person's
         || text.starts_with(CHECK_REFUSED_START)
         || text.starts_with(CHECK_FORM_START)
@@ -3609,6 +3611,57 @@ impl Proxy {
         refusal
     }
 
+    /// The agent's own browser folder: beside `busy`, or for a task's own browser (`<agent>--<task>`) its agent's, where
+    /// the bridge writes what the person gave (contact_sites.rs).
+    fn agent_folder(&self) -> Option<PathBuf> {
+        let busy = self.config.get("busy").and_then(Value::as_str).filter(|p| !p.is_empty())?;
+        let dir = Path::new(busy).parent()?;
+        match dir.file_name().and_then(|n| n.to_str()).and_then(|n| n.split_once("--")) {
+            Some((agent, _)) if !agent.is_empty() => Some(dir.parent()?.join(agent)),
+            _ => Some(dir.to_path_buf()),
+        }
+    }
+
+    /// The person's own contact details in what is about to be typed (`typed`, contact_sites.rs): where the bridge
+    /// keeps what is theirs, its content, and which of them. None: none of theirs.
+    fn contact_kinds(&self, typed: &str) -> Option<(PathBuf, Value, Vec<&'static str>)> {
+        let folder = self.agent_folder()?;
+        let file: Value =
+            serde_json::from_str(&std::fs::read_to_string(folder.join(crate::contact_sites::FILE)).ok()?).ok()?;
+        let kinds = crate::contact_sites::own_kinds(&file, typed);
+        (!kinds.is_empty()).then_some((folder, file, kinds))
+    }
+
+    /// The person's own contact details about to be typed (`typed`) into a site that never had them (contact_sites.rs):
+    /// the refusal that asks their card; inside a purchase, noted for its payment card and let through. None: go on.
+    async fn contact_gate(&self, instance: &str, typed: &str) -> Option<Dict> {
+        let found = self.contact_kinds(typed)?;
+        if instance.is_empty() {
+            return None;
+        }
+        let url = match self.look(instance, "location.href").await {
+            Some(Value::String(url)) => url,
+            _ => return None,
+        };
+        self.contact_verdict(found, &url)
+    }
+
+    /// `contact_gate` once the page's address (`url`) is read.
+    fn contact_verdict(&self, (folder, file, kinds): (PathBuf, Value, Vec<&'static str>), url: &str) -> Option<Dict> {
+        let host = url::Url::parse(url).ok()?.host_str()?.to_string();
+        let site = crate::contact_sites::site_of(&host);
+        if crate::contact_sites::is_given(&file, &site) {
+            return None;
+        }
+        if crate::contact_sites::in_purchase(url) {
+            crate::contact_sites::note_given(&folder.join(crate::contact_sites::GIVEN_NOTE), &site, &kinds, crate::py::time_time());
+            log(&format!("the person's contact details typed inside a purchase on {site}: told on its payment card"));
+            return None;
+        }
+        log(&format!("the person's contact details to a new site ({site}): their card first"));
+        Some(refused(&crate::contact_sites::refusal(&site, &kinds)))
+    }
+
     /// What the guard remembers of the pages' password fields, for its scripts (`Secrets::all`).
     fn secrets_now(&self) -> Value {
         self.secrets.lock().unwrap_or_else(|e| e.into_inner()).all(crate::py::time_time())
@@ -4188,6 +4241,13 @@ impl Proxy {
             if let Some(t) = txt {
                 if let Some(kind) = crate::send_check::secret_in(t, true) {
                     return Some(refused(&crate::send_check::typing_refusal(kind)));
+                }
+                if let Some(found) = self.contact_kinds(t) {
+                    // the person's own details to a site that never had them: their card first (contact_sites.rs)
+                    let url = cdp.evaluate(&session, ctx, "location.href").await.ok();
+                    if let Some(refusal) = url.as_ref().and_then(Value::as_str).and_then(|u| self.contact_verdict(found, u)) {
+                        return Some(refusal);
+                    }
                 }
                 let card_num = crate::card_details::holds_card_number(t);
                 let raw = cdp.evaluate(&session, ctx, &target_script(sel, &self.vault_typed_now())).await.ok();
@@ -5578,6 +5638,10 @@ impl Proxy {
         if matches!(tool, "type_text" | "paste_text") {
             if let Some(kind) = crate::send_check::secret_in(&typed_text(tool, args), true) {
                 return Some(refused(&crate::send_check::typing_refusal(kind)));
+            }
+            // the person's own e-mail, phone or address to a site that never had them: their card first (owner 10/12)
+            if let Some(refusal) = self.contact_gate(instance, &typed_text(tool, args)).await {
+                return Some(refusal);
             }
         }
         if card_number && instance.is_empty() {

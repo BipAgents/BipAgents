@@ -34,6 +34,9 @@
 //!   `settled_by_level`). A new version of a document in their online documents goes through too since 10/12
 //!   (drives_write.rs); another type still asks here.
 //!
+//! - **the person's own contact details given to a new site** (contact_sites.rs, owner 10/12: « Une carte »):
+//!   « Donner tes coordonnées à <site> ? », once per site (`contact_site`).
+//!
 //! The other kinds are critical (approval_level.rs: always asked, whatever the level). Not a Python module.
 
 use std::collections::HashMap;
@@ -128,6 +131,7 @@ pub fn kind_of(item: &Dict) -> &'static str {
         Some(NOTES_WRITE) => NOTES_WRITE,
         Some(NOTES_CHANGE) => NOTES_CHANGE,
         Some(NOTES_DELETE) => NOTES_DELETE,
+        Some(crate::contact_sites::KIND) => crate::contact_sites::KIND,
         Some(CALENDAR_WRITE) => CALENDAR_WRITE,
         Some(CALENDAR_WRITE_OUTLOOK) => CALENDAR_WRITE,
         // Outlook's mails tidied (outlook_mail.rs `mail_bulk`): the same kinds as the IMAP boxes' cards

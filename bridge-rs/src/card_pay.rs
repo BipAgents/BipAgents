@@ -1527,6 +1527,9 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
         Some((_, provider)) => hosted_note(&message, provider, &host),
         None => message,
     };
+    // the person's own details its browser typed inside this purchase, with no card of their own (owner 10/12,
+    // contact_sites.rs): one short line on this card, at its very end (` Details given to <site>: email, address.`)
+    let message = format!("{message}{}", crate::contact_sites::payment_note(&config, &agent.name, py::time_time()));
     let about = About {
         message: message.clone(),
         merchant: merchant.clone(),
