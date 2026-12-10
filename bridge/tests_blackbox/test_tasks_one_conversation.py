@@ -372,3 +372,13 @@ def test_triggers_and_watchers_conversations_are_hidden_work(bridges, fakes):
     hidden = {t["tip"]: t for t in get(bridge, "/v1/threads", agent="wellness", include_hidden=1)["threads"]}
     assert (hidden["api_trig"]["kind"], hidden["api_trig"]["origin"]) == ("routine", {"kind": "trigger"}), hidden
     assert (hidden["api_watch"]["kind"], hidden["api_watch"]["origin"]) == ("routine", {"kind": "watcher"}), hidden
+
+
+def test_a_task_proposes_nothing_on_its_own(bridges, fakes):
+    """Lab journey 10/12: during a purchase the payment is the person's one card; a task's own offer (« Te mettre un
+    rappel pour le concert ? ») is refused in its run, plainly."""
+    bridge, job = task_running(bridges, fakes)
+    said = call(bridge, "offer_act", {"kind": "reminder", "label": "Te mettre un rappel ?", "about": "Concert",
+                                      "params": {"at": "2027-03-11T09:00", "say": "Concert demain"}}, session=job["session_id"])
+    assert "a background task proposes nothing" in text_of(said), said
+    assert not [c for c in get(bridge, "/v1/approvals", agent="wellness")["items"] if c["run_id"].startswith("bip-offer-")]

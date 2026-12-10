@@ -1053,8 +1053,10 @@ pub async fn message_notes(state: &AppState, agent: &AgentConfig, session: &str,
     // the name the person gave their relatives: a first name already known (first_name.rs)
     let household_name = state.households.name();
     // a feature to discover, at a good moment (feature_tips.rs): the message's signals, the agent busy or not
+    // (busy too while its background work from here is under way: no tip beside a purchase's payment, lab 10/12)
+    let working = !crate::jobs::launched_from(&config, &agent.name, &sessions, main).is_empty();
     let moment = crate::feature_tips::Moment {
-        busy: crate::feature_tips::busy(state, &agent.name, &session),
+        busy: working || crate::feature_tips::busy(state, &agent.name, &session),
         guide: crate::feature_tips::guide_of(&config),
     };
     blocking(move || {

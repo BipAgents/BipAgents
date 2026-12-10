@@ -1634,6 +1634,10 @@ fn mail_links_seen(config: &Config, agent: &str, name: &str, result: &Dict) {
     crate::browsers::seen_links(config, agent, &text);
 }
 
+/// What a proposing tool answers in a background task's run.
+pub const TASK_PROPOSES_NOTHING: &str = "Not now: a background task proposes nothing on its own. If it is worth it, \
+say it in one line of your report.";
+
 /// One tool call. Err: what Python lets through (a store that cannot be read or written): a 500.
 #[allow(clippy::too_many_arguments)]
 pub async fn call_tool(
@@ -2444,6 +2448,12 @@ async fn mcp_call(
             }
         }
         return Ok(answer(refused));
+    }
+    // a background task proposes nothing on its own (a plan, an offer's card): during a purchase the payment is the
+    // person's one card (owner 09/12; lab journey 10/12: a task's « rappel pour le concert ? » beside the payment);
+    // its report may suggest it, the conversation's agent proposes it
+    if crate::agent_proactive::PROPOSING_TOOLS.contains(&name.as_str()) && turn_background {
+        return Ok(answer(tool_text(TASK_PROPOSES_NOTHING, false)));
     }
     let wrote = move |agent: &str, name: &str, arguments: &Dict, result: &mut Dict| {
         if !result.get("isError").map(py::truthy).unwrap_or(false) {
