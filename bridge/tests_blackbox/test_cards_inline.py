@@ -89,16 +89,22 @@ def test_a_card_made_before_placements_or_waiting_for_days_shows_in_the_main_con
     Alex's iPhone, 5/11: the apps draw a card at its `created_at` now); a fresh one with no turn (a routine run by
     Hermes' cron) is in the main one too. An old card is still never placed late in a turn."""
     bridge, _ = mail_bridge(bridges, fakes)
+    fakes.imap.folders.setdefault("Trash", [])
+    fakes.imap.created.append("Trash")
     assert add_mailbox(bridge, fakes).status_code == 201
-    for action, sender in (("move:Tri", "banque.example"), ("archive", "shop.example")):
-        made = mcp_call(bridge, "mail_bulk", {"action": action, "domain": sender}, token=MAIL_TOKEN)
-        assert not made.get("isError"), made
+    # (a trash: what still asks since 10/12)
+    made = mcp_call(bridge, "mail_bulk", {"action": "trash", "domain": "banque.example"}, token=MAIL_TOKEN)
+    assert not made.get("isError"), made
     main = bridge.get("/v1/threads/main", headers=AUTH, params={"agent": "coach"}).json()["id"]
-    assert len(mail_pending(bridge, main)[1]) == 2   # no turn: the main conversation
+    assert len(mail_pending(bridge, main)[1]) == 1   # no turn: the main conversation
     bridge.stop()
     store = bridge.state_dir / "mail" / "tidy.json"
     kept = json.loads(store.read_text())
-    old, stale = kept["cards"]
+    [old] = kept["cards"]
+    # a second card of before, its own decision (as the bridge made them before one decision was one card)
+    stale = {**old, "id": "0123456789ab", "uids": [103], "message_ids": ["<p1@shop.example>"],
+             "groups": [["shop.example", 1]], "sample": ["shop"], "folder": "Archive"}   # another folder: not folded
+    kept["cards"].append(stale)
     old["at"] = time.time() - 8 * 86400            # 28/10: before placements
     stale["at"] = time.time() - 5 * 86400          # placed, then left waiting
     store.write_text(json.dumps(kept))
