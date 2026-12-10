@@ -19,7 +19,7 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use super::profile::{
-    load_skills, read_memory_entries, scan_untrusted_memory_or_skill, write_memory_entries, LoadedProfile,
+    load_skills, scan_untrusted_memory_or_skill, update_memory_entries_locked, LoadedProfile,
 };
 use super::state_db::StateDb;
 use super::tools::{ToolDef, ToolSource};
@@ -771,31 +771,37 @@ pub async fn exec_code(
         "javascript" | "js" | "node" => ("js", "node"),
         other => return Err(format!("execute_code: unsupported language `{other}`")),
     };
-    let _ = std::fs::create_dir_all(&profile.terminal.cwd);
+    let ws = crate::beneath::Dir::open_or_make(&profile.terminal.cwd)
+        .map_err(|e| format!("execute_code workspace error: {e}"))?;
     let fname = format!(".exec_{}.{ext}", &crate::py::uuid4_hex()[..10]);
-    let host_script = profile.terminal.cwd.join(&fname);
-    std::fs::write(&host_script, code).map_err(|e| format!("execute_code write failed: {e}"))?;
+    ws.write_file(std::ffi::OsStr::new(&fname), 0o600, None, |f| {
+        use std::io::Write;
+        f.write_all(code.as_bytes())
+    })
+    .map_err(|e| format!("execute_code write failed: {e}"))?;
 
-    // Run inside the sandboxed workspace (Podman on Linux/aibox, Seatbelt on macOS), then remove temp script.
+    // Run inside the sandboxed workspace (Podman `-w /workspace` on Linux/aibox, Seatbelt on macOS), then remove temp script.
     let mut term_args = Map::new();
     let qname = shlex::try_quote(&fname).unwrap_or_else(|_| fname.clone().into());
     term_args.insert("command".into(), json!(format!("{runner} {qname}")));
     term_args.insert("timeout".into(), json!(timeout));
     let res = super::sandbox_exec::exec_sandboxed_terminal(config, profile, &term_args, approve_risky).await;
-    let _ = std::fs::remove_file(&host_script);
+    let _ = ws.unlink(std::ffi::OsStr::new(&fname));
     res
 }
 
-/// Lists or stops `hermes-*` sandbox containers owned by this agent (never touches arbitrary host PIDs!).
+/// Lists or stops ONLY this agent's own `hermes-<8hex>` sandbox container (Low finding: never touches another agent's container!).
 pub async fn exec_process_manage(profile: &LoadedProfile, args: &Map<String, Value>) -> Result<String, String> {
     let action = args.get("action").and_then(Value::as_str).ok_or("process_manage: missing `action`")?;
     let bin = &profile.terminal.docker_binary;
+    let own_cname = super::sandbox_exec::persistent_container_name(profile);
     match action {
         "list" => {
+            let filter = format!("name=^{own_cname}$");
             let out = tokio::time::timeout(
                 Duration::from_secs(10),
                 tokio::process::Command::new(bin)
-                    .args(["ps", "--filter", "label=hermes-agent=1", "--format", "{{.Names}}\t{{.Status}}"])
+                    .args(["ps", "--filter", &filter, "--format", "{{.Names}}\t{{.Status}}"])
                     .output(),
             )
             .await
@@ -809,22 +815,22 @@ pub async fn exec_process_manage(profile: &LoadedProfile, args: &Map<String, Val
                 .get("target")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .ok_or("process_manage kill: missing `target`")?;
-            let valid = target.starts_with("hermes-")
-                && target.len() <= 24
-                && target.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-            if !valid {
-                return Err("process_manage kill: only `hermes-*` sandbox containers may be stopped".into());
+                .unwrap_or(&own_cname);
+            if target != own_cname {
+                return Err(format!(
+                    "process_manage kill: agent `{}` may only stop its own sandbox container `{own_cname}`",
+                    profile.agent_name
+                ));
             }
             let out = tokio::time::timeout(
                 Duration::from_secs(10),
-                tokio::process::Command::new(bin).args(["rm", "-f", target]).output(),
+                tokio::process::Command::new(bin).args(["rm", "-f", &own_cname]).output(),
             )
             .await
             .map_err(|_| "process_manage kill timed out".to_string())?
             .map_err(|e| format!("process_manage kill failed: {e}"))?;
             if out.status.success() {
-                Ok(format!("Stopped sandbox container `{target}`."))
+                Ok(format!("Stopped sandbox container `{own_cname}`."))
             } else {
                 Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
             }
@@ -833,58 +839,58 @@ pub async fn exec_process_manage(profile: &LoadedProfile, args: &Map<String, Val
     }
 }
 
-fn resolve_path_within(root: &Path, raw: &str) -> Result<PathBuf, String> {
-    let _ = std::fs::create_dir_all(root);
-    let canon_root = std::fs::canonicalize(root).map_err(|e| format!("workspace root invalid: {e}"))?;
-    let candidate = if Path::new(raw).is_absolute() {
-        PathBuf::from(raw)
+/// Converts a user-supplied path (`relative` OR absolute inside `root` OR `/workspace/...`) into a clean plain
+/// relative `PathBuf` strictly inside `root` (no `..`, no leading `/`). Used with `crate::beneath::Dir` so ALL
+/// opens/writes happen via `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` / `openat(O_NOFOLLOW)` — 100% immune
+/// to TOCTOU symlink swaps (Claude Step 3 Blocker #6, Probes P3 & P4)!
+fn relative_within_root(root: &Path, raw: &str, accept_workspace_alias: bool) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel_candidate = if accept_workspace_alias && (trimmed == "/workspace" || trimmed.starts_with("/workspace/")) {
+        PathBuf::from(trimmed.trim_start_matches("/workspace").trim_start_matches('/'))
+    } else if Path::new(trimmed).is_absolute() {
+        let p = Path::new(trimmed);
+        if let Ok(stripped) = p.strip_prefix(root) {
+            stripped.to_path_buf()
+        } else if let Ok(canon_root) = std::fs::canonicalize(root) {
+            p.strip_prefix(&canon_root).ok()?.to_path_buf()
+        } else {
+            return None;
+        }
     } else {
-        canon_root.join(raw)
+        PathBuf::from(trimmed)
     };
-    let mut normalized = PathBuf::new();
-    for comp in candidate.components() {
+    let mut clean = PathBuf::new();
+    for comp in rel_candidate.components() {
         match comp {
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
+            std::path::Component::Normal(n) => clean.push(n),
             std::path::Component::CurDir => {}
-            other => normalized.push(other.as_os_str()),
+            _ => return None,
         }
     }
-    if !normalized.starts_with(&canon_root) {
-        return Err(format!("path `{raw}` escapes the allowed directory"));
-    }
-    // Check EVERY existing component (and symlink target!) up to the leaf to prevent symlink escape (Claude Finding #4).
-    let mut probe = normalized.as_path();
-    while !probe.exists() && probe.symlink_metadata().is_err() {
-        match probe.parent() {
-            Some(p) => probe = p,
-            None => break,
-        }
-    }
-    if probe.symlink_metadata().is_ok() {
-        let canon_probe = std::fs::canonicalize(probe).map_err(|e| format!("invalid path `{raw}`: {e}"))?;
-        if !canon_probe.starts_with(&canon_root) {
-            return Err(format!("path `{raw}` resolves outside the allowed directory via symlink"));
-        }
-    }
-    Ok(normalized)
+    Some(clean)
 }
 
-/// Resolves a writable path strictly inside `profile.terminal.cwd` (NEVER `read_only_paths` / `upload_dir_host`).
-fn resolve_writable_path(profile: &LoadedProfile, raw: &str) -> Result<PathBuf, String> {
-    resolve_path_within(&profile.terminal.cwd, raw)
-}
-
-/// Resolves a readable path inside `profile.terminal.cwd` OR any explicitly configured `profile.read_only_paths`.
-fn resolve_readable_path(profile: &LoadedProfile, raw: &str) -> Result<PathBuf, String> {
-    if let Ok(p) = resolve_path_within(&profile.terminal.cwd, raw) {
-        return Ok(p);
+/// Opens a regular file strictly beneath `profile.terminal.cwd` or `profile.read_only_paths` via `crate::beneath::Dir`
+/// (zero TOCTOU symlink race!).
+fn open_readable_file_beneath(profile: &LoadedProfile, raw: &str) -> Result<std::fs::File, String> {
+    if let Some(rel) = relative_within_root(&profile.terminal.cwd, raw, true) {
+        if !rel.as_os_str().is_empty() {
+            let dir = crate::beneath::Dir::open_or_make(&profile.terminal.cwd)
+                .map_err(|e| format!("workspace root invalid: {e}"))?;
+            return dir.open_file(&rel).map_err(|e| format!("read_file refused/failed for `{raw}`: {e}"));
+        }
     }
     for ro in &profile.read_only_paths {
         if ro.exists() {
-            if let Ok(p) = resolve_path_within(ro, raw) {
-                return Ok(p);
+            if let Some(rel) = relative_within_root(ro, raw, false) {
+                if !rel.as_os_str().is_empty() {
+                    let dir = crate::beneath::Dir::open(ro)
+                        .map_err(|e| format!("read-only root invalid: {e}"))?;
+                    return dir.open_file(&rel).map_err(|e| format!("read_file refused/failed for `{raw}`: {e}"));
+                }
             }
         }
     }
@@ -897,12 +903,20 @@ pub async fn exec_read_file(profile: &LoadedProfile, args: &Map<String, Value>) 
     let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(400).clamp(1, 2000) as usize;
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
-        let path = resolve_readable_path(&prof, &raw)?;
-        let meta = std::fs::metadata(&path).map_err(|e| format!("read_file failed: {e}"))?;
+        use std::io::Read;
+        let file = open_readable_file_beneath(&prof, &raw)?;
+        let meta = file.metadata().map_err(|e| format!("read_file failed: {e}"))?;
         if meta.len() > MAX_FILE_READ_BYTES {
             return Err(format!("read_file: file exceeds 2 MiB safety cap ({} bytes)", meta.len()));
         }
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("read_file failed: {e}"))?;
+        let mut buf = Vec::new();
+        file.take(MAX_FILE_READ_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read_file failed: {e}"))?;
+        if buf.len() as u64 > MAX_FILE_READ_BYTES {
+            return Err("read_file: file exceeds 2 MiB safety cap".into());
+        }
+        let text = String::from_utf8(buf).map_err(|_| "read_file: file is not valid UTF-8 text".to_string())?;
         let lines: Vec<&str> = text.lines().skip(offset).take(limit).collect();
         Ok(lines.join("\n"))
     })
@@ -918,13 +932,26 @@ pub async fn exec_write_file(profile: &LoadedProfile, args: &Map<String, Value>)
     }
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
-        let path = resolve_writable_path(&prof, &raw)?;
-        if let Some(p) = path.parent() {
-            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+        use std::io::Write;
+        let rel = relative_within_root(&prof.terminal.cwd, &raw, true)
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| format!("path `{raw}` escapes the writable agent workspace"))?;
+        let root = crate::beneath::Dir::open_or_make(&prof.terminal.cwd)
+            .map_err(|e| format!("workspace root invalid: {e}"))?;
+        let parent_dir = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(p) => root.make_dirs(p, Some(0o755)).map_err(|e| format!("write_file mkdir failed: {e}"))?,
+            None => root,
+        };
+        let fname = rel.file_name().ok_or("write_file: missing file name")?;
+        // Refuse overwriting a symlink even atomically if a symlink was swapped in (check + atomic temp-rename).
+        if parent_dir.stat(fname).is_ok_and(|st| st.kind == crate::beneath::Kind::Link) {
+            return Err(format!("write_file refused: `{raw}` is a symbolic link"));
         }
-        // Re-verify parent wasn't swapped for a symlink after create_dir_all.
-        let _ = resolve_writable_path(&prof, &raw)?;
-        std::fs::write(&path, &content).map_err(|e| format!("write_file failed: {e}"))?;
+        // `beneath::Dir::write_file` creates a private temp file via `O_CREAT|O_EXCL|O_NOFOLLOW` and `renameat`s it
+        // inside the open folder fd — NEVER follows symlinks to overwrite any host file (closes Probe P4!).
+        parent_dir
+            .write_file(fname, 0o644, None, |f| f.write_all(content.as_bytes()))
+            .map_err(|e| format!("write_file failed: {e}"))?;
         Ok(format!("Wrote {} bytes to {raw}", content.len()))
     })
     .await
@@ -937,17 +964,30 @@ pub async fn exec_patch_file(profile: &LoadedProfile, args: &Map<String, Value>)
     let new_s = args.get("new_string").and_then(Value::as_str).ok_or("patch: missing `new_string`")?.to_string();
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
-        let path = resolve_writable_path(&prof, &raw)?;
-        let meta = std::fs::metadata(&path).map_err(|e| format!("patch read failed: {e}"))?;
+        use std::io::{Read, Write};
+        let rel = relative_within_root(&prof.terminal.cwd, &raw, true)
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| format!("path `{raw}` escapes the writable agent workspace"))?;
+        let root = crate::beneath::Dir::open_or_make(&prof.terminal.cwd)
+            .map_err(|e| format!("workspace root invalid: {e}"))?;
+        let file = root.open_file(&rel).map_err(|e| format!("patch read failed: {e}"))?;
+        let meta = file.metadata().map_err(|e| format!("patch stat failed: {e}"))?;
         if meta.len() > MAX_FILE_READ_BYTES {
             return Err("patch: file exceeds 2 MiB limit".into());
         }
-        let text = std::fs::read_to_string(&path).map_err(|e| format!("patch read failed: {e}"))?;
+        let mut buf = Vec::new();
+        file.take(MAX_FILE_READ_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("patch read failed: {e}"))?;
+        let text = String::from_utf8(buf).map_err(|_| "patch: file is not UTF-8".to_string())?;
         if !text.contains(&old_s) {
             return Err("patch: `old_string` not found in file".into());
         }
         let updated = text.replacen(&old_s, &new_s, 1);
-        std::fs::write(&path, updated).map_err(|e| format!("patch write failed: {e}"))?;
+        let (parent_dir, fname) = root.parent_of(&rel).map_err(|e| format!("patch parent failed: {e}"))?;
+        parent_dir
+            .write_file(&fname, 0o644, None, |f| f.write_all(updated.as_bytes()))
+            .map_err(|e| format!("patch write failed: {e}"))?;
         Ok(format!("Patched {raw}"))
     })
     .await
@@ -960,9 +1000,26 @@ pub async fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value
     let sub = args.get("path").and_then(Value::as_str).unwrap_or(".").to_string();
     let prof = profile.clone();
     tokio::task::spawn_blocking(move || {
-        let root = resolve_readable_path(&prof, &sub)?;
+        let start_dir = if let Some(rel) = relative_within_root(&prof.terminal.cwd, &sub, true) {
+            let root = crate::beneath::Dir::open_or_make(&prof.terminal.cwd)
+                .map_err(|e| format!("workspace root invalid: {e}"))?;
+            root.sub(&rel).map_err(|e| format!("search_files path error: {e}"))?
+        } else {
+            let mut found = None;
+            for ro in &prof.read_only_paths {
+                if ro.exists() {
+                    if let Some(rel) = relative_within_root(ro, &sub, false) {
+                        let root = crate::beneath::Dir::open(ro)
+                            .map_err(|e| format!("read-only root invalid: {e}"))?;
+                        found = Some(root.sub(&rel).map_err(|e| format!("search_files path error: {e}"))?);
+                        break;
+                    }
+                }
+            }
+            found.ok_or_else(|| format!("path `{sub}` escapes the agent workspace"))?
+        };
         let mut hits = Vec::new();
-        walk_search(&root, &root, &re, &mut hits, 0);
+        walk_search_beneath(&start_dir, "", &re, &mut hits, 0);
         if hits.is_empty() {
             Ok("No matches found.".into())
         } else {
@@ -973,32 +1030,43 @@ pub async fn exec_search_files(profile: &LoadedProfile, args: &Map<String, Value
     .map_err(|e| format!("search_files join failed: {e}"))?
 }
 
-fn walk_search(root: &Path, dir: &Path, re: &Regex, hits: &mut Vec<String>, depth: usize) {
+fn walk_search_beneath(dir: &crate::beneath::Dir, prefix: &str, re: &Regex, hits: &mut Vec<String>, depth: usize) {
+    use std::io::Read;
     if hits.len() >= 100 || depth > 24 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        // NEVER follow symlinks during search (prevents both symlink escape and cycles, Claude Finding #4).
-        let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            walk_search(root, &p, re, hits, depth + 1);
-        } else if meta.is_file() && meta.len() <= MAX_SEARCH_FILE_BYTES {
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                let rel = p.strip_prefix(root).unwrap_or(&p).display().to_string();
-                for (idx, line) in text.lines().enumerate() {
-                    if re.is_match(line) {
-                        hits.push(format!("{rel}:{}: {}", idx + 1, line.chars().take(160).collect::<String>()));
-                        if hits.len() >= 100 {
-                            return;
+    let Ok((entries, _)) = dir.entries_at_most(1000) else { return };
+    for (name, st) in entries {
+        // NEVER follow symlinks (`Kind::Link` skipped, `sub_one`/`open_file` use `O_NOFOLLOW`!).
+        let rel = if prefix.is_empty() {
+            name.to_string_lossy().into_owned()
+        } else {
+            format!("{prefix}/{}", name.to_string_lossy())
+        };
+        match st.kind {
+            crate::beneath::Kind::Dir => {
+                if let Ok(sub) = dir.sub_one(&name) {
+                    walk_search_beneath(&sub, &rel, re, hits, depth + 1);
+                }
+            }
+            crate::beneath::Kind::File if st.size <= MAX_SEARCH_FILE_BYTES => {
+                if let Ok(file) = dir.open_file(Path::new(&name)) {
+                    let mut buf = Vec::new();
+                    if file.take(MAX_SEARCH_FILE_BYTES).read_to_end(&mut buf).is_ok() {
+                        if let Ok(text) = String::from_utf8(buf) {
+                            for (idx, line) in text.lines().enumerate() {
+                                if re.is_match(line) {
+                                    hits.push(format!("{rel}:{}: {}", idx + 1, line.chars().take(160).collect::<String>()));
+                                    if hits.len() >= 100 {
+                                        return;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
+            _ => {}
         }
     }
 }
@@ -1030,86 +1098,83 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
         return Err("memory: missing `operations` (or `action`)".into());
     };
 
-    let mut entries = read_memory_entries(&profile.profile_dir, file);
-    let mut applied = 0usize;
-    for op in &ops {
-        let action = op.get("action").and_then(Value::as_str).ok_or("memory op: missing `action`")?;
-        match action {
-            "add" => {
-                let content = op
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("memory add: missing `content`")?;
-                scan_untrusted_memory_or_skill(content)?;
-                if !entries.iter().any(|e| e == content) {
-                    entries.push(content.to_string());
+    // Hold exclusive `flock` across the ENTIRE read-modify-write cycle (Claude Step 3 #16)!
+    let (entries, applied) = update_memory_entries_locked(&profile.profile_dir, file, limit, move |entries| {
+        let mut applied = 0usize;
+        for op in &ops {
+            let action = op.get("action").and_then(Value::as_str).ok_or("memory op: missing `action`")?;
+            match action {
+                "add" => {
+                    let content = op
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("memory add: missing `content`")?;
+                    scan_untrusted_memory_or_skill(content)?;
+                    if !entries.iter().any(|e| e == content) {
+                        entries.push(content.to_string());
+                    }
+                    applied += 1;
                 }
-                applied += 1;
+                "patch" => {
+                    let old = op.get("old_text").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("memory patch: missing `old_text`")?;
+                    let content = op
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("memory patch: missing `content`")?;
+                    scan_untrusted_memory_or_skill(content)?;
+                    let matches: Vec<usize> = entries
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, e)| e.contains(old).then_some(i))
+                        .collect();
+                    if matches.is_empty() {
+                        return Err(format!("memory patch: `old_text` not found in {file}"));
+                    }
+                    if matches.len() > 1 {
+                        return Err("memory patch: `old_text` matches multiple entries; provide a more specific span".into());
+                    }
+                    let idx = matches[0];
+                    if entries[idx].matches(old).count() != 1 {
+                        return Err("memory patch: `old_text` must occur once in the target entry".into());
+                    }
+                    entries[idx] = entries[idx].replacen(old, content, 1);
+                    applied += 1;
+                }
+                "replace" => {
+                    let old = op.get("old_text").and_then(Value::as_str).ok_or("memory replace: missing `old_text`")?;
+                    let content = op
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("memory replace: missing `content`")?;
+                    scan_untrusted_memory_or_skill(content)?;
+                    let pos = entries.iter().position(|e| e.contains(old)).ok_or("memory replace: entry not found")?;
+                    entries[pos] = content.to_string();
+                    applied += 1;
+                }
+                "remove" => {
+                    let old = op
+                        .get("old_text")
+                        .or_else(|| op.get("content"))
+                        .and_then(Value::as_str)
+                        .ok_or("memory remove: missing `old_text`")?;
+                    let before = entries.len();
+                    entries.retain(|e| !e.contains(old));
+                    if entries.len() == before {
+                        return Err("memory remove: entry not found".into());
+                    }
+                    applied += 1;
+                }
+                other => return Err(format!("memory: unknown action `{other}`")),
             }
-            "patch" => {
-                let old = op.get("old_text").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("memory patch: missing `old_text`")?;
-                let content = op
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("memory patch: missing `content`")?;
-                scan_untrusted_memory_or_skill(content)?;
-                let matches: Vec<usize> = entries
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, e)| e.contains(old).then_some(i))
-                    .collect();
-                if matches.is_empty() {
-                    return Err(format!("memory patch: `old_text` not found in {file}"));
-                }
-                if matches.len() > 1 {
-                    return Err("memory patch: `old_text` matches multiple entries; provide a more specific span".into());
-                }
-                let idx = matches[0];
-                if entries[idx].matches(old).count() != 1 {
-                    return Err("memory patch: `old_text` must occur once in the target entry".into());
-                }
-                entries[idx] = entries[idx].replacen(old, content, 1);
-                applied += 1;
-            }
-            "replace" => {
-                let old = op.get("old_text").and_then(Value::as_str).ok_or("memory replace: missing `old_text`")?;
-                let content = op
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or("memory replace: missing `content`")?;
-                scan_untrusted_memory_or_skill(content)?;
-                let pos = entries.iter().position(|e| e.contains(old)).ok_or("memory replace: entry not found")?;
-                entries[pos] = content.to_string();
-                applied += 1;
-            }
-            "remove" => {
-                let old = op
-                    .get("old_text")
-                    .or_else(|| op.get("content"))
-                    .and_then(Value::as_str)
-                    .ok_or("memory remove: missing `old_text`")?;
-                let before = entries.len();
-                entries.retain(|e| !e.contains(old));
-                if entries.len() == before {
-                    return Err("memory remove: entry not found".into());
-                }
-                applied += 1;
-            }
-            other => return Err(format!("memory: unknown action `{other}`")),
         }
-    }
-
-    // Atomic char-limit check on FINAL result (Hermes v0.23.6 contract).
-    if let Err(e) = write_memory_entries(&profile.profile_dir, file, &entries, limit) {
-        let current = read_memory_entries(&profile.profile_dir, file);
-        return Err(format!("{e}\nCurrent entries in {file}:\n{}", current.join("\n§\n")));
-    }
+        Ok(applied)
+    })?;
     let used_chars: usize = entries.join("\n§\n").chars().count();
     Ok(format!(
         "Updated {file} ({applied} op(s) applied, {} entries, {used_chars}/{limit} chars).",
@@ -1201,12 +1266,16 @@ pub async fn exec_vision_analyze(
         validate_public_url(raw_image).await?;
         raw_image.to_string()
     } else {
-        let path = resolve_readable_path(profile, raw_image)?;
-        let meta = std::fs::metadata(&path).map_err(|e| format!("vision_analyze failed: {e}"))?;
+        use std::io::Read;
+        let file = open_readable_file_beneath(profile, raw_image)?;
+        let meta = file.metadata().map_err(|e| format!("vision_analyze failed: {e}"))?;
         if meta.len() > MAX_FILE_READ_BYTES * 5 {
             return Err("vision_analyze: image exceeds 10 MiB limit".into());
         }
-        let bytes = std::fs::read(&path).map_err(|e| format!("vision_analyze read failed: {e}"))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_READ_BYTES * 5 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("vision_analyze read failed: {e}"))?;
         let mime = if raw_image.ends_with(".png") {
             "image/png"
         } else if raw_image.ends_with(".webp") {
@@ -1220,16 +1289,21 @@ pub async fn exec_vision_analyze(
 
     let ep = profile.vision_model.as_ref().unwrap_or(&profile.model);
     let url = format!("{}/chat/completions", ep.base_url.trim_end_matches('/'));
-    let payload = json!({
-        "model": ep.model,
-        "messages": [{
+    let mut payload = super::llm::build_payload(
+        ep,
+        &[json!({
             "role": "user",
             "content": [
                 {"type": "text", "text": question},
                 {"type": "image_url", "image_url": {"url": image_url}}
             ]
-        }]
-    });
+        })],
+        &[],
+        &super::llm::CallOptions { stream: false, ..Default::default() },
+    );
+    if let Some(m) = payload.as_object_mut() {
+        m.remove("tools");
+    }
     let mut req = http.post(&url).timeout(Duration::from_secs(60)).json(&payload);
     if !ep.api_key.is_empty() {
         req = req.header("Authorization", format!("Bearer {}", ep.api_key));

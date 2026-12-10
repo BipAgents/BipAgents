@@ -111,16 +111,17 @@ fn copy_sqlite_readonly(src: &Path, dst: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-/// Creates a pre-migration backup snapshot of `bridge.toml`, master vault, and profile configs/memories
-/// under `<data_dir>/backups/pre-rust-agent-<ts>/` (mode `0700`) so rollback is always possible.
+/// Creates a pre-migration backup snapshot of `bridge.toml`, master vault, hub config, AND every profile's
+/// `config.yaml`, `SOUL.md`, and `memories/` under `<data_dir>/backups/pre-rust-agent-<ts>/` (mode `0700`),
+/// pruning older snapshots beyond the 5 most recent (High #9 + Low).
 pub fn backup_place_before_switch(config: &Config, bridge_toml: Option<&Path>) -> Result<PathBuf, String> {
-    let backup_root = PathBuf::from(config.data_dir())
-        .join("backups")
-        .join(format!("pre-rust-agent-{}", timestamp_slug()));
+    let backups_parent = PathBuf::from(config.data_dir()).join("backups");
+    let backup_root = backups_parent.join(format!("pre-rust-agent-{}", timestamp_slug()));
     std::fs::create_dir_all(&backup_root).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&backups_parent, std::fs::Permissions::from_mode(0o700));
         let _ = std::fs::set_permissions(&backup_root, std::fs::Permissions::from_mode(0o700));
     }
 
@@ -129,6 +130,8 @@ pub fn backup_place_before_switch(config: &Config, bridge_toml: Option<&Path>) -
     }
     let master_vault = PathBuf::from(config.data_dir()).join("vault");
     if master_vault.is_dir() {
+        // Backup vault data without duplicating unsealed raw key files unnecessarily? Keep full encrypted/sealed
+        // snapshot strictly under 0700/0600 so restore always succeeds, pruning >5 old snapshots below.
         copy_dir_recursive_readonly_src(&master_vault, &backup_root.join("vault"), false)?;
     }
 
@@ -136,22 +139,60 @@ pub fn backup_place_before_switch(config: &Config, bridge_toml: Option<&Path>) -
     if hub_dir.join("config.yaml").is_file() {
         copy_file_private(&hub_dir.join("config.yaml"), &backup_root.join("hub-config.yaml"))?;
     }
-    if hub_dir.join("auth.json").is_file() {
-        copy_file_private(&hub_dir.join("auth.json"), &backup_root.join("hub-auth.json"))?;
+    // Back up each configured profile's `config.yaml`, `SOUL.md`, and `memories/` (High #9).
+    let mut backed_profiles = Vec::new();
+    for agent in config.agents.values() {
+        let pdir = crate::agents_admin::profile_folder(config, agent);
+        if !pdir.is_dir() {
+            continue;
+        }
+        let dst = backup_root.join("profiles").join(&agent.name);
+        let _ = copy_file_private(&pdir.join("config.yaml"), &dst.join("config.yaml"));
+        let _ = copy_file_private(&pdir.join("SOUL.md"), &dst.join("SOUL.md"));
+        if pdir.join("memories").is_dir() {
+            let _ = copy_dir_recursive_readonly_src(&pdir.join("memories"), &dst.join("memories"), true);
+        }
+        backed_profiles.push(agent.name.clone());
     }
     let manifest = json!({
         "created_at": timestamp_slug(),
         "bridge_toml": bridge_toml.map(|p| p.display().to_string()),
         "hub_dir": hub_dir.display().to_string(),
         "data_dir": config.data_dir(),
+        "profiles": backed_profiles,
     });
     let mpath = backup_root.join("manifest.json");
     crate::py::write_with_mode(&mpath.to_string_lossy(), manifest.to_string().as_bytes(), 0o600)
         .map_err(|e| e.to_string())?;
+
+    // Prune older `pre-rust-agent-*` backups, keeping the 5 most recent (Low finding).
+    prune_old_backups(&backups_parent, 5);
     Ok(backup_root)
 }
 
-/// Restores `bridge.toml` from the latest `pre-rust-agent-*` backup directory (for clean rollback).
+fn prune_old_backups(backups_dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(backups_dir) else { return };
+    let mut dirs: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("pre-rust-agent-"))
+        })
+        .collect();
+    dirs.sort();
+    while dirs.len() > keep {
+        if let Some(old) = dirs.first().cloned() {
+            let _ = std::fs::remove_dir_all(&old);
+            dirs.remove(0);
+        }
+    }
+}
+
+/// Flips `[hermes] rust_agent = false` IN-PLACE in `bridge.toml` without overwriting agents or settings added
+/// since the switch (High #9), and verifies a pre-switch backup exists.
 pub fn rollback_latest_backup(config: &Config, bridge_toml: &Path) -> Result<PathBuf, String> {
     let backups_dir = PathBuf::from(config.data_dir()).join("backups");
     let mut candidates: Vec<PathBuf> = std::fs::read_dir(&backups_dir)
@@ -167,12 +208,64 @@ pub fn rollback_latest_backup(config: &Config, bridge_toml: &Path) -> Result<Pat
         .collect();
     candidates.sort();
     let latest = candidates.pop().ok_or("no pre-rust-agent backup found")?;
-    let saved_toml = latest.join("bridge.toml");
-    if !saved_toml.is_file() {
-        return Err(format!("backup {} is missing bridge.toml", latest.display()));
+
+    // Non-destructive in-place edit: preserve ALL agents & changes made after the switch!
+    if bridge_toml.is_file() {
+        let raw = std::fs::read_to_string(bridge_toml).map_err(|e| e.to_string())?;
+        let updated = set_rust_agent_in_toml(&raw, false);
+        crate::py::write_with_mode(&bridge_toml.to_string_lossy(), updated.as_bytes(), 0o600)
+            .map_err(|e| e.to_string())?;
+    } else {
+        let saved_toml = latest.join("bridge.toml");
+        if !saved_toml.is_file() {
+            return Err(format!("backup {} is missing bridge.toml", latest.display()));
+        }
+        copy_file_private(&saved_toml, bridge_toml)?;
     }
-    copy_file_private(&saved_toml, bridge_toml)?;
     Ok(latest)
+}
+
+/// Updates `rust_agent = <flag>` inside the `[hermes]` table of a `bridge.toml` text in-place.
+fn set_rust_agent_in_toml(raw: &str, enabled: bool) -> String {
+    let val = if enabled { "true" } else { "false" };
+    let mut lines: Vec<String> = raw.lines().map(str::to_string).collect();
+    let mut in_hermes = false;
+    let mut found_hermes = false;
+    let mut replaced = false;
+    let mut insert_at: Option<usize> = None;
+
+    for (idx, line) in lines.iter_mut().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_hermes && !replaced && insert_at.is_none() {
+                insert_at = Some(idx);
+            }
+            in_hermes = trimmed == "[hermes]";
+            if in_hermes {
+                found_hermes = true;
+            }
+            continue;
+        }
+        if in_hermes && (trimmed.starts_with("rust_agent ") || trimmed.starts_with("rust_agent=")) {
+            *line = format!("rust_agent = {val}");
+            replaced = true;
+        }
+    }
+    if !replaced {
+        if found_hermes {
+            let pos = insert_at.unwrap_or(lines.len());
+            lines.insert(pos, format!("rust_agent = {val}"));
+        } else {
+            lines.push(String::new());
+            lines.push("[hermes]".into());
+            lines.push(format!("rust_agent = {val}"));
+        }
+    }
+    let mut out = lines.join("\n");
+    if raw.ends_with('\n') || !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 /// Scans every agent's Hermes vault copy (`vault/vault.json.enc` + `vault.key`) and merges any missing
@@ -202,7 +295,7 @@ pub fn merge_hermes_vault_copies(config: &Config) -> Result<(usize, usize, usize
         scanned += 1;
         if let Ok(items) = read_hermes_vault_items(&vdir) {
             let (m, s) = master
-                .import_hermes_items(&agent_name, &items)
+                .import_hermes_items(config, &agent_name, &items)
                 .map_err(|e| format!("vault merge for {agent_name}: {e}"))?;
             merged += m;
             skipped += s;
@@ -265,6 +358,21 @@ pub fn import_personal_hermes(source_hermes_home: &Path, target_hub: &Path) -> R
         sources.push(("imported".into(), canon_src.clone()));
     }
     sources.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Medium #13: check ALL collisions BEFORE writing anything so an existing agent is NEVER overwritten!
+    let mut collisions = Vec::new();
+    for (name, _) in &sources {
+        let dst_prof = target_hub.join("profiles").join(name);
+        if dst_prof.exists() {
+            collisions.push(name.clone());
+        }
+    }
+    if !collisions.is_empty() {
+        return Err(format!(
+            "refusing to overwrite existing agent profile(s): {}",
+            collisions.join(", ")
+        ));
+    }
 
     for (name, src_prof) in sources {
         let dst_prof = target_hub.join("profiles").join(&name);
@@ -407,6 +515,10 @@ pub fn cli_import_hermes(args: &[String]) -> i32 {
     let target_hub = PathBuf::from(crate::agents_admin::install_home(&cfg));
     match import_personal_hermes(Path::new(&from_dir), &target_hub) {
         Ok(rep) => {
+            // Medium #13: register newly imported agents into `bridge.toml` when missing!
+            if let Err(e) = register_imported_agents_in_toml(Path::new(&path), &cfg, &rep.agents_imported) {
+                eprintln!("rust-import-hermes warning: agents copied but bridge.toml registration failed: {e}");
+            }
             println!("{}", serde_json::to_string(&rep).unwrap_or_default());
             0
         }
@@ -415,4 +527,36 @@ pub fn cli_import_hermes(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Appends `[agents.<name>]` entries into `bridge.toml` for newly imported personal Hermes agents (Medium #13).
+pub fn register_imported_agents_in_toml(bridge_toml: &Path, cfg: &Config, agents: &[String]) -> Result<usize, String> {
+    if !bridge_toml.is_file() || agents.is_empty() {
+        return Ok(0);
+    }
+    let mut raw = std::fs::read_to_string(bridge_toml).map_err(|e| e.to_string())?;
+    let hub_base = cfg.hermes.hub_url.trim_end_matches('/');
+    let mut added = 0usize;
+    for name in agents {
+        if cfg.agents.contains_key(name) || raw.contains(&format!("[agents.{name}]")) {
+            continue;
+        }
+        let url = if hub_base.is_empty() {
+            format!("http://127.0.0.1:8642/p/{name}")
+        } else {
+            format!("{hub_base}/p/{name}")
+        };
+        if !raw.ends_with('\n') {
+            raw.push('\n');
+        }
+        raw.push_str(&format!(
+            "\n[agents.{name}]\ndisplay_name = \"{name}\"\nhermes_url = \"{url}\"\n"
+        ));
+        added += 1;
+    }
+    if added > 0 {
+        crate::py::write_with_mode(&bridge_toml.to_string_lossy(), raw.as_bytes(), 0o600)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(added)
 }

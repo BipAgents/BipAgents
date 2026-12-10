@@ -85,6 +85,14 @@ impl ClosedTools {
         out
     }
 
+    pub fn with_extra(&self, extra_exact: &[&str]) -> Self {
+        let mut merged = self.clone();
+        for name in extra_exact {
+            merged.exact.insert((*name).to_string());
+        }
+        merged
+    }
+
     pub fn refusal_for(&self, tool_name: &str) -> Option<String> {
         let closed = self.exact.contains(tool_name) || self.prefixes.iter().any(|p| tool_name.starts_with(p));
         if !closed {
@@ -204,7 +212,7 @@ pub fn meta_search_tools_with_catalog(catalog_desc: String) -> Vec<ToolDef> {
                         "description": "One query per capability: service + action + object keywords (e.g. ['contacts birthday', 'calendar update']). Searched in parallel."
                     },
                     "query": {"type": "string", "description": "Single keyword query (or '*' to list categories)"},
-                    "limit": {"type": "integer", "description": "Max matches per query (default 5)"}
+                    "limit": {"type": "integer", "description": "Maximum matches per query (default 5)"}
                 }
             }),
             source: ToolSource::Builtin,

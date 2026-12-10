@@ -240,7 +240,17 @@ pub async fn exec_browser_vault(
     args: &Map<String, Value>,
 ) -> Result<String, String> {
     let action = args.get("action").and_then(Value::as_str).ok_or("browser_vault: missing `action`")?;
-    let items = read_hermes_vault_items(&profile.profile_dir.join("vault"))?;
+    // Blocker #3: read live granted items from the bridge's master vault whenever initialized so revocations
+    // take effect IMMEDIATELY and an agent can NEVER fill a revoked credential from a stale Hermes copy!
+    let master_dir = std::path::PathBuf::from(config.data_dir()).join("vault");
+    let master = crate::vault::Vault::new(&master_dir.to_string_lossy());
+    let items = if master.has_store() {
+        master
+            .items_for_agent(&profile.agent_name)
+            .map_err(|e| format!("master vault read failed: {e}"))?
+    } else {
+        read_hermes_vault_items(&profile.profile_dir.join("vault"))?
+    };
 
     if action == "list" {
         let listing: Vec<Value> = items

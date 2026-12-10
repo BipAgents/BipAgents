@@ -42,13 +42,17 @@ pub struct OAuthProviderSpec {
     pub base_url: &'static str,
 }
 
+/// Providers' OAuth endpoints.
+/// IMPORTANT (legal/ToS compliance, Claude Step 3 #17): BipAgents NEVER embeds third-party products' OAuth
+/// `client_id`s (Codex CLI, Claude Code, xai-cli). Every OAuth provider requires BipAgents' own registered
+/// `client_id` supplied via request `client_id` or `BIPAGENTS_<PROVIDER>_OAUTH_CLIENT_ID`.
 pub const OAUTH_PROVIDERS: [OAuthProviderSpec; 4] = [
     OAuthProviderSpec {
         id: "openai-codex",
-        label: "OpenAI (ChatGPT / Codex OAuth)",
+        label: "OpenAI (OAuth)",
         authorize_url: "https://auth.openai.com/oauth/authorize",
         token_url: "https://auth.openai.com/oauth/token",
-        client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+        client_id: "",
         scope: "openid profile email offline_access",
         redirect_uri: "http://localhost:1455/auth/callback",
         default_model: "gpt-5.3-codex",
@@ -56,10 +60,10 @@ pub const OAUTH_PROVIDERS: [OAuthProviderSpec; 4] = [
     },
     OAuthProviderSpec {
         id: "anthropic",
-        label: "Anthropic (Claude Pro/Max OAuth)",
+        label: "Anthropic (Claude OAuth)",
         authorize_url: "https://claude.ai/oauth/authorize",
         token_url: "https://console.anthropic.com/v1/oauth/token",
-        client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+        client_id: "",
         scope: "org:create_api_key user:profile user:inference",
         redirect_uri: "https://console.anthropic.com/oauth/code/callback",
         default_model: "claude-sonnet-4-5",
@@ -78,16 +82,27 @@ pub const OAUTH_PROVIDERS: [OAuthProviderSpec; 4] = [
     },
     OAuthProviderSpec {
         id: "xai-oauth",
-        label: "xAI (SuperGrok / X Premium+ OAuth)",
+        label: "xAI (OAuth)",
         authorize_url: "https://accounts.x.ai/oauth2/authorize",
         token_url: "https://accounts.x.ai/oauth2/token",
-        client_id: "xai-cli",
+        client_id: "",
         scope: "openid profile offline_access",
         redirect_uri: "http://localhost:1456/callback",
         default_model: "grok-3",
         base_url: "https://api.x.ai/v1",
     },
 ];
+
+fn env_client_id_for(canonical_id: &str) -> Option<String> {
+    let var = match canonical_id {
+        "openai-codex" => "BIPAGENTS_OPENAI_OAUTH_CLIENT_ID",
+        "anthropic" => "BIPAGENTS_ANTHROPIC_OAUTH_CLIENT_ID",
+        "gemini-oauth" => "BIPAGENTS_GEMINI_OAUTH_CLIENT_ID",
+        "xai-oauth" => "BIPAGENTS_XAI_OAUTH_CLIENT_ID",
+        _ => return None,
+    };
+    std::env::var(var).ok().filter(|s| !s.trim().is_empty())
+}
 
 pub fn provider_spec(id: &str) -> Option<&'static OAuthProviderSpec> {
     let low = id.trim().to_ascii_lowercase();
@@ -294,7 +309,7 @@ pub async fn ensure_fresh_token(
     let client_id = if !spec.client_id.is_empty() {
         spec.client_id.to_string()
     } else {
-        std::env::var("BIPAGENTS_GEMINI_OAUTH_CLIENT_ID").unwrap_or_default()
+        env_client_id_for(spec.id).unwrap_or_default()
     };
     let mut form = vec![
         ("grant_type", "refresh_token"),
@@ -350,8 +365,13 @@ pub fn start_pkce_flow(
         .filter(|s| !s.trim().is_empty())
         .map(str::to_string)
         .or_else(|| (!spec.client_id.is_empty()).then(|| spec.client_id.to_string()))
-        .or_else(|| std::env::var("BIPAGENTS_GEMINI_OAUTH_CLIENT_ID").ok().filter(|s| !s.is_empty()))
-        .ok_or_else(|| format!("OAuth provider `{}` requires a client_id", spec.id))?;
+        .or_else(|| env_client_id_for(spec.id))
+        .ok_or_else(|| {
+            format!(
+                "OAuth provider `{}` requires BipAgents' own registered client_id (never reuses third-party CLI client IDs)",
+                spec.id
+            )
+        })?;
     let redirect_uri = custom_redirect_uri
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(spec.redirect_uri)
@@ -415,12 +435,12 @@ pub async fn complete_pkce_flow(
     }
     let spec = provider_spec(&flow.provider).ok_or("unknown provider")?;
 
-    // Accept either bare `code`, `code#state` (Anthropic callback), or full redirected URL (`?code=...&state=...`).
+    // Fail-closed CSRF protection (Low finding): callback MUST include the exact `state` value!
     let (code, returned_state) = parse_callback_code(raw_code);
-    if let Some(st) = returned_state {
-        if st != flow.state {
-            return Err("OAuth state mismatch (possible CSRF)".into());
-        }
+    match returned_state {
+        Some(st) if st == flow.state => {}
+        Some(_) => return Err("OAuth state mismatch (possible CSRF)".into()),
+        None => return Err("OAuth state missing in callback (CSRF check requires code#state or ?code=...&state=...)".into()),
     }
     if code.is_empty() {
         return Err("missing authorization code".into());

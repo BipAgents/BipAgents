@@ -125,9 +125,11 @@ pub fn build_macos_seatbelt_profile(
     let mut sb = String::from(
         "(version 1)\n\
          (deny default)\n\
-         (allow process-exec process-fork signal)\n\
+         (allow process-exec process-fork)\n\
+         (allow signal (target same-sandbox))\n\
          (allow sysctl-read)\n\
          (allow mach-lookup (global-name \"com.apple.system.logger\") (global-name \"com.apple.CoreServices.coreservicesd\"))\n\
+         (allow file-write* (literal \"/dev/null\"))\n\
          (allow file-read*\n\
            (literal \"/\")\n\
            (literal \"/dev/null\")\n\
@@ -213,7 +215,7 @@ pub fn persistent_container_name(profile: &LoadedProfile) -> String {
     format!("hermes-{hex}")
 }
 
-async fn ensure_persistent_podman_container(profile: &LoadedProfile, cname: &str) -> Result<(), String> {
+async fn ensure_persistent_podman_container(config: &Config, profile: &LoadedProfile, cname: &str) -> Result<(), String> {
     let bin = &profile.terminal.docker_binary;
     // Fast path: check if this agent's persistent container is already running.
     if let Ok(Ok(out)) = tokio::time::timeout(
@@ -235,6 +237,7 @@ async fn ensure_persistent_podman_container(profile: &LoadedProfile, cname: &str
     )
     .await;
 
+    let _ = std::fs::create_dir_all(&profile.terminal.cwd);
     let mut start = Command::new(bin);
     start.kill_on_drop(true);
     start.args([
@@ -252,9 +255,26 @@ async fn ensure_persistent_podman_container(profile: &LoadedProfile, cname: &str
         "--tmpfs",
         "/tmp:rw,noexec,nosuid,size=256m",
     ]);
+    // Blocker #5: memory limit (default 512m) so runaway commands stay bounded!
+    let mem = profile.terminal.docker_memory.as_deref().unwrap_or("512m");
+    start.args(["--memory", mem]);
+    // Blocker #5: enforce `--network none` whenever `docker_network: false` OR on hosted/sandboxed places with no explicit network!
     if let Some(net) = &profile.terminal.docker_network {
         start.args(["--network", net]);
+    } else if config.cloud || crate::handover::on_offer() || profile.sandboxed {
+        start.args(["--network", "none"]);
     }
+    // Blocker #5: always mount the agent's workspace at `/workspace` (unless already mounted by `docker_volumes`)
+    // and set `-w /workspace` so terminal, file tools, and `execute_code` share the exact same workspace!
+    let has_workspace_mount = profile
+        .terminal
+        .docker_volumes
+        .iter()
+        .any(|v| v.split(':').nth(1).is_some_and(|dst| dst == "/workspace"));
+    if !has_workspace_mount {
+        start.args(["-v", &format!("{}:/workspace:rw", profile.terminal.cwd.display())]);
+    }
+    start.args(["-w", "/workspace"]);
     for vol in &profile.terminal.docker_volumes {
         start.args(["-v", vol]);
     }
@@ -277,6 +297,25 @@ async fn ensure_persistent_podman_container(profile: &LoadedProfile, cname: &str
         return Err(format!("terminal: failed to start sandbox container: {err}"));
     }
     Ok(())
+}
+
+/// Reads at most `max_bytes` from an async pipe and drains/closes so runaway output NEVER OOMs `bipbridge` (#15).
+async fn read_pipe_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::with_capacity(max_bytes.min(8192));
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if buf.len() < max_bytes {
+                    let take = (max_bytes - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+        }
+    }
+    buf
 }
 
 /// Executes a terminal command with mandatory sandboxing (persistent per-agent Podman container on Linux/aibox
@@ -303,12 +342,14 @@ pub async fn exec_sandboxed_terminal(
                 return Err("terminal: sandbox container image is not configured; host shell execution is forbidden".into());
             }
             let cname = persistent_container_name(profile);
-            ensure_persistent_podman_container(profile, &cname).await?;
+            ensure_persistent_podman_container(config, profile, &cname).await?;
             podman_cname = Some(cname.clone());
             let mut c = Command::new(&profile.terminal.docker_binary);
             c.kill_on_drop(true);
             c.args([
                 "exec",
+                "-w",
+                "/workspace",
                 "-e",
                 &format!("TZ={}", profile.timezone),
                 &cname,
@@ -363,9 +404,37 @@ pub async fn exec_sandboxed_terminal(
         }
     };
 
-    let out = match tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await {
-        Ok(res) => res.map_err(|e| format!("failed to run command: {e}"))?,
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| format!("failed to run command: {e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    // Medium #15: read stdout & stderr incrementally capped at 64 KiB each so runaway output never OOMs `bipbridge`!
+    const MAX_STREAM_BYTES: usize = 64 * 1024;
+    let run_fut = async {
+        let out_fut = async {
+            match stdout_pipe {
+                Some(p) => read_pipe_capped(p, MAX_STREAM_BYTES).await,
+                None => Vec::new(),
+            }
+        };
+        let err_fut = async {
+            match stderr_pipe {
+                Some(p) => read_pipe_capped(p, MAX_STREAM_BYTES).await,
+                None => Vec::new(),
+            }
+        };
+        let (out_bytes, err_bytes, status) = tokio::join!(out_fut, err_fut, child.wait());
+        status.map(|st| (st, out_bytes, err_bytes))
+    };
+
+    let (status, out_bytes, err_bytes) = match tokio::time::timeout(Duration::from_secs(timeout_secs), run_fut).await {
+        Ok(res) => res.map_err(|e| format!("failed to wait on command: {e}"))?,
         Err(_) => {
+            let _ = child.start_kill();
             // Ensure timed-out Podman container is forcibly removed immediately (Claude Finding #2).
             if let Some(cname) = podman_cname {
                 let bin = profile.terminal.docker_binary.clone();
@@ -379,10 +448,10 @@ pub async fn exec_sandboxed_terminal(
         }
     };
 
-    let code = out.status.code().unwrap_or(-1);
+    let code = status.code().unwrap_or(-1);
     let mut combined = String::new();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out_bytes);
+    let stderr = String::from_utf8_lossy(&err_bytes);
     if !stdout.is_empty() {
         combined.push_str(&stdout);
     }

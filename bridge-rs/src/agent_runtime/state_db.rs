@@ -14,11 +14,15 @@ use serde_json::{json, Map, Value};
 use std::sync::LazyLock;
 
 const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS schema_version (
+    version INTEGER NOT NULL
+);
+INSERT INTO schema_version (version) SELECT 34 WHERE NOT EXISTS (SELECT 1 FROM schema_version);
+
 CREATE TABLE IF NOT EXISTS state_meta (
     key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
+    value TEXT
 );
-INSERT OR IGNORE INTO state_meta (key, value) VALUES ('schema_version', '1');
 
 CREATE TABLE IF NOT EXISTS system_prompts (
     hash TEXT PRIMARY KEY,
@@ -129,6 +133,193 @@ CREATE TABLE IF NOT EXISTS messages (
     tool_call_uids TEXT,
     tool_call_uid TEXT
 );
+
+CREATE TABLE IF NOT EXISTS session_model_usage (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    model TEXT NOT NULL,
+    billing_provider TEXT NOT NULL DEFAULT '',
+    billing_base_url TEXT NOT NULL DEFAULT '',
+    billing_mode TEXT NOT NULL DEFAULT '',
+    task TEXT NOT NULL DEFAULT '',
+    api_call_count INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0,
+    actual_cost_usd REAL NOT NULL DEFAULT 0,
+    cost_status TEXT,
+    cost_source TEXT,
+    first_seen REAL,
+    last_seen REAL,
+    PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
+);
+
+CREATE TABLE IF NOT EXISTS runtime_epoch (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    epoch INTEGER NOT NULL CHECK (epoch > 0),
+    instance_id TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_admissions (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    admission_id TEXT NOT NULL UNIQUE,
+    request_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    target_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+    lineage_json TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    payload_digest TEXT NOT NULL,
+    intent TEXT NOT NULL CHECK (intent IN ('queue','steer','redirect')),
+    status TEXT NOT NULL CHECK (status IN ('queued','started','unknown','terminal')),
+    outcome TEXT,
+    owner_epoch INTEGER,
+    generation INTEGER,
+    UNIQUE (principal_id, target_session_id, request_id),
+    CHECK (status != 'started' OR (owner_epoch IS NOT NULL AND generation IS NOT NULL))
+);
+
+CREATE TABLE IF NOT EXISTS worker_executions (
+    execution_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE RESTRICT,
+    kind TEXT NOT NULL CHECK (kind IN ('cron','child','compute','kanban')),
+    owner_epoch INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('registered','running','unknown','terminal')),
+    adoption_digest TEXT NOT NULL,
+    last_sequence INTEGER NOT NULL DEFAULT 0 CHECK (last_sequence >= 0)
+);
+
+CREATE TABLE IF NOT EXISTS worker_receipts (
+    execution_id TEXT NOT NULL REFERENCES worker_executions(execution_id) ON DELETE RESTRICT,
+    sequence INTEGER NOT NULL CHECK (sequence > 0),
+    payload_digest TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    PRIMARY KEY (execution_id, sequence)
+);
+
+CREATE TABLE IF NOT EXISTS gateway_routing (
+    scope TEXT NOT NULL DEFAULT '',
+    session_key TEXT NOT NULL,
+    entry_json TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (scope, session_key)
+);
+
+CREATE TABLE IF NOT EXISTS gateway_hygiene_state (
+    session_key TEXT PRIMARY KEY,
+    failure_streak INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS conversation_generations (
+    source TEXT NOT NULL,
+    session_key TEXT NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source, session_key)
+);
+
+CREATE TABLE IF NOT EXISTS gateway_heartbeats (
+    backend_id TEXT PRIMARY KEY,
+    pid INTEGER NOT NULL,
+    started_at REAL NOT NULL,
+    last_heartbeat REAL NOT NULL,
+    profile TEXT NOT NULL DEFAULT '',
+    host TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS compression_locks (
+    session_id TEXT PRIMARY KEY,
+    holder TEXT NOT NULL,
+    acquired_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_turn_leases (
+    conversation_id TEXT PRIMARY KEY,
+    holder TEXT NOT NULL,
+    acquired_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS async_delegations (
+    delegation_id TEXT PRIMARY KEY,
+    origin_session TEXT NOT NULL,
+    origin_ui_session_id TEXT NOT NULL DEFAULT '',
+    parent_session_id TEXT,
+    state TEXT NOT NULL,
+    dispatched_at REAL NOT NULL,
+    completed_at REAL,
+    updated_at REAL NOT NULL,
+    event_json TEXT,
+    result_json TEXT,
+    delivery_state TEXT NOT NULL DEFAULT 'pending',
+    delivery_attempts INTEGER NOT NULL DEFAULT 0,
+    delivered_at REAL,
+    owner_pid INTEGER,
+    owner_started_at INTEGER,
+    task_json TEXT,
+    owner_execution_id TEXT,
+    delivery_claim TEXT,
+    delivery_claimed_at REAL,
+    origin_session_id TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS resumable_subagents (
+    subagent_id TEXT PRIMARY KEY,
+    state TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    stop_cause TEXT,
+    owner_pid INTEGER,
+    owner_started_at INTEGER,
+    record_json TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    expires_at REAL
+);
+
+CREATE VIEW IF NOT EXISTS messages_fts_src AS
+    SELECT id,
+           CASE WHEN role = 'tool'
+                THEN substr(COALESCE(content, ''), 1, 8192)
+                ELSE content END AS content,
+           tool_name, tool_calls
+    FROM messages;
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    content,
+    tool_name,
+    tool_calls,
+    content='messages_fts_src',
+    content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages
+WHEN (new.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta WHERE key = 'fts_rebuild_high_water'), -1)
+   OR new.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta WHERE key = 'fts_rebuild_progress'), -1))
+BEGIN
+    INSERT INTO messages_fts(rowid, content, tool_name, tool_calls)
+    VALUES (
+        new.id,
+        CASE WHEN new.role = 'tool' THEN substr(COALESCE(new.content, ''), 1, 8192) ELSE new.content END,
+        new.tool_name,
+        new.tool_calls
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages
+WHEN (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta WHERE key = 'fts_rebuild_high_water'), -1)
+   OR old.id <= COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta WHERE key = 'fts_rebuild_progress'), -1))
+BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content, tool_name, tool_calls)
+    VALUES (
+        'delete',
+        old.id,
+        CASE WHEN old.role = 'tool' THEN substr(COALESCE(old.content, ''), 1, 8192) ELSE old.content END,
+        old.tool_name,
+        old.tool_calls
+    );
+END;
 
 CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id, id);
 CREATE INDEX IF NOT EXISTS idx_sessions_started_at ON sessions(started_at DESC);
@@ -381,31 +572,68 @@ impl StateDb {
         // Delete bottom-up (children before parent) so foreign keys stay satisfied.
         to_delete.reverse();
 
-        // Check for Hermes v0.23.6 runtime ledger / auxiliary tables that may have FK or delete-guard triggers.
-        let aux_tables = [
-            "session_runtime_events",
-            "runtime_ledger",
-            "session_leases",
-            "runtime_runs",
-            "session_artifacts",
-        ];
-        let mut existing_aux = Vec::new();
-        for tbl in aux_tables {
-            let exists: bool = tx
+        // Blocker #7 (Probe P1): clear Hermes v0.23.6 runtime ledger tables (`worker_receipts`,
+        // `worker_executions`, `session_admissions`, `session_model_usage`, `compression_locks`,
+        // `async_delegations`) AND any legacy auxiliary tables BEFORE deleting `sessions`, so
+        // `sessions_runtime_ledger_delete_guard` never aborts deletion of a migrated Hermes 0.23.6 session!
+        let has_table = |tx: &rusqlite::Transaction<'_>, tbl: &str| -> rusqlite::Result<bool> {
+            Ok(tx
                 .query_row(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
                     params![tbl],
                     |_| Ok(true),
                 )
                 .optional()?
-                .unwrap_or(false);
-            if exists {
-                existing_aux.push(tbl);
+                .unwrap_or(false))
+        };
+
+        let has_receipts = has_table(&tx, "worker_receipts")?;
+        let has_executions = has_table(&tx, "worker_executions")?;
+        let has_admissions = has_table(&tx, "session_admissions")?;
+        let has_usage = has_table(&tx, "session_model_usage")?;
+        let has_locks = has_table(&tx, "compression_locks")?;
+        let has_delegations = has_table(&tx, "async_delegations")?;
+
+        let legacy_aux = [
+            "session_runtime_events",
+            "runtime_ledger",
+            "session_leases",
+            "runtime_runs",
+            "session_artifacts",
+        ];
+        let mut existing_legacy = Vec::new();
+        for tbl in legacy_aux {
+            if has_table(&tx, tbl)? {
+                existing_legacy.push(tbl);
             }
         }
 
         for sid in &to_delete {
-            for tbl in &existing_aux {
+            if has_receipts && has_executions {
+                tx.execute(
+                    "DELETE FROM worker_receipts WHERE execution_id IN (SELECT execution_id FROM worker_executions WHERE session_id = ?1)",
+                    params![sid],
+                )?;
+            }
+            if has_executions {
+                tx.execute("DELETE FROM worker_executions WHERE session_id = ?1", params![sid])?;
+            }
+            if has_admissions {
+                tx.execute("DELETE FROM session_admissions WHERE target_session_id = ?1", params![sid])?;
+            }
+            if has_usage {
+                tx.execute("DELETE FROM session_model_usage WHERE session_id = ?1", params![sid])?;
+            }
+            if has_locks {
+                tx.execute("DELETE FROM compression_locks WHERE session_id = ?1", params![sid])?;
+            }
+            if has_delegations {
+                let _ = tx.execute(
+                    "DELETE FROM async_delegations WHERE parent_session_id = ?1 OR origin_session_id = ?1 OR origin_session = ?1",
+                    params![sid],
+                );
+            }
+            for tbl in &existing_legacy {
                 let sql = format!("DELETE FROM {tbl} WHERE session_id = ?1");
                 let _ = tx.execute(&sql, params![sid]);
             }
@@ -489,7 +717,7 @@ impl StateDb {
         let conn = self.conn()?;
         let tx = conn.unchecked_transaction()?;
         let marked = tx.execute(
-            "UPDATE messages SET compacted = 1 WHERE session_id = ?1 AND active = 1 AND compacted = 0 AND id < ?2",
+            "UPDATE messages SET active = 0, compacted = 1 WHERE session_id = ?1 AND active = 1 AND compacted = 0 AND id < ?2",
             params![session_id, keep_from_id],
         )?;
         if marked > 0 {

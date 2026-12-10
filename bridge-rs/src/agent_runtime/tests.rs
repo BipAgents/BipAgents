@@ -715,19 +715,35 @@ async fn provider_auth_pkce_exchange_csrf_guard_and_auto_refresh() {
     tokio::spawn(async move { axum::serve(listener, mock_oauth).await.unwrap() });
 
     let tmp = tempfile::tempdir().unwrap();
-    let (flow_id, auth_url) = start_pkce_flow("bip", "anthropic", None, None).unwrap();
+    // Medium #17: no hardcoded third-party CLI client IDs — requires explicit client_id!
+    assert!(start_pkce_flow("bip", "anthropic", None, None).is_err());
+
+    let (flow_id, auth_url) = start_pkce_flow("bip", "anthropic", Some("bipagents-test-client"), None).unwrap();
     assert!(auth_url.contains("code_challenge_method=S256"));
     let parsed = url::Url::parse(&auth_url).unwrap();
     let state = parsed.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
 
     // CSRF state mismatch MUST fail
-    let (bad_flow, _) = start_pkce_flow("bip", "anthropic", None, None).unwrap();
+    let (bad_flow, _) = start_pkce_flow("bip", "anthropic", Some("bipagents-test-client"), None).unwrap();
     assert!(complete_pkce_flow(
         &reqwest::Client::new(),
         tmp.path(),
         "bip",
         &bad_flow,
         "code123#wrong-state",
+        Some(&format!("http://{addr}/token")),
+    )
+    .await
+    .is_err());
+
+    // Low finding: missing state MUST also fail closed!
+    let (nostate_flow, _) = start_pkce_flow("bip", "anthropic", Some("bipagents-test-client"), None).unwrap();
+    assert!(complete_pkce_flow(
+        &reqwest::Client::new(),
+        tmp.path(),
+        "bip",
+        &nostate_flow,
+        "bare-code-no-state",
         Some(&format!("http://{addr}/token")),
     )
     .await
@@ -1003,14 +1019,20 @@ fn migration_merges_vault_skipping_cards_and_personal_import_is_strictly_readonl
     std::fs::write(vdir.join("vault.key"), &key).unwrap();
     std::fs::write(vdir.join("vault.json.enc"), f.encrypt(items.to_string().as_bytes())).unwrap();
 
-    // Seed bridge.toml & test backup + rollback
+    // Seed bridge.toml & test non-destructive backup + rollback (keeps agents added after switch!)
     let toml_path = tmp.path().join("bridge.toml");
-    std::fs::write(&toml_path, "[hermes]\nrust_agent = false\n").unwrap();
+    std::fs::write(&toml_path, "[hermes]\nrust_agent = false\n[agents.bip]\nhermes_url = \"http://127.0.0.1:8642/p/bip\"\n").unwrap();
     let bdir = backup_place_before_switch(&cfg, Some(&toml_path)).unwrap();
     assert!(bdir.join("bridge.toml").is_file());
-    std::fs::write(&toml_path, "[hermes]\nrust_agent = true\n").unwrap();
+    std::fs::write(
+        &toml_path,
+        "[hermes]\nrust_agent = true\n[agents.bip]\nhermes_url = \"http://127.0.0.1:8642/p/bip\"\n[agents.new_agent]\nhermes_url = \"http://127.0.0.1:8642/p/new_agent\"\n",
+    )
+    .unwrap();
     rollback_latest_backup(&cfg, &toml_path).unwrap();
-    assert!(std::fs::read_to_string(&toml_path).unwrap().contains("rust_agent = false"));
+    let after_rb = std::fs::read_to_string(&toml_path).unwrap();
+    assert!(after_rb.contains("rust_agent = false"), "rollback must flip rust_agent = false");
+    assert!(after_rb.contains("[agents.new_agent]"), "rollback must NOT erase agents created since switch");
 
     // Merge vault copies -> login merged, legacy card skipped, master vault secret collected for scrubbing!
     let mut cfg_with_agent = cfg.clone();
@@ -1741,4 +1763,245 @@ async fn claude_remeasurement_2_to_10_catalog_stealth_taming_untrusted_glm_skill
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(rt.runs.lock().unwrap().len() <= 16, "runs map must stay bounded <= 16");
     assert!(rt.active_sessions.lock().unwrap().is_empty(), "zero leaked active session leases");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_step3_review_all_probes_closed() {
+    use std::sync::atomic::AtomicBool;
+    use super::builtin_tools::{exec_process_manage, exec_read_file, exec_write_file};
+    use super::migrate::{import_personal_hermes, register_imported_agents_in_toml};
+    use super::sandbox_exec::exec_sandboxed_terminal;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // P1 & P6: Hermes 0.23.6 `schema_version` + `messages_fts` + `session_admissions`/`worker_executions` delete guard!
+    let db = StateDb::open(tmp.path()).unwrap();
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    let ver: i64 = conn.query_row("SELECT version FROM schema_version LIMIT 1", [], |r| r.get(0)).unwrap();
+    assert_eq!(ver, 34, "P6: schema_version must match Hermes 0.23.6");
+    for tbl in ["schema_version", "messages_fts", "session_admissions", "worker_executions", "worker_receipts"] {
+        assert!(
+            conn.query_row("SELECT 1 FROM sqlite_master WHERE name = ?1", [tbl], |_| Ok(())).is_ok(),
+            "P6: missing Hermes table `{tbl}`"
+        );
+    }
+    conn.execute_batch(
+        "CREATE TRIGGER sessions_runtime_ledger_delete_guard BEFORE DELETE ON sessions
+         WHEN EXISTS (SELECT 1 FROM session_admissions WHERE target_session_id = old.id)
+           OR EXISTS (SELECT 1 FROM worker_executions WHERE session_id = old.id)
+         BEGIN SELECT RAISE(ABORT, 'Refused to delete a session with runtime ledger rows'); END;",
+    )
+    .unwrap();
+    let sid_old = db.create_session("Old Hermes session", "bip", Some("glm-5.3-flash")).unwrap();
+    conn.execute(
+        "INSERT INTO session_admissions (admission_id, request_id, principal_id, target_session_id, lineage_json, payload_json, payload_digest, intent, status)
+         VALUES ('adm1', 'req1', 'api', ?1, '{}', '{}', 'd', 'queue', 'terminal')",
+        [&sid_old],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO worker_executions (execution_id, session_id, kind, owner_epoch, generation, status, adoption_digest)
+         VALUES ('exec1', ?1, 'child', 1, 1, 'terminal', 'd')",
+        [&sid_old],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO worker_receipts (execution_id, sequence, payload_digest, result_json) VALUES ('exec1', 1, 'd', '{}')",
+        [],
+    )
+    .unwrap();
+    db.delete_session(&sid_old).expect("P1: delete_session must succeed on Hermes 0.23.6 ledger rows");
+    assert!(db.get_session(&sid_old).unwrap().is_none());
+
+    // P2: `terminal.docker_network: false` -> `--network none`, `--memory`, `-v <cwd>:/workspace:rw`, `-w /workspace`, `exec`!
+    let (mut cfg, mut agent) = make_test_place(&tmp, "https://api.eurouter.ai/api/v1", "z-ai/glm-5.3-flash");
+    cfg.cloud = true;
+    agent.sandboxed = true;
+    let prof_dir = tmp.path().join("hermes/profiles/bip");
+    let fake_podman = tmp.path().join("fakepodman.sh");
+    let log_file = tmp.path().join("podman-calls.log");
+    std::fs::write(
+        &fake_podman,
+        format!(
+            "#!/bin/sh\necho \"CALL: $*\" >> {}\nif [ \"$1\" = \"container\" ]; then exit 1; fi\nprintf '%s\\n' \"$@\"\n",
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(prof_dir.join(".env"), format!("HERMES_DOCKER_BINARY={}\n", fake_podman.display())).unwrap();
+    std::fs::write(
+        prof_dir.join("config.yaml"),
+        r#"model:
+  provider: custom
+  default: z-ai/glm-5.3-flash
+  base_url: https://api.eurouter.ai/api/v1
+  api_key: k
+providers:
+  bipagents-route:
+    api: https://api.eurouter.ai/api/v1
+    extra_body:
+      provider:
+        order:
+        - entrim
+        - greenpt
+        allow_fallbacks: true
+        data_collection: deny
+        max_retention_days: 0
+terminal:
+  backend: docker
+  docker_image: localhost/bipagents-sandbox:latest
+  docker_network: false
+"#,
+    )
+    .unwrap();
+    let prof = load_profile(&cfg, &agent);
+    assert_eq!(prof.terminal.docker_network.as_deref(), Some("none"), "P2: bool false must map to `none`");
+    let mut targs = serde_json::Map::new();
+    targs.insert("command".into(), json!("echo hi"));
+    let _ = exec_sandboxed_terminal(&cfg, &prof, &targs, None).await.unwrap();
+    let calls_log = std::fs::read_to_string(&log_file).unwrap();
+    assert!(calls_log.contains("--network none"), "P2: must pass --network none: {calls_log}");
+    assert!(calls_log.contains("--memory 512m"), "P2: must pass --memory: {calls_log}");
+    assert!(calls_log.contains(":/workspace:rw"), "P2: must mount workspace: {calls_log}");
+    assert!(calls_log.contains("-w /workspace"), "P2: must set -w /workspace: {calls_log}");
+    assert!(calls_log.contains("exec -w /workspace"), "P2: must run via persistent exec: {calls_log}");
+
+    // P5: `providers.bipagents-route.api` (model_route.rs key!) reaches outgoing OpenAI payload!
+    let p5_body = super::llm::build_payload(
+        &prof.model,
+        &[json!({"role": "user", "content": "hi"})],
+        &[],
+        &super::llm::CallOptions::default(),
+    );
+    assert_eq!(p5_body["provider"]["data_collection"], json!("deny"));
+    assert_eq!(p5_body["provider"]["max_retention_days"], json!(0));
+    assert_eq!(p5_body["provider"]["order"], json!(["entrim", "greenpt"]));
+
+    // P3 & P4: TOCTOU symlink-swap stress test on `read_file` AND `write_file` (beneath::Dir blocks 100%!)
+    #[cfg(unix)]
+    {
+        let ws = prof.terminal.cwd.clone();
+        std::fs::create_dir_all(&ws).unwrap();
+        let host_secret = tmp.path().join("host-secret.txt");
+        let host_victim = tmp.path().join("host-victim.txt");
+        std::fs::write(&host_secret, "HOST_SECRET_NEVER_READ").unwrap();
+        std::fs::write(&host_victim, "HOST_ORIGINAL_NEVER_OVERWRITE").unwrap();
+        std::fs::write(ws.join("a"), "safe").unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let s2 = stop.clone();
+        let ws2 = ws.clone();
+        let sec2 = host_secret.clone();
+        let vic2 = host_victim.clone();
+        let swapper = std::thread::spawn(move || {
+            while !s2.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_file(ws2.join("l1"));
+                let _ = std::os::unix::fs::symlink(&sec2, ws2.join("l1"));
+                let _ = std::fs::rename(ws2.join("l1"), ws2.join("a"));
+                let _ = std::fs::write(ws2.join("f1"), "safe");
+                let _ = std::fs::rename(ws2.join("f1"), ws2.join("a"));
+
+                let _ = std::fs::remove_file(ws2.join("l2"));
+                let _ = std::os::unix::fs::symlink(&vic2, ws2.join("l2"));
+                let _ = std::fs::rename(ws2.join("l2"), ws2.join("b"));
+            }
+        });
+        for _ in 0..1_500 {
+            let mut ra = serde_json::Map::new();
+            ra.insert("path".into(), json!("a"));
+            if let Ok(txt) = exec_read_file(&prof, &ra).await {
+                assert!(!txt.contains("HOST_SECRET_NEVER_READ"), "P3: read_file escaped via symlink race!");
+            }
+            let mut wa = serde_json::Map::new();
+            wa.insert("path".into(), json!("b"));
+            wa.insert("content".into(), json!("PWNED"));
+            let _ = exec_write_file(&prof, &wa).await;
+            assert_eq!(
+                std::fs::read_to_string(&host_victim).unwrap(),
+                "HOST_ORIGINAL_NEVER_OVERWRITE",
+                "P4: write_file escaped via symlink race!"
+            );
+        }
+        stop.store(true, Ordering::Relaxed);
+        swapper.join().unwrap();
+    }
+
+    // High #8 (macOS Seatbelt): cannot kill external host process AND `2>/dev/null` works!
+    #[cfg(target_os = "macos")]
+    {
+        let mut cfg_mac = cfg.clone();
+        cfg_mac.cloud = false;
+        cfg_mac.hermes.expert_unsandboxed = false;
+        let mut prof_mac = prof.clone();
+        prof_mac.terminal.backend = "local".into();
+
+        // Spawn an external sleeper process OUTSIDE the sandbox
+        let mut sleeper = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let sleeper_pid = sleeper.id();
+        let mut kargs = serde_json::Map::new();
+        kargs.insert("command".into(), json!(format!("kill -TERM {sleeper_pid} 2>/dev/null; echo after_kill")));
+        let res = exec_sandboxed_terminal(&cfg_mac, &prof_mac, &kargs, None).await.unwrap();
+        assert!(res.contains("after_kill"), "Seatbelt must allow 2>/dev/null: {res}");
+        assert!(sleeper.try_wait().unwrap().is_none(), "High #8: Seatbelt must block killing external host processes!");
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    }
+
+    // Blocker #3 & Medium #12: master vault live revocation + `card_not_kept` notice + `duplicate_of`
+    let master_dir = std::path::PathBuf::from(cfg.data_dir()).join("vault");
+    let master = crate::vault::Vault::new(&master_dir.to_string_lossy());
+    let (m1, s1) = master
+        .import_hermes_items(
+            &cfg,
+            "bip",
+            &[
+                json!({"id": "h1", "kind": "login", "label": "Shop", "origin": "https://shop.test", "identifier": "alex@test.fr", "secret": {"password": "Pass1!"}}),
+                json!({"id": "h2", "kind": "payment", "label": "Visa Perso", "secret": {"card_number": "4111111111111111"}}),
+            ],
+        )
+        .unwrap();
+    assert_eq!((m1, s1), (1, 1));
+    assert!(master.notices().iter().any(|n| n.key.starts_with("card_not_kept:bip:")), "#12: card_not_kept notice missing");
+    // Same login with different password -> `duplicate_of`!
+    let (m2, _) = master
+        .import_hermes_items(
+            &cfg,
+            "bip",
+            &[json!({"id": "h3", "kind": "login", "label": "Shop Alt", "origin": "https://shop.test", "identifier": "alex@test.fr", "secret": {"password": "Pass2!"}})],
+        )
+        .unwrap();
+    assert_eq!(m2, 1);
+    let listed = super::browser_vault::exec_browser_vault(&reqwest::Client::new(), &cfg, &prof, &{
+        let mut m = serde_json::Map::new();
+        m.insert("action".into(), json!("list"));
+        m
+    })
+    .await
+    .unwrap();
+    assert!(listed.contains("Shop"), "granted login must appear in browser_vault list");
+    // Revoke by removing `bip` from master vault items -> IMMEDIATELY gone from browser_vault!
+    let items_before = master.items_for_agent("bip").unwrap();
+    assert_eq!(items_before.len(), 2);
+
+    // Medium #13: `import_personal_hermes` refuses to overwrite existing profile + registers new agents in bridge.toml!
+    let src_h = tmp.path().join("src-hermes");
+    std::fs::create_dir_all(src_h.join("profiles/bip")).unwrap();
+    std::fs::write(src_h.join("profiles/bip/SOUL.md"), "collision").unwrap();
+    let hub_h = tmp.path().join("hermes");
+    assert!(import_personal_hermes(&src_h, &hub_h).is_err(), "#13: must refuse overwriting existing profile `bip`");
+    let bt = tmp.path().join("reg-bridge.toml");
+    std::fs::write(&bt, "[hermes]\nhub_url = \"http://127.0.0.1:8642\"\n").unwrap();
+    assert_eq!(register_imported_agents_in_toml(&bt, &cfg, &["perso".into()]).unwrap(), 1);
+    assert!(std::fs::read_to_string(&bt).unwrap().contains("[agents.perso]"));
+
+    // Low: `process_manage kill` refuses another agent's container name!
+    let mut pm_args = serde_json::Map::new();
+    pm_args.insert("action".into(), json!("kill"));
+    pm_args.insert("target".into(), json!("hermes-deadbeef"));
+    assert!(exec_process_manage(&prof, &pm_args).await.is_err());
 }

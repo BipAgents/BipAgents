@@ -139,11 +139,14 @@ impl Drop for LazyStdioClient {
 
 pub type RouterFactory = Arc<dyn Fn() -> Option<Router> + Send + Sync>;
 
-/// Manages in-process internal MCP calls and lazy on-demand stealth browser stdio sessions.
+const MAX_EXTERNAL_MCP_BYTES: usize = 2 * 1024 * 1024; // 2 MiB cap on external MCP responses (Medium #15)
+
+/// Manages in-process internal MCP calls, lazy on-demand stdio sessions (stealth + external stdio), and external HTTP MCP.
 #[derive(Default)]
 pub struct McpBridge {
     router_factory: Mutex<Option<RouterFactory>>,
     internal_sessions: Mutex<HashMap<(String, String), String>>,
+    external_sessions: Mutex<HashMap<String, String>>,
     external_tools_cache: Mutex<HashMap<String, (std::time::Instant, Vec<ToolDef>)>>,
     stealth_clients: Mutex<HashMap<String, Arc<AsyncMutex<Option<LazyStdioClient>>>>>,
 }
@@ -194,14 +197,13 @@ impl McpBridge {
                 }
             }
         }
-        // Fallback minimal stealth browser tool schemas when no cache file exists yet.
+        // Fallback minimal stealth browser tool schemas when no cache file exists yet (no `execute_script` in fallback!).
         let fallback = [
             ("navigate", "Open a URL in the visible browser.", json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]})),
             ("get_page_content", "Read the visible readable text of the current page.", json!({"type":"object","properties":{}})),
             ("click_element", "Click an element on the page by CSS selector or text.", json!({"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"}}})),
             ("type_text", "Type text into an input field.", json!({"type":"object","properties":{"selector":{"type":"string"},"text":{"type":"string"}},"required":["text"]})),
             ("take_screenshot", "Take a screenshot of the current browser tab.", json!({"type":"object","properties":{}})),
-            ("execute_script", "Run a JavaScript snippet in the current page.", json!({"type":"object","properties":{"script":{"type":"string"}},"required":["script"]})),
             ("go_back", "Go back to the previous page.", json!({"type":"object","properties":{}})),
         ];
         fallback
@@ -269,9 +271,13 @@ impl McpBridge {
     pub async fn list_tools(&self, http: &reqwest::Client, profile: &LoadedProfile) -> Vec<ToolDef> {
         let mut all = Vec::new();
         for spec in &profile.mcp_servers {
-            if spec.name == "stealth" || spec.command.is_some() {
-                if spec.name == "stealth" {
-                    all.extend(Self::cached_stealth_tools(spec));
+            if spec.name == "stealth" {
+                all.extend(Self::cached_stealth_tools(spec));
+                continue;
+            }
+            if spec.command.is_some() {
+                if let Ok(tools) = self.list_external_stdio(&profile.agent_name, spec).await {
+                    all.extend(tools);
                 }
                 continue;
             }
@@ -533,7 +539,46 @@ impl McpBridge {
                 return Ok(cached);
             }
         }
-        // Proper MCP `initialize` handshake + Accept both JSON and SSE!
+        let sid = self.init_external_session(http, url, spec).await;
+
+        let mut req = http
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream")
+            .timeout(Duration::from_secs(15))
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
+        if let Some(s) = &sid {
+            req = req.header("mcp-session-id", s);
+        }
+        for (k, v) in &spec.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = req.send().await.map_err(|e| e.to_string())?;
+        let text = read_capped_http_text(resp, MAX_EXTERNAL_MCP_BYTES).await?;
+        let val = parse_json_or_sse_response(&text).ok_or("external MCP tools/list: invalid response")?;
+        let arr = val
+            .get("result")
+            .and_then(|r| r.get("tools"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let parsed = Self::parse_tool_list(&arr, spec, None, false);
+        let mut cache = self.external_tools_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 64 {
+            cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+        }
+        cache.insert(cache_key, (std::time::Instant::now(), parsed.clone()));
+        Ok(parsed)
+    }
+
+    async fn init_external_session(&self, http: &reqwest::Client, url: &str, spec: &McpServerSpec) -> Option<String> {
+        let key = format!("{}|{}", spec.name, url);
+        if let Some(cached) = self.external_sessions.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+            return Some(cached);
+        }
         let mut init_req = http
             .post(url)
             .header("Content-Type", "application/json")
@@ -557,25 +602,51 @@ impl McpBridge {
                 .headers()
                 .get("mcp-session-id")
                 .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.is_empty())
                 .map(str::to_string),
             Err(_) => None,
         };
-
-        let mut req = http
-            .post(url)
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .timeout(Duration::from_secs(15))
-            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
         if let Some(s) = &sid {
-            req = req.header("mcp-session-id", s);
+            let mut map = self.external_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= 64 {
+                map.clear();
+            }
+            map.insert(key, s.clone());
         }
-        for (k, v) in &spec.headers {
-            req = req.header(k.as_str(), v.as_str());
+        sid
+    }
+
+    async fn list_external_stdio(&self, agent_name: &str, spec: &McpServerSpec) -> Result<Vec<ToolDef>, String> {
+        let cache_key = format!("stdio|{}|{}", agent_name, spec.name);
+        if let Some((at, cached)) = self
+            .external_tools_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+        {
+            if at.elapsed() < Duration::from_secs(300) {
+                return Ok(cached);
+            }
         }
-        let resp = req.send().await.map_err(|e| e.to_string())?;
-        let text = resp.text().await.map_err(|e| e.to_string())?;
-        let val = parse_json_or_sse_response(&text).ok_or("external MCP tools/list: invalid response")?;
+        let slot = {
+            let mut map = self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(cache_key.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+                .clone()
+        };
+        let mut guard = slot.lock().await;
+        if guard.is_none() {
+            *guard = Some(LazyStdioClient::spawn(spec).await?);
+        }
+        let client = guard.as_mut().unwrap();
+        let val = match client.rpc("tools/list", json!({}), Duration::from_secs(15)).await {
+            Ok(v) => v,
+            Err(e) => {
+                *guard = None;
+                return Err(e);
+            }
+        };
         let arr = val
             .get("result")
             .and_then(|r| r.get("tools"))
@@ -585,10 +656,7 @@ impl McpBridge {
         let parsed = Self::parse_tool_list(&arr, spec, None, false);
         let mut cache = self.external_tools_cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= 64 {
-            cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
-            if cache.len() >= 64 {
-                cache.clear();
-            }
+            cache.clear();
         }
         cache.insert(cache_key, (std::time::Instant::now(), parsed.clone()));
         Ok(parsed)
@@ -604,23 +672,79 @@ impl McpBridge {
         arguments: Value,
     ) -> Result<(String, bool), String> {
         let spec = profile.mcp_servers.iter().find(|s| s.name == server_name);
+        if let Some(s) = spec.filter(|s| s.command.is_some() && url.is_empty()) {
+            let slot_key = format!("stdio|{}|{}", profile.agent_name, s.name);
+            let slot = {
+                let mut map = self.stealth_clients.lock().unwrap_or_else(|e| e.into_inner());
+                map.entry(slot_key)
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+                    .clone()
+            };
+            let mut guard = slot.lock().await;
+            if guard.is_none() {
+                *guard = Some(LazyStdioClient::spawn(s).await?);
+            }
+            let client = guard.as_mut().unwrap();
+            let timeout = Duration::from_secs(s.timeout_secs.max(60));
+            return match client
+                .rpc("tools/call", json!({"name": tool_name, "arguments": arguments}), timeout)
+                .await
+            {
+                Ok(v) => Ok(extract_mcp_tool_result(&v)),
+                Err(e) => {
+                    *guard = None;
+                    Err(e)
+                }
+            };
+        }
         let timeout = Duration::from_secs(spec.map_or(60, |s| s.timeout_secs));
+        let sid = match spec {
+            Some(s) => self.init_external_session(http, url, s).await,
+            None => None,
+        };
         let mut req = http
             .post(url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json, text/event-stream")
             .timeout(timeout)
             .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments}}));
+        if let Some(s) = &sid {
+            req = req.header("mcp-session-id", s);
+        }
         if let Some(s) = spec {
             for (k, v) in &s.headers {
                 req = req.header(k.as_str(), v.as_str());
             }
         }
         let resp = req.send().await.map_err(|e| e.to_string())?;
-        let text = resp.text().await.map_err(|e| e.to_string())?;
+        let text = read_capped_http_text(resp, MAX_EXTERNAL_MCP_BYTES).await?;
         let val = parse_json_or_sse_response(&text).ok_or("external MCP tools/call: invalid response")?;
         Ok(extract_mcp_tool_result(&val))
     }
+}
+
+async fn read_capped_http_text(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+    use futures::StreamExt;
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(format!("external MCP response too large ({len} bytes > {max_bytes} limit)"));
+        }
+    }
+    let mut out = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.map_err(|e| format!("external MCP read failed: {e}"))?;
+        let rem = max_bytes.saturating_sub(out.len());
+        if bytes.len() > rem {
+            out.extend_from_slice(&bytes[..rem]);
+            break;
+        }
+        out.extend_from_slice(&bytes);
+        if out.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 fn parse_json_or_sse_response(raw: &str) -> Option<Value> {

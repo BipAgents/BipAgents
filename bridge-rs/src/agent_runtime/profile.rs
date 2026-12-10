@@ -57,6 +57,7 @@ pub struct TerminalSpec {
     pub docker_extra_args: Vec<String>,
     pub docker_env: BTreeMap<String, String>,
     pub docker_network: Option<String>,
+    pub docker_memory: Option<String>,
     pub cwd: PathBuf,
 }
 
@@ -95,7 +96,8 @@ pub struct LoadedProfile {
     pub is_family_or_project: bool,
 }
 
-/// Resolves the agent's profile directory on disk (identical to `shares::profile_dir` + `agent.hermes_home`).
+/// Resolves the agent's profile directory on disk (identical to `agents_admin::profile_folder`: honors
+/// hand-installed `agent.host_home` first, then `agent.hermes_home`, then `<hub>/profiles/<name>`).
 pub fn resolve_profile_dir(config: &Config, agent: &AgentConfig) -> (PathBuf, PathBuf) {
     let hub_home = agent
         .space
@@ -105,6 +107,9 @@ pub fn resolve_profile_dir(config: &Config, agent: &AgentConfig) -> (PathBuf, Pa
         .or_else(|| (!config.hermes.home.is_empty()).then(|| PathBuf::from(&config.hermes.home)))
         .unwrap_or_else(|| PathBuf::from(crate::py::join(&crate::py::expanduser("~"), ".hermes")));
 
+    if let Some(hh) = agent.host_home.as_deref().filter(|s| !s.is_empty()) {
+        return (PathBuf::from(hh), hub_home);
+    }
     if let Some(h) = agent.hermes_home.as_deref().filter(|s| !s.is_empty()) {
         let p = PathBuf::from(h);
         if p.join("config.yaml").is_file() || p.join("state.db").is_file() || p.is_dir() {
@@ -528,7 +533,31 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
             }
         }
     }
-    let docker_network = pick_str(&["terminal", "docker_network"]);
+    // Blocker #5: YAML `terminal.docker_network: false` is a boolean -> maps to `--network none` (never open internet!).
+    let docker_network = {
+        let raw_net = cfg
+            .get("terminal")
+            .and_then(|t| t.get("docker_network"))
+            .or_else(|| hub_cfg.get("terminal").and_then(|t| t.get("docker_network")));
+        match raw_net {
+            Some(Value::Bool(false)) => Some("none".to_string()),
+            Some(Value::Bool(true)) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.eq_ignore_ascii_case("false") || trimmed.eq_ignore_ascii_case("none") {
+                    Some("none".to_string())
+                } else if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("true") {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            _ => None,
+        }
+    };
+    let docker_memory = pick_str(&["terminal", "docker_memory"])
+        .or_else(|| pick_str(&["terminal", "container_memory"]))
+        .or_else(|| Some("512m".to_string()));
     // Workspace is ALWAYS `<profile_dir>/workspace`; `upload_dir_host` is mounted read-only (never writable!).
     let cwd = profile_dir.join("workspace");
     let mut read_only_paths = Vec::new();
@@ -544,6 +573,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         docker_extra_args,
         docker_env,
         docker_network,
+        docker_memory,
         cwd,
     };
 
@@ -834,17 +864,19 @@ pub fn scan_untrusted_memory_or_skill(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes memory entries atomically under an exclusive `flock` on `<file>.lock`, matching `memory_edit.rs:98-124`.
-pub fn write_memory_entries(profile_dir: &Path, filename: &str, entries: &[String], char_limit: usize) -> Result<(), String> {
+/// Executes an atomic read-modify-write on `memories/<filename>` while holding an exclusive `flock` across the
+/// ENTIRE cycle so concurrent updates never lose writes (Claude Step 3 #16).
+pub fn update_memory_entries_locked<F, R>(
+    profile_dir: &Path,
+    filename: &str,
+    char_limit: usize,
+    mutate: F,
+) -> Result<(Vec<String>, R), String>
+where
+    F: FnOnce(&mut Vec<String>) -> Result<R, String>,
+{
     let mem_dir = profile_dir.join("memories");
     std::fs::create_dir_all(&mem_dir).map_err(|e| e.to_string())?;
-    let joined = entries.join("\n§\n");
-    if joined.chars().count() > char_limit {
-        return Err(format!(
-            "{filename} exceeds character limit ({} > {char_limit}); remove or shorten an entry first",
-            joined.chars().count()
-        ));
-    }
     let path = mem_dir.join(filename);
     let lock_path = mem_dir.join(format!("{filename}.lock"));
     let lock_file = std::fs::OpenOptions::new()
@@ -862,6 +894,19 @@ pub fn write_memory_entries(profile_dir: &Path, filename: &str, entries: &[Strin
             return Err(format!("flock failed on {}", lock_path.display()));
         }
     }
+
+    let mut entries = read_memory_entries(profile_dir, filename);
+    let out = mutate(&mut entries)?;
+    let joined = entries.join("\n§\n");
+    if joined.chars().count() > char_limit {
+        let current = read_memory_entries(profile_dir, filename);
+        drop(lock_file);
+        return Err(format!(
+            "{filename} exceeds character limit ({} > {char_limit}); remove or shorten an entry first\nCurrent entries in {filename}:\n{}",
+            joined.chars().count(),
+            current.join("\n§\n")
+        ));
+    }
     let tmp = mem_dir.join(format!(".{filename}.{}.{}.tmp", std::process::id(), &crate::py::uuid4_hex()[..8]));
     let res = (|| -> Result<(), String> {
         crate::py::write_with_mode(&tmp.to_string_lossy(), joined.as_bytes(), 0o600).map_err(|e| e.to_string())?;
@@ -872,5 +917,16 @@ pub fn write_memory_entries(profile_dir: &Path, filename: &str, entries: &[Strin
         let _ = std::fs::remove_file(&tmp);
     }
     drop(lock_file);
-    res
+    res?;
+    Ok((entries, out))
+}
+
+/// Writes memory entries atomically under an exclusive `flock` on `<file>.lock`, matching `memory_edit.rs:98-124`.
+pub fn write_memory_entries(profile_dir: &Path, filename: &str, entries: &[String], char_limit: usize) -> Result<(), String> {
+    let owned = entries.to_vec();
+    update_memory_entries_locked(profile_dir, filename, char_limit, move |cur| {
+        *cur = owned;
+        Ok(())
+    })?;
+    Ok(())
 }

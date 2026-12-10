@@ -1131,37 +1131,137 @@ impl Vault {
     }
 
     /// One-shot Rust migration helper: imports missing logins/contacts from an agent's Hermes vault copy
-    /// into this master bridge vault (works with clear `vault.key` and sealed keys; skips legacy cards!).
-    pub fn import_hermes_items(&self, agent: &str, items: &[Value]) -> anyhow::Result<(usize, usize)> {
+    /// into this master bridge vault with full parity with `copy_ready_locked` (Claude Step 3 #12):
+    /// - Skips pending removals (`vault-removals.json`) so revoked entries NEVER return,
+    /// - Emits the one-time `card_not_kept` notice for legacy Hermes `payment` items (Alex 17/11),
+    /// - Recovers an authenticator `otp_secret` that only Hermes held on an existing entry,
+    /// - Sets `duplicate_of` when Hermes holds the same site+identifier with another password.
+    pub fn import_hermes_items(&self, config: &Config, agent: &str, items: &[Value]) -> anyhow::Result<(usize, usize)> {
         let mut records = self.read()?;
+        let removed: std::collections::HashSet<String> = self
+            .removals()
+            .iter()
+            .filter(|r| r.get("agent").and_then(Value::as_str) == Some(agent))
+            .filter_map(|r| r.get("id").map(crate::py::py_str))
+            .collect();
+        let lang = config
+            .agent(Some(agent))
+            .map(|a| crate::handback::language_of(config, a))
+            .unwrap_or_else(|| "fr".into());
+        let mut notices: Vec<(String, String)> = Vec::new();
         let mut merged = 0usize;
         let mut skipped = 0usize;
+        let mut changed = false;
+
         for item in items {
-            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
-            // Never import legacy payment cards from Hermes copies (vault-cards.md).
-            if matches!(kind, "card" | "payment") {
+            let hid = item.get("id").and_then(Value::as_str).unwrap_or("");
+            if !hid.is_empty() && removed.contains(hid) {
                 skipped += 1;
                 continue;
             }
-            if records.iter().any(|r| Self::same_entry(r, item)) {
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            // Never import legacy payment cards from Hermes copies (vault-cards.md); tell the person once!
+            if matches!(kind, "card" | "payment") {
+                let label = item.get("label").map(crate::py::py_str).unwrap_or_default();
+                let named = card_name(&label);
+                notices.push((format!("card_not_kept:{agent}:{named}"), card_not_kept_text(&lang, &named)));
+                skipped += 1;
+                continue;
+            }
+            if let Some(i) = (0..records.len()).find(|i| Self::same_entry(&records[*i], item)) {
+                // Recover an authenticator key only Hermes held (review pass 4, R-I)
+                let theirs = item
+                    .get("secret")
+                    .and_then(|s| s.get("otp_secret"))
+                    .or_else(|| item.get("otp_secret"))
+                    .map(crate::py::py_str);
+                let has_ours = records[i]
+                    .get("secret")
+                    .and_then(|s| s.get("otp_secret"))
+                    .is_some_and(crate::py::truthy);
+                if let (Some(otp), false) = (theirs.filter(|t| !t.trim().is_empty()), has_ours) {
+                    if let Some(Value::Object(secret)) = records[i].get_mut("secret") {
+                        secret.insert("otp_secret".into(), json!(otp.trim()));
+                    }
+                    records[i].insert("has_otp".into(), json!(true));
+                    changed = true;
+                }
+                if let Some(newer) = Self::hermes_date(item).filter(|d| {
+                    records[i].get("updated_at").and_then(Value::as_str).is_none_or(|u| d.as_str() > u)
+                }) {
+                    records[i].insert("updated_at".into(), json!(newer));
+                    changed = true;
+                }
                 skipped += 1;
                 continue;
             }
             match Self::from_hermes(item) {
                 Ok(mut rec) => {
+                    // Same site + identifier with another password -> keep both via `duplicate_of`!
+                    if let Some(original) = records.iter().find(|r| Self::same_login(r, item)) {
+                        rec.insert("duplicate_of".into(), original.get("id").cloned().unwrap_or(Value::Null));
+                    }
                     if let Some(Value::Object(map)) = rec.get_mut("agents") {
-                        map.insert(agent.to_string(), json!("bridge"));
+                        map.insert(agent.to_string(), json!(CARD_HANDLE));
                     }
                     records.push(rec);
                     merged += 1;
+                    changed = true;
                 }
                 Err(_) => skipped += 1,
             }
         }
-        if merged > 0 {
+        if changed {
             self.write(&records)?;
         }
+        if !notices.is_empty() {
+            self.add_notices(&notices);
+        }
         Ok((merged, skipped))
+    }
+
+    /// Returns live non-card vault items currently granted to `agent` directly from the master vault
+    /// (Blocker #3: revocations take effect INSTANTLY; a Rust agent can NEVER fill a revoked item!).
+    pub fn items_for_agent(&self, agent: &str) -> anyhow::Result<Vec<Value>> {
+        let records = self.read()?;
+        let pending_removed_items: std::collections::HashSet<String> = self
+            .removals()
+            .iter()
+            .filter(|r| r.get("agent").and_then(Value::as_str) == Some(agent))
+            .filter_map(|r| r.get("item").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        let mut out = Vec::new();
+        for rec in &records {
+            let kind = rec.get("kind").and_then(Value::as_str).unwrap_or("");
+            if matches!(kind, "card" | "payment") {
+                continue;
+            }
+            if !Self::holds(rec, agent) || Self::refused_for(rec, agent) {
+                continue;
+            }
+            let id = rec.get("id").and_then(Value::as_str).unwrap_or("");
+            if !id.is_empty() && pending_removed_items.contains(id) {
+                continue;
+            }
+            let mut item = Self::to_hermes(rec);
+            item.shift_remove("op");
+            item.insert("id".into(), json!(id));
+            if let Some(ident) = rec.get("identifier").filter(|v| !v.is_null()) {
+                item.insert("identifier".into(), ident.clone());
+            }
+            if let Some(hint) = rec.get("hint").filter(|v| !v.is_null()) {
+                item.insert("hints".into(), hint.clone());
+            }
+            out.push(Value::Object(item));
+        }
+        Ok(out)
+    }
+
+    /// Returns whether this master vault folder has an initialized store on disk.
+    pub fn has_store(&self) -> bool {
+        self.folder.join("vault.json").is_file()
+            || self.folder.join("vault.json.enc").is_file()
+            || self.folder.join("vault.key").is_file()
     }
 
     /// The vault's record for an item only an agent's Hermes holds (`export`: one it saved itself, a Hermes sent to the
@@ -1290,6 +1390,14 @@ impl Vault {
                 Self::handles(record).insert(agent.name.clone(), json!(CARD_HANDLE));
                 continue;
             }
+            // Rust agent runtime reads live credentials directly from the master vault (`items_for_agent`),
+            // so giving/revoking works instantaneously even when Hermes Python is unavailable (Blocker #3).
+            if crate::agent_runtime::is_enabled(Some(config), &agent.name) && Self::hermes_ready(config, agent).is_err() {
+                Self::handles(record).insert(agent.name.clone(), json!(CARD_HANDLE));
+                let item = record.get("id").map(crate::py::py_str).unwrap_or_default();
+                tracing::info!(agent = %agent.name, item = %item, "vault item given (rust native)");
+                continue;
+            }
             let answer = match async {
                 Self::hermes_ready(config, agent)?;
                 (self.run)(vault_target(config, agent), Self::to_hermes(record)).await
@@ -1343,6 +1451,9 @@ impl Vault {
     async fn remove_from(&self, config: &Config, agent_id: &str, handle: &Value) -> anyhow::Result<()> {
         let Some(agent) = config.agent(Some(agent_id)).map(|a| vault_target(config, a)) else { return Ok(()) };
         if agent.python.is_empty() || agent.hermes_home.as_deref().is_none_or(str::is_empty) {
+            return Ok(());
+        }
+        if crate::agent_runtime::is_enabled(Some(config), agent_id) && Self::hermes_ready(config, &agent).is_err() {
             return Ok(());
         }
         Self::hermes_ready(config, &agent)?;

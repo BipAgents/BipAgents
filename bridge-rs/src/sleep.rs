@@ -135,7 +135,7 @@ impl Sleep {
     /// On the single-binary Rust agent runtime (`rust_agent = true`), there is no Hermes gateway to stop/wake.
     pub fn enabled(&self) -> bool {
         let cfg = self.config.get();
-        cfg.cloud && !crate::agent_runtime::is_enabled(Some(&cfg), "")
+        cfg.cloud && !crate::agent_runtime::all_agents_enabled(&cfg)
     }
 
     /// The last request from an app (Unix seconds).

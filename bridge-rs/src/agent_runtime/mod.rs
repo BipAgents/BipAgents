@@ -68,6 +68,15 @@ pub fn is_enabled(config: Option<&Config>, agent_name: &str) -> bool {
     config.is_some_and(|c| c.hermes.rust_agent)
 }
 
+/// Returns true when EVERY configured agent on this place runs on the native Rust agent engine
+/// (fixes Low finding in `sleep.rs` where passing `""` broke comma-separated `BIPAGENTS_RUST_AGENT` lists).
+pub fn all_agents_enabled(config: &Config) -> bool {
+    if config.agents.is_empty() {
+        return is_enabled(Some(config), "");
+    }
+    config.agents.keys().all(|name| is_enabled(Some(config), name))
+}
+
 #[derive(Debug, Clone)]
 struct PendingPrompt {
     kind: String, // "approval" | "clarify"
@@ -758,7 +767,9 @@ impl RustAgentRuntime {
         let _ = db.ensure_session(&session_id, &agent.name, Some(&profile.model.model));
 
         // Load active conversation history and extract previously-seen turn notes + directly-called tools (patch 0035).
+        // Medium #16: compact old history BEFORE appending the new user message so the current turn is NEVER duplicated!
         let history = db.load_active_messages(&session_id).unwrap_or_default();
+        let history = compact_history_if_needed(&db, &session_id, history, 200_000);
         let mut seen_notes = HashSet::new();
         let mut history_called_tools = HashSet::new();
         for msg in &history {
@@ -809,8 +820,6 @@ impl RustAgentRuntime {
         let toolset = resolve_toolset(&profile, all_tools, guest_allow.as_ref(), &history_called_tools);
 
         // Build OpenAI messages array from system prompt + active history + current user message.
-        // Compact older history automatically if approaching context budget so long chats never lock up (Claude Finding #11).
-        let history = compact_history_if_needed(&db, &session_id, history, 200_000);
         let mut messages: Vec<Value> = Vec::with_capacity(history.len() + 2);
         messages.push(json!({"role": "system", "content": built.system_prompt}));
         for m in &history {
@@ -991,13 +1000,14 @@ impl RustAgentRuntime {
 
                 let args_val: Value = serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({}));
                 let start_preview = tool_start_preview(&tc.name, &args_val);
+                let live_cfg_pre = self.config.get();
+                let pre_secrets = browser_vault::collect_all_vault_secrets(&live_cfg_pre, &profile);
+                let safe_preview = scrub_vault_secrets(&start_preview, &pre_secrets);
                 let mut start_d = Map::new();
                 start_d.insert("tool".into(), json!(tc.name));
                 start_d.insert("tool_name".into(), json!(tc.name));
                 start_d.insert("tool_call_id".into(), json!(tc.id));
-                start_d.insert("arguments".into(), args_val.clone());
-                start_d.insert("args".into(), args_val.clone());
-                start_d.insert("preview".into(), json!(start_preview));
+                start_d.insert("preview".into(), json!(safe_preview));
                 handle.emit("tool.started", start_d);
 
                 let (raw_output, is_err, todo_payload) = self
@@ -1404,9 +1414,9 @@ impl RustAgentRuntime {
         child_allowed.remove("delegate_task");
         child_allowed.remove("clarify");
 
-        let mut child_closed_opts = Map::new();
-        child_closed_opts.insert("closed_tools".into(), json!(["delegate_task", "clarify"]));
-        let extra_closed = ClosedTools::from_model_options(Some(&Value::Object(child_closed_opts)));
+        // Medium #14: merge `delegate_task` & `clarify` into `child_closed` passed directly into `dispatch_tool`
+        // so sub-agents CANNOT nest even via `tool_call(name="delegate_task")`!
+        let child_closed = parent_closed.with_extra(&["delegate_task", "clarify"]);
 
         let sys = "You are a focused sub-agent executing one delegated task for the parent BipAgents agent. \
                    Complete the goal accurately using available tools and return a concise factual summary.";
@@ -1472,31 +1482,27 @@ impl RustAgentRuntime {
             msgs.push(json!({"role": "assistant", "content": resp.content, "tool_calls": tc_json}));
 
             for tc in &resp.tool_calls {
-                let out = if let Some(r) = extra_closed.refusal_for(&tc.name) {
-                    r
+                let (raw, _, _) = Box::pin(self.dispatch_tool(
+                    handle,
+                    profile,
+                    db,
+                    session_id,
+                    parent_toolset,
+                    &child_closed,
+                    false,
+                    &tc.name,
+                    &tc.arguments,
+                ))
+                .await;
+                let live_cfg = self.config.get();
+                let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, profile);
+                let _ = &initial_secrets;
+                let scrubbed = scrub_vault_secrets(&raw, &fresh_secrets);
+                let out = if should_wrap_untrusted(parent_toolset, &tc.name, &tc.arguments) {
+                    let eff = effective_tool_name(&tc.name, &tc.arguments);
+                    wrap_untrusted_tool_result(&eff, &scrubbed)
                 } else {
-                    let (raw, _, _) = Box::pin(self.dispatch_tool(
-                        handle,
-                        profile,
-                        db,
-                        session_id,
-                        parent_toolset,
-                        parent_closed,
-                        false,
-                        &tc.name,
-                        &tc.arguments,
-                    ))
-                    .await;
-                    let live_cfg = self.config.get();
-                    let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, profile);
-                    let _ = &initial_secrets;
-                    let scrubbed = scrub_vault_secrets(&raw, &fresh_secrets);
-                    if should_wrap_untrusted(parent_toolset, &tc.name, &tc.arguments) {
-                        let eff = effective_tool_name(&tc.name, &tc.arguments);
-                        wrap_untrusted_tool_result(&eff, &scrubbed)
-                    } else {
-                        scrubbed
-                    }
+                    scrubbed
                 };
                 msgs.push(json!({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": out}));
             }

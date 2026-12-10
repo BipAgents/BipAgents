@@ -38,7 +38,43 @@ def test_gateway_units_empty_when_rust_agent_enabled(tmp_path: Path, monkeypatch
     assert update.gateway_units() == []
 
 
-def test_switch_to_rust_agent_disables_never_masks_and_unlinks_shared(tmp_path: Path, monkeypatch) -> None:
+def test_rust_agent_is_not_in_automatic_migrations() -> None:
+    """Blocker #1: Rust switch stays strictly opt-in / manual and NEVER auto-runs on `bipagents update`."""
+    assert migrations.RUST_AGENT not in [m for m, _ in migrations.MIGRATIONS]
+
+
+def test_switch_aborts_cleanly_when_rust_migrate_fails(tmp_path: Path, monkeypatch) -> None:
+    """Blocker #2: if `bipbridge rust-migrate` fails (e.g. old binary exit 2), nothing is changed."""
+    import subprocess
+    import pytest
+    from bipinstall import drain, rustbridge
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BIPAGENTS_RUST_AGENT", raising=False)
+    monkeypatch.delenv("BIPAGENTS_KEEP_HERMES", raising=False)
+    cfg_dir = tmp_path / ".config" / "bipagents"
+    cfg_dir.mkdir(parents=True)
+    cfg = cfg_dir / "bridge.toml"
+    cfg.write_text('bridge_key = "k"\n[hermes]\nhome = "/tmp/h"\n[agents.a]\nhermes_url = "http://127.0.0.1:8642/p/a"\n',
+                   encoding="utf-8")
+    shared = tmp_path / "opt-shared"
+    shared.mkdir()
+    (tmp_path / ".hermes").mkdir()
+    (tmp_path / ".hermes" / "shared").symlink_to(shared)
+
+    monkeypatch.setattr(drain, "until_quiet", lambda **k: "")
+    monkeypatch.setattr(drain, "done", lambda *a, **k: None)
+    monkeypatch.setattr(rustbridge, "restart", lambda home: None)
+    monkeypatch.setattr(rustbridge, "cli", lambda home: ["/bin/sh", "-c", "exit 2", "bipbridge"])
+
+    runner = hermes.Runner(dry=False)
+    with pytest.raises(RuntimeError):
+        migrations.switch_to_rust_agent(runner, tmp_path)
+    assert not bridgeconf.rust_agent_enabled(cfg), "must NOT enable rust_agent when backup/migrate failed"
+    assert (tmp_path / ".hermes" / "shared").is_symlink(), "must NEVER unlink ~/.hermes/shared"
+
+
+def test_switch_to_rust_agent_disables_never_masks_and_keeps_shared(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("BIPAGENTS_RUST_AGENT", raising=False)
     monkeypatch.delenv("BIPAGENTS_KEEP_HERMES", raising=False)
@@ -61,7 +97,15 @@ def test_switch_to_rust_agent_disables_never_masks_and_unlinks_shared(tmp_path: 
     assert "Rust agent runtime" in msg
     # Never uses `mask` (which would fail place_check.py with /dev/null symlink!)
     assert not any("mask" in entry for entry in runner.log)
-    assert any(f"unlink {shared_link}" in entry for entry in runner.log)
+    # Blocker #3: NEVER unlinks ~/.hermes/shared!
+    assert not any(f"unlink {shared_link}" in entry for entry in runner.log)
+    assert shared_link.is_symlink()
+
+    # High #9: rollback_rust_agent dry-run flips rust_agent = false and re-enables Hermes
+    rb_runner = hermes.Runner(dry=True)
+    rb_msg = migrations.rollback_rust_agent(rb_runner, tmp_path)
+    assert "rolled back" in rb_msg
+    assert any("rust_agent = false" in entry for entry in rb_runner.log)
 
 
 def test_seat_agent_detects_rust_agent_in_bridge_toml(tmp_path: Path) -> None:
