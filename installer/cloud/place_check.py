@@ -31,6 +31,8 @@ NOFOLLOW = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC"
 LOGIN_FILES = (".bash_profile", ".bash_login", ".profile", ".bashrc", ".bash_logout")
 # The user units BipAgents and Hermes write (installer/bipinstall, bridge-rs/src/browsers.rs, Hermes' gateway).
 UNIT = re.compile(r"(bipagents-[A-Za-z0-9@._-]+|hermes-gateway[A-Za-z0-9@._-]*)\.(service|timer|path|socket)$")
+# BipAgents' own user slices (since 1.2.1): the bridge's door and the backups, each out of the agents' memory share
+OUR_SLICES = ("bipagents_door.slice", "bipagents_backup.slice")
 WANTS = re.compile(r"[A-Za-z0-9@._-]+\.(wants|requires)$")
 # What a unit of ours starts (the program's name, never its arguments).
 EXEC_OK = {"python3", "python", "python3.12", "python3.13", "python3.14", "bipbridge", "hermes", "podman", "bash", "kill",
@@ -1239,7 +1241,7 @@ def place(user, uid, home, skel_prints, prints_seen):
                         if not our_drop_in(home_fd, home, name[:-2], extra, f"{rel}/{extra}"):
                             out.append(f"systemd complément {name}/{extra}")
                     continue
-                if not (k == "file" and UNIT.fullmatch(name)):
+                if not (k == "file" and (UNIT.fullmatch(name) or name in OUR_SLICES)):
                     out.append(f"systemd {name}" + ("" if k == "file" else f" ({k})"))
                     continue
                 if folder == ".config/systemd/user":
@@ -1257,7 +1259,7 @@ def place(user, uid, home, skel_prints, prints_seen):
         out.extend(owned_code(home_fd, home))
         # running units and scopes of its manager (cgroupfs, read as root)
         slice_ = p(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service")
-        for group in ("app.slice", "user.slice", ""):
+        for group in ("app.slice", "user.slice", *OUR_SLICES, ""):
             folder = os.path.join(slice_, group) if group else slice_
             for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
                 if re.search(r"\.(service|scope)$", name) and not unit_of_ours(name, uid, own_units):
