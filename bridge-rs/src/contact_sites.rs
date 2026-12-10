@@ -7,15 +7,19 @@
 //!
 //! - **Only the person's own details**: what the vault's « Coordonnées » given to that agent hold (vault_contacts.rs:
 //!   each e-mail, each phone's last 9 digits, address line 1), written for the agent's browser as salted digests
-//!   (`FILE`, beside its `busy`, 0600), never the details themselves. Details of other people the person asked the
+//!   (`FILE`, beside its `busy`, 0600), never the details themselves; written at the bridge's start, at each change of the
+//!   vault and at each read of them (`refresh_all`, `write_for`). Details of other people the person asked the
 //!   agent to type match none of them: never a card for those.
-//! - **A purchase keeps its one card, the payment** (owner 09/12): typed into a checkout (a shop's cart, checkout,
-//!   order or payment page, or a payment provider's own page, `in_purchase`), no card here; the browser notes the site
-//!   and what went to it (`GIVEN_NOTE`), and the payment card (card_pay.rs) says it in one short line
-//!   (` Details given to <site>: email, address.`, after « Approve in the BipAgents app… »: an older app reads
-//!   nothing of it). The site is then remembered too.
-//! - Given up: details typed key by key (`press_key`) or set by a page script are not seen here; a checkout page whose
-//!   address says none of `PURCHASE_WORDS` asks the card even inside a purchase.
+//! - **A purchase keeps its one card, the payment** (owner 09/12): inside a purchase already under way on that site, no
+//!   card here. Under way: the agent's browser clicked a cart or buy button there (« Ajouter au panier », « Acheter »,
+//!   « Réserver », « Commander », « Checkout »…, `cart_action`) within `CART_SECONDS` (`CART_FILE`, written by the browser
+//!   proxy, its tasks' browsers too) — never words in the page's address (second review: `evil.example/checkout` got the
+//!   details with no card, Shopify's `/checkouts/` a second card). The browser notes the site and what went to it
+//!   (`GIVEN_NOTE`); the payment card (card_pay.rs) says it in one short line (` Details given to <site>: email,
+//!   address.`, after « Approve in the BipAgents app… »: an older app reads nothing of it); the site is remembered as
+//!   given only once that payment card is answered yes.
+//! - Given up: details typed key by key (`press_key`) or set by a page script are not seen here; a purchase started with
+//!   no button of `cart_action` (a timetable's « Choisir ») asks the card beside the payment's.
 //!
 //! Not a Python module.
 
@@ -63,10 +67,13 @@ fn digest(salt: &str, kind: &str, value: &str) -> String {
     hex::encode(&hash.finalize()[..12])
 }
 
-/// An e-mail as compared: lower case, trimmed.
+/// An e-mail as compared: lower case, trimmed, a « +tag » of its local part dropped (« camille+boutique@… » is
+/// « camille@… »).
 fn email_key(text: &str) -> Option<String> {
     let text = text.trim().to_lowercase();
-    (text.contains('@') && text.len() >= 3).then_some(text)
+    let (local, domain) = text.split_once('@')?;
+    let local = local.split('+').next().unwrap_or(local);
+    (!local.is_empty() && domain.contains('.')).then(|| format!("{local}@{domain}"))
 }
 
 /// A phone as compared: its last 9 digits (« +33 6 00 00 00 01 » and « 06 00 00 00 01 » the same); None under 6.
@@ -155,23 +162,51 @@ pub fn is_given(file: &Value, site: &str) -> bool {
     file.get("given").and_then(Value::as_array).is_some_and(|g| g.iter().any(|s| s.as_str() == Some(site)))
 }
 
-/// Words of a shop's or a payment's page in its address (path or host), in the apps' languages.
-const PURCHASE_WORDS: &[&str] = &[
-    "checkout", "cart", "basket", "bag", "order", "orders", "payment", "pay", "billing", "shipping", "delivery",
-    "panier", "commande", "paiement", "caisse", "livraison", "facturation", "warenkorb", "kasse", "bestellung",
-    "zahlung", "lieferung", "carrito", "pago", "pedido", "envio", "cesta", "winkelwagen", "afrekenen", "bestelling",
-];
+/// Beside the agent's browser's `busy` (its own folder, its tasks' browsers too): `[{s: site, t: when}]`, each cart or
+/// buy button its browser clicked (`cart_action`), the newest 20 within `CART_SECONDS`.
+pub const CART_FILE: &str = "cart-sites.json";
+/// How long a cart or buy click keeps its site's purchase under way.
+pub const CART_SECONDS: f64 = 7200.0;
 
-/// Inside a purchase: a checkout on a shop (its address names a cart, a checkout, an order, a payment, a delivery…) or
-/// a payment provider's own page (card_fill.rs `PROVIDERS`), where the payment card will follow.
-pub fn in_purchase(url: &str) -> bool {
-    let Ok(parsed) = url::Url::parse(url) else { return false };
-    let host = parsed.host_str().unwrap_or("").to_lowercase();
-    if crate::card_fill::provider_page(&host).is_some() {
-        return true;
-    }
-    let words = words_key(&format!("{} {}", host.replace('.', " "), parsed.path()));
-    words.split(' ').any(|w| PURCHASE_WORDS.contains(&w))
+/// A cart or buy button's words (FR, EN, DE, ES, NL), from its start: « Ajouter au panier », « Acheter maintenant »,
+/// « Réserver », « Commander », « Passer commande », « Valider mon panier », « Add to bag », « Buy now », « Book »,
+/// « Checkout », « In den Warenkorb », « Jetzt kaufen », « Zur Kasse », « Añadir al carrito », « Comprar », « Reservar »,
+/// « Tramitar pedido », « In winkelwagen », « Afrekenen »…
+static CART: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?i)^\s*(ajouter (au panier|à la commande|a la commande)|acheter|commander|passer (la |ma |une )?commande|valider (le |mon )?panier|r[ée]server|payer|add to (cart|bag|basket|order|trolley)|buy|book( now)?|reserve|order now|place (my |your )?order|proceed to (checkout|payment)|go to checkout|check ?out|in den (warenkorb|einkaufswagen)|jetzt kaufen|kaufen|buchen|reservieren|bestellen|zur kasse|a[ñn]adir (al carrito|a la cesta)|comprar|reservar|tramitar pedido|realizar pedido|in (de )?winkel(wagen|mand)|afrekenen|boeken|reserveren)\b",
+    )
+    .expect("cart pattern")
+});
+
+/// Whether a clicked button's words start a cart or a purchase (`CART`).
+pub fn cart_action(words: &str) -> bool {
+    CART.is_match(words.trim())
+}
+
+/// A cart or buy click on `site`, noted in `CART_FILE` at `path`.
+pub fn note_cart(path: &Path, site: &str, now: f64) {
+    let mut rows: Vec<Value> = read_rows(path, now, CART_SECONDS);
+    rows.retain(|r| r.get("s").and_then(Value::as_str) != Some(site));
+    rows.push(json!({"s": site, "t": now}));
+    let rows = &rows[rows.len().saturating_sub(20)..];
+    write_private(path, &Value::Array(rows.to_vec()));
+}
+
+/// A purchase under way on `site` (`CART_FILE` at `path`): a cart or buy click there within `CART_SECONDS`.
+pub fn in_purchase(path: &Path, site: &str, now: f64) -> bool {
+    read_rows(path, now, CART_SECONDS).iter().any(|r| r.get("s").and_then(Value::as_str) == Some(site))
+}
+
+/// The rows of a note file (`[{t, …}]`) within `keep` seconds before `now`.
+fn read_rows(path: &Path, now: f64, keep: f64) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.get("t").and_then(Value::as_f64).is_some_and(|t| t <= now && now - t < keep))
+        .collect()
 }
 
 /// The refusal the agent reads (the browser's), naming the site and what it held.
@@ -221,9 +256,25 @@ pub fn given_sites(config: &Config, agent: &str) -> Vec<String> {
 /// `agent`'s browser told what is the person's own (`entries`, the vault's « Coordonnées » given to it) and which sites
 /// have them already: at each read of its contact details, each site given.
 pub fn write_for(config: &Config, agent: &str, entries: &[crate::vault_contacts::Entry]) {
+    let path = folder(config, agent).join(FILE);
+    if entries.is_empty() && !path.exists() {
+        return; // nothing of the person's for it, nothing written before: no folder made for a browser it may not have
+    }
     let mut file = own_digests(entries);
     file["given"] = json!(given_sites(config, agent));
-    write_private(&folder(config, agent).join(FILE), &file);
+    write_private(&path, &file);
+}
+
+/// Every agent's browser told what is its person's own (the vault's « Coordonnées » given to it): at the bridge's
+/// start and at each change of the vault's items (second review of fix-cards-rule-1012: an agent that knows an e-mail
+/// from memory, USER.md or a signature never read its details here). An agent given none: its file without digests.
+pub fn refresh_all(config: &Config, vault: &crate::vault::Vault) {
+    for agent in config.agents.values() {
+        match vault.contacts_for(config, &agent.name) {
+            Ok(entries) => write_for(config, &agent.name, &entries),
+            Err(exc) => tracing::debug!(agent = %agent.name, error = %exc, "contact sites: the vault can't be read yet"),
+        }
+    }
 }
 
 /// `site` given by `agent`'s person: remembered, and its browser told (its own digests kept).
@@ -276,14 +327,15 @@ pub fn note_given(path: &Path, site: &str, kinds: &[&str], now: f64) {
 }
 
 /// The payment card's line(s) for `agent` (card_pay.rs): each site its browser gave the person's details to inside a
-/// purchase within the hour, ` Details given to <site>: email, address.`; those sites remembered as given. Empty: none.
-pub fn payment_note(config: &Config, agent: &str, now: f64) -> String {
+/// purchase within the hour, ` Details given to <site>: email, address.`, and those sites: remembered as given only
+/// once that card is answered yes (`give_all`, second review). Empty: none.
+pub fn payment_note(config: &Config, agent: &str, now: f64) -> (String, Vec<String>) {
     let path = folder(config, agent).join(GIVEN_NOTE);
     let rows: Vec<Value> = std::fs::read_to_string(&path)
         .ok()
         .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
         .unwrap_or_default();
-    let mut out = String::new();
+    let (mut out, mut sites) = (String::new(), Vec::new());
     for row in rows.iter().filter(|r| r.get("t").and_then(Value::as_f64).is_some_and(|t| t <= now && now - t < NOTE_SECONDS)) {
         let site = row.get("s").and_then(Value::as_str).unwrap_or("");
         let kinds: Vec<&str> = row
@@ -295,12 +347,19 @@ pub fn payment_note(config: &Config, agent: &str, now: f64) -> String {
             continue;
         }
         out.push_str(&format!(" Details given to {site}: {}.", kinds.join(", ")));
-        give(config, agent, site);
+        sites.push(site.to_string());
     }
     if !out.is_empty() {
         write_private(&path, &json!([])); // said once, on this payment's card
     }
-    out
+    (out, sites)
+}
+
+/// The sites a payment card named (`payment_note`), answered yes: remembered as given.
+pub fn give_all(config: &Config, agent: &str, sites: &[String]) {
+    for site in sites {
+        give(config, agent, site);
+    }
 }
 
 // --- the agent's tool (on `bipagents_vault`, vault_logins.rs) -------------------------------------------------------
@@ -400,15 +459,37 @@ mod tests {
         assert!(own_kinds(&json!({}), "camille@example.org").is_empty(), "no file: nothing known");
     }
 
+    /// Second review: a purchase is one under way on that site (a cart or buy click there, within two hours), never
+    /// words in an address: `evil.example/checkout` is no purchase, a Shopify `/checkouts/…` after « Ajouter au panier »
+    /// is one.
     #[test]
-    fn a_purchase_is_told_by_its_address() {
-        for url in ["https://shop.example/checkout/address", "https://www.boutique.example/panier", "https://x.example/fr/commande/livraison",
-                    "https://checkout.stripe.com/c/pay/cs_x", "https://pay.example/order?id=1"] {
-            assert!(in_purchase(url), "{url}");
+    fn a_purchase_is_a_cart_or_buy_click_on_that_site_never_an_address() {
+        for words in ["Ajouter au panier", "Acheter maintenant", "Réserver", "Passer commande", "Valider mon panier",
+                      "Add to bag", "Buy now", "Proceed to checkout", "In den Warenkorb", "Jetzt kaufen",
+                      "Añadir al carrito", "Comprar", "In winkelwagen", "Afrekenen", "  commander  "] {
+            assert!(cart_action(words), "{words}");
         }
-        for url in ["https://shop.example/account/register", "https://news.example/newsletter", "not a url"] {
-            assert!(!in_purchase(url), "{url}");
+        for words in ["Se connecter", "S'inscrire à la newsletter", "Envoyer", "Rechercher", "Bookmarks", "Ordre du jour",
+                      "Buyer's guide", "Mes commandes"] {
+            assert!(!cart_action(words), "{words}");
         }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CART_FILE);
+        let now = py::time_time();
+        assert!(!in_purchase(&path, "evil.example", now), "no click: no purchase, whatever the address");
+        note_cart(&path, "old.example", now - 2.0 * CART_SECONDS);
+        note_cart(&path, "boutique.example", now - 60.0);
+        assert!(in_purchase(&path, "boutique.example", now));
+        assert!(!in_purchase(&path, "evil.example", now) && !in_purchase(&path, "old.example", now));
+    }
+
+    #[test]
+    fn an_e_mail_with_a_tag_is_the_same_e_mail() {
+        let file = own_digests(&[entry(json!({"emails": ["Camille@Example.org"]}))]);
+        assert_eq!(own_kinds(&file, "camille+boutique@example.org"), [EMAIL]);
+        let tagged = own_digests(&[entry(json!({"emails": ["camille+perso@example.org"]}))]);
+        assert_eq!(own_kinds(&tagged, "camille@example.org"), [EMAIL]);
+        assert!(own_kinds(&file, "camillo@example.org").is_empty());
     }
 
     /// A site given is remembered for the agent and told to its browser; a purchase's note becomes the payment card's
@@ -431,7 +512,11 @@ mod tests {
         note_given(&note, "old.example", &[PHONE], now - 2.0 * NOTE_SECONDS);
         note_given(&note, "boutique.example", &[EMAIL], now - 10.0);
         note_given(&note, "boutique.example", &[ADDRESS, EMAIL], now - 5.0);
-        assert_eq!(payment_note(&config, "vie", now), " Details given to boutique.example: email, address.");
+        let (line, sites) = payment_note(&config, "vie", now);
+        assert_eq!(line, " Details given to boutique.example: email, address.");
+        assert!(!given_sites(&config, "vie").contains(&"boutique.example".to_string()), "not before the payment's yes");
+        assert_eq!(payment_note(&config, "vie", now).0, "", "said once");
+        give_all(&config, "vie", &sites);
         assert!(given_sites(&config, "vie").contains(&"boutique.example".to_string()));
         assert_eq!((site_of("www.Shop.example."), site_of("pay.shop.fr"), site_of("127.0.0.1")),
                    ("shop.example".into(), "shop.fr".into(), "127.0.0.1".into()));

@@ -1812,7 +1812,9 @@ let card = frame ? (payFrame(el) ? 'frame' : '') : cardOf(el); \
 const other = !frame && !card && !!el.attributes && otherOf(el); \
 if (!card && !takesKeys(el)) {{ const f = deepFocus(document); if (f && f !== el) {{ \
 card = (f.tagName === 'IFRAME' || f.tagName === 'FRAME') ? (payFrame(f) ? 'frame' : '') : (f.attributes ? cardOf(f) : ''); }} }} \
-return JSON.stringify({{found: true, password: password, terms: terms.slice(0, 300), card: card, other: other, send: send, enter: enter}}); }})()"
+const btnWords = ((link || el).innerText || el.value || '').trim().slice(0, 120); \
+return JSON.stringify({{found: true, password: password, terms: terms.slice(0, 300), card: card, other: other, send: send, enter: enter, \
+text: btnWords, url: location.href}}); }})()"
     )
 }
 
@@ -3646,6 +3648,22 @@ impl Proxy {
         self.contact_verdict(found, &url)
     }
 
+    /// A click on a button whose words start a cart or a purchase (`contact_sites::cart_action`) on the page at `url`:
+    /// that site's purchase is under way (`CART_FILE`, for `contact_verdict`).
+    fn note_cart(&self, words: &str, url: &str) {
+        if !crate::contact_sites::cart_action(words) {
+            return;
+        }
+        let (Some(folder), Some(host)) =
+            (self.agent_folder(), url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)))
+        else {
+            return;
+        };
+        let site = crate::contact_sites::site_of(&host);
+        crate::contact_sites::note_cart(&folder.join(crate::contact_sites::CART_FILE), &site, crate::py::time_time());
+        log(&format!("a cart or buy button clicked on {site}: its purchase under way"));
+    }
+
     /// `contact_gate` once the page's address (`url`) is read.
     fn contact_verdict(&self, (folder, file, kinds): (PathBuf, Value, Vec<&'static str>), url: &str) -> Option<Dict> {
         let host = url::Url::parse(url).ok()?.host_str()?.to_string();
@@ -3653,8 +3671,9 @@ impl Proxy {
         if crate::contact_sites::is_given(&file, &site) {
             return None;
         }
-        if crate::contact_sites::in_purchase(url) {
-            crate::contact_sites::note_given(&folder.join(crate::contact_sites::GIVEN_NOTE), &site, &kinds, crate::py::time_time());
+        let now = crate::py::time_time();
+        if crate::contact_sites::in_purchase(&folder.join(crate::contact_sites::CART_FILE), &site, now) {
+            crate::contact_sites::note_given(&folder.join(crate::contact_sites::GIVEN_NOTE), &site, &kinds, now);
             log(&format!("the person's contact details typed inside a purchase on {site}: told on its payment card"));
             return None;
         }
@@ -5664,6 +5683,11 @@ impl Proxy {
             if let Some(text) = self.first_refused(&hosts) {
                 return Some(refused(&text));
             }
+            if crate::contact_sites::cart_action(text_match) {
+                if let Some(Value::String(url)) = self.look(instance, "location.href").await {
+                    self.note_cart(text_match, &url);
+                }
+            }
         }
         if !(typing || ticking || choosing || entering || spacing) || instance.is_empty() {
             return None;
@@ -5698,6 +5722,11 @@ impl Proxy {
         let label = target.get("terms").and_then(Value::as_str).unwrap_or("");
         if ticking && terms_box(label) {
             return Some(refused(TERMS_REFUSED));
+        }
+        if ticking {
+            // a cart or buy button: that site's purchase under way (contact_sites.rs: its payment card is the one card)
+            let said = |k: &str| target.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            self.note_cart(&said("text"), &said("url"));
         }
         // a form's send button clicked, or Enter in it: where it sends and what was typed, checked (send_check.rs)
         let host = |k: &str| target.get(k).and_then(Value::as_str).unwrap_or("").to_string();

@@ -1529,7 +1529,8 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
     };
     // the person's own details its browser typed inside this purchase, with no card of their own (owner 10/12,
     // contact_sites.rs): one short line on this card, at its very end (` Details given to <site>: email, address.`)
-    let message = format!("{message}{}", crate::contact_sites::payment_note(&config, &agent.name, py::time_time()));
+    let (given, given_sites) = crate::contact_sites::payment_note(&config, &agent.name, py::time_time());
+    let message = format!("{message}{given}");
     let about = About {
         message: message.clone(),
         merchant: merchant.clone(),
@@ -1540,7 +1541,11 @@ async fn pay(state: &AppState, agent: &AgentConfig, arguments: &Dict, asker: &As
     };
     let code = match approval(&entry.payment, asker, &message, on_phone.then(|| meta.clone()), Some(about.clone())).await
     {
-        Ok(code) => code,
+        Ok(code) => {
+            // the details its card named: given with the person's yes (contact_sites.rs)
+            crate::contact_sites::give_all(&config, &agent.name, &given_sites);
+            code
+        }
         Err("too_late") => {
             // the window is over: nothing held, nothing typed; the person buys it by hand (« Panier prêt »)
             journal(&config, &entry, &agent.name, "too_late");

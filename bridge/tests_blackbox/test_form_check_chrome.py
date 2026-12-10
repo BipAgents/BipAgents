@@ -70,6 +70,8 @@ def browser(monkeypatch):
     # the person's own details (contact_sites.rs): a sign-up outside a purchase, and a shop's checkout
     (site / "signup.html").write_text(FORM.replace("{port}", str(port)))
     (site / "checkout.html").write_text(FORM.replace("{port}", str(port)))
+    (site / "product.html").write_text('<!doctype html><meta charset="utf-8"><title>Carte cadeau</title>'
+                                       '<h1>Carte cadeau 30 €</h1><button id="add" type="button">Ajouter au panier</button>')
     other = f"http://localhost:{port}"
     (site / "links.html").write_text(f"""<!doctype html><meta charset="utf-8"><title>Lettre</title>
 <a id="track" href="{other}/sent.html?upn={UPN}">Voir la commande</a>
@@ -229,10 +231,22 @@ def test_the_persons_own_details_to_a_new_site_wait_for_their_card(browser):
     assert not (browser.dir / "contact-given.json").exists()
 
 
-def test_inside_a_checkout_the_persons_details_go_with_no_card_noted_for_the_payment_card(browser):
-    """Owner 10/12: inside a purchase (a checkout page) the person's own details are typed with no card of their own;
-    the browser notes the site and what went there, for the one line of the payment card (card_pay.rs)."""
+def test_inside_a_purchase_under_way_the_persons_details_go_with_no_card_noted_for_the_payment_card(browser):
+    """Owner 10/12, second review: a « checkout » address alone is no purchase (its card asks); once the agent's browser
+    clicked a cart or buy button on that site (« Ajouter au panier »), the purchase is under way: the person's own
+    details are typed with no card of their own, the browser noting the site and what went there for the one line of
+    the payment card (card_pay.rs)."""
     own_details(browser)
+    for name in ("cart-sites.json", "contact-given.json"):
+        (browser.dir / name).unlink(missing_ok=True)
+    browser.tool("navigate", url=f"{browser.base}/checkout.html")
+    said = browser.tool("type_text", selector="#name", text="camille@example.org")
+    assert said.startswith("Not typed: your person's own contact details"), said   # no cart: its address says nothing
+    browser.tool("navigate", url=f"{browser.base}/product.html")
+    said = browser.tool("click_element", selector="#add")
+    assert "Not" not in said, said
+    carts = json.loads((browser.dir / "cart-sites.json").read_text())
+    assert [c["s"] for c in carts] == ["127.0.0.1"], carts
     browser.tool("navigate", url=f"{browser.base}/checkout.html")
     said = browser.tool("type_text", selector="#name", text="camille@example.org")
     assert "Not typed" not in said, said

@@ -456,3 +456,22 @@ def test_the_persons_details_to_a_new_site_ask_one_card_and_only_once(bridges, f
     assert not failed and "already" in again, again
     time.sleep(0.5)
     assert not cards(), "never a second card for that site"
+
+
+def test_the_persons_details_reach_the_browser_at_each_change_and_at_start_without_any_read(bridges, fakes):
+    """Second review of fix-cards-rule-1012: the browser knows the person's own details (as digests) as soon as the
+    vault holds them for the agent, with no read of them by the agent (it may know an e-mail from memory or a
+    signature), and again at the bridge's start; taken from the agent: gone."""
+    bridge = contacts_bridge(bridges, fakes)
+    told = bridge.data / "browsers" / "vie" / "contact-sites.json"
+    made = bridge.post("/v1/vault", headers=AUTH, json={**PRO, "agents": ["vie"]})
+    assert made.status_code == 201, made.text
+    assert wait_until(told.exists, timeout=10)
+    assert sorted({r["k"] for r in json.loads(told.read_text())["own"]}) == ["address", "email", "phone"]
+    assert not (bridge.data / "browsers" / "coach" / "contact-sites.json").exists(), "nothing of the person's for Coach"
+    told.unlink()
+    bridge.restart()
+    assert wait_until(told.exists, timeout=20), "written again at the bridge's start"
+    item = made.json()["id"]
+    assert bridge.patch(f"/v1/vault/{item}", headers=AUTH, json={"agents": []}).status_code == 200
+    assert json.loads(told.read_text())["own"] == [], "taken from the agent: nothing of the person's any more"

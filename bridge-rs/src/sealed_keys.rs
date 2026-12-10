@@ -874,6 +874,7 @@ pub fn start(app: &crate::app::AppState) {
             let _ = reopening.vault.retry_removals(&config).await;
             let _ = reopening.vault.follow_browsers(&config).await;
         }
+        crate::contact_sites::refresh_all(&config, &reopening.vault); // the person's own details, for the browsers
         let before = crate::agents_admin::souls_now(&config);
         crate::profile_files::reconcile_all(&config);
         // a soul brought up to date only now (its cards' names were sealed): its conversations take it too

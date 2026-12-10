@@ -429,6 +429,12 @@ impl AppState {
             self.spawn(crate::welcome::restore_moved_aside_all(self.clone()));
             let shared = self.config.clone();
             self.spawn(async move { crate::browsers::vault_only_all(&shared.get()).await });
+            // the person's own contact details, for the agents' browsers (contact_sites.rs): known from the start
+            let (shared, vault) = (self.config.clone(), self.vault.clone());
+            self.spawn(async move {
+                let config = shared.get();
+                let _ = tokio::task::spawn_blocking(move || crate::contact_sites::refresh_all(&config, &vault)).await;
+            });
             // a card payment's hold left by this bridge's previous run (or cut off since): tabs left, lifted (card_pay.rs)
             self.spawn(crate::card_pay::end_stale_holds_forever(self.config.clone()));
             // Kerfy Studio's remote switch for the agents' card payments (cards.rs): payments under way stopped
