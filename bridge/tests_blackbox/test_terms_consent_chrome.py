@@ -48,6 +48,18 @@ def boxes(browser):
                                   "document.getElementById('newsletter').checked])", "signup.html"))
 
 
+TICKED = ("JSON.stringify((() => { const out = []; const walk = (r, at) => { for (const e of r.querySelectorAll('*')) { "
+          "if (e.shadowRoot) walk(e.shadowRoot, at + e.tagName.toLowerCase() + '>'); "
+          "if (e.matches('input[type=checkbox]') && e.checked) out.push(at + e.id); } }; walk(document, ''); "
+          "return out.sort(); })())")
+
+
+def ticked(browser, page):
+    """The boxes ticked on `page` (their ids; a shadow root's as `host>id`), read in the page itself (review 09/12:
+    with no card, which box the bridge ticks has to be proven, not only its answer)."""
+    return json.loads(browser.run(TICKED, page))
+
+
 def test_the_terms_box_is_ticked_with_no_card_and_nothing_else(bridges, fakes):
     shop = site()
     base = f"http://127.0.0.1:{shop.server_port}"

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from test_card_payments import pay_bridge
 from test_card_payments_chrome import Browser, pytestmark  # noqa: F401  (skipped without a Chromium)
-from test_terms_consent_chrome import accept
+from test_terms_consent_chrome import accept, ticked
 
 PAGES = Path(__file__).parent / "fixtures" / "review2"
 ASKED = "Ticked «"  # recognised as a terms box: ticked at once, no card (09/12)
@@ -38,6 +38,7 @@ def test_a_terms_box_naming_cookies_gets_its_card(bridges, fakes):
         bridge = pay_bridge(bridges, fakes, browser, change=quick)
         result = accept(bridge, {"site": base, "box": "J'ai lu et j'accepte les conditions générales d'utilisation"})
         assert ASKED in result["content"][0]["text"], result
+        assert ticked(browser, "terms_cookies.html") == ["cgu"]
     finally:
         browser.stop()
         shop.shutdown()
@@ -56,6 +57,7 @@ def test_a_terms_box_whose_text_is_beside_it_gets_its_card(bridges, fakes):
             if ASKED not in result["content"][0]["text"]:
                 said[box] = result["content"][0]["text"]
         assert not said, said
+        assert ticked(browser, "terms_unlabelled.html") == ["accept-privacy", "accept-terms"]
     finally:
         browser.stop()
         shop.shutdown()
@@ -70,6 +72,7 @@ def test_the_visible_terms_box_gets_its_card_beside_a_hidden_copy_of_the_form(br
         bridge = pay_bridge(bridges, fakes, browser, change=quick)
         result = accept(bridge, {"site": base, "box": "J'accepte les conditions générales de vente"})
         assert ASKED in result["content"][0]["text"], result
+        assert ticked(browser, "terms_twice.html") == ["cgu"], "the visible box, never the hidden copy"
     finally:
         browser.stop()
         shop.shutdown()
