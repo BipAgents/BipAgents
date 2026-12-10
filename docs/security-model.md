@@ -130,8 +130,10 @@ address, a message to the family, sharing their free time with another household
 sends, posts or isn't recognised); deleting (mail to the trash, a trash rule, an event, a file of a shared folder, a
 delete in an outside service); a password or a secret typed for the agent; a connector or watcher that uses one of the
 person's secrets (or comes from a template); the phone exit (each time); the calendars' adds and changes (as before);
-on a machine with no sandbox, Hermes' own card before a risky command or code; the person's choices (an agent, a plan,
-an offer, a repair) and the agents' questions. No site needs the person's OK (since 09/12/2026: see
+on a machine with no sandbox, Hermes' own card before a risky command or code; a routine, a trigger or a watcher its
+agent makes or changes outside the person's own conversation (below); the person's own e-mail, phone or postal address
+typed into a site that never had them, once per site (below); the person's choices (an agent, a plan, an offer, a
+repair) and the agents' questions. No site needs the person's OK otherwise (since 09/12/2026: see
 [prompt injection](#%EF%B8%8F-prompt-injection)).
 
 - **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
@@ -166,7 +168,8 @@ an offer, a repair) and the agents' questions. No site needs the person's OK (si
   (a copy is kept first; removing most of a note is a delete and asks); a document or a picture in their
   online documents, new or a new version (the old one stays in the service's history; another type, an HTML page or an
   archive that may fetch something when opened, still asks, review B1); a contact in Outlook; files in the agent's own
-  space; a routine, a trigger or a watcher its agent makes or changes (below). **Critical kinds are never answered by
+  space; a routine, a trigger or a watcher its agent makes or changes in the person's own conversation (below).
+  **Critical kinds are never answered by
   the bridge.**
 - **Bound to the exact action.** A card carries what will be done: the site, the amount, the card, the identifier, the
   command. A « Oui » answers that request only. A request kept while nobody was there (`held_approvals.rs`) keeps a
@@ -255,14 +258,26 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   and refuses any other tool in Hermes' dispatcher, whatever the model asks; the person's profile (USER.md) is left out
   of the prompt and nothing is written to the agent's memory. A Live call closes media and long-work tools the same way
   (patch 0024).
-- **Agent-made routines, triggers and watchers start at once** (owner decision 10/12/2026, made knowing audit PI-6): no
-  « La démarrer ? » card any more, nor one for an agent's change of a routine; the agent says it made it, a line in
-  « Ce que tes agents font tout seuls » records each one made or changed, and the person pauses or deletes it on its
-  page. A watcher (a connector with `watch`) that uses none of the
-  person's secrets is approved at once too; one that uses a secret, and a template's, keeps its card. What still
-  stands: the content rule below, a routine's runs with the same caps, budget and brakes as any turn, and the cards of
-  what each run may then try (a payment, a message in the person's name, a deletion). Cards made before 10/12 (a
-  routine or a trigger waiting for its start, a proposal) are still listed and answered as they were.
+- **Agent-made routines, triggers and watchers: in the person's own conversation at once, elsewhere a card** (owner
+  decision 10/12/2026: « Une routine qui vient d'une page doit être validée. Si c'est dans le chat avec la personne,
+  pas de validation. »), read strictly. Made in a turn the person started by writing or speaking to the agent, a turn
+  that read no web page: on at once, the agent says so. Made anywhere else (a background task's run, a routine's, a
+  trigger's or a watcher's own run, an after-call or a hand-back turn, a mail scan, a relative's turn on a shared agent,
+  any turn the person didn't start, any turn that read a web page): off until the person's « Oui » to its card
+  « La démarrer ? », which shows all it will run (audit PI-6). The same for the agent's change of a routine or turning
+  it back on. A watcher or a connector on a clock (a connector with `watch` or a schedule) that uses none of the
+  person's secrets follows the same rule; one that uses a secret, and a template's, keeps its card everywhere. Each
+  one made or changed: a line in « Ce que tes agents font tout seuls »; the person pauses or deletes it on its page.
+  What still stands: the content rule below, a routine's runs with the same caps, budget and brakes as any turn, and
+  the cards of what each run may then try (a payment, a message in the person's name, a deletion).
+- **The person's own contact details to a new site: one card** (owner decision 10/12/2026: « Une carte »;
+  `contact_sites.rs`). Before the agent's browser types the person's e-mail, phone number or postal address (those of
+  the vault's « Coordonnées » given to that agent, known to the browser as salted digests only) into a site (its
+  registrable domain) that never had them, the typing is refused and the agent asks `vault_give_contact_details`: a card
+  « Donner tes coordonnées à <site> ? »; « Oui » remembers the site. Other people's details the person asked it to
+  type never ask. Inside a purchase (a shop's cart, checkout, order or payment page, or a payment provider's page) no
+  second card: the payment card says in one short line which details went to the site. Given up: details typed key by
+  key or set by a page script are not seen; a checkout whose address names none of the usual words asks the card.
 - **A brake on loops** (`loop_brake.rs`): a turn that repeats the same tool or call too often, or makes too many calls,
   is stopped by the bridge, whatever the model says.
 - **Unsafe browser addresses refused**: `file:`, `chrome:`, `devtools:`, `view-source:` and similar pages are refused
@@ -293,9 +308,10 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 > - **A steered agent can still act within what needs no card.** It can read pages, move or archive mail, write in the
 >   person's own services, notes and online documents, write in its own files, start a small background task, and
 >   **send what it read to any site** (since 09/12/2026, no site needs a card).
-> - **What we gave up on 10/12/2026**, with the one rule: a page or a message that steers an agent can make it **set up
->   a routine, a trigger or a watcher** that keeps running unattended with its tools (audit PI-6), or change one, with
->   no card; and write or change pages in their Notion (through the bridge's own connection), their notes and their
+> - **What we gave up on 10/12/2026**, with the one rule: within the person's own conversation, a page or a message the
+>   agent reads there can make it **set up a routine, a trigger or a watcher** that keeps running unattended with its
+>   tools (audit PI-6), or change one, with no card (anywhere else it asks); and write or change pages in their Notion
+>   (through the bridge's own connection), their notes and their
 >   documents, each kept in the service's history or a copy; such a write reaches nobody by itself (a page shared in
 >   Notion shows the change to whoever it is shared with). The person sees it afterwards on the routine's page and in
 >   « Ce que tes agents font tout seuls ».

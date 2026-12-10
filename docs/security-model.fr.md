@@ -136,8 +136,10 @@ foyer, l'outil d'un service qui envoie, publie ou n'est pas reconnu) ; supprimer
 qui supprime, un rendez-vous, un fichier d'un dossier partagé, une suppression dans un service) ; un mot de passe ou
 un secret tapé pour l'agent ; un connecteur ou un veilleur qui utilise un de tes secrets (ou vient d'un modèle) ; la
 sortie par le téléphone (à chaque fois) ; les ajouts et changements dans tes agendas (comme avant) ; sur une machine
-sans bac à sable, la carte de Hermes avant une commande ou du code à risque ; tes choix (un agent, un plan, une offre,
-une réparation) et les questions des agents. Aucun site ne demande ton accord (depuis le 09/12/2026 : voir
+sans bac à sable, la carte de Hermes avant une commande ou du code à risque ; une routine, un déclencheur ou un
+veilleur que l'agent crée ou change en dehors de ta propre conversation (plus bas) ; ton e-mail, ton téléphone ou ton
+adresse tapés sur un site qui ne les a jamais eus, une fois par site (plus bas) ; tes choix (un agent, un plan, une
+offre, une réparation) et les questions des agents. Aucun site ne demande ton accord sinon (depuis le 09/12/2026 : voir
 [injection de consignes](#%EF%B8%8F-injection-de-consignes)).
 
 - **Tout le reste, l'agent le fait** (décision du 10/12/2026). Ce qui n'est pas critique, le bridge y répond tout de
@@ -152,7 +154,8 @@ une réparation) et les questions des agents. Aucun site ne demande ton accord (
   copie est gardée avant ; vider l'essentiel d'une note est une suppression et demande) ; un document ou une image dans tes documents en ligne, nouveau ou en nouvelle
   version (l'ancienne reste dans l'historique du service ; un autre type, une page HTML ou une archive qui peut aller
   chercher quelque chose à l'ouverture, demande encore) ; un contact Outlook ; des fichiers dans l'espace de l'agent ;
-  une routine, un déclencheur ou un veilleur que l'agent crée ou change (voir plus bas). **Le bridge ne répond jamais à
+  une routine, un déclencheur ou un veilleur que l'agent crée ou change dans ta propre conversation (voir plus bas).
+  **Le bridge ne répond jamais à
   une sorte critique.**
 - **Liée à l'action exacte.** Une carte porte ce qui sera fait : le site, le montant, la carte, l'identifiant, la
   commande. Un « Oui » ne répond qu'à cette demande. Une demande gardée pendant que personne n'était là
@@ -249,15 +252,29 @@ comptent sont donc celles du code.
   météo, cartes, recherche web) et refuse tout autre outil dans le répartiteur de Hermes, quoi que demande le modèle ;
   ton profil (USER.md) est retiré de l'invite et rien n'est écrit dans la mémoire de l'agent. Un appel Live ferme de la
   même façon les outils de médias et de travail long (patch 0024).
-- **Les routines, déclencheurs et veilleurs créés par un agent démarrent tout de suite** (décision du 10/12/2026,
-  prise en connaissant l'audit PI-6) : plus de carte « La démarrer ? », ni pour un changement de routine fait par
-  l'agent ; l'agent dit qu'il l'a créé, une ligne dans « Ce que tes agents font tout seuls » note chaque création ou
-  changement, et tu le mets en pause ou le supprimes sur sa page. Un
-  veilleur (un connecteur avec `watch`) qui n'utilise aucun de tes secrets est approuvé tout de suite aussi ; celui
-  qui en utilise un, et celui d'un modèle, gardent leur carte. Ce qui reste : la règle de contenu plus bas, les mêmes
-  plafonds, budgets et freins qu'un tour, et les cartes de ce que chaque passage essaierait ensuite (payer, écrire en
-  ton nom, supprimer). Les cartes faites avant le 10/12 (une routine ou un déclencheur qui attend, une proposition)
-  restent affichées et se répondent comme avant.
+- **Routines, déclencheurs et veilleurs créés par un agent : tout de suite dans ta conversation, une carte ailleurs**
+  (décision du 10/12/2026 : « Une routine qui vient d'une page doit être validée. Si c'est dans le chat avec la
+  personne, pas de validation. »), lu strictement. Créé dans un tour que tu as lancé en écrivant ou en parlant à
+  l'agent, un tour qui n'a lu aucune page web : actif tout de suite, l'agent le dit. Créé ailleurs (une tâche de fond,
+  le passage d'une routine, d'un déclencheur ou d'un veilleur, un tour d'après-appel ou de compte rendu, un tri de
+  mails, le tour d'un proche sur un agent partagé, tout tour que tu n'as pas lancé, tout tour qui a lu une page web) :
+  éteint jusqu'à ton « Oui »
+  sur sa carte « La démarrer ? », qui montre tout ce qu'il fera (audit PI-6). Pareil pour un changement de routine ou
+  sa relance par l'agent. Un veilleur ou un connecteur à heure fixe qui n'utilise aucun de tes secrets suit la même
+  règle ; celui qui en utilise un, et celui d'un modèle, gardent leur carte partout. Chaque création ou changement :
+  une ligne dans « Ce que tes agents font tout seuls » ; tu le mets en pause ou le supprimes sur sa page. Ce qui
+  reste : la règle de contenu plus bas, les mêmes plafonds, budgets et freins qu'un tour, et les cartes de ce que
+  chaque passage essaierait ensuite (payer, écrire en ton nom, supprimer).
+- **Tes coordonnées données à un nouveau site : une carte** (décision du 10/12/2026 : « Une carte » ;
+  `contact_sites.rs`). Avant que le navigateur de l'agent tape ton e-mail, ton téléphone ou ton adresse (ceux des
+  « Coordonnées » du coffre données à cet agent, que le navigateur ne connaît que sous forme d'empreintes salées) sur
+  un site (son domaine) qui ne les a jamais eus, la saisie est refusée et l'agent demande
+  `vault_give_contact_details` : une carte « Donner tes coordonnées à <site> ? » ; « Oui » retient le site. Les
+  coordonnées d'autres personnes que tu lui demandes de taper ne demandent jamais. Pendant un achat (le panier, la
+  commande ou le paiement d'une boutique, ou la page d'un prestataire de paiement) pas de deuxième carte : la carte de
+  paiement dit en une ligne courte ce qui est parti au site. Ce qu'on perd : des coordonnées tapées touche par touche ou
+  posées par un script de la page ne sont pas vues ; une page de commande dont l'adresse ne dit aucun des mots habituels
+  demande la carte.
 - **Un frein aux boucles** (`loop_brake.rs`) : un tour qui répète trop souvent le même outil ou le même appel, ou qui
   fait trop d'appels, est arrêté par le bridge, quoi que dise le modèle.
 - **Adresses dangereuses refusées dans le navigateur** : `file:`, `chrome:`, `devtools:`, `view-source:` et pages
@@ -294,9 +311,9 @@ comptent sont donc celles du code.
 >   archiver des mails, écrire dans tes services, tes notes et tes documents en ligne, écrire dans ses propres
 >   fichiers, lancer une petite tâche de fond, et **envoyer ce qu'il a lu à n'importe quel site** (depuis le
 >   09/12/2026, aucun site ne demande de carte).
-> - **Ce qu'on a accepté de perdre le 10/12/2026**, avec la règle unique : une page ou un message qui manipule un
->   agent peut lui faire **créer une routine, un déclencheur ou un veilleur** qui tourne ensuite seul avec ses outils
->   (audit PI-6), ou en changer un, sans carte ; et écrire ou changer des pages de ton Notion (par la connexion du
+> - **Ce qu'on a accepté de perdre le 10/12/2026**, avec la règle unique : dans ta propre conversation, une page ou un
+>   message que l'agent y lit peut lui faire **créer une routine, un déclencheur ou un veilleur** qui tourne ensuite
+>   seul avec ses outils (audit PI-6), ou en changer un, sans carte (ailleurs il demande) ; et écrire ou changer des pages de ton Notion (par la connexion du
 >   bridge), tes notes et tes documents, chacun gardé dans l'historique du service ou une copie ; une telle écriture
 >   n'atteint personne d'elle-même (une page partagée dans Notion montre le changement à qui la voit). Tu le vois après, sur la page de la routine et dans « Ce que tes agents font tout
 >   seuls ».
