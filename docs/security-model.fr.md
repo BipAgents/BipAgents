@@ -24,9 +24,11 @@ d'IA qui suit ses consignes, et contre quoi BipAgents ne te protège pas.
   ta place.
 - 🔑 **Le coffre tape lui-même tes mots de passe et tes cartes**, seulement sur le site pour lequel tu les as gardés.
   L'agent ne les voit jamais.
-- 📦 **Chaque agent travaille dans sa propre boîte.** Il se sert du web librement ; une vérification automatique
-  rapide arrête un site connu comme dangereux, ou un secret, un numéro de carte ou un bloc de données codées qui
-  partirait, et l'agent te le dit.
+- 📦 **Chaque agent travaille dans sa propre boîte.** Il se sert du web librement. Les mots de passe du coffre et
+  tes cartes enregistrées n'arrivent jamais au modèle ; une vérification automatique rapide arrête en plus un site
+  connu comme dangereux, et les fuites naïves de ce que le modèle connaît (une clé, un numéro de carte ou un bloc de
+  données codées qu'il tape ou met dans une adresse). Ce n'est pas un mur : ce qu'envoient les programmes d'un agent
+  lui échappe, à part les listes d'hameçonnage et les noms qui transportent des données.
 - 🤝 **Un agent n'écrit qu'aux agents que tu as reliés**, et on te demande au bout de 4 messages entre eux.
 - 👨‍👩‍👧 **Les personnes avec qui tu partages un agent ne peuvent pas utiliser ses outils sur tes données.**
 - 💾 **Sur l'offre, tes sauvegardes sont chiffrées avant de quitter ta place.**
@@ -176,7 +178,9 @@ comptent sont donc celles du code.
 | | Imposé par le code | Repose sur le modèle |
 |---|---|---|
 | Payer, mots de passe, envoyer en ton nom, supprimer | ✅ toujours une carte | |
-| Envoyer à un site connu comme dangereux, ou un secret / numéro de carte / bloc codé qui part | ✅ refusé, l'agent le dit | |
+| Mots de passe du coffre et cartes enregistrées qui arrivent au modèle | ✅ jamais : le coffre les tape lui-même | |
+| Un site connu comme dangereux ; une clé, un numéro de carte ou un bloc codé que le navigateur tape ou ouvre (fuites naïves) | ✅ refusé, l'agent le dit | |
+| Ce qu'envoient les programmes du bac à sable (dans TLS) | ❌ invisible, à part les listes d'hameçonnage et les noms qui transportent des données | |
 | Le reste de ce qui part vers un site, en clair | | ⚠️ règle de personnalité |
 | Messages entre agents | ✅ seulement le long des liens, 4 au plus | |
 | Outils pendant le tour d'une autre personne | ✅ fermés dans le répartiteur de Hermes | |
@@ -202,13 +206,15 @@ comptent sont donc celles du code.
     plateformes de boutiques (Stripe, PayPal, Adyen, Mollie, Shopify, Lightspeed…) ne sont jamais refusés par ces
     listes ; une boutique sous une plateforme partagée (`*.myshopify.com`) peut l'être ;
   - ce que l'agent a **tapé dans les champs visibles d'un formulaire** ou mis **dans la requête d'une adresse** qu'il
-    ouvre, quand cela contient un **numéro de carte** (Luhn), une **clé d'API** de forme connue (`sk-`
+    ouvre (dans son onglet ou un nouveau ; une clé ou un jeton dans son chemin ou sa partie utilisateur aussi), quand cela contient un **numéro de carte** (Luhn), une **clé d'API** de forme connue (`sk-`
     d'OpenAI/Anthropic, GitHub, GitLab, AWS, Google, Slack, clés live de Stripe), une **clé privée**, ou, vers un autre
     site que celui de la page, un **jeton d'accès** (JWT) ou un **long bloc codé** (200 caractères et plus de base64 ou
     d'hexadécimal aléatoire). Jamais le fragment d'une adresse (il ne quitte pas le navigateur), ni un lien de la page
     où est l'agent ou d'un mail qu'il a lu dans les 30 dernières minutes (suivi des clics, lien magique d'un site : le
     bridge garde les empreintes des liens d'un mail lu à côté du navigateur) ; un identifiant tapé par le coffre et un
-    champ qui dit être un autre numéro (un SIRET, un code client) ne sont pas lus comme un numéro de carte ;
+    champ qui dit être un autre numéro (un SIRET, un code client) ne sont pas lus comme un numéro de carte, ni les
+    paramètres propres des liens signés connus (liens présignés S3 et Cloud Storage : une facture, un billet ; une clé
+    de navigateur Google Maps) comme une fuite ;
   - une **clé d'API, un jeton ou une clé privée tapés** n'importe où dans une page (`type_text`, `paste_text` : un
     champ de formulaire, une zone modifiable, un champ dans un shadow root, un champ qu'un script envoie), comme un
     numéro de carte ;
