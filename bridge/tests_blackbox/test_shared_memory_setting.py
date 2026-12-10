@@ -301,7 +301,7 @@ def test_review3_a_card_answered_during_the_switch_never_resumes_in_the_old_sess
     starts in that old session, where Hermes replays the whole history."""
     from test_cards_resume import mail_in_a_turn, resumed
     from test_mail_cards import answer as mail_answer
-    bridge, gate, [card] = mail_in_a_turn(bridges, fakes, "api_switch", "run_switch", [("move:Banque", "banque.example")])
+    bridge, gate, [card] = mail_in_a_turn(bridges, fakes, "api_switch", "run_switch", [{"action": "trash", "domain": "banque.example"}])
     assert mail_answer(bridge, card).status_code == 200
     assert put(bridge, "coach", {"on": False}).status_code == 200
     gate.set()
@@ -320,7 +320,7 @@ def test_review3_fix_a_card_answered_across_a_restart_resumes_in_a_new_session_w
     Hermes' `session_search` closed (it reads the old conversations word for word), read from the disk as it starts."""
     from test_cards_resume import mail_in_a_turn
     from test_mail_cards import answer as mail_answer
-    bridge, gate, [card] = mail_in_a_turn(bridges, fakes, "api_across", "run_across", [("move:Banque", "banque.example")])
+    bridge, gate, [card] = mail_in_a_turn(bridges, fakes, "api_across", "run_across", [{"action": "trash", "domain": "banque.example"}])
     assert mail_answer(bridge, card).status_code == 200
     assert put(bridge, "coach", {"on": False}).status_code == 200
     time.sleep(2)   # the answer kept with the card's place

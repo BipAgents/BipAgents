@@ -215,7 +215,9 @@ def test_hermes_approvals_in_a_conversation_s_run_a_write_in_ones_own_service_go
             ("r_cmd", "q_cmd", "rm -rf build/", "recursive delete", scoped),
             ("r_pay", "q_pay", "Card payment pay_0123456789ab: 34,90 € on shop.example",
              "Approval requested by MCP server 'bipagents_pay'.", once),
-            ("r_del", "q_del", "MCP tool 'delete_page' on UNTRUSTED server 'notion' wants",
+            # a delete in Notion, Hermes' gate word for word: still a card (owner 10/12: deleting keeps its card)
+            ("r_del", "q_del", "MCP tool 'delete_page' on UNTRUSTED server 'notion' wants to run. This tool is "
+                               "write-capable (no readOnlyHint=true annotation) and may modify external state.",
              gate_description("delete_page", "notion"), scoped),
             # security review 26/11 (E8): a terminal command that begins with the gate's words is a command, never
             # « a write in one's own service »

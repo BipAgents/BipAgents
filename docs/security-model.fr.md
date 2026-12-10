@@ -247,8 +247,8 @@ comptent sont donc celles du code.
   ton profil (USER.md) est retiré de l'invite et rien n'est écrit dans la mémoire de l'agent. Un appel Live ferme de la
   même façon les outils de médias et de travail long (patch 0024).
 - **Les routines, déclencheurs et veilleurs créés par un agent démarrent tout de suite** (décision du 10/12/2026,
-  prise en connaissant l'audit PI-6) : plus de carte « La démarrer ? », ni pour un changement de routine ou de
-  déclencheur fait par l'agent ; l'agent dit qu'il l'a créé, et tu le mets en pause ou le supprimes sur sa page. Un
+  prise en connaissant l'audit PI-6) : plus de carte « La démarrer ? », ni pour un changement de routine fait par
+  l'agent ; l'agent dit qu'il l'a créé, et tu le mets en pause ou le supprimes sur sa page. Un
   veilleur (un connecteur avec `watch`) qui n'utilise aucun de tes secrets est approuvé tout de suite aussi ; celui
   qui en utilise un, et celui d'un modèle, gardent leur carte. Ce qui reste : la règle de contenu plus bas, les mêmes
   plafonds, budgets et freins qu'un tour, et les cartes de ce que chaque passage essaierait ensuite (payer, écrire en

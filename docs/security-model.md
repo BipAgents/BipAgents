@@ -253,7 +253,7 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
   of the prompt and nothing is written to the agent's memory. A Live call closes media and long-work tools the same way
   (patch 0024).
 - **Agent-made routines, triggers and watchers start at once** (owner decision 10/12/2026, made knowing audit PI-6): no
-  « La démarrer ? » card any more, nor one for an agent's change of a routine or its trigger; the agent says it made
+  « La démarrer ? » card any more, nor one for an agent's change of a routine; the agent says it made
   it, and the person pauses or deletes it on its page. A watcher (a connector with `watch`) that uses none of the
   person's secrets is approved at once too; one that uses a secret, and a template's, keeps its card. What still
   stands: the content rule below, a routine's runs with the same caps, budget and brakes as any turn, and the cards of
