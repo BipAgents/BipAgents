@@ -244,12 +244,29 @@ pub fn browser_tool(tool: &str) -> bool {
         || tool.contains("vault_confirm_login")
 }
 
-/// A tool that reads a web page: the agent's browser (`browser_tool`) or Hermes' web tools (a search's results, a
-/// page fetched or extracted).
-pub fn page_tool(tool: &str) -> bool {
-    let bare = crate::loop_brake::bare(tool).to_ascii_lowercase();
-    browser_tool(tool)
-        || ["web_search", "web_extract", "web_fetch", "web_crawl", "fetch", "fetch_url", "read_url"].contains(&bare.as_str())
+/// A call that reads outside content (`preview`: the call's preview as the event gives it), what a trapped page or
+/// message could steer the agent with: its browser (`browser_tool`); Hermes' web tools; a mail or its attachment; a
+/// file of the person's online documents, a note of their vault; any tool of an outside MCP server (Notion's fetch,
+/// a connector's); a terminal command that fetches (curl, wget…, best effort); a sub-agent (Hermes keeps its events:
+/// what it read is not seen). Second review of fix-cards-rule-1012.
+pub fn page_read(tool: &str, preview: &str) -> bool {
+    let lower = tool.to_ascii_lowercase();
+    let bare = crate::loop_brake::bare(&lower).to_string();
+    const READS: [&str; 14] = ["web_search", "web_extract", "web_fetch", "web_crawl", "fetch", "fetch_url", "read_url",
+                               "mail_read", "mail_attachment", "mail_search", "drive_read", "drive_search",
+                               "obsidian_read", "obsidian_search"];
+    // an outside MCP server's tool (Hermes names them mcp_<server>_<tool>): not one of the bridge's own entries
+    let outside_mcp = (lower.starts_with("mcp_") || lower.starts_with("mcp__"))
+        && !lower.trim_start_matches("mcp_").trim_start_matches('_').starts_with("bipagents");
+    static FETCHES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(curl|wget|lynx|links|w3m|aria2c|httpie|http|xh)\b|https?://|requests\.get|urllib|fetch\(")
+            .expect("valid regex")
+    });
+    browser_tool(&lower)
+        || READS.contains(&bare.as_str())
+        || outside_mcp
+        || delegate_tool(&bare)
+        || (matches!(bare.as_str(), "terminal" | "execute_code" | "shell") && FETCHES.is_match(preview))
 }
 
 pub fn delegate_tool(tool: &str) -> bool {
@@ -1038,6 +1055,9 @@ struct HubInner {
     pending: IndexMap<(String, String, String), Dict>,
 }
 
+/// How long a page read in a conversation makes what its agent sets up there ask its card.
+pub const PAGE_MEMORY_SECONDS: f64 = 3600.0;
+
 /// The long-work safety net (`handoff`, `rescue`) may hand this run to a background task: never a family agent's nor
 /// a relative's turn, where tasks are closed (family_agent.rs, agent_shares.rs).
 pub fn may_hand_off(config: &crate::config::Config, agent: &str, run_id: &str) -> bool {
@@ -1106,6 +1126,10 @@ pub struct RunHub {
     /// What turns nobody follows ask, handed to the bridge (held_approvals.rs `start`); unset (tests): Hermes waits.
     pub unattended: std::sync::OnceLock<mpsc::UnboundedSender<crate::held_approvals::Unattended>>,
     inner: Mutex<HubInner>,
+    /// (agent, conversation) -> when a run there last read outside content (`page_read`): what its agent sets up running
+    /// alone in that conversation within `PAGE_MEMORY_SECONDS` asks its card (second review of fix-cards-rule-1012).
+    /// Its own lock: taken with a run's state held, never with `inner`.
+    pages_read: Mutex<HashMap<(String, String), f64>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     next_id: AtomicU64,
 }
@@ -1149,6 +1173,7 @@ impl RunHub {
             threads: Default::default(),
             unattended: std::sync::OnceLock::new(),
             inner: Mutex::new(HubInner::default()),
+            pages_read: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Vec::new()),
             next_id: AtomicU64::new(1),
         }
@@ -2241,8 +2266,12 @@ impl RunHub {
             if browser_tool(tool) {
                 st.used_browser = true;
             }
-            if page_tool(tool) {
+            let preview = event.data.get("preview").and_then(Value::as_str).unwrap_or("");
+            if page_read(tool, preview) || wrapped_names(&event.data).iter().any(|w| page_read(w, "")) {
                 st.read_page = true;
+                if let Some(session) = st.session_id.clone() {
+                    lock(&self.pages_read).insert((sub.agent.name.clone(), session), crate::py::time_time());
+                }
             }
             if !crate::turn_restart::read_only(&crate::loop_brake::event_tool(&event.data)) {
                 st.acted = true;
@@ -3509,10 +3538,18 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
     /// pair's conversation, agent_pairs.rs `is_pair_session`: « message_agent », review 1 B1), a group discussion's, a
     /// relative's or another household's, the brake's rescue, nor one followed again after a restart (what started it
     /// isn't known any more). Only such a turn turns the agent's « Initiative » off (agent_proactive.rs).
-    /// `agent`'s run `run_id` read a web page (`page_tool`).
+    /// `agent`'s run `run_id` read outside content (`page_read`), or a run of its conversation did within
+    /// `PAGE_MEMORY_SECONDS`.
     pub fn read_a_page(&self, agent: &str, run_id: &str) -> bool {
-        let sub = lock(&self.inner).subs.get(&(agent.to_string(), run_id.to_string())).cloned();
-        sub.is_some_and(|sub| lock(&sub.state).read_page)
+        let Some(sub) = lock(&self.inner).subs.get(&(agent.to_string(), run_id.to_string())).cloned() else { return false };
+        let (read, session) = {
+            let st = lock(&sub.state);
+            (st.read_page, st.session_id.clone())
+        };
+        let now = crate::py::time_time();
+        read || session.is_some_and(|s| {
+            lock(&self.pages_read).get(&(agent.to_string(), s)).is_some_and(|at| now - at < PAGE_MEMORY_SECONDS)
+        })
     }
 
     pub fn persons_own_turn(&self, agent: &str, run_id: &str) -> bool {
@@ -4568,16 +4605,45 @@ async fn person_session(
 #[cfg(test)]
 mod tests {
 
-    /// Owner 10/12: a run that read a web page (its browser, Hermes' web tools) is told apart: what it sets up running
-    /// alone asks its card even in the person's own chat (agent_tools.rs `set_up_in_chat`).
+    /// Owner 10/12 (second review): a run that read outside content is told apart: what it sets up running alone asks
+    /// its card even in the person's own chat (agent_tools.rs `set_up_in_chat`).
     #[test]
     fn a_page_read_is_told_by_its_tool() {
-        for tool in ["mcp_stealth_navigate", "browser_navigate", "web_extract", "web_search", "mcp_bipagents_web_extract"] {
-            assert!(page_tool(tool), "{tool}");
+        for tool in ["mcp_stealth_navigate", "browser_navigate", "web_extract", "web_search", "mcp_bipagents_web_extract",
+                     "mcp_bipagents_mail_read", "mcp__bipagents__mail_attachment", "mcp_bipagents_drive_read",
+                     "mcp_bipagents_obsidian_read", "mcp_notion_notion-fetch", "mcp_bipconn_garmin_get_activities",
+                     "mcp__github__get_file_contents", "delegate_task", "mcp_bipagents_vault_vault_login"] {
+            assert!(page_read(tool, ""), "{tool}");
         }
-        for tool in ["mcp_bipagents_routine_schedule", "mail_read", "terminal", "mcp_bipagents_weather"] {
-            assert!(!page_tool(tool), "{tool}");
+        for (tool, preview) in [("terminal", "curl -s https://example.com/x"), ("terminal", "wget -q -O - http://x"),
+                                ("execute_code", "import requests; requests.get(u)")] {
+            assert!(page_read(tool, preview), "{tool} {preview}");
         }
+        for (tool, preview) in [("mcp_bipagents_routine_schedule", ""), ("terminal", "ls -la /workspace"),
+                                ("mcp_bipagents_weather", ""), ("mcp_bipagents_notebook_write", ""), ("todo_list", "")] {
+            assert!(!page_read(tool, preview), "{tool} {preview}");
+        }
+    }
+
+    /// Second review: a page read earlier in the same conversation (within the hour) counts for the next run there.
+    #[test]
+    fn a_page_read_in_the_conversation_counts_for_its_next_run() {
+        let hub = RunHub::new(HermesClient::new(reqwest::Client::new()), None, 60, None);
+        let agent = AgentConfig { name: "vie".into(), ..Default::default() };
+        for (run, session) in [("r1", "api_c"), ("r2", "api_c"), ("r3", "api_other")] {
+            let sub = Arc::new(RunSubscription::new(agent.clone(), run));
+            {
+                let mut st = lock(&sub.state);
+                st.session_id = Some(session.into());
+                st.finished = run == "r1";
+            }
+            lock(&hub.inner).subs.insert(sub.key(), sub.clone());
+        }
+        assert!(!hub.read_a_page("vie", "r2"));
+        lock(&hub.pages_read).insert(("vie".into(), "api_c".into()), crate::py::time_time() - 60.0);
+        assert!(hub.read_a_page("vie", "r2") && !hub.read_a_page("vie", "r3"));
+        lock(&hub.pages_read).insert(("vie".into(), "api_c".into()), crate::py::time_time() - 2.0 * PAGE_MEMORY_SECONDS);
+        assert!(!hub.read_a_page("vie", "r2"), "over an hour ago");
     }
     #[test]
     fn an_approval_offers_yes_and_no_only() {
