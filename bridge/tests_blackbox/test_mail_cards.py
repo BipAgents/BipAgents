@@ -106,6 +106,23 @@ def test_one_card_per_decision_answered_from_the_boite_is_gone_everywhere(bridge
     assert wait_until(lambda: fakes.imap.message_ids("Tri") == ["<s1@example.com>"], timeout=20), fakes.imap.commands
 
 
+def test_a_move_into_the_trash_by_any_name_is_the_trash_and_keeps_its_card(bridges, fakes):
+    """Review of fix-cards-rule-1012 (blocker 1): `move:Trash`, `move:Corbeille`… on an IMAP box is a delete: its card
+    (`trash`) waits for the person, nothing moves before; a move to another folder goes at once."""
+    bridge, _ = mail_bridge(bridges, fakes)
+    with_trash(fakes)
+    assert add_mailbox(bridge, fakes).status_code == 201
+    for name in ("Trash", "Corbeille", "[Gmail]/Trash", "Deleted Items"):
+        made = call(bridge, "mail_bulk", {"action": f"move:{name}", "domain": "banque.example"}, token=TOKEN)
+        assert not made.get("isError") and "Approved at once" not in text_of(made), (name, made)
+        [card] = mail_cards(bridge)
+        assert card["bip_mail"]["action"] == "trash", (name, card)
+    assert fakes.imap.message_ids("Trash") == [] and "<r1@banque.example>" in fakes.imap.message_ids("INBOX")
+    assert answer(bridge, card, "deny").status_code == 200
+    filed = call(bridge, "mail_bulk", {"action": "move:Banque", "domain": "banque.example"}, token=TOKEN)
+    assert "Approved at once" in text_of(filed) and mail_cards(bridge) == [], filed
+
+
 def watched_run(bridge, fakes, run_id, session, agent="coach"):
     gate = threading.Event()
     fakes.hermes.runs[run_id] = [sse("tool.started", run_id=run_id, tool="mcp_bipagents_mail_bulk", preview="x"), gate,

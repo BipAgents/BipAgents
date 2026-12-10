@@ -1181,6 +1181,14 @@ pub fn make_card(
         return Err(format!("{} is the person's sent mail or drafts: never touched", scan.folder));
     }
     selector.check(&|g| known_group(scan, g))?;
+    // a move into the trash is the trash, whatever the name it is given (« Trash », « Corbeille », « [Gmail]/Trash »,
+    // « Deleted Items »): a delete, its card asked (`mail_trash`, critical), as Outlook's (outlook_mail.rs) and a rule's
+    // (mail_rules.rs) are; never a plain move let through by the one rule (review of fix-cards-rule-1012)
+    let into_trash = |f: &str| folders.is_trash(f) || folders.destination(f).is_ok_and(|(real, _)| folders.is_trash(&real));
+    let action = match action {
+        Action::Move(f) if into_trash(&f) => Action::Trash,
+        other => other,
+    };
     let (dest, make_dest) = match &action {
         Action::Archive => folders.archive(),
         Action::Trash => match folders.trash() {
@@ -2118,6 +2126,35 @@ mod tests {
         let sent = Scan { folder: "Sent".into(), ..scan.clone() };
         assert!(make_card("vie", &account, &sent, &folders, Action::Archive, &everything, &own).is_err());
         assert!(make_card("vie", &account, &scan, &Folders::default(), Action::Trash, &everything, &own).is_err());
+    }
+
+    /// Review of fix-cards-rule-1012 (blocker 1): a move into the trash, by any of its names (its flag, « Trash »,
+    /// « Corbeille », « [Gmail]/Trash », « Deleted Items », any case), is the trash: its card is `mail_trash`, asked
+    /// (a delete), never a plain move the one rule lets through; a move to another folder stays a move.
+    #[test]
+    fn a_move_into_the_trash_by_any_name_is_the_trash_and_keeps_its_card() {
+        let own = vec!["me@example.com".to_string()];
+        let scan = Scan { folder: "INBOX".into(), total: 1, rows: vec![row(3, "news@shop.example", "c")], ..Scan::default() };
+        let account: Dict =
+            json!({"id": "a1", "username": "me@example.com", "label": "Box"}).as_object().cloned().unwrap();
+        let everything = Selector { everything: true, ..Selector::default() };
+        let kind = |card: &Job| {
+            let item = json!({"run_id": format!("{RUN_PREFIX}{}", card.id), "bip_mail": {"action": card.action.as_ref().map(Action::word)}});
+            crate::approval_level::classify_card(item.as_object().unwrap())
+        };
+        for (flags, trash) in [("\\HasNoChildren \\Trash", "Corbeille"), ("\\HasNoChildren", "Trash"),
+                               ("\\HasNoChildren \\Trash", "[Gmail]/Trash"), ("\\HasNoChildren", "Deleted Items")] {
+            let folders = Folders(vec![(flags.into(), trash.into()), ("\\HasNoChildren".into(), "Factures".into())]);
+            for asked in [trash.to_string(), trash.to_uppercase(), "trash".to_string(), "Corbeille".to_string()] {
+                let card = make_card("vie", &account, &scan, &folders, Action::Move(asked.clone()), &everything, &own)
+                    .unwrap_or_else(|e| panic!("{trash} / {asked}: {e}"));
+                assert_eq!((card.action.clone(), card.dest.as_str()), (Some(Action::Trash), trash), "{trash} / {asked}");
+                assert_eq!(kind(&card), "mail_trash", "{trash} / {asked}");
+                assert!(crate::approval_level::rule_of(kind(&card)).critical);
+            }
+            let filed = make_card("vie", &account, &scan, &folders, Action::Move("Factures".into()), &everything, &own).unwrap();
+            assert_eq!((filed.action.clone(), kind(&filed)), (Some(Action::Move("Factures".into())), "mail_move"));
+        }
     }
 
     #[test]
