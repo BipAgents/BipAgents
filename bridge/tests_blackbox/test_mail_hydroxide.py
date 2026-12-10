@@ -76,7 +76,8 @@ def test_a_refused_move_tells_the_agent_the_servers_answer(bridges, fakes):
     bridge.stop()
     store = bridge.state_dir / "mail" / "tidy.json"
     kept = json.loads(store.read_text())
-    kept["cards"][0]["action"] = {"move": "Copro St Ex"}   # a move card of before 10/12
+    # a move card of before 10/12, to the folder hydroxide showed then
+    kept["cards"][0].update(action={"move": "Copro St Ex"}, dest="Copro St Ex", make_dest=False)
     store.write_text(json.dumps(kept))
     bridge.start(write=False)
     wait_registered(bridge, ["coach"])
