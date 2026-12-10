@@ -434,6 +434,8 @@ impl Threads {
             let mut body = serde_json::Map::new();
             body.insert("kind".into(), json!("message"));
             body.insert("role".into(), json!("person"));
+            // as its stored row will show: the notes for the agent never in an item's words
+            let words = shown_sending(&words);
             body.insert("text".into(), json!(words));
             if let Some((from, name, said)) = super::timeline::peer_of(&words) {
                 // another agent's message on its way (a new agent's launch, launch.rs): drawn as that agent's at once
@@ -463,6 +465,13 @@ impl Threads {
 fn sought(words: &str) -> String {
     let shown = super::timeline::own_text(words).map(|w| super::timeline::visible(&w, "s", 0).0).unwrap_or_default();
     squeezed(if shown.trim().is_empty() { words } else { &shown })
+}
+
+/// The words of a message on its way, as the timeline shows its stored row once Hermes has it: the notes for the agent
+/// out (`<!--bip:…-->`: « Modifier »'s page-change note, a new agent's launch note). 10/12 (1.2.1 battery, J73 on
+/// Android): read while the « Modifier » ask was still on its way, its `s_` item carried the page's hidden note.
+fn shown_sending(words: &str) -> String {
+    super::timeline::NOTES.replace_all(words, "").trim().to_string()
 }
 
 /// A text with each run of spaces and line breaks as one space (trimmed).
@@ -1262,6 +1271,20 @@ mod tests {
 
     fn photo() -> Attachment {
         Attachment { kind: "image".into(), name: None, mime: Some("image/png".into()), size: None, path: None, data: Some("AAAA".into()), text: None }
+    }
+
+    /// 10/12 (1.2.1 battery, J73 Android): a message on its way shows the person's words only, never a note of the
+    /// app's or the bridge's for the agent, wherever it stands.
+    #[test]
+    fn a_message_on_its_way_shows_no_note() {
+        let change = "Sur la page « Résumé » : Ajoute le samedi\n<!--bip:page-change resume\nThe person asks you to change \
+                      your page « Résumé » (page \"resume\").\n-->";
+        assert_eq!(shown_sending(change), "Sur la page « Résumé » : Ajoute le samedi");
+        let launch = format!("Message from Bip (@bip): Suis mes factures\n{}", crate::launch::note("Bip"));
+        assert_eq!(shown_sending(&launch), "Message from Bip (@bip): Suis mes factures");
+        assert_eq!(super::super::timeline::peer_of(&shown_sending(&launch)).map(|p| p.2), Some("Suis mes factures".into()));
+        assert_eq!(shown_sending("<!--bip:now 9 h-->\nBonjour"), "Bonjour");
+        assert_eq!(shown_sending("Le train de 9 h ?"), "Le train de 9 h ?");
     }
 
     #[test]
