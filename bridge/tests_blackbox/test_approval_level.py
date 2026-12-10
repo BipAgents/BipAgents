@@ -59,9 +59,10 @@ def test_one_rule_for_everyone_and_an_older_apps_level_is_ignored(bridges, fakes
     kinds = {k["kind"]: k for k in view["kinds"]}
     assert kinds["mail_archive"] == {"kind": "mail_archive", "critical": False, "undo": True}
     for critical in ["payment", "secret", "held_mail", "mail_trash", "command", "phone_exit", "calendar_write",
-                     "calendar_delete", "files_delete", "service_send"]:
+                     "calendar_delete", "files_delete", "service_send", "routine_way", "routine_change", "trigger",
+                     "contact_site", "notes_delete"]:
         assert kinds[critical]["critical"] is True, critical
-    for free in ["service_write", "routine_way", "routine_change", "trigger", "notes_change", "drive_replace"]:
+    for free in ["service_write", "notes_change", "drive_replace"]:
         assert kinds[free]["critical"] is False, free
     for sent in ["all", "critical", "most", None]:
         assert level(bridge, sent) == view, sent
@@ -72,13 +73,16 @@ def test_one_rule_for_everyone_and_an_older_apps_level_is_ignored(bridges, fakes
 
 
 def test_a_routine_its_agent_made_starts_at_once_with_no_card(bridges, fakes):
-    """Owner 10/12 (decision 3, knowing audit PI-6): a routine its agent makes is on at once, no « La démarrer ? »
-    card, nothing pushed, the agent told to say so; an older app's « Tout valider » changes nothing."""
+    """Owner 10/12 (knowing audit PI-6): a routine its agent makes in its person's own chat turn is on at once, no
+    « La démarrer ? » card, nothing pushed, the agent told to say so; an older app's « Tout valider » changes nothing.
+    (Outside that turn its card asks: test_routines.py.)"""
+    from test_watchers import persons_turn
     bridge = with_device(bridges).start()
     give_token(bridge)
     level(bridge, "all")
-    result = call(bridge, "routine_schedule", {"action": "create", "name": "Archive", "schedule": "every day at 23:00",
-                                               "prompt": "Archive : fais-le."})
+    with persons_turn(bridge, fakes):
+        result = call(bridge, "routine_schedule", {"action": "create", "name": "Archive", "schedule": "every day at 23:00",
+                                                   "prompt": "Archive : fais-le."})
     assert not result["isError"] and "Routine made and on" in text_of(result), text_of(result)
     assert cards(bridge, "bip-rout-", "wellness") == []
     [job] = bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"]
@@ -90,14 +94,17 @@ def test_a_routine_its_agent_made_starts_at_once_with_no_card(bridges, fakes):
 
 
 def test_an_agents_change_of_a_routine_applies_at_once(bridges, fakes):
-    """Owner 10/12: its agent's new words for a routine are applied at once, no card, nothing pushed."""
+    """Owner 10/12: its agent's new words for a routine, in its person's own chat turn, are applied at once, no card,
+    nothing pushed (outside that turn a proposal with its card: test_routines.py)."""
+    from test_watchers import persons_turn
     bridge = with_device(bridges).start()
     give_token(bridge)
     made = bridge.post("/v1/agents/wellness/routines", headers=AUTH,
                        json={"name": "Point du matin", "schedule": "every day at 7:30", "prompt": "Résume mes e-mails."})
     assert made.status_code == 200, made.text
-    result = call(bridge, "routine_schedule", {"action": "update", "name": "Point du matin",
-                                               "prompt": "Résume mes e-mails importants."})
+    with persons_turn(bridge, fakes):
+        result = call(bridge, "routine_schedule", {"action": "update", "name": "Point du matin",
+                                                   "prompt": "Résume mes e-mails importants."})
     assert not result["isError"] and "Routine changed" in text_of(result), text_of(result)
     assert cards(bridge, "bip-rout-", "wellness") == []
     [job] = bridge.get("/v1/agents/wellness/routines", headers=AUTH).json()["jobs"]
