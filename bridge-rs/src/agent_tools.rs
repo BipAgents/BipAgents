@@ -1716,11 +1716,6 @@ pub async fn call_tool(
         }
         return Ok(tool_text(&text, is_error));
     }
-    if name == crate::triggers::TOOL_NAME {
-        let (c, agent_name, arguments) = (config.clone(), agent.name.clone(), arguments.clone());
-        // made at once, no card (owner 10/12): the agent says so
-        return blocking(move || Ok(crate::triggers::call(&c, &agent_name, &arguments))).await;
-    }
     if name == crate::rooms_memory::TOOL_NAME {
         let (c, agent_name, arguments) = (config.clone(), agent.name.clone(), arguments.clone());
         return blocking(move || Ok(crate::rooms_memory::call(&c, &agent_name, &arguments))).await;
@@ -2181,6 +2176,19 @@ pub fn asked_by_person(state: &AppState, agent: &str, tool: &str) -> bool {
     state.hub.turn_of(agent, tool).is_some_and(|turn| persons_own_call(state, agent, tool, Some(&turn.run_id)))
 }
 
+/// Owner 10/12, read strictly (« Une routine qui vient d'une page doit être validée. Si c'est dans le chat avec la
+/// personne, pas de validation. »): the call is in its person's own chat turn, and that turn read no web page. What the
+/// agent sets up there to run alone (a routine, a trigger, a watcher) needs no card; from any other turn (a background
+/// task's, a routine's, a trigger's or a watcher's run, an after-call, a hand-back, a relative's, one that read a page)
+/// its card asks. A family member's own turn in the family's conversation is her chat (`member`).
+pub fn set_up_in_chat(state: &AppState, agent: &str, tool: &str, turn_run: Option<&str>, member: bool) -> bool {
+    let Some(run) = turn_run.map(str::to_string).or_else(|| state.hub.turn_of(agent, tool).map(|t| t.run_id)) else {
+        return false;
+    };
+    let chat = if member { state.hub.conversation_turn(agent, &run) } else { persons_own_call(state, agent, tool, Some(&run)) };
+    chat && !state.hub.read_a_page(agent, &run)
+}
+
 fn persons_own_call(state: &AppState, agent: &str, tool: &str, turn_run: Option<&str>) -> bool {
     matches!(crate::shared_pages::who(state, agent, tool), crate::shared_pages::Who::Owner)
         && turn_run.is_some_and(|run| state.hub.persons_own_turn(agent, run))
@@ -2524,6 +2532,7 @@ async fn mcp_call(
         }
         // made in this conversation: its report goes back there
         let origin = state.hub.asking_session(&agent.name);
+        let cards_before = crate::card_place::waiting(&state, &agent.name);
         // asked in its person's own words (a family member's in her own turn too): no default end; made on its own (a
         // routine's, a watcher's, a task's turn, another agent's ask, outside any turn the hub follows: review C8, as
         // plans.rs): it ends within 90 days (task_frame.rs)
@@ -2531,7 +2540,10 @@ async fn mcp_call(
             Some(_) => turn_run.as_deref().is_some_and(|run| state.hub.conversation_turn(&agent.name, run)),
             None => persons_own_call(&state, &agent.name, &name, turn_run.as_deref()),
         };
-        let called = crate::routines::call_in_turn(&state.config(), &agent.name, &arguments, origin.as_deref(), asked);
+        // (owner 10/12: in the person's own chat turn that read no page, no card; anywhere else « La démarrer ? »)
+        let page = turn_run.as_deref().is_some_and(|run| state.hub.read_a_page(&agent.name, run));
+        let called =
+            crate::routines::call_in_turn(&state.config(), &agent.name, &arguments, origin.as_deref(), asked, page, turn_run.as_deref());
         let mut result = called.result;
         if let Some(id) = called.run {
             let state = state.clone();
@@ -2541,14 +2553,49 @@ async fn mcp_call(
             // its pause or delete, one line in the Boîte, not pushed (audit PI-6 O3)
             crate::routines::tell_done(&state, &agent, routine, *done, origin.as_deref()).await;
         }
-        // no card (owner 10/12): made or changed at once; in a family member's own turn it is hers (her reports for
-        // everyone, her health filed), else nobody's words alone (routines.rs `asker`)
+        // made or changed in a family member's turn (or its card): hers (her reports for everyone, her health filed),
+        // else nobody's words alone (routines.rs `asker`)
         match (&called.touched, &member) {
             (Some((id, made)), Some(m)) => crate::routines::set_by(&state.config(), &agent.name, id, &m.household, *made),
             (Some((id, _)), None) => crate::routines::drop_asker(&state.config(), &agent.name, id),
             _ => {}
         }
+        if let Some((line, card)) = called.card {
+            // its card, made outside the person's own turn (owner 10/12: « Une routine qui vient d'une page doit être
+            // validée »): a routine to start or a proposal; critical (approval_level.rs), `settle_new` answers none
+            let run_id = format!("{}{card}", crate::routines::RUN_PREFIX);
+            if member.is_some() {
+                // in the family's conversation (family_thread.rs): her card, answered from her bridge (it follows her
+                // turn: her Boîte, her push), never the creator's
+                crate::card_place::taken(&state.config(), &run_id);
+                crate::threads::threads_of(&state).touch(&agent.name, origin.as_deref(), "card").await;
+            } else if let Some(household) = crate::routines::card_by(&state.config(), &agent.name, &card) {
+                // a proposal on a routine a family member asked for (her « Réparer »'s turn, where nobody's member turn
+                // goes on): hers already (`by`), told to her bridge, never pushed to the creator (review 2, C7 bis)
+                crate::card_place::taken(&state.config(), &run_id);
+                crate::threads::threads_of(&state).touch(&agent.name, None, "card").await;
+                crate::family_thread::tell_member(&state, &agent, &household, &line).await;
+            } else {
+                // in this turn's conversation (card_place.rs) and pushed, as routine_trigger's; the agent was told it
+                // waits, so no turn resumes to tell it the answer (`taken`)
+                crate::card_place::place_new(&state, &agent, &cards_before, turn_run.as_deref()).await;
+                crate::card_place::taken(&state.config(), &run_id);
+                state.push.notify_bridge_card(&agent.name, &line, "routine_request", &card).await;
+            }
+        }
         wrote(&agent.name, &name, &arguments, &mut result);
+        return Ok(answer(result));
+    }
+    if name == crate::triggers::TOOL_NAME {
+        // owner 10/12: made in its person's own chat turn that read no page, on at once; anywhere else, its card
+        let asked = set_up_in_chat(&state, &agent.name, &name, turn_run.as_deref(), member.is_some());
+        let (c, agent_name, args) = (state.config(), agent.name.clone(), arguments.clone());
+        let (result, card) = tokio::task::spawn_blocking(move || crate::triggers::call(&c, &agent_name, &args, asked))
+            .await
+            .map_err(anyhow::Error::from)?;
+        if let Some((line, id)) = card {
+            state.push.notify_bridge_card(&agent.name, &line, "trigger_request", &id).await;
+        }
         return Ok(answer(result));
     }
     if name == crate::drives_write::TOOL {

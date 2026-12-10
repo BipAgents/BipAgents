@@ -3,8 +3,10 @@
 //! script) in its own sandbox, asks for the password with `ask_secret` (secrets.rs: a card, the vault), then registers
 //! it with `connector_register`. One that uses a secret of the person's (or comes from a template, someone else's code)
 //! asks ONE approval card that says what it does, the sites it reaches, the secrets it uses and when it runs; one that
-//! uses none, a watcher's light check of a public page included, is approved at once and its agent says so (owner
-//! 10/12, the one rule: no card for a routine, a watcher or a trigger its agent makes; `needs_card`). Approved, it
+//! uses none is approved at once and its agent says so (owner 10/12, `needs_card`); one that runs on its own (a
+//! watcher, or on a clock: `runs_alone`) only when made or changed in its person's own turn (owner 10/12: « Une
+//! routine qui vient d'une page doit être validée. Si c'est dans le chat avec la personne, pas de validation. »),
+//! anywhere else its card asks, as before. Approved, it
 //! appears in the agent's tools in the apps (icon, switch, detail page) and in its Hermes as an MCP entry of its own,
 //! `bipconn_<slug>`, served by the bridge, which runs the connector in the agent's sandbox for each call
 //! (connectors_run.rs).
@@ -692,10 +694,11 @@ pub(crate) async fn announce(state: &AppState, agent: &str, conn: &Connector, ca
 }
 
 /// The connector's files changed since approved (found before a run): « à réapprouver », a card for the person; one
-/// that needs no card (`needs_card`) pinned again at once (true: approved again, the run may go on).
+/// that needs no card (`needs_card`) and runs only when called (never `runs_alone`: who changed a watcher's files, and
+/// in whose turn, is not known) pinned again at once (true: approved again, the run may go on).
 pub async fn mark_changed(state: &AppState, agent: &AgentConfig, id: &str, now: &str) -> bool {
     let config = state.config();
-    if get(&config, &agent.name, id).is_some_and(|c| !needs_card(&c) && c.card.is_none()) {
+    if get(&config, &agent.name, id).is_some_and(|c| !needs_card(&c) && !runs_alone(&c) && c.card.is_none()) {
         let _ = change(&config, |store| {
             if let Some(conn) = find(store, &agent.name, id) {
                 conn.status = REAPPROVE.into();
@@ -763,6 +766,12 @@ fn wake(card: &str, approved: bool) {
 /// agent's own code with nothing of theirs (a watcher of a public page, a public API): approved at once (owner 10/12).
 pub fn needs_card(conn: &Connector) -> bool {
     !conn.secrets.is_empty() || conn.from_template
+}
+
+/// It runs on its own, with no turn of the person's: a watcher, or a connector on a clock. Made or changed outside its
+/// person's own turn, its card asks (owner 10/12), as a routine's.
+pub fn runs_alone(conn: &Connector) -> bool {
+    conn.watch.is_some() || conn.schedule.is_some()
 }
 
 /// A connector that needs no card, approved at once by the bridge (no push, no line in the conversation; one line in
@@ -1297,13 +1306,12 @@ fn ready_text(schedule: &Option<Schedule>) -> String {
 }
 
 /// A connector that needs no card (`needs_card`) approved at once, else its card raised and waited for.
-async fn at_once_or_card(state: &AppState, agent: &AgentConfig, conn: &Connector) -> anyhow::Result<Dict> {
+/// `asked`: made or changed in its person's own chat turn that read no page (`agent_tools::set_up_in_chat`).
+async fn at_once_or_card(state: &AppState, agent: &AgentConfig, conn: &Connector, asked: bool) -> anyhow::Result<Dict> {
     let config = state.config();
-    if !needs_card(conn) && approve_at_once(state, agent, &conn.id).await {
-        let what = if conn.watch.is_some() { "watcher" } else { "connector" };
+    if !needs_card(conn) && (asked || !runs_alone(conn)) && approve_at_once(state, agent, &conn.id).await {
         return Ok(text(&format!(
-            "« {} » is on (a {what} with none of your person's secrets needs no card): {} Tell your person in a few \
-             plain words what it does (they can turn it off in the app).",
+            "« {} » is on: {} Tell your person in a few plain words what it does (they can turn it off in the app).",
             conn.name,
             ready_text(&conn.schedule)
         )));
@@ -1315,6 +1323,17 @@ async fn at_once_or_card(state: &AppState, agent: &AgentConfig, conn: &Connector
         Some(c.clone())
     })?;
     let Some(conn) = raised else { return Ok(refusal("That connector is gone.")) };
+    if runs_alone(&conn) && !needs_card(&conn) {
+        // a watcher or a connector on a clock made or changed outside its person's own turn: its card asks, and a line
+        // in « Ce que tes agents font tout seuls » records it, as each one made or changed (review point 7)
+        let lang = crate::names::person_lang(&config, Some(&agent.name));
+        crate::approval_level::record(&config, crate::approval_level::Line {
+            agent: agent.name.clone(),
+            kind: "connector".into(),
+            summary: sentence(lang, &shown_name(&config, &agent.name), &conn, &card.change),
+            ..Default::default()
+        });
+    }
     announce(state, &agent.name, &conn, &card).await;
     Ok(waited(state, &card.id, &conn.name, &conn.schedule).await)
 }
@@ -1343,10 +1362,11 @@ async fn register_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict) 
     if let Err(why) = apply_fields_in(&mut conn, arguments, true, crate::routines::zone(&config)) {
         return Ok(refusal(&why));
     }
+    let asked = crate::agent_tools::asked_by_person(state, &agent.name, REGISTER);
     if let Some(watch) = conn.watch.as_mut() {
         // a watcher its agent sets up on its own (not in its person's own conversation): it stops by itself within
         // 90 days, « Garder ? » before (task_frame.rs, Alex Q6 A; review C9, R2)
-        watch_frame(watch, crate::agent_tools::asked_by_person(state, &agent.name, REGISTER), py::time_time());
+        watch_frame(watch, asked, py::time_time());
     }
     if arguments.get("tools").is_none_or(Value::is_null) {
         conn.declared_tools = Vec::new();
@@ -1370,7 +1390,8 @@ async fn register_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict) 
     conn.created_at = crate::vault::now();
     conn.updated_at = conn.created_at.clone();
     change(&config, |store| store.agents.entry(agent.name.clone()).or_default().push(conn.clone()))?;
-    at_once_or_card(state, agent, &conn).await
+    let chat = crate::agent_tools::set_up_in_chat(state, &agent.name, REGISTER, None, false);
+    at_once_or_card(state, agent, &conn, chat).await
 }
 
 fn named(config: &Config, agent: &str, name: &str) -> Option<Connector> {
@@ -1433,7 +1454,7 @@ async fn update_tool(state: &AppState, agent: &AgentConfig, arguments: &Dict) ->
         waiters().remove(&old.id);
         crate::card_place::taken(&config, &format!("{RUN_PREFIX}{}", old.id));
     }
-    at_once_or_card(state, agent, &conn).await
+    at_once_or_card(state, agent, &conn, crate::agent_tools::set_up_in_chat(state, &agent.name, UPDATE, None, false)).await
 }
 
 /// A connector removed: its entry, its files, its icon (its secrets stay in the vault).

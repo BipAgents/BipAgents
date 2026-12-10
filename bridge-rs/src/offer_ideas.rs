@@ -18,8 +18,10 @@
 //!   now and say it (`DIRECT_RULE`); from a pass, its one turn starts at once and its reply is the agent's own message
 //!   (plans/offers.rs `start_direct`). Counted and remembered as an offer.
 //! - **The « Oui »**: one turn of the agent with exactly the prompt under « i » (plans/offers.rs `turn`). A routine the
-//!   card showed (its rhythm and its end) is made in that turn and starts at once, as any routine its agent makes
-//!   (owner 10/12: no card); a watcher too unless it uses one of the person's secrets (connectors.rs `needs_card`).
+//!   card showed (its rhythm and its end) starts with that turn: the « Oui » was its start (`grant`, routines.rs
+//!   `call_in_turn`), once, within that very turn (its run, `grant_run`), the same rhythm and no later end; anything
+//!   else, and any other turn, keeps its own card. A
+//!   watcher is code, a connector: it keeps its card.
 //! - **The families** (§3b.4, `family_of`): search, browser, mail, calendar, page, routine (routines and watchers),
 //!   shopping, connector, other — from its main `use`, through tool_kinds.rs. The learning of plans/offers.rs counts
 //!   them as it counts the basic kinds (`learn_key`): two « Non merci » in a row, or 5 offers and under 20 % yes, quiet
@@ -51,7 +53,7 @@
 //!
 //!     <data>/offer_ideas.json (0600)   {agents: {<agent>: {last_pass, passes, cursors, events, calendar, dates}},
 //!                                       spend: {month, eur, passes, model_calls, tokens_in, tokens_out, days},
-//!                                       runs: [numbers]}   (the `grants` of before 10/12 are no longer read)
+//!                                       runs: [numbers], grants: [{agent, offer, schedule, until, count, at, run}]}
 //!
 //! App routes (the bridge key):
 //!
@@ -93,6 +95,8 @@ pub const USES_MAX: usize = 6;
 pub const LATER: [&str; 5] = ["pay", "send", "book", "delete", "share"];
 /// The families (§3b.3), in the order the learning line says them.
 pub const FAMILIES: [&str; 9] = ["search", "browser", "mail", "calendar", "page", "routine", "shopping", "connector", "other"];
+/// A routine's start granted by a « Oui » lasts that long (the yes turn's 15 min and a margin).
+pub const GRANT_SECONDS: f64 = 1200.0;
 /// Candidates a pass may answer.
 pub const CANDIDATES_MAX: usize = 2;
 /// What a pass's model may answer (tokens), its thinking included: GLM through EUrouter can't stop thinking and counts
@@ -1083,7 +1087,7 @@ pub fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, asked: bool
     offer.asked = asked;
     offer.outside = outside;
     if outside {
-        // made while reading a message from outside: no routine of its own in the offer (its yes turn makes none)
+        // made while reading a message from outside: its routine keeps its own card (the « Oui » grants nothing)
         offer.routine = None;
     }
     offers::keep_made(&config, &mut offer, run, now)?;
@@ -1091,6 +1095,19 @@ pub fn call(state: &AppState, agent: &AgentConfig, arguments: &Dict, asked: bool
 }
 
 // -- the « Oui » ---------------------------------------------------------------------------------------------------------
+
+/// A routine's start granted by a « Oui » to an offer that showed it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Grant {
+    pub agent: String,
+    pub offer: String,
+    pub routine: RoutineAsk,
+    pub at: f64,
+    /// The yes turn's run (plans/offers.rs `turn`, once Hermes took it): the only turn whose `routine_schedule` the
+    /// grant starts (review B1); None until then: no turn may use it.
+    #[serde(default)]
+    pub run: Option<String>,
+}
 
 /// What the yes turn reads of a free-form offer, after the prompt (plans/offers.rs `yes_note`).
 pub fn yes_scope(offer: &Offer) -> String {
@@ -1112,10 +1129,68 @@ pub fn yes_scope(offer: &Offer) -> String {
         };
         out.push_str(&format!(
             ". The routine it showed: make it with routine_schedule on that schedule ({schedule}) and that end ({end}): \
-             it starts at once"
+             your person's yes starts it, once, now"
         ));
     }
+    if offer.uses.iter().any(|u| u.get("watcher").is_some()) {
+        out.push_str(". A watcher is a connector: it keeps its own card");
+    }
     out
+}
+
+/// A « Oui » to `offer`: the routine it showed may start with its turn (`started_by_yes`).
+pub fn grant(config: &Config, offer: &Offer, now: f64) {
+    let Some(routine) = offer.routine.clone() else { return };
+    if offer.outside {
+        return;
+    }
+    change(config, |s| {
+        s.grants.retain(|g| now - g.at < GRANT_SECONDS);
+        s.grants.push(Grant { agent: offer.agent.clone(), offer: offer.id.clone(), routine, at: now, run: None });
+    });
+}
+
+/// The yes turn of `offer` started as `run` (plans/offers.rs `turn`): its grant belongs to that run alone (review B1).
+pub fn grant_run(config: &Config, offer: &str, run: &str) {
+    if !path(config).exists() {
+        return;
+    }
+    change(config, |s| {
+        if let Some(g) = s.grants.iter_mut().find(|g| g.offer == offer) {
+            g.run = Some(run.to_string());
+        }
+    });
+}
+
+/// Whether the person's « Oui » to an offer started routine `r` just made by its agent in the turn `run` (routines.rs
+/// `call_in_turn`): a grant of that agent's bound to that very run (the yes turn, review B1), within `GRANT_SECONDS`,
+/// the same rhythm, its end no later; used up. Made in any other turn, or in none: false (its own card).
+pub fn started_by_yes(config: &Config, agent: &str, r: &crate::routines::Routine, run: Option<&str>) -> bool {
+    let now = py::time_time();
+    let Some(run) = run.filter(|r| !r.is_empty()) else { return false };
+    if !path(config).exists() {
+        return false;
+    }
+    let fits = |g: &Grant| {
+        let end_ok = match (g.routine.until, g.routine.count) {
+            (Some(u), _) => r.frame.until.is_some_and(|x| x <= u + 60.0),
+            (None, Some(n)) => r.repeat.is_some_and(|m| m <= n) || (r.frame.count > 0 && r.frame.count <= n),
+            _ => false,
+        };
+        g.agent == agent
+            && g.run.as_deref() == Some(run)
+            && now - g.at < GRANT_SECONDS
+            && g.routine.schedule == r.schedule
+            && end_ok
+    };
+    change(config, |s| match s.grants.iter().position(fits) {
+        Some(i) => {
+            let g = s.grants.remove(i);
+            tracing::info!(target: "bipbridge::offer_ideas", agent, offer = %g.offer, routine = %r.id, "a routine started by the offer's yes");
+            true
+        }
+        None => false,
+    })
 }
 
 // -- the passes' state ---------------------------------------------------------------------------------------------------
@@ -1171,6 +1246,8 @@ pub struct PassState {
     pub spend: Spend,
     #[serde(default)]
     pub runs: Vec<Value>,
+    #[serde(default)]
+    pub grants: Vec<Grant>,
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -1192,6 +1269,7 @@ pub fn change<T>(config: &Config, f: impl FnOnce(&mut PassState) -> T) -> T {
         a.passes.retain(|p| now - p < 2.0 * DAY);
         a.events.retain(|e| now - e < 2.0 * DAY);
     }
+    state.grants.retain(|g| now - g.at < GRANT_SECONDS);
     if state.runs.len() > RUNS_KEPT {
         let cut = state.runs.len() - RUNS_KEPT;
         state.runs.drain(..cut);

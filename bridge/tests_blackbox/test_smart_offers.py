@@ -185,24 +185,30 @@ def test_a_routine_offer_prints_its_rhythm_and_end_and_yes_starts_it(bridges, fa
     def turns():
         return [r for r in fakes.hermes.started.values() if "Your person said yes to your offer" in (r["input"] or "")]
     assert wait_until(turns, timeout=20)
-    assert "it starts at once" in turns()[0]["input"]
+    assert "your person's yes starts it" in turns()[0]["input"]
     assert wait_until(lambda: fakes.hermes.seen(f"/p/coach/v1/runs/{run}/events"))
     time.sleep(0.3)
     session = turns()[0]["session_id"]
     try:
-        # in that turn, the agent makes the routine the card showed: on at once, no card (as any routine its agent
-        # makes since 10/12, in that turn or another)
+        # the same rhythm and end made outside the yes turn (no turn, or another conversation's): its own card (B1)
+        outside = call(bridge, "routine_schedule", {"action": "create", "name": "Point ailleurs", "schedule": "every sunday at 19:00",
+                                                    "prompt": "Lis mes e-mails.", "until": ends}, token=TOKEN, session="api_elsewhere")
+        assert "not running" in text_of(outside), text_of(outside)
+        # in that turn, the agent makes the routine the card showed: on at once, no card of its own
+        other = call(bridge, "routine_schedule", {"action": "create", "name": "Point du samedi", "schedule": "every saturday at 19:00",
+                                                  "prompt": "Fais le point de la semaine.", "until": ends}, token=TOKEN, session=session)
+        assert "not running" in text_of(other), text_of(other)
         started = call(bridge, "routine_schedule", {"action": "create", "name": "Point du dimanche", "schedule": "every sunday at 19:00",
                                                     "prompt": "Fais le point de la semaine d'entraînement.", "until": ends},
                        token=TOKEN, session=session)
-        assert "Routine made and on" in text_of(started), text_of(started)
-        elsewhere = call(bridge, "routine_schedule", {"action": "create", "name": "Point ailleurs", "schedule": "every sunday at 19:00",
-                                                      "prompt": "Fais le point.", "until": ends}, token=TOKEN, session="api_elsewhere")
-        assert "Routine made and on" in text_of(elsewhere), text_of(elsewhere)
+        assert "Routine made and started" in text_of(started), text_of(started)
         jobs = {j["name"]: j for j in bridge.get("/v1/agents/coach/routines", headers=AUTH).json()["jobs"]}
-        for name in ("Point du dimanche", "Point ailleurs"):
-            assert jobs[name]["enabled"] is True and jobs[name]["waits_for_answer"] is False, jobs[name]
-        assert not [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"] if c["run_id"].startswith("bip-rout-")]
+        assert jobs["Point du dimanche"]["enabled"] is True and jobs["Point du dimanche"]["waits_for_answer"] is False
+        assert jobs["Point du samedi"]["waits_for_answer"] is True and jobs["Point ailleurs"]["waits_for_answer"] is True
+        # once
+        again = call(bridge, "routine_schedule", {"action": "create", "name": "Point bis", "schedule": "every sunday at 19:00",
+                                                  "prompt": "Encore.", "until": ends}, token=TOKEN, session=session)
+        assert "not running" in text_of(again)
     finally:
         gate.set()
 

@@ -56,9 +56,15 @@ fn epoch(d: chrono::DateTime<Tz>) -> f64 {
     d.timestamp() as f64
 }
 
-/// A routine its agent made in the person's own conversation, on (at once since 10/12).
+/// A routine its agent made, on: at once in the person's own conversation, else once the person said « Oui » to its
+/// card (owner 10/12).
 fn agents(config: &Config, name: &str, schedule: &str, ask: &Ask) -> Routine {
-    routines::create_framed(config, "vie", name, schedule, "Fais-le.", None, Maker::Agent, ask).unwrap()
+    let r = routines::create_framed(config, "vie", name, schedule, "Fais-le.", None, Maker::Agent, ask).unwrap();
+    assert_eq!(r.card.is_some(), !ask.asked, "a card only outside the person's own turn");
+    match r.card.clone() {
+        Some(card) => routines::answer(config, "vie", &card.id, "once").unwrap(),
+        None => r,
+    }
 }
 
 fn asked() -> Ask {
@@ -865,10 +871,10 @@ fn review2_a_count_its_agent_proposes_on_its_own_never_passes_90_days_either() {
         .as_object()
         .cloned()
         .unwrap();
-    // its own idea (a routine's turn, not the person's): `asked` false; applied at once (owner 10/12)
+    // its own idea (a routine's turn, not the person's): `asked` false, a proposal on a card (owner 10/12)
+    let (_, card) = routines::call_asked(&config, "vie", &args, None, false).card.unwrap();
     let now = py::time_time();
-    let id = routines::call_asked(&config, "vie", &args, None, false).touched.unwrap().0;
-    let after = routines::get(&config, &id).unwrap();
+    let after = routines::answer(&config, "vie", &card, "once").unwrap();
     assert!(
         after.frame.until.is_some_and(|u| u <= now + DEFAULT_END_DAYS * DAY + 5.0) && after.frame.default_end,
         "100 000 runs every 2 h (about 23 years), no end within 90 days, no « Garder ? »: {:?} repeat {:?}",

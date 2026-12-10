@@ -944,7 +944,7 @@ mod tests {
         // member's own turn (`set_by`), else (`drop_asker`); the routine's id
         let call = |arguments: Value, member: Option<&str>| -> String {
             let Value::Object(arguments) = arguments else { panic!("an object") };
-            let called = routines::call_in_turn(&config, "cuisine", &arguments, None, true);
+            let called = routines::call_in_turn(&config, "cuisine", &arguments, None, true, false, None);
             let (id, made) = called.touched.clone().unwrap_or_else(|| panic!("a routine: {:?}", called.result));
             match member {
                 Some(household) => routines::set_by(&config, "cuisine", &id, household, made),

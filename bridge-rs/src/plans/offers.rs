@@ -2818,6 +2818,8 @@ pub async fn approve(state: &AppState, agent: &AgentConfig, id: &str, choice: &s
             }
         }
         _ => {
+            // a free-form offer's routine: the « Oui » is its start, in its turn (offer_ideas.rs)
+            crate::offer_ideas::grant(&config, &offer, py::time_time());
             // kept until done: a restart meanwhile does it then (review, remark)
             let doing = Doing { offer, session: place.session.clone(), report: place.report.clone(), at: py::time_time(), tries: 1 };
             change(&config, |s| s.doing.push(doing.clone()));
@@ -3090,6 +3092,8 @@ async fn turn(state: &AppState, agent: &AgentConfig, offer: &Offer, place: &crat
             if routine_thread {
                 state.hub.mark_hidden_thread(&agent.name, run);
             }
+            // the routine a free-form offer showed may start in this run, and in no other (offer_ideas.rs, review B1)
+            crate::offer_ideas::grant_run(&config, &offer.id, run);
             // the run marked as an offer's « Oui » while it works (card_pay: its payment asks calmly); what only
             // informs had no « Oui »: its run opens the bridge's reading tools only (`direct_gate`)
             if offer.direct {

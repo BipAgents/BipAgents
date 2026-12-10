@@ -14,14 +14,16 @@
 //! message and no push. ONE control: the « Me prévenir » that only stopped the push (`notify`) is folded into it. While the month's AI credit is used up a due run is skipped (one note per agent, credit.rs).
 //!
 //! The agents make them with the bridge's tool `routine_schedule` (Hermes' `cronjob` toolset is turned off in their
-//! profiles, tool_diet.rs): on at once, and its agent says so (owner 10/12, the one rule: no « La démarrer ? » card any
-//! more, knowing a trapped page could make an agent install one, audit PI-6; the content rules stay, souls.rs); an
-//! agent's change (its words, its time, its end, back on) is applied at once too. A card made before 10/12 (a routine
-//! waiting for its start, a proposal) is still listed and answered as it was (`answer`). The apps make them with these
-//! routes (the bridge key), in Hermes' job shape so their models stay; their form asks whether it is silent (`muted`):
+//! profiles, tool_diet.rs). Owner 10/12: « Une routine qui vient d'une page doit être validée. Si c'est dans le chat
+//! avec la personne, pas de validation. » Made in the person's own turn (they wrote or spoke to the agent): on at once,
+//! its agent says so; made anywhere else (a task's, a routine's or a trigger's run, a watcher, a mail scan, a
+//! relative's turn, any turn the person didn't start): OFF until the person says « Oui » to ONE card (`bip-rout-<card>`)
+//! showing all it will run (Alex 11/11, audit PI-6). An agent's change (its words, its time, its end, back on): applied
+//! at once in the person's own turn, elsewhere a proposal with a card of its own. Each one made or changed: a line in
+//! « Ce que tes agents font tout seuls ». The apps make them with these routes (the bridge key), in Hermes' job shape
+//! so their models stay; their form asks whether it is silent (`muted`):
 //!
-//!     GET    /v1/agents/{agent}/routines          {jobs}  (each `waits_for_answer`: its start or a proposal of before
-//!                                                 10/12 waits;
+//!     GET    /v1/agents/{agent}/routines          {jobs}  (each `waits_for_answer`: its start or a proposal waits;
 //!                                                 `schedule_shown`: when, in words ready to show, schedule_words.rs)
 //!     POST   /v1/agents/{agent}/routines          {name, schedule, prompt, muted?}  -> {job}   (no muted: not silent)
 //!     PATCH  /v1/routines/{id}                    {name?, schedule?, prompt?, muted?} -> {job}
@@ -656,6 +658,9 @@ pub struct Ask {
     pub approx: Option<bool>,
     pub repeat: Option<u32>,
     pub asked: bool,
+    /// The turn read a web page (runs.rs `read_page`): what its agent makes there waits for its card even in the
+    /// person's own chat (owner 10/12: « une routine qui vient d'une page doit être validée »).
+    pub page: bool,
 }
 
 impl Ask {
@@ -670,9 +675,11 @@ impl Ask {
 pub enum Maker {
     /// The person (in the app): on at once, silent or not as they chose.
     Person { muted: bool },
-    /// Its agent (`routine_schedule`): on at once, no card (owner 10/12; was OFF until a « Oui » to its card since 11/11,
-    /// audit PI-6); not silent, as a routine the person makes without choosing (they can make it silent on its page);
-    /// « vers » its time and, made on its own with no end, ending within 90 days (task_frame.rs).
+    /// Its agent (`routine_schedule`): in its person's own turn (`Ask::asked`) on at once, no card; anywhere else OFF
+    /// until the person says « Oui » to its card, which shows all it will run (owner 10/12: « Une routine qui vient
+    /// d'une page doit être validée. Si c'est dans le chat avec la personne, pas de validation. »; audit PI-6); not
+    /// silent, as a routine the person makes without choosing (they can make it silent on its page); « vers » its time
+    /// and, made on its own with no end, ending within 90 days (task_frame.rs).
     Agent,
 }
 
@@ -709,6 +716,9 @@ pub fn create_framed(
     let schedule = parse(schedule, zone)?;
     let now = py::time_time();
     let proposed = by == Maker::Agent;
+    // owner 10/12: its agent's in the person's own chat turn that read no page on at once; anywhere else off until
+    // « Oui » to its card
+    let waits = proposed && (!ask.asked || ask.page);
     let frame = frame_of(&schedule, ask, proposed, now, zone)?;
     let once = matches!(schedule, Schedule::Once { .. });
     let mut routine = Routine {
@@ -721,7 +731,7 @@ pub fn create_framed(
         frame,
         schedule,
         skills: Vec::new(),
-        enabled: true,
+        enabled: !waits,
         muted: by == Maker::Person { muted: true },
         notify: true,
         origin: origin.unwrap_or("").to_string(),
@@ -730,10 +740,10 @@ pub fn create_framed(
         last_status: String::new(),
         last_session: String::new(),
         created: now,
-        card: None,
+        card: waits.then(|| Card { id: py::token_hex(6), at: now }),
         suggested_silent: None,
         change: None,
-        awaits_start: false,
+        awaits_start: waits,
         by: None,
         asker: None,
         say: None,
@@ -742,9 +752,9 @@ pub fn create_framed(
     };
     // an end before its first run: it would never run (review C10)
     let first = next_run_of(&routine, now, zone);
-    if proposed && first.is_none() {
-        // its agent's, on at once (owner 10/12): a time already passed would never run, said now (it lapsed at the
-        // start card's answer before)
+    if proposed && !waits && first.is_none() {
+        // its agent's, on at once (owner 10/12): a time already passed would never run, said now (one with a card
+        // lapses at its answer)
         return Err("that time has passed already: give a time to come".into());
     }
     if let (Some(until), Some(first)) = (routine.frame.until, first) {
@@ -752,7 +762,7 @@ pub fn create_framed(
             return Err("until: that end comes before its first run; give a later one (or no end)".into());
         }
     }
-    routine.next_run = first;
+    routine.next_run = if waits { None } else { first };
     change(config, |b| b.routines.push(routine.clone()));
     Ok(routine)
 }
@@ -2481,8 +2491,11 @@ pub fn tool() -> Value {
     weekday at 9, every 2 hours, once tomorrow at 18:00). `create` (name, schedule, prompt: what to do each time, in your \
     person's words), `list`, `update` (name: the routine's; schedule and/or prompt), `pause`, `resume`, `run` (now, \
     once), `delete`. A schedule: a cron expression (`30 7 * * 1-5`), `every 2h`, `every day at 7:30`, `weekdays at 9am`, \
-    `every monday 18h`, or a date and time (`2026-11-04T18:00`). `create` makes it and it is on at once (and `update` \
-    changes it at once): tell your person in a few plain words what it does and when. Its reports come to them in the \
+    `every monday 18h`, or a date and time (`2026-11-04T18:00`). Asked in a conversation with your person, `create` \
+    makes it on at once (and `update` changes it at once): tell them in a few plain words what it does and when. Made \
+    anywhere else (a task, a routine's run, a trigger) or after reading a web page, it waits for their yes on a card in \
+    the app (an `update` too). \
+    Its reports come to them in the \
     conversation, with a notification; they can make it silent, pause or delete it on the routine's page. Say how it ends: `until` (a date) or \
     `repeat` (a number of runs) when your person said so; one you set up on your own with no end: after 90 days your \
     person is asked whether to keep it, and it never stops without them. On a clock it runs « around » its time (a few minutes before or after): `approx: false` only when your person \
@@ -2510,6 +2523,9 @@ pub struct Called {
     pub run: Option<String>,
     /// The routine this call made (true) or changed (false): whose it is in a family's conversation (`set_by`).
     pub touched: Option<(String, bool)>,
+    /// Its card, made outside the person's own turn (a routine to start, a proposal): (its sentence, its card id, the
+    /// push's reference).
+    pub card: Option<(String, String)>,
     /// What the agent did that the person reads in the Boîte (`tell_done`): a routine paused or deleted.
     pub notice: Option<(Routine, Done)>,
 }
@@ -2574,6 +2590,40 @@ pub async fn tell_done(state: &AppState, agent: &AgentConfig, r: &Routine, done:
     pipeline.deliver(&delivery).await
 }
 
+/// The line of a routine its agent made or changed (`made`), or proposed with a card (`asked`), in « Ce que tes agents
+/// font tout seuls » (approval_level.rs `record`), in its agent's language.
+fn log_line(config: &Config, r: &Routine, made: bool, asked: bool) {
+    let lang = crate::names::names(&crate::names::agent_language(config, &r.agent)).lang;
+    let (who, name) = (flat(&shown_agent(config, &r.agent), NAME_MAX), flat(&r.name, NAME_MAX));
+    let summary = match (made, asked) {
+        (true, _) => made_sentence(config, r),
+        (false, asked) => changed_sentence(lang, &who, &name, asked),
+    };
+    let kind = if made { "routine_way" } else { "routine_change" };
+    crate::approval_level::record(config, crate::approval_level::Line {
+        agent: r.agent.clone(),
+        kind: kind.into(),
+        summary,
+        session_id: (!r.origin.is_empty()).then(|| r.origin.clone()),
+        ..Default::default()
+    });
+}
+
+/// A routine its agent changed: « Vie a modifié la routine « Point du matin ». », or proposed to change on a card
+/// (`proposed`): « Vie propose de modifier la routine « Point du matin ». » (fr, en, de, es).
+pub fn changed_sentence(lang: &str, who: &str, name: &str, proposed: bool) -> String {
+    match (lang, proposed) {
+        ("fr", false) => format!("{who} a modifié la routine « {name} »."),
+        ("fr", true) => format!("{who} propose de modifier la routine « {name} »."),
+        ("de", false) => format!("{who} hat die Routine „{name}“ geändert."),
+        ("de", true) => format!("{who} schlägt vor, die Routine „{name}“ zu ändern."),
+        ("es", false) => format!("{who} ha cambiado la rutina «{name}»."),
+        ("es", true) => format!("{who} propone cambiar la rutina «{name}»."),
+        (_, false) => format!("{who} changed the routine “{name}”."),
+        (_, true) => format!("{who} suggests changing the routine “{name}”."),
+    }
+}
+
 /// `routine_schedule` (`origin`: the conversation the agent is in), asked by its person.
 pub fn call(config: &Config, agent: &str, arguments: &Dict, origin: Option<&str>) -> Called {
     call_asked(config, agent, arguments, origin, true)
@@ -2590,19 +2640,31 @@ fn ask_of(arguments: &Dict, zone: Tz, asked: bool) -> Result<Ask, String> {
         None => None,
     };
     let approx = arguments.get("approx").filter(|v| !v.is_null()).map(crate::task_frame::flag);
-    Ok(Ask { until, approx, repeat, asked })
+    Ok(Ask { until, approx, repeat, asked, page: false })
 }
 
 /// `routine_schedule`; `asked`: in a turn of its person's own conversation (agent_tools.rs `persons_own_call`): no
 /// default end for what it makes then (task_frame.rs).
 pub fn call_asked(config: &Config, agent: &str, arguments: &Dict, origin: Option<&str>, asked: bool) -> Called {
-    call_in_turn(config, agent, arguments, origin, asked)
+    call_in_turn(config, agent, arguments, origin, asked, false, None)
 }
 
-/// `routine_schedule` in a turn (agent_tools.rs). The routine its agent makes is on at once (owner 10/12): a smart
-/// offer's « Oui » needs nothing more to start it.
-pub fn call_in_turn(config: &Config, agent: &str, arguments: &Dict, origin: Option<&str>, asked: bool) -> Called {
+/// `call_asked` in the turn `run` the hub follows (agent_tools.rs): the yes turn of a smart offer may start the
+/// routine its card showed there, and in no other turn (offer_ideas.rs `started_by_yes`, review B1).
+/// `page`: that turn read a web page (runs.rs `read_page`): what it makes or changes asks its card, as outside the
+/// person's own turn (`asked` still says who wanted it: its frame, task_frame.rs).
+pub fn call_in_turn(
+    config: &Config,
+    agent: &str,
+    arguments: &Dict,
+    origin: Option<&str>,
+    asked: bool,
+    page: bool,
+    run: Option<&str>,
+) -> Called {
     let zone = zone(config);
+    // in its person's own chat, from no page: at once, no card (owner 10/12)
+    let chat = asked && !page;
     let mine = all(config, Some(agent));
     let name = arg(arguments, "name");
     let named = mine.iter().find(|r| r.name.eq_ignore_ascii_case(&name) || r.id == name).cloned();
@@ -2611,7 +2673,7 @@ pub fn call_in_turn(config: &Config, agent: &str, arguments: &Dict, origin: Opti
         format!("« {} » ({}), next run {}", r.name, v["schedule_display"].as_str().unwrap_or(""), v["next_run_at"])
     };
     let action = arg(arguments, "action");
-    let (mut touched, mut notice) = (None, None);
+    let (mut touched, mut card, mut notice) = (None, None, None);
     let (text, error, run) = match (action.as_str(), named) {
         ("create", _) => {
             let by = Maker::Agent;
@@ -2631,10 +2693,35 @@ name for this one.",
                     None => Ok(name),
                 })
                 .and_then(|name| {
-                    let ask = ask_of(arguments, zone, asked)?;
+                    let ask = Ask { page, ..ask_of(arguments, zone, asked)? };
                     create_framed(config, agent, &name, &arg(arguments, "schedule"), &prompt, origin, by, &ask)
                 });
             match made {
+                Ok(r) if r.card.is_some() && crate::offer_ideas::started_by_yes(config, agent, &r, run) => {
+                    // the routine a smart offer's card showed (its rhythm, its end): the person's « Oui » was its start
+                    let card_id = r.card.as_ref().map(|c| c.id.clone()).unwrap_or_default();
+                    let started = answer(config, agent, &card_id, "once").unwrap_or(r);
+                    touched = Some(started.id.clone());
+                    (format!("Routine made and started: « {} ». Your person's « Oui » to your offer, which showed its \
+rhythm and its end, was its start: no card.", started.name), false, None)
+                }
+                Ok(r) if r.card.is_some() => {
+                    // made outside the person's own turn (owner 10/12: « Une routine qui vient d'une page doit être
+                    // validée »): off until their « Oui » to its card
+                    card = r.card.as_ref().map(|c| (card_sentence(config, &r), c.id.clone()));
+                    touched = Some(r.id.clone());
+                    let when = view(&r, zone)["schedule_display"].as_str().unwrap_or("").to_string();
+                    let ends = match (end_of(&r), r.frame.default_end) {
+                        (crate::task_frame::End::Date(at), true) => format!(
+                            " On {} (90 days: no end was given) your person is asked whether to keep it.",
+                            crate::task_frame::day_words("en", at, zone)
+                        ),
+                        _ => String::new(),
+                    };
+                    (format!("Routine made: « {} » ({when}). It is not running: it starts only when your person \
+says yes on its card in the app (if they say no, it is deleted).{ends} Tell them it waits for their OK, in plain words.",
+                        r.name), false, None)
+                }
                 Ok(r) => {
                     let when = view(&r, zone)["schedule_display"].as_str().unwrap_or("").to_string();
                     let ends = match (end_of(&r), r.frame.default_end) {
@@ -2718,9 +2805,11 @@ turns it back on.",
             let (schedule, prompt) = (arg(arguments, "schedule"), runnable(&arg(arguments, "prompt")));
             let ask = ask_of(arguments, zone, asked).unwrap_or_default();
             let now = py::time_time();
-            // an `update` or a `resume` is applied at once (owner 10/12, the one rule; was a proposal with a card since
-            // 11/11, audit PI-6): the agent says what it changed
-            let (mut applied, mut dropped, mut paused) = (None, None, false);
+            // owner 10/12: in the person's own turn an `update` or a `resume` is applied at once, the agent says it;
+            // anywhere else (a task's, a routine's, a trigger's run, a turn the person didn't start: « Une routine qui
+            // vient d'une page doit être validée ») it is a proposal kept aside with its card, the routine as approved
+            // until the person's « Oui » (PI-6, 11/11)
+            let (mut applied, mut asked_card, mut dropped, mut paused) = (None, None, None, false);
             let done = update(config, &r.id, |x| {
                 match act {
                     "pause" => {
@@ -2731,10 +2820,20 @@ turns it back on.",
                     }
                     "resume" if x.enabled => {}
                     _ => {
-                        // the routine as it is (never a proposal of before 10/12 still waiting: the person never
-                        // said yes to it), with this call's words, clock or « back on »
-                        let (mut words, mut clock, mut back) = (x.prompt.clone(), x.schedule.clone(), false);
-                        let (mut until, mut default_end, mut repeat, mut approx) = (None, false, None, None);
+                        // in the person's turn: the routine as it is (never a proposal still waiting: the person
+                        // never said yes to it); elsewhere: the proposal so far (else the routine as it is); then
+                        // this call's words, clock or « back on »
+                        let earlier = x.change.as_ref().filter(|_| !chat);
+                        let (mut words, mut clock, mut back) = match earlier {
+                            Some(c) => (c.prompt.clone(), c.schedule.clone(), c.resumed),
+                            None => (x.prompt.clone(), x.schedule.clone(), false),
+                        };
+                        let (mut until, mut default_end, mut repeat, mut approx) = (
+                            earlier.and_then(|c| c.until),
+                            earlier.is_some_and(|c| c.default_end),
+                            earlier.and_then(|c| c.repeat),
+                            earlier.and_then(|c| c.approx),
+                        );
                         if !schedule.is_empty() {
                             clock = parse(&schedule, zone)?;
                         }
@@ -2779,15 +2878,25 @@ turns it back on.",
                         // « Réparer » answered: its fix turns it back on
                         back = (back || act == "resume" || x.frame.repairing) && !x.enabled;
                         let framed = until.is_some() || repeat.is_some() || approx.is_some_and(|a| a != x.approx);
-                        // a proposal of before 10/12 waiting: its card goes, this call says what it is now
-                        dropped = dropped_proposal(x);
-                        if words != x.prompt || clock != x.schedule || back || framed {
-                            // applied at once (owner 10/12: no card), as a « Oui » to that proposal applied it
-                            let card = Card { id: String::new(), at: now };
-                            let change = Change { card, resumed: back, prompt: words, schedule: clock, until,
-                                                  default_end, repeat, approx };
-                            settle_change(x, change, true, zone);
-                            applied = Some(back);
+                        let changes = words != x.prompt || clock != x.schedule || back || framed;
+                        if chat {
+                            // a proposal waiting: its card goes, this call says what it is now
+                            dropped = dropped_proposal(x);
+                            if changes {
+                                // applied at once (owner 10/12: no card in the person's own turn), as a « Oui »
+                                let card = Card { id: String::new(), at: now };
+                                let change = Change { card, resumed: back, prompt: words, schedule: clock, until,
+                                                      default_end, repeat, approx };
+                                settle_change(x, change, true, zone);
+                                applied = Some(back);
+                            }
+                        } else if !changes {
+                            dropped = dropped_proposal(x); // nothing left to ask
+                        } else {
+                            let card = Card { id: py::token_hex(6), at: py::time_time() };
+                            let proposal = Change { card, resumed: back, prompt: words, schedule: clock, until,
+                                                    default_end, repeat, approx };
+                            asked_card = Some(x.change.replace(proposal).map(|c| c.card.id));
                         }
                     }
                 }
@@ -2795,6 +2904,22 @@ turns it back on.",
             });
             withdraw(config, dropped);
             match (done, applied) {
+                (Ok(Some(x)), _) if asked_card.is_some() => {
+                    withdraw(config, asked_card.flatten()); // the newer card asks
+                    let ch = x.change.as_ref();
+                    card = ch.map(|c| (change_line(config, &x, c), c.card.id.clone()));
+                    touched = Some(x.id.clone());
+                    tracing::info!(target: "bipbridge::routines", agent, routine = %x.id, "routine proposal asked");
+                    let name = &x.name;
+                    let text = if ch.is_some_and(|c| resume_only(&x, c)) {
+                        format!("Routine « {name} » is not back on yet: it stays off until your person accepts in the \
+app. Tell them in plain words.")
+                    } else {
+                        format!("Your change to the routine « {name} » is proposed to your person in the app: until \
+they accept, it goes on exactly as before (if they refuse, nothing changes). Tell them in plain words.")
+                    };
+                    (text, false, None)
+                }
                 (Ok(Some(x)), Some(back)) => {
                     tracing::info!(target: "bipbridge::routines", agent, routine = %x.id, back, "routine changed by its agent");
                     touched = Some(x.id.clone());
@@ -2815,7 +2940,12 @@ turns it back on.",
         (other, _) => (format!("Unknown action « {other} »."), true, None),
     };
     let made = action == "create";
-    Called { result: tool_text(&text, error), run, touched: touched.map(|id| (id, made)), notice }
+    if let Some(r) = touched.as_ref().and_then(|id| get(config, id)) {
+        // review of fix-cards-rule-1012 (point 7): each routine its agent makes or changes, a line in « Ce que tes
+        // agents font tout seuls » (no card for it in the person's own turn, never a line in the conversation)
+        log_line(config, &r, made, card.is_some());
+    }
+    Called { result: tool_text(&text, error), run, touched: touched.map(|id| (id, made)), card, notice }
 }
 
 // -- routes -------------------------------------------------------------------------------------------------------------
@@ -3319,7 +3449,7 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
         assert_eq!(card["bip_summary"], "vie a créé la routine « Archive du soir » : chaque jour vers 23 h. La démarrer ?");
         assert_eq!(card["bip_detail"], "Ce qu'elle fera : Archive.");
         assert!(card.get("bip_routine").is_none() && card["choices"] == json!(["once", "deny"]));
-        assert!(!rule_of_card(&card).critical, "the one rule: not critical any more");
+        assert!(rule_of_card(&card).critical, "a card made outside the person's own turn: asked (owner 10/12)");
         assert!(!due(&r, f64::MAX) && view(&r, Tz::UTC)["waits_for_answer"] == true);
         // nor by its agent, run or resume
         let run = call(&config, "vie", &args(json!({"action": "run", "name": "Archive du soir"})), None);
@@ -3464,12 +3594,58 @@ Pour la relancer tout de suite : « Lancer maintenant » sur sa page."
             assert!(r.enabled && r.card.is_none() && r.next_run.is_some() && r.muted == muted);
         }
         assert!(pending_items(&config, None).is_empty());
-        // the tool's description: an agent's routine is on at once, it says so; no `silent` any more (O-1)
+        // the tool's description: in a conversation with the person on at once, elsewhere a card (owner 10/12); no
+        // `silent` any more (O-1)
         let t = tool();
         assert!(t["inputSchema"]["properties"].get("silent").is_none());
         let d = t["description"].as_str().unwrap();
-        assert!(d.contains("it is on at once") && d.contains("silent, pause or delete it on the routine's page"), "{d}");
-        assert!(!d.contains("says yes on its card"), "{d}");
+        assert!(d.contains("makes it on at once") && d.contains("silent, pause or delete it on the routine's page"), "{d}");
+        assert!(d.contains("Made anywhere else (a task, a routine's run, a trigger) or after reading a web page, it waits"), "{d}");
+    }
+
+    /// Owner 10/12 (« Une routine qui vient d'une page doit être validée. Si c'est dans le chat avec la personne, pas de
+    /// validation. »): made or changed outside the person's own turn (`asked` false: a task's, a routine's, a trigger's
+    /// run), a card « La démarrer ? » or a proposal, nothing runs before « Oui »; in it, at once. Each one made or
+    /// changed: a line in « Ce que tes agents font tout seuls » (review point 7).
+    #[test]
+    fn outside_the_persons_own_turn_a_routine_waits_for_its_card_and_each_one_is_a_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = fr_config(&dir);
+        let lines = || crate::approval_level::lines(&config, Some("vie"), 50);
+        let make = json!({"action": "create", "name": "Veille", "schedule": "every day at 8:00", "prompt": "Regarde."});
+        let called = call_asked(&config, "vie", &args(make), Some("api_t"), false);
+        let (line, card) = called.card.clone().expect("a card outside the person's turn");
+        assert!(line.ends_with("La démarrer ?"), "{line}");
+        let r = list(&config, Some("vie")).into_iter().find(|r| r.name == "Veille").unwrap();
+        assert!(!r.enabled && r.awaits_start && r.next_run.is_none() && !due(&r, f64::MAX));
+        assert!(text_of(&called).contains("starts only when your person says yes on its card"));
+        assert_eq!(called.touched, Some((r.id.clone(), true)));
+        let [first] = lines().try_into().unwrap();
+        assert_eq!((first.kind.as_str(), first.summary.as_str()), ("routine_way", "vie a créé la routine « Veille » : chaque jour vers 8 h."));
+        let started = answer(&config, "vie", &card, "once").unwrap();
+        assert!(started.enabled && started.next_run.is_some());
+        // its change outside the person's turn: a proposal, the routine as approved meanwhile
+        let change = json!({"action": "update", "name": "Veille", "prompt": "Regarde mieux."});
+        let proposed = call_asked(&config, "vie", &args(change.clone()), None, false);
+        assert!(proposed.card.is_some() && get(&config, &r.id).unwrap().prompt == "Regarde.");
+        assert_eq!(lines()[0].summary, "vie propose de modifier la routine « Veille ».");
+        // in the person's own turn: at once, its proposal gone, a line
+        let applied = call_asked(&config, "vie", &args(change), None, true);
+        assert!(applied.card.is_none() && get(&config, &r.id).unwrap().prompt == "Regarde mieux.");
+        assert!(get(&config, &r.id).unwrap().change.is_none() && pending_items(&config, Some("vie")).is_empty());
+        assert_eq!((lines()[0].kind.as_str(), lines()[0].summary.as_str()), ("routine_change", "vie a modifié la routine « Veille »."));
+        assert_eq!(lines().len(), 3);
+        // made in the person's own turn: on, no card, a line
+        let mine = call_asked(&config, "vie", &args(json!({"action": "create", "name": "Météo", "schedule": "every day at 7:00",
+                                                          "prompt": "Météo."})), None, true);
+        assert!(mine.card.is_none() && list(&config, Some("vie")).iter().any(|r| r.name == "Météo" && r.enabled));
+        assert_eq!(lines().len(), 4);
+        // in the person's own turn that read a web page first: its card all the same, asked by them (no default end)
+        let paged = call_in_turn(&config, "vie", &args(json!({"action": "create", "name": "Page", "schedule": "every day at 9:00",
+                                                             "prompt": "Lis."})), None, true, true, None);
+        assert!(paged.card.is_some(), "a routine from a page asks its card");
+        let page = list(&config, Some("vie")).into_iter().find(|r| r.name == "Page").unwrap();
+        assert!(!page.enabled && page.frame.until.is_none(), "{:?}", page.frame);
     }
 
     /// A place in French (the cards' words follow the agent's language, else the place's).

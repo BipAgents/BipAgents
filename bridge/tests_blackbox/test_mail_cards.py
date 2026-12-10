@@ -190,9 +190,11 @@ def test_a_background_tasks_card_shows_where_the_task_reports(bridges, fakes):
     assert card["session_id"] == "api_c"            # the conversation the task reports to
     asked_in = thread_of(bridge, "api_c")
     assert [a["run_id"] for a in pending(bridge, asked_in)[1]] == [card["run_id"]]
+    # the task's own conversation shows it too: a hidden one of its own, or the asking one itself once a task's thread
+    # opens the conversation it was asked from (tasks-one-conversation): either way the card is there, once
     task_session = tasks(bridge)[0]["session_id"]
     task_thread = thread_of(bridge, task_session)
-    assert task_thread != asked_in and [a["run_id"] for a in pending(bridge, task_thread)[1]] == [card["run_id"]]
+    assert [a["run_id"] for a in pending(bridge, task_thread)[1]] == [card["run_id"]]
     assert answer(bridge, card).status_code == 200
     assert mail_cards(bridge) == [] and pending(bridge, asked_in)[1] == [] and pending(bridge, task_thread)[1] == []
     task_gate.set()

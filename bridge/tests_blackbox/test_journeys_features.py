@@ -4,8 +4,9 @@ bbkit/displayable.py):
 
 - « Seulement le critique »: a choice that is not critical is made for the person (« Validé pour toi » in « Ce que
   tes agents font tout seuls », never in the Boîte, « Annuler »), a critical one is still asked;
-- a routine the agent makes is off until one question: « … a créé la routine « X » : … La démarrer ? », all it will
-  run behind « i »;
+- a routine the agent makes in the person's own conversation is on at once, no card; made anywhere else (a routine's
+  run) it is off until one question: « … a créé la routine « X » : … La démarrer ? », all it will run behind « i »
+  (owner 10/12);
 - « Étapes »: built from the agent's actions while it works, then its own list wins;
 - the hop cap: agents writing to each other stop at the 5th message, one « Continuer l'échange ? » card, « Oui » starts
   the count over;
@@ -138,7 +139,71 @@ def test_j41_a_routine_is_made_and_on_at_once_with_no_card(journey):
     point = routines["Le point du soir"]
     assert (point["state"], point["muted"], point["waits_for_answer"]) == ("scheduled", False, False), routines
     assert not [c for c in page["pending"].get("approvals") or [] if c["run_id"].startswith("bip-rout-")], page["pending"]
+    # one line in « Ce que tes agents font tout seuls », never one in the conversation (review point 7)
+    assert [l["kind"] for l in auto_lines(journey.bridge)] == ["routine_way"], auto_lines(journey.bridge)
     shown.check_page(journey.bridge, page, AGENT)
+
+
+def test_j41b_a_routine_made_in_a_routines_run_waits_for_its_card(journey):
+    """Owner 10/12 (« Une routine qui vient d'une page doit être validée. Si c'est dans le chat avec la personne, pas
+    de validation. »): the agent makes a routine during one of its routines' runs, not in a turn the person started:
+    off, one card « … a créé la routine « Veille du matin » : … La démarrer ? », pushed; « Oui » starts it. Each
+    routine made: one line in « Ce que tes agents font tout seuls »."""
+    journey.model.calls["routine"] = lambda run: mcp_as(journey.bridge, journey.token, "/v1/agent-tools/mcp",
+                                                        "routine_schedule", {
+        "action": "create", "name": "Veille du matin", "schedule": "every day at 8:00", "prompt": "Regarde la météo."})
+    made = journey.bridge.post(f"/v1/agents/{AGENT}/routines", headers=AUTH,
+                               json={"name": "Lanceur", "schedule": "every day at 6:00", "prompt": "Prépare la veille #routine"})
+    assert made.status_code in (200, 201), made.text
+    assert journey.bridge.post(f"/v1/routines/{made.json()['job']['id']}/run", headers=AUTH).status_code == 200
+
+    def routines():
+        return {j["name"]: j for j in journey.bridge.get(f"/v1/agents/{AGENT}/routines", headers=AUTH).json()["jobs"]}
+    assert wait_until(lambda: "Veille du matin" in routines(), timeout=60), routines()
+    veille = routines()["Veille du matin"]
+    assert (veille["state"], veille["waits_for_answer"]) == ("paused", True), veille
+
+    def cards():
+        items = journey.bridge.get("/v1/approvals", headers=AUTH, params={"agent": AGENT}).json()["items"]
+        return [c for c in items if c["run_id"].startswith("bip-rout-")]
+    assert wait_until(cards, timeout=30)
+    [card] = cards()
+    assert "« Veille du matin »" in card["bip_summary"] and card["bip_summary"].endswith("La démarrer ?"), card
+    assert card["bip_detail"] == "Ce qu'elle fera : Regarde la météo.", card
+    assert [l["kind"] for l in auto_lines(journey.bridge)] == ["routine_way"], auto_lines(journey.bridge)
+    yes = journey.bridge.post("/v1/approve", headers=AUTH, json={"agent": AGENT, "run_id": card["run_id"], "choice": "once"})
+    assert yes.status_code == 200, yes.text
+    assert routines()["Veille du matin"]["state"] == "scheduled"
+
+
+def test_j41c_a_watcher_made_in_a_tasks_run_asks_its_card_in_the_main_conversation(journey):
+    """Owner 10/12, read strictly (tasks-one-conversation review: a task that reads a trapped page must not set up
+    hidden standing work with no card): a background task's run is not the person's chat. A watcher its agent sets up
+    there, with none of the person's secrets, waits for its card, shown in the person's main conversation; « Oui » turns
+    it on. (In the person's own chat turn: no card, test_watchers.py.)"""
+    from bbkit.proactive_journeys import CHECK
+    value = journey.bridge.root / "veille-tache.txt"
+    value.write_text("mardi 10:00")
+    work = journey.profile / "sandboxes" / "docker" / "default" / "workspace" / "connecteurs" / "tache"
+    work.mkdir(parents=True, exist_ok=True)
+    (work / "check.py").write_text(CHECK.replace("__VALUE__", repr(str(value))))
+    watcher = {"name": "Créneau médecin", "sites": ["www.doctolib.example"], "description": "Les créneaux libres",
+               "icon": "health", "folder": "/workspace/connecteurs/tache", "entry": "python3 check.py",
+               "watch": {"every": "15m", "notify": "on_change"}}
+    journey.model.calls["connector"] = lambda words: journey.mcp("/v1/agent-tools/connectors", "connector_register", watcher)
+    journey.model.calls["task"] = lambda run: mcp_as(journey.bridge, journey.token, "/v1/agent-tools/mcp", "start_task", {
+        "title": "Veille médecin", "instructions": "Surveille les créneaux du médecin #connecteur"})
+    assert journey.send(cid(141), "Surveille les créneaux du médecin #tache").status_code == 200
+    reply_done(journey, "je te dis quand c’est prêt")
+    [card] = waiting_card(journey, "bip-conn-", timeout=60)   # in the main conversation (journey.page(): its timeline)
+    assert "Créneau médecin" in str(card), card
+    conn = next(c for c in journey.bridge.get(f"/v1/agents/{AGENT}/connectors", headers=AUTH).json()["items"]
+                if c["name"] == "Créneau médecin")
+    assert conn["status"] != "approved", conn
+    yes = journey.bridge.post(f"/v1/connectors/requests/{card['request_id']}", headers=AUTH, json={"allow": True})
+    assert yes.status_code == 200, yes.text
+    assert wait_until(lambda: next(c for c in journey.bridge.get(f"/v1/agents/{AGENT}/connectors", headers=AUTH).json()["items"]
+                                   if c["name"] == "Créneau médecin")["status"] == "approved", timeout=20)
 
 
 # -- « Étapes » -------------------------------------------------------------------------------------------------------

@@ -527,7 +527,8 @@ def test_a_plan_in_a_turn_another_agent_asked_for_is_unasked_and_lands_in_the_ma
             # unasked: one card waiting at a time (asked, it would say « one plan per reply »)
             second = call(bridge, "plan_propose", trip(title="Porto"), token=coach, session=pair)
             assert not_done(second) and "already waits" in text_of(second), text_of(second)
-            # (a routine Coach makes in the pair's turn: on at once since 10/12, no card to place)
+            # review 2 (R12): any card made in the pair's turn (here a routine Coach proposes) is shown to the person
+            # in its main conversation, never in the pair's hidden one (card_place.rs `report_of`)
             routine = call(bridge, "routine_schedule", {"action": "create", "name": "Point du soir",
                                                         "schedule": "every day at 21:00", "prompt": "Le point."},
                            token=coach, session=pair)
@@ -541,7 +542,8 @@ def test_a_plan_in_a_turn_another_agent_asked_for_is_unasked_and_lands_in_the_ma
     [card] = plan_cards(bridge)
     places = json.loads((bridge.state_dir / "card-places.json").read_text())
     assert places[card["run_id"]]["report"] is None, places[card["run_id"]]   # the main conversation shows it
-    assert not [r for r in places if r.startswith("bip-rout-")], places
+    [routine_card] = [r for r in places if r.startswith("bip-rout-")]
+    assert places[routine_card]["report"] is None, places[routine_card]
     assert answer(bridge, card, "once").status_code == 200
     jobs = plan_jobs(bridge, card["bip_plan"]["id"])
     assert jobs and all(j["origin_session_id"] is None for j in jobs), jobs

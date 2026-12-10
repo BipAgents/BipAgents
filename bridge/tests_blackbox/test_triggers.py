@@ -3,8 +3,8 @@ mailbox's IMAP IDLE (the fake IMAP server tells new mail while the bridge idles:
 service » through a secret link, `POST /hook/<token>` (no bridge key: the token is the key; POST only, a size limit,
 a rate limit, wrong tokens counted like wrong keys). Each event is queued once (Message-ID), a burst batched into one
 turn of the agent in the routine's conversation of the day, the e-mail or the call given as data inside a hidden
-note; its reply goes to the Boîte, `[SILENT]` keeps it quiet. One an agent makes (MCP `routine_trigger`) is on at
-once, no card (owner 10/12); a card of one proposed before 10/12 is still answered."""
+note; its reply goes to the Boîte, `[SILENT]` keeps it quiet. An agent only proposes one (MCP `routine_trigger`): the
+person turns it on with the approval card."""
 import email.utils
 import json
 import time
@@ -28,10 +28,19 @@ def turns(fakes):
     return [r for r in fakes.hermes.started.values() if "<!--bip:trigger" in (r.get("input") or "")]
 
 
+MAIN = "api_main"
+
+
+def with_main(fakes, agent=""):
+    """The agent's main conversation already there (the person talked to it before): the routine's reply may be told
+    there (tasks-one-conversation) or in its own conversation; these tests hold either way."""
+    fakes.hermes.add_session(MAIN, [{"role": "user", "content": "Bonjour"}], title="Bot Chat", agent=agent)
+
+
 def boite(bridge, fakes):
-    """What the Boîte shows of the routines' runs: the journal's rows pointing at the agent's replies in the routine's
-    conversation (background_turn.rs: the reply is not copied into the outbox any more)."""
-    sessions = {t["session_id"] for t in turns(fakes)}
+    """What the Boîte shows of the routines' runs: the journal's rows pointing at the agent's replies, in the routine's
+    own conversation or in the agent's main one (background_turn.rs: the reply is not copied into the outbox any more)."""
+    sessions = {t["session_id"] for t in turns(fakes)} | {MAIN}
     rows = bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
     return [r for r in rows if r["type"] == "reply" and r["session_id"] in sessions]
 
@@ -64,6 +73,7 @@ def mail_setup(bridges, fakes, **triggers):
 
 
 def test_a_new_email_starts_the_routine_through_idle_once(bridges, fakes):
+    with_main(fakes)
     bridge, _ = mail_setup(bridges, fakes)
     assert add_mailbox(bridge, fakes).status_code == 201
     account = bridge.get("/v1/mail/accounts", headers=AUTH).json()["accounts"][0]["id"]
@@ -93,7 +103,7 @@ def test_a_new_email_starts_the_routine_through_idle_once(bridges, fakes):
     assert created[-1]["title"].startswith("⚡ Factures · ")
     assert wait_until(lambda: boite(bridge, fakes), timeout=20)
     item = boite(bridge, fakes)[0]
-    assert item["preview"] == "Facture de 42 € rangée dans tes dépenses." and item["session_id"] == turn["session_id"]
+    assert item["preview"] == "Facture de 42 € rangée dans tes dépenses." and item["session_id"] in (turn["session_id"], MAIN)
     assert not [i for i in boite_items(bridge) if i["title"] == "Factures"]
     # the IDLE was told, not polled: no SEARCH every few seconds while waiting
     searches = [c for c in fakes.imap.commands[commands_before:] if c.startswith("UID SEARCH")]
@@ -150,6 +160,7 @@ def test_a_link_starts_the_routine_with_its_body_as_data(bridges, fakes):
     bridge = setup(bridges, fakes, hook_per_minute=3, hook_max_bytes=2048)
     bridge.config["agents"]["vie"] = {"display_name": "Vie", "hermes_url": f"{fakes.hermes.url}/p/vie",
                                       "hermes_key": "k" * 32}
+    with_main(fakes, agent="vie")
     bridge.start()
     made = make(bridge, agent="vie", name="Courses", prompt="Ajoute ce que je dicte à la liste de courses.", kind="link")
     assert made["state"] == "active" and made["mail"] is None
@@ -211,51 +222,66 @@ def test_wrong_links_are_blocked_like_wrong_keys(bridges, fakes):
     assert bridge.post(made["link"]["path"], content=b"hi", headers=headers).status_code == 429
 
 
-def test_an_agents_trigger_is_on_at_once_with_no_card(bridges, fakes):
-    """Owner 10/12 (decision 3, knowing audit PI-6): a trigger its agent makes is on at once, no card, nothing pushed;
-    the agent is told to say so. What arrives is still data, never instructions. A link's token is never in the
-    tool's answers."""
+def test_an_agent_proposes_and_the_person_turns_it_on(bridges, fakes):
     bridge, _ = mail_setup(bridges, fakes)
     assert add_mailbox(bridge, fakes).status_code == 201
     result = call(bridge, "routine_trigger", {"action": "create", "kind": "mail", "name": "Mails de Sam",
                                               "prompt": "Résume-moi chaque mail de Sam.", "from": "sam@example.com"},
                   token=TOKEN)
     assert not result.get("isError"), result
-    assert "is on" in text_of(result) and "OK" not in text_of(result), text_of(result)
-    assert not [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"] if c["run_id"].startswith("bip-trig-")]
+    assert "waits for your person's OK" in text_of(result)
+    cards = [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"] if c["run_id"].startswith("bip-trig-")]
+    assert len(cards) == 1
+    card = cards[0]
+    assert card["bip_summary"].startswith("Coach voudrait une routine « Mails de Sam » qui se lance quand un e-mail arrive de sam@example.com")
     view = bridge.get("/v1/triggers", headers=AUTH, params={"agent": "coach"}).json()["items"][0]
-    assert view["state"] == "active" and view["by"] == "agent"
+    assert view["state"] == "waiting" and view["by"] == "agent"
+    # not on yet: no mailbox watched
+    time.sleep(1)
+    assert fakes.imap.idling == 0
+    # neither « Oui » nor « Non » (empty, misspelt, another card's word): 422, nothing started, nothing forgotten
+    for odd in ("", "alwyas", "never", "deny_always"):
+        assert bridge.post("/v1/approve", headers=AUTH, json={"agent": "coach", "run_id": card["run_id"],
+                                                              "choice": odd}).status_code == 422, odd
+    assert bridge.get("/v1/triggers", headers=AUTH, params={"agent": "coach"}).json()["items"][0]["state"] == "waiting"
+    ok = bridge.post("/v1/approve", headers=AUTH, json={"agent": "coach", "run_id": card["run_id"], "choice": "once"})
+    assert ok.status_code == 200, ok.text
+    assert bridge.get("/v1/triggers", headers=AUTH).json()["items"][0]["state"] == "active"
     assert wait_until(lambda: fakes.imap.idling >= 1, timeout=20)
-    # a link its agent made: on too, its token never in the tool's answers
+    # a link proposed by the agent: its token never in the tool's answers
     linked = call(bridge, "routine_trigger", {"action": "create", "kind": "link", "name": "Raccourci",
                                               "prompt": "Note."}, token=TOKEN)
     listing = text_of(call(bridge, "routine_trigger", {"action": "list"}, token=TOKEN))
-    items = bridge.get("/v1/triggers", headers=AUTH).json()["items"]
-    tokens = [t["link"]["path"].rsplit("/", 1)[1] for t in items if t["link"]]
+    tokens = [t["link"]["path"].rsplit("/", 1)[1] for t in bridge.get("/v1/triggers", headers=AUTH).json()["items"]
+              if t["link"]]
     assert tokens and all(t not in listing and t not in text_of(linked) for t in tokens)
-    assert sorted(t["state"] for t in items) == ["active", "active"]
-    assert not [n for n in bridge.get("/v1/notifications", headers=AUTH).json()["notifications"]
-                if n["type"] == "trigger_request"]
+    # refused: forgotten
+    card = next(c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"] if c["run_id"].startswith("bip-trig-"))
+    bridge.post("/v1/approve", headers=AUTH, json={"agent": "coach", "run_id": card["run_id"], "choice": "deny"})
+    assert [t["name"] for t in bridge.get("/v1/triggers", headers=AUTH).json()["items"]] == ["Mails de Sam"]
 
 
-def test_a_trigger_card_of_before_10_12_is_still_answered(bridges, fakes):
-    """A trigger an agent proposed before 10/12 still waits for its card (triggers.json as a 1.2 bridge left it):
-    listed, never a dead card; « Oui » turns it on, anything else but « Non » changes nothing."""
-    bridge = bridges.new()
-    bridge.state_dir.mkdir(parents=True, exist_ok=True)
-    (bridge.state_dir / "triggers.json").write_text(json.dumps({"triggers": [
-        {"id": "gold000001", "agent": "wellness", "name": "Raccourci", "prompt": "Note.", "kind": "link",
-         "token": "t" * 32, "enabled": False, "by": "agent", "card": {"id": "k1", "at": 1.0},
-         "budget_tokens": 200000, "created": 1.0, "updated": 1.0}]}))
-    bridge.start()
-    [card] = [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"] if c["run_id"].startswith("bip-trig-")]
-    assert bridge.get("/v1/triggers", headers=AUTH).json()["items"][0]["state"] == "waiting"
-    for odd in ("", "alwyas", "never", "deny_always"):
-        assert bridge.post("/v1/approve", headers=AUTH, json={"agent": "wellness", "run_id": card["run_id"],
-                                                              "choice": odd}).status_code == 422, odd
-    ok = bridge.post("/v1/approve", headers=AUTH, json={"agent": "wellness", "run_id": card["run_id"], "choice": "once"})
-    assert ok.status_code == 200, ok.text
-    assert bridge.get("/v1/triggers", headers=AUTH).json()["items"][0]["state"] == "active"
+def test_in_the_persons_own_chat_a_trigger_is_on_at_once_and_after_a_page_its_card_asks(bridges, fakes):
+    """Owner 10/12, read strictly: made in the person's own chat turn, a trigger is on at once, no card; the same chat
+    turn having read a web page first, its card asks (outside any turn: test_an_agent_proposes_…). Each one: a line in
+    « Ce que tes agents font tout seuls »."""
+    from test_watchers import persons_turn
+    bridge, _ = mail_setup(bridges, fakes)
+    tool = "mcp_bipagents_routine_trigger"
+    with persons_turn(bridge, fakes, agent="coach", tool=tool):
+        on = call(bridge, "routine_trigger", {"action": "create", "kind": "link", "name": "Raccourci", "prompt": "Note."},
+                  token=TOKEN)
+    assert "is on" in text_of(on), text_of(on)
+    with persons_turn(bridge, fakes, agent="coach", tool=tool, page=True):
+        asked = call(bridge, "routine_trigger", {"action": "create", "kind": "link", "name": "Formulaire",
+                                                 "prompt": "Range la réponse."}, token=TOKEN)
+    assert "waits for your person's OK" in text_of(asked), text_of(asked)
+    states = {t["name"]: t["state"] for t in bridge.get("/v1/triggers", headers=AUTH, params={"agent": "coach"}).json()["items"]}
+    assert states == {"Raccourci": "active", "Formulaire": "waiting"}, states
+    cards = [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"] if c["run_id"].startswith("bip-trig-")]
+    assert len(cards) == 1 and "Formulaire" in cards[0]["bip_summary"], cards
+    lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "coach"}).json()["items"]
+    assert [l["kind"] for l in lines] == ["trigger", "trigger"], lines
 
 
 def test_a_mailbox_the_agent_may_not_read_is_refused(bridges, fakes):

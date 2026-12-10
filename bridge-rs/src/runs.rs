@@ -244,6 +244,14 @@ pub fn browser_tool(tool: &str) -> bool {
         || tool.contains("vault_confirm_login")
 }
 
+/// A tool that reads a web page: the agent's browser (`browser_tool`) or Hermes' web tools (a search's results, a
+/// page fetched or extracted).
+pub fn page_tool(tool: &str) -> bool {
+    let bare = crate::loop_brake::bare(tool).to_ascii_lowercase();
+    browser_tool(tool)
+        || ["web_search", "web_extract", "web_fetch", "web_crawl", "fetch", "fetch_url", "read_url"].contains(&bare.as_str())
+}
+
 pub fn delegate_tool(tool: &str) -> bool {
     tool == DELEGATE_TOOL || tool.ends_with(&format!("_{DELEGATE_TOOL}"))
 }
@@ -770,6 +778,10 @@ pub struct SubscriptionState {
     /// The run called the agent's browser tools: at its end, its browser stops soon unless used again
     /// (browsers::run_ended).
     pub used_browser: bool,
+    /// The run read a page (its browser, Hermes' web tools: `page_tool`): what its agent sets up running alone there
+    /// (a routine, a trigger, a watcher) asks its card, even in the person's own chat (owner 10/12, « une routine qui
+    /// vient d'une page doit être validée »).
+    pub read_page: bool,
     /// A background task's run (jobs.rs): the brake's higher limits (loop_brake.rs).
     pub background: bool,
     /// A resumed turn running in a hidden thread (e.g. a card or offer answered on an older routine session whose
@@ -899,6 +911,7 @@ impl Default for SubscriptionState {
             room_id: None,
             phone: None,
             used_browser: false,
+            read_page: false,
             background: false,
             hidden_thread: false,
             unattended: false,
@@ -2228,6 +2241,9 @@ impl RunHub {
             if browser_tool(tool) {
                 st.used_browser = true;
             }
+            if page_tool(tool) {
+                st.read_page = true;
+            }
             if !crate::turn_restart::read_only(&crate::loop_brake::event_tool(&event.data)) {
                 st.acted = true;
             }
@@ -3486,6 +3502,12 @@ more steps in this turn. Don't repeat what failed: change approach.", crate::loo
     /// pair's conversation, agent_pairs.rs `is_pair_session`: « message_agent », review 1 B1), a group discussion's, a
     /// relative's or another household's, the brake's rescue, nor one followed again after a restart (what started it
     /// isn't known any more). Only such a turn turns the agent's « Initiative » off (agent_proactive.rs).
+    /// `agent`'s run `run_id` read a web page (`page_tool`).
+    pub fn read_a_page(&self, agent: &str, run_id: &str) -> bool {
+        let sub = lock(&self.inner).subs.get(&(agent.to_string(), run_id.to_string())).cloned();
+        sub.is_some_and(|sub| lock(&sub.state).read_page)
+    }
+
     pub fn persons_own_turn(&self, agent: &str, run_id: &str) -> bool {
         let Some(sub) = lock(&self.inner).subs.get(&(agent.to_string(), run_id.to_string())).cloned() else {
             return false;
@@ -4538,6 +4560,18 @@ async fn person_session(
 
 #[cfg(test)]
 mod tests {
+
+    /// Owner 10/12: a run that read a web page (its browser, Hermes' web tools) is told apart: what it sets up running
+    /// alone asks its card even in the person's own chat (agent_tools.rs `set_up_in_chat`).
+    #[test]
+    fn a_page_read_is_told_by_its_tool() {
+        for tool in ["mcp_stealth_navigate", "browser_navigate", "web_extract", "web_search", "mcp_bipagents_web_extract"] {
+            assert!(page_tool(tool), "{tool}");
+        }
+        for tool in ["mcp_bipagents_routine_schedule", "mail_read", "terminal", "mcp_bipagents_weather"] {
+            assert!(!page_tool(tool), "{tool}");
+        }
+    }
     #[test]
     fn an_approval_offers_yes_and_no_only() {
         use serde_json::json;

@@ -109,9 +109,6 @@ pub const TABLE: &[Rule] = &[
     // owner 10/12 (one rule): no card any more, the agent does it and says so
     rule("notes_change", false, false, "bip-ok- notes_change (obsidian.rs)", "owner 10/12: changes text already in one of the person's Obsidian notes (a copy is kept first); was critical since 20/11"),
     rule("drive_replace", false, false, "bip-ok- drive_replace (drives_write.rs)", "owner 10/12: a new version of a file of the person's online documents (the old one stays in the service's history); was critical since 23/11"),
-    rule("trigger", false, false, "bip-trig- (routine_trigger)", "owner 10/12: an e-mail or a link that starts its agent, made by it: on at once, no card (audit PI-6 known); was critical"),
-    rule("routine_way", false, false, "bip-rout- (with bip_routine)", "owner 10/12: a routine its agent made runs at once, no « La démarrer ? » (audit PI-6 known); a card made before 10/12 is still answered"),
-    rule("routine_change", false, false, "bip-rout- (no bip_routine)", "owner 10/12: its agent's new words, time or end for a routine, or turning it back on, applied at once; a card made before 10/12 is still answered"),
     // -- critical: always asked
     rule("payment", true, false, "Hermes: card_pay, Link, hand-over elicitations", "spends money or uses a payment card"),
     rule("secret", true, false, "bip-secret-", "a password, key or code typed for the agent"),
@@ -120,6 +117,7 @@ pub const TABLE: &[Rule] = &[
     rule("calendar_delete", true, false, "bip-ok- calendar_delete", "audit 1.3, Alex 17/11: deletes an event of the person's calendar (a mailbox's at once, no trash), like mail_trash"),
     critical_unless_always("calendar_write", "bip-ok- calendar_write (google_calendar.rs)", "Alex 20/11: adds or changes an event of the person's Google Calendar, never silently; Alex 23/11: only the person's « Toujours autoriser » for that agent lets it through (its primary calendar), never the level"),
     rule("mail_rule_trash", true, false, "bip-mailrule- trash", "deletes every new matching mail"),
+    rule("contact_site", true, false, "bip-ok- contact_site (contact_sites.rs)", "owner 10/12: the person's own e-mail, phone or address to a site that never had them: once per site (none inside a purchase: its payment card says it)"),
     rule("notes_delete", true, false, "bip-ok- notes_delete (obsidian.rs)", "review of fix-cards-rule-1012: a change that removes most of one of the person's notes: a delete (a copy is kept)"),
     rule("held_mail", true, false, "agent_email held", "sends an e-mail in the person's name to a new address"),
     rule("family_send", true, false, "tell_family", "sends a message to the family"),
@@ -131,6 +129,9 @@ pub const TABLE: &[Rule] = &[
     rule("own_instructions", true, false, "Hermes: protected_instruction_file", "the agent changing its own instructions"),
     rule("plugin_rule", true, false, "Hermes: a plugin's rule", "a rule the person or a plugin set to always ask"),
     rule("computer_use", true, false, "Hermes: cua:", "acts on the person's computer screen"),
+    rule("trigger", true, false, "bip-trig- (routine_trigger outside the person's own turn)", "owner 10/12: an e-mail or a link that starts its agent, made outside the person's own conversation (« Une routine qui vient d'une page doit être validée »); in it: on at once, no card"),
+    rule("routine_way", true, false, "bip-rout- (with bip_routine)", "a routine its agent made outside the person's own turn starts only with this answer, then runs unattended with all its tools (audit PI-6; owner 10/12: in the person's own turn on at once, no card)"),
+    rule("routine_change", true, false, "bip-rout- (no bip_routine)", "its agent proposes new words, a new time or end for a routine, or wants it back on, outside the person's own turn (PI-6; owner 10/12: in it, applied at once)"),
     rule("plan", true, false, "bip-plan-", "Alex 22/11 (§3.4): a plan the agent proposed on its own; « Prévoir » sets its moments (routines that run unattended) and what it watches (an e-mail trigger)"),
     rule("offer", true, false, "bip-offer- (not calendar)", "Alex 22/11 (§3.4): an offer to act the agent made on its own; « Oui » starts a paid turn (a search, drafts, a page, a basket) or the bridge's own work; else the rule would accept them all"),
     rule("task_fix", true, false, "bip-fix-", "Alex 22/11 (§4, Q8 A): « Réparer » a routine or a watcher that keeps failing starts a paid turn of its agent; « Garder » keeps one running 3 months more"),
@@ -1277,16 +1278,16 @@ mod tests {
         assert_eq!(kinds.len(), n, "a kind twice");
         // the owner's rule of 10/12: a card to pay, write in his name, publish, delete; the phone exit; the calendars;
         // a secret; Hermes' card before a command; his choices and questions
+        // (a routine's, a trigger's card: made outside the person's own turn, owner 10/12; in it there is no card)
         for kind in ["payment", "secret", "held_mail", "family_send", "mail_trash", "mail_rule_trash", "files_delete",
                      "calendar_delete", "calendar_write", "service_send", "connector", "meet", "command", "phone_exit",
-                     "agent_hops", "guide_proposal", "plan", "offer", "task_fix", "question", "elicitation"] {
+                     "agent_hops", "guide_proposal", "plan", "offer", "task_fix", "question", "elicitation", "notes_delete",
+                     "trigger", "routine_way", "routine_change", "contact_site"] {
             assert!(rule_of(kind).critical, "{kind}");
         }
-        // everything else the agent just does: its own services, mail filed, notes and files in its space, and the
-        // routines, triggers and watchers it makes
+        // everything else the agent just does: its own services, mail filed, notes and files in its space
         for kind in ["mail_archive", "mail_move", "mail_mark_read", "mail_rule", "files_write", "service_write",
-                     "contacts_write", "drive_write", "drive_replace", "notes_change", "terms_consent", "vault_account",
-                     "trigger", "routine_way", "routine_change"] {
+                     "contacts_write", "drive_write", "drive_replace", "notes_change", "terms_consent", "vault_account"] {
             assert!(!rule_of(kind).critical, "{kind}");
         }
         assert!(rule_of("never heard of").critical);
@@ -1375,7 +1376,8 @@ mod tests {
         assert_eq!(classify_hermes(&other), "elicitation");
         // the gate itself, and the card payment's own question
         assert_eq!(trust_gate(&hermes_gate("add_note", "notion")), Some(("add_note".into(), "notion".into())));
-        assert_eq!(classify_hermes(&hermes_gate("add_note", "notion")), "service_write");
+        assert_eq!(classify_hermes(&hermes_gate("add_note", "notion")), "service_send", "not an allowlisted verb");
+        assert_eq!(classify_hermes(&hermes_gate("create_page", "notion")), "service_write");
         let pay = data(json!({"command": "Card payment pay_0123456789ab: 1.00 EUR on shop.example",
                               "description": "Approval requested by MCP server 'bipagents_pay'.",
                               "pattern_key": "mcp_elicitation"}));
@@ -1661,7 +1663,7 @@ mod tests {
         let v = view(&config);
         assert_eq!((v["level"].as_str(), v["chosen"].as_bool(), v["agents"].clone()), (Some(CRITICAL), Some(true), json!({})));
         for agent in ["vie", "coach"] {
-            assert!(auto_for(&config, agent, "mail_archive") && auto_for(&config, agent, "routine_way"));
+            assert!(auto_for(&config, agent, "mail_archive") && auto_for(&config, agent, "mail_move"));
             assert!(!auto_for(&config, agent, "mail_trash") && !auto_for(&config, agent, "payment"));
             assert!(!auto_for(&config, agent, "unknown"));
         }
