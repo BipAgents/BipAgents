@@ -160,9 +160,11 @@ RESTIC_GOGC = "25"
 # `door_settings`): what restic and the files it reads take is held to BACKUP_HIGH_MB there (the files it read are
 # the first given back), never by pushing the place's Hermes into swap (the lab of 09/12: a first backup left
 # ~440 MB of the gateway in zram). Never a MemoryMax: restic killed mid-way leaves a lock (02/12); over its share it
-# only slows down. GOMEMLIMIT is then cut from that share.
+# only slows down. GOMEMLIMIT is then cut from that share less the Python around restic (review 10/12: restic's
+# prune holds ~174 MB whatever its GOMEMLIMIT, a backup 145-210 MB, this module 30-60 MB: BACKUP_HIGH_MB fits them).
 BACKUP_SLICE = "bipagents_backup.slice"
-BACKUP_HIGH_MB = 192
+BACKUP_HIGH_MB = 320
+BACKUP_PYTHON_MB = 64
 BACKUP_SLICE_UNIT = ("[Unit]\nDescription=BipAgents: this place's backups, beside its agents' memory share\n\n"
                      f"[Slice]\nMemoryHigh={BACKUP_HIGH_MB}M\n")
 GO_LIMIT_SHARE = 0.75
@@ -215,6 +217,10 @@ def room_mb(cgroup_file: Path = Path("/proc/self/cgroup"), root: Path = Path("/s
     if None in numbers:
         return None
     high, current, swap_max, swap = numbers
+    own = _backup_slice(cgroup_file, root)
+    own_high = _limit_bytes(own / "memory.high") if own is not None else None
+    if own_high:   # its own slice's share, not the place's (where the agents may fill theirs)
+        high, current = own_high, _limit_bytes(own / "memory.current") or 0
     return (max(0, high - current) + max(0, swap_max - swap)) // MIB
 
 
@@ -226,7 +232,8 @@ def memory_env(cgroup_file: Path = Path("/proc/self/cgroup"), root: Path = Path(
     own = _backup_slice(cgroup_file, root)
     high = _limit_bytes(own / "memory.high") if own is not None else None
     if high:
-        env["GOMEMLIMIT"] = "%dMiB" % max(GO_LIMIT_MIN_MB, min(GO_LIMIT_MAX_MB, int(high / MIB * GO_LIMIT_SHARE)))
+        room = int((high / MIB - BACKUP_PYTHON_MB) * GO_LIMIT_SHARE)
+        env["GOMEMLIMIT"] = "%dMiB" % max(GO_LIMIT_MIN_MB, min(GO_LIMIT_MAX_MB, room))
         return env
     folder = _place_slice(cgroup_file, root)
     if folder is not None:

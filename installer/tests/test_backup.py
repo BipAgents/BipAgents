@@ -336,20 +336,28 @@ def test_backups_run_in_their_own_slice_beside_the_agents_share(tmp_path):
     killed mid-way leaves a lock), and restic's GOMEMLIMIT is cut from that share."""
     made = dict(backup.units(tmp_path / "repo", tmp_path / "python"))
     assert made[backup.BACKUP_SLICE] == backup.BACKUP_SLICE_UNIT
-    assert "[Slice]\nMemoryHigh=192M\n" in backup.BACKUP_SLICE_UNIT and "MemoryMax" not in backup.BACKUP_SLICE_UNIT
+    assert "[Slice]\nMemoryHigh=320M\n" in backup.BACKUP_SLICE_UNIT and "MemoryMax" not in backup.BACKUP_SLICE_UNIT
     for name in ("bipagents-backup.service", "bipagents-backup-check.service"):
         assert "\nSlice=bipagents_backup.slice\n" in made[name]
     assert "Slice=" not in made["bipagents-backup.timer"]
     cgroup, root = tmp_path / "cgroup", tmp_path / "fs"
     own = root / "user.slice" / "user-1002.slice" / "user@1002.service" / "bipagents_backup.slice"
     own.mkdir(parents=True)
-    (own / "memory.high").write_text("%d\n" % (192 * backup.MIB))
+    (own / "memory.high").write_text("%d\n" % (320 * backup.MIB))
     place = own.parent.parent
     (place / "memory.high").write_text("%d\n" % (768 * backup.MIB))
     (place / "memory.max").write_text("%d\n" % (896 * backup.MIB))
     cgroup.write_text("0::/user.slice/user-1002.slice/user@1002.service/bipagents_backup.slice/"
                       "bipagents-backup-check.service\n")
-    assert backup.memory_env(cgroup, root) == {"GOGC": backup.RESTIC_GOGC, "GOMEMLIMIT": "144MiB"}
+    # (review 10/12) the share less the Python around restic: never under the prune's ~174 MB live heap
+    assert backup.memory_env(cgroup, root) == {"GOGC": backup.RESTIC_GOGC, "GOMEMLIMIT": "192MiB"}
+    assert int(backup.memory_env(cgroup, root)["GOMEMLIMIT"][:-3]) >= 174
+    # the room before a prune is its own slice's, not the place's (the agents may fill theirs)
+    (own / "memory.current").write_text("%d\n" % (60 * backup.MIB))
+    (place / "memory.current").write_text("%d\n" % (768 * backup.MIB))
+    (place / "memory.swap.max").write_text("%d\n" % (512 * backup.MIB))
+    (place / "memory.swap.current").write_text("%d\n" % (500 * backup.MIB))
+    assert backup.room_mb(cgroup, root) == 260 + 12 >= backup.THIN_ROOM_MB
     # its slice without a share (an install of one's own): the place's room, as before
     (own / "memory.high").write_text("max\n")
     assert backup.memory_env(cgroup, root)["GOMEMLIMIT"] == "%dMiB" % int(128 * backup.GO_LIMIT_SHARE)
