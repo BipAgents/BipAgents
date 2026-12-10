@@ -1,6 +1,6 @@
 """Third review of fix-signup-hold (765a2f85c): `accept_terms` with the wider reading of a box's text (the short text
 around a box without a <label>), in a real Chromium the bridge reaches over DevTools (test_terms_consent_chrome's
-harness). The person's answer is waited for 3 s here: « did not answer in time » means a card was asked.
+harness). The person's answer is waited for 3 s here: « Ticked » means it was recognised as a terms box (no card since 09/12).
 
 Needs a Chromium (`BIP_CHROME`)."""
 import functools
@@ -10,10 +10,10 @@ from pathlib import Path
 
 from test_card_payments import pay_bridge
 from test_card_payments_chrome import Browser, pytestmark  # noqa: F401  (skipped without a Chromium)
-from test_terms_consent_chrome import accept
+from test_terms_consent_chrome import accept, ticked
 
 PAGES = Path(__file__).parent / "fixtures" / "review3"
-ASKED = "did not answer in time"
+ASKED = "Ticked «"  # recognised as a terms box: ticked at once, no card (09/12)
 
 
 def pages():
@@ -34,6 +34,7 @@ def test_the_terms_box_beside_the_newsletters_in_one_paragraph_gets_its_card(bri
                             change=lambda config: config.setdefault("browser", {}).update({"consent_seconds": 3}))
         result = accept(bridge, {"site": base, "box": "J'accepte les conditions générales de vente"})
         assert ASKED in result["content"][0]["text"], result
+        assert ticked(browser, "two_boxes.html") == ["cgu"], "never the newsletter beside it"
     finally:
         browser.stop()
         shop.shutdown()

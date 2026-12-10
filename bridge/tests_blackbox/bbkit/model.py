@@ -26,7 +26,6 @@ Installed as `FakeHermes.override`, it takes only the runs it starts (every othe
 | `#secret` | calls the bridge's `ask_secret` (a card in the conversation) and waits for the person |
 | `#coffre` | logs in with a login of the vault (`vault_login`, its answer as the bridge gives it): J64, the vault's line under the answer |
 | `#connexion` | asks for a site's login for its browser (`ask_secret`, `use: browser`) and waits: the person may type it themselves (J65), then says what it sees |
-| `#sites` | asks the bridge for two sites (`sandbox_sites_request`, a sites card) and waits |
 | `#connecteur` | registers a connector (`connector_register`, a connector card) and waits |
 | `#podcast` | makes its podcast (an .m4a in its files, as `create_podcast` gives) and names it |
 | `#lent` | a first sentence, a quick search (read only), then a long reply, slowly (to be stopped, or to queue messages behind it) |
@@ -416,10 +415,6 @@ class ScriptedModel:
                 lines.append("C’est enregistré dans le coffre, je me connecte.")
             else:
                 lines.append("D’accord, je fais sans.")
-        if "#sites" in words and "sites" in self.calls:
-            opening = self.say(run, "Je demande l’accès à deux sites. ")
-            self.tool(run, "mcp_bipagents_files_sandbox_sites_request", {"host": "connect.garmin.example"},
-                      lambda: self.calls["sites"](run.words), calls, results)
         if "#connecteur" in words and "connector" in self.calls:
             opening = self.say(run, "J’installe le connecteur Garmin, il te faut l’autoriser. ")
             self.tool(run, "mcp_bipagents_connectors_connector_register", {"name": "Garmin"},

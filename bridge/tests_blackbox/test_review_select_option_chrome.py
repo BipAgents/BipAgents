@@ -216,8 +216,6 @@ class HeldSession(Session):
                   "cache": str(self.dir / "cache.json"), "busy": str(self.dir / "busy"),
                   "credit": str(self.dir / "credit.json"), "cdp_port": free_port(), "idle": 600}
         (self.dir / "config.json").write_text(json.dumps(config))
-        # these pages' own site may get the forms (form_send.rs, audit 1.2: its own test asks otherwise)
-        (self.dir / "send-sites.json").write_text(json.dumps({"always": ["127.0.0.1", "localhost"], "once": []}))
         self.proxy = subprocess.Popen([guard.PROXY, str(self.dir / "config.json")], stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=open(self.dir / "proxy.log", "wb"))
         self.answers = queue.Queue()
@@ -246,3 +244,40 @@ def test_the_persons_hold_and_a_card_payment_keep_the_lists_as_they_are():
         print("\nPROXY LOG:", log[-1500:])
     finally:
         session.close()
+
+
+# --- a list of the site's own (Terra Moka, 09/12) ------------------------------------------------------------------
+
+PHONE_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>phone</title>
+<style>#list{max-height:60px;overflow:auto} #list[hidden]{display:none}</style></head><body>
+<form id="f" action="/sent.html" method="get">
+  <div class="iti">
+    <button type="button" id="flag" aria-haspopup="listbox" aria-expanded="false" aria-controls="list">BE +32</button>
+    <ul id="list" role="listbox" hidden>%ITEMS%</ul>
+    <input id="tel" name="tel" type="tel">
+  </div>
+</form>
+<script>
+const flag = document.getElementById('flag'), list = document.getElementById('list');
+flag.addEventListener('click', () => { list.hidden = !list.hidden; flag.setAttribute('aria-expanded', String(!list.hidden)); });
+list.addEventListener('mousedown', (e) => { const li = e.target.closest('li'); if (!li) return;
+  flag.textContent = li.dataset.code; list.hidden = true; flag.setAttribute('aria-expanded', 'false'); });
+</script></body></html>"""
+
+COUNTRIES = [("Allemagne", "DE +49"), ("Belgique", "BE +32"), ("Espagne", "ES +34"), ("France", "FR +33"),
+             ("Italie", "IT +39"), ("Suisse", "CH +41")]
+
+
+def test_a_phone_country_list_of_the_sites_own_is_opened_and_chosen(browser):
+    # Terra Moka (09/12): the phone's country button (intl-tel-input's way: a button, a listbox that scrolls) stayed
+    # on the wrong code; select_option answered « click on it, then on the choice » and the agent never got there
+    items = "".join(f'<li role="option" data-code="{code}">{name} ({code.split()[1]})</li>' for name, code in COUNTRIES)
+    (browser.dir / "site" / "phone.html").write_text(PHONE_PAGE.replace("%ITEMS%", items), encoding="utf-8")
+    browser.tool("navigate", url=f"{browser.base}/phone.html")
+    said = browser.tool("select_option", selector="#flag", text="France")
+    assert said.startswith("Chosen in that list (#flag") and "France (+33)" in said, said
+    assert browser.page("document.getElementById('flag').textContent") == "FR +33"
+    # a choice it lacks: not done, its choices said as the page's words
+    said = browser.tool("select_option", selector="#flag", text="Japon")
+    assert said.startswith("Not done: « Japon » is not one of them") and "« Suisse (+41) »" in said, said
+    assert browser.page("document.getElementById('flag').textContent") == "FR +33"

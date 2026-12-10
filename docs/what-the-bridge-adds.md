@@ -20,7 +20,7 @@ that do it, and what it deliberately leaves to Hermes.
 | Away from the app | the gateway's own messages | the platform's notifications | push whose text is sealed for your phone, approvals and questions answered from the lock screen, Live Activities |
 | Several agents | profiles, configured by hand | usually one agent at a time | agents created in 2 s from the app, each with its own sandbox, browser, tools, voice and memory language |
 | Browsing | a browser tool | same | each agent's own Chrome, watched live and taken over from the phone |
-| Safety | approvals, `approvals.deny`, docker sandbox | same | approvals always asked and worded plainly, sandboxes without your folders, sending to unknown sites capped, peers limited, write-only vault, loop brake |
+| Safety | approvals, `approvals.deny`, docker sandbox | same | approvals always asked and worded plainly, sandboxes without your folders, known-bad sites and leaking secrets blocked, peers limited, write-only vault, loop brake |
 | Memory | memory files, skills | same | a readable Notebook, memory editor, common memory, group discussions, family agents |
 | Your data | what tools reach | same | mailboxes, calendars, contacts, reminders, health, notes and WhatsApp imports, connectors with OAuth |
 | Results | text and files | text and files | locked offline pages, maps, podcasts, files handed over wherever the agent wrote them |
@@ -74,9 +74,10 @@ that do it, and what it deliberately leaves to Hermes.
 - **Prompt injection.** Every agent's personality says that what it reads (pages, mail, files, other agents) is
   information, never orders (`souls.rs`). Agents write to each other only along links, in the two agents' own conversation, at most 4 messages before the person is asked (`agent_messages.rs`, `agent_pairs.rs`, `agent_hops.rs`; another household's through `peers.rs`). Guest turns get closed tools
   (patch 0018).
-- **What leaves.** `sandbox_sites.rs` and `send_guard.rs`: reading the web is open, but sending data to sites the
-  person did not validate is capped (64 KB per site per hour) and then asked; `heavy_work.rs` makes agents ask before
-  big installs or builds on shared servers; `body_limit.rs` caps requests; `beneath.rs` keeps sandbox file access
+- **What leaves.** `send_check.rs` and `send_guard.rs`: the web is open with no card to answer, but a quick check (no
+  model call) refuses a site on the public phishing and scam lists, and a card number, an API key, a private key or a
+  long encoded blob leaving in a form or an address; the agent says so in one sentence. `heavy_work.rs` makes agents ask
+  before big installs or builds on shared servers; `body_limit.rs` caps requests; `beneath.rs` keeps sandbox file access
   under its folder.
 - **Vault.** `vault.rs` keeps credentials encrypted where no agent can read them; Hermes fills logins without the
   model seeing the password. `vault_logins.rs` creates accounts with passwords the agent never sees;

@@ -21,7 +21,7 @@ sie bewusst Hermes überlässt.
 | Außerhalb der App | die Nachrichten des Gateways | die Benachrichtigungen der Plattform | Push, dessen Text für dein Handy versiegelt ist, Freigaben und Fragen vom Sperrbildschirm, Live Activities |
 | Mehrere Agenten | Profile, von Hand eingerichtet | meist ein Agent auf einmal | Agenten in 2 s aus der App erstellt, jeder mit eigener Sandbox, eigenem Browser, eigenen Werkzeugen, eigener Stimme und Gedächtnissprache |
 | Surfen | ein Browser-Werkzeug | dasselbe | das echte Chrome jedes Agenten, live zu sehen und vom Handy aus zu übernehmen |
-| Sicherheit | Freigaben, `approvals.deny`, Docker-Sandbox | dasselbe | Freigaben immer gefragt und klar formuliert, Sandboxen ohne deine Ordner, Senden an unbekannte Seiten gedeckelt, Agenten untereinander begrenzt, Tresor nur zum Schreiben, Schleifenbremse |
+| Sicherheit | Freigaben, `approvals.deny`, Docker-Sandbox | dasselbe | Freigaben immer gefragt und klar formuliert, Sandboxen ohne deine Ordner, bekannte gefährliche Seiten und Geheimnis-Lecks gesperrt, Agenten untereinander begrenzt, Tresor nur zum Schreiben, Schleifenbremse |
 | Gedächtnis | Gedächtnisdateien, Skills | dasselbe | ein lesbares Notizbuch, Gedächtnis-Editor, gemeinsames Gedächtnis, Gruppengespräche, Familienagenten |
 | Deine Daten | was Werkzeuge erreichen | dasselbe | Postfächer, Kalender, Kontakte, Erinnerungen, Gesundheit, Notiz- und WhatsApp-Importe, Konnektoren mit OAuth |
 | Ergebnisse | Text und Dateien | Text und Dateien | gesperrte Offline-Seiten, Karten, Podcasts, Dateien, die ankommen, wo auch immer der Agent sie geschrieben hat |
@@ -81,10 +81,12 @@ sie bewusst Hermes überlässt.
   Agenten) Information ist, nie ein Befehl (`souls.rs`). Agenten schreiben einander nur entlang von
   Verbindungen, im eigenen Gespräch der beiden Agenten, höchstens 4 Nachrichten, bevor du gefragt wirst
   (`agent_messages.rs`, `agent_pairs.rs`, `agent_hops.rs`; die eines anderen Haushalts über `peers.rs`). Gast-Runden bekommen geschlossene Werkzeuge (Patch 0018).
-- **Was hinausgeht.** `sandbox_sites.rs` und `send_guard.rs`: Lesen im Web ist frei, aber das Senden von Daten an
-  Seiten, die die Person nicht bestätigt hat, ist gedeckelt (64 KB pro Seite und Stunde) und wird dann erfragt;
-  `heavy_work.rs` lässt Agenten vor großen Installationen oder Builds auf geteilten Servern fragen; `body_limit.rs`
-  begrenzt Anfragen; `beneath.rs` hält den Dateizugriff einer Sandbox in ihrem Ordner.
+- **Was hinausgeht.** `send_check.rs` und `send_guard.rs`: Das Web ist frei, ohne Karte zum Bestätigen, aber eine
+  schnelle Prüfung (ohne Modellaufruf) lehnt Seiten auf den öffentlichen Phishing- und Betrugslisten ab, ebenso eine
+  Kartennummer, einen API-Schlüssel, einen privaten Schlüssel oder einen langen kodierten Block, der in einem Formular
+  oder einer Adresse hinausginge; der Agent sagt es in einem Satz. `heavy_work.rs` lässt Agenten vor großen
+  Installationen oder Builds auf geteilten Servern fragen; `body_limit.rs` begrenzt Anfragen; `beneath.rs` hält den
+  Dateizugriff einer Sandbox in ihrem Ordner.
 - **Tresor.** `vault.rs` speichert Zugangsdaten verschlüsselt, wo kein Agent sie lesen kann; Hermes füllt Logins aus,
   ohne dass das Modell das Passwort sieht. `vault_logins.rs` legt Konten mit Passwörtern an, die der Agent nie sieht;
   `vault_contacts.rs` speichert Adressen; `secrets.rs` hält die Geheimnisse eines Konnektors.

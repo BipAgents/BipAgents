@@ -152,6 +152,18 @@ fn after_the_brake(event: SSEEvent) -> Option<SSEEvent> {
     if is_delta(&event.r#type) {
         return None;
     }
+    without_hermes_lines(event)
+}
+
+/// Any run's event without Hermes' own lines (`hermes_line`): a delta that is one of them is left out, a final text
+/// keeps the agent's words only, an `assistant.completed` with nothing else is left out (Terra Moka, 09/12: « Operation
+/// interrupted: waiting for model response (42.6s elapsed). » as the agent's bubble, in a turn no brake stopped).
+fn without_hermes_lines(event: SSEEvent) -> Option<SSEEvent> {
+    if is_delta(&event.r#type) {
+        let said = ["delta", "text", "content"].iter().find_map(|k| event.data.get(*k).and_then(Value::as_str));
+        let line = said.map(str::trim).filter(|t| !t.is_empty());
+        return if line.is_some_and(|t| t.lines().all(crate::background_turn::hermes_line)) { None } else { Some(event) };
+    }
     let mut data = event.data.clone();
     let mut changed = false;
     for key in ["output", "content", "final_output", "text"] {
@@ -2101,7 +2113,8 @@ impl RunHub {
         let mut st = lock(&sub.state);
         // the brake stopped it: Hermes' words after the stop (« Operation interrupted: waiting for model response
         // (0.0s elapsed). ») never reach the conversation, its stream nor its end (27/11, Alex's aibox)
-        let Some(event) = (if st.braked { after_the_brake(event) } else { Some(event) }) else { return };
+        // and Hermes' own line closing a turn it stopped otherwise (a person's Stop, a new message): never the agent's
+        let Some(event) = (if st.braked { after_the_brake(event) } else { without_hermes_lines(event) }) else { return };
         let event = if event.r#type == "approval.request" {
             Self::without_always(self.in_plain_words(sub, &st, event))
         } else {
@@ -4535,6 +4548,26 @@ mod tests {
     }
 
     use super::*;
+
+    /// Terra Moka (09/12): Hermes' interruption line reached the conversation as the agent's bubble in a turn no brake
+    /// stopped. Its delta is left out, a final text keeps the agent's words, a completion made only of it is gone; the
+    /// agent's own words (one opening the same way included) pass.
+    #[test]
+    fn hermes_interruption_line_leaves_every_run_s_stream() {
+        let ev = |t: &str, d: Value| {
+            let data = d.as_object().cloned().unwrap();
+            SSEEvent::new(t.to_string(), data.clone(), Value::Object(data).to_string())
+        };
+        let line = "Operation interrupted: waiting for model response (42.6s elapsed).";
+        assert!(without_hermes_lines(ev("assistant.delta", json!({"delta": format!("\n\n{line}")}))).is_none());
+        assert!(without_hermes_lines(ev("assistant.delta", json!({"delta": "Nom et "}))).is_some());
+        assert!(without_hermes_lines(ev("assistant.completed", json!({"content": line}))).is_none());
+        let kept = without_hermes_lines(ev("run.completed", json!({"output": format!("Tout est prêt.\n{line}")}))).unwrap();
+        assert_eq!(kept.data["output"], json!("Tout est prêt."));
+        let own = "Operation interrupted by the shop: its payment page is down until 18:00.";
+        let same = without_hermes_lines(ev("assistant.completed", json!({"content": own}))).unwrap();
+        assert_eq!(same.data["content"], json!(own));
+    }
 
     /// Review of fix-card-pay-elicitation (28/11, M1): the bridge's card payment is told from the hub's item
     /// (held_approvals.rs: `card_pay::urgent` answers « once » itself in a turn nobody follows), which kept a

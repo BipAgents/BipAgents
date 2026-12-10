@@ -19,13 +19,16 @@ d'IA qui suit ses consignes, et contre quoi BipAgents ne te protège pas.
   numéros de carte.
 - 🌐 **Les sites web voient les visites de ton agent**, comme pour n'importe quel navigateur.
 - 🔔 **Les notifications passent par notre relais, scellées** : ni nous, ni Apple, ni Google n'en lisent le texte.
-- ✅ **Avant qu'un agent paie, envoie quelque chose en ton nom, supprime définitivement, utilise un mot de passe ou
-  envoie un formulaire à un nouveau site, tu reçois une carte sur ton téléphone.** Rien ne se passe tant que tu n'as
-  pas dit oui. Un agent ne peut pas dire oui à ta place.
+- ✅ **Avant qu'un agent paie, envoie quelque chose en ton nom, supprime définitivement ou utilise un mot de passe, tu
+  reçois une carte sur ton téléphone.** Rien ne se passe tant que tu n'as pas dit oui. Un agent ne peut pas dire oui à
+  ta place.
 - 🔑 **Le coffre tape lui-même tes mots de passe et tes cartes**, seulement sur le site pour lequel tu les as gardés.
   L'agent ne les voit jamais.
-- 📦 **Chaque agent travaille dans sa propre boîte.** Il peut lire le web, mais ne peut pas envoyer plus qu'un peu de
-  données à un site que tu n'as pas autorisé.
+- 📦 **Chaque agent travaille dans sa propre boîte.** Il se sert du web librement. Les mots de passe du coffre et
+  tes cartes enregistrées n'arrivent jamais au modèle ; une vérification automatique rapide arrête en plus un site
+  connu comme dangereux, et les fuites naïves de ce que le modèle connaît (une clé, un numéro de carte ou un bloc de
+  données codées qu'il tape ou met dans une adresse). Ce n'est pas un mur : ce qu'envoient les programmes d'un agent
+  lui échappe, à part les listes d'hameçonnage et les noms qui transportent des données.
 - 🤝 **Un agent n'écrit qu'aux agents que tu as reliés**, et on te demande au bout de 4 messages entre eux.
 - 👨‍👩‍👧 **Les personnes avec qui tu partages un agent ne peuvent pas utiliser ses outils sur tes données.**
 - 💾 **Sur l'offre, tes sauvegardes sont chiffrées avant de quitter ta place.**
@@ -93,7 +96,7 @@ flowchart TD
 | **Le bridge** (`bridge-rs/`, un programme Rust dans ton espace) | La copie principale du coffre, les mots de passe des boîtes mail, les secrets des connecteurs, les jetons des agents. C'est le garde : il décide, demande et tape. | — C'est le cœur de confiance : une faille ici entre dans le périmètre. |
 | **Hermes Agent** (une passerelle par agent, ou une partagée par tes agents) | Faire tourner l'agent : appels au modèle, outils, mémoire, validation de ses propres commandes. Sa propre copie des identifiants donnés à cet agent (pour les remplir). | Atteindre le dossier de données du bridge. Utiliser une carte : les cartes ne sont jamais écrites dans Hermes. |
 | **Le modèle d'IA** (chez le fournisseur choisi ; sur l'offre, via EUrouter) | Lit chaque message auquel il répond et chaque résultat d'outil. | Recevoir un mot de passe du coffre ou un numéro de carte (les valeurs ne lui reviennent jamais ; voir [le coffre](#-le-coffre)). Valider quoi que ce soit. |
-| **Le bac à sable de l'agent** (podman sans root, Linux) | Exécuter les commandes et le code de l'agent. | Atteindre les dossiers de la machine, ses ports locaux, les adresses privées ou Tailscale ; envoyer plus d'une petite quantité à un site que tu n'as pas autorisé (voir [isolement](#-isolement)). |
+| **Le bac à sable de l'agent** (podman sans root, Linux) | Exécuter les commandes et le code de l'agent. | Atteindre les dossiers de la machine, ses ports locaux, les adresses privées ou Tailscale ; atteindre un site des listes d'hameçonnage et d'arnaques (voir [isolement](#-isolement)). |
 | **Le navigateur de l'agent** (un Chrome par agent, dans son propre conteneur) | Naviguer, les sessions des sites (cookies) de cet agent. | Être piloté par l'agent pendant que tu as la main ou qu'un paiement est tapé ; lire un champ de mot de passe rempli par le coffre (masqué). |
 | **Tes autres agents** | Se poser des questions, le long des liens que tu as activés. | Écrire à un agent sans lien de l'un vers l'autre ; dépasser 4 messages entre agents sans ton « Continuer ». |
 | **Membres de la famille, invités, lecteurs d'un partage** | Ce que tu leur as partagé : un agent, une conversation, une page. | Utiliser pendant leur tour les outils de l'agent sur tes données (fermés par le patch 0018 de Hermes, pas par des consignes) ; répondre à tes validations. |
@@ -129,8 +132,8 @@ flowchart TD
 Hermes. Sont critiques, entre autres : tout ce qui dépense de l'argent ou utilise une carte, un mot de passe, un secret
 ou un identifiant ; envoyer quelque chose en ton nom ; supprimer définitivement ; lancer un connecteur (du code nouveau
 avec des secrets) ; partager avec d'autres personnes ; une commande sur ta machine ; utiliser ta connexion à la maison
-(la sortie par le téléphone) ; un site auquel l'agent envoie un formulaire pour la première fois ; démarrer une routine
-créée par un agent ; dépasser un budget.
+(la sortie par le téléphone) ; démarrer une routine créée par un agent ; dépasser un budget. Aucun site ne demande ton
+accord (depuis le 09/12/2026 : voir [injection de consignes](#%EF%B8%8F-injection-de-consignes)).
 
 - **Niveaux.** « Tout valider moi-même » (par défaut : chaque carte est demandée) ou « Seulement le critique » : le
   bridge répond alors lui-même aux cartes non critiques (ranger des mails, une règle de tri qui ne supprime rien, une
@@ -175,30 +178,53 @@ comptent sont donc celles du code.
 | | Imposé par le code | Repose sur le modèle |
 |---|---|---|
 | Payer, mots de passe, envoyer en ton nom, supprimer | ✅ toujours une carte | |
-| Envoyer un formulaire à un nouveau site | ✅ « Envoyer sur ce site ? » | |
-| Envoi de données par des programmes | ✅ compté et plafonné par le proxy | |
+| Mots de passe du coffre et cartes enregistrées qui arrivent au modèle | ✅ jamais : le coffre les tape lui-même | |
+| Un site connu comme dangereux ; une clé, un numéro de carte ou un bloc codé que le navigateur tape ou ouvre (fuites naïves) | ✅ refusé, l'agent le dit | |
+| Ce qu'envoient les programmes du bac à sable (dans TLS) | ❌ invisible, à part les listes d'hameçonnage et les noms qui transportent des données | |
+| Le reste de ce qui part vers un site, en clair | | ⚠️ règle de personnalité |
 | Messages entre agents | ✅ seulement le long des liens, 4 au plus | |
 | Outils pendant le tour d'une autre personne | ✅ fermés dans le répartiteur de Hermes | |
 | Traiter ce qu'il lit comme une donnée, pas un ordre | | ⚠️ règle de personnalité, contenu étiqueté |
 
 **Imposé par le code**
 
-- **L'argent, les mots de passe et les envois passent par toi.** Quoi qu'on ait dit au modèle, un paiement, un mot de
-  passe tapé, un formulaire envoyé à un nouveau site, un message en ton nom, un connecteur ou une suppression est une
-  carte (voir [validations](#-validations)).
-- **« Envoyer sur ce site ? »** (`form_send.rs`, `browser_mcp.rs`) : le navigateur de l'agent refuse d'envoyer un
-  formulaire (un clic sur son bouton d'envoi, Entrée dans un de ses champs, un script qui envoie) à un site que cet
-  agent n'a pas le droit d'utiliser. Lire reste libre ; un formulaire de recherche compte comme une lecture. L'agent
-  doit appeler `ask_to_send`, et tu vois « Envoyer sur ce site ? » avec ce qui part. « Oui » laisse passer les envois
-  vers ce site pendant **10 minutes** (un paiement en ligne envoie un formulaire à chaque étape) ; « Toujours pour ce
-  site » l'ajoute aux « Sites autorisés ». Le « Stop » de la conversation et « Suspendre les paiements » arrêtent
-  aussitôt tous les « Oui » en cours. Un remplissage du coffre ouvre l'envoi suivant de son propre site (le formulaire
-  de connexion que tu as validé), et le bouton d'un paiement par carte est pressé par le bridge lui-même.
-- **Limites d'envoi pour les programmes** (`send_guard.rs`, `assets/sandbox/egress_proxy.py`) : chaque octet qu'un
-  programme du bac à sable envoie à un site que tu n'as pas autorisé est compté par le proxy de sortie, poignée de main
-  TLS comprise. Au-delà de **64 Ko vers un site en une heure** ou de **256 Ko par jour** vers l'ensemble de ces sites,
-  la connexion est coupée et tu reçois une carte. Le proxy ne déchiffre jamais le trafic ; il le compte. Le navigateur
-  passe par le même proxy.
+- **L'argent, les mots de passe et les envois en ton nom passent par toi.** Quoi qu'on ait dit au modèle, un paiement,
+  un mot de passe tapé, un message en ton nom, un connecteur ou une suppression est une carte (voir
+  [validations](#-validations)).
+- **Aucune carte pour un site ; une vérification rapide à la place** (`send_check.rs`, `browser_mcp.rs`,
+  `assets/sandbox/egress_proxy.py` ; décision du 09/12/2026). Avant, le premier formulaire vers chaque site demandait
+  « Envoyer sur ce site ? », et le proxy coupait au-delà de 64 Ko par heure vers un site que personne n'avait
+  autorisé, avec une carte : une seule boutique, avec son traceur et sa plateforme de commande, demandait trois cartes
+  et plus, et on validait des sites qu'on ne pouvait pas juger. Désormais rien n'est demandé, et en quelques
+  microsecondes, sans appel au modèle, le bridge refuse :
+  - un site, ou un domaine parent, présent sur les **listes publiques d'hameçonnage, d'arnaques et de rançongiciels**
+    (The Block List Project, rechargées chaque semaine, gardées en empreintes triées de 8 octets ; pour les formulaires
+    et les adresses du navigateur partout, et, seulement dans un bac à sable podman isolé, dans le proxy de sortie pour
+    ses programmes et les autres requêtes du navigateur). Le fichier n'est remplacé que si toutes les listes sont
+    arrivées entières avec assez de noms (1 000 au moins, et pas moins de la moitié du dernier fichier), sinon le
+    dernier reste ; sans aucun, rien n'est refusé. Les prestataires de paiement (ceux des cartes) et les grandes
+    plateformes de boutiques (Stripe, PayPal, Adyen, Mollie, Shopify, Lightspeed…) ne sont jamais refusés par ces
+    listes ; une boutique sous une plateforme partagée (`*.myshopify.com`) peut l'être ;
+  - ce que l'agent a **tapé dans les champs visibles d'un formulaire** ou mis **dans la requête d'une adresse** qu'il
+    ouvre (dans son onglet ou un nouveau ; une clé ou un jeton dans son chemin ou sa partie utilisateur aussi), quand cela contient un **numéro de carte** (Luhn), une **clé d'API** de forme connue (`sk-`
+    d'OpenAI/Anthropic, GitHub, GitLab, AWS, Google, Slack, clés live de Stripe), une **clé privée**, ou, vers un autre
+    site que celui de la page, un **jeton d'accès** (JWT) ou un **long bloc codé** (200 caractères et plus de base64 ou
+    d'hexadécimal aléatoire). Jamais le fragment d'une adresse (il ne quitte pas le navigateur), ni un lien de la page
+    où est l'agent ou d'un mail qu'il a lu dans les 30 dernières minutes (suivi des clics, lien magique d'un site : le
+    bridge garde les empreintes des liens d'un mail lu à côté du navigateur) ; un identifiant tapé par le coffre et un
+    champ qui dit être un autre numéro (un SIRET, un code client) ne sont pas lus comme un numéro de carte, ni les
+    paramètres propres des liens signés connus (liens présignés S3 et Cloud Storage : une facture, un billet ; une clé
+    de navigateur Google Maps) comme une fuite ;
+  - une **clé d'API, un jeton ou une clé privée tapés** n'importe où dans une page (`type_text`, `paste_text` : un
+    champ de formulaire, une zone modifiable, un champ dans un shadow root, un champ qu'un script envoie), comme un
+    numéro de carte ;
+  - dans le proxy, un **nom de site qui transporte des données** (une étiquette aléatoire de 40 caractères et plus :
+    la forme d'une fuite par DNS).
+
+  Un refus arrête cette seule demande ; l'agent lit « Not sent to … » (ou « Not typed: … ») et te dit en une phrase
+  simple ce qu'il n'a pas envoyé, où et pourquoi. Les champs cachés (les jetons de la page elle-même) et les champs de
+  mot de passe (ceux du coffre) ne sont jamais regardés. Les paiements, les mots de passe et identifiants du coffre,
+  les champs de carte et les champs sécurisés gardent leurs propres cartes et leurs propres gardes.
 - **Les agents ne se parlent que le long des liens.** Un agent n'écrit à un autre de tes agents qu'avec le
   `message_agent` du bridge, seulement le long d'un lien de lui vers cet agent activé dans « Qui peut écrire à qui »
   (`agent_messages.rs`), et seulement dans la conversation propre aux deux agents, « A ⇄ B », jamais dans tes
@@ -246,11 +272,16 @@ comptent sont donc celles du code.
 >
 > - **Un agent manipulé peut encore agir dans ce qui ne demande pas de carte.** Il peut lire des pages, déplacer ou
 >   archiver des mails là où tu l'as permis sans demander, écrire dans ses propres fichiers, lancer une petite tâche
->   de fond avec « Seulement le critique », et envoyer une petite quantité de données (sous les limites du proxy
->   ci-dessus) à n'importe quel site. Avec « Toujours pour ce site » ou un site autorisé, envoyer là-bas ne demande
->   plus de carte.
-> - **Une fuite lente est bornée, pas impossible.** 256 Ko par jour vers des sites que personne n'a autorisés suffisent
->   pour du texte. Le proxy compte et limite ; il ne lit pas.
+>   de fond avec « Seulement le critique », et **envoyer ce qu'il a lu à n'importe quel site** (depuis le 09/12/2026,
+>   aucun site ne demande de carte).
+> - **Ce qu'on a accepté de perdre le 09/12/2026**, avec les cartes de sites : un agent manipulé peut envoyer tes
+>   mails, tes notes ou le texte de ton Carnet **en clair** à n'importe quel site absent des listes (un formulaire,
+>   une adresse, un fichier envoyé, la requête d'un programme) : la vérification rapide attrape les secrets, les
+>   numéros de carte, les blocs codés et les sites connus comme dangereux, pas un texte lisible. Il n'y a plus de
+>   limite de volume (les plafonds de 64 Ko / 256 Ko ont disparu), un site malveillant tout neuf n'est pas encore sur
+>   les listes, et ce qu'envoient les scripts d'une page eux-mêmes (balises, mesures d'audience) n'est jamais regardé.
+>   Ce qui reste contre cela : la règle de personnalité ci-dessus et les cartes pour les paiements, les mots de passe
+>   et les envois en ton nom.
 > - **Une action validée peut quand même être la mauvaise.** Si tu valides une carte, l'action a lieu. Les cartes
 >   disent ce qui est fait, en mots simples, pour que tu puisses en juger ; une demande exacte mais trompeuse
 >   (« envoyer ce formulaire à boutique.exemple ») peut tout de même être validée.
@@ -304,8 +335,8 @@ lettre, remplir un formulaire).
   (`login_fill.rs`).
 - Le remplissage propre à Hermes (`browser_vault_fill`, pour un mot de passe seul) fonctionne sur l'origine exacte de
   l'identifiant.
-- **Création de compte** (`vault_create_login`) : tu valides une carte (« Vie veut créer un compte sur example.com avec
-  un mot de passe du coffre ») ; le bridge vérifie que la page est bien sur ce site, crée un mot de passe aléatoire
+- **Création de compte** (`vault_create_login`) : plus de carte depuis le 09/12/2026 (une ligne « Vie a créé un compte
+  sur example.com … avec un mot de passe du coffre » dans « Ce que tes agents font tout seuls ») ; le bridge vérifie que la page est bien sur ce site, crée un mot de passe aléatoire
   (20 caractères par défaut, dans les règles du site), le tape dans le champ de mot de passe qui a le focus et sa
   confirmation seulement, dans un cadre de cette origine exacte, puis le garde.
 
@@ -464,20 +495,24 @@ carte virtuelle bornent une erreur.
 - Pas de route vers l'extérieur : le bac à sable est sur un réseau podman sans passerelle ni DNS. Sa seule sortie est
   le proxy de sortie (`bipagents-egress`), avec des identifiants propres à chaque agent, pour que le proxy sache qui
   demande. Lire n'importe quel site public en HTTPS est permis ; la machine, les adresses privées, locales de lien et
-  Tailscale sont refusées, par le nom comme par l'adresse obtenue ; l'envoi est compté et limité (voir
+  Tailscale sont refusées, par le nom comme par l'adresse obtenue ; les sites connus comme dangereux et les noms qui
+  transportent des données aussi (voir
   [injection de consignes](#%EF%B8%8F-injection-de-consignes)). Si le proxy ne peut pas être mis en place, le bac à
   sable n'a aucun réseau, jamais Internet ouvert.
 - **Aucune clé dans le bac à sable.** La clé Hermes de l'agent, la clé du bridge, les mots de passe des boîtes mail et
   le coffre restent dehors. Les boîtes mail sont atteintes par les outils du bridge, pas depuis le bac à sable
   (`mailbox.rs`).
 - **Dans un bac à sable isolé, c'est le bac à sable qui fait mur, pas une question.** Hermes considère qu'un bac à
-  sable sans dossier de la machine est confiné et demande moins avant les commandes, et le bridge laisse l'agent
+  sable sans dossier de la machine est confiné et ne demande rien avant les commandes, et le bridge laisse l'agent
   exécuter son propre code (scripts, `python -c`) sans demander. Tes règles `approvals.deny` s'appliquent toujours. Ce
-  que le code lit ne peut pas partir au-delà des limites du proxy, et tout ce qui sort de l'espace par un autre chemin
-  (mail, paiements, messages à d'autres agents, un connecteur, la suppression d'un fichier partagé, un nouveau site)
+  que le code lit peut partir vers un site (voir [injection de consignes](#%EF%B8%8F-injection-de-consignes)) ;
+  tout ce qui sort de l'espace par un autre chemin
+  (mail, paiements, messages à d'autres agents, un connecteur, la suppression d'un fichier partagé)
   demande toujours.
-- Sur macOS, avec docker, ou avec `isolate = "off"`, cet isolement du réseau et des dossiers n'existe pas : Hermes
-  demande avant les commandes comme d'origine, et le bac à sable monte les dossiers comme avant. Partout où les agents
+- Sur macOS, avec docker, ou avec `isolate = "off"`, cet isolement du réseau et des dossiers n'existe pas, ni le
+  proxy de sortie (rien ne vérifie ce que les programmes envoient) : Hermes demande avant les commandes risquées comme
+  d'origine, une carte chacune, partout où des dossiers de la machine sont montés, et le bridge ne répond jamais à ces
+  cartes à la place de la personne (`approval_level.rs` `auto_hermes`). Partout où les agents
   pourraient lire les fichiers du bridge, celui-ci ne garde aucun identifiant (ni coffre, ni cartes).
 
 **Les connecteurs** (des programmes qu'un agent écrit pour joindre un service) tournent dans un conteneur éphémère à
@@ -566,8 +601,9 @@ clés, ni agents. Le serveur des voix est partagé (il reçoit du texte à dire,
 >    [isolement](#-isolement)).
 > 7. **Un site piraté.** Il reçoit ce que le coffre y tape, comme avec n'importe quel gestionnaire de mots de passe. Le
 >    coffre protège du mauvais site, pas d'un bon site compromis.
-> 8. **Les fuites sous les limites du proxy**, et les données épelées dans des noms d'hôtes au-delà de ce que le proxy
->    compte.
+> 8. **Les fuites en clair vers un site absent des listes** (sans limite de volume depuis le 09/12/2026), ce
+>    qu'envoient les scripts d'une page eux-mêmes, et les données épelées dans des noms d'hôtes en morceaux trop
+>    courts pour la vérification.
 > 9. **Les installations sans isolement** (macOS, docker, `isolate = "off"`) : les commandes des agents tournent sans
 >    les limites de réseau et de dossiers du bac à sable.
 > 10. **Le code des apps et du guichet** ne peut pas être vérifié publiquement ;

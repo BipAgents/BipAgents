@@ -1,10 +1,7 @@
 //! A card « Oui / Non » the bridge asks the person while an agent's call waits (security audit of 17/11), for what
-//! must never happen on the agent's word alone:
+//! must never happen on the agent's word alone (« Envoyer sur ce site ? », a form sent to a site, was one until
+//! 09/12/2026: no site needs the person's OK any more, send_check.rs):
 //!
-//! - **a form sent to a site not allowed yet** (audit 1.2, Alex « Oui, 1re fois par site »): the agent's browser
-//!   refuses the first form it would send to a site (browser_mcp.rs `guard`), the agent calls `ask_to_send`
-//!   (form_send.rs) and the card asks « Envoyer sur ce site ? » with « Oui » (for ten minutes there) or « Non »; a
-//!   site for good is the person's own choice in « Sites autorisés »;
 //! - **an event deleted from the person's calendar** (audit 1.3, Alex: `calendar_delete` critical, as `mail_trash`):
 //!   the phone's calendar or a mailbox's (CalDAV, deleted at once there, no trash).
 //!
@@ -13,6 +10,8 @@
 //! any approval and answer it with `POST /v1/approve` (`once`, `deny`; 1.2, Alex 29/11: no « Toujours » on a card any
 //! more, an older app's `always` or `session` is a plain « Oui »; the « Toujours » given before still apply,
 //! approval_level.rs). It is placed in the turn's conversation and pushed.
+//! The same call asked again while its card waits (a retry, a parallel call: same agent, kind and command) waits on
+//! that card: never a second one (Terra Moka, 09/12: one site asked three times).
 //! No answer within `[browser] consent_seconds`: nothing done, the agent says it waits. A turn nobody follows (a
 //! routine…): the card is held as the night's other approvals (held_approvals.rs) and its « Oui » later lets that very
 //! call (its command and what it showed) through once.
@@ -53,7 +52,6 @@ pub const RUN_PREFIX: &str = "bip-ok-";
 /// `calendar_update`: the phone's are queued at once, and the turn's status would take their repeats for the person's
 /// wait instead of a loop (runs.rs' brake); a Google Calendar card shows in the conversation all the same.
 pub const HOLDS_THE_CALL: &[&str] = &[
-    crate::form_send::TOOL,
     "calendar_delete",
     "obsidian_create",
     "obsidian_append",
@@ -62,8 +60,6 @@ pub const HOLDS_THE_CALL: &[&str] = &[
     // Outlook's tidying (outlook_mail.rs) waits on its card; an IMAP box's returns at once (its card is mail_tidy.rs')
     "mail_bulk",
 ];
-/// A form sent to a site not allowed yet for this agent.
-pub const SITE_FORM: &str = "site_form";
 /// An event deleted from the person's calendar.
 pub const CALENDAR_DELETE: &str = "calendar_delete";
 /// A new note, or text added to one, in the person's Obsidian vault (obsidian.rs): a write in their own service.
@@ -82,7 +78,7 @@ pub const CONTACTS_WRITE: &str = "contacts_write";
 /// What the card shows and what it is for.
 #[derive(Debug, Clone)]
 pub struct Card {
-    /// `SITE_FORM`, `CALENDAR_DELETE`, `NOTES_WRITE`, `NOTES_CHANGE` or `CALENDAR_WRITE`.
+    /// `CALENDAR_DELETE`, `NOTES_WRITE`, `NOTES_CHANGE`, `CALENDAR_WRITE` or another kind below.
     pub kind: &'static str,
     /// The tool whose call waits (its turn found by it).
     pub tool: &'static str,
@@ -111,6 +107,8 @@ struct Ask {
     at: f64,
     answer: Option<Answer>,
     notify: Arc<Notify>,
+    /// The calls waiting on this card (the same call asked again while it waits joins it): gone with the last.
+    waiters: usize,
 }
 
 static ASKS: LazyLock<Mutex<HashMap<String, Ask>>> = LazyLock::new(Default::default);
@@ -119,7 +117,8 @@ fn asks() -> std::sync::MutexGuard<'static, HashMap<String, Ask>> {
     ASKS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The kind of a card's item (`bip_ok.kind`), as approval_level.rs names it; an unknown one: `SITE_FORM` (critical).
+/// The kind of a card's item (`bip_ok.kind`), as approval_level.rs names it; an unknown one: `CALENDAR_DELETE`
+/// (critical).
 pub fn kind_of(item: &Dict) -> &'static str {
     match item.get("bip_ok").and_then(|o| o.get("kind")).and_then(Value::as_str) {
         Some(CALENDAR_DELETE) => CALENDAR_DELETE,
@@ -137,7 +136,7 @@ pub fn kind_of(item: &Dict) -> &'static str {
         // a file saved in the person's online documents (drives_write.rs): a new one, or a new version (critical)
         Some(crate::drives_write::KIND_CREATE) => crate::drives_write::KIND_CREATE,
         Some(crate::drives_write::KIND_REPLACE) => crate::drives_write::KIND_REPLACE,
-        _ => SITE_FORM,
+        _ => CALENDAR_DELETE,
     }
 }
 
@@ -215,7 +214,14 @@ struct CardGone(String);
 
 impl Drop for CardGone {
     fn drop(&mut self) {
-        asks().remove(&self.0);
+        let mut table = asks();
+        let last = table.get_mut(&self.0).is_none_or(|a| {
+            a.waiters = a.waiters.saturating_sub(1);
+            a.waiters == 0
+        });
+        if last {
+            table.remove(&self.0);
+        }
     }
 }
 
@@ -261,19 +267,14 @@ pub async fn ask(state: &AppState, agent: &AgentConfig, card: Card) -> Answer {
         hold(state, agent, run, session, data).await;
         return Answer::Held;
     }
-    let id = py::uuid4_hex()[..12].to_string();
-    let notify = Arc::new(Notify::new());
-    let line = card.summary.clone();
-    asks().insert(
-        id.clone(),
-        Ask { place: config.data_dir(), agent: agent.name.clone(), card, at: py::time_time(), answer: None,
-              notify: notify.clone() },
-    );
+    let (id, notify, new) = open_ask(&config.data_dir(), &agent.name, card.clone());
     let _gone = CardGone(id.clone());
     let _waits = PersonWaits::start(&state.hub, &agent.name, turn.as_deref());
-    let run = format!("{RUN_PREFIX}{id}");
-    crate::card_place::place_for(state, agent, &run, turn.as_deref()).await;
-    state.push.notify_bridge_card(&agent.name, &line, "mail_request", &run).await;
+    if new {
+        let run = format!("{RUN_PREFIX}{id}");
+        crate::card_place::place_for(state, agent, &run, turn.as_deref()).await;
+        state.push.notify_bridge_card(&agent.name, &card.summary, "mail_request", &run).await;
+    }
     let wait = Duration::from_secs(u64::from(config.browser.consent_seconds.max(1)));
     let deadline = tokio::time::Instant::now() + wait;
     loop {
@@ -288,6 +289,38 @@ pub async fn ask(state: &AppState, agent: &AgentConfig, card: Card) -> Answer {
             return Answer::NoAnswer;
         }
     }
+}
+
+/// The card for `card` in this bridge (`place`): the one already waiting for the same call (same agent, kind and
+/// command: a retry, a parallel call), joined, or a new one. Its id, its bell, and whether it is new.
+fn open_ask(place: &str, agent: &str, card: Card) -> (String, Arc<Notify>, bool) {
+    let mut table = asks();
+    let waiting = table.iter_mut().find(|(_, a)| {
+        a.place == place
+            && a.agent == agent
+            && a.answer.is_none()
+            && a.card.kind == card.kind
+            && a.card.command == card.command
+    });
+    if let Some((id, ask)) = waiting {
+        ask.waiters += 1;
+        return (id.clone(), ask.notify.clone(), false);
+    }
+    let id = py::uuid4_hex()[..12].to_string();
+    let notify = Arc::new(Notify::new());
+    table.insert(
+        id.clone(),
+        Ask {
+            place: place.to_string(),
+            agent: agent.to_string(),
+            card,
+            at: py::time_time(),
+            answer: None,
+            notify: notify.clone(),
+            waiters: 1,
+        },
+    );
+    (id, notify, true)
 }
 
 /// The card held for a turn nobody follows (held_approvals.rs), placed in that turn's conversation and pushed once.
@@ -343,7 +376,8 @@ mod tests {
         assert_eq!(answer_of("whatever"), Answer::Deny);
         let item = |kind: &str| json!({"bip_ok": {"kind": kind}}).as_object().cloned().unwrap();
         assert_eq!(kind_of(&item("calendar_delete")), CALENDAR_DELETE);
-        assert_eq!(kind_of(&item("x")), SITE_FORM);
+        assert_eq!(kind_of(&item("x")), CALENDAR_DELETE);
+        assert_eq!(kind_of(&item("site_form")), CALENDAR_DELETE, "no site card since 09/12: an old kind is critical");
     }
 
     #[test]
@@ -351,11 +385,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = Config::with_key("k");
         config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
-        let card = Card { kind: SITE_FORM, tool: crate::form_send::TOOL, command: "ask_to_send shop.example".into(),
-                          summary: "Envoyer sur ce site ? Vie veut envoyer un formulaire à shop.example".into(),
-                          detail: "message".into() };
-        asks().insert("t1abc".into(), Ask { place: config.data_dir(), agent: "vie".into(), card, at: 1.0,
-                                            answer: None, notify: Arc::new(Notify::new()) });
+        let card = Card {
+            kind: CALENDAR_DELETE,
+            tool: "calendar_delete",
+            command: "calendar_delete e1".into(),
+            summary: "Vie veut supprimer « Dentiste »".into(),
+            detail: "mardi".into(),
+        };
+        asks().insert(
+            "t1abc".into(),
+            Ask {
+                place: config.data_dir(),
+                agent: "vie".into(),
+                card,
+                at: 1.0,
+                answer: None,
+                notify: Arc::new(Notify::new()),
+                waiters: 1,
+            },
+        );
         let mut elsewhere = Config::with_key("k");
         elsewhere.outbox.db_path = dir.path().join("other").join("bridge.db").to_string_lossy().into_owned();
         assert!(pending_items(&elsewhere, None).iter().all(|i| i["request_id"] != "t1abc"), "another bridge's");
@@ -365,8 +413,8 @@ mod tests {
         assert_eq!(item["run_id"], "bip-ok-t1abc");
         assert_eq!(item["choices"], json!(["once", "deny"]));
         assert!(item.get("bip_always").is_none(), "1.2: never « Toujours » on a card");
-        assert_eq!(crate::approval_level::classify_card(item), SITE_FORM);
-        assert!(crate::approval_level::rule_of(SITE_FORM).critical);
+        assert_eq!(crate::approval_level::classify_card(item), CALENDAR_DELETE);
+        assert!(crate::approval_level::rule_of(CALENDAR_DELETE).critical);
         assert!(pending_items(&config, Some("coach")).iter().all(|i| i["request_id"] != "t1abc"));
         assert_eq!(answer(&config, "coach", "t1abc", "always", "test"), None, "another agent's card");
         assert_eq!(answer(&config, "vie", "t1abc", "always", "test"), Some(("once", false)), "an older app's: a plain « Oui »");
@@ -384,8 +432,18 @@ mod tests {
         let card = || Card { kind: CALENDAR_WRITE, tool: "calendar_add", command: "calendar_add x".into(),
                              summary: "Vie veut ajouter un événement".into(), detail: String::new() };
         for id in ["w1", "w2", "w3"] {
-            asks().insert(id.into(), Ask { place: config.data_dir(), agent: "vie".into(), card: card(), at: 1.0,
-                                           answer: None, notify: Arc::new(Notify::new()) });
+            asks().insert(
+                id.into(),
+                Ask {
+                    place: config.data_dir(),
+                    agent: "vie".into(),
+                    card: card(),
+                    at: 1.0,
+                    answer: None,
+                    notify: Arc::new(Notify::new()),
+                    waiters: 1,
+                },
+            );
         }
         let items = pending_items(&config, Some("vie"));
         let of = |id: &str| items.iter().find(|i| i["request_id"] == id).unwrap().clone();
@@ -404,6 +462,49 @@ mod tests {
         assert_eq!(answer(&config, "vie", "w3", "session", "test"), Some(("once", false)), "an older app's word");
         for id in ["w1", "w2", "w3"] {
             asks().remove(id);
+        }
+    }
+
+    /// Terra Moka (09/12): one site asked three times. A card that stays (a calendar deletion, a write in the
+    /// person's services…) asked again or in parallel for the same call while it waits is ONE card: the second ask
+    /// joins it, both get the person's one answer, and the card goes with the last of them. Another call: its own.
+    #[test]
+    fn the_same_call_asked_twice_or_in_parallel_is_one_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let place = config.data_dir();
+        let card = |command: &str| Card {
+            kind: CALENDAR_DELETE,
+            tool: "calendar_delete",
+            command: command.into(),
+            summary: "Vie veut supprimer « Dentiste »".into(),
+            detail: String::new(),
+        };
+        let (first, bell, new) = open_ask(&place, "vie", card("calendar_delete e1"));
+        let (second, _, joined_new) = open_ask(&place, "vie", card("calendar_delete e1"));
+        let (third, _, _) = open_ask(&place, "vie", card("calendar_delete e1"));
+        assert!(new && !joined_new && first == second && second == third);
+        let (other, _, other_new) = open_ask(&place, "vie", card("calendar_delete e2"));
+        assert!(other_new && other != first, "another event: its own card");
+        let (coach, _, _) = open_ask(&place, "coach", card("calendar_delete e1"));
+        assert_ne!(coach, first, "another agent's: its own");
+        let mine = |i: &Dict| i["command"] == "calendar_delete e1";
+        assert_eq!(pending_items(&config, Some("vie")).iter().filter(|i| mine(i)).count(), 1, "one card shown");
+        // the person answers once: every waiting call has it; the card stays until the last one is done
+        let waiting = bell.notified();
+        assert_eq!(answer(&config, "vie", &first, "once", "test"), Some(("once", false)));
+        drop(waiting);
+        drop(CardGone(first.clone()));
+        drop(CardGone(first.clone()));
+        assert_eq!(asks().get(&first).and_then(|a| a.answer), Some(Answer::Once), "the third call still reads it");
+        drop(CardGone(first.clone()));
+        assert!(asks().get(&first).is_none(), "gone with the last");
+        // answered, a new ask of the same call is a new card (the « Oui » was for that call)
+        let (again, _, again_new) = open_ask(&place, "vie", card("calendar_delete e1"));
+        assert!(again_new && again != first);
+        for id in [again, other, coach] {
+            drop(CardGone(id));
         }
     }
 }

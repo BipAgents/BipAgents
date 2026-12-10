@@ -56,12 +56,14 @@ def test_a_choice_the_list_lacks_is_said_with_the_lists_choices(browser):
     assert browser.page(LISTS)[1] == ""
 
 
-def test_a_list_of_the_sites_own_is_told_to_take_two_clicks(browser):
-    # signup.html's « Civilité »: a button and its choices, no <select>
+def test_a_list_of_the_sites_own_is_opened_and_its_choice_clicked(browser):
+    # signup.html's « Civilité »: a button and its choices, no <select>. Since 99f748767 (the phone's country code,
+    # Terra Moka 09/12) select_option opens it and clicks the choice by its text, as a person would; before, it said
+    # « two clicks » and left it (this test's old name)
     open_form(browser)
     said = browser.tool("select_option", selector="#civility", text="Madame")
-    assert said.startswith("Not done:") and "click_element" in said, said
-    assert browser.page("document.getElementById('civility-value').value") == ""
+    assert said.startswith("Chosen in that list (#civility"), said
+    assert browser.page("document.getElementById('civility-value').value") == "Mme"
     said = browser.tool("select_option", selector="#nothing-here", value="1")
     assert said.startswith("Not done:"), said
 

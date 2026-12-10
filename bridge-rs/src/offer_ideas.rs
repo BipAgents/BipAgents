@@ -9,7 +9,7 @@
 //!   against what this agent has here, now (`have`, `check`): one missing and no card, the agent reads what is
 //!   missing (« Not done: missing … here; don't offer it »). The card says with what (« Avec : Garmin · une page · une
 //!   routine le dimanche vers 19 h, jusqu'au 12/4 »), what will ask its own OK later (« Il te demandera ton accord
-//!   avant de payer »), a site never allowed (« Il te demandera l'accès à … »).
+//!   avant de payer »).
 //! - **Never the offer itself**: paying, booking, sending in the person's name, deleting for good, a command on their
 //!   machine, their phone's way out, sharing with others (`NEVER`): only steps after it (`later`), each keeping its own
 //!   card; the offer's « Oui » never grants them.
@@ -111,7 +111,7 @@ pub const RUNS_KEPT: usize = 60;
 const DAY: f64 = 86_400.0;
 
 /// The tools that are never the offer itself (§3b.3 « Jamais comme offre elle-même »), with the step they are.
-pub const NEVER: [(&str, &str); 22] = [
+pub const NEVER: [(&str, &str); 21] = [
     ("pay_with_card", "pay"),
     ("pay_with_link", "pay"),
     ("confirm_payment", "pay"),
@@ -119,7 +119,6 @@ pub const NEVER: [(&str, &str); 22] = [
     ("mail_send", "send"),
     ("mail_reply", "send"),
     ("send_message", "send"),
-    ("ask_to_send", "send"),
     ("send_file_to_service", "send"),
     ("tell_family", "share"),
     ("give_file", "share"),
@@ -262,7 +261,6 @@ pub struct Texts {
     pub draft: &'static str,
     /// « Il te demandera ton accord avant de {verbs}. »
     pub later: &'static str,
-    pub site: &'static str,
     /// The steps' verbs, in `LATER`'s order.
     pub verbs: [&'static str; 5],
     /// Two of them: « payer ou réserver ».
@@ -285,7 +283,6 @@ pub static TEXTS: [Texts; 4] = [
         watcher: "un veilleur {when}, {end}",
         draft: "{mailbox} (brouillon)",
         later: "Il te demandera ton accord avant de {verbs}.",
-        site: "Il te demandera l’accès à {site}.",
         verbs: ["payer", "envoyer", "réserver", "supprimer", "partager"],
         or: " ou ",
         browser: "le navigateur",
@@ -304,7 +301,6 @@ pub static TEXTS: [Texts; 4] = [
         watcher: "a watcher {when}, {end}",
         draft: "{mailbox} (draft)",
         later: "It will ask you before it {verbs}.",
-        site: "It will ask you for access to {site}.",
         verbs: ["pays", "sends", "books", "deletes", "shares"],
         or: " or ",
         browser: "the browser",
@@ -323,7 +319,6 @@ pub static TEXTS: [Texts; 4] = [
         watcher: "ein Wächter {when}, {end}",
         draft: "{mailbox} (Entwurf)",
         later: "Es fragt dich, bevor es {verbs}.",
-        site: "Es fragt dich nach dem Zugang zu {site}.",
         verbs: ["bezahlt", "sendet", "bucht", "löscht", "teilt"],
         or: " oder ",
         browser: "der Browser",
@@ -342,7 +337,6 @@ pub static TEXTS: [Texts; 4] = [
         watcher: "un vigilante {when}, {end}",
         draft: "{mailbox} (borrador)",
         later: "Te pedirá permiso antes de {verbs}.",
-        site: "Te pedirá acceso a {site}.",
         verbs: ["pagar", "enviar", "reservar", "borrar", "compartir"],
         or: " o ",
         browser: "el navegador",
@@ -420,8 +414,6 @@ pub struct Have {
     /// A mailbox's calendar (CalDAV): read.
     pub caldav: bool,
     pub browser: bool,
-    /// The sites its browser may send to already (« Sites autorisés »).
-    pub sites: Vec<String>,
     pub routines: bool,
     /// It may write connectors (a watcher is one).
     pub watchers: bool,
@@ -505,7 +497,6 @@ pub fn have(config: &Config, agent: &AgentConfig, bridge_tools: &BTreeSet<String
                 .collect::<Vec<String>>()
         })
         .collect();
-    let sites = crate::sandbox_sites::send_hosts(config, name);
     Have {
         tools,
         connectors,
@@ -515,7 +506,6 @@ pub fn have(config: &Config, agent: &AgentConfig, bridge_tools: &BTreeSet<String
         google_calendar: crate::google_calendar::offered(config, name),
         caldav: crate::caldav::shared_with(config, name),
         browser,
-        sites,
         routines: crate::routines::enabled(config, name),
         watchers: crate::connectors::offered(config, agent),
         tasks: bridge_tools.contains("start_task"),
@@ -537,7 +527,7 @@ pub fn tool_family(tool: &str) -> &'static str {
         .unwrap_or("");
     match kind {
         "webSearch" | "webRead" | "xSearch" => "search",
-        "browser" | "sitesList" | "sitesRequest" => "browser",
+        "browser" => "browser",
         k if k.starts_with("mail") => "mail",
         k if k.starts_with("calendar") => "calendar",
         "createPage" | "pages" => "page",
@@ -633,9 +623,6 @@ pub struct Checked {
     /// « Avec : … », whole.
     pub uses_text: String,
     pub later_text: Option<String>,
-    /// A site its browser never sent to.
-    pub site: Option<String>,
-    pub site_text: Option<String>,
     pub routine: Option<RoutineAsk>,
 }
 
@@ -721,7 +708,6 @@ a skill, a mailbox, a calendar, your browser, a routine, a watcher or a task)"))
             pieces.push(piece);
         }
     };
-    let mut site = None;
     let mut routine = None;
     let mut kept = Vec::new();
     for u in &uses {
@@ -834,13 +820,6 @@ a skill, a mailbox, a calendar, your browser, a routine, a watcher or a task)"))
                 if let Some(never) = crate::bot_hosts::never(&host) {
                     return Err(not_done(crate::bot_hosts::refusal(&host, never)));
                 }
-                let allowed = |s: &String| {
-                    let s = s.trim_start_matches("*.").trim_end_matches('.').to_lowercase();
-                    !s.is_empty() && (host == s || host.ends_with(&format!(".{s}")))
-                };
-                if !have.sites.iter().any(allowed) {
-                    site = Some(host.clone());
-                }
                 item["site"] = json!(host);
                 add(format!("{} ({host})", t.browser));
             } else {
@@ -892,7 +871,6 @@ a skill, a mailbox, a calendar, your browser, a routine, a watcher or a task)"))
     }
     let family = family_of(&kept, &later);
     let uses_text = if pieces.is_empty() { String::new() } else { fill(t.with, &[("uses", &pieces.join(" · "))]) };
-    let site_text = site.as_ref().map(|s| fill(t.site, &[("site", s)]));
     Ok(Checked {
         label,
         prompt,
@@ -902,8 +880,6 @@ a skill, a mailbox, a calendar, your browser, a routine, a watcher or a task)"))
         family,
         uses: kept,
         uses_text,
-        site,
-        site_text,
         routine,
     })
 }
@@ -1079,7 +1055,6 @@ pub fn offer_of(checked: &Checked, agent: &str, now: f64) -> Offer {
         label: checked.label.clone(),
         about: checked.topic.clone(),
         prompt: checked.prompt.clone(),
-        site: checked.site.clone(),
         made: now,
         expires: now + offers::EXPIRES_SECONDS,
         mode: MODE.to_string(),
@@ -1088,7 +1063,6 @@ pub fn offer_of(checked: &Checked, agent: &str, now: f64) -> Offer {
         later: checked.later.clone(),
         uses_text: checked.uses_text.clone(),
         later_text: checked.later_text.clone(),
-        site_text: checked.site_text.clone(),
         routine: checked.routine.clone(),
         direct: only_informs(&checked.uses, &checked.later),
         ..Offer::default()

@@ -119,13 +119,12 @@ pub const BROWSER_DIRECT: [&str; 7] =
 /// called `mail_search` again with the same arguments 14 to 17 times, never `tool_call`, until the brake refused.
 pub const DIRECT_PAIRS: [(&str, &str); 1] = [("mail_search", "mail_read")];
 
-/// Asking the person for an access and for the sites it reaches, in view for an agent offered the connectors
+/// Asking the person for an access, in view for an agent offered the connectors
 /// (connectors.rs `offered`; an entry its profile lacks matches nothing). Behind the search, 5/11 (Alex, a connector
 /// to install; token lab, GLM-5.3 Flash): the call meant for them ended on the in-view `propose_task` sharing their
 /// `mcp__bipagents` prefix, with {"prompt": "No"}; tasks « x » proposed, the turn stopped going round in circles
 /// before any card. Short schemas (≈ 400 tokens both); `connector_register` stays behind the search.
-pub const CREDENTIALS_DIRECT: [&str; 2] =
-    ["!mcp__bipagents_connectors__ask_secret", "!mcp__bipagents_files__sandbox_sites_request"];
+pub const CREDENTIALS_DIRECT: [&str; 1] = ["!mcp__bipagents_connectors__ask_secret"];
 
 /// Creating an account and the person's « Coordonnées » (vault_logins.rs, vault_contacts.rs), in view for an agent with
 /// its browser that may keep logins (vault_logins.rs `offered`). Behind the search, 13/11 (Vie on aibox: no « Créer un
@@ -133,7 +132,7 @@ pub const CREDENTIALS_DIRECT: [&str; 2] =
 /// Flash, 20 sign-ups on a fake shop): `vault_create_login` was called in 10, the agent otherwise looking for the
 /// person's details in the Carnet until the brake stopped it, asking `ask_secret` or `browser_vault` to keep a password,
 /// typing one of its own, or asking the person to type it.
-pub const VAULT_DIRECT: [&str; 7] = [
+pub const VAULT_DIRECT: [&str; 6] = [
     "!mcp__bipagents_vault__vault_create_login",
     "!mcp__bipagents_vault__vault_confirm_login",
     "!mcp__bipagents_vault__vault_contact_details",
@@ -141,8 +140,6 @@ pub const VAULT_DIRECT: [&str; 7] = [
     "!mcp__bipagents_vault__accept_terms",
     // logging in with a saved login (16/11): identifier and password typed by the vault
     "!mcp__bipagents_vault__vault_login",
-    // the first form sent to a site, with the person's « Oui » (form_send.rs, audit 1.2): asked by the browser itself
-    "!mcp__bipagents_vault__ask_to_send",
 ];
 
 /// Paying with the person's card (card_pay.rs), in view for an agent its person lets pay, with its browser (a card for
@@ -884,9 +881,7 @@ mod tests {
         // 5/11: behind the search, the call meant for them ended on propose_task
         let entry = |server: &str, tool: &str| format!("!mcp__{server}__{tool}");
         assert_eq!(CREDENTIALS_DIRECT[0], entry(crate::connectors::SERVER_NAME, crate::connectors::ASK_SECRET));
-        assert_eq!(CREDENTIALS_DIRECT[1], entry(crate::sandbox::SERVER_NAME, crate::sandbox_sites::REQUEST));
         assert!(crate::connectors::tools().iter().any(|t| t["name"] == crate::connectors::ASK_SECRET));
-        assert!(crate::sandbox_sites::tools().iter().any(|t| t["name"] == crate::sandbox_sites::REQUEST));
     }
 
     #[test]
@@ -899,7 +894,6 @@ mod tests {
         assert_eq!(VAULT_DIRECT[3], entry(crate::vault_contacts::SAVE));
         assert_eq!(VAULT_DIRECT[4], entry(crate::terms_consent::TOOL));
         assert_eq!(VAULT_DIRECT[5], entry(crate::vault_logins::LOGIN));
-        assert_eq!(VAULT_DIRECT[6], entry(crate::form_send::TOOL));
         let tools: Vec<String> =
             crate::vault_logins::tools().iter().filter_map(|t| t["name"].as_str().map(str::to_string)).collect();
         for name in VAULT_DIRECT {

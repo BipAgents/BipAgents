@@ -5,9 +5,8 @@
 //! proxy, and a card « Quotidien veut envoyer des données à challenges.cloudflare.com » came up, which a bench's
 //! script accepted. A person could have said yes without knowing what it was. Now:
 //!
-//! - **never a card, never validated**: `sandbox_sites::ask` answers at once (`Asked::Never`, no card), `add` and the
-//!   `sites` of `connector_register` / `connector_update` refuse them (a `*.` covering one too), an old card's
-//!   « Autoriser » leaves them out, and the proxy's file never lists them as validated;
+//! - **never validated**: the `sites` of `connector_register` / `connector_update` refuse them (a `*.` covering one
+//!   too), and the proxy's file never lists them (no site card exists since 09/12/2026);
 //! - **the proxy** (assets/sandbox/egress_proxy.py `NEVER_CHECKS`, `NEVER_SOLVERS`, the same lists: a test reads them
 //!   there) refuses them to the sandboxes' programs and to the connectors, with a reason that says what to do. The
 //!   agent's visible browser still reaches the checks' hosts (Alex, 22/11: the browser gets past a check by itself
@@ -110,8 +109,7 @@ pub fn never(host: &str) -> Option<Never> {
     None
 }
 
-/// Why a site is refused for sending, in the agent's words (the tools) and the person's (« Sites autorisés »: the
-/// app shows its own text for a 422).
+/// Why a bot check's host or a captcha-solving service is refused, in the agent's words.
 pub fn refusal(host: &str, kind: Never) -> String {
     match kind {
         Never::Check => format!(

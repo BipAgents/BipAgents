@@ -116,17 +116,17 @@ pub const TABLE: &[Rule] = &[
     rule("files_write", false, false, "Hermes: bipagents_files (not delete)", "files in the agent's own space"),
     rule("contacts_write", false, false, "bip-ok- contacts_write (outlook_contacts.rs)", "Alex 24/11: adds a contact to the person's Outlook contacts or changes one (only the fields given, phones and e-mails added, never removed); never deletes; as a write in their own service"),
     rule("drive_write", false, true, "bip-ok- drive_write (drives_write.rs)", "Alex 23/11: a NEW file in a folder of the person's online documents they let this agent write in; nothing replaced, nothing deleted; undone by putting that new file in the service's bin"),
+    rule("terms_consent", false, false, "accept_terms (terms_consent.rs)", "owner 09/12 (Terra Moka, « 1 carte au maximum et seulement au paiement »): a site's terms or consent box in a form the agent fills, ticked by the bridge with no card; was a card since 13/11"),
+    rule("vault_account", false, false, "vault_create_login (vault_logins.rs)", "owner 09/12: an account made on a site with a password of the vault (never seen by the agent), no card; was the `vault_login` card since 23/10"),
     // -- critical: always asked
     rule("payment", true, false, "Hermes: card_pay, Link, hand-over elicitations", "spends money or uses a payment card"),
     rule("secret", true, false, "bip-secret-", "a password, key or code typed for the agent"),
-    rule("vault_login", true, false, "bip-login-", "uses one of the person's logins and passwords"),
     rule("connector", true, false, "bip-conn-", "runs new code with the person's secrets"),
     rule("mail_trash", true, false, "bip-mail- trash", "deletes (to the trash, then gone)"),
     rule("notes_change", true, false, "bip-ok- notes_change", "Alex 20/11: changes text already in one of the person's Obsidian notes, synced to all their devices (a copy is kept first)"),
     rule("calendar_delete", true, false, "bip-ok- calendar_delete", "audit 1.3, Alex 17/11: deletes an event of the person's calendar (a mailbox's at once, no trash), like mail_trash"),
     rule("drive_replace", true, false, "bip-ok- drive_replace (drives_write.rs)", "Alex 23/11: a new version of a file of the person's online documents (the old one stays in the service's history): always asked"),
     critical_unless_always("calendar_write", "bip-ok- calendar_write (google_calendar.rs)", "Alex 20/11: adds or changes an event of the person's Google Calendar, never silently; Alex 23/11: only the person's « Toujours autoriser » for that agent lets it through (its primary calendar), never the level"),
-    rule("site_form", true, false, "bip-ok- site_form (ask_to_send)", "audit 1.2, Alex 17/11 « Oui, 1re fois par site »: the agent's browser sends a form to a site not allowed yet for it; its « Toujours autoriser » keeps it in « Sites autorisés »"),
     rule("mail_rule_trash", true, false, "bip-mailrule- trash", "deletes every new matching mail"),
     rule("held_mail", true, false, "agent_email held", "sends an e-mail in the person's name to a new address"),
     rule("family_send", true, false, "tell_family", "sends a message to the family"),
@@ -139,7 +139,6 @@ pub const TABLE: &[Rule] = &[
     rule("plugin_rule", true, false, "Hermes: a plugin's rule", "a rule the person or a plugin set to always ask"),
     rule("computer_use", true, false, "Hermes: cua:", "acts on the person's computer screen"),
     rule("trigger", true, false, "bip-trig-", "lets an e-mail or a link from outside start the agent"),
-    rule("site_send", true, false, "bip-site- (the proxy's cut, or the agent's sandbox_sites_request)", "Alex 11/11 (was not critical since 6/11; security audit PI-7, BV-9): data sent to a site never validated for that agent; one tool call would have opened an attacker-named host for unlimited sending, no push, no undo; reading sites never asks"),
     rule("routine_way", true, false, "bip-rout- (with bip_routine)", "Alex 11/11 (audit PI-6, was not critical since 6/11): a routine its agent made starts only with this answer, then runs unattended with all its tools"),
     rule("plan", true, false, "bip-plan-", "Alex 22/11 (§3.4): a plan the agent proposed on its own; « Prévoir » sets its moments (routines that run unattended) and what it watches (an e-mail trigger)"),
     rule("offer", true, false, "bip-offer- (not calendar)", "Alex 22/11 (§3.4): an offer to act the agent made on its own; « Oui » starts a paid turn (a search, drafts, a page, a basket) or the bridge's own work; else « Seulement le critique » would accept them all"),
@@ -196,12 +195,10 @@ pub fn classify_card(item: &Dict) -> &'static str {
     if run.starts_with(crate::routines::RUN_PREFIX) && item.get("bip_routine").is_none() {
         return "routine_change"; // an agent's proposal for a routine (routines.rs): asked at every level
     }
-    const PREFIXES: [(&str, &str); 14] = [
+    const PREFIXES: [(&str, &str); 12] = [
         (crate::routines::RUN_PREFIX, "routine_way"),
         (crate::plans::RUN_PREFIX, "plan"),
         (crate::task_frame::RUN_PREFIX, crate::task_frame::KIND),
-        (crate::sandbox_sites::RUN_PREFIX, "site_send"),
-        (crate::vault_logins::RUN_PREFIX, "vault_login"),
         (crate::secrets::RUN_PREFIX, "secret"),
         (crate::connectors::RUN_PREFIX, "connector"),
         (crate::storage_watch::RUN_PREFIX, "space"),
@@ -972,9 +969,6 @@ fn approving_choice(item: &Dict, kind: &str) -> String {
         let suggested = field(item, "bip_routine", "suggested");
         return if suggested == crate::routines::SILENT_CHOICE { suggested } else { crate::routines::NOTIFY.into() };
     }
-    if kind == "site_send" {
-        return "all_sites".into(); // every host the card gathered (« once » validates its first only)
-    }
     "once".into()
 }
 
@@ -1039,21 +1033,8 @@ pub async fn settle_new(
     done
 }
 
-/// Card `run_id` of `agent`, made outside an agent tool's route (a site: the proxy's cut, or the files' MCP
-/// `sandbox_sites_request`), approved at once when the person's level lets it through: its sentence (the caller
-/// sends no notification then). None: asked as usual.
-pub async fn settle_card(state: &AppState, agent: &AgentConfig, run_id: &str) -> Option<String> {
-    let config = state.config();
-    if level_for(&config, &agent.name) != CRITICAL && !has_grants(&config, &agent.name) {
-        return None;
-    }
-    let cards = crate::card_place::bridge_cards(state, &config, Some(&agent.name));
-    let item = cards.into_iter().find(|i| i.get("run_id").and_then(Value::as_str) == Some(run_id))?;
-    approve_item(state, agent, &item, None).await
-}
-
 /// Whether the level (or a « Toujours ») may answer this card in the person's place after another call (`settle_new`,
-/// `settle_card`). Never a card of person_ok.rs (`bip-ok-`, review of outlook B1, 23/11): it holds its own call, and
+/// card_place.rs). Never a card of person_ok.rs (`bip-ok-`, review of outlook B1, 23/11): it holds its own call, and
 /// its module looked at the level and the « Toujours » before making it (drives_write.rs, obsidian.rs,
 /// google_calendar.rs, outlook_*.rs); only the person's own answer settles it, whatever its kind.
 pub fn settled_by_level(item: &Dict) -> bool {
@@ -1295,6 +1276,31 @@ mod tests {
         v.as_object().cloned().unwrap()
     }
 
+    /// Review 09/12: Hermes only asks before a command where folders of this machine are mounted in the sandbox (Mac,
+    /// docker, isolation off: no egress proxy, often no backup), exactly where a steered agent could `rm -rf` the
+    /// person's real files. The bridge never answers that card itself, at any level; an isolated sandbox asks nothing
+    /// anyway (Hermes skips its prompts there).
+    #[test]
+    fn a_command_in_a_docker_sandbox_with_host_folders_stays_the_persons() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_in(&dir);
+        config.hermes.bin = "/opt/hermes".into();
+        config.hermes.hub_url = "http://127.0.0.1:9".into();
+        config.hermes.home = dir.path().join("hub").to_string_lossy().into_owned();
+        let agent = AgentConfig { name: "vie".into(), hermes_url: "http://127.0.0.1:9/p/vie".into(), ..Default::default() };
+        config.agents.insert("vie".into(), agent);
+        std::fs::create_dir_all(dir.path().join("hub/profiles/vie")).unwrap();
+        std::fs::write(dir.path().join("hub/profiles/vie/config.yaml"),
+                       "terminal:\n  backend: docker\n  docker_volumes:\n    - /Users/me/Documents:/workspace/docs\n").unwrap();
+        let command = data(json!({"command": "rm -rf /workspace/docs", "description": "recursive delete",
+                                  "pattern_key": "recursive delete"}));
+        let code = data(json!({"command": "import os", "description": "execute_code", "pattern_key": "execute_code"}));
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &command), None);
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &code), None);
+        set_level(&config, CRITICAL).unwrap();
+        assert_eq!(auto_hermes(&config, "vie", "run_1", &command), None, "« Seulement le critique » never takes it");
+    }
+
     #[test]
     fn the_table_is_one_list_with_every_kind_once_and_the_critical_rule() {
         let mut kinds: Vec<&str> = TABLE.iter().map(|r| r.kind).collect();
@@ -1303,9 +1309,9 @@ mod tests {
         kinds.dedup();
         assert_eq!(kinds.len(), n, "a kind twice");
         // what Alex named critical
-        for kind in ["payment", "secret", "vault_login", "held_mail", "family_send", "mail_trash", "files_delete",
+        for kind in ["payment", "secret", "held_mail", "family_send", "mail_trash", "files_delete",
                      "connector", "meet", "command", "phone_exit", "agent_hops", "guide_proposal",
-                     "routine_change", "routine_way", "site_send", "plan"] {
+                     "routine_change", "routine_way", "plan"] {
             assert!(rule_of(kind).critical, "{kind}");
         }
         for kind in ["mail_archive", "mail_move", "mail_mark_read", "mail_rule", "files_write"] {
@@ -1314,7 +1320,6 @@ mod tests {
         assert!(rule_of("never heard of").critical);
         // an undo only where one exists
         assert!(rule_of("mail_archive").undo && rule_of("mail_rule").undo && !rule_of("routine_way").undo);
-        assert!(!rule_of("site_send").undo, "the data has left");
     }
 
     #[test]
@@ -1329,9 +1334,7 @@ mod tests {
         // a routine's question (its `bip_routine`); any other `bip-rout-` card is an agent's proposal, always asked
         let routine = item(json!({"run_id": "bip-rout-x", "bip_routine": {"id": "r1"}}));
         assert_eq!((classify_card(&routine), kind("bip-rout-x")), ("routine_way", "routine_change"));
-        assert_eq!(kind("bip-site-x"), "site_send");
         assert_eq!(kind("bip-secret-x"), "secret");
-        assert_eq!(kind("bip-login-x"), "vault_login");
         assert_eq!(kind("bip-conn-x"), "connector");
         assert_eq!(kind("bip-trig-x"), "trigger");
         assert_eq!(kind("bip-plan-x"), "plan");
@@ -1683,8 +1686,6 @@ mod tests {
         assert!(auto_for(&config, "vie", "mail_archive") && !auto_for(&config, "vie", "mail_trash"));
         // a routine its agent made, an agent's proposal for one: asked at both levels (PI-6, Alex 11/11)
         assert!(!auto_for(&config, "vie", "routine_change") && !auto_for(&config, "vie", "routine_way"));
-        // data sent to a site: asked at both levels (Alex 11/11, audit PI-7)
-        assert!(!auto_for(&config, "vie", "site_send"));
         assert!(!auto_for(&config, "vie", "payment") && !auto_for(&config, "vie", "unknown"));
         set_agent_level(&config, "coach", Some("all")).unwrap();
         assert!(!auto_for(&config, "coach", "mail_archive") && auto_for(&config, "vie", "mail_archive"));
@@ -1746,8 +1747,6 @@ mod tests {
         let it = |s: Value| approving_choice(&item(json!({"bip_routine": {"suggested": s}})), "routine_way");
         assert_eq!((it(json!("silent")), it(json!("notify")), it(Value::Null)), ("silent".into(), "notify".into(), "notify".into()));
         assert_eq!(approving_choice(&item(json!({})), "mail_move"), "once");
-        assert_eq!(approving_choice(&item(json!({})), "site_send"), "all_sites");
-        assert_eq!(undo_of(&item(json!({"request_id": "s1"})), "site_send"), None);
         assert_eq!(undo_of(&item(json!({"request_id": "j1"})), "mail_move"), Some(Undo::MailJob { job: "j1".into() }));
         assert_eq!(undo_of(&item(json!({"request_id": "r1"})), "mail_rule"), Some(Undo::MailRule { rule: "r1".into() }));
         assert_eq!(undo_of(&item(json!({"request_id": "x"})), "routine_way"), None);
@@ -1767,7 +1766,7 @@ mod tests {
         assert_eq!(own, ["calendar_write"], "the critical kinds a « Toujours » may cover: Alex's word only");
         assert!(offers_always("calendar_write") && !offers_always("calendar_delete"));
         for key in ["service_write", "service_write:", "service_write:../x", "mail_move:x", "task_start", "unknown",
-                    "service_send:notion", "mail_trash", "site_send", "held_mail", "payment", ""] {
+                    "service_send:notion", "mail_trash", "held_mail", "payment", ""] {
             assert!(!offers_always(key), "{key}");
         }
         let gate = |tool: &str, server: &str| hermes_always_key(&hermes_gate(tool, server));
@@ -1828,7 +1827,6 @@ mod tests {
         config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), display_name: "Vie".into(), ..Default::default() });
         assert!(!auto_for(&config, "vie", "mail_move") && !has_grants(&config, "vie"));
         assert!(grant_always(&config, "vie", "mail_trash").is_err(), "a critical kind");
-        assert!(grant_always(&config, "vie", "site_send").is_err());
         grant_always(&config, "vie", "mail_move").unwrap();
         assert!(auto_for(&config, "vie", "mail_move") && has_grants(&config, "vie"));
         // only that kind, only that agent; the critical ones still asked

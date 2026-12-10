@@ -123,7 +123,7 @@ def test_only_a_smart_agent_gets_the_free_form_and_a_basic_one_is_refused_it(bri
     assert (offer["mode"], offer["kind"], offer["family"], offer["about"]) == ("smart", "smart", "page", "Courses")
     assert offer["uses_text"] in any_of("with", uses="une page") + any_of("with", uses="a page") \
         + any_of("with", uses="eine Seite") + any_of("with", uses="una página"), offer["uses_text"]
-    assert (offer["later_text"], offer["site"], offer["site_text"], offer["idea"]) == (None, None, None, False)
+    assert (offer["later_text"], offer["site"], offer.get("site_text"), offer["idea"]) == (None, None, None, False)
 
 
 def test_a_smart_offer_shows_only_if_every_use_is_present_and_says_what_is_missing(bridges, fakes):

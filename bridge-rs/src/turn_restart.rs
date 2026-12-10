@@ -59,7 +59,7 @@ const READ_ONLY_KINDS: &[&str] = &[
     "notebookSearch", "notebookRead", "weather", "route", "contactsRead", "calendarRead", "remindersRead", "health",
     "mailSearch", "mailRead", "mailOverview", "voices", "webSearch", "webRead", "readFile", "sessionSearch",
     "findTool", "todo", "archiveSearch", "archiveRead", "upcomingDates", "findDate", "familyMembers",
-    "familyNotebookRead", "roomHistory", "findTemplate", "xSearch", "vision", "video", "sitesList", "spaceEstimate",
+    "familyNotebookRead", "roomHistory", "findTemplate", "xSearch", "vision", "video", "spaceEstimate",
     "contactDetailsRead", "map",
 ];
 

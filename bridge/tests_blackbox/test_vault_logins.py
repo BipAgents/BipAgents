@@ -1,7 +1,7 @@
-"""Accounts an agent creates with a password of the vault (`/v1/agent-tools/vault`, `/v1/vault/logins/requests`):
-one card for the person first (listed with the approvals), then a password made by the bridge typed into a fake Chrome's
+"""Accounts an agent creates with a password of the vault (`/v1/agent-tools/vault`): no card since 09/12 (owner: « 1
+carte au maximum et seulement au paiement »), a line in « Ce que tes agents font tout seuls »; then a password made by the bridge typed into a fake Chrome's
 password fields only (its DevTools protocol), kept encrypted « en attente de confirmation » and never handed back to
-the agent nor logged; corrected rules within 15 minutes need no new card; the person's hold on the browser is
+the agent nor logged; corrected rules replace the waiting login; the person's hold on the browser is
 respected; only a frame of the approved site is typed into, its origin checked again in the page before typing."""
 import json
 import re
@@ -190,27 +190,15 @@ def cards(bridge):
     return [i for i in items if i["run_id"].startswith("bip-login-")]
 
 
-def wait_card(bridge, timeout=15):
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        found = cards(bridge)
-        if found:
-            return found[0]
-        time.sleep(0.1)
-    raise AssertionError("no card")
+def create(bridge, arguments=None):
+    """vault_create_login as the agent calls it: never a card for the person (09/12)."""
+    result = tool(bridge, "vault_create_login", arguments or ARGS)
+    assert cards(bridge) == []
+    return result
 
 
-def create(bridge, arguments=None, allow=True):
-    """vault_create_login as the agent calls it; the person answers its card (`allow`: True, False or None for no
-    card expected). Returns (result, card)."""
-    with ThreadPoolExecutor(1) as pool:
-        call = pool.submit(tool, bridge, "vault_create_login", arguments or ARGS)
-        card = None
-        if allow is not None:
-            card = wait_card(bridge)
-            answered = bridge.post(f"/v1/vault/logins/requests/{card['request_id']}", headers=AUTH, json={"allow": allow})
-            assert answered.status_code == 200, answered.text
-        return call.result(timeout=120), card
+def auto_lines(bridge):
+    return bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "vie"}).json()["items"]
 
 
 def vault_records(bridge):
@@ -224,23 +212,21 @@ def test_the_tools_are_listed_for_an_agent_that_may_hold_credentials(bridges, fa
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
     listed = bridge.post(VAULT, json=body, headers={"Authorization": f"Bearer {TOKEN}"}).json()["result"]["tools"]
     assert [t["name"] for t in listed] == ["vault_create_login", "vault_confirm_login", "vault_contact_details",
-                                         "vault_save_contact_details", "accept_terms", "ask_to_send", "vault_login"]
+                                         "vault_save_contact_details", "accept_terms", "vault_login"]
     assert "captchas stay the person's" in listed[0]["description"]
     assert bridge.post(VAULT, json=body, headers={"Authorization": "Bearer nope"}).status_code == 401
 
 
-def test_a_card_first_then_the_password_typed_into_password_fields_only_never_returned_nor_logged(bridges, fakes):
+def test_no_card_then_the_password_typed_into_password_fields_only_never_returned_nor_logged(bridges, fakes):
     chrome = FakeChrome()
     try:
         bridge = login_bridge(bridges, fakes, chrome)
-        result, card = create(bridge)
-        # The card, as the apps list it.
-        assert card["choices"] == ["once", "deny"] and card["session_id"] is None
-        assert card["bip_login_site"] == "shop.example" and card["bip_login_username"] == "alex@example.org"
-        assert card["bip_login_reason"] == "Pour commander le cadeau d'Inès"
-        assert card["description"] == ("Vie veut créer un compte sur shop.example (identifiant alex@example.org) "
-                                       "avec un mot de passe du coffre")
+        result = create(bridge)
         assert result["isError"] is False, result
+        # No card: a line in « Ce que tes agents font tout seuls », in the person's words
+        [line] = auto_lines(bridge)
+        assert (line["kind"], line["summary"]) == ("vault_account", "Vie a créé un compte sur shop.example (identifiant "
+                                                                    "alex@example.org) avec un mot de passe du coffre")
         text = result["content"][0]["text"]
         assert "saved as « shop.example »" in text and "vault_confirm_login" in text
         password = chrome.value("password")
@@ -272,10 +258,9 @@ def test_a_card_first_then_the_password_typed_into_password_fields_only_never_re
         assert vault_records(bridge)[0]["secret"] == {"password": password}
         [add] = [json.loads(e["stdin"]) for e in bridge.commands.entries("podman") if e["argv"][:3] == ["exec", "-i", "hermes-vie"]]
         assert add["op"] == "add" and add["origin"] == "https://shop.example" and add["secret"]["password"] == password
-        # Never shown to the agent, never in a log or a card; the person can see it (the app asks for Face ID).
-        decided = answered(bridge, "vie")
-        assert [(a["topic"], a["choice"], a["via"]) for a in decided] == [("vault_login", "once", "app")]
-        for where in (json.dumps(result), json.dumps(decided), bridge.get("/v1/vault", headers=AUTH).text,
+        # Never shown to the agent, never in a log or a line; the person can see it (the app asks for Face ID).
+        assert answered(bridge, "vie") == []
+        for where in (json.dumps(result), json.dumps(auto_lines(bridge)), bridge.get("/v1/vault", headers=AUTH).text,
                       (bridge.root / "bridge.log").read_text()):
             assert password not in where
         shown = bridge.post(f"/v1/vault/{item['id']}/reveal", headers=AUTH)
@@ -295,7 +280,7 @@ def test_a_card_first_then_the_password_typed_into_password_fields_only_never_re
         chrome.stop()
 
 
-def test_a_refusal_conflicting_rules_another_site_or_a_known_login_type_nothing(bridges, fakes):
+def test_conflicting_rules_another_site_or_a_known_login_type_nothing(bridges, fakes):
     chrome = FakeChrome()
     try:
         bridge = login_bridge(bridges, fakes, chrome)
@@ -304,16 +289,9 @@ def test_a_refusal_conflicting_rules_another_site_or_a_known_login_type_nothing(
         assert "a special character is required but none is allowed" in conflict["content"][0]["text"]
         elsewhere = tool(bridge, "vault_create_login", {**ARGS, "site": "other.example"})
         assert not_done(elsewhere) and "not https://other.example" in elsewhere["content"][0]["text"]
-        assert cards(bridge) == []
-        refused, card = create(bridge, allow=False)
-        assert card and not_done(refused) and "The person refused" in refused["content"][0]["text"]
+        assert cards(bridge) == [] and auto_lines(bridge) == []
         assert chrome.typed == [] and bridge.get("/v1/vault", headers=AUTH).json()["items"] == []
         assert not [c for c in bridge.commands.of("podman") if "printf" in c[-1]]
-        decided = answered(bridge, "vie")
-        assert [(a["topic"], a["choice"]) for a in decided] == [("vault_login", "deny")]
-        # A refusal is not remembered as a yes: the next call asks again.
-        _, card = create(bridge, allow=False)
-        assert card
         # A login the person entered for that site and identifier: no account to create.
         person = {"label": "Shop", "site": "shop.example", "identifier": "alex@example.org", "password": "mine-123!",
                   "agents": ["vie"]}
@@ -328,28 +306,27 @@ def test_a_refusal_conflicting_rules_another_site_or_a_known_login_type_nothing(
         chrome.stop()
 
 
-def test_corrected_rules_within_the_window_need_no_new_card_and_replace_the_waiting_login(bridges, fakes):
+def test_corrected_rules_replace_the_waiting_login(bridges, fakes):
     chrome = FakeChrome()
     try:
         bridge = login_bridge(bridges, fakes, chrome)
-        first, _ = create(bridge)
+        first = create(bridge)
         assert first["isError"] is False
         before = chrome.value("password")
         rules = {"max_length": 12, "allowed_symbols": "", "require_digit": True}
-        retry, card = create(bridge, {**ARGS, "rules": rules}, allow=None)
-        assert card is None and retry["isError"] is False, retry
+        retry = create(bridge, {**ARGS, "rules": rules})
+        assert retry["isError"] is False, retry
         after = chrome.value("password")
         assert after != before and len(after) == 12 and after.isalnum() and any(c.isdigit() for c in after)
         records = vault_records(bridge)
         assert len(records) == 1 and records[0]["secret"] == {"password": after} and records[0]["pending"] is True
-        decided = answered(bridge, "vie")
-        assert len(decided) == 1                                       # one card for both
+        assert answered(bridge, "vie") == []                            # no card at all
         # The agent's own Hermes vault: the first one taken back, the new one given.
         ops = [json.loads(e["stdin"])["op"] for e in bridge.commands.entries("podman") if e["argv"][:3] == ["exec", "-i", "hermes-vie"]]
         assert ops == ["add", "remove", "add"]
-        # Another identifier is another account: a new card.
-        other, card = create(bridge, {**ARGS, "username": "ines@example.org"}, allow=False)
-        assert card and not_done(other)
+        # Another identifier is another account: made too, still no card
+        other = create(bridge, {**ARGS, "username": "ines@example.org"})
+        assert other["isError"] is False, other
     finally:
         chrome.stop()
 
@@ -369,10 +346,10 @@ def test_the_persons_hold_is_respected(bridges, fakes):
         # rule below and use it up (review of card-guards, 14/11: 2 failures in 2 there, 1 in 10 on int-release-next).
         # Its first look is waited for before the rule (a few seconds at most: an install without it goes on).
         wait_until(lambda: any(argv[-1] == STALE_CHECK for argv in bridge.commands.of("podman")), timeout=10)
-        # Taken by the person while they were asked: the flag is there, nothing is typed.
+        # Taken by the person meanwhile: the flag is there, nothing is typed.
         bridge.commands.rule("podman", ["exec", "bipagents-browser-vie", "sh", "-c"], exit=3, times=1)
-        held, card = create(bridge)
-        assert card and not_done(held) and "using your browser" in held["content"][0]["text"]
+        held = create(bridge)
+        assert not_done(held) and "using your browser" in held["content"][0]["text"]
         assert chrome.typed == [] and bridge.get("/v1/vault", headers=AUTH).json()["items"] == []
     finally:
         chrome.stop()
@@ -383,8 +360,8 @@ def test_never_typed_into_a_field_that_is_not_a_password(bridges, fakes):
     try:
         bridge = login_bridge(bridges, fakes, chrome)
         chrome.reported = [0]          # a page whose « password » field turned into its e-mail field
-        result, card = create(bridge)
-        assert card and not_done(result) and "could not be typed" in result["content"][0]["text"]
+        result = create(bridge)
+        assert not_done(result) and "could not be typed" in result["content"][0]["text"]
         assert chrome.typed == [] and chrome.value("email") == "alex@example.org"
         assert bridge.get("/v1/vault", headers=AUTH).json()["items"] == []
     finally:
@@ -393,7 +370,7 @@ def test_never_typed_into_a_field_that_is_not_a_password(bridges, fakes):
 
 def test_a_password_field_in_another_sites_frame_is_never_typed_into(bridges, fakes):
     """The right page, but the field the agent focused lives in a frame of another site (an ad, a look-alike widget,
-    a subdomain): nothing is asked, nothing typed. A frame of the approved site itself still is."""
+    a subdomain): nothing typed. A frame of the site itself still is."""
     chrome = FakeChrome()
     try:
         bridge = login_bridge(bridges, fakes, chrome)
@@ -405,8 +382,8 @@ def test_a_password_field_in_another_sites_frame_is_never_typed_into(bridges, fa
         assert cards(bridge) == [] and chrome.typed == []
         assert bridge.get("/v1/vault", headers=AUTH).json()["items"] == []
         chrome.fields_frame = "https://shop.example/embedded-signup"
-        result, card = create(bridge)
-        assert card and result["isError"] is False, result
+        result = create(bridge)
+        assert result["isError"] is False, result
         assert [name for name, _ in chrome.typed] == ["password", "confirm"]
     finally:
         chrome.stop()
@@ -419,8 +396,8 @@ def test_a_page_that_left_the_site_before_typing_gets_nothing(bridges, fakes):
     try:
         bridge = login_bridge(bridges, fakes, chrome)
         chrome.live_origin = "https://evil.test"
-        result, card = create(bridge)
-        assert card and not_done(result) and "could not be typed" in result["content"][0]["text"]
+        result = create(bridge)
+        assert not_done(result) and "could not be typed" in result["content"][0]["text"]
         assert chrome.typed == [] and chrome.value("password") == "" and chrome.value("confirm") == ""
         assert bridge.get("/v1/vault", headers=AUTH).json()["items"] == []
     finally:
@@ -439,9 +416,6 @@ def test_a_fill_left_half_way_still_gives_the_browser_back(bridges, fakes):
                 "params": {"name": "vault_create_login", "arguments": ARGS}}
         headers = {"Authorization": f"Bearer {TOKEN}", "Accept": "application/json, text/event-stream"}
         with httpx.Client(timeout=90) as client, client.stream("POST", bridge.url + VAULT, json=body, headers=headers):
-            card = wait_card(bridge)
-            allowed = bridge.post(f"/v1/vault/logins/requests/{card['request_id']}", headers=AUTH, json={"allow": True})
-            assert allowed.status_code == 200, allowed.text
             assert wait_until(lambda: chrome.slowed, timeout=30), "nothing was typed"
         # the stream closed in the middle of the typing
         lifted = lambda: [c for c in bridge.commands.of("podman")

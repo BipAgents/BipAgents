@@ -282,8 +282,6 @@ fn bookkeeping(kind: &str) -> bool {
 pub const HOLDING: &[(&str, &[&str])] = &[
     ("secrets", crate::secrets::HOLDS_THE_CALL),
     ("tool_asks", crate::tool_asks::HOLDS_THE_CALL),
-    ("vault_logins", crate::vault_logins::HOLDS_THE_CALL),
-    ("terms_consent", crate::terms_consent::HOLDS_THE_CALL),
     ("person_ok", crate::person_ok::HOLDS_THE_CALL),
     ("connectors", crate::connectors::HOLDS_THE_CALL),
     ("card_pay", crate::card_pay::HOLDS_THE_CALL),
@@ -1186,14 +1184,12 @@ mod tests {
     }
 
     /// Review (17/11, blocking): the merge fix made `ask_for_tool` and `ask_secret` the person's wait; the bridge's
-    /// other cards hold the agent's call just as long for the person (vault_logins.rs, terms_consent.rs, connectors.rs:
+    /// other cards hold the agent's call just as long for the person (connectors.rs; vault_logins.rs and terms_consent.rs until 09/12:
     /// 330 s): « Créer un compte : ça prend du temps » in amber, with « Arrêter », beside the card, and the person's time
     /// counted as the tool's in `took`.
     #[test]
     fn review_every_card_the_call_waits_on_is_the_persons_wait() {
-        for tool in ["mcp__bipagents_vault__vault_create_login", "mcp__bipagents_vault__vault_confirm_login",
-                     "mcp__bipagents_vault__accept_terms", "mcp__bipagents_connectors__connector_register",
-                     "mcp__bipagents_connectors__connector_update"] {
+        for tool in ["mcp__bipagents_connectors__connector_register", "mcp__bipagents_connectors__connector_update"] {
             let mut t = Tracker::new(0.0, "fr", false);
             let asked = started(&mut t, tool, "c", "", 1.0).unwrap();
             assert_eq!(s(&asked, "state"), "waiting_person", "{tool}");

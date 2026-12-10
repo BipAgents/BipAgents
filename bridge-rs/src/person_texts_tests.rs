@@ -129,8 +129,8 @@ fn texts(lang: &str) -> Vec<(&'static str, String)> {
         };
         add("secret card", crate::secrets::sentence(lang, "Sam", &request));
     }
-    add("terms card", crate::terms_consent::sentence(lang, "Sam", "shop.test", "I accept the terms"));
-    add("account card", crate::vault_logins::sentence(lang, "Sam", "shop.test", "sam@example.com"));
+    add("terms line", crate::terms_consent::sentence(lang, "Sam", "shop.test", "I accept the terms"));
+    add("account line", crate::vault_logins::sentence(lang, "Sam", "shop.test", "sam@example.com"));
     let mail = crate::triggers::Trigger {
         agent: "sam".into(),
         name: "Bills".into(),

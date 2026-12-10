@@ -324,20 +324,10 @@ pub struct SandboxConfig {
     pub registries: Vec<String>,
     /// The proxy's image (default: the agents' sandbox image, already on this machine).
     pub image: String,
-    /// The send guard (send_guard.rs): KB an agent may send per hour to one site its person did not validate, and per
-    /// day across such sites (None: the defaults, 64 and 256).
-    pub send_site_kb_hour: Option<u64>,
-    pub send_day_kb: Option<u64>,
-    /// The send guard's other limits (None: the proxy's own defaults; 0 lets nothing pass): KB a held site (a card
-    /// waits, or refused) may still take per hour, and all held sites of an agent together; MB sent to the package
-    /// registries per agent per hour and per day; MB of the browser's free small records per site per hour and per
-    /// agent per day (11/11 audit: to calibrate from the proxy's `usage.json` without a release).
-    pub send_held_site_kb_hour: Option<u64>,
-    pub send_held_kb_hour: Option<u64>,
+    /// MB sent to the package registries per agent per hour and per day (None: the proxy's own defaults; 0 lets
+    /// nothing pass). Nothing else an agent sends is limited since 09/12 (send_check.rs).
     pub registry_send_mb_hour: Option<u64>,
     pub registry_send_mb_day: Option<u64>,
-    pub browser_free_mb_site_hour: Option<u64>,
-    pub browser_free_mb_day: Option<u64>,
     /// The offer's limits (None: on for an offer place, off on a self-install; 0: off): MB an agent may download per
     /// day, new connections per agent per minute, CPUs per sandbox (podman `--cpus`), the piracy/tracker blocklist.
     pub download_day_mb: Option<u64>,
@@ -352,6 +342,9 @@ pub struct SandboxConfig {
     pub slice_dir: Option<String>,
     /// Where the blocklist comes from (domains, one per line, `#` comments; fetched weekly).
     pub blocklist_urls: Vec<String>,
+    /// Where the public phishing, scam and ransomware lists come from (send_check.rs; fetched weekly, on every
+    /// install; empty: none).
+    pub danger_urls: Vec<String>,
 }
 
 impl Default for SandboxConfig {
@@ -361,14 +354,8 @@ impl Default for SandboxConfig {
             subnet: "10.233.80.0/24".into(),
             registries: crate::sandbox::REGISTRIES.iter().map(|s| s.to_string()).collect(),
             image: String::new(),
-            send_site_kb_hour: None,
-            send_day_kb: None,
-            send_held_site_kb_hour: None,
-            send_held_kb_hour: None,
             registry_send_mb_hour: None,
             registry_send_mb_day: None,
-            browser_free_mb_site_hour: None,
-            browser_free_mb_day: None,
             download_day_mb: None,
             connections_per_minute: None,
             cpus: None,
@@ -376,6 +363,7 @@ impl Default for SandboxConfig {
             memory_mb: None,
             slice_dir: None,
             blocklist_urls: crate::send_guard::BLOCKLIST_URLS.iter().map(|s| s.to_string()).collect(),
+            danger_urls: crate::send_check::DANGER_URLS.iter().map(|s| s.to_string()).collect(),
         }
     }
 }
@@ -401,7 +389,7 @@ pub struct BrowserConfig {
     pub timezone: String,
     /// Started when the agent uses it, stopped after this long unused; 0: always on.
     pub idle_minutes: u32,
-    /// How long an agent's turn waits for the person's « Oui / Non » to a site's terms (terms_consent.rs), seconds.
+    /// How long an agent's turn waits for the person's « Oui / Non » on a card while its call waits (person_ok.rs), seconds.
     pub consent_seconds: u32,
 }
 
@@ -1790,14 +1778,8 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
             _ => defaults.registries,
         },
         image: s(sandbox_t, "image", ""),
-        send_site_kb_hour: opt_u(sandbox_t, "send_site_kb_hour")?,
-        send_day_kb: opt_u(sandbox_t, "send_day_kb")?,
-        send_held_site_kb_hour: opt_u(sandbox_t, "send_held_site_kb_hour")?,
-        send_held_kb_hour: opt_u(sandbox_t, "send_held_kb_hour")?,
         registry_send_mb_hour: opt_u(sandbox_t, "registry_send_mb_hour")?,
         registry_send_mb_day: opt_u(sandbox_t, "registry_send_mb_day")?,
-        browser_free_mb_site_hour: opt_u(sandbox_t, "browser_free_mb_site_hour")?,
-        browser_free_mb_day: opt_u(sandbox_t, "browser_free_mb_day")?,
         download_day_mb: opt_u(sandbox_t, "download_day_mb")?,
         connections_per_minute: opt_u(sandbox_t, "connections_per_minute")?,
         cpus: match get(sandbox_t, "cpus") {
@@ -1810,6 +1792,10 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         blocklist_urls: match get(sandbox_t, "blocklist_urls") {
             Some(Value::Array(items)) => items.iter().map(|u| py::py_str(u).trim().to_string()).collect(),
             _ => defaults.blocklist_urls,
+        },
+        danger_urls: match get(sandbox_t, "danger_urls") {
+            Some(Value::Array(items)) => items.iter().map(|u| py::py_str(u).trim().to_string()).collect(),
+            _ => defaults.danger_urls,
         },
     };
     if !["auto", "on", "off"].contains(&sandbox.isolate.as_str()) {

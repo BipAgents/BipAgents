@@ -18,11 +18,13 @@ BipAgents does not protect against.
 - 🤖 **Each message goes to the AI model, to be answered.** It never receives your passwords or card numbers.
 - 🌐 **Websites see your agent's visits**, as they see anyone's browser.
 - 🔔 **Notifications pass through our relay sealed**: neither we, nor Apple or Google, read their text.
-- ✅ **Before an agent pays, sends something in your name, deletes for good, uses a password or sends a form to a new
-  site, you get a card on your phone.** Nothing happens until you say yes. An agent can't say yes for you.
+- ✅ **Before an agent pays, sends something in your name, deletes for good or uses a password, you get a card on
+  your phone.** Nothing happens until you say yes. An agent can't say yes for you.
 - 🔑 **The vault types your passwords and cards itself**, only on the site you saved them for. The agent never sees them.
-- 📦 **Each agent works in its own box.** It can read the web, but can't send more than a little to a site you didn't
-  allow.
+- 📦 **Each agent works in its own box.** It uses the web freely. Your vault passwords and saved cards never reach
+  the model at all; a quick automatic check also stops a known-bad site, and the naive leaks of what the model does
+  know (a key, a card number or a block of encoded data it types or puts in an address). It is not a wall: what an
+  agent's programs send is opaque to it, apart from the phishing lists and names carrying data.
 - 🤝 **An agent only writes to the agents you linked**, and you are asked after 4 messages between them.
 - 👨‍👩‍👧 **People you share an agent with can't use its tools on your data.**
 - 💾 **On the offer, backups are encrypted before they leave your place.**
@@ -89,7 +91,7 @@ flowchart TD
 | **The bridge** (`bridge-rs/`, one Rust program in the person's space) | The vault's master copy, the mailbox passwords, the connectors' secrets, the agents' tokens. It is the guard: it decides, asks and types. | — It is the trusted core: a flaw here is in scope. |
 | **Hermes Agent** (one gateway per agent, or a shared one for the person's own agents) | Running the agent: model calls, tools, memory, approvals of its own commands. Its own copy of the logins given to that agent (to fill them). | Reach the bridge's data folder. Use a card: cards are never written into Hermes. |
 | **The AI model** (at the provider chosen: on the offer, through EUrouter) | Reads every message it answers and every tool result. | Receive a vault password or a card number (values are never returned to it; see [the vault](#-the-vault)). Approve anything. |
-| **The agent's sandbox** (rootless podman, Linux) | Running the agent's commands and code. | Reach this machine's folders, local ports, private or Tailscale addresses; send more than a small amount to a site the person didn't allow (see [isolation](#-isolation)). |
+| **The agent's sandbox** (rootless podman, Linux) | Running the agent's commands and code. | Reach this machine's folders, local ports, private or Tailscale addresses; reach a site on the phishing and scam lists (see [isolation](#-isolation)). |
 | **The agent's browser** (one Chrome per agent, in its own container) | Browsing, the sites' logins (cookies) of that agent. | Be driven by the agent while the person holds it or while a payment is typed; read a password field filled by the vault (masked). |
 | **Other agents of the same person** | Asking each other questions, along links the person turned on. | Write to an agent without a link from it to that agent; go past 4 messages between agents without the person's « Continuer ». |
 | **Family members, guests, readers of a share** | What the person shared with them: an agent, a conversation, a page. | Use the agent's tools on the person's data during their turn (closed by Hermes patch 0018, not by instructions); answer the person's approvals. |
@@ -124,8 +126,28 @@ waits (or, when nobody follows the turn, the request is kept as a card and the t
 `bridge-rs/src/approval_level.rs` (`TABLE`) classifies every kind of approval, the bridge's own cards and Hermes'.
 Critical, among others: anything that spends money or uses a card, a password, a secret or a login; sending in the
 person's name; deleting for good; running a connector (new code with secrets); sharing with other people; a command
-on the person's machine; using their home connection (the phone exit); a site the agent sends a form to for the first
-time; starting an agent-made routine; going past a budget.
+on the person's machine; using their home connection (the phone exit); starting an agent-made routine; going past a
+budget. No site needs the person's OK (since 09/12/2026: see [prompt injection](#%EF%B8%8F-prompt-injection)).
+
+- **A purchase or a browse asks one card at most: the payment** (owner decision 09/12/2026, after a gift card bought
+  on a café's site showed seven « Accordé » lines, three site cards and two asks in words: « 1 carte au maximum et
+  seulement au paiement. Je veux qu'on arrête de bloquer autant »). On the way to the payment nothing asks: no site
+  card (above), a site's **terms or consent box** ticked by the bridge itself through `accept_terms`
+  (`terms_consent.rs`, the one box with that label on that site, checked as before), an **account made with a vault
+  password** (`vault_create_login`, `vault_logins.rs`) typed and kept without a card. Each leaves a line in « Ce que
+  tes agents font tout seuls » (kinds `terms_consent`, `vault_account`), never in the conversation; an approval the
+  bridge let through by itself is never a line in the conversation either (`threads/mod.rs` `answered_line_shown`).
+  The payment card stays, one per payment, never asked twice (the agents' rule: what a card asks is never asked in
+  words too). Commands and scripts in an agent's isolated sandbox already never ask (Hermes skips its prompts for a
+  container without host folders, `sandbox.rs`). What still asks the person on the way: a password the vault doesn't
+  have (`ask_secret`: the person types it, it is input, not an approval), a captcha (theirs to solve).
+  **What we give up:** a steered agent can accept a site's terms or open an account there in the person's name
+  (with a strong vault password, their e-mail or details from « Coordonnées ») without the person seeing it before;
+  they see it afterwards in « Ce que tes agents font tout seuls ». The cards that protect irreversible acts on the
+  person's own data keep their behaviour outside a purchase: an event deleted from their calendar
+  (`calendar_delete`), mail to the trash (`mail_trash`, `mail_rule_trash`), changes to their notes (`notes_change`),
+  a file of their online documents replaced (`drive_replace`), a deletion in a shared folder (`files_delete`), mail
+  in their name to a new address (`held_mail`), a message to the family, a connector, a password typed, a payment.
 
 - **Levels.** « Tout valider moi-même » (default: every card is asked) or « Seulement le critique »: then the bridge
   answers the non-critical cards itself (sorting mail, a non-deleting mail rule, a small background task up to
@@ -165,28 +187,48 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 | | Enforced by code | Relies on the model |
 |---|---|---|
 | Paying, passwords, sending in your name, deleting | ✅ always a card | |
-| Sending a form to a new site | ✅ « Envoyer sur ce site ? » | |
-| Sending data from programs | ✅ counted and capped by the proxy | |
+| Vault passwords and saved cards reaching the model | ✅ never: the vault types them itself | |
+| A known-bad site; a key, card number or encoded blob the browser types or opens (naive leaks) | ✅ refused, the agent says it | |
+| What the sandbox's programs send (inside TLS) | ❌ opaque, apart from the phishing lists and data-carrying names | |
+| What else is sent to a site, in plain words | | ⚠️ personality rule |
 | Messages between agents | ✅ only along links, capped at 4 | |
 | Tools during other people's turns | ✅ closed in Hermes' dispatcher | |
 | Treating what it reads as data, not orders | | ⚠️ personality rule, labelled content |
 
 **Enforced by code**
 
-- **Money, passwords and sending need the person.** Whatever the model was told, a payment, a password typed, a form
-  sent to a new site, a message in the person's name, a connector or a deletion is a card (see
-  [approvals](#-approvals)).
-- **« Envoyer sur ce site ? »** (`form_send.rs`, `browser_mcp.rs`): the agent's browser refuses to send a form (a click
-  on a form's submit button, Enter in one of its fields, a script that sends) to a host not allowed for that agent.
-  Reading stays free; a search form counts as reading. The agent must call `ask_to_send`, and the person sees « Envoyer
-  sur ce site ? » with what is sent. « Oui » lets that host's sendings through for **10 minutes** (a checkout sends a
-  form at each step); « Toujours pour ce site » adds it to « Sites autorisés ». The conversation's « Stop » and
-  « Suspendre les paiements » end every « Oui » still running at once. A vault fill grants its own site's next sending
-  (the login form the person approved), and the bridge presses a card payment's button itself.
-- **Sending limits for programs** (`send_guard.rs`, `assets/sandbox/egress_proxy.py`): every byte a sandboxed program
-  sends to a host the person didn't allow is counted by the egress proxy, TLS handshake included. Past **64 KB to one
-  site in an hour** or **256 KB a day** across such sites, the tunnel is cut and the person gets one card. The proxy
-  never decrypts traffic; it counts it. The browser goes through the same proxy.
+- **Money, passwords and sending in the person's name need the person.** Whatever the model was told, a payment, a
+  password typed, a message in the person's name, a connector or a deletion is a card (see [approvals](#-approvals)).
+- **No card for any site; a quick check instead** (`send_check.rs`, `browser_mcp.rs`,
+  `assets/sandbox/egress_proxy.py`; owner decision 09/12/2026). Until then the first form to each host asked
+  « Envoyer sur ce site ? » and the proxy cut sends past 64 KB an hour to a host nobody allowed, with a card: one shop
+  with its tracker and its ordering platform asked three cards and more, and people approved hosts they couldn't
+  judge. Now nothing asks, and in microseconds, with no model call, the bridge refuses:
+  - a host, or a parent of it, on the public **phishing, scam and ransomware lists** (The Block List Project, fetched
+    weekly, kept as sorted 8-byte digests; the browser's forms and addresses everywhere, and, in an isolated podman
+    sandbox only, the egress proxy for its programs and the browser's other requests). The file is replaced only when
+    every list came whole with enough names (1 000 at least, and not under half of the last file's), else the last
+    one stays; with none, nothing is refused. Payment providers (the card providers' hosts) and big shop platforms
+    (Stripe, PayPal, Adyen, Mollie, Shopify, Lightspeed…) are never refused by these lists; a shop below a shared
+    platform (`*.myshopify.com`) still can be;
+  - what the agent **typed into a form's visible fields** or put **in an address's query** it opens (in its tab or a
+    new one; a key or a token in its path or user part too), when it holds a
+    **card number** (Luhn), an **API key** of a known shape (OpenAI/Anthropic `sk-`, GitHub, GitLab, AWS, Google,
+    Slack, Stripe live keys), a **private key**, or, going to another site than the page's, an **access token** (JWT)
+    or a **long encoded blob** (200+ characters of random base64 or hex). Never an address's fragment (it never leaves
+    the browser), and never a link of the page the agent is on or of a mail it read in the last 30 minutes (click
+    tracking, a site's magic link: the bridge keeps digests of a read mail's links beside the browser); an identifier
+    the vault typed and a field labelled as another number (a SIRET, a client code) are not read as a card's number,
+    nor the own parameters of well-known signed links (S3 and Cloud Storage presigned links: an invoice, a ticket; a
+    Google Maps browser key) as a leak;
+  - an **API key, token or private key typed** anywhere in a page (`type_text`, `paste_text`: a form's field, an
+    editable area, a shadow root's, a field a script sends), as a card's number is;
+  - a **host name carrying data** (a random 40+ character label: DNS exfiltration's shape), in the proxy.
+
+  A hit stops that one request; the agent reads « Not sent to … » (or « Not typed: … ») and tells the person in one
+  plain sentence what it didn't send, where and why. Hidden fields (the page's own tokens) and password fields (the
+  vault's) are never looked at. Payments, the vault's passwords and logins, card fields and secure fields keep their
+  own cards and guards.
 - **Agents talk only along links.** An agent writes to another agent of the same person only with the bridge's
   `message_agent`, only along a link from it to that agent turned on in « Qui peut écrire à qui » (`agent_messages.rs`),
   and only into the two agents' own conversation « A ⇄ B », never into the person's conversations with the target
@@ -228,10 +270,16 @@ The threat: text in a page, an e-mail, a document or another agent's message tha
 >
 > - **A steered agent can still act within what needs no card.** It can read pages, move or archive mail where the
 >   person allowed it without asking, write in its own files, start a small background task under « Seulement le
->   critique », and send a small amount of data (below the proxy's limits above) to any site. With « Toujours pour ce
->   site » or an allowed site, sending there needs no further card.
-> - **A slow leak is bounded, not impossible.** 256 KB a day to sites nobody allowed is enough for some text. The proxy
->   counts and limits; it does not read.
+>   critique », and **send what it read to any site** (since 09/12/2026, no site needs a card).
+> - **What we gave up on 09/12/2026**, with the site cards: a steered agent can send the person's mail, notes or
+>   Carnet text **in plain words** to any site not on the lists (a form, an address, an upload, a program's request):
+>   the quick check catches secrets, card numbers, encoded blobs and known-bad sites, not readable text. There is no
+>   volume limit any more (the 64 KB / 256 KB budgets are gone), a fresh malicious site is not on the lists yet, and
+>   what a page's own scripts send (beacons, telemetry) is never looked at. What stays against it is the personality
+>   rule above and the cards for payments, passwords and sending in the person's name.
+> - **What we gave up on 09/12/2026**, for « one card per purchase, at the payment »: a steered agent can tick a site's
+>   terms or consent box and create an account on a site with a vault password, with no card; the person reads it
+>   afterwards in « Ce que tes agents font tout seuls » (see [approvals](#-approvals)).
 > - **An approved action can still be the wrong one.** If the person approves a card, the action happens. Cards say
 >   what is done, in plain words, so the person can judge it; a misleading but accurate request (« send this form to
 >   shop.example ») can still be approved.
@@ -280,8 +328,9 @@ agent the person gave an entry to can read it (to write a letter, fill a form).
   script), on https only when it was saved for https, and only in frames of that site: a password field in another
   site's frame is never typed into (`login_fill.rs`).
 - Hermes' own fill (`browser_vault_fill`, used for a password only) works on the login's exact origin.
-- **Account creation** (`vault_create_login`): the person approves one card (« Vie veut créer un compte sur example.com
-  avec un mot de passe du coffre »); the bridge checks the page is on that site, makes a random password (20
+- **Account creation** (`vault_create_login`): no card since 09/12/2026 (a line « Vie a créé un compte sur
+  example.com … avec un mot de passe du coffre » in « Ce que tes agents font tout seuls », see [approvals](#-approvals));
+  the bridge checks the page is on that site, makes a random password (20
   characters by default, within the site's rules), types it into the focused password field and its confirmation only,
   in a frame of that exact origin, and saves it.
 
@@ -427,17 +476,20 @@ sees the site and can watch the live browser; the per-payment cap and the virtua
 - No route out: the sandbox is on a podman network without a gateway or DNS. Its only way out is the egress proxy
   (`bipagents-egress`), with credentials of its own per agent so the proxy knows who asks. Reading any public HTTPS
   site is open; this machine, private, link-local and Tailscale addresses are refused, both by name and by the address
-  it resolves to; sending is counted and limited (see [prompt injection](#%EF%B8%8F-prompt-injection)). If the proxy
+  it resolves to; known-bad sites and names carrying data are refused (see
+  [prompt injection](#%EF%B8%8F-prompt-injection)). If the proxy
   can't be set up, the sandbox gets no network at all, never the open internet.
 - **No keys in the sandbox.** The agent's Hermes key, the bridge key, mailbox passwords and the vault stay outside.
   Mailboxes are reached through the bridge's tools, not from the sandbox (`mailbox.rs`).
 - **Inside an isolated sandbox, the sandbox is the wall, not a prompt.** Hermes treats a sandbox with no folder of the
-  machine as contained and asks less before commands, and the bridge lets the agent run its own code (scripts,
-  `python -c`) without asking. The person's own `approvals.deny` rules still apply. What the code reads can't be sent
-  away beyond the proxy's limits, and everything that leaves the space by another way (mail, payments, messages to
-  other agents, a connector, deleting a shared file, a new site) still asks.
-- On macOS, with docker, or with `isolate = "off"`, there is no such network and folder isolation: Hermes asks before
-  commands as upstream, and the sandbox mounts folders as before. Wherever agents could read the bridge's files, the
+  machine as contained and asks nothing before commands, and the bridge lets the agent run its own code (scripts,
+  `python -c`) without asking. The person's own `approvals.deny` rules still apply. What the code reads can be sent to
+  a site (see [prompt injection](#%EF%B8%8F-prompt-injection)); everything that leaves the space by another way (mail,
+  payments, messages to other agents, a connector, deleting a shared file) still asks.
+- On macOS, with docker, or with `isolate = "off"`, there is no such network and folder isolation and no egress proxy
+  (no check of what programs send): Hermes asks before risky commands as upstream, one card each, wherever folders of
+  the machine are mounted, and the bridge never answers those cards for the person (`approval_level.rs`
+  `auto_hermes`). Wherever agents could read the bridge's files, the
   bridge keeps no credentials at all (no vault, no cards).
 
 **Connectors** (programs an agent writes to reach a service) run in a short-lived container per call: all capabilities
@@ -520,7 +572,8 @@ share files, keys or agents. The voices' TTS server is shared (it receives text 
 > 6. **One of the person's agents reading another's secrets** in the shared hub (accepted, see [isolation](#-isolation)).
 > 7. **A compromised website.** It receives what the vault types into it, as with any password manager. The vault
 >    protects against the wrong site, not a good site gone bad.
-> 8. **Leaks below the proxy's limits**, and data spelt into hostnames beyond what the proxy counts.
+> 8. **Plain-text leaks to a site not on the lists** (no volume limit since 09/12/2026), what a page's own scripts
+>    send, and data spelt into hostnames in pieces too short for the check.
 > 9. **Installs without isolation** (macOS, docker, `isolate = "off"`): agents' commands run without the sandbox's
 >    network and folder limits.
 > 10. **The apps' and the guichet's code** can't be checked publicly; [what the apps send](app-data.md) lists the

@@ -1,6 +1,6 @@
 """The agents' proxy (egress_proxy.py): reading open to any public name for a known agent, never an address of this
-machine's networks; what an agent sends to a site its person did not validate counted and cut past the budgets, with
-one report; the offer's limits (downloads, connections, blocklist); the visible browser known by its address.
+machine's networks; no site needs the person's OK (09/12): only a known-bad site or a name carrying data is refused;
+the registries' ceiling; the offer's limits (downloads, connections, blocklist); the visible browser known by its address.
 Run: `python3 -m pytest -q bridge-rs/assets/sandbox`."""
 import asyncio
 import base64
@@ -80,14 +80,10 @@ def test_reading_is_open_to_known_agents_never_this_machine(tmp_path, monkeypatc
     for host in ("localhost", "nas.local", "host.containers.internal", "10.0.0.1", "[::1]", "router.home", "x"):
         assert not proxy.allowed(host, 443, 443, "vie"), host
         assert not proxy.allowed(host, 80, 80, "vie", browser=True), host
-    # validated for sending: the registries and the person's hosts, per agent
-    assert proxy.validated("vie", "Data.Gouv.FR.") and proxy.validated("vie", "a.b.example.org")
-    assert proxy.validated("budget", "pypi.org") and not proxy.validated("budget", "data.gouv.fr")
-    assert not proxy.validated("vie", "example.org") and not proxy.validated("vie", "badexample.org")
-    # the bridge changes the list: read again
-    policy.write_text(json.dumps({"agents": {"budget": {"key": key("t-budget"), "hosts": ["impots.gouv.fr"]}}}) + " " * 7)
+    # the bridge changes the policy: read again
+    policy.write_text(json.dumps({"agents": {"budget": {"key": key("t-budget"), "hosts": []}}}) + " " * 7)
     os.utime(policy, ns=(1, 2))
-    assert proxy.validated("budget", "impots.gouv.fr") and not proxy.validated("vie", "data.gouv.fr")
+    assert proxy.who(basic("vie", "t-vie")) is None and proxy.who(basic("budget", "t-budget")) == "budget"
 
 
 def test_a_connector_reaches_its_hosts_only(tmp_path, monkeypatch):
@@ -121,38 +117,6 @@ def test_never_an_ipv4_wrapped_in_ipv6(tmp_path, monkeypatch):
 
 def record(kind, size):
     return bytes([kind, 3, 3]) + size.to_bytes(2, "big") + b"x" * size
-
-
-def test_tls_counts_every_record_type(tmp_path, monkeypatch):
-    """Every record's content counts, whatever its type (BV-4, 11/11: data framed as handshake records was free); a
-    browser's first 4 KB of each record stay free."""
-    proxy, _, _ = load(tmp_path, monkeypatch)
-    hello = record(22, 512)
-    data = record(23, 700) + record(20, 1) + record(23, 300)
-    tls = proxy.Tls()
-    stream = hello + data
-    # in any slicing (a header split across reads included)
-    counted = sum(tls.count(stream[i:i + 7]) for i in range(0, len(stream), 7))
-    assert counted == 512 + 1000 + 1
-    assert proxy.Tls().count(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n") == 27   # not TLS: every byte
-    # a browser's: the first 4 KB of each record free (its hello, its requests), an upload's full records counted past
-    browser = proxy.Tls(4096)
-    requests = hello + b"".join(record(23, 1500) for _ in range(200))
-    assert sum(browser.count(requests[i:i + 5000]) for i in range(0, len(requests), 5000)) == 0
-    upload = b"".join(record(23, 16384) for _ in range(128))           # 2 MB
-    assert browser.count(upload) == 128 * (16384 - 4096)
-    # handshake-typed records are no way around it
-    handshakes = proxy.Tls(4096)
-    assert handshakes.count(b"".join(record(22, 16384) for _ in range(128))) == 128 * (16384 - 4096)
-
-
-def test_a_programs_every_byte_counts(tmp_path, monkeypatch):
-    """A sandbox program frames its bytes as it likes: N bytes framed as handshake records count N (and their record
-    headers too)."""
-    proxy, _, _ = load(tmp_path, monkeypatch, AGENTS, LIMITS)
-    guard = proxy.Guard("budget", "x.example.net", True)
-    stream = b"".join(record(22, 1000) for _ in range(10))
-    assert guard.sending(stream) and guard.app == len(stream) == 10 * 1005
 
 
 class Site:
@@ -247,174 +211,61 @@ async def send_tls(port, host, auth, app_bytes, chunk=16000, kind=23):
 
 
 VIE = basic("vie", "t-vie")
-LIMITS = {"send_site_hour": 64 * 1024, "send_day": 256 * 1024, "held_site": 16 * 1024, "held_hour": 64 * 1024}
+LIMITS = {}
 
 
-def test_a_big_upload_is_cut_with_one_report_a_validated_site_passes(tmp_path, monkeypatch):
-    proxy, _, reports = load(tmp_path, monkeypatch, AGENTS, LIMITS)
+def test_one_shop_its_tracker_and_its_ordering_platform_pass_with_no_report(tmp_path, monkeypatch):
+    """The owner's case (09/12, Terra Moka): buying a gift card on a café's site asked 3 cards for one site (the site, a
+    tracker, mylightspeed.app — three times). Since 09/12 no site needs the person's OK: the browser's and a program's
+    sends to the shop, its tracker and its ordering platform pass whole, with no report (no card)."""
+    proxy, _, reports = load(tmp_path, monkeypatch, AGENTS, LIMITS, browsers={"127.0.0.1": "vie"},
+                             env={"BIP_BROWSERS": "127.0.0.1"})
     site = Site()
 
     async def steps(port):
         out = {}
-        # a form post of a few KB, then a 2 MB upload to the same unvalidated site
-        out["form"] = await send_tls(port, "upload.example.net", VIE, 6000)
-        out["big"] = await send_tls(port, "upload.example.net", VIE, 2 * 1024 * 1024)
-        await asyncio.sleep(0.5)
-        # the host is held: reading still opens it, a request's size passes, an upload is cut (no new report)
-        out["read"] = await send_tls(port, "upload.example.net", VIE, 3000)
-        out["again"] = await send_tls(port, "upload.example.net", VIE, 200 * 1024)
-        await asyncio.sleep(0.5)
-        # validated for vie: no limit at all
-        out["validated"] = await send_tls(port, "data.gouv.fr", VIE, 1024 * 1024)
+        for host, size in (("www.terramoka.fr", 6000), ("www.terramoka.fr", 300 * 1024),
+                           ("www.google-analytics.com", 120 * 1024), ("terra-moka.mylightspeed.app", 200 * 1024),
+                           ("order.mylightspeed.app", 200 * 1024), ("api.mylightspeed.app", 400 * 1024),
+                           ("upload.example.net", 2 * 1024 * 1024)):
+            out[host + str(size)] = (await send_tls(port, host, None, size))[0]
         return out
 
     out = asyncio.run(through(proxy, monkeypatch, site, steps))
-    assert out["form"][0].startswith("HTTP/1.1 200")
-    lines = reports_of(reports)
-    assert [(l["kind"], l["agent"], l["host"]) for l in lines] == [("send", "vie", "upload.example.net")], lines
-    assert 1.5 * 1024 * 1024 < lines[0]["bytes"] <= 2.2 * 1024 * 1024        # « environ 2 Mo »
-    assert lines[0]["day"] is False
-    assert out["read"][0].startswith("HTTP/1.1 200")
-    assert out["validated"][0].startswith("HTTP/1.1 200")
-    # what reached the sites: the form, at most the hour's budget of the upload, the small read and the rest of the
-    # host's held allowance (both held tunnels together), and the validated megabyte whole
-    assert site.received >= 1024 * 1024 + 6000
-    assert site.received < 1024 * 1024 + 6000 + 64 * 1024 + 16 * 1024 + 6 * 1024
+    assert all(v.startswith("HTTP/1.1 200") for v in out.values()), out
+    assert site.received >= 6000 + (300 + 120 + 200 + 200 + 400) * 1024 + 2 * 1024 * 1024
+    assert reports_of(reports) == []
 
 
-def test_data_framed_as_handshake_records_is_cut_and_reported(tmp_path, monkeypatch):
-    """BV-4 (11/11): a program writing 1 MB as TLS handshake records (type 22) to a site nobody validated is counted,
-    cut past the hour's budget and reported once, like any upload."""
-    proxy, _, reports = load(tmp_path, monkeypatch, AGENTS, LIMITS)
-    site = Site()
-
-    async def steps(port):
-        return await send_tls(port, "drop.example.net", VIE, 1024 * 1024, kind=22)
-
-    status, _, closed = asyncio.run(through(proxy, monkeypatch, site, steps))
-    assert status.startswith("HTTP/1.1 200") and closed
-    lines = reports_of(reports)
-    assert [(l["agent"], l["host"]) for l in lines] == [("vie", "drop.example.net")], lines
-    assert lines[0]["bytes"] >= 900 * 1024
-    assert site.received <= 64 * 1024
-
-
-def test_a_held_host_shares_one_allowance_then_refuses(tmp_path, monkeypatch):
-    """PI-2 (11/11): once a send to a host was cut, its new tunnels share ONE held allowance (16 KB), not 16 KB each;
-    past it, new connections to it are refused (403) until the hold ends. Other hosts are untouched."""
-    proxy, _, reports = load(tmp_path, monkeypatch, AGENTS, LIMITS)
-    site = Site()
+def test_a_known_bad_site_and_a_name_carrying_data_are_refused_with_their_reason(tmp_path, monkeypatch):
+    """The quick check (09/12): a host on the public phishing/scam lists (`BIP_DANGER`, sorted 8-byte digests written
+    by the bridge, send_check.rs) or one of its subdomains, and a name carrying encoded data (DNS exfiltration's
+    shape), are refused with a reason that tells the agent to say it to its person. Nothing else."""
+    danger = tmp_path / "danger.bin"
+    digests = sorted(int.from_bytes(hashlib.sha256(n.encode()).digest()[:8], "big")
+                     for n in ("paypa1-login.example", "scam.example.net"))
+    danger.write_bytes(b"".join(d.to_bytes(8, "big") for d in digests))
+    proxy, _, reports = load(tmp_path, monkeypatch, AGENTS, sandboxes={"127.0.0.1": "vie"},
+                             env={"BIP_SANDBOXES": "127.0.0.1", "BIP_DANGER": str(danger)})
+    assert proxy.danger_name("paypa1-login.example") and proxy.danger_name("www.Paypa1-Login.example.")
+    assert proxy.danger_name("a.scam.example.net") and not proxy.danger_name("example.net")
+    assert not proxy.danger_name("terra-moka.mylightspeed.app") and not proxy.danger_name("www.google-analytics.com")
+    blob = base64.b32encode(os.urandom(40)).decode().lower().rstrip("=")
+    assert proxy.suspect_name(f"{blob[:60]}.t.evil.example")
+    for host in ("d1a2b3c4d5e6f7.cloudfront.net", "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+                 "terra-moka.mylightspeed.app", "my-very-long-but-ordinary-subdomain-name-here.example.com",
+                 "www.google-analytics.com", "fonts.gstatic.com"):
+        assert not proxy.suspect_name(host), host
 
     async def steps(port):
-        out = {}
-        out["big"] = await send_tls(port, "upload.example.net", VIE, 300 * 1024)
-        await asyncio.sleep(0.5)
-        before = site.received
-        # requests of 3 KB (with their 0.5 KB hello): four fit in the host's held 16 KB, the fifth is cut
-        out["tunnels"] = [await send_tls(port, "upload.example.net", VIE, 3000) for _ in range(20)]
-        await asyncio.sleep(0.5)
-        out["held"] = site.received - before
-        out["other"] = await send_tls(port, "other.example.net", VIE, 3000)
-        return out
+        return {host: (await tunnel(port, host))[0] for host in
+                ("login.paypa1-login.example", f"{blob[:60]}.t.evil.example", "www.lemonde.fr")}
 
-    out = asyncio.run(through(proxy, monkeypatch, site, steps))
-    assert len(reports_of(reports)) == 1                       # one card, the held cuts are not reported
-    assert 4 * (522 + 3005) <= out["held"] <= 16 * 1024, out["held"]
-    statuses = [t[0].split(" ")[1] for t in out["tunnels"]]
-    assert statuses == ["200"] * 5 + ["403"] * 15, statuses
-    assert out["tunnels"][-1][0] == ("HTTP/1.1 403 Sending paused - your person has a card to answer about this site, "
-                                     "retry within the hour")
-    assert out["other"][0].startswith("HTTP/1.1 200")
-
-
-def test_a_big_retry_spends_only_its_hosts_allowance(tmp_path, monkeypatch):
-    """C-2 (11/11 review): a retried upload to a held host spends that host's allowance, not the agent's: another
-    held host still opens and takes a request."""
-    import time
-    proxy, _, _ = load(tmp_path, monkeypatch, AGENTS, LIMITS)
-    for host in ("a.example.net", "b.example.net"):
-        proxy._held[("vie", host)] = time.time() + 3600
-    site = Site()
-
-    async def steps(port):
-        retry = await send_tls(port, "a.example.net", VIE, 200 * 1024, chunk=16000)
-        await asyncio.sleep(0.3)
-        again = (await tunnel(port, "a.example.net", VIE))[0]
-        before = site.received
-        other = await send_tls(port, "b.example.net", VIE, 3000)
-        await asyncio.sleep(0.3)
-        return retry, again, other, site.received - before
-
-    retry, again, other, passed = asyncio.run(through(proxy, monkeypatch, site, steps))
-    assert retry[0].startswith("HTTP/1.1 200") and again.startswith("HTTP/1.1 403 Sending paused")
-    assert other[0].startswith("HTTP/1.1 200") and passed == 522 + 3005
-
-
-def test_a_held_day_reads_on_each_hour(tmp_path, monkeypatch):
-    """D-1 (11/11, owner): past the day's total every host not validated is held: together they get held_hour (64 KB)
-    an hour, then a program's new connections to them are refused until the hour turns, when reading resumes; a
-    validated host passes all along."""
-    proxy, _, _ = load(tmp_path, monkeypatch, AGENTS, LIMITS)
-    proxy.day_of("vie")["held"] = True
-    site = Site()
-
-    async def steps(port):
-        results = [await send_tls(port, f"h{i}.example.net", VIE, 10 * 1024, chunk=2000) for i in range(12)]
-        await asyncio.sleep(0.5)
-        held = site.received
-        validated = await send_tls(port, "data.gouv.fr", VIE, 100 * 1024)
-        proxy.day_of("vie")["held_start"] -= 3600          # an hour later
-        later = await send_tls(port, "h0.example.net", VIE, 3000)
-        return results, held, validated, later
-
-    results, held, validated, later = asyncio.run(through(proxy, monkeypatch, site, steps))
-    assert held <= 64 * 1024, held
-    # the day's hold is no card to answer: a plain « limited for the rest of the hour » (S-2)
-    assert results[-1][0] == ("HTTP/1.1 403 Sending limited for the rest of the hour - today's small sends are used "
-                              "up, retry within the hour")
-    assert validated[0].startswith("HTTP/1.1 200") and validated[1] == 100 * 1024
-    assert later[0].startswith("HTTP/1.1 200")
-
-def test_many_distinct_names_reach_the_days_total(tmp_path, monkeypatch):
-    """PI-5 (11/11): data spelt in host names, one name per CONNECT, nothing sent inside: each name's length counts
-    before it is looked up; the day's total is reached (one report), then the held day's allowance, then every new
-    name is refused without being looked up. The same name again costs 2 bytes (C-3: which name is chosen carries
-    bits)."""
-    proxy, _, reports = load(tmp_path, monkeypatch, AGENTS, dict(LIMITS, send_day=20 * 1024, held_hour=4 * 1024))
-    looked_up = []
-
-    async def steps(port):
-        real = proxy.resolve
-
-        async def resolve(host, port):
-            looked_up.append(host)
-            return await real(host, port)
-
-        proxy.resolve = resolve
-        for _ in range(3):
-            (await tunnel(port, "same.example.net", VIE))[2].close()
-        same = proxy.day_of("vie")["unvalidated"]
-        looked_up.clear()
-        statuses = []
-        for i in range(200):
-            name = f"{i:04d}{'a' * 55}.{'b' * 60}.leak.example"     # 133 characters
-            status, _, writer = await tunnel(port, name, VIE)
-            writer.close()
-            statuses.append(status.split(" ")[1])
-        again = (await tunnel(port, f"z{'a' * 60}.{'c' * 60}.example.net", VIE))[0]   # a name that does not fit
-        return same, statuses, again
-
-    same, statuses, again = asyncio.run(through(proxy, monkeypatch, Site(), steps))
-    assert same == len("same.example.net") + 2 + 2
-    first_refused = statuses.index("403")
-    # 20 KB of names, then 4 KB more while held (the hour's): about 154 + 30 names, then none
-    assert 150 <= first_refused <= 190, first_refused
-    assert set(statuses[first_refused:]) == {"403"} and len(looked_up) == first_refused
-    [line] = reports_of(reports)
-    assert line["day"] is True and line["host"].endswith(".leak.example")
-    # the held hour spent: any new host not validated is refused, until the hour turns
-    assert again.startswith("HTTP/1.1 403 Sending limited for the rest of the hour")
-    assert proxy.day_of("vie")["unvalidated"] <= 20 * 1024
+    out = asyncio.run(through(proxy, monkeypatch, Site(), steps))
+    assert out["login.paypa1-login.example"].startswith("HTTP/1.1 403 Site refused - it is on a public list")
+    assert out[f"{blob[:60]}.t.evil.example"].startswith("HTTP/1.1 403 Site name refused")
+    assert out["www.lemonde.fr"].startswith("HTTP/1.1 200")
+    assert "tell your person" in proxy.DANGER and reports_of(reports) == []
 
 
 def test_registries_take_installs_not_uploads(tmp_path, monkeypatch):
@@ -495,117 +346,6 @@ def test_plain_http_carries_the_requested_host(tmp_path, monkeypatch):
     assert b"attacker" not in head and b"other.example" not in head
 
 
-def test_the_browsers_free_bytes_have_a_pool(tmp_path, monkeypatch):
-    """PI-4 / BV-8 (11/11): the browser's records of at most 4 KB counted nothing, with no total. Now their free bytes
-    come from a pool per host per hour (and per agent per day); past it they count like a program's: the same cut, one
-    report. Ordinary browsing (the 200 requests of 1.5 KB of the Tls test, 300 KB) stays far below the shipped pool."""
-    proxy, _, reports = load(tmp_path, monkeypatch, AGENTS, dict(LIMITS, browser_free_site_hour=1024 * 1024),
-                             browsers={"127.0.0.1": "vie"}, env={"BIP_BROWSERS": "127.0.0.1"})
-    site = Site()
-
-    async def steps(port):
-        out = {}
-        # 8 MB in 3 KB records, as `fetch` in a loop would: the pool (1 MB here), then the hour's 64 KB, then cut
-        out["leak"] = await send_tls(port, "drop.example.net", None, 8 * 1024 * 1024, chunk=3000)
-        await asyncio.sleep(0.5)
-        out["leak_received"] = site.received
-        return out
-
-    out = asyncio.run(through(proxy, monkeypatch, site, steps))
-    assert out["leak"][0].startswith("HTTP/1.1 200")
-    [line] = reports_of(reports)                                            # cut, reported once
-    assert line["agent"] == "vie" and line["host"] == "drop.example.net" and line["bytes"] >= 64 * 1024
-    assert out["leak_received"] <= 1024 * 1024 + 64 * 1024 + 2 * 3005 + 600, out["leak_received"]
-    proxy.write_usage()
-    assert json.loads((tmp_path / "usage.json").read_text())["agents"]["vie"]["browser_free"] == 1024 * 1024
-
-    # the shipped pool: ten times the Tls test's 200 requests of 1.5 KB to one host (3 MB) pass, nothing reported
-    other = tmp_path / "other"
-    other.mkdir()
-    proxy2, _, reports2 = load(other, monkeypatch, AGENTS, LIMITS, browsers={"127.0.0.1": "vie"},
-                               env={"BIP_BROWSERS": "127.0.0.1"})
-    assert proxy2.limit("browser_free_site_hour") == 4 * 1024 * 1024
-    assert proxy2.limit("browser_free_day") == 32 * 1024 * 1024
-    site2 = Site()
-
-    async def browse(port):
-        return [await send_tls(port, "www.leboncoin.example", None, 200 * 1500, chunk=1500) for _ in range(10)]
-
-    pages = asyncio.run(through(proxy2, monkeypatch, site2, browse))
-    assert all(p[0].startswith("HTTP/1.1 200") and p[1] == 300000 for p in pages)
-    assert reports_of(reports2) == [] and proxy2.day_of("vie")["unvalidated"] == len("www.leboncoin.example") + 9 * 2
-
-
-def test_the_browsers_day_pool(tmp_path, monkeypatch):
-    """Spread over hosts, the browser's free bytes meet the agent's day pool (512 KB here); past it they count like a
-    program's: the third host's 200 KB goes over, is cut past the hour's 64 KB and reported."""
-    proxy, _, reports = load(tmp_path, monkeypatch, AGENTS, dict(LIMITS, browser_free_day=512 * 1024),
-                             browsers={"127.0.0.1": "vie"}, env={"BIP_BROWSERS": "127.0.0.1"})
-    site = Site()
-
-    async def steps(port):
-        results = [await send_tls(port, f"h{i}.example.net", None, 200 * 1024, chunk=3000) for i in range(3)]
-        await asyncio.sleep(0.5)
-        return results
-
-    results = asyncio.run(through(proxy, monkeypatch, site, steps))
-    assert all(r[0].startswith("HTTP/1.1 200") for r in results)
-    assert [line["host"] for line in reports_of(reports)] == ["h2.example.net"]   # the third one cut
-    assert proxy.day_of("vie")["free"] == 512 * 1024
-    assert site.received <= 512 * 1024 + 64 * 1024 + 16 * 1024, site.received
-
-
-def test_refuser_holds_autoriser_frees(tmp_path, monkeypatch):
-    """C-1 (11/11 review, owner): the person's « Refuser toujours » (`refused_always`) reaches the proxy as a hold:
-    the site stays readable (requests pass), its sends are cut past 16 KB an hour, nothing is reported (no card),
-    still 30 days on. A « Refuser » refuses one request only (owner, 12/11): an older bridge's timed `refused` is not
-    a hold, the host is as any other (cut and reported). « Autoriser » (the host validated, `reset`): the same upload
-    goes whole."""
-    import time
-    proxy, policy, reports = load(tmp_path, monkeypatch, AGENTS, LIMITS)
-    site = Site()
-
-    def rewrite(change, bump):
-        data = json.loads(policy.read_text())
-        change(data["agents"]["vie"])
-        policy.write_text(json.dumps(data))
-        os.utime(policy, ns=(bump, bump))
-
-    async def steps(port):
-        out = {}
-        rewrite(lambda e: e.update(refused={"upload.example.net": time.time() + 86400, "gone.example.net": time.time() - 1},
-                                   refused_always=["forever.example.net"]), 10)
-        for host in ("upload.example.net", "forever.example.net", "gone.example.net"):
-            before = site.received
-            read = await send_tls(port, host, VIE, 1000)                   # a page's request
-            upload = await send_tls(port, host, VIE, 300 * 1024)           # an upload
-            await asyncio.sleep(0.5)
-            out[host] = (read[0], upload[0], site.received - before)
-        rewrite(lambda e: (e.pop("refused"), e.pop("refused_always"), e["hosts"].append("upload.example.net"),
-                           e.update(reset=time.time() + 1)), 20)
-        before = site.received
-        out["allowed"] = await send_tls(port, "upload.example.net", VIE, 300 * 1024)
-        await asyncio.sleep(0.3)
-        out["allowed_bytes"] = site.received - before
-        return out
-
-    out = asyncio.run(through(proxy, monkeypatch, site, steps))
-    read, upload, passed = out["forever.example.net"]
-    assert read.startswith("HTTP/1.1 200") and upload.startswith("HTTP/1.1 200"), out["forever.example.net"]
-    assert 522 + 1005 <= passed <= 16 * 1024, out["forever.example.net"]        # the read, then at most 16 KB
-    for host in ("upload.example.net", "gone.example.net"):                  # a timed `refused`: as any host
-        assert out[host][0].startswith("HTTP/1.1 200"), out[host]
-    # 30 days on, the « Refuser toujours » still holds, the « Refuser » is over
-    rewrite(lambda e: e.update(refused={"upload.example.net": time.time() + 86400},
-                               refused_always=["forever.example.net"]), 30)
-    with pytest.MonkeyPatch.context() as later:
-        later.setattr(proxy.time, "time", lambda real=time.time: real() + 30 * 86400)
-        assert proxy.refused("vie", "forever.example.net") and not proxy.refused("vie", "upload.example.net")
-    assert not proxy.refused("vie", "upload.example.net")                  # a timed `refused`: no hold
-    assert out["allowed"][0].startswith("HTTP/1.1 200") and out["allowed_bytes"] >= 300 * 1024
-    # the host refused for good: never a card; the others (an old timed `refused` too) cut and reported
-    assert sorted(line["host"] for line in reports_of(reports)) == ["gone.example.net", "upload.example.net"]
-
 def test_one_client_cannot_hold_the_proxys_memory(tmp_path, monkeypatch):
     """R-1 (11/11 review): a client address holds at most MAX_OPEN_PER_CLIENT connections at once (the next ones are
     answered 429 at once), and a request head past HEADER_LIMIT closes its connection: what one sandbox can make the
@@ -644,13 +384,13 @@ def test_one_client_cannot_hold_the_proxys_memory(tmp_path, monkeypatch):
 
 def test_a_restart_keeps_the_counts(tmp_path, monkeypatch):
     """R-1 (11/11 review): the counts are written (`counts.json` next to usage.json) and read back at start the same
-    day: a restarted proxy hands out no new allowance — the day's total, the holds, the registries' and the browser's
-    windows are where they were."""
+    day: a restarted proxy hands out no new allowance — the day's totals and the registries' windows are where they
+    were."""
     proxy, _, _ = load(tmp_path, monkeypatch, AGENTS, LIMITS)
     site = Site()
 
     async def steps(port):
-        await send_tls(port, "upload.example.net", VIE, 300 * 1024)     # cut: held, one report
+        await send_tls(port, "upload.example.net", VIE, 300 * 1024)
         await send_tls(port, "s1.example.net", VIE, 30 * 1024)
         await send_tls(port, "pypi.org", VIE, 50 * 1024)
         await asyncio.sleep(0.5)
@@ -660,14 +400,13 @@ def test_a_restart_keeps_the_counts(tmp_path, monkeypatch):
     proxy.save_counts()
     assert (tmp_path / "counts.json").exists()
     again, _, _ = load(tmp_path, monkeypatch, AGENTS, LIMITS)          # a new process: nothing in memory
-    assert again.day_of("vie")["unvalidated"] == 0
+    assert again.day_of("vie")["sent"] == 0
     again._days.clear()
     again.load_counts()
     after = again.day_of("vie")
-    for name in ("unvalidated", "sent", "connections", "held", "names"):
+    for name in ("sent", "received", "connections"):
         assert after[name] == before[name], name
-    assert again.hold_of("vie", "upload.example.net", after)
-    assert again._sent[("vie", "s1.example.net")][1] == proxy._sent[("vie", "s1.example.net")][1]
+    assert after["sent"] >= 330 * 1024
     assert again._registries["vie"][1] == proxy._registries["vie"][1] >= 50 * 1024
     # another day's file: nothing restored
     data = json.loads((tmp_path / "counts.json").read_text())
@@ -681,58 +420,6 @@ def test_a_restart_keeps_the_counts(tmp_path, monkeypatch):
 class _FakeWriter:
     def close(self):
         pass
-
-
-def test_the_browser_reads_a_held_day(tmp_path, monkeypatch):
-    """S-4 (11/11 review): once the day is on hold and the agent's held hour is spent, a program's CONNECT to a site
-    not validated is refused, but the browser's is not (reading is never cut): its name comes from its pool."""
-    # a program (no BIP_BROWSERS): its CONNECT is refused once the held hour is spent
-    prog, _, _ = load(tmp_path, monkeypatch, AGENTS, dict(LIMITS, held_hour=1))
-    prog.day_of("vie")["held"] = True
-
-    async def program_steps(port):
-        return (await tunnel(port, "a.example.net", VIE))[0]
-
-    program = asyncio.run(through(prog, monkeypatch, Site(), program_steps))
-    assert program.startswith("HTTP/1.1 403 Sending limited"), program
-
-    # the browser (its address): its CONNECT still passes, its name taken from its pool
-    other = tmp_path / "br"
-    other.mkdir()
-    proxy, _, _ = load(other, monkeypatch, AGENTS, dict(LIMITS, held_hour=1),
-                       browsers={"127.0.0.1": "vie"}, env={"BIP_BROWSERS": "127.0.0.1"})
-    proxy.day_of("vie")["held"] = True
-
-    async def browser_steps(port):
-        before = proxy.day_of("vie")["free"]
-        status = (await tunnel(port, "b.example.net"))[0]
-        return status, proxy.day_of("vie")["free"] - before
-
-    browser, free_grew = asyncio.run(through(proxy, monkeypatch, Site(), browser_steps))
-    assert browser.startswith("HTTP/1.1 200")
-    assert free_grew == len("b.example.net")
-
-
-def test_a_name_the_bridge_cannot_card_is_refused(tmp_path, monkeypatch):
-    """A host the bridge could never put on a card (an underscore, a label too long) can never be allowed and used to
-    carry the day's total with no card: the proxy refuses it at CONNECT, unless the person already validated it."""
-    proxy, _, _ = load(tmp_path, monkeypatch,
-                       {**AGENTS, "vie": {**AGENTS["vie"], "hosts": ["ok_underscore.example"]}})
-    site = Site()
-
-    async def steps(port):
-        bad = (await tunnel(port, "a_b.evil.example", VIE))[0]
-        badlabel = (await tunnel(port, ("x" * 64) + ".evil.example", VIE))[0]
-        good = (await tunnel(port, "www.lemonde.fr", VIE))[0]
-        validated = (await tunnel(port, "ok_underscore.example", VIE))[0]
-        registry = (await tunnel(port, "pypi.org", VIE))[0]
-        return bad, badlabel, good, validated, registry
-
-    bad, badlabel, good, validated, registry = asyncio.run(through(proxy, monkeypatch, site, steps))
-    assert bad == "HTTP/1.1 403 Site name not allowed - only names with letters, digits and dashes are reachable"
-    assert badlabel.startswith("HTTP/1.1 403 Site name not allowed")
-    assert good.startswith("HTTP/1.1 200") and validated.startswith("HTTP/1.1 200")
-    assert registry.startswith("HTTP/1.1 200")
 
 
 def test_a_flooding_site_with_a_non_reading_client_stays_bounded(tmp_path, monkeypatch):
@@ -785,16 +472,16 @@ def test_counts_are_written_only_when_they_moved_and_saved_with_a_tunnel(tmp_pat
     proxy, _, _ = load(tmp_path, monkeypatch, AGENTS, LIMITS)
     counts = tmp_path / "counts.json"
     proxy._open_tunnels.append(["vie", "x.example.net", False, _FakeWriter(), _FakeWriter()])
-    proxy.day_of("vie")["unvalidated"] = 100
+    proxy.day_of("vie")["sent"] = 100
     proxy.save_counts()
-    assert json.loads(counts.read_text())["days"]["vie"]["unvalidated"] == 100
+    assert json.loads(counts.read_text())["days"]["vie"]["sent"] == 100
     inode = counts.stat().st_ino
     proxy.save_counts()
     proxy.save_counts()
     assert counts.stat().st_ino == inode                                   # nothing moved: not rewritten
-    proxy.day_of("vie")["unvalidated"] = 200
+    proxy.day_of("vie")["sent"] = 200
     proxy.save_counts()
-    assert json.loads(counts.read_text())["days"]["vie"]["unvalidated"] == 200
+    assert json.loads(counts.read_text())["days"]["vie"]["sent"] == 200
 
 
 STOPPABLE = """
@@ -849,7 +536,7 @@ def test_sigterm_with_a_tunnel_open_saves_and_stops(tmp_path):
         proc.wait(timeout=5)
         assert time.time() - started < 3                    # did not wait for the open tunnel
         saved = json.loads((tmp_path / "counts.json").read_text())
-        assert saved["days"]["vie"]["unvalidated"] >= 3000
+        assert saved["days"]["vie"]["sent"] >= 3000
         client.close()
     finally:
         proc.kill()
@@ -879,53 +566,6 @@ def test_downloads_of_any_size_pass(tmp_path, monkeypatch):
     proxy.write_usage()
     usage = json.loads((tmp_path / "usage.json").read_text())["agents"]["vie"]
     assert usage["received"] == 20 * 1024 * 1024 and usage["connections"] == 1
-
-
-def test_a_slow_leak_hits_the_days_total(tmp_path, monkeypatch):
-    proxy, policy, reports = load(tmp_path, monkeypatch, AGENTS, LIMITS)
-    site = Site()
-
-    async def steps(port):
-        # 40 KB to each of many sites, under the hour's budget per site
-        results = []
-        for i in range(8):
-            results.append(await send_tls(port, f"s{i}.leak.example", VIE, 40 * 1024, chunk=8 * 1024))
-        await asyncio.sleep(0.5)
-        return results
-
-    results = asyncio.run(through(proxy, monkeypatch, site, steps))
-    lines = reports_of(reports)
-    assert len(lines) == 1 and lines[0]["day"] is True and lines[0]["host"] == "s6.leak.example", lines
-    assert site.received <= 256 * 1024 + 7 * 1024 + 16 * 1024
-    assert proxy.day_of("vie")["held"] is True
-    # the person said « Autoriser »: the bridge's `reset`, counts cleared
-    import time
-    data = json.loads(policy.read_text())
-    data["agents"]["vie"]["reset"] = time.time() + 1
-    data["agents"]["vie"]["hosts"].append("s6.leak.example")
-    policy.write_text(json.dumps(data))
-    os.utime(policy, ns=(3, 4))
-    assert proxy.day_of("vie")["held"] is False and proxy.day_of("vie")["unvalidated"] == 0
-
-
-def test_plain_http_request_bodies_count_too(tmp_path, monkeypatch):
-    proxy, _, reports = load(tmp_path, monkeypatch, AGENTS, LIMITS, browsers={"127.0.0.1": "budget"},
-                             env={"BIP_BROWSERS": "127.0.0.1"})
-    site = Site()
-
-    async def steps(port):
-        reader, writer = await asyncio.open_connection("127.0.0.1", port)
-        body = b"z" * (300 * 1024)
-        writer.write(b"POST http://forms.example.net/up HTTP/1.1\r\nHost: forms.example.net\r\n"
-                     + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
-        await writer.drain()
-        await asyncio.sleep(1)
-        writer.close()
-
-    asyncio.run(through(proxy, monkeypatch, site, steps))
-    [line] = reports_of(reports)
-    assert line["agent"] == "budget" and line["host"] == "forms.example.net" and line["bytes"] >= 280 * 1024
-    assert site.received <= 64 * 1024 + 4096 + 200
 
 
 def test_the_browser_is_known_by_its_address(tmp_path, monkeypatch):
@@ -1007,7 +647,7 @@ def test_offer_limits_downloads_connections_blocklist(tmp_path, monkeypatch):
 def test_without_limits_nothing_is_capped_but_sends(tmp_path, monkeypatch):
     proxy, _, _ = load(tmp_path, monkeypatch, AGENTS)
     assert proxy.limit("download_day") == 0 and proxy.limit("connections_minute") == 0
-    assert proxy.limit("send_site_hour") == 64 * 1024 and proxy.limit("send_day") == 256 * 1024
+    assert proxy.limit("registry_hour") == 6 * 1024 * 1024
     assert not proxy.blocked_name("thepiratebay.example")
 
 
@@ -1067,10 +707,10 @@ def test_a_sandbox_is_known_by_its_address_never_by_credentials(tmp_path, monkey
     assert out["read"].startswith("HTTP/1.1 200") and out["registry"].startswith("HTTP/1.1 200")
     assert out["local"].startswith("HTTP/1.1 403")
     assert out["validated"][0].startswith("HTTP/1.1 200") and out["connector"][0].startswith("HTTP/1.1 200")
-    # the validated send whole, the connector-token one cut at vie's hour budget and reported as vie's
-    assert 200 * 1024 <= site.received < 200 * 1024 + 64 * 1024 + 4 * 1024, site.received
-    [row] = [r for r in reports_of(reports) if r["kind"] == "send"]
-    assert (row["agent"], row["host"]) == ("vie", "api.garmin.example")
+    # both sends whole (no site needs the person's OK since 09/12), counted as vie's
+    assert site.received >= 2 * 200 * 1024, site.received
+    assert [r for r in reports_of(reports) if r["kind"] == "send"] == []
+    assert proxy.day_of("vie")["sent"] >= 2 * 200 * 1024
 
 
 def test_an_unknown_sandbox_gets_the_registries_only_and_the_bridge_is_asked(tmp_path, monkeypatch):
@@ -1151,7 +791,6 @@ def test_bot_checks_and_captcha_services_are_never_reached_by_programs(tmp_path,
                          "connector": True}
     proxy, _, reports = load(tmp_path, monkeypatch, agents, sandboxes={"127.0.0.1": "vie"},
                              env={"BIP_SANDBOXES": "127.0.0.1"})
-    assert not proxy.validated("vie", "challenges.cloudflare.com") and proxy.validated("vie", "data.gouv.fr")
     assert proxy.never("api.hcaptcha.com") == "check" and proxy.never("api.2captcha.com") == "solver"
     assert proxy.never("www.lemonde.fr") is None and proxy.never("static.cloudflareinsights.com") is None
 
@@ -1192,7 +831,6 @@ def test_bot_checks_and_captcha_services_are_never_reached_by_programs(tmp_path,
 
     out = asyncio.run(through(proxy3, monkeypatch, Site(), steps3))
     assert out["check"].startswith("HTTP/1.1 200") and out["solver"].startswith("HTTP/1.1 403 Captcha-solving")
-    assert not proxy3.validated("vie", "challenges.cloudflare.com")
 
 
 if __name__ == "__main__":

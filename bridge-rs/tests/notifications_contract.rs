@@ -110,19 +110,21 @@ fn every_notify_method_has_a_contract() {
         assert!(used.contains(name), "PushService::{name} has no contract file (contracts/notifications/types)");
         found += 1;
     }
-    assert!(found >= 16, "{found} notify_* methods found in push.rs");
+    assert!(found >= 15, "{found} notify_* methods found in push.rs");
 }
 
 #[test]
 fn the_audit_rows_are_all_there() {
     let files = type_files();
-    assert_eq!(files.len(), 17, "one contract file per row 1-17 of the audit");
+    // row 13 (`site`: the agent's programs wanted to send data to a site) and row 14 (`login`: an account with a vault
+    // password) went on 09/12/2026: no site card nor account card any more
+    assert_eq!(files.len(), 15, "one contract file per row 1-17 of the audit but 13 and 14");
     let mut rows = BTreeSet::new();
     for (path, doc) in &files {
         assert_eq!(doc["type"].as_str().unwrap(), path.file_stem().unwrap().to_str().unwrap());
         assert!(rows.insert(doc["audit_row"].as_i64().unwrap()), "{}: audit_row twice", path.display());
     }
-    assert_eq!(rows, (1..=17).collect());
+    assert_eq!(rows, (1..=17).filter(|r| *r != 13 && *r != 14).collect());
 }
 
 #[test]

@@ -49,17 +49,6 @@ pub fn email_held_line(lang: &str, to: &str) -> String {
     }
 }
 
-/// « Veut créer un compte sur x avec un mot de passe du coffre » (vault_logins.rs).
-pub fn login_line(lang: &str, host: &str) -> String {
-    let n = crate::names::names(lang);
-    match lang {
-        "fr" => format!("Veut créer un compte sur {host} avec un mot de passe du coffre"),
-        "de" => format!("Will ein Konto auf {host} mit einem Passwort aus dem {} erstellen", n.vault),
-        "es" => format!("Quiere crear una cuenta en {host} con una contraseña de la {}", n.vault.to_lowercase()),
-        _ => format!("Wants to create an account on {host} with a password from the {}", n.vault.to_lowercase()),
-    }
-}
-
 /// Python's truthiness of an optional str (`if x:`).
 fn given(value: Option<&str>) -> Option<&str> {
     value.filter(|v| !v.is_empty())
@@ -89,7 +78,7 @@ fn object(value: Value) -> Dict {
 pub fn category(kind: Kind) -> &'static str {
     match kind {
         Kind::Approval => "APPROVAL",
-        Kind::Site | Kind::Login | Kind::Connector | Kind::Secret | Kind::MailCard => BRIDGE_CARD,
+        Kind::Connector | Kind::Secret | Kind::MailCard => BRIDGE_CARD,
         _ => "MESSAGE",
     }
 }
@@ -729,16 +718,6 @@ impl PushService {
         self.notify(agent, Notice::EmailHeld { to: to.into(), held_id: held_id.into() }).await
     }
 
-    /// The agent wants to send data to a site (sandbox_sites.rs): tapping opens the Boîte, where the card is.
-    pub async fn notify_site_request(&self, agent: &str, line: &str, id: &str) -> usize {
-        self.notify(agent, Notice::Site { line: line.into(), id: id.into() }).await
-    }
-
-    /// An agent wants to create an account on a website with a password of the vault (vault_logins.rs).
-    pub async fn notify_login_request(&self, agent: &str, host: &str, id: &str) -> usize {
-        self.notify(agent, Notice::Login { host: host.into(), id: id.into() }).await
-    }
-
     /// A secret card or a connector's / mail's approval card (secrets.rs, connectors.rs, agent_tools.rs). `key`:
     /// `secret_request`, `connector_request` or `mail_request`, with the card's request id.
     pub async fn notify_bridge_card(&self, agent: &str, line: &str, key: &str, id: &str) -> usize {
@@ -837,7 +816,7 @@ mod tests {
         assert_eq!((p["aps"]["category"].as_str(), p["aps"]["thread-id"].as_str()), (Some("BRIDGE_CARD"), Some("vie")));
         assert_eq!(p["aps"]["alert"], json!({"loc-key": "notif.connector", "body": "notif.connector"}));
         // the bridge's own cards: a category no released app gives a button (a tap opens the card)
-        for kind in [Kind::Site, Kind::Login, Kind::Connector, Kind::Secret, Kind::MailCard] {
+        for kind in [Kind::Connector, Kind::Secret, Kind::MailCard] {
             assert_eq!(category(kind), "BRIDGE_CARD", "{kind:?}");
         }
         assert_eq!(category(Kind::Approval), "APPROVAL"); // Hermes' own: its buttons stay
@@ -907,14 +886,10 @@ mod tests {
         // French as it was
         assert_eq!(approval_line("fr", "rm -rf  x"), "Approbation requise : rm -rf x");
         assert_eq!(email_held_line("fr", "a@b.fr"), "Veut écrire à a@b.fr");
-        assert_eq!(login_line("fr", "x.com"), "Veut créer un compte sur x.com avec un mot de passe du coffre");
         assert_eq!(approval_line("en", "rm x"), "Approval needed: rm x");
         assert_eq!(email_held_line("en", "a@b.fr"), "Wants to write to a@b.fr");
-        assert_eq!(login_line("en", "x.com"), "Wants to create an account on x.com with a password from the vault");
-        assert_eq!(login_line("de", "x.com"), "Will ein Konto auf x.com mit einem Passwort aus dem Tresor erstellen");
-        assert_eq!(login_line("es", "x.com"), "Quiere crear una cuenta en x.com con una contraseña de la caja fuerte");
         for lang in ["en", "de", "es"] {
-            for line in [approval_line(lang, "ls"), email_held_line(lang, "a@b.fr"), login_line(lang, "x.com")] {
+            for line in [approval_line(lang, "ls"), email_held_line(lang, "a@b.fr")] {
                 assert!(!line.contains("Veut") && !line.contains("requise") && !line.contains("coffre"), "{line}");
             }
         }

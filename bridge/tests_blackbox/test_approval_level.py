@@ -55,7 +55,7 @@ def test_the_level_is_everything_until_a_newer_app_sets_it_and_an_agent_may_diff
     assert (view["level"], view["chosen"], view["agents"]) == ("all", False, {})
     kinds = {k["kind"]: k for k in view["kinds"]}
     assert kinds["mail_archive"] == {"kind": "mail_archive", "critical": False, "undo": True}
-    for critical in ["payment", "secret", "vault_login", "held_mail", "mail_trash", "connector", "command", "phone_exit"]:
+    for critical in ["payment", "secret", "held_mail", "mail_trash", "connector", "command", "phone_exit"]:
         assert kinds[critical]["critical"] is True, critical
     assert level(bridge, "critical")["chosen"] is True
     assert level(bridge, "all", agent="wellness")["agents"] == {"wellness": "all"}
@@ -269,33 +269,3 @@ def test_nothing_in_the_boite_and_no_validated_for_you_any_more(bridges, fakes):
     told = [m for m in boite_items(bridge) if "sans te demander" in m.get("text", "") or
             "without asking" in m.get("text", "") or "Validé pour toi" in str(m)]
     assert not told, told
-
-
-def test_sites_are_asked_of_the_person_at_every_level(bridges, fakes):
-    """Alex 11/11 (security audit PI-7, BV-9; was « not critical » since 6/11): data sent to a site never validated is
-    critical. Under « Seulement le critique » too, the agent's request and the proxy's cut each make a card, pushed;
-    nothing validated by the bridge, no auto line."""
-    from test_sandbox import call as sandbox_call, give_tokens, isolated, send_report, site_cards, started
-    bridge, hub, _ = isolated(bridges, fakes, agents=("vie", "wellness"))
-    bridge.seed_db([("INSERT INTO devices (token, environment, agent_ids, created_at, updated_at) VALUES (?,?,?,?,?)",
-                     (TOKEN, "sandbox", "[]", NOW, NOW))])
-    started(bridge, hub, ["vie", "wellness"])
-    give_tokens(bridge, ["vie", "wellness"])
-
-    def sites(agent):
-        return [s["host"] for s in bridge.get(f"/v1/agents/{agent}/sandbox/sites", headers=AUTH).json()["sites"]]
-
-    for chosen, agent, host in [("all", "wellness", "api.meteo.fr"), ("critical", "vie", "connect.garmin.example")]:
-        level(bridge, chosen)
-        text, error = sandbox_call(bridge, agent, "sandbox_sites_request", host=host, reason="la pluie")
-        assert not error and "Approved at once" not in text, text
-        [card] = site_cards(bridge, agent)
-        assert wait_until(lambda: card_pushes(fakes, card["request_id"]), timeout=20)
-        assert sites(agent) == []
-    # the proxy's cut of an upload under « Seulement le critique »: asked too (its card), nothing validated
-    send_report(bridge, ("vie", "upload.example.net", 2 * 1024 * 1024))
-    assert wait_until(lambda: [c for c in site_cards(bridge, "vie") if "upload.example.net" in str(c)], timeout=15), \
-        site_cards(bridge, "vie")
-    assert "upload.example.net" not in sites("vie") and auto_lines(bridge) == []
-    kinds = {k["kind"]: k for k in bridge.get("/v1/approval-level", headers=AUTH).json()["kinds"]}
-    assert kinds["site_send"]["critical"] is True

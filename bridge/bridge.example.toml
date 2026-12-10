@@ -151,19 +151,12 @@ port = 8650
 # subnet = "10.233.80.0/24"   # the sandboxes' network; the proxy takes its .2
 # registries = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org"]   # default: PyPI, npm, Rust crates, Go, Debian (no host that publishes but npm)
 # image = ""                  # the proxy's image (default: the agents' sandbox image)
-# Reading open, sending guarded (send_guard.rs): what an agent sends a site its person did not validate is counted;
-# past these, the upload is cut and the person gets one card (« Autoriser » validates the site for that agent).
-# send_site_kb_hour = 64      # per site per hour
-# send_day_kb = 256           # per agent per day, all such sites together (slow leaks)
-# While a card waits (or for a site the person refused) the site stays readable within a small allowance; the
-# registries and the browser's small requests have ceilings of their own (never a card). Defaults in the proxy;
-# 0 for these six lets nothing pass (it is not « no limit »):
-# send_held_site_kb_hour = 16 # per held site per hour
-# send_held_kb_hour = 64      # all held sites of an agent together, per hour
-# registry_send_mb_hour = 6   # sent (not downloaded) to the package registries, per sandbox
+# No site needs the person's OK (since 09/12/2026, send_check.rs): a site on the public phishing, scam and ransomware
+# lists, a secret or card number typed in a form, or an encoded blob to another site is refused, the agent says so.
+# danger_urls = ["https://blocklistproject.github.io/Lists/alt-version/phishing-nl.txt", "https://blocklistproject.github.io/Lists/alt-version/scam-nl.txt", "https://blocklistproject.github.io/Lists/alt-version/ransomware-nl.txt"]   # [] for none
+# What may be SENT to the package registries has its own ceiling (npm takes publishes too); 0 lets nothing pass:
+# registry_send_mb_hour = 6   # per sandbox
 # registry_send_mb_day = 24
-# browser_free_mb_site_hour = 4   # the browser's small requests, per site per hour
-# browser_free_mb_day = 32        # ...and per agent per day; past them they count like any send
 # The offer's limits: on by default where `cloud = true`, off on a self-install (0 turns one off).
 # download_day_mb = 2048      # what an agent may download per day (registries and browser included)
 # connections_per_minute = 300

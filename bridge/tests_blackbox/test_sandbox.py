@@ -18,7 +18,7 @@ from pathlib import Path
 
 import yaml
 
-from bbkit.common import AUTH, answered as decisions
+from bbkit.common import AUTH
 from bbkit.mcp import not_done
 from bbkit.servers import free_port, wait_until
 from conftest import managed_install, profile, wait_registered
@@ -155,8 +155,7 @@ def test_an_isolated_sandbox_mounts_no_folder_and_reaches_only_the_registries(br
     # reading open to every agent, sending guarded: no site validated yet, the guard's limits; a self-install has
     # neither the download cap nor the connections' limit, nor a share of the processors
     assert policy["agents"]["vie"] == {"key": hashlib.sha256(token.encode()).hexdigest(), "hosts": []}
-    assert policy["limits"] == {"send_site_hour": 65536, "send_day": 262144, "download_day": 0,
-                                "connections_minute": 0}
+    assert policy["limits"] == {"download_day": 0, "connections_minute": 0}   # no sending budget since 09/12
     assert policy["browsers"] == {}
     assert not any(a.startswith("--cpus") for a in vie["docker_extra_args"])
     assert not (bridge.state_dir / "sandbox-proxy" / "policy" / "blocklist.txt").exists()
@@ -350,8 +349,7 @@ def test_the_shared_folders_are_volumes_and_the_file_tools_follow_the_links(brid
     hints = {t["name"]: t["annotations"]["readOnlyHint"] for t in listed}
     # Writing in its own shared folder is never asked (it writes it directly anyway); deleting is.
     assert hints == {"shared_files_list": True, "shared_files_get": True, "shared_files_write": True,
-                     "shared_files_delete": False, "sandbox_sites": True, "sandbox_sites_request": True,
-                     "send_file_to_service": False}
+                     "shared_files_delete": False, "send_file_to_service": False}
     assert bridge.post(FILES_PATH, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
                        headers={"Authorization": "Bearer nope"}).status_code == 401
     # Wellness shares a text and a file it made (from /envoi).
@@ -489,9 +487,8 @@ def test_turning_isolation_off_gives_the_sandboxes_their_folders_back(bridges, f
     assert wait_until(lambda: "sandbox not isolated any more" in bridge.log_tail(4000), timeout=10)
     skill = (hub / "profiles" / "vie" / "skills" / "shared-data" / "SKILL.md").read_text()
     assert "shared_files_get" not in skill
-    # The sites' list is kept, with no effect, and the app says so.
-    view = bridge.get("/v1/agents/vie/sandbox/sites", headers=AUTH).json()
-    assert view["effective"] is False and view["why"] == "isolation"
+    # « Sites autorisés » is gone (09/12): no such route
+    assert bridge.get("/v1/agents/vie/sandbox/sites", headers=AUTH).status_code == 404
     # Started again: nothing more to change.
     bridge.stop()
     bridge.commands.clear()
@@ -514,151 +511,6 @@ def send_report(bridge, *rows):
             f.write(json.dumps({"kind": "send", "agent": agent, "host": host, "bytes": size, "day": False,
                                 "at": int(time.time())}) + "\n")
     return reports
-
-
-def test_a_send_cut_asks_the_person_once_and_autoriser_validates_the_site(bridges, fakes):
-    """Reading is open; the proxy cut a 2 MB upload of vie's to a site nobody validated (its report): ONE card for the
-    person, « Vie veut envoyer des données à upload.example.net (environ 2 Mo) — Autoriser / Refuser », among the
-    approvals; the agent can ask first (on the same card, a moment later); an older app's answer; the app's list."""
-    bridge, hub, volumes = isolated(bridges, fakes, agents=("vie", "wellness"))
-    started(bridge, hub, ["vie", "wellness"])
-    view = bridge.get("/v1/agents/vie/sandbox/sites", headers=AUTH).json()
-    assert view["reading_open"] is True and "all_sites" not in view and view["sites"] == []
-    reports = bridge.state_dir / "sandbox-proxy" / "reports" / "sends.jsonl"
-    assert reports.parent.is_dir()
-    send_report(bridge, ("vie", "upload.example.net", 2 * 1024 * 1024), ("vie", "upload.example.net", 2 * 1024 * 1024),
-                ("vie", "localhost", 99999), ("nobody", "x.fr", 99999))
-    assert wait_until(lambda: len(site_cards(bridge, "vie")) == 1, timeout=10)
-    assert wait_until(lambda: not reports.exists(), timeout=5)
-    card = site_cards(bridge, "vie")[0]
-    assert card["bip_site"] == "upload.example.net" and card["choices"] == ["always", "deny", "deny_always"]
-    # in the agent's language (here the place's, English: 2026-11-02, API readers got French whatever the language)
-    assert card["description"] == "Vie wants to send data to upload.example.net (about 2 MB)"
-    assert card["bip_site_kind"] == "send" and card["bip_site_send_bytes"] == 2 * 1024 * 1024
-    assert card["bip_site_via"] == "proxy" and card["session_id"] is None
-    assert "a send to a site not validated was cut" in bridge.log_tail(20000)
-    # The agent asks first for another one, with its reason; and lists what it has.
-    give_tokens(bridge, ["vie", "wellness"])
-    text, error = call(bridge, "vie", "sandbox_sites_request", host="https://api.meteo.fr/v1", reason="la pluie demain")
-    assert not error and "api.meteo.fr" in text
-    assert call(bridge, "vie", "sandbox_sites_request", host="pypi.org")[0] == "You may send to it already."
-    assert call(bridge, "vie", "sandbox_sites_request", host="10.0.0.1")[1] is True
-    # one card, not two: the sites asked a moment apart gather
-    [card] = site_cards(bridge, "vie")
-    assert card["bip_sites"] == ["upload.example.net", "api.meteo.fr"] and card["bip_site"] == "upload.example.net"
-    assert card["description"] == "Vie wants to send data to 2 sites (about 2 MB): upload.example.net, api.meteo.fr"
-    assert card["bip_site_reason"] == "la pluie demain" and card["command"] == "upload.example.net, api.meteo.fr"
-    assert site_cards(bridge, "wellness") == []
-    # An older app (« Autoriser toujours », the first site shown): that one; the other waits on a card of its own.
-    answered = bridge.post(f"/v1/agents/vie/sandbox/sites/requests/{card['request_id']}", json={"allow": True},
-                           headers=AUTH)
-    assert answered.status_code == 200, answered.text
-    assert [s["host"] for s in answered.json()["sites"]] == ["upload.example.net"]
-    assert answered.json()["sites"][0]["by"] == "request"
-    [left] = site_cards(bridge, "vie")
-    assert left["bip_sites"] == ["api.meteo.fr"] and left["request_id"] != card["request_id"]
-    # « Refuser » from a notification
-    denied = bridge.post("/v1/approve", json={"agent": "vie", "run_id": left["run_id"], "choice": "deny"}, headers=AUTH)
-    assert denied.status_code == 200 and denied.json()["choice"] == "deny", denied.text
-    assert site_cards(bridge, "vie") == []
-    assert bridge.post(f"/v1/agents/vie/sandbox/sites/requests/{left['request_id']}",
-                       json={"allow": True}, headers=AUTH).status_code == 404
-    # validated for vie only, its counts reset in the proxy
-    policy = json.loads((bridge.state_dir / "sandbox-proxy" / "policy" / "sites.json").read_text())
-    assert policy["agents"]["vie"]["hosts"] == ["upload.example.net"] and policy["agents"]["vie"]["reset"] > 0
-    assert policy["agents"]["wellness"]["hosts"] == [] and "any" not in policy["agents"]["wellness"]
-    kept = decisions(bridge, "vie")
-    assert [(k["command"], k["choice"], k["topic"]) for k in kept] == [
-        ("upload.example.net", "always", "site"), ("api.meteo.fr", "deny", "site")]
-    # « Refuser » (no turn followed here: the agent's programs still sending after it): the proxy's next cut asks
-    # nothing, the agent's own request neither; nothing kept for later (test_cards_resume.py: a later turn asks again).
-    # A validated site is never asked about.
-    send_report(bridge, ("vie", "api.meteo.fr", 80000), ("vie", "upload.example.net", 5 * 1024 * 1024))
-    assert wait_until(lambda: not reports.exists(), timeout=10)
-    time.sleep(0.5)
-    assert site_cards(bridge, "vie") == []
-    assert call(bridge, "vie", "sandbox_sites_request", host="api.meteo.fr")[1] is True
-    # The app's list: the registries always validated, the sites with their date, one added by hand, one removed.
-    view = bridge.get("/v1/agents/vie/sandbox/sites", headers=AUTH).json()
-    assert "pypi.org" in view["registries"] and view["effective"] is True and view["why"] is None
-    # a « Refuser » is not listed (that request only); the proxy holds nothing for it
-    assert view["refused"] == []
-    assert "refused" not in json.loads((bridge.state_dir / "sandbox-proxy" / "policy" / "sites.json").read_text())[
-        "agents"]["vie"]
-    assert bridge.post("/v1/agents/vie/sandbox/sites", json={"host": "*.ouraring.com"}, headers=AUTH).status_code == 200
-    for bad in ("localhost", "*.com", "192.168.1.1", "nas.local"):
-        assert bridge.post("/v1/agents/vie/sandbox/sites", json={"host": bad}, headers=AUTH).status_code == 422, bad
-    assert bridge.delete("/v1/agents/vie/sandbox/sites/upload.example.net", headers=AUTH).status_code == 200
-    assert bridge.delete("/v1/agents/vie/sandbox/sites/upload.example.net", headers=AUTH).status_code == 404
-    assert bridge.get("/v1/agents/nobody/sandbox/sites", headers=AUTH).status_code == 404
-    assert bridge.get("/v1/agents/vie/sandbox/sites").status_code == 401
-    listed = call(bridge, "vie", "sandbox_sites")[0]
-    assert "*.ouraring.com" in listed and "upload.example.net" not in listed and "pypi.org" in listed
-    assert "every public HTTPS site is open" in listed
-    policy = json.loads((bridge.state_dir / "sandbox-proxy" / "policy" / "sites.json").read_text())
-    assert policy["agents"]["vie"]["hosts"] == ["*.ouraring.com"]
-    # the proxy's counts of the day, shown with the list
-    usage = {"day": time.strftime("%Y-%m-%d", time.gmtime()), "at": int(time.time()),
-             "agents": {"vie": {"sent": 1234, "received": 5678, "unvalidated": 1000, "connections": 3, "held": False}}}
-    (bridge.state_dir / "sandbox-proxy" / "reports" / "usage.json").write_text(json.dumps(usage))
-    today = bridge.get("/v1/agents/vie/sandbox/sites", headers=AUTH).json()["today"]
-    assert today["received"] == 5678 and today["sent"] == 1234
-
-
-def test_a_card_a_site_joined_after_it_was_shown_is_answered_as_it_is_now(bridges, fakes):
-    """5/11 (Alex's Garmin test, « cartes à revalider »): the app drew a card with one site; a second site joined it a
-    moment later; « Autoriser » for the card the app saw (its version) does nothing (409) and the conversation is told;
-    the card read again has both sites, same card; « Autoriser » for it validates both, no second card."""
-    bridge, hub, volumes = isolated(bridges, fakes, agents=("vie", "wellness"))
-    started(bridge, hub, ["vie", "wellness"])
-    reports = send_report(bridge, ("vie", "connect.garmin.com", 4000))
-    assert wait_until(lambda: len(site_cards(bridge, "vie")) == 1, timeout=10)
-    shown = site_cards(bridge, "vie")[0]
-    assert shown["bip_sites"] == ["connect.garmin.com"] and shown["bip_sites_version"] == 1
-    main = bridge.get("/v1/threads/main", headers=AUTH, params={"agent": "vie"}).json()
-    send_report(bridge, ("vie", "sso.garmin.com", 2000))
-    assert wait_until(lambda: not reports.exists(), timeout=10)
-    assert wait_until(lambda: site_cards(bridge, "vie")[0]["bip_sites_version"] == 2, timeout=10)
-    # the conversation showing it is told (its version grew: the phones read it again)
-    assert wait_until(lambda: bridge.get("/v1/threads/main", headers=AUTH, params={"agent": "vie"}).json()["version"]
-                      > main["version"], timeout=10)
-    stale = bridge.post(f"/v1/agents/vie/sandbox/sites/requests/{shown['request_id']}", headers=AUTH,
-                        json={"allow": True, "hosts": shown["bip_sites"], "version": 1})
-    assert stale.status_code == 409, stale.text
-    [now] = site_cards(bridge, "vie")
-    assert now["request_id"] == shown["request_id"] and now["bip_sites"] == ["connect.garmin.com", "sso.garmin.com"]
-    answered = bridge.post(f"/v1/agents/vie/sandbox/sites/requests/{now['request_id']}", headers=AUTH,
-                           json={"allow": True, "hosts": now["bip_sites"], "version": now["bip_sites_version"]})
-    assert answered.status_code == 200, answered.text
-    assert sorted(s["host"] for s in answered.json()["sites"]) == ["connect.garmin.com", "sso.garmin.com"]
-    assert site_cards(bridge, "vie") == [], "a second card to answer again"
-
-
-def test_the_sites_kept_before_reading_was_open_stay_validated(bridges, fakes):
-    """An install from before 2026-10-28: its « Tous les sites » choices and visited sites are dropped, the sites the
-    person allowed are the agent's validated sites, an old reading card still answers."""
-    bridge, hub, _ = isolated(bridges, fakes, agents=("vie", "wellness"))
-    bridge.state_dir.mkdir(parents=True, exist_ok=True)
-    old = {"agents": {"vie": {"token": "t" * 32, "all_sites": False, "refused": {},
-                              "sites": [{"host": "data.gouv.fr", "at": "2026-10-24T10:00:00+00:00", "by": "request"}],
-                              "visited": {"www.lemonde.fr": time.time()}}},
-           "pending": [{"id": "oldcard1", "agent": "vie", "host": "a.fr", "hosts": ["a.fr"], "reason": "",
-                        "via": "proxy", "at": time.time()}]}
-    (bridge.state_dir / "sandbox-sites.json").write_text(json.dumps(old))
-    started(bridge, hub, ["vie", "wellness"])
-    policy = json.loads((bridge.state_dir / "sandbox-proxy" / "policy" / "sites.json").read_text())
-    assert policy["agents"]["vie"]["hosts"] == ["data.gouv.fr"] and "any" not in policy["agents"]["vie"]
-    # a French place: the card in French
-    assert bridge.patch("/v1/notebook/settings", json={"language": "fr"}, headers=AUTH).status_code == 200
-    [card] = site_cards(bridge, "vie")
-    assert card["description"] == "Vie veut envoyer des données à a.fr" and card["bip_site_send_bytes"] == 0
-    # an older app's « Tous les sites pour Vie » on it: the sites on the card, not every site
-    opened = bridge.post("/v1/approve", json={"agent": "vie", "run_id": card["run_id"], "choice": "all_sites"},
-                         headers=AUTH)
-    assert opened.status_code == 200 and opened.json()["choice"] == "always", opened.text
-    view = bridge.get("/v1/agents/vie/sandbox/sites", headers=AUTH).json()
-    assert [s["host"] for s in view["sites"]] == ["data.gouv.fr", "a.fr"]
-    assert "visited" not in json.loads((bridge.state_dir / "sandbox-sites.json").read_text())["agents"]["vie"]
 
 
 def test_the_offer_caps_downloads_connections_processors_and_refuses_piracy(bridges, fakes):
@@ -697,8 +549,7 @@ def test_the_offer_caps_downloads_connections_processors_and_refuses_piracy(brid
         assert vie["docker_extra_args"][:3] == ["--network=bipagents-sandbox", "--dns=127.0.0.1", "--cpus=1.5"]
         assert [a.startswith("--volumes-from=bipagents-lecture-") for a in vie["docker_extra_args"][3:]] == [True]
         policy = json.loads((bridge.state_dir / "sandbox-proxy" / "policy" / "sites.json").read_text())
-        assert policy["limits"] == {"send_site_hour": 65536, "send_day": 262144,
-                                    "download_day": 2048 * 1024 * 1024, "connections_minute": 300}
+        assert policy["limits"] == {"download_day": 2048 * 1024 * 1024, "connections_minute": 300}
         # vie's browser: 10.233.82.11 (its DevTools port is the second pair of the range)
         assert policy["browsers"] == {"10.233.82.11": "vie"}
         podman = bridge.commands.of("podman")
@@ -848,10 +699,10 @@ def through(port, host, token, payload, wait_answer=0):
     return head.split(b"\r\n")[0].decode(), got
 
 
-def test_the_real_proxy_cuts_a_big_upload_and_the_person_gets_one_card(bridges, fakes):
-    """The proxy, run with the bridge's own policy and reports folder: a 2 MB upload to a site vie's person never
-    validated is cut past the hour's budget and becomes ONE card; a page read and a 5 MB download pass; once the person
-    validated the site, the same upload goes whole."""
+def test_the_real_proxy_passes_any_upload_with_no_card_and_refuses_a_known_bad_site(bridges, fakes):
+    """09/12 (owner: no card for any site; Terra Moka): the proxy, run with the bridge's own policy and reports folder:
+    a page read, a 2 MB upload to a site nobody ever allowed and a 5 MB download all pass, and no card comes; a site on
+    the phishing lists (`BIP_DANGER`, the bridge's digests) is refused with the reason the agent tells its person."""
     bridge, hub, _ = isolated(bridges, fakes, agents=("vie", "wellness"))
     # vie's sandbox as podman sees it (22/11): its address on the sandboxes' network is this test's own
     bridge.commands.rule("podman", ["ps", "-q", "--filter", "label=hermes-agent=1", "--filter", "network=bipagents-sandbox"],
@@ -871,7 +722,10 @@ def test_the_real_proxy_cuts_a_big_upload_and_the_person_gets_one_card(bridges, 
     port = free_port()
     env = {"BIP_POLICY": str(proxy_dir / "policy" / "sites.json"), "BIP_REPORTS": str(proxy_dir / "reports" / "sends.jsonl"),
            "BIP_PORT": str(port), "BIP_ALLOW": "pypi.org", "TEST_SITE_PORT": str(site.port), "PATH": "/usr/bin:/bin",
-           "BIP_SANDBOXES": "127.0.0.1"}
+           "BIP_SANDBOXES": "127.0.0.1", "BIP_DANGER": str(proxy_dir / "policy" / "danger.bin")}
+    digest = lambda n: int.from_bytes(hashlib.sha256(n.encode()).digest()[:8], "big")  # noqa: E731
+    (proxy_dir / "policy" / "danger.bin").write_bytes(b"".join(d.to_bytes(8, "big") for d in sorted(
+        digest(n) for n in ("paypa1-login.example", "scam.example.net"))))
     proc = subprocess.Popen([sys.executable, "-I", "-u", "-c", LOCAL_SITES, str(PROXY_SCRIPT)], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
@@ -886,16 +740,14 @@ def test_the_real_proxy_cuts_a_big_upload_and_the_person_gets_one_card(bridges, 
         # a page read: a request's worth
         status, _ = through(port, "www.example-news.fr", token, hello + record(23, 400))
         assert status == "HTTP/1.1 200 Connection established"
-        # the upload: cut, measured, reported
+        # the upload to a site nobody allowed: whole, no card
         upload = hello + b"".join(record(23, 16384) for _ in range(128))
         status, _ = through(port, "upload.example.net", token, upload)
         assert status == "HTTP/1.1 200 Connection established"
-        assert wait_until(lambda: len(site_cards(bridge, "vie")) == 1, timeout=15)
-        [card] = site_cards(bridge, "vie")
-        assert card["bip_site"] == "upload.example.net" and card["bip_site_kind"] == "send"
-        assert 1.5 * 1024 * 1024 < card["bip_site_send_bytes"] <= 2.2 * 1024 * 1024
-        assert card["description"].startswith("Vie wants to send data to upload.example.net (about 2")
-        assert site.received < 64 * 1024 + 2000 + 600       # the read, at most the hour's budget, the handshakes
+        assert wait_until(lambda: site.received >= len(upload) + 900, timeout=15), site.received
+        # a known-bad site: refused, its reason said
+        status, _ = through(port, "login.paypa1-login.example", token, hello)
+        assert status.startswith("HTTP/1.1 403 Site refused - it is on a public list of phishing"), status
         # a download of any size passes (the site answering is another server: the proxy counts what it gets)
         proc.kill()
         proc.wait()
@@ -905,20 +757,10 @@ def test_the_real_proxy_cuts_a_big_upload_and_the_person_gets_one_card(bridges, 
         assert wait_until(up, timeout=10)
         status, got = through(port, "files.example.net", token, hello + record(23, 300), wait_answer=5 * 1024 * 1024)
         assert status == "HTTP/1.1 200 Connection established" and got == 5 * 1024 * 1024
-        # « Autoriser »: validated, the same upload goes whole
-        assert bridge.post(f"/v1/agents/vie/sandbox/sites/requests/{card['request_id']}",
-                           json={"allow": True, "hosts": ["upload.example.net"]}, headers=AUTH).status_code == 200
-        proc.kill()
-        proc.wait()
-        env["TEST_SITE_PORT"] = str(site.port)
-        proc = subprocess.Popen([sys.executable, "-I", "-u", "-c", LOCAL_SITES, str(PROXY_SCRIPT)], env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        assert wait_until(up, timeout=10)
-        before = site.received
-        through(port, "upload.example.net", token, upload)
-        assert wait_until(lambda: site.received - before >= len(upload), timeout=10)
         time.sleep(4)
         assert site_cards(bridge, "vie") == []
+        assert not (proxy_dir / "reports" / "sends.jsonl").exists() or "send" not in (
+            proxy_dir / "reports" / "sends.jsonl").read_text()
     finally:
         proc.kill()
         site.sock.close()
@@ -978,25 +820,21 @@ def test_a_sandbox_the_proxy_does_not_know_yet_is_asked_about_and_an_old_token_o
         site.sock.close()
 
 
-def test_a_bot_checks_host_is_never_asked_of_the_person(bridges, fakes):
-    """22/11 (enquete-antibot): a card « Quotidien veut envoyer des données à challenges.cloudflare.com » came up and a
-    bench's script accepted it. A bot check's host or a captcha-solving service is never a card: the proxy's report of
-    a send cut there, and the agent's own request, are answered at once (what to do instead); the person can't add one
-    in « Sites autorisés »; the proxy's file never lists one."""
+def test_no_site_card_ever_and_an_old_proxys_send_reports_are_dropped(bridges, fakes):
+    """09/12 (owner: « retirer toutes les validations de demandes d'envoi de données sur les sites »): an older proxy's
+    reports of a send it cut make no card; the agent has no tool to ask for a site; « Sites autorisés »' routes are
+    gone; the proxy's file never lists a bot check's host nor a captcha service (22/11, enquete-antibot)."""
     bridge, hub, _ = isolated(bridges, fakes, agents=("vie",))
     started(bridge, hub, ["vie"])
     give_tokens(bridge, ["vie"])
-    reports = send_report(bridge, ("vie", "challenges.cloudflare.com", 90 * 1024), ("vie", "api.2captcha.com", 70 * 1024))
+    reports = send_report(bridge, ("vie", "upload.example.net", 2 * 1024 * 1024), ("vie", "challenges.cloudflare.com", 90 * 1024))
     assert wait_until(lambda: not reports.exists(), timeout=10)
     time.sleep(0.5)
     assert site_cards(bridge, "vie") == []
-    for host in ("challenges.cloudflare.com", "hcaptcha.com", "2captcha.com"):
-        text, error = call(bridge, "vie", "sandbox_sites_request", host=host, reason="passer la vérification")
-        assert error and "« Prendre la main »" in text, (host, text)
-    assert "never asked of the person" in bridge.log_tail(20000)
-    assert site_cards(bridge, "vie") == []
-    for host in ("challenges.cloudflare.com", "*.hcaptcha.com", "capsolver.com"):
-        assert bridge.post("/v1/agents/vie/sandbox/sites", json={"host": host}, headers=AUTH).status_code == 422, host
+    names = {t["name"] for t in rpc(bridge, "vie", "tools/list").json()["result"]["tools"]}
+    assert not {"sandbox_sites", "sandbox_sites_request"} & names, names
+    assert bridge.get("/v1/agents/vie/sandbox/sites", headers=AUTH).status_code == 404
+    assert bridge.post("/v1/agents/vie/sandbox/sites", json={"host": "a.fr"}, headers=AUTH).status_code in (404, 405)
     policy = (bridge.state_dir / "sandbox-proxy" / "policy" / "sites.json").read_text()
     assert "cloudflare" not in policy and "captcha" not in policy
 
