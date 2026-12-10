@@ -1043,21 +1043,20 @@ pub async fn exec_read_file_with_config(
             super::sandbox_exec::resolve_sandbox_mode(config, profile),
             Ok(super::sandbox_exec::SandboxMode::Podman)
         )
+        && open_readable_file_beneath(profile, raw).is_err()
     {
-        if open_readable_file_beneath(profile, raw).is_err() {
-            let q = shlex::try_quote(raw).map_err(|e| e.to_string())?;
-            let py_cmd = format!(
-                "python3 -c 'import sys, pathlib; p = pathlib.Path(sys.argv[1]); \
-                 (print(\"\\n\".join(sorted((x.name + (\"/\" if x.is_dir() else \"\")) for x in p.iterdir()))) if p.is_dir() \
-                 else print(\"\\n\".join(f\"{{i}}|{{l}}\" for i, l in enumerate(p.read_text(encoding=\"utf-8\", errors=\"replace\").splitlines(), 1)[{skip}:{end}])))' {q}",
-                end = skip.saturating_add(limit)
-            );
-            let mut targs = Map::new();
-            targs.insert("command".into(), json!(py_cmd));
-            targs.insert("timeout".into(), json!(15));
-            let res = super::sandbox_exec::exec_sandboxed_terminal(config, profile, &targs, None).await?;
-            return Ok(res.strip_prefix("exit_code: 0\n").unwrap_or(&res).to_string());
-        }
+        let q = shlex::try_quote(raw).map_err(|e| e.to_string())?;
+        let py_cmd = format!(
+            "python3 -c 'import sys, pathlib; p = pathlib.Path(sys.argv[1]); \
+             (print(\"\\n\".join(sorted((x.name + (\"/\" if x.is_dir() else \"\")) for x in p.iterdir()))) if p.is_dir() \
+             else print(\"\\n\".join(f\"{{i}}|{{l}}\" for i, l in enumerate(p.read_text(encoding=\"utf-8\", errors=\"replace\").splitlines(), 1)[{skip}:{end}])))' {q}",
+            end = skip.saturating_add(limit)
+        );
+        let mut targs = Map::new();
+        targs.insert("command".into(), json!(py_cmd));
+        targs.insert("timeout".into(), json!(15));
+        let res = super::sandbox_exec::exec_sandboxed_terminal(config, profile, &targs, None).await?;
+        return Ok(res.strip_prefix("exit_code: 0\n").unwrap_or(&res).to_string());
     }
     exec_read_file(profile, args).await
 }

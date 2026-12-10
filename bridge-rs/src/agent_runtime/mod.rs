@@ -169,6 +169,9 @@ struct RunHandle {
     state: Mutex<RunState>,
     notify: Notify,
     cancelled: AtomicBool,
+    /// Serializes interactive user prompts (`ask_approval` / `ask_clarify`) across concurrent tool calls
+    /// so parallel tools can NEVER clobber each other's `pending_prompt` waiter!
+    prompt_lock: tokio::sync::Mutex<()>,
 }
 
 impl RunHandle {
@@ -220,6 +223,7 @@ impl RunHandle {
     }
 
     async fn ask_approval(&self, command: String, description: String, pattern_key: String, timeout: Duration) -> bool {
+        let _prompt_guard = self.prompt_lock.lock().await;
         let prompt_id = format!("apr_{}", uuid::Uuid::new_v4().simple());
         let (tx, rx) = oneshot::channel();
         let gen = {
@@ -274,6 +278,7 @@ impl RunHandle {
     }
 
     async fn ask_clarify(&self, question: String, choices: Vec<String>, timeout: Duration) -> String {
+        let _prompt_guard = self.prompt_lock.lock().await;
         let prompt_id = format!("clr_{}", uuid::Uuid::new_v4().simple());
         let (tx, rx) = oneshot::channel();
         let gen = {
@@ -678,6 +683,7 @@ impl RustAgentRuntime {
             }),
             notify: Notify::new(),
             cancelled: AtomicBool::new(false),
+            prompt_lock: tokio::sync::Mutex::new(()),
         });
 
         self.runs.lock().unwrap_or_else(|e| e.into_inner()).insert(run_id.clone(), handle.clone());
@@ -901,7 +907,8 @@ impl RustAgentRuntime {
 
         // Launch auto-titling ONCE per non-guest session concurrently with the first LLM turn (0 ms added latency,
         // zero multi-turn races on fast conversations, and 100% billed to `sessions.api_call_count` before completion!).
-        let mut title_task: Option<tokio::task::JoinHandle<(Option<String>, Option<CallUsage>, String)>> = None;
+        type TitleTask = tokio::task::JoinHandle<(Option<String>, Option<CallUsage>, String)>;
+        let mut title_task: Option<TitleTask> = None;
         if !guest_turn && !display_user_text.is_empty() && db.needs_llm_title(&session_id) {
             let tkey = Self::session_key(&agent.name, &session_id);
             let should_start = {
@@ -925,7 +932,7 @@ impl RustAgentRuntime {
 
         // Helper to settle any in-flight title task and record its usage before terminal status.
         async fn settle_title_task(
-            task: &mut Option<tokio::task::JoinHandle<(Option<String>, Option<CallUsage>, String)>>,
+            task: &mut Option<TitleTask>,
             db: &StateDb,
             session_id: &str,
             tracker: &Arc<RunUsageTracker>,
@@ -1133,7 +1140,7 @@ impl RustAgentRuntime {
 
                 let live_cfg = self.config.get();
                 let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, &profile);
-                for (tc, (raw_output, is_err, todo_payload)) in resp.tool_calls.iter().zip(results.into_iter()) {
+                for (tc, (raw_output, is_err, todo_payload)) in resp.tool_calls.iter().zip(results) {
                     let scrubbed_output = scrub_vault_secrets(&raw_output, &fresh_secrets);
                     let preview: String = scrubbed_output.chars().take(400).collect();
                     let clean_output = if should_wrap_untrusted(&toolset, &tc.name, &tc.arguments) {

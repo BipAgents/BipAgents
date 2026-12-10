@@ -776,6 +776,7 @@ impl StateDb {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_usage_for_model(
         &self,
         session_id: &str,

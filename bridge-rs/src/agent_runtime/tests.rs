@@ -278,6 +278,20 @@ async fn end_to_end_run_streams_french_colons_usage_todos_and_inprocess_mcp_elic
         post(move |axum::Json(body): axum::Json<Value>| {
             let cc = cc.clone();
             async move {
+                // Handle concurrent auto-title generation cleanly so it never races with step 0/1 assertions.
+                if body.get("stream").and_then(Value::as_bool) == Some(false)
+                    && body.to_string().contains("Give a very short conversation title")
+                {
+                    let title_resp = json!({
+                        "choices": [{"message": {"role": "assistant", "content": "Paiement commande"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 30, "completion_tokens": 4}
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(title_resp.to_string()))
+                        .unwrap();
+                }
                 // Verify GLM reasoning floor is never disabled (patch 0011)
                 let effort = body.get("reasoning").and_then(|r| r.get("effort")).and_then(Value::as_str);
                 assert_eq!(effort, Some("low"), "GLM must use low reasoning floor, got: {:?}", body.get("reasoning"));
@@ -416,7 +430,7 @@ async fn end_to_end_run_streams_french_colons_usage_todos_and_inprocess_mcp_elic
     .await;
 
     assert!(done.is_ok(), "run timed out");
-    assert_eq!(saw_usage, 2, "must emit model.usage after every call (patch 0020)");
+    assert_eq!(saw_usage, 3, "must emit model.usage after every call including title (patch 0020 + Step 3b)");
     assert!(saw_todo, "must emit todo.updated after todo_list (patch 0026)");
     assert_eq!(saw_approval_pk.as_deref(), Some("mcp_elicitation"), "must propagate pattern_key (patch 0036)");
     assert_eq!(streamed, "Paiement validé : 12,50 €.");
@@ -429,9 +443,19 @@ async fn empty_reply_triggers_changed_retries_and_never_finishes_empty() {
     let c = calls.clone();
     let mock = Router::new().route(
         "/v1/chat/completions",
-        post(move |axum::Json(_body): axum::Json<Value>| {
+        post(move |axum::Json(body): axum::Json<Value>| {
             let c = c.clone();
             async move {
+                if body.get("stream").and_then(Value::as_bool) == Some(false)
+                    && body.to_string().contains("Give a very short conversation title")
+                {
+                    let title_resp = json!({"choices":[{"message":{"role":"assistant","content":"Test titre"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3}});
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(title_resp.to_string()))
+                        .unwrap();
+                }
                 let n = c.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     // First call: empty streamed response with completion_tokens=0
@@ -852,9 +876,19 @@ async fn delegate_task_emits_subagent_events_and_returns_summary() {
     let c = calls.clone();
     let mock = Router::new().route(
         "/v1/chat/completions",
-        post(move |axum::Json(_body): axum::Json<Value>| {
+        post(move |axum::Json(body): axum::Json<Value>| {
             let c = c.clone();
             async move {
+                if body.get("stream").and_then(Value::as_bool) == Some(false)
+                    && body.to_string().contains("Give a very short conversation title")
+                {
+                    let title_resp = json!({"choices":[{"message":{"role":"assistant","content":"Test titre"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3}});
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(title_resp.to_string()))
+                        .unwrap();
+                }
                 let n = c.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
                     // Parent calls `delegate_task`
@@ -1242,9 +1276,19 @@ async fn claude_review_finding3_and_7_untrusted_internal_mcp_and_real_approval_l
     let c = calls.clone();
     let mock_llm = Router::new().route(
         "/v1/chat/completions",
-        post(move |axum::Json(_body): axum::Json<Value>| {
+        post(move |axum::Json(body): axum::Json<Value>| {
             let c = c.clone();
             async move {
+                if body.get("stream").and_then(Value::as_bool) == Some(false)
+                    && body.to_string().contains("Give a very short conversation title")
+                {
+                    let title_resp = json!({"choices":[{"message":{"role":"assistant","content":"Test titre"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3}});
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(title_resp.to_string()))
+                        .unwrap();
+                }
                 let n = c.fetch_add(1, Ordering::SeqCst);
                 let sse = if n == 0 {
                     let tc = json!({"choices":[{"index":0,"delta":{"tool_calls":[
