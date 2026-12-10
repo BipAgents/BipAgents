@@ -232,6 +232,14 @@ pub fn main(argv: Vec<String>) -> i32 {
     if argv.first().map(String::as_str) == Some("vault-keys") {
         return crate::sealed_keys::cli(&argv[1..]);
     }
+    // `bipbridge rust-migrate …`: zero-loss pre-switch backup, vault copy merge, and rollback.
+    if argv.first().map(String::as_str) == Some("rust-migrate") {
+        return crate::agent_runtime::migrate::cli(&argv[1..]);
+    }
+    // `bipbridge rust-import-hermes --from <dir>`: strictly read-only one-shot personal Hermes transfer.
+    if argv.first().map(String::as_str) == Some("rust-import-hermes") {
+        return crate::agent_runtime::migrate::cli_import_hermes(&argv[1..]);
+    }
     // `bipbridge sandbox adopt …`: its own command line (sandbox_adopt.rs), `--config X` before it or among its own
     // options.
     let (mut config_first, mut rest) = (Vec::new(), &argv[..]);

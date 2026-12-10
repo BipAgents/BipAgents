@@ -387,15 +387,16 @@ def main(argv: List[str]) -> int:
     if not args.auto and platform.system() == "Linux" and (args.all or ask(
             "Update the other BipAgents installs of this machine too (your sudo password, asked once)?")):
         update_others(runner)
-    from . import shared_hermes
+    from . import bridgeconf, shared_hermes
+    rust_on = bool(config and bridgeconf.rust_agent_enabled(config))
     lost = None
-    if config and not own_hermes() and Path(hermes.hermes_bin()).exists() and not runner.dry:
+    if config and not rust_on and not own_hermes() and Path(hermes.hermes_bin()).exists() and not runner.dry:
         # The person's own Hermes updated itself (`hermes update`): our fixes are off, what they left taken out
         from .existing import settle_fixes
         lost = settle_fixes(runner, Path.home() / ".config" / "bipagents" / RECORD)
         if lost:
             say(ui.note(lost))
-    shared = config and own_hermes() and shared_hermes.root() is not None
+    shared = config and not rust_on and own_hermes() and shared_hermes.root() is not None
     if shared:
         # One Hermes for the server's places (shared_hermes.py): this place moves to the version its BipAgents pins
         # once root built it; its patches came with that build.
@@ -403,7 +404,7 @@ def main(argv: List[str]) -> int:
         if moved:
             say(ui.done(moved))
     followed = None
-    if config and not shared and not migrations.is_place(Path.home()) and Path(hermes.hermes_bin()).exists() \
+    if config and not rust_on and not shared and not migrations.is_place(Path.home()) and Path(hermes.hermes_bin()).exists() \
             and not (platform.system() == "Linux" and not runs_bipagents(os.environ.get("USER", ""))):
         # Hermes follows BipAgents (hermes_auto.py, on unless turned off): moved to the version BipAgents pins, with
         # every fix, backed up first and put back by itself if anything fails; never a Hermes it can't move safely.
@@ -413,8 +414,8 @@ def main(argv: List[str]) -> int:
         elif not args.auto and hermes_auto.behind_pin():
             say(ui.note("Hermes isn't on BipAgents' tested version and isn't updated with it (bipagents "
                         "hermes-auto-update on, or once: bipagents hermes-update --to-bipagents)."))
-    if shared or followed:
-        pass   # the move put every fix on
+    if rust_on or shared or followed:
+        pass   # Rust agent needs no Hermes patches, or the move already put every fix on
     elif (touched("hermes/patches/") or lost) and config:
         # New Hermes fixes: on a Hermes that came with BipAgents, put on now (Hermes itself isn't updated); on the
         # person's own Hermes, theirs to choose.

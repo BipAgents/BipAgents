@@ -1,0 +1,328 @@
+//! Universal sandboxed terminal execution for the native Rust agent runtime (Condition 8):
+//!
+//! - **Linux / aibox**: Podman container (`--rm --init --name hermes-<8hex> --label hermes-agent=1
+//!   --cap-drop=ALL --security-opt=no-new-privileges`), mounting workspace + shared folders (`shares`),
+//!   with dynamic `TZ` (patch 0008) and OOM / `seat-agent` kill detection (patch 0031).
+//!   Never falls back to host `sh` on the offer or any sandboxed/isolated place.
+//! - **macOS (sans Docker)**: Native Apple Seatbelt (`/usr/bin/sandbox-exec -p <profile>`) confining
+//!   reads & writes strictly to the agent's workspace, a dedicated per-agent temp directory, and
+//!   explicitly authorized shared folders (`shares`), while explicitly denying access to `~/.hermes`,
+//!   `~/.config/bipagents`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/Library/Keychains`, and `vault/`.
+//! - **Expert unsandboxed mode (`[hermes] expert_unsandboxed = true`)**: ONLY allowed on self-hosted
+//!   home installs (`!config.cloud && !handover::on_offer()`). Every risky command triggers an explicit
+//!   fail-closed `approval.request` (`pattern_key: "terminal_unsandboxed"`) before running.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Map, Value};
+use tokio::process::Command;
+
+use crate::config::Config;
+
+use super::profile::LoadedProfile;
+
+const MEMORY_STOPPED_NOTE: &str = "\n[System: Only that command was stopped because the place ran out of memory. \
+    Do not retry the same heavy command; tell the user briefly and propose a lighter approach.]";
+
+pub type ApprovalCallback =
+    Box<dyn FnOnce(String, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxMode {
+    Podman,
+    MacSeatbelt,
+    ExpertUnsandboxed,
+}
+
+/// Resolves the mandatory sandbox mode for this execution environment.
+/// On the all-included offer (`on_offer()`) or `config.cloud`, expert unsandboxed mode is NEVER permitted.
+pub fn resolve_sandbox_mode(config: &Config, profile: &LoadedProfile) -> SandboxMode {
+    let is_hosted = config.cloud || crate::handover::on_offer();
+    if !is_hosted && config.hermes.expert_unsandboxed && profile.terminal.backend != "docker" && !profile.sandboxed {
+        return SandboxMode::ExpertUnsandboxed;
+    }
+    if cfg!(target_os = "macos") && profile.terminal.backend != "docker" {
+        return SandboxMode::MacSeatbelt;
+    }
+    SandboxMode::Podman
+}
+
+/// Returns true when a shell command is potentially risky in expert unsandboxed mode and MUST ask
+/// the person for approval first (`approval.request`, `pattern_key: "terminal_unsandboxed"`).
+pub fn is_risky_command(command: &str) -> bool {
+    let low = command.to_ascii_lowercase();
+    let trimmed = low.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    const RISKY_PATTERNS: &[&str] = &[
+        "rm ", "rm\t", "rmdir ", "sudo ", "su ", "doas ",
+        "chmod ", "chown ", "chgrp ", "mkfs", "dd ", "diskutil ",
+        "kill ", "killall ", "pkill ", "shutdown", "reboot", "launchctl ", "systemctl ",
+        "curl ", "wget ", "nc ", "ncat ", "ssh ", "scp ", "rsync ", "sftp ",
+        "git push", "git reset", "git clean", "git rebase",
+        "mv ", "cp /", "ln -s",
+        "~/.ssh", "/.ssh", "~/.aws", "/.aws", "~/.gnupg", "/.gnupg",
+        "~/.hermes", "/.hermes", "bridge.toml", "vault.key", "vault.json", "auth.json",
+        "/etc/", "/usr/", "/system/", "/library/", "keychain", "security ",
+        "eval ", "exec ", "source ", "osascript", "python -c", "python3 -c", "perl -e", "ruby -e",
+        "| sh", "|sh", "| bash", "|bash", "| zsh", "|zsh",
+        "$(", "`", "> /", ">> /", "> ~", ">> ~", "../",
+    ];
+    RISKY_PATTERNS.iter().any(|p| low.contains(p))
+}
+
+fn sbpl_escape(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Extracts `(host_path, read_only)` shared folder mounts from `profile.terminal.docker_volumes`
+/// (e.g. `"/Users/alice/Docs:/partage/Docs:rw"` or `"/Users/alice/Ref:/lecture/Ref:ro"`).
+pub fn shared_folder_mounts(profile: &LoadedProfile) -> Vec<(PathBuf, bool)> {
+    let mut mounts = Vec::new();
+    for spec in &profile.terminal.docker_volumes {
+        let parts: Vec<&str> = spec.split(':').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let host = PathBuf::from(parts[0]);
+        let container = parts[1];
+        let ro = parts.get(2).is_some_and(|opts| opts.split(',').any(|o| o == "ro"))
+            || container.starts_with("/lecture");
+        if host.is_absolute() && !host.as_os_str().is_empty() {
+            mounts.push((host, ro));
+        }
+    }
+    mounts
+}
+
+/// Builds a strict Apple Seatbelt (SBPL v1) profile for macOS without Docker/VM:
+/// - Default deny;
+/// - Read-only access to minimal system toolchains (`/usr`, `/bin`, `/sbin`, `/System`, `/Library`, `/opt/homebrew`);
+/// - Read/write strictly confined to `workspace`, `agent_tmp`, and rw shared folders (`shares`);
+/// - Read-only access to ro shared folders (`/lecture/...`);
+/// - Explicit deny on sensitive personal/BipAgents paths (`~/.hermes`, `~/.config/bipagents`, `~/.ssh`, Keychain, `vault`).
+pub fn build_macos_seatbelt_profile(
+    workspace: &Path,
+    agent_tmp: &Path,
+    shares: &[(PathBuf, bool)],
+    allow_network: bool,
+) -> String {
+    let canon_ws = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let canon_tmp = std::fs::canonicalize(agent_tmp).unwrap_or_else(|_| agent_tmp.to_path_buf());
+    let home = PathBuf::from(crate::py::expanduser("~"));
+
+    let mut sb = String::from(
+        "(version 1)\n\
+         (deny default)\n\
+         (allow process-exec process-fork signal)\n\
+         (allow sysctl-read)\n\
+         (allow mach-lookup (global-name \"com.apple.system.logger\") (global-name \"com.apple.CoreServices.coreservicesd\"))\n\
+         (allow file-read*\n\
+           (literal \"/\")\n\
+           (literal \"/dev/null\")\n\
+           (literal \"/dev/urandom\")\n\
+           (literal \"/dev/random\")\n\
+           (literal \"/dev/tty\")\n\
+           (literal \"/private/var/select/sh\")\n\
+           (subpath \"/usr\")\n\
+           (subpath \"/bin\")\n\
+           (subpath \"/sbin\")\n\
+           (subpath \"/System\")\n\
+           (subpath \"/Library\")\n\
+           (subpath \"/opt/homebrew\")\n\
+           (subpath \"/private/var/db\")\n\
+           (subpath \"/private/etc/ssl\"))\n",
+    );
+
+    // Allow workspace & dedicated temp dir (both canonical and non-canonical /private alias on macOS).
+    sb.push_str(&format!(
+        "(allow file-read* file-write*\n  (subpath \"{}\")\n  (subpath \"{}\")\n  (subpath \"{}\")\n  (subpath \"{}\"))\n",
+        sbpl_escape(workspace),
+        sbpl_escape(&canon_ws),
+        sbpl_escape(agent_tmp),
+        sbpl_escape(&canon_tmp),
+    ));
+
+    // Shared folders authorized by the person (`shares.rs`).
+    for (path, read_only) in shares {
+        let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if *read_only {
+            sb.push_str(&format!(
+                "(allow file-read* (subpath \"{}\") (subpath \"{}\"))\n",
+                sbpl_escape(path),
+                sbpl_escape(&canon)
+            ));
+        } else {
+            sb.push_str(&format!(
+                "(allow file-read* file-write* (subpath \"{}\") (subpath \"{}\"))\n",
+                sbpl_escape(path),
+                sbpl_escape(&canon)
+            ));
+        }
+    }
+
+    // Explicit defense-in-depth deny on credentials & BipAgents control directories.
+    let sensitive = [
+        home.join(".ssh"),
+        home.join(".aws"),
+        home.join(".gnupg"),
+        home.join(".hermes"),
+        home.join(".config").join("bipagents"),
+        home.join(".local").join("share").join("hermes-bridge"),
+        home.join(".local").join("share").join("bipagents"),
+        home.join("Library").join("Keychains"),
+    ];
+    for dir in &sensitive {
+        // Never deny if the workspace itself was intentionally placed under `.hermes/profiles/<agent>/workspace`
+        if !canon_ws.starts_with(dir) {
+            sb.push_str(&format!("(deny file-read* file-write* (subpath \"{}\"))\n", sbpl_escape(dir)));
+        }
+    }
+    // Even when workspace is inside `~/.hermes/profiles/<agent>/workspace`, explicitly deny sibling vault / env / auth!
+    if let Some(prof_parent) = canon_ws.parent() {
+        for secret_file in ["vault", ".env", "auth.json", "state.db"] {
+            let p = prof_parent.join(secret_file);
+            sb.push_str(&format!("(deny file-read* file-write* (subpath \"{}\"))\n", sbpl_escape(&p)));
+        }
+    }
+
+    if allow_network {
+        sb.push_str("(allow network-outbound)\n");
+    }
+    sb
+}
+
+/// Executes a terminal command with mandatory sandboxing (Podman on Linux/aibox, Seatbelt on macOS,
+/// or explicit approval-gated host execution ONLY when `expert_unsandboxed = true` on a self-hosted home install).
+pub async fn exec_sandboxed_terminal(
+    config: &Config,
+    profile: &LoadedProfile,
+    args: &Map<String, Value>,
+    approve_risky: Option<ApprovalCallback>,
+) -> Result<String, String> {
+    let command = args.get("command").and_then(Value::as_str).ok_or("terminal: missing `command`")?;
+    let timeout_secs = args.get("timeout").and_then(Value::as_u64).unwrap_or(60).clamp(1, 300);
+    let started_at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64();
+
+    let tz_quoted = shlex::try_quote(&profile.timezone).unwrap_or_else(|_| "UTC".into());
+    let wrapped = format!("export TZ={tz_quoted}; {command}");
+
+    let mode = resolve_sandbox_mode(config, profile);
+    let mut cmd = match mode {
+        SandboxMode::Podman => {
+            if profile.terminal.docker_image.trim().is_empty() {
+                return Err("terminal: sandbox container image is not configured; host shell execution is forbidden".into());
+            }
+            // Name matches `place_check.py::OUR_CONTAINERS` (`hermes-[0-9a-f]{8}`)!
+            let cname = format!("hermes-{}", &crate::py::uuid4_hex()[..8]);
+            let mut c = Command::new(&profile.terminal.docker_binary);
+            c.args([
+                "run",
+                "--rm",
+                "--init",
+                "--name",
+                &cname,
+                "--label",
+                "hermes-agent=1",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+            ]);
+            if let Some(net) = &profile.terminal.docker_network {
+                c.args(["--network", net]);
+            }
+            for vol in &profile.terminal.docker_volumes {
+                c.args(["-v", vol]);
+            }
+            for (k, v) in &profile.terminal.docker_env {
+                c.args(["-e", &format!("{k}={v}")]);
+            }
+            c.args(["-e", &format!("TZ={}", profile.timezone)]);
+            for extra in &profile.terminal.docker_extra_args {
+                c.arg(extra);
+            }
+            c.arg(&profile.terminal.docker_image);
+            c.args(["sh", "-c", &wrapped]);
+            c
+        }
+        SandboxMode::MacSeatbelt => {
+            let _ = std::fs::create_dir_all(&profile.terminal.cwd);
+            let agent_tmp = profile.profile_dir.join("tmp");
+            let _ = std::fs::create_dir_all(&agent_tmp);
+            let shares = shared_folder_mounts(profile);
+            let sbpl = build_macos_seatbelt_profile(&profile.terminal.cwd, &agent_tmp, &shares, false);
+            let mut c = Command::new("/usr/bin/sandbox-exec");
+            c.args(["-p", &sbpl, "/bin/sh", "-c", &wrapped])
+                .current_dir(&profile.terminal.cwd)
+                .env("TZ", &profile.timezone)
+                .env("TMPDIR", &agent_tmp);
+            c
+        }
+        SandboxMode::ExpertUnsandboxed => {
+            // Double defense: NEVER allow on cloud/offer even if reached somehow.
+            if config.cloud || crate::handover::on_offer() {
+                return Err("terminal: unsandboxed mode is forbidden on hosted places".into());
+            }
+            if is_risky_command(command) {
+                let approved = match approve_risky {
+                    Some(cb) => {
+                        let desc = format!(
+                            "Commande système hors bac à sable (mode expert) :\n{}",
+                            command.chars().take(400).collect::<String>()
+                        );
+                        cb(command.chars().take(120).collect(), desc).await
+                    }
+                    None => false,
+                };
+                if !approved {
+                    return Err("La personne a refusé cette commande hors bac à sable.".into());
+                }
+            }
+            let _ = std::fs::create_dir_all(&profile.terminal.cwd);
+            let mut c = Command::new("/bin/sh");
+            c.arg("-c")
+                .arg(&wrapped)
+                .current_dir(&profile.terminal.cwd)
+                .env("TZ", &profile.timezone);
+            c
+        }
+    };
+
+    let out = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| format!("command timed out after {timeout_secs}s"))?
+        .map_err(|e| format!("failed to run command: {e}"))?;
+
+    let code = out.status.code().unwrap_or(-1);
+    let mut combined = String::new();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stdout.is_empty() {
+        combined.push_str(&stdout);
+    }
+    if !stderr.is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&stderr);
+    }
+    let mut clipped: String = combined.chars().take(16_000).collect();
+
+    // Patch 0031: detect OOM kills via exit 137 or `/run/bipagents/stopped/<uid>.json`.
+    if code == 137 || seat_stopped_since(started_at) {
+        clipped.push_str(MEMORY_STOPPED_NOTE);
+    }
+    Ok(format!("exit_code: {code}\n{clipped}"))
+}
+
+fn seat_stopped_since(started_at: f64) -> bool {
+    let uid = unsafe { libc::geteuid() };
+    let path = format!("/run/bipagents/stopped/{uid}.json");
+    let Ok(raw) = std::fs::read_to_string(path) else { return false };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return false };
+    v.get("at").and_then(Value::as_f64).is_some_and(|at| at >= started_at - 1.0)
+}

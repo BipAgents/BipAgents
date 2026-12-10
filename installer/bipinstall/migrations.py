@@ -487,11 +487,66 @@ def hermes_auto_update(runner: hermes.Runner, home: Path) -> str:
     return hermes_auto.migrate(runner, home)
 
 
+def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
+    """Zero-loss switch from Hermes Gateway to BipAgents' single-binary Rust agent runtime:
+    1. Drains active turns,
+    2. Saves a pre-switch backup (`bipbridge rust-migrate`) and merges any Hermes vault copies (skipping legacy cards),
+    3. Enables `[hermes] rust_agent = true` in `bridge.toml` (keeping `hermes_url` intact for 1.2 rollback),
+    4. Stops & disables Hermes gateway services (never `mask`, so `place_check.py` stays clean),
+    5. Unlinks `~/.hermes/shared` so a rollback to public 1.2 auto-restarts `hermes-gateway`,
+    6. Restarts `bipagents-bridge.service`."""
+    import os
+    import platform
+    from . import bridgeconf, drain, rustbridge
+    config = home / ".config" / "bipagents" / "bridge.toml"
+    if not config.is_file():
+        return "no bridge config"
+    if os.environ.get("BIPAGENTS_KEEP_HERMES") == "1":
+        return "kept on Hermes (BIPAGENTS_KEEP_HERMES=1)"
+    if bridgeconf.rust_agent_enabled(config):
+        return "already on Rust agent runtime"
+    if not runner.dry:
+        drain.until_quiet(what="gateways")
+        drain.until_quiet(what="bridge")
+        cli = rustbridge.cli(home)
+        if cli:
+            runner.run(cli + ["rust-migrate", "--config", str(config)], check=False)
+        bridgeconf.set_rust_agent(config, True)
+    else:
+        runner.log.append(f"write {config} (rust_agent = true)")
+    # Stop & disable Hermes gateway units cleanly (never `mask` -> no /dev/null symlink!)
+    if platform.system() == "Darwin":
+        agents_dir = home / "Library" / "LaunchAgents"
+        for plist in sorted([agents_dir / "io.github.bipagents.hermes.plist",
+                             *agents_dir.glob("io.github.bipagents.space.*.plist")]):
+            if plist.exists():
+                runner.run(["launchctl", "bootout", f"gui/{os.getuid()}", str(plist)], check=False)
+    else:
+        units_dir = home / ".config" / "systemd" / "user"
+        to_stop = ["hermes-gateway.service", "bipagents-hermes.service"]
+        if units_dir.is_dir():
+            to_stop += [p.name for p in sorted(units_dir.glob("bipagents-space-*.service"))]
+        for u in to_stop:
+            runner.run(["systemctl", "--user", "disable", "--now", u], check=False)
+        runner.run(["systemctl", "--user", "daemon-reload"], check=False)
+    # Unlink `~/.hermes/shared` so rolling back to 1.2 triggers 1.2's `shared_hermes.follow()` -> `gateway_again()`!
+    shared_link = home / ".hermes" / "shared"
+    if shared_link.is_symlink():
+        runner.log.append(f"unlink {shared_link}")
+        if not runner.dry:
+            shared_link.unlink(missing_ok=True)
+    if not runner.dry:
+        drain.done()
+        rustbridge.restart(home)
+    return "switched to single-binary Rust agent runtime (backup saved, Hermes gateways disabled)"
+
+
 OFFER_CARDS_ON = "2026-11-18-offer-cards-on"
 HERMES_AUTO_UPDATE = "2026-12-08-hermes-auto-update"
 BRIDGE_DOOR = "2026-12-09-bridge-door"
 BACKUP_SLICE = "2026-12-09-backup-slice"
 BACKUP_START_TIMEOUT = "2026-12-01-backup-start-timeout"
+RUST_AGENT = "2026-12-10-rust-agent"
 
 # In order; an id never changes once released. The ones from 2026-10-15 to 2026-11-02 left on 2026-11-04 (every
 # install had them from that day's release): their code is in git history.
@@ -508,6 +563,7 @@ MIGRATIONS: List[Tuple[str, Callable[[hermes.Runner, Path], str]]] = [
     (BRIDGE_DOOR, bridge_door),
     (BACKUP_SLICE, backup_slice),
     ("2026-12-10-hermes-installs-off", installs_off_at_gateway),
+    (RUST_AGENT, switch_to_rust_agent),
 ]
 
 # BipAgents' own settings (bridge.toml, its backup units, its service), never the person's Hermes: applied on an

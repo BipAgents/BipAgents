@@ -263,6 +263,10 @@ pub struct HermesInstall {
     /// Hidden switch: run agents on the in-process Rust runtime (`agent_runtime`) instead of Hermes Gateway.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub rust_agent: bool,
+    /// Expert opt-in ONLY on self-hosted home installs (ignored on cloud/offer): run terminal without sandbox,
+    /// requiring explicit user approval before every risky command.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub expert_unsandboxed: bool,
 }
 
 impl HermesInstall {
@@ -1728,6 +1732,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         root: opt_s(hermes_t, "root").map(|p| expand(&p)).unwrap_or_default(),
         isolated: b(hermes_t, "isolated", false),
         rust_agent: b(hermes_t, "rust_agent", false),
+        expert_unsandboxed: b(hermes_t, "expert_unsandboxed", false),
     };
     if !hermes.home.is_empty() && hermes.python.is_empty() {
         // Hermes' official install: its own Python under <home>/tools, its code in <home>/hermes-agent.

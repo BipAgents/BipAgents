@@ -792,6 +792,29 @@ impl Vault {
         Ok(())
     }
 
+    /// Returns all raw secret values stored in the master vault (passwords, card numbers, OTP secrets,
+    /// connector secrets) so the native Rust agent runtime can scrub them from every tool output (patch 0013).
+    /// Supports both `vault.key` and sealed-key places via `self.fernet()`. Never exposed to the model.
+    pub fn all_secret_strings(&self, _agent: &str) -> Vec<String> {
+        let Ok(records) = self.read() else { return Vec::new() };
+        let mut out = Vec::new();
+        for rec in records {
+            if let Some(sec) = rec.get("secret").and_then(Value::as_object) {
+                for (k, v) in sec {
+                    if matches!(
+                        k.as_str(),
+                        "password" | "otp_secret" | "value" | "number" | "card_number" | "cvc" | "csc" | "secret" | "token" | "api_key"
+                    ) {
+                        if let Some(s) = v.as_str().filter(|s| s.len() >= 4) {
+                            out.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn item(record: &Dict) -> Item {
         let meta: Map<String, Value> =
             record.iter().filter(|(k, _)| k.as_str() != "secret").map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -1105,6 +1128,40 @@ impl Vault {
 
     fn refused_for(record: &Dict, agent: &str) -> bool {
         matches!(record.get("refused"), Some(Value::Object(map)) if map.contains_key(agent))
+    }
+
+    /// One-shot Rust migration helper: imports missing logins/contacts from an agent's Hermes vault copy
+    /// into this master bridge vault (works with clear `vault.key` and sealed keys; skips legacy cards!).
+    pub fn import_hermes_items(&self, agent: &str, items: &[Value]) -> anyhow::Result<(usize, usize)> {
+        let mut records = self.read()?;
+        let mut merged = 0usize;
+        let mut skipped = 0usize;
+        for item in items {
+            let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
+            // Never import legacy payment cards from Hermes copies (vault-cards.md).
+            if matches!(kind, "card" | "payment") {
+                skipped += 1;
+                continue;
+            }
+            if records.iter().any(|r| Self::same_entry(r, item)) {
+                skipped += 1;
+                continue;
+            }
+            match Self::from_hermes(item) {
+                Ok(mut rec) => {
+                    if let Some(Value::Object(map)) = rec.get_mut("agents") {
+                        map.insert(agent.to_string(), json!("bridge"));
+                    }
+                    records.push(rec);
+                    merged += 1;
+                }
+                Err(_) => skipped += 1,
+            }
+        }
+        if merged > 0 {
+            self.write(&records)?;
+        }
+        Ok((merged, skipped))
     }
 
     /// The vault's record for an item only an agent's Hermes holds (`export`: one it saved itself, a Hermes sent to the

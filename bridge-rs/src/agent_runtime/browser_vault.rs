@@ -17,6 +17,22 @@ use tokio_tungstenite::tungstenite::Message;
 
 use super::profile::LoadedProfile;
 
+/// Collects ALL secret strings for `profile` from:
+/// 1. The profile's Hermes vault copy (`vault/vault.json.enc`),
+/// 2. The bridge's master vault (`<data_dir>/vault`, including sealed-key places, cards, logins, connector secrets),
+/// 3. Any active one-time codes for this agent (`secrets::codes_of`).
+/// Used to scrub EVERY tool output and error message (`«redacted-vault-secret»`, patch 0013).
+pub fn collect_all_vault_secrets(config: &crate::config::Config, profile: &LoadedProfile) -> Vec<String> {
+    let mut secrets = collect_profile_vault_secrets(profile);
+    let master_dir = std::path::PathBuf::from(config.data_dir()).join("vault");
+    let master = crate::vault::Vault::new(&master_dir.to_string_lossy());
+    secrets.extend(master.all_secret_strings(&profile.agent_name));
+    secrets.extend(crate::secrets::codes_of(&profile.agent_name).into_iter().map(|z| z.to_string()));
+    secrets.sort();
+    secrets.dedup();
+    secrets
+}
+
 /// Reads all secret strings from the profile's encrypted vault copy (`vault/vault.json.enc` + `vault/vault.key`)
 /// for patch-0013 MCP output scrubbing (supports Fernet tokens used by `agent/vault_store.py`).
 pub fn collect_profile_vault_secrets(profile: &LoadedProfile) -> Vec<String> {
@@ -36,7 +52,10 @@ fn extract_secret_strings(val: &Value, out: &mut Vec<String>) {
         Value::String(s) if s.len() >= 4 => out.push(s.clone()),
         Value::Object(map) => {
             for (k, v) in map {
-                if matches!(k.as_str(), "password" | "secret" | "token" | "api_key" | "cvc" | "card_number") {
+                if matches!(
+                    k.as_str(),
+                    "password" | "otp_secret" | "value" | "number" | "secret" | "token" | "api_key" | "cvc" | "csc" | "card_number"
+                ) {
                     if let Some(s) = v.as_str().filter(|s| s.len() >= 4) {
                         out.push(s.to_string());
                     }

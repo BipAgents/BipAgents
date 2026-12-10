@@ -297,7 +297,15 @@ pub fn is_anthropic_endpoint(endpoint: &ModelEndpoint) -> bool {
         || endpoint.base_url.to_ascii_lowercase().contains("anthropic.com")
 }
 
-/// Executes one chat-completion request (OpenAI-compatible OR native Anthropic Messages API),
+/// True when the endpoint speaks the OpenAI Responses API (`openai-codex` / `chatgpt.com/backend-api/codex`).
+pub fn is_codex_responses_endpoint(endpoint: &ModelEndpoint) -> bool {
+    let p = endpoint.provider.trim().to_ascii_lowercase();
+    matches!(p.as_str(), "openai-codex" | "codex")
+        || endpoint.base_url.to_ascii_lowercase().contains("/codex")
+        || endpoint.base_url.trim_end_matches('/').ends_with("/responses")
+}
+
+/// Executes one chat-completion request (OpenAI-compatible, OpenAI Codex Responses, OR native Anthropic Messages),
 /// invoking `on_delta` for visible text.
 pub async fn chat_once<F>(
     http: &reqwest::Client,
@@ -314,7 +322,224 @@ where
     if is_anthropic_endpoint(endpoint) {
         return chat_once_anthropic(http, endpoint, messages, tools, opts, on_delta).await;
     }
+    if is_codex_responses_endpoint(endpoint) {
+        return chat_once_openai_responses(http, endpoint, messages, tools, opts, on_delta).await;
+    }
     chat_once_openai(http, endpoint, messages, tools, opts, allowed_recovery_tools, on_delta).await
+}
+
+async fn chat_once_openai_responses<F>(
+    http: &reqwest::Client,
+    endpoint: &ModelEndpoint,
+    messages: &[Value],
+    tools: &[Value],
+    opts: &CallOptions,
+    mut on_delta: F,
+) -> Result<LlmResponse, String>
+where
+    F: FnMut(&str),
+{
+    let mut instructions = String::new();
+    let mut input: Vec<Value> = Vec::new();
+    for m in messages {
+        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+        match role {
+            "system" => {
+                if let Some(s) = m.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    if !instructions.is_empty() {
+                        instructions.push_str("\n\n");
+                    }
+                    instructions.push_str(s);
+                }
+            }
+            "user" => {
+                let text = m.get("content").and_then(Value::as_str).unwrap_or("");
+                input.push(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": text}]}));
+            }
+            "assistant" => {
+                if let Some(s) = m.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    input.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": s}]}));
+                }
+                if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        let cid = tc.get("id").and_then(Value::as_str).unwrap_or("tc");
+                        let name = tc.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
+                        let args = tc.get("function").and_then(|f| f.get("arguments")).and_then(Value::as_str).unwrap_or("{}");
+                        input.push(json!({"type": "function_call", "call_id": cid, "name": name, "arguments": args}));
+                    }
+                }
+            }
+            "tool" => {
+                let cid = m.get("tool_call_id").and_then(Value::as_str).unwrap_or("");
+                let output = m.get("content").and_then(Value::as_str).unwrap_or("");
+                input.push(json!({"type": "function_call_output", "call_id": cid, "output": output}));
+            }
+            _ => {}
+        }
+    }
+    if let Some(hint) = &opts.extra_user_hint {
+        input.push(json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": hint}]}));
+    }
+
+    let mut body = Map::new();
+    body.insert("model".into(), json!(endpoint.model));
+    if !instructions.is_empty() {
+        body.insert("instructions".into(), json!(instructions));
+    }
+    body.insert("input".into(), Value::Array(input));
+    body.insert("stream".into(), json!(opts.stream));
+    body.insert("store".into(), json!(false));
+
+    if !opts.drop_tools && !tools.is_empty() {
+        let rtools: Vec<Value> = tools
+            .iter()
+            .filter_map(|t| {
+                let f = t.get("function")?;
+                Some(json!({
+                    "type": "function",
+                    "name": f.get("name")?.as_str()?,
+                    "description": f.get("description").and_then(Value::as_str).unwrap_or(""),
+                    "parameters": f.get("parameters").cloned().unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+                }))
+            })
+            .collect();
+        body.insert("tools".into(), Value::Array(rtools));
+    }
+
+    let base = endpoint.base_url.trim_end_matches('/');
+    let url = if base.ends_with("/responses") { base.to_string() } else { format!("{base}/responses") };
+    let mut req = http
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .timeout(Duration::from_secs(180))
+        .json(&Value::Object(body));
+    if !endpoint.api_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {}", endpoint.api_key));
+    }
+    let resp = req.send().await.map_err(|e| format!("openai responses request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err = resp.text().await.unwrap_or_default();
+        return Err(format!("openai responses HTTP {}: {}", status.as_u16(), err.chars().take(400).collect::<String>()));
+    }
+
+    let mut content = String::new();
+    let mut tool_calls: Vec<ToolCall> = Vec::new();
+    let mut usage = CallUsage::default();
+    let mut finish_reason = None;
+
+    if !opts.stream {
+        let val: Value = resp.json().await.map_err(|e| format!("invalid responses JSON: {e}"))?;
+        if let Some(u) = val.get("usage") {
+            usage.input_tokens = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+            usage.output_tokens = u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+            usage.cache_read_tokens = u.get("input_tokens_details").and_then(|d| d.get("cached_tokens")).and_then(Value::as_i64).unwrap_or(0);
+        }
+        if let Some(items) = val.get("output").and_then(Value::as_array) {
+            for item in items {
+                match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "message" => {
+                        if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                            for p in parts {
+                                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                                    content.push_str(t);
+                                }
+                            }
+                        }
+                    }
+                    "function_call" => {
+                        let id = item.get("call_id").or_else(|| item.get("id")).and_then(Value::as_str).unwrap_or("tc").to_string();
+                        let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                        let args = item.get("arguments").and_then(Value::as_str).unwrap_or("{}").to_string();
+                        if !name.is_empty() {
+                            tool_calls.push(ToolCall { id, name, arguments: args });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !content.is_empty() {
+            on_delta(&content);
+        }
+        return Ok(LlmResponse {
+            content,
+            reasoning: String::new(),
+            tool_calls,
+            finish_reason: val.get("status").and_then(Value::as_str).map(str::to_string),
+            usage,
+            content_filtered: false,
+            call_markup_only: false,
+        });
+    }
+
+    // Streaming OpenAI Responses SSE
+    let mut fc_by_item: BTreeMap<String, (String, String, String)> = BTreeMap::new();
+    let mut buf = String::new();
+    let mut byte_stream = resp.bytes_stream();
+    while let Some(chunk) = byte_stream.next().await {
+        let bytes = chunk.map_err(|e| format!("responses stream read error: {e}"))?;
+        buf.push_str(&String::from_utf8_lossy(&bytes));
+        while let Some(nl) = buf.find('\n') {
+            let line = buf[..nl].trim_end_matches('\r').to_string();
+            buf.drain(..=nl);
+            let Some(data) = line.strip_prefix("data:") else { continue };
+            let data = data.trim();
+            if data.is_empty() || data == "[DONE]" {
+                continue;
+            }
+            let Ok(ev) = serde_json::from_str::<Value>(data) else { continue };
+            match ev.get("type").and_then(Value::as_str).unwrap_or("") {
+                "response.output_text.delta" => {
+                    if let Some(d) = ev.get("delta").and_then(Value::as_str) {
+                        content.push_str(d);
+                        on_delta(d);
+                    }
+                }
+                "response.output_item.added" => {
+                    if let Some(item) = ev.get("item") {
+                        if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                            let key = item.get("id").and_then(Value::as_str).unwrap_or("fc").to_string();
+                            let cid = item.get("call_id").and_then(Value::as_str).unwrap_or(&key).to_string();
+                            let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                            fc_by_item.insert(key, (cid, name, String::new()));
+                        }
+                    }
+                }
+                "response.function_call_arguments.delta" => {
+                    let key = ev.get("item_id").and_then(Value::as_str).unwrap_or("fc");
+                    if let Some(d) = ev.get("delta").and_then(Value::as_str) {
+                        if let Some(entry) = fc_by_item.get_mut(key) {
+                            entry.2.push_str(d);
+                        }
+                    }
+                }
+                "response.completed" => {
+                    finish_reason = Some("stop".into());
+                    if let Some(u) = ev.get("response").and_then(|r| r.get("usage")) {
+                        usage.input_tokens = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+                        usage.output_tokens = u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+                        usage.cache_read_tokens = u.get("input_tokens_details").and_then(|d| d.get("cached_tokens")).and_then(Value::as_i64).unwrap_or(0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (_, (id, name, args)) in fc_by_item {
+        if !name.is_empty() {
+            tool_calls.push(ToolCall { id, name, arguments: if args.is_empty() { "{}".into() } else { args } });
+        }
+    }
+    Ok(LlmResponse {
+        content,
+        reasoning: String::new(),
+        tool_calls,
+        finish_reason,
+        usage,
+        content_filtered: false,
+        call_markup_only: false,
+    })
 }
 
 async fn chat_once_anthropic<F>(

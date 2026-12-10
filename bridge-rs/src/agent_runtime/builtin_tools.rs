@@ -293,6 +293,24 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
         });
     }
 
+    if !disabled("delegation") {
+        tools.push(ToolDef {
+            name: "delegate_task".into(),
+            description: "Delegate a self-contained sub-task to a focused child run and return its final summary.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string", "description": "Clear goal for the sub-agent"},
+                    "context": {"type": "string", "description": "Relevant background context"},
+                    "max_turns": {"type": "integer", "description": "Optional step cap (default 12, max 30)"}
+                },
+                "required": ["goal"]
+            }),
+            source: ToolSource::Builtin,
+            untrusted: false,
+        });
+    }
+
     tools
 }
 
@@ -381,6 +399,62 @@ pub async fn exec_web_search(http: &reqwest::Client, profile: &LoadedProfile, ar
     Ok(serde_json::to_string_pretty(&json!({"query": query, "results": results})).unwrap_or_default())
 }
 
+/// Returns true if `ip` is loopback, private, link-local, CGNAT/Tailscale (100.64.0.0/10), unspecified, or multicast.
+pub fn is_private_or_local_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // 100.64.0.0/10 CGNAT / Tailscale
+                || o[0] == 0
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_or_local_ip(std::net::IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00 // Unique local fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80 // Link-local fe80::/10
+        }
+    }
+}
+
+/// Validates that `raw_url` is a public HTTP(S) URL whose host and resolved DNS records are non-private (SSRF guard).
+pub async fn validate_public_url(raw_url: &str) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw_url).map_err(|e| format!("invalid url `{raw_url}`: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("only http(s) URLs are allowed".into());
+    }
+    let host = parsed.host_str().ok_or("URL missing host")?.trim_matches(['[', ']']);
+    let low = host.to_ascii_lowercase();
+    if low == "localhost" || low.ends_with(".localhost") || low.ends_with(".local") || low.ends_with(".internal") || low.ends_with(".ts.net") {
+        return Err("local/private network URLs are blocked".into());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if is_private_or_local_ip(ip) {
+            return Err("local/private IP addresses are blocked".into());
+        }
+        return Ok(parsed);
+    }
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if let Ok(addrs) = tokio::net::lookup_host((host, port)).await {
+        for addr in addrs {
+            if is_private_or_local_ip(addr.ip()) {
+                return Err("URL resolved to a local/private network address and was blocked".into());
+            }
+        }
+    }
+    Ok(parsed)
+}
+
 pub async fn exec_web_extract(http: &reqwest::Client, args: &Map<String, Value>) -> Result<String, String> {
     let mut urls: Vec<String> = args
         .get("urls")
@@ -395,18 +469,9 @@ pub async fn exec_web_extract(http: &reqwest::Client, args: &Map<String, Value>)
     }
     let mut out = Vec::new();
     for raw_url in urls.into_iter().take(3) {
-        let parsed = url::Url::parse(&raw_url).map_err(|e| format!("invalid url `{raw_url}`: {e}"))?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            out.push(json!({"url": raw_url, "error": "only http(s) URLs are allowed"}));
+        if let Err(why) = validate_public_url(&raw_url).await {
+            out.push(json!({"url": raw_url, "error": why}));
             continue;
-        }
-        // Block loopback/private hosts from untrusted web_extract
-        if let Some(host) = parsed.host_str() {
-            let h = host.to_ascii_lowercase();
-            if h == "localhost" || h == "127.0.0.1" || h == "::1" || h.starts_with("169.254.") || h.starts_with("10.") {
-                out.push(json!({"url": raw_url, "error": "local/private network URLs are blocked"}));
-                continue;
-            }
         }
         match http
             .get(raw_url.as_str())
@@ -416,6 +481,11 @@ pub async fn exec_web_extract(http: &reqwest::Client, args: &Map<String, Value>)
             .await
         {
             Ok(resp) => {
+                // Re-check final URL after any HTTP redirect to prevent redirect-to-loopback SSRF!
+                if let Err(why) = validate_public_url(resp.url().as_str()).await {
+                    out.push(json!({"url": raw_url, "error": why}));
+                    continue;
+                }
                 let status = resp.status().as_u16();
                 let body = resp.text().await.unwrap_or_default();
                 let clean = strip_html(&body);
@@ -454,9 +524,27 @@ pub async fn exec_terminal(profile: &LoadedProfile, args: &Map<String, Value>) -
     let tz_quoted = shlex::try_quote(&profile.timezone).unwrap_or_else(|_| "UTC".into());
     let wrapped = format!("export TZ={tz_quoted}; {command}");
 
-    let mut cmd = if profile.terminal.backend == "docker" || profile.sandboxed {
+    // Security invariant (Condition 2): on the offer or any sandboxed/isolated place, terminal commands
+    // MUST ALWAYS run inside the Podman sandbox container — NEVER fall back to the host shell!
+    let must_sandbox = profile.terminal.backend == "docker"
+        || profile.sandboxed
+        || profile.isolated
+        || crate::handover::on_offer();
+
+    let mut cmd = if must_sandbox {
+        if profile.terminal.docker_image.trim().is_empty() {
+            return Err("terminal: sandbox container image is not configured; host shell execution is forbidden".into());
+        }
         let mut c = Command::new(&profile.terminal.docker_binary);
-        c.args(["run", "--rm", "--init"]);
+        c.args([
+            "run",
+            "--rm",
+            "--init",
+            "--label",
+            "hermes-agent=1",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+        ]);
         if let Some(net) = &profile.terminal.docker_network {
             c.args(["--network", net]);
         }
@@ -533,6 +621,20 @@ fn resolve_workspace_path(profile: &LoadedProfile, raw: &str) -> Result<PathBuf,
     }
     if !normalized.starts_with(&canon_root) {
         return Err(format!("path `{raw}` escapes the agent workspace"));
+    }
+    // Symlink-escape guard: canonicalize the deepest existing ancestor and verify it remains inside `canon_root`.
+    let mut probe = normalized.as_path();
+    while !probe.exists() {
+        match probe.parent() {
+            Some(p) => probe = p,
+            None => break,
+        }
+    }
+    if probe.exists() {
+        let canon_probe = std::fs::canonicalize(probe).map_err(|e| format!("invalid path `{raw}`: {e}"))?;
+        if !canon_probe.starts_with(&canon_root) {
+            return Err(format!("path `{raw}` resolves outside the agent workspace via symlink"));
+        }
     }
     Ok(normalized)
 }
@@ -715,8 +817,29 @@ pub async fn exec_vision_analyze(
     profile: &LoadedProfile,
     args: &Map<String, Value>,
 ) -> Result<String, String> {
-    let image_url = args.get("image_url").and_then(Value::as_str).ok_or("vision_analyze: missing `image_url`")?;
+    let raw_image = args.get("image_url").and_then(Value::as_str).ok_or("vision_analyze: missing `image_url`")?;
     let question = args.get("question").and_then(Value::as_str).unwrap_or("Describe this image accurately.");
+
+    // Security: validate public URL (SSRF guard) or confine local file paths to the agent's workspace!
+    let image_url = if raw_image.starts_with("data:") {
+        raw_image.to_string()
+    } else if raw_image.starts_with("http://") || raw_image.starts_with("https://") {
+        validate_public_url(raw_image).await?;
+        raw_image.to_string()
+    } else {
+        let path = resolve_workspace_path(profile, raw_image)?;
+        let bytes = std::fs::read(&path).map_err(|e| format!("vision_analyze read failed: {e}"))?;
+        let mime = if raw_image.ends_with(".png") {
+            "image/png"
+        } else if raw_image.ends_with(".webp") {
+            "image/webp"
+        } else {
+            "image/jpeg"
+        };
+        use base64::Engine;
+        format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes))
+    };
+
     let ep = profile.vision_model.as_ref().unwrap_or(&profile.model);
     let url = format!("{}/chat/completions", ep.base_url.trim_end_matches('/'));
     let payload = json!({

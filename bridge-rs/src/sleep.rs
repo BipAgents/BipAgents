@@ -131,9 +131,11 @@ impl Sleep {
         }
     }
 
-    /// Only a server the app created (`cloud = true`) sleeps.
+    /// Only a server the app created (`cloud = true`) with a separate Hermes gateway sleeps.
+    /// On the single-binary Rust agent runtime (`rust_agent = true`), there is no Hermes gateway to stop/wake.
     pub fn enabled(&self) -> bool {
-        self.config.get().cloud
+        let cfg = self.config.get();
+        cfg.cloud && !crate::agent_runtime::is_enabled(Some(&cfg), "")
     }
 
     /// The last request from an app (Unix seconds).

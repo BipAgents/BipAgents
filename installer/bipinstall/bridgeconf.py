@@ -164,3 +164,35 @@ def update(path: Path, change: Callable[[str], str], removing: Removing = ()) ->
 def write(path: Path, text: str, removing: Removing = ()) -> bool:
     """`text` as the whole file, checked against what it holds (`removing=ANY`: any agent may go)."""
     return update(path, lambda _old: text, removing)
+
+
+def rust_agent_enabled(config_path: Optional[Path] = None) -> bool:
+    """True when the place runs BipAgents' single-binary Rust agent runtime (`[hermes] rust_agent = true`)."""
+    env = (os.environ.get("BIPAGENTS_RUST_AGENT") or "").strip().lower()
+    if env in ("1", "true", "yes", "all", "*"):
+        return True
+    if env in ("0", "false", "no"):
+        return False
+    path = config_path or Path(os.environ.get("BRIDGE_CONFIG") or (Path.home() / ".config" / "bipagents" / "bridge.toml"))
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    hermes = doc.get("hermes")
+    return isinstance(hermes, dict) and bool(hermes.get("rust_agent", False))
+
+
+def set_rust_agent(path: Path, enabled: bool = True) -> bool:
+    """Sets `rust_agent = true|false` inside `[hermes]` of `bridge.toml` under flock, keeping all agents intact."""
+    import re
+    val = "true" if enabled else "false"
+
+    def _change(old: str) -> str:
+        if re.search(r"(?m)^rust_agent\s*=", old):
+            return re.sub(r"(?m)^rust_agent\s*=.*$", f"rust_agent = {val}", old, count=1)
+        if re.search(r"(?m)^\[hermes\]\s*$", old):
+            return re.sub(r"(?m)^(\[hermes\]\s*)$", rf"\1\nrust_agent = {val}", old, count=1)
+        sep = "\n" if old.endswith("\n") or not old else "\n\n"
+        return f"{old}{sep}[hermes]\nrust_agent = {val}\n"
+
+    return update(path, _change)

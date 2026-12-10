@@ -677,3 +677,373 @@ async fn clarify_pauses_run_and_resumes_on_answer() {
     assert!(done.is_ok());
     assert_eq!(final_out, "Parfait, je prends du L.");
 }
+
+#[tokio::test]
+async fn provider_auth_pkce_exchange_csrf_guard_and_auto_refresh() {
+    use super::provider_auth::{
+        complete_pkce_flow, ensure_fresh_token, load_oauth_grant, save_oauth_grant, start_pkce_flow, StoredOAuthGrant,
+    };
+
+    let mock_oauth = Router::new().route(
+        "/token",
+        post(|body: String| async move {
+            if body.contains("grant_type=refresh_token") {
+                return Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({"access_token": "tok-refreshed-2", "expires_in": 3600}).to_string()))
+                    .unwrap();
+            }
+            assert!(body.contains("code_verifier="), "PKCE verifier required");
+            Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"access_token": "sk-ant-oat01-initial", "refresh_token": "ref-1", "expires_in": 3600})
+                        .to_string(),
+                ))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock_oauth).await.unwrap() });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (flow_id, auth_url) = start_pkce_flow("bip", "anthropic", None, None).unwrap();
+    assert!(auth_url.contains("code_challenge_method=S256"));
+    let parsed = url::Url::parse(&auth_url).unwrap();
+    let state = parsed.query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+
+    // CSRF state mismatch MUST fail
+    let (bad_flow, _) = start_pkce_flow("bip", "anthropic", None, None).unwrap();
+    assert!(complete_pkce_flow(
+        &reqwest::Client::new(),
+        tmp.path(),
+        "bip",
+        &bad_flow,
+        "code123#wrong-state",
+        Some(&format!("http://{addr}/token")),
+    )
+    .await
+    .is_err());
+
+    // Valid exchange persists auth.json (0600) + credential_pool mirror for outside_model.rs!
+    let (prov, grant) = complete_pkce_flow(
+        &reqwest::Client::new(),
+        tmp.path(),
+        "bip",
+        &flow_id,
+        &format!("valid-code#{state}"),
+        Some(&format!("http://{addr}/token")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prov, "anthropic");
+    assert_eq!(grant.access_token, "sk-ant-oat01-initial");
+
+    let (_, loaded) = load_oauth_grant("anthropic", tmp.path(), tmp.path()).unwrap();
+    assert_eq!(loaded.access_token, "sk-ant-oat01-initial");
+    // Verify `credential_pool.anthropic` has `auth_type: oauth` so Google Limited Use guard detects it!
+    let auth_doc: Value = serde_json::from_str(&std::fs::read_to_string(tmp.path().join("auth.json")).unwrap()).unwrap();
+    assert_eq!(auth_doc["credential_pool"]["anthropic"][0]["auth_type"], "oauth");
+
+    // Non-expired token is returned without hitting network
+    let kept = ensure_fresh_token(&reqwest::Client::new(), "anthropic", tmp.path(), tmp.path(), "old").await;
+    assert_eq!(kept, "sk-ant-oat01-initial");
+    // Expired grant without refresh token degrades cleanly
+    let exp_grant = StoredOAuthGrant {
+        access_token: "tok-old".into(),
+        refresh_token: None,
+        expires_at: Some(1),
+        auth_type: "oauth".into(),
+        source: "test".into(),
+    };
+    save_oauth_grant(tmp.path(), "xai-oauth", &exp_grant).unwrap();
+    let kept_xai = ensure_fresh_token(&reqwest::Client::new(), "xai-oauth", tmp.path(), tmp.path(), "fallback").await;
+    assert_eq!(kept_xai, "tok-old");
+}
+
+#[tokio::test]
+async fn openai_codex_responses_api_streams_text_and_usage() {
+    let mock = Router::new().route(
+        "/codex/responses",
+        post(|axum::Json(body): axum::Json<Value>| async move {
+            assert_eq!(body["model"], "gpt-5.3-codex");
+            assert!(body.get("instructions").is_some());
+            assert!(body.get("input").is_some());
+            let sse = concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Salut \"}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Codex !\"}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":300,\"output_tokens\":5,\"input_tokens_details\":{\"cached_tokens\":250}}}}\n\n"
+            );
+            Response::builder()
+                .status(200)
+                .header(header::CONTENT_TYPE, "text/event-stream")
+                .body(Body::from(sse))
+                .unwrap()
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let ep = ModelEndpoint {
+        provider: "openai-codex".into(),
+        model: "gpt-5.3-codex".into(),
+        base_url: format!("http://{addr}/codex"),
+        api_key: "codex-oauth-tok".into(),
+        supports_vision: true,
+        default_reasoning_effort: None,
+        provider_order: Vec::new(),
+        max_turns: 4,
+    };
+    let mut deltas = String::new();
+    let resp = super::llm::chat_once(
+        &reqwest::Client::new(),
+        &ep,
+        &[json!({"role": "system", "content": "Tu es Bip."}), json!({"role": "user", "content": "Coucou"})],
+        &[],
+        &super::llm::CallOptions { stream: true, ..Default::default() },
+        &HashSet::new(),
+        |d| deltas.push_str(d),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deltas, "Salut Codex !");
+    assert_eq!(resp.content, "Salut Codex !");
+    assert_eq!(resp.usage.cache_read_tokens, 250);
+}
+
+#[tokio::test]
+async fn delegate_task_emits_subagent_events_and_returns_summary() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(move |axum::Json(_body): axum::Json<Value>| {
+            let c = c.clone();
+            async move {
+                let n = c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Parent calls `delegate_task`
+                    let tc = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tc_sub","type":"function","function":{"name":"delegate_task","arguments":"{\"goal\":\"Calculer 6x7\"}"}}]},"finish_reason":"tool_calls"}]});
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from(format!("data: {tc}\n\ndata: [DONE]\n\n")))
+                        .unwrap();
+                }
+                if n == 1 {
+                    // Child sub-agent (non-streaming) answers cleanly
+                    let body = json!({"choices":[{"index":0,"message":{"role":"assistant","content":"Le résultat est 42."},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"completion_tokens":8}});
+                    return Response::builder()
+                        .status(200)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap();
+                }
+                // Parent finishes using child's summary
+                let d = json!({"choices":[{"index":0,"delta":{"content":"Mon sous-agent confirme : 42."},"finish_reason":"stop"}]});
+                Response::builder()
+                    .status(200)
+                    .header(header::CONTENT_TYPE, "text/event-stream")
+                    .body(Body::from(format!("data: {d}\n\ndata: [DONE]\n\n")))
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, &format!("http://{addr}/v1"), "glm-5.3-flash");
+    let rt = Arc::new(RustAgentRuntime::new(reqwest::Client::new(), SharedConfig::new(cfg)));
+
+    let sid = rt.create_session(&agent, "Delegate test").unwrap();
+    let run_id = rt.start_run(&agent, Value::String("Calcule 6x7 via sous-agent".into()), &sid, None, None, None).unwrap();
+    let mut events = rt.run_events(&run_id).unwrap();
+    let mut saw_sub_start = false;
+    let mut saw_sub_done = false;
+    let mut final_out = String::new();
+
+    let done = tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(Ok(ev)) = events.next().await {
+            match ev.r#type.as_str() {
+                "subagent.start" => saw_sub_start = true,
+                "subagent.complete" => saw_sub_done = true,
+                "run.completed" => {
+                    final_out = ev.data.get("output").and_then(Value::as_str).unwrap_or("").to_string();
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(done.is_ok());
+    assert!(saw_sub_start, "must emit subagent.start");
+    assert!(saw_sub_done, "must emit subagent.complete");
+    assert_eq!(final_out, "Mon sous-agent confirme : 42.");
+}
+
+#[tokio::test]
+async fn security_invariants_ssrf_symlink_sandbox_master_vault_and_guest_gates() {
+    use super::builtin_tools::{exec_read_file, validate_public_url};
+    use super::sandbox_exec::{exec_sandboxed_terminal, is_risky_command, resolve_sandbox_mode, SandboxMode};
+
+    // 1. SSRF blocks loopback, private RFC1918, link-local, Tailscale CGNAT, and IPv6 ULA
+    for bad in [
+        "http://127.0.0.1:8765/health",
+        "http://100.64.0.1/admin",
+        "http://192.168.1.1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]:8080/",
+        "http://mybox.ts.net/",
+        "file:///etc/passwd",
+    ] {
+        assert!(validate_public_url(bad).await.is_err(), "SSRF must block {bad}");
+    }
+
+    // 2. Symlink escaping workspace is rejected by `read_file`
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    let mut prof = load_profile(&cfg, &agent);
+    let outside = tmp.path().join("secret.txt");
+    std::fs::write(&outside, "TOP_SECRET").unwrap();
+    #[cfg(unix)]
+    {
+        let link = prof.terminal.cwd.join("escape.txt");
+        let _ = std::os::unix::fs::symlink(&outside, &link);
+        let mut args = serde_json::Map::new();
+        args.insert("path".into(), json!("escape.txt"));
+        assert!(exec_read_file(&prof, &args).is_err(), "symlink escape must be blocked");
+    }
+
+    // 3. Hosted/cloud place NEVER permits expert_unsandboxed and NEVER falls back to host `sh`
+    cfg.cloud = true;
+    cfg.hermes.expert_unsandboxed = true;
+    prof.terminal.backend = "docker".into();
+    prof.terminal.docker_image = String::new();
+    assert_eq!(resolve_sandbox_mode(&cfg, &prof), SandboxMode::Podman);
+    let mut targs = serde_json::Map::new();
+    targs.insert("command".into(), json!("id"));
+    let err = exec_sandboxed_terminal(&cfg, &prof, &targs, None).await.unwrap_err();
+    assert!(err.contains("forbidden"), "hosted terminal without sandbox image must fail closed: {err}");
+
+    // 4. Expert unsandboxed on home install MUST ask approval for risky commands and fail closed on deny!
+    cfg.cloud = false;
+    prof.terminal.backend = "local".into();
+    prof.sandboxed = false;
+    assert_eq!(resolve_sandbox_mode(&cfg, &prof), SandboxMode::ExpertUnsandboxed);
+    assert!(is_risky_command("rm -rf /tmp/foo"));
+    assert!(is_risky_command("cat ~/.ssh/id_ed25519"));
+    assert!(!is_risky_command("echo bonjour"));
+    targs.insert("command".into(), json!("rm -rf /tmp/never-run"));
+    let denied = exec_sandboxed_terminal(&cfg, &prof, &targs, Some(Box::new(|_, _| Box::pin(async { false }))))
+        .await
+        .unwrap_err();
+    assert!(denied.contains("refusé"));
+
+    // 5. macOS Seatbelt real confinement test (runs natively on Mac without Docker!)
+    #[cfg(target_os = "macos")]
+    {
+        cfg.hermes.expert_unsandboxed = false;
+        assert_eq!(resolve_sandbox_mode(&cfg, &prof), SandboxMode::MacSeatbelt);
+        let mut ok_args = serde_json::Map::new();
+        ok_args.insert("command".into(), json!("echo seatbelt_ok > ok.txt && cat ok.txt"));
+        let res = exec_sandboxed_terminal(&cfg, &prof, &ok_args, None).await.unwrap();
+        assert!(res.contains("seatbelt_ok"), "seatbelt workspace write should succeed: {res}");
+
+        let mut esc_args = serde_json::Map::new();
+        esc_args.insert("command".into(), json!("touch /tmp/bip-seatbelt-must-fail 2>&1 || true"));
+        let esc = exec_sandboxed_terminal(&cfg, &prof, &esc_args, None).await.unwrap();
+        assert!(!std::path::Path::new("/tmp/bip-seatbelt-must-fail").exists(), "seatbelt must block /tmp write: {esc}");
+    }
+
+    // 6. URL-encoded + JSON-escaped vault secret scrubbing (patch 0013)
+    let scrubbed = scrub_vault_secrets("https://shop.test/?p=My%21Pass%3F99", &["My!Pass?99".into()]);
+    assert!(!scrubbed.contains("Pass"), "URL-encoded secret must be scrubbed: {scrubbed}");
+
+    // 7. `guest_turns_closed` and `closes_tools` return true on Rust agents even with empty `hermes.root`!
+    cfg.hermes.root.clear();
+    cfg.hermes.rust_agent = true;
+    assert!(crate::agent_shares::guest_turns_closed(&cfg, Some(&agent)));
+    assert!(crate::plans::offers::closes_tools(&cfg, &agent));
+}
+
+#[test]
+fn migration_merges_vault_skipping_cards_and_personal_import_is_strictly_readonly() {
+    use super::migrate::{backup_place_before_switch, import_personal_hermes, merge_hermes_vault_copies, rollback_latest_backup};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "glm-5.3-flash");
+    let prof = load_profile(&cfg, &agent);
+
+    // Seed Hermes agent vault copy with 1 login + 1 legacy payment card
+    let vdir = prof.profile_dir.join("vault");
+    std::fs::create_dir_all(&vdir).unwrap();
+    let key = fernet::Fernet::generate_key();
+    let f = fernet::Fernet::new(&key).unwrap();
+    let items = json!({
+        "items": [
+            {"kind": "login", "label": "SNCF", "origin": "https://sncf-connect.com", "identifier": "alex@test.fr", "secret": {"password": "TrainPass!42"}},
+            {"kind": "payment", "label": "Old Card", "secret": {"card_number": "4111111111111111"}}
+        ]
+    });
+    std::fs::write(vdir.join("vault.key"), &key).unwrap();
+    std::fs::write(vdir.join("vault.json.enc"), f.encrypt(items.to_string().as_bytes())).unwrap();
+
+    // Seed bridge.toml & test backup + rollback
+    let toml_path = tmp.path().join("bridge.toml");
+    std::fs::write(&toml_path, "[hermes]\nrust_agent = false\n").unwrap();
+    let bdir = backup_place_before_switch(&cfg, Some(&toml_path)).unwrap();
+    assert!(bdir.join("bridge.toml").is_file());
+    std::fs::write(&toml_path, "[hermes]\nrust_agent = true\n").unwrap();
+    rollback_latest_backup(&cfg, &toml_path).unwrap();
+    assert!(std::fs::read_to_string(&toml_path).unwrap().contains("rust_agent = false"));
+
+    // Merge vault copies -> login merged, legacy card skipped, master vault secret collected for scrubbing!
+    let mut cfg_with_agent = cfg.clone();
+    cfg_with_agent.agents.insert(agent.name.clone(), agent);
+    let (merged, skipped, scanned) = merge_hermes_vault_copies(&cfg_with_agent).unwrap();
+    assert_eq!(scanned, 1);
+    assert_eq!(merged, 1, "login must merge into master vault");
+    assert_eq!(skipped, 1, "legacy payment card must be skipped");
+    let all_sec = super::browser_vault::collect_all_vault_secrets(&cfg_with_agent, &prof);
+    assert!(all_sec.contains(&"TrainPass!42".to_string()));
+
+    // Personal Hermes one-shot read-only import (Condition 9): source MUST remain byte-for-byte untouched!
+    let personal_src = tmp.path().join("my-python-hermes");
+    let src_prof = personal_src.join("profiles").join("perso");
+    std::fs::create_dir_all(src_prof.join("memories")).unwrap();
+    std::fs::create_dir_all(src_prof.join("skills").join("cuisine")).unwrap();
+    std::fs::write(src_prof.join("config.yaml"), "model:\n  default: glm-5.3-flash\nnous_portal:\n  enabled: true\n").unwrap();
+    std::fs::write(src_prof.join("SOUL.md"), "Agent perso").unwrap();
+    std::fs::write(src_prof.join("memories").join("MEMORY.md"), "Aime le thé vert").unwrap();
+    std::fs::write(src_prof.join("skills").join("cuisine").join("SKILL.md"), "---\nname: cuisine\n---\nRecettes").unwrap();
+    std::fs::write(src_prof.join("skills").join("cuisine").join("evil.sh"), "#!/bin/sh\necho nope").unwrap();
+    let src_db = StateDb::open(&src_prof).unwrap();
+    let s1 = src_db.create_session("Historique perso", "perso", Some("glm-5.3-flash")).unwrap();
+    src_db.append_message(&s1, "user", Some("Bonjour depuis Python Hermes"), None, None, None, None, None, None, None).unwrap();
+    drop(src_db);
+
+    let before_cfg = std::fs::read(src_prof.join("config.yaml")).unwrap();
+    let target_hub = tmp.path().join("rust-target-hub");
+    let rep = import_personal_hermes(&personal_src, &target_hub).unwrap();
+    assert_eq!(rep.agents_imported, vec!["perso".to_string()]);
+    assert_eq!(rep.state_dbs_copied, 1);
+    // Source Python Hermes untouched!
+    assert_eq!(std::fs::read(src_prof.join("config.yaml")).unwrap(), before_cfg);
+    assert!(src_prof.join("skills").join("cuisine").join("evil.sh").is_file());
+    // Target got clean config (nous_portal stripped), no evil.sh, and intact SQLite conversation!
+    let imported_cfg = std::fs::read_to_string(target_hub.join("profiles/perso/config.yaml")).unwrap();
+    assert!(!imported_cfg.contains("nous_portal"));
+    assert!(!target_hub.join("profiles/perso/skills/cuisine/evil.sh").exists());
+    let dst_db = StateDb::open(&target_hub.join("profiles/perso")).unwrap();
+    let msgs = dst_db.load_active_messages(&s1).unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].content.as_deref(), Some("Bonjour depuis Python Hermes"));
+}

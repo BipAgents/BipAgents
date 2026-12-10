@@ -2062,6 +2062,7 @@ fn assemble(state: &AppState) -> Router {
         .merge(crate::used::router())
         .merge(crate::notifications::router())
         .merge(crate::model_choice::router())
+        .merge(crate::agent_runtime::provider_auth::router())
         .merge(crate::files_kept::router())
         .merge(crate::storage_watch::router())
         .merge(crate::feature_tips::router())

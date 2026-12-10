@@ -249,7 +249,7 @@ pub fn code_waiting(agent: &str, name: &str) -> bool {
     codes().contains_key(&(agent.to_string(), name.to_string()))
 }
 
-fn codes_of(agent: &str) -> Vec<Zeroizing<String>> {
+pub(crate) fn codes_of(agent: &str) -> Vec<Zeroizing<String>> {
     codes().iter().filter(|((a, _), _)| a == agent).map(|(_, (code, _))| code.clone()).collect()
 }
 

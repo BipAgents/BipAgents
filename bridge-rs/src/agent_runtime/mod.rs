@@ -9,8 +9,11 @@ pub mod browser_vault;
 pub mod builtin_tools;
 pub mod llm;
 pub mod mcp_bridge;
+pub mod migrate;
 pub mod profile;
 pub mod prompt;
+pub mod provider_auth;
+pub mod sandbox_exec;
 pub mod state_db;
 pub mod tools;
 
@@ -667,7 +670,16 @@ impl RustAgentRuntime {
         guest_allow: Option<HashSet<String>>,
     ) {
         let cfg = self.config.get();
-        let profile = load_profile(&cfg, &agent);
+        let mut profile = load_profile(&cfg, &agent);
+        // Auto-refresh OAuth access tokens (OpenAI Codex, Anthropic, Gemini, xAI) if near expiry.
+        profile.model.api_key = provider_auth::ensure_fresh_token(
+            &self.http,
+            &profile.model.provider,
+            &profile.profile_dir,
+            &profile.hub_dir,
+            &profile.model.api_key,
+        )
+        .await;
         let guest_turn = guest_allow.is_some();
         let closed_tools = ClosedTools::from_model_options(model_options.as_ref());
         let base_reasoning = model_options.as_ref().and_then(|o| o.get("reasoning")).cloned();
@@ -743,7 +755,7 @@ impl RustAgentRuntime {
         let mut total_usage = CallUsage::default();
         let mut call_num: u64 = 0;
         let mut final_output = String::new();
-        let vault_secrets = browser_vault::collect_profile_vault_secrets(&profile);
+        let vault_secrets = browser_vault::collect_all_vault_secrets(&cfg, &profile);
 
         for _step in 0..profile.model.max_turns {
             if handle.cancelled.load(Ordering::SeqCst) {
@@ -1058,10 +1070,20 @@ impl RustAgentRuntime {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
                 },
-                "terminal" => match builtin_tools::exec_terminal(profile, &args_map).await {
-                    Ok(s) => (s, false, None),
-                    Err(e) => (e, true, None),
-                },
+                "terminal" => {
+                    let cfg = self.config.get();
+                    let h_term = handle.clone();
+                    let approve_cb: sandbox_exec::ApprovalCallback = Box::new(move |cmd_short, desc| {
+                        let h = h_term.clone();
+                        Box::pin(async move {
+                            h.ask_approval(cmd_short, desc, "terminal_unsandboxed".into(), Duration::from_secs(300)).await
+                        })
+                    });
+                    match sandbox_exec::exec_sandboxed_terminal(&cfg, profile, &args_map, Some(approve_cb)).await {
+                        Ok(s) => (s, false, None),
+                        Err(e) => (e, true, None),
+                    }
+                }
                 "read_file" => match builtin_tools::exec_read_file(profile, &args_map) {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
@@ -1123,6 +1145,36 @@ impl RustAgentRuntime {
                     Ok(s) => (s, false, None),
                     Err(e) => (e, true, None),
                 },
+                "delegate_task" => {
+                    if guest_turn {
+                        return ("Delegation is disabled during guest turns.".into(), true, None);
+                    }
+                    let goal = args_map.get("goal").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                    if goal.is_empty() {
+                        return ("delegate_task: missing `goal`".into(), true, None);
+                    }
+                    let context = args_map.get("context").and_then(Value::as_str).unwrap_or("").trim().to_string();
+                    let max_steps = args_map.get("max_turns").and_then(Value::as_u64).unwrap_or(12).clamp(1, 30) as usize;
+                    let sub_id = format!("sub_{}", &crate::py::uuid4_hex()[..10]);
+
+                    let mut sd = Map::new();
+                    sd.insert("subagent_id".into(), json!(sub_id));
+                    sd.insert("goal".into(), json!(goal));
+                    handle.emit("subagent.start", sd);
+
+                    let summary = Box::pin(self.run_subagent(
+                        handle, profile, db, session_id, toolset, closed, &goal, &context, max_steps,
+                    ))
+                    .await;
+
+                    let mut cd = Map::new();
+                    cd.insert("subagent_id".into(), json!(sub_id));
+                    cd.insert("goal".into(), json!(goal));
+                    cd.insert("preview".into(), json!(summary.chars().take(300).collect::<String>()));
+                    handle.emit("subagent.complete", cd);
+
+                    (summary, false, None)
+                }
                 other => (format!("Built-in tool `{other}` is not implemented yet."), true, None),
             },
             ToolSource::InternalMcp { server, path, tool_name } => {
@@ -1173,6 +1225,124 @@ impl RustAgentRuntime {
                 }
             }
         }
+    }
+
+    /// Runs a focused child sub-agent loop for `delegate_task` (no nested delegation, inherits closed_tools & vault scrubbing).
+    #[allow(clippy::too_many_arguments)]
+    async fn run_subagent(
+        &self,
+        handle: &Arc<RunHandle>,
+        profile: &LoadedProfile,
+        db: &StateDb,
+        session_id: &str,
+        parent_toolset: &tools::ResolvedToolset,
+        parent_closed: &ClosedTools,
+        goal: &str,
+        context: &str,
+        max_steps: usize,
+    ) -> String {
+        let cfg = self.config.get();
+        let vault_secrets = browser_vault::collect_all_vault_secrets(&cfg, profile);
+
+        // Exclude `delegate_task` & `clarify` from child tools so sub-agents cannot recurse or block indefinitely.
+        let child_schemas: Vec<Value> = parent_toolset
+            .direct_schemas
+            .iter()
+            .filter(|s| {
+                let n = s.get("function").and_then(|f| f.get("name")).and_then(Value::as_str).unwrap_or("");
+                !matches!(n, "delegate_task" | "clarify")
+            })
+            .cloned()
+            .collect();
+        let mut child_allowed = parent_toolset.all_names.clone();
+        child_allowed.remove("delegate_task");
+        child_allowed.remove("clarify");
+
+        let mut child_closed_opts = Map::new();
+        child_closed_opts.insert("closed_tools".into(), json!(["delegate_task", "clarify"]));
+        let extra_closed = ClosedTools::from_model_options(Some(&Value::Object(child_closed_opts)));
+
+        let sys = "You are a focused sub-agent executing one delegated task for the parent BipAgents agent. \
+                   Complete the goal accurately using available tools and return a concise factual summary.";
+        let user_prompt = if context.is_empty() {
+            goal.to_string()
+        } else {
+            format!("Goal: {goal}\n\nContext:\n{context}")
+        };
+        let mut msgs = vec![
+            json!({"role": "system", "content": sys}),
+            json!({"role": "user", "content": user_prompt}),
+        ];
+
+        for _ in 0..max_steps {
+            if handle.cancelled.load(Ordering::SeqCst) {
+                return "Sub-agent cancelled by parent.".into();
+            }
+            let resp = match chat_with_resilience(
+                &self.http,
+                &profile.model,
+                &msgs,
+                &child_schemas,
+                &child_schemas,
+                None,
+                false,
+                &child_allowed,
+                |_| {},
+                |u| {
+                    let _ = db.add_usage(
+                        session_id,
+                        u.input_tokens,
+                        u.output_tokens,
+                        u.cache_read_tokens,
+                        u.cache_write_tokens,
+                        u.reasoning_tokens,
+                    );
+                },
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(e) => return format!("Sub-agent error: {e}"),
+            };
+
+            if resp.tool_calls.is_empty() {
+                let clean = scrub_vault_secrets(resp.content.trim(), &vault_secrets);
+                return if clean.is_empty() {
+                    "Sub-agent completed without additional text.".into()
+                } else {
+                    clean
+                };
+            }
+
+            let tc_json: Vec<Value> = resp
+                .tool_calls
+                .iter()
+                .map(|tc| json!({"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": tc.arguments}}))
+                .collect();
+            msgs.push(json!({"role": "assistant", "content": resp.content, "tool_calls": tc_json}));
+
+            for tc in &resp.tool_calls {
+                let out = if let Some(r) = extra_closed.refusal_for(&tc.name) {
+                    r
+                } else {
+                    let (raw, _, _) = Box::pin(self.dispatch_tool(
+                        handle,
+                        profile,
+                        db,
+                        session_id,
+                        parent_toolset,
+                        parent_closed,
+                        false,
+                        &tc.name,
+                        &tc.arguments,
+                    ))
+                    .await;
+                    scrub_vault_secrets(&raw, &vault_secrets)
+                };
+                msgs.push(json!({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": out}));
+            }
+        }
+        "Sub-agent reached its step limit.".into()
     }
 }
 

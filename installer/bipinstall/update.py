@@ -149,7 +149,10 @@ def preflight(branch: str, wanted: List[Path]) -> Tuple[str, Dict[str, bool]]:
 
 def gateway_units() -> List[Tuple[str, str]]:
     """(how, name) of every gateway serving this person's agents: the hub (Hermes' own service, or ours), then each
-    agent's own space."""
+    agent's own space. Empty when the place runs on the single-binary Rust agent runtime."""
+    from . import bridgeconf
+    if bridgeconf.rust_agent_enabled():
+        return []
     home = Path.home()
     found: List[Tuple[str, str]] = []
     if platform.system() == "Darwin":

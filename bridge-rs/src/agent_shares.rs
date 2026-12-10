@@ -136,6 +136,9 @@ pub const GUEST_TURN_WIRING: (&str, &str) = ("gateway/platforms/api_server_runs.
 /// An agent set up by hand (`host_home`) runs its administrator's gateway, another Hermes than the hub's or the
 /// offer's build: only its own `hermes_root` says, as offers.rs `closes_tools` (relecture perso 30/11).
 pub fn guest_turns_closed(config: &Config, agent: Option<&AgentConfig>) -> bool {
+    if crate::agent_runtime::is_enabled(Some(config), agent.map(|a| a.name.as_str()).unwrap_or("")) {
+        return true;
+    }
     let own = agent.and_then(|a| a.hermes_root.clone()).filter(|r| !r.is_empty());
     if agent.is_some_and(|a| a.host_home.as_deref().is_some_and(|h| !h.is_empty())) && own.is_none() {
         tracing::warn!("shared agent: set up by hand, its own Hermes' code folder unknown: relatives' turns refused");

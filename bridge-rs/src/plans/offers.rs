@@ -2668,6 +2668,9 @@ pub const CLOSED_TOOLS_WIRING: (&str, &str) = ("gateway/platforms/api_server.py"
 /// gateway, another Hermes than the hub's: only its own `hermes_root` says whether that one has the patch, never the
 /// hub's code (relecture perso 30/11, D1).
 pub fn closes_tools(config: &Config, agent: &AgentConfig) -> bool {
+    if crate::agent_runtime::is_enabled(Some(config), &agent.name) {
+        return true;
+    }
     let own_root = agent.hermes_root.clone().filter(|r| !r.is_empty());
     if agent.host_home.as_deref().is_some_and(|h| !h.is_empty()) && own_root.is_none() {
         return false;

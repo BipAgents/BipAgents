@@ -710,8 +710,22 @@ def vitals(meminfo="/proc/meminfo", root="/", uptime_path="/proc/uptime", harden
             "reboot_held": reboot_held_nights()}
 
 
+def _rust_agent_enabled(home):
+    """True when this place's bridge.toml runs BipAgents' single-binary Rust agent runtime (`[hermes] rust_agent = true`)."""
+    raw = home_read(home, ".config/bipagents/bridge.toml")
+    if not raw:
+        return False
+    try:
+        import tomllib
+        doc = tomllib.loads(raw.decode("utf-8"))
+        hermes = doc.get("hermes")
+        return isinstance(hermes, dict) and bool(hermes.get("rust_agent", False))
+    except Exception:
+        return False
+
+
 def health():
-    """Each place of this server: its door answers, its Hermes runs, its version, its last backup."""
+    """Each place of this server: its door answers, its agent runtime runs, its version, its last backup."""
     seats = {}
     for number in range(1, MAX_SEATS + 1):
         user = account(number)
@@ -719,7 +733,9 @@ def health():
             entry = pwd.getpwnam(user)
         except KeyError:
             continue
-        seats[str(number)] = {"up": door_open(442 + number), "hermes": running(entry.pw_uid, ("hermes", "gateway")),
+        agent_up = (running(entry.pw_uid, ("bipbridge",)) if _rust_agent_enabled(entry.pw_dir)
+                    else running(entry.pw_uid, ("hermes", "gateway")))
+        seats[str(number)] = {"up": door_open(442 + number), "hermes": agent_up,
                               "asleep": home_stat(entry.pw_dir, ASLEEP) is not None,
                               "version": version(entry.pw_dir), "backup": last_backup(user),
                               "locked": locked(entry.pw_dir)}

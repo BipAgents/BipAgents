@@ -372,7 +372,7 @@ pub fn scrub_vault_secrets(text: &str, secrets: &[String]) -> String {
 }
 
 fn escaped_forms(secret: &str) -> Vec<String> {
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::with_capacity(5);
     out.push(secret.to_string());
     if let Ok(s1) = serde_json::to_string(secret) {
         let inner1 = s1.trim_matches('"').to_string();
@@ -385,6 +385,10 @@ fn escaped_forms(secret: &str) -> Vec<String> {
                 out.push(inner2);
             }
         }
+    }
+    let url_enc = percent_encoding::utf8_percent_encode(secret, percent_encoding::NON_ALPHANUMERIC).to_string();
+    if !url_enc.is_empty() && !out.contains(&url_enc) {
+        out.push(url_enc);
     }
     out
 }
