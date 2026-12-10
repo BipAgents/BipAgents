@@ -382,3 +382,72 @@ def test_a_task_proposes_nothing_on_its_own(bridges, fakes):
                                       "params": {"at": "2027-03-11T09:00", "say": "Concert demain"}}, session=job["session_id"])
     assert "a background task proposes nothing" in text_of(said), said
     assert not [c for c in get(bridge, "/v1/approvals", agent="wellness")["items"] if c["run_id"].startswith("bip-offer-")]
+
+
+# -- final review of 10/12 --------------------------------------------------------------------------------------------
+
+REPORT_DONE = "Rapport : la carte Terra Moka de 65 € est commandée, référence TM-2210."
+
+
+def person_turn(fakes, run="r2"):
+    """The person's next turn in the main conversation answers at once (its stream and its status)."""
+    fakes.hermes.runs[run] = [sse("run.completed", run_id=run, output="D'accord.")]
+    fakes.hermes.run_info[run] = {"status": "completed", "output": "D'accord.", "usage": fakes.hermes.run_usage}
+
+
+def handback_inputs(fakes, job):
+    return [r["input"] for r in fakes.hermes.started.values()
+            if r["session_id"] != job["session_id"] and "<!--bip:task\n" in r["input"]]
+
+
+def test_words_passed_on_to_a_task_are_never_unseen_by_its_result(bridges, fakes):
+    """Review 10/12 (2): what the person said while the task worked and the agent passed on to it (tell_task) is no
+    message the task « never saw »: its hand-back carries no « newer » rule for it."""
+    bridge, job = task_running(bridges, fakes, rounds=10_000)
+    person_turn(fakes)
+    sent = bridge.post("/v1/threads/main/messages", headers=AUTH,
+                       json={"agent": "wellness", "client_id": "d" * 32, "text": "Prends plutôt deux cartes de 65 €."})
+    assert sent.status_code == 200, sent.text
+    time.sleep(3)
+    told = call(bridge, "tell_task", {"id": job["id"], "text": "Prends plutôt deux cartes de 65 €."}, session="api_main")
+    assert "Sent to" in text_of(told), told
+    fakes.hermes.run_info[job["run_id"]] = {"status": "completed", "output": REPORT_DONE, "usage": fakes.hermes.run_usage}
+    fakes.hermes.rounds = 1
+    assert wait_until(lambda: handback_inputs(fakes, job), timeout=60), fakes.hermes.started
+    assert "bip:newer" not in handback_inputs(fakes, job)[0]
+
+
+def test_a_tasks_result_is_never_fully_silent(bridges, fakes):
+    """Review 10/12 (2): the person wrote after the task started (never passed on) and the hand-back turn answers
+    [SILENT]: one short line with its subject still lands in the main conversation — the result never stays only in
+    the task's hidden conversation."""
+    bridge, job = task_running(bridges, fakes, rounds=10_000)
+    person_turn(fakes)
+    sent = bridge.post("/v1/threads/main/messages", headers=AUTH,
+                       json={"agent": "wellness", "client_id": "e" * 32, "text": "Au fait, il fait beau aujourd'hui."})
+    assert sent.status_code == 200, sent.text
+    time.sleep(3)
+    fakes.hermes.run_output = "[SILENT]"
+    fakes.hermes.rounds = 1
+    fakes.hermes.run_info[job["run_id"]] = {"status": "completed", "output": REPORT_DONE, "usage": fakes.hermes.run_usage}
+    assert wait_until(lambda: tasks(bridge)[0].get("handed_back"), timeout=60)
+    lines = agent_texts(bridge)
+    assert any(t and t.startswith(("Done: Carte cadeau Terra Moka", "C'est fait : Carte cadeau Terra Moka")) for t in lines), lines
+
+
+def test_words_a_task_never_took_are_said_never_claimed(bridges, fakes):
+    """Review 10/12 (3): words steered into a task that was already writing its answer come back unread (Hermes'
+    `pending_steer`): its result says they came too late, never as if they were in it."""
+    words = "Ajoute un petit mot pour l'anniversaire."
+    gate = threading.Event()
+    fakes.hermes.runs["r1"] = [gate, sse("run.completed", run_id="r1", output=REPORT_DONE, pending_steer=words)]
+    bridge, job = task_running(bridges, fakes, rounds=10_000)
+    told = call(bridge, "tell_task", {"id": job["id"], "text": words}, session="api_main")
+    assert "Sent to" in text_of(told) and "goes on with it" not in text_of(told), told
+    gate.set()
+    assert wait_until(lambda: tasks(bridge)[0].get("untaken"), timeout=20), tasks(bridge)[0]
+    fakes.hermes.run_info["r1"] = {"status": "completed", "output": REPORT_DONE, "usage": fakes.hermes.run_usage}
+    fakes.hermes.rounds = 1
+    assert wait_until(lambda: handback_inputs(fakes, job), timeout=60)
+    note = handback_inputs(fakes, job)[0]
+    assert "NOT taken into account" in note and words in note, note

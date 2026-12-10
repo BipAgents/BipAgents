@@ -2452,8 +2452,11 @@ async fn mcp_call(
     // a background task proposes nothing on its own (a plan, an offer's card): during a purchase the payment is the
     // person's one card (owner 09/12; lab journey 10/12: a task's « rappel pour le concert ? » beside the payment);
     // its report may suggest it, the conversation's agent proposes it
-    let in_task = || turn_background || crate::jobs::task_of_call(&state.config(), &agent.name, turn_run.as_deref()).is_some();
-    if crate::agent_proactive::PROPOSING_TOOLS.contains(&name.as_str()) && in_task() {
+    // (a task's run only: the hub's `background` is every long turn's — a routine's, a trigger's, a watcher's, after a
+    // call — which end with an offer: plans/offers.rs; review of 10/12)
+    if crate::agent_proactive::PROPOSING_TOOLS.contains(&name.as_str())
+        && crate::jobs::task_of_call(&state.config(), &agent.name, turn_run.as_deref()).is_some()
+    {
         return Ok(answer(tool_text(TASK_PROPOSES_NOTHING, false)));
     }
     let wrote = move |agent: &str, name: &str, arguments: &Dict, result: &mut Dict| {

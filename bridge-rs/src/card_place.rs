@@ -150,6 +150,28 @@ fn keep(config: &Config, run_id: &str, place: Place) -> std::io::Result<()> {
     save(config, &all)
 }
 
+/// The cards placed to report in one of `sessions` (a conversation hidden since: a trigger's, a watcher's, a task's,
+/// threads `hide_task_threads`) reported to `to` instead (None: the agent's main conversation), so they show again:
+/// a held approval, a « Panier prêt » (review of 10/12). How many moved.
+pub fn report_moved(config: &Config, agent: &str, sessions: &[String], to: Option<String>) -> usize {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut all = load(config);
+    let mut moved = 0;
+    for place in all.values_mut().filter(|p| p.agent == agent) {
+        if place.report.as_ref().is_some_and(|r| sessions.contains(r)) {
+            place.report = to.clone();
+            moved += 1;
+        }
+    }
+    if moved > 0 {
+        if let Err(err) = save(config, &all) {
+            tracing::warn!(agent, error = %err, "cards of a hidden conversation not moved");
+            return 0;
+        }
+    }
+    moved
+}
+
 /// The card `run_id`'s place changed by `change` (kept as it is when there is none). Its result, if any.
 fn update<T>(config: &Config, run_id: &str, change: impl FnOnce(&mut Place) -> T) -> Option<T> {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1323,6 +1345,20 @@ mod tests {
         assert!(!place(Some("s_task"), Some("s_side")).shows_in(&["s_task"].into_iter().collect(), false));
         // a side conversation's card is not the main one's
         assert!(!place(Some("s_side"), Some("s_side")).shows_in(&sessions, true));
+    }
+
+    /// Review of 10/12: a card placed in a trigger's conversation before the upgrade hid it shows in main again.
+    #[test]
+    fn cards_of_a_conversation_hidden_since_report_to_main() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_in(dir.path());
+        let place = |s: &str| Place { agent: "vie".into(), session: Some(s.into()), report: Some(s.into()), ..Place::default() };
+        keep(&config, "bip-cart-1", place("trig_s")).unwrap();
+        keep(&config, "bip-mail-2", place("person_s")).unwrap();
+        assert_eq!(report_moved(&config, "vie", &["trig_s".to_string()], None), 1);
+        let main: HashSet<&str> = ["main_s"].into_iter().collect();
+        assert!(of(&config, "bip-cart-1").unwrap().shows_in(&main, true));
+        assert_eq!(of(&config, "bip-mail-2").unwrap().report.as_deref(), Some("person_s"));
     }
 
     #[test]

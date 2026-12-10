@@ -588,3 +588,20 @@ def test_choice4_an_unasked_plans_pills_count_in_the_day(bridges, fakes):
     assert answer(bridge, plan, "deny").status_code == 200
     third = call(bridge, "offer_act", luggage(about="Porto"), token=TOKEN, session="api_unasked")
     assert not_done(third) and "already made 2" in text_of(third), text_of(third)
+
+
+def test_a_routines_turn_still_ends_with_an_offer(bridges, fakes):
+    """Review of tasks-one-conversation (10/12): only a background TASK's run proposes nothing on its own; a routine's
+    turn (a long one too, `background` for the hub) may still end with an offer."""
+    bridge = place(bridges, fakes)
+    fakes.hermes.rounds = 10_000
+    body = {"name": "Point voyage", "schedule": "every day at 7:30", "prompt": "Regarde la météo de Lisbonne."}
+    made = bridge.post("/v1/agents/coach/routines", headers=AUTH, json=body)
+    assert made.status_code in (200, 201), made.text
+    rid = made.json()["job"]["id"]
+    assert bridge.post(f"/v1/routines/{rid}/run", headers=AUTH).status_code == 200
+    assert wait_until(lambda: fakes.hermes.started, timeout=20)
+    run = next(iter(fakes.hermes.started.values()))
+    said = call(bridge, "offer_act", luggage(), token=TOKEN, session=run["session_id"])
+    assert done(said) and "background task proposes nothing" not in text_of(said), text_of(said)
+    assert offer_cards(bridge)

@@ -793,6 +793,14 @@ impl Threads {
                     vec![text(&iso(utcnow())), text(&thread.id)],
                 )
                 .await?;
+            // its cards (a held approval, a « Panier prêt ») show where it reports now: a task's asker, else main
+            let sessions: Vec<String> = segments.iter().map(|g| g.session_id.clone()).collect();
+            let to = origin
+                .get("job")
+                .and_then(Value::as_str)
+                .and_then(|j| crate::jobs::load(&config, j))
+                .and_then(|j| j.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
+            crate::card_place::report_moved(&config, &thread.agent, &sessions, to);
             changed += 1;
         }
         if changed > 0 {

@@ -40,7 +40,8 @@ def test_a_message_lands_in_outbox_with_audio_and_push(bridges, fakes):
     assert first["audio_url"] == f"/v1/outbox/{first['id']}/audio" and len(first["id"]) == 32
     assert set(first) == {"id", "agent", "title", "text", "created_at", "session_id", "has_audio", "audio_url",
                           "attachments"}
-    assert items[1]["title"] == "Eau" and items[1]["session_id"] != session
+    # both in the agent's main conversation (09/12: a routine's run is hidden work, its report told where the person is)
+    assert items[1]["title"] == "Eau" and items[1]["session_id"] == session
 
     # Audio was pre-synthesized as mp3 from the normalized text.
     mp3_calls = [b for b in fakes.pocket.inputs if b["response_format"] == "mp3"]

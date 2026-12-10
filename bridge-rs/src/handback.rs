@@ -636,6 +636,10 @@ pub struct Request {
     pub busy_wait: f64,
     /// When the work started (seconds since the epoch): the person's messages after it are ones it never saw.
     pub since: Option<f64>,
+    /// One short line of the result (its subject, its files): what lands when the agent's turn would say nothing
+    /// (superseded) — a task's result never stays only in its hidden conversation (review of 10/12). None: silence
+    /// stays allowed (another agent's report, a routine's).
+    pub brief: Option<String>,
     /// The chain of messages between agents the work carried on (agent_hops.rs, a task's `chain`): this turn rejoins
     /// it, so what the agent starts again from here counts there (review of bridge-work-1-2, 29/11).
     pub chain: Option<crate::agent_hops::Link>,
@@ -657,6 +661,7 @@ impl Request {
             turn_max: 360.0,
             busy_wait: 600.0,
             since: None,
+            brief: None,
             chain: None,
         }
     }
@@ -804,6 +809,25 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
         Ok(()) => pipeline.run_then(&turn, joined).await.map_err(|why| why.to_string()),
     };
     let outcome = match ran {
+        Ok(ran) if ran.answered() && newer.messages > 0 && crate::background_turn::is_silent(&ran.text) && request.brief.is_some() => {
+            // never fully silent for a task: its one line, the result's subject and files, as the agent's message
+            tracing::info!(agent = %agent.name, session = %request.session, "handback: superseded, its one line sent");
+            let text = request.brief.clone().unwrap_or_default();
+            let delivery = Delivery {
+                agent: agent.clone(),
+                session: ran.session.clone(),
+                key: format!("handback:{}", request.key),
+                title: request.title.clone(),
+                text: text.clone(),
+                as_written: false,
+                seen: false,
+                run_id: None,
+                notify: false,
+                files: request.links.clone(),
+            };
+            pipeline.deliver(&delivery).await;
+            Outcome { by_agent: true, text, tokens: ran.tokens, split: ran.split, why: Some("superseded".into()), superseded: true }
+        }
         Ok(ran) if ran.answered() && newer.messages > 0 && crate::background_turn::is_silent(&ran.text) => {
             // the agent's later answers covered it: nothing lands (the work's report stays in its own place)
             tracing::info!(agent = %agent.name, session = %request.session, "handback: superseded by newer messages");

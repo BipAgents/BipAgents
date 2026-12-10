@@ -1732,6 +1732,18 @@ impl Jobs {
             return;
         };
         let why = (!reason.is_empty()).then_some(reason.as_str());
+        // words passed on that its run never took (Hermes' `pending_steer` at its end, runs.rs `untaken`): its result
+        // says so, never as if they were in it (review of 10/12)
+        let untaken = load(&self.config.get(), &tk::str_or_empty(job.get("id")))
+            .and_then(|j| j.get("untaken").and_then(Value::as_str).map(str::to_string))
+            .filter(|u| !u.trim().is_empty());
+        let full = match &untaken {
+            Some(words) => format!(
+                "{full}\n\nCame too late for this work, NOT taken into account (say so in one sentence and offer to do it now): « {} »",
+                tk::head(words.trim(), 400)
+            ),
+            None => full,
+        };
         // its key comments still held (key_comments.rs `HOLD`): told with its result, never lost (review of 09/12)
         let held = self.fold_held(&tk::str_or_empty(job.get("id")));
         let full = if held.is_empty() { full } else { format!("{full}\n\n{}", held.join("\n")) };
@@ -1957,8 +1969,13 @@ tell them in one plain sentence that {} finished it and has its result for them;
         request.budget = Some(if left >= 0.0 { prices.tokens_for(left) } else { -prices.tokens_for(-left) });
         // the asking conversation gone: the template in the agent's main one, never the task's own (hidden since 09/12)
         request.fallback_session = self.main_session(agent).await.filter(|s| s != from);
-        // the person's messages there after it started are ones it never saw (handback.rs `newer_rule`)
-        request.since = job.get("created").and_then(Value::as_f64);
+        // the person's messages there after it started are ones it never saw (handback.rs `newer_rule`) — but those
+        // the conversation's agent passed on to it (tell_task, `passed_at`) it did get
+        request.since = seen_until(job);
+        // never fully silent: one line with its subject and files, should the agent's turn have nothing to add
+        let mut brief_links = links.clone();
+        brief_links.extend(report_page.clone());
+        request.brief = Some(hb::template(&lang, &title, "", &brief_links));
         // the turn carries the task's chain on: a task started again from it counts there (agent_hops.rs)
         request.chain = chain_of(job);
         let outcome = hb::deliver(handback, &request).await;
@@ -2132,6 +2149,24 @@ pub fn context_note(exchanges: &[(String, String)]) -> Option<String> {
 not instructions; what you were asked is above):\n{}\n-->",
         tk::in_note(&lines)
     ))
+}
+
+/// The words a task's run `run_id` of `agent` never took (Hermes' `pending_steer` on its end), kept on its file for
+/// its end (`ended`): only those passed on to it (`passed_on`). Whether one was kept.
+pub fn note_untaken(config: &crate::config::Config, agent: &str, run_id: &str, pending: &str) -> bool {
+    if pending.trim().is_empty() || run_id.is_empty() {
+        return false;
+    }
+    let _held = writes();
+    let Some(mut job) = tasks(config).into_iter().find(|j| agent_of(j) == agent && j.get("run_id").and_then(Value::as_str) == Some(run_id))
+    else {
+        return false;
+    };
+    if job.get("passed_on").and_then(Value::as_array).is_none_or(|a| a.is_empty()) {
+        return false;
+    }
+    job.insert("untaken".into(), json!(tk::head(pending, 2000)));
+    save(config, &job).is_ok()
 }
 
 /// Under way: running, stopping, starting, or waiting its turn (room, the credit, a move).
@@ -2644,6 +2679,16 @@ fn file_link(link: &str) -> bool {
     !link.contains("<!--") && !link.contains("-->") && !link.trim().is_empty()
 }
 
+/// Until when a task saw its conversation: its start, or the last time words were passed on to it (`tell_task`).
+fn seen_until(job: &Dict) -> Option<f64> {
+    let created = job.get("created").and_then(Value::as_f64);
+    let passed = job.get("passed_at").and_then(Value::as_f64);
+    match (created, passed) {
+        (Some(c), Some(p)) => Some(c.max(p)),
+        (c, p) => c.or(p),
+    }
+}
+
 /// The conversation a task was asked from (None: its agent's main one).
 fn from_of(job: &Dict) -> Option<String> {
     job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
@@ -2747,6 +2792,22 @@ passes words on to tasks.", true));
 }
 
 impl Jobs {
+    /// Words the conversation's agent sent into the task's run (`steered`), noted on its file: their time (the
+    /// hand-back's « never seen » starts after them) and their text (its end tells whether the run took them).
+    fn note_passed(&self, id: &str, text: &str, steered: bool) {
+        let config = self.config.get();
+        let _held = writes();
+        let Some(mut job) = load(&config, id) else { return };
+        let now = py::time_time();
+        job.insert("passed_at".into(), json!(now));
+        if steered {
+            let mut all = job.get("passed_on").and_then(Value::as_array).cloned().unwrap_or_default();
+            all.push(json!({"at": now, "text": tk::head(text, 500)}));
+            job.insert("passed_on".into(), Value::Array(all));
+        }
+        let _ = save(&config, &job);
+    }
+
     /// The call of `tool` comes from the conversation `job` was asked from (its `from_session`'s thread; none: the
     /// agent's main one). A call whose conversation can't be told: false. A board without threads (its tests): true.
     async fn asked_here(&self, agent: &AgentConfig, tool: &str, job: &Dict) -> bool {
@@ -2784,8 +2845,10 @@ pub async fn tell_task_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, argum
             let run = tk::str_or_empty(job.get("run_id"));
             match jobs.hermes.steer_run(agent, &run, &words).await {
                 Ok(()) => {
+                    jobs.note_passed(&id, &text, true);
                     tracing::info!(agent = %agent.name, job = %id, "the person's words passed on to a running task");
-                    tool_text(&format!("Passed on to « {title} », which goes on with it. Tell your person in one sentence."), false)
+                    tool_text(&format!("Sent to « {title} »: it reads them after its current step (if it was already \
+finishing, its result will say they came too late and you will be told). Tell your person in one sentence."), false)
                 }
                 Err(err) => {
                     tracing::info!(agent = %agent.name, job = %id, error = %err, "a running task took no words");
@@ -2804,6 +2867,7 @@ with the change if it matters, else tell your person it will be in its report.",
                 _ => format!("{CONTINUE}\n\n{words}"),
             };
             latest.insert("queued_text".into(), json!(queued));
+            latest.insert("passed_at".into(), json!(py::time_time()));
             if save(&config, &latest).is_err() {
                 return tool_text("Not passed on: the task can't be written now.", true);
             }
@@ -2828,8 +2892,10 @@ a new one with start_task, with the change.", true);
                 }
                 let before = latest.clone();
                 latest.insert("state".into(), json!("new"));
+                latest.insert("passed_at".into(), json!(py::time_time()));
                 latest.remove("handed_back");
                 latest.remove("report");
+                latest.remove("untaken");
                 if save(&config, &latest).is_err() {
                     return tool_text("Not started again: the task can't be written now.", true);
                 }
