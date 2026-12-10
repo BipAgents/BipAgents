@@ -61,14 +61,16 @@ MAIL_TOOL = "mcp_bipagents_mail_bulk"
 
 
 def card_in_a_turn(bridges, fakes, session, run, script):
-    """Coach tidies mail in its turn `run` (events `script` after the call that asks): a mail card, whose call never
-    waits, placed there (until 09/12 a site's card served here: no site asks the person any more)."""
+    """Coach puts mail in the trash in its turn `run` (events `script` after the call that asks): a mail card, whose call
+    never waits, placed there (until 09/12 a site's card served here, until 10/12 a move's: only what deletes asks)."""
     bridge, _ = mail_bridge(bridges, fakes)
+    fakes.imap.folders.setdefault("Trash", [])
+    fakes.imap.created.append("Trash")
     assert add_mailbox(bridge, fakes).status_code == 201
-    fakes.hermes.add_session(session, [{"role": "user", "content": "Range mes mails"}], title="Courrier")
+    fakes.hermes.add_session(session, [{"role": "user", "content": "Jette mes mails"}], title="Courrier")
     follow(bridge, fakes, run, session, "coach", [sse("tool.started", run_id=run, tool=MAIL_TOOL, preview="x"), *script])
     thread = thread_of(bridge, session, agent="coach")
-    made = mcp_call(bridge, "mail_bulk", {"action": "move:Banque", "domain": "banque.example"}, token=MAIL_TOKEN)
+    made = mcp_call(bridge, "mail_bulk", {"action": "trash", "domain": "banque.example"}, token=MAIL_TOKEN)
     assert not made.get("isError"), made
     assert wait_until(lambda: waiting_in(bridge, thread, "coach", "bip-mail-"), timeout=10), page(bridge, thread, "coach")
     [card] = mail_cards(bridge)
@@ -172,7 +174,10 @@ def test_a_card_answered_while_the_turn_runs_resumes_once_after_it_ended_with_th
 # -- a mail card: its call never waits -------------------------------------------------------------------------------
 
 def mail_in_a_turn(bridges, fakes, session, run, actions):
+    """Mail cards made in a turn (since 10/12 only what deletes asks: a trash, a trash rule), their calls never wait."""
     bridge, _ = mail_bridge(bridges, fakes)
+    fakes.imap.folders.setdefault("Trash", [])
+    fakes.imap.created.append("Trash")
     assert add_mailbox(bridge, fakes).status_code == 201
     fakes.hermes.add_session(session, [{"role": "user", "content": "Range mes mails"}], title="Courrier")
     gate = threading.Event()
@@ -181,16 +186,21 @@ def mail_in_a_turn(bridges, fakes, session, run, actions):
         sse("tool.completed", run_id=run, tool="mcp_bipagents_mail_bulk"),
         sse("message.delta", run_id=run, delta="C'est prêt, "), gate,
         sse("run.completed", run_id=run, output="C'est prêt, à toi de valider.")])
-    for action, domain in actions:
-        made = mcp_call(bridge, "mail_bulk", {"action": action, "domain": domain}, token=MAIL_TOKEN)
+    for arguments in actions:
+        made = mcp_call(bridge, "mail_bulk", arguments, token=MAIL_TOKEN)
         assert not made.get("isError"), made
-    assert wait_until(lambda: len(mail_cards(bridge)) == len(actions), timeout=10), mail_cards(bridge)
-    return bridge, gate, mail_cards(bridge)
+
+    def waiting():
+        items = bridge.get("/v1/approvals", headers=AUTH, params={"agent": "coach"}).json()["items"]
+        return [c for c in items if c["run_id"].startswith(("bip-mail-", "bip-mailrule-"))]
+    assert wait_until(lambda: len(waiting()) == len(actions), timeout=10), waiting()
+    return bridge, gate, waiting()
 
 
 def test_mail_cards_answered_together_while_the_turn_goes_on_make_one_turn_after_it(bridges, fakes):
     bridge, gate, cards = mail_in_a_turn(bridges, fakes, "api_mail", "run_mail",
-                                         [("move:Banque", "banque.example"), ("archive", "shop.example")])
+                                         [{"action": "trash", "domain": "banque.example"},
+                                          {"action": "trash", "domain": "shop.example", "rule": True}])
     assert {c["session_id"] for c in cards} == {"api_mail"}
     assert mail_answer(bridge, cards[0]).status_code == 200
     assert mail_answer(bridge, cards[1], "deny").status_code == 200
@@ -202,7 +212,8 @@ def test_mail_cards_answered_together_while_the_turn_goes_on_make_one_turn_after
 
 
 def test_a_mail_card_answered_after_the_turn_ended_resumes_once(bridges, fakes):
-    bridge, gate, [card] = mail_in_a_turn(bridges, fakes, "api_late", "run_late", [("move:Banque", "banque.example")])
+    bridge, gate, [card] = mail_in_a_turn(bridges, fakes, "api_late", "run_late",
+                                          [{"action": "trash", "domain": "banque.example"}])
     gate.set()
     time.sleep(3)
     assert mail_answer(bridge, card).status_code == 200

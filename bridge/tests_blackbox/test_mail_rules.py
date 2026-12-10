@@ -1,6 +1,7 @@
-"""Standing mail rules (bridge-rs/src/mail_rules.rs): the agent proposes one with mail_bulk(rule: true), by sender,
-domain or list only; ONE card shows it in a sentence with the mails already there; on « Oui » the bridge files those,
-then every new matching mail as it arrives (the mailbox watched by IMAP IDLE), with no model and no new card. The
+"""Standing mail rules (bridge-rs/src/mail_rules.rs): the agent sets one with mail_bulk(rule: true), by sender,
+domain or list only; one that files or marks read is on at once (the one rule, owner 10/12), one that deletes asks
+ONE card that shows it in a sentence with the mails already there; on, the bridge files those, then every new
+matching mail as it arrives (the mailbox watched by IMAP IDLE), with no model and no new card. The
 rules are listed for the agent's page with their counters; the undo of the last run puts mail back for good; stopped,
 new mail stays where it lands."""
 import time
@@ -45,21 +46,16 @@ def test_a_rule_files_what_is_there_then_new_mail_by_itself_until_stopped(bridge
         assert not_done(result), (bad, result)
     assert rule_cards(bridge) == []
 
+    # on at once (owner 10/12): no card; its line says it in the agent's language (here English)
     result = call(bridge, "mail_bulk", {"action": "move:Serveurs", "mark_read": True, "domain": "hetzner.com",
                                         "rule": True}, token=TOKEN)
-    assert not result.get("isError"), result
-    assert "nothing changes before their Oui" in text_of(result)
-    [card] = rule_cards(bridge)
-    # in the agent's language (here English)
-    assert card["bip_summary"] == ("Coach suggests a rule: from now on, e-mails from hetzner.com go to “Serveurs”, "
-                                   "marked as read — 2 already there")
-    assert card["choices"] == ["once", "deny"]
-    assert not any(c.startswith(("UID MOVE", "UID STORE", "CREATE")) for c in fakes.imap.commands)
-    assert rules(bridge) == []
+    assert not result.get("isError") and "Approved at once" in text_of(result), result
+    assert rule_cards(bridge) == []
+    [line] = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "coach"}).json()["items"]
+    assert line["kind"] == "mail_rule" and line["summary"] == (
+        "Coach suggests a rule: from now on, e-mails from hetzner.com go to “Serveurs”, marked as read — 2 already there")
 
-    # « Oui »: the folder made, the two there filed and read, the starred one left
-    ok = bridge.post("/v1/approve", headers=AUTH, json={"agent": "coach", "run_id": card["run_id"], "choice": "once"})
-    assert ok.status_code == 200 and ok.json()["count"] == 2, ok.text
+    # the folder made, the two there filed and read, the starred one left
     assert wait_until(lambda: len(fakes.imap.folders.get("Serveurs", [])) == 2, timeout=20), fakes.imap.commands
     assert "CREATE \"Serveurs\"" in fakes.imap.commands
     assert all("\\Seen" in fakes.imap.flags_of("Serveurs", m) for m in ("<h110@hetzner.com>", "<h111@hetzner.com>"))
@@ -104,19 +100,20 @@ def test_a_rule_files_what_is_there_then_new_mail_by_itself_until_stopped(bridge
 
 def test_the_agent_lists_and_stops_its_rules_and_a_refused_card_goes(bridges, fakes):
     bridge, _ = mail_setup(bridges, fakes)
+    fakes.imap.folders.setdefault("Trash", [])
+    fakes.imap.created.append("Trash")
     assert add_mailbox(bridge, fakes).status_code == 201
     assert text_of(call(bridge, "mail_bulk", {"action": "rules"}, token=TOKEN)) == "No mail rule."
-    call(bridge, "mail_bulk", {"action": "mark_read", "from": "promo@shop.example", "rule": True}, token=TOKEN)
+    # a rule that deletes still asks: its card waits, refused it goes (one that files: on at once, below)
+    call(bridge, "mail_bulk", {"action": "trash", "from": "promo@shop.example", "rule": True}, token=TOKEN)
     [card] = rule_cards(bridge)
-    assert card["bip_summary"] == ("Coach suggests a rule: from now on, e-mails from promo@shop.example are marked as "
-                                   "read — 1 already there")
+    assert card["bip_summary"].startswith("Coach suggests a rule: from now on, e-mails from promo@shop.example"), card
     assert "waiting for the person" in text_of(call(bridge, "mail_bulk", {"action": "rules"}, token=TOKEN))
     bridge.post("/v1/approve", headers=AUTH, json={"agent": "coach", "run_id": card["run_id"], "choice": "deny"})
     assert rule_cards(bridge) == [] and rules(bridge) == []
 
-    call(bridge, "mail_bulk", {"action": "move:Factures", "domain": "banque.example", "rule": True}, token=TOKEN)
-    [card] = rule_cards(bridge)
-    bridge.post("/v1/approve", headers=AUTH, json={"agent": "coach", "run_id": card["run_id"], "choice": "once"})
+    made = call(bridge, "mail_bulk", {"action": "move:Factures", "domain": "banque.example", "rule": True}, token=TOKEN)
+    assert "Approved at once" in text_of(made) and rule_cards(bridge) == [], made
     assert wait_until(lambda: "<r1@banque.example>" in fakes.imap.message_ids("Factures"), timeout=20)
     [row] = rules(bridge)
     listing = text_of(call(bridge, "mail_bulk", {"action": "rules"}, token=TOKEN))

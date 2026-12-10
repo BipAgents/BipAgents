@@ -130,6 +130,9 @@ class FakeImap:
         self.next_uid = 10000  # a moved or copied message's uid in its new folder
         self.hydroxide = False
         self.hydroxide_own: List[str] = []
+        # hydroxide restarted between its LIST and the MOVE (the Proton side changed): its own folders still listed,
+        # a MOVE to them refused
+        self.hydroxide_forgot_own = False
 
     HYDROXIDE = [("\\Noinferiors", "INBOX"), ("\\Noinferiors \\All", "All Mail"), ("\\Noinferiors \\Archive", "Archive"),
                  ("\\Noinferiors \\Drafts", "Drafts"), ("\\Noinferiors \\Flagged", "Starred"),
@@ -343,7 +346,8 @@ class FakeImap:
             elif sub.upper() in ("MOVE", "COPY"):
                 uidset, dest = (_tokens(rest) + ["", ""])[:2]
                 folder = state["folder"] or ""
-                if self.hydroxide and dest not in [n for _, n in self.HYDROXIDE] + self.hydroxide_own:
+                own = [] if self.hydroxide_forgot_own else self.hydroxide_own
+                if self.hydroxide and dest not in [n for _, n in self.HYDROXIDE] + own:
                     self._send(state, f"{tag} NO No such mailbox\r\n".encode())
                     return True
                 if dest not in self.folders:

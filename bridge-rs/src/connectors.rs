@@ -912,7 +912,7 @@ async fn approve(state: &AppState, agent_cfg: &AgentConfig, conn: &Connector, ca
     let by = if card.is_some() { "the person" } else { "the one rule (no secret)" };
     tracing::info!(target: "bipbridge::connectors", agent = %agent, connector = %conn.id, fingerprint = %&pinned[..12], by, "connector approved");
     // its tools asked of its server, then its entry in the agent's Hermes; its icon in the background
-    if let Some(tools) = runner::discover(state, &agent_cfg, &conn.id).await {
+    if let Some(tools) = runner::discover(state, agent_cfg, &conn.id).await {
         let _ = change(&config, |store| {
             if let Some(c) = find(store, &agent, &conn.id) {
                 c.tools = tools;

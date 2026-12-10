@@ -992,7 +992,8 @@ starred/flagged, the person's own mails.",
         out.push(job_line(job));
     }
     out.push(
-        "Next: mail_bulk(action, groups or criteria) makes a card for the person; nothing moves before their Oui. \
+        "Next: mail_bulk(action, groups or criteria): filing, marking read or moving is done at once; the trash asks \
+the person on a card first. \
 A sender that keeps coming (server providers, shops, banks, newsletters): add rule: true to file it from now on \
 too (a folder rather than the trash; invoices to « Factures »). For the doubtful rest, a background task with \
 mail_scan."

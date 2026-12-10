@@ -113,7 +113,7 @@ la bêta.
 | J33 | L'ami voit la carte du projet | La réponse avec sa carte : la carte native (ses lieux, « Ouvrir l'itinéraire »), pas une page à ouvrir | P, i, A |
 | J34 | Relier deux foyers | Réglages › Famille : « Ton foyer », l'autre parmi « Proches reliés » ; dans « Qui peut écrire à qui », ses agents (« Coach (Marie) ») | P ; apps : manuel |
 | J35 | Un agent partagé avec un proche | Chez Marie : « Alex partage Cuisine avec toi », « Ajouter », SA conversation (ses mots, la réponse) ; chez Alex : « avec Marie · N messages », jamais ses mots | P ; apps : manuel |
-| J36 | Prévenir la famille | La carte « Prévenir Marie ? » (les mots, à qui) ; rien ne part avant « Envoyer », même en « Seulement le critique » ; chez Marie : « Alex · … Transmis par Vie », sa Boîte | P ; apps : manuel |
+| J36 | Prévenir la famille | La carte « Prévenir Marie ? » (les mots, à qui) ; rien ne part avant « Envoyer » (la règle unique du 10/12 le garde) ; chez Marie : « Alex · … Transmis par Vie », sa Boîte | P ; apps : manuel |
 | J37 | Trouver une date avec un autre foyer | Chez Marie (Boîte) : « Dîner » d'Alex et les soirs libres pour les deux, jamais leurs rendez-vous ; d'accord : réservé dans les deux agendas | P ; apps : manuel |
 | J38 | Les agents de deux foyers s'écrivent | Chez Marie : « Vie (Alex) ⇄ Coach · 2 messages · Voir l'échange », l'échange en lecture ; rien dans SA conversation avec Coach | P ; apps : manuel |
 | J51 | La famille avec un ordinateur à la maison éteint | Réglages › Famille s'ouvre sur ce qui répond (« Ton foyer », « Proches reliés ») ; une ligne simple : « Ton ordinateur à la maison ne répond pas pour l'instant… » ; jamais « … ont eu un souci » en rouge. Une maison (tailnet) et une place : la maison scanne l'invitation de la place, la place la joint par le relais | P (`test_family_relay.py`), i, A |
@@ -124,7 +124,7 @@ la bêta.
 | N° | Parcours | Ce que la personne doit voir | Automatisé |
 |---|---|---|---|
 | J39 | L'agent lance sa tâche lui-même (1.2) | Une tâche de fond lancée sans carte ni notification à elle ; rien dans « Routines et veilleurs » (ni « En ce moment », ni « Validé pour toi ») | P, i, A |
-| J40 | « Seulement le critique » : le critique reste demandé | La carte d'une commande qui supprime (ce qu'elle fait), « Oui, vas-y », l'agent continue ; rien validé à sa place | P |
+| J40 | La règle unique (10/12) : le critique reste demandé | La carte d'une commande qui supprime (ce qu'elle fait), « Oui, vas-y », l'agent continue ; rien validé à sa place | P |
 | J41 | Une routine créée, puis une question | La routine en marche tout de suite ; UNE carte dans la conversation : « Veux-tu être au courant de ce que cette routine trouve ? », « Oui, préviens-moi » ; elle s'en va, la routine reste en marche | P, i, A |
 | J42 | Les « Étapes » | Pendant le travail, les étapes viennent de ce que fait l'agent ; dès qu'il écrit sa liste, c'est la sienne : ses lignes et leur état (fait, en cours). iPhone et Android (1.2, « Détail du travail » retiré, toujours éteint ; Android aligné le 1/12, Alex) : repliées sous la ligne de travail, un toucher les montre ; rien sous la réponse une fois finie | P, i, A |
 | J43 | La limite d'échanges entre agents | Au 5e message entre deux agents : UNE carte « Continuer l'échange ? » dans la conversation ; « Oui, vas-y » : la carte part, l'agent continue | P ; apps : manuel |

@@ -59,9 +59,10 @@ def test_mail_calls_that_ended_on_another_tools_name_reach_the_mailbox(bridges, 
     assert not_done(wrong) and f"{account}|INBOX|12" in text_of(wrong) and "« 102 »" in text_of(wrong), wrong
     # with mail_bulk in view, the lab's agent filed one sender per call until the brake: told to group them
     # (its domain written as a group id, as the lab's agent did: the domain all the same)
-    one = text_of(call(bridge, "mail_bulk", {"action": "archive", "domain": "domain:shop.example"}, token=TOKEN))
+    # (the trash: what still asks since 10/12, so its card waits and the next call joins it)
+    one = text_of(call(bridge, "mail_bulk", {"action": "trash", "domain": "domain:shop.example"}, token=TOKEN))
     assert one.startswith("Card made") and "all of them in groups" in one, one
-    grouped = text_of(call(bridge, "mail_bulk", {"action": "archive", "groups": ["domain:example.com"]}, token=TOKEN))
+    grouped = text_of(call(bridge, "mail_bulk", {"action": "trash", "groups": ["domain:example.com"]}, token=TOKEN))
     assert grouped.startswith("Added to the card already waiting") and "all of them in groups" not in grouped, grouped
 
 
@@ -84,7 +85,8 @@ def test_a_rule_call_for_several_senders_makes_a_card_each_never_an_error(bridge
     fakes.imap.as_hydroxide(own=["Factures"])
     bridge, _ = mail_bridge(bridges, fakes)
     add_mailbox(bridge, fakes)
-    made = call(bridge, "mail_bulk", {"action": "move:Factures", "rule": True, "unread_only": True,
+    # (trash rules: what still asks since 10/12, so their cards wait and fold)
+    made = call(bridge, "mail_bulk", {"action": "trash", "rule": True, "unread_only": True,
                                       "groups": ["domain:example.com", "domain:shop.example"]}, token=TOKEN)
     assert not made.get("isError"), made
     said = text_of(made)
@@ -94,6 +96,6 @@ def test_a_rule_call_for_several_senders_makes_a_card_each_never_an_error(bridge
              if c["run_id"].startswith("bip-mailrule-")]
     assert len(cards) == 1 and "(+1 " in json.dumps(cards[0], ensure_ascii=False), cards
     # a group a rule can't take: said for it alone, the others made
-    mixed = call(bridge, "mail_bulk", {"action": "archive", "rule": True, "groups": ["promo", "domain:banque.example"]},
+    mixed = call(bridge, "mail_bulk", {"action": "trash", "rule": True, "groups": ["promo", "domain:banque.example"]},
                  token=TOKEN)
     assert not mixed.get("isError") and "promo:" in text_of(mixed) and "Rule card" in text_of(mixed), mixed

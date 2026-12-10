@@ -2731,18 +2731,10 @@ turns it back on.",
                     }
                     "resume" if x.enabled => {}
                     _ => {
-                        // the proposal so far (else the routine as it is), with this call's words, clock or « back on »
-                        let (mut words, mut clock, mut back) = match &x.change {
-                            Some(c) => (c.prompt.clone(), c.schedule.clone(), c.resumed),
-                            None => (x.prompt.clone(), x.schedule.clone(), false),
-                        };
-                        let earlier = x.change.as_ref();
-                        let (mut until, mut default_end, mut repeat, mut approx) = (
-                            earlier.and_then(|c| c.until),
-                            earlier.is_some_and(|c| c.default_end),
-                            earlier.and_then(|c| c.repeat),
-                            earlier.and_then(|c| c.approx),
-                        );
+                        // the routine as it is (never a proposal of before 10/12 still waiting: the person never
+                        // said yes to it), with this call's words, clock or « back on »
+                        let (mut words, mut clock, mut back) = (x.prompt.clone(), x.schedule.clone(), false);
+                        let (mut until, mut default_end, mut repeat, mut approx) = (None, false, None, None);
                         if !schedule.is_empty() {
                             clock = parse(&schedule, zone)?;
                         }

@@ -4,11 +4,12 @@ nothing). hydroxide lists only the Proton folders its API answer gave it at logi
 implemented ») and answers « No such mailbox » to a MOVE anywhere else (measured on its own code,
 internal/notes/hydroxide-moves.md). So: a move or a rule to a folder it doesn't show is refused before any card, in
 plain words with the folders it can use; one it shows is used under its listed name; a refusal keeps the server's
-answer for the agent (mail_bulk status) and the rule's error."""
+answer for the agent (mail_bulk status) and the rule's error. Since the one rule (owner 10/12) a move or a filing
+rule needs no card: done at once."""
 from bbkit.common import AUTH
 from bbkit.mcp import call, not_done, text_of
 from bbkit.servers import wait_until
-from test_mail_cards import answer, mail_cards
+from test_mail_cards import mail_cards
 from test_mailbox import TOKEN, add_mailbox, mail_bridge
 from test_triggers import mail
 
@@ -32,34 +33,30 @@ def test_a_folder_hydroxide_does_not_show_is_refused_in_plain_words_before_any_c
         assert "Proton Mail Bridge" in said and "refused part" not in said, said
     assert mail_cards(bridge) == []
     assert not any(c.startswith(("UID MOVE", "UID COPY", "CREATE")) for c in fakes.imap.commands), fakes.imap.commands
-    # Archive, which hydroxide has: a card as usual, moved after « Oui »
+    # Archive, which hydroxide has: done at once, no card
     made = call(bridge, "mail_bulk", {"action": "archive", "domain": "copro.example"}, token=TOKEN)
-    assert not made.get("isError"), made
-    [card] = mail_cards(bridge)
-    assert answer(bridge, card).status_code == 200
+    assert not made.get("isError") and "Approved at once" in text_of(made), made
+    assert mail_cards(bridge) == []
     assert wait_until(lambda: len(fakes.imap.folders["Archive"]) == 3, timeout=20), fakes.imap.commands
 
 
-def test_a_folder_hydroxide_shows_is_filed_into_by_cards_and_rules(bridges, fakes):
+def test_a_folder_hydroxide_shows_is_filed_into_by_moves_and_rules(bridges, fakes):
     fakes.imap.as_hydroxide(own=["Copro St Ex"])
     bridge, _ = mail_bridge(bridges, fakes)
     syndic(fakes.imap)
     assert add_mailbox(bridge, fakes).status_code == 201
     made = call(bridge, "mail_bulk", {"action": "move:copro st ex", "domain": "copro.example"}, token=TOKEN)
-    assert not made.get("isError"), made
-    [card] = mail_cards(bridge)
-    assert answer(bridge, card).status_code == 200
+    assert not made.get("isError") and "Approved at once" in text_of(made), made
+    assert mail_cards(bridge) == []
     assert wait_until(lambda: len(fakes.imap.folders["Copro St Ex"]) == 3, timeout=20), fakes.imap.commands
     assert any(c.startswith("UID MOVE") and '"Copro St Ex"' in c for c in fakes.imap.commands)
     assert not any(c.startswith("CREATE") for c in fakes.imap.commands)
 
-    # a rule: on « Oui », new mail filed by itself
+    # a rule: on at once, no card, new mail filed by itself
     rule = call(bridge, "mail_bulk", {"action": "move:Copro St Ex", "domain": "copro.example", "rule": True}, token=TOKEN)
-    assert not rule.get("isError"), rule
-    [rule_card] = [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"]
-                   if c["run_id"].startswith("bip-mailrule-")]
-    assert bridge.post("/v1/approve", headers=AUTH, json={"agent": "coach", "run_id": rule_card["run_id"],
-                                                          "choice": "once"}).status_code == 200
+    assert not rule.get("isError") and "Approved at once" in text_of(rule), rule
+    assert not [c for c in bridge.get("/v1/approvals", headers=AUTH).json()["items"]
+                if c["run_id"].startswith("bip-mailrule-")]
     assert wait_until(lambda: fakes.imap.idling >= 1, timeout=20)
     fakes.imap.add("INBOX", 140, mail(140, "Syndic <syndic@copro.example>", "Travaux", "x", "<c140@copro.example>"))
     assert wait_until(lambda: "<c140@copro.example>" in fakes.imap.message_ids("Copro St Ex"), timeout=20)
@@ -70,12 +67,10 @@ def test_a_refused_move_tells_the_agent_the_servers_answer(bridges, fakes):
     bridge, _ = mail_bridge(bridges, fakes)
     syndic(fakes.imap)
     assert add_mailbox(bridge, fakes).status_code == 201
+    # hydroxide restarted between its list and the move, and no longer sees the folder (the Proton side changed)
+    fakes.imap.hydroxide_forgot_own = True
     made = call(bridge, "mail_bulk", {"action": "move:Copro St Ex", "domain": "copro.example"}, token=TOKEN)
     assert not made.get("isError"), made
-    [card] = mail_cards(bridge)
-    # hydroxide restarted meanwhile and no longer sees the folder (the Proton side changed)
-    fakes.imap.hydroxide_own = []
-    assert answer(bridge, card).status_code == 200
 
     def status():
         return text_of(call(bridge, "mail_bulk", {"action": "status"}, token=TOKEN))
