@@ -41,13 +41,13 @@ use self::profile::{load_profile, resolve_profile_dir, LoadedProfile};
 use self::prompt::build_prompt;
 use self::state_db::{now_unix, StateDb};
 use self::tools::{
-    parse_args_map, parse_guest_turn, resolve_toolset, run_tool_describe, run_tool_search,
-    scrub_json_value, scrub_vault_secrets, ClosedTools, ToolSource,
+    parse_args_map, parse_guest_turn, resolve_toolset, run_tool_describe, run_tool_search_multi,
+    scrub_json_value, scrub_vault_secrets, wrap_untrusted_tool_result, ClosedTools, ToolSource,
 };
 
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>;
 
-const MAX_FINISHED_RUNS_KEPT: usize = 64;
+const MAX_FINISHED_RUNS_KEPT: usize = 16;
 
 /// Hidden switch: returns true when `agent_name` should run on the native Rust agent engine instead of Hermes.
 /// OFF by default so all existing places and tests keep Hermes untouched unless explicitly opted in.
@@ -625,6 +625,18 @@ impl RustAgentRuntime {
     }
 
     fn prune_finished(&self, finished_id: String) {
+        // Compact bulky streaming deltas once a short grace window for trailing SSE readers ends (Claude Re-measurement #9).
+        if let Some(handle) = self.runs.lock().unwrap_or_else(|e| e.into_inner()).get(&finished_id).cloned() {
+            let h = handle.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.terminal {
+                    st.events.retain(|ev| ev.r#type != "message.delta" && ev.r#type != "reasoning.delta");
+                    st.events.shrink_to_fit();
+                }
+            });
+        }
         let mut order = self.finished_order.lock().unwrap_or_else(|e| e.into_inner());
         order.push_back(finished_id);
         while order.len() > MAX_FINISHED_RUNS_KEPT {
@@ -922,8 +934,8 @@ impl RustAgentRuntime {
                     (!resp.reasoning.is_empty()).then_some(resp.reasoning.as_str()),
                     None,
                 );
-                // Auto-title untitled non-guest sessions in background (patch 0011: GLM floored to `low`).
-                if !guest_turn && !db.has_title(&session_id) && !display_user_text.is_empty() {
+                // Auto-title non-guest sessions that only have an empty or `api` placeholder title (Claude Re-measurement #8 + patch 0011).
+                if !guest_turn && db.needs_llm_title(&session_id) && !display_user_text.is_empty() {
                     let http_t = self.http.clone();
                     let ep_t = profile.model.clone();
                     let db_t = db.clone();
@@ -931,9 +943,7 @@ impl RustAgentRuntime {
                     let msg_t = display_user_text.clone();
                     tokio::spawn(async move {
                         if let Some(title) = generate_title(&http_t, &ep_t, &msg_t).await {
-                            let mut fields = Map::new();
-                            fields.insert("title".into(), json!(title));
-                            let _ = db_t.update_session(&sid_t, &fields);
+                            let _ = db_t.set_llm_title(&sid_t, &title);
                         }
                     });
                 }
@@ -1008,8 +1018,17 @@ impl RustAgentRuntime {
                 // created mid-turn (e.g. account creation) are scrubbed immediately!
                 let live_cfg = self.config.get();
                 let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, &profile);
-                let clean_output = scrub_vault_secrets(&raw_output, &fresh_secrets);
-                let preview: String = clean_output.chars().take(400).collect();
+                let scrubbed_output = scrub_vault_secrets(&raw_output, &fresh_secrets);
+                let preview: String = scrubbed_output.chars().take(400).collect();
+
+                // Claude Re-measurement #4: wrap MCP, browser, and web tool outputs in Hermes' exact
+                // `<untrusted_tool_result source="...">` prompt-injection boundary before feeding to the model!
+                let clean_output = if should_wrap_untrusted(&toolset, &tc.name, &tc.arguments) {
+                    let eff = effective_tool_name(&tc.name, &tc.arguments);
+                    wrap_untrusted_tool_result(&eff, &scrubbed_output)
+                } else {
+                    scrubbed_output
+                };
 
                 let mut end_d = Map::new();
                 end_d.insert("tool".into(), json!(tc.name));
@@ -1116,10 +1135,17 @@ impl RustAgentRuntime {
             return (refusal, true, None);
         }
 
-        // Meta search tools (count-free, patch 0009).
+        // Meta search tools (count-free + batch `queries: [...]`, patch 0009 + Claude Re-measurement #2).
         if effective_name == "tool_search" {
-            let q = args_map.get("query").and_then(Value::as_str).unwrap_or("*");
-            return (run_tool_search(toolset, q), false, None);
+            let limit = args_map.get("limit").and_then(Value::as_u64).unwrap_or(5).clamp(1, 50) as usize;
+            let queries: Vec<String> = if let Some(arr) = args_map.get("queries").and_then(Value::as_array) {
+                arr.iter().filter_map(Value::as_str).map(str::to_string).collect()
+            } else if let Some(q) = args_map.get("query").and_then(Value::as_str) {
+                vec![q.to_string()]
+            } else {
+                vec!["*".to_string()]
+            };
+            return (run_tool_search_multi(toolset, &queries, limit), false, None);
         }
         if effective_name == "tool_describe" {
             let n = args_map.get("name").and_then(Value::as_str).unwrap_or("");
@@ -1464,7 +1490,13 @@ impl RustAgentRuntime {
                     let live_cfg = self.config.get();
                     let fresh_secrets = browser_vault::collect_all_vault_secrets(&live_cfg, profile);
                     let _ = &initial_secrets;
-                    scrub_vault_secrets(&raw, &fresh_secrets)
+                    let scrubbed = scrub_vault_secrets(&raw, &fresh_secrets);
+                    if should_wrap_untrusted(parent_toolset, &tc.name, &tc.arguments) {
+                        let eff = effective_tool_name(&tc.name, &tc.arguments);
+                        wrap_untrusted_tool_result(&eff, &scrubbed)
+                    } else {
+                        scrubbed
+                    }
                 };
                 msgs.push(json!({"role": "tool", "tool_call_id": tc.id, "name": tc.name, "content": out}));
             }
@@ -1617,4 +1649,27 @@ fn compact_history_if_needed(
         return db.load_active_messages(session_id).unwrap_or(history);
     }
     history
+}
+
+fn effective_tool_name(name: &str, raw_args: &str) -> String {
+    if name == "tool_call" {
+        let outer = parse_args_map(raw_args);
+        if let Some(target) = outer.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            return target.to_string();
+        }
+    }
+    name.to_string()
+}
+
+/// Returns true when the tool's output comes from an external/untrusted source (MCP servers, stealth browser,
+/// `web_search`, `web_extract`) and MUST be wrapped in `<untrusted_tool_result>` (Claude Re-measurement #4).
+fn should_wrap_untrusted(toolset: &tools::ResolvedToolset, name: &str, raw_args: &str) -> bool {
+    let eff = effective_tool_name(name, raw_args);
+    if matches!(eff.as_str(), "web_search" | "web_extract") {
+        return true;
+    }
+    match toolset.by_name.get(&eff).map(|d| &d.source) {
+        Some(ToolSource::InternalMcp { .. } | ToolSource::ExternalMcp { .. } | ToolSource::StealthBrowser { .. }) => true,
+        _ => false,
+    }
 }

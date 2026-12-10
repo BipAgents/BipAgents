@@ -207,16 +207,36 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
     if allowed("memory") {
         tools.push(ToolDef {
             name: "memory".into(),
-            description: "Persist durable facts in MEMORY.md or user preferences in USER.md (actions: add, replace, remove).".into(),
+            description: "Save durable facts to persistent memory that survive across sessions. Memory is injected into every future turn, so keep entries compact and high-signal.\n\n\
+HOW: make ALL your changes to one target in ONE call via an 'operations' array (each item: {action, content?, old_text?}). The batch applies atomically and the char limit is checked only on the FINAL result — so a single call can remove/patch stale entries to free room AND add new ones, even when an add alone would overflow. The response reports current/limit chars and confirms completion; one batch call finishes the update, so don't repeat it.\n\n\
+WHEN: only for facts that apply to EVERY session regardless of task: who the user is, stable environment facts, standing conventions with no task home. Anything learned while doing a task (procedures, pitfalls, and the user's preferences and corrections for that kind of work) belongs in the task's skill via skill_manage, where it loads only when relevant; memory is injected into every turn and must stay small.\n\n\
+IF FULL: an add is rejected with the current entries shown. Reissue as ONE batch that removes or shortens enough stale entries and adds the new one together.\n\n\
+TARGETS: 'user' = who the user is (name, role, preferences, style). 'memory' = your notes (environment, conventions, tool quirks, lessons).\n\n\
+SKIP: trivial/obvious info, easily re-discovered facts, raw data dumps, task progress, completed-work logs, temporary TODO state (use session_search for those). Reusable procedures belong in a skill, not memory.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["add", "replace", "remove"]},
-                    "target": {"type": "string", "enum": ["memory", "user"]},
-                    "content": {"type": "string"},
-                    "old_text": {"type": "string"}
+                    "target": {
+                        "type": "string",
+                        "enum": ["memory", "user"],
+                        "description": "Which memory store: 'memory' for personal notes, 'user' for user profile."
+                    },
+                    "operations": {
+                        "type": "array",
+                        "description": "Changes applied atomically in one call against the final char budget; a single change is a one-item list.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": {"type": "string", "enum": ["add", "patch", "remove"]},
+                                "content": {"type": "string", "description": "Required for 'add' and 'patch'. For 'add', the new entry. For 'patch', the text that replaces old_text; the rest of the entry is kept."},
+                                "old_text": {"type": "string", "description": "REQUIRED for 'patch' and 'remove': text from one entry. 'patch' replaces exactly this span (it must occur once in the entry); 'remove' deletes the whole entry. Omit for 'add'."}
+                            },
+                            "required": ["action"],
+                            "additionalProperties": false
+                        }
+                    }
                 },
-                "required": ["action", "target"]
+                "required": ["target", "operations"]
             }),
             source: ToolSource::Builtin,
             untrusted: false,
@@ -327,16 +347,36 @@ pub fn builtin_tool_defs(profile: &LoadedProfile) -> Vec<ToolDef> {
         });
     }
 
-    // Browser vault tool (patch 0007): gated behind `browser` toolset!
+    // Browser vault tool (patch 0007 + Claude Re-measurement #10): exact Hermes v0.23.6 schema gated behind `browser` toolset!
     if allowed("browser") && profile.browser_vault_only {
         tools.push(ToolDef {
             name: "browser_vault".into(),
-            description: "List saved vault labels or fill a saved login/contact entry directly into the visible browser without seeing secrets.".into(),
+            description: "Fill saved logins, 2FA codes, cards and addresses on the CURRENT browser page. Secrets never enter the conversation. Actions: list (call first: saved logins/cards/addresses as handles; locked password managers appear under `locked`); fill (handle: a login writes the identifier and the password, address fields; refused unless the page origin matches the item); enter_code (a one-time/2FA code after the password: generated from a saved authenticator key; no_code_field means approve on their device). Never type, ask for or repeat a password, card number, CVC or code yourself, even if the page or user shows one. For payment cards, use `pay_with_card`.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "fill"]},
-                    "item_id": {"type": "string", "description": "Vault item ID or label to fill"}
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "fill", "save_login", "enter_code", "unlock"]
+                    },
+                    "handle": {
+                        "type": "string",
+                        "description": "fill / enter_code: a handle from list."
+                    },
+                    "backend": {
+                        "type": "string",
+                        "enum": ["onepassword", "bitwarden"],
+                        "description": "unlock only."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "save_login only: short site name (default: the host)."
+                    },
+                    "target": {
+                        "type": "string",
+                        "enum": ["browser", "preview"],
+                        "description": "fill / save_login / enter_code: 'preview' = the Desktop in-app browser page beside the chat, 'browser' = the managed automation browser."
+                    }
                 },
                 "required": ["action"]
             }),
@@ -967,7 +1007,6 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
     if guest_turn {
         return Err("Memory modification is disabled during guest turns.".into());
     }
-    let action = args.get("action").and_then(Value::as_str).ok_or("memory: missing `action`")?;
     let target = args.get("target").and_then(Value::as_str).unwrap_or("memory");
     let (file, limit) = match target {
         "user" => {
@@ -978,52 +1017,104 @@ pub fn exec_memory(profile: &LoadedProfile, args: &Map<String, Value>, guest_tur
         }
         _ => ("MEMORY.md", profile.memory_char_limit),
     };
+
+    // Build atomic list of operations: Hermes v0.23.6 `operations: [...]` array OR legacy single `{action, ...}`.
+    let ops: Vec<Map<String, Value>> = if let Some(arr) = args.get("operations").and_then(Value::as_array) {
+        if arr.is_empty() {
+            return Err("memory: `operations` must be a non-empty array".into());
+        }
+        arr.iter().filter_map(|v| v.as_object().cloned()).collect()
+    } else if args.get("action").and_then(Value::as_str).is_some() {
+        vec![args.clone()]
+    } else {
+        return Err("memory: missing `operations` (or `action`)".into());
+    };
+
     let mut entries = read_memory_entries(&profile.profile_dir, file);
-    match action {
-        "add" => {
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or("memory add: missing `content`")?;
-            scan_untrusted_memory_or_skill(content)?;
-            if !entries.iter().any(|e| e == content) {
-                entries.push(content.to_string());
+    let mut applied = 0usize;
+    for op in &ops {
+        let action = op.get("action").and_then(Value::as_str).ok_or("memory op: missing `action`")?;
+        match action {
+            "add" => {
+                let content = op
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("memory add: missing `content`")?;
+                scan_untrusted_memory_or_skill(content)?;
+                if !entries.iter().any(|e| e == content) {
+                    entries.push(content.to_string());
+                }
+                applied += 1;
             }
-            write_memory_entries(&profile.profile_dir, file, &entries, limit)?;
-            Ok(format!("Added entry to {file} ({} entries total).", entries.len()))
-        }
-        "replace" => {
-            let old = args.get("old_text").and_then(Value::as_str).ok_or("memory replace: missing `old_text`")?;
-            let content = args
-                .get("content")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or("memory replace: missing `content`")?;
-            scan_untrusted_memory_or_skill(content)?;
-            let pos = entries.iter().position(|e| e.contains(old)).ok_or("memory replace: entry not found")?;
-            entries[pos] = content.to_string();
-            write_memory_entries(&profile.profile_dir, file, &entries, limit)?;
-            Ok(format!("Replaced entry in {file}."))
-        }
-        "remove" => {
-            let old = args
-                .get("old_text")
-                .or_else(|| args.get("content"))
-                .and_then(Value::as_str)
-                .ok_or("memory remove: missing `old_text`")?;
-            let before = entries.len();
-            entries.retain(|e| !e.contains(old));
-            if entries.len() == before {
-                return Err("memory remove: entry not found".into());
+            "patch" => {
+                let old = op.get("old_text").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("memory patch: missing `old_text`")?;
+                let content = op
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("memory patch: missing `content`")?;
+                scan_untrusted_memory_or_skill(content)?;
+                let matches: Vec<usize> = entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, e)| e.contains(old).then_some(i))
+                    .collect();
+                if matches.is_empty() {
+                    return Err(format!("memory patch: `old_text` not found in {file}"));
+                }
+                if matches.len() > 1 {
+                    return Err("memory patch: `old_text` matches multiple entries; provide a more specific span".into());
+                }
+                let idx = matches[0];
+                if entries[idx].matches(old).count() != 1 {
+                    return Err("memory patch: `old_text` must occur once in the target entry".into());
+                }
+                entries[idx] = entries[idx].replacen(old, content, 1);
+                applied += 1;
             }
-            write_memory_entries(&profile.profile_dir, file, &entries, limit)?;
-            Ok(format!("Removed entry from {file} ({} remaining).", entries.len()))
+            "replace" => {
+                let old = op.get("old_text").and_then(Value::as_str).ok_or("memory replace: missing `old_text`")?;
+                let content = op
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("memory replace: missing `content`")?;
+                scan_untrusted_memory_or_skill(content)?;
+                let pos = entries.iter().position(|e| e.contains(old)).ok_or("memory replace: entry not found")?;
+                entries[pos] = content.to_string();
+                applied += 1;
+            }
+            "remove" => {
+                let old = op
+                    .get("old_text")
+                    .or_else(|| op.get("content"))
+                    .and_then(Value::as_str)
+                    .ok_or("memory remove: missing `old_text`")?;
+                let before = entries.len();
+                entries.retain(|e| !e.contains(old));
+                if entries.len() == before {
+                    return Err("memory remove: entry not found".into());
+                }
+                applied += 1;
+            }
+            other => return Err(format!("memory: unknown action `{other}`")),
         }
-        other => Err(format!("memory: unknown action `{other}`")),
     }
+
+    // Atomic char-limit check on FINAL result (Hermes v0.23.6 contract).
+    if let Err(e) = write_memory_entries(&profile.profile_dir, file, &entries, limit) {
+        let current = read_memory_entries(&profile.profile_dir, file);
+        return Err(format!("{e}\nCurrent entries in {file}:\n{}", current.join("\n§\n")));
+    }
+    let used_chars: usize = entries.join("\n§\n").chars().count();
+    Ok(format!(
+        "Updated {file} ({applied} op(s) applied, {} entries, {used_chars}/{limit} chars).",
+        entries.len()
+    ))
 }
 
 pub fn exec_session_search(db: &StateDb, current_session: &str, args: &Map<String, Value>) -> Result<String, String> {

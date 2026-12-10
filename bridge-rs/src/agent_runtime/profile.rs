@@ -21,6 +21,8 @@ pub struct ModelEndpoint {
     pub supports_vision: bool,
     pub default_reasoning_effort: Option<String>,
     pub provider_order: Vec<String>,
+    /// Extra top-level request body fields from `providers.<name>.extra_body` (e.g. EUrouter `provider` routing + privacy!).
+    pub extra_body: serde_json::Map<String, Value>,
     pub max_turns: usize,
 }
 
@@ -335,8 +337,14 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         .or_else(|| pick_str(&["agent", "reasoning_effort"]));
     let provider_order = {
         let v = string_list_at(&cfg, &["model", "provider_order"]);
-        if v.is_empty() { string_list_at(&hub_cfg, &["model", "provider_order"]) } else { v }
+        if !v.is_empty() {
+            v
+        } else {
+            let h = string_list_at(&hub_cfg, &["model", "provider_order"]);
+            h
+        }
     };
+    let extra_body = resolve_extra_body(&cfg, &hub_cfg, &base_url, &model_name, &provider_order);
     let max_turns = u64_at(&cfg, &["agent", "max_turns"], 150).clamp(1, 300) as usize;
 
     let model = ModelEndpoint {
@@ -347,6 +355,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
         supports_vision,
         default_reasoning_effort,
         provider_order,
+        extra_body,
         max_turns,
     };
 
@@ -359,6 +368,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
             .map(|s| expand_env(s, &env))
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| resolve_api_key(&p, str_at(v, &["key_env"]), &env, &profile_dir, &hub_dir));
+        let eb = resolve_extra_body(&cfg, &hub_cfg, &u, &m, &model.provider_order);
         Some(ModelEndpoint {
             provider: p,
             model: m,
@@ -367,6 +377,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
             supports_vision: true,
             default_reasoning_effort: None,
             provider_order: Vec::new(),
+            extra_body: eb,
             max_turns: 4,
         })
     });
@@ -393,6 +404,7 @@ pub fn load_profile(config: &Config, agent: &AgentConfig) -> LoadedProfile {
                 supports_vision: false,
                 default_reasoning_effort: None,
                 provider_order: Vec::new(),
+                extra_body: serde_json::Map::new(),
                 max_turns: 1,
             })
         });
@@ -614,6 +626,84 @@ fn collect_skills(
     }
 }
 
+/// Resolves `providers.<name>.extra_body` matching `base_url` (exact Hermes behavior for `model_route.rs`
+/// `bipagents-route` / `bipagents-thinking` entries!) and ALWAYS guarantees EUrouter privacy + pinning flags
+/// (`data_collection: "deny"`, `max_retention_days: 0`, `order`, `allow_fallbacks: true` — Claude Re-measurement #1).
+pub fn resolve_extra_body(
+    cfg: &Value,
+    hub_cfg: &Value,
+    base_url: &str,
+    model_name: &str,
+    fallback_order: &[String],
+) -> serde_json::Map<String, Value> {
+    let target_norm = base_url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let mut out = serde_json::Map::new();
+
+    for doc in [cfg, hub_cfg] {
+        if let Some(providers) = doc.get("providers").and_then(Value::as_object) {
+            for (_pname, entry) in providers {
+                let api = entry
+                    .get("api")
+                    .or_else(|| entry.get("base_url"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !target_norm.is_empty() && api == target_norm {
+                    if let Some(eb) = entry.get("extra_body").and_then(Value::as_object) {
+                        out = eb.clone();
+                        break;
+                    }
+                }
+            }
+            if !out.is_empty() {
+                break;
+            }
+        }
+    }
+
+    // Also accept explicit `model.extra_body` if present.
+    if out.is_empty() {
+        for doc in [cfg, hub_cfg] {
+            if let Some(eb) = doc.get("model").and_then(|m| m.get("extra_body")).and_then(Value::as_object) {
+                out = eb.clone();
+                break;
+            }
+        }
+    }
+
+    // Mandatory defense-in-depth on EUrouter: ALWAYS send privacy controls (`data_collection: deny`,
+    // `max_retention_days: 0`) and provider pinning order so KV cache stays ~99% and user data is never collected!
+    if crate::model_route::pins(base_url) {
+        if let Some(Value::Object(route)) = crate::model_route::routing(fallback_order, base_url, model_name) {
+            let prov = out
+                .entry("provider".to_string())
+                .or_insert_with(|| Value::Object(serde_json::Map::new()));
+            if let Some(pmap) = prov.as_object_mut() {
+                for (k, v) in route {
+                    // Always enforce privacy keys; fill missing order/allow_fallbacks from bridge config.
+                    if k == "data_collection" || k == "max_retention_days" || !pmap.contains_key(&k) {
+                        pmap.insert(k, v);
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn current_os_aliases() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        &["macos", "darwin", "osx", "mac"]
+    } else if cfg!(target_os = "linux") {
+        &["linux"]
+    } else if cfg!(target_os = "windows") {
+        &["windows", "win32"]
+    } else {
+        &[]
+    }
+}
+
 fn parse_skill_file(root: &Path, path: &Path) -> Option<SkillMeta> {
     let text = std::fs::read_to_string(path).ok()?;
     let rel = path.parent()?.strip_prefix(root).ok()?;
@@ -627,6 +717,40 @@ fn parse_skill_file(root: &Path, path: &Path) -> Option<SkillMeta> {
             let fm = &rest[..end];
             if let Ok(doc) = pyyaml::load(fm) {
                 let v = pyyaml::to_json(&doc);
+                if v.get("disabled").and_then(Value::as_bool) == Some(true)
+                    || v.get("enabled").and_then(Value::as_bool) == Some(false)
+                {
+                    return None;
+                }
+                // Claude Re-measurement #6: filter out OS-incompatible skills (e.g. macOS-only `apple-notes`,
+                // `apple-reminders`, `findmy`, `imessage` on Linux!).
+                let platforms = v
+                    .get("platforms")
+                    .or_else(|| v.get("os"))
+                    .or_else(|| v.get("metadata").and_then(|m| m.get("hermes")).and_then(|h| h.get("platforms")))
+                    .or_else(|| v.get("metadata").and_then(|m| m.get("platforms")));
+                if let Some(arr) = platforms.and_then(Value::as_array) {
+                    let allowed_os = current_os_aliases();
+                    let listed: Vec<String> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect();
+                    if !listed.is_empty() && !listed.iter().any(|p| p == "all" || allowed_os.contains(&p.as_str())) {
+                        return None;
+                    }
+                }
+                // Skip skills that explicitly require removed Hermes toolsets (e.g. Kanban / `sdlc-review`, cronjob).
+                let req_ts = v
+                    .get("requires_toolsets")
+                    .or_else(|| v.get("metadata").and_then(|m| m.get("hermes")).and_then(|h| h.get("requires_toolsets")))
+                    .or_else(|| v.get("metadata").and_then(|m| m.get("hermes")).and_then(|h| h.get("fallback_for_toolsets")));
+                if let Some(arr) = req_ts.and_then(Value::as_array) {
+                    let removed = ["kanban", "cronjob", "connections", "computer_use"];
+                    if arr.iter().filter_map(Value::as_str).any(|t| removed.contains(&t)) {
+                        return None;
+                    }
+                }
                 if let Some(n) = v.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                     name = n.to_string();
                 }
@@ -646,6 +770,16 @@ fn parse_skill_file(root: &Path, path: &Path) -> Option<SkillMeta> {
                 }
             }
         }
+    }
+    // Defense-in-depth OS filter for macOS-only apple/* skills & Kanban-only sdlc-review when frontmatter omits `platforms`.
+    if !cfg!(target_os = "macos")
+        && (category.eq_ignore_ascii_case("apple")
+            || matches!(name.as_str(), "apple-notes" | "apple-reminders" | "findmy" | "imessage"))
+    {
+        return None;
+    }
+    if name == "sdlc-review" {
+        return None;
     }
     Some(SkillMeta { name, description: desc, category, optional, path: path.to_path_buf() })
 }

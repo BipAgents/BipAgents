@@ -327,7 +327,11 @@ impl StateDb {
     pub fn update_session(&self, session_id: &str, fields: &Map<String, Value>) -> rusqlite::Result<()> {
         let conn = self.conn()?;
         if let Some(title) = fields.get("title").and_then(Value::as_str) {
-            conn.execute("UPDATE sessions SET title = ?1, title_source = 'api' WHERE id = ?2", params![title, session_id])?;
+            let source = fields.get("title_source").and_then(Value::as_str).unwrap_or("user");
+            conn.execute(
+                "UPDATE sessions SET title = ?1, title_source = ?2 WHERE id = ?3",
+                params![title, source, session_id],
+            )?;
         }
         if let Some(hidden) = fields.get("hidden").and_then(Value::as_bool) {
             conn.execute("UPDATE sessions SET hidden = ?1 WHERE id = ?2", params![i64::from(hidden), session_id])?;
@@ -335,6 +339,17 @@ impl StateDb {
         if let Some(archived) = fields.get("archived").and_then(Value::as_bool) {
             conn.execute("UPDATE sessions SET archived = ?1 WHERE id = ?2", params![i64::from(archived), session_id])?;
         }
+        Ok(())
+    }
+
+    /// Sets an LLM-generated conversation title (`title_source = 'llm'`), leaving user-renamed titles untouched.
+    pub fn set_llm_title(&self, session_id: &str, title: &str) -> rusqlite::Result<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE sessions SET title = ?1, title_source = 'llm'
+             WHERE id = ?2 AND COALESCE(title_source, '') NOT IN ('user', 'llm')",
+            params![title.trim(), session_id],
+        )?;
         Ok(())
     }
 
@@ -669,17 +684,35 @@ impl StateDb {
         Ok(rows)
     }
 
-    /// Returns whether a session already has a persisted user title.
-    pub fn has_title(&self, session_id: &str) -> bool {
-        self.conn()
+    /// Returns whether a session still needs an automatic LLM-generated title (Claude Re-measurement #8).
+    /// Sessions created by `threads/send.rs` carry a temporary placeholder title with `title_source = 'api'`
+    /// (or empty title), so they MUST still trigger `generate_title()` once until `title_source` is `'llm'` or `'user'`.
+    pub fn needs_llm_title(&self, session_id: &str) -> bool {
+        let Ok(conn) = self.conn() else { return false };
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT title, title_source FROM sessions WHERE id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
             .ok()
-            .and_then(|c| {
-                c.query_row("SELECT title FROM sessions WHERE id = ?1", params![session_id], |r| {
-                    r.get::<_, Option<String>>(0)
-                })
-                .ok()
-                .flatten()
-            })
-            .is_some_and(|t| !t.trim().is_empty())
+            .flatten();
+        match row {
+            Some((title, src)) => {
+                let src_s = src.as_deref().unwrap_or("");
+                if matches!(src_s, "user" | "llm") {
+                    return false;
+                }
+                let t = title.as_deref().unwrap_or("").trim();
+                t.is_empty() || src_s == "api" || src_s.is_empty()
+            }
+            None => false,
+        }
+    }
+
+    /// Returns whether a session already has a persisted title.
+    pub fn has_title(&self, session_id: &str) -> bool {
+        !self.needs_llm_title(session_id)
     }
 }

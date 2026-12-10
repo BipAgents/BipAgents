@@ -203,7 +203,84 @@ pub fn build_macos_seatbelt_profile(
     sb
 }
 
-/// Executes a terminal command with mandatory sandboxing (Podman on Linux/aibox, Seatbelt on macOS,
+/// Deterministic persistent Podman container name for `profile` matching `place_check.py::OUR_CONTAINERS`
+/// (`hermes-[0-9a-f]{8}`, Claude Re-measurement #7).
+pub fn persistent_container_name(profile: &LoadedProfile) -> String {
+    use ring::digest::{digest, SHA256};
+    let key = format!("{}:{}", profile.agent_name, profile.profile_dir.to_string_lossy());
+    let h = digest(&SHA256, key.as_bytes());
+    let hex: String = h.as_ref().iter().take(4).map(|b| format!("{b:02x}")).collect();
+    format!("hermes-{hex}")
+}
+
+async fn ensure_persistent_podman_container(profile: &LoadedProfile, cname: &str) -> Result<(), String> {
+    let bin = &profile.terminal.docker_binary;
+    // Fast path: check if this agent's persistent container is already running.
+    if let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(bin)
+            .args(["container", "inspect", "-f", "{{.State.Running}}", cname])
+            .output(),
+    )
+    .await
+    {
+        if out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true" {
+            return Ok(());
+        }
+    }
+    // Clean up any stopped leftover with the same name, then start detached with Hermes' exact hardening flags.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(5),
+        Command::new(bin).args(["rm", "-f", cname]).output(),
+    )
+    .await;
+
+    let mut start = Command::new(bin);
+    start.kill_on_drop(true);
+    start.args([
+        "run",
+        "-d",
+        "--rm",
+        "--init",
+        "--name",
+        cname,
+        "--label",
+        "hermes-agent=1",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=256",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=256m",
+    ]);
+    if let Some(net) = &profile.terminal.docker_network {
+        start.args(["--network", net]);
+    }
+    for vol in &profile.terminal.docker_volumes {
+        start.args(["-v", vol]);
+    }
+    for (k, v) in &profile.terminal.docker_env {
+        start.args(["-e", &format!("{k}={v}")]);
+    }
+    start.args(["-e", &format!("TZ={}", profile.timezone)]);
+    for extra in &profile.terminal.docker_extra_args {
+        start.arg(extra);
+    }
+    start.arg(&profile.terminal.docker_image);
+    start.args(["sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600; done"]);
+
+    let out = tokio::time::timeout(Duration::from_secs(30), start.output())
+        .await
+        .map_err(|_| "terminal: timed out starting sandbox container".to_string())?
+        .map_err(|e| format!("terminal: failed to start sandbox container: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("terminal: failed to start sandbox container: {err}"));
+    }
+    Ok(())
+}
+
+/// Executes a terminal command with mandatory sandboxing (persistent per-agent Podman container on Linux/aibox
+/// so `pip install` and workspace state survive across commands [Claude Re-measurement #7], Seatbelt on macOS,
 /// or explicit approval-gated host execution ONLY when `expert_unsandboxed = true` on a self-hosted home install).
 pub async fn exec_sandboxed_terminal(
     config: &Config,
@@ -225,40 +302,20 @@ pub async fn exec_sandboxed_terminal(
             if profile.terminal.docker_image.trim().is_empty() {
                 return Err("terminal: sandbox container image is not configured; host shell execution is forbidden".into());
             }
-            // Name matches `place_check.py::OUR_CONTAINERS` (`hermes-[0-9a-f]{8}`)!
-            let cname = format!("hermes-{}", &crate::py::uuid4_hex()[..8]);
+            let cname = persistent_container_name(profile);
+            ensure_persistent_podman_container(profile, &cname).await?;
             podman_cname = Some(cname.clone());
             let mut c = Command::new(&profile.terminal.docker_binary);
             c.kill_on_drop(true);
             c.args([
-                "run",
-                "--rm",
-                "--init",
-                "--name",
+                "exec",
+                "-e",
+                &format!("TZ={}", profile.timezone),
                 &cname,
-                "--label",
-                "hermes-agent=1",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--pids-limit=256",
-                "--tmpfs",
-                "/tmp:rw,noexec,nosuid,size=256m",
+                "sh",
+                "-c",
+                &wrapped,
             ]);
-            if let Some(net) = &profile.terminal.docker_network {
-                c.args(["--network", net]);
-            }
-            for vol in &profile.terminal.docker_volumes {
-                c.args(["-v", vol]);
-            }
-            for (k, v) in &profile.terminal.docker_env {
-                c.args(["-e", &format!("{k}={v}")]);
-            }
-            c.args(["-e", &format!("TZ={}", profile.timezone)]);
-            for extra in &profile.terminal.docker_extra_args {
-                c.arg(extra);
-            }
-            c.arg(&profile.terminal.docker_image);
-            c.args(["sh", "-c", &wrapped]);
             c
         }
         SandboxMode::MacSeatbelt => {
@@ -339,6 +396,15 @@ pub async fn exec_sandboxed_terminal(
 
     // Patch 0031: detect OOM kills via exit 137 or `/run/bipagents/stopped/<uid>.json`.
     if code == 137 || seat_stopped_since(started_at) {
+        // Recycle container after an OOM kill so the next command starts cleanly.
+        if let Some(cname) = podman_cname {
+            let bin = profile.terminal.docker_binary.clone();
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                Command::new(&bin).args(["rm", "-f", &cname]).output(),
+            )
+            .await;
+        }
         clipped.push_str(MEMORY_STOPPED_NOTE);
     }
     Ok(format!("exit_code: {code}\n{clipped}"))

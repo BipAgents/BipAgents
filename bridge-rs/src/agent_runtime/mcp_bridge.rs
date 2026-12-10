@@ -175,14 +175,20 @@ impl McpBridge {
         for key in ["cache", "shared_cache"] {
             if let Some(p) = cfg_val.get(key).and_then(Value::as_str) {
                 if let Ok(raw) = std::fs::read_to_string(Path::new(p)) {
-                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                        if let Some(arr) = v
-                            .get("tools/list")
-                            .and_then(|t| t.get("tools"))
-                            .and_then(Value::as_array)
-                            .or_else(|| v.get("tools").and_then(Value::as_array))
-                        {
-                            return Self::parse_tool_list(arr, spec, None, true);
+                    if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+                        // Claude Re-measurement #3: run BipAgents' exact `browser_mcp::tame_tool_list` decorator
+                        // so `type_text`/`select_option` batch `fields`, `then_click`, `screenshot`, `text_match`,
+                        // optional `instance_id` on `navigate`, and payment/password guards match Hermes 100%!
+                        if let Some(tl) = v.get_mut("tools/list") {
+                            crate::browser_mcp::tame_tool_list(tl);
+                            if let Some(arr) = tl.get("tools").and_then(Value::as_array) {
+                                return Self::parse_tool_list(arr, spec, None, true);
+                            }
+                        } else if v.get("tools").is_some() {
+                            crate::browser_mcp::tame_tool_list(&mut v);
+                            if let Some(arr) = v.get("tools").and_then(Value::as_array) {
+                                return Self::parse_tool_list(arr, spec, None, true);
+                            }
                         }
                     }
                 }
@@ -337,7 +343,11 @@ impl McpBridge {
             .unwrap_or("")
             .to_string();
         if !sid.is_empty() {
-            self.internal_sessions.lock().unwrap_or_else(|e| e.into_inner()).insert(key, sid.clone());
+            let mut map = self.internal_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= 128 {
+                map.clear();
+            }
+            map.insert(key, sid.clone());
         }
         Ok(sid)
     }
@@ -573,10 +583,14 @@ impl McpBridge {
             .cloned()
             .unwrap_or_default();
         let parsed = Self::parse_tool_list(&arr, spec, None, false);
-        self.external_tools_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(cache_key, (std::time::Instant::now(), parsed.clone()));
+        let mut cache = self.external_tools_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 64 {
+            cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(300));
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+        }
+        cache.insert(cache_key, (std::time::Instant::now(), parsed.clone()));
         Ok(parsed)
     }
 

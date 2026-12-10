@@ -247,21 +247,38 @@ pub async fn exec_browser_vault(
             .iter()
             .filter(|i| i.get("kind").and_then(Value::as_str) != Some("payment"))
             .map(|i| {
+                let id = i.get("id").and_then(Value::as_str).unwrap_or("");
                 let mut m = Map::new();
-                m.insert("id".into(), json!(i.get("id").and_then(Value::as_str).unwrap_or("")));
+                // Hermes v0.23.6 contract uses `handle` (keep `id` too for backward compatibility).
+                m.insert("handle".into(), json!(id));
+                m.insert("id".into(), json!(id));
                 m.insert("kind".into(), json!(i.get("kind").and_then(Value::as_str).unwrap_or("")));
                 m.insert("label".into(), json!(i.get("label").and_then(Value::as_str).unwrap_or("")));
                 m.insert("origin".into(), json!(i.get("origin").and_then(Value::as_str).unwrap_or("")));
+                let has_otp = i
+                    .get("otp_secret")
+                    .or_else(|| i.get("secret").and_then(|s| s.get("otp_secret")))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if has_otp {
+                    m.insert("has_2fa".into(), json!(true));
+                }
                 if let Some(hints) = i.get("hints").or_else(|| i.get("indications")).filter(|v| !v.is_null()) {
                     m.insert("hints".into(), hints.clone());
                 }
                 Value::Object(m)
             })
             .collect();
-        return Ok(serde_json::to_string_pretty(&json!({"items": listing})).unwrap_or_default());
+        return Ok(serde_json::to_string_pretty(&json!({"items": listing, "locked": []})).unwrap_or_default());
     }
 
-    if action != "fill" {
+    if !matches!(action, "fill" | "enter_code") {
+        if action == "save_login" {
+            return Err("save_login requires the user to save credentials via the BipAgents app vault first.".into());
+        }
+        if action == "unlock" {
+            return Err("No external password manager backend is locked.".into());
+        }
         return Err(format!("browser_vault: unsupported action `{action}`"));
     }
 
@@ -270,11 +287,16 @@ pub async fn exec_browser_vault(
         return Err("Le navigateur est actuellement tenu par la personne ou un paiement est en attente ; remplissage refusé.".into());
     }
 
-    let wanted = args.get("item_id").and_then(Value::as_str).ok_or("browser_vault fill: missing `item_id`")?;
+    let wanted = args
+        .get("handle")
+        .or_else(|| args.get("item_id"))
+        .and_then(Value::as_str)
+        .ok_or("browser_vault: missing `handle`")?;
     let item = items
         .iter()
         .find(|i| {
             i.get("id").and_then(Value::as_str) == Some(wanted)
+                || i.get("handle").and_then(Value::as_str) == Some(wanted)
                 || i.get("label").and_then(Value::as_str).is_some_and(|l| l.eq_ignore_ascii_case(wanted))
         })
         .ok_or_else(|| format!("Vault item `{wanted}` not found."))?;
@@ -287,7 +309,17 @@ pub async fn exec_browser_vault(
     // Prepare the ordered list of `(field_key, value_to_type)` in Rust — NEVER serialized into page JavaScript!
     let secret = item.get("secret").cloned().unwrap_or(Value::Null);
     let mut fields_to_type: Vec<(&'static str, String)> = Vec::new();
-    if kind == "login" {
+    if action == "enter_code" {
+        let otp_seed = secret
+            .get("otp_secret")
+            .or_else(|| item.get("otp_secret"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("No authenticator key saved for this vault item; ask the user to enter or approve the 2FA code.")?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let code = compute_totp(otp_seed, now)?;
+        fields_to_type.push(("otp", code));
+    } else if kind == "login" {
         // Top-level `item["identifier"]` first (Hermes `vault_store.py:628-637`), fallback to `secret.username/email`.
         let ident = item
             .get("identifier")
@@ -405,7 +437,11 @@ pub async fn exec_browser_vault(
 
     let _ = ws.close(None).await;
     if filled.is_empty() {
-        Ok("No matching form fields found on page.".into())
+        if action == "enter_code" {
+            Ok(json!({"status": "no_code_field", "message": "No 2FA/OTP input field found on the current page."}).to_string())
+        } else {
+            Ok("No matching form fields found on page.".into())
+        }
     } else {
         Ok(format!("Filled fields: {}", filled.join(", ")))
     }

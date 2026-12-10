@@ -231,7 +231,7 @@ fn extract_usage(val: &Value) -> CallUsage {
     }
 }
 
-fn build_payload(
+pub fn build_payload(
     endpoint: &ModelEndpoint,
     messages: &[Value],
     tools: &[Value],
@@ -257,12 +257,22 @@ fn build_payload(
 
     // Reasoning / thinking controls (patches 0010 & 0011):
     // GLM on EUrouter returns empty when reasoning is disabled -> enforce `low` floor!
+    // On EUrouter, match Hermes 0.23.6 (`reasoning_effort: "low"`), preserving `reasoning` on other endpoints.
     let glm = is_glm_model(&endpoint.model);
+    let on_eurouter = crate::model_route::pins(&endpoint.base_url);
     if opts.disable_thinking_for_recovery {
         if glm {
-            body.insert("reasoning".into(), json!({"effort": "low"}));
+            if on_eurouter {
+                body.insert("reasoning_effort".into(), json!("low"));
+            } else {
+                body.insert("reasoning".into(), json!({"effort": "low"}));
+            }
         } else {
-            body.insert("reasoning".into(), json!({"enabled": false}));
+            if on_eurouter {
+                body.insert("reasoning_effort".into(), json!("none"));
+            } else {
+                body.insert("reasoning".into(), json!({"enabled": false}));
+            }
             if endpoint.provider.eq_ignore_ascii_case("custom") {
                 body.insert("chat_template_kwargs".into(), json!({"enable_thinking": false, "thinking": false}));
             }
@@ -276,16 +286,44 @@ fn build_payload(
                 r_val = json!({"effort": "low"});
             }
         }
-        body.insert("reasoning".into(), r_val);
+        if on_eurouter {
+            let eff = r_val.get("effort").and_then(Value::as_str).unwrap_or(if glm { "low" } else { "none" });
+            body.insert("reasoning_effort".into(), json!(eff));
+        } else {
+            body.insert("reasoning".into(), r_val);
+        }
     } else if let Some(eff) = &endpoint.default_reasoning_effort {
         let eff_adj = if glm && eff.eq_ignore_ascii_case("none") { "low" } else { eff.as_str() };
-        body.insert("reasoning".into(), json!({"effort": eff_adj}));
+        if on_eurouter {
+            body.insert("reasoning_effort".into(), json!(eff_adj));
+        } else {
+            body.insert("reasoning".into(), json!({"effort": eff_adj}));
+        }
     } else if glm {
         // Default for GLM-5.3 Flash (offer-model-fixed.md 27/10): `low` (-74% cost, 3x faster, same quality).
-        body.insert("reasoning".into(), json!({"effort": "low"}));
+        if on_eurouter {
+            body.insert("reasoning_effort".into(), json!("low"));
+        } else {
+            body.insert("reasoning".into(), json!({"effort": "low"}));
+        }
     }
 
-    if !endpoint.provider_order.is_empty() {
+    // Claude Re-measurement #1 (CRITIQUE): merge `providers.<name>.extra_body` (including EUrouter `provider`
+    // pinning + privacy controls `data_collection: deny`, `max_retention_days: 0`) verbatim into the request body!
+    for (k, v) in &endpoint.extra_body {
+        body.insert(k.clone(), v.clone());
+    }
+    if on_eurouter {
+        let mut val = Value::Object(body);
+        // Ensure `provider` object with `data_collection: deny`, `max_retention_days: 0` is ALWAYS present on EUrouter!
+        if !val.get("provider").is_some_and(Value::is_object) {
+            crate::model_route::add_to_body(&endpoint.provider_order, &endpoint.base_url, &mut val);
+        } else if let Some(pmap) = val.get_mut("provider").and_then(Value::as_object_mut) {
+            pmap.insert("data_collection".into(), json!("deny"));
+            pmap.insert("max_retention_days".into(), json!(0));
+        }
+        return val;
+    } else if !endpoint.provider_order.is_empty() && !body.contains_key("provider") {
         body.insert("provider".into(), json!({"order": endpoint.provider_order}));
     }
 
