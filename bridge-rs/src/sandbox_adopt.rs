@@ -28,9 +28,7 @@
 //! - files in it changed since the agent's sandbox last stopped (podman knows when), or a process of this machine
 //!   that is not a container's has a file of it open (Linux's /proc);
 //! - a connector's credentials that the agent's own files use (they were kept before, the agent not isolated): its
-//!   own scripts then call the service from the sandbox, so the plan lists the sites they will need (from the
-//!   service's name and the addresses written in those files) and `--allow-sites` allows them in the same run
-//!   (sandbox_sites.rs), never silently.
+//!   own scripts then call the service from the sandbox (no site needs the person's OK since 09/12/2026).
 //!
 //! A linked volume is open to the sandbox's user and this account alike (folders 0777, files 0666, executables 0777:
 //! in a rootless sandbox this account is « root », the agent's user another one), and the bridge keeps it so every few
@@ -56,23 +54,12 @@ use crate::config::{AgentConfig, Config};
 use crate::{py, sandbox, shares, Dict};
 
 const USAGE: &str = "usage: bipbridge sandbox adopt --agent AGENT [--dry-run] [--undo] [--link PATH]... \
-                     [--allow-sites] [--config CONFIG]\n";
+                     [--config CONFIG]\n";
 /// The original folder of a linked one, kept as a backup.
 pub const BACKUP_SUFFIX: &str = ".before-adopt";
 /// Folders and files of a linked volume: open to the sandbox's user and this account alike.
 const LINK_DIR_MODE: u32 = 0o777;
 const LINK_FILE_MODE: u32 = 0o666;
-/// The services' sites a connector's credentials are used with, by a word of the folder's name.
-const SERVICE_SITES: [(&str, &[&str]); 8] = [
-    ("garmin", &["connectapi.garmin.com", "connect.garmin.com", "sso.garmin.com", "thegarth.s3.amazonaws.com"]),
-    ("oura", &["api.ouraring.com", "cloud.ouraring.com"]),
-    ("strava", &["www.strava.com"]),
-    ("withings", &["wbsapi.withings.net", "account.withings.com"]),
-    ("fitbit", &["api.fitbit.com"]),
-    ("whoop", &["api.prod.whoop.com"]),
-    ("polar", &["www.polaraccesslink.com", "polarremote.com"]),
-    ("google", &["oauth2.googleapis.com", "www.googleapis.com"]),
-];
 /// Files larger than this are not searched for a folder's name.
 const SEARCHED_MAX: u64 = 2 * 1024 * 1024;
 /// At most this many files searched in the agent's folders.
@@ -253,8 +240,6 @@ pub struct Item {
     pub why: String,
     pub volume: Option<String>,
     pub tally: Tally,
-    /// The sites the agent's own files will need from the sandbox (a connector's credentials linked).
-    pub sites: Vec<String>,
 }
 
 /// What the person or this machine tells the plan.
@@ -467,39 +452,6 @@ fn open_by_host(root: &Path) -> Vec<String> {
     names
 }
 
-/// The sites a connector's credentials are used with from the sandbox: its service's (by a word of the folder's name)
-/// and the addresses written in the agent's files that use them. Registries left out.
-fn needed_sites(config: &Config, name: &str, files: &[PathBuf]) -> Vec<String> {
-    let lower = name.to_lowercase();
-    let mut sites: Vec<String> = Vec::new();
-    for (word, hosts) in SERVICE_SITES {
-        if lower.contains(word) {
-            sites.extend(hosts.iter().map(|h| h.to_string()));
-        }
-    }
-    static URL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"https?://([A-Za-z0-9][A-Za-z0-9.-]{0,250}\.[A-Za-z]{2,24})").expect("valid regex")
-    });
-    for file in files {
-        let Ok(mut f) = sandbox::open_plain(file) else { continue };
-        let mut text = String::new();
-        if std::io::Read::read_to_string(&mut std::io::Read::take(&mut f, SEARCHED_MAX), &mut text).is_err() {
-            continue;
-        }
-        for found in URL.captures_iter(&text) {
-            if let Ok(host) = crate::sandbox_sites::clean_host(&found[1], false) {
-                if !sites.contains(&host) && sites.len() < 20 {
-                    sites.push(host);
-                }
-            }
-        }
-    }
-    let registries = crate::sandbox_sites::registries(config);
-    sites.retain(|s| !registries.contains(s));
-    sites.dedup();
-    sites
-}
-
 /// `--link <path>` names this mount (its folder on this machine, or its path in the sandbox).
 fn asked_link(hints: &Hints, host: &Path, target: &str) -> bool {
     hints.link.iter().any(|given| {
@@ -578,7 +530,6 @@ pub fn plan_with(config: &Config, agent: &AgentConfig, hints: &Hints) -> anyhow:
             why: String::new(),
             volume: None,
             tally: Tally::default(),
-            sites: Vec::new(),
         };
         let asked = asked_link(hints, &host, &target);
         if !host.is_absolute() {
@@ -656,10 +607,6 @@ pub fn plan_with(config: &Config, agent: &AgentConfig, hints: &Hints) -> anyhow:
             item.volume = Some(volume_name(&agent.name, &item.host, &taken));
             taken.push(item.volume.clone().unwrap_or_default());
             item.tally = tally(&item.host)?;
-            if !named.is_empty() {
-                let files: Vec<PathBuf> = found.into_iter().map(|(_, p)| p).collect();
-                item.sites = needed_sites(config, &name, &files);
-            }
         } else if !named.is_empty() {
             item.action = Action::Keep;
             item.why = format!(
@@ -762,13 +709,6 @@ pub fn describe(plan: &Plan) -> Vec<String> {
                 "        hint: if something outside the sandbox keeps filling this folder, a copy goes stale: connect it \
                  as an archive instead (searched where it is, the mount then dropped): bipagents archive add {} {host}",
                 plan.agent
-            ));
-        }
-        if !item.sites.is_empty() {
-            lines.push(format!(
-                "        the agent's own files use them from the sandbox: it will need these sites allowed: {} \
-                 (--allow-sites allows them now; else it asks you when it tries)",
-                item.sites.join(", ")
             ));
         }
     }
@@ -887,17 +827,11 @@ async fn set_volumes(
 
 /// The plan applied: volumes made and filled, the mounts rewritten, the gateway restarted. Returns what to print.
 pub async fn apply(config: &Config, agent: &AgentConfig, run: &Run) -> anyhow::Result<Vec<String>> {
-    apply_with(config, agent, run, &Hints::default(), false).await
+    apply_with(config, agent, run, &Hints::default()).await
 }
 
-/// `apply`, with the person's `--link`s, and `--allow-sites`: the sites the linked credentials need allowed now.
-pub async fn apply_with(
-    config: &Config,
-    agent: &AgentConfig,
-    run: &Run,
-    hints: &Hints,
-    allow_sites: bool,
-) -> anyhow::Result<Vec<String>> {
+/// `apply`, with the person's `--link`s.
+pub async fn apply_with(config: &Config, agent: &AgentConfig, run: &Run, hints: &Hints) -> anyhow::Result<Vec<String>> {
     let plan = plan_with(config, agent, hints)?;
     let mut lines = describe(&plan);
     if plan.items.is_empty() || plan.after == plan.before {
@@ -1002,35 +936,6 @@ pub async fn apply_with(
             "linked to their volumes, the programs of this machine keep writing them there: {}",
             linked.join(", ")
         ));
-    }
-    let mut sites: Vec<String> = Vec::new();
-    for item in &plan.items {
-        for site in &item.sites {
-            if !sites.contains(site) {
-                sites.push(site.clone());
-            }
-        }
-    }
-    if !sites.is_empty() {
-        if allow_sites {
-            let mut allowed = Vec::new();
-            for site in &sites {
-                match crate::sandbox_sites::add(config, &agent.name, site, "adopt") {
-                    Ok(_) => allowed.push(site.clone()),
-                    Err(why) => lines.push(format!("  {site}: not allowed ({why})")),
-                }
-            }
-            lines.push(format!(
-                "sites allowed for its programs (you see and change them in the app, « Sites autorisés »): {}",
-                allowed.join(", ")
-            ));
-        } else {
-            lines.push(format!(
-                "sites its programs will need, not allowed: {} (it asks you in the app when it tries; or run again \
-                 with --allow-sites)",
-                sites.join(", ")
-            ));
-        }
     }
     lines.push(format!("undo: bipbridge sandbox adopt --agent {} --undo", agent.name));
     Ok(lines)
@@ -1346,7 +1251,7 @@ pub async fn last_run(config: &Config, agent: &str, run: &Run) -> Option<i64> {
 /// `bipbridge sandbox adopt …` (argv after `adopt`).
 pub fn cli(argv: &[String]) -> i32 {
     let (mut config_path, mut agent_name) = (None, None);
-    let (mut dry_run, mut undoing, mut allow_sites) = (false, false, false);
+    let (mut dry_run, mut undoing) = (false, false);
     let mut hints = Hints::default();
     let mut i = 0;
     while i < argv.len() {
@@ -1365,7 +1270,6 @@ pub fn cli(argv: &[String]) -> i32 {
                 i += 1;
             }
             _ if arg.starts_with("--link=") => hints.link.push(arg["--link=".len()..].to_string()),
-            "--allow-sites" => allow_sites = true,
             "--dry-run" => dry_run = true,
             "--undo" => undoing = true,
             "-h" | "--help" => {
@@ -1438,7 +1342,7 @@ pub fn cli(argv: &[String]) -> i32 {
     } else if undoing {
         runtime.block_on(undo(&config, &agent, &default_run()))
     } else {
-        runtime.block_on(apply_with(&config, &agent, &default_run(), &hints, allow_sites))
+        runtime.block_on(apply_with(&config, &agent, &default_run(), &hints))
     };
     match result {
         Ok(lines) => {
@@ -1568,22 +1472,6 @@ mod tests {
         assert!(names_path(r#"{"env": {"DB": "/h/wellness/data/garmin.db"}}"#, "/h/wellness/data"));
         assert!(names_path(r#"["/h/wellness/data"]"#, "/h/wellness/data"));
         assert!(!names_path(r#"{"env": {"DB": "/h/wellness/database"}}"#, "/h/wellness/data"));
-    }
-
-    #[test]
-    fn the_sites_a_connector_needs() {
-        let (_dir, config) = test_config();
-        let dir = tempfile::tempdir().unwrap();
-        let script = dir.path().join("oura.py");
-        std::fs::write(
-            &script,
-            b"requests.get('https://api.ouraring.com/v2/usercollection/sleep')\n\
-            pip('https://pypi.org/simple')\nx = 'http://localhost:8080'\n",
-        )
-        .unwrap();
-        let sites = needed_sites(&config, ".oura-mcp", &[script]);
-        assert_eq!(sites, vec!["api.ouraring.com".to_string(), "cloud.ouraring.com".to_string()]);
-        assert!(needed_sites(&config, ".garmin-mcp", &[]).contains(&"connectapi.garmin.com".to_string()));
     }
 
     #[test]

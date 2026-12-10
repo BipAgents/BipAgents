@@ -861,33 +861,6 @@ fn agent_browser(config: &mut Config, dir: &std::path::Path, big: usize) -> std:
     place
 }
 
-/// Review 2: the person's « Oui » to a task's « Envoyer sur ce site ? » (form_send.rs `call` → `grant_for_now`, the
-/// task's session) and the sites allowed for good are written to the AGENT's `send-sites.json`; the task's own
-/// browser's proxy reads the copy made in its own folder at its start (browsers.rs `setup_task`, `Proxy::send_sites_path`
-/// beside its `busy`). The task asks, the person says yes, « do the same step again », refused again: a task with a
-/// browser of its own never sends a form to a new site.
-#[tokio::test]
-async fn a_persons_yes_to_a_tasks_sending_reaches_the_tasks_own_browser() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_fake, url) = gateway(1000, 10).await;
-    let (mut config, agent) = setup(dir.path(), &url);
-    agent_browser(&mut config, dir.path(), 16);
-    let board = board(&config, None);
-    let job = create(&board, &agent, "Écrire au service client", "Envoie ma réclamation.").await.unwrap();
-    let id = id_of(&job);
-    let own = bipbridge::browsers::folder(&config, &bipbridge::browsers::task_browser("coach", &id));
-    assert!(own.join("mcp.json").is_file(), "no browser of its own");
-    // « Oui » to the task's question (its Hermes session is the fake's s1)
-    bipbridge::form_send::grant_for_now(&config, "coach", "contact.example", Some("s1")).unwrap();
-    // what the task's own browser's proxy reads before it lets a form through
-    let settings: Dict = serde_json::from_str(&std::fs::read_to_string(own.join("mcp.json")).unwrap()).unwrap();
-    let proxy = bipbridge::browser_mcp::Proxy::new(settings, Box::new(std::io::sink()));
-    let now = bipbridge::py::time_time();
-    let allowed = bipbridge::browser_mcp::send_allowed(&proxy.send_sites_path, "contact.example", &Default::default(), now, Some("s1"));
-    forget(&config, &agent, &id).await;
-    assert_eq!(allowed, Some(None), "the task's own browser still refuses after the « Oui » ({})", proxy.send_sites_path.display());
-}
-
 /// Review 2: what a task's own browser downloads lands in ITS profile's Downloads (`downloads_dir(<agent>--<task>)`)
 /// and is moved to the agent's only at the task's end (`remove_task`); meanwhile the task's `give_file` /
 /// `send_file_to_service` of « /telechargements/… » (sent_files.rs `places`, service_files.rs `recent_downloads`) read

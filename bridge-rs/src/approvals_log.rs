@@ -58,7 +58,8 @@ fn key(entry: &Map<String, Value>) -> String {
 }
 
 /// Keeps one decision (a later one for the same request replaces it). `fields`: session_id, run_id, request_id,
-/// command, description, topic, choice, via (« app », « notification »), at (Unix seconds; now when absent).
+/// command, description, topic, bip_summary, bip_detail, choice, via (« app », « notification », « auto »), at (Unix
+/// seconds; now when absent).
 pub fn record(config: &Config, agent: &str, fields: &Map<String, Value>) -> anyhow::Result<Map<String, Value>> {
     let choice = fields.get("choice").and_then(Value::as_str).map(|c| c.trim().to_lowercase()).unwrap_or_default();
     if !CHOICES.contains(&choice.as_str()) {
@@ -75,6 +76,13 @@ pub fn record(config: &Config, agent: &str, fields: &Map<String, Value>) -> anyh
     entry.insert("command".into(), text(fields.get("command"), 4000));
     entry.insert("description".into(), text(fields.get("description"), 1000));
     entry.insert("topic".into(), text(fields.get("topic"), 40));
+    // the plain sentence the card showed and its detail (runs.rs `in_plain_words`, the bridge's cards): its answered
+    // line says it, never « … veut lancer une action à vérifier » (Terra Moka, 09/12)
+    for key in ["bip_summary", "bip_detail"] {
+        if let Some(said) = text(fields.get(key), if key == "bip_summary" { 400 } else { 1000 }).as_str() {
+            entry.insert(key.into(), json!(said));
+        }
+    }
     // what the answer did, as the line under the card (a space card: « 230 Mo libérés », storage_watch.rs)
     if let Some(result) = text(fields.get("result"), 200).as_str() {
         entry.insert("result".into(), json!(result));

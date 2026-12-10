@@ -61,18 +61,6 @@
       "de": "Will jemand Neuem schreiben: Dein OK ist gefragt",
       "es": "Quiere escribir a alguien nuevo: necesita tu permiso"
     },
-    "notif.site": {
-      "fr": "Veut envoyer des données à un site : ton accord est demandé",
-      "en": "Wants to send data to a site: your OK is needed",
-      "de": "Will Daten an eine Website senden: Dein OK ist gefragt",
-      "es": "Quiere enviar datos a un sitio: necesita tu permiso"
-    },
-    "notif.login": {
-      "fr": "Veut créer un compte sur un site : ton accord est demandé",
-      "en": "Wants to create an account on a site: your OK is needed",
-      "de": "Will ein Konto auf einer Website erstellen: Dein OK ist gefragt",
-      "es": "Quiere crear una cuenta en un sitio: necesita tu permiso"
-    },
     "notif.connector": {
       "fr": "Un connecteur attend ton accord",
       "en": "A connector is waiting for your OK",

@@ -176,9 +176,6 @@ fn save(config: &Config, all: &BTreeMap<String, Place>) -> std::io::Result<()> {
 /// Every card of the bridge's own waiting for `agent` (None: every agent), in Hermes' approvals' shape.
 pub fn bridge_cards(state: &AppState, config: &Config, agent: Option<&str>) -> Vec<Dict> {
     let mut items = Vec::new();
-    items.extend(crate::sandbox_sites::pending_items(config, agent));
-    items.extend(crate::vault_logins::pending_items(config, agent));
-    items.extend(crate::terms_consent::pending_items(config, agent));
     items.extend(crate::person_ok::pending_items(config, agent));
     items.extend(crate::secrets::pending_items(config, agent));
     items.extend(crate::connectors::pending_items(state, config, agent));
@@ -335,7 +332,7 @@ pub async fn place_new(state: &AppState, agent: &AgentConfig, before: &HashSet<S
     place(state, agent, &made, run_id).await;
 }
 
-/// A card just made by the agent's tool `tool` outside the agent tools' route (the files' MCP: `sandbox_sites_request`):
+/// A card just made by the agent's tool `tool` outside the agent tools' route (a tool of the bridge's own MCPs):
 /// placed now, in the turn calling it, before its notification goes (the main-next battery, 6/11: a sites card
 /// answered within a second, before `watch` placed it, was never told to the agent).
 pub async fn place_made(state: &AppState, agent: &AgentConfig, run_id: &str, tool: &str) {
@@ -614,8 +611,6 @@ fn asking_tool(run_id: &str) -> &'static str {
         crate::connectors::ASK_SECRET
     } else if run_id.starts_with(crate::connectors::RUN_PREFIX) {
         crate::connectors::REGISTER
-    } else if run_id.starts_with(crate::sandbox_sites::RUN_PREFIX) {
-        crate::sandbox_sites::REQUEST
     } else if run_id.starts_with(crate::phone_exit::store::RUN_PREFIX) {
         crate::phone_exit::agent::TOOL_NAME
     } else if run_id.starts_with(crate::tool_asks::RUN_PREFIX) {
@@ -1006,10 +1001,9 @@ fn told_words(config: &Config, card: &str, summary: &str, ok: bool) -> String {
     }
 }
 
-/// The card's own tools whose result tells its answer (the site asked again: « You may send to it already »). `live`:
+/// The card's own tools whose result tells its answer (an access asked again). `live`:
 /// the hub said LIVE to a browser call waiting for this card (`Place::live`).
 fn telling_tools(card: &str, live: bool) -> &'static [&'static str] {
-    const SITES: [&str; 2] = [crate::sandbox_sites::REQUEST, crate::sandbox_sites::LIST];
     const SECRET: [&str; 1] = [crate::connectors::ASK_SECRET];
     const CONNECTOR: [&str; 1] = [crate::connectors::REGISTER];
     // the phone exit's card: its tool asked again; and once the hub said LIVE to a browser call waiting for it (« reload
@@ -1022,9 +1016,7 @@ fn telling_tools(card: &str, live: bool) -> &'static [&'static str] {
     if card.starts_with(crate::phone_exit::store::RUN_PREFIX) {
         return if live { &PHONE_EXIT_LIVE } else { &PHONE_EXIT };
     }
-    if card.starts_with(crate::sandbox_sites::RUN_PREFIX) {
-        &SITES
-    } else if card.starts_with(crate::secrets::RUN_PREFIX) {
+    if card.starts_with(crate::secrets::RUN_PREFIX) {
         &SECRET
     } else if card.starts_with(crate::connectors::RUN_PREFIX) {
         &CONNECTOR
@@ -1437,24 +1429,26 @@ mod tests {
     #[test]
     fn a_turn_learnt_the_answer_only_by_calling_the_cards_own_tool_after_it() {
         let recent = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<VecDeque<String>>();
-        let tools = recent(&["mcp_bipagents_files_sandbox_sites_request", "terminal", "mcp_bipagents_files_sandbox_sites"]);
-        // two calls since the answer (terminal, the sites' list): learnt
-        assert!(told_by_now("bip-site-x", &tools, 3, 5.0, &decision(5.0, 1)));
+        let tools = recent(&["mcp_bipagents_connectors_ask_secret", "terminal", "mcp_bipagents_connectors_ask_secret"]);
+        // two calls since the answer (terminal, the access asked again): learnt
+        assert!(told_by_now("bip-secret-x", &tools, 3, 5.0, &decision(5.0, 1)));
         // only the call that asked was before the answer: not learnt
-        let asked = recent(&["mcp_bipagents_files_sandbox_sites_request", "terminal"]);
-        assert!(!told_by_now("bip-site-x", &asked, 2, 5.0, &decision(5.0, 1)));
-        assert!(!told_by_now("bip-site-x", &tools, 1, 5.0, &decision(5.0, 1)));
+        let asked = recent(&["mcp_bipagents_connectors_ask_secret", "terminal"]);
+        assert!(!told_by_now("bip-secret-x", &asked, 2, 5.0, &decision(5.0, 1)));
+        assert!(!told_by_now("bip-secret-x", &tools, 1, 5.0, &decision(5.0, 1)));
         // the hub follows it again after a restart (its count from the start): not comparable
-        assert!(!told_by_now("bip-site-x", &tools, 3, 99.0, &decision(5.0, 1)));
-        assert!(!told_by_now("bip-site-x", &tools, 0, 5.0, &decision(5.0, 1)));
+        assert!(!told_by_now("bip-secret-x", &tools, 3, 99.0, &decision(5.0, 1)));
+        assert!(!told_by_now("bip-secret-x", &tools, 0, 5.0, &decision(5.0, 1)));
+        // a site's card of before 09/12 has no such tool any more
+        assert!(!told_by_now("bip-site-x", &tools, 3, 5.0, &decision(5.0, 1)));
         // a secret asked again; a mail card has no such tool (always told by a resume)
         let secret = recent(&["mcp_bipagents_connectors_ask_secret"]);
         assert!(told_by_now("bip-secret-x", &secret, 2, 5.0, &decision(5.0, 1)));
         assert!(!told_by_now("bip-conn-x", &secret, 2, 5.0, &decision(5.0, 1)));
         assert!(!told_by_now("bip-mail-x", &tools, 3, 5.0, &decision(5.0, 0)));
         // a tool whose name only ends the same way is another tool
-        let other = recent(&["mcp_bipagents_files_notsandbox_sites"]);
-        assert!(!told_by_now("bip-site-x", &other, 2, 5.0, &decision(5.0, 1)));
+        let other = recent(&["mcp_bipagents_connectors_notask_secret"]);
+        assert!(!told_by_now("bip-secret-x", &other, 2, 5.0, &decision(5.0, 1)));
         // the phone exit's card: a page loaded after the answer tells it only once the hub said LIVE to a browser call
         // waiting for it (review of 6e86d5aed, 02/12: a ban's turn that goes on elsewhere never learnt the « Oui »)
         let page = recent(&["mcp_stealth_navigate", "mcp_stealth_reload_page"]);

@@ -156,6 +156,7 @@ pub mod bot_hosts;
 pub mod sandbox;
 pub mod sandbox_adopt;
 pub mod sandbox_sites;
+pub mod send_check;
 pub mod send_guard;
 pub mod sent_files;
 pub mod service_files;
@@ -186,8 +187,6 @@ pub mod person_ok;
 /// The bridge's own words for a person in their language: the class guard (tracker row `bridge-texts-language`).
 #[cfg(test)]
 mod person_texts_tests;
-/// The first form an agent's browser sends to a site: « Envoyer sur ce site ? » (audit 1.2).
-pub mod form_send;
 pub mod tool_kinds;
 /// The providers EUrouter tries first, for its prompt cache.
 pub mod model_route;

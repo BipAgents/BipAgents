@@ -1,7 +1,6 @@
 """A card answered, whatever its kind and whenever it is answered: the agent goes on exactly once with the answer
-(bridge-rs/src/card_place.rs `settle`). Bug of 2026-11-05 evening (Alex): a site's card validated « tout de suite »,
-while the turn that asked still streamed its reply, never reached the agent: a site's or a mail card's tool call never
-waits, and the bridge only resumed the agent for an answer given after the turn had ended.
+(bridge-rs/src/card_place.rs `settle`). Bug of 2026-11-05 evening (Alex): a card validated « tout de suite », while
+the turn that asked still streamed its reply, never reached the agent: a mail card's tool call never waits, and the bridge only resumed the agent for an answer given after the turn had ended.
 
 - answered while a tool call waits for it (`ask_secret`, `connector_register`, Hermes' own approvals): that call
   returns it, no other turn;
@@ -10,7 +9,6 @@ waits, and the bridge only resumed the agent for an answer given after the turn 
 - answered just after the turn ended, or long after: one resumed turn;
 - across a bridge restart (the turn still going on, or ended while the bridge was off): one resumed turn;
 - several answers close together in one conversation: one turn telling all of them."""
-import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -24,7 +22,6 @@ from test_cards_inline import page, waiting_in
 from test_connectors import REGISTER, cards as connectors_cards, setup as connectors_setup, tool as connectors_tool
 from test_mail_cards import answer as mail_answer, mail_cards, thread_of
 from test_mailbox import TOKEN as MAIL_TOKEN, add_mailbox, mail_bridge
-from test_sandbox import call as sandbox_call, give_tokens, isolated, send_report, site_cards, started
 
 QUIET = 5   # seconds a second turn would have shown up in
 
@@ -60,174 +57,75 @@ def follow(bridge, fakes, run_id, session, agent, script):
     time.sleep(0.3)
 
 
-SITES_TOOL = "mcp_bipagents_files_sandbox_sites_request"
+MAIL_TOOL = "mcp_bipagents_mail_bulk"
 
 
-def site_in_a_turn(bridges, fakes, session, run, script):
-    """Vie asks a site in its turn `run` (events `script` after the call that asks): the card, placed there."""
-    bridge, hub, _ = isolated(bridges, fakes, agents=("vie", "wellness"))
-    started(bridge, hub, ["vie", "wellness"])
-    give_tokens(bridge, ["vie"])
-    fakes.hermes.add_session(session, [{"role": "user", "content": "Installe-moi le connecteur Garmin"}], title="Garmin")
-    follow(bridge, fakes, run, session, "vie", [sse("tool.started", run_id=run, tool=SITES_TOOL, preview="x"), *script])
-    thread = thread_of(bridge, session, agent="vie")
-    text, error = sandbox_call(bridge, "vie", "sandbox_sites_request", host="connect.garmin.example", reason="Garmin")
-    assert not error, text
-    assert wait_until(lambda: waiting_in(bridge, thread, "vie", "bip-site-"), timeout=10), page(bridge, thread, "vie")
-    [card] = site_cards(bridge, "vie")
+def card_in_a_turn(bridges, fakes, session, run, script):
+    """Coach tidies mail in its turn `run` (events `script` after the call that asks): a mail card, whose call never
+    waits, placed there (until 09/12 a site's card served here: no site asks the person any more)."""
+    bridge, _ = mail_bridge(bridges, fakes)
+    assert add_mailbox(bridge, fakes).status_code == 201
+    fakes.hermes.add_session(session, [{"role": "user", "content": "Range mes mails"}], title="Courrier")
+    follow(bridge, fakes, run, session, "coach", [sse("tool.started", run_id=run, tool=MAIL_TOOL, preview="x"), *script])
+    thread = thread_of(bridge, session, agent="coach")
+    made = mcp_call(bridge, "mail_bulk", {"action": "move:Banque", "domain": "banque.example"}, token=MAIL_TOKEN)
+    assert not made.get("isError"), made
+    assert wait_until(lambda: waiting_in(bridge, thread, "coach", "bip-mail-"), timeout=10), page(bridge, thread, "coach")
+    [card] = mail_cards(bridge)
     return bridge, card
 
 
-def allow_site(bridge, card):
-    """« Autoriser » in the conversation: the sites' own route."""
-    answered = bridge.post(f"/v1/agents/vie/sandbox/sites/requests/{card['request_id']}", headers=AUTH,
-                           json={"allow": True, "hosts": card["bip_sites"]})
+def allow_card(bridge, card):
+    """« Oui » in the conversation."""
+    answered = mail_answer(bridge, card)
     assert answered.status_code == 200, answered.text
 
 
 def refuse_from_the_boite(bridge, card, agent="vie"):
-    """« Refuser » in the Boîte: `/v1/approve`."""
+    """« Refuser »: `/v1/approve`."""
     answered = bridge.post("/v1/approve", headers=AUTH, json={"agent": agent, "run_id": card["run_id"],
                                                               "request_id": card["request_id"], "choice": "deny"})
     assert answered.status_code == 200, answered.text
 
 
-# -- a site: its call never waits ------------------------------------------------------------------------------------
+# -- a card whose call never waits -----------------------------------------------------------------------------------
 
-def test_a_site_allowed_while_the_reply_still_streams_resumes_the_agent_once_it_ends(bridges, fakes):
-    """Alex's case: « Autoriser » at once, the agent still writing « je te demande l'accès… »."""
+def test_a_card_allowed_while_the_reply_still_streams_resumes_the_agent_once_it_ends(bridges, fakes):
+    """Alex's case (5/11): « Oui » at once, the agent still writing its reply."""
     gate = threading.Event()
-    bridge, card = site_in_a_turn(bridges, fakes, "api_stream", "run_stream", [
-        sse("tool.completed", run_id="run_stream", tool=SITES_TOOL),
-        sse("message.delta", run_id="run_stream", delta="Je te demande l'accès à Garmin"), gate,
+    bridge, card = card_in_a_turn(bridges, fakes, "api_stream", "run_stream", [
+        sse("tool.completed", run_id="run_stream", tool=MAIL_TOOL),
+        sse("message.delta", run_id="run_stream", delta="Je range tes mails"), gate,
         sse("message.delta", run_id="run_stream", delta=", valide la carte."),
-        sse("run.completed", run_id="run_stream", output="Je te demande l'accès à Garmin, valide la carte.")])
-    allow_site(bridge, card)
+        sse("run.completed", run_id="run_stream", output="Je range tes mails, valide la carte.")])
+    allow_card(bridge, card)
     none_for_a_while(fakes, "api_stream")   # the turn goes on: it may learn it yet
     gate.set()
     told = once(fakes, "api_stream")
-    assert "connect.garmin.example" in told and "ALLOWED" in told, told
+    assert "banque.example" in told and "ALLOWED" in told, told
 
 
-def test_a_site_refused_from_the_boite_while_other_tools_run_resumes_once(bridges, fakes):
+def test_a_card_refused_while_other_tools_run_resumes_once(bridges, fakes):
     gate = threading.Event()
-    bridge, card = site_in_a_turn(bridges, fakes, "api_tools", "run_tools", [
-        sse("tool.completed", run_id="run_tools", tool=SITES_TOOL),
-        sse("tool.started", run_id="run_tools", tool="terminal", preview="pip install garminconnect"), gate,
+    bridge, card = card_in_a_turn(bridges, fakes, "api_tools", "run_tools", [
+        sse("tool.completed", run_id="run_tools", tool=MAIL_TOOL),
+        sse("tool.started", run_id="run_tools", tool="terminal", preview="ls"), gate,
         sse("tool.completed", run_id="run_tools", tool="terminal"),
-        sse("run.completed", run_id="run_tools", output="Installé, il manque l'accès au site.")])
-    refuse_from_the_boite(bridge, card)
+        sse("run.completed", run_id="run_tools", output="Fait.")])
+    refuse_from_the_boite(bridge, card, "coach")
     time.sleep(2)
     assert resumed(fakes, "api_tools") == []
     gate.set()
     told = once(fakes, "api_tools")
-    assert "REFUSED" in told and "connect.garmin.example" in told, told
+    assert "REFUSED" in told and "banque.example" in told, told
 
 
-def test_refuser_toujours_from_the_boite_tells_the_agent_refused(bridges, fakes):
-    """11/11 review B-1: « Refuser toujours » (`deny_always`) answered from the Boîte must reach the resumed turn as
-    REFUSED, not ALLOWED."""
+def test_a_card_answered_just_as_the_turn_ends_resumes_once(bridges, fakes):
     gate = threading.Event()
-    bridge, card = site_in_a_turn(bridges, fakes, "api_da", "run_da", [
-        sse("tool.completed", run_id="run_da", tool=SITES_TOOL),
-        sse("tool.started", run_id="run_da", tool="terminal", preview="curl upload"), gate,
-        sse("tool.completed", run_id="run_da", tool="terminal"),
-        sse("run.completed", run_id="run_da", output="fait")])
-    answered = bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": card["run_id"],
-                                                              "request_id": card["request_id"], "choice": "deny_always"})
-    assert answered.status_code == 200 and answered.json()["choice"] == "deny_always", answered.text
-    gate.set()
-    told = once(fakes, "api_da")
-    assert "REFUSED" in told and "ALLOWED" not in told, told
-
-
-def test_refuser_refuses_once_in_its_turn_and_a_later_turn_asks_again(bridges, fakes):
-    """Owner, 12/11: « Refuser » refuses that request only, with no timing (a misclick must not block a site). In the
-    turn that asked, the same site asked again (by the agent, or a send the proxy cut) is answered « refused » at once,
-    no second card; a later turn asks again (a card); « Refuser toujours » blocks it in every turn after."""
-    gate = threading.Event()
-    bridge, card = site_in_a_turn(bridges, fakes, "api_once", "run_once", [
-        sse("tool.completed", run_id="run_once", tool=SITES_TOOL), gate,
-        sse("tool.started", run_id="run_once", tool=SITES_TOOL, preview="x"),
-        sse("tool.completed", run_id="run_once", tool=SITES_TOOL),
-        sse("run.completed", run_id="run_once", output="Pas d'envoi.")])
-    refuse_from_the_boite(bridge, card)
-    assert wait_until(lambda: site_cards(bridge, "vie") == [], timeout=5)
-    # the same turn: told at once, no second card (the agent, then the proxy)
-    text, error = sandbox_call(bridge, "vie", "sandbox_sites_request", host="connect.garmin.example", reason="Garmin")
-    assert error and "this time" in text and "today" not in text, text
-    reports = send_report(bridge, ("vie", "connect.garmin.example", 300 * 1024))
-    assert wait_until(lambda: not reports.exists(), timeout=10)
-    time.sleep(1)
-    assert site_cards(bridge, "vie") == []
-    # nothing kept: not in the person's list, nothing held by the proxy
-    view = bridge.get("/v1/agents/vie/sandbox/sites", headers=AUTH).json()
-    assert view["refused"] == [], view["refused"]
-    policy = json.loads((bridge.state_dir / "sandbox-proxy" / "policy" / "sites.json").read_text())
-    assert "connect.garmin.example" not in json.dumps(policy), policy
-    gate.set()
-    time.sleep(2)   # the turn ends (it asked again after the answer: not resumed)
-    # a later turn: asked again, a card
-    later, third = threading.Event(), threading.Event()
-    follow(bridge, fakes, "run_later", "api_once", "vie", [
-        sse("tool.started", run_id="run_later", tool=SITES_TOOL, preview="x"), later,
-        sse("run.completed", run_id="run_later", output="ok")])
-    text, error = sandbox_call(bridge, "vie", "sandbox_sites_request", host="connect.garmin.example", reason="Garmin")
-    assert not error and "sees a card" in text, text
-    [again] = site_cards(bridge, "vie")
-    assert again["request_id"] != card["request_id"]
-    # « Refuser toujours »: blocked in the turns after, listed for the person
-    answered = bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": again["run_id"],
-                                                              "request_id": again["request_id"], "choice": "deny_always"})
-    assert answered.status_code == 200, answered.text
-    later.set()
-    time.sleep(2)
-    follow(bridge, fakes, "run_third", "api_once", "vie", [
-        sse("tool.started", run_id="run_third", tool=SITES_TOOL, preview="x"), third,
-        sse("run.completed", run_id="run_third", output="ok")])
-    text, error = sandbox_call(bridge, "vie", "sandbox_sites_request", host="connect.garmin.example", reason="Garmin")
-    assert error and "for good" in text, text
-    assert site_cards(bridge, "vie") == []
-    view = bridge.get("/v1/agents/vie/sandbox/sites", headers=AUTH).json()
-    assert [(r["host"], r["always"]) for r in view["refused"]] == [("connect.garmin.example", True)]
-    third.set()
-
-
-@pytest.mark.parametrize("route", ["own_route", "boite"])
-def test_a_site_answered_the_instant_it_is_made_resumes_once(bridges, fakes, route):
-    """The main-next battery (GLM lab, 6/11): a sites card answered less than a second after it appeared, before the
-    1-second watch placed it, was never told (2 runs of 2). Placed when made now, before its notification."""
-    bridge, hub, _ = isolated(bridges, fakes, agents=("vie", "wellness"))
-    started(bridge, hub, ["vie", "wellness"])
-    give_tokens(bridge, ["vie"])
-    fakes.hermes.add_session("api_fast", [{"role": "user", "content": "Installe-moi le connecteur Garmin"}], title="Garmin")
-    gate = threading.Event()
-    follow(bridge, fakes, "run_fast", "api_fast", "vie", [
-        sse("tool.started", run_id="run_fast", tool=SITES_TOOL, preview="x"),
-        sse("tool.completed", run_id="run_fast", tool=SITES_TOOL), gate,
-        sse("run.completed", run_id="run_fast", output="Valide la carte.")])
-    text, error = sandbox_call(bridge, "vie", "sandbox_sites_request", host="connect.garmin.example", reason="Garmin")
-    assert not error, text
-    [card] = site_cards(bridge, "vie")   # at once: no wait for the placing watch
-    if route == "own_route":
-        allow_site(bridge, card)
-    else:
-        answered = bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": card["run_id"],
-                                                                  "request_id": card["request_id"], "choice": "always"})
-        assert answered.status_code == 200, answered.text
-    time.sleep(2)
-    assert resumed(fakes, "api_fast") == []   # the turn goes on
-    gate.set()
-    told = once(fakes, "api_fast")
-    assert "connect.garmin.example" in told and "ALLOWED" in told, told
-
-
-def test_a_site_answered_just_as_the_turn_ends_resumes_once(bridges, fakes):
-    gate = threading.Event()
-    bridge, card = site_in_a_turn(bridges, fakes, "api_edge", "run_edge",
+    bridge, card = card_in_a_turn(bridges, fakes, "api_edge", "run_edge",
                                   [gate, sse("run.completed", run_id="run_edge", output="Valide la carte.")])
     gate.set()
-    allow_site(bridge, card)   # the end and the answer reach the bridge together
+    allow_card(bridge, card)   # the end and the answer reach the bridge together
     assert "ALLOWED" in once(fakes, "api_edge")
 
 
@@ -235,35 +133,19 @@ def test_a_site_answered_just_as_the_turn_ends_resumes_once(bridges, fakes):
 def test_a_turn_that_failed_or_was_stopped_still_resumes_once(bridges, fakes, end):
     gate = threading.Event()
     run = "run_" + end.split(".")[1]
-    bridge, card = site_in_a_turn(bridges, fakes, "api_end", run, [gate, sse(end, run_id=run, error="model error")])
-    allow_site(bridge, card)
+    bridge, card = card_in_a_turn(bridges, fakes, "api_end", run, [gate, sse(end, run_id=run, error="model error")])
+    allow_card(bridge, card)
     time.sleep(2)
     assert resumed(fakes, "api_end") == []
     gate.set()
     assert "ALLOWED" in once(fakes, "api_end")
 
 
-def test_a_turn_that_asked_the_site_again_after_the_answer_is_not_resumed(bridges, fakes):
-    """The turn learnt the answer itself (« You may send to it already »): nothing repeated."""
+def test_a_card_answered_while_the_turn_runs_then_a_restart_resumes_once_it_ends(bridges, fakes):
     gate = threading.Event()
-    bridge, card = site_in_a_turn(bridges, fakes, "api_again", "run_again", [
-        sse("tool.completed", run_id="run_again", tool=SITES_TOOL), gate,
-        sse("tool.started", run_id="run_again", tool=SITES_TOOL, preview="x"),
-        sse("tool.completed", run_id="run_again", tool=SITES_TOOL),
-        sse("run.completed", run_id="run_again", output="C'est autorisé, j'envoie.")])
-    allow_site(bridge, card)
-    time.sleep(2)
-    text, error = sandbox_call(bridge, "vie", "sandbox_sites_request", host="connect.garmin.example", reason="Garmin")
-    assert not error and "already" in text, text
-    gate.set()
-    none_for_a_while(fakes, "api_again")
-
-
-def test_a_site_answered_while_the_turn_runs_then_a_restart_resumes_once_it_ends(bridges, fakes):
-    gate = threading.Event()
-    bridge, card = site_in_a_turn(bridges, fakes, "api_rs", "run_rs",
+    bridge, card = card_in_a_turn(bridges, fakes, "api_rs", "run_rs",
                                   [gate, sse("run.completed", run_id="run_rs", output="Valide la carte.")])
-    allow_site(bridge, card)
+    allow_card(bridge, card)
     time.sleep(2)   # the answer kept with the card's place
     bridge.stop()
     fakes.hermes.run_info["run_rs"] = {"status": "running", "session_id": "api_rs"}   # still going on in Hermes
@@ -274,11 +156,11 @@ def test_a_site_answered_while_the_turn_runs_then_a_restart_resumes_once_it_ends
     assert "ALLOWED" in once(fakes, "api_rs")
 
 
-def test_a_site_answered_while_the_turn_runs_resumes_once_after_it_ended_with_the_bridge_off(bridges, fakes):
+def test_a_card_answered_while_the_turn_runs_resumes_once_after_it_ended_with_the_bridge_off(bridges, fakes):
     gate = threading.Event()
-    bridge, card = site_in_a_turn(bridges, fakes, "api_off", "run_off",
+    bridge, card = card_in_a_turn(bridges, fakes, "api_off", "run_off",
                                   [gate, sse("run.completed", run_id="run_off", output="Valide la carte.")])
-    refuse_from_the_boite(bridge, card)
+    refuse_from_the_boite(bridge, card, "coach")
     time.sleep(2)
     bridge.stop()
     gate.set()   # ended while the bridge was off: Hermes says so
@@ -447,14 +329,9 @@ def test_a_hermes_approval_answered_while_it_waits_reaches_hermes_once_and_start
     assert len(hermes.approvals) == 1
 
 
-# -- Alex's Garmin connector, 5/11 ~20:50 (Android, release 7d1154f6): a code typed in a secret card and a card of
-# several sites validated in quick succession while the turn ran; the turn « ran endlessly », he had to validate cards
-# again, stop and ask it to go on. Here: the waiting call gets the code at once, every answered card stays gone, and
-# the sites' answer (no call waits for it) reaches the agent once the turn ends, stopped or not. ---------------------
-
-GARMIN_HOSTS = ["connect.garmin.example", "sso.garmin.example", "diauth.garmin.example", "services.garmin.example",
-                "static.garmin.example"]
-
+# -- Alex's Garmin connector, 5/11 ~20:50 (Android, release 7d1154f6): a code typed in a secret card in quick
+# succession while the turn ran; the turn « ran endlessly ». Here: the waiting call gets the code at once, the answered
+# card stays gone, and nothing is told twice. (Its sites' card went on 09/12: no site asks the person any more.) -----
 
 def answered_cards_stay_gone(bridge, thread, run_ids):
     """For a few seconds, none of `run_ids` listed again in the Boîte or the conversation."""
@@ -465,59 +342,34 @@ def answered_cards_stay_gone(bridge, thread, run_ids):
         time.sleep(0.5)
 
 
-@pytest.mark.parametrize("order", ["secret_then_sites", "sites_then_secret", "stopped_after"])
-def test_alex_garmin_a_secret_and_five_sites_answered_quickly_continue_the_agent_once(bridges, fakes, order):
+@pytest.mark.parametrize("order", ["completed", "stopped_after"])
+def test_alex_garmin_a_secret_answered_quickly_is_told_by_its_call_once(bridges, fakes, order):
     bridge, _, _ = connectors_setup(bridges, fakes)
     fakes.hermes.add_session("api_gar", [{"role": "user", "content": "Connecte-toi à Garmin"}], title="Garmin")
     gate = threading.Event()
     end = "run.cancelled" if order == "stopped_after" else "run.completed"
     follow(bridge, fakes, "run_gar", "api_gar", "vie", [
-        sse("tool.started", run_id="run_gar", tool=SITES_TOOL, preview="x"),
-        sse("tool.completed", run_id="run_gar", tool=SITES_TOOL),
         sse("tool.started", run_id="run_gar", tool="mcp_bipagents_connectors_ask_secret", preview="x"), gate,
         sse("tool.completed", run_id="run_gar", tool="mcp_bipagents_connectors_ask_secret"),
         sse("message.delta", run_id="run_gar", delta="Je teste la connexion…"),
         sse(end, run_id="run_gar", output="Je teste la connexion…")])
     thread = thread_of(bridge, "api_gar", agent="vie")
-    for host in GARMIN_HOSTS:
-        text, error = sandbox_call(bridge, "vie", "sandbox_sites_request", host=host, reason="le connecteur Garmin")
-        assert not error, text
     with ThreadPoolExecutor(1) as pool:
         asked = pool.submit(connectors_tool, bridge, "ask_secret",
                             {"name": "garmin_code", "site": "connect.garmin.com", "kind": "code", "reason": "Le code reçu"})
-        assert wait_until(lambda: waiting_in(bridge, thread, "vie", "bip-secret-")
-                          and waiting_in(bridge, thread, "vie", "bip-site-"), timeout=20), page(bridge, thread, "vie")
+        assert wait_until(lambda: waiting_in(bridge, thread, "vie", "bip-secret-"), timeout=20), page(bridge, thread, "vie")
         [secret] = connectors_cards(bridge, "bip-secret-")
-        sites = site_cards(bridge, "vie")
-        assert sorted(h for c in sites for h in c["bip_sites"]) == sorted(GARMIN_HOSTS), sites
-
-        def give_code():
-            sent = bridge.post(f"/v1/vault/secrets/requests/{secret['request_id']}", headers=AUTH,
-                               json={"allow": True, "value": "MFA-7Q4K2Z"})
-            assert sent.status_code == 200, sent.text
-
-        if order == "sites_then_secret":
-            for card in sites:
-                allow_site(bridge, card)
-            give_code()
-        else:
-            give_code()
-            for card in sites:
-                allow_site(bridge, card)
+        sent = bridge.post(f"/v1/vault/secrets/requests/{secret['request_id']}", headers=AUTH,
+                           json={"allow": True, "value": "MFA-7Q4K2Z"})
+        assert sent.status_code == 200, sent.text
         started_at = time.time()
         result = asked.result(timeout=30)   # the waiting call has the code at once, never 330 s
         assert not result.get("isError") and time.time() - started_at < 10, result
-    answered_cards_stay_gone(bridge, thread, [secret["run_id"], *(c["run_id"] for c in sites)])
-    assert site_cards(bridge, "vie") == [] and connectors_cards(bridge, "bip-secret-") == []
-    # what the turn already did is not repeated: the code was the call's (a code card's answer told once)
-    assert "garmin_code" not in json.dumps(resumed(fakes, "api_gar"))
-    listed = bridge.get("/v1/agents/vie/sandbox/sites", headers=AUTH).json()
-    assert all(h in json.dumps(listed) for h in GARMIN_HOSTS), listed
-    gate.set()   # the turn ends (or the person stops it): the sites' answer, which no call waited for, told once
-    told = once(fakes, "api_gar")
-    assert told.count("»: ALLOWED") + told.count("your request: ALLOWED") == len(sites), told
-    assert "REFUSED" not in told and "garmin.example" in told, told
-    answered_cards_stay_gone(bridge, thread, [secret["run_id"], *(c["run_id"] for c in sites)])
+    answered_cards_stay_gone(bridge, thread, [secret["run_id"]])
+    assert connectors_cards(bridge, "bip-secret-") == []
+    gate.set()   # the turn ends (or the person stops it): the code was the call's, never told again
+    none_for_a_while(fakes, "api_gar")
+    answered_cards_stay_gone(bridge, thread, [secret["run_id"]])
 
 
 def test_a_connector_whose_files_changed_before_its_answer_keeps_its_call_on_the_new_card(bridges, fakes):
@@ -541,26 +393,22 @@ def test_a_connector_whose_files_changed_before_its_answer_keeps_its_call_on_the
 
 def test_a_bridge_cards_notification_offers_no_button_and_names_the_card(bridges, fakes):
     """« La notification ouvre la carte » (Alex 5/11): a bridge card's push has the category `BRIDGE_CARD`, which no
-    released app gives a button (« CARD » had « Autoriser une fois » on the iPhone: a sites card allowed its first host
-    only), and names the card (`t`, `r`, `n`) for the tap to open it. Hermes' approvals keep `APPROVAL`."""
+    released app gives a button (« CARD » had « Autoriser une fois » on the iPhone), and names the card (`t`, `r`, `n`) for the tap to open it. Hermes' approvals keep `APPROVAL`."""
     bridge, _, _ = connectors_setup(bridges, fakes)
     assert bridge.post("/v1/devices", headers=AUTH, json={"token": "f" * 64, "environment": "sandbox",
                                                            "agent_ids": ["vie"]}).status_code == 200
-    for host in GARMIN_HOSTS[:2]:
-        text, error = sandbox_call(bridge, "vie", "sandbox_sites_request", host=host, reason="le connecteur Garmin")
-        assert not error, text
     with ThreadPoolExecutor(1) as pool:
         asked = pool.submit(connectors_tool, bridge, "connector_register", REGISTER)
-        assert wait_until(lambda: {p.get("t") for p in fakes.apns.payloads()} >= {"site", "connector"}, timeout=20), \
+        assert wait_until(lambda: "connector" in {p.get("t") for p in fakes.apns.payloads()}, timeout=20), \
             fakes.apns.payloads()
         [card] = connectors_cards(bridge, "bip-conn-")
         assert bridge.post(f"/v1/connectors/requests/{card['request_id']}", headers=AUTH,
                            json={"allow": False}).status_code == 200
         asked.result(timeout=30)
-    [site] = site_cards(bridge, "vie")
-    pushed = {p["t"]: p for p in fakes.apns.payloads() if p.get("t") in ("site", "connector")}
+    pushed = {p["t"]: p for p in fakes.apns.payloads() if p.get("t") == "connector"}
+    assert "site" not in {p.get("t") for p in fakes.apns.payloads()}, "no site card since 09/12"
     for t, payload in pushed.items():
         assert payload["aps"]["category"] == "BRIDGE_CARD", payload
         assert payload["agent"] == "vie" and payload["n"].startswith("n_") and payload["r"], payload
         assert "choices" not in payload, payload   # nothing to answer from it
-    assert pushed["site"]["r"] == site["request_id"] and pushed["connector"]["r"] == card["request_id"]
+    assert pushed["connector"]["r"] == card["request_id"]

@@ -1,18 +1,13 @@
-//! Reading open, sending guarded (owner decision 2026-10-28, internal/next/send-guard.md): the limits the agents'
-//! proxy (`assets/sandbox/egress_proxy.py`) applies, written in its policy file by sandbox_sites.rs; the offer's
-//! abuse limits; the piracy and torrent trackers' blocklist; the visible browser's way through the same proxy.
+//! Open to every site (owner decision 09/12/2026: no card for any site, send_check.rs): the limits the agents' proxy
+//! (`assets/sandbox/egress_proxy.py`) applies, written in its policy file by sandbox_sites.rs; the offer's abuse
+//! limits; the piracy and torrent trackers' blocklist; the public phishing and scam lists (`refresh_danger`); the
+//! visible browser's way through the same proxy.
 //!
-//! - **Sending**: what a program (or the agent's browser) sends a site its person did not validate is counted; past
-//!   `send_site_kb_hour` (64 KB) to one site in an hour, or `send_day_kb` (256 KB) a day across such sites, the proxy
-//!   cuts the tunnel and the person gets ONE card (sandbox_sites.rs). Measured on 2026-10-28 through the proxy (TLS
-//!   application data, the handshake left out): an HTTPS GET with curl ≈ 160–260 bytes, a `pip download requests`
-//!   ≈ 3 KB per host, a shallow `git clone` ≈ 0.9 KB, a form post of 6 KB of text ≈ 8.8 KB. A page load, an API call,
-//!   an install, a login or a form of a few KB never comes near; a file, a mailbox or an export does. Since 11/11 a
-//!   program's every byte counts, its handshake too (data framed as handshake records was free, audit BV-4): a fresh
-//!   connection adds its ClientHello (≈ 0.5 KB with curl, up to ≈ 1.8 KB with a recent OpenSSL, estimates). Slow
-//!   leaks: a few hundred fresh connections a day to sites nobody validated reach the day's total (a card, then the
-//!   person validates an API the agent keeps using). The browser's requests are small TLS records whose first 4 KB are not counted (its
-//!   pages make many), an upload's 16 KB records are.
+//! - **Sending**: nothing an agent sends a site is counted against a budget nor asks its person (until 09/12 a send
+//!   past 64 KB an hour to a site not validated, or 256 KB a day, cut the tunnel and raised a card). What remains: the
+//!   package registries' ceiling (`registry_send_mb_hour`, `registry_send_mb_day`: npm takes publishes too), and the
+//!   quick check (send_check.rs): a known-bad site or a name carrying data refused by the proxy, what a form carries
+//!   checked by the browser.
 //! - **The offer** (`config.cloud`, a place Kerfy hosts): a download limit per agent per day (2 GB), new connections
 //!   per agent per minute (300), `--cpus` per sandbox (1.5), the blocklist. A self-install keeps none of them unless
 //!   its `[sandbox]` sets them: its machine, its responsibility (the agents' rule against piracy stays, souls.rs).
@@ -44,32 +39,23 @@ const BLOCKLIST_EVERY: f64 = 7.0 * 86400.0;
 const BLOCKLIST_MAX: usize = 20 * 1024 * 1024;
 const BLOCKLIST_NAMES: usize = 500_000;
 
-pub const SEND_SITE_KB_HOUR: u64 = 64;
-pub const SEND_DAY_KB: u64 = 256;
 pub const OFFER_DOWNLOAD_DAY_MB: u64 = 2048;
 pub const OFFER_CONNECTIONS_PER_MINUTE: u64 = 300;
 pub const OFFER_CPUS: f64 = 1.5;
 
 /// The limits in the proxy's policy file (bytes; 0: none for the download and connection limits, nothing passes for
-/// the others). The held, registry and browser-pool limits only when bridge.toml sets them (else the proxy's own
-/// defaults, egress_proxy.py `LIMITS`: 16 KB and 64 KB an hour, 6 MB an hour and 24 MB a day, 4 MB and 32 MB).
+/// the registries'). The registries' only when bridge.toml sets them (else the proxy's own defaults, egress_proxy.py
+/// `LIMITS`: 6 MB an hour and 24 MB a day).
 pub fn limits(config: &Config) -> Value {
     let s = &config.sandbox;
     let offer = |set: Option<u64>, default: u64| set.unwrap_or(if config.cloud { default } else { 0 });
     let mut out = json!({
-        "send_site_hour": s.send_site_kb_hour.unwrap_or(SEND_SITE_KB_HOUR) * 1024,
-        "send_day": s.send_day_kb.unwrap_or(SEND_DAY_KB) * 1024,
         "download_day": offer(s.download_day_mb, OFFER_DOWNLOAD_DAY_MB) * 1024 * 1024,
         "connections_minute": offer(s.connections_per_minute, OFFER_CONNECTIONS_PER_MINUTE),
     });
-    for (name, set, unit) in [
-        ("held_site", s.send_held_site_kb_hour, 1024),
-        ("held_hour", s.send_held_kb_hour, 1024),
-        ("registry_hour", s.registry_send_mb_hour, 1024 * 1024),
-        ("registry_day", s.registry_send_mb_day, 1024 * 1024),
-        ("browser_free_site_hour", s.browser_free_mb_site_hour, 1024 * 1024),
-        ("browser_free_day", s.browser_free_mb_day, 1024 * 1024),
-    ] {
+    for (name, set, unit) in
+        [("registry_hour", s.registry_send_mb_hour, 1024 * 1024), ("registry_day", s.registry_send_mb_day, 1024 * 1024)]
+    {
         if let Some(value) = set {
             out[name] = json!(value * unit);
         }
@@ -171,18 +157,98 @@ pub async fn refresh_blocklist(config: &Config) {
     }
 }
 
-/// The blocklist checked every six hours where the sandboxes are isolated (and when the proxy is set up, sandbox.rs).
-pub async fn watch(state: AppState) {
-    loop {
-        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
-        let config = state.config();
-        if crate::sandbox::engine(&config).is_some() {
-            refresh_blocklist(&config).await;
+/// The danger lists' digests file (send_check.rs), beside the blocklist: read by the proxy and the browsers' guard.
+pub fn danger_path(config: &Config) -> PathBuf {
+    crate::sandbox_sites::policy_dir(config).join(crate::send_check::DANGER_FILE)
+}
+
+/// Fewer names than this in the lists together: something is wrong upstream (a list emptied, cut short, an error
+/// page), the last file kept (the three default lists held about 200 000 names in December 2026).
+pub const DANGER_MIN_NAMES: usize = 1000;
+
+/// The digests file's body from the lists as fetched (`lists`, one per address, None: not fetched), or why it is not
+/// written and the last one kept (review 09/12): a list missing (a partial file would forget names the last one had),
+/// too few names in all, or under half the names of the last file (`previous`). Payment providers' and shop
+/// platforms' names left out (`send_check::never_blocked`).
+pub fn danger_body(lists: &[Option<String>], previous: Option<usize>) -> Result<Vec<u8>, String> {
+    if lists.is_empty() || lists.iter().any(Option::is_none) {
+        return Err("a list not fetched".into());
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for list in lists.iter().flatten() {
+        parse_list(list, &mut names);
+    }
+    names.retain(|n| !crate::send_check::never_blocked(n));
+    if names.len() < DANGER_MIN_NAMES {
+        return Err(format!("only {} names", names.len()));
+    }
+    if previous.is_some_and(|before| names.len() < before / 2) {
+        return Err(format!("{} names, the last file had {}", names.len(), previous.unwrap_or(0)));
+    }
+    Ok(crate::send_check::danger_bin_of(names.iter().map(String::as_str)))
+}
+
+/// The public phishing, scam and ransomware lists kept up to date on every install (a week old: fetched again), as
+/// sorted digests (send_check.rs). Never fails: unless every list came whole (`danger_body`), the one kept stays;
+/// none kept, nothing is refused (fail open); none set: removed.
+pub async fn refresh_danger(config: &Config) {
+    let path = danger_path(config);
+    if config.sandbox.danger_urls.is_empty() {
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
         }
+        return;
+    }
+    if age(&path).is_some_and(|a| a < BLOCKLIST_EVERY) {
+        return;
+    }
+    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(60)).build() else { return };
+    let mut lists = Vec::new();
+    for url in &config.sandbox.danger_urls {
+        let body = async {
+            let response = client.get(url).send().await.ok()?.error_for_status().ok()?;
+            let bytes = response.bytes().await.ok()?;
+            (bytes.len() <= BLOCKLIST_MAX).then(|| String::from_utf8_lossy(&bytes).into_owned())
+        }
+        .await;
+        if body.is_none() {
+            tracing::warn!(target: "bipbridge::sandbox", url = %url, "danger list not fetched (the last file kept)");
+        }
+        lists.push(body);
+    }
+    let previous = std::fs::metadata(&path).ok().map(|m| m.len() as usize / 8);
+    let body = match danger_body(&lists, previous) {
+        Ok(body) => body,
+        Err(why) => {
+            tracing::warn!(target: "bipbridge::sandbox", why = %why, "danger lists not written (the last file kept)");
+            return;
+        }
+    };
+    let names = body.len() / 8;
+    let tmp = path.with_extension("part");
+    let written = std::fs::create_dir_all(crate::sandbox_sites::policy_dir(config))
+        .and_then(|_| std::fs::write(&tmp, body))
+        .and_then(|_| std::fs::rename(&tmp, &path));
+    match written {
+        Ok(()) => tracing::info!(target: "bipbridge::sandbox", names = names, "danger lists updated"),
+        Err(exc) => tracing::warn!(target: "bipbridge::sandbox", error = %exc, "danger lists not written"),
     }
 }
 
-/// Today's counts per agent, as the proxy wrote them (`{sent, received, unvalidated, connections, held}`, bytes).
+/// The danger lists at start then every six hours on every install, the blocklist where the sandboxes are isolated
+/// (and when the proxy is set up, sandbox.rs).
+pub async fn watch(state: AppState) {
+    loop {
+        let config = state.config();
+        refresh_danger(&config).await;
+        if crate::sandbox::engine(&config).is_some() {
+            refresh_blocklist(&config).await;
+        }
+        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+    }
+}
+
+/// Today's counts per agent, as the proxy wrote them (`{sent, received, connections}`, bytes).
 pub fn usage(config: &Config, agent: &str) -> Value {
     let path = crate::sandbox_sites::reports_dir(config).join(USAGE_FILE);
     let Ok(file) = crate::sandbox::open_plain(&path) else { return Value::Null };
@@ -297,38 +363,23 @@ mod tests {
     #[test]
     fn the_offer_has_its_limits_a_self_install_only_the_guard() {
         let offer = config(true, json!({}));
-        assert_eq!(
-            limits(&offer),
-            json!({"send_site_hour": 65536, "send_day": 262144, "download_day": 2048u64 * 1024 * 1024,
-                   "connections_minute": 300})
-        );
+        assert_eq!(limits(&offer), json!({"download_day": 2048u64 * 1024 * 1024, "connections_minute": 300}));
         assert_eq!(cpus(&offer), Some(1.5));
         assert!(blocklist_on(&offer));
         let home = config(false, json!({}));
-        assert_eq!(
-            limits(&home),
-            json!({"send_site_hour": 65536, "send_day": 262144, "download_day": 0, "connections_minute": 0})
-        );
+        assert_eq!(limits(&home), json!({"download_day": 0, "connections_minute": 0}));
         assert_eq!(cpus(&home), None);
         assert!(!blocklist_on(&home));
         // set by hand, either way
         let set = config(
             false,
-            json!({"send_site_kb_hour": 128, "send_day_kb": 1024, "download_day_mb": 500, "connections_per_minute": 60,
-                   "cpus": 2.0, "blocklist": true}),
+            json!({"download_day_mb": 500, "connections_per_minute": 60, "cpus": 2.0, "blocklist": true}),
         );
-        assert_eq!(limits(&set)["send_site_hour"], json!(131072));
+        assert!(limits(&set).get("send_site_hour").is_none(), "no sending budget since 09/12");
         assert!(limits(&set).get("registry_hour").is_none()); // not set: the proxy's own default
-        let tuned = config(
-            false,
-            json!({"send_held_site_kb_hour": 8, "send_held_kb_hour": 32, "registry_send_mb_hour": 3,
-                   "registry_send_mb_day": 12, "browser_free_mb_site_hour": 1, "browser_free_mb_day": 16}),
-        );
+        let tuned = config(false, json!({"registry_send_mb_hour": 3, "registry_send_mb_day": 12}));
         let tuned = limits(&tuned);
-        assert_eq!((tuned["held_site"].clone(), tuned["held_hour"].clone()), (json!(8192), json!(32768)));
         assert_eq!((tuned["registry_hour"].clone(), tuned["registry_day"].clone()), (json!(3145728), json!(12582912)));
-        assert_eq!(tuned["browser_free_site_hour"], json!(1048576));
-        assert_eq!(tuned["browser_free_day"], json!(16777216));
         assert_eq!(limits(&set)["download_day"], json!(500u64 * 1024 * 1024));
         assert_eq!((cpus(&set), blocklist_on(&set)), (Some(2.0), true));
         let off = config(true, json!({"cpus": 0, "download_day_mb": 0, "blocklist": false}));
@@ -348,6 +399,32 @@ mod tests {
         );
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         assert_eq!(names, vec!["1337x.to", "rarbg.example", "thepiratebay.org", "tracker.opentrackr.org"]);
+    }
+
+    /// Review 09/12: the danger file is written only from whole lists with enough names, never naming a payment
+    /// provider or a shop platform; otherwise the last one stays (and with none, nothing is refused).
+    #[test]
+    fn the_danger_file_only_from_whole_lists_without_payment_providers() {
+        let many: String = (0..1500).map(|i| format!("0.0.0.0 phish-{i}.example\n")).collect();
+        let extra = "stripe.com\ncheckout.stripe.com\nmyshopify.com\nscam.myshopify.com\npaypal.com\nlightspeedhq.com\n";
+        let body = danger_body(&[Some(many.clone()), Some(extra.into())], None).unwrap();
+        assert_eq!(body.len() / 8, 1501, "the 1500 names and the scam shop, no provider nor platform");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("danger.bin");
+        std::fs::write(&path, &body).unwrap();
+        assert!(crate::send_check::danger_listed(&path, "phish-7.example"));
+        assert!(crate::send_check::danger_listed(&path, "scam.myshopify.com"));
+        assert!(!crate::send_check::danger_listed(&path, "checkout.stripe.com"));
+        // one list missing: not written
+        assert!(danger_body(&[Some(many.clone()), None], None).is_err());
+        assert!(danger_body(&[], None).is_err());
+        // too few names (an error page, a list emptied)
+        assert!(danger_body(&[Some("<html>Rate limited</html>\nphish.example\n".into())], None).is_err());
+        // under half of the last file's
+        assert!(danger_body(&[Some(many.clone())], Some(4000)).is_err());
+        assert!(danger_body(&[Some(many)], Some(2000)).is_ok());
+        // no list at all: fail open
+        assert!(!crate::send_check::danger_listed(&dir.path().join("none.bin"), "phish-7.example"));
     }
 
     #[test]

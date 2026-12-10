@@ -866,8 +866,6 @@ impl Drop for Ending {
 /// Every payment stopped: those asked are refused, the held browsers given back (« Suspendre tous les paiements »).
 /// A payment still reloading its page or typing is asked to stop first, then given back once it has (its lock).
 pub async fn stop_all(config: &Config) {
-    // and the person's « Oui » for sending forms (form_send.rs, review of 18/11, F3)
-    crate::form_send::end_all_windows(config);
     // first: a payment setting its hold right now (in neither table) stops at its next step
     SUSPENDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     for entry in pending().values_mut() {
@@ -2758,7 +2756,7 @@ async fn serve_call(
             Ok(web::json_response(200, &rpc(&id, busy)))
         }
         // the vault's keys sealed and not reopened yet (sealed_keys.rs): cards, connectors, logins and contact details
-        // wait, in plain words; a site's terms (asked of the person) don't need it
+        // wait, in plain words; a site's terms (ticked by the bridge) don't need it
         "tools/call"
             if params.get("name").and_then(Value::as_str) != Some(crate::terms_consent::TOOL)
                 && crate::sealed_keys::closed(&config) =>

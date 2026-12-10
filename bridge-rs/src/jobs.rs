@@ -2324,7 +2324,7 @@ pub(crate) const MIN_PROMPT: usize = 8;
 /// `start_task` called with no task in it: the tools such a call was meant for, by name.
 pub const NOT_A_TASK: &str = "Not started: instructions must say the whole task (the goal, what the person said, what \
 to make). If you meant something else, call that tool instead: a password, API key or code the person must give → \
-mcp__bipagents_connectors__ask_secret; the sites a connector needs → mcp__bipagents_files__sandbox_sites_request; a \
+mcp__bipagents_connectors__ask_secret; a \
 connector you built → mcp__bipagents_connectors__connector_register (behind the tool search: tool_call with its name).";
 
 /// A task of `agent` with the same words as `prompt` (case and spaces aside; its first 8000 characters, as a task keeps

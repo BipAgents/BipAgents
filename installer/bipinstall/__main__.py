@@ -882,8 +882,6 @@ def sandbox_main(argv: List[str]) -> int:
     parser.add_argument("--link", action="append", default=[], metavar="PATH",
                         help="a folder programs of this machine keep writing: moved into a volume, a link left at its "
                              "path (repeatable)")
-    parser.add_argument("--allow-sites", action="store_true",
-                        help="allow now the sites the plan says the agent's programs will need")
     args = parser.parse_args(argv)
     config = Path.home() / ".config" / "bipagents" / "bridge.toml"
     if not config.exists():
@@ -898,7 +896,6 @@ def sandbox_main(argv: List[str]) -> int:
     command += ["--dry-run"] * args.dry_run + ["--undo"] * args.undo
     for path in args.link:
         command += ["--link", path]
-    command += ["--allow-sites"] * args.allow_sites
     return subprocess.run(command, cwd=REPO / "bridge", check=False).returncode
 
 

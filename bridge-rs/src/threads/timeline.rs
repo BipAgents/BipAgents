@@ -599,8 +599,6 @@ pub fn segment_items(
     let mut continued_at = 0;
     // where a turn opened without the person's words starts (the item it says first gets `OPENS`)
     let mut opened = Vec::new();
-    // in the brake's rescue turn (after its row, until the person's next words): the bridge stopped the turn before
-    let mut rescuing = false;
     // the words added during the turn going on (their items' ids), and those of the turn the brake stopped (its rescue
     // row seen): the only ones words carried to the next message may take with them (review 27/11)
     let mut turn_added: Vec<String> = Vec::new();
@@ -649,7 +647,6 @@ pub fn segment_items(
                         }) {
                             items.pop();
                         }
-                        rescuing = true;
                         stopped_added = std::mem::take(&mut turn_added);
                         if let Some((at, then)) = unanswered.take() {
                             said_then(&mut items, &at, &then);
@@ -695,7 +692,6 @@ pub fn segment_items(
                 if text.is_empty() && attachments.is_empty() {
                     continue;
                 }
-                rescuing = false;
                 if let Some((at, then)) = unanswered.take() {
                     said_then(&mut items, &at, &then);
                 }
@@ -758,8 +754,11 @@ pub fn segment_items(
                 }
                 let (text, attachments) = visible(&raw, &id, images);
                 let text = if rehearsal { crate::urgent_pay::without_verdict(&text).unwrap_or(text) } else { text };
-                // a rescue turn the brake stopped too: Hermes' line closing it is not the agent's
-                let text = if rescuing && calls.is_empty() { crate::background_turn::without_hermes_lines(&text) } else { text };
+                // Hermes' own line closing a turn it stopped (« Operation interrupted: waiting for model response
+                // (42.6s elapsed). », « [interrupt: …] »: background_turn.rs `hermes_line`) is never the agent's, in
+                // any turn (Terra Moka, 09/12: a bubble of it between two of the agent's; until then only in the
+                // brake's rescue turn)
+                let text = crate::background_turn::without_hermes_lines(&text);
                 // Hermes' « (empty) » placeholder of a reply without words is no message (Alex 04/12: a bubble
                 // « (empty) » after tool calls, before Hermes' nudge and the answer; hermes_rows.rs)
                 let text = if crate::hermes_rows::empty_reply(&text) { String::new() } else { text };
@@ -1668,8 +1667,7 @@ mod tests {
 
     /// 27/11, Alex's aibox (Famille): the brake stopped a turn, and the conversation showed Hermes' English line
     /// « Operation interrupted: waiting for model response (0.0s elapsed). » above the brake's own. A turn the bridge
-    /// stopped (its rescue row follows) never shows Hermes' line, nor its rescue turn when that one is stopped too; a
-    /// person's own Stop, without a rescue, keeps it (the apps tell it).
+    /// stopped (its rescue row follows) never shows Hermes' line, nor its rescue turn when that one is stopped too.
     #[test]
     fn hermes_line_never_shows_when_the_bridge_stopped_the_turn() {
         let interrupted = "Operation interrupted: waiting for model response (0.0s elapsed).";
@@ -1691,9 +1689,22 @@ mod tests {
         let texts: Vec<&str> = got.iter().map(|i| i.text()).collect();
         assert!(texts.iter().all(|t| !t.contains("Operation interrupted")), "{texts:?}");
         assert!(got.iter().any(|i| i.body.get("notice").is_some_and(|n| n["code"] == "loop_rescue")));
-        // the person's own Stop: as it was
-        let own = items(&[row(1, "user", json!("Cherche")), row(2, "assistant", json!(interrupted))]);
-        assert_eq!(own[1].text(), interrupted);
+    }
+
+    /// Terra Moka (09/12, Alex's iPhone): « Operation interrupted: waiting for model response (42.6s elapsed). » as a
+    /// bubble of the agent's, in a turn the brake never stopped. Hermes' line never is the agent's words, in any turn:
+    /// a reply made only of it is no message, a reply that ends on it keeps its own words; an agent's sentence that
+    /// opens the same way is kept.
+    #[test]
+    fn hermes_interruption_line_never_shows_in_any_turn() {
+        let interrupted = "Operation interrupted: waiting for model response (42.6s elapsed).";
+        let alone = items(&[row(1, "user", json!("Refais")), row(2, "assistant", json!(interrupted))]);
+        assert!(alone.iter().all(|i| !i.text().contains("Operation interrupted")), "{:?}", alone.iter().map(|i| i.text()).collect::<Vec<_>>());
+        let after = items(&[row(1, "user", json!("Refais")), row(2, "assistant", json!(format!("Nom et téléphone bons.\n\n{interrupted}")))]);
+        assert_eq!(after[1].text(), "Nom et téléphone bons.");
+        let own = "Operation interrupted by the shop: its payment page is down until 18:00, I'll look again then.";
+        let kept = items(&[row(1, "user", json!("Paie")), row(2, "assistant", json!(own))]);
+        assert_eq!(kept[1].text(), own);
     }
 
     /// 27/11, Alex's aibox: 4 rescue turns of 9 said nothing; the conversation kept the brake's first sentence alone

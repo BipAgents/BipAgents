@@ -1088,6 +1088,9 @@ impl Threads {
             let mut out = Vec::new();
             for session in &sessions {
                 for entry in crate::approvals_log::list(&config, &name, Some(session)) {
+                    if !answered_line_shown(&entry) {
+                        continue;
+                    }
                     let at = entry.get("at").and_then(Value::as_f64).unwrap_or(0.0);
                     let key = (entry.get("run_id").and_then(Value::as_str).unwrap_or(""),
                                entry.get("request_id").and_then(Value::as_str).unwrap_or(""));
@@ -1097,6 +1100,10 @@ impl Threads {
                         "run_id": entry.get("run_id"), "request_id": entry.get("request_id"), "command": entry.get("command"),
                         "description": entry.get("description"), "topic": entry.get("topic"),
                         "choice": entry.get("choice"), "state": "answered"}));
+                    // the sentence the card showed, for its line (« Accordé · <it> »)
+                    if let (Some(said), Some(Value::Object(a))) = (answered_sentence(&entry), body.get_mut("approval")) {
+                        a.insert("bip_summary".into(), json!(said));
+                    }
                     // what the answer did (a space card's « 230 Mo libérés »): the line under it
                     if let (Some(result), Some(Value::Object(a))) =
                         (entry.get("result").filter(|r| r.is_string()), body.get_mut("approval"))
@@ -2486,5 +2493,70 @@ mod title_tests {
         assert_eq!(threads.get(&made.id).await.unwrap().unwrap().title.as_deref(), Some("Vestes"));
         let made = threads.create("vie", "routine", Some("⚡ Factures · 2/11"), Value::Null, true).await.unwrap();
         assert_eq!(made.title.as_deref(), Some("⚡ Factures · 2/11"));
+    }
+}
+
+/// An answered approval kept (approvals_log.rs) shown as a line in its conversation: not one the bridge let through by
+/// itself (`via` « auto »: the approval level or a « Toujours », approval_level.rs). Those are listed in « Ce que tes
+/// agents font tout seuls » only (owner 13/11, and 09/12 Terra Moka: seven « Accordé · Vie veut lancer une action à
+/// vérifier » lines in one purchase).
+pub(crate) fn answered_line_shown(entry: &serde_json::Map<String, Value>) -> bool {
+    entry.get("via").and_then(Value::as_str) != Some("auto")
+}
+
+/// The sentence an answered approval's card showed: the plain words kept with it (`bip_summary`), else, for a card of
+/// the bridge's own (`bip-…`, its sentence in `description`), that. None: the apps say it from its topic.
+pub(crate) fn answered_sentence(entry: &serde_json::Map<String, Value>) -> Option<String> {
+    let text = |k: &str| entry.get(k).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+    text("bip_summary").or_else(|| {
+        let run = entry.get("run_id").and_then(Value::as_str).unwrap_or("");
+        if run.starts_with("bip-") { text("description") } else { None }
+    })
+}
+
+#[cfg(test)]
+mod answered_lines_tests {
+    use super::*;
+
+    fn entry(v: Value) -> serde_json::Map<String, Value> {
+        v.as_object().cloned().unwrap()
+    }
+
+    /// Terra Moka (09/12): what the bridge let through by itself is no line in the conversation; what the person
+    /// answered (the app, a notification, a held card) is.
+    #[test]
+    fn an_approval_the_bridge_let_through_alone_is_no_line() {
+        assert!(!answered_line_shown(&entry(json!({"run_id": "r1", "choice": "once", "via": "auto"}))));
+        for via in ["app", "notification", "held"] {
+            assert!(answered_line_shown(&entry(json!({"run_id": "r1", "choice": "once", "via": via}))), "{via}");
+        }
+        assert!(answered_line_shown(&entry(json!({"run_id": "r1", "choice": "once"}))));
+    }
+
+    /// The line says what the card said: the plain sentence kept, else a bridge card's own sentence; a Hermes
+    /// approval without one leaves it to the apps (never Hermes' raw description as the line).
+    #[test]
+    fn an_answered_line_says_the_cards_sentence() {
+        let kept = entry(json!({"run_id": "r1", "bip_summary": "Vie veut lancer un programme", "description": "dangerous"}));
+        assert_eq!(answered_sentence(&kept).as_deref(), Some("Vie veut lancer un programme"));
+        let own = entry(json!({"run_id": "bip-ok-1", "description": "Vie veut supprimer « Dentiste » de ton calendrier"}));
+        assert_eq!(answered_sentence(&own).as_deref(), Some("Vie veut supprimer « Dentiste » de ton calendrier"));
+        assert_eq!(answered_sentence(&entry(json!({"run_id": "r1", "description": "recursive delete"}))), None);
+        assert_eq!(answered_sentence(&entry(json!({"run_id": "bip-ok-2", "description": "  "}))), None);
+    }
+
+    /// The plain words of a Hermes approval reach its kept answer (runs.rs records the hub item, which has them).
+    #[test]
+    fn the_kept_answer_keeps_the_plain_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::with_key("k");
+        config.outbox.db_path = dir.path().join("bridge.db").to_string_lossy().into_owned();
+        let fields = entry(json!({"run_id": "r1", "request_id": "q1", "session_id": "s1", "choice": "once", "via": "app",
+                                  "command": "rm -rf build", "bip_summary": "Vie veut supprimer des fichiers",
+                                  "bip_detail": "rm -rf build"}));
+        crate::approvals_log::record(&config, "vie", &fields).unwrap();
+        let kept = crate::approvals_log::list(&config, "vie", Some("s1"));
+        assert_eq!(kept[0]["bip_summary"], json!("Vie veut supprimer des fichiers"));
+        assert_eq!(answered_sentence(&kept[0]).as_deref(), Some("Vie veut supprimer des fichiers"));
     }
 }

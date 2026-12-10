@@ -121,7 +121,7 @@ def test_start_task_with_no_task_in_it_names_the_right_tools(bridges, fakes):
     no budget any more, and `propose_task` is gone (an idea of the agent's own is asked in words)."""
     bridge = with_device(bridges)
     junk = call(bridge, "start_task", {"title": "x", "instructions": "No"})
-    assert not_done(junk) and "ask_secret" in text_of(junk) and "sandbox_sites_request" in text_of(junk), junk
+    assert not_done(junk) and "ask_secret" in text_of(junk) and "sandbox_sites_request" not in text_of(junk), junk
     assert tasks(bridge) == []
     gone = call(bridge, "propose_task", {"title": "Dossier location", "prompt": "Prépare le dossier."})
     assert gone["isError"] or not_done(gone), gone

@@ -497,8 +497,8 @@ pub fn account_note(purchase: &Purchase, email: Option<(&str, &str)>) -> String 
 it. Create their customer account on {} now with vault_create_login: open the shop's sign-up page in your own \
 browser and {email}. vault_contact_details reads the rest of their « Coordonnées »: never look for their details in \
 the Carnet, your memory or your files, and never make one up. Focus the password field, then call vault_create_login: \
-it makes and types the password, they approve one card; vault_confirm_login once the site took the account; a terms \
-box: accept_terms asks them. Never ask them for a password (no ask_secret) and never type one yourself. Fill the \
+it makes and types the password; vault_confirm_login once the site took the account; a terms \
+box: accept_terms ticks it. Never ask them for a password (no ask_secret) and never type one yourself. Fill the \
 profile and delivery address the shop needs from the same entry; ask only for what is missing, in your last message \
 (nobody follows this turn live: no clarify question), and offer to keep it in their vault. Don't buy anything. End \
 with one short sentence: what is ready, what is missing.\n-->",

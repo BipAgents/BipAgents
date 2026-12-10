@@ -135,7 +135,8 @@ def default_config(root: Path, fakes: Any, p8_path: str) -> Dict[str, Any]:
         # Never isolated by default: `auto` would isolate the sandboxes on Linux with podman (CI); test_sandbox says on.
         # the command box sized from this test's own slice (none: no `memory.high`, so no box), never from the slice
         # of the account running the tests (command_box.rs; review 1/12)
-        "sandbox": {"isolate": "off", "slice_dir": str(root / "slice")},
+        # never the public phishing lists from the internet (send_guard.rs `refresh_danger`): a test writes its own
+        "sandbox": {"isolate": "off", "slice_dir": str(root / "slice"), "danger_urls": []},
         "agents": {
             "Wellness": {
                 "display_name": "Wellness", "hermes_url": fakes.hermes.url, "hermes_key": HERMES_KEY,

@@ -1267,3 +1267,45 @@ def test_the_timer_leaves_a_payment_in_use_alone(bridges, fakes):
         assert sum(map(lifted, (c[-1] for c in bridge.commands.of("podman")))) == 1
     finally:
         chrome.stop()
+
+
+def test_terra_moka_a_gift_card_on_a_cafes_ordering_platform_asks_only_the_payment(bridges, fakes):
+    """The owner's case (09/12): buying a gift card on « Terra Moka »'s site asked 3 cards for one site (the site, a
+    tracker, mylightspeed.app — three times). Since 09/12 no site needs the person's OK: the shop's pages, its
+    analytics tracker and the ordering platform it sends the order to (an older proxy's send reports included) make
+    no card at all; the payment on the platform's checkout is the one card, and the only one."""
+    chrome = FakeChrome(url="https://terra-moka.mylightspeed.app/checkout")
+    chrome.after_click = "https://terra-moka.mylightspeed.app/done"
+    chrome.button = "payer 30,00 €"
+    try:
+        bridge = pay_bridge(bridges, fakes, chrome)
+        turn_on(bridge)
+        card = dict(CARD, sites=["terra-moka.mylightspeed.app"])
+        assert bridge.post("/v1/vault", headers=AUTH, json=card).status_code == 201
+        # what an older proxy wrote when it cut the browser's sends (the shop, the tracker, the platform): dropped
+        reports = bridge.state_dir / "sandbox-proxy" / "reports" / "sends.jsonl"
+        reports.parent.mkdir(parents=True, exist_ok=True)
+        reports.write_text("".join(json.dumps({"kind": "send", "agent": "vie", "host": h, "bytes": 90000, "day": False,
+                                               "at": int(time.time())}) + "\n"
+                                   for h in ("www.terramoka.fr", "www.google-analytics.com", "terra-moka.mylightspeed.app",
+                                             "order.mylightspeed.app", "api.mylightspeed.app")))
+
+        def cards():
+            return bridge.get("/v1/approvals", headers=AUTH, params={"agent": "vie"}).json()["items"]
+
+        time.sleep(4)   # the watch reads the reports every 3 s
+        assert cards() == [], cards()
+        asked = []
+        payment = {"card": "petits achats", "amount": "30,00", "currency": "eur", "merchant": "Carte cadeau Terra Moka"}
+        result, question = pay(bridge, payment)
+        asked.append(question)
+        assert result["isError"] is False, result
+        assert re.match(r"Card payment pay_[0-9a-f]{12}: 30\.00 EUR on terra-moka\.mylightspeed\.app ", question), question
+        assert len([q for q in asked if q]) == 1   # exactly the payment card
+        assert not [c for c in cards() if c["run_id"].startswith(("bip-site-", "bip-ok-"))], cards()
+        assert "site" not in {p.get("t") for p in fakes.apns.payloads()}
+        confirmed = tool(bridge, "confirm_payment", {"button": "Payer 30,00 €", "total": "30,00 eur"})
+        assert confirmed["isError"] is False, confirmed
+        assert cards() == [], cards()
+    finally:
+        chrome.stop()

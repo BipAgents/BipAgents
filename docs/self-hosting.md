@@ -138,19 +138,18 @@ you each time:
   that folder); the first time, that folder's content is copied into the volume and the folder kept as
   `<agent>.before-volume`. The `shared_files_*` tools reach the same folders (you approve deletes from the app);
 - **the internet only through the bridge's proxy**: the sandbox sits on `bipagents-sandbox`, a podman network
-  without a route out. Reading any public HTTPS site is open; sending more than a little (64 KB an hour to one site,
-  256 KB a day) to a site you didn't allow is cut and asks you first; the package registries (PyPI, npm, Rust crates,
-  Go, Debian) have their own allowance. All of it goes through a small proxy container
+  without a route out. Any public HTTPS site is open, with no card to answer; a site on the public phishing, scam
+  and ransomware lists (The Block List Project, fetched weekly by the bridge) and a host name carrying encoded data
+  are refused, and the agent tells you in one sentence. The package registries (PyPI, npm, Rust crates, Go, Debian)
+  keep their own ceiling on what is sent to them. All of it goes through a small proxy container
   (`bipagents-egress`, `podman logs bipagents-egress` shows what it let through or blocked). When the bridge runs as a
   systemd user service, that proxy runs in its own scope (`systemd-run --user --scope`): restarting or updating the
   bridge leaves it running. Web search and the
-  agent's own visible browser are separate tools and keep working. Each agent can also have **sites of its own**
-  (HTTPS only): the proxy knows which agent asks by its sandbox's address on that network (the bridge reads it from
-  podman), never by credentials an agent's programs could read or copy. When the proxy
-  refuses a site to an agent's programs, or when the agent asks first (`sandbox_sites_request`), you get one card in
-  the app, « Autoriser toujours / Refuser »; the list is in the agent's options, « Sites autorisés », where you can
-  remove a site or add one by hand (`*.example.org` for its subdomains). A name of your own network (`localhost`,
-  `.local`, a private or Tailscale address) is never let through.
+  agent's own visible browser are separate tools and keep working. The proxy knows which agent asks by its sandbox's
+  address on that network (the bridge reads it from podman), never by credentials an agent's programs could read or
+  copy. A name of your own network (`localhost`, `.local`, a private or Tailscale address) is never let through. There
+  is no list of allowed sites to keep any more: what the quick check refuses, and what it doesn't catch, is in
+  [the security model](security-model.md#%EF%B8%8F-prompt-injection).
 
 Existing agents switch at the bridge's next start (`bipbridge sandbox` does it now and prints what each one got). The
 `[sandbox]` section of `bridge.example.toml` lists the settings. On macOS, or with docker instead of podman, the
@@ -162,7 +161,7 @@ A sandbox that still mounts a folder of this machine you added by hand is not is
 before every script. Where the bridge isolates the network, it also puts Hermes' « code the agent wrote » approvals
 (`execute_code`, `python -c`, heredocs, `bash -c`) in the agent's `command_allowlist`: it reads and computes in its
 own space without asking, while risky commands (deleting, credential files, a download piped into a shell…), payments,
-deleting shared files, the write tools of services you added and new sites still ask (`approvals.mode` stays
+deleting shared files and the write tools of services you added still ask (`approvals.mode` stays
 `manual`). `bipagents sandbox adopt <agent>` moves such hand-made folders into volumes. `bipagents approvals [agent]
 [--last N]` lists what the agents asked, with your answer (from the bridge's own logs, read only). On a card that is
 not critical (sorting mail, writing in a service you connected, files in the agent's own space), and on a card adding

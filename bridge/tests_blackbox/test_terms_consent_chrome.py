@@ -1,25 +1,21 @@
-"""A site's terms box, ticked with the person's « Oui » (Alex, 13/11: a card Oui / Non, no longer the person taking
-over the browser): the agent's `accept_terms` on the vault's entry, against the sign-up fixture (fixtures/signup,
+"""A site's terms box, ticked by the bridge with no card (owner 09/12: « 1 carte au maximum et seulement au paiement »;
+a card Oui / Non from 13/11 to 09/12): the agent's `accept_terms` on the vault's entry, against the sign-up fixture (fixtures/signup,
 modelled on a French pharmacy's page: a newsletter box and a terms box in a folded panel) in a real Chromium the
 bridge reaches over DevTools, as in the agent's visible browser.
 
-- « Oui »: that one box is ticked by the bridge, nothing else;
-- « Non »: nothing ticked, the agent told to stop that sign-up;
-- another box (the newsletter) or another site: refused, no card;
-- no answer in time: nothing ticked, the card gone, a late « Oui » refused.
+- that one box is ticked by the bridge, nothing else, and a line kept in « Ce que tes agents font tout seuls »;
+- another box (the newsletter) or another site: refused;
+- never a card.
 
 Needs a Chromium on this machine (`BIP_CHROME`, else Chrome, Chromium or Brave where they usually are)."""
 import functools
 import http.server
 import json
 import threading
-import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from bbkit.common import AUTH
 from bbkit.mcp import not_done
-from bbkit.servers import wait_until
 from test_card_payments import TOKEN, pay_bridge
 from test_card_payments_chrome import Browser, pytestmark  # noqa: F401  (skipped without a Chromium)
 
@@ -52,67 +48,40 @@ def boxes(browser):
                                   "document.getElementById('newsletter').checked])", "signup.html"))
 
 
-def ask(bridge, arguments, choice):
-    """accept_terms as the agent calls it; the person answers its card with `choice` (None: no answer)."""
-    with ThreadPoolExecutor(1) as pool:
-        call = pool.submit(accept, bridge, arguments)
-        assert wait_until(lambda: terms_cards(bridge), timeout=30), "no card"
-        [card] = terms_cards(bridge)
-        if choice is not None:
-            answered = bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": card["run_id"],
-                                                                       "choice": choice})
-            assert answered.status_code == 200, answered.text
-        return call.result(timeout=120), card
+TICKED = ("JSON.stringify((() => { const out = []; const walk = (r, at) => { for (const e of r.querySelectorAll('*')) { "
+          "if (e.shadowRoot) walk(e.shadowRoot, at + e.tagName.toLowerCase() + '>'); "
+          "if (e.matches('input[type=checkbox]') && e.checked) out.push(at + e.id); } }; walk(document, ''); "
+          "return out.sort(); })())")
 
 
-def test_oui_ticks_that_box_only_non_stops_and_nothing_else_is_unlocked(bridges, fakes):
+def ticked(browser, page):
+    """The boxes ticked on `page` (their ids; a shadow root's as `host>id`), read in the page itself (review 09/12:
+    with no card, which box the bridge ticks has to be proven, not only its answer)."""
+    return json.loads(browser.run(TICKED, page))
+
+
+def test_the_terms_box_is_ticked_with_no_card_and_nothing_else(bridges, fakes):
     shop = site()
     base = f"http://127.0.0.1:{shop.server_port}"
     browser = Browser(f"{base}/signup.html")
     try:
         bridge = pay_bridge(bridges, fakes, browser)
-        arguments = {"site": base, "box": TERMS, "terms_url": f"{base}/cgv"}
-        # « Non »: nothing ticked, the sign-up stopped
-        result, card = ask(bridge, arguments, "deny")
-        assert not_done(result) and "Stop this sign-up" in result["content"][0]["text"], result
-        assert card["choices"] == ["once", "deny"] and "bip_always" not in card, card   # no « Toujours »
-        assert card["description"] == f"Vie veut accepter les conditions de 127.0.0.1:{shop.server_port} : « {TERMS} »"
-        assert card["command"] == f"{base}/cgv"
-        assert boxes(browser) == [False, False]
-        # the newsletter is no terms box: no card, nothing ticked
+        # the newsletter is no terms box: nothing ticked
         other = accept(bridge, {"site": base, "box": "Je souhaite recevoir la newsletter"})
         assert not_done(other) and "not the site's terms" in other["content"][0]["text"], other
-        # another site than the page's: no card
+        # another site than the page's: nothing ticked
         elsewhere = accept(bridge, {"site": "https://other.example", "box": TERMS})
         assert not_done(elsewhere) and "not https://other.example" in elsewhere["content"][0]["text"]
-        assert not terms_cards(bridge)
-        # « Oui »: that box ticked by the bridge, the newsletter left as it was
-        result, _ = ask(bridge, arguments, "once")
+        assert boxes(browser) == [False, False]
+        # that box ticked by the bridge at once, the newsletter left as it was, no card
+        result = accept(bridge, {"site": base, "box": TERMS})
         assert result["isError"] is False and result["content"][0]["text"].startswith(f"Ticked « {TERMS} »"), result
         assert boxes(browser) == [True, False]
-        # nothing kept unlocked: the box unticked again asks again
-        browser.run("document.getElementById('cgu').checked = false; 'ok'", "signup.html")
-        _, again = ask(bridge, arguments, "deny")
-        assert again["run_id"] != card["run_id"] and boxes(browser) == [False, False]
-    finally:
-        browser.stop()
-        shop.shutdown()
-
-
-def test_no_answer_in_time_ticks_nothing_and_a_late_yes_is_refused(bridges, fakes):
-    shop = site()
-    base = f"http://127.0.0.1:{shop.server_port}"
-    browser = Browser(f"{base}/signup.html")
-    try:
-        bridge = pay_bridge(bridges, fakes, browser,
-                            change=lambda config: config.setdefault("browser", {}).update({"consent_seconds": 3}))
-        result, card = ask(bridge, {"site": base, "box": TERMS}, None)
-        assert not_done(result) and "did not answer in time" in result["content"][0]["text"], result
         assert not terms_cards(bridge)
-        late = bridge.post("/v1/approve", headers=AUTH, json={"agent": "vie", "run_id": card["run_id"], "choice": "once"})
-        assert late.status_code == 404, late.text
-        time.sleep(0.5)
-        assert boxes(browser) == [False, False]
+        # its line in « Ce que tes agents font tout seuls »
+        lines = bridge.get("/v1/approvals/auto", headers=AUTH, params={"agent": "vie"}).json()["items"]
+        assert [(l["kind"], l["summary"]) for l in lines] == [
+            ("terms_consent", f"Vie a accepté les conditions de 127.0.0.1:{shop.server_port} : « {TERMS} »")]
     finally:
         browser.stop()
         shop.shutdown()

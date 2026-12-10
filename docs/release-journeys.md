@@ -35,7 +35,7 @@ photos y sont gardées comme Hermes v0.22.5 les garde (un fichier du profil nomm
 qu'Hermes voit dans son conteneur), pas comme le pont l'imagine. `serve_journeys.py` sert ce pont aux apps.
 
 Mots-clés que le faux modèle comprend : `#fichier`, `#page`, `#memoire` (une page qui se souvient), `#riche` (réponse riche V4), `#carte`, `#trajet` (la carte collée dans une page), `#outil`, `#question`, `#approbation`,
-`#secret`, `#coffre` (J64), `#connexion` (J65), `#sites`, `#connecteur`, `#lent`, `#jours` (au premier tour d'une conversation : un historique sur trois
+`#secret`, `#coffre` (J64), `#connexion` (J65), `#connecteur`, `#lent`, `#jours` (au premier tour d'une conversation : un historique sur trois
 jours, réponses avec leur `reasoning`), `#reel` (le rythme de GLM par Hermes : 1,5 s d'attente puis 1 à 3 mots toutes
 les 60–200 ms) (voir `bbkit/model.py`) ; et pour J32 et après (`PeopleModel`) :
 `#routine`, `#tache`, `#famille`, `#etapes`, `#relais` ; pour les agents proactifs (J67–J72, `bbkit/proactive_journeys.py`) : `#plan`, `#offre`, `#ia-muette`.
@@ -74,7 +74,7 @@ la bêta.
 | J11 | Une question de l'agent | La carte avec la question et ses choix ; un toucher, l'agent continue avec la réponse | P, i, A |
 | J12 | Une autorisation (commande) | Ce qu'elle demande ; « Oui, vas-y » ; l'agent continue ; la réponse reste dans la conversation | P, i, A |
 | J13 | Une carte « mot de passe » (secret) | Dans la conversation pendant que l'agent attend ; elle s'en va une fois remplie, même ailleurs | P, i |
-| J14 | Une carte « sites » | Les sites demandés ; elle s'en va une fois répondue | P |
+| J14 | (retirée le 09/12 : plus aucune carte de site) | — | — |
 | J15 | Une carte « connecteur » | La carte ; répondue, l'agent continue | P |
 | J16 | Une carte répondue depuis la Boîte | Elle quitte la conversation ; la ligne de la Boîte est lue | P |
 | J17 | Une carte après « Arrêter » | Plus de carte en attente ; la conversation continue | P |

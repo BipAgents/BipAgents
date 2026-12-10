@@ -287,15 +287,24 @@ pub fn parse_watch_in(map: &Dict, zone: chrono_tz::Tz) -> Result<Watch, String> 
     Ok(Watch { every: every_label(minutes), notify, purchase, until, once, default_end: false })
 }
 
+/// A host name with nothing else: ASCII letters, digits, dashes and dots between non-empty labels (never a `*`).
+pub fn plain_host(host: &str) -> bool {
+    host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty() && label.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        })
+}
+
 /// A purchase watcher's `purchase` checked: the shop's host, what, the price expected.
 pub fn parse_purchase(map: &Dict) -> Result<connectors::Purchase, String> {
     let site = crate::urgent_pay::bare_host(&map.get("site").map(py::py_str).unwrap_or_default());
     if site.is_empty() || !site.contains('.') {
         return Err("watch.purchase.site: the shop's site, e.g. ticketmaster.fr.".into());
     }
-    // its browser sends forms there with no card (form_send.rs `purchase_sites`): one host's name, never a wildcard
-    if site.parse::<std::net::IpAddr>().is_err() && !crate::form_send::plain_host(&site) {
-        return Err("watch.purchase.site: one shop's host name (letters, digits, dashes; no *), e.g. ticketmaster.fr; \
+    // one host's name, never a wildcard
+    if site.parse::<std::net::IpAddr>().is_err() && !plain_host(&site) {
+        return Err(
+            "watch.purchase.site: one shop's host name (letters, digits, dashes; no *), e.g. ticketmaster.fr; \
 an accented name in its xn-- form."
             .into());
     }
