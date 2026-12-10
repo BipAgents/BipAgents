@@ -718,16 +718,19 @@ def test_a_task_that_started_before_the_persons_photo_is_reconciled_at_hand_back
 @pytest.mark.slow
 def test_a_task_its_conversation_already_answered_lands_nothing(bridges, fakes):
     """The agent finds nothing still useful in the task's result (its answer with the photo covered it): it answers
-    [SILENT], nothing is posted or pushed, and the task says it was superseded."""
+    [SILENT]; a task's result never stays only hidden (review of 10/12): one short line with its subject lands, not
+    pushed, and the task says it was superseded."""
     bridge, turn = started_task_then_photo(bridges, fakes, "[SILENT]")
     assert "<!--bip:newer" in turn["input"]
     assert wait_until(lambda: bridge.logged("handback delivered"), timeout=20)
-    assert bridge.logged("handback: superseded by newer messages")
+    assert bridge.logged("handback: superseded, its one line sent")
     time.sleep(1.0)
     # only the first turn's reply (« Je m'en occupe… ») was ever pushed: nothing of the hand-back's turn (r2)
     assert not [p for p in fakes.apns.payloads() if p.get("r") == "r2"]
     assert not [p for p in fakes.apns.payloads() if p.get("r") != "run_c"]
-    assert not boite_items(bridge) and not [e for e in bridge.logged("reply push") if e.get("run_id") == "r2"]
+    [line] = boite_items(bridge)
+    assert line["text"].startswith(("Done: ", "C'est fait : ")), line
+    assert not [e for e in bridge.logged("reply push") if e.get("run_id") == "r2"]
     assert jobs(bridge)[0]["state"] == "done", "its report stays with the task"
 
 

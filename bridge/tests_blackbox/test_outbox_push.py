@@ -1,7 +1,7 @@
 """Boîte messages (outbox): ingestion, audio pre-synthesis, MESSAGE push, outbox routes (tests/test_outbox_push.py,
 over HTTP). The messages are routines' reports, the way the bridge's own producers fill the Boîte."""
 import time
-from bbkit.common import AUTH, boite_message, in_session, boite_items
+from bbkit.common import AUTH, boite_message, boite_items
 from bbkit.servers import wait_until
 
 TOKEN = "b" * 64
@@ -40,8 +40,7 @@ def test_a_message_lands_in_outbox_with_audio_and_push(bridges, fakes):
     assert first["audio_url"] == f"/v1/outbox/{first['id']}/audio" and len(first["id"]) == 32
     assert set(first) == {"id", "agent", "title", "text", "created_at", "session_id", "has_audio", "audio_url",
                           "attachments"}
-    # both in the agent's main conversation (09/12: a routine's run is hidden work, its report told where the person is)
-    assert items[1]["title"] == "Eau" and items[1]["session_id"] == session
+    assert items[1]["title"] == "Eau" and items[1]["session_id"] != session
 
     # Audio was pre-synthesized as mp3 from the normalized text.
     mp3_calls = [b for b in fakes.pocket.inputs if b["response_format"] == "mp3"]
@@ -57,7 +56,9 @@ def test_a_message_lands_in_outbox_with_audio_and_push(bridges, fakes):
     payload = sandbox[0].json()
     # the pointer (docs/conversations.md §9.3): the journal's row, the conversation of the message's session
     n, c = payload.pop("n"), payload.pop("c")
-    assert n.startswith("n_") and in_session(bridge, {"c": c}, session)
+    # a routine's run is hidden work (09/12): its message's push opens the agent's main conversation, where it shows
+    main = bridge.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()
+    assert n.startswith("n_") and c == main["id"], (c, main["id"])
     badge = payload["aps"].pop("badge")
     assert badge in (1, 2)   # the journal's unread rows when it was sent (the other message may come first)
     assert payload == {"aps": {"alert": {"loc-key": "notif.boite", "body": "notif.boite"},

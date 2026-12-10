@@ -269,7 +269,7 @@ def two_tasks(bridges, fakes, rounds=10_000):
 def test_tell_task_reaches_the_right_task_and_stop_task_stops_only_it(bridges, fakes):
     bridge, card, restaurant = two_tasks(bridges, fakes)
     told = call(bridge, "tell_task", {"id": card["id"], "text": "Prends plutôt la carte à 130 €."}, session="api_main")
-    assert not told["isError"] and "Passed on" in text_of(told), told
+    assert not told["isError"] and "Sent to" in text_of(told), told
     [steer] = fakes.hermes.steers
     assert steer["run_id"] == card["run_id"] and steer["run_id"] != restaurant["run_id"], steer
     assert "Prends plutôt la carte à 130 €." in steer["body"]["input"]

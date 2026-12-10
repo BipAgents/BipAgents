@@ -8,7 +8,7 @@ import jwt
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from bbkit.common import AUTH, boite_message, in_session, boite_items
+from bbkit.common import AUTH, boite_message, boite_items
 from bbkit.servers import wait_until
 
 LIVE = "eXaMpLe:APA91bH_" + "x" * 140
@@ -58,7 +58,9 @@ def test_sending_exchanges_the_key_for_a_token_and_drops_dead_tokens(bridges, fa
     live = next(r.json()["message"] for r in sends if r.json()["message"]["token"] == LIVE)
     outbox_id = boite_items(bridge)[0]["id"]
     n, c = live["data"].pop("n"), live["data"].pop("c")   # the journal's pointer, as strings (docs/conversations.md §9.3)
-    assert n.startswith("n_") and in_session(bridge, {"c": c}, item["session_id"])
+    # a routine's run is hidden work (09/12): the push opens the agent's main conversation, where its message shows
+    main = bridge.get("/v1/threads/main", headers=AUTH, params={"agent": "wellness"}).json()
+    assert n.startswith("n_") and c == main["id"], (c, main["id"], item["session_id"])
     assert live == {"token": LIVE, "android": {"priority": "HIGH"},
                     "data": {"body": "notif.boite", "category": "MESSAGE", "v": "2",
                              "t": "boite", "agent": "wellness", "m": f"o_{outbox_id}", "r": outbox_id}}

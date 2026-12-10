@@ -595,6 +595,9 @@ def test_a_routines_turn_still_ends_with_an_offer(bridges, fakes):
     turn (a long one too, `background` for the hub) may still end with an offer."""
     bridge = place(bridges, fakes)
     fakes.hermes.rounds = 10_000
+    # its run followed by the hub while it goes on (a long turn: `background` for the hub)
+    gate = threading.Event()
+    fakes.hermes.runs["r1"] = [gate, sse("run.completed", run_id="r1", output="Il pleuvra demain.")]
     body = {"name": "Point voyage", "schedule": "every day at 7:30", "prompt": "Regarde la météo de Lisbonne."}
     made = bridge.post("/v1/agents/coach/routines", headers=AUTH, json=body)
     assert made.status_code in (200, 201), made.text
@@ -602,6 +605,11 @@ def test_a_routines_turn_still_ends_with_an_offer(bridges, fakes):
     assert bridge.post(f"/v1/routines/{rid}/run", headers=AUTH).status_code == 200
     assert wait_until(lambda: fakes.hermes.started, timeout=20)
     run = next(iter(fakes.hermes.started.values()))
-    said = call(bridge, "offer_act", luggage(), token=TOKEN, session=run["session_id"])
-    assert done(said) and "background task proposes nothing" not in text_of(said), text_of(said)
-    assert offer_cards(bridge)
+    assert wait_until(lambda: fakes.hermes.seen("/p/coach/v1/runs/r1/events"), timeout=20)
+    time.sleep(0.5)
+    try:
+        said = call(bridge, "offer_act", luggage(), token=TOKEN, session=run["session_id"])
+        assert done(said) and "background task proposes nothing" not in text_of(said), text_of(said)
+        assert offer_cards(bridge)
+    finally:
+        gate.set()

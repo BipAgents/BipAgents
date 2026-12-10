@@ -809,7 +809,7 @@ pub async fn deliver(pipeline: &Pipeline, request: &Request) -> Outcome {
         Ok(()) => pipeline.run_then(&turn, joined).await.map_err(|why| why.to_string()),
     };
     let outcome = match ran {
-        Ok(ran) if ran.answered() && newer.messages > 0 && crate::background_turn::is_silent(&ran.text) && request.brief.is_some() => {
+        Ok(ran) if ran.answered() && crate::background_turn::is_silent(&ran.text) && request.brief.is_some() => {
             // never fully silent for a task: its one line, the result's subject and files, as the agent's message
             tracing::info!(agent = %agent.name, session = %request.session, "handback: superseded, its one line sent");
             let text = request.brief.clone().unwrap_or_default();
