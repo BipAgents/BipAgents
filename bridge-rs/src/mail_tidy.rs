@@ -585,7 +585,11 @@ Propose one of those."
     /// trash: review outlook-plus B1).
     pub fn is_trash(&self, folder: &str) -> bool {
         let lower = folder.trim().to_lowercase();
-        self.trash().is_some_and(|t| t.to_lowercase() == lower) || TRASH_NAMES.contains(&lower.as_str())
+        // its last level too (« INBOX/Trash », « Mail.Deleted Items »: review of fix-cards-rule-1012)
+        let last = lower.rsplit(['/', '.']).next().unwrap_or(&lower);
+        self.trash().is_some_and(|t| t.to_lowercase() == lower)
+            || TRASH_NAMES.contains(&lower.as_str())
+            || TRASH_NAMES.contains(&last)
     }
 
     /// Where archived mail goes, and whether it has to be made.
@@ -2158,6 +2162,8 @@ mod tests {
                 assert_eq!(kind(&card), "mail_trash", "{trash} / {asked}");
                 assert!(crate::approval_level::rule_of(kind(&card)).critical);
             }
+            let nested = make_card("vie", &account, &scan, &folders, Action::Move("INBOX/Trash".into()), &everything, &own).unwrap();
+            assert_eq!(nested.action, Some(Action::Trash), "a trash one level down is the trash");
             let filed = make_card("vie", &account, &scan, &folders, Action::Move("Factures".into()), &everything, &own).unwrap();
             assert_eq!((filed.action.clone(), kind(&filed)), (Some(Action::Move("Factures".into())), "mail_move"));
         }
