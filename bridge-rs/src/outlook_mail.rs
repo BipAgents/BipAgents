@@ -711,8 +711,8 @@ pub fn overview_for(label: &str, word: &str, scanned: &Scan, own: &[String]) -> 
         None => text,
     };
     format!(
-        "{kept}\nNext: mail_bulk(action, groups or criteria, mailbox \"{word}\") makes a card for the person; nothing \
-moves before their Oui. A sender that keeps coming (server providers, shops, banks, newsletters): add rule: true to file \
+        "{kept}\nNext: mail_bulk(action, groups or criteria, mailbox \"{word}\"): filing, marking read or moving is done \
+at once; the trash asks the person on a card first. A sender that keeps coming (server providers, shops, banks, newsletters): add rule: true to file \
 it from now on too (a sender or a domain; a folder rather than the trash; invoices to « Factures »)."
     )
 }
