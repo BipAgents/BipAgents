@@ -414,8 +414,12 @@ def main(argv: List[str]) -> int:
         elif not args.auto and hermes_auto.behind_pin():
             say(ui.note("Hermes isn't on BipAgents' tested version and isn't updated with it (bipagents "
                         "hermes-auto-update on, or once: bipagents hermes-update --to-bipagents)."))
-    if rust_on or shared or followed:
-        pass   # Rust agent needs no Hermes patches, or the move already put every fix on
+    if rust_on:
+        if not runner.dry and platform.system() == "Linux":
+            from . import search as local_search
+            local_search.follow_pinned_searxng(Path.home(), say=lambda m: say(ui.done(m)))
+    elif shared or followed:
+        pass   # the move already put every Hermes fix on
     elif (touched("hermes/patches/") or lost) and config:
         # New Hermes fixes: on a Hermes that came with BipAgents, put on now (Hermes itself isn't updated); on the
         # person's own Hermes, theirs to choose.
