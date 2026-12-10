@@ -75,3 +75,33 @@ async fn a_device_taken_off_loses_the_keys_it_made_itself() {
     assert_eq!(again.status, 404);
     app.shutdown().await;
 }
+
+/// The file can't be written (a full disk, a read-only one; here a folder where its temporary file goes): removing
+/// the Mac is a 500, never `{"ok": true}`, and its key, and the one it made, still work (the app tries again). A new
+/// key is a 500 too. Once the disk is back, the same DELETE takes them.
+#[tokio::test]
+async fn a_removal_not_written_is_never_answered_ok() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = std::path::PathBuf::from(config(dir.path(), &Urls::default()).data_dir());
+    let app = TestApp::new(config(dir.path(), &Urls::default()));
+    let (k, v) = auth();
+    let phone = v.as_str();
+    let (mac_id, mac) = mint(&app, phone, "Mac de Camille [device-2]").await;
+    let (_, spare) = mint(&app, &mac, "iPhone").await;
+
+    let blocked = data.join("device-keys.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    let removed = app.request("DELETE", &format!("/v1/device-keys/{mac_id}"), &[(k, phone)], None).await;
+    assert_eq!(removed.status, 500, "{}", removed.text());
+    assert_eq!(status(&app, &mac).await, 200, "the Mac's key still works: the app must not think it gone");
+    assert_eq!(status(&app, &spare).await, 200);
+    let made = app.send_json("POST", "/v1/device-keys", &[(k, phone)], &json!({"name": "iPad"})).await;
+    assert_eq!(made.status, 500, "{}", made.text());
+
+    std::fs::remove_dir(&blocked).unwrap();
+    let removed = app.request("DELETE", &format!("/v1/device-keys/{mac_id}"), &[(k, phone)], None).await;
+    assert_eq!((removed.status.as_u16(), removed.json()), (200, json!({"ok": true})));
+    assert_eq!(status(&app, &mac).await, 401);
+    assert_eq!(status(&app, &spare).await, 401);
+    app.shutdown().await;
+}
