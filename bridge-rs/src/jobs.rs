@@ -1876,7 +1876,14 @@ tell them in one plain sentence that {} finished it and has its result for them;
         // the work's files wherever it wrote them, not only its `MEDIA:` lines (Alex 07/12: Wellness's report written
         // in /partage, its message « le rapport est là » with nothing in the conversation): what the bridge made for
         // its run, what its report cites, what its tool calls wrote since it started (cited_files.rs `of_work`)
-        links.extend(crate::made_files::MADE.in_run(&agent.name, &tk::str_or_empty(job.get("last_run_id"))));
+        // (never a vault chip, `<!--bip:vault …-->`: as a « MEDIA: » line it closed the hand-back's note early and its
+        // « --> » showed as the person's message in the conversation — lab journey of 10/12)
+        links.extend(
+            crate::made_files::MADE
+                .in_run(&agent.name, &tk::str_or_empty(job.get("last_run_id")))
+                .into_iter()
+                .filter(|l| file_link(l)),
+        );
         let rows = self.hermes.session_messages(agent, &tk::str_or_empty(job.get("session_id"))).await.unwrap_or_default();
         let calls = crate::cited_files::call_texts(&rows);
         let since = job.get("created").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1886,7 +1893,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
             let mut files = before;
             files.extend(crate::cited_files::of_work(&config, &owner, &said, &calls, since));
             let mut seen = std::collections::HashSet::new();
-            files.retain(|l| seen.insert(l.clone()));
+            files.retain(|l| file_link(l) && seen.insert(l.clone()));
             files.truncate(hb::LINKS_MAX - 1);
             let text = crate::cited_files::report_text(&config, &owner, &files, hb::NOTE_CHARS);
             (files, text)
@@ -2629,6 +2636,12 @@ fn keep_told(latest: Option<&Dict>, job: &mut Dict) {
     if let Some(told) = latest.and_then(|l| l.get("told")).cloned() {
         job.insert("told".into(), told);
     }
+}
+
+/// A file or page a task's result may attach (a « MEDIA: » line of its hand-back's note): never a note of the bridge's
+/// (a vault chip `<!--bip:vault …-->`, anything with « --> » that would close the note early).
+fn file_link(link: &str) -> bool {
+    !link.contains("<!--") && !link.contains("-->") && !link.trim().is_empty()
 }
 
 /// The conversation a task was asked from (None: its agent's main one).
@@ -3442,6 +3455,13 @@ pub fn repair_reports(config: &crate::config::Config) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lab journey of 10/12: a vault chip among a task's made files never becomes a « MEDIA: » line of its result.
+    #[test]
+    fn a_tasks_result_attaches_files_never_notes() {
+        assert!(file_link("/bipagents/pages/vie/rapport.html") && file_link("/envoi/box.pdf"));
+        assert!(!file_link("<!--bip:vault item_6219c2dc621d Perso-->") && !file_link("x --> y") && !file_link(" "));
+    }
 
     /// Design 09/12, step 4: a task starts with the last exchanges of the conversation it was asked from, bounded.
     #[test]
