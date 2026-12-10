@@ -164,7 +164,9 @@ def test_a_wave_going_back_sets_the_settings_stamps_back_to_the_older_hermes(tmp
     setting = tmp_path / "setting.json"
     setting.write_text(json.dumps({"root": str(base)}))
     monkeypatch.setattr(shared_hermes, "SETTING", setting)
-    monkeypatch.setattr(shared_hermes, "gateway_again", lambda runner: None)
+    monkeypatch.setattr(shared_hermes, "gateway_again", lambda runner, between=None: between and between())
+    monkeypatch.setattr(shared_hermes, "missing_packages", lambda *a: {})
+    monkeypatch.setattr(shared_hermes, "WATCH_SECONDS", 0)
     monkeypatch.setattr(hermes, "hermes_home", lambda: hermes_home)
     monkeypatch.setattr("bipinstall.family.find_config", lambda _: (_ for _ in ()).throw(SystemExit(1)))
     shared_hermes.point(hermes.Runner(), base, "new", home, hermes_home)
@@ -181,6 +183,83 @@ def test_a_wave_going_back_sets_the_settings_stamps_back_to_the_older_hermes(tmp
     monkeypatch.setattr(shared_hermes, "version_id", lambda: "new")   # forward again: Hermes migrates them itself
     shared_hermes.follow(hermes.Runner(), home)
     assert agent.read_text().endswith("_config_version: 53\n")
+
+
+def _moving_place(tmp_path, monkeypatch, gateway):
+    """A place on the shared version « old », the server's « new » ready; `gateway(between)` stands for gateway_again."""
+    home, base = tmp_path / "home", tmp_path / "opt"
+    hermes_home = home / ".hermes"
+    _version_tree(base, "old", 54)
+    _version_tree(base, "new", 54)
+    setting = tmp_path / "setting.json"
+    setting.write_text(json.dumps({"root": str(base)}))
+    monkeypatch.setattr(shared_hermes, "SETTING", setting)
+    monkeypatch.setattr(shared_hermes, "gateway_again", lambda runner, between=None: gateway(between))
+    monkeypatch.setattr(shared_hermes, "WATCH_SECONDS", 0)
+    monkeypatch.setattr(hermes, "hermes_home", lambda: hermes_home)
+    monkeypatch.setattr("bipinstall.family.find_config", lambda _: (_ for _ in ()).throw(SystemExit(1)))
+    shared_hermes.point(hermes.Runner(), base, "old", home, hermes_home)
+    return home, hermes_home
+
+
+def test_hermes_own_environment_and_refused_plugins_go_only_with_the_gateways_stopped(tmp_path, monkeypatch):
+    """1.2.1's battery (9/12): Hermes 0.23.6 built the place a Python environment of its own in ~/.hermes/installs for
+    its default `hermes-mobile-app-connector`, and `follow` deleted it right after the gateway restart, under the new
+    gateway, which lost its packages. Now they go while every gateway is stopped, the agents' own plugins stay."""
+    seen = {}
+
+    def gateway(between):
+        seen["during"] = sorted(str(p.relative_to(home)) for p in hermes_home.rglob("*") if "installs" in p.parts
+                                or "hermes-mobile-app-connector" in p.parts)
+        between()
+        seen["after"] = sorted(str(p.relative_to(home)) for p in hermes_home.rglob("*") if "installs" in p.parts
+                               or "hermes-mobile-app-connector" in p.parts)
+    home, hermes_home = _moving_place(tmp_path, monkeypatch, gateway)
+    monkeypatch.setattr(shared_hermes, "missing_packages", lambda *a: {})
+    (hermes_home / "installs" / "44244f" / "environments" / "da37" / "venv").mkdir(parents=True)
+    for folder in (hermes_home, hermes_home / "profiles" / "vie"):
+        (folder / "plugins" / "hermes-mobile-app-connector").mkdir(parents=True)
+    (hermes_home / "profiles" / "vie" / "plugins" / "mine").mkdir()
+    monkeypatch.setattr(shared_hermes, "version_id", lambda: "new")
+    said = shared_hermes.follow(hermes.Runner(), home)
+    assert shared_hermes.pointed(hermes_home) == "new"
+    assert seen["during"] and not seen["after"], seen   # present when the gateways stopped, gone before they start
+    assert (hermes_home / "profiles" / "vie" / "plugins" / "mine").is_dir()
+    assert said.startswith("Hermes new, shared")
+    # an update that keeps the version: an environment left by an earlier one goes the same way
+    seen.clear()
+    (hermes_home / "installs" / "x" / "environments" / "y").mkdir(parents=True)
+    assert "freed" in shared_hermes.follow(hermes.Runner(), home)
+    assert seen["during"] and not seen["after"]
+    seen.clear()
+    assert shared_hermes.follow(hermes.Runner(), home) is None   # nothing left: nothing stopped
+    assert not seen
+
+
+def test_a_plugin_wanting_a_package_the_shared_hermes_lacks_stops_the_update_before_anything_moves(tmp_path, monkeypatch):
+    calls = []
+    home, hermes_home = _moving_place(tmp_path, monkeypatch, lambda between: calls.append("gateway"))
+    monkeypatch.setattr(shared_hermes, "missing_packages",
+                        lambda *a: {"vie/hermes-mobile-app-connector": ["cryptography>=50,<51"]})
+    monkeypatch.setattr(shared_hermes, "version_id", lambda: "new")
+    with pytest.raises(shared_hermes.OwnEnvironment, match="cryptography>=50,<51"):
+        shared_hermes.follow(hermes.Runner(), home)
+    assert shared_hermes.pointed(hermes_home) == "old" and not calls
+
+
+def test_a_gateway_building_its_own_environment_fails_the_update_loudly(tmp_path):
+    hermes_home = tmp_path / ".hermes"
+    hermes_home.mkdir()
+    looks = []
+
+    def sleep(_):
+        looks.append(1)
+        if len(looks) == 2:   # the gateway builds it a few seconds after its start
+            (hermes_home / "installs" / "h" / "environments" / "e").mkdir(parents=True)
+    with pytest.raises(shared_hermes.OwnEnvironment, match="environment of its own"):
+        shared_hermes.watch(hermes.Runner(), hermes_home, [], seconds=60, sleep=sleep)
+    (hermes_home / "installs").rename(tmp_path / "gone")
+    shared_hermes.watch(hermes.Runner(), hermes_home, [], seconds=0, sleep=sleep)   # none: quiet
 
 
 def test_the_bridge_finds_the_shared_python(tmp_path):

@@ -64,6 +64,10 @@ fn assert_off(path: &Path) {
     assert!(off.contains(&json!("connections")), "{path:?}: {off:?}");
     let skills = data["skills"]["disabled"].as_array().cloned().unwrap_or_default();
     assert!(bipbridge::skills_off::OFF.iter().all(|s| skills.contains(&json!(s))), "{path:?}: {skills:?}");
+    // Hermes installs nothing by itself (10/12): no default plugins, no packages on demand, no plugin update checks
+    assert_eq!(data["security"]["allow_lazy_installs"], json!(false), "{path:?}");
+    assert_eq!(data["plugins"]["auto_update_check_hours"], json!(0), "{path:?}");
+    assert!(data["plugins"]["disabled"].as_array().is_some_and(|d| d.contains(&json!("hermes-mobile-app-connector"))), "{path:?}");
 }
 
 /// Every file under `root`, by its path (the bridge's empty lock files left out).

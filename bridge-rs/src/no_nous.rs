@@ -19,6 +19,20 @@
 //! - `model_catalog.enabled: false`: the gateway fetched Hermes' model list for its `/model` picker every 20 minutes
 //!   (hermes-agent.nousresearch.com, then OpenRouter's list); the apps never show that picker.
 //!
+//! - `security.allow_lazy_installs: false` (10/12, the 1.2.1 blocker): Hermes 0.23.6 installs by itself, in every home,
+//!   the plugins its LIVE catalog marks `default` (hermes_cli/default_plugins.py, read from
+//!   hermes-agent.nousresearch.com at each CLI start and gateway boot), and the Python packages a feature asks for on
+//!   the spot (pm/install.py `lazy_installs_allowed`). On a place's shared, sealed Hermes (installer shared_hermes.py)
+//!   any package the shared tree lacks makes Hermes build a whole Python environment of the place's own in
+//!   ~/.hermes/installs (~480 MB): `hermes-mobile-app-connector` (cryptography>=50) did, without `mcp`, and every agent
+//!   lost the bridge's tools. Hermes' own switch, the one its official sealed Docker image runs with: no default
+//!   plugin is fetched or installed (`fetch_policy` « denied » in every home: the start's recheck stops before the
+//!   catalog), no package installed on demand. Every place's Hermes is what BipAgents built and tested.
+//! - `plugins.auto_update_check_hours: 0`: no update check of installed plugins (hermes_cli/plugins_cadence.py, at
+//!   the gateway's start and each tick, which reads the live catalog).
+//! - `plugins.disabled` gets [`REFUSED_PLUGINS`]: Hermes' defaults a home may have got before this (an rc-1.2.1 place)
+//!   never load again; the installer removes their files (shared_hermes.py `follow`, the gateway stopped).
+//!
 //! Every other Nous endpoint of Hermes needs a Nous provider, login or key a place never has (inference, the tool
 //! gateway's managed tools, audio), or is off by default (telemetry: `telemetry.shared_metrics`).
 //!
@@ -40,6 +54,32 @@ pub const CONNECTIONS_TOOLSET: &str = "connections";
 /// The keys written (`<section>.<key>`, value false), besides `agent.disabled_toolsets`.
 pub const OFF_KEYS: [(&str, &str); 3] =
     [("tools.connectors", "enabled"), ("nous", "guest"), ("model_catalog", "enabled")];
+
+/// Hermes' default plugins (its live catalog's `default`, 10/12) a BipAgents home never runs: the connector of Hermes'
+/// own mobile apps (the BipAgents apps are the phone side). Listed in `plugins.disabled`; its files removed by the
+/// installer. (The catalog's other default today, `google`, needs no package and is left to a home that picks Gemini;
+/// with lazy installs off none is fetched anyway.)
+pub const REFUSED_PLUGINS: [&str; 1] = ["hermes-mobile-app-connector"];
+
+/// `data` with Hermes' own installs off: no lazy installs (default plugins, packages on demand), no plugin update
+/// checks, [`REFUSED_PLUGINS`] disabled. Every other key kept.
+pub fn with_installs_off(data: &mut Yaml) {
+    if let Some(security) = data.section("security") {
+        security.insert("allow_lazy_installs", Yaml::Bool(false));
+    }
+    let Some(plugins) = data.section("plugins") else { return };
+    plugins.insert("auto_update_check_hours", Yaml::Int(0));
+    match plugins.get_mut("disabled") {
+        Some(Yaml::Seq(items)) => {
+            for name in REFUSED_PLUGINS {
+                if !items.iter().any(|i| i.as_str() == Some(name)) {
+                    items.push(Yaml::str(name));
+                }
+            }
+        }
+        _ => plugins.insert("disabled", Yaml::Seq(REFUSED_PLUGINS.iter().map(|n| Yaml::str(*n)).collect())),
+    }
+}
 
 /// `data` with Nous' hosted services off ([`OFF_KEYS`], the `connections` toolset disabled); every other key kept.
 pub fn with_nous_off(data: &mut Yaml) {
@@ -65,9 +105,10 @@ pub fn with_nous_off(data: &mut Yaml) {
 }
 
 /// What every Hermes config this bridge manages gets ([`homes_off`], profile_files.rs `reconcile`): Nous' hosted
-/// services off, and Hermes' skills that connect Google, Microsoft or a mailbox their own way (skills_off.rs).
+/// services off, Hermes' own installs off ([`with_installs_off`]), and Hermes' skills that connect Google, Microsoft or a mailbox their own way (skills_off.rs).
 pub fn with_managed_off(data: &mut Yaml) {
     with_nous_off(data);
+    with_installs_off(data);
     crate::skills_off::with_skills_off(data);
 }
 
@@ -164,5 +205,31 @@ mod tests {
         assert_eq!(data["nous"], serde_json::json!({"guest": false}));
         assert_eq!(data["model_catalog"], serde_json::json!({"enabled": false, "ttl_minutes": 20}));
         assert_eq!(data["agent"]["disabled_toolsets"], serde_json::json!(["connections"]));
+    }
+
+    #[test]
+    fn hermes_installs_nothing_by_itself() {
+        // Hermes 0.23.6's defaults written out, a plugin the person turned off kept
+        let mut data = pyyaml::load(
+            "security:\n  allow_lazy_installs: true\n  redact_secrets: true\nplugins:\n  disabled: [mine]\n  auto_update_check_hours: 24\n",
+        )
+        .unwrap();
+        with_installs_off(&mut data);
+        let once = data.clone();
+        with_installs_off(&mut data);
+        assert_eq!(data, once, "once");
+        assert_eq!(
+            json(&data),
+            serde_json::json!({
+                "security": {"allow_lazy_installs": false, "redact_secrets": true},
+                "plugins": {"disabled": ["mine", "hermes-mobile-app-connector"], "auto_update_check_hours": 0},
+            })
+        );
+        // a config without either section: both written
+        let mut bare = pyyaml::load("model:\n  default: glm\n").unwrap();
+        with_managed_off(&mut bare);
+        let bare = json(&bare);
+        assert_eq!(bare["security"]["allow_lazy_installs"], serde_json::json!(false));
+        assert_eq!(bare["plugins"]["disabled"], serde_json::json!(["hermes-mobile-app-connector"]));
     }
 }
