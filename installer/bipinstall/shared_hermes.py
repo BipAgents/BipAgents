@@ -631,7 +631,8 @@ PROBE_SECONDS = 120
 
 def missing_packages(tree: Path, hermes_home: Path, spaces: Iterable[Path] = ()) -> Dict[str, List[str]]:
     """The shared Hermes in `tree` against every plugin this place's homes turn on: plugin → why Hermes would build it
-    an environment: its package manager's verdict (pm/plugin_declarations.py `assess_workspace_membership`: the
+    an environment: it declares Python packages (admission builds a generation for it, core-satisfied or not), its
+    package manager's verdict (pm/plugin_declarations.py `assess_workspace_membership`: the
     pyproject's build system, extras, uv sources, requires-python, requirements outside the core's locked closure)
     or a requirement the tree's environment can't import (its loader's `missing_python_dependencies`). Asked in the
     tree's environment with Hermes' own discovery and gate, without loading a plugin. Raises when Hermes can't be
@@ -663,13 +664,17 @@ for home in json.loads(sys.argv[1]):
         if not manifest.path or not Path(manifest.path).is_dir():
             continue
         # Hermes' package manager's own verdict (pm/plugin_declarations.py): a workspace member = an environment
-        verdict = assess_workspace_membership(read_python_declaration(Path(manifest.path)), project_root=root)
-        # and what this very environment can't import (the loader's check: on 9/12 the gateway said « installed after
-        # this process started: cryptography>=50,<51 » while the manager's lock-based closure counted it as core's)
-        missing = missing_python_dependencies(manifest)
-        if verdict.needs_member or missing:
-            out[f"{Path(home).name}/{manifest_key(manifest)}"] = list(verdict.reasons) + [
-                f"not importable here: {', '.join(missing)}"] * bool(missing)
+        declaration = read_python_declaration(Path(manifest.path))
+        verdict = assess_workspace_membership(declaration, project_root=root)
+        missing = missing_python_dependencies(manifest)   # what this very environment can't import
+        # A plugin that declares packages gets a dependency environment built when it is admitted, satisfied by the
+        # core or not (PythonDeclaration.installs_packages: « each enable or update would build a generation »):
+        # the 9/12 connector's cryptography>=50,<51 was in the shared tree, the place got its own 480 MB anyway.
+        if declaration.installs_packages or verdict.needs_member or missing:
+            out[f"{Path(home).name}/{manifest_key(manifest)}"] = (
+                [f"declares Python packages ({', '.join(declaration.install_requirements) or 'pyproject'})"]
+                * declaration.installs_packages + list(verdict.reasons)
+                + [f"not importable here: {', '.join(missing)}"] * bool(missing))
 print(json.dumps(out))
 """
     try:
