@@ -120,6 +120,7 @@ pub const TABLE: &[Rule] = &[
     rule("calendar_delete", true, false, "bip-ok- calendar_delete", "audit 1.3, Alex 17/11: deletes an event of the person's calendar (a mailbox's at once, no trash), like mail_trash"),
     critical_unless_always("calendar_write", "bip-ok- calendar_write (google_calendar.rs)", "Alex 20/11: adds or changes an event of the person's Google Calendar, never silently; Alex 23/11: only the person's « Toujours autoriser » for that agent lets it through (its primary calendar), never the level"),
     rule("mail_rule_trash", true, false, "bip-mailrule- trash", "deletes every new matching mail"),
+    rule("notes_delete", true, false, "bip-ok- notes_delete (obsidian.rs)", "review of fix-cards-rule-1012: a change that removes most of one of the person's notes: a delete (a copy is kept)"),
     rule("held_mail", true, false, "agent_email held", "sends an e-mail in the person's name to a new address"),
     rule("family_send", true, false, "tell_family", "sends a message to the family"),
     rule("meet", true, false, "bip-meet-", "shares the person's free time with another household"),
@@ -770,7 +771,8 @@ pub const RULE: &str = concat!(
     "or in a service they connected, a routine, a watcher or a trigger, a background task within its budget): do it, ",
     "then tell them in a few words what you did. Before what is critical (paying, a password or a secret, writing to ",
     "someone in their name, publishing, deleting, sharing with other people) their app shows them a card when you use ",
-    "the tool: that card is the question, don't ask it twice."
+    "the tool: that card is the question, don't ask it twice. Where no card comes (a site's form, a post, a message ",
+    "sent through a page), ask them in one short sentence first."
 );
 
 /// The personality without the rule's block.
@@ -1000,8 +1002,13 @@ pub async fn settle_new(
     agent: &AgentConfig,
     before: &std::collections::HashSet<String>,
     session: Option<&str>,
+    run: Option<&str>,
 ) -> Vec<String> {
     let config = state.config();
+    // a relative's turn on a shared agent: its cards are hers to answer, never the bridge's (as `auto_hermes`)
+    if run.is_some_and(|r| crate::agent_shares::relative_run(&config, r)) {
+        return Vec::new();
+    }
     let cards = crate::card_place::bridge_cards(state, &config, Some(&agent.name));
     let mut done = Vec::new();
     for item in cards {
@@ -1686,6 +1693,33 @@ mod tests {
         assert!(!path(&config).exists() || !std::fs::read_to_string(path(&config)).unwrap().contains("\"all\""));
     }
 
+    /// Review of fix-cards-rule-1012 (point 10): in a relative's turn on a shared agent, the cards its calls make are
+    /// hers to answer: `settle_new` answers none of them there (as `auto_hermes`), and does in the person's own turn.
+    #[tokio::test]
+    async fn settle_new_answers_nothing_in_a_relatives_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_in(&dir);
+        config.agents.insert("vie".into(), AgentConfig { name: "vie".into(), display_name: "Vie".into(), ..Default::default() });
+        std::fs::create_dir_all(config.data_dir()).unwrap();
+        std::fs::write(crate::agent_shares::owner_path(&config),
+                       r#"{"conversations": {"c1": {"run": {"id": "run_relative"}}}}"#).unwrap();
+        assert!(crate::agent_shares::relative_run(&config, "run_relative"));
+        // a card that goes through by the rule (a mail archive)
+        crate::mail_tidy::keep_card(&config, crate::mail_tidy::Job {
+            id: "c0ffee000001".into(), agent: "vie".into(), account: "a1".into(), folder: "INBOX".into(),
+            action: Some(crate::mail_tidy::Action::Archive), uids: vec![1], message_ids: vec!["<m1@x>".into()],
+            groups: vec![("shop.example".into(), 1)], status: "asked".into(), at: py::time_time(),
+            ..Default::default()
+        });
+        let state = crate::app::AppState(std::sync::Arc::new(crate::app::Services::new(config.clone()).unwrap()));
+        let vie = config.agent(Some("vie")).cloned().unwrap();
+        let before = std::collections::HashSet::new();
+        assert!(settle_new(&state, &vie, &before, None, Some("run_relative")).await.is_empty());
+        assert_eq!(crate::mail_tidy::cards_of(&config, Some("vie")).len(), 1, "answered in a relative's turn");
+        assert_eq!(settle_new(&state, &vie, &before, None, Some("run_mine")).await.len(), 1);
+        assert!(crate::mail_tidy::cards_of(&config, Some("vie")).is_empty());
+    }
+
     #[test]
     fn the_agents_rule_is_in_every_personality_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -1697,6 +1731,8 @@ mod tests {
         assert_eq!(split_block(&with).0.trim_end(), "Tu es Vie.");
         // what it says: no « shall I » before the rest, routines included; the card is the question
         assert!(RULE.contains("a routine, a watcher or a trigger") && RULE.contains("don't ask it twice"), "{RULE}");
+        // review of fix-cards-rule-1012 (point 5): where no card comes, a short question first
+        assert!(RULE.contains("Where no card comes (a site's form, a post, a message sent through a page), ask them"), "{RULE}");
         assert!(!RULE.contains("says yes on its card") && !RULE.contains("undo"), "{RULE}");
     }
 

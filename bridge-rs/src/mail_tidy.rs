@@ -891,6 +891,12 @@ fn change<T>(config: &Config, f: impl FnOnce(&mut Store) -> T) -> std::io::Resul
     Ok(out)
 }
 
+/// A card kept as `mail_bulk` keeps one (other modules' tests).
+#[cfg(test)]
+pub(crate) fn keep_card(config: &Config, card: Job) {
+    change(config, |s| s.cards.push(card)).unwrap();
+}
+
 pub fn jobs_of(config: &Config, agent: &str) -> Vec<Job> {
     load(config).jobs.into_iter().filter(|j| j.agent == agent).collect()
 }

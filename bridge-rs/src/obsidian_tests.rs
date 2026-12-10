@@ -249,3 +249,13 @@ fn backups_stay_under_their_size_and_never_overwrite_each_other() {
     assert!(!older.exists(), "the oldest day went");
     assert!(today.exists());
 }
+
+/// Review of fix-cards-rule-1012 (point 9): what is left under half of what showed is a delete, never a change.
+#[test]
+fn a_change_that_removes_most_of_a_note_is_a_delete() {
+    assert!(emptied("# Maison\n\n- toiture\n- isolation\n", "x\n"));
+    assert!(emptied("abcdefghij", ""));
+    assert!(!emptied("# Maison\n- toiture\n", "# Maison\n- toiture (devis)\n"));
+    assert!(!emptied("abcdefghij", "abcde"), "half left: a change");
+    assert!(!emptied("", "nouveau"));
+}

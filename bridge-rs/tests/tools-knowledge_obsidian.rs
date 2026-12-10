@@ -149,6 +149,16 @@ async fn a_local_vault_is_read_and_written_at_once_with_no_card() {
     assert_eq!(level.status, 200, "{}", level.text());
     let (failed, said) = tool(&app, "obsidian_edit", json!({"note": "Projets/Maison", "find": "- isolation", "replace": ""})).await;
     assert!(!failed, "{said}");
+    // review of fix-cards-rule-1012 (point 9): a change that removes most of the note is a delete: a card first
+    // (critical), « Non »: the note as it was
+    let whole = std::fs::read_to_string(vault.join("Projets/Maison.md")).unwrap();
+    let ((failed, said), card) = tokio::join!(
+        tool(&app, "obsidian_edit", json!({"note": "Projets/Maison", "find": whole.trim_end(), "replace": "x"})),
+        common::answer_card(&app, "bip-ok-", "deny")
+    );
+    assert!(failed && said.contains("said no"), "{said}");
+    assert_eq!(card["bip_ok"]["kind"], "notes_delete", "{card}");
+    assert_eq!(std::fs::read_to_string(vault.join("Projets/Maison.md")).unwrap(), whole);
 
     // the daily note, made where the vault's settings say
     std::fs::create_dir_all(vault.join(".obsidian")).unwrap();

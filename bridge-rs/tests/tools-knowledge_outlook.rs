@@ -600,7 +600,7 @@ async fn review_an_outlook_tidying_card_is_never_answered_by_another_calls_level
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         // …then that other call ends: the bridge settles the new cards its level lets through (agent_tools.rs)
-        bipbridge::approval_level::settle_new(&state, &coach, &before, None).await
+        bipbridge::approval_level::settle_new(&state, &coach, &before, None, None).await
     };
     let ((failed, said), auto) = tokio::join!(bulk, other);
     assert!(auto.is_empty(), "the Outlook card answered by the level, not by the person: {auto:?} / {said}");
@@ -712,7 +712,7 @@ async fn no_card_that_holds_its_call_is_answered_by_another_calls_level() {
     }
     assert_eq!(shown, count, "the cards don't all show");
     // another call of Coach ends: what its level would settle
-    let auto = bipbridge::approval_level::settle_new(&state, &coach, &before, None).await;
+    let auto = bipbridge::approval_level::settle_new(&state, &coach, &before, None, None).await;
     assert!(auto.is_empty(), "a card that holds its call answered by the level: {auto:?}");
     for answered in asked {
         assert_ne!(answered.await.unwrap(), Answer::Once, "answered « Oui » with nobody's answer");

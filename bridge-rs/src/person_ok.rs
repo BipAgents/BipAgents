@@ -65,6 +65,8 @@ pub const HOLDS_THE_CALL: &[&str] = &[
 pub const CALENDAR_DELETE: &str = "calendar_delete";
 /// A new note, or text added to one, in the person's Obsidian vault (obsidian.rs): a write in their own service.
 pub const NOTES_WRITE: &str = "service_write";
+/// Most of one of the person's notes removed by a change (obsidian.rs, review of fix-cards-rule-1012): a delete, critical.
+pub const NOTES_DELETE: &str = "notes_delete";
 /// Text already in one of the person's notes changed (obsidian.rs): not critical since 10/12 (a family agent's asks).
 pub const NOTES_CHANGE: &str = "notes_change";
 /// An event added to or changed in the person's Google Calendar (google_calendar.rs).
@@ -125,6 +127,7 @@ pub fn kind_of(item: &Dict) -> &'static str {
         Some(CALENDAR_DELETE) => CALENDAR_DELETE,
         Some(NOTES_WRITE) => NOTES_WRITE,
         Some(NOTES_CHANGE) => NOTES_CHANGE,
+        Some(NOTES_DELETE) => NOTES_DELETE,
         Some(CALENDAR_WRITE) => CALENDAR_WRITE,
         Some(CALENDAR_WRITE_OUTLOOK) => CALENDAR_WRITE,
         // Outlook's mails tidied (outlook_mail.rs `mail_bulk`): the same kinds as the IMAP boxes' cards

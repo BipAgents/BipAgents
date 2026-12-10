@@ -827,6 +827,14 @@ pub fn appended(current: &str, text: &str, heading: &str) -> Result<String, Stri
     Ok(joined)
 }
 
+/// A change that removes most of a note (what is left, in characters that show, under half of what was there): a
+/// delete, asked on a card (review of fix-cards-rule-1012), never an ordinary change.
+pub fn emptied(before: &str, after: &str) -> bool {
+    let shown = |t: &str| t.chars().filter(|c| !c.is_whitespace()).count();
+    let (was, left) = (shown(before), shown(after));
+    was > 0 && left * 2 < was
+}
+
 /// `find` replaced by `replace`, when it is there exactly once.
 pub fn edited(current: &str, find: &str, replace: &str) -> Result<String, String> {
     if find.trim().is_empty() {
@@ -909,9 +917,13 @@ pub fn card_detail(lang: &str, what: Write, relative: &str, text: &str, heading:
 /// None to go on, else the result.
 #[allow(clippy::too_many_arguments)]
 async fn approved(state: &AppState, agent: &AgentConfig, tool: &'static str, what: Write, relative: &str, written: &str,
-                  summary: String, detail: String) -> Option<Dict> {
+                  emptied: bool, summary: String, detail: String) -> Option<Dict> {
     let config = state.config();
-    let kind = if what == Write::Edit { KIND_CHANGE } else { KIND_WRITE };
+    let kind = match what {
+        Write::Edit if emptied => crate::person_ok::NOTES_DELETE,
+        Write::Edit => KIND_CHANGE,
+        _ => KIND_WRITE,
+    };
     if !crate::family_agent::is_family(&config, &agent.name) && crate::approval_level::auto_for(&config, &agent.name, kind) {
         crate::approval_level::record(&config, crate::approval_level::Line {
             agent: agent.name.clone(), kind: kind.into(), summary: summary.clone(), ..Default::default()
@@ -928,7 +940,7 @@ async fn approved(state: &AppState, agent: &AgentConfig, tool: &'static str, wha
         hex::encode(&hash.finalize()[..12])
     };
     let card = crate::person_ok::Card {
-        kind: if kind == KIND_CHANGE { crate::person_ok::NOTES_CHANGE } else { crate::person_ok::NOTES_WRITE },
+        kind,
         tool,
         command: format!("{tool} {relative} {digest}"),
         summary,
@@ -1091,7 +1103,8 @@ replaced and written): change a smaller passage at a time."), true);
         "obsidian_append" => "obsidian_append",
         _ => "obsidian_edit",
     };
-    if let Some(refused) = approved(state, agent, tool, what, &relative, &new_text, summary, detail).await {
+    let emptied = what == Write::Edit && emptied(&current, &new_text);
+    if let Some(refused) = approved(state, agent, tool, what, &relative, &new_text, emptied, summary, detail).await {
         return refused;
     }
     let _one = WRITING.lock().await;

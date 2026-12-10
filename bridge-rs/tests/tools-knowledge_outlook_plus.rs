@@ -125,7 +125,7 @@ async fn a_tidying_card_is_still_never_answered_by_another_calls_level() {
     let bulk = tool(&app, "mail_bulk", json!({"action": "trash", "domain": "shop.example"}), "h1");
     let other = async {
         card_shown(&app, &h, "bip-ok-").await;
-        bipbridge::approval_level::settle_new(&state, &coach, &before, None).await
+        bipbridge::approval_level::settle_new(&state, &coach, &before, None, None).await
     };
     let ((failed, said), auto) = tokio::join!(bulk, other);
     assert!(auto.is_empty(), "answered by the level: {auto:?} / {said}");
