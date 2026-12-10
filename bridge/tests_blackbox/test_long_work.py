@@ -618,7 +618,7 @@ def test_a_task_whose_conversation_is_gone_is_told_by_the_template(bridges, fake
     assert item["session_id"] != "api_s1" and item["session_id"] == main["segments"][-1]["session_id"], (item, main)
     # its words in the agent's language (English here), no title in quotes, then the report itself (04/12: no report
     # page to open)
-    assert item["text"].startswith("Done.") or item["text"].startswith("C'est fait.")
+    assert item["text"].startswith("Done: Veste.") or item["text"].startswith("C'est fait : Veste.")
     assert "Uniqlo" in item["text"]
     assert "MEDIA:" not in item["text"] and not item.get("attachments")
     assert bridge.logged("handback delivered")[0]["by_agent"] is False

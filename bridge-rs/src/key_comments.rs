@@ -36,7 +36,8 @@ pub const NOT_NOW: &str = "Not now: keep it for your report.";
 pub const ONLY_TASKS: &str = "Not sent: this tool is for a background task's run only. Here, just tell your person.";
 pub const TOO_LONG: &str = "Not sent: too long. One sentence, two at most, under 200 characters.";
 pub const NOT_PLAIN: &str = "Not sent: say it in plain words, without ids, paths or codes, or keep it for your report.";
-pub const TOLD: &str = "Told to your person. Go on with your task.";
+pub const TOLD: &str = "Told to your person in a minute (if your task ends before, it goes with your report). Go on \
+with your task.";
 
 /// `tell_person`, for every agent (Hermes reads the tools once): refused outside a task's run.
 pub fn tool() -> Value {
@@ -86,7 +87,14 @@ pub fn judge(text: &str, lang: &str, today: chrono::NaiveDate, mine: &[Told], he
     if text.chars().count() > CHARS_MAX {
         return Verdict::Refused(TOO_LONG);
     }
-    let Some(plain) = crate::handback::plain_point(&text, lang, today) else { return Verdict::Refused(NOT_PLAIN) };
+    // never a site, an address or a number to call or pay (review of 09/12: a comment is the agent's own message,
+    // pushed — a page read during the task must not put its link or its phone number there)
+    if REACHES_OUT.is_match(&text) {
+        return Verdict::Refused(NOT_PLAIN);
+    }
+    let Some(plain) = crate::handback::plain_point_within(&text, lang, today, CHARS_MAX) else {
+        return Verdict::Refused(NOT_PLAIN);
+    };
     // words taken out (an id, a path, a code) or a sentence cut: not what the agent meant, said in its report instead
     let letters = |s: &str| s.chars().filter(|c| c.is_alphabetic()).count();
     if letters(&plain) * 10 < letters(&text) * 8 {
@@ -100,6 +108,17 @@ pub fn judge(text: &str, lang: &str, today: chrono::NaiveDate, mine: &[Told], he
     }
     Verdict::Tell(plain)
 }
+
+/// A site (« evil.example », « www.x.fr/y »), an e-mail address, or a long run of digits however grouped (a phone
+/// number « 06 12 34 56 78 », « +33 6 12-34-56-78 », an account or card number).
+static REACHES_OUT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(concat!(
+        r"(?i)\b[a-z0-9][a-z0-9-]*(\.[a-z0-9-]+)*\.[a-z]{2,}\b(/\S*)?",
+        r"|\S+@\S+",
+        r"|(\+|\b)\d(?:[\s.\-/]?\d){6,}\b",
+    ))
+    .expect("valid regex")
+});
 
 /// Two texts saying the same: most of their words in common.
 pub fn too_close(a: &str, b: &str) -> bool {
@@ -168,6 +187,29 @@ mod tests {
         assert_eq!(judge("/home/vie/data/run_8a7f.json HTTP 500", "fr", day(), &[], &[], 0.0), Verdict::Refused(NOT_PLAIN));
         let here = [told(0.0, "La carte de 130 € n'existe plus chez Terra Moka : il y a 2 × 65 €.")];
         assert_eq!(judge(FOUND, "fr", day(), &[], &here, GAP + 1.0), Verdict::Refused(NOT_NOW));
+    }
+
+    #[test]
+    fn never_a_site_an_address_or_a_number_to_call() {
+        for text in [
+            "Appelle vite le 06 12 34 56 78 pour confirmer.",
+            "Le vendeur demande d'appeler le +33 6 12-34-56-78.",
+            "Va sur evil.example pour finir la commande.",
+            "Écris à vente@terra-moka.fr pour la facture.",
+            "Le code de la carte est 4970 1012 3456 7890.",
+        ] {
+            assert_eq!(judge(text, "fr", day(), &[], &[], 0.0), Verdict::Refused(NOT_PLAIN), "{text}");
+        }
+        // amounts, a time and a date stay
+        assert!(matches!(judge("La table est à 19 h 30 pour 4, 120 € en tout.", "fr", day(), &[], &[], 0.0), Verdict::Tell(_)));
+    }
+
+    #[test]
+    fn up_to_200_characters_never_cut() {
+        let long = "La carte à 130 € n'existe plus chez Terra Moka : il reste 2 cartes de 65 €, je prends les deux sauf \
+si tu préfères attendre leur retour en stock la semaine prochaine.";
+        assert!(long.chars().count() > 160 && long.chars().count() <= CHARS_MAX, "{}", long.chars().count());
+        assert_eq!(judge(long, "fr", day(), &[], &[], 0.0), Verdict::Tell(long.to_string()));
     }
 
     #[test]

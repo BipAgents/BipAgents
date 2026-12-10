@@ -914,7 +914,7 @@ async fn work_session_once_up(
     use crate::hermes::HermesError;
     let deadline = tokio::time::Instant::now() + SESSION_WAIT;
     loop {
-        match pipeline.work_session(agent, title, kept).await {
+        match pipeline.work_session_hidden(agent, title, kept, "watcher").await {
             // not a 504: Hermes may have made the conversation before its answer timed out (review f6)
             Err(HermesError::Transport(_) | HermesError::Http { status: 502..=503, .. })
                 if tokio::time::Instant::now() + SESSION_RETRY < deadline =>

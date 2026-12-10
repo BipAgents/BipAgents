@@ -1595,6 +1595,7 @@ impl Jobs {
             if changed && (state_of(&job) == state || latest.as_ref().is_some_and(stopped_on_disk)) {
                 continue;
             }
+            keep_told(latest.as_ref(), &mut job);
             let _ = save(&config, &job);
         }
     }
@@ -1650,9 +1651,11 @@ impl Jobs {
         set_eur(&self.config.get(), job);
         // read then written at once: the person's stop that came meanwhile (`stop_launched`) is the reason
         let held = writes();
-        if load(&self.config.get(), &tk::str_or_empty(job.get("id"))).is_some_and(|latest| stopped_on_disk(&latest)) {
+        let latest = load(&self.config.get(), &tk::str_or_empty(job.get("id")));
+        if latest.as_ref().is_some_and(stopped_on_disk) {
             job.insert("stopping".into(), json!(STOPPED_REASON));
         }
+        keep_told(latest.as_ref(), job);
         if status == "gone" {
             status = if output.is_empty() { "interrupted".into() } else { "completed".into() };
         }
@@ -1729,8 +1732,29 @@ impl Jobs {
             return;
         };
         let why = (!reason.is_empty()).then_some(reason.as_str());
+        // its key comments still held (key_comments.rs `HOLD`): told with its result, never lost (review of 09/12)
+        let held = self.fold_held(&tk::str_or_empty(job.get("id")));
+        let full = if held.is_empty() { full } else { format!("{full}\n\n{}", held.join("\n")) };
         self.hand_back(&handback, agent, job, &from, &full, why).await;
         self.report_back(&handback, agent, job, &full, why).await;
+    }
+
+    /// The task's key comments still held, taken for its result (marked « folded »: `tell_key_comment` skips them).
+    fn fold_held(&self, job_id: &str) -> Vec<String> {
+        let config = self.config.get();
+        let _held = writes();
+        let Some(mut job) = load(&config, job_id) else { return Vec::new() };
+        let mut all = job.get("told").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut folded = Vec::new();
+        for entry in all.iter_mut().filter(|t| t.get("state") == Some(&json!("held"))) {
+            folded.push(tk::str_or_empty(entry.get("text")));
+            entry["state"] = json!("folded");
+        }
+        if !folded.is_empty() {
+            job.insert("told".into(), Value::Array(all));
+            let _ = save(&config, &job);
+        }
+        folded
     }
 
     /// A task another agent started with `back: true` (agent_messages.rs `launch`): its report told to that agent too,
@@ -1909,14 +1933,14 @@ tell them in one plain sentence that {} finished it and has its result for them;
         let mut request = match why {
             None => {
                 let mut request = hb::Request::new(agent, from, id.clone(), &title, hb::note("task", &title, report, &links));
-                request.fallback = hb::template(&lang, &hb::report_body(report, &title, &lang, today), &links);
+                request.fallback = hb::template(&lang, &title, &hb::report_body(report, &title, &lang, today), &links);
                 request.recap = Some(hb::recap(&title, report));
                 request
             }
             Some(why) => {
                 let mut request =
                     hb::Request::new(agent, from, id.clone(), &title, hb::stopped_note(&title, why, report, &links));
-                request.fallback = hb::stopped_template(&lang, points.first().map(String::as_str), &links);
+                request.fallback = hb::stopped_template(&lang, &title, points.first().map(String::as_str), &links);
                 request
             }
         };
@@ -2576,7 +2600,7 @@ pub async fn tell_person_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arg
         let verdict = kc::judge(&tk::str_or_empty(arguments.get("text")), &lang, today, &mine, &here, now);
         if let kc::Verdict::Tell(text) = &verdict {
             let mut all = latest.get("told").and_then(Value::as_array).cloned().unwrap_or_default();
-            all.push(json!({"at": now, "text": text}));
+            all.push(json!({"at": now, "text": text, "state": "held"}));
             latest.insert("told".into(), Value::Array(all));
             if save(&config, &latest).is_err() {
                 return tool_text(kc::NOT_NOW, false);
@@ -2599,6 +2623,14 @@ pub async fn tell_person_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arg
     tool_text(kc::TOLD, false)
 }
 
+/// The key comments as the task's file has them now (`tell_person` writes them while a round of its watch holds an
+/// older copy): never written over.
+fn keep_told(latest: Option<&Dict>, job: &mut Dict) {
+    if let Some(told) = latest.and_then(|l| l.get("told")).cloned() {
+        job.insert("told".into(), told);
+    }
+}
+
 /// The conversation a task was asked from (None: its agent's main one).
 fn from_of(job: &Dict) -> Option<String> {
     job.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
@@ -2609,11 +2641,25 @@ impl Jobs {
     /// the conversation the task was asked from, and a note for the person's next message there (the agent knows).
     async fn tell_key_comment(&self, agent: &AgentConfig, job_id: &str, text: &str, at: f64) {
         let config = self.config.get();
-        let Some(job) = load(&config, job_id) else { return };
-        if !matches!(state_of(&job).as_str(), "running" | "new") {
-            tracing::info!(agent = %agent.name, job = %job_id, "a task's key comment dropped: the task is over, its result says it");
-            return;
-        }
+        // taken at once: the task's end folds what is still held into its result (`fold_held`), never both
+        let job = {
+            let _held = writes();
+            let Some(mut job) = load(&config, job_id) else { return };
+            let mut all = job.get("told").and_then(Value::as_array).cloned().unwrap_or_default();
+            let Some(entry) = all.iter_mut().find(|t| t.get("at").and_then(Value::as_f64) == Some(at) && t.get("state") == Some(&json!("held"))) else {
+                tracing::info!(agent = %agent.name, job = %job_id, "a task's key comment left to its result");
+                return;
+            };
+            if !matches!(state_of(&job).as_str(), "running" | "new" | "paused") {
+                return;
+            }
+            entry["state"] = json!("told");
+            job.insert("told".into(), Value::Array(all));
+            if save(&config, &job).is_err() {
+                return;
+            }
+            job
+        };
         // the conversation it was asked from by its session (its agent's main one: its tip), where its message shows
         let session = match from_of(&job) {
             Some(s) => Some(s),
@@ -2667,15 +2713,42 @@ fn passed_on(text: &str) -> String {
 }
 
 /// The task `id` of `agent`, for its own turns only (a task's run never steers or stops another).
-fn task_for_call(jobs: &Jobs, agent: &AgentConfig, tool: &str, arguments: &Dict) -> Result<Dict, Dict> {
+/// The task `id` of `agent` started from the conversation the call comes from (a task's run never steers or stops
+/// another; nor does a conversation steer or stop the tasks of another: review of 09/12).
+async fn task_for_call(jobs: &Jobs, agent: &AgentConfig, tool: &str, arguments: &Dict) -> Result<Dict, Dict> {
     if from_background(jobs, agent, tool) {
         return Err(tool_text("Not done: you are working in a background task; only your conversation with your person \
 passes words on to tasks.", true));
     }
     let id = tk::str_or_empty(arguments.get("id"));
-    match load(&jobs.config.get(), id.trim()) {
-        Some(job) if agent_of(&job) == agent.name && !crate::archives::records_fill::is_extract(&job) => Ok(job),
-        _ => Err(tool_text("No such task of yours: read its id in the « Under way » note.", true)),
+    let unknown = || tool_text("No such task of yours here: read its id in the « Under way » note.", true);
+    let job = match load(&jobs.config.get(), id.trim()) {
+        Some(job) if agent_of(&job) == agent.name && !crate::archives::records_fill::is_extract(&job) => job,
+        _ => return Err(unknown()),
+    };
+    if !jobs.asked_here(agent, tool, &job).await {
+        tracing::info!(agent = %agent.name, job = %id, tool, "a task of another conversation: not passed on");
+        return Err(unknown());
+    }
+    Ok(job)
+}
+
+impl Jobs {
+    /// The call of `tool` comes from the conversation `job` was asked from (its `from_session`'s thread; none: the
+    /// agent's main one). A call whose conversation can't be told: false. A board without threads (its tests): true.
+    async fn asked_here(&self, agent: &AgentConfig, tool: &str, job: &Dict) -> bool {
+        let Some(threads) = self.hub.as_ref().and_then(|h| crate::threads::upgrade(&h.threads)) else { return true };
+        let call = crate::runs::CALL_SESSION.try_with(|s| s.clone()).ok().flatten().filter(|s| !s.is_empty()).or_else(|| {
+            let hub = self.hub.as_ref()?;
+            hub.turn_of(&agent.name, tool).and_then(|t| hub.run_session(&agent.name, &t.run_id))
+        });
+        let Some(call) = call else { return false };
+        let Ok(Some(here)) = threads.resolve(agent, &call).await else { return false };
+        let asked = match from_of(job) {
+            Some(from) => threads.resolve(agent, &from).await.ok().flatten(),
+            None => threads.main(agent).await.ok(),
+        };
+        asked.is_some_and(|t| t.id == here.id)
     }
 }
 
@@ -2683,7 +2756,7 @@ passes words on to tasks.", true));
 /// one over (or stopped) is started again with them, in its own conversation.
 pub async fn tell_task_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arguments: &Dict) -> Dict {
     let Some(jobs) = jobs else { return tool_text("background tasks aren't available here", true) };
-    let job = match task_for_call(jobs, agent, TELL_TASK, arguments) {
+    let job = match task_for_call(jobs, agent, TELL_TASK, arguments).await {
         Ok(job) => job,
         Err(refused) => return refused,
     };
@@ -2725,23 +2798,58 @@ with the change if it matters, else tell your person it will be in its report.",
             tool_text(&format!("Kept for « {title} »: it takes them as soon as it starts again. Tell your person in one sentence."), false)
         }
         _ => {
-            // over: started again in its own conversation with the words, its result told as before
-            let mut latest = job.clone();
-            for key in ["handed_back", "report", "told"] {
-                latest.remove(key);
+            // the person stopped it: never started again behind their stop (review of 09/12: it was said started while
+            // `launch` found it stopped and ended it at once)
+            if stopped_on_disk(&job) || jobs.asker_stopped(&job) {
+                return tool_text("Not started again: your person stopped this task. If they want it after all, start \
+a new one with start_task, with the change.", true);
             }
+            // claimed at once (« new »): a second call meanwhile finds it starting, never a second run; its key comments
+            // stay counted (key_comments.rs: per task)
+            let config = jobs.config.get();
+            let before = {
+                let _held = writes();
+                let Some(mut latest) = load(&config, &id) else { return tool_text("No such task of yours.", true) };
+                if !["done", "failed"].contains(&state_of(&latest).as_str()) || stopped_on_disk(&latest) {
+                    return tool_text("Not passed on: the task is starting or stopping. Try again in a moment.", true);
+                }
+                let before = latest.clone();
+                latest.insert("state".into(), json!("new"));
+                latest.remove("handed_back");
+                latest.remove("report");
+                if save(&config, &latest).is_err() {
+                    return tool_text("Not started again: the task can't be written now.", true);
+                }
+                before
+            };
+            let put_back = || {
+                let _held = writes();
+                if load(&config, &id).is_some_and(|j| state_of(&j) == "new") {
+                    let _ = save(&config, &before);
+                }
+            };
             let slot = match jobs.may_run(&agent.name) {
                 Ok(slot) => slot,
-                Err(err) => return tool_text(&format!("Not started again: {err}. Tell your person it has to wait."), true),
+                Err(err) => {
+                    put_back();
+                    return tool_text(&format!("Not started again: {err}. Tell your person it has to wait."), true);
+                }
             };
+            let mut latest = load(&config, &id).unwrap_or_else(|| before.clone());
             let started = jobs.launch(&mut latest, &format!("{CONTINUE}\n\n{words}")).await;
             drop(slot);
-            match started {
-                Ok(()) => {
+            // said started only once it is (running, or waiting its turn for room)
+            let now = load(&config, &id);
+            match (started, now.as_ref().map(state_of).as_deref()) {
+                (Ok(()), Some("running") | Some("paused")) => {
                     tracing::info!(agent = %agent.name, job = %id, "a task over started again with the person's words");
                     tool_text(&format!("« {title} » started again with it, in the background. Tell your person in one sentence."), false)
                 }
-                Err(err) => tool_text(&format!("Not started again: {err}. Do it here, or tell your person."), true),
+                (Ok(()), _) => tool_text("Not started again: your person stopped this conversation meanwhile.", true),
+                (Err(err), _) => {
+                    put_back();
+                    tool_text(&format!("Not started again: {err}. Do it here, or tell your person."), true)
+                }
             }
         }
     }
@@ -2750,7 +2858,7 @@ with the change if it matters, else tell your person it will be in its report.",
 /// The `stop_task` MCP tool.
 pub async fn stop_task_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arguments: &Dict) -> Dict {
     let Some(jobs) = jobs else { return tool_text("background tasks aren't available here", true) };
-    let job = match task_for_call(jobs, agent, STOP_TASK, arguments) {
+    let job = match task_for_call(jobs, agent, STOP_TASK, arguments).await {
         Ok(job) => job,
         Err(refused) => return refused,
     };

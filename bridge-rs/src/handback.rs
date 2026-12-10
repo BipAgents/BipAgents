@@ -327,13 +327,18 @@ fn fit(text: &str, n: usize) -> Option<String> {
 /// A key point a person reads: plain words (`without_technical`, dates in words), whole sentences, at most
 /// `POINT_CHARS`; None when nothing readable is left.
 pub fn plain_point(text: &str, lang: &str, today: NaiveDate) -> Option<String> {
+    plain_point_within(text, lang, today, POINT_CHARS)
+}
+
+/// `plain_point`, at most `n` characters (a task's key comment: key_comments.rs `CHARS_MAX`).
+pub fn plain_point_within(text: &str, lang: &str, today: NaiveDate, n: usize) -> Option<String> {
     let text = plain(&MD_LINK.replace_all(text, "$1"));
     let text = PAREN.replace_all(&text, |c: &Captures| if technical(&c[1]) { String::new() } else { c[0].to_string() });
     let text = tidy(&dates_in_words(&without_technical(&text), lang, today));
     if text.chars().filter(|c| c.is_alphabetic()).count() < 3 {
         return None;
     }
-    fit(&text, POINT_CHARS)
+    fit(&text, n)
 }
 
 /// Up to `max` key points of a report in plain words (`plain_point`): its list items, else its first sentences
@@ -432,15 +437,17 @@ pub fn report_title(lang: &str, title: &str) -> String {
 /// The message written for the agent when it could not write it (four languages): « C'est fait », then the result
 /// itself (`body`: the report as the chat shows it, `report_body`), or nothing more when a page of the work holds it
 /// (the page shows in the message); the work's files and pages last, as attachments.
-pub fn template(lang: &str, body: &str, links: &[String]) -> String {
+pub fn template(lang: &str, title: &str, body: &str, links: &[String]) -> String {
     let (done, empty) = match lang {
-        "fr" => ("C'est fait.", "Le résultat est prêt."),
-        "de" => ("Erledigt.", "Das Ergebnis ist fertig."),
-        "es" => ("Hecho.", "El resultado está listo."),
-        _ => ("Done.", "The result is ready."),
+        "fr" => ("C'est fait : {t}.", "Le résultat est prêt."),
+        "de" => ("Erledigt: {t}.", "Das Ergebnis ist fertig."),
+        "es" => ("Hecho: {t}.", "El resultado está listo."),
+        _ => ("Done: {t}.", "The result is ready."),
     };
-    // no title in quotes (design « Tâches sans sous-conversation » 09/12): the agent's normal sentence
-    let mut out = done.to_string();
+    // its subject named, never in quotes (design « Tâches sans sous-conversation » 09/12: the agent's normal sentence;
+    // the review of 09/12: a bare « C'est fait » said nothing with two tasks under way)
+    let subject = title.trim().trim_end_matches(['.', '…']);
+    let mut out = if subject.is_empty() { done.replace(" : {t}", "").replace(": {t}", "") } else { done.replace("{t}", subject) };
     // a page holds the details: the page only, not the same things twice
     let body = if links.iter().any(|l| is_page(l)) { "" } else { body.trim() };
     if body.is_empty() {
@@ -546,7 +553,7 @@ fn note_saying(kind: &str, head: &str, report: &str, links: &[String]) -> String
 /// The message when the agent could not write about a task's sub-agent: the task's own template (its title, the
 /// report's body, the work's files), as a task's result is told (jobs.rs `hand_back`).
 pub fn subagent_template(lang: &str, title: &str, report: &str, links: &[String], today: NaiveDate) -> String {
-    template(lang, &report_body(report, title, lang, today), links)
+    template(lang, title, &report_body(report, title, lang, today), links)
 }
 
 /// Why a background task stopped before its end, as its agent's note says it (jobs.rs `ended`): never an amount.
@@ -577,14 +584,15 @@ plain words: what it found, and that you stopped there. No list, no tools, no qu
 }
 
 /// The one line when the agent can't write it, in `lang`: its title, the first thing it found if any.
-pub fn stopped_template(lang: &str, found: Option<&str>, links: &[String]) -> String {
+pub fn stopped_template(lang: &str, title: &str, found: Option<&str>, links: &[String]) -> String {
     let (stopped, with) = match lang {
-        "fr" => ("Je me suis arrêté avant la fin.", " Ce que j'ai trouvé : {f}"),
-        "de" => ("Ich habe vor dem Ende aufgehört.", " Was ich gefunden habe: {f}"),
-        "es" => ("Me detuve antes de terminar.", " Lo que encontré: {f}"),
-        _ => ("I stopped before the end.", " What I found: {f}"),
+        "fr" => ("Je me suis arrêté avant la fin : {t}.", " Ce que j'ai trouvé : {f}"),
+        "de" => ("Ich habe vor dem Ende aufgehört: {t}.", " Was ich gefunden habe: {f}"),
+        "es" => ("Me detuve antes de terminar: {t}.", " Lo que encontré: {f}"),
+        _ => ("I stopped before the end: {t}.", " What I found: {f}"),
     };
-    let mut out = stopped.to_string();
+    let subject = title.trim().trim_end_matches(['.', '…']);
+    let mut out = if subject.is_empty() { stopped.replace(" : {t}", "").replace(": {t}", "") } else { stopped.replace("{t}", subject) };
     if let Some(found) = found.filter(|f| !f.trim().is_empty()) {
         out.push_str(&with.replace("{f}", found.trim()));
     }
@@ -1011,7 +1019,7 @@ calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` →
         assert!(note.contains("No file to attach: the result is your message itself."));
         let today = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
         let text = subagent_template("fr", "Prénoms de lapin", "- Noisette\n- Caramel", &[], today);
-        assert!(text.starts_with("C'est fait.") && !text.contains("Prénoms de lapin") && text.contains("Noisette"), "{text}");
+        assert!(text.starts_with("C'est fait : Prénoms de lapin.") && !text.contains('«') && text.contains("Noisette"), "{text}");
     }
 
     #[test]
@@ -1020,18 +1028,18 @@ calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` →
         let links = vec!["/envoi/box.pdf".to_string()];
         // the result itself in the message (04/12: no report to open), the work's files as attachments
         assert_eq!(
-            template("fr", body, &links),
-            "C'est fait.\n\n- Free : 19,99 €\n- Orange : 24,99 €\n\nMEDIA:/envoi/box.pdf"
+            template("fr", "Comparer les box", body, &links),
+            "C'est fait : Comparer les box.\n\n- Free : 19,99 €\n- Orange : 24,99 €\n\nMEDIA:/envoi/box.pdf"
         );
         // a page of the work holds the result: the page alone (2026-10-31, the same tables three times in one message)
         let page = vec!["/bipagents/pages/vie/tables.html".to_string()];
         assert_eq!(
-            template("fr", body, &page),
-            "C'est fait. Le résultat est prêt.\n\nMEDIA:/bipagents/pages/vie/tables.html"
+            template("fr", "Comparer les box", body, &page),
+            "C'est fait : Comparer les box. Le résultat est prêt.\n\nMEDIA:/bipagents/pages/vie/tables.html"
         );
-        assert!(template("en", "", &[]).starts_with("Done. The result is ready."));
-        assert!(!template("de", body, &links).contains("Bericht"));
-        assert!(template("es", body, &links).starts_with("Hecho."));
+        assert!(template("en", "Box", "", &[]).starts_with("Done: Box. The result is ready."));
+        assert!(!template("de", "Box", body, &links).contains("Bericht"));
+        assert!(template("es", "Box", body, &links).starts_with("Hecho: Box."));
         assert_eq!(report_title("de", "Box"), "Bericht — Box");
     }
 
@@ -1069,7 +1077,7 @@ calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` →
 de calendrier 1821303040, relue HTTP 200 avec contrôle des 3 séries et des charges, ancienne version supprimée du \
 calendrier Garmin).\n- Ancien workout 1742300001 supprimé, `delete_workout` → HTTP 204.";
         let title = "Corriger le workout Push";
-        let message = template("fr", &report_body(report, title, "fr", today), &[]);
+        let message = template("fr", title, &report_body(report, title, "fr", today), &[]);
         for bad in ["HTTP", "1742300001", "1742306630", "1821303040", "delete_workout"] {
             assert!(!message.contains(bad), "« {bad} » in the template:\n{message}");
         }

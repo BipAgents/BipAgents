@@ -220,6 +220,9 @@ def test_a_key_comment_held_while_the_task_ends_is_left_to_its_result(bridges, f
     bridge, job = task_running(bridges, fakes, hold=25, rounds=1)
     assert text_of(call(bridge, "tell_person", {"text": FOUND}, session=job["session_id"])).startswith("Told")
     assert wait_until(lambda: tasks(bridge)[0]["state"] == "done", timeout=30)
+    # never lost (review of 09/12): it goes with the result, in the hand-back turn's note
+    assert wait_until(lambda: any(FOUND in r["input"] for r in fakes.hermes.started.values()
+                                  if r["session_id"] == "api_main"), timeout=20), fakes.hermes.started
     time.sleep(27)
     assert FOUND not in agent_texts(bridge)
 
@@ -303,3 +306,69 @@ def test_the_persons_message_carries_the_tasks_under_way_for_the_agent_to_route(
     assert "<!--bip:tasks\nUnder way in the background, started from here:" in said, said
     assert f"- {card['id']} « Carte cadeau Terra Moka »" in said and f"- {restaurant['id']} « Restaurant samedi »" in said
     assert "tell_task(id, text)" in said and said.rstrip().endswith("En fait prends la carte à 130 €"), said
+
+
+# -- review of 09/12 ---------------------------------------------------------------------------------------------------
+
+def test_a_task_the_person_stopped_is_never_said_started_again(bridges, fakes):
+    """HIGH: tell_task on a task the person stopped said « started again » while its start found it stopped."""
+    bridge, card, _ = two_tasks(bridges, fakes)
+    assert "stopped" in text_of(call(bridge, "stop_task", {"id": card["id"]}, session="api_main"))
+    assert wait_until(lambda: {t["id"]: t for t in tasks(bridge)}[card["id"]]["state"] == "done", timeout=30)
+    runs = len(fakes.hermes.started)
+    told = text_of(call(bridge, "tell_task", {"id": card["id"], "text": "Finalement fais-le."}, session="api_main"))
+    assert told.startswith("Not started again: your person stopped this task"), told
+    time.sleep(1.0)
+    assert len(fakes.hermes.started) == runs
+
+
+def test_a_conversation_never_steers_or_stops_the_tasks_of_another(bridges, fakes):
+    """MED: tell_task / stop_task reach only the tasks started from the calling conversation."""
+    fakes.hermes.add_session("api_side", [user("Une autre question")], title="Samedi", last_active=time.time() - 5,
+                             started_at=3)
+    bridge, card, _ = two_tasks(bridges, fakes)
+    other = text_of(call(bridge, "tell_task", {"id": card["id"], "text": "Prends la 130 €."}, session="api_side"))
+    assert other.startswith("No such task of yours here"), other
+    assert text_of(call(bridge, "stop_task", {"id": card["id"]}, session="api_side")).startswith("No such task")
+    assert not fakes.hermes.steers
+    assert {t["id"]: t["state"] for t in tasks(bridge)}[card["id"]] == "running"
+
+
+def test_two_words_to_a_finished_task_at_once_start_it_once(bridges, fakes):
+    """MED: two tell_task at once on a task over: one run, the other told it is starting; its key comments stay
+    counted."""
+    import concurrent.futures
+    bridge, card, _ = two_tasks(bridges, fakes, rounds=1)
+    assert wait_until(lambda: all(t["state"] == "done" for t in tasks(bridge)), timeout=40)
+    assert wait_until(lambda: all(t.get("handed_back") for t in tasks(bridge)), timeout=40)
+    runs = len(fakes.hermes.started)
+    fakes.hermes.rounds = 10_000
+    ask = lambda words: text_of(call(bridge, "tell_task", {"id": card["id"], "text": words}, session="api_main"))  # noqa: E731
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        said = list(pool.map(ask, ["Ajoute un mot.", "Et un ruban."]))
+    assert sum("started again" in t for t in said) == 1, said
+    again = [r for r in list(fakes.hermes.started.values())[runs:] if r["session_id"] == card["session_id"]]
+    assert len(again) == 1, again
+
+
+def test_triggers_and_watchers_conversations_are_hidden_work(bridges, fakes):
+    """Alex 09/12, no sub-conversation at all: a trigger's (« ⚡ … ») and a watcher's (« Veilleur : … ») conversations
+    are hidden `routine` threads at first sight, and those shown before are hidden at start."""
+    main_and_task_sessions(fakes)
+    fakes.hermes.add_session("api_trig", [agent("Nouvelle facture EDF.")], title="⚡ Factures · 9/12",
+                             last_active=time.time() - 20, started_at=4)
+    fakes.hermes.add_session("api_watch", [agent("Le vélo est à 899 €.")], title="Veilleur : Prix vélo",
+                             last_active=time.time() - 10, started_at=5)
+    seed = SCHEMA + [
+        ("INSERT INTO threads (id, agent, kind, title, hidden, version, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+         ("t_oldwatch00000000000000000", "wellness", "side", "Veilleur : Prix vélo", 0, 1, NOW, NOW)),
+        ("INSERT INTO thread_segments (agent, session_id, thread_id, position, linked, added_at) VALUES (?,?,?,?,?,?)",
+         ("wellness", "api_watch", "t_oldwatch00000000000000000", 0, "root", NOW)),
+    ]
+    bridge = with_device(bridges, seed).start()
+    main = get(bridge, "/v1/threads/main", agent="wellness")
+    assert wait_until(lambda: [t["id"] for t in get(bridge, "/v1/threads", agent="wellness")["threads"]] == [main["id"]],
+                      timeout=10), get(bridge, "/v1/threads", agent="wellness")
+    hidden = {t["tip"]: t for t in get(bridge, "/v1/threads", agent="wellness", include_hidden=1)["threads"]}
+    assert (hidden["api_trig"]["kind"], hidden["api_trig"]["origin"]) == ("routine", {"kind": "trigger"}), hidden
+    assert (hidden["api_watch"]["kind"], hidden["api_watch"]["origin"]) == ("routine", {"kind": "watcher"}), hidden

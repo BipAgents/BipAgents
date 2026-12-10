@@ -157,6 +157,18 @@ fn task_conversation(config: &crate::config::Config, agent: &str, session: &Sess
     marked.then_some(None)
 }
 
+/// The bridge's other work conversations by Hermes' title (design 09/12, Alex: no sub-conversation at all): a routine
+/// started by an e-mail or a link (« ⚡ <name> · 2/11 », triggers.rs `session_title`) or a watcher's (« Veilleur : … »
+/// and its other languages, watchers.rs `session_title`): their kind of work. None: any other title.
+pub fn work_kind(title: Option<&str>) -> Option<&'static str> {
+    let title = title?.trim_start();
+    if title.starts_with("⚡ ") {
+        return Some("trigger");
+    }
+    const WATCHERS: [&str; 5] = ["Veilleur : ", "Watcher: ", "Wächter: ", "Vigilante: ", "Bewaker: "];
+    WATCHERS.iter().any(|w| title.starts_with(w)).then_some("watcher")
+}
+
 /// The service: the registry, the timelines, the events.
 pub struct Threads {
     config: SharedConfig,
@@ -573,8 +585,8 @@ impl Threads {
         let task = task_conversation(&self.config.get(), &agent.name, root);
         let (kind, hidden) = if task.is_some() {
             ("task", true) // a background task's own conversation: never one of the person's (design 09/12)
-        } else if routine_session(root) {
-            ("routine", true)
+        } else if routine_session(root) || work_kind(root.title.as_deref()).is_some() {
+            ("routine", true) // a routine's run, a trigger's or a watcher's own conversation: hidden work
         } else if root.id.starts_with("local-") || (titled_main(root) && root.hidden) {
             ("pair", true) // the agents' own conversation (Bot Mode's peers)
         } else {
@@ -582,6 +594,8 @@ impl Threads {
         };
         let origin = if let Some(job) = task {
             json!({"kind": "task", "job": job})
+        } else if let Some(work) = work_kind(root.title.as_deref()).filter(|_| kind == "routine") {
+            json!({"kind": work})
         } else if kind == "routine" {
             json!({"kind": "routine", "routine": crate::cronwatch::job_id(&root.id)})
         } else {
@@ -740,7 +754,8 @@ impl Threads {
 
     /// Once at start (the version that hides them, no compatibility window): the background tasks' conversations
     /// adopted as visible `side` threads before 09/12 (« 🧩 … », or a task's own session) become hidden `task` threads,
-    /// their unread notifications read. Their cards show in the conversation they report to only (card_place.rs
+    /// the triggers' and watchers' (`work_kind`) hidden `routine` ones (their Boîte lines show in the main conversation,
+    /// `boite`), their unread notifications read. Their cards show in the conversation they report to only (card_place.rs
     /// `Place::shows_in`). How many.
     pub async fn hide_task_threads(&self) -> anyhow::Result<usize> {
         let config = self.config.get();
@@ -758,14 +773,18 @@ impl Threads {
             let segments = self.segments(&thread.id).await?;
             let job = segments.iter().find_map(|s| owned.get(&(thread.agent.clone(), s.session_id.clone())).cloned());
             let marked = thread.title.as_deref().is_some_and(|t| t.starts_with(crate::jobs::TITLE_MARK.trim_end()));
-            if job.is_none() && !marked {
-                continue;
-            }
-            let origin = json!({"kind": "task", "job": job});
+            // a trigger's or a watcher's own conversation shown before (« ⚡ … », « Veilleur : … »): hidden work too
+            let work = work_kind(thread.title.as_deref());
+            let (kind, origin) = match (job, marked, work) {
+                (Some(job), _, _) => ("task", json!({"kind": "task", "job": job})),
+                (None, true, _) => ("task", json!({"kind": "task", "job": null})),
+                (None, false, Some(work)) => ("routine", json!({"kind": work})),
+                (None, false, None) => continue,
+            };
             self.store
                 .run(
-                    "UPDATE threads SET kind = 'task', hidden = 1, origin = ?, updated_at = ? WHERE id = ?",
-                    vec![text(&origin.to_string()), text(&iso(utcnow())), text(&thread.id)],
+                    "UPDATE threads SET kind = ?, hidden = 1, origin = ?, updated_at = ? WHERE id = ?",
+                    vec![text(kind), text(&origin.to_string()), text(&iso(utcnow())), text(&thread.id)],
                 )
                 .await?;
             self.store
@@ -777,7 +796,7 @@ impl Threads {
             changed += 1;
         }
         if changed > 0 {
-            tracing::info!(threads = changed, "background tasks' conversations hidden (one conversation per agent)");
+            tracing::info!(threads = changed, "background tasks', triggers' and watchers' conversations hidden (one conversation per agent)");
         }
         Ok(changed)
     }
