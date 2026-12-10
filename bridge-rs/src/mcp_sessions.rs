@@ -23,9 +23,10 @@ use crate::config::{AgentConfig, Config};
 
 /// An open stream sleeps until something that may change its agent's tools pokes it (`poke`: the configuration, a
 /// request that changed something, a tool call). A tool set can also follow the clock or a file nothing pokes for
-/// (a card that expires, an offer's kinds « here, now »): it is worked out again when older than this, at the
-/// stream's next keepalive. Lab 09/12: a look every 5 s on every stream was a quarter of a core at rest (15 profiles).
-pub const SAFETY_SECONDS: f64 = 300.0;
+/// (a card that expires, an offer's kinds « here, now »): it is worked out again when older than this, and a stream
+/// looks at least this often (review 10/12: 5-7 min at 300 s with the keepalive). Lab 09/12: a look every 5 s on
+/// every stream was a quarter of a core at rest (15 profiles); one a minute, its print shared, is nothing.
+pub const SAFETY_SECONDS: f64 = 60.0;
 /// A comment line on an idle stream, so the client keeps it open: Hermes' MCP client reads with a 300 s timeout
 /// (tools/mcp/transport.py, v0.23.6), so half of it. Its own `ping` comes every 180 s (`keepalive_interval`, not set
 /// in our entries). The place's HAProxy keeps a connection 6 h (seat-agent.py); local agents reach 127.0.0.1.
@@ -141,12 +142,48 @@ impl Drop for PokeOnDrop {
 /// back…) pokes the streams. Not the agents' own MCP requests (`/v1/agent-tools/…`: Hermes pings every 180 s; their
 /// tool calls poke themselves, agent_tools.rs).
 pub async fn poke_after_change(request: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    let changes = changes(request.method(), request.uri().path());
+    let mut changes = changes(request.method(), request.uri().path());
+    let mut request = request;
+    if !changes && other_tools_server(request.method(), request.uri().path()) {
+        // (review 10/12) the agents' other MCP servers (pay, vault, connectors, checkout, files, link): a tool call
+        // there may change a tool set (a card used, a connector signed in); their pings and lists don't. Their
+        // handlers take the whole body anyway.
+        let (parts, body) = request.into_parts();
+        let bytes = axum::body::to_bytes(body, OTHER_SERVERS_BODY_LIMIT).await.unwrap_or_default();
+        changes = is_tool_call(&bytes);
+        request = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+    }
     let response = next.run(request).await;
     if changes && (response.status().is_success() || response.status().is_redirection()) {
         poke();
     }
     response
+}
+
+/// The largest body read to tell an agent tool call from a ping on the other MCP servers (as their handlers allow).
+const OTHER_SERVERS_BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// A POST to one of the agents' MCP servers other than `/v1/agent-tools/mcp` (whose calls poke themselves).
+pub fn other_tools_server(method: &axum::http::Method, path: &str) -> bool {
+    *method == axum::http::Method::POST && path.starts_with("/v1/agent-tools/") && path != crate::agent_tools::PATH
+}
+
+/// A JSON-RPC body whose method is `tools/call`.
+pub fn is_tool_call(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .is_some_and(|v| v.get("method").and_then(serde_json::Value::as_str) == Some("tools/call"))
+}
+
+/// The tool set the session just listed (`tools/list`, agent_tools.rs) kept as `agent`'s fingerprint for this poke:
+/// the streams and the restarter then compare with what it was given, never with an older one kept up to
+/// `SAFETY_SECONDS` (review 10/12: a spurious list_changed after each list).
+pub fn listed_now(config: &Config, agent: &AgentConfig, print: &str) {
+    let generation = SESSIONS.generation();
+    let mut prints = lock(&PRINTS);
+    prints.retain(|_, p| p.generation == generation);
+    prints.insert((config as *const Config as usize, agent.name.clone()),
+                  Print { generation, at: Instant::now(), print: print.to_string() });
 }
 
 /// Whether a request with `method` on `path` may change an agent's tools (`poke_after_change`).
@@ -601,6 +638,36 @@ mod tests {
         assert!(changes(&Method::POST, "/connections/callback"), "a service's sign-in coming back");
         assert!(!changes(&Method::GET, "/v1/agents"), "a read");
         assert!(!changes(&Method::POST, "/v1/agent-tools/mcp") && !changes(&Method::POST, "/v1/agent-tools/vault"));
+    }
+
+    #[test]
+    fn a_tool_call_on_the_agents_other_servers_pokes_their_pings_and_lists_dont() {
+        use axum::http::Method;
+        for path in ["/v1/agent-tools/pay", "/v1/agent-tools/vault", "/v1/agent-tools/connectors",
+                     "/v1/agent-tools/checkout", "/v1/agent-tools/files", "/v1/agent-tools/link"] {
+            assert!(other_tools_server(&Method::POST, path), "{path}");
+        }
+        assert!(!other_tools_server(&Method::POST, crate::agent_tools::PATH), "its calls poke themselves");
+        assert!(!other_tools_server(&Method::GET, "/v1/agent-tools/vault"));
+        assert!(is_tool_call(br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pay"}}"#));
+        for body in [&br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#[..], br#"{"method":"tools/list"}"#, b"", b"not json"] {
+            assert!(!is_tool_call(body));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_middleware_hands_the_body_on_whole_and_pokes_after_a_tool_call() {
+        use tower::ServiceExt;
+        let app = axum::Router::new()
+            .route("/v1/agent-tools/vault", axum::routing::post(|body: axum::body::Bytes| async move { body }))
+            .layer(axum::middleware::from_fn(poke_after_change));
+        let call = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"x"}}"#;
+        let before = SESSIONS.generation();
+        let request = axum::http::Request::post("/v1/agent-tools/vault").body(axum::body::Body::from(call)).unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        let got = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(&got[..], call.as_bytes());
+        assert!(SESSIONS.generation() > before);
     }
 
     #[test]

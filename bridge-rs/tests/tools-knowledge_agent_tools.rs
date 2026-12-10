@@ -657,3 +657,20 @@ async fn idle_streams_bench() {
     let worked = names.iter().map(|n| bipbridge::mcp_sessions::worked_out(n)).sum::<u64>() - worked;
     println!("BENCH {} idle streams, 30 s: CPU {:.3} s, tool sets worked out {worked}", streams.len(), cpu_seconds() - cpu);
 }
+
+
+/// Review 10/12: what a session lists is the agent's print from then on, never one kept up to SAFETY_SECONDS from
+/// before (each list was followed by a spurious list_changed when a clock- or file-driven tool had changed).
+#[tokio::test]
+async fn a_list_is_the_agents_print_from_then_on() {
+    use bipbridge::mcp_sessions::{fingerprint, listed_now};
+    let dir = tempfile::tempdir().unwrap();
+    let backend = FakeBackend::start().await;
+    let app = app_with_token(dir.path(), &backend).await;
+    let config = app.app.state.config();
+    let wellness = config.agent(Some("wellness")).cloned().unwrap();
+    let kept = fingerprint(&config, &wellness);
+    listed_now(&config, &wellness, "what-it-was-just-given");
+    assert_eq!(fingerprint(&config, &wellness), "what-it-was-just-given");
+    assert_ne!(kept, "what-it-was-just-given");
+}

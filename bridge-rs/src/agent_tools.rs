@@ -2234,9 +2234,12 @@ async fn mcp_call(
         return Ok(crate::web::json_response(200, &rpc_result(&request_id, json!({}))));
     }
     if method_name == "tools/list" {
-        let tools = tools_for(&state.config(), &agent);
+        let config = state.config();
+        let tools = tools_for(&config, &agent);
+        let print = version_of(&tools);
+        crate::mcp_sessions::listed_now(&config, &agent, &print); // what it was given is the agent's print now
         if let Some(id) = session.as_deref() {
-            crate::mcp_sessions::SESSIONS.listed(id, &version_of(&tools));
+            crate::mcp_sessions::SESSIONS.listed(id, &print);
         }
         return Ok(crate::web::json_response(200, &rpc_result(&request_id, json!({"tools": tools}))));
     }
@@ -2872,8 +2875,10 @@ async fn server_stream(State(state): State<AppState>, uri: axum::http::Uri, head
                 quiet_since = Instant::now();
             }
             drop(config);
-            // asleep until a poke, its end or its keepalive (lab 09/12: a look every 5 s on every stream)
-            let left = crate::mcp_sessions::KEEPALIVE_SECONDS - quiet_since.elapsed().as_secs_f64();
+            // asleep until a poke, its end, its keepalive or its safety look (lab 09/12: a look every 5 s on every
+            // stream; review 10/12: what nothing pokes for within a minute, its print shared by the agent's streams)
+            let left = (crate::mcp_sessions::KEEPALIVE_SECONDS - quiet_since.elapsed().as_secs_f64())
+                .min(crate::mcp_sessions::SAFETY_SECONDS);
             sessions.wait_stream(&id, number, seen, left.max(0.05)).await;
         }
     };
