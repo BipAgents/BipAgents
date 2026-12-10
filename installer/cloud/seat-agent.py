@@ -1903,7 +1903,10 @@ def limits(memory_mb, count, settings, swap=(0, 0), people=0, reserves=0):
     # and no swap left no zram for the place, nothing for `unstick` to see and the kernel's OOM killer to choose
     floor = SWAP_PART_MIN_MB if swap != (0, 0) else 0
     high = max(min(high, top - MAX_ABOVE_HIGH_MB, part - floor - MAX_ABOVE_HIGH_MB), 0)
-    most = min(high + MAX_ABOVE_HIGH_MB, top)
+    # (re-check 10/12) never under what 1.2 gave: PLACE_FLOOR_MB within the place's top (a 2 GB server of 2 places
+    # fell to 128 MB; there the place lives at its floor, without the room above, as before)
+    high = max(high, min(PLACE_FLOOR_MB, top))
+    most = max(min(high + MAX_ABOVE_HIGH_MB, top), high)
     return {"MemoryHigh": high, "MemoryMax": most, "MemorySwapMax": part - most, "CPUWeight": CPU_WEIGHT,
             "TasksMax": TASKS_MAX}
 
@@ -2082,6 +2085,8 @@ def ceiling(memory_mb, settings, root=CGROUP_USERS, setter=None, swaps=SWAPS, us
         if now == {key: wanted[key] for key in now}:
             continue
         step = stepped(wanted, now, slice_file(uid, "memory.current", root))
+        if now == {key: step[key] for key in now}:
+            continue   # still stepping down, nothing new this round (re-check 10/12: no rewrite nor log each round)
         log("place %s: memory %d MB (at most %d MB and %d MB of swap), CPU weight %d"
             % (number, step["MemoryHigh"], step["MemoryMax"], step["MemorySwapMax"], step["CPUWeight"]))
         if now.get("MemorySwapMax") is not None and step["MemorySwapMax"] > now["MemorySwapMax"]:

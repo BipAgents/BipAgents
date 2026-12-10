@@ -178,3 +178,31 @@ def test_the_doors_are_protected_up_to_root_s_user_slice(tmp_path):
     calls.clear()
     agent.doors_protected(3, str(root), lambda *a: calls.append(a))
     assert calls == []
+
+
+@pytest.mark.parametrize("memory", [1950, 3826])
+@pytest.mark.parametrize("swap_file", [0, 2047])
+@pytest.mark.parametrize("places", [1, 2, 3, 7])
+def test_a_person_s_share_never_falls_under_what_1_2_gave(memory, swap_file, places):
+    """Re-check 10/12: on 2 GB with zram only and 2+ places, MemoryHigh fell to 128 MB (1.2: 768)."""
+    agent = _seat_agent()
+    swap = (memory // 2, swap_file)
+    for people in range(1, places + 1):
+        got = agent.limits(memory, places, {}, swap, people, places - people)
+        room = memory + swap_file + memory // 4 - agent.MEMORY_RESERVE_MB
+        part = max(max(room // places, agent.PART_FLOOR_MB) if places == 1 else
+                   min(max(room // places, agent.PART_FLOOR_MB), room // 2), agent.PLACE_FLOOR_MB)
+        old_high = min(max(agent.PLACE_FLOOR_MB, int(memory * 0.8 / places)), min(part, memory - agent.SYSTEM_MB))
+        assert got["MemoryHigh"] >= min(agent.PLACE_FLOOR_MB, old_high), (people, got)
+        assert got["MemoryHigh"] <= got["MemoryMax"] and got["MemorySwapMax"] >= 0
+
+
+def test_a_place_still_stepping_down_is_not_written_again_each_round(tmp_path, monkeypatch):
+    agent = _seat_agent()
+    root, swaps = _server(agent, tmp_path, monkeypatch, {"bip": 1000, "bip2": 1001})
+    # its max already stepped to what it holds + STEP_ROOM_MB; it holds the same: nothing to write
+    _slice(root, 1000, 1530, 1700 + agent.STEP_ROOM_MB, 1244, 1700)
+    _slice(root, 1001, 1530, 1658, 1244, 300)
+    calls = []
+    agent.ceiling(3826, {"max_places": 3, "occupied": [1, 2]}, str(root), lambda *a: calls.append(a), swaps=swaps)
+    assert [c for c in calls if c[2] == "user-1000.slice"] == []
