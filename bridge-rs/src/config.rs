@@ -728,6 +728,10 @@ pub struct Config {
     /// Kyutai Pocket TTS (CPU) for the Bips' voices, used by voices named "pocket:<name>" (`[pocket] url`, default
     /// `http://127.0.0.1:8098`; an old `[kyutai]` section is ignored).
     pub pocket_url: Option<String>,
+    /// True when Pocket is socket-activated on demand (`[pocket] on_demand = true`): `/health` checks its socket
+    /// passively without connecting so idle Pocket stays stopped at 0 MB RAM.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub pocket_on_demand: bool,
     /// The person's own voice model (`[voice_server]`). None = the Bips only.
     pub voice_server: Option<VoiceServerConfig>,
     /// Words the voices say wrong, respelled by language (`[pronunciations.fr] Garmin = "Garmine"`).
@@ -946,6 +950,7 @@ impl Config {
             log_level: "info".into(),
             default_voice: "pocket:ours".into(),
             pocket_url: Some(POCKET_URL.into()),
+            pocket_on_demand: false,
             voice_server: None,
             pronunciations: IndexMap::new(),
             cron_watch: true,
@@ -1645,6 +1650,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
     let outbox_t = table(data, "outbox");
     let fcm_t = table(data, "fcm");
     let pocket_url = Some(py::rstrip_slash(&s(pocket, "url", POCKET_URL))).filter(|u| !u.is_empty());
+    let pocket_on_demand = b(pocket, "on_demand", false);
     let voice_server = voice_server(data)?;
     let default_voice = s(pocket, "default_voice", "pocket:ours");
     let limits_t = table(data, "limits");
@@ -2028,6 +2034,7 @@ pub fn parse_config(data: &Value, source_path: Option<&str>) -> Result<Config> {
         log_level: s(data, "log_level", "info").to_lowercase(),
         default_voice,
         pocket_url,
+        pocket_on_demand,
         voice_server,
         pronunciations,
         cron_watch: b(cron, "watch", true),

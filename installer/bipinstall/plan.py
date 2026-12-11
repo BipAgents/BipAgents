@@ -12,7 +12,7 @@ from .detect import Machine
 
 SYSTEM_GIB = {"macos": 5.0, "linux": 2.0}
 PERSON_GIB = 1.1        # one multiplex gateway + its bridge
-VOICES_GIB = 0.6        # Pocket TTS, shared by everyone on the machine
+VOICES_GIB = 0.6        # Pocket TTS peak headroom (shared on-demand: ~0 GB idle, up to 0.6 GB while speaking)
 BROWSER_GIB = 1.5       # one navigation at a time on small machines
 LOCAL_MODEL_GIB = 5.5   # a 7-8B model, 4-bit, with its context
 

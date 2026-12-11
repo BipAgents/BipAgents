@@ -426,7 +426,7 @@ CGROUPS = "/sys/fs/cgroup"
 CGROUP_USERS = CGROUPS + "/user.slice"
 # Never killed by a firm stop: the server's shared Pocket voice server (the first place's account runs it for every
 # place: seat-agent.py PROTECTED_UNITS) and the place's systemd user manager itself.
-KEEP_RUNNING = ("bipagents-pocket.service", "init.scope")
+KEEP_RUNNING = ("bipagents-pocket.service", "bipagents-pocket.socket", "init.scope")
 STOP_WAIT = 300   # seconds `move-out stop` gets as the place (its volumes exported: they can be big)
 PREPARE_WAIT = 300   # the target's `move-in prepare`; the source's ask waits a minute more (ssh, sudo)
 ABORT_WAIT = 360     # the source's `abort` ask; the target's own stop inside gets a minute less
@@ -490,10 +490,25 @@ def firm_kill(uid, root=CGROUP_USERS):
     return killed
 
 
-def runs_pocket(uid, root=CGROUP_USERS):
-    """The place's account runs the server's shared Pocket voice server (seat-agent.py `runs_pocket`)."""
+def runs_pocket(uid, root=CGROUP_USERS, home=None):
+    """The place's account runs (or socket-activates) the server's shared Pocket voice server
+    (seat-agent.py `runs_pocket`): stays True when Pocket is idle/stopped between audio requests."""
     service = os.path.join(root, "user-%d.slice" % uid, "user@%d.service" % uid)
-    return any(os.path.isdir(os.path.join(service, where, "bipagents-pocket.service")) for where in ("app.slice", ""))
+    if any(os.path.isdir(os.path.join(service, where, "bipagents-pocket.service")) for where in ("app.slice", "")):
+        return True
+    if home is None:
+        try:
+            home = pwd.getpwuid(uid).pw_dir
+        except KeyError:
+            home = None
+    if home:
+        sock = os.path.join(home, ".config", "systemd", "user", "bipagents-pocket.socket")
+        try:
+            if not os.path.islink(sock) and os.path.isfile(sock):
+                return True
+        except OSError:
+            pass
+    return False
 
 
 def _bounded(run, args, timeout):

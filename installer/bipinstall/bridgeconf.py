@@ -202,3 +202,36 @@ def set_rust_agent(path: Path, enabled: bool = True) -> bool:
         return f"{old}{sep}[hermes]\nrust_agent = {val}\n"
 
     return update(path, _change)
+
+
+def set_pocket_on_demand(path: Path, enabled: bool = True) -> bool:
+    """Sets `on_demand = true|false` inside `[pocket]` of `bridge.toml` under flock when `[pocket]` uses loopback."""
+    import re
+    val = "true" if enabled else "false"
+
+    def _change(old: str) -> str:
+        try:
+            doc = tomllib.loads(old)
+        except tomllib.TOMLDecodeError:
+            return old
+        pocket = doc.get("pocket")
+        if isinstance(pocket, dict):
+            url = str(pocket.get("url") or "http://127.0.0.1:8098")
+            if "127.0.0.1" not in url and "localhost" not in url and "[::1]" not in url:
+                return old
+        # Edit only within the `[pocket]` section so we never collide with keys in other sections.
+        m = re.search(r"(?m)^\[pocket\]\s*$", old)
+        if not m:
+            sep = "\n" if old.endswith("\n") or not old else "\n\n"
+            return f"{old}{sep}[pocket]\non_demand = {val}\n"
+        start = m.end()
+        nxt = re.search(r"(?m)^\[", old[start:])
+        end = start + nxt.start() if nxt else len(old)
+        sec = old[start:end]
+        if re.search(r"(?m)^on_demand\s*=", sec):
+            sec2 = re.sub(r"(?m)^on_demand\s*=.*$", f"on_demand = {val}", sec, count=1)
+        else:
+            sec2 = f"\non_demand = {val}" + sec
+        return old[:start] + sec2 + old[end:]
+
+    return update(path, _change)

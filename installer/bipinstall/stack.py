@@ -97,6 +97,8 @@ def bridge_toml(inst: Install) -> str:
     elif inst.public(inst.ports.bridge):
         lines.append(f"public_url = {_q(inst.public(inst.ports.bridge))}")
     lines += ["", "[pocket]", f"url = {_q(inst.pocket_url)}", 'default_voice = "pocket:colibri"']
+    if "127.0.0.1" in inst.pocket_url or "localhost" in inst.pocket_url or "[::1]" in inst.pocket_url:
+        lines.append("on_demand = true")
     if inst.voice_server:
         lines += [""] + inst.voice_server
     lines += ["", "[cron]", "watch = true"]
@@ -152,10 +154,21 @@ BRIDGE_STOP_SECONDS = 15
 
 
 def launchd_plist(label: str, program: List[str], workdir: Path, env: Dict[str, str], log: Path,
-                  stop_seconds: Optional[int] = None) -> str:
+                  stop_seconds: Optional[int] = None, *, run_at_load: bool = True, keep_alive: bool = True,
+                  socket_port: Optional[int] = None) -> str:
     args = "".join(f"<string>{escape(a)}</string>" for a in program)
     envs = "".join(f"<key>{escape(k)}</key><string>{escape(v)}</string>" for k, v in env.items())
     exit_timeout = f"\n  <key>ExitTimeOut</key><integer>{stop_seconds}</integer>" if stop_seconds else ""
+    sockets = ""
+    if socket_port is not None:
+        sockets = (
+            "\n  <key>Sockets</key><dict><key>Listeners</key><dict>"
+            "<key>SockNodeName</key><string>127.0.0.1</string>"
+            f"<key>SockServiceName</key><string>{int(socket_port)}</string>"
+            "<key>SockType</key><string>stream</string></dict></dict>"
+        )
+    run_tag = "<true/>" if run_at_load else "<false/>"
+    keep_tag = "<true/>" if keep_alive else "<false/>"
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -164,9 +177,9 @@ def launchd_plist(label: str, program: List[str], workdir: Path, env: Dict[str, 
   <key>ProgramArguments</key><array>{args}</array>
   <key>WorkingDirectory</key><string>{escape(str(workdir))}</string>
   <key>EnvironmentVariables</key><dict>{envs}</dict>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>ThrottleInterval</key><integer>10</integer>{exit_timeout}
+  <key>RunAtLoad</key>{run_tag}
+  <key>KeepAlive</key>{keep_tag}
+  <key>ThrottleInterval</key><integer>10</integer>{exit_timeout}{sockets}
   <key>StandardOutPath</key><string>{escape(str(log))}</string>
   <key>StandardErrorPath</key><string>{escape(str(log))}</string>
 </dict>
@@ -284,22 +297,66 @@ def bip_languages(locale: Optional[str] = None) -> str:
     return ",".join([first] + [code for code in order if code != first] if first in order else order)
 
 
-def pocket_service(inst: Install, system: str, languages: str, packages: Optional[Path] = None) -> tuple[str, Path, str]:
-    """The Bips' voices: Pocket's own models, or with `packages` the phones' 8-bit ones (voices.py), loaded only while
-    they speak (a podcast, an audio file, a reply for a phone that can't speak itself)."""
+POCKET_IDLE_EXIT = 300   # seconds idle before socket-activated Pocket exits cleanly (0 MB RAM at rest)
+
+
+def pocket_socket(home: Path, port: int = POCKET_PORT) -> tuple[str, Path, str]:
+    """Linux systemd --user socket unit activating `bipagents-pocket.service` on first audio request (1.3)."""
+    path = home / ".config" / "systemd" / "user" / "bipagents-pocket.socket"
+    content = f"""[Unit]
+Description=BipAgents voices socket (Pocket TTS, on-demand on 127.0.0.1:{int(port)})
+
+[Socket]
+ListenStream=127.0.0.1:{int(port)}
+Accept=no
+
+[Install]
+WantedBy=sockets.target
+"""
+    return "bipagents-pocket.socket", path, content
+
+
+def pocket_service(inst: Install, system: str, languages: str, packages: Optional[Path] = None,
+                   on_demand: bool = True) -> tuple[str, Path, str]:
+    """The Bips' voices: Pocket's own models, or with `packages` the phones' 8-bit ones (voices.py).
+    In 1.3 (`on_demand=True`), socket-activated on first audio request and exits cleanly after `POCKET_IDLE_EXIT` s
+    of silence (0 MB RAM at rest on Linux via `bipagents-pocket.socket` and on macOS via launchd `Sockets`)."""
     python = inst.repo / "pocket" / ".venv" / "bin" / "python"
+    idle_args = ["--idle-exit", str(POCKET_IDLE_EXIT)] if on_demand else []
     if packages is not None:
         program = [str(python), str(inst.repo / "pocket" / "pocket_server.py"), "--onnx", str(packages),
-                   "--keep", "none", "--idle-unload", "120", "--threads", "2", "--port", str(POCKET_PORT)]
+                   "--keep", "none", "--idle-unload", "120", "--threads", "2", "--port", str(POCKET_PORT), *idle_args]
     else:
+        keep_args = ["--keep", "none"] if on_demand else []
         program = [str(python), str(inst.repo / "pocket" / "pocket_server.py"), "--voices", str(inst.repo / "voices"),
-                   "--languages", languages, "--port", str(POCKET_PORT)]
+                   "--languages", languages, "--port", str(POCKET_PORT), *keep_args, *idle_args]
     env = {"PYTHONUNBUFFERED": "1"}
     if system == "macos":
         path = inst.home / "Library" / "LaunchAgents" / "io.github.bipagents.pocket.plist"
         return "io.github.bipagents.pocket", path, launchd_plist(
-            "io.github.bipagents.pocket", program, inst.repo / "pocket", env, inst.home / "Library" / "Logs" / "bipagents-pocket.log")
+            "io.github.bipagents.pocket", program, inst.repo / "pocket", env,
+            inst.home / "Library" / "Logs" / "bipagents-pocket.log",
+            run_at_load=not on_demand, keep_alive=not on_demand,
+            socket_port=POCKET_PORT if on_demand else None,
+        )
     path = inst.home / ".config" / "systemd" / "user" / "bipagents-pocket.service"
+    if on_demand:
+        unit = f"""[Unit]
+Description=BipAgents voices (Pocket TTS, on-demand)
+Requires=bipagents-pocket.socket
+After=bipagents-pocket.socket network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory={inst.repo / "pocket"}
+Environment=PYTHONUNBUFFERED=1
+ExecStart={" ".join(program)}
+Restart=on-failure
+RestartSec=5
+UMask=0027
+NoNewPrivileges=true
+"""
+        return "bipagents-pocket", path, unit
     return "bipagents-pocket", path, systemd_unit("BipAgents voices (Pocket TTS)", program, inst.repo / "pocket", env)
 
 

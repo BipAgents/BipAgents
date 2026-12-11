@@ -1094,12 +1094,112 @@ def retry_stuck_rust_rollback(runner: hermes.Runner, home: Path) -> str:
         return f"rollback still blocked: {msg}"
 
 
+def pocket_on_demand(runner: hermes.Runner, home: Path) -> str:
+    """1.3 (Alex 11/12): load Pocket voices only on demand (socket activation + `--idle-exit 300`, 0 MB at rest).
+    - Sets `[pocket] on_demand = true` in `bridge.toml` when Pocket uses loopback (so `/health` never wakes Pocket).
+    - If this account runs Pocket (`bipagents-pocket.service` on Linux or `io.github.bipagents.pocket.plist` on macOS),
+      migrates its unit to socket activation preserving all existing flags (`--onnx`, `--voices`, `--languages`, etc.)."""
+    import platform
+    import plistlib
+    import shlex
+    from . import bridgeconf
+    from .stack import POCKET_IDLE_EXIT, POCKET_PORT, launchd_plist, pocket_socket
+
+    config = home / ".config" / "bipagents" / "bridge.toml"
+    notes: List[str] = []
+    if config.is_file():
+        if runner.dry:
+            runner.log.append(f"write {config} ([pocket] on_demand = true)")
+        else:
+            bridgeconf.set_pocket_on_demand(config, True)
+        notes.append("bridge.toml on_demand=true")
+
+    def _with_on_demand_flags(argv: List[str]) -> Tuple[List[str], int]:
+        out = list(argv)
+        port = POCKET_PORT
+        if "--port" in out:
+            idx = out.index("--port")
+            if idx + 1 < len(out) and out[idx + 1].isdigit():
+                port = int(out[idx + 1])
+        if "--keep" not in out:
+            out += ["--keep", "none"]
+        if "--idle-exit" in out:
+            idx = out.index("--idle-exit")
+            if idx + 1 < len(out):
+                out[idx + 1] = str(POCKET_IDLE_EXIT)
+        else:
+            out += ["--idle-exit", str(POCKET_IDLE_EXIT)]
+        return out, port
+
+    if platform.system() == "Darwin":
+        plist = home / "Library" / "LaunchAgents" / "io.github.bipagents.pocket.plist"
+        if plist.is_file():
+            try:
+                raw = plistlib.loads(plist.read_bytes())
+                prog = [str(x) for x in raw.get("ProgramArguments", [])]
+            except Exception:
+                prog = []
+            if prog and any("pocket_server.py" in a for a in prog):
+                new_prog, port = _with_on_demand_flags(prog)
+                workdir = Path(str(raw.get("WorkingDirectory") or (REPO / "pocket")))
+                env = {str(k): str(v) for k, v in (raw.get("EnvironmentVariables") or {"PYTHONUNBUFFERED": "1"}).items()}
+                log_path = Path(str(raw.get("StandardOutPath") or (home / "Library" / "Logs" / "bipagents-pocket.log")))
+                content = launchd_plist(
+                    "io.github.bipagents.pocket", new_prog, workdir, env, log_path,
+                    run_at_load=False, keep_alive=False, socket_port=port,
+                )
+                runner.log.append(f"write {plist}")
+                if not runner.dry:
+                    plist.write_text(content, encoding="utf-8")
+                runner.run(["launchctl", "bootout", f"gui/{os.getuid()}/io.github.bipagents.pocket"], check=False)
+                runner.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist)], check=False)
+                notes.append(f"macOS launchd socket 127.0.0.1:{port} (idle-exit {POCKET_IDLE_EXIT}s)")
+    else:
+        units_dir = home / ".config" / "systemd" / "user"
+        svc = units_dir / "bipagents-pocket.service"
+        if svc.is_file():
+            text = svc.read_text(encoding="utf-8", errors="ignore")
+            exec_line = next((ln.split("=", 1)[1].strip() for ln in text.splitlines() if ln.startswith("ExecStart=")), "")
+            workdir_line = next((ln.split("=", 1)[1].strip() for ln in text.splitlines() if ln.startswith("WorkingDirectory=")), str(REPO / "pocket"))
+            if "pocket_server.py" in exec_line:
+                new_prog, port = _with_on_demand_flags(shlex.split(exec_line))
+                sock_label, sock_path, sock_content = pocket_socket(home, port=port)
+                svc_content = (
+                    "[Unit]\n"
+                    "Description=BipAgents voices (Pocket TTS, on-demand)\n"
+                    "Requires=bipagents-pocket.socket\n"
+                    "After=bipagents-pocket.socket network-online.target\n\n"
+                    "[Service]\n"
+                    "Type=simple\n"
+                    f"WorkingDirectory={workdir_line}\n"
+                    "Environment=PYTHONUNBUFFERED=1\n"
+                    f"ExecStart={' '.join(new_prog)}\n"
+                    "Restart=on-failure\n"
+                    "RestartSec=5\n"
+                    "UMask=0027\n"
+                    "NoNewPrivileges=true\n"
+                )
+                runner.log.append(f"write {sock_path}")
+                runner.log.append(f"write {svc}")
+                if not runner.dry:
+                    sock_path.parent.mkdir(parents=True, exist_ok=True)
+                    sock_path.write_text(sock_content, encoding="utf-8")
+                    svc.write_text(svc_content, encoding="utf-8")
+                runner.run(["systemctl", "--user", "daemon-reload"], check=False)
+                runner.run(["systemctl", "--user", "disable", "--now", "bipagents-pocket.service"], check=False)
+                runner.run(["systemctl", "--user", "enable", "--now", sock_label], check=False)
+                notes.append(f"systemd socket 127.0.0.1:{port} (idle-exit {POCKET_IDLE_EXIT}s)")
+
+    return "Pocket on-demand: " + (", ".join(notes) if notes else "nothing to change")
+
+
 OFFER_CARDS_ON = "2026-11-18-offer-cards-on"
 HERMES_AUTO_UPDATE = "2026-12-08-hermes-auto-update"
 BRIDGE_DOOR = "2026-12-09-bridge-door"
 BACKUP_SLICE = "2026-12-09-backup-slice"
 BACKUP_START_TIMEOUT = "2026-12-01-backup-start-timeout"
 RUST_AGENT = "2026-12-10-rust-agent"
+POCKET_ON_DEMAND = "2026-12-11-pocket-on-demand"
 
 # In order; an id never changes once released. The ones from 2026-10-15 to 2026-11-02 left on 2026-11-04 (every
 # install had them from that day's release): their code is in git history.
@@ -1116,13 +1216,15 @@ MIGRATIONS: List[Tuple[str, Callable[[hermes.Runner, Path], str]]] = [
     (BRIDGE_DOOR, bridge_door),
     (BACKUP_SLICE, backup_slice),
     ("2026-12-10-hermes-installs-off", installs_off_at_gateway),
+    (POCKET_ON_DEMAND, pocket_on_demand),
     (RUST_AGENT, switch_to_rust_agent),
 ]
 
 # BipAgents' own settings (bridge.toml, its backup units, its service), never the person's Hermes: applied on an
 # install over their own Hermes too.
 BRIDGE_ONLY = {"2026-11-04-push-relay-service", "2026-11-12-push-service-everywhere", "2026-11-18-offer-cards-on",
-               BACKUP_START_TIMEOUT, "2026-12-01-podman-units", HERMES_AUTO_UPDATE, BRIDGE_DOOR, BACKUP_SLICE}
+               BACKUP_START_TIMEOUT, "2026-12-01-podman-units", HERMES_AUTO_UPDATE, BRIDGE_DOOR, BACKUP_SLICE,
+               POCKET_ON_DEMAND}
 
 
 def _read_state_doc() -> Dict[str, object]:

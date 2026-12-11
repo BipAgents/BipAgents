@@ -1089,6 +1089,7 @@ impl AudioMaker {
     }
 
     /// The Bips Pocket serves, by language (its `/health`), kept a few minutes.
+    /// Tolerates socket-activated cold startup (up to 30 s + retry) and never caches an empty failure.
     pub async fn pocket_voices(&self) -> IndexMap<String, Vec<String>> {
         let Some(pocket) = self.tts.pocket.as_ref() else { return IndexMap::new() };
         let now = Instant::now();
@@ -1097,22 +1098,33 @@ impl AudioMaker {
                 return voices.clone();
             }
         }
-        let found: Option<Value> = async {
-            let resp = self
-                .tts
-                .client
-                .get(format!("{}/health", pocket.url))
-                .timeout(Duration::from_secs(5))
-                .send()
-                .await
-                .ok()?;
-            if resp.status().as_u16() != 200 {
-                return None;
+        let timeout = Duration::from_secs(if pocket.on_demand { 30 } else { 5 });
+        let mut found: Option<Value> = None;
+        for attempt in 0..2 {
+            let fetched: Option<Value> = async {
+                let resp = self
+                    .tts
+                    .client
+                    .get(format!("{}/health", pocket.url))
+                    .timeout(timeout)
+                    .send()
+                    .await
+                    .ok()?;
+                if resp.status().as_u16() != 200 {
+                    return None;
+                }
+                let data: Value = resp.json().await.ok()?;
+                data.get("voices").cloned()
             }
-            let data: Value = resp.json().await.ok()?;
-            data.get("voices").cloned()
+            .await;
+            if fetched.is_some() {
+                found = fetched;
+                break;
+            }
+            if attempt == 0 && pocket.on_demand {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
         }
-        .await;
         let mut voices = IndexMap::new();
         if let Some(Value::Object(map)) = found {
             for (k, names) in map {
@@ -1123,8 +1135,8 @@ impl AudioMaker {
                 };
                 voices.insert(k, list);
             }
+            *self.pocket_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, voices.clone()));
         }
-        *self.pocket_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((now, voices.clone()));
         voices
     }
 

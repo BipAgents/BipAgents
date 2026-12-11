@@ -23,7 +23,7 @@ from . import bridgeconf, browser_refresh, checkout, hermes, models, rustbridge,
 from .detect import Machine, detect
 from .plan import make_plan
 from .ports import pick_block
-from .stack import PUSH_SERVICE_URL, AgentEntry, Install, bip_languages, zram_commands, bridge_service, bridge_toml, door_slice, hermes_service, pocket_service, tailscale_commands
+from .stack import PUSH_SERVICE_URL, AgentEntry, Install, bip_languages, zram_commands, bridge_service, bridge_toml, door_slice, hermes_service, pocket_service, pocket_socket, tailscale_commands
 
 REPO = Path(__file__).resolve().parents[2]
 # The installer's own environment (installer/requirements.txt): what its timers and the bridge run it with.
@@ -169,7 +169,35 @@ def pick_agents() -> List[tuple]:
     return named
 
 
+def _loopback_port_listening_passive(port: int) -> Optional[bool]:
+    """Linux passive check via /proc/net/tcp (0A = TCP_LISTEN) without connecting (never wakes socket-activated Pocket)."""
+    proc_tcp = Path("/proc/net/tcp")
+    proc_tcp6 = Path("/proc/net/tcp6")
+    if not proc_tcp.is_file() and not proc_tcp6.is_file():
+        return None
+    want = f"{port:04X}"
+    for path, ips in (
+        (proc_tcp, ("0100007F", "00000000")),
+        (proc_tcp6, ("00000000000000000000000001000000", "00000000000000000000000000000000")),
+    ):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            cols = line.split()
+            if len(cols) < 4 or cols[3] != "0A":
+                continue
+            ip_hex, _, port_hex = cols[1].partition(":")
+            if port_hex.upper() == want and ip_hex.upper() in ips:
+                return True
+    return False
+
+
 def pocket_running() -> bool:
+    passive = _loopback_port_listening_passive(8098)
+    if passive is True:
+        return True
     return voice_engine_answers("http://127.0.0.1:8098")
 
 
@@ -188,6 +216,18 @@ def write(path: Path, content: str, runner: hermes.Runner, mode: int = 0o644) ->
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     path.chmod(mode)
+
+
+def start_pocket_service(system: str, inst: Install, label: str, path: Path, runner: hermes.Runner) -> None:
+    """Enable Pocket on-demand via socket activation (Linux: bipagents-pocket.socket; macOS: launchd Sockets)."""
+    if system == "macos":
+        start_service(system, label, path, runner)
+    else:
+        sock_label, sock_path, sock_content = pocket_socket(inst.home)
+        write(sock_path, sock_content, runner)
+        runner.run(["systemctl", "--user", "daemon-reload"])
+        runner.run(["systemctl", "--user", "disable", "--now", label], check=False)
+        runner.run(["systemctl", "--user", "enable", "--now", sock_label])
 
 
 def start_service(system: str, label: str, path: Path, runner: hermes.Runner) -> None:
@@ -760,7 +800,7 @@ def finish(inst: Install, machine: Machine, runner: hermes.Runner, args, steps, 
         venv(REPO / "pocket", runner, "requirements-onnx.txt" if packages else "requirements.txt")
         label, path, content = pocket_service(inst, machine.system, languages, packages=packages)
         write(path, content, runner)
-        start_service(machine.system, label, path, runner)
+        start_pocket_service(machine.system, inst, label, path, runner)
 
     inst.voice_server = own_voice_model(args, machine)
     if machine.system == "macos":

@@ -140,6 +140,7 @@ impl Services {
                 max_chars: config.limits.tts_max_chars,
                 sentence_max_chars: config.limits.sentence_max_chars,
                 pocket_url: config.pocket_url.clone(),
+                pocket_on_demand: config.pocket_on_demand,
                 voice_server: config.voice_server.clone(),
                 words: config.pronunciations.clone(),
                 ..Default::default()
@@ -1814,12 +1815,7 @@ async fn health(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<
         tokio::spawn(async move {
             let tts = &state.tts;
             let seen = tokio::join!(
-                async {
-                    match tts.pocket.as_ref() {
-                        Some(engine) => tts.reachable(Some(engine)).await,
-                        None => None,
-                    }
-                },
+                async { tts.pocket_reachable().await },
                 async {
                     match tts.server.as_ref() {
                         Some(engine) => tts.reachable(Some(engine)).await,

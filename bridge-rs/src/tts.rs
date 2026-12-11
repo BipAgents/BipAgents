@@ -56,7 +56,7 @@ pub const OUTPUT_RATE: u32 = 24000;
 pub const CHARS_PER_SECOND: f64 = 15.0;
 /// After a missed deadline, how long the Bips speak instead of the voice server.
 pub const SLOW_SERVER_SECONDS: f64 = 30.0;
-pub const POCKET_ATTEMPTS: u32 = 2;
+pub const POCKET_ATTEMPTS: u32 = 3;
 /// Seconds.
 pub const POCKET_RETRY_DELAY: f64 = 0.5;
 
@@ -571,6 +571,7 @@ pub struct Engine {
     pub url: String,
     pub scheduler: Arc<FifoScheduler>,
     pub health_path: String,
+    pub on_demand: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -587,6 +588,7 @@ pub struct TtsOptions {
     pub max_chars: usize,
     pub sentence_max_chars: usize,
     pub pocket_url: Option<String>,
+    pub pocket_on_demand: bool,
     pub voice_server: Option<VoiceServerConfig>,
     pub words: IndexMap<String, IndexMap<String, String>>,
 }
@@ -599,6 +601,7 @@ impl Default for TtsOptions {
             max_chars: 1000,
             sentence_max_chars: 180,
             pocket_url: None,
+            pocket_on_demand: false,
             voice_server: None,
             words: IndexMap::new(),
         }
@@ -645,12 +648,14 @@ impl TtsService {
             url: url.trim_end_matches('/').to_string(),
             scheduler: Arc::new(FifoScheduler::default()),
             health_path: "/health".into(),
+            on_demand: options.pocket_on_demand,
         });
         let server = options.voice_server.as_ref().map(|vs| Engine {
             name: "server".into(),
             url: vs.url.clone(),
             scheduler: Arc::new(FifoScheduler::default()),
             health_path: "/v1/models".into(),
+            on_demand: false,
         });
         let words = Lexicon::new(&options.words);
         TtsService {
@@ -1378,6 +1383,105 @@ impl TtsService {
             Err(_) => Some(false),
         }
     }
+
+    /// Passive reachability check for Pocket when `[pocket] on_demand = true` (socket-activated):
+    /// NEVER opens a TCP connection to Pocket on `/health`, so an idle Pocket stays stopped at 0 MB RAM.
+    pub async fn pocket_reachable(&self) -> Option<bool> {
+        let engine = self.pocket.as_ref()?;
+        if !engine.on_demand {
+            return self.reachable(Some(engine)).await;
+        }
+        if let Some(port) = loopback_port(&engine.url) {
+            if let Some(listening) = passive_loopback_listen(port) {
+                return Some(listening);
+            }
+        }
+        self.reachable(Some(engine)).await
+    }
+}
+
+/// Extract port if `url` points to a local loopback address (`127.0.0.1`, `localhost`, `[::1]`).
+fn loopback_port(url: &str) -> Option<u16> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") {
+        return None;
+    }
+    parsed.port_or_known_default()
+}
+
+/// Parse Linux `/proc/net/tcp` (or `tcp6`) text to detect a loopback or wildcard listener (`st == 0A`) on `port`,
+/// without ever initiating a TCP connection (so socket-activated services stay asleep).
+pub fn proc_net_tcp_listening(proc_tcp: &str, proc_tcp6: &str, port: u16) -> bool {
+    let want_port = format!("{port:04X}");
+    for line in proc_tcp.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let (_sl, Some(local), _rem, Some(state)) = (cols.next(), cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if state != "0A" {
+            continue;
+        }
+        if let Some((ip_hex, port_hex)) = local.split_once(':') {
+            if port_hex.eq_ignore_ascii_case(&want_port)
+                && (ip_hex.eq_ignore_ascii_case("0100007F") || ip_hex.eq_ignore_ascii_case("00000000"))
+            {
+                return true;
+            }
+        }
+    }
+    for line in proc_tcp6.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let (_sl, Some(local), _rem, Some(state)) = (cols.next(), cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if state != "0A" {
+            continue;
+        }
+        if let Some((ip_hex, port_hex)) = local.split_once(':') {
+            if port_hex.eq_ignore_ascii_case(&want_port)
+                && (ip_hex.eq_ignore_ascii_case("00000000000000000000000001000000")
+                    || ip_hex.eq_ignore_ascii_case("00000000000000000000000000000000"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Passive check (no TCP SYN) whether a loopback socket-activated Pocket listener is armed on `port`.
+/// Returns `Some(true/false)` when checkable passively on this OS, else `None` to fall back to HTTP.
+fn passive_loopback_listen(port: u16) -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        let tcp = std::fs::read_to_string("/proc/net/tcp").unwrap_or_default();
+        let tcp6 = std::fs::read_to_string("/proc/net/tcp6").unwrap_or_default();
+        if !tcp.is_empty() || !tcp6.is_empty() {
+            return Some(proc_net_tcp_listening(&tcp, &tcp6, port));
+        }
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let plist = std::path::PathBuf::from(home)
+                .join("Library/LaunchAgents/io.github.bipagents.pocket.plist");
+            if let Ok(text) = std::fs::read_to_string(plist) {
+                if text.contains("<key>Sockets</key>")
+                    && text.contains(&format!("<string>{port}</string>"))
+                {
+                    return Some(true);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = port;
+        None
+    }
 }
 
 /// `asyncio.wait_for(future, deadline)` (None: no limit).
@@ -1557,5 +1661,21 @@ mod tests {
         }
         assert_eq!(*order.lock().unwrap(), vec!["live", "bg"]);
         assert_eq!(sched.depth(), 0);
+    }
+
+    #[test]
+    fn passive_proc_net_tcp_detects_pocket_socket_without_connecting() {
+        // 8098 == 0x1FA2; 0A == TCP_LISTEN; 01 == TCP_ESTABLISHED
+        let tcp = "  sl  local_address rem_address   st tx_queue rx_queue\n\
+                   0: 0100007F:1FA2 00000000:0000 0A 00000000:00000000\n\
+                   1: 0100007F:1FA3 0100007F:C000 01 00000000:00000000\n";
+        assert!(proc_net_tcp_listening(tcp, "", 8098));
+        assert!(!proc_net_tcp_listening(tcp, "", 8099), "ESTABLISHED is not LISTEN");
+        assert!(!proc_net_tcp_listening(tcp, "", 8888));
+
+        let tcp6 = "  sl  local_address                         remote_address                        st\n\
+                    0: 00000000000000000000000001000000:1FA2 00000000000000000000000000000000:0000 0A\n";
+        assert!(proc_net_tcp_listening("", tcp6, 8098));
+        assert!(!proc_net_tcp_listening("", tcp6, 8099));
     }
 }

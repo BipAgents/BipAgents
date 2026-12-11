@@ -75,12 +75,20 @@ def own_hermes() -> bool:
 
 def pocket_restart() -> Optional[List[str]]:
     """The command restarting the Bips' voices when this account runs them (the installer's service, or one set up by
-    hand that runs pocket_server.py), else None."""
+    hand that runs pocket_server.py), else None. For socket-activated Pocket (1.3), stops any running instance without
+    waking an idle one so the next audio request starts fresh with the updated code."""
     if platform.system() == "Darwin":
         plist = Path.home() / "Library" / "LaunchAgents" / "io.github.bipagents.pocket.plist"
-        return ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/io.github.bipagents.pocket"] if plist.exists() else None
-    for unit in sorted((Path.home() / ".config" / "systemd" / "user").glob("*.service")):
+        if not plist.exists():
+            return None
+        if "<key>Sockets</key>" in plist.read_text(errors="ignore"):
+            return ["launchctl", "kill", "SIGTERM", f"gui/{os.getuid()}/io.github.bipagents.pocket"]
+        return ["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/io.github.bipagents.pocket"]
+    units_dir = Path.home() / ".config" / "systemd" / "user"
+    for unit in sorted(units_dir.glob("*.service")):
         if "pocket_server.py" in unit.read_text(errors="ignore"):
+            if (units_dir / f"{unit.stem}.socket").is_file():
+                return ["systemctl", "--user", "stop", unit.stem]
             return ["systemctl", "--user", "restart", unit.stem]
     return None
 

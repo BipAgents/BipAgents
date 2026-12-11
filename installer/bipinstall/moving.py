@@ -1129,12 +1129,12 @@ def import_main(argv: List[str]) -> int:
         return 1
     venv(REPO / "installer", runner)   # what the bridge runs the installer with (`place import`, restores)
     gateway_service(inst, machine, runner)
-    from .__main__ import pocket_running
+    from .__main__ import pocket_running, start_pocket_service
     if not pocket_running():
         venv(REPO / "pocket", runner)
         label, path, content = pocket_service(inst, machine.system, bip_languages())
         write(path, content, runner)
-        start_service(machine.system, label, path, runner)
+        start_pocket_service(machine.system, inst, label, path, runner)
     if machine.cloud:
         compress_memory(machine, runner)
 

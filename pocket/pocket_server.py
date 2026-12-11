@@ -30,11 +30,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ctypes
 import io
 import json
 import logging
+import os
 import random
 import re
+import socket
 import sys
 import threading
 import time
@@ -475,12 +478,93 @@ def mp3_bytes(pcm: bytes, rate: int) -> bytes:
     return bytes(encoder.encode(pcm) + encoder.flush())
 
 
-def create_app(engine: Engine):
-    from fastapi import FastAPI, HTTPException
+class IdleTracker:
+    """Tracks in-flight HTTP requests (including streaming responses) so a socket-activated Pocket server exits
+    cleanly after `idle_exit` seconds with 0 active requests. Because systemd / launchd keeps the listening socket
+    open, any connection arriving during or after exit stays queued in the kernel and wakes the next instance."""
+
+    def __init__(self, idle_exit: float = 0.0, clock: Callable[[], float] = time.monotonic):
+        self.idle_exit = max(0.0, float(idle_exit))
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._in_flight = 0
+        self._last_activity = self._clock()
+
+    def enter(self) -> None:
+        with self._lock:
+            self._in_flight += 1
+            self._last_activity = self._clock()
+
+    def leave(self) -> None:
+        with self._lock:
+            self._in_flight = max(0, self._in_flight - 1)
+            self._last_activity = self._clock()
+
+    def should_exit(self, now: Optional[float] = None) -> bool:
+        if self.idle_exit <= 0:
+            return False
+        with self._lock:
+            if self._in_flight > 0:
+                return False
+            cur = self._clock() if now is None else now
+            return (cur - self._last_activity) >= self.idle_exit
+
+    @property
+    def in_flight(self) -> int:
+        with self._lock:
+            return self._in_flight
+
+
+def inherited_socket() -> Optional[socket.socket]:
+    """Return the listening TCP socket inherited from systemd (`LISTEN_FDS`) or macOS launchd
+    (`launch_activate_socket("Listeners")`), else None (normal bind on `--host`/`--port`)."""
+    # Linux systemd socket activation (sd_listen_fds): FD 3 when LISTEN_PID matches this process.
+    try:
+        listen_pid = int(os.environ.get("LISTEN_PID", "0") or "0")
+        listen_fds = int(os.environ.get("LISTEN_FDS", "0") or "0")
+    except ValueError:
+        listen_pid, listen_fds = 0, 0
+    if listen_pid == os.getpid() and listen_fds >= 1:
+        sock = socket.socket(fileno=3)
+        sock.setblocking(False)
+        return sock
+
+    # macOS launchd socket activation (`Sockets` -> `Listeners` in the LaunchAgent plist).
+    if sys.platform == "darwin":
+        try:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            activate = lib.launch_activate_socket
+            activate.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.POINTER(ctypes.c_int)), ctypes.POINTER(ctypes.c_size_t)]
+            activate.restype = ctypes.c_int
+            fds_ptr = ctypes.POINTER(ctypes.c_int)()
+            cnt = ctypes.c_size_t(0)
+            rc = activate(b"Listeners", ctypes.byref(fds_ptr), ctypes.byref(cnt))
+            if rc == 0 and cnt.value >= 1:
+                fd = int(fds_ptr[0])
+                lib.free(fds_ptr)
+                sock = socket.socket(fileno=fd)
+                sock.setblocking(False)
+                return sock
+        except OSError:
+            pass
+    return None
+
+
+def create_app(engine: Engine, idle_tracker: Optional[IdleTracker] = None):
+    from fastapi import FastAPI, HTTPException, Request
     from fastapi.responses import Response, StreamingResponse
     from starlette.concurrency import run_in_threadpool
 
     app = FastAPI(title="BipAgents Pocket TTS", docs_url=None, redoc_url=None)
+
+    if idle_tracker is not None:
+        @app.middleware("http")
+        async def _track_activity(request: Request, call_next):
+            idle_tracker.enter()
+            try:
+                return await call_next(request)
+            finally:
+                idle_tracker.leave()
 
     def check(text: str, voice: str) -> None:
         if not text.strip():
@@ -511,6 +595,8 @@ def create_app(engine: Engine):
         stop = threading.Event()
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue()
+        if idle_tracker is not None:
+            idle_tracker.enter()
 
         def produce() -> None:
             try:
@@ -529,10 +615,47 @@ def create_app(engine: Engine):
                     yield chunk
             finally:
                 stop.set()  # client gone (barge-in, cancelled reply): stop generating
+                if idle_tracker is not None:
+                    idle_tracker.leave()
 
         return StreamingResponse(chunks(), media_type="application/octet-stream")
 
     return app
+
+
+def serve_with_idle_exit(
+    app,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8098,
+    sock: Optional[socket.socket] = None,
+    idle_tracker: Optional[IdleTracker] = None,
+    log_level: str = "warning",
+) -> None:
+    """Run uvicorn on either an inherited socket-activated listening socket or (host, port),
+    and trigger a clean `server.should_exit = True` once `idle_tracker.should_exit()` fires."""
+    import uvicorn
+
+    config = uvicorn.Config(app, host=host, port=port, log_level=log_level)
+    server = uvicorn.Server(config)
+
+    stop_watch = threading.Event()
+    if idle_tracker is not None and idle_tracker.idle_exit > 0:
+        interval = min(5.0, max(0.05, idle_tracker.idle_exit / 4.0))
+
+        def _watch() -> None:
+            while not stop_watch.wait(interval):
+                if idle_tracker.should_exit():
+                    log.info("idle for %.0f s with 0 active requests; exiting cleanly", idle_tracker.idle_exit)
+                    server.should_exit = True
+                    return
+
+        threading.Thread(target=_watch, name="pocket-idle-exit", daemon=True).start()
+
+    try:
+        server.run(sockets=[sock] if sock is not None else None)
+    finally:
+        stop_watch.set()
 
 
 def main() -> None:
@@ -546,6 +669,8 @@ def main() -> None:
     parser.add_argument("--keep", default="", help="languages kept loaded (default: the first of --languages; none: none)")
     parser.add_argument("--idle-unload", type=float, default=900,
                         help="seconds without speaking before another language's model is unloaded (0: never)")
+    parser.add_argument("--idle-exit", type=float, default=0,
+                        help="seconds without any HTTP request before exiting cleanly for socket activation (0: stay running)")
     parser.add_argument("--onnx", type=Path, default=None,
                         help="the phones' voice packages (index.json and its folders) instead of Pocket's models")
     parser.add_argument("--threads", type=int, default=0,
@@ -557,7 +682,7 @@ def main() -> None:
     if unknown:
         parser.error(f"unknown language(s): {', '.join(unknown)} (use {', '.join(LANGUAGE_DIRS)})")
     keep = {code.strip() for code in args.keep.split(",") if code.strip() and code.strip() != "none"}
-    if args.keep.strip() != "none" and not keep:
+    if args.keep.strip() != "none" and not keep and args.idle_exit <= 0:
         keep = set(languages[:1])
     if args.onnx is not None:
         engine = Engine.load_onnx(args.onnx.expanduser(), keep=keep, idle=args.idle_unload, threads=args.threads or 2)
@@ -569,11 +694,12 @@ def main() -> None:
         engine = Engine.load(args.voices, languages, quantize=args.quantize, keep=keep & set(languages),
                              idle=args.idle_unload)
     engine.watch_idle()
-    log.info("voices: %s (loaded: %s)", engine.available_voices(), sorted(engine.models))
+    log.info("voices: %s (loaded: %s, idle_exit: %.0fs)", engine.available_voices(), sorted(engine.models), args.idle_exit)
 
-    import uvicorn
-
-    uvicorn.run(create_app(engine), host=args.host, port=args.port, log_level="warning")
+    sock = inherited_socket()
+    tracker = IdleTracker(args.idle_exit)
+    app = create_app(engine, idle_tracker=tracker if args.idle_exit > 0 else None)
+    serve_with_idle_exit(app, host=args.host, port=args.port, sock=sock, idle_tracker=tracker)
 
 
 if __name__ == "__main__":

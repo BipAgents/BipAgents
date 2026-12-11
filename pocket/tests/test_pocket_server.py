@@ -211,3 +211,89 @@ def test_the_phones_voice_packages_speak_through_the_same_api():
         assert wav.getframerate() == 24000 and wav.getnframes() > 24000      # more than a second of speech
     assert "fr" in engine.models
     assert engine.unload_idle(now=engine.last_used["fr"] + 61) == ["fr"] and not engine.models
+
+
+def test_idle_tracker_never_exits_while_request_in_flight():
+    now = [100.0]
+    tracker = pocket_server.IdleTracker(idle_exit=300.0, clock=lambda: now[0])
+    assert not tracker.should_exit()
+    now[0] = 350.0
+    assert not tracker.should_exit()
+    tracker.enter()
+    now[0] = 1000.0
+    assert not tracker.should_exit(), "must never exit while a request/stream is in flight"
+    tracker.leave()
+    assert not tracker.should_exit(), "clock resets when request finishes"
+    now[0] = 1299.9
+    assert not tracker.should_exit()
+    now[0] = 1300.0
+    assert tracker.should_exit()
+
+
+def test_socket_activated_server_exits_idle_and_queued_connection_is_not_lost(tmp_path):
+    """Socket activation proof: parent keeps the listening socket open on 127.0.0.1:<port>.
+    Instance 1 inherits a dup of the listening fd, serves a request, exits cleanly after idle_exit;
+    a TCP request queued while no Pocket process runs is immediately served by Instance 2 without error."""
+    import os
+    import socket
+    import threading
+    import urllib.request
+
+    (tmp_path / "french").mkdir()
+    (tmp_path / "french" / "loutre.safetensors").write_bytes(b"x")
+    engine = FakeEngine(tmp_path, languages=["fr"], models={"fr": FakeModel("fr")})
+
+    parent_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    parent_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    parent_sock.bind(("127.0.0.1", 0))
+    parent_sock.listen(16)
+    port = parent_sock.getsockname()[1]
+
+    try:
+        # Instance 1 inherits a duplicate of the listening socket (just like systemd / launchd passes FD 3)
+        child1_sock = socket.socket(fileno=os.dup(parent_sock.fileno()))
+        child1_sock.setblocking(False)
+        tracker1 = pocket_server.IdleTracker(idle_exit=0.35)
+        app1 = create_app(engine, idle_tracker=tracker1)
+        t1 = threading.Thread(
+            target=pocket_server.serve_with_idle_exit,
+            kwargs={"app": app1, "sock": child1_sock, "idle_tracker": tracker1},
+            daemon=True,
+        )
+        t1.start()
+
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+            assert resp.status == 200
+        # Wait for Instance 1 to exit cleanly on idle_exit
+        t1.join(timeout=5.0)
+        assert not t1.is_alive(), "Pocket must exit cleanly after idle_exit"
+
+        # Request arrives WHILE NO Pocket process is running (queued in kernel backlog on parent_sock!)
+        result = {}
+
+        def client_call():
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5) as resp:
+                result["status"] = resp.status
+
+        ct = threading.Thread(target=client_call, daemon=True)
+        ct.start()
+        # Simulate systemd / launchd spawning Instance 2 slightly after the SYN landed
+        import time
+        time.sleep(0.15)
+        child2_sock = socket.socket(fileno=os.dup(parent_sock.fileno()))
+        child2_sock.setblocking(False)
+        tracker2 = pocket_server.IdleTracker(idle_exit=0.35)
+        app2 = create_app(engine, idle_tracker=tracker2)
+        t2 = threading.Thread(
+            target=pocket_server.serve_with_idle_exit,
+            kwargs={"app": app2, "sock": child2_sock, "idle_tracker": tracker2},
+            daemon=True,
+        )
+        t2.start()
+
+        ct.join(timeout=5.0)
+        assert result.get("status") == 200, "queued connection during stopped window must succeed without loss"
+        t2.join(timeout=5.0)
+        assert not t2.is_alive()
+    finally:
+        parent_sock.close()

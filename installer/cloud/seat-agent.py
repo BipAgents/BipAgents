@@ -1670,7 +1670,8 @@ PSI_STUCK = 40.0                                 # ...and its programs all waiti
 # voice server (place 1 serves every place's), its backup (bipagents-backup.service, the app's button, and
 # bipagents-backup-check.service, the timer's look: restic stopped mid-way left a lock that refused every backup
 # after it, 02/12; its memory is bounded instead, backup.py `memory_env`) and the place's own systemd
-PROTECTED_UNITS = ("bipagents-bridge.service", "bipagents-hermes.service", "bipagents-pocket.service", "init.scope")
+PROTECTED_UNITS = ("bipagents-bridge.service", "bipagents-hermes.service", "bipagents-pocket.service",
+                   "bipagents-pocket.socket", "init.scope")
 PROTECTED_PREFIXES = ("hermes-gateway", "bipagents-space-", "bipagents-backup")
 ZRAM_TRIED = "/var/lib/bipagents/zram-tried"
 MEMORY_FOR_PLACES = 0.8      # of the server's memory, shared among its places (MemoryHigh)
@@ -2123,11 +2124,21 @@ def place_count(accounts, settings, held=0):
     return max(min(accounts, most), held) if good_count(most) else accounts
 
 
-def runs_pocket(uid, root=CGROUP_USERS):
-    """The place's slice holds the server's shared Pocket voice server (the first place installed runs it for every
-    place: PROTECTED_UNITS): it keeps a person's part, empty or not (review 02/12)."""
+def runs_pocket(uid, root=CGROUP_USERS, home=None):
+    """The place's slice holds (or socket-activates) the server's shared Pocket voice server (the first place
+    installed runs it for every place: PROTECTED_UNITS): it keeps a person's part, empty or not, even when Pocket
+    is idle/stopped between audio requests (1.3 on-demand)."""
     service = os.path.join(root, "user-%d.slice" % uid, "user@%d.service" % uid)
-    return any(os.path.isdir(os.path.join(service, where, "bipagents-pocket.service")) for where in ("app.slice", ""))
+    if any(os.path.isdir(os.path.join(service, where, "bipagents-pocket.service")) for where in ("app.slice", "")):
+        return True
+    if home is None:
+        try:
+            home = pwd.getpwuid(uid).pw_dir
+        except KeyError:
+            home = None
+    if home and home_stat(home, ".config/systemd/user/bipagents-pocket.socket") is not None:
+        return True
+    return False
 
 
 def occupied(number, settings):
