@@ -1172,9 +1172,16 @@ pub async fn make_spares(
     }
     let prepared: Vec<anyhow::Result<()>> =
         futures::stream::iter(preparing).buffered(PREPARED_TOGETHER).collect().await;
-    let served = futures::future::join_all(items.iter().zip(prepared).map(|((_, agent), ready)| async move {
-        ready?;
-        wait_served(http, agent, false).await
+    let served = futures::future::join_all(items.iter().zip(prepared).map(|((_, agent), ready)| {
+        let cfg = config.clone();
+        async move {
+            ready?;
+            if cfg.hermes.rust_agent {
+                ensure_rust_served(&cfg, agent, false)
+            } else {
+                wait_served(http, agent, false).await
+            }
+        }
     }))
     .await;
     let mut made: Vec<AgentConfig> = Vec::new();
@@ -1186,8 +1193,10 @@ pub async fn make_spares(
             let agent = mount_uploads(shared, &agent, run, false).await?;
             give_tools(&config, &agent, run).await?;
             // its tools listed now, not at the gateway's next tick (hermes_control.rs): no restart for them
-            crate::agent_pool::yield_to_takes().await;
-            crate::hermes_control::reload_mcp(&config, &agent).await;
+            if !config.hermes.rust_agent {
+                crate::agent_pool::yield_to_takes().await;
+                crate::hermes_control::reload_mcp(&config, &agent).await;
+            }
             Ok(agent)
         }
         .await;
@@ -1234,14 +1243,21 @@ pub async fn make_profile(
     let started = std::time::Instant::now();
     prepare_profile(shared, planned, &agent, run, resume).await?;
     let prepared = started.elapsed();
-    // `profile create` has the gateway serve it at once; its permanent « Bot Chat » is opened as soon as it answers.
-    wait_served(http, &agent, true).await?;
+    let rust_mode = shared.get().hermes.rust_agent;
+    if rust_mode {
+        ensure_rust_served(&shared.get(), &agent, true)?;
+    } else {
+        // `profile create` has the gateway serve it at once; its permanent « Bot Chat » is opened as soon as it answers.
+        wait_served(http, &agent, true).await?;
+    }
     let served = started.elapsed();
     let agent = finish_profile(shared, planned, agent, run).await?;
     let finished = started.elapsed();
-    // its MCP servers connected now, its entries all written (hermes_control.rs: else 60 to 120 s, or a restart)
-    crate::hermes_control::reload_mcp(&shared.get(), &agent).await;
-    tools_loaded(shared, std::slice::from_ref(&agent), http, run).await;
+    if !rust_mode {
+        // its MCP servers connected now, its entries all written (hermes_control.rs: else 60 to 120 s, or a restart)
+        crate::hermes_control::reload_mcp(&shared.get(), &agent).await;
+        tools_loaded(shared, std::slice::from_ref(&agent), http, run).await;
+    }
     // where a creation's time goes (measured 26/11 on a real Hermes): its profile, its serving, its browser and
     // section, its tools listed
     tracing::info!(target: "bipbridge::agents", agent = %agent.name, prepare_ms = prepared.as_millis() as u64,
@@ -1269,11 +1285,16 @@ pub async fn make_profiles(
     }
     let prepared: Vec<anyhow::Result<()>> =
         futures::stream::iter(preparing).buffered(PREPARED_TOGETHER).collect().await;
+    let rust_mode = shared.get().hermes.rust_agent;
     let mut serving: Vec<BoxFuture<'_, anyhow::Result<()>>> = Vec::new();
     for ((_, agent), ready) in items.iter().zip(prepared) {
         serving.push(Box::pin(async move {
             ready?;
-            wait_served(http, agent, true).await
+            if rust_mode {
+                ensure_rust_served(&shared.get(), agent, true)
+            } else {
+                wait_served(http, agent, true).await
+            }
         }));
     }
     let served = futures::future::join_all(serving).await;
@@ -1284,10 +1305,12 @@ pub async fn make_profiles(
             Err(exc) => Err(exc),
         });
     }
-    let made: Vec<AgentConfig> = out.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
-    let config = shared.get();
-    futures::future::join_all(made.iter().map(|a| crate::hermes_control::reload_mcp(&config, a))).await;
-    tools_loaded(shared, &made, http, run).await;
+    if !rust_mode {
+        let made: Vec<AgentConfig> = out.iter().filter_map(|r| r.as_ref().ok().cloned()).collect();
+        let config = shared.get();
+        futures::future::join_all(made.iter().map(|a| crate::hermes_control::reload_mcp(&config, a))).await;
+        tools_loaded(shared, &made, http, run).await;
+    }
     out
 }
 
@@ -1311,13 +1334,21 @@ async fn prepare_profile(
     // The hub's (default profile's) model and settings, never another agent's: cloning the active profile would copy
     // its MCP servers and peer keys. Its own key, its personality.
     if !made {
-        // `--description=…` in one argument: a role typed « -budget » (or « --help ») is never read as an option
-        let description = format!("--description={}", planned.description);
-        run(
-            strings(&[&hermes, "profile", "create", &profile, "--clone-from", "default", "--no-alias", &description]),
-            env.clone(),
-        )
-        .await?;
+        if install.rust_agent {
+            crate::profile_files::create_profile_native(
+                Path::new(&install_home(&config)),
+                &profile,
+                &planned.description,
+            )?;
+        } else {
+            // `--description=…` in one argument: a role typed « -budget » (or « --help ») is never read as an option
+            let description = format!("--description={}", planned.description);
+            run(
+                strings(&[&hermes, "profile", "create", &profile, "--clone-from", "default", "--no-alias", &description]),
+                env.clone(),
+            )
+            .await?;
+        }
     }
     if !shared.get().agents.contains_key(&profile) {
         // until its section is written (`finish_profile`): never taken for a profile of the person's own
@@ -1334,12 +1365,16 @@ async fn prepare_profile(
     let family =
         crate::family_agent::is_family(&config, &profile) || crate::project_agent::is_project(&config, &profile);
     if (!install.isolated || family) && !disk_tools_off(&folder) {
-        // Same account as this bridge and no sandbox: nothing that reads the disk until the person turns it on (a
-        // clone of a hub that has them off already has them off: no `hermes` command, 0.6 s measured 26/11)
-        let mut args = strings(&[&hermes, "-p", &profile, "tools", "disable"]);
-        args.extend(strings(&DISK_TOOLS));
-        args.extend(strings(&["--platform", "api_server"]));
-        run(args, env.clone()).await?;
+        if install.rust_agent {
+            crate::profile_files::set_toolsets(&folder, &[], &strings(&DISK_TOOLS))?;
+        } else {
+            // Same account as this bridge and no sandbox: nothing that reads the disk until the person turns it on (a
+            // clone of a hub that has them off already has them off: no `hermes` command, 0.6 s measured 26/11)
+            let mut args = strings(&[&hermes, "-p", &profile, "tools", "disable"]);
+            args.extend(strings(&DISK_TOOLS));
+            args.extend(strings(&["--platform", "api_server"]));
+            run(args, env.clone()).await?;
+        }
     }
     let disabled = started.elapsed();
     std::fs::create_dir_all(&folder)?;
@@ -1543,6 +1578,29 @@ pub fn public_agent_url(config: &Config, profile: &str) -> Option<String> {
     } else {
         Some(format!("{hub}/p/{profile}"))
     }
+}
+
+/// Native Rust equivalent of [`wait_served`]: initializes the profile's `state.db` and, when `bot_chat` is
+/// requested, ensures its permanent « Bot Chat » session exists — without polling a Hermes HTTP gateway.
+fn ensure_rust_served(config: &Config, agent: &AgentConfig, bot_chat: bool) -> anyhow::Result<()> {
+    let (pdir, _) = crate::agent_runtime::profile::resolve_profile_dir(config, agent);
+    let db = crate::agent_runtime::state_db::StateDb::open(&pdir)
+        .map_err(|e| anyhow::anyhow!("state.db init failed for {}: {e}", agent.name))?;
+    if bot_chat {
+        let existing = db
+            .list_sessions(5, 0, Some(crate::threads::LEGACY_MAIN_TITLE), false, false)
+            .unwrap_or_default();
+        if existing.is_empty() {
+            let prof = crate::agent_runtime::profile::load_profile(config, agent);
+            let _ = db.create_session_for(
+                crate::threads::LEGACY_MAIN_TITLE,
+                &prof.hermes_profile_name,
+                Some(&prof.model.model),
+                prof.coexist_hermes,
+            );
+        }
+    }
+    Ok(())
 }
 
 pub async fn wait_served(http: &reqwest::Client, agent: &AgentConfig, bot_chat: bool) -> anyhow::Result<()> {
@@ -1801,6 +1859,12 @@ async fn sandbox_of_its_own(config: &Config, agent: &AgentConfig, folder: &Path,
     if crate::shares::own_terminal_backend(folder).is_some() || crate::agent_restart::existing_hermes(config) {
         return Ok(());
     }
+    if config.hermes.rust_agent {
+        crate::profile_files::set_terminal_soon(folder, "backend", json!("docker")).await?;
+        tracing::warn!(target: "bipbridge::agents", agent = %agent.name,
+            "its tools ran on this machine (its profile set no sandbox of its own): now in the hub's sandbox");
+        return Ok(());
+    }
     let home = folder.parent().and_then(Path::parent).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     run(
         strings(&[&config.hermes.bin, "-p", &agent.name, "config", "set", "terminal.backend", "docker"]),
@@ -1882,6 +1946,9 @@ pub async fn mount_uploads(
 /// one, else Hermes' own command in its HERMES_HOME), or the hub's (cloud_setup's `restart_command`). The hub's
 /// gateway serves all its agents: they all restart.
 pub async fn restart_gateway(config: &Config, agent: &AgentConfig, run: &Run) -> anyhow::Result<()> {
+    if config.hermes.rust_agent {
+        return Ok(());
+    }
     // a message that finds it down in the next moments waits in line (threads/send.rs), never « isn't answering »
     crate::agent_restart::restart_began(agent);
     let mut env = BTreeMap::new();
@@ -2475,6 +2542,45 @@ pub fn record_floored_none(folder: &Path) -> anyhow::Result<()> {
     keep_floored_none(folder, true, None)
 }
 
+/// Native Rust replacement for `GET <agent.hermes_url>/v1/toolsets` in `read_settings` when `rust_agent = true`.
+/// Evaluates every built-in toolset against the profile's `is_toolset_allowed` gate (plus bridge routines for `cronjob`)
+/// without contacting a Hermes HTTP gateway.
+fn rust_toolsets_view(config: &Config, agent: &AgentConfig) -> Vec<Value> {
+    let prof = crate::agent_runtime::profile::load_profile(config, agent);
+    let defs: &[(&str, &str, &str)] = &[
+        ("web", "Web", "Search the public web and read pages"),
+        ("memory", "Memory", "Remember facts across conversations"),
+        ("clarify", "Clarify", "Ask clarifying questions"),
+        ("todo", "Todo", "Track multi-step tasks"),
+        ("terminal", "Terminal", "Run commands in the agent sandbox"),
+        ("file", "Files", "Read and edit files in the sandbox"),
+        ("code_execution", "Code execution", "Run code in the sandbox"),
+        ("browser", "Browser", "Browse websites"),
+        ("skills", "Skills", "Read and manage agent skills"),
+        ("vision", "Vision", "Analyze images"),
+        ("image_generation", "Image generation", "Generate images"),
+        ("tts", "Text-to-Speech", "Speak text aloud"),
+        ("delegation", "Delegation", "Delegate sub-tasks"),
+        ("cronjob", "Routines", "Scheduled routines"),
+    ];
+    defs.iter()
+        .map(|(name, label, desc)| {
+            let enabled = if *name == crate::tool_diet::CRON_TOOLSET {
+                crate::routines::enabled(config, &agent.name)
+            } else {
+                crate::agent_runtime::builtin_tools::is_toolset_allowed(&prof, name)
+            };
+            json!({
+                "name": name,
+                "label": label,
+                "description": desc,
+                "enabled": enabled,
+                "configured": true,
+            })
+        })
+        .collect()
+}
+
 /// The settings page of an agent. `GatewayError` (Python's `httpx.HTTPError`) when its gateway does not answer.
 pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest::Client) -> anyhow::Result<Value> {
     // The language block is the bridge's: shown and changed as « language », never in the editable personality.
@@ -2489,40 +2595,44 @@ pub async fn read_settings(config: &Config, agent: &AgentConfig, http: &reqwest:
                          "answer_style": crate::answer_style::view(agent),
                          "protected": true, "services": []})));
     }
-    let resp = http
-        .get(format!("{}/v1/toolsets", agent.hermes_url))
-        .header("Authorization", format!("Bearer {}", agent.hermes_key))
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| GatewayError(e.to_string()))?;
-    if !resp.status().is_success() {
-        return Err(GatewayError(format!("status {}", resp.status().as_u16())).into());
-    }
-    let bytes = resp.bytes().await.map_err(|e| GatewayError(e.to_string()))?;
-    let answer: Value = serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("JSONDecodeError: {e}"))?;
-    let Value::Object(answer) = answer else { anyhow::bail!("AttributeError: 'list' object has no attribute 'get'") };
-    // Nous' hosted connectors are off in the profiles this bridge manages (no_nous.rs): never shown, never asked for
-    let nous_off = !crate::profile_files::hands_off(&profile_folder(config, agent));
-    let toolsets: Vec<Value> = match answer.get("data") {
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(Value::as_object)
-            .filter(|t| t.get("name").is_some_and(crate::py::truthy))
-            .filter(|t| !(nous_off && t.get("name").and_then(Value::as_str) == Some(crate::no_nous::CONNECTIONS_TOOLSET)))
-            .map(|t| {
-                let mut out = Dict::new();
-                for k in ["name", "label", "description", "enabled", "configured"] {
-                    out.insert(k.into(), t.get(k).cloned().unwrap_or(Value::Null));
-                }
-                if out["name"] == crate::tool_diet::CRON_TOOLSET {
-                    // the « Routines » tile: the bridge's routines (Hermes' cron stays off)
-                    out.insert("enabled".into(), Value::Bool(crate::routines::enabled(config, &agent.name)));
-                }
-                Value::Object(out)
-            })
-            .collect(),
-        _ => Vec::new(),
+    let toolsets: Vec<Value> = if config.hermes.rust_agent {
+        rust_toolsets_view(config, agent)
+    } else {
+        let resp = http
+            .get(format!("{}/v1/toolsets", agent.hermes_url))
+            .header("Authorization", format!("Bearer {}", agent.hermes_key))
+            .timeout(Duration::from_secs(10))
+            .send()
+            .await
+            .map_err(|e| GatewayError(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(GatewayError(format!("status {}", resp.status().as_u16())).into());
+        }
+        let bytes = resp.bytes().await.map_err(|e| GatewayError(e.to_string()))?;
+        let answer: Value = serde_json::from_slice(&bytes).map_err(|e| anyhow::anyhow!("JSONDecodeError: {e}"))?;
+        let Value::Object(answer) = answer else { anyhow::bail!("AttributeError: 'list' object has no attribute 'get'") };
+        // Nous' hosted connectors are off in the profiles this bridge manages (no_nous.rs): never shown, never asked for
+        let nous_off = !crate::profile_files::hands_off(&profile_folder(config, agent));
+        match answer.get("data") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(Value::as_object)
+                .filter(|t| t.get("name").is_some_and(crate::py::truthy))
+                .filter(|t| !(nous_off && t.get("name").and_then(Value::as_str) == Some(crate::no_nous::CONNECTIONS_TOOLSET)))
+                .map(|t| {
+                    let mut out = Dict::new();
+                    for k in ["name", "label", "description", "enabled", "configured"] {
+                        out.insert(k.into(), t.get(k).cloned().unwrap_or(Value::Null));
+                    }
+                    if out["name"] == crate::tool_diet::CRON_TOOLSET {
+                        // the « Routines » tile: the bridge's routines (Hermes' cron stays off)
+                        out.insert("enabled".into(), Value::Bool(crate::routines::enabled(config, &agent.name)));
+                    }
+                    Value::Object(out)
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
     };
     // what it may ask for in a conversation follows Hermes' own word (tool_asks.rs)
     crate::tool_asks::note_toolsets(&agent.name, &toolsets);
@@ -2679,19 +2789,34 @@ pub async fn write_settings(
             }
         }
     }
-    let env = env_of(&[("HERMES_HOME", &home_root(&config, agent))]);
+    let mut enables: Vec<String> = Vec::new();
+    let mut disables: Vec<String> = Vec::new();
     for action in ["enable", "disable"] {
-        let mut names: Vec<&String> =
-            toolsets.iter().filter(|(_, on)| **on == (action == "enable")).map(|(n, _)| n).collect();
+        let mut names: Vec<String> =
+            toolsets.iter().filter(|(_, on)| **on == (action == "enable")).map(|(n, _)| n.clone()).collect();
         names.sort();
         if names.iter().any(|n| !crate::files::py_isalnum(&n.replace(['-', '_'], ""))) {
             return Err(AgentError("invalid toolset name".into()).into());
         }
-        if !names.is_empty() {
-            let mut args = strings(&[&config.hermes.bin, "-p", &agent.name, "tools", action]);
-            args.extend(names.into_iter().cloned());
-            args.extend(strings(&["--platform", "api_server"]));
-            run(args, env.clone()).await?;
+        if action == "enable" {
+            enables = names;
+        } else {
+            disables = names;
+        }
+    }
+    if config.hermes.rust_agent {
+        if !enables.is_empty() || !disables.is_empty() {
+            crate::profile_files::set_toolsets(&profile_folder(&config, agent), &enables, &disables)?;
+        }
+    } else {
+        let env = env_of(&[("HERMES_HOME", &home_root(&config, agent))]);
+        for (action, names) in [("enable", enables), ("disable", disables)] {
+            if !names.is_empty() {
+                let mut args = strings(&[&config.hermes.bin, "-p", &agent.name, "tools", action]);
+                args.extend(names);
+                args.extend(strings(&["--platform", "api_server"]));
+                run(args, env.clone()).await?;
+            }
         }
     }
     // last: the steps above save the section they were given (its old name)
@@ -2726,6 +2851,11 @@ pub fn open_agent(config: &Config, agent: &AgentConfig) -> bool {
 /// A profile of the person's own Hermes, or of an agent set up by hand, is left alone; a failure is logged.
 pub async fn refresh_prompts(config: &Config, agent: &AgentConfig, run: &Run) {
     if managed(config, &agent.name).is_err() || crate::profile_files::hands_off(&profile_folder(config, agent)) {
+        return;
+    }
+    if config.hermes.rust_agent {
+        // Native Rust engine loads SOUL.md dynamically on every turn; no Hermes CLI refresh needed.
+        tracing::info!(target: "bipbridge::agents", agent = %agent.name, "conversations take its new personality");
         return;
     }
     let env = env_of(&[("HERMES_HOME", &home_root(config, agent))]);
@@ -2864,6 +2994,8 @@ pub async fn delete_agent(shared: &SharedConfig, agent: &AgentConfig, run: &Run)
     let config = shared.get();
     if agent.space.as_deref().is_some_and(|s| !s.is_empty()) {
         crate::spaces::Spaces::new(run.clone()).remove(&config, agent).await?;
+    } else if config.hermes.rust_agent {
+        crate::profile_files::delete_profile_native(Path::new(&install_home(&config)), &agent.name)?;
     } else {
         run(strings(&[&config.hermes.bin, "profile", "delete", &agent.name, "--yes"]), hermes_env(&config)).await?;
     }

@@ -320,9 +320,37 @@ pub fn changed(agent: &AgentConfig) {
 static TOOLS_FOUND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Tools discovered: (\d+)").expect("valid regex"));
 static TOOLS_COUNT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\d+) tools?").expect("valid regex"));
 
-/// `hermes mcp test`: connects and lists the tools. Its last line explains a failure (never a secret).
+/// `hermes mcp test` (or native MCP list_tools in Rust engine mode): connects and lists the tools.
+/// Its last line explains a failure (never a secret).
 pub async fn test(config: &Config, agent: &AgentConfig, name: &str, run: &Run) -> anyhow::Result<Dict> {
     known(config, agent, name)?;
+    if config.hermes.rust_agent {
+        let prof = crate::agent_runtime::profile::load_profile(config, agent);
+        let Some(spec) = prof.mcp_servers.iter().find(|s| s.name == name) else {
+            let mut result = Dict::new();
+            result.insert("ok".into(), json!(false));
+            result.insert("message".into(), json!("service not configured in profile"));
+            result.insert("tools".into(), Value::Null);
+            return Ok(result);
+        };
+        let mut result = Dict::new();
+        let mcp = crate::agent_runtime::mcp_bridge::McpBridge::new();
+        let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().unwrap_or_default();
+        match mcp.probe_server(&http, &agent.name, spec).await {
+            Ok(count) => {
+                result.insert("ok".into(), json!(true));
+                result.insert("message".into(), Value::Null);
+                result.insert("tools".into(), json!(count as i64));
+            }
+            Err(err) => {
+                let message: String = err.chars().take(300).collect();
+                result.insert("ok".into(), json!(false));
+                result.insert("message".into(), json!(message));
+                result.insert("tools".into(), Value::Null);
+            }
+        }
+        return Ok(result);
+    }
     let out =
         run(args(&[&config.hermes.bin, "-p", &agent.name, "mcp", "test", name]), env_of(&profile_home(config, agent)))
             .await?;

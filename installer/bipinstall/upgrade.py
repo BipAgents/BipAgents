@@ -399,7 +399,21 @@ def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
     # 3. Settings a fresh install now makes.
     if config:
         for line in migrations.run(runner, own_hermes=own_hermes() or args.apply_to_my_hermes):
-            say(ui.done(line))
+            low = line.lower()
+            is_warning = any(
+                marker in low
+                for marker in (
+                    "could not start",
+                    "failed",
+                    "not answering",
+                    "rolled back",
+                    "with warnings",
+                    "unavailable",
+                    "port 8888",
+                    "skipped",
+                )
+            )
+            say(ui.note(line) if is_warning else ui.done(line))
     else:
         say(ui.note("No BipAgents install of its own in this account."))
 

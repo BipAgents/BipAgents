@@ -2009,7 +2009,11 @@ pub async fn setup_with(
     // The vault's tools ride with Hermes' browser toolset; they act on this Chrome through its DevTools port. Of that
     // toolset the agent keeps only them (`browser.vault_only`, hermes/patches 0007): it browses with its `stealth`
     // tools, in the browser the person watches, never with Hermes' own.
-    run(args(&[hermes, "-p", name, "tools", "enable", "browser", "--platform", "api_server"]), env.clone()).await?;
+    if config.hermes.rust_agent {
+        crate::profile_files::set_toolsets(&Path::new(home).join("profiles").join(name), &["browser".into()], &[])?;
+    } else {
+        run(args(&[hermes, "-p", name, "tools", "enable", "browser", "--platform", "api_server"]), env.clone()).await?;
+    }
     set_vault_only(home, name)?;
     let skill_path =
         Path::new(home).join("profiles").join(name).join("skills").join("visible-browser").join("SKILL.md");
@@ -2271,14 +2275,22 @@ pub async fn switch_with(
             return setup_with(host, config, agent, run, home).await;
         }
         mark(home, name, true)?;
-        run(args(&[hermes, "-p", name, "tools", "enable", "browser", "--platform", "api_server"]), env).await?;
+        if config.hermes.rust_agent {
+            crate::profile_files::set_toolsets(&Path::new(home).join("profiles").join(name), &["browser".into()], &[])?;
+        } else {
+            run(args(&[hermes, "-p", name, "tools", "enable", "browser", "--platform", "api_server"]), env).await?;
+        }
         tracing::info!(agent = %name, "browser on");
         return Ok(agent.clone());
     }
     if state(home, name).is_some() {
         mark(home, name, false)?;
     }
-    run(args(&[hermes, "-p", name, "tools", "disable", "browser", "--platform", "api_server"]), env).await?;
+    if config.hermes.rust_agent {
+        crate::profile_files::set_toolsets(&Path::new(home).join("profiles").join(name), &[], &["browser".into()])?;
+    } else {
+        run(args(&[hermes, "-p", name, "tools", "disable", "browser", "--platform", "api_server"]), env).await?;
+    }
     let _ = run(args(&["systemctl", "--user", "stop", &container(name)]), no_env()).await;
     tracing::info!(agent = %name, "browser off");
     Ok(agent.clone())

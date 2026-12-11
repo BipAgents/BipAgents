@@ -647,15 +647,33 @@ def probe_runtime(
     return rt, None
 
 
-def render_direct_runner(src_dir: Path, *, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> str:
+def render_direct_runner(
+    src_dir: Path,
+    *,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    tmp_dir: Optional[Path] = None,
+) -> str:
     """Render the 1-process JSON-only Flask/Werkzeug runner for container-free direct SearXNG (Mac & no-Podman Linux).
 
-    Enforces loopback-only bind (`127.0.0.1`), blocks all non-JSON / visual UI routes with HTTP 404, and silences
-    all query & access logs.
+    Enforces loopback-only bind (`127.0.0.1`), isolates `TMPDIR`/`tempfile.tempdir` per account so SearXNG's SQLite
+    cache (`sxng_cache_*.db`) never collides in shared `/tmp` (N3), blocks all non-JSON / visual UI routes with
+    HTTP 404, and silences all query & access logs.
     """
     _check_loopback_and_port(host, port)
+    tmp_setup = ""
+    if tmp_dir is not None:
+        tmp_setup = (
+            f"TMP_DIR = {str(tmp_dir)!r}\n"
+            "os.makedirs(TMP_DIR, mode=0o700, exist_ok=True)\n"
+            "os.environ['TMPDIR'] = TMP_DIR\n"
+            "os.environ['TEMP'] = TMP_DIR\n"
+            "os.environ['TMP'] = TMP_DIR\n"
+            "tempfile.tempdir = TMP_DIR\n"
+        )
     return (
-        "import logging, sys\n"
+        "import logging, os, sys, tempfile\n"
+        f"{tmp_setup}"
         f"SRC = {str(src_dir)!r}\n"
         "if SRC not in sys.path:\n"
         "    sys.path.insert(0, SRC)\n"
@@ -689,9 +707,11 @@ def render_searxng_direct_systemd_unit(
     port: int = DEFAULT_PORT,
     memory_max: str = DEFAULT_MEMORY_MAX,
     version: str = "",
+    tmp_dir: Optional[Path] = None,
 ) -> str:
     """Render a hardened user systemd unit running direct Python-venv SearXNG (1 process, loopback-only, zero logs)."""
     _check_loopback_and_port(host, port)
+    account_tmp = tmp_dir or (settings_path.parent / "tmp")
     lines = [
         "[Unit]",
         f"Description=BipAgents local web search (SearXNG {version or 'direct'}, 1-process JSON, direct Python)",
@@ -702,6 +722,9 @@ def render_searxng_direct_systemd_unit(
         "Type=simple",
         f"WorkingDirectory={src_dir}",
         f"Environment=SEARXNG_SETTINGS_PATH={settings_path}",
+        f"Environment=TMPDIR={account_tmp}",
+        f"Environment=TEMP={account_tmp}",
+        f"Environment=TMP={account_tmp}",
         "Environment=PYTHONOPTIMIZE=2",
         "Environment=PYTHONDONTWRITEBYTECODE=1",
         "Environment=MALLOC_ARENA_MAX=2",
@@ -730,11 +753,13 @@ def render_searxng_launchd_plist(
     host: str = DEFAULT_HOST,
     port: int = DEFAULT_PORT,
     label: str = MACOS_LAUNCHD_LABEL,
+    tmp_dir: Optional[Path] = None,
 ) -> str:
     """Render a macOS LaunchAgent plist running direct Python-venv SearXNG (1 process, loopback-only, zero logs)."""
     import xml.sax.saxutils as sx
     _check_loopback_and_port(host, port)
     err_log = settings_path.with_name("stderr.log")
+    account_tmp = tmp_dir or (settings_path.parent / "tmp")
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
@@ -751,6 +776,9 @@ def render_searxng_launchd_plist(
         "  <key>EnvironmentVariables</key>\n"
         "  <dict>\n"
         f"    <key>SEARXNG_SETTINGS_PATH</key><string>{sx.escape(str(settings_path))}</string>\n"
+        f"    <key>TMPDIR</key><string>{sx.escape(str(account_tmp))}</string>\n"
+        f"    <key>TEMP</key><string>{sx.escape(str(account_tmp))}</string>\n"
+        f"    <key>TMP</key><string>{sx.escape(str(account_tmp))}</string>\n"
         "    <key>PYTHONOPTIMIZE</key><string>2</string>\n"
         "    <key>PYTHONDONTWRITEBYTECODE</key><string>1</string>\n"
         "  </dict>\n"
@@ -922,6 +950,9 @@ def ensure_searxng_direct(
 
     install_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(install_dir, 0o700)
+    tmp_dir = install_dir / "tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(tmp_dir, 0o700)
     current_link = install_dir / "current"
     prev_release = Path(os.readlink(current_link)) if current_link.is_symlink() else None
     prev_unit = unit_path.read_text(encoding="utf-8") if unit_path.exists() else None
@@ -930,10 +961,11 @@ def ensure_searxng_direct(
 
     rel_name = commit[:12]
     release_dir = install_dir / "releases" / rel_name
-    expected_runner = render_direct_runner(install_dir / "current" / "src", host=host, port=port)
+    expected_runner = render_direct_runner(install_dir / "current" / "src", host=host, port=port, tmp_dir=tmp_dir)
 
     if (
         prev_unit
+        and "TMPDIR" in prev_unit
         and prev_release is not None
         and prev_release.name == rel_name
         and prev_runner == expected_runner
@@ -979,6 +1011,7 @@ def ensure_searxng_direct(
             host=host,
             port=port,
             label=launchd_label,
+            tmp_dir=tmp_dir,
         )
         unit_path.write_text(unit_text, encoding="utf-8")
         _launchctl_reload(exec_cmd, os.getuid(), launchd_label, unit_path)
@@ -992,6 +1025,7 @@ def ensure_searxng_direct(
             port=port,
             memory_max=memory_max,
             version=pin["version"] or rel_name,
+            tmp_dir=tmp_dir,
         )
         unit_path.write_text(unit_text, encoding="utf-8")
         exec_cmd(["systemctl", "--user", "daemon-reload"])

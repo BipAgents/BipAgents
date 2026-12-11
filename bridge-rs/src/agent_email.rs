@@ -394,6 +394,9 @@ fn env_path(config: &Config, agent: &AgentConfig) -> Option<PathBuf> {
 
 /// The gateway serving the agent restarted (its space's, or the hub's) to read its settings again.
 async fn restart(config: &Config, agent: &AgentConfig, run: &Run) {
+    if config.hermes.rust_agent {
+        return;
+    }
     let mut env = BTreeMap::new();
     let command = match agent.space.as_deref().filter(|s| !s.is_empty()) {
         Some(space) => {

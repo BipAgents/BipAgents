@@ -288,13 +288,25 @@ impl McpBridge {
                         all.extend(tools);
                     }
                 }
-            } else {
-                if let Ok(tools) = self.list_external(http, url, spec).await {
-                    all.extend(tools);
-                }
+            } else if let Ok(tools) = self.list_external(http, url, spec).await {
+                all.extend(tools);
             }
         }
         all
+    }
+
+    /// Probes a single configured MCP server directly in Rust mode (replaces `hermes -p <agent> mcp test <name>`).
+    pub async fn probe_server(
+        &self,
+        http: &reqwest::Client,
+        agent_name: &str,
+        spec: &McpServerSpec,
+    ) -> Result<usize, String> {
+        if spec.command.is_some() {
+            return self.list_external_stdio(agent_name, spec).await.map(|t| t.len());
+        }
+        let url = spec.url.as_deref().ok_or_else(|| "missing MCP server URL".to_string())?;
+        self.list_external(http, url, spec).await.map(|t| t.len())
     }
 
     async fn list_internal(

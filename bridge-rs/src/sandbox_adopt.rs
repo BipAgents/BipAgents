@@ -777,21 +777,25 @@ async fn set_volumes(
     volumes: &[String],
     run: &Run,
 ) -> anyhow::Result<()> {
-    let home = folder.parent().and_then(Path::parent).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    let env = BTreeMap::from([("HERMES_HOME".to_string(), home)]);
-    run(
-        args(&[
-            &config.hermes.bin,
-            "-p",
-            &agent.name,
-            "config",
-            "set",
-            "terminal.docker_volumes",
-            &py::dumps(&json!(volumes)),
-        ]),
-        env,
-    )
-    .await?;
+    if config.hermes.rust_agent {
+        crate::profile_files::set_terminal_soon(folder, "docker_volumes", json!(volumes)).await?;
+    } else {
+        let home = folder.parent().and_then(Path::parent).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let env = BTreeMap::from([("HERMES_HOME".to_string(), home)]);
+        run(
+            args(&[
+                &config.hermes.bin,
+                "-p",
+                &agent.name,
+                "config",
+                "set",
+                "terminal.docker_volumes",
+                &py::dumps(&json!(volumes)),
+            ]),
+            env,
+        )
+        .await?;
+    }
     let podman = sandbox::engine(config);
     let old: Vec<String> = match &podman {
         Some(podman) => run(

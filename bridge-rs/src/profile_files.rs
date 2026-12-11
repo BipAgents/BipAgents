@@ -765,6 +765,172 @@ pub fn set_server(data: &mut Yaml, name: &str, entry: Option<&[(&str, Yaml)]>) {
     }
 }
 
+/// Default `platform_toolsets.api_server` list expanded when editing toolsets natively in Rust mode
+/// without spawning the `hermes` CLI (matching Hermes' `api_server` built-in toolsets).
+pub const DEFAULT_API_TOOLSETS: &[&str] = &[
+    "web",
+    "memory",
+    "clarify",
+    "todo",
+    "terminal",
+    "file",
+    "code_execution",
+    "browser",
+    "skills",
+    "vision",
+    "image_generation",
+    "tts",
+    "delegation",
+];
+
+/// Native Rust equivalent of `hermes -p <agent> tools enable|disable ... --platform api_server`.
+/// Updates `platform_toolsets.api_server` atomically under the profile's lock without spawning `hermes`.
+pub fn set_toolsets(folder: &Path, enable: &[String], disable: &[String]) -> anyhow::Result<bool> {
+    if hands_off(folder) || (enable.is_empty() && disable.is_empty()) {
+        return Ok(false);
+    }
+    let path = folder.join("config.yaml");
+    edit(&path, |data| {
+        let existing: Option<Vec<String>> = match data
+            .get("platform_toolsets")
+            .and_then(|p| p.get(crate::tool_diet::API_PLATFORM))
+        {
+            Some(Yaml::Seq(items)) => {
+                let names: Vec<String> = items
+                    .iter()
+                    .filter_map(|v| match v {
+                        Yaml::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                if names.len() == items.len() && !names.iter().any(|n| n.starts_with("hermes-")) {
+                    Some(names)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let mut list: Vec<String> = existing.unwrap_or_else(|| {
+            DEFAULT_API_TOOLSETS.iter().map(|s| s.to_string()).collect()
+        });
+        list.retain(|item| !disable.iter().any(|d| d == item));
+        for name in enable {
+            if !list.iter().any(|existing| existing == name) {
+                list.push(name.clone());
+            }
+        }
+        // Keep `clarify` unless explicitly disabled (mirrors `tool_diet::with_clarify`).
+        if !disable.iter().any(|d| d == "clarify") && !list.iter().any(|n| n == "clarify") {
+            list.push("clarify".to_string());
+        }
+        set_key(
+            data,
+            &format!("platform_toolsets.{}", crate::tool_diet::API_PLATFORM),
+            Yaml::Seq(list.into_iter().map(Yaml::Str).collect()),
+        );
+    })
+}
+
+/// Safe top-level sections cloned from `<hub>/config.yaml` when creating a new Rust-native profile
+/// without spawning `hermes profile create --clone-from default` (never clones hub `mcp_servers`).
+const CLONED_PROFILE_KEYS: &[&str] = &[
+    "model",
+    "providers",
+    "gateway",
+    "approvals",
+    "agent",
+    "clarify",
+    "tools",
+    "nous",
+    "model_catalog",
+    "web",
+    "terminal",
+    "compression",
+    "timezone",
+    "platform_toolsets",
+];
+
+/// Native Rust equivalent of `hermes profile create <profile> --clone-from default --no-alias --description=...`.
+/// Creates `<hub>/profiles/<profile>/` with `config.yaml`, `.env` (model keys inherited, `API_SERVER_KEY` omitted),
+/// `uploads/`, and `memories/`, without spawning `hermes`.
+pub fn create_profile_native(hub_home: &Path, profile: &str, description: &str) -> anyhow::Result<PathBuf> {
+    if profile.is_empty()
+        || profile == "default"
+        || profile.contains('/')
+        || profile.contains('\\')
+        || profile.contains("..")
+    {
+        anyhow::bail!("invalid profile name: {profile}");
+    }
+    let profiles_root = hub_home.join("profiles");
+    let tombstone = profiles_root.join(".deleted").join(profile);
+    if tombstone.exists() {
+        let _ = std::fs::remove_dir_all(&tombstone);
+        let _ = std::fs::remove_file(&tombstone);
+    }
+    let folder = profiles_root.join(profile);
+    std::fs::create_dir_all(folder.join("uploads"))?;
+    std::fs::create_dir_all(folder.join("memories"))?;
+
+    let mut doc = Yaml::map();
+    let hub_cfg = hub_home.join("config.yaml");
+    if hub_cfg.is_file() {
+        if let Ok(hub_doc) = load(&hub_cfg) {
+            for &key in CLONED_PROFILE_KEYS {
+                if let Some(val) = hub_doc.get(key) {
+                    doc.insert(key, val.clone());
+                }
+            }
+        }
+    }
+    if !description.is_empty() {
+        doc.insert("description", Yaml::str(description));
+    }
+    let cfg_path = folder.join("config.yaml");
+    write_atomic(&cfg_path, pyyaml::dump(&doc).as_bytes())?;
+
+    // Inherit model/sandbox env vars from hub `.env` (excluding `API_SERVER_KEY`, which each agent gets fresh).
+    let hub_env = hub_home.join(".env");
+    if hub_env.is_file() {
+        if let Ok(raw) = std::fs::read_to_string(&hub_env) {
+            let kept: Vec<&str> = raw
+                .lines()
+                .filter(|line| {
+                    let t = line.trim();
+                    !t.starts_with("API_SERVER_KEY=") && !t.starts_with("export API_SERVER_KEY=")
+                })
+                .collect();
+            if !kept.is_empty() {
+                let dst = folder.join(".env");
+                let text = format!("{}\n", kept.join("\n"));
+                let tmp = dst.with_extension("bip-tmp");
+                crate::py::write_with_mode(&tmp.to_string_lossy(), text.as_bytes(), 0o600)?;
+                std::fs::rename(&tmp, &dst)?;
+            }
+        }
+    }
+    Ok(folder)
+}
+
+/// Native Rust equivalent of `hermes profile delete <profile> --yes`: deletes `<hub>/profiles/<profile>` safely
+/// without spawning `hermes`.
+pub fn delete_profile_native(hub_home: &Path, profile: &str) -> anyhow::Result<()> {
+    if profile.is_empty()
+        || profile == "default"
+        || profile.contains('/')
+        || profile.contains('\\')
+        || profile.contains("..")
+    {
+        anyhow::bail!("invalid profile name: {profile}");
+    }
+    let folder = hub_home.join("profiles").join(profile);
+    if folder.exists() {
+        std::fs::remove_dir_all(&folder)?;
+    }
+    Ok(())
+}
+
 // -- the settings record --------------------------------------------------------------------------------------------
 
 /// The bridge's record of one agent's settings that the profile alone used to hold (docs/agent-settings.md).

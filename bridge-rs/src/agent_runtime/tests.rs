@@ -3912,3 +3912,177 @@ fn c10_coexist_never_overwrites_existing_hermes_session_titles() {
     let row = db.get_session("local-hermes-1").unwrap().unwrap();
     assert_eq!(row.get("title").and_then(Value::as_str), Some("Mon titre Hermes"));
 }
+
+#[test]
+fn d2_provider_policy_model_auth_400_not_counted_as_engine_failure() {
+    // Upstream provider / policy / model / auth / quota 400s MUST NOT count as engine bugs.
+    for non_engine in [
+        "model HTTP 400: {\"error\":{\"message\":\"Provider returned error\",\"code\":400}}",
+        "model HTTP 400: request blocked by content filter policy",
+        "model HTTP 400: safety moderation policy violation",
+        "model HTTP 400: model 'gpt-99-unknown' does not exist",
+        "model HTTP 400: invalid api key provided",
+        "model HTTP 400: insufficient credit balance",
+        "model HTTP 400: rate limit exceeded",
+        "openai responses HTTP 400: unknown model requested",
+        "anthropic HTTP 400: authentication error: invalid_api_key",
+    ] {
+        assert!(
+            !is_engine_http_error(non_engine),
+            "D2: upstream 400 must NOT count as engine bug: {non_engine}"
+        );
+    }
+    // Genuine malformed engine request schema MUST still count as engine bug.
+    assert!(is_engine_http_error(
+        "model HTTP 400: messages[1].role: invalid value 'tool_result', expected 'tool'"
+    ));
+    assert!(is_engine_http_error(
+        "model HTTP 422: unprocessable entity: missing required field 'tool_call_id'"
+    ));
+}
+
+#[tokio::test]
+async fn d3_delete_session_returns_404_when_already_deleted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (cfg, agent) = make_test_place(&tmp, "http://127.0.0.1:1/v1", "test-model");
+    let shared = SharedConfig::new(cfg);
+    let rt = RustAgentRuntime::new(reqwest::Client::new(), shared.clone());
+
+    let sid = rt.create_session(&agent, "Notes scratch").unwrap();
+    // First delete succeeds.
+    rt.delete_session(&agent, &sid).expect("first delete must succeed");
+    // Second delete MUST return HTTP 404 (matching Hermes Gateway so live_brief stops retrying!).
+    let second = rt.delete_session(&agent, &sid);
+    match second {
+        Err(crate::hermes::HermesError::Http { status: 404, .. }) => {}
+        other => panic!("D3: deleting already-deleted session must return 404, got: {other:?}"),
+    }
+    // Deleting a never-existent session also returns HTTP 404.
+    let missing = rt.delete_session(&agent, "nonexistent-session-id");
+    assert!(
+        matches!(missing, Err(crate::hermes::HermesError::Http { status: 404, .. })),
+        "D3: deleting unknown session must return 404, got: {missing:?}"
+    );
+}
+
+#[tokio::test]
+async fn n1_and_n2_rust_without_hermes_cli_tools_settings_create_delete_and_health() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join(".hermes");
+    let lea_dir = home.join("profiles").join("lea");
+    std::fs::create_dir_all(lea_dir.join("memories")).unwrap();
+    std::fs::create_dir_all(lea_dir.join("uploads")).unwrap();
+    std::fs::write(
+        home.join("config.yaml"),
+        "model:\n  provider: custom\n  default: test-model\n  base_url: http://127.0.0.1:1/v1\n  key_env: CUSTOM_MODEL_API_KEY\nplatform_toolsets:\n  api_server: [web, memory, clarify, todo]\n",
+    )
+    .unwrap();
+    std::fs::write(home.join(".env"), "CUSTOM_MODEL_API_KEY=sk-test\n").unwrap();
+    // Deliberately break `lea`'s config.yaml with missing `web` toolset (the exact bug seen on fresh 059fde48d!).
+    std::fs::write(
+        lea_dir.join("config.yaml"),
+        "model:\n  provider: custom\n  default: test-model\n  base_url: http://127.0.0.1:1/v1\n  key_env: CUSTOM_MODEL_API_KEY\nplatform_toolsets:\n  api_server: [memory, clarify, todo]\n",
+    )
+    .unwrap();
+    std::fs::write(lea_dir.join("SOUL.md"), "Tu es Léa.\n").unwrap();
+
+    let cfg_path = tmp.path().join("bridge.toml");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "bridge_key = \"test-bridge-key\"\nhost = \"127.0.0.1\"\nport = 8640\ndata_dir = {:?}\n\n\
+             [hermes]\nhome = {:?}\nhub_url = \"http://127.0.0.1:8642\"\nrust_agent = true\n\n\
+             [agents.lea]\ndisplay_name = \"Léa\"\nhermes_url = \"http://127.0.0.1:8642/p/lea\"\n\
+             hermes_key = \"lea-key\"\nupload_dir_host = {:?}\nupload_dir_container = {:?}\n",
+            data_dir.to_string_lossy(),
+            home.to_string_lossy(),
+            lea_dir.join("uploads").to_string_lossy(),
+            lea_dir.join("uploads").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let config = crate::config::load_config(Some(&cfg_path.to_string_lossy())).unwrap();
+    // N1: empty `[hermes] bin` MUST still be enabled in Rust mode.
+    assert!(config.hermes.bin.is_empty());
+    assert!(config.hermes.enabled(), "N1: HermesInstall::enabled() must be true in Rust mode without bin");
+    let shared = crate::config::SharedConfig::new(config);
+    let rt = RustAgentRuntime::new(reqwest::Client::new(), shared.clone());
+
+    // N2: health_lightweight MUST report false while `lea` is missing core builtin tool `web_search`!
+    let (ready_before, _, _) = rt.health_lightweight().await;
+    assert!(!ready_before, "N2: health_lightweight must be false when core builtin tools are missing");
+
+    // Forbidden subprocess runner: fails loudly if ANY `hermes` CLI is ever invoked!
+    let forbid_run: crate::agents_admin::Run = Arc::new(|args, _env| {
+        Box::pin(async move { anyhow::bail!("N1 violation: attempted to run subprocess {:?}", args) })
+    });
+
+    // N1: `tool_access::at_start` repairs missing socle toolset `web` natively without running `hermes`!
+    assert!(
+        crate::tool_access::at_start(&shared.get(), &forbid_run).await,
+        "N1: tool_access::at_start must enable missing socle tools without hermes CLI"
+    );
+    let lea_agent = shared.get().agent(Some("lea")).unwrap().clone();
+    let prof = profile::load_profile(&shared.get(), &lea_agent);
+    let builtins = super::builtin_tools::builtin_tool_defs(&prof);
+    assert!(builtins.iter().any(|t| t.name == "web_search"), "web_search must now be active");
+    assert!(builtins.iter().any(|t| t.name == "memory"), "memory must be active");
+
+    // Invalidate cached lightweight health & confirm it now flips to ready = true!
+    *rt.probe_cache.lock().unwrap() = None;
+    let (ready_after, _, _) = rt.health_lightweight().await;
+    assert!(ready_after, "N2: health_lightweight must become true once core builtin tools are present");
+
+    // N1: `read_settings` works natively without polling Hermes gateway HTTP!
+    let http = reqwest::Client::new();
+    let settings = crate::agents_admin::read_settings(&shared.get(), &lea_agent, &http)
+        .await
+        .expect("N1: read_settings must succeed in Rust mode without Hermes gateway");
+    let toolsets = settings.get("toolsets").and_then(Value::as_array).unwrap();
+    assert!(
+        toolsets.iter().any(|t| t.get("name").and_then(Value::as_str) == Some("web") && t.get("enabled") == Some(&json!(true))),
+        "read_settings must report web toolset enabled"
+    );
+
+    // N1: `write_settings` toggles a toolset + updates personality with ZERO `hermes` CLI invocations!
+    let patch: crate::agents_admin::AgentSettings = serde_json::from_value(json!({
+        "soul": "Tu es Léa, concise et précise.",
+        "toolsets": {"skills": true}
+    }))
+    .unwrap();
+    crate::agents_admin::write_settings(&shared, &lea_agent, &patch, &forbid_run)
+        .await
+        .expect("N1: write_settings must succeed without hermes CLI");
+    let soul_text = std::fs::read_to_string(lea_dir.join("SOUL.md")).unwrap();
+    assert!(soul_text.contains("concise et précise"));
+    let cfg_text = std::fs::read_to_string(lea_dir.join("config.yaml")).unwrap();
+    assert!(cfg_text.contains("skills"));
+
+    // N1: `make_profile` creates a new agent profile natively (ZERO `hermes` CLI, ZERO gateway HTTP)!
+    let planned = crate::agents_admin::PlannedAgent {
+        profile: "max".into(),
+        name: "Max".into(),
+        soul: "Tu es Max.".into(),
+        description: "Assistant technique".into(),
+    };
+    let max_agent = crate::agents_admin::hub_agent(&shared.get(), "max", "Max", "max-key");
+    let created = crate::agents_admin::make_profile(&shared, &planned, max_agent, &http, &forbid_run, false)
+        .await
+        .expect("N1: make_profile must create a new agent without hermes CLI or gateway");
+    assert_eq!(created.name, "max");
+    assert!(home.join("profiles").join("max").join("config.yaml").is_file());
+    assert!(home.join("profiles").join("max").join("SOUL.md").is_file());
+    assert!(home.join("profiles").join("max").join("state.db").is_file());
+    assert!(shared.get().agent(Some("max")).is_some());
+
+    // N1: `delete_agent` removes the profile cleanly with ZERO `hermes` CLI invocations!
+    crate::agents_admin::delete_agent(&shared, &created, &forbid_run)
+        .await
+        .expect("N1: delete_agent must remove profile without hermes CLI");
+    assert!(!home.join("profiles").join("max").exists());
+    assert!(shared.get().agent(Some("max")).is_none());
+}
+

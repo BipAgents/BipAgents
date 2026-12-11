@@ -614,6 +614,22 @@ def _read_rust_switch_state(home: Path) -> Dict[str, object]:
     return primary or fb
 
 
+def _release_cap_key() -> str:
+    """D4: stable non-empty release key for the 3-attempt switch cap, even outside a `.git` checkout (e.g. aibox)."""
+    from . import rustbridge
+    k = rustbridge.key(REPO)
+    if k:
+        return k
+    ver_file = REPO / "VERSION"
+    try:
+        ver = ver_file.read_text(encoding="utf-8").strip()
+        if ver:
+            return f"v{ver}"
+    except OSError:
+        pass
+    return "local"
+
+
 def _write_rust_switch_state(
     home: Path,
     state: str,
@@ -734,7 +750,7 @@ def retry_pending_finalize(runner: hermes.Runner, home: Path) -> bool:
     cli = rustbridge.cli(home)
     if not cli:
         return False
-    rel_key = str(st.get("bridge_release") or rustbridge.key(REPO) or "")
+    rel_key = str(st.get("bridge_release") or _release_cap_key())
     return _run_finalize(runner, home, config, cli, bdir, rel_key)
 
 
@@ -941,7 +957,7 @@ def switch_rust_keep_hermes(
         finally:
             drain.done()
 
-        rel_key = rustbridge.key(REPO) or ""
+        rel_key = _release_cap_key()
         _write_rust_switch_state(home, "ok", backup_dir=backup_dir, attempts=0, bridge_release=rel_key, finalized=False)
         _run_finalize(runner, home, config, cli, backup_dir, rel_key)
         mark([RUST_AGENT], runner)
@@ -999,8 +1015,8 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
 
     with update_lock(home):
         prev = _read_rust_switch_state(home)
-        rel_key = rustbridge.key(REPO) or ""
-        prev_attempts = int(prev.get("attempts") or 0) if prev.get("bridge_release") == rel_key else 0
+        rel_key = _release_cap_key()
+        prev_attempts = int(prev.get("attempts") or 0) if (prev.get("bridge_release") or "") == rel_key else 0
         prev_at = int(prev.get("at") or 0)
         already = bridgeconf.rust_agent_enabled(config)
 

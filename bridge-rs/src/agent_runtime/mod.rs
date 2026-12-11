@@ -711,7 +711,13 @@ impl RustAgentRuntime {
                     ok = false;
                     break;
                 }
-                let pdir = profile::resolve_profile_dir(&cfg, agent).0;
+                let prof = profile::load_profile(&cfg, agent);
+                let builtins = builtin_tools::builtin_tool_defs(&prof);
+                if !builtins.iter().any(|t| t.name == "web_search") || !builtins.iter().any(|t| t.name == "memory") {
+                    ok = false;
+                    break;
+                }
+                let pdir = prof.profile_dir;
                 let db_path = pdir.join("state.db");
                 if db_path.is_file() {
                     db_paths.push(db_path);
@@ -820,7 +826,11 @@ impl RustAgentRuntime {
             return Err(HermesError::http(409, "session_busy: cannot delete a session while a run is active"));
         }
         let db = self.db_for(agent)?;
-        db.delete_session(session_id).map_err(|e| HermesError::Decode(e.to_string()))
+        let deleted = db.delete_session(session_id).map_err(|e| HermesError::Decode(e.to_string()))?;
+        if !deleted {
+            return Err(HermesError::http(404, "session not found"));
+        }
+        Ok(())
     }
 
     pub fn session_messages_page(
@@ -2478,6 +2488,37 @@ pub(crate) fn is_engine_http_error(err: &str) -> bool {
         "no endpoints",
         "does not support",
         "unsupported",
+        // D2: upstream provider/policy/model/auth/billing 400s are NOT Rust engine bugs
+        "provider returned error",
+        "content filter",
+        "content_filter",
+        "content policy",
+        "content_policy",
+        "safety",
+        "moderation",
+        "policy violation",
+        "does not exist",
+        "unknown model",
+        "invalid model",
+        "model_not_found",
+        "no such model",
+        "invalid api key",
+        "invalid_api_key",
+        "incorrect api key",
+        "api key",
+        "authentication",
+        "unauthorized",
+        "permission",
+        "insufficient",
+        "quota",
+        "credit",
+        "balance",
+        "billing",
+        "rate limit",
+        "rate_limit",
+        "overloaded",
+        "temporarily unavailable",
+        "upstream",
     ] {
         if lower.contains(model_or_catalog_err) {
             return false;

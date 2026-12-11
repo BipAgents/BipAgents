@@ -751,7 +751,16 @@ impl Spaces {
             )?;
             if !has_start && sandbox_available(config) {
                 // Terminal, files, code and the browser's desktop in a container; nothing of the host mounted.
-                self.run(&[bin, "-p", &agent.name, "config", "set", "terminal.backend", "docker"], env.clone()).await?;
+                if config.hermes.rust_agent {
+                    crate::profile_files::set_terminal_soon(
+                        &root.join("profiles").join(&agent.name),
+                        "backend",
+                        serde_json::json!("docker"),
+                    )
+                    .await?;
+                } else {
+                    self.run(&[bin, "-p", &agent.name, "config", "set", "terminal.backend", "docker"], env.clone()).await?;
+                }
             }
             let root_text = root.to_string_lossy().into_owned();
             self.service(config, &agent.name, &root_text, true).await?;
@@ -810,6 +819,11 @@ impl Spaces {
 
     /// Served by its own gateway now: the hub forgets it.
     pub async fn forget_in_hub(&self, config: &Config, agent: &str) -> anyhow::Result<()> {
+        if config.hermes.rust_agent {
+            let hub = crate::agents_admin::install_home(config);
+            crate::profile_files::delete_profile_native(Path::new(&hub), agent)?;
+            return Ok(());
+        }
         let hub_env = if config.hermes.home.is_empty() {
             BTreeMap::new()
         } else {

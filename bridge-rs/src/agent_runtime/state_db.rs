@@ -846,8 +846,9 @@ impl StateDb {
 
     /// Atomically deletes a session and its child sessions inside a single SQLite transaction, cleaning up any
     /// Hermes v0.23.6 runtime ledger tables first so `sessions_runtime_ledger_delete_guard` never leaves partial
-    /// half-deleted sessions (Claude Finding #11).
-    pub fn delete_session(&self, session_id: &str) -> rusqlite::Result<()> {
+    /// half-deleted sessions (Claude Finding #11). Returns `Ok(true)` if the target session existed and was deleted,
+    /// or `Ok(false)` if it was already absent (so callers can return HTTP 404 matching Hermes Gateway — D3).
+    pub fn delete_session(&self, session_id: &str) -> rusqlite::Result<bool> {
         let conn = self.conn()?;
         let tx = conn.unchecked_transaction()?;
 
@@ -908,6 +909,7 @@ impl StateDb {
             }
         }
 
+        let mut deleted_target = false;
         for sid in &to_delete {
             if has_receipts && has_executions {
                 tx.execute(
@@ -938,10 +940,13 @@ impl StateDb {
                 let _ = tx.execute(&sql, params![sid]);
             }
             tx.execute("DELETE FROM messages WHERE session_id = ?1", params![sid])?;
-            tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
+            let removed = tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid])?;
+            if sid == session_id && removed > 0 {
+                deleted_target = true;
+            }
         }
         tx.commit()?;
-        Ok(())
+        Ok(deleted_target)
     }
 
     #[allow(clippy::too_many_arguments)]

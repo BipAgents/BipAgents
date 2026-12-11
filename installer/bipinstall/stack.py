@@ -104,12 +104,17 @@ def bridge_toml(inst: Install) -> str:
     if inst.voice_server:
         lines += [""] + inst.voice_server
     lines += ["", "[cron]", "watch = true"]
-    # The person's own Hermes: lets the app create agents (« + »).
-    lines += ["", "[hermes]", f"bin = {_q(str(inst.home / '.local' / 'bin' / 'hermes'))}",
-              f"home = {_q(str(inst.home / '.hermes'))}", f"hub_url = {_q(hub_local)}"]
+    # The person's own Hermes (or BipAgents' standalone Rust engine on 1.3 fresh installs):
+    # only write `[hermes] bin` when Hermes is actually used or installed on disk (N1: never point at a nonexistent CLI).
+    hermes_bin_path = inst.home / ".local" / "bin" / "hermes"
+    shared_hermes_linked = (inst.home / ".hermes" / "shared").is_symlink()
+    lines += ["", "[hermes]"]
+    if not inst.rust_agent or hermes_bin_path.exists() or shared_hermes_linked:
+        lines.append(f"bin = {_q(str(hermes_bin_path))}")
+    lines += [f"home = {_q(str(inst.home / '.hermes'))}", f"hub_url = {_q(hub_local)}"]
     if hub_public:
         lines.append(f"public_hub_url = {_q(hub_public)}")
-    if (inst.home / ".hermes" / "shared").is_symlink():   # the server's shared Hermes (shared_hermes.py)
+    if shared_hermes_linked:   # the server's shared Hermes (shared_hermes.py)
         from .shared_hermes import bridge_lines
         lines += bridge_lines(inst.home / ".hermes")
     if inst.isolated:

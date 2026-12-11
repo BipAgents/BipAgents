@@ -497,7 +497,8 @@ def _rust_profile_doc(model: Model, *, sandbox: Optional[str], timezone: Optiona
     if sandbox:
         doc["terminal"] = {"backend": "docker"}
     else:
-        doc["platform_toolsets"] = {"api_server": ["memory", "clarify", "todo", "web_search", "web_extract"]}
+        # Toolset names (NOT individual tool names!): `"web"` enables both `web_search` and `web_extract`.
+        doc["platform_toolsets"] = {"api_server": ["web", "memory", "clarify", "todo"]}
     if model.base_url and is_local(model.base_url):
         doc["compression"] = {"threshold_tokens": LOCAL_COMPRESSION_TOKENS}
     if timezone and timezone != "UTC":

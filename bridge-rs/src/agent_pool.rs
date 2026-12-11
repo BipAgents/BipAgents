@@ -304,18 +304,28 @@ pub async fn discard_abandoned(config: &Config, run: &Run) -> Vec<String> {
 /// A profile no agent of this bridge has removed as a deleted agent is (agents_admin.rs `delete_agent`): its profile,
 /// browser, volumes, tools' token (an abandoned spare, a creation that failed for good). Whether its profile went.
 pub async fn discard_profile(config: &Config, id: &str, run: &Run) -> bool {
-    let mut env = std::collections::BTreeMap::new();
-    if !config.hermes.home.is_empty() {
-        env.insert("HERMES_HOME".to_string(), config.hermes.home.clone());
-    }
-    let command = vec![config.hermes.bin.clone(), "profile".into(), "delete".into(), id.to_string(), "--yes".into()];
-    if let Err(exc) = run(command, env).await {
-        // a folder cut short before Hermes made it a profile: ours alone (never a profile the person made)
-        let folder = profile_folder(config, id);
-        if folder.exists() {
-            if let Err(removed) = std::fs::remove_dir_all(&folder) {
-                tracing::warn!(agent = %id, error = %format!("{exc:#}; {removed}"), "agent's profile not removed");
-                return false;
+    if config.hermes.rust_agent {
+        if let Err(exc) = crate::profile_files::delete_profile_native(
+            std::path::Path::new(&crate::agents_admin::install_home(config)),
+            id,
+        ) {
+            tracing::warn!(agent = %id, error = %format!("{exc:#}"), "agent's profile not removed");
+            return false;
+        }
+    } else {
+        let mut env = std::collections::BTreeMap::new();
+        if !config.hermes.home.is_empty() {
+            env.insert("HERMES_HOME".to_string(), config.hermes.home.clone());
+        }
+        let command = vec![config.hermes.bin.clone(), "profile".into(), "delete".into(), id.to_string(), "--yes".into()];
+        if let Err(exc) = run(command, env).await {
+            // a folder cut short before Hermes made it a profile: ours alone (never a profile the person made)
+            let folder = profile_folder(config, id);
+            if folder.exists() {
+                if let Err(removed) = std::fs::remove_dir_all(&folder) {
+                    tracing::warn!(agent = %id, error = %format!("{exc:#}; {removed}"), "agent's profile not removed");
+                    return false;
+                }
             }
         }
     }

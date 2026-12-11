@@ -208,6 +208,18 @@ pub async fn at_start(config: &Config, run: &Run) -> bool {
         if missing.is_empty() {
             continue;
         }
+        if config.hermes.rust_agent {
+            let folder = crate::agents_admin::profile_folder(config, agent);
+            match crate::profile_files::set_toolsets(&folder, &missing, &[]) {
+                Ok(_) => turned += 1,
+                Err(exc) => {
+                    tracing::warn!(agent = %agent.name, error = %crate::agents_admin::tail(&exc.to_string(), 200),
+                        "the socle's tools not turned back on: again at the next start");
+                    return false;
+                }
+            }
+            continue;
+        }
         let env = crate::agents_admin::env_of(&[("HERMES_HOME", &crate::agents_admin::home_root(config, agent))]);
         let mut args: Vec<String> = [config.hermes.bin.as_str(), "-p", agent.name.as_str(), "tools", "enable"]
             .iter()

@@ -276,7 +276,7 @@ pub struct HermesInstall {
 
 impl HermesInstall {
     pub fn enabled(&self) -> bool {
-        !self.bin.is_empty() && !self.hub_url.is_empty()
+        !self.hub_url.is_empty() && (!self.bin.is_empty() || self.rust_agent)
     }
 }
 

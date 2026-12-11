@@ -684,7 +684,9 @@ pub async fn claim_server(
         // in the hub's config, which every agent is cloned from
         let hub = PathBuf::from(crate::agents_admin::install_home(&snapshot));
         write_model_files(&hub, &request.model, &snapshot.model_provider_order)?;
-        run(vec![snapshot.hermes.bin.clone(), "gateway".into(), "restart".into()], env.clone()).await?;
+        if !snapshot.hermes.rust_agent {
+            run(vec![snapshot.hermes.bin.clone(), "gateway".into(), "restart".into()], env.clone()).await?;
+        }
         let base_url = request
             .model
             .base_url

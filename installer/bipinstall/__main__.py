@@ -474,7 +474,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     say(ui.done("Your agents are set up (standalone Rust engine)."))
     status = finish(inst, machine, runner, args, steps, total, sandbox, desk=False)
     if status == 0 and not runner.dry:
-        rel_key = rustbridge.key(REPO) or ""
+        rel_key = migrations._release_cap_key()
         migrations._write_rust_switch_state(
             inst.home, "ok", backup_dir=None, attempts=0, bridge_release=rel_key, finalized=True
         )
@@ -815,9 +815,11 @@ def finish(inst: Install, machine: Machine, runner: hermes.Runner, args, steps, 
     start_service(machine.system, label, path, runner)
 
     say(ui.done("Bridge started."))
+    search_ok = True
+    search_error: Optional[str] = None
     if machine.system in ("linux", "macos"):
         from . import search as local_search
-        local_search.ensure_local_search(
+        search_res = local_search.ensure_local_search(
             inst.home,
             system_service=False,
             dry=runner.dry,
@@ -829,6 +831,10 @@ def finish(inst: Install, machine: Machine, runner: hermes.Runner, args, steps, 
                 else ui.note(m)
             ),
         )
+        if not runner.dry and search_res.get("status") in ("failed", "shared_system_unhealthy", "port_in_use"):
+            search_ok = False
+            search_error = str(search_res.get("message") or f"local web search failed ({search_res.get('status')})")
+            say(ui.fail(search_error))
     if inst.browser:
         step(next(steps), total, "Your agents' visible browser")
         say(ui.note("Preparing its image: Chrome, its desktop and the server that drives it (stealth-browser-mcp, fetched "
@@ -850,7 +856,7 @@ def finish(inst: Install, machine: Machine, runner: hermes.Runner, args, steps, 
             say(f"    systemctl --user restart {label}")
     if not inst.cloud:
         publish_on_tailnet(inst, machine, runner, args, steps, total, desk)
-    return checks_and_end(inst, runner, args, steps, total, bot_chat)
+    return checks_and_end(inst, runner, args, steps, total, bot_chat, search_ok=search_ok, search_error=search_error)
 
 
 def publish_on_tailnet(inst: Install, machine: Machine, runner: hermes.Runner, args, steps, total: int,
@@ -871,14 +877,59 @@ def publish_on_tailnet(inst: Install, machine: Machine, runner: hermes.Runner, a
             say(f"    sudo {command}")
 
 
-def checks_and_end(inst: Install, runner: hermes.Runner, args, steps, total: int, bot_chat: bool) -> int:
+def _probe_rust_engine(port: int, bridge_key: str, *, timeout: float = 15.0) -> Tuple[bool, str]:
+    """N2: verify `/v1/engine/probe` succeeds (`ok: true`) on a fresh Rust install before reporting ready."""
+    url = f"http://127.0.0.1:{port}/v1/engine/probe"
+    headers = {"Authorization": f"Bearer {bridge_key}"} if bridge_key else {}
+    deadline = time.monotonic() + timeout
+    last_err = "probe did not answer"
+    while True:
+        try:
+            resp = httpx.get(url, headers=headers, timeout=5.0)
+            try:
+                body = resp.json()
+            except Exception:
+                body = {}
+            if resp.status_code == 200 and isinstance(body, dict) and body.get("ok") is True:
+                return True, ""
+            detail = (body.get("error") or body.get("detail")) if isinstance(body, dict) else ""
+            last_err = str(detail or f"HTTP {resp.status_code}")
+        except Exception as exc:
+            last_err = str(exc)
+        if time.monotonic() >= deadline:
+            return False, last_err
+        time.sleep(1.0)
+
+
+def checks_and_end(
+    inst: Install,
+    runner: hermes.Runner,
+    args,
+    steps,
+    total: int,
+    bot_chat: bool,
+    *,
+    search_ok: bool = True,
+    search_error: Optional[str] = None,
+) -> int:
     step(next(steps), total, "Checks")
+    failed = False
     if not runner.dry:
         if inst.rust_agent:
             bridge_ok = wait_for(f"http://127.0.0.1:{inst.ports.bridge}/health")
+            probe_ok = False
+            probe_err = "bridge /health did not answer"
+            if bridge_ok:
+                probe_ok, probe_err = _probe_rust_engine(inst.ports.bridge, inst.bridge_key)
+            engine_ok = bridge_ok and probe_ok
             for agent in inst.agents:
-                state = "is ready" if bridge_ok else "isn't answering yet"
-                say((ui.done if bridge_ok else ui.fail)(f"{agent.display_name} {state}."))
+                state = "is ready" if engine_ok else f"failed engine check ({probe_err})"
+                say((ui.done if engine_ok else ui.fail)(f"{agent.display_name} {state}."))
+            if not engine_ok:
+                failed = True
+            if not search_ok:
+                say(ui.fail(f"Local web search did not start ({search_error or 'see logs'})."))
+                failed = True
         else:
             hub = f"http://127.0.0.1:{inst.hub_port}"
             for agent in inst.agents:
@@ -890,6 +941,9 @@ def checks_and_end(inst: Install, runner: hermes.Runner, args, steps, total: int
                     httpx.post(f"{url}/api/sessions", json={"title": "Bot Chat"},
                                headers={"Authorization": f"Bearer {agent.key}"}, timeout=10)
             wait_for(f"http://127.0.0.1:{inst.ports.bridge}/health")
+            if not search_ok:
+                say(ui.fail(f"Local web search did not start ({search_error or 'see logs'})."))
+                failed = True
     if inst.cloud:
         tidy(runner)
     if args.dry_run:
@@ -900,6 +954,9 @@ def checks_and_end(inst: Install, runner: hermes.Runner, args, steps, total: int
         say("\n--- bridge.toml ---")
         say(re.sub(r'(_key = )"[^"]*"', lambda m: f'{m.group(1)}"{hidden}"', bridge_toml(inst)))
         return 0
+    if failed:
+        say(ui.fail("Installation incomplete: fix the check(s) above and run this installer again."))
+        return 1
     if inst.cloud:
         if PROGRESS is not None:
             PROGRESS(total, total, "Ready", done=True)
