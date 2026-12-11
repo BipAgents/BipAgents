@@ -423,8 +423,11 @@ pub struct RustAgentRuntime {
     finished_order: Mutex<VecDeque<String>>,
     /// Sessions where auto-titling has already been triggered (prevents multi-turn races on fast conversations!).
     title_attempted: Mutex<HashSet<String>>,
-    /// Cached result of the live synthetic probe turn used by `/health` (`engine_ready`, TTL 15 s).
-    probe_cache: Mutex<Option<(std::time::Instant, bool)>>,
+    /// Cached lightweight health check for public `GET /health` (`(monotonic_at, epoch_checked_at, ok)`, TTL 240 s).
+    /// NEVER runs full-DB `PRAGMA quick_check` on public `/health` (cold 1 GB DB took 21.7 s in review B3!).
+    probe_cache: Mutex<Option<(std::time::Instant, f64, bool)>>,
+    /// Real turn liveness tracked with zero extra tokens: `(epoch_secs, last_ok, consecutive_failures)`.
+    last_turn: Mutex<Option<(f64, bool, u32)>>,
 }
 
 impl RustAgentRuntime {
@@ -438,7 +441,22 @@ impl RustAgentRuntime {
             finished_order: Mutex::new(VecDeque::new()),
             title_attempted: Mutex::new(HashSet::new()),
             probe_cache: Mutex::new(None),
+            last_turn: Mutex::new(None),
         }
+    }
+
+    fn record_real_turn(&self, ok: bool) {
+        let now = now_unix();
+        let mut lt = self.last_turn.lock().unwrap_or_else(|e| e.into_inner());
+        let fails = match *lt {
+            Some((_, _, prev)) if !ok => prev.saturating_add(1),
+            _ => if ok { 0 } else { 1 },
+        };
+        *lt = Some((now, ok, fails));
+    }
+
+    pub fn last_turn_status(&self) -> Option<(f64, bool)> {
+        self.last_turn.lock().unwrap_or_else(|e| e.into_inner()).map(|(at, ok, _)| (at, ok))
     }
 
     /// Attaches the in-process Axum router hosting the 7 bridge MCP servers (used in unit tests).
@@ -559,20 +577,15 @@ impl RustAgentRuntime {
             return Err("live engine probe turn did not complete".into());
         }
 
-        // 2. Verify live profile, builtin + bridge tools, and SQLite `state.db` for every configured agent
+        // 2. Verify live profile, builtin + bridge tools, and SQLite `state.db` integrity on a blocking thread
+        //    (NEVER block a Tokio worker thread with synchronous rusqlite I/O!).
         let mut agents_report = Map::new();
+        let mut db_paths: Vec<(String, std::path::PathBuf)> = Vec::new();
         for agent in cfg.agents.values() {
             let pdir = profile::resolve_profile_dir(&cfg, agent).0;
             let db_path = pdir.join("state.db");
             if db_path.is_file() {
-                let conn = rusqlite::Connection::open(&db_path)
-                    .map_err(|e| format!("agent {} state.db open failed: {e}", agent.name))?;
-                let check: String = conn
-                    .query_row("PRAGMA quick_check", [], |r| r.get(0))
-                    .map_err(|e| format!("agent {} state.db quick_check failed: {e}", agent.name))?;
-                if check != "ok" {
-                    return Err(format!("agent {} state.db quick_check: {check}", agent.name));
-                }
+                db_paths.push((agent.name.clone(), db_path));
             }
             let prof = profile::load_profile(&cfg, agent);
             let builtins = builtin_tools::builtin_tool_defs(&prof);
@@ -588,30 +601,103 @@ impl RustAgentRuntime {
                 json!({"builtin_tools": builtins.len(), "bridge_tools": bridge_tools.len()}),
             );
         }
+        if !db_paths.is_empty() {
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                for (name, db_path) in db_paths {
+                    let conn = rusqlite::Connection::open(&db_path)
+                        .map_err(|e| format!("agent {name} state.db open failed: {e}"))?;
+                    let _ = conn.busy_timeout(Duration::from_secs(2));
+                    let check: String = conn
+                        .query_row("PRAGMA quick_check", [], |r| r.get(0))
+                        .map_err(|e| format!("agent {name} state.db quick_check failed: {e}"))?;
+                    if check != "ok" {
+                        return Err(format!("agent {name} state.db quick_check: {check}"));
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| format!("probe quick_check task join: {e}"))??;
+        }
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
-        *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), true));
-        Ok(json!({
+        let checked_at = now_unix();
+        *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((std::time::Instant::now(), checked_at, true));
+        let mut out = json!({
             "ok": true,
             "engine": "rust",
+            "engine_checked_at": checked_at,
             "probe_turn_ms": elapsed_ms,
             "agents": agents_report,
-        }))
+        });
+        if let Some((at, ok)) = self.last_turn_status() {
+            out["last_turn_at"] = json!(at);
+            out["last_turn_ok"] = json!(ok);
+        }
+        Ok(out)
     }
 
-    /// Cached (15 s TTL) live engine readiness check for `GET /health` so `seat-agent.py` sees whether the Rust
-    /// engine actually responds to a short turn (not just whether the process exists).
-    pub async fn probe_ready_cached(&self) -> bool {
-        if let Some((at, ok)) = *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) {
-            if at.elapsed() < Duration::from_secs(15) {
-                return ok;
+    /// Lightweight, non-blocking readiness check for public `GET /health` (B3):
+    /// - Returns `(engine_ready, engine_checked_at, last_turn)` in < 1 ms from a 240 s cache (well inside
+    ///   Guichet's `ENGINE_FRESH = 600 s`).
+    /// - NEVER runs full-DB `PRAGMA quick_check` on public `/health` (a cold 1 GB DB took 21.7 s!); only runs
+    ///   a tiny `SELECT 1` inside `spawn_blocking` + verifies live tool registries in memory.
+    /// - Reflects real turn health (`last_turn_at`, `last_turn_ok`, zero extra tokens): marks `engine_ready = false`
+    ///   if 3+ consecutive real turns failed without a subsequent success.
+    pub async fn health_lightweight(&self) -> (bool, f64, Option<(f64, bool)>) {
+        let last_turn = *self.last_turn.lock().unwrap_or_else(|e| e.into_inner());
+        let turn_broken = last_turn.is_some_and(|(_, ok, fails)| !ok && fails >= 3);
+        let lt_public = last_turn.map(|(at, ok, _)| (at, ok));
+        if let Some((at, checked_at, ok)) = *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) {
+            if at.elapsed() < Duration::from_secs(240) {
+                let fresh_at = lt_public.map_or(checked_at, |(t, _)| checked_at.max(t));
+                return (ok && !turn_broken, fresh_at, lt_public);
             }
         }
-        let ok = tokio::time::timeout(Duration::from_secs(3), self.probe_live_turn())
-            .await
-            .is_ok_and(|r| r.is_ok());
-        *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), ok));
-        ok
+        let cfg = self.config.get();
+        let mut ok = all_agents_enabled(&cfg);
+        if ok {
+            let mut db_paths: Vec<std::path::PathBuf> = Vec::new();
+            for agent in cfg.agents.values() {
+                if crate::agent_tools::tools_for(&cfg, agent).is_empty() {
+                    ok = false;
+                    break;
+                }
+                let pdir = profile::resolve_profile_dir(&cfg, agent).0;
+                let db_path = pdir.join("state.db");
+                if db_path.is_file() {
+                    db_paths.push(db_path);
+                }
+            }
+            if ok && !db_paths.is_empty() {
+                let db_ok = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || {
+                        for db_path in db_paths {
+                            let Ok(conn) = rusqlite::Connection::open(&db_path) else { return false };
+                            let _ = conn.busy_timeout(Duration::from_millis(500));
+                            if conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0)).is_err() {
+                                return false;
+                            }
+                        }
+                        true
+                    }),
+                )
+                .await
+                .is_ok_and(|r| r.unwrap_or(false));
+                ok = db_ok;
+            }
+        }
+        let checked_at = now_unix();
+        *self.probe_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((std::time::Instant::now(), checked_at, ok));
+        let fresh_at = lt_public.map_or(checked_at, |(t, _)| checked_at.max(t));
+        (ok && !turn_broken, fresh_at, lt_public)
+    }
+
+    pub async fn probe_ready_cached(&self) -> bool {
+        self.health_lightweight().await.0
     }
 
     fn active_run_count(&self) -> usize {
@@ -968,6 +1054,7 @@ impl RustAgentRuntime {
         let db = match StateDb::open(&profile.profile_dir) {
             Ok(db) => db,
             Err(e) => {
+                self.record_real_turn(false);
                 handle.set_terminal("failed", String::new(), Some(format!("state.db error: {e}")), &CallUsage::default());
                 return;
             }
@@ -1148,6 +1235,7 @@ impl RustAgentRuntime {
             {
                 Ok(r) => r,
                 Err(e) => {
+                    self.record_real_turn(false);
                     settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::ZERO).await;
                     handle.set_terminal("failed", final_output, Some(e), &usage_tracker.snapshot());
                     return;
@@ -1179,6 +1267,7 @@ impl RustAgentRuntime {
                     None,
                     Some("content_refused"),
                 );
+                self.record_real_turn(true);
                 settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(2)).await;
                 handle.set_terminal("completed", refusal.into(), None, &usage_tracker.snapshot());
                 return;
@@ -1200,6 +1289,7 @@ impl RustAgentRuntime {
                 );
                 // Title ran concurrently with the LLM turn; wait briefly only if still finishing so its usage is
                 // recorded BEFORE `run.completed`!
+                self.record_real_turn(true);
                 settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(6)).await;
                 handle.set_terminal("completed", final_output, None, &usage_tracker.snapshot());
                 return;
@@ -1447,6 +1537,7 @@ impl RustAgentRuntime {
             }
         }
 
+        self.record_real_turn(true);
         settle_title_task(&mut title_task, &db, &session_id, &usage_tracker, Duration::from_secs(2)).await;
         handle.set_terminal(
             "completed",

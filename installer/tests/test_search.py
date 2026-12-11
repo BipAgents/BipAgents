@@ -334,6 +334,7 @@ def test_ensure_local_search_direct_fallback_on_no_podman_broken_rootless_and_ma
     r_mac = search.ensure_local_search(
         home_mac,
         system_service=False,
+        health_check=lambda _u: False,
         run_cmd=lambda argv: (mac_cmds.append(argv), subprocess.CompletedProcess(argv, 0, "ok\n", ""))[1],
         direct_installer=fake_direct_installer,
         verifier=lambda _u: {"ok": True},
@@ -400,3 +401,73 @@ def test_cloud_provisioning_wires_system_searxng():
     seat_agent = (repo_root / "installer" / "cloud" / "seat-agent.py").read_text(encoding="utf-8")
     assert "bipinstall.search ensure --system" in user_data
     assert '"bipinstall.search", "ensure", "--system"' in seat_agent
+
+
+def test_n2_macos_never_installs_over_service_already_listening_on_port(tmp_path):
+    """N2: On macOS, if SearXNG (or any other process) is already on the target port, never install a competing
+    KeepAlive LaunchAgent."""
+    import socket
+
+    ran = []
+    # Case A: healthy SearXNG already on port -> external_ready, zero launchctl calls
+    r1 = search.ensure_local_search(
+        tmp_path / "a",
+        system_os="Darwin",
+        port=18991,
+        say=lambda _: None,
+        health_check=lambda _u: True,
+        run_cmd=lambda argv: (ran.append(argv), subprocess.CompletedProcess(argv, 0, "", ""))[1],
+        direct_installer=lambda rel, _pin: (rel / "src", rel / "venv" / "bin" / "python"),
+        verifier=lambda _u: {"ok": True},
+    )
+    assert r1["status"] == "external_ready"
+    assert ran == []
+
+    # Case B: non-SearXNG TCP listener occupying port -> port_in_use, zero launchctl calls
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    port = sock.getsockname()[1]
+    try:
+        r2 = search.ensure_local_search(
+            tmp_path / "b",
+            system_os="Darwin",
+            port=port,
+            say=lambda _: None,
+            run_cmd=lambda argv: (ran.append(argv), subprocess.CompletedProcess(argv, 0, "", ""))[1],
+            direct_installer=lambda rel, _pin: (rel / "src", rel / "venv" / "bin" / "python"),
+            verifier=lambda _u: {"ok": True},
+        )
+    finally:
+        sock.close()
+    assert r2["status"] == "port_in_use"
+    assert ran == []
+
+
+def test_searxng_requirements_lock_has_pinned_sha256_hashes_and_used_with_require_hashes(tmp_path):
+    """Direct SearXNG installs use pinned transitive SHA-256 hashes (`--require-hashes --no-deps`)."""
+    pin = search.load_searxng_pin()
+    assert search.REQUIREMENTS_LOCK_FILE.is_file()
+    assert search._lockfile_matches_commit(search.REQUIREMENTS_LOCK_FILE, pin["git_commit"])
+    cmds = []
+
+    def fake_exec(argv):
+        cmds.append(argv)
+        if argv[:3] == ["git", "-C", str(tmp_path / "rel" / "src")] and "rev-parse" in argv:
+            return subprocess.CompletedProcess(argv, 0, pin["git_commit"] + "\n", "")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    search._install_direct_release(tmp_path / "rel", pin, fake_exec)
+    pip_cmds = [c for c in cmds if "install" in c]
+    assert len(pip_cmds) == 1
+    assert "--require-hashes" in pip_cmds[0]
+    assert "--no-deps" in pip_cmds[0]
+    assert str(search.REQUIREMENTS_LOCK_FILE) in pip_cmds[0]
+
+
+def test_n6_conftest_blocks_real_launchctl_and_systemctl():
+    """N6: installer test suite must never accidentally run real launchctl/systemctl on the host."""
+    with pytest.raises(RuntimeError, match="N6 test isolation guard"):
+        subprocess.run(["launchctl", "list"], check=False)
+    with pytest.raises(RuntimeError, match="N6 test isolation guard"):
+        subprocess.run(["systemctl", "--user", "status"], check=False)

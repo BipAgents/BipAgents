@@ -143,6 +143,7 @@ pub fn backup_place_before_switch(config: &Config, bridge_toml: Option<&Path>) -
     let mut backed_profiles = Vec::new();
     let mut session_counts = serde_json::Map::new();
     let mut session_ids = serde_json::Map::new();
+    let scratch = scratch_session_ids(config);
     for agent in config.agents.values() {
         let pdir = super::profile::resolve_profile_dir(config, agent).0;
         if !pdir.is_dir() {
@@ -155,13 +156,14 @@ pub fn backup_place_before_switch(config: &Config, bridge_toml: Option<&Path>) -
             copy_dir_recursive_readonly_src(&pdir.join("memories"), &dst.join("memories"), true)?;
         }
         let db_path = pdir.join("state.db");
-        // D2: NEVER swallow SQLite read/lock errors with unwrap_or(0) — fail backup cleanly!
-        let ids = non_ghost_session_ids(&db_path)?;
+        // D2 + D3: NEVER swallow SQLite read/lock errors; exclude empty ghosts & Live scratch sessions!
+        let ids = non_ghost_session_ids(&db_path, &agent.name, &scratch)?;
         session_counts.insert(agent.name.clone(), json!(ids.len()));
         session_ids.insert(agent.name.clone(), json!(ids));
         backed_profiles.push(agent.name.clone());
     }
-    let vault_non_card_count = count_master_vault_non_cards(config);
+    // D2: fail backup cleanly if master vault cannot be read (never write `null` to skip vault check).
+    let vault_non_card_count = count_master_vault_non_cards(config)?;
     let manifest = json!({
         "created_at": timestamp_slug(),
         "bridge_toml": bridge_toml.map(|p| p.display().to_string()),
@@ -252,11 +254,12 @@ pub fn rollback_latest_backup(config: &Config, bridge_toml: &Path) -> Result<Pat
             candidates.pop()
         });
 
-    // Non-destructive in-place edit: preserve ALL agents & changes made after the switch!
+    // N3: NEVER truncate bridge.toml in-place! Use `config::update_source` (flock + TOML validation +
+    // atomic temp/fsync/rename + `bridge.toml.last-good` refresh) so a full disk leaves the old file intact
+    // and `last-good` never reverts the rollback back to `rust_agent = true`.
     if bridge_toml.is_file() {
-        let raw = std::fs::read_to_string(bridge_toml).map_err(|e| e.to_string())?;
-        let updated = set_rust_agent_in_toml(&raw, false);
-        crate::py::write_with_mode(&bridge_toml.to_string_lossy(), updated.as_bytes(), 0o600)
+        let path_str = bridge_toml.to_string_lossy().into_owned();
+        crate::config::update_source(&path_str, |raw| Ok(set_rust_agent_in_toml(raw, false)))
             .map_err(|e| e.to_string())?;
         return Ok(latest.unwrap_or_else(|| bridge_toml.to_path_buf()));
     }
@@ -366,11 +369,13 @@ pub fn finalize_after_verify(config: &Config, backup_dir: Option<&Path>) -> Resu
         dirs.push(hub_dir);
     }
     let mut purged_cards = 0usize;
+    let mut errors: Vec<String> = Vec::new();
     for dir in dirs {
         let vdir = dir.join("vault");
         if vdir.join("vault.json.enc").is_file() {
-            if let Ok(n) = super::browser_vault::purge_payment_cards_from_hermes_vault(&vdir) {
-                purged_cards += n;
+            match super::browser_vault::purge_payment_cards_from_hermes_vault(&vdir) {
+                Ok(n) => purged_cards += n,
+                Err(e) => errors.push(format!("purge cards in {}: {e}", vdir.display())),
             }
         }
     }
@@ -381,9 +386,11 @@ pub fn finalize_after_verify(config: &Config, backup_dir: Option<&Path>) -> Resu
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("pre-rust-agent-"))
-            && std::fs::remove_dir_all(bd).is_ok()
         {
-            removed_backups += 1;
+            match std::fs::remove_dir_all(bd) {
+                Ok(()) => removed_backups += 1,
+                Err(e) => errors.push(format!("remove backup {}: {e}", bd.display())),
+            }
         }
     }
     let backups_parent = PathBuf::from(config.data_dir()).join("backups");
@@ -394,11 +401,16 @@ pub fn finalize_after_verify(config: &Config, backup_dir: Option<&Path>) -> Resu
                 && p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with("pre-rust-agent-"))
-                && std::fs::remove_dir_all(&p).is_ok()
             {
-                removed_backups += 1;
+                match std::fs::remove_dir_all(&p) {
+                    Ok(()) => removed_backups += 1,
+                    Err(e) => errors.push(format!("remove backup {}: {e}", p.display())),
+                }
             }
         }
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
     }
     Ok(json!({
         "ok": true,
@@ -598,7 +610,7 @@ pub fn cli(args: &[String]) -> i32 {
         }
     };
     // Update manifest with post-merge non-card vault count so `rust-verify` checks no item was lost.
-    if let Some(after_vault) = count_master_vault_non_cards(&cfg) {
+    if let Ok(after_vault) = count_master_vault_non_cards(&cfg) {
         let mpath = backup_dir.join("manifest.json");
         if let Ok(raw) = std::fs::read_to_string(&mpath) {
             if let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) {
@@ -698,10 +710,34 @@ pub fn register_imported_agents_in_toml(bridge_toml: &Path, cfg: &Config, agents
     Ok(added)
 }
 
-/// Returns sorted IDs of all real (non-ghost, non-empty) conversations in `state.db` (D2 + D3):
-/// excludes empty ghost rows (which `live_brief.rs::sweep_ghosts` deletes 20s after bridge start) so
-/// ghost sweeping never causes a false rollback, while propagating any SQLite open/lock error!
-fn non_ghost_session_ids(db_path: &Path) -> Result<Vec<String>, String> {
+/// Reads throwaway Live scratch session IDs (`<data_dir>/briefs/scratch.json`, `live_brief.rs`) so
+/// `sweep_scratch` at bridge boot never causes a false rollback (D3 / N7).
+fn scratch_session_ids(config: &Config) -> std::collections::HashSet<(String, String)> {
+    let path = PathBuf::from(config.data_dir()).join("briefs").join("scratch.json");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return std::collections::HashSet::new();
+    };
+    let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+        return std::collections::HashSet::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|v| {
+            let agent = v.get("agent")?.as_str()?.to_string();
+            let session = v.get("session")?.as_str()?.to_string();
+            Some((agent, session))
+        })
+        .collect()
+}
+
+/// Returns sorted IDs of all real (non-ghost, non-empty, non-scratch) conversations in `state.db` (D2 + D3):
+/// excludes empty ghost rows (`live_brief.rs::sweep_ghosts` at +20s) and throwaway Live scratch rows
+/// (`briefs/scratch.json`, swept at boot) while propagating any SQLite open/lock/read error!
+fn non_ghost_session_ids(
+    db_path: &Path,
+    agent_name: &str,
+    scratch: &std::collections::HashSet<(String, String)>,
+) -> Result<Vec<String>, String> {
     if !db_path.is_file() {
         return Ok(Vec::new());
     }
@@ -724,7 +760,7 @@ fn non_ghost_session_ids(db_path: &Path) -> Result<Vec<String>, String> {
             [],
             |r| r.get(0),
         )
-        .unwrap_or(0);
+        .map_err(|e| format!("inspect state.db messages table: {e}"))?;
     let mut ids = Vec::new();
     if has_messages > 0 {
         let mut stmt = conn
@@ -734,7 +770,10 @@ fn non_ghost_session_ids(db_path: &Path) -> Result<Vec<String>, String> {
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| format!("read non-ghost sessions: {e}"))?;
         for row in rows {
-            ids.push(row.map_err(|e| format!("row: {e}"))?);
+            let id = row.map_err(|e| format!("row: {e}"))?;
+            if !scratch.contains(&(agent_name.to_string(), id.clone())) {
+                ids.push(id);
+            }
         }
     } else {
         let mut stmt = conn
@@ -744,18 +783,23 @@ fn non_ghost_session_ids(db_path: &Path) -> Result<Vec<String>, String> {
             .query_map([], |r| r.get::<_, String>(0))
             .map_err(|e| format!("read sessions: {e}"))?;
         for row in rows {
-            ids.push(row.map_err(|e| format!("row: {e}"))?);
+            let id = row.map_err(|e| format!("row: {e}"))?;
+            if !scratch.contains(&(agent_name.to_string(), id.clone())) {
+                ids.push(id);
+            }
         }
     }
     Ok(ids)
 }
 
-fn count_master_vault_non_cards(config: &Config) -> Option<u64> {
+fn count_master_vault_non_cards(config: &Config) -> Result<u64, String> {
     let master_dir = PathBuf::from(config.data_dir()).join("vault");
     let master = Vault::new(&master_dir.to_string_lossy());
-    let items = master.try_items().ok()?;
+    let items = master
+        .try_items()
+        .map_err(|e| format!("master vault unreadable: {e}"))?;
     let n = items.iter().filter(|it| it.kind != "payment").count();
-    Some(n as u64)
+    Ok(n as u64)
 }
 
 fn load_backup_manifest(config: &Config, explicit_dir: Option<&Path>) -> Result<serde_json::Value, String> {
@@ -793,14 +837,18 @@ fn search_result_has_hits(raw_json: &str) -> bool {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(raw_json) else {
         return false;
     };
-    if let Some(arr) = v.get("results").and_then(|r| r.as_array()) {
-        return !arr.is_empty();
+    if v.get("results").and_then(|r| r.as_array()).is_some_and(|a| !a.is_empty()) {
+        return true;
     }
-    if let Some(arr) = v.get("web").and_then(|w| w.get("results")).and_then(|r| r.as_array()) {
-        return !arr.is_empty();
+    // N1: real SearXNG `engines=wikipedia` returns an infobox (`infoboxes: [...]`) with `results: []`!
+    if v.get("infoboxes").and_then(|r| r.as_array()).is_some_and(|a| !a.is_empty()) {
+        return true;
     }
-    if let Some(arr) = v.get("data").and_then(|d| d.get("web")).and_then(|r| r.as_array()) {
-        return !arr.is_empty();
+    if v.get("web").and_then(|w| w.get("results")).and_then(|r| r.as_array()).is_some_and(|a| !a.is_empty()) {
+        return true;
+    }
+    if v.get("data").and_then(|d| d.get("web")).and_then(|r| r.as_array()).is_some_and(|a| !a.is_empty()) {
+        return true;
     }
     false
 }
@@ -897,19 +945,29 @@ pub async fn verify_post_switch(
             return Err(format!("GET /v1/agents returned HTTP {}", agents_resp.status()));
         }
 
-        let threads_resp = http
-            .get(format!("{base}/v1/threads"))
-            .header("Authorization", &auth)
-            .send()
-            .await
-            .map_err(|e| format!("GET /v1/threads failed: {e}"))?;
-        if !threads_resp.status().is_success() {
-            return Err(format!("GET /v1/threads returned HTTP {}", threads_resp.status()));
+        // N0: real bridge `GET /v1/threads` REQUIRES `?agent=<name>` (otherwise HTTP 422 `agent is required`)!
+        for agent_name in cfg.agents.keys() {
+            let threads_resp = http
+                .get(format!("{base}/v1/threads"))
+                .query(&[("agent", agent_name.as_str())])
+                .header("Authorization", &auth)
+                .send()
+                .await
+                .map_err(|e| format!("GET /v1/threads?agent={agent_name} failed: {e}"))?;
+            if !threads_resp.status().is_success() {
+                return Err(format!(
+                    "GET /v1/threads?agent={agent_name} returned HTTP {}",
+                    threads_resp.status()
+                ));
+            }
+            let threads_json: serde_json::Value = threads_resp
+                .json()
+                .await
+                .map_err(|e| format!("GET /v1/threads?agent={agent_name} invalid JSON: {e}"))?;
+            if threads_json.get("threads").and_then(|v| v.as_array()).is_none() {
+                return Err(format!("GET /v1/threads?agent={agent_name} missing threads array"));
+            }
         }
-        let _threads_json: serde_json::Value = threads_resp
-            .json()
-            .await
-            .map_err(|e| format!("GET /v1/threads invalid JSON: {e}"))?;
 
         let vault_resp = http
             .get(format!("{base}/v1/vault"))
@@ -933,10 +991,9 @@ pub async fn verify_post_switch(
             .filter(|it| it.get("kind").and_then(|v| v.as_str()) != Some("payment"))
             .count() as u64;
         (true, count, Some(probe_body))
-    } else if let Some(n) = count_master_vault_non_cards(cfg) {
-        (true, n, None)
     } else {
-        return Err("master vault could not be opened".into());
+        let n = count_master_vault_non_cards(cfg)?;
+        (true, n, None)
     };
 
     if let Some(min_vault) = baseline_vault {
@@ -951,6 +1008,7 @@ pub async fn verify_post_switch(
     let mut conv_report = serde_json::Map::new();
     let mut tools_report = serde_json::Map::new();
     let mut first_profile = None;
+    let scratch = scratch_session_ids(cfg);
     for agent in cfg.agents.values() {
         let pdir = super::profile::resolve_profile_dir(cfg, agent).0;
         let db_path = pdir.join("state.db");
@@ -964,7 +1022,7 @@ pub async fn verify_post_switch(
                 return Err(format!("agent {} state.db integrity failed: {integrity}", agent.name));
             }
         }
-        let current_ids = non_ghost_session_ids(&db_path)?;
+        let current_ids = non_ghost_session_ids(&db_path, &agent.name, &scratch)?;
         let current_set: std::collections::HashSet<&str> = current_ids.iter().map(String::as_str).collect();
         if let Some(expected_arr) = baseline_session_ids
             .and_then(|m| m.get(&agent.name))

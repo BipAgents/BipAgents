@@ -314,7 +314,7 @@ def main(argv: List[str]) -> int:
             return _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config)
     except migrations.NotYet as exc:
         say(ui.note(str(exc)))
-        return 0
+        return 75   # EX_TEMPFAIL: update did not run (another update holds update.lock)
 
 
 def _main_locked(args, runner, ask, commands, venv, bridge_restart, find_config) -> int:

@@ -2600,7 +2600,10 @@ fn parity_122_tool_started_preview_triggers_runs_page_read_for_batched_tool_call
 
 #[tokio::test]
 async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_search() {
-    use super::migrate::{backup_place_before_switch, finalize_after_verify, merge_hermes_vault_copies, verify_post_switch};
+    use super::migrate::{
+        backup_place_before_switch, finalize_after_verify, merge_hermes_vault_copies, rollback_latest_backup,
+        verify_post_switch,
+    };
     use super::state_db::StateDb;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -2609,20 +2612,29 @@ async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_se
     let prof_dir = hub_dir.join("profiles").join("vie");
     std::fs::create_dir_all(&prof_dir).unwrap();
     std::fs::create_dir_all(data_dir.join("vault")).unwrap();
+    std::fs::create_dir_all(data_dir.join("briefs")).unwrap();
     std::fs::write(prof_dir.join("config.yaml"), "model:\n  default: glm-5.3-flash\n").unwrap();
     // D5: put a plaintext vault.key in master vault -> must NEVER be copied into backups!
     std::fs::write(data_dir.join("vault").join("vault.key"), "secret-plaintext-key").unwrap();
 
-    // Seed 2 REAL conversations (with messages) + 1 empty GHOST session (D3)
+    // Seed 2 REAL conversations + 1 empty GHOST session (D3) + 1 Live SCRATCH session with messages (N7)
     let db = StateDb::open(&prof_dir).unwrap();
     let s1 = db.create_session("Conv 1", "vie", Some("glm-5.3-flash")).unwrap();
     let s2 = db.create_session("Conv 2", "vie", Some("glm-5.3-flash")).unwrap();
     let s_ghost = db.create_session("Ghost Empty", "vie", Some("glm-5.3-flash")).unwrap();
+    let s_scratch = db.create_session("Live Scratch", "vie", Some("glm-5.3-flash")).unwrap();
     db.append_message(&s1, "user", Some("Bonjour"), None, None, None, None, None, None, None).unwrap();
     db.append_message(&s2, "user", Some("Salut"), None, None, None, None, None, None, None).unwrap();
+    db.append_message(&s_scratch, "user", Some("warm up"), None, None, None, None, None, None, None).unwrap();
     drop(db);
+    std::fs::write(
+        data_dir.join("briefs").join("scratch.json"),
+        json!([{"agent": "vie", "session": s_scratch, "at": 1700000000.0}]).to_string(),
+    )
+    .unwrap();
 
-    // Mock local SearXNG HTTP server (/healthz 200, / 404, /search?engines=wikipedia JSON)
+    // N1: SearXNG fixture CALIBRATED ON REAL SEARXNG 41017942909e `engines=wikipedia` response:
+    // Wikipedia returns `results: []` and `infoboxes: [{...}]`!
     let fail_search = Arc::new(AtomicUsize::new(0));
     let fail_flag = fail_search.clone();
     let searx_app = axum::Router::new()
@@ -2634,11 +2646,22 @@ async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_se
                 let fail = fail_flag.clone();
                 async move {
                     if fail.load(Ordering::SeqCst) > 0 {
-                        return axum::Json(json!({"results": []}));
+                        return axum::Json(json!({"results": [], "infoboxes": [], "unresponsive_engines": []}));
                     }
                     let q = params.get("q").cloned().unwrap_or_default();
+                    let lang = params.get("language").cloned().unwrap_or_default();
                     axum::Json(json!({
-                        "results": [{"title": format!("Hit for {q}"), "url": "https://fr.wikipedia.org/wiki/Test", "content": "ok"}]
+                        "query": q,
+                        "number_of_results": 0,
+                        "results": [],
+                        "infoboxes": [{
+                            "infobox": format!("Wikipedia ({lang}): {q}"),
+                            "id": "https://fr.wikipedia.org/wiki/Tour_Eiffel",
+                            "content": "La tour Eiffel est une tour de fer puddlé...",
+                            "engine": "wikipedia",
+                            "engines": ["wikipedia"]
+                        }],
+                        "unresponsive_engines": []
                     }))
                 }
             }),
@@ -2666,9 +2689,18 @@ async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_se
             ..Default::default()
         },
     );
+    let bridge_toml = tmp.path().join("bridge.toml");
+    std::fs::write(
+        &bridge_toml,
+        format!(
+            "bridge_key = \"test-bridge-key\"\n[hermes]\nhome = \"{}\"\nrust_agent = false\n[agents.vie]\nhermes_url = \"http://127.0.0.1:8642/p/vie\"\nhermes_key = \"test-hermes-key\"\n",
+            hub_dir.display()
+        ),
+    )
+    .unwrap();
 
-    // 1. Pre-switch backup captures ONLY non-ghost sessions (2, NOT 3!) and NEVER copies plaintext vault.key (D5)
-    let backup_dir = backup_place_before_switch(&cfg, None).unwrap();
+    // 1. Pre-switch backup captures ONLY non-ghost, non-scratch sessions (2, NOT 4!) and NEVER copies plaintext vault.key (D5)
+    let backup_dir = backup_place_before_switch(&cfg, Some(&bridge_toml)).unwrap();
     assert!(!backup_dir.join("vault").join("vault.key").exists(), "D5: plaintext vault.key must NEVER be backed up");
     let manifest: Value =
         serde_json::from_str(&std::fs::read_to_string(backup_dir.join("manifest.json")).unwrap()).unwrap();
@@ -2680,70 +2712,56 @@ async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_se
     std::fs::create_dir_all(&empty_dir).unwrap();
     assert!(verify_post_switch(&cfg, true, false, Some(&empty_dir)).await.is_err());
 
-    // 3. D3: deleting the empty ghost session (like live_brief sweep_ghosts 20s after boot) MUST STILL PASS!
+    // 3. D3 + N7: deleting BOTH empty ghost AND Live scratch session MUST STILL PASS!
     let conn = rusqlite::Connection::open(prof_dir.join("state.db")).unwrap();
-    conn.execute("DELETE FROM sessions WHERE id = ?1", [&s_ghost]).unwrap();
+    conn.execute("DELETE FROM messages WHERE session_id IN (?1, ?2)", [&s_ghost, &s_scratch]).unwrap();
+    conn.execute("DELETE FROM sessions WHERE id IN (?1, ?2)", [&s_ghost, &s_scratch]).unwrap();
     drop(conn);
-    let ok = verify_post_switch(&cfg, true, false, Some(&backup_dir)).await.expect("must pass after ghost sweep");
+    let ok = verify_post_switch(&cfg, true, false, Some(&backup_dir)).await.expect("must pass after ghost+scratch sweep");
     assert_eq!(ok["ok"], json!(true));
     assert_eq!(ok["conversations"]["vie"], json!(2));
     assert_eq!(ok["search"]["ok"], json!(true));
 
-    // 4. D1: live HTTP bridge declaring engine="hermes" OR failing /v1/engine/probe MUST fail!
-    let fake_mode = Arc::new(AtomicUsize::new(0)); // 0 = old hermes bridge, 1 = probe 500, 2 = healthy rust
-    let fm = fake_mode.clone();
-    let fake_bridge = axum::Router::new()
-        .route(
-            "/health",
-            axum::routing::get({
-                let fm = fm.clone();
-                move || {
-                    let m = fm.load(Ordering::SeqCst);
-                    async move {
-                        if m == 0 {
-                            axum::Json(json!({"ok": true, "engine": "hermes", "engine_ready": true}))
-                        } else {
-                            axum::Json(json!({"ok": true, "engine": "rust", "engine_ready": true}))
-                        }
-                    }
-                }
-            }),
-        )
-        .route(
-            "/v1/engine/probe",
-            axum::routing::get({
-                let fm = fm.clone();
-                move || {
-                    let m = fm.load(Ordering::SeqCst);
-                    async move {
-                        if m == 2 {
-                            (axum::http::StatusCode::OK, axum::Json(json!({"ok": true, "engine": "rust"})))
-                        } else {
-                            (axum::http::StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({"ok": false})))
-                        }
-                    }
-                }
-            }),
-        )
-        .route("/v1/agents", axum::routing::get(|| async { axum::Json(json!({"agents": []})) }))
-        .route("/v1/threads", axum::routing::get(|| async { axum::Json(json!({"threads": []})) }))
-        .route("/v1/vault", axum::routing::get(|| async { axum::Json(json!({"items": []})) }));
+    // 4. N0 + N1 + B3 + D1: test against the REAL bridge Axum router (`crate::app::assemble(real_state)`)!
+    //    No uncalibrated fake HTTP routes: bare `/v1/threads` really returns 422 here!
     let b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     cfg.port = b_listener.local_addr().unwrap().port();
+    let real_state = crate::app::AppState(Arc::new(crate::app::Services::new(cfg.clone()).unwrap()));
+    let real_router = crate::app::assemble(&real_state);
     let b_srv = tokio::spawn(async move {
-        let _ = axum::serve(b_listener, fake_bridge).await;
+        let _ = axum::serve(b_listener, real_router).await;
     });
-    // D1b: /v1/engine/probe 500 -> fails immediately!
-    fake_mode.store(1, Ordering::SeqCst);
-    let err_probe = verify_post_switch(&cfg, true, true, Some(&backup_dir)).await.unwrap_err();
-    assert!(err_probe.contains("engine probe failed"), "{err_probe}");
-    // D1c: healthy rust live bridge -> passes!
-    fake_mode.store(2, Ordering::SeqCst);
-    let ok_live = verify_post_switch(&cfg, true, true, Some(&backup_dir)).await.expect("live rust bridge passes");
+    // Confirm bare /v1/threads really returns 422 on the real router (proving N0 is exercised for real)
+    let bare_status = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/v1/threads", cfg.port))
+        .header("Authorization", "Bearer test-bridge-key")
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(bare_status, reqwest::StatusCode::UNPROCESSABLE_ENTITY, "real router must require ?agent=");
+
+    // Confirm /health is lightweight and exposes engine, engine_ready, engine_checked_at (B3)
+    let hbody: Value = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/health", cfg.port))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hbody["engine"], json!("rust"));
+    assert_eq!(hbody["engine_ready"], json!(true));
+    assert!(hbody["engine_checked_at"].as_f64().is_some_and(|t| t > 1_700_000_000.0));
+
+    // Full verify_post_switch against REAL router + REAL Wikipedia infobox response MUST PASS!
+    let ok_live = verify_post_switch(&cfg, true, true, Some(&backup_dir))
+        .await
+        .expect("real bridge router + real SearXNG Wikipedia infobox must pass");
     assert_eq!(ok_live["live_probe"]["engine"], json!("rust"));
     b_srv.abort();
 
-    // 5. Fails if FR/EN search returns 0 results
+    // 5. Fails if FR/EN search returns 0 results AND 0 infoboxes
     fail_search.store(1, Ordering::SeqCst);
     let err_search = verify_post_switch(&cfg, true, false, Some(&backup_dir)).await.unwrap_err();
     assert!(err_search.contains("0 usable results"), "{err_search}");
@@ -2759,8 +2777,19 @@ async fn step3e_verify_post_switch_checks_conversations_vault_tools_and_fr_en_se
     std::fs::write(prof_dir.join("vault").join("vault.json.enc"), "corrupt-ciphertext").unwrap();
     let err_vault = merge_hermes_vault_copies(&cfg).unwrap_err();
     assert!(err_vault.contains("unreadable Hermes vault copy"), "{err_vault}");
+    // Remove corrupt copy so finalize_after_verify succeeds cleanly (N4: finalize now fails on corrupt copies!)
+    let _ = std::fs::remove_dir_all(prof_dir.join("vault"));
 
-    // 8. D5: finalize_after_verify removes temporary backup folder completely
+    // 8. N3: rollback_latest_backup writes atomically via config::update_source AND refreshes bridge.toml.last-good!
+    let flipped = std::fs::read_to_string(&bridge_toml).unwrap().replace("rust_agent = false", "rust_agent = true");
+    std::fs::write(&bridge_toml, &flipped).unwrap();
+    std::fs::write(tmp.path().join("bridge.toml.last-good"), &flipped).unwrap();
+    rollback_latest_backup(&cfg, &bridge_toml).expect("atomic rollback succeeds");
+    assert!(std::fs::read_to_string(&bridge_toml).unwrap().contains("rust_agent = false"));
+    let last_good = std::fs::read_to_string(tmp.path().join("bridge.toml.last-good")).unwrap();
+    assert!(last_good.contains("rust_agent = false"), "N3: bridge.toml.last-good must also flip to false!");
+
+    // 9. D5: finalize_after_verify removes temporary backup folder completely
     let fin = finalize_after_verify(&cfg, Some(&backup_dir)).unwrap();
     assert_eq!(fin["ok"], json!(true));
     assert!(!backup_dir.exists(), "D5: temporary backup must be deleted after finalize");

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 
 from bipinstall import bridgeconf, hermes, migrations, update
@@ -491,3 +492,188 @@ def test_seat_agent_detects_rust_agent_and_switch_failure(tmp_path: Path) -> Non
     assert mod.rust_switch_failed(str(tmp_path)) == "vault check failed"
     migrations._write_rust_switch_state(tmp_path, "ok")
     assert mod.rust_switch_failed(str(tmp_path)) is None
+
+
+def test_seat_agent_emits_all_guichet_watch_fields_and_n8_port_default(tmp_path: Path, monkeypatch) -> None:
+    """B3 + N5 + N8: seat-agent emits exact Guichet watch.rs fields, defaults port to 8643,
+    and reads migrations.json fallback when rust-switch.json cannot be written."""
+    import http.server
+    import pwd
+    import threading
+
+    mod = _load_seat_agent()
+
+    # N8: default bridge port is 8643 (matches bridge-rs DEFAULT_PORT), never 8765
+    assert mod._bridge_port(str(tmp_path)) == 8643
+
+    # Serve a real local HTTP /health returning the exact Rust bridge payload
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = json.dumps({
+                "ok": True,
+                "engine": "rust",
+                "engine_ready": True,
+                "engine_checked_at": 1765400500.0,
+                "last_turn_at": 1765400490.0,
+                "last_turn_ok": True,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        cfg_dir = tmp_path / ".config" / "bipagents"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "bridge.toml").write_text(f"port = {port}\n[hermes]\nrust_agent = true\n", encoding="utf-8")
+
+        # N5 fallback: read failure from .local/share/bipagents/migrations.json when rust-switch.json is absent
+        share_dir = tmp_path / ".local" / "share" / "bipagents"
+        share_dir.mkdir(parents=True)
+        (share_dir / "migrations.json").write_text(
+            json.dumps({
+                "_rust_switch_fallback": {
+                    "state": "failed",
+                    "phase": "verify",
+                    "error": "verify failed: /v1/threads HTTP 500",
+                    "rolled_back": True,
+                    "at": 1765400000,
+                }
+            }),
+            encoding="utf-8",
+        )
+        fb = mod.rust_switch_beat_fields(str(tmp_path))
+        assert fb["rust_switch_failed"] == "verify failed: /v1/threads HTTP 500"
+        assert fb["rust_switch_at"] == 1765400000.0
+        assert fb["rust_rolled_back"] is True
+
+        # N5: stuck `switching` state is ALSO reported to Guichet
+        st_dir = tmp_path / ".local" / "state" / "bipagents"
+        st_dir.mkdir(parents=True)
+        (st_dir / "rust-switch.json").write_text(
+            json.dumps({"state": "switching", "phase": "switching", "at": 1765400123}),
+            encoding="utf-8",
+        )
+        sw = mod.rust_switch_beat_fields(str(tmp_path))
+        assert "interrupted" in sw["rust_switch_failed"]
+        assert sw["rust_switch_at"] == 1765400123.0
+
+        # B3: seat-agent.health() exposes all 6 Guichet watch.rs fields for Rust seats
+        def fake_getpwnam(name):
+            if name == "bip":
+                return pwd.struct_passwd(("bip", "x", 1000, 1000, "", str(tmp_path), "/bin/bash"))
+            raise KeyError(name)
+
+        monkeypatch.setattr(mod.pwd, "getpwnam", fake_getpwnam)
+        monkeypatch.setattr(mod, "door_open", lambda p: p == 443)
+        monkeypatch.setattr(mod, "running", lambda uid, words: uid == 1000 and words == ("bipbridge",))
+        h = mod.health()["1"]
+        assert h["up"] is True
+        assert h["hermes"] is True
+        assert h["engine"] == "rust"
+        assert h["engine_ok"] is True
+        assert h["engine_checked_at"] == 1765400500.0
+        assert "interrupted" in h["rust_switch_failed"]
+        assert h["rust_switch_at"] == 1765400123.0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_n3_n4_n5_n7_n9_regressions(tmp_path: Path, monkeypatch) -> None:
+    """Permanent regression checks for N3 (no dual engine + last-good updated), N4/N9 (finalize retried on next
+    update without unmark), N5 (fallback into migrations.json), and N7 (update.lock error -> NotYet + upgrade exit 75)."""
+    from bipinstall import drain, rustbridge, search, upgrade
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("BIPAGENTS_RUST_AGENT", raising=False)
+    monkeypatch.delenv("BIPAGENTS_KEEP_HERMES", raising=False)
+    monkeypatch.delenv("BIPAGENTS_FORCE_RUST_SWITCH", raising=False)
+    monkeypatch.setattr(migrations, "STATE", tmp_path / "migrations.json")
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+
+    cfg_dir = tmp_path / ".config" / "bipagents"
+    cfg_dir.mkdir(parents=True)
+    units = tmp_path / ".config" / "systemd" / "user"
+    units.mkdir(parents=True)
+    (units / "hermes-gateway.service").write_text("[Unit]\n", encoding="utf-8")
+    hd = tmp_path / ".hermes"
+    (hd / "profiles" / "a").mkdir(parents=True)
+    (hd / "config.yaml").write_text("model:\n  default: glm\n", encoding="utf-8")
+    cfg = cfg_dir / "bridge.toml"
+    cfg.write_text(
+        f'bridge_key = "k"\n[hermes]\nhome = "{hd}"\n[agents.a]\nhermes_url = "http://127.0.0.1:8642/p/a"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(drain, "until_quiet", lambda **k: "")
+    monkeypatch.setattr(drain, "done", lambda *a, **k: None)
+    monkeypatch.setattr(search, "ensure_local_search", lambda *a, **k: {"status": "shared_system"})
+    monkeypatch.setattr(search, "configure_hermes_local_search", lambda *a, **k: None)
+    monkeypatch.setattr(rustbridge, "restart", lambda _h: None)
+
+    systemctl_calls = []
+    orig_run = hermes.Runner.run
+
+    def fake_run(self, args, **kw):
+        if isinstance(args, list) and args and args[0] in ("systemctl", "launchctl"):
+            systemctl_calls.append(" ".join(args[1:]))
+            return ""
+        return orig_run(self, args, **kw)
+
+    monkeypatch.setattr(hermes.Runner, "run", fake_run)
+    migrations.mark([m for m, _ in migrations.MIGRATIONS if m != migrations.RUST_AGENT], hermes.Runner())
+
+    # N4/N9: --finalize fails on first pass -> state="ok", finalized=False -> retried on next migrations.run WITHOUT unmark!
+    fin_flag = tmp_path / "fin_should_fail"
+    fin_flag.write_text("1", encoding="utf-8")
+    calls = tmp_path / "calls"
+    monkeypatch.setattr(
+        rustbridge,
+        "cli",
+        lambda _h: [
+            "/bin/sh",
+            "-c",
+            f'echo "$*" >> {calls}; '
+            f'[ "$1" = rust-migrate ] && [ "$2" = --finalize ] && [ -f {fin_flag} ] && exit 1; '
+            'echo \'{"backup_dir": "/x/backups/pre-rust-agent-1"}\'; exit 0',
+            "bipbridge",
+        ],
+    )
+    migrations.run(hermes.Runner(), tmp_path)
+    st1 = json.loads((tmp_path / migrations.RUST_SWITCH_STATE).read_text(encoding="utf-8"))
+    assert st1["state"] == "ok" and st1["finalized"] is False
+    # N3: bridge.toml.last-good stays in sync with bridge.toml on bridgeconf.update
+    assert "rust_agent = true" in (cfg_dir / "bridge.toml.last-good").read_text(encoding="utf-8")
+
+    # Next update retries --finalize automatically even though RUST_AGENT is already marked done!
+    calls.write_text("", encoding="utf-8")
+    fin_flag.unlink()
+    migrations.run(hermes.Runner(), tmp_path)
+    assert "--finalize" in calls.read_text(encoding="utf-8")
+    st2 = json.loads((tmp_path / migrations.RUST_SWITCH_STATE).read_text(encoding="utf-8"))
+    assert st2["state"] == "ok" and st2["finalized"] is True
+
+    # D4: _clean_switch_error preserves API routes like `/v1/threads` while stripping home paths
+    cleaned = migrations._clean_switch_error("verify", RuntimeError("/home/alice/.config/bipagents: GET /v1/threads HTTP 422"))
+    assert "/v1/threads" in cleaned
+    assert "/home/alice" not in cleaned
+
+    # N7: upgrade.main returns non-zero (75) when update_lock is busy
+    def _busy_lock(_home):
+        from contextlib import contextmanager
+        @contextmanager
+        def _cm():
+            raise migrations.NotYet("another update is already running")
+            yield
+        return _cm()
+
+    monkeypatch.setattr(migrations, "update_lock", _busy_lock)
+    assert upgrade.main([]) == 75

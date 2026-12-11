@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Tuple
@@ -534,15 +535,18 @@ def update_lock(home: Optional[Path] = None) -> Iterator[None]:
                     _HELD_LOCKS[key] = (cur[0], cur[1] - 1)
         return
 
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise NotYet(f"update lock unavailable: {exc}") from None
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         os.close(fd)
         raise NotYet("another BipAgents update is already running") from None
-    except OSError:
+    except OSError as exc:
         os.close(fd)
-        raise
+        raise NotYet(f"update lock unavailable: {exc}") from None
     _HELD_LOCKS[key] = (fd, 1)
     try:
         yield
@@ -559,7 +563,10 @@ def update_lock(home: Optional[Path] = None) -> Iterator[None]:
         _ = cur
 
 
-_PATH_TOKEN_RE = re.compile(r"(?:/[A-Za-z0-9._+-]+){2,}")
+# Only strip local filesystem paths (home dirs, binaries, temp dirs) — preserve HTTP API routes like `/v1/threads` (N0/D4)
+_PATH_TOKEN_RE = re.compile(
+    r"(?:/(?:home|Users|opt|tmp|var|private|etc|usr|bin|sbin|root|run|srv|mnt|Volumes)(?:/[A-Za-z0-9._+-]+)+)"
+)
 
 
 def _clean_switch_error(phase: str, exc: BaseException) -> str:
@@ -601,33 +608,114 @@ def _write_rust_switch_state(
     backup_dir: Optional[str] = None,
     attempts: Optional[int] = None,
     bridge_release: Optional[str] = None,
+    finalized: Optional[bool] = None,
 ) -> None:
-    """Record the outcome of the automatic Rust switch (mode 0600, short path-free error for seat-agent/Kerfy)."""
+    """Record the outcome of the automatic Rust switch (mode 0600, short path-free error for seat-agent/Kerfy).
+
+    N5: if writing `rust-switch.json` fails (e.g. unwritable `.tmp` or full state dir), log clearly to stderr and
+    record a fallback note inside `migrations.json` so `seat-agent.py` still alerts Kerfy!
+    """
     path = home / RUST_SWITCH_STATE
+    payload: Dict[str, object] = {"state": state, "at": int(time.time())}
+    if phase:
+        payload["phase"] = phase
+    if error:
+        clean = _PATH_TOKEN_RE.sub("<path>", " ".join(str(error).split()))[:120]
+        payload["error"] = clean
+    if rolled_back:
+        payload["rolled_back"] = True
+    if backup_dir:
+        payload["backup_dir"] = backup_dir
+    if attempts is not None:
+        payload["attempts"] = attempts
+    if bridge_release:
+        payload["bridge_release"] = bridge_release
+    if finalized is not None:
+        payload["finalized"] = bool(finalized)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload: Dict[str, object] = {"state": state, "at": int(time.time())}
-        if phase:
-            payload["phase"] = phase
-        if error:
-            clean = _PATH_TOKEN_RE.sub("<path>", " ".join(str(error).split()))[:120]
-            payload["error"] = clean
-        if rolled_back:
-            payload["rolled_back"] = True
-        if backup_dir:
-            payload["backup_dir"] = backup_dir
-        if attempts is not None:
-            payload["attempts"] = attempts
-        if bridge_release:
-            payload["bridge_release"] = bridge_release
-        tmp = path.with_suffix(".json.tmp")
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh)
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"bipinstall: could not write {path} ({exc}); state={state} error={payload.get('error')}", file=sys.stderr)
+        # N5 fallback: persist short status into migrations.json so seat-agent/Kerfy still sees the failure
+        try:
+            st_file = STATE
+            cur = json.loads(st_file.read_text(encoding="utf-8")) if st_file.exists() else {}
+            if not isinstance(cur, dict):
+                cur = {}
+            cur["_rust_switch_fallback"] = payload
+            st_file.parent.mkdir(parents=True, exist_ok=True)
+            st_file.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    else:
+        # Clear any stale N5 fallback in migrations.json now that rust-switch.json succeeded
+        try:
+            if STATE.is_file():
+                cur = json.loads(STATE.read_text(encoding="utf-8"))
+                if isinstance(cur, dict) and "_rust_switch_fallback" in cur:
+                    cur.pop("_rust_switch_fallback", None)
+                    STATE.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+        except (OSError, ValueError):
+            pass
+
+
+def _run_finalize(
+    runner: hermes.Runner,
+    home: Path,
+    config: Path,
+    cli: List[str],
+    backup_dir: Optional[str],
+    rel_key: str,
+) -> bool:
+    """Run `bipbridge rust-migrate --finalize` and update `rust-switch.json` `finalized` flag (N4/N9)."""
+    fin_args = cli + ["rust-migrate", "--finalize", "--config", str(config)]
+    if backup_dir:
+        fin_args += ["--backup-dir", backup_dir]
+    try:
+        runner.run(fin_args, check=True)
+        _write_rust_switch_state(home, "ok", attempts=0, bridge_release=rel_key, finalized=True)
+        return True
+    except Exception as exc:
+        print(f"bipinstall: rust-migrate --finalize failed (will retry on next update): {exc}", file=sys.stderr)
+        _write_rust_switch_state(
+            home,
+            "ok",
+            backup_dir=backup_dir,
+            attempts=0,
+            bridge_release=rel_key,
+            finalized=False,
+        )
+        return False
+
+
+def retry_pending_finalize(runner: hermes.Runner, home: Path) -> bool:
+    """Retry `bipbridge rust-migrate --finalize` on every update until it succeeds (N4/N9)."""
+    from . import bridgeconf, rustbridge
+    config = home / ".config" / "bipagents" / "bridge.toml"
+    if not config.is_file() or not bridgeconf.rust_agent_enabled(config):
+        return True
+    st = _read_rust_switch_state(home)
+    if st.get("state") != "ok" or st.get("finalized") is True:
+        return True
+    # Only retry when `finalized` is explicitly False or temporary backups still linger
+    bdir = st.get("backup_dir") if isinstance(st.get("backup_dir"), str) else None
+    backups_parent = home / ".local" / "share" / "bipagents" / "backups"
+    has_leftover = bool(bdir and Path(bdir).exists()) or (
+        backups_parent.is_dir() and any(backups_parent.glob("pre-rust-agent-*"))
+    )
+    if st.get("finalized") is not False and not has_leftover:
+        return True
+    cli = rustbridge.cli(home)
+    if not cli:
+        return False
+    rel_key = str(st.get("bridge_release") or rustbridge.key(REPO) or "")
+    return _run_finalize(runner, home, config, cli, bdir, rel_key)
 
 
 def verify_rust_switch(
@@ -731,6 +819,8 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
         # B1: `already` ONLY skips `rust-verify` if `rust-switch.json` explicitly recorded `state == "ok"`!
         if already and prev.get("state") == "ok":
             _stop_hermes_gateways(runner, home, platform.system(), os.getuid())
+            # N4/N9: if previous `--finalize` failed or was interrupted, retry it now!
+            retry_pending_finalize(runner, home)
             search_note = f"; {search_res['message']}" if search_res.get("message") else ""
             return f"already on single-binary Rust agent runtime{search_note}"
 
@@ -785,11 +875,6 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
                 # Search is now available everywhere (Podman on Linux, direct Python venv on Mac & Linux without Podman).
                 check_search = is_place(home) or search_res.get("status") not in ("skipped", "failed")
                 verify_rust_switch(runner, home, config, check_search=check_search, backup_dir=backup_dir)
-                # D5 + D6: finalize ONLY after `rust-verify` succeeded (purge legacy cards + remove temporary backup).
-                fin_args = cli + ["rust-migrate", "--finalize", "--config", str(config)]
-                if backup_dir:
-                    fin_args += ["--backup-dir", backup_dir]
-                runner.run(fin_args, check=False)
             except Exception as exc:
                 clean = _clean_switch_error("verify", exc)
                 rb_ok = True
@@ -809,7 +894,13 @@ def switch_to_rust_agent(runner: hermes.Runner, home: Path) -> str:
         finally:
             drain.done()
 
-        _write_rust_switch_state(home, "ok", attempts=0, bridge_release=rel_key)
+        # N9 + N4: record `state = "ok", finalized = False` BEFORE `--finalize` deletes temporary backups!
+        # That way a crash during `--finalize` NEVER rolls back a verified healthy Rust place, and a failed
+        # `--finalize` is automatically retried on every subsequent update until it succeeds.
+        _write_rust_switch_state(
+            home, "ok", backup_dir=backup_dir, attempts=0, bridge_release=rel_key, finalized=False
+        )
+        _run_finalize(runner, home, config, cli, backup_dir, rel_key)
         search_note = f"; {search_res['message']}" if search_res.get("message") else ""
         return f"switched to single-binary Rust agent runtime (backup saved, verified, Hermes gateways disabled){search_note}"
 
@@ -854,45 +945,9 @@ def rollback_rust_agent(runner: hermes.Runner, home: Path) -> str:
 
     warnings: List[str] = []
 
-    # 1. Re-enable & start Hermes gateways FIRST (B2: never leave a place without an engine!)
-    try:
-        if platform.system() == "Darwin":
-            agents_dir = home / "Library" / "LaunchAgents"
-            if agents_dir.is_dir():
-                for disabled in sorted(agents_dir.glob("io.github.bipagents.*.plist.disabled-for-rust")):
-                    plist = disabled.with_name(disabled.name.removesuffix(".disabled-for-rust"))
-                    runner.log.append(f"rename {disabled} -> {plist}")
-                    if not runner.dry:
-                        try:
-                            disabled.rename(plist)
-                        except OSError as exc:
-                            warnings.append(f"rename {plist.name}: {exc}")
-                    try:
-                        runner.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist)], check=False)
-                    except Exception as exc:
-                        warnings.append(f"bootstrap {plist.name}: {exc}")
-        else:
-            units_dir = home / ".config" / "systemd" / "user"
-            to_start: List[str] = []
-            # Start BOTH gateway units if both unit files exist (fixes `elif` detail!)
-            for unit_name in ("hermes-gateway.service", "bipagents-hermes.service"):
-                if (units_dir / unit_name).is_file():
-                    to_start.append(unit_name)
-            if units_dir.is_dir():
-                to_start += [p.name for p in sorted(units_dir.glob("bipagents-space-*.service"))]
-            try:
-                runner.run(["systemctl", "--user", "daemon-reload"], check=False)
-            except Exception as exc:
-                warnings.append(f"daemon-reload: {exc}")
-            for u in to_start:
-                try:
-                    runner.run(["systemctl", "--user", "enable", "--now", u], check=False)
-                except Exception as exc:
-                    warnings.append(f"start {u}: {exc}")
-    except Exception as exc:
-        warnings.append(f"gateways: {exc}")
-
-    # 2. Flip `rust_agent = false` in-place
+    # 1. Flip `rust_agent = false` FIRST atomically (N3: NEVER start Hermes gateways while `bridge.toml`
+    #    still says `rust_agent = true`, otherwise TWO engines run and write `state.db` simultaneously!).
+    flipped_to_hermes = True
     if not runner.dry:
         rolled = False
         try:
@@ -907,7 +962,15 @@ def rollback_rust_agent(runner: hermes.Runner, home: Path) -> str:
                 bridgeconf.set_rust_agent(config, False)
             except Exception as exc:
                 warnings.append(f"bridge.toml: {exc}")
-        # 3. Unmark RUST_AGENT so future updates can retry
+        # Confirm on disk that `rust_agent` is actually False before starting Hermes gateways!
+        try:
+            flipped_to_hermes = not bridgeconf.rust_agent_enabled(config)
+        except Exception as exc:
+            flipped_to_hermes = False
+            warnings.append(f"verify bridge.toml: {exc}")
+        if not flipped_to_hermes:
+            warnings.append("rust_agent could not be flipped to false; keeping Hermes gateways stopped")
+        # 2. Unmark RUST_AGENT so future updates re-verify or retry
         try:
             unmark([RUST_AGENT])
         except Exception as exc:
@@ -915,14 +978,59 @@ def rollback_rust_agent(runner: hermes.Runner, home: Path) -> str:
     else:
         runner.log.append(f"write {config} (rust_agent = false)")
 
+    # 3. ONLY IF `rust_agent` is confirmed False: re-enable & start ALL Hermes gateways (B2 + N3).
+    #    If flipping failed (e.g. full disk / read-only FS), ensure Hermes gateways stay stopped so two
+    #    engines never run side-by-side; the next update sees `state != "ok"` and re-verifies.
+    if flipped_to_hermes:
+        try:
+            if platform.system() == "Darwin":
+                agents_dir = home / "Library" / "LaunchAgents"
+                if agents_dir.is_dir():
+                    for disabled in sorted(agents_dir.glob("io.github.bipagents.*.plist.disabled-for-rust")):
+                        plist = disabled.with_name(disabled.name.removesuffix(".disabled-for-rust"))
+                        runner.log.append(f"rename {disabled} -> {plist}")
+                        if not runner.dry:
+                            try:
+                                disabled.rename(plist)
+                            except OSError as exc:
+                                warnings.append(f"rename {plist.name}: {exc}")
+                        try:
+                            runner.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(plist)], check=False)
+                        except Exception as exc:
+                            warnings.append(f"bootstrap {plist.name}: {exc}")
+            else:
+                units_dir = home / ".config" / "systemd" / "user"
+                to_start: List[str] = []
+                for unit_name in ("hermes-gateway.service", "bipagents-hermes.service"):
+                    if (units_dir / unit_name).is_file():
+                        to_start.append(unit_name)
+                if units_dir.is_dir():
+                    to_start += [p.name for p in sorted(units_dir.glob("bipagents-space-*.service"))]
+                try:
+                    runner.run(["systemctl", "--user", "daemon-reload"], check=False)
+                except Exception as exc:
+                    warnings.append(f"daemon-reload: {exc}")
+                for u in to_start:
+                    try:
+                        runner.run(["systemctl", "--user", "enable", "--now", u], check=False)
+                    except Exception as exc:
+                        warnings.append(f"start {u}: {exc}")
+        except Exception as exc:
+            warnings.append(f"gateways: {exc}")
+    else:
+        try:
+            _stop_hermes_gateways(runner, home, platform.system(), os.getuid())
+        except Exception as exc:
+            warnings.append(f"stop gateways: {exc}")
+
     # 4. Align Hermes to local SearXNG with zero keyless fallback (never aborts rollback on ENOSPC!)
     try:
         local_search.configure_hermes_local_search(home, dry=runner.dry, runner=runner)
     except Exception as exc:
         warnings.append(f"hermes search config: {exc}")
 
-    # 5. Restart bridge so it talks to Hermes again
-    if not runner.dry:
+    # 5. Restart bridge so it talks to Hermes again (only when flip succeeded or dry)
+    if not runner.dry and flipped_to_hermes:
         try:
             rustbridge.restart(home)
         except Exception as exc:
@@ -967,11 +1075,16 @@ BRIDGE_ONLY = {"2026-11-04-push-relay-service", "2026-11-12-push-service-everywh
                BACKUP_START_TIMEOUT, "2026-12-01-podman-units", HERMES_AUTO_UPDATE, BRIDGE_DOOR, BACKUP_SLICE}
 
 
-def done() -> List[str]:
+def _read_state_doc() -> Dict[str, object]:
     try:
-        return list(json.loads(STATE.read_text(encoding="utf-8")).get("done", []))
+        doc = json.loads(STATE.read_text(encoding="utf-8"))
+        return doc if isinstance(doc, dict) else {}
     except (OSError, ValueError):
-        return []
+        return {}
+
+
+def done() -> List[str]:
+    return list(_read_state_doc().get("done", []))
 
 
 def mark(ids: List[str], runner: hermes.Runner) -> None:
@@ -979,14 +1092,18 @@ def mark(ids: List[str], runner: hermes.Runner) -> None:
     if runner.dry:
         return
     STATE.parent.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps({"done": sorted(set(done()) | set(ids))}, indent=2) + "\n", encoding="utf-8")
+    doc = _read_state_doc()
+    doc["done"] = sorted(set(doc.get("done", [])) | set(ids))
+    STATE.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 
 
 def unmark(ids: List[str]) -> None:
     """These ids to do again at the next update (a restore that couldn't apply what one sets: backup.py settle)."""
     if not STATE.is_file():
         return
-    STATE.write_text(json.dumps({"done": sorted(set(done()) - set(ids))}, indent=2) + "\n", encoding="utf-8")
+    doc = _read_state_doc()
+    doc["done"] = sorted(set(doc.get("done", [])) - set(ids))
+    STATE.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
 
 
 def pending() -> List[str]:
@@ -1011,4 +1128,10 @@ def run(runner: hermes.Runner, home: Optional[Path] = None, own_hermes: bool = T
             said.append(f"{mid}: {exc}")
             continue
         mark([mid], runner)
+    # N4: even when RUST_AGENT is already marked done, retry `--finalize` on every update until it succeeds!
+    if not runner.dry and RUST_AGENT in done():
+        try:
+            retry_pending_finalize(runner, home)
+        except Exception:
+            pass
     return said

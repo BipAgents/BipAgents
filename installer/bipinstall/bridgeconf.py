@@ -158,6 +158,12 @@ def update(path: Path, change: Callable[[str], str], removing: Removing = ()) ->
             print(f"bipinstall: {path}: change refused, {why} (the file stays as it was)", file=sys.stderr)
             raise BridgeConfigError(f"{path}: change refused, {why}")
         _write(path, new)
+        # N3: keep `bridge.toml.last-good` in sync so a bridge restart/recovery never reverts a rollback
+        # back to `rust_agent = true`!
+        try:
+            _write(beside(path, ".last-good"), new)
+        except OSError:
+            pass
     return True
 
 

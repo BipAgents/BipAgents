@@ -298,9 +298,9 @@ def test_the_seat_agent_s_heartbeat_says_only_states_a_version_a_time_and_number
     (tmp_path / "bip2" / ".local" / "share" / "bipagents" / "space").mkdir(parents=True)
     (tmp_path / "bip2" / ".local" / "share" / "bipagents" / "space" / "locked.json").write_text(
         '{"since": 1790000000, "reason": "key service unreachable", "tries": 3}')
-    assert agent.health() == {"1": {"up": True, "hermes": True, "asleep": False, "version": "0123456789ab",
+    assert agent.health() == {"1": {"up": True, "hermes": True, "engine": "hermes", "asleep": False, "version": "0123456789ab",
                                     "backup": 1790000000.5, "locked": None},
-                              "2": {"up": False, "hermes": False, "asleep": True, "version": None, "backup": None,
+                              "2": {"up": False, "hermes": False, "engine": "hermes", "asleep": True, "version": None, "backup": None,
                                     "locked": "key service unreachable", "used": 1789990000}}
     monkeypatch.undo()
     assert agent.door_open(port) is True

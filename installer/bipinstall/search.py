@@ -26,6 +26,7 @@ import os
 import platform
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -37,6 +38,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 PIN_FILE = Path(__file__).resolve().with_name("searxng-pin.json")
+REQUIREMENTS_LOCK_FILE = Path(__file__).resolve().with_name("searxng-requirements.lock")
 SEARXNG_LICENSE = "AGPL-3.0"
 DEFAULT_REPOSITORY = "docker.io/searxng/searxng"
 DEFAULT_GIT_REPO = "https://github.com/searxng/searxng.git"
@@ -576,6 +578,27 @@ def _endpoint_healthy(base_url: str, timeout: float = 2.0) -> bool:
         return False
 
 
+def _port_in_use(host: str, port: int, timeout: float = 0.5) -> bool:
+    """Return True if anything is already listening on loopback `(host, port)` (N2 guard)."""
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _lockfile_matches_commit(lock_path: Path, commit: str) -> bool:
+    """Return True if `lock_path` exists, declares SHA-256 hashes, and matches `commit`."""
+    if not lock_path.is_file():
+        return False
+    try:
+        head = lock_path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    first_lines = "\n".join(head.splitlines()[:5])
+    return (commit in first_lines) and ("--hash=sha256:" in head)
+
+
 def probe_runtime(
     runtime: Optional[str] = None,
     *,
@@ -760,8 +783,11 @@ def _install_direct_release(
     release_dir: Path,
     pin: Dict[str, str],
     exec_cmd: Callable[[List[str]], subprocess.CompletedProcess],
+    *,
+    lock_path: Optional[Path] = None,
 ) -> Tuple[Path, Path]:
-    """Fetch pinned SearXNG commit into `release_dir/src` and build isolated `release_dir/venv`."""
+    """Fetch pinned SearXNG commit into `release_dir/src` and build isolated `release_dir/venv`
+    using SHA-256 hash-verified transitive dependencies (`--require-hashes --no-deps`)."""
     commit = pin["git_commit"]
     repo = pin["git_repo"]
     src_dir = release_dir / "src"
@@ -792,7 +818,13 @@ def _install_direct_release(
     if head and head != commit:
         raise RuntimeError(f"SearXNG checkout mismatch: got {head}, expected pinned {commit}")
 
-    req_file = src_dir / "requirements.txt"
+    cand_lock = lock_path if lock_path is not None else REQUIREMENTS_LOCK_FILE
+    use_locked = _lockfile_matches_commit(cand_lock, commit)
+    if not use_locked and commit == DEFAULT_GIT_COMMIT:
+        raise RuntimeError(f"missing or mismatched SHA-256 lockfile for SearXNG {commit[:12]}: {cand_lock}")
+    req_file = cand_lock if use_locked else (src_dir / "requirements.txt")
+    hash_flags = ["--require-hashes", "--no-deps"] if use_locked else []
+
     uv_bin = shutil.which("uv") or (
         str(Path.home() / ".local" / "bin" / "uv") if (Path.home() / ".local" / "bin" / "uv").exists() else None
     )
@@ -802,12 +834,12 @@ def _install_direct_release(
         if py_bin:
             venv_args += ["--python", py_bin]
         exec_cmd(venv_args)
-        exec_cmd([uv_bin, "pip", "install", "--quiet", "--python", str(venv_python), "-r", str(req_file)])
+        exec_cmd([uv_bin, "pip", "install", "--quiet", "--python", str(venv_python), *hash_flags, "-r", str(req_file)])
     else:
         if not py_bin:
             raise RuntimeError("Python 3.10+ is required for direct SearXNG")
         exec_cmd([py_bin, "-m", "venv", str(venv_dir)])
-        exec_cmd([str(venv_python), "-m", "pip", "install", "--quiet", "-r", str(req_file)])
+        exec_cmd([str(venv_python), "-m", "pip", "install", "--quiet", *hash_flags, "-r", str(req_file)])
     return src_dir, venv_python
 
 
@@ -917,7 +949,13 @@ def ensure_searxng_direct(
     if installer is not None:
         _src_dir, _venv_py = installer(release_dir, pin)
     else:
-        _src_dir, _venv_py = _install_direct_release(release_dir, pin, exec_cmd)
+        lock_candidate = pin_path.with_name("searxng-requirements.lock")
+        _src_dir, _venv_py = _install_direct_release(
+            release_dir,
+            pin,
+            exec_cmd,
+            lock_path=lock_candidate if lock_candidate.is_file() else REQUIREMENTS_LOCK_FILE,
+        )
 
     _set_current_symlink(install_dir, release_dir)
     cur_src = install_dir / "current" / "src"
@@ -962,6 +1000,14 @@ def ensure_searxng_direct(
     try:
         if verifier is None:
             wait_searxng_ready(base_url, deadline_seconds=30.0)
+            if os_name == "Darwin" and run_cmd is None:
+                # N2: confirm OUR LaunchAgent actually owns a live PID (not crash-looping behind another process on port)
+                lp = subprocess.run(
+                    ["launchctl", "print", f"gui/{os.getuid()}/{launchd_label}"],
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
+                if lp.returncode != 0 or "\tpid = " not in (lp.stdout or ""):
+                    raise RuntimeError(f"LaunchAgent {launchd_label} has no live PID after startup")
         result = verify(base_url)
         _prune_direct_releases(install_dir, keep_names=[rel_name], keep_max=2)
         return {"status": "updated", "mode": "direct", "commit": commit, "version": pin["version"], "verify": result}
@@ -1066,10 +1112,25 @@ def ensure_local_search(
             )
             say(msg)
             return {"status": "shared_system_unhealthy", "url": base_url, "message": msg}
-        if not user_unit.exists() and check_health(base_url):
-            msg = f"Local search already running at {base_url}; keeping existing service."
+
+    # N2 (Linux AND macOS): never install a competing unit/LaunchAgent over a service already listening on `(host, port)`!
+    if not is_system and not user_unit.exists():
+        if health_check is not None:
+            if check_health(base_url):
+                msg = f"Local search already running at {base_url}; keeping existing service."
+                say(msg)
+                return {"status": "external_ready", "url": base_url, "message": msg}
+        elif _port_in_use(host, port):
+            if _endpoint_healthy(base_url):
+                msg = f"Local search already running at {base_url}; keeping existing service."
+                say(msg)
+                return {"status": "external_ready", "url": base_url, "message": msg}
+            msg = (
+                f"Another service is already listening on {host}:{int(port)}; "
+                "not installing a competing local search service."
+            )
             say(msg)
-            return {"status": "external_ready", "url": base_url, "message": msg}
+            return {"status": "port_in_use", "url": base_url, "message": msg}
 
     is_dry = dry or bool(getattr(runner, "dry", False))
     install_dir = system_install_dir if is_system else (home / ".local" / "share" / "bipagents" / "search")
