@@ -755,8 +755,10 @@ impl Threads {
     /// Once at start (the version that hides them, no compatibility window): the background tasks' conversations
     /// adopted as visible `side` threads before 09/12 (« 🧩 … », or a task's own session) become hidden `task` threads,
     /// the triggers' and watchers' (`work_kind`) hidden `routine` ones (their Boîte lines show in the main conversation,
-    /// `boite`), their unread notifications read. Their cards show in the conversation they report to only (card_place.rs
-    /// `Place::shows_in`). How many.
+    /// `boite`), their unread notifications read (but a card still waiting: it shows where the thread reports). Their
+    /// cards show in the conversation they report to only (card_place.rs `Place::shows_in`). Each thread's cards are
+    /// moved first and it is hidden last, so a stop in between does it again at the next start; the hidden ones' cards
+    /// are looked at again at every start (review of 11/12). How many hidden now.
     pub async fn hide_task_threads(&self) -> anyhow::Result<usize> {
         let config = self.config.get();
         let owned: std::collections::HashMap<(String, String), String> = crate::jobs::tasks(&config)
@@ -767,11 +769,25 @@ impl Threads {
             })
             .collect();
         let _guard = self.registry.lock().await;
-        let rows = self.store.run("SELECT * FROM threads WHERE kind = 'side'", vec![]).await?;
+        let rows = self
+            .store
+            .run("SELECT * FROM threads WHERE kind = 'side' OR (hidden = 1 AND kind IN ('task', 'routine'))", vec![])
+            .await?;
         let mut changed = 0;
         for thread in rows.iter().map(Thread::of) {
             let segments = self.segments(&thread.id).await?;
+            let sessions: Vec<String> = segments.iter().map(|g| g.session_id.clone()).collect();
             let job = segments.iter().find_map(|s| owned.get(&(thread.agent.clone(), s.session_id.clone())).cloned());
+            // where its cards show: a task's asker, else main
+            let to = job
+                .as_deref()
+                .and_then(|j| crate::jobs::load(&config, j))
+                .and_then(|j| j.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
+            if thread.kind != "side" {
+                // hidden already: a card still said to show there moved where it reports (a stop in the migration)
+                crate::card_place::report_moved(&config, &thread.agent, &sessions, to)?;
+                continue;
+            }
             let marked = thread.title.as_deref().is_some_and(|t| t.starts_with(crate::jobs::TITLE_MARK.trim_end()));
             // a trigger's or a watcher's own conversation shown before (« ⚡ … », « Veilleur : … »): hidden work too
             let work = work_kind(thread.title.as_deref());
@@ -781,26 +797,22 @@ impl Threads {
                 (None, false, Some(work)) => ("routine", json!({"kind": work})),
                 (None, false, None) => continue,
             };
+            // its cards (a held approval, a « Panier prêt ») show where it reports now; an error stops here, the
+            // thread still a `side` one for the next start
+            crate::card_place::report_moved(&config, &thread.agent, &sessions, to)?;
+            self.store
+                .run(
+                    "UPDATE notifications SET read_at = ? WHERE thread_id = ? AND read_at IS NULL AND type NOT IN \
+                     ('approval', 'site', 'login', 'connector', 'secret', 'mail_card', 'question')",
+                    vec![text(&iso(utcnow())), text(&thread.id)],
+                )
+                .await?;
             self.store
                 .run(
                     "UPDATE threads SET kind = ?, hidden = 1, origin = ?, updated_at = ? WHERE id = ?",
                     vec![text(kind), text(&origin.to_string()), text(&iso(utcnow())), text(&thread.id)],
                 )
                 .await?;
-            self.store
-                .run(
-                    "UPDATE notifications SET read_at = ? WHERE thread_id = ? AND read_at IS NULL",
-                    vec![text(&iso(utcnow())), text(&thread.id)],
-                )
-                .await?;
-            // its cards (a held approval, a « Panier prêt ») show where it reports now: a task's asker, else main
-            let sessions: Vec<String> = segments.iter().map(|g| g.session_id.clone()).collect();
-            let to = origin
-                .get("job")
-                .and_then(Value::as_str)
-                .and_then(|j| crate::jobs::load(&config, j))
-                .and_then(|j| j.get("from_session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string));
-            crate::card_place::report_moved(&config, &thread.agent, &sessions, to);
             changed += 1;
         }
         if changed > 0 {
@@ -1721,7 +1733,28 @@ async fn waiting_here(state: &AppState, agent: &AgentConfig, thread: &Thread, se
         a.insert("session_id".into(), json!(tip)); // shown here, at the conversation's end
         Value::Object(a)
     }));
-    let mut questions = waiting(state.hub.pending_questions(&agent.name));
+    // a question asked in hidden work (a task's, a routine's run an older app follows): where it reports too, as its
+    // approvals (review of 11/12)
+    let (mut here, mut moved) = (Vec::new(), Vec::new());
+    for question in state.hub.pending_questions(&agent.name) {
+        let session = question.get("session_id").and_then(Value::as_str).unwrap_or("").to_string();
+        if session.is_empty() || sessions.contains(session.as_str()) {
+            here.push(question);
+            continue;
+        }
+        let report = crate::card_place::report_of(state, agent, &session).await;
+        let place = crate::card_place::Place { session: Some(session.clone()), report, ..Default::default() };
+        if place.report.as_deref() != Some(session.as_str()) && place.shows_in(&sessions, main) {
+            moved.push(question);
+        }
+    }
+    let mut questions = waiting(here);
+    questions.extend(moved.into_iter().map(|mut q| {
+        let id = answered_id(q.get("run_id").and_then(Value::as_str), q.get("request_id").and_then(Value::as_str));
+        q.insert("id".into(), json!(id));
+        q.insert("session_id".into(), json!(tip)); // shown here, at the conversation's end
+        Value::Object(q)
+    }));
     // in the order they were asked: two of one turn go after the same item, drawn in the list's order
     timeline::by_time(&mut approvals);
     timeline::by_time(&mut questions);

@@ -696,15 +696,16 @@ fn has_vnc(agent: &AgentConfig) -> bool {
 }
 
 /// The browser a view of `agent`'s desktop shows, one for its picture and its hold alike (review of 09/12): the
-/// agent's own; only the conversation's « Voir » / « Prendre la main » for work in the background (`follow`) shows the
-/// browser browsers.rs `shown_browser` picks (a background task's own while it browses or waits for the hand). A
-/// card's take-over (« Je le taperai moi-même », « Payer dans le navigateur de l'agent ») never follows: it is the
-/// agent's own, as is everything else (20/11: a task's browser never logs in nor pays).
+/// conversation's « Voir » / « Prendre la main » for work in the background (`follow`) shows the browser browsers.rs
+/// `shown_browser` picks (a background task's own while it browses or waits for the hand); any other view (the top
+/// Bureau, a card's take-over) the agent's own, but a task's bot check waiting for the hand while the agent's own
+/// neither waits nor is held (`bureau_browser`, review of 11/12: the push sends the person to the Bureau). A task's
+/// browser never logs in nor pays (20/11).
 pub fn viewed_browser(config: &Config, agent: &str, follow: bool) -> String {
     if follow {
         crate::browsers::shown_browser(config, agent)
     } else {
-        agent.to_string()
+        crate::browsers::bureau_browser(config, agent)
     }
 }
 
@@ -1210,4 +1211,24 @@ mod tests {
         assert!(PAGE.contains("rfb.viewOnly = __VIEW_ONLY__;"));
         assert!(RELAY.starts_with("import os,socket,sys,threading\ns=socket") && RELAY.ends_with("  os.write(1,d)\n"));
     }
+
+    /// verif-c #25.1 (review of 11/12): the Bureau button (follow = false) while a task's bot check waits for the hand:
+    /// the blocked task's browser, the push sends the person there.
+    #[test]
+    fn verif_c_25_the_bureau_opens_the_task_waiting_for_the_hand() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::with_key("k");
+        config.browser.root = dir.path().to_string_lossy().into_owned();
+        for name in ["daily", "daily--job1"] {
+            std::fs::create_dir_all(crate::browsers::folder(&config, name)).unwrap();
+        }
+        assert_eq!(viewed_browser(&config, "daily", false), "daily", "nothing waits: the agent's own");
+        std::fs::write(crate::browsers::folder(&config, "daily--job1").join(crate::browser_mcp::HAND_WAIT_FILE), "vinted.fr").unwrap();
+        assert_eq!(viewed_browser(&config, "daily", true), "daily--job1");
+        assert_eq!(viewed_browser(&config, "daily", false), "daily--job1", "the top Bureau shows the agent's own browser");
+        // the agent's own waits too: its own first
+        std::fs::write(crate::browsers::folder(&config, "daily").join(crate::browser_mcp::HAND_WAIT_FILE), "x.fr").unwrap();
+        assert_eq!(viewed_browser(&config, "daily", false), "daily");
+    }
 }
+

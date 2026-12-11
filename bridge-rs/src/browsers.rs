@@ -198,10 +198,8 @@ pub fn shown_browser(config: &Config, agent: &str) -> String {
         return held.clone();
     }
     // a bot check waiting for their hand (the agent's own first): the browser « Prendre la main » is for
-    if !waits_for_hand(config, agent) {
-        if let Some(waiting) = tasks.iter().find(|name| waits_for_hand(config, name)) {
-            return waiting.clone();
-        }
+    if let Some(waiting) = waiting_task(config, agent, &tasks) {
+        return waiting;
     }
     let window = Duration::from_secs(TASK_SHOWN_SECONDS);
     if busy_age(config, agent).is_some_and(|age| age < window) {
@@ -213,6 +211,29 @@ pub fn shown_browser(config: &Config, agent: &str) -> String {
         .min()
         .map(|(_, name)| name)
         .unwrap_or_else(|| agent.to_string())
+}
+
+/// A task browser of `agent`'s whose bot check waits for the person's hand, when the agent's own neither waits nor is
+/// held (`tasks`: its task browsers' names).
+fn waiting_task(config: &Config, agent: &str, tasks: &[String]) -> Option<String> {
+    if waits_for_hand(config, agent) || hold_token(config, agent).is_some() {
+        return None;
+    }
+    tasks.iter().find(|name| waits_for_hand(config, name)).cloned()
+}
+
+/// The browser the Bureau shows when nothing follows work in the background (desktop.rs `viewed_browser`): the agent's
+/// own, but a task's bot check waiting for the hand there (review of 11/12: the push says « Prends la main dans le
+/// Bureau », the top Bureau showed the agent's own browser and the task waited for nothing).
+pub fn bureau_browser(config: &Config, agent: &str) -> String {
+    let tasks: Vec<String> = std::fs::read_dir(&config.browser.root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| task_browser_agent(name) == Some(agent))
+        .collect();
+    waiting_task(config, agent, &tasks).unwrap_or_else(|| agent.to_string())
 }
 
 /// Beside the agent's `busy`: which Hermes session (a task's run, patch 0028) uses which task browser's settings

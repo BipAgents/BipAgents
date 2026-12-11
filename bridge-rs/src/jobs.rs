@@ -96,6 +96,8 @@ pub const STOP_GRACE: f64 = 120.0;
 /// Finished tasks kept in the list, per agent.
 pub const KEPT_PER_AGENT: usize = 40;
 pub const REPORT_CHARS: usize = 4000;
+/// How long a task's end waits for its run's stream to end when words were passed on to it (`untaken_at_end`).
+const UNTAKEN_WAIT: f64 = 10.0;
 /// What goes back to the agent that started a task (`report_back`) instead of the report, once the two may no longer
 /// write to each other (« Isoler » turned on meanwhile; since Alex 05/12 the health agent has no rule of its own).
 pub const KEPT: &str = "Its result stays with your person in its own conversation: you two may no longer write to each \
@@ -1494,6 +1496,14 @@ impl Jobs {
         let mut count = 0;
         for job in tasks(&config) {
             let state = state_of(&job);
+            self.held_again(&config, &job);
+            if hand_back_due(&job, py::time_time()) {
+                // over before the restart, never told: told now (review of 11/12, hidden since 09/12)
+                let this = self.clone();
+                tokio::spawn(async move { this.tell_end_again(job).await });
+                count += 1;
+                continue;
+            }
             if !(state == "running" || state == "stopping") || crate::archives::records_fill::is_extract(&job) {
                 continue;
             }
@@ -1513,6 +1523,39 @@ impl Jobs {
             count += 1;
         }
         count
+    }
+
+    /// The key comments a task under way still held when the bridge stopped (their hold only in memory): told after the
+    /// rest of it (review of 11/12).
+    fn held_again(self: &Arc<Self>, config: &crate::config::Config, job: &Dict) {
+        if !matches!(state_of(job).as_str(), "running" | "stopping" | "new" | "paused") {
+            return;
+        }
+        let Some(agent) = config.agent(Some(&agent_of(job))).cloned() else { return };
+        let (id, hold, now) = (tk::str_or_empty(job.get("id")), config.jobs.key_comment_hold_seconds, py::time_time());
+        let all = job.get("told").and_then(Value::as_array).cloned().unwrap_or_default();
+        for entry in all.iter().filter(|t| t.get("state") == Some(&json!("held"))) {
+            let (Some(at), text) = (entry.get("at").and_then(Value::as_f64), tk::str_or_empty(entry.get("text"))) else { continue };
+            let (board, owner, id) = (self.clone(), agent.clone(), id.clone());
+            let left = (at + hold - now).max(0.0);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs_f64(left)).await;
+                board.tell_key_comment(&owner, &id, &text, at).await;
+            });
+        }
+    }
+
+    /// A task over and never told before the bridge stopped (`hand_back_due`): its end told now from its file (its
+    /// report, else what it found; why it ended before its end).
+    async fn tell_end_again(&self, mut job: Dict) {
+        let config = self.config.get();
+        let Some(agent) = config.agent(Some(&agent_of(&job))).cloned() else { return };
+        let reason = tk::str_or_empty(job.get("reason"));
+        let why = if state_of(&job) == "failed" { Some("failed") } else { (!reason.is_empty()).then_some(reason.as_str()) };
+        let report = tk::str_or_empty(job.get("report"));
+        let full = if why.is_none() { report } else { found_so_far(&job, &report) };
+        tracing::info!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "a task's end told after a restart");
+        self.tell_end(&agent, &mut job, &full, why).await;
     }
 
     /// Stops following (the bridge stops).
@@ -1699,6 +1742,9 @@ impl Jobs {
             job.insert("state".into(), json!("failed"));
             job.insert("error".into(), json!(tk::head(error, 300)));
             job.insert("finished".into(), json!(now));
+            // said in one plain line with what it found, never silent (review of 11/12: hidden since 09/12, a
+            // failed task left nothing in the person's conversation)
+            full = found_so_far(job, &output);
         }
         // its last run, whose made files (made_files.rs: a page, an audio) its message hands over (`hand_back`)
         if !run_id.is_empty() {
@@ -1707,6 +1753,12 @@ impl Jobs {
         job.insert("stopping".into(), Value::Null);
         job.insert("stop_asked".into(), Value::Null);
         job.insert("run_id".into(), Value::Null);
+        // over and to be told (never behind the person's stop): due until `handed_back`, a restart in between tells it
+        // (`resume_following`; review of 11/12)
+        let tells = ["done", "failed"].contains(&state_of(job).as_str()) && reason != STOPPED_REASON;
+        if tells {
+            job.insert("hand_back_due".into(), json!(true));
+        }
         let _ = save(&self.config.get(), job);
         drop(held);
         if ["done", "failed"].contains(&state_of(job).as_str()) {
@@ -1717,9 +1769,51 @@ impl Jobs {
         // the conversation it was launched from reads again whether its agent still works (bg_work.rs): over without a
         // result, no more; over with one, until the agent's message is written
         self.touch_asker(job).await;
-        if state_of(job) != "done" || reason == STOPPED_REASON {
+        if !tells {
             return; // nothing goes on behind the person's stop
         }
+        // words passed on that its run never took (Hermes' `pending_steer` at its end, runs.rs `untaken`): its
+        // status may come before its event stream's end, which carries them (review of 11/12)
+        self.untaken_at_end(agent, job, &run_id).await;
+        let why = if state_of(job) == "failed" { Some("failed") } else { (!reason.is_empty()).then_some(reason.as_str()) };
+        self.tell_end(agent, job, &full, why).await;
+    }
+
+    /// The words passed on to the task that its run `run_id` never took, kept on its file (`untaken`): when words were
+    /// passed on and the hub still follows the run, its stream's end waited for a little while (it carries them).
+    async fn untaken_at_end(&self, agent: &AgentConfig, job: &mut Dict, run_id: &str) {
+        let config = self.config.get();
+        let id = tk::str_or_empty(job.get("id"));
+        let passed = load(&config, &id).is_some_and(|j| j.get("passed_on").and_then(Value::as_array).is_some_and(|a| !a.is_empty()));
+        let Some(sub) = self.hub.as_ref().filter(|_| passed && !run_id.is_empty()).and_then(|h| h.subscription(&agent.name, run_id))
+        else {
+            return;
+        };
+        let deadline = py::time_time() + UNTAKEN_WAIT;
+        let pending = loop {
+            let (ended, pending) = {
+                let st = sub.state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.terminal.is_some() || st.finished, st.untaken.clone())
+            };
+            if ended || py::time_time() >= deadline {
+                break pending;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        if let Some(pending) = pending.filter(|p| !p.trim().is_empty()) {
+            let _held = writes();
+            if let Some(mut latest) = load(&config, &id) {
+                latest.insert("untaken".into(), json!(tk::head(&pending, 2000)));
+                if save(&config, &latest).is_ok() {
+                    job.insert("untaken".into(), json!(tk::head(&pending, 2000)));
+                }
+            }
+        }
+    }
+
+    /// The task's end told where it reports (`full`: its words, or what it found; `why`: over before its end, or
+    /// « failed »), with what it never took and its key comments still held; then to the agent that asked, if any.
+    async fn tell_end(&self, agent: &AgentConfig, job: &mut Dict, full: &str, why: Option<&str>) {
         let Some(handback) = self.handback.clone() else { return };
         // where it reports: the conversation that asked, else the agent's main one (Alex 28/11: the result as a
         // normal message of the agent, with its notification)
@@ -1731,9 +1825,7 @@ impl Jobs {
             tracing::warn!(agent = %agent.name, job = %tk::str_or_empty(job.get("id")), "a task's end with no conversation to tell");
             return;
         };
-        let why = (!reason.is_empty()).then_some(reason.as_str());
-        // words passed on that its run never took (Hermes' `pending_steer` at its end, runs.rs `untaken`): its result
-        // says so, never as if they were in it (review of 10/12)
+        // words passed on that its run never took: its result says so, never as if they were in it (review of 10/12)
         let untaken = load(&self.config.get(), &tk::str_or_empty(job.get("id")))
             .and_then(|j| j.get("untaken").and_then(Value::as_str).map(str::to_string))
             .filter(|u| !u.trim().is_empty());
@@ -1742,7 +1834,7 @@ impl Jobs {
                 "{full}\n\nCame too late for this work, NOT taken into account (say so in one sentence and offer to do it now): « {} »",
                 tk::head(words.trim(), 400)
             ),
-            None => full,
+            None => full.to_string(),
         };
         // its key comments still held (key_comments.rs `HOLD`): told with its result, never lost (review of 09/12)
         let held = self.fold_held(&tk::str_or_empty(job.get("id")));
@@ -1959,7 +2051,7 @@ tell them in one plain sentence that {} finished it and has its result for them;
             Some(why) => {
                 let mut request =
                     hb::Request::new(agent, from, id.clone(), &title, hb::stopped_note(&title, why, report, &links));
-                request.fallback = hb::stopped_template(&lang, &title, points.first().map(String::as_str), &links);
+                request.fallback = hb::stopped_template(&lang, &title, why, points.first().map(String::as_str), &links);
                 request
             }
         };
@@ -1979,10 +2071,17 @@ tell them in one plain sentence that {} finished it and has its result for them;
         // the turn carries the task's chain on: a task started again from it counts there (agent_hops.rs)
         request.chain = chain_of(job);
         let outcome = hb::deliver(handback, &request).await;
-        // the turn is part of the task's cost
+        // the turn is part of the task's cost; told only while it is still over (`tell_task` may have started it again
+        // meanwhile: its new end is told then; review of 11/12)
+        let _held = writes();
         let mut latest = load(&config, &id).unwrap_or_else(|| job.clone());
         if count_turn(&mut latest, outcome.tokens, outcome.split) {
             set_eur(&config, &mut latest);
+        }
+        if !["done", "failed"].contains(&state_of(&latest).as_str()) {
+            let _ = save(&config, &latest);
+            *job = latest;
+            return;
         }
         latest.insert(
             "handed_back".into(),
@@ -2096,16 +2195,40 @@ tell them in one plain sentence that {} finished it and has its result for them;
 
     /// After the move: a task paused or queued for it goes on (its first words if it never started).
     pub async fn resume_after_move(self: &Arc<Self>, job_id: &str) -> anyhow::Result<Dict> {
-        let Some(mut job) = load(&self.config.get(), job_id) else { return Err(job_error("unknown job")) };
+        let Some(job) = load(&self.config.get(), job_id) else { return Err(job_error("unknown job")) };
         if state_of(&job) != "paused" || job.get("reason") != Some(&json!("moving")) {
             return Err(job_error("nothing to resume"));
         }
-        let text = match job.remove("queued_text") {
-            Some(Value::String(text)) if !text.is_empty() => text,
-            _ => CONTINUE.to_string(),
-        };
         let _slot = self.may_run(&agent_of(&job))?;
-        self.launch(&mut job, &text).await?;
+        self.claimed_launch(job_id, |j| j.get("reason") == Some(&json!("moving"))).await
+    }
+
+    /// A paused task started again with its queued words (else « continue »), taken where they are written: claimed
+    /// « new » at once, so words `tell_task` keeps meanwhile never land on a file its start then writes over (review
+    /// of 11/12); put back as it was when it can't start.
+    async fn claimed_launch(self: &Arc<Self>, job_id: &str, also: impl Fn(&Dict) -> bool) -> anyhow::Result<Dict> {
+        let config = self.config.get();
+        let (mut job, before, text) = {
+            let _held = writes();
+            let Some(mut job) = load(&config, job_id).filter(|j| state_of(j) == "paused" && also(j)) else {
+                return Err(job_error("nothing to resume"));
+            };
+            let before = job.clone();
+            let text = match job.remove("queued_text") {
+                Some(Value::String(text)) if !text.is_empty() => text,
+                _ => CONTINUE.to_string(),
+            };
+            job.insert("state".into(), json!("new"));
+            save(&config, &job)?;
+            (job, before, text)
+        };
+        if let Err(err) = self.launch(&mut job, &text).await {
+            let _held = writes();
+            if load(&config, job_id).is_some_and(|j| state_of(&j) == "new") {
+                let _ = save(&config, &before);
+            }
+            return Err(err);
+        }
         Ok(job)
     }
 
@@ -2115,18 +2238,12 @@ tell them in one plain sentence that {} finished it and has its result for them;
         if load(&self.config.get(), job_id).is_some_and(|j| crate::archives::records_fill::is_extract(&j)) {
             return crate::archives::records_fill::resume(self.config.get(), job_id, None, self.tell.clone());
         }
-        let job = load(&self.config.get(), job_id);
-        let Some(mut job) = job.filter(|j| state_of(j) == "paused") else {
+        let Some(job) = load(&self.config.get(), job_id).filter(|j| state_of(j) == "paused") else {
             return Err(job_error("nothing to resume"));
         };
         let _slot = self.may_run(&agent_of(&job))?;
         // a task queued before its first run (no room then: `launch`) starts with its own words
-        let text = match job.remove("queued_text") {
-            Some(Value::String(text)) if !text.is_empty() => text,
-            _ => CONTINUE.to_string(),
-        };
-        self.launch(&mut job, &text).await?;
-        Ok(job)
+        self.claimed_launch(job_id, |_| true).await
     }
 }
 
@@ -2158,7 +2275,9 @@ pub fn note_untaken(config: &crate::config::Config, agent: &str, run_id: &str, p
         return false;
     }
     let _held = writes();
-    let Some(mut job) = tasks(config).into_iter().find(|j| agent_of(j) == agent && j.get("run_id").and_then(Value::as_str) == Some(run_id))
+    // its run id, or its last one once its end (`ended`) cleared it (its status came before its stream's end)
+    let of_run = |j: &Dict, key: &str| j.get(key).and_then(Value::as_str) == Some(run_id);
+    let Some(mut job) = tasks(config).into_iter().find(|j| agent_of(j) == agent && (of_run(j, "run_id") || of_run(j, "last_run_id")))
     else {
         return false;
     };
@@ -2665,11 +2784,30 @@ pub async fn tell_person_call(jobs: Option<&Arc<Jobs>>, agent: &AgentConfig, arg
     tool_text(kc::TOLD, false)
 }
 
+/// How long after its end a task never told is still told after a restart (`resume_following`).
+const TELL_AGAIN_SECONDS: f64 = 24.0 * 3600.0;
+
+/// Over, to be told (`ended`), never told yet, not long ago, never stopped by the person.
+fn hand_back_due(job: &Dict, now: f64) -> bool {
+    ["done", "failed"].contains(&state_of(job).as_str())
+        && job.get("hand_back_due").is_some_and(py::truthy)
+        && job.get("handed_back").is_none_or(Value::is_null)
+        && !stopped_on_disk(job)
+        && tk::str_or_empty(job.get("reason")) != STOPPED_REASON
+        && job.get("finished").and_then(Value::as_f64).is_some_and(|f| now - f < TELL_AGAIN_SECONDS)
+}
+
 /// The key comments as the task's file has them now (`tell_person` writes them while a round of its watch holds an
 /// older copy): never written over.
 fn keep_told(latest: Option<&Dict>, job: &mut Dict) {
-    if let Some(told) = latest.and_then(|l| l.get("told")).cloned() {
-        job.insert("told".into(), told);
+    let Some(latest) = latest else { return };
+    // its key comments (key_comments.rs), the words passed on to it meanwhile (`note_passed`, `note_untaken`: review of
+    // 11/12, a round of `watch` waiting on Hermes wrote its older copy over them)
+    for key in ["told", "passed_on", "passed_at", "untaken"] {
+        match latest.get(key) {
+            Some(value) => job.insert(key.into(), value.clone()),
+            None => job.remove(key),
+        };
     }
 }
 
@@ -2852,6 +2990,12 @@ finishing, its result will say they came too late and you will be told). Tell yo
                 }
                 Err(err) => {
                     tracing::info!(agent = %agent.name, job = %id, error = %err, "a running task took no words");
+                    // it ended meanwhile: started again with the words, as any task over (review of 11/12)
+                    let ended = load(&jobs.config.get(), &id)
+                        .is_some_and(|j| ["done", "failed"].contains(&state_of(&j).as_str()) && !stopped_on_disk(&j));
+                    if ended {
+                        return Box::pin(tell_task_call(Some(jobs), agent, arguments)).await;
+                    }
                     tool_text("Not passed on: the task can't take words right now. Stop it (stop_task) and start it again \
 with the change if it matters, else tell your person it will be in its report.", true)
                 }
@@ -2862,6 +3006,10 @@ with the change if it matters, else tell your person it will be in its report.",
             let config = jobs.config.get();
             let _held = writes();
             let Some(mut latest) = load(&config, &id) else { return tool_text("No such task of yours.", true) };
+            // read again where it is written: starting meanwhile (`resume`), its words would go nowhere
+            if state_of(&latest) != "paused" {
+                return tool_text("Not passed on: the task is starting or stopping. Try again in a moment.", true);
+            }
             let queued = match latest.get("queued_text").and_then(Value::as_str) {
                 Some(first) if !first.is_empty() => format!("{first}\n\n{words}"),
                 _ => format!("{CONTINUE}\n\n{words}"),
