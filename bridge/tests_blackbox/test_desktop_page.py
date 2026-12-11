@@ -188,7 +188,7 @@ def test_the_state_tells_what_the_agents_browser_is_doing(bridges, fakes, chrome
     bridge, folder = browser_bridge(bridges, fakes, chrome.port)
     assert state(bridge) == {"state": "active", "browser": True, "page": True, "can_open": True,
                              "site": "lemonde.fr", "title": "Le Monde", "you_hold": False, "working": False,
-                             "update_browser": False}
+                             "update_browser": False, "task": False, "asks_hand": False}
     (folder / "busy").touch()                          # its browser tools at work: « Vie navigue… »
     assert state(bridge)["working"] is True
     chrome.tabs[:] = [{"id": "NEW", "url": "chrome://newtab/", "title": "Nouvel onglet"}]
