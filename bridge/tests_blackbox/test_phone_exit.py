@@ -521,6 +521,20 @@ def test_idle_and_time_end_the_session(bridges):
     assert asyncio.run(after()) == "ERR expired"   # said, not « paused »
 
 
+def test_the_idle_limit_holds_when_the_hub_socket_is_not_bound(bridges):
+    # 10/12 battery: a basetemp too long for AF_UNIX (107 bytes) left the hub's socket unbound, and with it the
+    # sessions' watch: test_idle_and_time_end_the_session waited 15 s for an idle end that never came.
+    bridge = exit_bridge(bridges, "b" * 110, idle_minutes=0.05)
+    assert len(sock(bridge).encode()) > 107
+    session = start_session(bridge)
+
+    async def idle(phone, got):
+        await asyncio.wait_for(phone.closed.wait(), 15)
+        return phone.ends
+
+    assert asyncio.run(with_phone(bridge, idle, [session["id"]])) == [{"id": session["id"], "why": "idle"}]
+
+
 def test_the_kill_switches_the_journal_and_the_boite(bridges):
     bridge = exit_bridge(bridges)
     one, two = start_session(bridge), start_session(bridge, ["second.example"])

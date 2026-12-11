@@ -887,6 +887,9 @@ pub async fn serve(state: AppState) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     }
+    // The sessions' limits are kept whatever happens to the socket: a socket not bound (a path over the 107 bytes
+    // AF_UNIX allows: the battery's long basetemp, 10/12) left sessions with neither idle nor time limit.
+    tokio::spawn(watch(state.clone()));
     let path = dir.join(SOCKET);
     let _ = std::fs::remove_file(&path);
     let listener = match tokio::net::UnixListener::bind(&path) {
@@ -900,7 +903,6 @@ pub async fn serve(state: AppState) {
     let _ = crate::sandbox_sites::ensure_policy(&config);
     refresh_browser_configs(&config);
     tracing::info!(target: "bipbridge::phone_exit", "phone exit: on");
-    tokio::spawn(watch(state.clone()));
     loop {
         let Ok((conn, _)) = listener.accept().await else { continue };
         let state = state.clone();
