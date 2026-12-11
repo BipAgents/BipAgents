@@ -289,16 +289,16 @@ def bip_languages(locale: Optional[str] = None) -> str:
 
 
 # Background scheduling for Pocket TTS (11/12 podcast-offline): podcasts must never starve Hermes, the bridge or
-# the TLS door on a 2-vCPU server. Leave at least one vCPU free (`max(1, vcpus - 1)`), Nice=10, CPUWeight=20.
+# the TLS door on a 2-vCPU server, and never hog extra threads on larger servers/home machines (`min(2, max(1, vcpus - 1))`).
 POCKET_NICE = 10
 POCKET_CPU_WEIGHT = 20
 
 
 def pocket_threads(cpus: Optional[int] = None) -> int:
-    """ONNX thread count for Pocket: leave one vCPU for Hermes, the bridge and the door (minimum 1)."""
+    """ONNX thread count for Pocket: leave one vCPU free for Hermes, the bridge and the door, capped at 2."""
     import os
     count = cpus if cpus is not None else (os.cpu_count() or 2)
-    return max(1, count - 1)
+    return min(2, max(1, count - 1))
 
 
 def pocket_service(inst: Install, system: str, languages: str, packages: Optional[Path] = None) -> tuple[str, Path, str]:

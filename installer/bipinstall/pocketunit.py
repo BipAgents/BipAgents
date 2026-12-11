@@ -395,7 +395,7 @@ def adopt(unit: Unit, repo: Path, home: Path, runner: hermes.Runner, venv, say: 
 
 def ensure_background_priority(unit: Unit, runner: hermes.Runner) -> bool:
     """Ensure an existing Linux bipagents-pocket.service runs in background priority (Nice=10, CPUWeight=20)
-    and leaves one vCPU free for Hermes, the bridge and the door (`--threads max(1, vcpus - 1)`).
+    and leaves one vCPU free for Hermes, the bridge and the door (`--threads min(2, max(1, vcpus - 1))`).
     Returns True when the unit file was updated and systemd reloaded."""
     import re
     from .stack import POCKET_CPU_WEIGHT, POCKET_NICE, pocket_threads

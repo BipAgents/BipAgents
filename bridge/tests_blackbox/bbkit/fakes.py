@@ -311,6 +311,7 @@ class FakeHermes(Fake):
         self.revive, self.revive_after = 0, 1.0
         self.chat_reply = "- Alex prépare un podcast pour jeudi.\n- Il dort mal depuis lundi."
         self.capabilities: Dict[str, int] = {}          # agent -> status (default 200)
+        self.capabilities_delay: Dict[str, float] = {}  # agent -> artificial delay in seconds before answering
         self.busy: Dict[str, int] = {}                  # agent -> the work its gateway counts (GET /health/detailed)
         self.toolsets = [{"name": "web", "label": "Web", "description": "Search", "enabled": True,
                           "configured": True, "tools": ["web_search"]}]
@@ -370,6 +371,9 @@ class FakeHermes(Fake):
             return JSONResponse({"error": "bad key"}, status_code=401)
         method = seen.method
         if path == "/v1/capabilities":
+            delay = self.capabilities_delay.get(agent, 0.0)
+            if delay > 0:
+                await asyncio.sleep(delay)
             status = self.capabilities.get(agent, 200)
             return JSONResponse({"runs": True} if status == 200 else {"error": "down"}, status_code=status)
         if path == "/v1/toolsets":

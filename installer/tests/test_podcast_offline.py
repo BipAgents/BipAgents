@@ -10,8 +10,9 @@ from bipinstall.stack import Install, pocket_service, pocket_threads
 def test_pocket_threads_leaves_one_vcpu_free_for_bridge_and_hermes():
     assert pocket_threads(1) == 1
     assert pocket_threads(2) == 1
-    assert pocket_threads(4) == 3
-    assert pocket_threads(8) == 7
+    assert pocket_threads(4) == 2
+    assert pocket_threads(8) == 2
+    assert pocket_threads(32) == 2
 
 
 def test_pocket_service_linux_runs_in_background_priority(tmp_path, monkeypatch):
