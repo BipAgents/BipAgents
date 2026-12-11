@@ -30,8 +30,6 @@ pub const NEUTRAL_KEYS: &[&str] = &[
     "notif.scan",
     "notif.family",
     "notif.email_held",
-    "notif.site",
-    "notif.login",
     "notif.connector",
     "notif.secret",
     "notif.mail_card",
