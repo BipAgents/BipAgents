@@ -7,6 +7,8 @@ import asyncio
 import json
 from datetime import date, timedelta
 
+import pytest
+
 from bbkit.common import AUTH, tasks
 from bbkit.mcp import call, give_token, rpc, text_of
 from bbkit.servers import wait_until
@@ -49,9 +51,10 @@ ANSWERS = {
 }
 
 
-def started(bridges, fakes, **extra):
+def started(bridges, fakes, env=None, **extra):
     bridge = bridges.new(change=lambda c: c.update(notebook={"base_url": fakes.model.url + "/v1", "key": "sk-nb",
                                                              "model": "small-model"}, **extra))
+    bridge.env_extra.update(env or {})
     folder = mails(bridge.root)
     bridge.config["archives"] = [{"agent": AGENT, "name": "Mails", "folder": str(folder)}]
     bridge.start()
@@ -213,6 +216,31 @@ def test_a_resume_or_a_new_pass_while_the_end_is_told_runs(bridges, fakes):
     assert wait_until(lambda: job_of(bridge, again.json()["id"])["state"] == "done", timeout=30), \
         job_of(bridge, again.json()["id"])
     assert len(fakes.apns.pushes()) >= 2   # the pause and the end were told, each while the test went on
+
+
+@pytest.mark.parametrize("how", ["stopped", "deleted"])
+def test_a_pass_stopped_or_deleted_after_its_last_document_leaves_the_nightly_pass_off(bridges, fakes, how):
+    """12/12 (review of the 1.2.1 CI fix): the nightly pass is switched on when a full pass ends « done ». The person's
+    stop (or the task deleted) after the last document but before that end made it « done » all the same, with the
+    nightly pass on: their AI credit spent every night after they said stop. Decided under the job's lock now. The end
+    held 3 s by the bridge's test interval, the stop or the deletion lands there."""
+    bridge, _ = started(bridges, fakes, env={"BIP_TEST_RECORDS_END_WAIT_SECONDS": "3"})
+    run = bridge.post(f"/v1/agents/{AGENT}/archives/mails/records/run", json={"budget_eur": 0}, headers=AUTH)
+    assert run.status_code == 200, run.text
+    job_id = run.json()["id"]
+    # every document read, the end held
+    assert wait_until(lambda: bridge.logged("records pass: its end waited for at a test interval"), timeout=30)
+    if how == "stopped":
+        stop = bridge.post(f"/v1/agents/{AGENT}/archives/mails/records/stop", headers=AUTH)
+        assert stop.status_code == 200, stop.text
+        assert wait_until(lambda: bridge.logged("records pass"), timeout=30)   # the worker's end
+        assert records_state(bridge)["nightly"] is False
+        job = job_of(bridge, job_id)
+        assert (job["state"], job["reason"]) == ("paused", "stopped"), job
+    else:
+        (bridge.data / "jobs" / f"{job_id}.json").unlink()
+        assert wait_until(lambda: bridge.logged("records pass: its task gone"), timeout=30)   # the worker's end
+        assert records_state(bridge)["nightly"] is False
 
 
 def test_the_agent_samples_and_proposes_and_the_command_line_reports(bridges, fakes):
